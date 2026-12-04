@@ -1,0 +1,148 @@
+//! SWE-ELM velocity reconstruction at nodes and terminal face points.
+
+use crate::geometry::{AREAS, FlowArea, ranges, rows};
+use fast_unsteady_bundle::hdf::H5;
+
+use super::ordered_row_product;
+
+/// Fixed-grid stencils for the nodal velocity field used by the backtrack.
+pub struct NodeVelocityFit {
+    face_count: usize,
+    rows: Vec<Vec<NodeTerm>>,
+}
+
+struct NodeTerm {
+    face: usize,
+    weights: [f64; 2],
+}
+
+impl NodeVelocityFit {
+    /// Build the inverse-length-weighted fit in native node-face order.
+    pub fn read(h5: &H5, area: &FlowArea) -> Result<Self, String> {
+        let mesh = &area.mesh;
+        let path = format!("{AREAS}/{}/FacePoints Face and Orientation", area.name);
+        let values = rows::<2, _>(h5.i32_array(&format!("{path} Values"))?, &path)?;
+        let rings = ranges(
+            h5.i32_array(&format!("{path} Info"))?,
+            mesh.face_points.len(),
+            values.len(),
+            &path,
+        )?;
+        let mut seen = vec![[false; 2]; mesh.faces.len()];
+        let geometry: Vec<_> = mesh
+            .faces
+            .iter()
+            .map(|face| (face.solver_normal(), 1.0 / f64::from(face.length)))
+            .collect();
+
+        let mut stencils = Vec::with_capacity(rings.len());
+        for (node, ring) in rings.into_iter().enumerate() {
+            let mut fit = Vec::with_capacity(ring.len());
+            let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+            for &[index, _] in &values[ring] {
+                let index = index as usize;
+                let side = mesh
+                    .faces
+                    .get(index)
+                    .and_then(|face| face.points.iter().position(|&point| point == node))
+                    .ok_or_else(|| format!("node {node}: invalid incident face {index}"))?;
+                if std::mem::replace(&mut seen[index][side], true) {
+                    return Err(format!("node {node}: duplicate incident face {index}"));
+                }
+                let ([nx, ny], weight) = geometry[index];
+                let weighted_x = weight * nx;
+                xx += weighted_x * nx;
+                xy += weighted_x * ny;
+                yy += (weight * ny) * ny;
+                fit.push(index);
+            }
+            if fit.is_empty() {
+                stencils.push(Vec::new());
+                continue;
+            }
+            let determinant = xx * yy - xy * xy;
+            if !determinant.is_finite() || determinant <= 0.0 {
+                return Err(format!("node {node}: singular velocity fit"));
+            }
+            let inverse = 1.0 / determinant;
+            let (xx, xy, yy) = (xx * inverse, xy * inverse, yy * inverse);
+            fit.sort_unstable();
+            stencils.push(
+                fit.into_iter()
+                    .map(|face| {
+                        let ([nx, ny], weight) = geometry[face];
+                        NodeTerm {
+                            face,
+                            weights: [(yy * nx - xy * ny) * weight, (xx * ny - xy * nx) * weight],
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        if seen.iter().any(|&ends| ends != [true, true]) {
+            return Err(format!("{path}: an endpoint is missing its incident face"));
+        }
+        Ok(Self {
+            face_count: mesh.faces.len(),
+            rows: stencils,
+        })
+    }
+
+    /// Refresh Cartesian node velocities from the full-index normal field.
+    /// On a partial sweep, untouched nodes retain their previous vectors.
+    pub fn refresh(
+        &self,
+        face_velocity: &[f64],
+        nodes: &mut [[f64; 2]],
+        active: Option<&[usize]>,
+    ) -> Result<(), String> {
+        if face_velocity.len() != self.face_count || nodes.len() != self.rows.len() {
+            return Err("node fit needs the mesh's full face and node fields".into());
+        }
+        let predict = |row: &[NodeTerm]| {
+            [0, 1].map(|component| {
+                ordered_row_product(0, row.len(), |i| {
+                    let term = &row[i];
+                    term.weights[component] * face_velocity[term.face]
+                })
+            })
+        };
+        if let Some(active) = active {
+            if active.iter().any(|&node| node >= nodes.len()) {
+                return Err("a partial node ID is outside the mesh".into());
+            }
+            for &node in active {
+                nodes[node] = predict(&self.rows[node]);
+            }
+        } else {
+            for (node, row) in nodes.iter_mut().zip(&self.rows) {
+                *node = predict(row);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Interpolate a terminal face point using velocities on its host-cell side.
+///
+/// The endpoint value comes from the first node for fractions below one-half
+/// and the second node for fractions above it. If the host cell is absent
+/// from that node's stencil, use the face midpoint value.
+pub fn terminal_face_velocity(
+    fraction: f64,
+    midpoint: [f64; 2],
+    endpoint: Option<[f64; 2]>,
+) -> [f64; 2] {
+    let Some(endpoint) = endpoint else {
+        return midpoint;
+    };
+    if fraction == 0.5 {
+        return midpoint;
+    }
+    let (middle_weight, node_weight) = if fraction < 0.5 {
+        (fraction, 0.5 - fraction)
+    } else {
+        (1.0 - fraction, fraction - 0.5)
+    };
+    [0, 1].map(|i| 2.0 * (middle_weight * midpoint[i] + node_weight * endpoint[i]))
+}

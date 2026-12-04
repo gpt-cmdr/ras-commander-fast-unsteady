@@ -1,0 +1,398 @@
+//! The pre-solve bundle: what the unsteady solver reads.
+//!
+//! Native HEC-RAS runs `RasUnsteady <project>.p##.tmp.hdf x##`: it reads the pre-solve plan HDF
+//! and the boundary (`.b##`, plan number) and execution (`.x##`, geometry number) sidecars beside
+//! it, and writes `Results` into the plan HDF.
+//!
+//! [`Bundle::open`] finds the three files, reads the HDF groups and attributes the solver needs,
+//! validates them ([`Bundle::validation`]) and identifies the sidecars. [`capability::assess`]
+//! then classifies every plan feature as supported or refused.
+//!
+//! A completed native plan HDF (`<project>.p##.hdf`) is also accepted as input: its pre-solve
+//! groups are the same, and its `Results` are ignored. This is how P0 tests against native
+//! baselines that kept no `.tmp.hdf`. The input kind is reported.
+
+pub mod capability;
+pub mod hdf;
+pub mod lateral_inflow;
+pub mod lateral_weir;
+pub mod restart;
+pub mod sidecar;
+pub mod storage_connection;
+
+use hdf::{H5, Value};
+use serde::Serialize;
+use sidecar::{SidecarInfo, SidecarKind};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Errors that make a bundle unusable (as opposed to unsupported features, which are refusals).
+#[derive(Debug)]
+pub enum BundleError {
+    /// The path does not name a plan HDF.
+    Name(String),
+    /// A file of the bundle is missing.
+    Missing(PathBuf),
+    /// A file could not be read or parsed.
+    Read(String),
+    /// Required objects are missing or inconsistent; see the validation report.
+    Invalid(Vec<Check>),
+}
+
+impl std::fmt::Display for BundleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(m) => write!(f, "not a plan HDF name: {m}"),
+            Self::Missing(p) => write!(f, "missing bundle file: {}", p.display()),
+            Self::Read(m) => write!(f, "read error: {m}"),
+            Self::Invalid(c) => {
+                let failed: Vec<_> = c
+                    .iter()
+                    .filter(|c| !c.ok)
+                    .map(|c| c.item.as_str())
+                    .collect();
+                write!(f, "invalid bundle; failed checks: {}", failed.join(", "))
+            }
+        }
+    }
+}
+
+impl std::error::Error for BundleError {}
+
+impl From<String> for BundleError {
+    fn from(m: String) -> Self {
+        Self::Read(m)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    /// `<project>.p##.tmp.hdf`, the native solver handoff.
+    PreSolve,
+    /// `<project>.p##.hdf`, a completed plan HDF used as a pre-solve source (Results ignored).
+    CompletedPlan,
+}
+
+/// One validation check.
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    pub item: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Plan identity and time window, from `Plan Data/Plan Information`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanInfo {
+    pub plan_name: String,
+    pub plan_short_id: String,
+    pub plan_title: String,
+    pub project_title: String,
+    pub project_filename: String,
+    pub geometry_filename: String,
+    pub flow_filename: String,
+    pub simulation_start: String,
+    pub simulation_end: String,
+    pub computation_interval: String,
+    pub output_interval: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BundleSummary {
+    pub hdf: PathBuf,
+    pub input_kind: InputKind,
+    pub project_stem: String,
+    pub plan_number: String,
+    pub geometry_number: String,
+    pub file_type: String,
+    pub file_version: String,
+    pub units_system: String,
+    pub root_groups: Vec<String>,
+    pub plan: PlanInfo,
+    pub plan_parameters: BTreeMap<String, Value>,
+    pub cross_sections: u64,
+    pub boundary_conditions: BTreeMap<String, Vec<String>>,
+    pub boundary_sidecar: SidecarInfo,
+    pub execution_sidecar: SidecarInfo,
+    pub validation: Vec<Check>,
+}
+
+/// An open, validated bundle.
+pub struct Bundle {
+    pub h5: H5,
+    pub summary: BundleSummary,
+}
+
+/// Splits `<stem>.p##.tmp.hdf` or `<stem>.p##.hdf` into (stem, plan number, kind).
+pub fn parse_plan_hdf_name(name: &str) -> Result<(String, String, InputKind), BundleError> {
+    let lower = name.to_ascii_lowercase();
+    let (base, kind) = if let Some(b) = lower.strip_suffix(".tmp.hdf") {
+        (&name[..b.len()], InputKind::PreSolve)
+    } else if let Some(b) = lower.strip_suffix(".hdf") {
+        (&name[..b.len()], InputKind::CompletedPlan)
+    } else {
+        return Err(BundleError::Name(name.into()));
+    };
+    let (stem, ext) = base
+        .rsplit_once('.')
+        .ok_or_else(|| BundleError::Name(name.into()))?;
+    let num = ext
+        .strip_prefix('p')
+        .or_else(|| ext.strip_prefix('P'))
+        .filter(|n| n.len() == 2 && n.bytes().all(|c| c.is_ascii_digit()))
+        .ok_or_else(|| BundleError::Name(name.into()))?;
+    Ok((stem.to_owned(), num.to_owned(), kind))
+}
+
+fn text(attrs: &BTreeMap<String, Value>, key: &str) -> String {
+    attrs
+        .get(key)
+        .and_then(|v| v.as_text())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Finds `<dir>/<stem>.<ext>` with case-insensitive matching on the extension only (native
+/// staging has produced lowercase basenames; pre-compute SPECIFICATION §2).
+fn sidecar_path(dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, BundleError> {
+    let exact = dir.join(format!("{stem}.{ext}"));
+    if exact.is_file() {
+        return Ok(exact);
+    }
+    let want = format!("{stem}.{ext}").to_ascii_lowercase();
+    let mut hits = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().to_ascii_lowercase() == want {
+                hits.push(e.path());
+            }
+        }
+    }
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => Err(BundleError::Missing(exact)),
+        _ => Err(BundleError::Read(format!(
+            "ambiguous case-folded sidecar name {want} in {}",
+            dir.display()
+        ))),
+    }
+}
+
+impl Bundle {
+    /// Opens the bundle around a plan HDF. `geometry_token` is the solver's `x##` argument
+    /// (`x03` or `03`); when `None`, it comes from `Plan Information/Geometry Filename`.
+    pub fn open(hdf: &Path, geometry_token: Option<&str>) -> Result<Self, BundleError> {
+        if !hdf.is_file() {
+            return Err(BundleError::Missing(hdf.to_owned()));
+        }
+        let name = hdf
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (stem, plan_number, input_kind) = parse_plan_hdf_name(&name)?;
+        let dir = hdf.parent().unwrap_or(Path::new("."));
+        let h5 = H5::open(hdf)?;
+
+        let root = h5.attrs("")?;
+        let (root_groups, _) = h5.members("")?;
+        let info = h5.attrs("Plan Data/Plan Information")?;
+        let plan_parameters = h5.attrs("Plan Data/Plan Parameters")?;
+        let geometry_attrs = h5.attrs("Geometry")?;
+        let event_attrs = h5.attrs("Event Conditions")?;
+
+        let plan = PlanInfo {
+            plan_name: text(&info, "Plan Name"),
+            plan_short_id: text(&info, "Plan ShortID"),
+            plan_title: text(&info, "Plan Title"),
+            project_title: text(&info, "Project Title"),
+            project_filename: text(&info, "Project Filename"),
+            geometry_filename: text(&info, "Geometry Filename"),
+            flow_filename: text(&info, "Flow Filename"),
+            simulation_start: text(&info, "Simulation Start Time"),
+            simulation_end: text(&info, "Simulation End Time"),
+            computation_interval: text(&info, "Computation Time Step Base"),
+            output_interval: text(&info, "Base Output Interval"),
+        };
+
+        let geometry_number = match geometry_token {
+            Some(t) => t.trim_start_matches(['x', 'X']).to_owned(),
+            None => plan
+                .geometry_filename
+                .rsplit_once('.')
+                .map(|(_, e)| e.trim_start_matches(['g', 'G']).to_owned())
+                .unwrap_or_default(),
+        };
+        if geometry_number.len() != 2 || !geometry_number.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(BundleError::Read(format!(
+                "cannot determine the geometry number (token {geometry_token:?}, Geometry Filename {:?})",
+                plan.geometry_filename
+            )));
+        }
+
+        let b_path = sidecar_path(dir, &stem, &format!("b{plan_number}"))?;
+        let x_path = sidecar_path(dir, &stem, &format!("x{geometry_number}"))?;
+        let boundary_sidecar = sidecar::identify(&b_path, SidecarKind::Boundary)?;
+        let execution_sidecar = sidecar::identify(&x_path, SidecarKind::Execution)?;
+
+        let cross_sections = h5
+            .shape("Geometry/Cross Sections/Attributes")?
+            .and_then(|s| s.first().copied())
+            .unwrap_or(0);
+        let mut boundary_conditions = BTreeMap::new();
+        let bc_root = "Event Conditions/Unsteady/Boundary Conditions";
+        let (bc_groups, _) = h5.members(bc_root)?;
+        for g in bc_groups {
+            let (_, sets) = h5.members(&format!("{bc_root}/{g}"))?;
+            boundary_conditions.insert(g, sets);
+        }
+
+        let file_version = text(&root, "File Version");
+        let mut checks = Vec::new();
+        let mut check = |item: &str, ok: bool, detail: String| {
+            checks.push(Check {
+                item: item.into(),
+                ok,
+                detail,
+            })
+        };
+        let file_type = text(&root, "File Type");
+        check(
+            "root: File Type = HEC-RAS Results",
+            file_type == "HEC-RAS Results",
+            file_type.clone(),
+        );
+        check(
+            "root: File Version is HEC-RAS 7.0.x",
+            file_version.starts_with("HEC-RAS 7.0"),
+            file_version.clone(),
+        );
+        let units_system = text(&root, "Units System");
+        check(
+            "root: Units System present",
+            !units_system.is_empty(),
+            units_system.clone(),
+        );
+        for g in ["Plan Data", "Geometry", "Event Conditions"] {
+            check(
+                &format!("group: {g}"),
+                root_groups.iter().any(|r| r == g),
+                String::new(),
+            );
+        }
+        for (k, v) in [
+            ("Simulation Start Time", &plan.simulation_start),
+            ("Simulation End Time", &plan.simulation_end),
+            ("Computation Time Step Base", &plan.computation_interval),
+            ("Base Output Interval", &plan.output_interval),
+            ("Plan ShortID", &plan.plan_short_id),
+            ("Geometry Filename", &plan.geometry_filename),
+        ] {
+            check(&format!("Plan Information: {k}"), !v.is_empty(), v.clone());
+        }
+        for k in ["1D Methodology", "1D Theta", "1D Cores"] {
+            check(
+                &format!("Plan Parameters: {k}"),
+                plan_parameters.contains_key(k),
+                String::new(),
+            );
+        }
+        let complete = text(&geometry_attrs, "Complete Geometry");
+        check(
+            "Geometry: Complete Geometry = True",
+            complete == "True",
+            complete,
+        );
+        check(
+            "Geometry: GeomPreprocess (hydraulic tables)",
+            h5.exists("Geometry/GeomPreprocess")?,
+            String::new(),
+        );
+        let done = text(&event_attrs, "Completed Successfully");
+        check(
+            "Event Conditions: Completed Successfully = True",
+            done == "True",
+            done,
+        );
+        check(
+            "Event Conditions: Unsteady/Boundary Conditions",
+            h5.exists(bc_root)?,
+            String::new(),
+        );
+        check(
+            "Event Conditions: Unsteady/Initial Conditions",
+            h5.exists("Event Conditions/Unsteady/Initial Conditions")?,
+            String::new(),
+        );
+        for s in [&boundary_sidecar, &execution_sidecar] {
+            let kind = format!("{:?}", s.kind).to_lowercase();
+            check(
+                &format!("{kind} sidecar: release header matches HDF File Version"),
+                s.release_header == file_version,
+                s.release_header.clone(),
+            );
+            check(
+                &format!("{kind} sidecar: plan short ID matches"),
+                s.short_id.as_deref() == Some(plan.plan_short_id.as_str()),
+                s.short_id.clone().unwrap_or_default(),
+            );
+        }
+
+        let summary = BundleSummary {
+            hdf: hdf.to_owned(),
+            input_kind,
+            project_stem: stem,
+            plan_number,
+            geometry_number,
+            file_type,
+            file_version,
+            units_system,
+            root_groups,
+            plan,
+            plan_parameters,
+            cross_sections,
+            boundary_conditions,
+            boundary_sidecar,
+            execution_sidecar,
+            validation: checks,
+        };
+        if summary.validation.iter().any(|c| !c.ok) {
+            return Err(BundleError::Invalid(summary.validation));
+        }
+        Ok(Self { h5, summary })
+    }
+
+    /// Cross-section identities (River, Reach, RS, Name) in geometry order.
+    pub fn cross_sections(&self) -> Result<Vec<[String; 4]>, BundleError> {
+        let rows = self.h5.compound_strings(
+            "Geometry/Cross Sections/Attributes",
+            &["River", "Reach", "RS", "Name"],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|r| [r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone()])
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plan_hdf_names() {
+        let (s, p, k) = parse_plan_hdf_name("JunctionHydraulics.p04.tmp.hdf").unwrap();
+        assert_eq!(
+            (s.as_str(), p.as_str(), k),
+            ("JunctionHydraulics", "04", InputKind::PreSolve)
+        );
+        let (s, p, k) = parse_plan_hdf_name("My.Project.p12.hdf").unwrap();
+        assert_eq!(
+            (s.as_str(), p.as_str(), k),
+            ("My.Project", "12", InputKind::CompletedPlan)
+        );
+        assert!(parse_plan_hdf_name("x.g01.hdf").is_err());
+        assert!(parse_plan_hdf_name("x.p1.hdf").is_err());
+        assert!(parse_plan_hdf_name("x.p01").is_err());
+    }
+}

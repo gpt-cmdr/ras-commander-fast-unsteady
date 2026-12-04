@@ -1,0 +1,209 @@
+//! HEC-RAS calendar strings and output time axes.
+//!
+//! Formats observed in our own native 7.0.2 result files: plan times `03Sep1998 00:00:00`,
+//! interval tokens `5MIN` / `1HOUR`, result stamps `03SEP1998 01:00:00` and
+//! `03SEP1998 01:00:00:000`, and the `02Sep1998 2400` midnight convention in time windows.
+
+const MONTHS: [&str; 12] = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (i64::from(m) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Inverse of [`days_from_civil`].
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Seconds since 1970-01-01 00:00:00 (no time zone, no leap seconds).
+pub type Instant = i64;
+
+/// Parses `DDMonYYYY HH:MM:SS`, `DDMonYYYY HHMM` or `DDMonYYYY,HHMM` (month case-insensitive;
+/// `2400` allowed).
+pub fn parse_datetime(s: &str) -> Result<Instant, String> {
+    let s = s.trim();
+    let (date, time) = s
+        .split_once([' ', ','])
+        .ok_or_else(|| format!("no time part in {s:?}"))?;
+    if date.len() != 9 {
+        return Err(format!("bad date {date:?}"));
+    }
+    let d: u32 = date[..2].parse().map_err(|_| format!("bad day in {s:?}"))?;
+    let mon = date[2..5].to_ascii_uppercase();
+    let m = MONTHS
+        .iter()
+        .position(|x| *x == mon)
+        .ok_or_else(|| format!("bad month in {s:?}"))? as u32
+        + 1;
+    let y: i64 = date[5..]
+        .parse()
+        .map_err(|_| format!("bad year in {s:?}"))?;
+    let time = time.trim();
+    let (hh, mm, ss) = if time.contains(':') {
+        let p: Vec<&str> = time.split(':').collect();
+        if p.len() != 3 {
+            return Err(format!("bad time {time:?}"));
+        }
+        (p[0], p[1], p[2])
+    } else if time.len() == 4 {
+        (&time[..2], &time[2..], "0")
+    } else {
+        return Err(format!("bad time {time:?}"));
+    };
+    let parse = |v: &str| v.parse::<i64>().map_err(|_| format!("bad time {time:?}"));
+    let (hh, mm, ss) = (parse(hh)?, parse(mm)?, parse(ss)?);
+    if hh > 24 || mm > 59 || ss > 59 || (hh == 24 && (mm, ss) != (0, 0)) || d == 0 || d > 31 {
+        return Err(format!("time out of range in {s:?}"));
+    }
+    Ok(days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Parses an interval token such as `5MIN`, `1HOUR`, `30SEC`, `1DAY` into seconds.
+pub fn parse_interval(s: &str) -> Result<i64, String> {
+    let s = s.trim().to_ascii_uppercase();
+    let split = s
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| format!("no unit in interval {s:?}"))?;
+    let n: i64 = s[..split]
+        .parse()
+        .map_err(|_| format!("no count in interval {s:?}"))?;
+    let unit = match &s[split..] {
+        "SEC" | "SECOND" => 1,
+        "MIN" | "MINUTE" => 60,
+        "HOUR" => 3600,
+        "DAY" => 86400,
+        "WEEK" => 7 * 86400,
+        u => return Err(format!("unsupported interval unit {u:?} in {s:?}")),
+    };
+    if n <= 0 {
+        return Err(format!("non-positive interval {s:?}"));
+    }
+    Ok(n * unit)
+}
+
+/// `03SEP1998 01:00:00` (results `Time Date Stamp`).
+pub fn stamp(t: Instant) -> String {
+    let (y, m, d) = civil_from_days(t.div_euclid(86400));
+    let s = t.rem_euclid(86400);
+    format!(
+        "{d:02}{}{y:04} {:02}:{:02}:{:02}",
+        MONTHS[m as usize - 1],
+        s / 3600,
+        s % 3600 / 60,
+        s % 60
+    )
+}
+
+/// `03SEP1998 01:00:00:000` (results `Time Date Stamp (ms)`).
+pub fn stamp_ms(t: Instant) -> String {
+    format!("{}:000", stamp(t))
+}
+
+/// `03SEP1998 01:00:01:154`: `elapsed_ms` after `start`, with milliseconds.
+pub fn stamp_ms_at(start: Instant, elapsed_ms: i64) -> String {
+    let ms = elapsed_ms.rem_euclid(1000);
+    format!("{}:{ms:03}", stamp(start + elapsed_ms.div_euclid(1000)))
+}
+
+/// `02Sep1998 2400`: HEC's window notation, where midnight is hour 24 of the previous day.
+pub fn hec_window_time(t: Instant) -> String {
+    let (day, s) = if t.rem_euclid(86400) == 0 {
+        (t.div_euclid(86400) - 1, 86400)
+    } else {
+        (t.div_euclid(86400), t.rem_euclid(86400))
+    };
+    let (y, m, d) = civil_from_days(day);
+    let mon = MONTHS[m as usize - 1];
+    let mon = format!("{}{}", &mon[..1], mon[1..].to_ascii_lowercase());
+    format!("{d:02}{mon}{y:04} {:02}{:02}", s / 3600, s % 3600 / 60)
+}
+
+/// Output instants from `start` to `end` inclusive at `step` seconds.
+pub fn axis(start: Instant, end: Instant, step: i64) -> Result<Vec<Instant>, String> {
+    if end < start {
+        return Err("simulation end precedes start".into());
+    }
+    if (end - start) % step != 0 {
+        // Native behaviour for a window that is not a whole number of intervals is not yet
+        // established; refuse rather than guess.
+        return Err(format!(
+            "window of {} s is not a multiple of the {step} s interval",
+            end - start
+        ));
+    }
+    Ok((0..=(end - start) / step)
+        .map(|k| start + k * step)
+        .collect())
+}
+
+/// Native fixed-step clock. Accumulate hours before converting each sample to days.
+pub(crate) fn fixed_step_days(rows: usize, step: i64, initial: f64) -> Vec<f64> {
+    let step_hours = step as f64 / 3600.0;
+    let mut hours = initial;
+    (0..rows)
+        .map(|row| {
+            if row != 0 {
+                hours += step_hours;
+            }
+            hours / 24.0
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_dates() {
+        for (y, m, d) in [
+            (1970, 1, 1),
+            (1998, 9, 3),
+            (2000, 2, 29),
+            (3000, 12, 31),
+            (1900, 3, 1),
+        ] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+    }
+
+    #[test]
+    fn parses_and_formats_native_strings() {
+        let t = parse_datetime("03Sep1998 00:00:00").unwrap();
+        assert_eq!(stamp(t), "03SEP1998 00:00:00");
+        assert_eq!(stamp_ms(t + 3600), "03SEP1998 01:00:00:000");
+        assert_eq!(hec_window_time(t), "02Sep1998 2400");
+        assert_eq!(parse_datetime("02Sep1998 2400").unwrap(), t);
+        assert_eq!(parse_datetime("03SEP1998,0000").unwrap(), t);
+        assert_eq!(parse_interval("5MIN").unwrap(), 300);
+        assert_eq!(parse_interval("1HOUR").unwrap(), 3600);
+        assert!(parse_interval("1MON").is_err());
+    }
+
+    #[test]
+    fn builds_axes() {
+        let s = parse_datetime("03Sep1998 00:00:00").unwrap();
+        let e = parse_datetime("06Sep1998 00:00:00").unwrap();
+        assert_eq!(axis(s, e, 3600).unwrap().len(), 73);
+        assert_eq!(axis(s, e, 300).unwrap().len(), 865);
+        assert!(axis(s, e, 7 * 3600).is_err());
+    }
+}

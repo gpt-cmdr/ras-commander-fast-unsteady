@@ -1,0 +1,38 @@
+[package]
+name = "ras-commander-fast-unsteady-linalg"
+description = "Linear-solver backends (skyline, oneMKL PARDISO, faer) for the RAS Commander fast-unsteady solver (experimental)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_linalg"
+
+[features]
+default = []
+# Typed MKL PARDISO bindings and the PardisoSolver backend. Compiles without MKL; every call
+# returns `SolverError::Unavailable` unless `mkl-link` is also enabled.
+mkl = []
+# Link Intel oneMKL's single dynamic library (mkl_rt) and make real PARDISO calls. Needs MKL on
+# the library search path (MKLROOT\lib, or LIB on Windows).
+mkl-link = ["mkl"]
+# Pure-Rust sparse LU backend (faer).
+faer = ["dep:faer"]
+# Prototype counters for backend calls, patterns and value reuse (`spd_reuse::report`).
+solver-stats = []
+
+[dependencies]
+# No rayon (single-threaded, so results do not depend on thread count), no rand, no npy.
+# faer-fast: faer 0.24.4 with a pre-permuted numeric plan (bitwise the faer 0.24.4 factors).
+faer = { package = "faer-fast", version = "=0.24.401", optional = true, default-features = false, features = ["std", "sparse-linalg"] }
+
+[[example]]
+name = "spd_scaling"
+required-features = ["faer"]

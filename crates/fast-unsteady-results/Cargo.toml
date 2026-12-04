@@ -1,0 +1,21 @@
+[package]
+name = "ras-commander-fast-unsteady-results"
+description = "Results/Unsteady writer in the HEC-RAS plan HDF layout for the RAS Commander fast-unsteady solver (experimental)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_results"
+
+[dependencies]
+fast-unsteady-h5.workspace = true
+fast-unsteady-bundle.workspace = true
+serde.workspace = true

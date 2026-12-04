@@ -1,0 +1,1808 @@
+//! Lateral discharges from 1D cross sections to a free-flow outlet, level pool, or receiving reach.
+
+use crate::lateral_culvert::Group as Culvert;
+use crate::lateral_gate::{Group, Transfer};
+use crate::storage::PoolRun;
+use crate::structure_path::interpolate;
+use crate::{Refusal, assemble::Assembler, libm::powf, model::Model, network::Network};
+use fast_unsteady_bundle::Bundle;
+use fast_unsteady_linalg::hec_skyline::{SkylineProfile, SkylineSystem};
+use fast_unsteady_results::{LateralWeirSeries, LateralWeirValues};
+
+const ATTR: &str = "Geometry/Structures/Attributes";
+const HW: &str = "Geometry/Structures/Default Weir Connectivity";
+
+#[derive(Debug, Clone, Copy)]
+enum HagerCrest {
+    Broad { radius: f32 },
+    Sharp,
+    Ogee { radius: f32, design_head: f32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Hager {
+    height: f32,
+    slope: f32,
+    root_gravity: f32,
+    fallback: f32,
+    crest: HagerCrest,
+}
+
+impl Hager {
+    fn coefficient(&self, h: f32, he: f32) -> f32 {
+        if he <= h {
+            return self.fallback;
+        }
+        let shape = match self.crest {
+            HagerCrest::Broad { radius } => 1.0 - 2.0 / ((powf(he / radius, 4.0) + 1.0) * 9.0),
+            HagerCrest::Sharp => 1.0,
+            HagerCrest::Ogee { radius, .. } => {
+                let r = he / radius;
+                let r2 = r * r;
+                (0.2716 * r2 / (r2 * 0.5 + 1.0) + 1.0) * 0.866025
+            }
+        };
+        let depth = (h + self.height) / (he + self.height);
+        let base = self.height / (he + self.height);
+        let acceleration = powf((1.0 - base) / ((3.0 - (depth + depth)) - base), 0.5);
+        let correction = 1.0 - self.slope * powf(((1.0 - depth) * 3.0) / (depth - base), 0.5);
+        (shape * 0.6 * self.root_gravity * acceleration * correction).max(0.0)
+    }
+
+    // the native routine applies the shape-specific reduction before the ogee design-head factor.
+    fn submerged_factor(&self, ratio: f32, direct_drop: f32) -> f32 {
+        match self.crest {
+            HagerCrest::Broad { .. } => crate::weir_submergence::broad_crest_factor(ratio),
+            HagerCrest::Sharp => powf(1.0 - powf(ratio, 1.5), 0.385),
+            HagerCrest::Ogee { .. } => {
+                const DROPS: [f32; 8] = [0.0, 0.052, 0.086, 0.23, 0.34, 0.495, 0.705, 0.85];
+                const REDUCTION: [f32; 8] = [100.0, 60.0, 40.0, 10.0, 6.0, 3.0, 1.0, 0.0];
+                let drop = if ratio <= 0.95 {
+                    direct_drop
+                } else {
+                    1.0 - ratio
+                };
+                let drop = drop.clamp(0.0001, 0.85);
+                let i = DROPS.partition_point(|&h| h <= drop).clamp(1, 7);
+                let fraction = (drop - DROPS[i - 1]) / (DROPS[i] - DROPS[i - 1]);
+                let reduced = REDUCTION[i - 1] - fraction * (REDUCTION[i - 1] - REDUCTION[i]);
+                (100.0 - reduced) * 0.01
+            }
+        }
+    }
+
+    fn discharge_factor(&self, h: f32) -> f32 {
+        let HagerCrest::Ogee { design_head, .. } = self.crest else {
+            return 1.0;
+        };
+        const HEAD_RATIO: [f32; 8] = [0.0, 0.04, 0.16, 0.31, 0.61, 1.0, 1.35, 1.6];
+        const FACTOR: [f32; 8] = [0.785, 0.8, 0.84, 0.88, 0.94, 1.0, 1.04, 1.07];
+        let ratio = h / design_head;
+        if ratio > HEAD_RATIO[7] {
+            return FACTOR[7];
+        }
+        let i = HEAD_RATIO.partition_point(|&x| x <= ratio).clamp(1, 7);
+        let (xl, xr) = (HEAD_RATIO[i - 1], HEAD_RATIO[i]);
+        let (yl, yr) = (FACTOR[i - 1], FACTOR[i]);
+        ((xr - ratio) * (yr - yl)) / (xl - xr) + yr
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Spill {
+    pub total: f32,
+    weir: f32,
+    coefficient: f32,
+    tailwater: f32,
+    submergence: Option<f32>,
+}
+
+pub(crate) struct GateWork {
+    direct: Vec<Vec<Transfer>>,
+    shifted: [Vec<Vec<Transfer>>; 4],
+}
+
+impl GateWork {
+    fn new(segments: usize) -> Self {
+        Self {
+            direct: vec![Vec::new(); segments],
+            shifted: std::array::from_fn(|_| vec![Vec::new(); segments]),
+        }
+    }
+
+    fn clear(transfers: &mut [Vec<Transfer>]) {
+        for segment in transfers {
+            segment.clear();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SubmergedSpill {
+    q: f32,
+    up: f32,
+    down: f32,
+    weighted_coefficient: f32,
+}
+
+#[derive(Default)]
+struct Submergence {
+    weighted_ratio: f32,
+    magnitude: f32,
+    weighted_coefficient: f32,
+}
+
+struct Headwater {
+    surface: [f32; 2],
+    energy: [f32; 2],
+    stations: [f32; 2],
+    slope: f32,
+    intercept: f32,
+}
+
+#[derive(Debug, Clone)]
+struct CrestPiece {
+    start: f32,
+    end: f32,
+    slope: f32,
+    intercept: f32,
+    elevations: [f32; 2],
+}
+
+#[derive(Debug, Clone)]
+struct Segment {
+    node: usize,
+    start: f32,
+    end: f32,
+    pieces: Vec<CrestPiece>,
+    receiver_columns: Option<[usize; 2]>,
+    pool_column: Option<usize>,
+    tailwater_columns: Option<[usize; 2]>,
+}
+
+#[derive(Debug, Clone)]
+enum Receiver {
+    Outlet,
+    Pool { index: usize, row: usize },
+    Reach { node: usize, stations: Vec<String> },
+}
+
+impl Receiver {
+    fn row(&self, net: &Network) -> Option<usize> {
+        match self {
+            Self::Outlet => None,
+            Self::Pool { row, .. } => Some(*row),
+            Self::Reach { node, .. } => Some(net.col_z(*node)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LateralWeir {
+    segments: Vec<Segment>,
+    coefficient: f32,
+    hager: Option<Hager>,
+    half_stability: f32,
+    stability: f32,
+    gravity: f32,
+    gates: Vec<Group>,
+    culvert: Option<Culvert>,
+    blend_initial_flow: bool,
+    pub(crate) name: String,
+    pub(crate) schematic_node: usize,
+    stations: Vec<f32>,
+    river_stations: Vec<String>,
+    minimum_crest: f32,
+    receiver: Receiver,
+}
+
+impl CrestPiece {
+    fn hager_heads(&self, hw: &Headwater) -> (f32, f32) {
+        let [x0, x1] = [self.start, self.end];
+        let [w0, w1] = [hw.slope * x0 + hw.intercept, hw.slope * x1 + hw.intercept];
+        let [a, b] = hw.stations;
+        let e_slope = (hw.energy[0] - hw.energy[1]) / (a - b);
+        let e_intercept = hw.energy[0] - a * e_slope;
+        let [e0, e1] = [e_slope * x0 + e_intercept, e_slope * x1 + e_intercept];
+        let [c0, c1] = self.elevations;
+        let w0 = if x0 == a { hw.surface[0] } else { w0 };
+        let w1 = if x1 == b { hw.surface[1] } else { w1 };
+        let e0 = if x0 == a { hw.energy[0] } else { e0 };
+        let e1 = if x1 == b { hw.energy[1] } else { e1 };
+        let cmean = (c0 + c1) * 0.5;
+        let water = (w0.max(c0) + w1.max(c1)) * 0.5 - cmean;
+        let energy = (e0.max(c0 + (e0 - w0)) + e1.max(c1 + (e1 - w1))) * 0.5 - cmean;
+        (water, energy)
+    }
+
+    // Point transfers use mean headwater to select crest pieces, then integrate spill
+    // and wetted width using the sloping water surface.
+    fn included_for_receiver(&self, slope: f32, intercept: f32) -> bool {
+        let w0 = slope * self.start + intercept;
+        let w1 = slope * self.end + intercept;
+        (w0 + w1) * 0.5 > self.elevations[0].min(self.elevations[1])
+    }
+
+    fn heads(&self, slope: f32, intercept: f32) -> [f32; 2] {
+        [
+            slope * self.start + intercept - self.elevations[0],
+            slope * self.end + intercept - self.elevations[1],
+        ]
+    }
+
+    // The higher mean surface selects the integration direction for each crest piece.
+    // The submergence ratio uses the mean elevations over the wet part of that piece.
+    fn submergence(&self, slope: f32, intercept: f32, tailwater: f32) -> Option<(bool, f32, f32)> {
+        let river = [self.start, self.end].map(|x| slope * x + intercept);
+        let reverse = (river[0] + river[1]) * 0.5 < tailwater;
+        let [mut a, mut b] = [self.start, self.end];
+        let [mut first, mut last] = if reverse { [tailwater; 2] } else { river };
+        let [mut c0, mut c1] = self.elevations;
+        let [h0, h1] = [first - c0, last - c1];
+        if h0 <= 0.0 && h1 <= 0.0 {
+            return None;
+        }
+        if h0 < 0.0 || h1 < 0.0 {
+            let fraction = f64::from(h0) / (f64::from(h0) - f64::from(h1));
+            let cross = (f64::from(a) + f64::from(b - a) * fraction) as f32;
+            let elevation = (f64::from(c0) + f64::from(c1 - c0) * fraction) as f32;
+            if h0 < 0.0 {
+                a = cross;
+                first = elevation;
+                c0 = elevation;
+            } else {
+                b = cross;
+                last = elevation;
+                c1 = elevation;
+            }
+        }
+        let crest = (c0 + c1) * 0.5;
+        let high = (first + last) * 0.5;
+        let low = if reverse {
+            ((a * slope + intercept) + (b * slope + intercept)) * 0.5
+        } else {
+            tailwater
+        };
+        Some((
+            reverse,
+            ((low - crest) / (high - crest)).clamp(0.0, 1.0),
+            (high - low) / (high - crest),
+        ))
+    }
+
+    fn submerged_discharge(
+        &self,
+        slope: f32,
+        intercept: f32,
+        tailwater: f32,
+        c: f32,
+    ) -> (f32, f32, f32, f32) {
+        let Some((reverse, ratio, _)) = self.submergence(slope, intercept, tailwater) else {
+            return (0.0, 0.0, 0.0, 0.0);
+        };
+        let (high_slope, high_intercept) = if reverse {
+            (0.0, tailwater)
+        } else {
+            (slope, intercept)
+        };
+        let (mut q, derivative) = self.discharge(high_slope, high_intercept, c);
+        q *= crate::weir_submergence::broad_crest_factor(ratio);
+        let downstream = if ratio >= 0.75 {
+            -((ratio - 0.75) * derivative) / 0.25
+        } else {
+            0.0
+        };
+        if reverse {
+            (-q, -downstream, -derivative, ratio)
+        } else {
+            (q, derivative, downstream, ratio)
+        }
+    }
+
+    fn discharge(&self, slope: f32, intercept: f32, coefficient: f32) -> (f32, f32) {
+        let (x0, x1) = (self.start, self.end);
+        let [h0, h1] = self.heads(slope, intercept);
+        if h0 <= 0.0 && h1 <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let gradient = slope - self.slope;
+        if gradient.abs() <= 0.0001 {
+            let h = h0.max(0.0);
+            let wet = if h0 < 0.0 || h1 < 0.0 {
+                (x1 - x0) * h0.max(h1) / (h1 - h0).abs()
+            } else {
+                x1 - x0
+            };
+            let q = wet * coefficient * powf(h, 1.5);
+            return (q, (q * 1.5) / h.max(0.001));
+        }
+        let offset = intercept - self.intercept;
+        let h0 = if h0.abs() <= 0.0001 {
+            0.0
+        } else {
+            (x0 * gradient + offset).max(0.0)
+        };
+        let h1 = if h1.abs() <= 0.0001 {
+            0.0
+        } else {
+            (x1 * gradient + offset).max(0.0)
+        };
+        let q = (0.4 * coefficient * (powf(h1, 2.5) - powf(h0, 2.5))) / gradient;
+        let derivative = (coefficient * (powf(h1, 1.5) - powf(h0, 1.5))) / gradient;
+        (q, derivative)
+    }
+}
+
+pub(crate) fn mesh_discharge(
+    stations: [f32; 2],
+    elevations: [f32; 2],
+    headwater: [f32; 2],
+    tailwater: Option<f32>,
+    coefficient: f32,
+) -> (f32, f32, f32) {
+    let slope = (headwater[1] - headwater[0]) / (stations[1] - stations[0]);
+    let intercept = headwater[0] - slope * stations[0];
+    mesh_discharge_on_line(
+        stations,
+        elevations,
+        [slope, intercept],
+        tailwater,
+        coefficient,
+    )
+}
+
+pub(crate) fn mesh_discharge_on_line(
+    stations: [f32; 2],
+    elevations: [f32; 2],
+    water_line: [f32; 2],
+    tailwater: Option<f32>,
+    coefficient: f32,
+) -> (f32, f32, f32) {
+    mesh_discharge_split(
+        stations,
+        elevations,
+        water_line,
+        tailwater,
+        coefficient,
+        None,
+    )
+}
+
+/// Evaluate a crest piece, optionally split at a station inside it.
+///
+/// Native splits a mesh-connected crest piece at the midpoint of its tailwater face-point
+/// interval. Both halves keep the parent piece's crest line, so the midpoint elevation is
+/// never rounded into a new crest grade. The half discharges add in float32.
+pub(crate) fn mesh_discharge_split(
+    stations: [f32; 2],
+    elevations: [f32; 2],
+    [water_slope, water_intercept]: [f32; 2],
+    tailwater: Option<f32>,
+    coefficient: f32,
+    middle: Option<f32>,
+) -> (f32, f32, f32) {
+    let [start, end] = stations;
+    let span = end - start;
+    let slope = (elevations[1] - elevations[0]) / span;
+    let intercept = elevations[0] - slope * start;
+    mesh_discharge_crest(
+        stations,
+        elevations,
+        [slope, intercept],
+        [water_slope, water_intercept],
+        tailwater,
+        coefficient,
+        middle,
+    )
+}
+
+/// Evaluate a crest piece on a stored native crest-table chord `[slope, intercept]`.
+///
+/// Native evaluates the endpoint crest elevations from the chord, so they can differ
+/// by one float32 step from the table elevations themselves.
+pub(crate) fn mesh_discharge_line(
+    stations: [f32; 2],
+    [slope, intercept]: [f32; 2],
+    water_line: [f32; 2],
+    tailwater: Option<f32>,
+    coefficient: f32,
+    middle: Option<f32>,
+) -> (f32, f32, f32) {
+    mesh_discharge_crest(
+        stations,
+        stations.map(|x| slope * x + intercept),
+        [slope, intercept],
+        water_line,
+        tailwater,
+        coefficient,
+        middle,
+    )
+}
+
+fn mesh_discharge_crest(
+    stations: [f32; 2],
+    elevations: [f32; 2],
+    [slope, intercept]: [f32; 2],
+    [water_slope, water_intercept]: [f32; 2],
+    tailwater: Option<f32>,
+    coefficient: f32,
+    middle: Option<f32>,
+) -> (f32, f32, f32) {
+    let [start, end] = stations;
+    let flow = |piece: CrestPiece| {
+        let Some(tailwater) = tailwater else {
+            let (q, derivative) = piece.discharge(water_slope, water_intercept, coefficient);
+            return (q, derivative, 0.0);
+        };
+        let (q, derivative, _, ratio) =
+            piece.submerged_discharge(water_slope, water_intercept, tailwater, coefficient);
+        (q, derivative, ratio)
+    };
+    let piece = |start, end, elevations| CrestPiece {
+        start,
+        end,
+        slope,
+        intercept,
+        elevations,
+    };
+    match middle.filter(|&x| start < x && x < end) {
+        Some(x) => {
+            let elevation = slope * x + intercept;
+            let (qa, da, ra) = flow(piece(start, x, [elevations[0], elevation]));
+            let (qb, db, rb) = flow(piece(x, end, [elevation, elevations[1]]));
+            (qa + qb, da + db, ra.max(rb))
+        }
+        None => flow(piece(start, end, elevations)),
+    }
+}
+
+impl Segment {
+    fn water_slope(&self, z: &[f32]) -> f32 {
+        (z[self.node] - z[self.node + 1]) / (self.start - self.end)
+    }
+
+    fn water_line(&self, z: &[f32]) -> (f32, f32) {
+        let slope = self.water_slope(z);
+        (slope, z[self.node] - self.start * slope)
+    }
+}
+
+impl LateralWeir {
+    pub(crate) fn is_dry(&self, z: &[f32]) -> bool {
+        self.gates.is_empty()
+            && self.culvert.is_none()
+            && self.segments.iter().all(|seg| {
+                let (slope, intercept) = seg.water_line(z);
+                seg.pieces
+                    .iter()
+                    .all(|p| p.heads(slope, intercept).iter().all(|h| *h <= 0.0))
+            })
+    }
+
+    pub(crate) fn result<'a>(
+        &'a self,
+        cadences: &'a [LateralWeirSeries; 3],
+    ) -> LateralWeirValues<'a> {
+        let (station_sum, opening_count) = self
+            .gates
+            .iter()
+            .flat_map(Group::stations)
+            .fold((0.0, 0), |(sum, count), station| (sum + station, count + 1));
+        LateralWeirValues {
+            rules: None,
+            name: &self.name,
+            after_node: self.segments[0].node,
+            schematic_node: self.schematic_node,
+            stations: &self.stations,
+            river_stations: &self.river_stations,
+            tailwater_stations: match &self.receiver {
+                Receiver::Reach { stations, .. } => Some(stations),
+                _ => None,
+            },
+            gate_names: self.gates.iter().map(|g| g.name.as_str()).collect(),
+            culvert_name: self.culvert.as_ref().map(|group| group.name.as_str()),
+            report_station: if let Some(group) = &self.culvert {
+                group.station
+            } else if opening_count == 0
+                && matches!(self.receiver, Receiver::Pool { .. })
+                && let [start, end] = self.stations.as_slice()
+            {
+                0.5 * (start + end)
+            } else if opening_count == 0 {
+                self.stations[self.stations.len() - 1]
+            } else {
+                station_sum / opening_count as f32
+            },
+            cadences,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &self,
+        series: &mut [LateralWeirSeries; 3],
+        cadences: [bool; 3],
+        z: &[f32],
+        q: &[f32],
+        lateral: &[f32],
+        spill: Spill,
+        hour: f32,
+    ) -> Result<(), Refusal> {
+        if !cadences.iter().any(|&save| save) {
+            return Ok(());
+        }
+        let first = self.segments[0].node;
+        let last = first + self.segments.len();
+        let first_seg = &self.segments[0];
+        let last_seg = &self.segments[self.segments.len() - 1];
+        let start = self.stations[0];
+        let stop = self.stations[self.stations.len() - 1];
+        let left_z = if start == first_seg.start {
+            z[first]
+        } else {
+            z[first] + (start - first_seg.start) * first_seg.water_slope(z)
+        };
+        let right_z = if stop == last_seg.end {
+            z[last]
+        } else {
+            z[last - 1] + (stop - last_seg.start) * last_seg.water_slope(z)
+        };
+        let mut gate_values = Vec::with_capacity(self.gates.len());
+        self.evaluate_gates(
+            z,
+            spill.tailwater,
+            hour,
+            0.0,
+            |_, _| {},
+            |value| gate_values.push(value),
+        )?;
+        let gate_total = gate_values.iter().map(|v| v[0]).sum::<f32>();
+        let culvert = self
+            .culvert
+            .as_ref()
+            .map(|group| {
+                self.evaluate_culvert(group, z, spill.tailwater, 0.0, |_| {})
+                    .map(|(_, row)| row)
+            })
+            .transpose()?;
+        let total = spill.weir;
+        let structure = [
+            spill.total,
+            total,
+            0.5 * (left_z + right_z),
+            spill.tailwater,
+            q[first],
+            q[last],
+            left_z,
+            right_z,
+        ];
+        let mut weir = [f32::NAN; 9];
+        weir[0] = total;
+        if z[first..=last]
+            .iter()
+            .any(|&stage| stage > self.minimum_crest)
+        {
+            weir[4] = 0.0;
+        }
+        let receiving_reach = matches!(self.receiver, Receiver::Reach { .. });
+        let submerged = spill.tailwater > self.minimum_crest && !self.is_outlet();
+        if total > 0.0 || receiving_reach || submerged {
+            let (mut sum_sub, mut sum_flow) = (0.0, 0.0);
+            let (mut start, mut end) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut width, mut depth, mut area) = (0.0f32, 0.0f32, 0.0f32);
+            for seg in &self.segments {
+                let (slope, intercept) = seg.water_line(z);
+                for crest in &seg.pieces {
+                    if submerged {
+                        let mut bounds = [crest.start, crest.end];
+                        let river = bounds.map(|x| slope * x + intercept);
+                        let reverse = (river[0] + river[1]) * 0.5 < spill.tailwater;
+                        let stage = if reverse { [spill.tailwater; 2] } else { river };
+                        let downstream = if reverse { river } else { [spill.tailwater; 2] };
+                        let [c0, c1] = crest.elevations;
+                        let [mut h0, mut h1] = [stage[0] - c0, stage[1] - c1];
+                        if h0 <= 0.0 && h1 <= 0.0 {
+                            if !self.gates.is_empty() && (river[0] > c0 || river[1] > c1) {
+                                start = start.min(crest.start);
+                                end = end.max(crest.end);
+                            }
+                            continue;
+                        }
+                        if h0 < 0.0 {
+                            bounds[0] += ((bounds[1] - bounds[0]) as f64 * (-h0 as f64)
+                                / ((h1 - h0) as f64))
+                                as f32;
+                            h0 = 0.0;
+                        } else if h1 < 0.0 {
+                            bounds[1] = bounds[0]
+                                + ((bounds[1] - bounds[0]) as f64 * h0 as f64 / ((h0 - h1) as f64))
+                                    as f32;
+                            h1 = 0.0;
+                        }
+                        if spill.submergence.is_none() {
+                            let (flow, _, _, ratio) = crest.submerged_discharge(
+                                slope,
+                                intercept,
+                                spill.tailwater,
+                                self.coefficient,
+                            );
+                            let pq = flow.abs();
+                            sum_sub += ratio * pq;
+                            sum_flow += pq;
+                        }
+                        start = start.min(bounds[0]);
+                        end = end.max(bounds[1]);
+                        let w = bounds[1] - bounds[0];
+                        width += w;
+                        depth = depth
+                            .max(stage[0] - c0.max(downstream[0]))
+                            .max(stage[1] - c1.max(downstream[1]));
+                        area += (0.5 * w) * (h0 + h1);
+                        continue;
+                    }
+                    if receiving_reach {
+                        if !crest.included_for_receiver(slope, intercept) {
+                            continue;
+                        }
+                        start = start.min(crest.start);
+                        end = end.max(crest.end);
+                    }
+                    let (mut x0, mut x1) = (crest.start, crest.end);
+                    let [mut h0, mut h1] = crest.heads(slope, intercept);
+                    if h0 <= 0.0 && h1 <= 0.0 {
+                        continue;
+                    }
+                    if h0 < 0.0 {
+                        x0 += ((x1 - x0) as f64 * (-h0 as f64) / ((h1 - h0) as f64)) as f32;
+                        h0 = 0.0;
+                    } else if h1 < 0.0 {
+                        x1 = x0 + ((x1 - x0) as f64 * h0 as f64 / ((h0 - h1) as f64)) as f32;
+                        h1 = 0.0;
+                    }
+                    if !receiving_reach {
+                        start = start.min(x0);
+                        end = end.max(x1);
+                    }
+                    width += x1 - x0;
+                    depth = depth.max(h0.max(h1));
+                    area += (0.5 * (x1 - x0)) * (h0 + h1);
+                }
+            }
+            if start.is_finite() {
+                weir[1] = start;
+                weir[2] = end;
+                weir[4] = depth;
+            }
+            if width > 0.0 {
+                weir = [
+                    total,
+                    start,
+                    end,
+                    width,
+                    depth,
+                    area / width,
+                    area,
+                    spill.coefficient,
+                    if let Some(value) = spill.submergence {
+                        value
+                    } else if submerged && sum_flow > 0.0 {
+                        (sum_sub / sum_flow).abs()
+                    } else if total == 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ];
+            }
+        }
+        for (s, save) in series.iter_mut().zip(cadences) {
+            if save {
+                s.segment_flow
+                    .extend(lateral[first..last].iter().map(|&spill| 0.0 - spill));
+                s.segment_flow.push(0.0);
+                s.headwater.push(left_z);
+                s.headwater.extend_from_slice(&z[first + 1..last]);
+                s.headwater.push(right_z);
+                s.structure.push(structure);
+                s.weir.push(weir);
+                if let Some(row) = culvert {
+                    s.culvert.push(row);
+                }
+                if !gate_values.is_empty() {
+                    s.gates.extend_from_slice(&gate_values);
+                    s.gate_total.push(gate_total);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn headwater_max(&self, z: &[f32]) -> f32 {
+        self.segments
+            .iter()
+            .enumerate()
+            .flat_map(|(i, seg)| {
+                let [up, down] = [z[seg.node], z[seg.node + 1]];
+                self.stations[i..=i + 1].iter().map(move |&station| {
+                    // the native routine gets crest-station stages from the native routine before taking the maximum.
+                    if station == seg.start {
+                        up
+                    } else if station == seg.end {
+                        down
+                    } else {
+                        interpolate(seg.start, seg.end, station, up, down)
+                    }
+                })
+            })
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    fn evaluate_culvert(
+        &self,
+        group: &Culvert,
+        z: &[f32],
+        tailwater: f32,
+        river_shift: f32,
+        record: impl FnMut(f32),
+    ) -> Result<(Transfer, [f32; 5]), Refusal> {
+        let segment = &self.segments[group.segment];
+        let left = z[segment.node] + river_shift;
+        let right = z[segment.node + 1] + river_shift;
+        let slope = (left - right) / (segment.start - segment.end);
+        let start = self.stations[group.segment];
+        let end = self.stations[group.segment + 1];
+        let stage_at = |station| {
+            if station == segment.end {
+                right
+            } else {
+                left + (station - segment.start) * slope
+            }
+        };
+        group.evaluate(
+            tailwater,
+            |station| interpolate(start, end, station, stage_at(start), stage_at(end)),
+            record,
+        )
+    }
+
+    pub(crate) fn uses_initial_ratio(&self) -> bool {
+        self.blend_initial_flow
+    }
+
+    pub(crate) fn gate_work(&self) -> Option<GateWork> {
+        (!self.gates.is_empty()).then(|| GateWork::new(self.segments.len()))
+    }
+
+    fn evaluate_gates(
+        &self,
+        z: &[f32],
+        tailwater: f32,
+        hour: f32,
+        river_shift: f32,
+        mut apply: impl FnMut(usize, Transfer),
+        mut record: impl FnMut([f32; 6]),
+    ) -> Result<(), Refusal> {
+        let stage_at = |i: usize, station: f32| {
+            let segment = &self.segments[i];
+            interpolate(
+                segment.start,
+                segment.end,
+                station,
+                z[segment.node] + river_shift,
+                z[segment.node + 1] + river_shift,
+            )
+        };
+        for group in &self.gates {
+            let value = group.evaluate(hour, tailwater, self.gravity, stage_at, &mut apply)?;
+            record(value);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assemble(
+        &self,
+        model: &Model,
+        asm: &Assembler,
+        sys: &mut SkylineSystem,
+        theta: f32,
+        hour: f32,
+        initial_ratio: f32,
+        gate_work: Option<&mut GateWork>,
+        output: &mut [f32],
+        pools: &mut PoolRun<'_>,
+    ) -> Result<Spill, Refusal> {
+        let tailwater = self.tailwater(pools, &asm.z)?;
+        if let Some(total) = asm.lateral_rule_state.fixed_structure_flow() {
+            debug_assert!(self.supports_fixed_outlet());
+            let i = self.segments[0].node;
+            sys.rhs[model.net.col_z(i) - 1] -= total / asm.segment_length(model, i);
+            output[i] = 0.0 - total;
+            return Ok(Spill {
+                total,
+                tailwater,
+                ..Spill::default()
+            });
+        }
+        let hager_headwater = |seg: &Segment, shift| {
+            self.hager.map(|_| {
+                let [i, j] = [seg.node, seg.node + 1];
+                let surface = [asm.z[i] + shift, asm.z[j] + shift];
+                let slope = (surface[0] - surface[1]) / (seg.start - seg.end);
+                let energy = [i, j].map(|i| {
+                    model.tables[i].energy_head(asm.z[i] + shift, asm.q[i], model.params.gravity)
+                });
+                Headwater {
+                    surface,
+                    energy,
+                    stations: [seg.start, seg.end],
+                    slope,
+                    intercept: surface[0] - seg.start * slope,
+                }
+            })
+        };
+        let (reach_row, receiver_dx) = match self.receiver {
+            Receiver::Reach { node, .. } => {
+                (Some(model.net.col_z(node)), asm.segment_length(model, node))
+            }
+            _ => (None, 1.0),
+        };
+        let submerged = tailwater > self.minimum_crest && !self.is_outlet();
+        let mut submerged_spill = Vec::new();
+        let mut delta = 0.0;
+        let mut submergence = Submergence::default();
+        if submerged {
+            submerged_spill.reserve_exact(self.segments.len());
+            for seg in &self.segments {
+                let (slope, intercept) = seg.water_line(&asm.z);
+                submerged_spill.push(self.submerged_segment(
+                    seg,
+                    slope,
+                    intercept,
+                    tailwater,
+                    Some(&mut submergence),
+                    hager_headwater(seg, 0.0).as_ref(),
+                ));
+            }
+            // the native routine selects numerical derivatives from the discharge-weighted mean
+            // submergence of the entire weir. the native routine bounds the stage perturbation.
+            let numerical = if self.gates.is_empty() && self.culvert.is_none() {
+                submergence.magnitude > 0.0
+                    && submergence.weighted_ratio / submergence.magnitude > 0.75
+            } else {
+                // Gated and culvert structures use separate crest-piece thresholds.
+                self.segments.iter().any(|seg| {
+                    let (slope, intercept) = seg.water_line(&asm.z);
+                    seg.pieces.iter().any(|piece| {
+                        piece.submergence(slope, intercept, tailwater).is_some_and(
+                            |(_, ratio, _)| {
+                                if self.culvert.is_some() {
+                                    ratio >= 0.8
+                                } else {
+                                    ratio > 0.75
+                                }
+                            },
+                        )
+                    })
+                })
+            };
+            if numerical {
+                delta = ((self.headwater_max(&asm.z) - tailwater).abs() / 10.0).clamp(0.01, 0.1);
+            }
+        }
+        let hager = self.hager.as_ref();
+        let energy_head = |i: usize| {
+            hager.map_or(asm.z[i], |_| {
+                model.tables[i].energy_head(asm.z[i], asm.q[i], model.params.gravity)
+            })
+        };
+        let mut gate_terms = &[][..];
+        let mut numerical_gates = None;
+        if let Some(work) = gate_work {
+            GateWork::clear(&mut work.direct);
+            self.evaluate_gates(
+                &asm.z,
+                tailwater,
+                hour,
+                0.0,
+                |i, transfer| work.direct[i].push(transfer),
+                |_| {},
+            )?;
+            gate_terms = &work.direct;
+            if delta > 0.0 {
+                for (storage, (river_shift, pool_shift)) in work.shifted.iter_mut().zip([
+                    (delta, 0.0),
+                    (-delta, 0.0),
+                    (0.0, delta),
+                    (0.0, -delta),
+                ]) {
+                    GateWork::clear(storage);
+                    self.evaluate_gates(
+                        &asm.z,
+                        tailwater + pool_shift,
+                        hour,
+                        river_shift,
+                        |i, flow| storage[i].push(flow),
+                        |_| {},
+                    )?;
+                }
+                numerical_gates = Some(&work.shifted);
+            }
+        }
+        let culvert_terms = self
+            .culvert
+            .as_ref()
+            .map(|group| {
+                let mut direct = Vec::with_capacity(group.stations.len());
+                let (transfer, _) =
+                    self.evaluate_culvert(group, &asm.z, tailwater, 0.0, |q| direct.push(q))?;
+                let mut shifted = None;
+                if transfer.discharge != 0.0 || delta > 0.0 {
+                    let shift =
+                        ((self.headwater_max(&asm.z) - tailwater).abs() / 10.0).clamp(0.01, 0.1);
+                    let mut samples: [Vec<f32>; 4] =
+                        std::array::from_fn(|_| Vec::with_capacity(group.stations.len()));
+                    for (sample, (shift_river, shift_pool)) in samples.iter_mut().zip([
+                        (shift, 0.0),
+                        (-shift, 0.0),
+                        (0.0, shift),
+                        (0.0, -shift),
+                    ]) {
+                        self.evaluate_culvert(
+                            group,
+                            &asm.z,
+                            tailwater + shift_pool,
+                            shift_river,
+                            |q| sample.push(q),
+                        )?;
+                    }
+                    shifted = Some((shift, samples));
+                }
+                Ok::<_, Refusal>((group.segment, direct, shifted))
+            })
+            .transpose()?;
+        let mut total = 0.0;
+        let mut weir_total = 0.0;
+        let mut total_down = 0.0;
+        let mut weighted_coeff = 0.0;
+        let mut first_energy = energy_head(self.segments[0].node);
+        for (segment, seg) in self.segments.iter().enumerate() {
+            let i = seg.node;
+            let (slope, intercept) = seg.water_line(&asm.z);
+            let last_energy = energy_head(i + 1);
+            let hw = Headwater {
+                surface: [asm.z[i], asm.z[i + 1]],
+                energy: [first_energy, last_energy],
+                stations: [seg.start, seg.end],
+                slope,
+                intercept,
+            };
+            first_energy = last_energy;
+            let (q, derivative, downstream, coef) = if submerged {
+                let SubmergedSpill {
+                    q,
+                    mut up,
+                    mut down,
+                    weighted_coefficient,
+                } = submerged_spill[segment];
+                if delta > 0.0 {
+                    let eval_head = |shift| {
+                        let left = asm.z[i] + shift;
+                        let right = asm.z[i + 1] + shift;
+                        let grade = (left - right) / (seg.start - seg.end);
+                        self.submerged_segment(
+                            seg,
+                            grade,
+                            left - seg.start * grade,
+                            tailwater,
+                            None,
+                            hager_headwater(seg, shift).as_ref(),
+                        )
+                        .q
+                    };
+                    let eval_tail = |shift| {
+                        // Shift the cross-section stages before taking the receiving mean.
+                        let shifted = match self.receiver {
+                            Receiver::Reach { node, .. } => {
+                                ((asm.z[node] + shift) + (asm.z[node + 1] + shift)) * 0.5
+                            }
+                            _ => tailwater + shift,
+                        };
+                        self.submerged_segment(
+                            seg,
+                            slope,
+                            intercept,
+                            shifted,
+                            None,
+                            hager_headwater(seg, 0.0).as_ref(),
+                        )
+                        .q
+                    };
+                    let mut samples = [
+                        eval_head(delta),
+                        eval_head(-delta),
+                        eval_tail(delta),
+                        eval_tail(-delta),
+                    ];
+                    if let Some(terms) = numerical_gates {
+                        for (q, gates) in samples.iter_mut().zip(terms) {
+                            for gate in &gates[segment] {
+                                *q += gate.discharge;
+                            }
+                        }
+                    }
+                    let [up_plus, up_minus, down_plus, down_minus] = samples;
+                    up = (up_plus - up_minus) / (delta + delta);
+                    down = (down_plus - down_minus) / (delta + delta);
+                }
+                (q, up, down, weighted_coefficient)
+            } else {
+                let (q, d, c) = self.segment_discharge(seg, &hw);
+                (q, d, 0.0, c)
+            };
+            weighted_coeff += coef;
+            weir_total += q;
+            let (q, derivative, downstream) = if let Some(gates) = gate_terms.get(segment) {
+                let mut combined = Transfer {
+                    discharge: q,
+                    river_slope: derivative,
+                    pool_slope: downstream,
+                };
+                if numerical_gates.is_some() {
+                    for gate in gates {
+                        combined.discharge += gate.discharge;
+                    }
+                } else {
+                    for gate in gates {
+                        combined.add(*gate);
+                    }
+                }
+                (
+                    combined.discharge,
+                    combined.river_slope,
+                    combined.pool_slope,
+                )
+            } else {
+                (q, derivative, downstream)
+            };
+            let (q, derivative, downstream) =
+                if let Some((culvert_segment, direct, shifted)) = &culvert_terms {
+                    let q = if segment == *culvert_segment {
+                        direct.iter().fold(q, |sum, flow| sum + flow)
+                    } else {
+                        q
+                    };
+                    if let Some((shift, culvert_samples)) = shifted {
+                        let shift = *shift;
+                        let crest = |river_shift, pool_shift| {
+                            let left = asm.z[i] + river_shift;
+                            let right = asm.z[i + 1] + river_shift;
+                            let slope = (left - right) / (seg.start - seg.end);
+                            let intercept = left - seg.start * slope;
+                            let tw = tailwater + pool_shift;
+                            if tw > self.minimum_crest {
+                                self.submerged_segment(seg, slope, intercept, tw, None, None)
+                                    .q
+                            } else {
+                                let surface = [left, right];
+                                self.segment_discharge(
+                                    seg,
+                                    &Headwater {
+                                        surface,
+                                        energy: surface,
+                                        stations: [seg.start, seg.end],
+                                        slope,
+                                        intercept,
+                                    },
+                                )
+                                .0
+                            }
+                        };
+                        let mut samples = [
+                            crest(shift, 0.0),
+                            crest(-shift, 0.0),
+                            crest(0.0, shift),
+                            crest(0.0, -shift),
+                        ];
+                        if segment == *culvert_segment {
+                            for (q, barrels) in samples.iter_mut().zip(culvert_samples) {
+                                *q = barrels.iter().fold(*q, |sum, flow| sum + flow);
+                            }
+                        }
+                        let [up_plus, up_minus, down_plus, down_minus] = samples;
+                        (
+                            q,
+                            (up_plus - up_minus) / (shift + shift),
+                            (down_plus - down_minus) / (shift + shift),
+                        )
+                    } else {
+                        (q, derivative, downstream)
+                    }
+                } else {
+                    (q, derivative, downstream)
+                };
+            let (q, derivative, downstream) = if self.uses_initial_ratio() {
+                let scale = 1.0 - initial_ratio;
+                let initial = model.ic.q[i] - model.ic.q[i + 1];
+                (
+                    scale * q + initial_ratio * initial,
+                    scale * derivative,
+                    scale * downstream,
+                )
+            } else {
+                (q, derivative, downstream)
+            };
+            output[i] = 0.0 - q;
+            total += q;
+            if q != 0.0 || derivative != 0.0 || downstream != 0.0 {
+                let row = model.net.col_z(i);
+                let dx = asm.segment_length(model, i);
+                let derivative = (derivative * self.half_stability) * theta;
+                let k = derivative / dx;
+                sys.rhs[row - 1] -= q / dx;
+                for slot in asm.continuity_stage_slots(i) {
+                    sys.a[slot] += k;
+                }
+                if let Some(slot) = seg.pool_column {
+                    let down = (downstream * self.stability) * theta;
+                    sys.a[slot] += down / dx;
+                    total_down += down;
+                }
+                if let Some(row) = reach_row {
+                    if downstream != 0.0 {
+                        let down = (downstream * self.half_stability) * theta;
+                        let slots = seg.tailwater_columns.ok_or_else(|| Refusal::invalid(
+                            "submerged lateral receiving stages are outside the skyline profile",
+                        ))?;
+                        for slot in slots {
+                            sys.a[slot] += down / dx;
+                        }
+                        if let Receiver::Reach { node, .. } = self.receiver {
+                            for slot in asm.continuity_stage_slots(node) {
+                                sys.a[slot] -= down / receiver_dx;
+                            }
+                        }
+                    }
+                    // Apply each source segment in crest order so the receiving RHS rounds
+                    // at the same point as native lateral-spill assembly.
+                    sys.rhs[row - 1] += q / receiver_dx;
+                }
+                if let Some(slots) = seg.receiver_columns {
+                    for slot in slots {
+                        sys.a[slot] -= derivative / receiver_dx;
+                    }
+                }
+            }
+        }
+        match self.receiver {
+            Receiver::Pool { index, row } => {
+                sys.rhs[row - 1] += total;
+                if total_down != 0.0 {
+                    let diag = sys.at(row, row);
+                    sys.a[diag] -= total_down;
+                }
+                pools.add_lateral_flow(index, total);
+            }
+            Receiver::Reach { node, .. } => output[node] = total,
+            Receiver::Outlet => {}
+        }
+        Ok(self.spill(total, weir_total, weighted_coeff, tailwater, submergence))
+    }
+
+    pub(crate) fn initial_spill(
+        &self,
+        model: &Model,
+        z: &[f32],
+        q: &[f32],
+        output: &mut [f32],
+        pools: &PoolRun<'_>,
+    ) -> Result<Spill, Refusal> {
+        let tailwater = self.tailwater(pools, z)?;
+        if !self.gates.is_empty() {
+            return Err(Refusal::unsupported(
+                "structure.lateral_gate_start",
+                "gated lateral structures require a warm-up solve",
+                "P2",
+            ));
+        }
+        if self.culvert.is_some() {
+            return Err(Refusal::unsupported(
+                "structure.lateral_culvert_start",
+                "lateral culverts require a warm-up solve",
+                "P2",
+            ));
+        }
+        if tailwater > self.minimum_crest && self.pool_index().is_some() && self.hager.is_none() {
+            return Err(Refusal::unsupported(
+                "structure.lateral_submerged_start",
+                "submerged initialization without warm-up",
+                "P2",
+            ));
+        }
+        let submerged = tailwater > self.minimum_crest;
+        if !submerged && self.is_dry(z) {
+            return Ok(self.spill(0.0, 0.0, 0.0, tailwater, Submergence::default()));
+        }
+        let steady = model.steady.as_ref().ok_or_else(|| {
+            Refusal::unsupported(
+                "structure.lateral_initial_energy",
+                "initial spill needs steady cross sections",
+                "P2",
+            )
+        })?;
+        let mut submergence = Submergence::default();
+        let mut total = 0.0;
+        let mut weighted_coeff = 0.0;
+        for seg in &self.segments {
+            let i = seg.node;
+            let (slope, intercept) = seg.water_line(z);
+            let energy = [i, i + 1].map(|i| steady.ctx.hyd(&steady.xs[i], z[i], q[i]).eg);
+            let hw = Headwater {
+                surface: [z[i], z[i + 1]],
+                energy,
+                stations: [seg.start, seg.end],
+                slope,
+                intercept,
+            };
+            let (q, coef) = if submerged {
+                let spill = self.submerged_segment(
+                    seg,
+                    slope,
+                    intercept,
+                    tailwater,
+                    Some(&mut submergence),
+                    Some(&hw),
+                );
+                (spill.q, spill.weighted_coefficient)
+            } else {
+                let (q, _, coef) = self.segment_discharge(seg, &hw);
+                (q, coef)
+            };
+            output[i] = 0.0 - q;
+            total += q;
+            weighted_coeff += coef;
+        }
+        if let Receiver::Reach { node, .. } = self.receiver {
+            output[node] = total;
+        }
+        Ok(self.spill(total, total, weighted_coeff, tailwater, submergence))
+    }
+
+    pub(crate) fn pool_index(&self) -> Option<usize> {
+        match self.receiver {
+            Receiver::Pool { index, .. } => Some(index),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_outlet(&self) -> bool {
+        matches!(self.receiver, Receiver::Outlet)
+    }
+
+    pub(crate) fn supports_fixed_outlet(&self) -> bool {
+        self.is_outlet()
+            && self.segments.len() == 1
+            && self.gates.is_empty()
+            && self.culvert.is_none()
+    }
+
+    pub(crate) fn steady_reach_nodes(&self) -> (usize, Option<usize>) {
+        let receiving = match self.receiver {
+            Receiver::Reach { node, .. } => Some(node),
+            _ => None,
+        };
+        (self.segments[0].node, receiving)
+    }
+
+    pub(crate) fn supports_active_start(&self, pool_stage: Option<f32>) -> bool {
+        self.pool_index().is_none()
+            || (self.hager.is_some() && pool_stage.is_some_and(|stage| stage > self.minimum_crest))
+    }
+
+    pub(crate) fn steady_flows(
+        &self,
+        steady: &crate::steady::SteadyModel,
+        q: &[f32],
+        z: &[f32],
+        pool_stage: Option<f32>,
+    ) -> Vec<(usize, f32)> {
+        let tailwater = match self.receiver {
+            Receiver::Reach { node, .. } => Some((z[node] + z[node + 1]) * 0.5),
+            _ => pool_stage,
+        };
+        self.segments
+            .iter()
+            .map(|seg| {
+                let i = seg.node;
+                let (slope, intercept) = seg.water_line(z);
+                let hw = Headwater {
+                    surface: [z[i], z[i + 1]],
+                    energy: [i, i + 1].map(|i| steady.ctx.hyd(&steady.xs[i], z[i], q[i]).eg),
+                    stations: [seg.start, seg.end],
+                    slope,
+                    intercept,
+                };
+                let flow =
+                    if let Some(stage) = tailwater.filter(|&stage| stage > self.minimum_crest) {
+                        self.submerged_segment(seg, slope, intercept, stage, None, Some(&hw))
+                            .q
+                    } else {
+                        self.segment_discharge(seg, &hw).0
+                    };
+                (i, flow)
+            })
+            .collect()
+    }
+
+    fn tailwater(&self, pools: &PoolRun<'_>, z: &[f32]) -> Result<f32, Refusal> {
+        let stage = match self.receiver {
+            Receiver::Outlet => return Ok(self.minimum_crest),
+            Receiver::Pool { index, .. } => pools.assembly_stage(index),
+            Receiver::Reach { node, .. } => (z[node] + z[node + 1]) * 0.5,
+        };
+        if stage > self.minimum_crest && self.hager.is_some() && self.pool_index().is_none() {
+            return Err(Refusal::unsupported(
+                "structure.lateral_submergence",
+                format!(
+                    "tailwater stage {stage} exceeds the lowest weir crest {}",
+                    self.minimum_crest
+                ),
+                "P2",
+            ));
+        }
+        Ok(stage)
+    }
+
+    fn spill(
+        &self,
+        total: f32,
+        weir: f32,
+        weighted_coeff: f32,
+        tailwater: f32,
+        submergence: Submergence,
+    ) -> Spill {
+        let magnitude = submergence.magnitude;
+        let (coefficient, submergence) = match (self.hager.is_some(), magnitude > 0.0) {
+            (true, true) => (
+                weighted_coeff / magnitude,
+                Some(submergence.weighted_ratio / magnitude),
+            ),
+            (false, true) => (submergence.weighted_coefficient / magnitude, None),
+            (_, false) if weir > 0.0 => ((weighted_coeff / weir).abs(), None),
+            _ => (self.coefficient, None),
+        };
+        Spill {
+            total,
+            weir,
+            coefficient,
+            tailwater,
+            submergence,
+        }
+    }
+
+    fn submerged_segment(
+        &self,
+        seg: &Segment,
+        slope: f32,
+        intercept: f32,
+        tailwater: f32,
+        mut submergence: Option<&mut Submergence>,
+        hw: Option<&Headwater>,
+    ) -> SubmergedSpill {
+        let mut result = SubmergedSpill::default();
+        for piece in &seg.pieces {
+            let (q, up, down, ratio) = if let (Some(hager), Some(hw)) = (self.hager.as_ref(), hw) {
+                let Some((reverse, ratio, direct_drop)) =
+                    piece.submergence(slope, intercept, tailwater)
+                else {
+                    continue;
+                };
+                let reverse_headwater;
+                let head = if reverse {
+                    reverse_headwater = Headwater {
+                        // Reverse flow uses the pool surface and the river energy grade.
+                        slope: 0.0,
+                        intercept: tailwater,
+                        surface: [tailwater; 2],
+                        energy: hw.energy,
+                        stations: hw.stations,
+                    };
+                    &reverse_headwater
+                } else {
+                    hw
+                };
+                let (h, he) = piece.hager_heads(head);
+                let c = hager.coefficient(h, he);
+                let (q, d) = piece.discharge(head.slope, head.intercept, c);
+                let q =
+                    (q * hager.submerged_factor(ratio, direct_drop)) * hager.discharge_factor(h);
+                let tail_d = if ratio >= 0.75 {
+                    -((ratio - 0.75) * d) / 0.25
+                } else {
+                    0.0
+                };
+                let q = if reverse { -q } else { q };
+                result.weighted_coefficient += q.abs() * c;
+                if reverse {
+                    (q, -tail_d, -d, ratio)
+                } else {
+                    (q, d, tail_d, ratio)
+                }
+            } else {
+                piece.submerged_discharge(slope, intercept, tailwater, self.coefficient)
+            };
+            result.q += q;
+            result.up += up;
+            result.down += down;
+            if let Some(weights) = submergence.as_deref_mut() {
+                let discharge = q.abs();
+                weights.weighted_ratio += discharge * ratio;
+                weights.magnitude += discharge;
+                if self.hager.is_none() {
+                    weights.weighted_coefficient += discharge * self.coefficient;
+                }
+            }
+        }
+        result
+    }
+
+    fn segment_discharge(&self, seg: &Segment, hw: &Headwater) -> (f32, f32, f32) {
+        let (mut q, mut derivative, mut weighted_coeff) = (0.0, 0.0, 0.0);
+        for crest in &seg.pieces {
+            if matches!(self.receiver, Receiver::Reach { .. })
+                && !crest.included_for_receiver(hw.slope, hw.intercept)
+            {
+                continue;
+            }
+            let (c, factor) = if let Some(hager) = &self.hager {
+                if crest
+                    .heads(hw.slope, hw.intercept)
+                    .into_iter()
+                    .all(|h| h <= 0.0)
+                {
+                    continue;
+                }
+                let (h, he) = crest.hager_heads(hw);
+                (hager.coefficient(h, he), hager.discharge_factor(h))
+            } else {
+                (self.coefficient, 1.0)
+            };
+            let (spill, d) = crest.discharge(hw.slope, hw.intercept, c);
+            let spill = spill * factor;
+            weighted_coeff += spill * c;
+            q += spill;
+            derivative += d;
+        }
+        (q, derivative, weighted_coeff)
+    }
+}
+
+pub(crate) fn read(
+    b: &Bundle,
+    net: &Network,
+    profile: &SkylineProfile,
+    storage_rows: &[i32],
+    gravity: f32,
+) -> Result<LateralWeir, Refusal> {
+    read_at(b, net, profile, storage_rows, gravity, 0)
+}
+
+pub(crate) fn read_at(
+    b: &Bundle,
+    net: &Network,
+    profile: &SkylineProfile,
+    storage_rows: &[i32],
+    gravity: f32,
+    structure_id: usize,
+) -> Result<LateralWeir, Refusal> {
+    let h = &b.h5;
+    let name = h.compound_strings(ATTR, &["River", "Reach", "RS"])?;
+    let meta = h.compound_strings(
+        "Geometry/Cross Sections/Attributes",
+        &["River", "Reach", "RS"],
+    )?;
+    let reach = name
+        .get(structure_id)
+        .ok_or_else(|| Refusal::invalid("missing lateral structure attributes"))?;
+    let number = |field| -> Result<f32, Refusal> { Ok(h.compound_f32(ATTR, field)?[structure_id]) };
+    let schematic_id = h.compound_number(ATTR, "SNN ID")?[structure_id];
+    if !(1.0..=f64::from(u32::MAX)).contains(&schematic_id) || schematic_id.fract() != 0.0 {
+        return Err(Refusal::invalid("invalid lateral structure schematic node"));
+    }
+    let schematic_node = schematic_id as usize - 1;
+    let attachments = h.compound_strings(HW, &["HW/TW", "RS/FP"])?;
+    let station = h.compound_f32(HW, "Station")?;
+    let structure_ids = h.compound_number(HW, "SID")?;
+    let mut points = Vec::new();
+    for ((label, position), id) in attachments.into_iter().zip(station).zip(structure_ids) {
+        if label[0] != "HW" || id != structure_id as f64 {
+            continue;
+        }
+        let n = meta
+            .iter()
+            .position(|r| r[0] == reach[0] && r[1] == reach[1] && r[2] == label[1])
+            .ok_or_else(|| {
+                Refusal::invalid(format!(
+                    "invalid lateral-weir headwater station {:?}",
+                    label[1]
+                ))
+            })?;
+        points.push((n, position));
+    }
+    if points.len() < 2
+        || points.iter().any(|(_, x)| !x.is_finite())
+        || points
+            .windows(2)
+            .any(|w| w[0].0 + 1 != w[1].0 || w[0].1 >= w[1].1)
+        || !net
+            .reaches
+            .iter()
+            .any(|r| r.first <= points[0].0 && points[points.len() - 1].0 <= r.last)
+    {
+        return Err(Refusal::unsupported(
+            "structure.lateral_attachments",
+            "non-consecutive lateral-weir headwater mapping",
+            "P2",
+        ));
+    }
+    let (shape, raw) = h.f32_array("Geometry/Structures/Profile Data")?;
+    if !matches!(shape.as_slice(), [n, 2] if *n > 1) {
+        return Err(Refusal::invalid("invalid lateral-weir profile shape"));
+    }
+    let rows = raw.as_chunks::<2>().0;
+    let rows = if name.len() == 1 {
+        rows
+    } else {
+        let table = "Geometry/Structures/Table Info";
+        let start = h.compound_number(table, "Centerline Profile (Index)")?[structure_id] as usize;
+        let count = h.compound_number(table, "Centerline Profile (Count)")?[structure_id] as usize;
+        rows.get(start..start.saturating_add(count))
+            .ok_or_else(|| Refusal::invalid("invalid lateral-weir profile bounds"))?
+    };
+    if rows.len() < 2
+        || rows.iter().flatten().any(|v| !v.is_finite())
+        || rows.windows(2).any(|w| w[0][0] > w[1][0])
+    {
+        return Err(Refusal::invalid("invalid lateral-weir crest"));
+    }
+    let first = rows[0][0];
+    let last = rows[rows.len() - 1][0];
+    if first >= last {
+        return Err(Refusal::invalid(
+            "lateral-weir crest has no horizontal span",
+        ));
+    }
+    let n = points.len();
+    if points[0].1 > first
+        || points[n - 1].1 < last
+        || points[1].1 <= first
+        || points[n - 2].1 >= last
+    {
+        return Err(Refusal::unsupported(
+            "structure.lateral_crest_span",
+            "crest and headwater attachment extents differ",
+            "P2",
+        ));
+    }
+    let receiver = read_receiver(b, storage_rows, net, &meta, &points, structure_id)?;
+    // Interpolate stages on the original section coordinates. Report the clipped
+    // stations and intersect the hydraulic line with the physical crest.
+    let stations: Vec<_> = points.iter().map(|p| p.1.clamp(first, last)).collect();
+    let gates = crate::lateral_gate::read(b, &stations, structure_id)?;
+    let culvert = crate::lateral_culvert::read(b, &stations, gravity, structure_id)?;
+    // the native routine applies the warm-up blend to plain pool weirs in the
+    // multi-lateral path as well as to gated and culverted structures.
+    let blend_initial_flow = culvert.is_some()
+        || !gates.is_empty()
+        || (name.len() > 1
+            && matches!(receiver, Receiver::Pool { .. })
+            && h.compound_strings(ATTR, &["Type"])?
+                .iter()
+                .filter(|row| row[0] == "Lateral")
+                .nth(1)
+                .is_some());
+    let receiver_row = receiver.row(net);
+    let mut segments = Vec::new();
+    for pair in points.windows(2) {
+        let [(i, x0), (_, x1)] = [pair[0], pair[1]];
+        let mut pieces = Vec::new();
+        for pair in rows.windows(2) {
+            let [[x_lo, z_lo], [x_hi, z_hi]] = [pair[0], pair[1]];
+            let start = x0.max(x_lo);
+            let end = x1.min(x_hi);
+            if end <= start {
+                continue;
+            }
+            let g = (z_hi - z_lo) / (x_hi - x_lo);
+            let c = z_lo - g * x_lo;
+            let z0 = g * start + c;
+            let z1 = g * end + c;
+            // Native divides the original crest at the headwater attachment station
+            // and recomputes the crest grade using the rounded elevations there.
+            let slope = (z0 - z1) / (start - end);
+            let intercept = z0 - slope * start;
+            pieces.push(CrestPiece {
+                start,
+                end,
+                slope,
+                intercept,
+                elevations: [start, end].map(|x| slope * x + intercept),
+            });
+        }
+        let receiver_columns = receiver_row
+            .map(|row| {
+                let slot = |i| {
+                    profile.index(row, net.col_z(i)).ok_or_else(|| {
+                        Refusal::invalid("lateral receiving row is outside the skyline profile")
+                    })
+                };
+                Ok::<_, Refusal>([slot(i)?, slot(i + 1)?])
+            })
+            .transpose()?;
+        let pool_column = if let Receiver::Pool { row, .. } = receiver {
+            Some(profile.index(net.col_z(i), row).ok_or_else(|| {
+                Refusal::invalid("lateral pool column is outside the skyline profile")
+            })?)
+        } else {
+            None
+        };
+        let tailwater_columns = if let Receiver::Reach { node, .. } = receiver {
+            let slot = |j| profile.index(net.col_z(i), net.col_z(j));
+            slot(node).zip(slot(node + 1)).map(|(a, b)| [a, b])
+        } else {
+            None
+        };
+        segments.push(Segment {
+            node: i,
+            receiver_columns,
+            pool_column,
+            tailwater_columns,
+            start: x0,
+            end: x1,
+            pieces,
+        });
+    }
+    let coefficient = number("Weir Coef")?;
+    let stability = b
+        .summary
+        .plan_parameters
+        .get("1D-2D LS Stablity Factor")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(2.0) as f32;
+    if !coefficient.is_finite() || coefficient <= 0.0 || !stability.is_finite() || stability <= 0.0
+    {
+        return Err(Refusal::invalid(
+            "invalid lateral-weir coefficient or stability factor",
+        ));
+    }
+    let hager_coefficient = number("Hagers Weir Coef")?;
+    let hager = if hager_coefficient.is_finite() {
+        let height = number("Hagers Height")?;
+        let slope = number("Hagers Slope")?;
+        let shape = &h.compound_strings(ATTR, &["Weir Shape"])?[structure_id][0];
+        let crest = match shape.as_str() {
+            "Broad Crested" => HagerCrest::Broad {
+                radius: number("Weir Width")?,
+            },
+            "Sharp Crested" => HagerCrest::Sharp,
+            "Ogee" => HagerCrest::Ogee {
+                radius: number("Hagers Radius")?,
+                design_head: number("Weir Design EG Head")?,
+            },
+            _ => return Err(Refusal::unsupported("geometry.hager_crest", shape, "P2")),
+        };
+        let positive = |x: f32| x.is_finite() && x > 0.0;
+        let valid_crest = match crest {
+            HagerCrest::Broad { radius } => positive(radius),
+            HagerCrest::Sharp => true,
+            HagerCrest::Ogee {
+                radius,
+                design_head,
+            } => positive(radius) && positive(design_head),
+        };
+        let angle = number("Hagers Angle")?;
+        if !positive(height)
+            || !slope.is_finite()
+            || !valid_crest
+            || (!angle.is_nan() && angle != 0.0)
+        {
+            return Err(Refusal::unsupported(
+                "geometry.hager_parameters",
+                "requires positive depth and crest dimensions and zero skew",
+                "P2",
+            ));
+        }
+        Some(Hager {
+            height,
+            slope,
+            root_gravity: powf(gravity, 0.5),
+            fallback: hager_coefficient,
+            crest,
+        })
+    } else {
+        None
+    };
+    Ok(LateralWeir {
+        hager,
+        segments,
+        coefficient,
+        half_stability: stability * 0.5,
+        stability,
+        gravity,
+        gates,
+        culvert,
+        blend_initial_flow,
+        name: reach.join(" "),
+        schematic_node,
+        stations,
+        river_stations: points.iter().map(|&(i, _)| meta[i][2].clone()).collect(),
+        minimum_crest: rows.iter().map(|row| row[1]).fold(f32::INFINITY, f32::min),
+        receiver,
+    })
+}
+
+fn read_receiver(
+    b: &Bundle,
+    storage_rows: &[i32],
+    net: &Network,
+    xs: &[Vec<String>],
+    headwater: &[(usize, f32)],
+    structure_id: usize,
+) -> Result<Receiver, Refusal> {
+    let h = &b.h5;
+    let dst = h.compound_strings(
+        ATTR,
+        &["DS Type", "DS River", "DS Reach", "DS RS", "DS SA/2D"],
+    )?;
+    let fields = &dst[structure_id];
+    match fields[0].as_str() {
+        "--" => Ok(Receiver::Outlet),
+        "SA" => {
+            let names = h.compound_strings("Geometry/Storage Areas/Attributes", &["Name"])?;
+            let index = names
+                .iter()
+                .position(|v| v[0] == fields[4])
+                .ok_or_else(|| {
+                    Refusal::invalid(format!("unknown lateral receiving pool {:?}", fields[4]))
+                })?;
+            let row = storage_rows
+                .get(index)
+                .and_then(|&r| usize::try_from(r).ok())
+                .filter(|&r| r > 0 && r <= net.nrow)
+                .ok_or_else(|| Refusal::invalid("lateral receiving pool has no skyline row"))?;
+            Ok(Receiver::Pool { index, row })
+        }
+        "XS" => {
+            let node = xs
+                .iter()
+                .position(|v| v[..] == fields[1..4])
+                .ok_or_else(|| {
+                    Refusal::invalid(format!(
+                        "unknown lateral receiving cross section {:?}",
+                        &fields[1..4]
+                    ))
+                })?;
+            let pos = h.compound_number(ATTR, "LW TW Position")?[structure_id];
+            let distance = h.compound_f32(ATTR, "LW TW Distance")?[structure_id];
+            let span = h.compound_number(ATTR, "LW Span Multiple")?[structure_id];
+            let other_reach = net.reaches.iter().any(|r| {
+                r.first <= node && node < r.last && !(r.first..=r.last).contains(&headwater[0].0)
+            });
+            if !other_reach || pos != 2.0 || distance != 0.0 || span != 0.0 {
+                return Err(Refusal::unsupported(
+                    "structure.lateral_reach_attachment",
+                    "tailwater must enter one segment at a cross section of another reach",
+                    "P2",
+                ));
+            }
+            let mut stations = vec![xs[node + 1][2].clone(); headwater.len()];
+            stations[0] = xs[node][2].clone();
+            Ok(Receiver::Reach { node, stations })
+        }
+        kind => Err(Refusal::unsupported(
+            "structure.lateral_tailwater",
+            kind,
+            "P2",
+        )),
+    }
+}

@@ -1,0 +1,165 @@
+//! Writes a small file with every builder the results writer uses, reads it back through the
+//! independent pure-Rust reader, and checks shapes, payloads, compound layout and refusal to
+//! overwrite.
+
+use fast_unsteady_h5::build::*;
+use fast_unsteady_h5::image::{read_image, read_image_excluding, remove_subtree, top_level_groups};
+use fast_unsteady_h5::{File, H5Type, Values, write_new};
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("fu-h5-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_file(&d);
+    d
+}
+
+fn sample() -> File {
+    let mut f = File {
+        attrs: vec![attr_str("File Type", "HEC-RAS Results")],
+        ..Default::default()
+    };
+    f.group_attrs
+        .push(("Plan Data".into(), vec![attr_i32("1D Cores", 1)]));
+    f.group_attrs.push(("Results".into(), Vec::new()));
+    f.group_attrs.push((
+        "Results/Unsteady".into(),
+        vec![attr_str("Placeholder", "TRUE"), attr_f32("Error", f32::NAN)],
+    ));
+    f.datasets.push(f32_dataset(
+        "Results/Unsteady/WSE",
+        &[3, 2],
+        &[1.0, 2.0, 3.0, 4.0, 5.0, f32::NAN],
+        vec![attr_str_array("Variable", 32, &[2], &["Stage", "Feet"])],
+    ));
+    f.datasets.push(f64_dataset(
+        "Results/Unsteady/Time",
+        &[3],
+        &[0.0, 0.5, 1.0],
+        Vec::new(),
+    ));
+    f.datasets.push(i32_dataset(
+        "Results/Unsteady/Iter",
+        &[2],
+        &[-1, 7],
+        Vec::new(),
+    ));
+    f.datasets.push(string_dataset(
+        "Results/Unsteady/Stamp",
+        19,
+        &["03SEP1998 00:00:00".into(), "03SEP1998 01:00:00".into()],
+        true,
+    ));
+    f.datasets.push(compound_strings_dataset(
+        "Results/Unsteady/XS",
+        &[("River", 16), ("Reach", 16), ("Station", 8), ("Name", 16)],
+        &[vec![
+            "Split".into(),
+            "Upper".into(),
+            "101".into(),
+            String::new(),
+        ]],
+    ));
+    f
+}
+
+#[test]
+fn round_trips_through_the_reader() {
+    let path = scratch("rt.hdf");
+    write_new(&sample(), &path).unwrap();
+    let img = read_image(&path).unwrap();
+    assert_eq!(top_level_groups(&img), vec!["Plan Data", "Results"]);
+    let ds = |n: &str| img.datasets.iter().find(|d| d.name == n).unwrap();
+
+    let wse = ds("Results/Unsteady/WSE");
+    assert_eq!(wse.shape.as_deref(), Some(&[3u64, 2][..]));
+    let v: Vec<f32> = wse
+        .data
+        .chunks(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(&v[..5], &[1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert!(v[5].is_nan());
+    assert_eq!(wse.storage.deflate, Some(1));
+    assert_eq!(wse.max_shape.as_ref().unwrap()[0], UNLIMITED);
+
+    let xs = ds("Results/Unsteady/XS");
+    assert_eq!(xs.data.len(), 56);
+    assert_eq!(&xs.data[..5], b"Split");
+    assert_eq!(&xs.data[32..35], b"101");
+    match &xs.dtype {
+        H5Type::Encoded { message, width } => {
+            assert_eq!(*width, 56);
+            assert_eq!(message[0] & 0x0f, 6, "compound class");
+        }
+        t => panic!("unexpected type {t:?}"),
+    }
+    let stamp = ds("Results/Unsteady/Stamp");
+    assert_eq!(&stamp.data[19..37], b"03SEP1998 01:00:00");
+
+    let attrs = &img
+        .group_attrs
+        .iter()
+        .find(|(p, _)| p == "Results/Unsteady")
+        .unwrap()
+        .1;
+    let ph = attrs.iter().find(|a| a.name == "Placeholder").unwrap();
+    assert!(matches!(&ph.values, Values::Bytes(b) if b == b"TRUE"));
+
+    // Re-encoding the read image reproduces the same objects (identity copy).
+    let copy = scratch("rt-copy.hdf");
+    write_new(&img, &copy).unwrap();
+    let img2 = read_image(&copy).unwrap();
+    assert_eq!(img.datasets.len(), img2.datasets.len());
+    for (a, b) in img.datasets.iter().zip(&img2.datasets) {
+        assert_eq!((a.name.as_str(), &a.data), (b.name.as_str(), &b.data));
+    }
+
+    // A pass-through copy (stored chunks copied, not decoded) reads back to the same values.
+    let raw = fast_unsteady_h5::image::read_image_passthrough(&path, &[]).unwrap();
+    let rw = raw
+        .datasets
+        .iter()
+        .find(|d| d.name == "Results/Unsteady/WSE")
+        .unwrap();
+    assert!(rw.data.is_empty() && rw.raw_chunks.as_ref().is_some_and(|c| !c.is_empty()));
+    let copy3 = scratch("rt-raw.hdf");
+    write_new(&raw, &copy3).unwrap();
+    let img3 = read_image(&copy3).unwrap();
+    for (a, b) in img.datasets.iter().zip(&img3.datasets) {
+        assert_eq!((a.name.as_str(), &a.data), (b.name.as_str(), &b.data));
+    }
+    std::fs::remove_file(copy3).unwrap();
+
+    // Exclusion and subtree removal.
+    let without = read_image_excluding(&path, &["Results"]).unwrap();
+    assert_eq!(top_level_groups(&without), vec!["Plan Data"]);
+    let mut stripped = img.clone();
+    remove_subtree(&mut stripped, "Results");
+    assert!(stripped.datasets.is_empty());
+
+    // Never overwrites.
+    assert!(write_new(&img, &path).is_err());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(copy).unwrap();
+}
+
+#[test]
+fn round_trips_unallocated_chunked_dataset() {
+    let mut image = sample();
+    let dataset = &mut image.datasets[0];
+    dataset.data.clear();
+    dataset.raw_chunks = Some(Vec::new());
+    let path = scratch("empty-chunk-index.hdf");
+    write_new(&image, &path).unwrap();
+
+    let dataset = &image.datasets[0];
+    let stored = fast_unsteady_h5::image::read_image_passthrough(&path, &[]).unwrap();
+    let reread = stored
+        .datasets
+        .iter()
+        .find(|d| d.name == dataset.name)
+        .unwrap();
+    assert_eq!(reread.shape, dataset.shape);
+    assert_eq!(reread.raw_chunks, Some(Vec::new()));
+    assert!(reread.storage.chunks.is_some());
+    std::fs::remove_file(path).unwrap();
+}

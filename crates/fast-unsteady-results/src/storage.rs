@@ -1,0 +1,315 @@
+//! Storage-area and pool connection output blocks.
+
+use crate::{BASE_SUMMARY, BASE_TS, ResultsTree, UNSTEADY, variable_unit};
+use fast_unsteady_h5::build::*;
+
+#[derive(Debug, Clone)]
+pub struct StorageValues<'a> {
+    pub name: &'a str,
+    pub has_inflow: bool,
+    pub base: &'a [[f32; 6]],
+    pub hydrograph: &'a [[f32; 6]],
+    pub profile: &'a [[f32; 6]],
+
+    /// Read-only results for the final step state. The six-column pool rows keep
+    /// the stage used in the final matrix assembly.
+    pub end_stage: [&'a [f32]; 3],
+    pub hydrograph_inflow: [&'a [f32]; 3],
+    pub dry_gate_out: Option<usize>,
+    pub connections: Vec<PoolConnectionValues<'a>>,
+    pub reach_connections: Vec<ReachConnectionValues<'a>>,
+    pub lateral_connection: Option<String>,
+    pub lateral_flow: [&'a [f32]; 3],
+    pub last_iteration: i32,
+    pub max_iteration: i32,
+
+    pub minimum: (f32, f32),
+    pub maximum: (f32, f32),
+}
+
+#[derive(Debug, Clone)]
+pub struct PoolConnectionValues<'a> {
+    pub name: String,
+    /// The direct transfer series and whether this is the geometry's upstream pool.
+    pub direct: Option<(ConnectionSamples<'a>, bool)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReachConnectionValues<'a> {
+    pub name: String,
+    pub samples: [&'a [f32]; 3],
+}
+
+type ConnectionSamples<'a> = [&'a [[f32; 6]]; 3];
+
+#[derive(Debug, Clone)]
+pub struct StorageConnectionValues<'a> {
+    pub name: &'a str,
+    pub samples: ConnectionSamples<'a>,
+    pub culvert: Option<&'a str>,
+    pub gate_name: Option<&'a str>,
+    pub gate_samples: [&'a [[f32; 2]]; 3],
+    pub gate_total: [&'a [f32]; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct PumpStationValues<'a> {
+    pub name: &'a str,
+    pub group: &'a str,
+    pub inlet_pool: &'a str,
+    pub samples: [&'a [[f32; 5]]; 3],
+}
+
+pub(super) fn write(
+    tree: &mut ResultsTree,
+    pools: &[StorageValues<'_>],
+    connections: &[StorageConnectionValues<'_>],
+    pump: Option<&PumpStationValues<'_>>,
+) {
+    if pools.is_empty() {
+        return;
+    }
+    let n = pools.len() as u64;
+    let summary = format!("{BASE_SUMMARY}/Storage Areas");
+    for (name, data) in [
+        ("Maximum Water Surface", true),
+        ("Minimum Water Surface", false),
+    ] {
+        let extrema = |p: &StorageValues<'_>| if data { p.maximum } else { p.minimum };
+        let values: Vec<f32> = pools
+            .iter()
+            .map(|p| extrema(p).0)
+            .chain(pools.iter().map(|p| extrema(p).1))
+            .collect();
+        tree.datasets.push(f32_dataset(
+            &format!("{summary}/{name}"),
+            &[2, n],
+            &values,
+            vec![
+                attr_str("Row 0:  WSEL", "ft"),
+                attr_str("Row 1:  Time", "days"),
+            ],
+        ));
+    }
+    for (name, desc, values) in [
+        (
+            "Last Iteration",
+            "Last SA to converge plus maximum iterations",
+            pools.iter().map(|p| p.last_iteration).collect::<Vec<_>>(),
+        ),
+        (
+            "Maximum Iteration",
+            "Maximum iterations for the given SA",
+            pools.iter().map(|p| p.max_iteration).collect(),
+        ),
+    ] {
+        tree.datasets.push(i32_dataset(
+            &format!("{summary}/{name}"),
+            &[n],
+            &values,
+            vec![attr_str("Storage Area", desc)],
+        ));
+    }
+    let blocks = format!("{UNSTEADY}/Output/Output Blocks");
+    for (index, group) in [
+        BASE_TS.to_owned(),
+        format!("{blocks}/DSS Hydrograph Output/Unsteady Time Series"),
+        format!("{blocks}/DSS Profile Output/Unsteady Time Series"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        write_series(tree, group, pools, pump, index);
+        if let Some(pump) = pump {
+            let samples = pump.samples[index];
+            tree.datasets.push(f32_dataset(
+                &format!("{group}/Pumping Stations/{}/Structure Variables", pump.name),
+                &[samples.len() as u64, 5],
+                samples.as_flattened(),
+                vec![variable_unit(&[
+                    ("Flow", "cfs"),
+                    ("Stage HW", "ft"),
+                    ("Stage TW", "ft"),
+                    (pump.group, "cfs"),
+                    (pump.group, "Pumps on"),
+                ])],
+            ));
+        }
+        for c in connections {
+            let data = c.samples[index];
+            let path = format!("{group}/SA 2D Area Conn/{}", c.name);
+            let mut units = vec![
+                ("Total Flow", "cfs"),
+                ("Stage HW", "ft"),
+                ("Stage TW", "ft"),
+                ("Weir Flow", "cfs"),
+            ];
+            if let Some(group_name) = c.culvert {
+                units.push(("Total Culvert Flow", "cfs"));
+                let group_flow: Vec<_> = data.iter().map(|row| row[5]).collect();
+                tree.datasets.push(f32_dataset(
+                    &format!("{path}/Culvert Groups/{group_name}"),
+                    &[data.len() as u64, 1],
+                    &group_flow,
+                    vec![variable_unit(&[("Culvert Flow", "cfs")])],
+                ));
+            }
+            let values: Vec<_> = if let Some(gate) = c.gate_name {
+                let samples = c.gate_samples[index];
+                tree.datasets.push(f32_dataset(
+                    &format!("{path}/Gate Groups/{gate}"),
+                    &[samples.len() as u64, 2],
+                    samples.as_flattened(),
+                    vec![variable_unit(&[
+                        ("Gate Flow", "cfs"),
+                        ("Gate Opening", "ft"),
+                    ])],
+                ));
+                units.push(("Total Gate Flow", "cfs"));
+                data.iter()
+                    .zip(c.gate_total[index])
+                    .flat_map(|(row, &total)| [row[0], row[1], row[2], row[3], total])
+                    .collect()
+            } else {
+                data.iter()
+                    .flat_map(|row| row[..units.len()].iter().copied())
+                    .collect()
+            };
+            tree.datasets.push(f32_dataset(
+                &format!("{path}/Structure Variables"),
+                &[data.len() as u64, units.len() as u64],
+                &values,
+                vec![variable_unit(&units)],
+            ));
+        }
+    }
+}
+
+fn samples<'a>(p: &StorageValues<'a>, index: usize) -> &'a [[f32; 6]] {
+    [p.base, p.hydrograph, p.profile][index]
+}
+
+fn write_series<'a>(
+    tree: &mut ResultsTree,
+    group: &str,
+    pools: &'a [StorageValues<'a>],
+    pump: Option<&PumpStationValues<'a>>,
+    index: usize,
+) {
+    let root = format!("{group}/Storage Areas");
+    let rows = samples(&pools[0], index).len();
+    for (name, col, label, units) in [
+        ("Water Surface", 0, "Stage", "ft"),
+        ("Flow", 1, "Flow", "cfs"),
+    ] {
+        let mut values = Vec::with_capacity(rows * pools.len());
+        for i in 0..rows {
+            values.extend(pools.iter().map(|p| {
+                if col == 0 && !p.end_stage[index].is_empty() {
+                    p.end_stage[index][i]
+                } else {
+                    samples(p, index)[i][col]
+                }
+            }));
+        }
+        tree.datasets.push(f32_dataset(
+            &format!("{root}/{name}"),
+            &[rows as u64, pools.len() as u64],
+            &values,
+            vec![attr_str(label, units)],
+        ));
+    }
+    for p in pools {
+        let output = format!("{root}/{}", p.name);
+        let data = samples(p, index).as_flattened();
+        tree.datasets.push(f32_dataset(
+            &format!("{output}/Storage Area Variables"),
+            &[rows as u64, 6],
+            data,
+            vec![variable_unit(&[
+                ("Stage", "ft"),
+                ("Net Inflow", "cfs"),
+                ("Total Inflow", "cfs"),
+                ("Total Outflow", "cfs"),
+                ("Surface Area", "acre"),
+                ("Volume", "acre-ft"),
+            ])],
+        ));
+        let mut names = vec!["Precip"];
+        names.extend(
+            p.connections
+                .iter()
+                .map(|connection| connection.name.as_str()),
+        );
+        names.extend(
+            p.reach_connections
+                .iter()
+                .map(|connection| connection.name.as_str()),
+        );
+        let pump = pump.filter(|pump| pump.inlet_pool == p.name);
+        let pump_name = pump.map(|pump| format!(" PU{}", pump.name));
+        let pump_col = pump_name.as_deref().map(|name| {
+            names.push(name);
+            names.len() - 1
+        });
+        let lateral_col = p.lateral_connection.as_ref().map(|name| {
+            names.push(name);
+            names.len() - 1
+        });
+        if p.has_inflow {
+            names.push("Lateral Inflow Hydrograph");
+        }
+        let groups = names.len();
+        let mut station_flows = vec![0.0; rows * groups];
+        if let Some((pump, col)) = pump.zip(pump_col) {
+            for (row, sample) in station_flows
+                .chunks_exact_mut(groups)
+                .zip(pump.samples[index])
+            {
+                row[col] = sample[0];
+            }
+        }
+        for (row, &flow) in station_flows
+            .chunks_exact_mut(groups)
+            .zip(p.hydrograph_inflow[index])
+        {
+            row[groups - 1] = flow;
+        }
+        if let Some(index) = p.dry_gate_out {
+            for row in station_flows.chunks_exact_mut(groups) {
+                row[index + 1] = -0.0;
+            }
+        }
+        for (column, connection) in (1..).zip(&p.connections) {
+            if let Some((samples, upstream)) = connection.direct {
+                for (row, sample) in station_flows.chunks_exact_mut(groups).zip(samples[index]) {
+                    let q = sample[0];
+                    // Native direct output always prints outflow at the geometry's upstream end.
+                    row[column] = if upstream { -q.abs() } else { q };
+                }
+            }
+        }
+        for (column, connection) in (1 + p.connections.len()..).zip(&p.reach_connections) {
+            for (row, &flow) in station_flows
+                .chunks_exact_mut(groups)
+                .zip(connection.samples[index])
+            {
+                row[column] = flow;
+            }
+        }
+        if let Some(col) = lateral_col {
+            for (row, &flow) in station_flows
+                .chunks_exact_mut(groups)
+                .zip(p.lateral_flow[index])
+            {
+                row[col] = flow;
+            }
+        }
+        tree.datasets.push(f32_dataset(
+            &format!("{output}/Connections to Storage Area"),
+            &[rows as u64, groups as u64],
+            &station_flows,
+            vec![attr_str_array("Connections", 64, &[groups as u64], &names)],
+        ));
+    }
+}

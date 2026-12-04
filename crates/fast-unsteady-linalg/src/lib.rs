@@ -1,0 +1,294 @@
+//! Linear solvers for the fast-unsteady engines.
+//!
+//! Every engine assembles a sparse, square system each iteration and hands it to a
+//! [`LinearSolver`]. The trait follows the analyse / factor / solve split of direct sparse
+//! solvers, so that a backend can reuse its symbolic analysis while the sparsity pattern is
+//! unchanged (the native solver reuses PARDISO's symbolic analysis the same way).
+//!
+//! Backends:
+//!
+//! | Backend | Feature | Status |
+//! |---|---|---|
+//! | [`hec_skyline::SkylineSystem`] | always | Single-precision skyline elimination in the order specified for the HEC-RAS 7.0.2 1D finite-difference solver; the parity path. Profile read from the geometry preprocessor. |
+//! | [`skyline::SkylineSolver`] | always | Textbook profile (skyline) LU without pivoting. Reference only: its operation order is **not** parity-qualified against the native in-house skyline elimination; that comes from P1 prose specs. |
+//! | `pardiso::PardisoSolver` | `mkl` | Typed MKL PARDISO bindings. Returns [`SolverError::Unavailable`] unless `mkl-link` is enabled. The intended parity backend. |
+//! | `faer_backend::FaerSolver` | `faer` | Pure-Rust sparse LU, candidate default after the reference-matrix replay benchmark. |
+//! | `faer_spd::FaerSpdSolver` | `faer` | Pure-Rust sparse Cholesky for upper-triangular SPD systems. Default for Q1D; also used by the 2D engines. |
+//!
+//! The interchange format is zero-based CSR ([`CsrPattern`], [`CsrMatrix`]).
+
+pub mod hec_skyline;
+pub mod skyline;
+pub mod spd_reuse;
+
+#[cfg(feature = "mkl")]
+pub mod pardiso;
+
+#[cfg(feature = "faer")]
+pub mod faer_backend;
+#[cfg(feature = "faer")]
+pub mod faer_spd;
+
+use std::fmt;
+
+/// Select oneMKL's sequential threading layer (`mkl_sequential`) for this process.
+///
+/// Every oneMKL call site in the workspace calls this first. oneMKL fixes its threading layer
+/// at the first call into `mkl_rt`, so the sequential layer applies to the whole process and
+/// the Intel OpenMP runtime is never loaded. The solvers run oneMKL at one thread, where the
+/// sequential layer gives the same results as the threaded layer. Without `mkl-link` this
+/// does nothing. Returns the layer oneMKL reports (1 = sequential), or `None` without oneMKL.
+pub fn mkl_sequential_layer() -> Option<i32> {
+    #[cfg(feature = "mkl-link")]
+    {
+        use std::sync::OnceLock;
+        // oneMKL `MKL_INTERFACE_LP64` and `MKL_THREADING_SEQUENTIAL` (mkl_service.h).
+        const MKL_INTERFACE_LP64: i32 = 0;
+        const MKL_THREADING_SEQUENTIAL: i32 = 1;
+        #[link(name = "mkl_rt")]
+        unsafe extern "C" {
+            fn MKL_Set_Interface_Layer(code: i32) -> i32;
+            fn MKL_Set_Threading_Layer(code: i32) -> i32;
+        }
+        static LAYER: OnceLock<i32> = OnceLock::new();
+        // SAFETY: documented oneMKL service calls with integer arguments; OnceLock makes them run
+        // once, before this process's first other oneMKL call. Setting both layers here means
+        // MKL_INTERFACE_LAYER / MKL_THREADING_LAYER in the environment cannot change them.
+        Some(*LAYER.get_or_init(|| unsafe {
+            MKL_Set_Interface_Layer(MKL_INTERFACE_LP64);
+            MKL_Set_Threading_Layer(MKL_THREADING_SEQUENTIAL)
+        }))
+    }
+    #[cfg(not(feature = "mkl-link"))]
+    {
+        None
+    }
+}
+
+/// Arithmetic precision a backend factors in. The native 1D finite-difference PARDISO option is
+/// single precision; everything else is double.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precision {
+    Single,
+    Double,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SolverError {
+    /// The matrix and the analysed pattern, or the vectors, do not agree in size.
+    DimensionMismatch(String),
+    /// `factor` or `solve` was called before the step it depends on.
+    OutOfOrder(&'static str),
+    /// A zero (or non-finite) pivot was met at this row.
+    ZeroPivot { row: usize },
+    /// The pattern is not representable by this backend (for example, a missing diagonal).
+    Pattern(String),
+    /// The backend is compiled without the library it needs.
+    Unavailable(String),
+    /// An error code reported by an external library.
+    Backend(String),
+}
+
+impl fmt::Display for SolverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DimensionMismatch(m) => write!(f, "dimension mismatch: {m}"),
+            Self::OutOfOrder(m) => write!(f, "called out of order: {m}"),
+            Self::ZeroPivot { row } => write!(f, "zero pivot at row {row}"),
+            Self::Pattern(m) => write!(f, "unsupported sparsity pattern: {m}"),
+            Self::Unavailable(m) => write!(f, "backend unavailable: {m}"),
+            Self::Backend(m) => write!(f, "backend error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SolverError {}
+
+/// The sparsity pattern of a square matrix in zero-based CSR form. Column indices within a row
+/// are strictly increasing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsrPattern {
+    pub n: usize,
+    pub row_ptr: Vec<usize>,
+    pub col_idx: Vec<usize>,
+}
+
+impl CsrPattern {
+    /// Checks shape, bounds and ordering.
+    pub fn validate(&self) -> Result<(), SolverError> {
+        if self.row_ptr.len().checked_sub(1) != Some(self.n) || self.row_ptr.first() != Some(&0) {
+            return Err(SolverError::DimensionMismatch(
+                "row_ptr length or origin".into(),
+            ));
+        }
+        if *self.row_ptr.last().unwrap() != self.col_idx.len() {
+            return Err(SolverError::DimensionMismatch(
+                "row_ptr end vs col_idx".into(),
+            ));
+        }
+        for i in 0..self.n {
+            let (a, b) = (self.row_ptr[i], self.row_ptr[i + 1]);
+            if a > b || b > self.col_idx.len() {
+                return Err(SolverError::Pattern(format!(
+                    "row {i}: row_ptr is decreasing or out of bounds"
+                )));
+            }
+            let row = &self.col_idx[a..b];
+            if row.iter().any(|&j| j >= self.n) {
+                return Err(SolverError::Pattern(format!(
+                    "row {i}: column out of range"
+                )));
+            }
+            if row.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(SolverError::Pattern(format!(
+                    "row {i}: columns not strictly increasing"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the upper CSR triangle used to represent an SPD matrix.
+    pub fn validate_spd_upper(&self) -> Result<(), SolverError> {
+        self.validate()?;
+        if self.n == 0 {
+            return Err(SolverError::Pattern("empty SPD matrix".into()));
+        }
+        for row in 0..self.n {
+            if self.col_idx[self.row_ptr[row]..self.row_ptr[row + 1]].first() != Some(&row) {
+                return Err(SolverError::Pattern(format!(
+                    "SPD row {row}: expected diagonal followed by upper-triangle entries"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn nnz(&self) -> usize {
+        self.col_idx.len()
+    }
+}
+
+/// A square sparse matrix: a pattern and one value per stored entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CsrMatrix {
+    pub pattern: CsrPattern,
+    pub values: Vec<f64>,
+}
+
+impl CsrMatrix {
+    /// Builds a CSR matrix from a dense row-major array, keeping non-zero entries and the
+    /// diagonal.
+    pub fn from_dense(n: usize, dense: &[f64]) -> Self {
+        assert_eq!(dense.len(), n * n);
+        let mut row_ptr = vec![0];
+        let mut col_idx = Vec::new();
+        let mut values = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let v = dense[i * n + j];
+                if v != 0.0 || i == j {
+                    col_idx.push(j);
+                    values.push(v);
+                }
+            }
+            row_ptr.push(col_idx.len());
+        }
+        Self {
+            pattern: CsrPattern {
+                n,
+                row_ptr,
+                col_idx,
+            },
+            values,
+        }
+    }
+
+    /// y = A x.
+    pub fn mul_vec(&self, x: &[f64]) -> Vec<f64> {
+        let p = &self.pattern;
+        (0..p.n)
+            .map(|i| {
+                (p.row_ptr[i]..p.row_ptr[i + 1])
+                    .map(|k| self.values[k] * x[p.col_idx[k]])
+                    .sum()
+            })
+            .collect()
+    }
+}
+
+/// A direct sparse solver for `A x = b`. For a symmetric positive definite backend, supply
+/// the upper triangle in CSR. A nonsymmetric backend takes the full matrix.
+///
+/// Call order: [`analyze`](Self::analyze) once per sparsity pattern, then
+/// [`factor`](Self::factor) whenever the values change, then [`solve`](Self::solve) for each
+/// right-hand side.
+pub trait LinearSolver {
+    /// A stable backend name for reports.
+    fn name(&self) -> &'static str;
+
+    /// The precision the backend factors in.
+    fn precision(&self) -> Precision {
+        Precision::Double
+    }
+
+    /// Symbolic analysis of a pattern (ordering, fill-in, storage).
+    fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError>;
+
+    /// Numerical factorisation of a matrix whose pattern was analysed.
+    fn factor(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError>;
+
+    /// Solves with the current factorisation, writing the solution to `x`.
+    fn solve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolverError>;
+
+    /// Factors and solves one system, allowing a backend to fuse those operations.
+    fn factor_solve(
+        &mut self,
+        matrix: &CsrMatrix,
+        rhs: &[f64],
+        x: &mut [f64],
+    ) -> Result<(), SolverError> {
+        self.factor(matrix)?;
+        self.solve(rhs, x)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::CsrMatrix;
+
+    /// A deterministic, diagonally dominant, banded nonsymmetric test system (a stand-in for a
+    /// network matrix; no hydraulics).
+    pub fn banded(n: usize, half_band: usize) -> CsrMatrix {
+        let mut dense = vec![0.0; n * n];
+        let mut seed = 12345u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+        };
+        for i in 0..n {
+            let lo = i.saturating_sub(half_band);
+            let hi = (i + half_band).min(n - 1);
+            let mut sum = 0.0;
+            for j in lo..=hi {
+                if j != i {
+                    let v = next();
+                    dense[i * n + j] = v;
+                    sum += v.abs();
+                }
+            }
+            dense[i * n + i] = sum + 1.0;
+        }
+        CsrMatrix::from_dense(n, &dense)
+    }
+
+    pub fn max_residual(a: &CsrMatrix, x: &[f64], b: &[f64]) -> f64 {
+        a.mul_vec(x)
+            .iter()
+            .zip(b)
+            .map(|(ax, bi)| (ax - bi).abs())
+            .fold(0.0, f64::max)
+    }
+}

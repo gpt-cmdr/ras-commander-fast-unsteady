@@ -1,0 +1,33 @@
+[package]
+name = "ras-commander-fast-unsteady-fv1d"
+description = "1D finite-volume unsteady engine for the RAS Commander fast-unsteady solver (experimental)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_fv1d"
+
+[features]
+default = ["faer"]
+faer = ["fast-unsteady-linalg/faer"]
+mkl = ["fast-unsteady-linalg/mkl"]
+mkl-link = ["mkl", "fast-unsteady-linalg/mkl-link"]
+
+[dependencies]
+fast-unsteady-bundle.workspace = true
+fast-unsteady-fd1d.workspace = true
+fast-unsteady-linalg.workspace = true
+fast-unsteady-results.workspace = true
+
+[dev-dependencies]
+fast-unsteady-h5.workspace = true
+serde.workspace = true
+serde_json.workspace = true

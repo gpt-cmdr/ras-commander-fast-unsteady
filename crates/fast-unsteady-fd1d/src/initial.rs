@@ -1,0 +1,594 @@
+//! Initial conditions.
+//!
+//! `Event Conditions/Unsteady/Initial Conditions@Startup Mode = Computed` means the native solver
+//! computes a steady backwater profile from the initial flows before the warm-up.
+//! - The **initial flows** come from the boundary sidecar block `Initial Conditions Flow
+//!   Information` (`count`, then `flow node` pairs; a flow applies from its node down to the
+//!   next listed node). On JH p04 and 3R p02 they equal the native `Starting Differences Q` row 0
+//!   exactly.
+//! - The **initial stages** are computed by the steady standard step on the exact geometry of
+//!   the execution sidecar ([`crate::steady::ic`]); on JH p04 and 3R p02 they equal native
+//!   `Starting Differences WSE` row 0 bit for bit.
+//! - For comparison, the stages can still be taken from a native results HDF of the same plan
+//!   (`--ic-oracle`, labelled `ic_source = native_oracle`).
+
+use crate::Refusal;
+use crate::structure_input::SectionIndex;
+use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::hdf::H5;
+use serde::Serialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IcSource {
+    /// Stages from a native results HDF of the same plan (test oracle).
+    NativeOracle,
+    /// Steady standard-step profile computed from the bundle ([`crate::steady::ic`]).
+    Computed,
+    /// Section stages and flows from the plan's native restart file.
+    RestartFile,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InitialState {
+    pub z: Vec<f32>,
+    pub q: Vec<f32>,
+    pub source: IcSource,
+    /// Whether the sidecar flows equal the oracle's flows bit for bit (`None` without oracle).
+    pub flows_match_oracle: Option<bool>,
+}
+
+const UNSET_FLOW: f32 = 3.1e38;
+
+const SD: &str = "Results/Unsteady/Output/Output Blocks/Base Output/Summary Output/Cross Sections";
+
+/// Initial flows from the `.b##` sidecar.
+pub fn sidecar_flows(
+    b_path: &Path,
+    reaches: &[(usize, usize)],
+    nodes: usize,
+) -> Result<Vec<f32>, Refusal> {
+    sidecar_flows_indexed(b_path, reaches, nodes, None)
+}
+
+fn sidecar_flows_indexed(
+    b_path: &Path,
+    reaches: &[(usize, usize)],
+    nodes: usize,
+    sections: Option<&SectionIndex>,
+) -> Result<Vec<f32>, Refusal> {
+    let text = read_sidecar(b_path)?;
+    flows_from_text(&text, reaches, nodes, sections)
+}
+
+fn read_sidecar(b_path: &Path) -> Result<String, Refusal> {
+    std::fs::read_to_string(b_path)
+        .map_err(|e| Refusal::invalid(format!("{}: {e}", b_path.display())))
+}
+
+fn flows_from_text(
+    text: &str,
+    reaches: &[(usize, usize)],
+    nodes: usize,
+    sections: Option<&SectionIndex>,
+) -> Result<Vec<f32>, Refusal> {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let at = lines
+        .iter()
+        .position(|l| l.trim() == "Initial Conditions Flow Information")
+        .ok_or_else(|| {
+            Refusal::invalid("boundary sidecar: no Initial Conditions Flow Information")
+        })?;
+    let count: usize = lines
+        .get(at + 1)
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| Refusal::invalid("boundary sidecar: bad initial-flow count"))?;
+    let mut nums = Vec::new();
+    let mut k = at + 2;
+    while nums.len() < 2 * count {
+        let l = lines
+            .get(k)
+            .ok_or_else(|| Refusal::invalid("boundary sidecar: initial flows truncated"))?;
+        for t in l.split_whitespace() {
+            nums.push(t);
+        }
+        k += 1;
+    }
+    let mut start: Vec<(usize, f32)> = Vec::with_capacity(count);
+    for p in nums.chunks(2).take(count) {
+        let q: f32 = p[0]
+            .parse()
+            .map_err(|_| Refusal::invalid(format!("initial flow {:?}", p[0])))?;
+        let n: usize = p[1]
+            .parse()
+            .map_err(|_| Refusal::invalid(format!("initial flow node {:?}", p[1])))?;
+        let section = match sections {
+            Some(sections) => sections.section(n, "initial flow")?,
+            None if (1..=nodes).contains(&n) => n - 1,
+            None => {
+                return Err(Refusal::invalid(format!(
+                    "initial flow node {n} out of range"
+                )));
+            }
+        };
+        start.push((section, q));
+    }
+    let mut q = vec![f32::NAN; nodes];
+    for &(first, last) in reaches {
+        let mut cur = f32::NAN;
+        for (i, qi) in q.iter_mut().enumerate().take(last + 1).skip(first) {
+            if let Some(&(_, v)) = start.iter().find(|(n, _)| *n == i) {
+                cur = v;
+            }
+            *qi = cur;
+        }
+    }
+    if let Some(i) = q.iter().position(|v| v.is_nan()) {
+        return Err(Refusal::invalid(format!(
+            "no initial flow covers node {}",
+            i + 1
+        )));
+    }
+    Ok(q)
+}
+
+fn startup_computed(b: &Bundle) -> Result<(), Refusal> {
+    let mode =
+        b.h5.attrs("Event Conditions/Unsteady/Initial Conditions")
+            .map_err(Refusal::invalid)?
+            .get("Startup Mode")
+            .and_then(|v| v.as_text().map(str::to_owned))
+            .unwrap_or_default();
+    if mode != "Computed" {
+        return Err(Refusal::unsupported(
+            "ic.startup_mode",
+            format!("Initial Conditions Startup Mode = {mode:?}"),
+            "P1",
+        ));
+    }
+    Ok(())
+}
+
+impl InitialState {
+    /// Checks the startup mode and builds the initial state from a native oracle file.
+    pub fn from_oracle(
+        b: &Bundle,
+        oracle: &Path,
+        reaches: &[(usize, usize)],
+        nodes: usize,
+    ) -> Result<Self, Refusal> {
+        Self::from_oracle_with_flow(b, oracle, reaches, nodes, false)
+    }
+
+    pub(crate) fn from_oracle_with_flow(
+        b: &Bundle,
+        oracle: &Path,
+        reaches: &[(usize, usize)],
+        nodes: usize,
+        use_oracle_flow: bool,
+    ) -> Result<Self, Refusal> {
+        startup_computed(b)?;
+        let q_side = sidecar_flows_indexed(
+            &b.summary.boundary_sidecar.path,
+            reaches,
+            nodes,
+            Some(&SectionIndex::read(b)?),
+        )?;
+        let h = H5::open(oracle).map_err(Refusal::invalid)?;
+        let read_row0 = |name: &str| -> Result<Vec<f32>, Refusal> {
+            let (shape, v) = h
+                .f32_array(&format!("{SD}/{name}"))
+                .map_err(Refusal::invalid)?;
+            if shape != [3, nodes as u64] {
+                return Err(Refusal::invalid(format!(
+                    "oracle {name}: shape {shape:?}, expected [3, {nodes}]"
+                )));
+            }
+            Ok(v[..nodes].to_vec())
+        };
+        let z = read_row0("Starting Differences WSE")?;
+        let q_oracle = read_row0("Starting Differences Q")?;
+        let flows_match_oracle = q_oracle
+            .iter()
+            .zip(&q_side)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        Ok(Self {
+            z,
+            q: if use_oracle_flow { q_oracle } else { q_side },
+            source: IcSource::NativeOracle,
+            flows_match_oracle: Some(flows_match_oracle),
+        })
+    }
+
+    /// Checks the startup mode and computes the steady initial profile from the bundle.
+    pub fn computed(
+        b: &Bundle,
+        steady: &crate::steady::SteadyModel,
+        net: &crate::network::Network,
+    ) -> Result<(Self, crate::steady::ic::IcProfile), Refusal> {
+        Self::computed_structures(b, steady, net, &Default::default(), &[], None, None)
+            .map(|(ic, profile, _)| (ic, profile))
+    }
+
+    pub(crate) fn computed_structures(
+        b: &Bundle,
+        steady: &crate::steady::SteadyModel,
+        net: &crate::network::Network,
+        bridges: &std::collections::BTreeMap<usize, crate::structure_bridge::Bridge>,
+        inline: &[crate::structure_path::InlineOverflow],
+        weir: Option<&crate::lateral_weir::LateralWeir>,
+        pool_stage: Option<f32>,
+    ) -> Result<(Self, crate::steady::ic::IcProfile, f32), Refusal> {
+        Self::computed_structures_with_pools(b, steady, net, bridges, inline, weir, pool_stage, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn computed_structures_with_pools(
+        b: &Bundle,
+        steady: &crate::steady::SteadyModel,
+        net: &crate::network::Network,
+        bridges: &std::collections::BTreeMap<usize, crate::structure_bridge::Bridge>,
+        inline: &[crate::structure_path::InlineOverflow],
+        weir: Option<&crate::lateral_weir::LateralWeir>,
+        pool_stage: Option<f32>,
+        pools: &[crate::storage::Pool],
+    ) -> Result<(Self, crate::steady::ic::IcProfile, f32), Refusal> {
+        startup_computed(b)?;
+        let reaches: Vec<(usize, usize)> = net.reaches.iter().map(|r| (r.first, r.last)).collect();
+        let text = read_sidecar(&b.summary.boundary_sidecar.path)?;
+        let sections = SectionIndex::read(b)?;
+        let mut q = flows_from_text(&text, &reaches, net.nodes, Some(&sections))?;
+        let seed_single_reach = reaches.len() == 1 && q.iter().all(|&flow| flow == UNSET_FLOW);
+        if text.lines().any(|line| line.trim() == "Set WS Elevations")
+            && !inline
+                .iter()
+                .any(|structure| structure.rule_initial_stage.is_some())
+        {
+            return Err(Refusal::unsupported(
+                "ic.prescribed_internal_stage",
+                "prescribed internal stage outside an implemented structure",
+                "P2",
+            ));
+        }
+        if q.contains(&UNSET_FLOW) {
+            let bounds = crate::boundary::Boundaries::read(b, net.nodes)?;
+            for &(first, last) in &reaches {
+                let missing = q[first..=last]
+                    .iter()
+                    .take_while(|&&value| value == UNSET_FLOW)
+                    .count();
+                if missing == 0 {
+                    continue;
+                }
+                let hydrograph = bounds
+                    .flow
+                    .iter()
+                    .find(|h| h.node == first)
+                    .ok_or_else(|| {
+                        Refusal::invalid(format!(
+                            "unset flow at node {} has no upstream flow hydrograph",
+                            first + 1
+                        ))
+                    })?;
+                q[first..first + missing].fill(hydrograph.at_hours(0.0));
+            }
+            if q.contains(&UNSET_FLOW) {
+                return Err(Refusal::unsupported(
+                    "ic.unset_interior_flow",
+                    "unset initial flow at an interior section",
+                    "P2",
+                ));
+            }
+        }
+        if seed_single_reach {
+            crate::lateral_inflow::add_initial_point_flows(b, &sections, &mut q)?;
+        }
+        let (bounds, ratings) =
+            crate::steady::ic::read_network_boundaries_with_pools(&text, net, pools)?;
+        let mixed = crate::lpi::Lpi::from_text(&text)?.is_some();
+        let (prof, spill) = if let Some(weir) = weir.filter(|w| {
+            let (_, receiver) = w.steady_reach_nodes();
+            let reach_count = 1 + usize::from(receiver.is_some());
+            bridges.is_empty()
+                && inline.is_empty()
+                && w.supports_active_start(pool_stage)
+                && net.reaches.len() == reach_count
+                && net.reaches.iter().all(|reach| {
+                    reach.upstream == crate::network::EndKind::External
+                        && reach.downstream == crate::network::EndKind::External
+                })
+        }) {
+            compute_lateral_profile(
+                steady, net, &mut q, &bounds, &ratings, mixed, weir, pool_stage,
+            )?
+        } else {
+            let profile = crate::steady::ic::compute_with_regime(
+                &steady.ctx,
+                &steady.geom,
+                &steady.xs,
+                net,
+                &q,
+                &bounds,
+                &ratings,
+                mixed,
+                steady.lateral && bridges.is_empty() && inline.is_empty(),
+                bridges,
+                inline,
+            )?;
+            if weir.is_some_and(|weir| !weir.is_dry(&profile.z)) {
+                return Err(Refusal::unsupported(
+                    "structure.lateral_wet_start",
+                    "steady exchange is outside the qualified lateral-weir configuration",
+                    "P2",
+                ));
+            }
+            (profile, 0.0)
+        };
+        Ok((
+            Self {
+                z: prof.z.clone(),
+                q,
+                source: IcSource::Computed,
+                flows_match_oracle: None,
+            },
+            prof,
+            spill,
+        ))
+    }
+}
+
+/// Steady-start entry points for the finite-volume engine. They compute the same native
+/// startup profile without reading the finite-difference unsteady solver settings.
+impl InitialState {
+    fn startup_model(
+        b: &Bundle,
+        crossings: bool,
+        lateral: bool,
+    ) -> Result<(crate::steady::SteadyModel, crate::network::Network), Refusal> {
+        let net = crate::network::Network::from_hdf(&b.h5, b.summary.cross_sections as usize)?;
+        let (gravity, friction) = crate::params::steady_settings(&b.summary.plan_parameters)?;
+        let stations: Vec<_> = b
+            .cross_sections()
+            .map_err(|e| Refusal::invalid(e.to_string()))?
+            .into_iter()
+            .map(|[_, _, station, _]| station)
+            .collect();
+        let steady = crate::steady::SteadyModel::build_for_startup(
+            &b.summary.execution_sidecar.path,
+            &net,
+            &stations,
+            gravity,
+            friction,
+            crossings,
+            lateral,
+        )?;
+        Ok((steady, net))
+    }
+
+    /// Computes the steady cross-section profile without reading unsteady solver settings.
+    /// The finite-volume engine uses this profile as input to its cell and face initialization.
+    pub fn computed_from_bundle(b: &Bundle) -> Result<Self, Refusal> {
+        let (steady, net) = Self::startup_model(b, false, false)?;
+        Ok(Self::computed(b, &steady, &net)?.0)
+    }
+
+    /// Computes the initial stages from the preprocessed bridge and culvert ratings.
+    pub fn computed_with_crossings(b: &Bundle) -> Result<Self, Refusal> {
+        let (steady, net) = Self::startup_model(b, true, false)?;
+        let bridges = crate::structure_bridge::Bridge::read(b, &net)?;
+        Ok(Self::computed_structures(b, &steady, &net, &bridges, &[], None, None)?.0)
+    }
+
+    /// Computes the steady profile for a single reach exchanging flow with a level pool.
+    /// The closure returns transfers starting at the supplied cross section in river order.
+    pub fn computed_with_lateral_pool(
+        b: &Bundle,
+        first_segment_face: usize,
+        exchange: impl Fn(&crate::steady::XGeometry, &[f32], &[f32]) -> Result<Vec<f32>, Refusal>,
+    ) -> Result<(Self, f32), Refusal> {
+        use crate::network::EndKind;
+        use crate::steady::{SteadyState, ic};
+
+        startup_computed(b)?;
+        let (steady, net) = Self::startup_model(b, false, true)?;
+        let [reach] = net.reaches.as_slice() else {
+            return Err(Refusal::invalid("steady lateral pool requires one reach"));
+        };
+        if reach.upstream != EndKind::External
+            || reach.downstream != EndKind::External
+            || !(reach.first..reach.last).contains(&first_segment_face)
+        {
+            return Err(Refusal::invalid("invalid steady lateral pool connection"));
+        }
+        let text = read_sidecar(&b.summary.boundary_sidecar.path)?;
+        let sections = SectionIndex::read(b)?;
+        let base = flows_from_text(
+            &text,
+            &[(reach.first, reach.last)],
+            net.nodes,
+            Some(&sections),
+        )?;
+        let (bounds, ratings) = ic::read_network_boundaries(&text, &net)?;
+        let mixed = mixed_flow_startup(&text)?;
+        let mut q = base.clone();
+        let mut state = SteadyState::default();
+        let mut boundary_critical = vec![None; net.nodes];
+        let mut applied = 0.0;
+        for trial in 0..3 {
+            let profile = ic::compute_pass(
+                &steady.ctx,
+                &steady.geom,
+                &steady.xs,
+                &net,
+                &q,
+                &bounds,
+                &ratings,
+                mixed,
+                state,
+                &mut boundary_critical,
+                &Default::default(),
+                &[],
+            )?;
+            let transfers = exchange(&steady.geom, &profile.z, &q)?;
+            if transfers.is_empty()
+                || transfers.len() > reach.last - first_segment_face
+                || transfers.iter().any(|flow| !flow.is_finite())
+            {
+                return Err(Refusal::invalid("invalid steady lateral pool transfers"));
+            }
+            let raw: f32 = transfers.iter().sum();
+            if raw > 0.0 && raw >= 0.01 * base[reach.first] {
+                break;
+            }
+            if trial > 0 && (raw - applied).abs() <= 0.5 * raw.abs() {
+                return Ok((
+                    Self {
+                        z: profile.z,
+                        q,
+                        source: IcSource::Computed,
+                        flows_match_oracle: None,
+                    },
+                    applied,
+                ));
+            }
+            if trial == 0 && raw == 0.0 {
+                boundary_critical.fill(None);
+            }
+            let next = if trial == 0 {
+                0.3 * raw
+            } else {
+                (applied + raw) * 0.5
+            };
+            applied = 0.0;
+            q.copy_from_slice(&base);
+            if raw != 0.0 {
+                let fraction = next / raw;
+                for (offset, flow) in transfers.into_iter().enumerate() {
+                    let transfer = flow * fraction;
+                    applied += transfer;
+                    for discharge in &mut q[first_segment_face + offset + 1..=reach.last] {
+                        *discharge -= transfer;
+                    }
+                }
+            }
+            state = profile.state;
+        }
+        Err(Refusal::unsupported(
+            "ic.lateral_convergence",
+            "steady lateral pool exchange exceeded the qualified small-flow iteration",
+            "P3",
+        ))
+    }
+}
+
+fn mixed_flow_startup(text: &str) -> Result<bool, Refusal> {
+    let mut lines = text.lines();
+    let card = "Mixed Flow - Acceleration term reduction based on Froude number";
+    if lines.by_ref().all(|line| line.trim() != card) {
+        return Ok(false);
+    }
+    match lines.next().and_then(|line| line.split_whitespace().next()) {
+        Some("T") => Ok(true),
+        Some("F") => Ok(false),
+        _ => Err(Refusal::invalid("malformed mixed-flow sidecar record")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_lateral_profile(
+    steady: &crate::steady::SteadyModel,
+    net: &crate::network::Network,
+    q: &mut [f32],
+    bounds: &[crate::steady::ic::IcBoundary],
+    ratings: &[crate::steady::ic::IcRating],
+    mixed: bool,
+    weir: &crate::lateral_weir::LateralWeir,
+    pool_stage: Option<f32>,
+) -> Result<(crate::steady::ic::IcProfile, f32), Refusal> {
+    let (source, receiving) = weir.steady_reach_nodes();
+    let source_reach = net
+        .reaches
+        .iter()
+        .find(|r| (r.first..=r.last).contains(&source))
+        .ok_or_else(|| Refusal::invalid("steady lateral source is outside the network"))?;
+    let end = source_reach.last + 1;
+    let receiving = receiving
+        .map(|node| {
+            net.reaches
+                .iter()
+                .find(|r| (r.first..r.last).contains(&node))
+                .map(|r| node + 1..=r.last)
+                .ok_or_else(|| Refusal::invalid("steady lateral receiver is outside the network"))
+        })
+        .transpose()?;
+    let base = q.to_vec();
+    let mut state = crate::steady::SteadyState::default();
+    // The two-reach profile carries the critical-depth seed in traversal order.
+    let mut boundary_critical = if receiving.is_some() {
+        Vec::new()
+    } else {
+        vec![None; net.nodes]
+    };
+    let mut applied = 0.0;
+    for trial in 0..3 {
+        let profile = crate::steady::ic::compute_pass(
+            &steady.ctx,
+            &steady.geom,
+            &steady.xs,
+            net,
+            q,
+            bounds,
+            ratings,
+            mixed,
+            state,
+            &mut boundary_critical,
+            &Default::default(),
+            &[],
+        )?;
+        let spill = weir.steady_flows(steady, q, &profile.z, pool_stage);
+        let raw: f32 = spill.iter().map(|&(_, flow)| flow).sum();
+        if raw > 0.0 && raw >= 0.01 * base[source_reach.first] {
+            break;
+        }
+        // the native routine uses half the raw spill as its tolerance in the small-exchange
+        // regime. the native routine keeps the profile using the last applied exchange.
+        if trial > 0 && (raw - applied).abs() <= 0.5 * raw.abs() {
+            return Ok((profile, applied));
+        }
+        if trial == 0 && raw == 0.0 {
+            boundary_critical.fill(None);
+        }
+        let next = if trial == 0 {
+            0.3 * raw
+        } else {
+            (applied + raw) * 0.5
+        };
+        applied = 0.0;
+        q.copy_from_slice(&base);
+        if raw != 0.0 {
+            let fraction = next / raw;
+            for (i, flow) in spill {
+                let spill = flow * fraction;
+                applied += spill;
+                // the native routine applies each transfer along the remaining cross sections.
+                for discharge in &mut q[i + 1..end] {
+                    *discharge -= spill;
+                }
+            }
+        }
+        if let Some(receiver) = receiving.clone() {
+            // The first receiving cross section still carries the upstream flow.
+            for discharge in &mut q[receiver] {
+                *discharge += applied;
+            }
+        }
+        state = profile.state;
+    }
+    Err(Refusal::unsupported(
+        "ic.lateral_convergence",
+        "active lateral weir exceeds the qualified steady startup range",
+        "P2",
+    ))
+}

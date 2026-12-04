@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fast-unsteady-h5",
+    "crates/fast-unsteady-bundle",
+    "crates/fast-unsteady-results",
+    "crates/fast-unsteady-linalg",
+    "crates/fast-unsteady-2d",
+    "crates/fast-unsteady-fd1d",
+    "crates/fast-unsteady-fv1d",
+    "crates/fast-unsteady-cli",
+]
+
+[workspace.package]
+version = "0.1.1-exp"
+edition = "2024"
+rust-version = "1.88"
+authors = ["William M. Katzenmeyer"]
+license = "MIT"
+homepage = "https://rascommander.info/"
+readme = "README.md"
+keywords = ["hydraulics", "unsteady-flow", "flood", "ras-commander"]
+categories = ["science", "command-line-utilities"]
+repository = "https://github.com/gpt-cmdr/ras-commander-fast-unsteady"
+
+[workspace.dependencies]
+# The pure-Rust HDF5 reader. Pinned to the same version as ras-commander-fast-hdf
+# 0.5.x so that one copy is built when both are in a dependency graph.
+hdf5-reader = { version = "=0.12.1", default-features = false }
+# DEFLATE for the HDF writer and, through feature unification, the reader's inflate:
+# zlib-rs (pure Rust, selected over miniz_oxide when both are enabled), no C zlib.
+flate2 = { version = "1", default-features = false, features = ["rust_backend", "zlib-rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+fast-unsteady-h5 = { package = "ras-commander-fast-unsteady-h5", version = "=0.1.1-exp", path = "crates/fast-unsteady-h5" }
+fast-unsteady-bundle = { package = "ras-commander-fast-unsteady-bundle", version = "=0.1.1-exp", path = "crates/fast-unsteady-bundle" }
+fast-unsteady-results = { package = "ras-commander-fast-unsteady-results", version = "=0.1.1-exp", path = "crates/fast-unsteady-results" }
+fast-unsteady-linalg = { package = "ras-commander-fast-unsteady-linalg", version = "=0.1.1-exp", path = "crates/fast-unsteady-linalg" }
+fast-unsteady-fd1d = { package = "ras-commander-fast-unsteady-fd1d", version = "=0.1.1-exp", path = "crates/fast-unsteady-fd1d" }
+fast-unsteady-fv1d = { package = "ras-commander-fast-unsteady-fv1d", version = "=0.1.1-exp", path = "crates/fast-unsteady-fv1d", default-features = false }
+
+[profile.release]
+overflow-checks = true
+
+# Release code with full debug info, for sampling profilers (samply on the reference host).
+[profile.profiling]
+inherits = "release"
+debug = true

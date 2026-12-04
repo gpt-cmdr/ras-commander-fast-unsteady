@@ -1,0 +1,595 @@
+//! Stage-referenced circular culverts between a reach and a level pool.
+
+mod profile;
+
+use crate::{Refusal, lateral_gate::Transfer, libm::powf, structure_path::interpolate};
+use fast_unsteady_bundle::Bundle;
+use profile::Grade;
+
+const GEOMETRY: &str = "Geometry/Structures/Attributes";
+const GROUPS: &str = "Geometry/Structures/Culvert Groups/Attributes";
+const BARRELS: &str = "Geometry/Structures/Culvert Groups/Barrels/Attributes";
+
+const CIRCLE_PI: f32 = f32::from_bits(0x4049_0fdc);
+const HEAD_TOLERANCE: f32 = 0.02;
+
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    Circular,
+    CircularCmp,
+    Rectangular { width: f32 },
+}
+
+#[derive(Debug, Clone)]
+struct Barrel {
+    shape: Shape,
+    invert: f32,
+    outlet_invert: f32,
+    diameter: f32,
+    length: f32,
+    roughness: f32,
+    entrance_loss: f32,
+    exit_loss: f32,
+    area: f32,
+    friction_coefficient: f32,
+    gravity: f32,
+    double_gravity: f32,
+    bed_slope: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Trial {
+    flow: f32,
+    grade: f32,
+}
+
+struct Bracket {
+    lower: Trial,
+    upper: Trial,
+}
+
+impl Bracket {
+    fn new() -> Self {
+        Self {
+            lower: Trial {
+                flow: 0.0,
+                grade: -3.4e38,
+            },
+            upper: Trial {
+                flow: 3.4e38,
+                grade: 3.4e38,
+            },
+        }
+    }
+
+    fn include(&mut self, flow: f32, grade: f32, target: f32) -> bool {
+        let below = grade < target;
+        if below {
+            if flow > self.lower.flow {
+                self.lower = Trial { flow, grade };
+            }
+        } else if flow < self.upper.flow {
+            self.upper = Trial { flow, grade };
+        }
+        below
+    }
+}
+
+struct Flow {
+    total: f32,
+    slopes: [f32; 2],
+    area: [f32; 2],
+}
+
+impl Flow {
+    fn new(total: f32, slope: Option<f32>, grade: Grade, outlet_control: Grade) -> Self {
+        let slopes = slope.map_or([0.0; 2], |slope| {
+            let tail_slope = if outlet_control.inlet_control {
+                0.0
+            } else if outlet_control.full {
+                -slope
+            } else {
+                -0.1 * slope
+            };
+            [slope, tail_slope]
+        });
+        Self {
+            total,
+            slopes,
+            area: grade.area,
+        }
+    }
+}
+
+impl Barrel {
+    fn new(
+        inverts: [f32; 2],
+        diameter: f32,
+        length: f32,
+        roughness: f32,
+        entrance_loss: f32,
+        shape: Shape,
+        gravity: f32,
+    ) -> Self {
+        let radius = diameter * 0.5;
+        let (area, hydraulic_radius) = match shape {
+            Shape::Circular | Shape::CircularCmp => (radius * radius * CIRCLE_PI, diameter * 0.25),
+            Shape::Rectangular { width } => {
+                let area = width * diameter;
+                (area, area / (width + diameter + diameter + width))
+            }
+        };
+        let friction_factor = (29.167_257 * length) / powf(hydraulic_radius, 4.0 / 3.0);
+        let [invert, outlet_invert] = inverts;
+        let fall = invert - outlet_invert;
+        Self {
+            shape,
+            invert,
+            outlet_invert,
+            diameter,
+            length,
+            roughness,
+            entrance_loss,
+            exit_loss: 1.0,
+            area,
+            friction_coefficient: (roughness * roughness) * friction_factor,
+            gravity,
+            double_gravity: gravity + gravity,
+            bed_slope: fall / (length * length - fall * fall).sqrt(),
+        }
+    }
+
+    fn discharge(&self, headwater: f32, tailwater: f32, barrels: f32) -> Flow {
+        self.discharge_with_tolerance(headwater, tailwater, barrels, HEAD_TOLERANCE)
+    }
+
+    fn discharge_with_tolerance(
+        &self,
+        headwater: f32,
+        tailwater: f32,
+        barrels: f32,
+        tolerance: f32,
+    ) -> Flow {
+        let [seed, upper_seed] = self.seed_flows(headwater, tailwater, barrels);
+        let grade = |flow| self.required_grade(flow / barrels, tailwater);
+        let seed_grade = grade(seed);
+        if (headwater - seed_grade.stage).abs() <= tolerance {
+            let mut flow = seed * 1.1;
+            let mut next = grade(flow);
+            if next.stage - seed_grade.stage < 0.03 {
+                flow = seed * 2.0;
+                next = grade(flow);
+            }
+            let grade_delta = next.stage - seed_grade.stage;
+            let slope = (grade_delta > 0.01).then(|| (flow - seed) / grade_delta);
+            return Flow::new(seed, slope, seed_grade, next);
+        }
+        let mut bracket = Bracket::new();
+        let mut flow = seed;
+        if bracket.include(seed, seed_grade.stage, headwater) {
+            flow = upper_seed;
+            if bracket.include(flow, grade(flow).stage, headwater) {
+                for _ in 0..6 {
+                    flow += flow;
+                    if !bracket.include(flow, grade(flow).stage, headwater) {
+                        break;
+                    }
+                }
+            }
+        }
+        if 3.0 * bracket.lower.flow < bracket.upper.flow {
+            flow *= 0.6;
+            let mut factor = 2.0;
+            for _ in 0..6 {
+                bracket.include(flow, grade(flow).stage, headwater);
+                if bracket.upper.flow <= 3.5 * bracket.lower.flow {
+                    break;
+                }
+                flow /= factor;
+                factor *= 1.2;
+            }
+        }
+        // The final bracket alternates right-anchored interpolation and bisection.
+        let mut flow_grade = seed_grade;
+        for i in 0..20 {
+            let (upper, lower) = (bracket.upper, bracket.lower);
+            flow = if i % 2 == 0 {
+                interpolate(upper.grade, lower.grade, headwater, upper.flow, lower.flow)
+            } else {
+                (upper.flow + lower.flow) * 0.5
+            };
+            flow_grade = grade(flow);
+            bracket.include(flow, flow_grade.stage, headwater);
+            if (headwater - flow_grade.stage).abs() <= tolerance {
+                break;
+            }
+        }
+        let mut outlet_control = flow_grade;
+        let mut slope = None;
+        let mut final_flow = flow;
+        let grade_gap = bracket.upper.grade - bracket.lower.grade;
+        if !(0.001..=1.0).contains(&grade_gap) {
+            let mut scale = 1.1;
+            let mut shifted_flow = flow * scale;
+            let mut grade_delta = 0.0;
+            let mut evaluated_flow = shifted_flow;
+            for _ in 0..3 {
+                evaluated_flow = shifted_flow;
+                outlet_control = grade(shifted_flow);
+                grade_delta = outlet_control.stage - flow_grade.stage;
+                if (0.001..=1.0).contains(&grade_delta) {
+                    break;
+                }
+                if grade_delta > 1.0 {
+                    shifted_flow = 0.3 * shifted_flow + 0.7 * flow;
+                } else {
+                    scale *= scale;
+                    shifted_flow *= scale;
+                }
+            }
+            // The derivative probe leaves the last evaluated barrel state in place
+            // unless the root had a strictly smaller stage residual.
+            if (headwater - flow_grade.stage).abs() < (headwater - outlet_control.stage).abs() {
+                outlet_control = flow_grade;
+            } else {
+                final_flow = evaluated_flow;
+                flow_grade = outlet_control;
+            }
+            slope = Some(if grade_delta > 0.001 {
+                (shifted_flow - flow) / grade_delta
+            } else {
+                0.0
+            });
+        }
+        Flow::new(final_flow, slope, flow_grade, outlet_control)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Group {
+    pub(crate) name: String,
+    pub(crate) station: f32,
+    pub(crate) stations: Vec<f32>,
+    pub(crate) segment: usize,
+    barrels: [Barrel; 2],
+    count: f32,
+    flap: u32,
+}
+
+impl Group {
+    pub(crate) fn evaluate(
+        &self,
+        pool: f32,
+        river_stage: impl Fn(f32) -> f32,
+        mut record: impl FnMut(f32),
+    ) -> Result<(Transfer, [f32; 5]), Refusal> {
+        let mut total = Transfer::default();
+        let mut last_stage = 0.0;
+        let mut last_area = [0.0; 2];
+        for &station in &self.stations {
+            last_stage = river_stage(station);
+            let (transfer, area) = self.evaluate_barrel(last_stage, pool)?;
+            total.add(transfer);
+            record(transfer.discharge);
+            last_area = area;
+        }
+        let [v_in, v_out] = last_area.map(|area| {
+            if area > 0.0 {
+                total.discharge / area
+            } else {
+                0.0
+            }
+        });
+        Ok((total, [total.discharge, last_stage, pool, v_in, v_out]))
+    }
+
+    fn evaluate_barrel(&self, river: f32, pool: f32) -> Result<(Transfer, [f32; 2]), Refusal> {
+        let reverse = pool > river;
+        let [headwater, tailwater] = if reverse {
+            [pool, river]
+        } else {
+            [river, pool]
+        };
+        let barrel = &self.barrels[usize::from(reverse)];
+        let blocked = (reverse && self.flap == 1) || (!reverse && self.flap == 2);
+        if blocked || headwater <= tailwater || headwater <= barrel.invert {
+            return Ok((Transfer::default(), [0.0; 2]));
+        }
+        let flow = barrel.discharge(headwater, tailwater, self.count);
+        let [dh, dt] = flow.slopes;
+        let discharge = flow.total / self.count;
+        if ![flow.total, dh, dt]
+            .into_iter()
+            .chain(flow.area)
+            .all(f32::is_finite)
+        {
+            return Err(Refusal::invalid(format!(
+                "non-finite lateral culvert flow for {:?}",
+                self.name
+            )));
+        }
+        let (discharge, river_slope, pool_slope) = if reverse {
+            (-discharge, 0.0 - dt, 0.0 - dh)
+        } else {
+            (discharge, dh, dt)
+        };
+        Ok((
+            Transfer {
+                discharge,
+                river_slope,
+                pool_slope,
+            },
+            flow.area,
+        ))
+    }
+}
+
+pub(crate) fn read(
+    b: &Bundle,
+    stations: &[f32],
+    gravity: f32,
+    structure_id: usize,
+) -> Result<Option<Group>, Refusal> {
+    let h = &b.h5;
+    if h.compound_number(GEOMETRY, "Culvert Groups")?[structure_id] == 0.0 {
+        return Ok(None);
+    }
+    let identifiers = h.compound_number(GROUPS, "Structure ID")?;
+    let mut matching = identifiers
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| **id == structure_id as f64);
+    let (index, _) = matching
+        .next()
+        .ok_or_else(|| Refusal::invalid("missing lateral culvert group"))?;
+    if matching.next().is_some() {
+        return Err(Refusal::unsupported(
+            "structure.lateral_culvert_groups",
+            "requires one lateral culvert group",
+            "P2",
+        ));
+    }
+    let name = h.compound_strings(GROUPS, &["Name"])?;
+    let name = name[index][0].clone();
+    let number = |attr| -> Result<f32, Refusal> {
+        h.compound_f32(GROUPS, attr)?
+            .get(index)
+            .copied()
+            .ok_or_else(|| Refusal::invalid(format!("missing lateral culvert {attr}")))
+    };
+    let code = |path, attr| -> Result<u32, Refusal> {
+        let row = if path == GROUPS { index } else { structure_id };
+        let values = h.compound_number(path, attr)?;
+        match values.get(row) {
+            Some(value) if (0.0..=u32::MAX as f64).contains(value) && value.fract() == 0.0 => {
+                Ok(*value as u32)
+            }
+            _ => Err(Refusal::invalid(format!("missing lateral culvert {attr}"))),
+        }
+    };
+    let diameter = number("Rise")?;
+    let invert = number("US Invert")?;
+    let outlet_invert = number("DS Invert")?;
+    let roughness = number("Mann Top")?;
+    let barrel_groups = h.compound_number(BARRELS, "Culvert Group ID")?;
+    let barrel_structures = h.compound_number(BARRELS, "Structure ID")?;
+    let river_stations = h.compound_f32(BARRELS, "US Station")?;
+    let pool_stations = h.compound_f32(BARRELS, "DS Station")?;
+    let count = code(GROUPS, "Barrels")? as usize;
+    let mut stations_in_group = Vec::new();
+    for (i, &group) in barrel_groups.iter().enumerate() {
+        if group == index as f64 && barrel_structures[i] == structure_id as f64 {
+            if river_stations[i] != pool_stations[i] {
+                return Err(Refusal::unsupported(
+                    "structure.lateral_culvert_station",
+                    "culvert barrel stations differ at the two ends",
+                    "P2",
+                ));
+            }
+            stations_in_group.push(river_stations[i]);
+        }
+    }
+    if stations_in_group.is_empty()
+        || stations_in_group.len() != count
+        || stations_in_group
+            .iter()
+            .any(|s| !s.is_finite() || *s < stations[0] || *s > stations[stations.len() - 1])
+    {
+        return Err(Refusal::invalid("invalid culvert-barrel station list"));
+    }
+    let station = stations_in_group.iter().sum::<f32>() / count as f32;
+    let length = number("Length")?;
+    let entrance_loss = number("Entrance Loss")?;
+    let exit_loss = number("Exit Loss")?;
+    let flap = code(GEOMETRY, "Culverts Flap Gates")?;
+    let unsupported = || {
+        Refusal::unsupported(
+            "structure.lateral_culvert_geometry",
+            "requires a straight circular barrel with a chart 1 or 2, scale 1 entrance",
+            "P2",
+        )
+    };
+    let shape = match code(GROUPS, "Chart")? {
+        1 => Shape::Circular,
+        2 => Shape::CircularCmp,
+        _ => return Err(unsupported()),
+    };
+    if name.is_empty()
+        || flap > 2
+        || code(GROUPS, "Shape")? != 1
+        || code(GROUPS, "Scale")? != 1
+        || code(GROUPS, "Use Momentum")? != 0
+        || number("Span")? != diameter
+        || number("Mann Bottom")? != roughness
+        || number("Depth for Bottom Mann")? != 0.0
+        || number("Depth Blocked")? != 0.0
+        || ![
+            invert,
+            outlet_invert,
+            station,
+            diameter,
+            roughness,
+            length,
+            entrance_loss,
+            exit_loss,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        || station < stations[0]
+        || station > stations[stations.len() - 1]
+        || diameter <= 0.0
+        || roughness <= 0.0
+        || length <= (invert - outlet_invert).abs()
+        || entrance_loss < 0.0
+        || exit_loss != 1.0
+    {
+        return Err(unsupported());
+    }
+    let segment = stations
+        .partition_point(|&s| s < station)
+        .clamp(1, stations.len() - 1)
+        - 1;
+    let barrels = [[invert, outlet_invert], [outlet_invert, invert]].map(|z| {
+        Barrel::new(
+            z,
+            diameter,
+            length,
+            roughness,
+            entrance_loss,
+            shape,
+            gravity,
+        )
+    });
+    if stations_in_group
+        .iter()
+        .any(|s| *s < stations[segment] || *s > stations[segment + 1])
+    {
+        return Err(Refusal::unsupported(
+            "structure.lateral_culvert_attachments",
+            "culvert barrel stations must lie in a single headwater segment",
+            "P2",
+        ));
+    }
+    Ok(Some(Group {
+        name,
+        station,
+        stations: stations_in_group,
+        segment,
+        barrels,
+        count: count as f32,
+        flap,
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StartupBox {
+    pub(crate) name: String,
+    barrel: Barrel,
+}
+
+impl StartupBox {
+    pub(crate) fn read(
+        h: &fast_unsteady_bundle::hdf::H5,
+        sid: usize,
+        gravity: f32,
+    ) -> Result<Self, Refusal> {
+        let ids = h.compound_number(GROUPS, "Structure ID")?;
+        let mut groups = ids.iter().enumerate().filter(|&(_, &id)| id == sid as f64);
+        let i = groups
+            .next()
+            .map(|(i, _)| i)
+            .ok_or_else(|| Refusal::invalid("missing storage connection culvert group"))?;
+        let unsupported = || {
+            Refusal::unsupported(
+                "structure.storage_culvert_geometry",
+                "requires one unblocked square-edged box or circular concrete barrel with a uniform lining",
+                "P2",
+            )
+        };
+        let number = |field: &str| -> Result<f32, Refusal> {
+            h.compound_f32(GROUPS, field)?
+                .get(i)
+                .copied()
+                .ok_or_else(|| Refusal::invalid(format!("missing culvert {field}")))
+        };
+        let code = |field: &str| -> Result<f64, Refusal> {
+            h.compound_number(GROUPS, field)?
+                .get(i)
+                .copied()
+                .ok_or_else(|| Refusal::invalid(format!("missing culvert {field}")))
+        };
+        let width = number("Span")?;
+        let rise = number("Rise")?;
+        let n = number("Mann Top")?;
+        let [up, down] = [number("US Invert")?, number("DS Invert")?];
+        let length = number("Length")?;
+        let entrance = number("Entrance Loss")?;
+        let barrels = h.compound_number(BARRELS, "Culvert Group ID")?;
+        let shape = match (code("Shape")?, code("Chart")?) {
+            (2.0, 8.0) => Shape::Rectangular { width },
+            (1.0, 1.0) if width == rise => Shape::Circular,
+            _ => return Err(unsupported()),
+        };
+        if groups.next().is_some()
+            || barrels.iter().filter(|&&g| g == i as f64).count() != 1
+            || code("Scale")? != 1.0
+            || code("Use Momentum")? != 0.0
+            || number("Mann Bottom")? != n
+            || number("Depth for Bottom Mann")? != 0.0
+            || number("Depth Blocked")? != 0.0
+            || number("Exit Loss")? != 1.0
+            || [width, rise, n, up, down, length, entrance]
+                .iter()
+                .any(|v| !v.is_finite())
+            || width <= 0.0
+            || rise <= 0.0
+            || n <= 0.0
+            || entrance < 0.0
+            || length <= (up - down).abs()
+        {
+            return Err(unsupported());
+        }
+        let names = h.compound_strings(GROUPS, &["Name"])?;
+        let name = names
+            .get(i)
+            .and_then(|r| r.first())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Refusal::invalid("missing storage culvert group name"))?
+            .clone();
+        let barrel = Barrel::new([up, down], rise, length, n, entrance, shape, gravity);
+        Ok(Self { name, barrel })
+    }
+
+    pub(crate) fn level_invert(&self) -> bool {
+        self.barrel.invert == self.barrel.outlet_invert
+    }
+
+    pub(crate) fn inverts(&self) -> [f32; 2] {
+        [self.barrel.invert, self.barrel.outlet_invert]
+    }
+
+    pub(crate) fn flow(&self, stage: [f32; 2]) -> f32 {
+        self.transfer(stage, HEAD_TOLERANCE).0
+    }
+
+    pub(crate) fn live_transfer(&self, stage: [f32; 2]) -> (f32, [f32; 2]) {
+        self.transfer(stage, 0.001)
+    }
+
+    fn transfer(&self, stage: [f32; 2], tolerance: f32) -> (f32, [f32; 2]) {
+        let reverse = stage[1] > stage[0];
+        let [headwater, tailwater] = if reverse { [stage[1], stage[0]] } else { stage };
+        if headwater <= tailwater || headwater <= self.barrel.invert {
+            return (0.0, [0.0; 2]);
+        }
+        let flow = self
+            .barrel
+            .discharge_with_tolerance(headwater, tailwater, 1.0, tolerance);
+        let [dh, dt] = flow.slopes;
+        if reverse {
+            (-flow.total, [-dt, -dh])
+        } else {
+            (flow.total, flow.slopes)
+        }
+    }
+}

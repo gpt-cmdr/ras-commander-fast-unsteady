@@ -1,0 +1,24 @@
+[package]
+name = "ras-commander-fast-unsteady-bundle"
+description = "Pre-solve bundle reader, validation and refusal framework for the RAS Commander fast-unsteady solver (experimental)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_bundle"
+
+[features]
+pardiso = []
+
+[dependencies]
+hdf5-reader.workspace = true
+fast-unsteady-h5.workspace = true
+serde.workspace = true

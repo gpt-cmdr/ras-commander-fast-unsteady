@@ -1,0 +1,414 @@
+//! End-of-run fields and spatial envelopes for a 2D flow area.
+
+use super::{PoolVolume, ResultsTree};
+use crate::{BASE_SUMMARY, UNSTEADY, VolumeAccounting};
+use fast_unsteady_h5::Attr;
+use fast_unsteady_h5::build::{
+    attr_f32, attr_i32, attr_str, attr_str_array, f32_dataset, i32_dataset,
+};
+
+/// Append the completed-run summary and native volume accounting attributes.
+pub fn add_run_summary(tree: &mut ResultsTree, cores: i32, areas: &[(&str, VolumeAccounting)]) {
+    add_coupled_run_summary(tree, cores, areas, None, 0.0);
+}
+
+pub fn add_coupled_run_summary(
+    tree: &mut ResultsTree,
+    cores: i32,
+    areas: &[(&str, VolumeAccounting)],
+    pool: Option<&PoolVolume>,
+    max_wsel_error: f32,
+) {
+    let summary = format!("{UNSTEADY}/Summary");
+    tree.groups.retain(|(path, _)| path != &summary);
+    tree.group(
+        &summary,
+        vec![
+            attr_str("Computation Time DSS", "00:00:00"),
+            attr_str("Computation Time Total", "00:00:00"),
+            attr_f32("Maximum WSEL Error", max_wsel_error),
+            attr_i32("Maximum number of cores", cores.max(1)),
+            attr_str("Run Time Window", "not recorded"),
+            attr_str("Solution", "Unsteady Finished Successfully"),
+            attr_f32("Time Solution Went Unstable", f32::NAN),
+            attr_str("Time Stamp Solution Went Unstable", "Not Applicable"),
+        ],
+    );
+    let root = format!("{summary}/Volume Accounting");
+    let units = || attr_str("Vol Accounting in", "Acre Feet");
+    let root_2d = format!("{root}/Volume Accounting 2D");
+    tree.group(&root_2d, vec![units()]);
+    let mut total = VolumeAccounting::default();
+    for (area, volume) in areas {
+        total.error += volume.error;
+        total.flux_in += volume.flux_in;
+        total.flux_out += volume.flux_out;
+        total.volume_start += volume.volume_start;
+        total.volume_end += volume.volume_end;
+        tree.group(
+            &format!("{root_2d}/{area}"),
+            vec![
+                attr_f32("Cum Inflow", volume.flux_in),
+                attr_f32("Cum Outflow", volume.flux_out),
+                attr_f32("Error", volume.error),
+                attr_f32("Error Percent", volume.error_percent),
+                attr_f32("Vol Starting", volume.volume_start),
+                attr_f32("Vol Ending", volume.volume_end),
+                units(),
+            ],
+        );
+    }
+    let available = total.volume_start + total.flux_in;
+    let mut percent = match areas {
+        [(_, volume)] => volume.error_percent,
+        _ if available > 0.0 => (total.error / available).abs() * 100.0,
+        _ => 0.0,
+    };
+    let acre_feet = |ft3: f64| (ft3 / 43_560.0) as f32;
+    if let Some(pool) = pool {
+        // Native rounds each reservoir volume to acre-feet before the system balance.
+        let storage_start = acre_feet(pool.storage_start);
+        let storage_end = acre_feet(pool.storage_end);
+        let start = f64::from(storage_start) * 43_560.0 + pool.mesh_start;
+        let end = f64::from(storage_end) * 43_560.0 + pool.mesh_end;
+        let inflow = pool.external_inflow + pool.boundary_inflow;
+        let net_flux = inflow - pool.boundary_outflow;
+        let error = (end - start) - net_flux;
+        total.error = acre_feet(error);
+        total.flux_in = acre_feet(inflow);
+        total.flux_out = acre_feet(pool.boundary_outflow);
+        // Open native rule: DW BaldEagle p19 matches the sum of the rounded storage and
+        // mesh parts; SWE-ELM p19 matches one rounding of the unrounded system volume
+        // and differs by one float32 step in the ending volume with the DW form.
+        if pool.sum_rounded_parts {
+            total.volume_start = storage_start + acre_feet(pool.mesh_start);
+            total.volume_end = storage_end + acre_feet(pool.mesh_end);
+        } else {
+            total.volume_start = acre_feet(pool.storage_start + pool.mesh_start);
+            total.volume_end = acre_feet(pool.storage_end + pool.mesh_end);
+        }
+        let available = pool.mesh_start + inflow;
+        percent = if available > 0.0 {
+            (100.0 * (error / available).abs()) as f32
+        } else {
+            0.0
+        };
+    }
+    tree.group(
+        &root,
+        vec![
+            attr_f32("Error", total.error),
+            attr_f32("Error Percent", percent),
+            attr_f32("Total Boundary Flux of Water In", total.flux_in),
+            attr_f32("Total Boundary Flux of Water Out", total.flux_out),
+            attr_f32("Volume Starting", total.volume_start),
+            attr_f32("Volume Ending", total.volume_end),
+            units(),
+        ],
+    );
+    let mut one_d = vec![
+        units(),
+        attr_f32("Diversions", -0.0),
+        attr_f32("Groundwater", -0.0),
+    ];
+    one_d.extend(
+        [
+            "Flow DS Out",
+            "Flow US In",
+            "Hydro Lat",
+            "Hydro SA",
+            "Precip Excess (acre feet)",
+            "Reach Final 1D",
+            "Reach Start 1D",
+            "SA Final",
+            "SA Starting",
+        ]
+        .into_iter()
+        .map(|name| {
+            let value = match (pool, name) {
+                (Some(p), "Hydro SA") => p.external_inflow,
+                (Some(p), "SA Final") => p.storage_end,
+                (Some(p), "SA Starting") => p.storage_start,
+                _ => 0.0,
+            };
+            attr_f32(name, acre_feet(value))
+        }),
+    );
+    tree.group(&format!("{root}/Volume Accounting 1D"), one_d);
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Extremum {
+    pub value: f64,
+    pub days: f32,
+}
+
+#[derive(Debug)]
+pub struct AreaSummary {
+    pub maximum_stage: Vec<Extremum>,
+    pub minimum_stage: Vec<Extremum>,
+    pub maximum_velocity: Vec<Extremum>,
+    pub minimum_velocity: Vec<Extremum>,
+    pub maximum_error: Vec<Extremum>,
+    pub last_iteration: Vec<i32>,
+    pub cumulative_iteration: Vec<i32>,
+    pub starting_stage: [Vec<f32>; 2],
+    pub starting_velocity: [Vec<f32>; 2],
+}
+
+impl AreaSummary {
+    pub fn new(cells: usize, faces: usize) -> Self {
+        Self {
+            maximum_stage: vec![Extremum::default(); cells],
+            minimum_stage: vec![Extremum::default(); cells],
+            maximum_velocity: vec![Extremum::default(); faces],
+            minimum_velocity: vec![Extremum::default(); faces],
+            maximum_error: vec![Extremum::default(); cells],
+            last_iteration: vec![0; cells],
+            cumulative_iteration: vec![0; cells],
+            starting_stage: [Vec::new(), Vec::new()],
+            starting_velocity: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
+pub fn add_area_summary(
+    tree: &mut ResultsTree,
+    area: &str,
+    summary: &AreaSummary,
+) -> Result<(), String> {
+    let root = format!("{BASE_SUMMARY}/2D Flow Areas/{area}");
+    let cells = summary.maximum_stage.len();
+    let faces = summary.maximum_velocity.len();
+    if summary.minimum_stage.len() != cells
+        || summary.maximum_error.len() != cells
+        || summary.last_iteration.len() != cells
+        || summary.cumulative_iteration.len() != cells
+        || summary.minimum_velocity.len() != faces
+        || summary.starting_stage.iter().any(|row| row.len() != cells)
+        || summary
+            .starting_velocity
+            .iter()
+            .any(|row| row.len() != faces)
+    {
+        return Err(format!("{root}: inconsistent 2D summary widths"));
+    }
+
+    for (name, extremes, mut attrs) in [
+        (
+            "Maximum Water Surface",
+            &summary.maximum_stage,
+            water_surface_attrs(),
+        ),
+        (
+            "Minimum Water Surface",
+            &summary.minimum_stage,
+            water_surface_attrs(),
+        ),
+        (
+            "Maximum Face Velocity",
+            &summary.maximum_velocity,
+            velocity_attrs("Face Velocity Maximum", "Velocity"),
+        ),
+        (
+            "Minimum Face Velocity",
+            &summary.minimum_velocity,
+            velocity_attrs("Face Velocity Minimum", "velocity"),
+        ),
+        (
+            "Cell Maximum Water Surface Error",
+            &summary.maximum_error,
+            error_attrs(),
+        ),
+    ] {
+        let values: Vec<_> = extremes
+            .iter()
+            .map(|v| v.value as f32)
+            .chain(extremes.iter().map(|v| v.days))
+            .collect();
+        let value_max = extremes
+            .iter()
+            .map(|v| v.value as f32)
+            .reduce(f32::max)
+            .unwrap_or(0.0);
+        let value_min = extremes
+            .iter()
+            .map(|v| v.value as f32)
+            .filter(|&v| !name.contains("Water Surface") || v != 0.0)
+            .reduce(f32::min)
+            .unwrap_or(0.0);
+        let time_max = extremes
+            .iter()
+            .map(|v| v.days)
+            .reduce(f32::max)
+            .unwrap_or(0.0);
+        attrs.push(attr_f32("Max Time", time_max));
+        if matches!(name, "Maximum Water Surface" | "Minimum Water Surface") {
+            attrs.push(attr_f32("Max Value", value_max));
+        } else {
+            attrs.push(attr_f32("Maximum Value of Data Set", value_max));
+            attrs.push(attr_f32(
+                "Minimum Value of Data Set",
+                if name == "Cell Maximum Water Surface Error" {
+                    0.0
+                } else {
+                    value_min
+                },
+            ));
+        }
+        if name != "Cell Maximum Water Surface Error" {
+            // Water surface envelopes skip the ghost cells (value 0) in both Min Value and
+            // Min Time. A never-wet cell keeps its time-0 starting stage, so BaldEagle p18,
+            // whose dry cells start the envelope at time 0, reports Min Time 0.
+            let time_min = extremes
+                .iter()
+                .filter(|v| name.contains("Velocity") || v.value as f32 != 0.0)
+                .map(|v| v.days)
+                .reduce(f32::min)
+                .unwrap_or(0.0);
+            attrs.push(attr_f32("Min Time", time_min));
+            attrs.push(attr_f32("Min Value", value_min));
+        }
+        tree.datasets.push(f32_dataset(
+            &format!("{root}/{name}"),
+            &[2, extremes.len() as u64],
+            &values,
+            attrs,
+        ));
+    }
+
+    for (name, snapshots, units) in [
+        ("WSE", &summary.starting_stage, "ft"),
+        ("Velocity", &summary.starting_velocity, "ft/s"),
+    ] {
+        let [first, second] = snapshots;
+        let values: Vec<_> = first
+            .iter()
+            .chain(second)
+            .copied()
+            .chain(first.iter().zip(second).map(|(a, b)| b - a))
+            .collect();
+        tree.datasets.push(f32_dataset(
+            &format!("{root}/Starting Differences {name}"),
+            &[3, first.len() as u64],
+            &values,
+            vec![
+                attr_str("Row0", &format!("Prior Profile {name}")),
+                attr_str("Row1", &format!("First Time Step {name}")),
+                attr_str("Row2", "Difference"),
+                attr_str("Units", units),
+            ],
+        ));
+    }
+    tree.datasets.push(i32_dataset(
+        &format!("{root}/Cell Last Iteration"),
+        &[cells as u64],
+        &summary.last_iteration,
+        vec![attr_str(
+            "Cell",
+            "Number of times given cell is last cell to converge or it went to max iterations",
+        )],
+    ));
+    let cumulative: Vec<_> = summary
+        .cumulative_iteration
+        .iter()
+        .map(|&n| n as f32)
+        .collect();
+    let mut attrs = summary_attrs(
+        "Cumulative Max Iterations",
+        "Cells",
+        "Iterations",
+        false,
+        true,
+    );
+    attrs.extend([
+        attr_str("Cell", "Number of times given cell went to max iterations"),
+        attr_f32(
+            "Maximum Value of Data Set",
+            cumulative.iter().copied().reduce(f32::max).unwrap_or(0.0),
+        ),
+        attr_f32(
+            "Minimum Value of Data Set",
+            cumulative.iter().copied().reduce(f32::min).unwrap_or(0.0),
+        ),
+    ]);
+    tree.datasets.push(f32_dataset(
+        &format!("{root}/Cell Cumulative Iteration"),
+        &[cells as u64],
+        &cumulative,
+        attrs,
+    ));
+    let mut lookup: Vec<_> = summary
+        .cumulative_iteration
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count != 0)
+        .map(|(cell, &count)| [cell as i32, count])
+        .collect();
+    lookup.sort_by_key(|&[cell, count]| (std::cmp::Reverse(count), cell));
+    let count = lookup.len();
+    if count == 0 {
+        lookup.push([-1, -1]);
+    }
+    tree.datasets.push(i32_dataset(
+        &format!("{root}/Cell Cumulative Iter Lookup"),
+        &[count.max(1) as u64, 2],
+        lookup.as_flattened(),
+        vec![
+            attr_str("Column 1", "Cell Number"),
+            attr_str("Column 2", "Cumulative number of Max Iterations"),
+            attr_i32(
+                "Number of different Cells that went to Maximum Iterations",
+                count as i32,
+            ),
+        ],
+    ));
+    Ok(())
+}
+
+fn water_surface_attrs() -> Vec<Attr> {
+    vec![
+        attr_str_array("Rows Variables", 16, &[2], &["WSEL", "Time"]),
+        attr_str_array("Units", 16, &[2], &["ft", "days"]),
+    ]
+}
+
+fn velocity_attrs(name: &str, velocity: &str) -> Vec<Attr> {
+    let mut attrs = summary_attrs(name, "Faces", "ft/s", true, false);
+    attrs.extend([
+        attr_str_array("Rows Variables", 16, &[2], &[velocity, "Time"]),
+        attr_str_array("Units per row", 16, &[2], &["ft/s", "days"]),
+    ]);
+    attrs
+}
+
+fn error_attrs() -> Vec<Attr> {
+    let mut attrs = summary_attrs("Water Surface Error Maximum", "Cells", "ft", false, true);
+    attrs.extend([
+        attr_str_array("Row Variables", 16, &[2], &["WSEL Error", "Time"]),
+        attr_str_array("Units per row", 16, &[2], &["ft", "days"]),
+    ]);
+    attrs
+}
+
+fn summary_attrs(
+    name: &str,
+    location: &str,
+    units: &str,
+    interpolate: bool,
+    plot: bool,
+) -> Vec<Attr> {
+    vec![
+        attr_str(
+            "Can Interpolate",
+            if interpolate { "True" } else { "False" },
+        ),
+        attr_str("Can Plot", if plot { "True" } else { "False" }),
+        attr_str("Coverage", "Average"),
+        attr_str("Location", location),
+        attr_str("Name", name),
+        attr_str("Orientation", "Scalar"),
+        attr_i32("Row", 0),
+        attr_str("Units", units),
+    ]
+}

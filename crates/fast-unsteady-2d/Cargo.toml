@@ -1,0 +1,35 @@
+[package]
+name = "ras-commander-fast-unsteady-2d"
+description = "2D diffusion-wave and SWE-ELM engines for the RAS Commander fast-unsteady solver (experimental)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_2d"
+
+[features]
+default = ["faer"]
+faer = ["fast-unsteady-linalg/faer", "fast-unsteady-fd1d/faer"]
+mkl = ["fast-unsteady-linalg/mkl"]
+mkl-link = ["mkl", "fast-unsteady-linalg/mkl-link", "fast-unsteady-fd1d/mkl-link"]
+# Development wall-time counters per engine phase (`prof::report`).
+phase-profile = ["fast-unsteady-linalg/solver-stats"]
+
+[dependencies]
+fast-unsteady-bundle.workspace = true
+fast-unsteady-fd1d.workspace = true
+fast-unsteady-h5.workspace = true
+fast-unsteady-linalg.workspace = true
+fast-unsteady-results.workspace = true
+rayon = "1.12"
+
+[dev-dependencies]
+serde_json.workspace = true

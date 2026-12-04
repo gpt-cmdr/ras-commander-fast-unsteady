@@ -1,0 +1,43 @@
+[package]
+name = "ras-commander-fast-unsteady-cli"
+description = "Command-line driver for the RAS Commander fast-unsteady solver, an experimental unsteady-flow engine for HEC-RAS plan files (not for regulatory use)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[[bin]]
+name = "fast-unsteady"
+path = "src/main.rs"
+
+[features]
+default = []
+# The shipped configuration: oneMKL PARDISO (default at run time) and faer (opt-in).
+release = ["faer", "mkl-link"]
+faer = ["fast-unsteady-fd1d/faer", "fast-unsteady-fv1d/faer", "fast-unsteady-2d/faer"]
+# Development phase and solver counters on stderr after a 2D solve.
+phase-profile = ["fast-unsteady-2d/phase-profile"]
+mkl-link = [
+    "fast-unsteady-fd1d/mkl-link",
+    "fast-unsteady-fv1d/mkl-link",
+    "fast-unsteady-2d/mkl-link",
+]
+
+[dependencies]
+fast-unsteady-h5.workspace = true
+fast-unsteady-bundle.workspace = true
+fast-unsteady-results.workspace = true
+fast-unsteady-fd1d.workspace = true
+fast-unsteady-fv1d.workspace = true
+fast-unsteady-linalg.workspace = true
+# No default features: the CLI features choose the 2D backends, so a default build keeps the
+# FD 1D configuration unchanged (2D plans are then refused with route.backend_unavailable).
+fast-unsteady-2d = { package = "ras-commander-fast-unsteady-2d", version = "=0.1.1-exp", path = "../fast-unsteady-2d", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

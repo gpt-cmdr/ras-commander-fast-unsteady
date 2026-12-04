@@ -1,0 +1,40 @@
+# Build output
+/target/
+**/target/
+
+# Staged oneMKL runtime and release archives (scripts/fetch-onemkl.py, package-release.py)
+/build/
+/dist/
+*.dll
+*.so
+*.so.*
+
+# Model and result data never belong in this repository
+*.hdf
+*.h5
+*.hdf5
+*.dss
+*.b[0-9][0-9]
+*.x[0-9][0-9]
+*.bco[0-9][0-9]
+*.c[0-9][0-9]
+*.ic.o[0-9][0-9]
+
+# Test and harness outputs
+/reports/
+/working/
+/scratch/
+*.partial-*
+report.json
+report.md
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local tool configuration and secrets
+/.cargo/config.toml
+.env
+*.pem

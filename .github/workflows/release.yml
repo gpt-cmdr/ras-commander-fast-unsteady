@@ -1,0 +1,208 @@
+name: release
+
+# Builds the shipped CLI (oneMKL + faer in one binary) on CLB self-hosted runners only and
+# attaches the archives to a DRAFT GitHub prerelease. A maintainer reviews and publishes it.
+#
+# - Tag push `v*`: build, smoke-test, package, and upload to the draft release.
+# - Manual run: build, smoke-test and package only (no release), unless `publish_crates` is set;
+#   then the crates-io job runs `cargo publish --dry-run` unless `crates_dry_run` is false.
+#
+# oneMKL 2026.1.0 comes from the pinned PyPI wheels (scripts/fetch-onemkl.py checks SHA-256).
+# Nothing here uses GitHub-hosted runners or remote reusable workflows.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_crates:
+        description: "Publish the crates to crates.io (needs the crates-io environment and its token)"
+        type: boolean
+        default: false
+      crates_dry_run:
+        description: "With publish_crates: package and verify every crate without uploading (default)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  ONEMKL_DIR: build/onemkl
+
+jobs:
+  prepare:
+    name: draft release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version matches the tag
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          test "v${version}" = "${GITHUB_REF_NAME}" || { echo "::error::tag ${GITHUB_REF_NAME} != v${version}"; exit 1; }
+      - name: Create the draft prerelease
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -I scripts/github_release.py create "${GITHUB_REF_NAME}"
+
+  windows:
+    name: windows x86-64
+    needs: [prepare]
+    if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
+    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          # rust-toolchain.toml pins the toolchain. Install it and its components only when missing,
+          # so jobs sharing a rustup home on a runner do not race to update it; no `rustup default`.
+          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if ! rustup run "$tc" cargo clippy --version >/dev/null 2>&1 \
+             || ! rustup run "$tc" rustfmt --version >/dev/null 2>&1 \
+             || ! rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^llvm-tools'; then
+            rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
+          fi
+          echo "toolchain: $tc"; rustup run "$tc" rustc --version
+          cargo_exe="$(rustup which cargo)"
+          cargo_exe="${cargo_exe//\//}"
+          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
+
+      - name: Stage oneMKL 2026.1.0
+        shell: pwsh
+        run: |
+          python -I scripts/fetch-onemkl.py $env:ONEMKL_DIR
+          "LIB=$((Resolve-Path "$env:ONEMKL_DIR/lib").Path);$env:LIB" | Out-File -Append $env:GITHUB_ENV
+          "$((Resolve-Path "$env:ONEMKL_DIR/runtime").Path)" | Out-File -Append $env:GITHUB_PATH
+
+      - name: faer features and pins (no nightly, no rayon, private-gemm-x86 0.1.22)
+        run: python -I scripts/check-faer-features.py
+
+      - name: No FMA in the MKL-only build (parity code paths)
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p ras-commander-fast-unsteady-cli --features mkl-link
+          ./harness/check_no_fma.ps1 -Exe target/release/fast-unsteady.exe
+
+      - name: Build the release binary (oneMKL + faer)
+        run: cargo build --locked --release -p ras-commander-fast-unsteady-cli --features release
+
+      - name: PARDISO tests against the staged runtime
+        run: cargo test --locked --release -p ras-commander-fast-unsteady-linalg --features faer,mkl-link
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          python -I scripts/package-release.py target/release/fast-unsteady.exe $env:ONEMKL_DIR dist "fast-unsteady-$version-x86_64-pc-windows-msvc"
+
+      - name: Bundle smoke test (packaged folder, clean PATH)
+        shell: pwsh
+        run: |
+          $dir = (Get-ChildItem dist -Directory | Select-Object -First 1).FullName
+          cargo test --locked --release -p ras-commander-fast-unsteady-linalg --features faer,mkl-link --no-run --message-format=json | python -I scripts/test-executables.py > tests.txt
+          python -I scripts/bundle-smoke.py $dir "$dir\fast-unsteady.exe" @(Get-Content tests.txt)
+
+      - name: Upload to the draft release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $files = Get-ChildItem dist -File | ForEach-Object FullName
+          python -I scripts/github_release.py upload $env:GITHUB_REF_NAME @files
+
+  linux:
+    name: linux x86-64
+    needs: [prepare]
+    if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          # rust-toolchain.toml pins the toolchain. Install it and its components only when missing,
+          # so jobs sharing a rustup home on a runner do not race to update it; no `rustup default`.
+          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if ! rustup run "$tc" cargo clippy --version >/dev/null 2>&1 \
+             || ! rustup run "$tc" rustfmt --version >/dev/null 2>&1 \
+             || ! rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^llvm-tools'; then
+            rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
+          fi
+          echo "toolchain: $tc"; rustup run "$tc" rustc --version
+
+      - name: Stage oneMKL 2026.1.0
+        run: |
+          python3 -I scripts/fetch-onemkl.py "$ONEMKL_DIR"
+          lib="$(realpath "$ONEMKL_DIR/lib")"
+          echo "RUSTFLAGS=-L native=${lib} -C link-arg=-Wl,-rpath,\$ORIGIN" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$(realpath "$ONEMKL_DIR/runtime")" >> "$GITHUB_ENV"
+
+      - name: No FMA in the MKL-only build (parity code paths)
+        run: |
+          cargo build --locked --release -p ras-commander-fast-unsteady-cli --features mkl-link
+          count="$(objdump -d --no-show-raw-insn target/release/fast-unsteady | grep -cE '\bv?fn?m(add|sub)(132|213|231)?[ps][sd]\b|\bvfmaddsub|\bvfmsubadd' || true)"
+          echo "FMA-family instructions: ${count}"
+          test "${count}" = "0"
+
+      - name: Build the release binary (oneMKL + faer)
+        run: cargo build --locked --release -p ras-commander-fast-unsteady-cli --features release
+
+      - name: PARDISO tests against the staged runtime
+        run: cargo test --locked --release -p ras-commander-fast-unsteady-linalg --features faer,mkl-link
+
+      - name: Package
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          python3 -I scripts/package-release.py target/release/fast-unsteady "$ONEMKL_DIR" dist "fast-unsteady-${version}-x86_64-unknown-linux-gnu"
+
+      - name: Bundle smoke test (packaged folder, no LD_LIBRARY_PATH)
+        run: |
+          dir="$(find dist -mindepth 1 -maxdepth 1 -type d | head -n1)"
+          cargo test --locked --release -p ras-commander-fast-unsteady-linalg --features faer,mkl-link --no-run --message-format=json | python3 -I scripts/test-executables.py > tests.txt
+          python3 -I scripts/bundle-smoke.py "$dir" "$dir/fast-unsteady" $(cat tests.txt)
+
+      - name: Upload to the draft release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -I scripts/github_release.py upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256
+
+  # Disabled unless a maintainer starts the workflow by hand with publish_crates = true.
+  # The crates-io environment holds CARGO_REGISTRY_TOKEN and requires a reviewer's approval.
+  # crates_dry_run (default true) packages and verifies every crate without uploading.
+  crates-io:
+    name: crates.io
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_crates
+    needs: [windows, linux]
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    environment: crates-io
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          # rust-toolchain.toml pins the toolchain. Install it and its components only when missing,
+          # so jobs sharing a rustup home on a runner do not race to update it; no `rustup default`.
+          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if ! rustup run "$tc" cargo clippy --version >/dev/null 2>&1 \
+             || ! rustup run "$tc" rustfmt --version >/dev/null 2>&1 \
+             || ! rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^llvm-tools'; then
+            rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
+          fi
+          echo "toolchain: $tc"; rustup run "$tc" rustc --version
+      - name: Publish every workspace crate in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --workspace ${{ inputs.crates_dry_run && '--dry-run' || '' }}

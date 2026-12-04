@@ -1,0 +1,457 @@
+//! Network topology: cross-section nodes, reaches, junction connections and the row/column
+//! numbering of the unknowns.
+//!
+//! Sources (all from the geometry preprocessor groups in the plan HDF):
+//! - `Geometry/GeomPreprocess/Reach Connections`: `ICSU`/`ICSD` (first/last node of each reach,
+//!   one-based), `IUSTYP`/`IDSTYP` (end types), `NUCON`/`NDCON` (connected nodes),
+//!   `NNUCON`/`NNDCON`, `QSIGNU`/`QSIGND` (flow signs).
+//! - `Geometry/GeomPreprocess/Skyline/IROWZ`: the row of each node's stage increment; the flow
+//!   increment is the row before it.
+//!
+//! End-type codes, as observed on our own JunctionHydraulics g03 and 3ReachUnsteady g02 data and
+//! cross-checked numerically against the reference matrix recorded from a native run of JH p04 (rows 8, 9, 17):
+//! | code | end | row on the end node | meaning |
+//! |---|---|---|---|
+//! | 0 | either | external boundary condition | from `Event Conditions` |
+//! | 5 | downstream | stage row of the last node | flow continuity: `sum QSIGND * dQ` over `NDCON` |
+//! | 3 | upstream | flow row of the first node | stage equality with the `NUCON` node |
+//! | 6 | downstream | stage row of the last node | stage equality with the `NDCON` node |
+//! | 2 | upstream | flow row of the first node | flow continuity: `sum QSIGNU * dQ` over `NUCON` |
+//! | 7 | downstream | stage row of the last node | stage equality with the storage area in `NDCON` |
+//! Codes 2 and 6 are inferred from 3ReachUnsteady's confluence by symmetry with 3 and 5 and are
+//! not yet confirmed against a reference matrix recorded from a native run.
+
+use crate::Refusal;
+use fast_unsteady_bundle::hdf::H5;
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum EndKind {
+    /// External boundary (a boundary condition row).
+    External,
+    /// `sum(sign * dQ_node)` over the listed nodes = `-sum(sign * Q*)`.
+    FlowContinuity { nodes: Vec<usize>, signs: Vec<f32> },
+    /// `+dZ_this - dZ_partner = Z_partner* - Z_this*`.
+    StageEquality { partner: usize },
+    /// Downstream storage boundary, with a zero-based pool and one-based stage row.
+    StorageStage { pool: usize, row: usize },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Reach {
+    /// Zero-based node range, inclusive.
+    pub first: usize,
+    pub last: usize,
+    pub upstream: EndKind,
+    pub downstream: EndKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Network {
+    pub nodes: usize,
+    pub reaches: Vec<Reach>,
+    /// One-based skyline row of each node's stage unknown (`IROWZ`); flow is `row_z - 1`.
+    pub row_z: Vec<usize>,
+    pub nrow: usize,
+    /// Zero-based reach-end nodes in native NSACON order for each geometry storage area.
+    #[serde(skip)]
+    pub(crate) storage_attachments: Vec<Vec<usize>>,
+}
+
+impl Network {
+    /// Reads cross-section connectivity for the shared steady initialization.
+    pub(crate) fn from_hdf(hdf: &H5, nodes: usize) -> Result<Self, Refusal> {
+        const RC: &str = "Geometry/GeomPreprocess/Reach Connections";
+        const SK: &str = "Geometry/GeomPreprocess/Skyline";
+        let i32s = |p: &str| -> Result<Vec<i32>, Refusal> { Ok(hdf.i32_array(p)?.1) };
+        let f32s = |p: &str| -> Result<Vec<f32>, Refusal> { Ok(hdf.f32_array(p)?.1) };
+        let nrow = hdf
+            .attrs(SK)?
+            .get("NROW")
+            .and_then(|v| v.as_i64())
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Refusal::invalid("Skyline@NROW missing or invalid"))?;
+        let (ushape, nucon) = hdf.i32_array(&format!("{RC}/NUCON"))?;
+        let width = *ushape.get(1).unwrap_or(&1) as usize;
+        Self::new(
+            nodes,
+            nrow,
+            &i32s(&format!("{SK}/IROWZ"))?,
+            &i32s(&format!("{RC}/ICSU"))?,
+            &i32s(&format!("{RC}/ICSD"))?,
+            &i32s(&format!("{RC}/IUSTYP"))?,
+            &i32s(&format!("{RC}/IDSTYP"))?,
+            &nucon,
+            &i32s(&format!("{RC}/NDCON"))?,
+            &i32s(&format!("{RC}/NNUCON"))?,
+            &i32s(&format!("{RC}/NNDCON"))?,
+            &f32s(&format!("{RC}/QSIGNU"))?,
+            &f32s(&format!("{RC}/QSIGND"))?,
+            width,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        nodes: usize,
+        nrow: usize,
+        irowz: &[i32],
+        icsu: &[i32],
+        icsd: &[i32],
+        iustyp: &[i32],
+        idstyp: &[i32],
+        nucon: &[i32],
+        ndcon: &[i32],
+        nnucon: &[i32],
+        nndcon: &[i32],
+        qsignu: &[f32],
+        qsignd: &[f32],
+        width: usize,
+    ) -> Result<Self, Refusal> {
+        Self::build(
+            nodes, nrow, irowz, icsu, icsd, iustyp, idstyp, nucon, ndcon, nnucon, nndcon, qsignu,
+            qsignd, width, None,
+        )
+    }
+
+    /// Builds a network with direct downstream reach attachments to storage areas.
+    ///
+    /// IROWZSA defines the storage rows in geometry order. NSAC partitions the signed
+    /// one-based NSACON node list in that same order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_storage(
+        nodes: usize,
+        nrow: usize,
+        irowz: &[i32],
+        icsu: &[i32],
+        icsd: &[i32],
+        iustyp: &[i32],
+        idstyp: &[i32],
+        nucon: &[i32],
+        ndcon: &[i32],
+        nnucon: &[i32],
+        nndcon: &[i32],
+        qsignu: &[f32],
+        qsignd: &[f32],
+        width: usize,
+        storage_rows: &[i32],
+        nsac: &[i32],
+        nsacon: &[i32],
+    ) -> Result<Self, Refusal> {
+        Self::build(
+            nodes,
+            nrow,
+            irowz,
+            icsu,
+            icsd,
+            iustyp,
+            idstyp,
+            nucon,
+            ndcon,
+            nnucon,
+            nndcon,
+            qsignu,
+            qsignd,
+            width,
+            (!storage_rows.is_empty() || !nsac.is_empty() || !nsacon.is_empty()).then_some((
+                storage_rows,
+                nsac,
+                nsacon,
+            )),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        nodes: usize,
+        nrow: usize,
+        irowz: &[i32],
+        icsu: &[i32],
+        icsd: &[i32],
+        iustyp: &[i32],
+        idstyp: &[i32],
+        nucon: &[i32],
+        ndcon: &[i32],
+        nnucon: &[i32],
+        nndcon: &[i32],
+        qsignu: &[f32],
+        qsignd: &[f32],
+        width: usize,
+        storage: Option<(&[i32], &[i32], &[i32])>,
+    ) -> Result<Self, Refusal> {
+        if irowz.len() != nodes {
+            return Err(Refusal::invalid("IROWZ length differs from the node count"));
+        }
+        let row_z: Vec<usize> = irowz.iter().map(|&r| r as usize).collect();
+        for (i, &r) in row_z.iter().enumerate() {
+            if r < 2 || r > nrow {
+                return Err(Refusal::invalid(format!(
+                    "IROWZ[{}] = {r} out of range",
+                    i + 1
+                )));
+            }
+        }
+        let nr = icsu.len();
+        let entries = nr.saturating_mul(width);
+        if [
+            icsd.len(),
+            iustyp.len(),
+            idstyp.len(),
+            nnucon.len(),
+            nndcon.len(),
+        ]
+        .into_iter()
+        .any(|size| size != nr)
+            || [nucon.len(), ndcon.len(), qsignu.len(), qsignd.len()]
+                .into_iter()
+                .any(|size| size < entries)
+        {
+            return Err(Refusal::invalid("inconsistent reach connection dimensions"));
+        }
+        let storage_rows = storage.map_or(&[][..], |(rows, _, _)| rows);
+        let node = |v: i32| -> Result<usize, Refusal> {
+            if v < 1 || v as usize > nodes {
+                Err(Refusal::invalid(format!("node index {v} out of range")))
+            } else {
+                Ok(v as usize - 1)
+            }
+        };
+        let mut reaches = Vec::with_capacity(nr);
+        for r in 0..nr {
+            let (first, last) = (node(icsu[r])?, node(icsd[r])?);
+            if last < first + 1 {
+                return Err(Refusal::unsupported(
+                    "network.single_node_reach",
+                    format!("reach {} has fewer than two cross sections", r + 1),
+                    "P2",
+                ));
+            }
+            for i in first..last {
+                if row_z[i + 1] != row_z[i] + 2 {
+                    return Err(Refusal::invalid(format!(
+                        "reach {}: IROWZ is not consecutive pairs",
+                        r + 1
+                    )));
+                }
+            }
+            let row = |v: &[i32], k: usize| v[r * width + k];
+            let rowf = |v: &[f32], k: usize| v[r * width + k];
+            let upstream = match iustyp[r] {
+                0 => EndKind::External,
+                3 => {
+                    if nnucon[r] != 1 || width == 0 {
+                        return Err(Refusal::unsupported(
+                            "network.junction",
+                            format!(
+                                "reach {} upstream type 3 with {} partners",
+                                r + 1,
+                                nnucon[r]
+                            ),
+                            "P2",
+                        ));
+                    }
+                    EndKind::StageEquality {
+                        partner: node(row(nucon, 0))?,
+                    }
+                }
+                2 => {
+                    let k = continuity_terms(nnucon[r], width)?;
+                    EndKind::FlowContinuity {
+                        nodes: (0..k)
+                            .map(|j| node(row(nucon, j)))
+                            .collect::<Result<_, _>>()?,
+                        signs: (0..k).map(|j| rowf(qsignu, j)).collect(),
+                    }
+                }
+                t => {
+                    return Err(Refusal::unsupported(
+                        "network.reach_end_type",
+                        format!("reach {} upstream end type {t}", r + 1),
+                        "P2",
+                    ));
+                }
+            };
+            let downstream = match idstyp[r] {
+                0 => EndKind::External,
+                5 => {
+                    let k = continuity_terms(nndcon[r], width)?;
+                    EndKind::FlowContinuity {
+                        nodes: (0..k)
+                            .map(|j| node(row(ndcon, j)))
+                            .collect::<Result<_, _>>()?,
+                        signs: (0..k).map(|j| rowf(qsignd, j)).collect(),
+                    }
+                }
+                6 => {
+                    if nndcon[r] != 1 || width == 0 {
+                        return Err(Refusal::unsupported(
+                            "network.junction",
+                            format!(
+                                "reach {} downstream type 6 with {} partners",
+                                r + 1,
+                                nndcon[r]
+                            ),
+                            "P2",
+                        ));
+                    }
+                    EndKind::StageEquality {
+                        partner: node(row(ndcon, 0))?,
+                    }
+                }
+                7 if storage.is_some() => {
+                    if nndcon[r] != 1 || width == 0 {
+                        return Err(Refusal::invalid(format!(
+                            "reach {} storage end needs one NDCON storage area",
+                            r + 1
+                        )));
+                    }
+                    let index = row(ndcon, 0);
+                    let pool = usize::try_from(index)
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .filter(|&i| i < storage_rows.len())
+                        .ok_or_else(|| {
+                            Refusal::invalid(format!(
+                                "reach {} NDCON storage area {index} is out of range",
+                                r + 1
+                            ))
+                        })?;
+                    let row = storage_rows[pool] as usize;
+                    if !(1..=nrow).contains(&row) {
+                        return Err(Refusal::invalid(format!(
+                            "reach {} storage area {index} has no valid stage row",
+                            r + 1
+                        )));
+                    }
+                    EndKind::StorageStage { pool, row }
+                }
+                t => {
+                    return Err(Refusal::unsupported(
+                        "network.reach_end_type",
+                        format!("reach {} downstream end type {t}", r + 1),
+                        "P2",
+                    ));
+                }
+            };
+            reaches.push(Reach {
+                first,
+                last,
+                upstream,
+                downstream,
+            });
+        }
+        let storage_attachments = match storage {
+            Some((rows, nsac, nsacon)) => {
+                validate_rows(nrow, &row_z, rows)?;
+                read_storage_attachments(nodes, &reaches, rows.len(), nsac, nsacon)?
+            }
+            None => Vec::new(),
+        };
+        Ok(Self {
+            nodes,
+            reaches,
+            row_z,
+            nrow,
+            storage_attachments,
+        })
+    }
+
+    /// One-based column of the flow unknown of a zero-based node.
+    #[inline]
+    pub fn col_q(&self, node: usize) -> usize {
+        self.row_z[node] - 1
+    }
+
+    /// One-based column of the stage unknown of a zero-based node.
+    #[inline]
+    pub fn col_z(&self, node: usize) -> usize {
+        self.row_z[node]
+    }
+}
+
+fn continuity_terms(connected: i32, width: usize) -> Result<usize, Refusal> {
+    usize::try_from(connected)
+        .ok()
+        .filter(|&count| count < width)
+        .map(|count| count + 1)
+        .ok_or_else(|| Refusal::invalid("junction connection count exceeds width"))
+}
+
+fn validate_rows(nrow: usize, row_z: &[usize], rows: &[i32]) -> Result<(), Refusal> {
+    let mut present = vec![false; nrow];
+    for row in row_z.iter().flat_map(|&row| [row - 1, row]).chain(
+        rows.iter()
+            .filter(|&&row| row != 0)
+            .map(|&row| row as usize),
+    ) {
+        let slot = present
+            .get_mut(row - 1)
+            .ok_or_else(|| Refusal::invalid("storage stage row is out of range"))?;
+        if std::mem::replace(slot, true) {
+            return Err(Refusal::invalid(format!("skyline row {row} is reused")));
+        }
+    }
+    if present.contains(&false) {
+        return Err(Refusal::invalid(
+            "IROWZ and IROWZSA do not cover every skyline row",
+        ));
+    }
+    Ok(())
+}
+
+fn read_storage_attachments(
+    nodes: usize,
+    reaches: &[Reach],
+    pools: usize,
+    nsac: &[i32],
+    mut nsacon: &[i32],
+) -> Result<Vec<Vec<usize>>, Refusal> {
+    if nsac.len() != pools {
+        return Err(Refusal::invalid("NSAC length differs from IROWZSA"));
+    }
+    let mut expected = vec![None; nodes];
+    for reach in reaches {
+        if let EndKind::StorageStage { pool, .. } = reach.downstream
+            && expected[reach.last].replace(pool).is_some()
+        {
+            return Err(Refusal::invalid("duplicate reach end at storage area"));
+        }
+    }
+    let mut attachments = Vec::with_capacity(pools);
+    for (pool, &count) in nsac.iter().enumerate() {
+        let count = usize::try_from(count)
+            .map_err(|_| Refusal::invalid("negative NSAC attachment count"))?;
+        let (ends, rest) = nsacon
+            .split_at_checked(count)
+            .ok_or_else(|| Refusal::invalid("NSACON list is shorter than NSAC counts"))?;
+        nsacon = rest;
+        let mut pool_ends = Vec::with_capacity(count);
+        for &end in ends {
+            if end < 0 {
+                return Err(Refusal::unsupported(
+                    "network.storage_upstream",
+                    "upstream reach attachment in NSACON",
+                    "P2",
+                ));
+            }
+            let node = usize::try_from(end - 1)
+                .ok()
+                .filter(|&node| node < nodes)
+                .ok_or_else(|| Refusal::invalid(format!("NSACON node {end} out of range")))?;
+            if expected[node].take() != Some(pool) {
+                return Err(Refusal::invalid(format!(
+                    "NSACON node {end} does not match a unique NDCON end at storage area {}",
+                    pool + 1
+                )));
+            }
+            pool_ends.push(node);
+        }
+        attachments.push(pool_ends);
+    }
+    if !nsacon.is_empty() || expected.iter().any(Option::is_some) {
+        return Err(Refusal::invalid(
+            "NSACON list does not cover exactly the storage reach ends",
+        ));
+    }
+    Ok(attachments)
+}
