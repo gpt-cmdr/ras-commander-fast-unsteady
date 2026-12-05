@@ -137,8 +137,7 @@ fn calibration_region_refusal(regions: u64) -> Option<Feature> {
         refuse(
             "geometry.calibration_region_output",
             format!(
-                "{regions} land-cover calibration region(s); only the coupled 1D + 2D path 
-                 writes their 'Calibration Regions' output"
+                "{regions} land-cover calibration region(s); only the coupled 1D + 2D path writes their 'Calibration Regions' output"
             ),
             "P4",
         )
