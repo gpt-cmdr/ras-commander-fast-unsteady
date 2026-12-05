@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       crates_dry_run:
-        description: "With publish_crates: package and verify every crate without uploading (default)"
+        description: "With publish_crates: package and verify without uploading (default); with crates_packages, only the listed crates are checked"
         type: boolean
         default: true
       crates_packages:
@@ -246,8 +246,14 @@ jobs:
           PACKAGES: ${{ inputs.crates_packages }}
           DRY_RUN: ${{ inputs.crates_dry_run && '--dry-run' || '' }}
         run: |
-          for pkg in $PACKAGES; do
+          set -euo pipefail
+          read -r -a pkgs <<< "$PACKAGES"
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "crates_packages names no packages"; exit 1
+          fi
+          for pkg in "${pkgs[@]}"; do
             for attempt in 1 2 3 4 5 6; do
+              # pipefail: the pipeline fails when cargo publish fails, not only when tee does.
               if cargo publish --locked -p "$pkg" $DRY_RUN 2>&1 | tee publish.log; then break; fi
               if ! grep -q "429" publish.log || [ "$attempt" = 6 ]; then exit 1; fi
               echo "rate limited publishing $pkg; waiting 11 minutes (attempt $attempt)"
