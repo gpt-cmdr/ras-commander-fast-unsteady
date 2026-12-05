@@ -220,7 +220,12 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
     } else {
         COUPLED_CONVERTS
     };
-    let structural = ["geometry.structures", "geometry.storage_areas"];
+    // Refusals a built route may account for; they do not stop the model being built.
+    let structural = [
+        "geometry.structures",
+        "geometry.storage_areas",
+        "geometry.calibration_region_output",
+    ];
     let mut pre: Vec<Feature> = route::precheck(b)?
         .into_iter()
         .map(|r| refuse(r.key, r.detail, r.planned))
@@ -250,7 +255,9 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
             for f in features.iter_mut().filter(|f| is_refused(f)) {
                 let accounted = converts.contains(&f.key.as_str())
                     || (f.key == "geometry.structures" && r.accounts_structures)
-                    || (f.key == "geometry.storage_areas" && r.accounts_storage_areas);
+                    || (f.key == "geometry.storage_areas" && r.accounts_storage_areas)
+                    || (f.key == "geometry.calibration_region_output"
+                        && r.accounts_calibration_regions);
                 if accounted {
                     f.support = Support::Supported;
                     f.detail = format!("{} (handled by the {path} path)", f.detail);
@@ -271,6 +278,9 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
             }
             if r.accounts_lateral_inflows {
                 allowed.push("bc.lateral_inflow");
+            }
+            if r.accounts_calibration_regions {
+                allowed.push("geometry.calibration_region_output");
             }
             deny_unqualified(features, &allowed, path);
             features.push(ok(&format!("engine.{path}"), r.detail));
