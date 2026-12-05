@@ -505,7 +505,7 @@ pub fn solve(
     let regions = calibration_regions(bundle)?;
     if regions > 0 && !engine.writes_calibration_regions() {
         return Err(format!(
-            "{}: {regions} land-cover calibration region(s); this path does not write their              'Calibration Regions' output",
+            "{}: {regions} land-cover calibration region(s); this path does not write their 'Calibration Regions' output",
             engine.name()
         ));
     }
