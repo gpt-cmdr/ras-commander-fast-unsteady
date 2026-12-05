@@ -124,6 +124,25 @@ const GEOMETRY_PLANNED: &[(&str, &str, &str)] = &[
     ("Pipe Nodes", "geometry.pipe_networks", "out of scope"),
 ];
 
+/// Land-cover calibration regions (`LCMann Region` blocks in the geometry text). HEC-RAS writes a
+/// `Calibration Regions` group of unsteady time series for them (volume, WSE statistics, perimeter
+/// and internal flows, roughness factor) that this build does not write, so a plan with regions is
+/// refused until those outputs are produced. The regional Manning's n itself reaches the solver
+/// through the preprocessed cell and face values.
+const LAND_COVER_REGIONS: &str = "Geometry/Land Cover (Manning's n)/Attributes";
+
+fn calibration_region_refusal(regions: u64) -> Option<Feature> {
+    (regions > 0).then(|| {
+        refuse(
+            "geometry.calibration_region_output",
+            format!(
+                "{regions} land-cover calibration region(s); their 'Calibration Regions'                  time-series output is not written"
+            ),
+            "P4",
+        )
+    })
+}
+
 /// Constant high-water marks are observations associated with the geometry for display.
 fn is_high_water_mark_metadata(h: &H5) -> Result<bool> {
     const OBSERVED: &str = "Event Conditions/Observed Data";
@@ -414,6 +433,13 @@ pub fn assess(b: &Bundle) -> Result<CapabilityReport> {
                         ));
                     }
                 }
+                "Land Cover (Manning's n)" => {
+                    let regions = h
+                        .shape(LAND_COVER_REGIONS)?
+                        .and_then(|s| s.first().copied())
+                        .unwrap_or(0);
+                    f.extend(calibration_region_refusal(regions));
+                }
                 "Pump Stations" => {
                     let types = h.i32_array("Geometry/GeomPreprocess/IBC_CON/IBCTYP")?.1;
                     if lateral_weir
@@ -582,7 +608,27 @@ fn inline_and_river_crossings(h: &crate::hdf::H5, count: u64) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::GEOMETRY_PLANNED;
+    use super::{GEOMETRY_PLANNED, Support, calibration_region_refusal};
+
+    #[test]
+    fn calibration_regions_are_refused_until_their_output_is_written() {
+        assert!(calibration_region_refusal(0).is_none());
+        for regions in [1, 3] {
+            let feature = calibration_region_refusal(regions).expect("regions must refuse");
+            assert_eq!(feature.key, "geometry.calibration_region_output");
+            assert!(
+                feature.detail.starts_with(&format!("{regions} land-cover")),
+                "{}",
+                feature.detail
+            );
+            assert_eq!(
+                feature.support,
+                Support::Refused {
+                    planned: "P4".into()
+                }
+            );
+        }
+    }
 
     #[test]
     fn two_d_companion_groups_have_typed_planned_refusals() {

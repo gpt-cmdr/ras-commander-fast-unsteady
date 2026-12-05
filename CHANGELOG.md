@@ -3,6 +3,18 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/);
 `-exp` marks an experimental release.
 
+## Unreleased
+
+### Scope guard
+
+- Plans with land-cover calibration regions (`LCMann Region` in the geometry) are refused with
+  `geometry.calibration_region_output`. HEC-RAS writes a `Calibration Regions` group of unsteady
+  time series for them (volume, water-surface statistics, perimeter and internal flows, roughness
+  factor) that this build does not write. Before, such plans were accepted and their results lacked
+  those datasets. The regional Manning's n reaches the solver through the preprocessed values, so
+  hydraulics were unaffected; only the output was incomplete. No previously qualified plan has
+  calibration regions.
+
 ## 0.1.1-exp (2026-12-04)
 
 Performance release. Not for regulatory use (see the README). Every change below keeps the results
