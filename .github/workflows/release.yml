@@ -208,7 +208,9 @@ jobs:
   # crates_dry_run (default true) packages and verifies every crate without uploading.
   crates-io:
     name: crates.io
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_crates
+    # always(): the draft-release job is skipped on manual runs, and a skipped ancestor would
+    # otherwise skip this job too.
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.publish_crates && needs.windows.result == 'success' && needs.linux.result == 'success'
     needs: [windows, linux]
     runs-on: [self-hosted, Linux, X64, clb-ci-linux]
     environment: crates-io
