@@ -28,6 +28,8 @@ use fast_unsteady_results::twod::DssIntervals;
 const AREAS: &str = "Geometry/2D Flow Areas/Attributes";
 const STRUCTURES: &str = "Geometry/Structures/Attributes";
 const STORAGE: &str = "Geometry/Storage Areas/Attributes";
+/// Land-cover calibration regions; one row per region.
+const CALIBRATION_REGIONS: &str = "Geometry/Land Cover (Manning's n)/Attributes";
 
 /// A qualified 2D engine path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +257,22 @@ pub struct Route {
     /// Every lateral inflow hydrograph in the boundary sidecar enters the connected pool, which
     /// the storage connection reads (`Lateral Inflow Time Series - SA: <pool> BCLine:`).
     pub accounts_lateral_inflows: bool,
+    /// The engine writes the `Calibration Regions` output of land-cover calibration regions.
+    pub accounts_calibration_regions: bool,
     pub detail: String,
+}
+
+impl Engine {
+    /// Whether the engine writes `Calibration Regions` output. Only the coupled diffusion-wave
+    /// path does (for a dry mesh; it fails the solve otherwise). The 2D-only engines do not.
+    pub fn writes_calibration_regions(self) -> bool {
+        matches!(self, Self::CoupledDiffusionWave)
+    }
+}
+
+/// Number of land-cover calibration regions in the bundle.
+pub fn calibration_regions(bundle: &Bundle) -> Result<u64, String> {
+    rows(bundle, CALIBRATION_REGIONS)
 }
 
 /// Whether every sidecar lateral inflow series is a storage-area inflow into `pool`.
@@ -324,6 +341,7 @@ pub fn build(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
                 accounts_structures: true,
                 accounts_storage_areas: false,
                 accounts_lateral_inflows: false,
+                accounts_calibration_regions: engine.writes_calibration_regions(),
                 detail: "two 2D flow areas joined by the qualified SA/2D Dam connection".into(),
             }));
         }
@@ -346,6 +364,7 @@ pub fn build(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
             accounts_structures: connection && structures == 1,
             accounts_storage_areas: pool.is_some(),
             accounts_lateral_inflows: pool.is_some_and(|pool| inflows_enter_pool(bundle, &pool)),
+            accounts_calibration_regions: engine.writes_calibration_regions(),
             detail: if connection {
                 "one 2D flow area with one gated storage-area connection".into()
             } else {
@@ -364,6 +383,7 @@ pub fn build(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
             accounts_structures: laterals == structures,
             accounts_storage_areas: false,
             accounts_lateral_inflows: false,
+            accounts_calibration_regions: engine.writes_calibration_regions(),
             detail: format!(
                 "one reach and one 2D flow area linked by {laterals} lateral structure(s)"
             ),
@@ -481,6 +501,14 @@ pub fn solve(
     backend: Backend,
     threads: usize,
 ) -> Result<Solved, String> {
+    // Callers that skip the capability report must not get results missing the regions' output.
+    let regions = calibration_regions(bundle)?;
+    if regions > 0 && !engine.writes_calibration_regions() {
+        return Err(format!(
+            "{}: {regions} land-cover calibration region(s); this path does not write their              'Calibration Regions' output",
+            engine.name()
+        ));
+    }
     #[cfg(feature = "mkl-link")]
     let _mkl_threads = (backend == Backend::Mkl).then(OneMklThread::new);
     let start = std::time::Instant::now();
@@ -556,4 +584,19 @@ pub fn solve(
         "2D backend {} is unavailable in this build",
         backend.name()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Engine;
+
+    /// Only the coupled path writes `Calibration Regions`; the dispatcher converts the bundle
+    /// report's `geometry.calibration_region_output` refusal on that path alone, and `solve`
+    /// refuses regions on the others.
+    #[test]
+    fn only_the_coupled_path_writes_calibration_regions() {
+        assert!(Engine::CoupledDiffusionWave.writes_calibration_regions());
+        assert!(!Engine::DiffusionWave.writes_calibration_regions());
+        assert!(!Engine::SweElm.writes_calibration_regions());
+    }
 }

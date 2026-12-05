@@ -126,9 +126,10 @@ const GEOMETRY_PLANNED: &[(&str, &str, &str)] = &[
 
 /// Land-cover calibration regions (`LCMann Region` blocks in the geometry text). HEC-RAS writes a
 /// `Calibration Regions` group of unsteady time series for them (volume, WSE statistics, perimeter
-/// and internal flows, roughness factor) that this build does not write, so a plan with regions is
-/// refused until those outputs are produced. The regional Manning's n itself reaches the solver
-/// through the preprocessed cell and face values.
+/// and internal flows, roughness factor). Only the coupled 1D + 2D diffusion-wave path writes it
+/// (for a dry mesh), so the bundle report refuses regions and the dispatcher converts the refusal
+/// on that path. The regional Manning's n itself reaches the solver through the preprocessed cell
+/// and face values.
 const LAND_COVER_REGIONS: &str = "Geometry/Land Cover (Manning's n)/Attributes";
 
 fn calibration_region_refusal(regions: u64) -> Option<Feature> {
@@ -136,7 +137,8 @@ fn calibration_region_refusal(regions: u64) -> Option<Feature> {
         refuse(
             "geometry.calibration_region_output",
             format!(
-                "{regions} land-cover calibration region(s); their 'Calibration Regions'                  time-series output is not written"
+                "{regions} land-cover calibration region(s); only the coupled 1D + 2D path 
+                 writes their 'Calibration Regions' output"
             ),
             "P4",
         )
