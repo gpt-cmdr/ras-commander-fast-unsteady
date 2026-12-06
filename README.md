@@ -109,7 +109,10 @@ Each result applies to the models and sizes it covers.
     (0.58×).
   - HEC-RAS's plan pre-compute (about 3,900 s on this model) is still needed to build the pre-solve
     bundle, so the saving is in the unsteady phase only.
-  - The page discloses the model's calibration-region handling and an indicative adjustment for it.
+  - **The stock release refuses UPGU3** (`geometry.calibration_region_output`): the model has a
+    land-cover calibration region, and that output is not written yet. The measured build added one
+    line that accepts calibration regions on the 2D-only diffusion-wave path. The page describes this,
+    and gives an indicative adjustment for the region accounting fast-unsteady skips.
 
 The recommended setting is one thread. Choose `--solver faer` for speed after validating the plan
 with it. On UPGU3, faer reproduced HEC-RAS's water surface within one float32 unit in the last place
