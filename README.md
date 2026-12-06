@@ -90,12 +90,31 @@ Validate a plan before relying on faer. The per-plan record is
 
 ### Performance
 
-The [thread-scaling and memory benchmark](docs/benchmarks/2026-12-04-thread-scaling.md) compares
-0.1.1-exp with HEC-RAS 7.0.2 on the nine qualified parity cases (up to 5,391 cells). Against the
-unsteady computation time HEC-RAS records, at its default and at its best measured core count, 1D
-plans solve 2–15× faster; 2D plans run at 0.6–3.4× HEC-RAS speed with the default oneMKL solver and
-1.3–11.6× with faer. Peak memory is below the HEC-RAS process tree's on every case. The recommended
-setting is one thread.
+Two benchmarks measure fast-unsteady against the unsteady computation time HEC-RAS 7.0.2 records.
+Each result applies to the models and sizes it covers.
+
+- **Small qualified cases.** The [thread-scaling and memory benchmark](docs/benchmarks/2026-12-04-thread-scaling.md)
+  covers 0.1.1-exp on the nine qualified parity cases (up to 5,391 cells). It compares against HEC-RAS
+  at its default and at its best measured core count.
+  - 1D plans solve 2–15× faster.
+  - The small 2D plans (354–5,391 cells) run at 0.6–3.4× HEC-RAS speed with the default oneMKL solver
+    and 1.3–11.6× with faer.
+  - Peak memory is below the HEC-RAS process tree's on every case.
+- **One large 2D model.** The [UPGU3 benchmark](docs/benchmarks/2026-12-06-upgu3-scale.md) covers a
+  development build after 0.1.1-exp. The model is a 292,677-cell diffusion-wave model from a FEMA eBFE
+  study, derived without rain, run at one thread.
+  - Against HEC-RAS at one core over 0–24 h, faer is 1.84× faster and oneMKL 1.08×; over 0–48 h oneMKL
+    is 1.39× faster.
+  - Against HEC-RAS at its default core setting (0–24 h), faer is level (0.99×) and oneMKL is slower
+    (0.58×).
+  - HEC-RAS's plan pre-compute (about 3,900 s on this model) is still needed to build the pre-solve
+    bundle, so the saving is in the unsteady phase only.
+  - The page discloses the model's calibration-region handling and an indicative adjustment for it.
+
+The recommended setting is one thread. Choose `--solver faer` for speed after validating the plan
+with it. On UPGU3, faer reproduced HEC-RAS's water surface within one float32 unit in the last place
+with identical iteration counts (L2). Keep `--solver mkl`, the default, when bitwise parity matters:
+on UPGU3 it reproduced every hydraulic dataset bitwise over 0–24 h.
 
 ### Performance options
 
