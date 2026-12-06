@@ -19,6 +19,8 @@ pub struct BoundarySeries {
     pub flow_cell_ids: Option<Vec<i32>>,
     pub base: BoundarySamples,
     pub hydrograph: BoundarySamples,
+    /// Rows of the DSS Adaptive Hydrograph Output block (Courant stepping only).
+    pub adaptive: BoundarySamples,
 }
 
 pub fn add_boundary_lines(
@@ -33,6 +35,13 @@ pub fn add_boundary_lines(
         }
         write(tree, BASE_TS, area, line, &line.base)?;
         write(tree, &dss, area, line, &line.hydrograph)?;
+        if !line.adaptive.total.is_empty() {
+            let adaptive = format!(
+                "{UNSTEADY}/Output/Output Blocks/{}/Unsteady Time Series",
+                super::DSS_ADAPTIVE_HYDROGRAPH
+            );
+            write(tree, &adaptive, area, line, &line.adaptive)?;
+        }
     }
     Ok(())
 }

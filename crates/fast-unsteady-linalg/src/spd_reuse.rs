@@ -40,7 +40,7 @@ impl Default for Options {
             pattern_cache: true,
             skip_equal: true,
             split_phases: false,
-            capacity: 256,
+            capacity: 4096,
             budget_bytes: DEFAULT_BUDGET_BYTES,
         }
     }

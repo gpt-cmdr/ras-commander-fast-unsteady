@@ -11,7 +11,7 @@ use crate::{
     params::Params,
     steady::{SteadyModel, ic},
 };
-use fast_unsteady_bundle::{Bundle, hdf::Value};
+use fast_unsteady_bundle::{Bundle, hdf::Value, ruleset::RuleSet};
 use fast_unsteady_linalg::hec_skyline::{SkylineProfile, SkylineSystem};
 use fast_unsteady_results::time;
 
@@ -186,7 +186,14 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
         slope: PLACEHOLDER_SLOPE,
     }];
     let stations = [up[2].clone(), down[2].clone()];
-    let steady = SteadyModel::build(&s.execution_sidecar.path, &net, &stations, &params)?;
+    let allow_zero_pilot = s.ruleset == Some(RuleSet::Hecras66);
+    let steady = SteadyModel::build_placeholder(
+        &s.execution_sidecar.path,
+        &net,
+        &stations,
+        &params,
+        allow_zero_pilot,
+    )?;
     if !steady.geom.junctions.is_empty() || steady.geom.nodes.iter().any(|node| node.reach != up[1])
     {
         return Ok(None);

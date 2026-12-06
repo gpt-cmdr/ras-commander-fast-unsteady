@@ -264,6 +264,7 @@ pub fn volume_accounting_with_storage(
         reach_end: end as f32,
         sa_start: sa_start as f32,
         sa_end: sa_end as f32,
+        precipitation_excess: None,
     }
 }
 

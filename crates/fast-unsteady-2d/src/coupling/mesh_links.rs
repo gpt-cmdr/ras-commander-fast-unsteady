@@ -2,7 +2,8 @@
 
 use super::STRUCTURES;
 use crate::geometry::{FlowArea, Geometry};
-use fast_unsteady_bundle::hdf::H5;
+use crate::weir_connectivity::WeirConnectivityTable;
+use fast_unsteady_bundle::Bundle;
 use std::collections::BTreeSet;
 
 const IBC: &str = "Geometry/GeomPreprocess/IBC_CON";
@@ -10,10 +11,11 @@ const IBC: &str = "Geometry/GeomPreprocess/IBC_CON";
 /// Validate 2D connections. Returns `true` when at least one connection exists and every
 /// connection joins two different meshes; those route through the mesh link run.
 pub(super) fn check(
-    h: &H5,
+    bundle: &Bundle,
     geometry: &Geometry,
     attributes: &[Vec<String>],
 ) -> Result<bool, String> {
+    let h = &bundle.h5;
     let mut links = attributes.iter().enumerate().filter(|(_, item)| {
         item[0] == "Connection"
             && item[1] == "Weir/Gate/Culverts"
@@ -23,15 +25,7 @@ pub(super) fn check(
     let Some(first) = links.next() else {
         return Ok(false);
     };
-    let path = format!("{STRUCTURES}/Default Weir Connectivity");
-    if !h.exists(&path)? {
-        return Err(format!(
-            "{path}: requires the geometry-completed face-point map"
-        ));
-    }
-    let tags = h.compound_strings(&path, &["HW/TW", "RS/FP"])?;
-    let ids = h.compound_number(&path, "SID")?;
-    let stations = h.compound_f32(&path, "Station")?;
+    let connectivity = WeirConnectivityTable::read(bundle)?;
     let node_ids = h.compound_number(&format!("{STRUCTURES}/Attributes"), "SNN ID")?;
     let mut nodes = Vec::new();
     if h.exists(&format!("{IBC}/IBCTYP"))? {
@@ -67,17 +61,13 @@ pub(super) fn check(
                 .ok_or_else(|| format!("{name}: unknown mesh side {side:?}"))
         };
         let map = |side: &str, area: &FlowArea| -> Result<Vec<(usize, f32)>, String> {
-            let rows = tags
-                .iter()
-                .zip(&ids)
-                .zip(&stations)
-                .filter(|&((tag, &sid), _)| sid == id as f64 && tag[0] == side)
-                .map(|((tag, _), &station)| {
-                    let point = tag[1]
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|&point| point < area.mesh.face_points.len())
-                        .ok_or_else(|| format!("{name}: invalid {side} face-point {}", tag[1]))?;
+            let rows = connectivity
+                .side(id, name, side)?
+                .into_iter()
+                .map(|(point, station)| {
+                    if point >= area.mesh.face_points.len() {
+                        return Err(format!("{name}: invalid {side} face-point {point}"));
+                    }
                     Ok((point, station))
                 })
                 .collect::<Result<Vec<_>, String>>()?;

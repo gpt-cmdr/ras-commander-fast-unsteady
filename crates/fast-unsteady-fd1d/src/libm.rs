@@ -83,6 +83,27 @@ pub fn try_source() -> Result<PowfSource, &'static str> {
     configured().map(|libm| libm.source.clone())
 }
 
+/// Environment equivalent of the CLI's `--require-intel-libm` (`1` turns it on).
+pub const REQUIRE_INTEL_LIBM_ENV: &str = "FAST_UNSTEADY_REQUIRE_INTEL_LIBM";
+
+/// Whether `FAST_UNSTEADY_REQUIRE_INTEL_LIBM` asks for the Intel libm.
+pub fn intel_required_by_env() -> Result<bool, String> {
+    parse_intel_required(std::env::var_os(REQUIRE_INTEL_LIBM_ENV).as_deref())
+}
+
+/// Unset, empty or `0` is off and `1` is on; anything else is an error.
+fn parse_intel_required(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value.map(|v| v.to_str()) {
+        None => Ok(false),
+        Some(Some("" | "0")) => Ok(false),
+        Some(Some("1")) => Ok(true),
+        Some(_) => Err(format!(
+            "{REQUIRE_INTEL_LIBM_ENV} must be 0 or 1, not {:?}",
+            value.unwrap_or_default()
+        )),
+    }
+}
+
 /// Powf dispatch for the fixed half exponent in unsteady friction method 3.
 #[derive(Default)]
 pub(crate) struct GeometricMeanPower(Option<PowF>);
@@ -172,6 +193,20 @@ fn load(_path: &str) -> std::io::Result<(PowF, Option<UnaryF>, Option<UnaryF>)> 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn require_switch_accepts_only_zero_or_one() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_intel_required(None), Ok(false));
+        assert_eq!(parse_intel_required(Some(OsStr::new(""))), Ok(false));
+        assert_eq!(parse_intel_required(Some(OsStr::new("0"))), Ok(false));
+        assert_eq!(parse_intel_required(Some(OsStr::new("1"))), Ok(true));
+        let error = parse_intel_required(Some(OsStr::new("yes"))).unwrap_err();
+        assert!(error.contains(REQUIRE_INTEL_LIBM_ENV), "{error}");
+        assert!(error.contains("\"yes\""), "{error}");
+    }
+
     #[test]
     fn fallback_half_power_is_sqrt() {
         if std::env::var_os("FAST_UNSTEADY_INTEL_LIBM").is_none() {

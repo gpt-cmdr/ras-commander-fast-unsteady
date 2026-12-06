@@ -8,7 +8,8 @@ pub(crate) use self::series::Series;
 use crate::boundary::BoundaryLine;
 use crate::geometry::{Geometry, rows};
 use crate::native_pow::pow32;
-use fast_unsteady_bundle::Bundle;
+use crate::weir_connectivity::WeirConnectivityTable;
+use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_results::twod::{PoolGeometry, PoolSample};
 
 const STORAGE: &str = "Geometry/Storage Areas";
@@ -21,6 +22,7 @@ const FT2_PER_ACRE: f64 = 43_560.0;
 #[derive(Debug)]
 pub(crate) struct PoolConnection {
     pub(crate) area: usize,
+    ruleset: RuleSet,
     pub(crate) output_geometry: PoolGeometry,
     tailwater_inverts: Vec<f32>,
     pub(crate) segment_faces: Vec<usize>,
@@ -121,7 +123,7 @@ impl PoolConnection {
                 ],
             )?
         };
-        if mesh_links::check(h, geometry, &attributes)? && pool_count == 0 {
+        if mesh_links::check(bundle, geometry, &attributes)? && pool_count == 0 {
             return Ok(None);
         }
         if pool_count != 1 || conn_count != 1 {
@@ -166,23 +168,19 @@ impl PoolConnection {
             return Err("unsupported storage table or initial elevation".into());
         }
 
-        let points = format!("{STRUCTURES}/Default Weir Connectivity");
-        let tags = h.compound_strings(&points, &["HW/TW", "RS/FP"])?;
-        let stations = h.compound_f32(&points, "Station")?;
-        if tags.len() < 2 || stations.len() != tags.len() {
+        let connectivity = WeirConnectivityTable::read(bundle)?;
+        if !connectivity.side(0, &item[7], "HW")?.is_empty() {
+            return Err("invalid storage tailwater face-point sequence".into());
+        }
+        let tw_rows = connectivity.side(0, &item[7], "TW")?;
+        if tw_rows.len() < 2 {
             return Err("storage connection has no ordered face-point stations".into());
         }
+        let face_points: Vec<usize> = tw_rows.iter().map(|&(fp, _)| fp).collect();
+        let stations: Vec<f32> = tw_rows.iter().map(|&(_, station)| station).collect();
         let mut sections = Vec::new();
-        for (i, pair) in tags.windows(2).enumerate() {
-            let index = |row: &[String]| {
-                (row[0] == "TW")
-                    .then(|| row[1].parse::<usize>().ok())
-                    .flatten()
-            };
-            let [a, b] = [index(&pair[0]), index(&pair[1])];
-            let (a, b) = a
-                .zip(b)
-                .ok_or("invalid storage tailwater face-point sequence")?;
+        for (i, pair) in face_points.windows(2).enumerate() {
+            let [a, b] = [pair[0], pair[1]];
             let face = mesh
                 .faces
                 .iter()
@@ -303,7 +301,8 @@ impl PoolConnection {
             std::fs::read(&bundle.summary.boundary_sidecar.path).map_err(|e| e.to_string())?;
         let sidecar = String::from_utf8_lossy(&sidecar);
         let node = h.compound_number(&id_key, "SNN ID")?[0] as usize;
-        let schedule = Series::gate(&sidecar, node, gate_name)?;
+        let ruleset = bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70);
+        let schedule = Series::gate(&sidecar, node, gate_name, ruleset)?;
         let stability = bundle
             .summary
             .plan_parameters
@@ -330,9 +329,9 @@ impl PoolConnection {
             gate_name: gate_name.clone(),
             node_pointer: i32::try_from(node).map_err(|_| "storage node pointer exceeds int32")?,
             reference_station,
-            tailwater_face_points: tags
+            tailwater_face_points: face_points
                 .iter()
-                .map(|tag| tag[1].parse::<i32>().map_err(|e| e.to_string()))
+                .map(|&fp| i32::try_from(fp).map_err(|e| e.to_string()))
                 .collect::<Result<_, _>>()?,
             tailwater_face_point_stations: stations,
             segment_stations,
@@ -348,6 +347,7 @@ impl PoolConnection {
         };
         Ok(Some(Self {
             area,
+            ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
             output_geometry,
             tailwater_inverts,
             segment_faces: sections.iter().map(|&(_, _, face, _)| face).collect(),
@@ -611,17 +611,7 @@ impl PoolRun<'_> {
         } else {
             0.0
         };
-        let mut weir = [
-            sample.weir_cfs,
-            f32::NAN,
-            f32::NAN,
-            f32::NAN,
-            0.0,
-            f32::NAN,
-            f32::NAN,
-            f32::NAN,
-            f32::NAN,
-        ];
+        let mut weir = dry_weir_variables(sample.weir_cfs, model.ruleset);
         if sample.weir_cfs > 0.0 {
             let mut width = 0.0;
             let mut area = 0.0;
@@ -742,6 +732,28 @@ pub(crate) fn warmup_outflow_fraction(remaining: usize, total: usize) -> f32 {
     1.0 - weight
 }
 
+/// Dry-crest `Weir Variables` row under the active rule set.
+///
+/// HEC-RAS 6.6 leaves the reported `Weir Coef` slot (column 7) at `0.0` when crest flow is
+/// zero, so it writes `0.0` instead of `NaN`. HEC-RAS 7.0.2 writes `NaN` in column 7.
+pub(crate) fn dry_weir_variables(weir_cfs: f32, ruleset: RuleSet) -> [f32; 9] {
+    let dry_coef = match ruleset {
+        RuleSet::Hecras66 => 0.0,
+        RuleSet::Hecras70 => f32::NAN,
+    };
+    [
+        weir_cfs,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        0.0,
+        f32::NAN,
+        f32::NAN,
+        dry_coef,
+        f32::NAN,
+    ]
+}
+
 fn ogee_ratio(head_ratio: f32) -> Result<f32, String> {
     // Approach-height ratio 0.6. Breakpoints are from the native free-crest correction.
     const KNOTS: [[f32; 2]; 6] = [
@@ -758,4 +770,28 @@ fn ogee_ratio(head_ratio: f32) -> Result<f32, String> {
     };
     let [low, a] = KNOTS[i - 1];
     Ok((b - a) * (high - head_ratio) / (low - high) + b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dry_weir_variables;
+    use fast_unsteady_bundle::ruleset::RuleSet;
+
+    #[test]
+    fn dry_weir_variables_follow_ruleset_weir_coef_sentinel() {
+        let v66 = dry_weir_variables(0.0, RuleSet::Hecras66);
+        assert_eq!(v66[0], 0.0);
+        assert_eq!(v66[4], 0.0);
+        assert_eq!(v66[7].to_bits(), 0.0_f32.to_bits());
+        for col in [1, 2, 3, 5, 6, 8] {
+            assert!(v66[col].is_nan(), "6.6 col {col} must be NaN");
+        }
+
+        let v70 = dry_weir_variables(0.0, RuleSet::Hecras70);
+        assert_eq!(v70[0], 0.0);
+        assert_eq!(v70[4], 0.0);
+        for col in [1, 2, 3, 5, 6, 7, 8] {
+            assert!(v70[col].is_nan(), "7.0 col {col} must be NaN");
+        }
+    }
 }

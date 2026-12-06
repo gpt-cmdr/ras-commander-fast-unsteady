@@ -1,20 +1,80 @@
 # Math routines and parity
 
-The 1D finite-difference engine uses Rust math by default. On Windows, set
-`FAST_UNSTEADY_INTEL_LIBM` to the `x64\libmmd.dll` shipped with HEC-RAS 7.0.2
-to use Intel `powf` for unsteady friction method 3 and local partial inertia (LPI).
+The engines use Rust math by default. On Windows, set `FAST_UNSTEADY_INTEL_LIBM`
+to the `x64\libmmd.dll` shipped with HEC-RAS 7.0.2 to use the Intel power
+functions where native HEC-RAS calls them:
+
+- 1D finite difference: `powf` for unsteady friction method 3 and local partial
+  inertia (LPI).
+- 2D diffusion wave, 2D SWE-ELM and the coupled 1D finite difference + 2D
+  diffusion wave route: `pow` for boundary-condition face conveyance and the
+  SWE-ELM face conveyance, and `powf` for the weir, gate and critical-depth
+  powers of lateral structures, storage and mesh connections, structure
+  velocities and SWE-ELM. The 2D engines use Intel only when the DLL exports
+  both functions; otherwise both fall back to Rust.
 
 ```powershell
 $env:FAST_UNSTEADY_INTEL_LIBM = 'C:\Program Files (x86)\HEC\HEC-RAS\7.0.2\x64\libmmd.dll'
-fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF>
+fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --require-intel-libm
 ```
 
-Check `libm.unsteady_friction_powf` in the JSON solve report. `"Rust"` selects a
-binary32 square root. `{"IntelDll": "<path>"}` confirms that the DLL export
-loaded. The legacy `engine_report.powf` field carries the same selection.
-If the configured DLL cannot be loaded, `solve` and `time` exit with the DLL
-path and loader error. Placeholder solves and refusals before engine selection
-report `libm: null`.
+A single 1-ULP power difference can change a solution. On a large diffusion-wave
+benchmark plan, nine boundary-condition face evaluations differed by 1 ULP between Rust and
+Intel `pow`, and the Rust run first left the native solution at step 546. Runs
+that are compared with native HEC-RAS must load the Intel library.
+
+## Report fields
+
+The JSON solve report records what each engine loaded:
+
+| Field | Routes | Value |
+| --- | --- | --- |
+| `libm.unsteady_friction_powf` | every computed route | `{"IntelDll": "<path>"}` or `"Rust"` |
+| `libm.two_d_pow` | 2D diffusion wave, SWE-ELM, coupled 1D + 2D | `{"IntelDll": "<path>"}` or `"Rust"` |
+
+`{"IntelDll": "<path>"}` confirms that the exports loaded from that DLL. With
+`"Rust"`, `unsteady_friction_powf` selects a binary32 square root and
+`two_d_pow` selects Rust `f64::powf` and `f32::powf`. The legacy
+`engine_report.powf` field repeats `unsteady_friction_powf`. `two_d_pow` is
+absent on 1D routes. If the configured DLL cannot be loaded, `solve` and `time`
+exit with the DLL path and loader error. Placeholder solves and refusals before
+engine selection report `libm: null`. Nothing about the selection is written to
+the results HDF.
+
+## Warning and requirement
+
+On Windows, a 2D route that runs on Rust `pow`/`powf` prints one warning line to
+standard error before it solves:
+
+```text
+fast-unsteady: warning: the 2D engine uses Rust pow/powf because the Intel libm is not loaded, ...
+```
+
+The run continues and its results are written as usual.
+
+`--require-intel-libm` on `solve` or `time` turns the warning into a refusal.
+`FAST_UNSTEADY_REQUIRE_INTEL_LIBM=1` does the same for every invocation
+(unset, empty or `0` is off; any other value is a usage error, exit 1). The
+command exits 3 with nothing written when a power function the route uses would
+be Rust:
+
+- before the bundle is opened, when `FAST_UNSTEADY_INTEL_LIBM` is unset;
+- after routing, when a 2D route's `two_d_pow` is `"Rust"`.
+
+`solve` prints a refusal with the key `libm.intel_required` and the `libm`
+block; `time` prints the reason on standard error. Placeholder solves compute no
+hydraulics and ignore the requirement. Without the flag or variable, behaviour
+is unchanged, and the DLL is never loaded unless `FAST_UNSTEADY_INTEL_LIBM`
+names it.
+
+Tests that drive the 2D engines directly, such as the diffusion-wave and SWE-ELM
+fixture oracles, call `fast_unsteady_2d::require_intel_libm_from_env()` and fail
+when the variable is `1` and the 2D engines would use Rust.
+
+The sweep, timing and FV-pair scripts in `harness/` pass `--require-intel-libm`
+to every solve.
+
+## Steady math
 
 Both modes use the same steady math. The conveyance calculation uses a
 fixed-exponent polynomial for the binary32 value of `2/3`. Near a binary32
@@ -43,7 +103,7 @@ error of 0.0000076294 ft against the one-core native result. The same case is
 whole-file L1 with Intel selected. Every other P1 plan is whole-file L1 in both
 modes. Both computed and oracle initial stages were checked. The sampled ULP
 results apply to the tested operands. The FV and 2D engines still need
-measurements on recorded operands from their own parity plans.
+ULP measurements on recorded operands from their own parity plans.
 
 The CLB evidence record at
 `the project notes`

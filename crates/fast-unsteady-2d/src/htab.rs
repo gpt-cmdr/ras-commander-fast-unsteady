@@ -28,7 +28,7 @@ pub struct HydraulicTables {
 /// One memo slot per face, keyed by the elevation's bits. `face_section` is a pure function of
 /// the face's curve, length, elevation and Manning scale, so a hit returns exactly what the call
 /// would compute. Callers repeat their previous elevation for a face 67-89% of the time
-/// Each slot is a sequence lock, so the opt-in worker pool may read and
+/// in profiled runs. Each slot is a sequence lock, so the opt-in worker pool may read and
 /// fill slots concurrently: a reader that races a writer just computes the value itself.
 #[derive(Default)]
 pub(crate) struct FaceMemo {
@@ -115,7 +115,6 @@ impl FaceMemo {
 /// Evaluate cell storage and the local wetted area used by the solver.
 /// At interior knots, use the segment ending at the knot. Above the table, use the full area.
 pub fn cell_storage(curve: &[[f32; 2]], surface_area: f64, elevation: f64) -> (f64, f64) {
-    crate::prof::memo_probe("cell_storage", curve.as_ptr() as usize, elevation.to_bits());
     if curve.is_empty() || elevation.is_nan() {
         return (0.0, 0.0);
     }
@@ -153,7 +152,6 @@ pub(crate) fn face_section(
     elevation: f64,
     manning_scale: f64,
 ) -> (FaceHydraulics, f64) {
-    crate::prof::memo_probe("face_section", curve.as_ptr() as usize, elevation.to_bits());
     let Some(first) = curve.first() else {
         return (FaceHydraulics::default(), 0.0);
     };

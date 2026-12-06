@@ -322,12 +322,12 @@ fn record(
             [face.output_elevation, flow as f32]
         };
         let samples: Vec<_> = faces.iter().map(sample).collect();
-        let stage = if matches!(faces[0].prescription, Prescription::NormalDepth(_)) {
-            normal_depth_line_stage(&samples)
-        } else {
-            flow_stage.unwrap_or(samples[0][0])
+        let stage = match faces[0].prescription {
+            Prescription::NormalDepth(_) => normal_depth_line_stage(&samples),
+            Prescription::Flow(_) => crate::forcing::flow_line_stage(&samples),
+            _ => flow_stage.unwrap_or(samples[0][0]),
         };
-        let flow = samples.iter().map(|row| row[1]).sum::<f32>();
+        let flow = crate::forcing::line_total(samples.iter().map(|row| row[1]));
         for block in [
             base.then_some(&mut line.base),
             dss.then_some(&mut line.hydrograph),
@@ -380,10 +380,11 @@ fn record(
     }
     let computation = AreaComputation {
         step_seconds,
-        volume_acre_feet: volume as f32 / ACRE_FOOT as f32,
+        volume_acre_feet: mesh.reported_acre_feet(volume),
         maximum_velocity,
         maximum_stage: (maximum.0 as f32, maximum.1),
         minimum_stage: (minimum.0 as f32, minimum.1),
+        courant: None,
     };
     if base {
         output.computations.push(computation);

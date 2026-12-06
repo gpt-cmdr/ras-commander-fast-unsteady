@@ -136,16 +136,34 @@ impl XGeometry {
         crossings: bool,
         lateral: bool,
     ) -> Result<Self, Refusal> {
+        Self::read_options(path, crossings, lateral, false)
+    }
+
+    pub(crate) fn read_placeholder(path: &Path, allow_zero_pilot: bool) -> Result<Self, Refusal> {
+        Self::read_options(path, false, false, allow_zero_pilot)
+    }
+
+    fn read_options(
+        path: &Path,
+        crossings: bool,
+        lateral: bool,
+        allow_zero_pilot: bool,
+    ) -> Result<Self, Refusal> {
         let raw = std::fs::read(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
         let text = String::from_utf8_lossy(&raw);
-        Self::parse_structures(&text, crossings, lateral)
+        Self::parse_options(&text, crossings, lateral, allow_zero_pilot)
     }
 
     pub fn parse(text: &str) -> Result<Self, Refusal> {
-        Self::parse_structures(text, false, false)
+        Self::parse_options(text, false, false, false)
     }
 
-    fn parse_structures(text: &str, crossings: bool, lateral: bool) -> Result<Self, Refusal> {
+    fn parse_options(
+        text: &str,
+        crossings: bool,
+        lateral: bool,
+        allow_zero_pilot: bool,
+    ) -> Result<Self, Refusal> {
         let lines: Vec<&str> = text.split(['\r', '\n']).filter(|l| !l.is_empty()).collect();
         let mut junctions = Vec::new();
         let mut nodes = Vec::new();
@@ -219,7 +237,7 @@ impl XGeometry {
                     }
                     continue;
                 }
-                let (node, next) = Self::node(&lines, i)?;
+                let (node, next) = Self::node(&lines, i, allow_zero_pilot)?;
                 nodes.push(node);
                 i = next;
                 continue;
@@ -232,7 +250,7 @@ impl XGeometry {
         Ok(Self { nodes, junctions })
     }
 
-    fn node(lines: &[&str], at: usize) -> Result<(XsNode, usize), Refusal> {
+    fn node(lines: &[&str], at: usize, allow_zero_pilot: bool) -> Result<(XsNode, usize), Refusal> {
         let h = lines[at];
         let kind: i32 = h
             .get(4..8)
@@ -363,7 +381,7 @@ impl XGeometry {
             .first()
             .and_then(|t| t.parse().ok())
             .ok_or_else(|| bad("ineffective count"))?;
-        let pilot_channel = ih.get(1) == Some(&"T");
+        let mut pilot_channel = ih.get(1) == Some(&"T");
         i += 1;
         let mut ineffective = Vec::with_capacity(nin);
         for _ in 0..nin {
@@ -384,10 +402,13 @@ impl XGeometry {
                     "node {station}: pilot channel fields {line:?}"
                 )));
             };
-            if !f32_field(invert)?.is_finite()
-                || f32_field(width)? <= 0.0
-                || f32_field(roughness)? <= 0.0
-            {
+            let (invert, width, roughness) =
+                (f32_field(invert)?, f32_field(width)?, f32_field(roughness)?);
+            if allow_zero_pilot && invert == 0.0 && width == 0.0 && roughness == 0.0 {
+                // HEC-RAS 6.6 writes an inactive `0 T` + `0 0 0` pilot card on placeholder
+                // Fake Reach nodes where 7.0.2 writes `0 F`.
+                pilot_channel = false;
+            } else if !invert.is_finite() || width <= 0.0 || roughness <= 0.0 {
                 return Err(bad(format!("node {station}: invalid pilot channel")));
             }
             // The transient solver uses its native preprocessed pilot tables. The
@@ -463,7 +484,7 @@ impl XGeometry {
 
 #[cfg(test)]
 mod tests {
-    use super::Ineffective;
+    use super::{Ineffective, XGeometry};
 
     #[test]
     fn ineffective_area_reads_adjacent_eight_column_values() {
@@ -477,5 +498,28 @@ mod tests {
                 permanent: true,
             },
         );
+    }
+
+    #[test]
+    fn zero_pilot_channel_card_requires_hecras66_placeholder_opt_in() {
+        let sidecar = concat!(
+            "NODE   1Fake Reach      100                  100               0                                                \n",
+            "       1       F\n",
+            "       4\n",
+            "       0      10       0       0     100       0     100      10\n",
+            "Section - XS Manning's/Roughness Data\n",
+            "       1       F       F       0\n",
+            "       0     .03\n",
+            "       0       0       0       0       F       F       0     100       F       F       0       0       0       0\n",
+            "       1       0       F\n",
+            "       0     100       0\n",
+            "       0       T\n",
+            "       0       0       0\n",
+            "      .5     .47      20\n",
+        );
+        assert!(XGeometry::parse(sidecar).is_err());
+        let geom = XGeometry::parse_options(sidecar, false, false, true).unwrap();
+        assert_eq!(geom.nodes.len(), 1);
+        assert!(!geom.nodes[0].pilot_channel);
     }
 }

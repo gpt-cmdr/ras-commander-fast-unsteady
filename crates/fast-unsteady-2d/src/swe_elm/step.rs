@@ -426,14 +426,45 @@ impl<'a> SweElm<'a> {
                             )[0]
                         })
                 };
-                let gamma = if !no_advection && radius > MINIMUM_RADIUS {
-                    let power = crate::native_pow::pow(radius, 4.0 / 3.0);
+                let (friction_section, friction_radius) = if mesh.legacy_swe
+                    && let Some(prescription) = prescribed[face]
+                    && !matches!(prescription.prescription, Prescription::Connection(_))
+                {
+                    let cell = prescription.cell;
+                    let cell_stage = 0.5 * previous.stage[cell] + 0.5 * iterate.stage[cell];
+                    let stage = if matches!(prescription.prescription, Prescription::Stage) {
+                        let face_invert = f64::from(mesh.faces[face].minimum_elevation);
+                        let cell_invert = f64::from(mesh.cells[cell].minimum_elevation);
+                        let cell_top = self
+                            .area
+                            .tables
+                            .cell_volume
+                            .curve(cell)
+                            .last()
+                            .map_or(cell_invert, |row| f64::from(row[0]));
+                        legacy_boundary_face_stage(
+                            cell_stage,
+                            prescription.elevation,
+                            cell_invert,
+                            face_invert,
+                            cell_top,
+                            prescription.outward_sign > 0,
+                        )
+                    } else {
+                        cell_stage
+                    };
+                    table_section(self.area, face, stage)
+                } else {
+                    (section, radius)
+                };
+                let gamma = if !no_advection && friction_radius > MINIMUM_RADIUS {
+                    let power = crate::native_pow::pow(friction_radius, 4.0 / 3.0);
                     let speed = if sweep == 1 {
                         previous.terminal.initial_friction_speed(face)
                     } else {
                         previous.terminal.friction_speed(&iterate.terminal, face)
                     };
-                    manning_gamma(power, section.manning_n, speed, gravity_step)
+                    manning_gamma(power, friction_section.manning_n, speed, gravity_step)
                 } else {
                     0.0
                 };
@@ -788,6 +819,41 @@ fn storage(area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
     cell_storage(curve, surface, stage)
 }
 
+// 6.6 evaluates Manning friction before prescribing the boundary face section.
+fn legacy_boundary_face_stage(
+    cell_stage: f64,
+    ghost_stage: f64,
+    cell_invert: f64,
+    face_invert: f64,
+    cell_top: f64,
+    ghost_on_right: bool,
+) -> f64 {
+    let upper = cell_stage.max(ghost_stage);
+    let bed_difference = cell_top - face_invert;
+    if cell_stage <= ghost_stage || upper <= face_invert || bed_difference <= 0.0 {
+        return upper;
+    }
+    let depth = upper - cell_invert;
+    let transition = bed_difference + bed_difference;
+    if depth >= transition {
+        return upper;
+    }
+    let lower = if ghost_on_right {
+        ghost_stage - (cell_stage - ghost_stage)
+    } else {
+        ghost_stage
+    };
+    let base = face_invert.max(lower);
+    let base_depth = base - cell_invert;
+    let limited = base + (depth * depth - base_depth * base_depth) / transition;
+    if depth > bed_difference {
+        (((transition - depth) * limited + (depth - bed_difference) * upper) / bed_difference)
+            .min(upper)
+    } else {
+        limited.min(upper)
+    }
+}
+
 fn set_ghost_stages(
     area: &FlowArea,
     stage: &mut [f64],
@@ -818,5 +884,44 @@ fn set_ghost_stages(
             }
             Prescription::Stage => face.elevation,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_boundary_face_stage;
+
+    #[test]
+    fn legacy_boundary_stage_keeps_the_upper_stage_outside_the_limiter() {
+        // Cell at or below the ghost stage, or dry face: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(10.0, 11.0, 5.0, 6.0, 7.0, true),
+            11.0
+        );
+        assert_eq!(
+            legacy_boundary_face_stage(5.5, 5.2, 5.0, 6.0, 7.0, true),
+            5.5
+        );
+        // No bed difference: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(10.0, 9.0, 5.0, 7.0, 7.0, true),
+            10.0
+        );
+        // Deep flow beyond the transition depth: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(20.0, 19.0, 5.0, 6.0, 7.0, true),
+            20.0
+        );
+    }
+
+    #[test]
+    fn legacy_boundary_stage_limits_shallow_flow_toward_the_ghost() {
+        // Shallow flow above the face invert: limited below the upper stage.
+        let right = legacy_boundary_face_stage(6.2, 6.0, 5.0, 5.5, 7.0, true);
+        let left = legacy_boundary_face_stage(6.2, 6.0, 5.0, 5.5, 7.0, false);
+        assert!((right - (5.8 + 0.8 / 3.0)).abs() < 1e-12, "{right}");
+        assert!((left - (6.0 + 0.44 / 3.0)).abs() < 1e-12, "{left}");
+        // The right-hand ghost is reflected below the ghost stage before limiting.
+        assert!(right < left, "{right} {left}");
     }
 }

@@ -1,5 +1,7 @@
 //! Storage inflow and prescribed gate openings from the execution boundary sidecar.
 
+use fast_unsteady_bundle::ruleset::RuleSet;
+
 /// The paired fixed fields and right-anchored interpolation follow the P2 sidecar readers.
 #[derive(Debug)]
 pub(crate) struct Series(Vec<[f32; 2]>);
@@ -16,7 +18,12 @@ impl Series {
         Ok(series)
     }
 
-    pub(crate) fn gate(sidecar: &str, node: usize, name: &str) -> Result<Self, String> {
+    pub(crate) fn gate(
+        sidecar: &str,
+        node: usize,
+        name: &str,
+        ruleset: RuleSet,
+    ) -> Result<Self, String> {
         const HEADER: &str = "Number of Gate Groups and Internal Boundaries with Gates";
         let mut lines = sidecar.lines();
         if !lines.by_ref().any(|line| line.trim() == HEADER) {
@@ -42,7 +49,14 @@ impl Series {
             return Err("prescribed gate schedule does not match its structure group".into());
         }
         let n = count(lines.next())?;
-        if counts[1].parse::<usize>().ok() != Some(n) {
+        let header_count = counts[1].parse::<usize>().ok();
+        let count_ok = match ruleset {
+            // HEC-RAS 6.6 writes 0 in the header ordinate-count slot for SA/2D connection gate
+            // schedules and carries the series length only on the per-gate count line.
+            RuleSet::Hecras66 => header_count == Some(0) || header_count == Some(n),
+            RuleSet::Hecras70 => header_count == Some(n),
+        };
+        if !count_ok {
             return Err("gate ordinate counts disagree".into());
         }
         let series = Self::read(&mut lines, n)?;
@@ -105,4 +119,28 @@ fn fields<const N: usize>(line: Option<&str>) -> Result<[&str; N], String> {
         .collect::<Vec<_>>()
         .try_into()
         .map_err(|_| "invalid execution boundary controls".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Series;
+    use fast_unsteady_bundle::ruleset::RuleSet;
+
+    #[test]
+    fn gate_header_zero_ordinate_count_admitted_only_under_hecras66() {
+        let b66 = "\
+Number of Gate Groups and Internal Boundaries with Gates
+       1       0       1       0
+Time Series of Gate Opening Data for:Dam             
+       3       1       T       F       F
+Gate:Gate #1     
+       2
+       0       2       1       3
+";
+        let s = Series::gate(b66, 3, "Gate #1", RuleSet::Hecras66).unwrap();
+        assert_eq!(s.at(0.0), 2.0);
+        assert_eq!(s.at(1.0), 3.0);
+        let err = Series::gate(b66, 3, "Gate #1", RuleSet::Hecras70).unwrap_err();
+        assert_eq!(err, "gate ordinate counts disagree");
+    }
 }

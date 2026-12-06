@@ -4,8 +4,10 @@
 //! merges both maps' interior stations inside the centerline profile, and each segment and gate
 //! opening reports the perimeter cell that holds its start on each side.
 
+use crate::coupling::dry_weir_variables;
 use crate::geometry::{FlowArea, Geometry};
-use fast_unsteady_bundle::Bundle;
+use crate::weir_connectivity::WeirConnectivityTable;
+use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_results::twod::{MeshLinkGeometry, MeshLinkSample};
 
 const STRUCTURES: &str = "Geometry/Structures";
@@ -69,6 +71,7 @@ pub struct GateGroup {
 pub struct MeshConnection {
     pub name: String,
     pub node_pointer: i32,
+    pub ruleset: RuleSet,
     pub headwater: ConnectionSide,
     pub tailwater: ConnectionSide,
     /// Centerline crest profile `[station, elevation]`.
@@ -107,15 +110,8 @@ impl MeshConnection {
         )?;
         let number = |field| h.compound_number(&attributes, field);
         let real = |field| h.compound_f32(&attributes, field);
-        let ids = h.compound_number(&format!("{STRUCTURES}/Default Weir Connectivity"), "SID")?;
-        let tags = h.compound_strings(
-            &format!("{STRUCTURES}/Default Weir Connectivity"),
-            &["HW/TW", "RS/FP"],
-        )?;
-        let point_stations = h.compound_f32(
-            &format!("{STRUCTURES}/Default Weir Connectivity"),
-            "Station",
-        )?;
+        let connectivity = WeirConnectivityTable::read(bundle)?;
+        let ruleset = bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70);
         let (shape, profile) = h.f32_array(PROFILE)?;
         if !matches!(shape.as_slice(), [_, 2]) {
             return Err(format!("{PROFILE}: expected station-elevation rows"));
@@ -181,13 +177,7 @@ impl MeshConnection {
                     .ok_or_else(|| format!("{name}: unknown mesh side {side:?}"))
             };
             let side = |tag: &str, area: usize| -> Result<ConnectionSide, String> {
-                let rows: Vec<_> = tags
-                    .iter()
-                    .zip(&ids)
-                    .zip(&point_stations)
-                    .filter(|&((row, &sid), _)| sid == id as f64 && row[0] == tag)
-                    .map(|((row, _), &station)| (row[1].clone(), station))
-                    .collect();
+                let rows = connectivity.side(id, &name, tag)?;
                 read_side(&name, tag, area, &geometry.areas[area], &rows)
             };
             let headwater = side("HW", area(&item[3])?)?;
@@ -269,6 +259,7 @@ impl MeshConnection {
                 name,
                 node_pointer: i32::try_from(nodes[id] as i64)
                     .map_err(|_| "connection node pointer exceeds int32")?,
+                ruleset,
                 headwater,
                 tailwater,
                 crest,
@@ -749,6 +740,7 @@ impl MeshConnection {
                     .map(|o| o.tailwater_cell as i32)
                     .collect(),
             ],
+            truncate_tailwater_cells_to_headwater: self.ruleset == RuleSet::Hecras66,
         })
     }
 
@@ -800,17 +792,7 @@ impl MeshConnection {
         } else {
             0.0
         };
-        let mut weir = [
-            exchange.weir_cfs,
-            f32::NAN,
-            f32::NAN,
-            f32::NAN,
-            0.0,
-            f32::NAN,
-            f32::NAN,
-            f32::NAN,
-            f32::NAN,
-        ];
+        let mut weir = dry_weir_variables(exchange.weir_cfs, self.ruleset);
         if !exchange.pieces.is_empty() {
             let mut width = 0.0_f32;
             let mut area = 0.0_f32;
@@ -896,7 +878,7 @@ fn read_side(
     tag: &str,
     index: usize,
     area: &FlowArea,
-    rows: &[(String, f32)],
+    rows: &[(usize, f32)],
 ) -> Result<ConnectionSide, String> {
     let invalid = || format!("{name}: {tag} requires an ordered perimeter face-point map");
     if rows.len() < 2 {
@@ -904,17 +886,15 @@ fn read_side(
     }
     let mut face_points = Vec::with_capacity(rows.len());
     let mut stations = Vec::with_capacity(rows.len());
-    for (point, station) in rows {
-        let point = point
-            .parse::<usize>()
-            .ok()
-            .filter(|&point| point < area.mesh.face_points.len())
-            .ok_or_else(invalid)?;
-        if !station.is_finite() || stations.last().is_some_and(|&last| *station < last) {
+    for &(point, station) in rows {
+        if point >= area.mesh.face_points.len()
+            || !station.is_finite()
+            || stations.last().is_some_and(|&last| station < last)
+        {
             return Err(invalid());
         }
         face_points.push(point);
-        stations.push(*station);
+        stations.push(station);
     }
     let mut faces = Vec::with_capacity(rows.len() - 1);
     let mut cells = Vec::with_capacity(rows.len() - 1);

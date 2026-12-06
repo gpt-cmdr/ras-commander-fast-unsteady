@@ -7,7 +7,9 @@ name: release
 # - Manual run: build, smoke-test and package only (no release), unless `publish_crates` is set;
 #   then the crates-io job runs `cargo publish --dry-run` unless `crates_dry_run` is false.
 #
-# oneMKL 2026.1.0 comes from the pinned PyPI wheels (scripts/fetch-onemkl.py checks SHA-256).
+# oneMKL comes from the pinned PyPI wheels (scripts/fetch-onemkl.py checks SHA-256). Each platform
+# ships two builds: the standard build (oneMKL 2026.1.0) and the HEC-RAS 6.6 build, linked to the
+# oneMKL 2021.3.0 runtime HEC-RAS 6.6 ships, which 6.6 SWE-ELM parity requires (docs/rulesets.md).
 # Nothing here uses GitHub-hosted runners or remote reusable workflows.
 on:
   push:
@@ -37,7 +39,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  ONEMKL_DIR: build/onemkl
 
 jobs:
   prepare:
@@ -57,11 +58,19 @@ jobs:
         run: python3 -I scripts/github_release.py create "${GITHUB_REF_NAME}"
 
   windows:
-    name: windows x86-64
+    name: windows x86-64 (${{ matrix.build.name }})
     needs: [prepare]
     if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
     runs-on: [self-hosted, Windows, X64, clb-ci-windows]
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        build:
+          - { name: standard, mkl: "2026.1.0", suffix: "" }
+          - { name: hecras66, mkl: "2021.3.0", suffix: "-hecras66" }
+    env:
+      ONEMKL_DIR: build/onemkl-${{ matrix.build.mkl }}
     steps:
       - uses: actions/checkout@v4
 
@@ -81,10 +90,10 @@ jobs:
           cargo_exe="${cargo_exe//\//}"
           echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
 
-      - name: Stage oneMKL 2026.1.0
+      - name: Stage oneMKL ${{ matrix.build.mkl }}
         shell: pwsh
         run: |
-          python -I scripts/fetch-onemkl.py $env:ONEMKL_DIR
+          python -I scripts/fetch-onemkl.py $env:ONEMKL_DIR --version ${{ matrix.build.mkl }}
           "LIB=$((Resolve-Path "$env:ONEMKL_DIR/lib").Path);$env:LIB" | Out-File -Append $env:GITHUB_ENV
           "$((Resolve-Path "$env:ONEMKL_DIR/runtime").Path)" | Out-File -Append $env:GITHUB_PATH
 
@@ -107,7 +116,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
-          python -I scripts/package-release.py target/release/fast-unsteady.exe $env:ONEMKL_DIR dist "fast-unsteady-$version-x86_64-pc-windows-msvc"
+          python -I scripts/package-release.py target/release/fast-unsteady.exe $env:ONEMKL_DIR dist "fast-unsteady-$version${{ matrix.build.suffix }}-x86_64-pc-windows-msvc"
 
       - name: Bundle smoke test (packaged folder, clean PATH)
         shell: pwsh
@@ -122,7 +131,8 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
-          name: windows-release
+          # One artifact per build: v4 artifact names must be unique within a run.
+          name: windows-release-${{ matrix.build.name }}
           path: |
             dist/*.zip
             dist/*.sha256
@@ -139,7 +149,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: windows-release
+          pattern: windows-release-*
+          merge-multiple: true
           path: dist
       - name: Verify the checksum and upload to the draft release
         env:
@@ -150,11 +161,19 @@ jobs:
           python3 -I scripts/github_release.py upload "${GITHUB_REF_NAME}" dist/*.zip dist/*.sha256
 
   linux:
-    name: linux x86-64
+    name: linux x86-64 (${{ matrix.build.name }})
     needs: [prepare]
     if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
     runs-on: [self-hosted, Linux, X64, clb-ci-linux]
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        build:
+          - { name: standard, mkl: "2026.1.0", suffix: "" }
+          - { name: hecras66, mkl: "2021.3.0", suffix: "-hecras66" }
+    env:
+      ONEMKL_DIR: build/onemkl-${{ matrix.build.mkl }}
     steps:
       - uses: actions/checkout@v4
 
@@ -170,9 +189,9 @@ jobs:
           fi
           echo "toolchain: $tc"; rustup run "$tc" rustc --version
 
-      - name: Stage oneMKL 2026.1.0
+      - name: Stage oneMKL ${{ matrix.build.mkl }}
         run: |
-          python3 -I scripts/fetch-onemkl.py "$ONEMKL_DIR"
+          python3 -I scripts/fetch-onemkl.py "$ONEMKL_DIR" --version "${{ matrix.build.mkl }}"
           lib="$(realpath "$ONEMKL_DIR/lib")"
           echo "RUSTFLAGS=-L native=${lib} -C link-arg=-Wl,-rpath,\$ORIGIN" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$(realpath "$ONEMKL_DIR/runtime")" >> "$GITHUB_ENV"
@@ -193,7 +212,7 @@ jobs:
       - name: Package
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          python3 -I scripts/package-release.py target/release/fast-unsteady "$ONEMKL_DIR" dist "fast-unsteady-${version}-x86_64-unknown-linux-gnu"
+          python3 -I scripts/package-release.py target/release/fast-unsteady "$ONEMKL_DIR" dist "fast-unsteady-${version}${{ matrix.build.suffix }}-x86_64-unknown-linux-gnu"
 
       - name: Bundle smoke test (packaged folder, no LD_LIBRARY_PATH)
         run: |

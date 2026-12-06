@@ -40,10 +40,61 @@ pub struct FaceForcing<'a> {
     connection_slot: Vec<u32>,
     /// Per face, the position of its first entry in `normal_depth_flows`.
     normal_depth_slot: Vec<u32>,
+    /// Flow-boundary faces that withdraw water this step (negative line flow), in line and
+    /// face order. The DW solve limits each by the volume of its cell.
+    withdrawals: Vec<Withdrawal>,
+    /// Per boundary line, whether its flow this step is a withdrawal.
+    withdrawing: Vec<bool>,
     workers: Option<Arc<ThreadPool>>,
 }
 
 const NO_SLOT: u32 = u32::MAX;
+
+/// A flow-boundary face that withdraws water from its cell this step.
+#[derive(Debug, Clone, Copy)]
+struct Withdrawal {
+    face: usize,
+    cell: usize,
+    /// Outward sign of the stored face normal.
+    sign: i32,
+    /// The requested flow in the stored face-normal direction, before the volume limit.
+    requested: f64,
+}
+
+/// Native withdrawal limit (rule R2), all in double: the requested rate, capped by the
+/// cell's volume per second plus the inflow through its other faces; nothing from a dry cell.
+/// Inflow into `cell` through its faces other than `skip`, summing the inflows only, from
+/// face flows stored in the face-normal direction.
+pub(crate) fn other_face_inflow(
+    mesh: &crate::mesh::Mesh,
+    cell: usize,
+    skip: usize,
+    discharge: &[f64],
+) -> f64 {
+    let mut inflow = 0.0;
+    for entry in mesh.cell_faces(cell) {
+        let face = entry.face;
+        if face == skip {
+            continue;
+        }
+        let into = match mesh.boundary_cell(face) {
+            Some((_, outward)) => -f64::from(outward) * discharge[face],
+            None if mesh.faces[face].cells[1] == cell => discharge[face],
+            None => -discharge[face],
+        };
+        if into > 0.0 {
+            inflow += into;
+        }
+    }
+    inflow
+}
+
+pub(crate) fn limited_withdrawal(requested: f64, volume_rate: f64, inflow: f64) -> f64 {
+    if volume_rate <= 0.0 {
+        return 0.0;
+    }
+    requested.min((volume_rate + inflow).max(0.0))
+}
 
 impl<'a> FaceForcing<'a> {
     pub fn new(area: &'a FlowArea, boundaries: &'a [BoundaryLine]) -> Result<Self, String> {
@@ -77,6 +128,8 @@ impl<'a> FaceForcing<'a> {
             normal_depth_flows: Vec::new(),
             connection_slot: vec![NO_SLOT; n],
             normal_depth_slot: vec![NO_SLOT; n],
+            withdrawals: Vec::new(),
+            withdrawing: vec![false; boundaries.len()],
             workers: None,
         })
     }
@@ -132,6 +185,8 @@ impl<'a> FaceForcing<'a> {
         }
         self.connection_velocities.clear();
         self.normal_depth_flows.clear();
+        self.withdrawals.clear();
+        self.withdrawing.fill(false);
         let area = self.area;
         let gradients = &self.gradients;
         let initialize_face =
@@ -209,18 +264,40 @@ impl<'a> FaceForcing<'a> {
                     energy_slope,
                 } => {
                     let scaled = sampled_flow(series, time_seconds, flow_multiplier, warmup_ramp);
+                    let withdrawing = scaled < 0.0;
+                    self.withdrawing[line_index] = withdrawing;
                     self.next_flow_stages[line_index] = distribute_flow(
                         self.area,
                         bc,
                         scaled,
                         *energy_slope,
                         self.flow_stages[line_index],
-                        |face, discharge, area, elevation| {
+                        stage,
+                        |FlowFace {
+                             face,
+                             discharge,
+                             area,
+                             stage: face_stage,
+                             ..
+                         }| {
                             self.terms[face] = FaceTerm::Flux { discharge };
                             self.flow_area[face] = area;
+                            if withdrawing {
+                                let (cell, sign) = mesh.boundary_cell(face).unwrap();
+                                self.withdrawals.push(Withdrawal {
+                                    face,
+                                    cell,
+                                    sign,
+                                    requested: discharge,
+                                });
+                            }
                             let invert = f64::from(mesh.faces[face].minimum_elevation);
-                            if elevation > invert {
-                                self.next_flow_face_stages[face] = elevation as f32;
+                            if let Some(face_stage) = face_stage {
+                                self.next_flow_face_stages[face] = face_stage;
+                            }
+                            if let Some(elevation) = face_stage.map(f64::from)
+                                && elevation > invert
+                            {
                                 // Native's ghost cell holds max(cell stage, face invert). A flow
                                 // face that carries water into a cell below its invert keeps that
                                 // drop as its normal gradient, which enters the tangential
@@ -343,6 +420,36 @@ impl<'a> FaceForcing<'a> {
                 pressure: &self.pressure,
             },
         )
+    }
+
+    /// Native volume limit on flow-boundary withdrawals (rule R2). Each withdrawing face is
+    /// capped at its cell's start-of-step volume per second plus the inflow into the cell
+    /// through its other faces in the previous accepted step (`discharge`). A face whose cell
+    /// is already dry takes nothing. The limited double replaces the face term; the request
+    /// is kept for the boundary report.
+    pub(crate) fn limit_withdrawals(&mut self, discharge: &[f64], seconds: f64) {
+        let area = self.area;
+        let mesh = &area.mesh;
+        for w in &mut self.withdrawals {
+            let sign = f64::from(w.sign);
+            let wanted = sign * w.requested;
+            if wanted <= 0.0 {
+                continue;
+            }
+            let volume = crate::htab::cell_storage(
+                area.tables.cell_volume.curve(w.cell),
+                f64::from(mesh.cells[w.cell].surface_area),
+                self.previous_stage[w.cell],
+            )
+            .0;
+            let inflow = other_face_inflow(mesh, w.cell, w.face, discharge);
+            let allowed = limited_withdrawal(wanted, volume / seconds, inflow);
+            if allowed != wanted {
+                self.terms[w.face] = FaceTerm::Flux {
+                    discharge: sign * allowed,
+                };
+            }
+        }
     }
 
     pub(crate) fn add_connection_flow(&mut self, face: usize, inflow_cfs: f64) {
@@ -473,10 +580,20 @@ impl<'a> FaceForcing<'a> {
         theta: f64,
         mut add: impl FnMut(f64),
     ) {
-        for line in self.boundaries {
+        for (line, &withdrawing) in self.boundaries.iter().zip(&self.withdrawing) {
             if let BoundaryKind::Flow { series, .. } = &line.kind {
-                // Accounting uses the prescribed ordinate before splitting it among faces.
-                add(-series.at(sample_time) * seconds);
+                if withdrawing {
+                    // A withdrawal books the volume-limited flows actually taken.
+                    let mut taken = 0.0;
+                    for entry in &line.faces {
+                        let (_, direction) = self.area.mesh.boundary_cell(entry.index).unwrap();
+                        taken += f64::from(direction) * current.discharge[entry.index];
+                    }
+                    add(taken.abs() * seconds);
+                } else {
+                    // Accounting uses the prescribed ordinate before splitting it among faces.
+                    add(-series.at(sample_time) * seconds);
+                }
                 continue;
             }
             for entry in &line.faces {
@@ -504,6 +621,30 @@ impl<'a> FaceForcing<'a> {
     ) -> (f32, Vec<[f32; 2]>) {
         let line = &self.boundaries[line_index];
         let mesh = &self.area.mesh;
+        let flow_report = |outward: f64| {
+            let flow = if initial {
+                0.0
+            } else if outward == 0.0 {
+                -0.0
+            } else {
+                -outward
+            };
+            flow as f32
+        };
+        // A withdrawal reports the volume-limited flow only when the requested line total is
+        // negative; otherwise it reports the request.
+        let requested = |face: usize| {
+            self.withdrawals
+                .iter()
+                .find(|w| w.face == face)
+                .map(|w| w.requested * f64::from(w.sign))
+        };
+        let limited = self.withdrawing[line_index]
+            && line_total(
+                line.faces
+                    .iter()
+                    .filter_map(|entry| requested(entry.index).map(flow_report)),
+            ) < 0.0;
         let samples: Vec<_> = line
             .faces
             .iter()
@@ -524,14 +665,13 @@ impl<'a> FaceForcing<'a> {
                         ]
                     }
                     FaceTerm::Flux { .. } if matches!(&line.kind, BoundaryKind::Flow { .. }) => {
-                        let flow = if initial {
-                            0.0
-                        } else if outward == 0.0 {
-                            -0.0
-                        } else {
-                            -outward
+                        let flow = match requested(face) {
+                            Some(requested) if !limited => flow_report(requested),
+                            _ => flow_report(outward),
                         };
-                        [self.flow_face_stages[face], flow as f32]
+                        // The stored per-face stage is floored at the face invert.
+                        let invert = mesh.faces[face].minimum_elevation;
+                        [self.flow_face_stages[face].max(invert), flow]
                     }
                     FaceTerm::Flux { .. }
                         if matches!(&line.kind, BoundaryKind::NormalDepth { .. }) =>
@@ -552,8 +692,7 @@ impl<'a> FaceForcing<'a> {
             .collect();
         let stage = match &line.kind {
             BoundaryKind::Stage { .. } => samples[0][0],
-            BoundaryKind::Flow { .. } => self.flow_stages[line_index]
-                .unwrap_or_else(|| samples.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min)),
+            BoundaryKind::Flow { .. } => flow_line_stage(&samples),
             BoundaryKind::NormalDepth { .. } => {
                 let flow = samples.iter().map(|v| f64::from(v[1].abs())).sum::<f64>();
                 if flow > f64::from(1e-5_f32) {
@@ -599,6 +738,32 @@ impl<'a> FaceForcing<'a> {
         let flow = -(conveyance / root) * geometry.inverse_distance * difference;
         (flow / area) as f32
     }
+    /// The largest face Courant number of a step and its face (`None` when every face is dry).
+    pub fn maximum_courant_face(&self, seconds: f64, discharge: &[f64]) -> (f64, Option<usize>) {
+        self.visit_face_courants(seconds, discharge, 1.0, |_, _| {})
+    }
+
+    /// Visit every face Courant number (|velocity| x step x inverse spacing, times `scale`)
+    /// and return the largest with its face (`None` when every face is dry).
+    pub fn visit_face_courants(
+        &self,
+        seconds: f64,
+        discharge: &[f64],
+        scale: f64,
+        mut visit: impl FnMut(usize, f64),
+    ) -> (f64, Option<usize>) {
+        let mut best = (0.0, None);
+        for (i, &q) in discharge.iter().enumerate() {
+            let courant =
+                self.velocity(i, q).abs() * seconds * self.gradients[i].inverse_distance * scale;
+            visit(i, courant);
+            if courant > best.0 {
+                best = (courant, Some(i));
+            }
+        }
+        best
+    }
+
     pub fn maximum_courant(&self, seconds: f64, discharge: &[f64]) -> f64 {
         discharge
             .iter()
@@ -636,6 +801,31 @@ pub(crate) fn sampled_stage(
     }
 }
 
+/// Line flow of a boundary: the float32 sum of the per-face flows in line order, from +0.
+pub(crate) fn line_total(flows: impl IntoIterator<Item = f32>) -> f32 {
+    flows.into_iter().fold(0.0_f32, |total, flow| total + flow)
+}
+
+/// Native line stage of a flow-hydrograph boundary from its per-face `[stage, flow]` rows.
+/// With a line flow above 1e-4 the stage is the flow-weighted mean above the lowest per-face
+/// stage; otherwise it is that lowest stage.
+pub(crate) fn flow_line_stage(samples: &[[f32; 2]]) -> f32 {
+    let lowest = samples
+        .iter()
+        .map(|row| row[0])
+        .fold(f32::INFINITY, f32::min);
+    let flow = line_total(samples.iter().map(|row| row[1]));
+    if flow > 1e-4_f32 {
+        let mut weighted = 0.0_f64;
+        for &[stage, discharge] in samples {
+            weighted += f64::from((stage - lowest) * discharge);
+        }
+        lowest + (weighted / f64::from(flow)) as f32
+    } else {
+        lowest
+    }
+}
+
 pub(crate) fn table_section(area: &FlowArea, face: usize, stage: f64) -> (FaceHydraulics, f64) {
     let geom = &area.mesh.faces[face];
     let curve = area.tables.face_area.curve(face);
@@ -662,15 +852,38 @@ fn section_with_exponent(
     (h.area, conveyance, radius)
 }
 
-/// Split a signed line hydrograph over its hydraulic sections. The stage is
-/// retained as the initial guess for the next boundary evaluation.
+/// One face of a flow-hydrograph line after the split.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlowFace {
+    pub face: usize,
+    /// Signed flow in the stored face-normal direction.
+    pub discharge: f64,
+    /// Face area at the evaluation elevation, zero where the split sets no velocity.
+    pub area: f64,
+    /// The elevation the face conveyance was evaluated at.
+    pub elevation: f64,
+    /// The per-face stage to store, or `None` to keep the stored one.
+    pub stage: Option<f32>,
+}
+
+/// Split a signed line hydrograph over its faces (native rules R1-R4).
+///
+/// * Positive flow: a Manning stage from the flow, retained as the next first guess. Each face
+///   weighs `fraction * K` at that stage.
+/// * Negative flow (withdrawal): no stage search and no change to the saved stage. Each face
+///   weighs `fraction * K` at the start-of-step water surface of its own cell. The per-face
+///   stage reports the face invert.
+/// * Zero flow: every face carries zero; the saved and per-face stages are left untouched.
+/// * A weight total of zero or less splits the flow equally, `float32(1/N)`, over all N faces
+///   of the line and sets no per-face velocity or stage.
 pub(crate) fn distribute_flow(
     area: &FlowArea,
     line: &BoundaryLine,
     flow: f64,
     slope: f64,
     previous: Option<f32>,
-    mut set_face: impl FnMut(usize, f64, f64, f64),
+    cell_stage: &[f64],
+    mut set_face: impl FnMut(FlowFace),
 ) -> Result<Option<f32>, String> {
     let mesh = &area.mesh;
     let bottom = line
@@ -678,35 +891,75 @@ pub(crate) fn distribute_flow(
         .iter()
         .map(|f| f64::from(mesh.faces[f.index].minimum_elevation))
         .fold(f64::INFINITY, f64::min);
-    let target = f64::from(flow.abs() as f32 / (slope as f32).sqrt());
     let section =
         |face, stage| section_with_exponent(area, face, stage, f64::from(2.0_f32 / 3.0_f32));
-    let capacity = |z| {
-        line.faces
-            .iter()
-            .map(|f| f.fraction * section(f.index, z).1)
-            .sum::<f64>()
-    };
-    let (elevation, total, next) = if flow == 0.0 {
-        (bottom, 0.0, previous)
-    } else {
+    if flow == 0.0 {
+        for face in &line.faces {
+            let (_, sign) = mesh.boundary_cell(face.index).unwrap();
+            set_face(FlowFace {
+                face: face.index,
+                discharge: -f64::from(sign) * f64::from(0.0_f32),
+                area: section(face.index, bottom).0,
+                elevation: bottom,
+                stage: None,
+            });
+        }
+        return Ok(previous);
+    }
+    let (line_stage, next) = if flow > 0.0 {
+        let target = f64::from(flow.abs() as f32 / (slope as f32).sqrt());
+        let capacity = |z| {
+            line.faces
+                .iter()
+                .map(|f| f.fraction * section(f.index, z).1)
+                .sum::<f64>()
+        };
         let stage = flow_stage(bottom, previous, target, capacity)
             .ok_or_else(|| format!("BC line {:?}: no Manning stage for {flow} cfs", line.name))?;
-        let total = capacity(f64::from(stage));
-        (f64::from(stage), total, Some(stage))
+        (Some(f64::from(stage)), Some(stage))
+    } else {
+        (None, previous)
     };
+    let mut evaluated = Vec::with_capacity(line.faces.len());
+    let mut total = 0.0;
     for face in &line.faces {
-        let (_, sign) = mesh.boundary_cell(face.index).unwrap();
-        let (area, conveyance, _) = section(face.index, elevation);
-        let share = if total > 0.0 {
-            let fraction = ((face.fraction * conveyance) / total).clamp(0.0, 1.0) as f32;
-            flow as f32 * fraction
-        } else {
-            0.0
+        let (cell, sign) = mesh.boundary_cell(face.index).unwrap();
+        let elevation = match line_stage {
+            Some(stage) => stage,
+            None => *cell_stage.get(cell).ok_or_else(|| {
+                format!(
+                    "BC line {:?}: a withdrawal needs the boundary cell stages",
+                    line.name
+                )
+            })?,
         };
-        let discharge = -f64::from(sign) * f64::from(share);
+        let (face_area, conveyance, _) = section(face.index, elevation);
+        let weight = face.fraction * conveyance;
+        total += weight;
+        evaluated.push((face.index, sign, elevation, face_area, weight));
+    }
+    let equal = if total > 0.0 {
+        None
+    } else {
+        Some((1.0 / line.faces.len() as f64) as f32)
+    };
+    for (face, sign, elevation, face_area, weight) in evaluated {
+        let share = equal.unwrap_or_else(|| (weight / total).clamp(0.0, 1.0) as f32);
+        let discharge = -f64::from(sign) * f64::from(flow as f32 * share);
+        let invert = mesh.faces[face].minimum_elevation;
+        let stage = match line_stage {
+            _ if equal.is_some() && flow > 0.0 => None,
+            Some(stage) => (stage > f64::from(invert)).then_some(stage as f32),
+            None => Some(invert),
+        };
         // The fraction weights the discharge split. Velocity uses the full face area.
-        set_face(face.index, discharge, area, elevation);
+        set_face(FlowFace {
+            face,
+            discharge,
+            area: if equal.is_some() { 0.0 } else { face_area },
+            elevation,
+            stage,
+        });
     }
     Ok(next)
 }
@@ -842,4 +1095,265 @@ fn bed_limited_face_stage(stage: [f64; 2], invert: [f64; 2], face_invert: f64) -
         limited
     };
     upper.min(interpolated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boundary::BoundaryFace;
+    use crate::htab::{FaceMemo, HydraulicTables, Tables};
+    use crate::mesh::{Cell, Face, Mesh, OrientedFace};
+
+    /// Two physical cells (0, 1) with one flow-boundary face each (faces 0 and 1, ghosts 2
+    /// and 3) and an interior face 2 between them. Face inverts 100 and 100.5 ft.
+    fn two_cell_area() -> FlowArea {
+        let cell = |center: [f64; 2], minimum_elevation, faces| Cell {
+            center,
+            minimum_elevation,
+            surface_area: 100.0,
+            faces,
+        };
+        let face = |cells, points, minimum_elevation| Face {
+            cells,
+            points,
+            unit_normal: [-1.0, 0.0],
+            length: 10.0,
+            minimum_elevation,
+        };
+        let oriented = |face, orientation| OrientedFace { face, orientation };
+        let mesh = Mesh::with_edge_vectors(
+            vec![
+                cell([5.0, 5.0], 100.0, 0..2),
+                cell([5.0, 15.0], 100.5, 2..4),
+                cell([-5.0, 5.0], 100.0, 4..4),
+                cell([-5.0, 15.0], 100.5, 4..4),
+            ],
+            vec![
+                face([0, 2], [3, 0], 100.0),
+                face([1, 3], [4, 3], 100.5),
+                face([0, 1], [2, 3], 100.5),
+            ],
+            vec![
+                [0.0, 0.0],
+                [10.0, 0.0],
+                [10.0, 10.0],
+                [0.0, 10.0],
+                [0.0, 20.0],
+            ],
+            2,
+            vec![
+                oriented(0, 1),
+                oriented(2, 1),
+                oriented(1, 1),
+                oriented(2, -1),
+            ],
+        );
+        let knots = |z: f32| {
+            vec![
+                [z, 0.0, 0.0, 0.04],
+                [z + 1.0, 10.0, 12.0, 0.04],
+                [z + 2.0, 20.0, 14.0, 0.05],
+            ]
+        };
+        let face_values: Vec<_> = [100.0, 100.5, 100.5].into_iter().flat_map(knots).collect();
+        let tables = HydraulicTables {
+            cell_volume: Tables {
+                ranges: vec![0..3, 3..6, 6..6, 6..6],
+                values: vec![
+                    [100.0, 0.0],
+                    [101.0, 100.0],
+                    [102.0, 200.0],
+                    [100.5, 0.0],
+                    [101.5, 100.0],
+                    [102.5, 200.0],
+                ],
+            },
+            face_area: Tables {
+                ranges: vec![0..3, 3..6, 6..9],
+                values: face_values,
+            },
+            face_memo: FaceMemo::new(3),
+        };
+        FlowArea {
+            name: "test".into(),
+            mesh,
+            tables,
+        }
+    }
+
+    fn line(fractions: [f64; 2]) -> BoundaryLine {
+        BoundaryLine {
+            name: "Inflow".into(),
+            kind: BoundaryKind::NormalDepth {
+                energy_slope: 0.001,
+            },
+            faces: vec![
+                BoundaryFace {
+                    index: 0,
+                    fraction: fractions[0],
+                },
+                BoundaryFace {
+                    index: 1,
+                    fraction: fractions[1],
+                },
+            ],
+        }
+    }
+
+    fn split(
+        area: &FlowArea,
+        line: &BoundaryLine,
+        flow: f64,
+        previous: Option<f32>,
+        cell_stage: &[f64],
+    ) -> (Option<f32>, Vec<FlowFace>) {
+        let mut faces = Vec::new();
+        let next = distribute_flow(area, line, flow, 0.001, previous, cell_stage, |face| {
+            faces.push(face)
+        })
+        .unwrap();
+        (next, faces)
+    }
+
+    fn conveyance(area: &FlowArea, face: usize, stage: f64) -> f64 {
+        section_with_exponent(area, face, stage, f64::from(2.0_f32 / 3.0_f32)).1
+    }
+
+    #[test]
+    fn withdrawal_weighs_each_face_at_its_own_cell_stage() {
+        let area = two_cell_area();
+        let line = line([1.0, 0.5]);
+        let stage = [101.5, 101.0];
+        let (next, faces) = split(&area, &line, -3.0, Some(101.25), &stage);
+        // No stage search and no change to the saved stage.
+        assert_eq!(next, Some(101.25));
+        let weights = [
+            conveyance(&area, 0, 101.5),
+            0.5 * conveyance(&area, 1, 101.0),
+        ];
+        assert!(weights.iter().all(|&w| w > 0.0));
+        let total = weights[0] + weights[1];
+        for (face, weight) in faces.iter().zip(weights) {
+            let share = (weight / total).clamp(0.0, 1.0) as f32;
+            // Both faces point out of their cells, so the stored discharge is the outflow.
+            assert_eq!(face.discharge, -f64::from(-3.0_f32 * share));
+            assert!(face.discharge > 0.0);
+            assert_eq!(face.elevation, stage[face.face]);
+            assert!(face.area > 0.0);
+            // A withdrawal reports the face invert as its per-face stage.
+            assert_eq!(
+                face.stage,
+                Some(area.mesh.faces[face.face].minimum_elevation)
+            );
+        }
+    }
+
+    #[test]
+    fn no_conveyance_splits_equally_for_either_sign() {
+        let area = two_cell_area();
+        let line = line([1.0, 0.25]);
+        // Both cells are dry at their inverts: every face conveyance is zero.
+        let dry = [100.0, 100.5];
+        let (next, faces) = split(&area, &line, -2.0e-5, None, &dry);
+        assert_eq!(next, None);
+        let half = (1.0_f64 / 2.0) as f32;
+        for face in &faces {
+            assert_eq!(face.discharge, -f64::from(-2.0e-5_f32 * half));
+            assert_eq!(face.area, 0.0);
+            assert_eq!(
+                face.stage,
+                Some(area.mesh.faces[face.face].minimum_elevation)
+            );
+        }
+        // A tiny positive flow settles on the line bottom, where every conveyance is zero:
+        // the same equal split, with no per-face velocity or stage.
+        let (next, faces) = split(&area, &line, 1.0e-30, None, &dry);
+        assert_eq!(next, Some(100.0));
+        for face in &faces {
+            assert_eq!(face.discharge, -f64::from(1.0e-30_f32 * half));
+            assert_eq!(face.area, 0.0);
+            assert_eq!(face.stage, None);
+        }
+    }
+
+    #[test]
+    fn zero_flow_keeps_the_saved_and_per_face_stages() {
+        let area = two_cell_area();
+        let line = line([1.0, 1.0]);
+        let (next, faces) = split(&area, &line, 0.0, Some(101.5), &[101.5, 101.0]);
+        assert_eq!(next, Some(101.5));
+        for face in faces {
+            assert_eq!(face.discharge, 0.0);
+            assert!(face.discharge.is_sign_negative());
+            assert_eq!(face.stage, None);
+        }
+    }
+
+    #[test]
+    fn positive_flow_uses_the_manning_stage() {
+        let area = two_cell_area();
+        let line = line([1.0, 1.0]);
+        let (next, faces) = split(&area, &line, 50.0, None, &[]);
+        let stage = f64::from(next.unwrap());
+        assert!(stage > 100.5);
+        let weights = [conveyance(&area, 0, stage), conveyance(&area, 1, stage)];
+        let total = weights[0] + weights[1];
+        for (face, weight) in faces.iter().zip(weights) {
+            let share = (weight / total).clamp(0.0, 1.0) as f32;
+            assert_eq!(face.discharge, -f64::from(50.0_f32 * share));
+            assert_eq!(face.elevation, stage);
+            assert_eq!(face.stage, Some(stage as f32));
+        }
+    }
+
+    #[test]
+    fn a_withdrawal_needs_cell_stages() {
+        let area = two_cell_area();
+        let error =
+            distribute_flow(&area, &line([1.0, 1.0]), -1.0, 0.001, None, &[], |_| {}).unwrap_err();
+        assert!(error.contains("boundary cell stages"), "{error}");
+    }
+
+    #[test]
+    fn withdrawal_limit_follows_the_cell_volume() {
+        // Unlimited: the request is returned bit for bit.
+        let requested = f64::from(1.5072548e-5_f32);
+        assert_eq!(limited_withdrawal(requested, 2.3e-5, 0.0), requested);
+        // Limited by the start-of-step volume per second plus the other-face inflow.
+        assert_eq!(limited_withdrawal(1.0e-4, 8.0e-6, 2.0e-7), 8.0e-6 + 2.0e-7);
+        // A dry cell gives nothing, even with inflow through its other faces.
+        assert_eq!(limited_withdrawal(1.0e-4, 0.0, 1.1e-14), 0.0);
+    }
+
+    #[test]
+    fn other_face_inflow_counts_only_inflows() {
+        let area = two_cell_area();
+        let mesh = &area.mesh;
+        // Face 2 is stored from cell 0 to cell 1: a positive flow leaves cell 0.
+        let mut discharge = vec![0.0, 0.0, 3.0];
+        assert_eq!(other_face_inflow(mesh, 0, 0, &discharge), 0.0);
+        assert_eq!(other_face_inflow(mesh, 1, 1, &discharge), 3.0);
+        discharge[2] = -2.0;
+        assert_eq!(other_face_inflow(mesh, 0, 0, &discharge), 2.0);
+        assert_eq!(other_face_inflow(mesh, 1, 1, &discharge), 0.0);
+        // A boundary face of the cell flowing in (negative outward discharge) counts too.
+        discharge[1] = -0.5;
+        assert_eq!(other_face_inflow(mesh, 1, 2, &discharge), 0.5);
+    }
+
+    #[test]
+    fn line_flow_and_stage_follow_the_native_writer() {
+        // The line flow sums from +0, so a line of -0 faces reports +0.
+        assert!(line_total([-0.0_f32, -0.0]).is_sign_positive());
+        // At or below 1e-4 cfs the line stage is the lowest per-face stage.
+        let low = [[1406.5_f32, 5.0e-5], [1374.25, 5.0e-5]];
+        assert_eq!(flow_line_stage(&low), 1374.25);
+        // Above it, the flow-weighted mean above that stage.
+        let rows = [[101.0_f32, 2.0], [100.0, 0.0], [102.0, 6.0]];
+        let weighted = (f64::from((101.0_f32 - 100.0) * 2.0)
+            + f64::from((100.0_f32 - 100.0) * 0.0)
+            + f64::from((102.0_f32 - 100.0) * 6.0))
+            / f64::from(8.0_f32);
+        assert_eq!(flow_line_stage(&rows), 100.0 + weighted as f32);
+    }
 }

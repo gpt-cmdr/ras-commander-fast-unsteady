@@ -42,6 +42,8 @@ fast-unsteady-fv1d = { package = "ras-commander-fast-unsteady-fv1d", version = "
 
 [profile.release]
 overflow-checks = true
+# Cross-crate inlining (linalg, 2d, h5); results are bitwise those without it.
+lto = "thin"
 
 # Release code with full debug info, for sampling profilers (samply on the reference host).
 [profile.profiling]

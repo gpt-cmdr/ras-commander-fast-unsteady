@@ -21,6 +21,8 @@ default = []
 # The shipped configuration: oneMKL PARDISO (default at run time) and faer (opt-in).
 release = ["faer", "mkl-link"]
 faer = ["fast-unsteady-fd1d/faer", "fast-unsteady-fv1d/faer", "fast-unsteady-2d/faer"]
+# Opt-in multi-threaded faer Cholesky & nested dissection (--faer-threads N; default 1 = Par::Seq).
+faer-parallel = ["faer", "fast-unsteady-2d/faer-parallel", "fast-unsteady-linalg/faer-parallel"]
 # Development phase and solver counters on stderr after a 2D solve.
 phase-profile = ["fast-unsteady-2d/phase-profile"]
 mkl-link = [

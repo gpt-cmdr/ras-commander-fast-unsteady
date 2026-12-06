@@ -27,6 +27,7 @@ fn chippewa_prototype_comparison() {
         eprintln!("skipping DW trial: set both FAST_UNSTEADY_DW_TRIAL_* paths");
         return;
     };
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     let bundle = Bundle::open(Path::new(&bundle), None).unwrap();
     let oracle = H5::open(Path::new(&oracle)).unwrap();
     let mut model = Model::read(&bundle).unwrap();

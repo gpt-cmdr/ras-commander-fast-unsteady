@@ -9,6 +9,7 @@
 //! | `face_memo` | per-face memo of `face_section`, keyed by elevation bits |
 //! | `trace_edges` | SWE characteristic trace reads precomputed oriented edge vectors |
 //! | `active_reuse` | DW keeps the active domain's structure while the wet set is unchanged |
+//! | `storage_cache` | DW keeps each cell's `cell_storage`, keyed by stage bits, across iterations and steps |
 
 use std::sync::OnceLock;
 
@@ -17,6 +18,7 @@ pub struct Switches {
     pub face_memo: bool,
     pub trace_edges: bool,
     pub active_reuse: bool,
+    pub storage_cache: bool,
 }
 
 impl Switches {
@@ -28,6 +30,7 @@ impl Switches {
             face_memo: on("face_memo"),
             trace_edges: on("trace_edges"),
             active_reuse: on("active_reuse"),
+            storage_cache: on("storage_cache"),
         }
     }
 }

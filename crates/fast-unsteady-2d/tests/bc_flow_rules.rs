@@ -1,0 +1,256 @@
+//! Flow-hydrograph boundary rules R1-R4 (tiny, zero and negative flow) against native runs.
+//!
+//! Two regression fixtures (not distributed), each a pre-solve bundle and the native HEC-RAS 7.0.2 result:
+//! * `FAST_UNSTEADY_BCFLOW_CHIPPEWA_BUNDLE` / `_NATIVE`: Chippewa_2D p02 with a derived
+//!   "Upstream" hydrograph (zero, tiny positive, negative, then rising) on a wet line.
+//! * `FAST_UNSTEADY_BCFLOW_UPGU3_BUNDLE` / `_NATIVE`: UPGU3 0-6 h, a dry 82-face inflow line
+//!   with tiny, negative and volume-limited flows (1-minute DSS hydrograph output).
+//!
+//! Each run must reproduce native bitwise, except the rows listed as known output differences
+//! (the open items marked below). `FAST_UNSTEADY_BCFLOW_BACKEND` selects `mkl`
+//! (with `mkl-link`) or `faer` (the default).
+
+#![cfg(feature = "faer")]
+
+use fast_unsteady_2d::{dw, model::Model};
+use fast_unsteady_bundle::{Bundle, hdf::H5};
+use fast_unsteady_results::twod::{BoundarySamples, DssIntervals};
+use std::ops::RangeInclusive;
+use std::path::Path;
+
+const OUTPUT: &str = "Results/Unsteady/Output/Output Blocks";
+
+struct Fixture {
+    label: &'static str,
+    variable: &'static str,
+    area: &'static str,
+    line: &'static str,
+    /// DSS hydrograph rows per base output row. Exempt rows use the DSS numbering.
+    rows_per_base: usize,
+    /// Rows whose per-face flows may differ only in the sign of zero.
+    zero_sign_rows: Option<RangeInclusive<usize>>,
+    /// Inclusive row spans whose line and per-face stages may differ.
+    stage_rows: &'static [(usize, usize)],
+}
+
+#[test]
+fn chippewa_wet_line_follows_native() {
+    run(Fixture {
+        label: "Chippewa",
+        variable: "FAST_UNSTEADY_BCFLOW_CHIPPEWA",
+        area: "Perimeter 1",
+        line: "Upstream",
+        rows_per_base: 15,
+        zero_sign_rows: None,
+        // Zero flow on the wet line before it first carries flow: native reports a stage near
+        // the adjacent cell water surface (open item).
+        stage_rows: &[(1, 52)],
+    });
+}
+
+#[test]
+fn upgu3_dry_line_follows_native() {
+    run(Fixture {
+        label: "UPGU3",
+        variable: "FAST_UNSTEADY_BCFLOW_UPGU3",
+        area: "UPGU3_2DArea",
+        line: "Inflow_from_UPGU2",
+        rows_per_base: 60,
+        // A line that has never carried flow reports +0 natively (open item).
+        zero_sign_rows: Some(1..=150),
+        // Row 0: starting per-face stage (unchanged from 0.1.1-exp). Rows 184-190: the native
+        // line-stage threshold on that path is unresolved (open item).
+        stage_rows: &[(0, 0), (184, 190)],
+    });
+}
+
+fn run(fixture: Fixture) {
+    let (Some(bundle), Some(native)) = (
+        std::env::var_os(format!("{}_BUNDLE", fixture.variable)),
+        std::env::var_os(format!("{}_NATIVE", fixture.variable)),
+    ) else {
+        eprintln!(
+            "skipping {}: set {}_BUNDLE and _NATIVE",
+            fixture.label, fixture.variable
+        );
+        return;
+    };
+    let bundle = Bundle::open(Path::new(&bundle), None).unwrap();
+    let native = H5::open(Path::new(&native)).unwrap();
+    let model = Model::read(&bundle).unwrap();
+    let dss = DssIntervals::read(&bundle, model.base_step_seconds).unwrap();
+    let solver = match std::env::var("FAST_UNSTEADY_BCFLOW_BACKEND").as_deref() {
+        #[cfg(feature = "mkl-link")]
+        Ok("mkl") => dw::mkl_solver,
+        Ok("faer") | Err(std::env::VarError::NotPresent) => dw::faer_solver,
+        other => panic!("unsupported backend {other:?}"),
+    };
+    let output = model
+        .run_fixed_step_outputs_with_threads(solver, dss.hydrograph_seconds, 1)
+        .unwrap();
+    let index = model
+        .geometry
+        .areas
+        .iter()
+        .position(|a| a.name == fixture.area)
+        .unwrap();
+    let area = &output.areas[index];
+    let line = area
+        .boundaries
+        .iter()
+        .find(|b| b.name == fixture.line)
+        .unwrap();
+    let faces = line.face_ids.len();
+
+    let read = |block: &str, name: &str| {
+        let path = format!(
+            "{OUTPUT}/{block}/Unsteady Time Series/2D Flow Areas/{}/{name}",
+            fixture.area
+        );
+        native.f32_array(&path).unwrap().1
+    };
+    let mut failures = Vec::new();
+    for (block, samples) in [
+        ("Base Output", &line.base),
+        ("DSS Hydrograph Output", &line.hydrograph),
+    ] {
+        let root = format!("Boundary Conditions/{}", fixture.line);
+        let check = Check {
+            label: fixture.label,
+            block,
+            fixture: &fixture,
+            samples,
+        };
+        check.line(&read(block, &root), &mut failures);
+        check.faces(
+            "Flow per Face",
+            &read(block, &format!("{root} - Flow per Face")),
+            &samples.flows,
+            faces,
+            &mut failures,
+        );
+        check.faces(
+            "Stage per Face",
+            &read(block, &format!("{root} - Stage per Face")),
+            &samples.stages,
+            faces,
+            &mut failures,
+        );
+    }
+    let water = read("Base Output", "Water Surface");
+    let bitwise = area
+        .water_surface
+        .iter()
+        .zip(&water)
+        .filter(|(a, b)| a.to_bits() == b.to_bits())
+        .count();
+    eprintln!(
+        "{} Base Water Surface: {bitwise}/{} bitwise",
+        fixture.label,
+        area.water_surface.len()
+    );
+    if bitwise != area.water_surface.len() {
+        failures.push(format!("{} Water Surface differs", fixture.label));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+struct Check<'a> {
+    label: &'a str,
+    block: &'a str,
+    fixture: &'a Fixture,
+    samples: &'a BoundarySamples,
+}
+
+impl Check<'_> {
+    /// The DSS hydrograph row of `row` in this block.
+    fn dss_row(&self, row: usize) -> usize {
+        if self.block == "Base Output" {
+            row * self.fixture.rows_per_base
+        } else {
+            row
+        }
+    }
+
+    fn stage_exempt(&self, row: usize) -> bool {
+        let row = self.dss_row(row);
+        self.fixture
+            .stage_rows
+            .iter()
+            .any(|&(first, last)| (first..=last).contains(&row))
+    }
+
+    fn zero_sign_exempt(&self, row: usize) -> bool {
+        let row = self.dss_row(row);
+        self.fixture
+            .zero_sign_rows
+            .as_ref()
+            .is_some_and(|r| r.contains(&row))
+    }
+
+    fn line(&self, native: &[f32], failures: &mut Vec<String>) {
+        let rows = self.samples.total.len();
+        let mut flow_bitwise = 0;
+        let mut stage_bitwise = 0;
+        for (row, (actual, expected)) in self.samples.total.iter().zip(native.chunks(2)).enumerate()
+        {
+            if actual[1].to_bits() == expected[1].to_bits() {
+                flow_bitwise += 1;
+            } else {
+                failures.push(format!(
+                    "{} {} line flow row {row}: {} versus {}",
+                    self.label, self.block, actual[1], expected[1]
+                ));
+            }
+            if actual[0].to_bits() == expected[0].to_bits() {
+                stage_bitwise += 1;
+            } else if !self.stage_exempt(row) {
+                failures.push(format!(
+                    "{} {} line stage row {row}: {} versus {}",
+                    self.label, self.block, actual[0], expected[0]
+                ));
+            }
+        }
+        eprintln!(
+            "{} {} line: flow {flow_bitwise}/{rows}, stage {stage_bitwise}/{rows} bitwise",
+            self.label, self.block
+        );
+    }
+
+    fn faces(
+        &self,
+        name: &str,
+        native: &[f32],
+        actual: &[f32],
+        faces: usize,
+        failures: &mut Vec<String>,
+    ) {
+        let mut bitwise = 0;
+        for (i, (a, b)) in actual.iter().zip(native).enumerate() {
+            let row = i / faces;
+            if a.to_bits() == b.to_bits() {
+                bitwise += 1;
+                continue;
+            }
+            let exempt = if name == "Flow per Face" {
+                self.zero_sign_exempt(row) && a == b
+            } else {
+                self.stage_exempt(row)
+            };
+            if !exempt {
+                failures.push(format!(
+                    "{} {} {name} row {row} face {}: {a} versus {b}",
+                    self.label,
+                    self.block,
+                    i % faces
+                ));
+            }
+        }
+        eprintln!(
+            "{} {} {name}: {bitwise}/{} bitwise",
+            self.label,
+            self.block,
+            actual.len()
+        );
+    }
+}

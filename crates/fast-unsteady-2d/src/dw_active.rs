@@ -20,6 +20,8 @@ pub(crate) struct ActiveDomain {
 struct Structure {
     key: Key,
     cells: Vec<usize>,
+    /// O(1) active-cell membership bitmap (replaces binary_search in `solve`).
+    active_mask: Vec<bool>,
     /// Physical and ghost cells of the native grid, sorted.
     grid_cells: Vec<usize>,
     entries: Vec<usize>,
@@ -55,8 +57,11 @@ impl Key {
 /// The last step's active-domain selection, kept for the next step (`tuning::active_reuse`).
 /// `select` is a pure function of the key for one mesh, full pattern and backend, so a step whose
 /// wet set and boundary cells are unchanged reuses the structure (BFS halo, sub-pattern, entry
-/// maps) instead of rebuilding it. The linear solver is still created and dropped exactly where it
-/// was before, so the solver call sequence is unchanged.
+/// maps) instead of rebuilding it. The analysed linear solver is kept with it: a handle that
+/// stays alive carries exactly the state a handle re-adopted from the pattern cache carries, and
+/// results do not depend on whether the pattern cache hits (`--spd-cache-mb 0` gives the same
+/// bits), so keeping it only removes the park, re-validation and, on large meshes, the oversize
+/// re-analysis of every step.
 #[derive(Default)]
 pub(crate) struct ActiveCache {
     last: Option<Cached>,
@@ -65,20 +70,21 @@ pub(crate) struct ActiveCache {
 enum Cached {
     /// `select` returned no domain (grid over the size limit, or no solver for the backend).
     None(Key),
-    /// A structure to lend to the next domain with the same key.
-    Ready(Box<Structure>),
+    /// A structure to lend to the next domain with the same key, with its analysed solver.
+    Ready(Box<Structure>, Option<Box<dyn LinearSolver>>, bool),
 }
 
 impl ActiveCache {
-    /// Return a domain's structure for reuse; its solver is dropped here.
+    /// Return a domain's structure and solver for reuse by the next step.
     pub(crate) fn park(&mut self, domain: Option<ActiveDomain>) {
         if let Some(domain) = domain {
             let ActiveDomain {
-                structure, solver, ..
+                structure,
+                solver,
+                analyzed,
             } = domain;
-            drop(solver);
             if crate::tuning::switches().active_reuse {
-                self.last = Some(Cached::Ready(Box::new(structure)));
+                self.last = Some(Cached::Ready(Box::new(structure), Some(solver), analyzed));
             }
         }
     }
@@ -97,22 +103,22 @@ impl ActiveDomain {
         if !crate::tuning::switches().active_reuse {
             return Self::select(mesh, stage, boundaries, full, backend);
         }
-        if boundaries.is_empty() {
-            return None;
-        }
         let key = Key::new(mesh, stage, boundaries);
         match cache.last.take() {
             Some(Cached::None(last)) if last == key => {
                 cache.last = Some(Cached::None(last));
                 return None;
             }
-            Some(Cached::Ready(mut structure)) if structure.key == key => {
-                let solver = variable_pattern_solver(backend)?;
+            Some(Cached::Ready(mut structure, kept, analyzed)) if structure.key == key => {
+                let (solver, analyzed) = match kept {
+                    Some(solver) => (solver, analyzed),
+                    None => (variable_pattern_solver(backend)?, false),
+                };
                 structure.delta.fill(0.0);
                 return Some(Self {
                     structure: *structure,
                     solver,
-                    analyzed: false,
+                    analyzed,
                 });
             }
             _ => {}
@@ -133,9 +139,6 @@ impl ActiveDomain {
         full: &CsrPattern,
         backend: &str,
     ) -> Option<Self> {
-        if boundaries.is_empty() {
-            return None;
-        }
         let key = Key {
             wet: Vec::new(),
             boundaries: Vec::new(),
@@ -167,6 +170,11 @@ impl ActiveDomain {
                 queue.push_back(cell);
             }
         }
+        // Native keeps the full mesh when the candidate has no seeds (a dry area without
+        // boundary-condition lines).
+        if queue.is_empty() {
+            return Err(key);
+        }
         while let Some(cell) = queue.pop_front() {
             let distance = levels[cell];
             if distance == WET_HOPS {
@@ -183,20 +191,6 @@ impl ActiveDomain {
         }
         let cells: Vec<_> = (0..n).filter(|&cell| levels[cell] != u8::MAX).collect();
         let count = cells.len();
-        // Native marks ghost cells too: each one reached from a cell that still expands.
-        let mut ghosts: Vec<usize> = cells
-            .iter()
-            .filter(|&&cell| levels[cell] < WET_HOPS)
-            .flat_map(|&cell| {
-                mesh.cell_faces(cell).iter().filter_map(move |entry| {
-                    let [a, b] = mesh.faces[entry.face].cells;
-                    let other = if a == cell { b } else { a };
-                    (other >= n).then_some(other)
-                })
-            })
-            .collect();
-        ghosts.sort_unstable();
-        ghosts.dedup();
         // The native grid also carries the ghosts of fringe cells. They count toward the
         // size limit, and a later local grid may seed them.
         let mut grid_cells = cells.clone();
@@ -217,8 +211,10 @@ impl ActiveDomain {
             return Err(key);
         };
         let mut positions = vec![usize::MAX; n];
+        let mut active_mask = vec![false; n];
         for (position, &cell) in cells.iter().enumerate() {
             positions[cell] = position;
+            active_mask[cell] = true;
         }
         let mut pattern = CsrPattern {
             n: count,
@@ -253,6 +249,7 @@ impl ActiveDomain {
             structure: Structure {
                 key,
                 cells,
+                active_mask,
                 grid_cells,
                 entries,
                 excluded_couplings,
@@ -292,8 +289,8 @@ impl ActiveDomain {
             .any(|&entry| matrix.values[entry] != 0.0)
             || rhs
                 .iter()
-                .enumerate()
-                .any(|(cell, &value)| value != 0.0 && this.cells.binary_search(&cell).is_err())
+                .zip(&this.active_mask)
+                .any(|(&value, &active)| value != 0.0 && !active)
         {
             return Ok(false);
         }
@@ -310,12 +307,129 @@ impl ActiveDomain {
             *value = rhs[cell];
         }
         solver
-            .factor_solve(&this.matrix, &this.rhs, &mut this.delta)
+            .factor_solve_analyzed(&this.matrix, &this.rhs, &mut this.delta)
             .map_err(|error| error.to_string())?;
         delta.fill(0.0);
         for (&cell, &correction) in this.cells.iter().zip(&this.delta) {
             delta[cell] = correction;
         }
         Ok(true)
+    }
+}
+
+#[cfg(all(test, feature = "faer"))]
+mod tests {
+    use super::*;
+    use crate::mesh::{Cell, Face, OrientedFace};
+
+    const BACKEND: &str = "faer-sparse-cholesky";
+
+    /// A strip of `n` physical cells with one ghost cell at each end. Face `i` joins
+    /// cell `i - 1` to cell `i`; ghost `n` sits before cell 0 and ghost `n + 1` after cell `n - 1`.
+    fn strip(n: usize) -> (Mesh, CsrPattern) {
+        let face_count = n + 1;
+        let faces = (0..face_count)
+            .map(|i| Face {
+                cells: [
+                    if i == 0 { n } else { i - 1 },
+                    if i == n { n + 1 } else { i },
+                ],
+                points: [2 * i, 2 * i + 1],
+                unit_normal: [1.0, 0.0],
+                length: 1.0,
+                minimum_elevation: 0.0,
+            })
+            .collect();
+        let face_points = (0..face_count)
+            .flat_map(|i| [[i as f64, 0.0], [i as f64, 1.0]])
+            .collect();
+        let mut cell_faces = Vec::new();
+        let mut cells = Vec::new();
+        let mut push = |faces: &[(usize, i32)], center: f64| {
+            let start = cell_faces.len();
+            cell_faces.extend(
+                faces
+                    .iter()
+                    .map(|&(face, orientation)| OrientedFace { face, orientation }),
+            );
+            cells.push(Cell {
+                center: [center, 0.5],
+                minimum_elevation: 0.0,
+                surface_area: 1.0,
+                faces: start..cell_faces.len(),
+            });
+        };
+        for i in 0..n {
+            push(&[(i, -1), (i + 1, 1)], i as f64 + 0.5);
+        }
+        push(&[(0, 1)], -0.5);
+        push(&[(n, -1)], n as f64 + 0.5);
+        let mesh = Mesh::with_edge_vectors(cells, faces, face_points, n, cell_faces);
+        let mut row_ptr = vec![0];
+        let mut col_idx = Vec::new();
+        for cell in 0..n {
+            col_idx.push(cell);
+            if cell + 1 < n {
+                col_idx.push(cell + 1);
+            }
+            row_ptr.push(col_idx.len());
+        }
+        (
+            mesh,
+            CsrPattern {
+                n,
+                row_ptr,
+                col_idx,
+            },
+        )
+    }
+
+    fn stage(n: usize, wet: impl IntoIterator<Item = usize>) -> Vec<f64> {
+        let mut stage = vec![0.0; n];
+        for cell in wet {
+            stage[cell] = 1.0;
+        }
+        stage
+    }
+
+    #[test]
+    fn wet_cells_seed_the_grid_without_boundary_cells() {
+        let (mesh, full) = strip(100);
+        let domain = ActiveDomain::select(&mesh, &stage(100, [50]), &[], &full, BACKEND)
+            .expect("a small wet set is within the limit");
+        assert_eq!(domain.structure.cells, (45..=55).collect::<Vec<_>>());
+        assert_eq!(domain.percent(100), 11.0);
+    }
+
+    #[test]
+    fn boundary_cells_seed_a_dry_area_one_hop_out() {
+        let (mesh, full) = strip(100);
+        let domain = ActiveDomain::select(&mesh, &stage(100, []), &[0], &full, BACKEND)
+            .expect("boundary seeds are within the limit");
+        assert_eq!(domain.structure.cells, (0..5).collect::<Vec<_>>());
+        // The fringe ghost before cell 0 belongs to the grid and its size.
+        assert_eq!(domain.grid_cells(), &[0, 1, 2, 3, 4, 100]);
+    }
+
+    #[test]
+    fn a_dry_area_without_seeds_keeps_the_full_mesh() {
+        let (mesh, full) = strip(100);
+        let mut cache = ActiveCache::default();
+        let stage = stage(100, []);
+        assert!(ActiveDomain::select(&mesh, &stage, &[], &full, BACKEND).is_none());
+        assert!(
+            ActiveDomain::select_cached(&mut cache, &mesh, &stage, &[], &full, BACKEND).is_none()
+        );
+    }
+
+    #[test]
+    fn the_limit_counts_physical_and_ghost_cells_of_all_mesh_cells() {
+        // 102 cells including ghosts: the limit is trunc(0.3 * 102) = 30.
+        let (mesh, full) = strip(100);
+        // Cells 0..=24 plus the leading ghost: 26 grid cells, accepted.
+        let accepted = ActiveDomain::select(&mesh, &stage(100, 0..20), &[], &full, BACKEND);
+        assert_eq!(accepted.map(|domain| domain.grid_cells().len()), Some(26));
+        // Cells 0..=29 plus the leading ghost: 31 grid cells, refused.
+        assert!(ActiveDomain::select(&mesh, &stage(100, 0..25), &[], &full, BACKEND).is_none());
     }
 }
