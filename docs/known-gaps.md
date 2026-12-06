@@ -24,7 +24,7 @@ not recognize is refused even if it has no specific key below.
 | `geometry.2d_infiltration` | 2D infiltration and percent-impervious layers. |
 | `geometry.2d_ic_points`, `ic.2d_startup_mode` | 2D initial-condition points and 2D startup modes other than the qualified ones. |
 | `geometry.2d_ineffective_areas` | 2D ineffective flow areas. |
-| `ic.restart_file` | Starting from a restart file. |
+| `ic.restart_file` | Restart starts are qualified for 1D finite-difference plans when a HEC-RAS 7.0.2 Windows restart file is staged beside the bundle (Rio Grande de Manati p03 and p06 are whole-file L1). This key refuses a restart file that is missing, is not beside the bundle, or is not in the 7.0.2 Windows format. On every other path (1D finite volume, 2D, coupled 1D + 2D), a restart start is refused as `route.unqualified_feature`. |
 | `plan.1d_methodology`, `plan.theta`, `plan.window`, `plan.friction_slope_method` | 1D methods and options outside the qualified set. |
 | `plan.hdf_write_warmup` | Writing warm-up steps to the HDF in finite-volume plans. |
 | `route.backend_unavailable` | The build has no linear solver for the plan (only possible in custom builds without the `faer` or `mkl-link` features). |
