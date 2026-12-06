@@ -139,7 +139,8 @@
    },
    "peak_wset_bytes": 4733390848,
    "peak_tree_rss_bytes": 4733390848,
-   "pre_cpu_pct": 15.4
+   "pre_cpu_pct": 15.4,
+   "rasunsteady_peak_wset_bytes": 2227474432
   },
   {
    "case": "upgu3-48h",
@@ -174,7 +175,8 @@
    },
    "peak_wset_bytes": 2435710976,
    "peak_tree_rss_bytes": 2435710976,
-   "pre_cpu_pct": 7.6
+   "pre_cpu_pct": 7.6,
+   "rasunsteady_peak_wset_bytes": 2229800960
   },
   {
    "case": "upgu3-48h",
@@ -224,7 +226,8 @@
    },
    "peak_wset_bytes": 2434162688,
    "peak_tree_rss_bytes": 2434162688,
-   "pre_cpu_pct": 11.1
+   "pre_cpu_pct": 11.1,
+   "rasunsteady_peak_wset_bytes": 2228248576
   },
   {
    "case": "upgu3-48h",
@@ -244,7 +247,8 @@
    },
    "peak_wset_bytes": 2386927616,
    "peak_tree_rss_bytes": 2386927616,
-   "pre_cpu_pct": 4.9
+   "pre_cpu_pct": 4.9,
+   "rasunsteady_peak_wset_bytes": 2230145024
   },
   {
    "case": "upgu3-48h",
@@ -279,7 +283,8 @@
    },
    "peak_wset_bytes": 4421603328,
    "peak_tree_rss_bytes": 4421603328,
-   "pre_cpu_pct": 6.8
+   "pre_cpu_pct": 6.8,
+   "rasunsteady_peak_wset_bytes": 2220269568
   }
  ],
  "native_reference_reused": [
@@ -302,7 +307,8 @@
    "peak_wset_bytes": 4683653120,
    "peak_tree_rss_bytes": 4683653120,
    "pre_cpu_pct": 10.8,
-   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2"
+   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2",
+   "rasunsteady_peak_wset_bytes": 2229465088
   },
   {
    "case": "upgu3-24h",
@@ -323,7 +329,8 @@
    "peak_wset_bytes": 2388287488,
    "peak_tree_rss_bytes": 2388287488,
    "pre_cpu_pct": 0.0,
-   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2"
+   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2",
+   "rasunsteady_peak_wset_bytes": 2229391360
   },
   {
    "case": "upgu3-24h",
@@ -344,7 +351,8 @@
    "peak_wset_bytes": 2579505152,
    "peak_tree_rss_bytes": 2579505152,
    "pre_cpu_pct": 10.0,
-   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2"
+   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2",
+   "rasunsteady_peak_wset_bytes": 2421002240
   },
   {
    "case": "upgu3-24h",
@@ -365,7 +373,8 @@
    "peak_wset_bytes": 2435399680,
    "peak_tree_rss_bytes": 2435399680,
    "pre_cpu_pct": 4.0,
-   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2"
+   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2",
+   "rasunsteady_peak_wset_bytes": 2228244480
   },
   {
    "case": "upgu3-24h",
@@ -386,11 +395,13 @@
    "peak_wset_bytes": 2434514944,
    "peak_tree_rss_bytes": 2434514944,
    "pre_cpu_pct": 4.1,
-   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2"
+   "source": "A3 native reference, 2026-12-05 17:21Z to 2026-12-06 01:41Z, same host, model and HEC-RAS 7.0.2",
+   "rasunsteady_peak_wset_bytes": 2228699136
   }
  ],
  "notes": {
   "unsteady": "HEC-RAS: compute_ms[\"Unsteady Flow Computations\"] (unsteady_ms). fast-unsteady: wall_s is the process wall time (speedup denominator); run_s is engine time.",
-  "probe": "upgu3-24h-noregion-probe is an overhead probe only (calibration region removed; different roughness), n=1."
+  "probe": "upgu3-24h-noregion-probe is an overhead probe only (calibration region removed; different roughness), n=1.",
+  "memory": "HEC-RAS peak_tree_rss_bytes is the whole process tree, including plan pre-compute (RasProcess); rasunsteady_peak_wset_bytes is the RasUnsteady.exe process alone. fast-unsteady peak_wset_bytes is its single process."
  }
 }

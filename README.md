@@ -114,10 +114,13 @@ Each result applies to the models and sizes it covers.
     line that accepts calibration regions on the 2D-only diffusion-wave path. The page describes this,
     and gives an indicative adjustment for the region accounting fast-unsteady skips.
 
-The recommended setting is one thread. Choose `--solver faer` for speed after validating the plan
-with it. On UPGU3, faer reproduced HEC-RAS's water surface within one float32 unit in the last place
-with identical iteration counts (L2). Keep `--solver mkl`, the default, when bitwise parity matters:
-on UPGU3 it reproduced every hydraulic dataset bitwise over 0–24 h.
+The recommended setting is one thread.
+- **For speed:** choose `--solver faer`, after validating the plan with it. On UPGU3, faer reproduced
+  HEC-RAS's water surface within one float32 unit in the last place, with the same number of
+  iterations at every step.
+- **For the closest match:** keep `--solver mkl`, the default. On UPGU3 over 0–24 h, mkl's water
+  surface, flow values, wet/dry extent and per-step solver records were bitwise identical to HEC-RAS.
+  The output differences that remain are listed on the benchmark page.
 
 ### Performance options
 
