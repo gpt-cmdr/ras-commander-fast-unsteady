@@ -39,24 +39,39 @@ pub fn add_coupled_run_summary(
     let root_2d = format!("{root}/Volume Accounting 2D");
     tree.group(&root_2d, vec![units()]);
     let mut total = VolumeAccounting::default();
+    // Plan precipitation excess: acre-feet summed over areas; inches from the summed volume and
+    // the summed physical cell area (each area's acres = acre-feet * 12 / inches).
+    let mut precip: Option<(f32, f64)> = None;
     for (area, volume) in areas {
         total.error += volume.error;
         total.flux_in += volume.flux_in;
         total.flux_out += volume.flux_out;
         total.volume_start += volume.volume_start;
         total.volume_end += volume.volume_end;
-        tree.group(
-            &format!("{root_2d}/{area}"),
-            vec![
-                attr_f32("Cum Inflow", volume.flux_in),
-                attr_f32("Cum Outflow", volume.flux_out),
-                attr_f32("Error", volume.error),
-                attr_f32("Error Percent", volume.error_percent),
-                attr_f32("Vol Starting", volume.volume_start),
-                attr_f32("Vol Ending", volume.volume_end),
-                units(),
-            ],
-        );
+        let mut attrs = vec![
+            attr_f32("Cum Inflow", volume.flux_in),
+            attr_f32("Cum Outflow", volume.flux_out),
+            attr_f32("Error", volume.error),
+            attr_f32("Error Percent", volume.error_percent),
+        ];
+        if let Some([acre_feet, inches]) = volume.precipitation_excess {
+            attrs.push(attr_f32("Precip Excess (acre feet)", acre_feet));
+            attrs.push(attr_f32("Precip Excess (inches)", inches));
+            let acres = if inches > 0.0 {
+                f64::from(acre_feet) * 12.0 / f64::from(inches)
+            } else {
+                0.0
+            };
+            let (sum, area_acres) = precip.get_or_insert((0.0, 0.0));
+            *sum += acre_feet;
+            *area_acres += acres;
+        }
+        attrs.extend([
+            attr_f32("Vol Starting", volume.volume_start),
+            attr_f32("Vol Ending", volume.volume_end),
+            units(),
+        ]);
+        tree.group(&format!("{root_2d}/{area}"), attrs);
     }
     let available = total.volume_start + total.flux_in;
     let mut percent = match areas {
@@ -94,18 +109,27 @@ pub fn add_coupled_run_summary(
             0.0
         };
     }
-    tree.group(
-        &root,
-        vec![
-            attr_f32("Error", total.error),
-            attr_f32("Error Percent", percent),
-            attr_f32("Total Boundary Flux of Water In", total.flux_in),
-            attr_f32("Total Boundary Flux of Water Out", total.flux_out),
-            attr_f32("Volume Starting", total.volume_start),
-            attr_f32("Volume Ending", total.volume_end),
-            units(),
-        ],
-    );
+    let mut root_attrs = vec![
+        attr_f32("Error", total.error),
+        attr_f32("Error Percent", percent),
+    ];
+    if let Some((acre_feet, acres)) = precip {
+        let inches = if acres > 0.0 {
+            (f64::from(acre_feet) * 12.0 / acres) as f32
+        } else {
+            0.0
+        };
+        root_attrs.push(attr_f32("Precipitation Excess (acre feet)", acre_feet));
+        root_attrs.push(attr_f32("Precipitation Excess (inches)", inches));
+    }
+    root_attrs.extend([
+        attr_f32("Total Boundary Flux of Water In", total.flux_in),
+        attr_f32("Total Boundary Flux of Water Out", total.flux_out),
+        attr_f32("Volume Starting", total.volume_start),
+        attr_f32("Volume Ending", total.volume_end),
+        units(),
+    ]);
+    tree.group(&root, root_attrs);
     let mut one_d = vec![
         units(),
         attr_f32("Diversions", -0.0),
@@ -134,6 +158,10 @@ pub fn add_coupled_run_summary(
             attr_f32(name, acre_feet(value))
         }),
     );
+    if precip.is_some() {
+        // Native 7.0.2 adds the inches field to the 1D group of a rain plan (BaldEagle p06).
+        one_d.push(attr_f32("Precip Excess (inches)", 0.0));
+    }
     tree.group(&format!("{root}/Volume Accounting 1D"), one_d);
 }
 

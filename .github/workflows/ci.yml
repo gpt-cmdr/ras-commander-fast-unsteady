@@ -199,4 +199,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Byte-compile the harness and scripts
-        run: python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py scripts/*.py
+        run: |
+          python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py harness/tree_compare.py harness/test_tree_compare.py scripts/*.py
+          python3 -I harness/test_tree_compare.py

@@ -17,10 +17,12 @@ pub mod hdf;
 pub mod lateral_inflow;
 pub mod lateral_weir;
 pub mod restart;
+pub mod ruleset;
 pub mod sidecar;
 pub mod storage_connection;
 
 use hdf::{H5, Value};
+use ruleset::RuleSet;
 use serde::Serialize;
 use sidecar::{SidecarInfo, SidecarKind};
 use std::collections::BTreeMap;
@@ -107,6 +109,8 @@ pub struct BundleSummary {
     pub geometry_number: String,
     pub file_type: String,
     pub file_version: String,
+    /// The HEC-RAS release whose solver rules apply ([`ruleset`]).
+    pub ruleset: Option<RuleSet>,
     pub units_system: String,
     pub root_groups: Vec<String>,
     pub plan: PlanInfo,
@@ -262,9 +266,10 @@ impl Bundle {
             file_type == "HEC-RAS Results",
             file_type.clone(),
         );
+        let ruleset = RuleSet::from_file_version(&file_version);
         check(
-            "root: File Version is HEC-RAS 7.0.x",
-            file_version.starts_with("HEC-RAS 7.0"),
+            "root: File Version has a rule set (HEC-RAS 7.0.x or 6.6)",
+            ruleset.is_some(),
             file_version.clone(),
         );
         let units_system = text(&root, "Units System");
@@ -346,6 +351,7 @@ impl Bundle {
             geometry_number,
             file_type,
             file_version,
+            ruleset,
             units_system,
             root_groups,
             plan,

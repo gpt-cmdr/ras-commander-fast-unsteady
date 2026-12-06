@@ -22,6 +22,10 @@ pub struct MeshLinkGeometry {
     pub segment_cells: [Vec<i32>; 2],
     /// Headwater and tailwater cell of each gate opening centerline.
     pub gate_cells: [Vec<i32>; 2],
+    /// HEC-RAS 6.6 gives `Tailwater Cells` the length of `Headwater Cells`, writing
+    /// only the first `cells[0].len()` tailwater cells in that 1D
+    /// dataset while keeping all tailwater cells in `HW TW Cells/Water Surface TW Cells`.
+    pub truncate_tailwater_cells_to_headwater: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,16 +110,24 @@ pub fn add_mesh_link(
         );
         for (k, side) in sides.into_iter().enumerate() {
             let tag = ["HW", "TW"][k];
+            let reported_cells: &[i32] = if k == 1 && g.truncate_tailwater_cells_to_headwater {
+                &g.cells[1][..g.cells[1].len().min(g.cells[0].len())]
+            } else {
+                &g.cells[k]
+            };
             for (name, values) in [
                 (
                     format!(
                         "{info}/Gates and Culverts/{}/Gate CL Cell {tag}",
                         g.gate_name
                     ),
-                    &g.gate_cells[k],
+                    g.gate_cells[k].as_slice(),
                 ),
-                (format!("{info}/{side} Face Points"), &g.face_points[k]),
-                (format!("{conn}/{side} Cells"), &g.cells[k]),
+                (
+                    format!("{info}/{side} Face Points"),
+                    g.face_points[k].as_slice(),
+                ),
+                (format!("{conn}/{side} Cells"), reported_cells),
             ] {
                 tree.datasets
                     .push(i32_dataset(&name, &[values.len() as u64], values, vec![]));
@@ -239,4 +251,83 @@ pub fn add_mesh_link(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MeshLinkGeometry, MeshLinkSample, add_mesh_link};
+    use crate::ResultsTree;
+
+    fn sample_geometry(truncate: bool) -> MeshLinkGeometry {
+        MeshLinkGeometry {
+            connection_name: "Dam".into(),
+            gate_name: "Gate #1".into(),
+            node_pointer: 1,
+            starting_station: 0.0,
+            reference_station: 50.0,
+            face_points: [vec![0, 1], vec![10, 11, 12]],
+            face_point_stations: [vec![0.0, 100.0], vec![0.0, 50.0, 100.0]],
+            cells: [vec![100], vec![200, 201]],
+            segment_stations: vec![0.0, 50.0, 100.0],
+            segment_cells: [vec![100, 100], vec![200, 201]],
+            gate_cells: [vec![100], vec![201]],
+            truncate_tailwater_cells_to_headwater: truncate,
+        }
+    }
+
+    fn sample_row() -> MeshLinkSample {
+        MeshLinkSample {
+            gate: [0.0; 6],
+            structure: [0.0; 5],
+            weir: [0.0; 9],
+            segment_flows: vec![0.0; 3],
+            cells: [vec![650.0], vec![640.0, 641.0]],
+            segment_stages: [vec![650.0; 3], vec![640.0; 3]],
+        }
+    }
+
+    #[test]
+    fn hecras66_tailwater_cells_truncation_preserves_ws_matrix_width() {
+        let mut t66 = ResultsTree::default();
+        add_mesh_link(&mut t66, &sample_geometry(true), &[sample_row()], [1, 1, 1]).unwrap();
+        let tw_cells = t66
+            .datasets
+            .iter()
+            .find(|d| {
+                d.name.ends_with(
+                    "Base Output/Unsteady Time Series/SA 2D Area Conn/Dam/Tailwater Cells",
+                )
+            })
+            .unwrap();
+        assert_eq!(tw_cells.shape, Some(vec![1]));
+        let ws_tw = t66
+            .datasets
+            .iter()
+            .find(|d| {
+                d.name.ends_with(
+                    "Base Output/Unsteady Time Series/SA 2D Area Conn/Dam/HW TW Cells/Water Surface TW Cells",
+                )
+            })
+            .unwrap();
+        assert_eq!(ws_tw.shape, Some(vec![1, 2]));
+
+        let mut t70 = ResultsTree::default();
+        add_mesh_link(
+            &mut t70,
+            &sample_geometry(false),
+            &[sample_row()],
+            [1, 1, 1],
+        )
+        .unwrap();
+        let tw_cells_70 = t70
+            .datasets
+            .iter()
+            .find(|d| {
+                d.name.ends_with(
+                    "Base Output/Unsteady Time Series/SA 2D Area Conn/Dam/Tailwater Cells",
+                )
+            })
+            .unwrap();
+        assert_eq!(tw_cells_70.shape, Some(vec![2]));
+    }
 }

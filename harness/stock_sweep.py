@@ -5,7 +5,8 @@ usage: python harness/stock_sweep.py <exe> <oracle_root> <out_dir>
 The plan list is <oracle_root>/p2c/round2/sweep-round2-verified/index.json, plus the JH p04,
 3R p02 and JH p03 baselines. Recorded absolute paths are re-rooted at <oracle_root> after the
 first "fast-unsteady" folder. Derived variants that have their own gates are skipped, as in the
-qualification sweep. Set FAST_UNSTEADY_INTEL_LIBM to a local DLL path to use Intel math.
+qualification sweep. Set FAST_UNSTEADY_INTEL_LIBM to the libmmd.dll in HEC-RAS 7.0.2's x64 folder;
+every solve runs with --require-intel-libm and is refused without it.
 Prints one JSON line per plan and writes <out_dir>/index.json.
 """
 import json
@@ -52,7 +53,8 @@ for h in files:
     dst = out / f"{len(table) + 1:02}-{h.name}"
     if dst.exists():
         dst.unlink()
-    x = subprocess.run([str(exe), "solve", str(h), "--out", str(dst)], text=True, capture_output=True)
+    x = subprocess.run([str(exe), "solve", str(h), "--out", str(dst), "--require-intel-libm"],
+                       text=True, capture_output=True)
     row = {"plan": h.name, "case": case, "title": title, "exit": x.returncode}
     if x.returncode == 0:
         rep_dir = dst.with_suffix("")

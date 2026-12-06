@@ -7,6 +7,7 @@
 
 use crate::Bundle;
 use crate::hdf::{H5, Result};
+use crate::ruleset::RuleSet;
 use serde::Serialize;
 
 /// What the solver does with a detected feature.
@@ -33,6 +34,8 @@ pub struct CapabilityReport {
     pub schema: &'static str,
     /// `supported` or `refused`.
     pub verdict: &'static str,
+    /// The HEC-RAS rule set the plan is assessed and solved under.
+    pub ruleset: Option<RuleSet>,
     pub features: Vec<Feature>,
 }
 
@@ -111,7 +114,7 @@ const GEOMETRY_PLANNED: &[(&str, &str, &str)] = &[
     ("Connections", "geometry.sa_2d_connections", "P4b"),
     ("IC Points", "geometry.2d_ic_points", "P4"),
     ("Infiltration", "geometry.2d_infiltration", "P4"),
-    ("Percent Impervious", "geometry.2d_infiltration", "P4"),
+    ("Percent Impervious", "geometry.2d_percent_impervious", "P4"),
     (
         "Ineffective Flow Areas",
         "geometry.2d_ineffective_areas",
@@ -123,6 +126,76 @@ const GEOMETRY_PLANNED: &[(&str, &str, &str)] = &[
     ("Pipe Conduits", "geometry.pipe_networks", "out of scope"),
     ("Pipe Nodes", "geometry.pipe_networks", "out of scope"),
 ];
+
+/// Whether any 2D flow area carries per-cell infiltration or impervious parameters.
+fn active_2d_infiltration(h: &H5) -> Result<bool> {
+    const AREAS: &str = "Geometry/2D Flow Areas";
+    let (areas, _) = h.members(AREAS)?;
+    for area in areas {
+        let (groups, sets) = h.members(&format!("{AREAS}/{area}"))?;
+        if groups
+            .iter()
+            .chain(&sets)
+            .any(|g| matches!(g.as_str(), "Infiltration" | "Percent Impervious"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A group with no members whose attributes are all `True`/`False` text flags.
+fn is_flag_metadata(h: &H5, group: &str) -> Result<bool> {
+    let path = format!("Geometry/{group}");
+    let (groups, sets) = h.members(&path)?;
+    if !groups.is_empty() || !sets.is_empty() {
+        return Ok(false);
+    }
+    Ok(h.attrs(&path)?
+        .values()
+        .all(|v| matches!(v.as_text(), Some("True" | "False"))))
+}
+
+enum Meteorology {
+    Disabled,
+    GriddedPrecipitation,
+    Other(String),
+}
+
+/// Classifies `Event Conditions/Meteorology`. Only period-cumulative gridded precipitation in
+/// inches (the native solver's materialized product) is recognised.
+fn meteorology(h: &H5) -> Result<Meteorology> {
+    const MET: &str = "Event Conditions/Meteorology";
+    const PRECIP: &str = "Event Conditions/Meteorology/Precipitation";
+    let (groups, sets) = h.members(MET)?;
+    if groups.iter().any(|g| g != "Precipitation") || sets.iter().any(|s| s != "Attributes") {
+        return Ok(Meteorology::Other(format!(
+            "meteorology groups {groups:?}, datasets {sets:?}"
+        )));
+    }
+    if !groups.iter().any(|g| g == "Precipitation") {
+        return Ok(Meteorology::Other(
+            "meteorology without precipitation".into(),
+        ));
+    }
+    let attrs = h.attrs(PRECIP)?;
+    let text = |k: &str| attrs.get(k).and_then(|v| v.as_text()).unwrap_or_default();
+    Ok(match text("Mode") {
+        "None" => Meteorology::Disabled,
+        "Gridded"
+            if text("Data Type").eq_ignore_ascii_case("per-cum")
+                && text("Units") == "in"
+                && h.exists(&format!("{PRECIP}/Values"))? =>
+        {
+            Meteorology::GriddedPrecipitation
+        }
+        mode => Meteorology::Other(format!(
+            "precipitation Mode = {mode}, Data Type = {}, Units = {}",
+            text("Data Type"),
+            text("Units")
+        )),
+    })
+}
 
 /// Land-cover calibration regions (`LCMann Region` blocks in the geometry text). HEC-RAS writes a
 /// `Calibration Regions` group of unsteady time series for them (volume, WSE statistics, perimeter
@@ -205,6 +278,25 @@ fn river_crossings_only(b: &Bundle, structures: u64) -> Result<bool> {
 pub fn assess(b: &Bundle) -> Result<CapabilityReport> {
     let h = &b.h5;
     let mut f = Vec::new();
+
+    // Rule set. The bundle report is 1D-centric, so 6.6 is refused here; the 2D route admits it
+    // for qualified equation sets, or for qualification runs when the caller opts in.
+    match b.summary.ruleset {
+        Some(RuleSet::Hecras70) => f.push(ok("ruleset.hecras_7_0", b.summary.file_version.clone())),
+        Some(RuleSet::Hecras66) => f.push(refuse(
+            "ruleset.hecras_6_6",
+            format!(
+                "{}: the 6.6 rule set covers 2D-only plans",
+                b.summary.file_version
+            ),
+            "2D 6.6 qualification",
+        )),
+        None => f.push(refuse(
+            "ruleset.unsupported",
+            b.summary.file_version.clone(),
+            "out of scope",
+        )),
+    }
 
     // Root groups.
     for g in &b.summary.root_groups {
@@ -322,8 +414,33 @@ pub fn assess(b: &Bundle) -> Result<CapabilityReport> {
             "straight broad-crested Hager weir and single level pool",
         ));
     }
+    let two_d_geometry = geo_groups.iter().any(|g| g == "2D Flow Areas");
+    let no_cross_sections = !geo_groups.iter().any(|g| g == "Cross Sections")
+        || h.shape("Geometry/Cross Sections/Attributes")?
+            .and_then(|s| s.first().copied())
+            .unwrap_or(0)
+            == 0;
     for g in &geo_groups {
         if fv_pool && matches!(g.as_str(), "Storage Areas" | "Structures") {
+            continue;
+        }
+        if matches!(g.as_str(), "Infiltration" | "Percent Impervious")
+            && two_d_geometry
+            && !active_2d_infiltration(h)?
+        {
+            // The layer is associated with the geometry, but no 2D area carries per-cell
+            // infiltration parameters, so the solver applies no losses.
+            f.push(ok(
+                "geometry.infiltration_layer_unused",
+                format!("Geometry/{g} present; no 2D area has infiltration parameters"),
+            ));
+            continue;
+        }
+        if g == "AutoUpdateParameters" && no_cross_sections && is_flag_metadata(h, g)? {
+            f.push(ok(
+                "geometry.auto_update_parameters",
+                "cross-section auto-update flags (no cross sections in this geometry)",
+            ));
             continue;
         }
         if let Some((_, key, phase)) = GEOMETRY_PLANNED.iter().find(|(n, _, _)| n == g) {
@@ -499,11 +616,21 @@ pub fn assess(b: &Bundle) -> Result<CapabilityReport> {
                 "event.observed_high_water_marks",
                 "Constant high-water-mark observations",
             )),
-            "Meteorology" => f.push(refuse(
-                "event.meteorology",
-                "precipitation / meteorological data",
-                "P4",
-            )),
+            "Meteorology" => f.push(match meteorology(h)? {
+                Meteorology::Disabled => {
+                    ok("event.meteorology_disabled", "precipitation Mode = None")
+                }
+                Meteorology::GriddedPrecipitation if two_d_geometry => ok(
+                    "event.gridded_precipitation",
+                    "gridded period-cumulative precipitation in inches",
+                ),
+                Meteorology::GriddedPrecipitation => refuse(
+                    "event.meteorology",
+                    "gridded precipitation without 2D flow areas",
+                    "unknown",
+                ),
+                Meteorology::Other(detail) => refuse("event.meteorology", detail, "P4"),
+            }),
             other => f.push(refuse(
                 "event.unknown_group",
                 format!("unrecognised 'Event Conditions/{other}'"),
@@ -591,6 +718,7 @@ pub fn assess(b: &Bundle) -> Result<CapabilityReport> {
     Ok(CapabilityReport {
         schema: "fast-unsteady-capabilities/v1",
         verdict: if supported { "supported" } else { "refused" },
+        ruleset: b.summary.ruleset,
         features: f,
     })
 }

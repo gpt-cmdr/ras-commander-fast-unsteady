@@ -16,12 +16,66 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-fn libm_report(source: &libm::PowfSource) -> serde_json::Value {
-    json!({
+/// The `libm` block of the solve report. `two_d_pow` is present on 2D routes only.
+fn libm_report(source: &libm::PowfSource, two_d: Option<&libm::PowfSource>) -> serde_json::Value {
+    let mut report = json!({
         "unsteady_friction_powf": source,
         "steady_conveyance_powf": "fixed_two_thirds",
         "steady_other_powf": "f64_promoted",
-    })
+    });
+    if let Some(two_d) = two_d {
+        report["two_d_pow"] = json!(two_d);
+    }
+    report
+}
+
+/// The report fields that would use Rust math although `--require-intel-libm` asks for Intel.
+fn missing_intel_libm(
+    friction: &libm::PowfSource,
+    two_d: Option<&libm::PowfSource>,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if *friction == libm::PowfSource::Rust {
+        missing.push("unsteady_friction_powf");
+    }
+    if two_d == Some(&libm::PowfSource::Rust) {
+        missing.push("two_d_pow");
+    }
+    missing
+}
+
+fn intel_libm_detail(missing: &[&str]) -> String {
+    format!(
+        "--require-intel-libm: {} would use Rust math; set FAST_UNSTEADY_INTEL_LIBM to the \
+         x64\\libmmd.dll shipped with HEC-RAS 7.0.2 (Windows only)",
+        missing.join(" and ")
+    )
+}
+
+/// `--require-intel-libm` refusal: nothing was written.
+fn intel_libm_refused(libm: &serde_json::Value, missing: &[&str]) -> ExitCode {
+    print(&json!({
+        "schema": "fast-unsteady-solve/v1",
+        "verdict": "refused",
+        "output_written": false,
+        "libm": libm,
+        "refusals": [{
+            "key": "libm.intel_required",
+            "detail": intel_libm_detail(missing),
+            "support": "refused",
+            "planned": "unknown",
+        }],
+    }));
+    ExitCode::from(3)
+}
+
+/// One-line warning for a 2D route on Windows that runs on Rust `pow`/`powf`.
+fn rust_2d_pow_warning(windows: bool, two_d: Option<&libm::PowfSource>) -> Option<&'static str> {
+    (windows && two_d == Some(&libm::PowfSource::Rust)).then_some(
+        "fast-unsteady: warning: the 2D engine uses Rust pow/powf because the Intel libm is not \
+         loaded, so results can differ from native HEC-RAS 7.0.2; set FAST_UNSTEADY_INTEL_LIBM \
+         (docs/libm.md)",
+    )
 }
 
 const USAGE: &str = "\
@@ -32,10 +86,19 @@ USAGE:
   fast-unsteady inspect <PLAN_HDF> [--x XNN]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--x XNN]
+  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--allow-unqualified-ruleset]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused.
+      The report names the HEC-RAS rule set (ruleset): 7.0 for HEC-RAS 7.0.x bundles, 6.6
+      for HEC-RAS 6.6 bundles. The 6.6 rule set covers 2D-only plans and is not yet
+      qualified: it is refused unless --allow-unqualified-ruleset is given, and solve then
+      records HEC-RAS 6.6 (unqualified) in the report and in Results/Unsteady.
+      --allow-unqualified-feature KEY admits one unqualified 2D-only feature for a
+      qualification run: event.2d_rainfall or plan.2d_adaptive_time_step. The capability
+      report marks it admitted unqualified; nothing else is relaxed.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--threads N] [--x XNN]
-        [--rust-mode strict] [--spd-cache-mb N]
+        [--rust-mode strict] [--spd-cache-mb N] [--allow-unqualified-ruleset] [--require-intel-libm]
+        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step]...
+        [--correct-face-courant-record]
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
@@ -51,9 +114,18 @@ USAGE:
       run one worker.
       The initial stages are the steady backwater profile computed from the bundle; with
       --ic-oracle they are read from a native results HDF of the same plan instead (labelled).
+      Native HEC-RAS defects are reproduced by default (docs/native-defects.md). A correction
+      flag selects the corrected behaviour for one defect; the report's corrections field and
+      the Results/Unsteady attribute Fast Unsteady Corrections record it.
+      --correct-face-courant-record (ND-1): the 2D summary Maximum Face Courant keeps each
+      face's largest Courant number (native compares it with the stored time of maximum).
+      --require-intel-libm (or FAST_UNSTEADY_REQUIRE_INTEL_LIBM=1) refuses, exit 3 with
+      nothing written, unless the Intel libm named by FAST_UNSTEADY_INTEL_LIBM is loaded for
+      every power function the route uses. libm in the report records the selection.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --placeholder [--x XNN]
       As P0: write a schema-only placeholder (every hydraulic value NaN, marked).
   fast-unsteady time <PLAN_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--repeat N] [--x XNN]
+        [--require-intel-libm]
       Load once, run the engine N times (default 20) and print wall-time statistics (JSON).
   fast-unsteady strip-results <PLAN_HDF> <OUT_TMP_HDF>
       Copy a plan HDF without its Results tree (derives a pre-solve-shaped HDF from a
@@ -85,8 +157,24 @@ struct Args {
     backend: Option<String>,
     repeat: usize,
     threads: usize,
+    faer_threads: Option<usize>,
     rust_mode: String,
     spd_cache_mb: Option<usize>,
+    allow_unqualified_ruleset: bool,
+    allow_unqualified: Vec<String>,
+    corrections: fast_unsteady_2d::corrections::Corrections,
+    require_intel_libm: bool,
+}
+
+impl Args {
+    fn dispatch_options(&self) -> dispatch::Options {
+        let has = |key: &str| self.allow_unqualified.iter().any(|k| k == key);
+        dispatch::Options {
+            allow_unqualified_ruleset: self.allow_unqualified_ruleset,
+            allow_unqualified_rain: has(fast_unsteady_2d::route::UNQUALIFIED_RAIN),
+            allow_unqualified_adaptive: has(fast_unsteady_2d::route::UNQUALIFIED_ADAPTIVE),
+        }
+    }
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -99,8 +187,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
         backend: None,
         repeat: 20,
         threads: 1,
+        faer_threads: None,
         rust_mode: "strict".into(),
         spd_cache_mb: None,
+        allow_unqualified_ruleset: false,
+        allow_unqualified: Vec::new(),
+        corrections: Default::default(),
+        require_intel_libm: false,
     };
     let mut it = args.iter();
     while let Some(s) = it.next() {
@@ -108,6 +201,23 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--x" => a.x = Some(it.next().ok_or("--x needs a value")?.clone()),
             "--out" => a.out = Some(it.next().ok_or("--out needs a value")?.into()),
             "--placeholder" => a.placeholder = true,
+            "--allow-unqualified-ruleset" => a.allow_unqualified_ruleset = true,
+            fast_unsteady_2d::corrections::CORRECT_FACE_COURANT_RECORD => {
+                a.corrections.face_courant_record = true
+            }
+            "--allow-unqualified-feature" => {
+                let key = it
+                    .next()
+                    .ok_or("--allow-unqualified-feature needs a capability key")?;
+                if !dispatch::UNQUALIFIED_FEATURE_KEYS.contains(&key.as_str()) {
+                    return Err(format!(
+                        "--allow-unqualified-feature accepts {:?}, not {key}",
+                        dispatch::UNQUALIFIED_FEATURE_KEYS
+                    ));
+                }
+                a.allow_unqualified.push(key.clone());
+            }
+            "--require-intel-libm" => a.require_intel_libm = true,
             "--ic-oracle" => {
                 a.ic_oracle = Some(it.next().ok_or("--ic-oracle needs a value")?.into())
             }
@@ -149,6 +259,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("--threads must be at least 1".into());
                 }
             }
+            "--faer-threads" => {
+                let n: usize = it
+                    .next()
+                    .ok_or("--faer-threads needs a value")?
+                    .parse()
+                    .map_err(|_| "--faer-threads needs an integer")?;
+                if n == 0 {
+                    return Err("--faer-threads must be at least 1".into());
+                }
+                a.faer_threads = Some(n);
+            }
             "--repeat" => {
                 a.repeat = it
                     .next()
@@ -172,6 +293,10 @@ fn faer_report() -> serde_json::Value {
         json!({
             "direct": o.direct,
             "supernodal": format!("{:?}", o.supernodal),
+            "ordering": format!("{:?}", o.ordering),
+            "tuned_relax": o.tuned_relax,
+            "fast_1rhs_solve": o.fast_1rhs_solve,
+            "threads": o.threads,
             "small_rhs": o.small_rhs,
             "analyses_simplicial": simplicial,
             "analyses_supernodal": supernodal,
@@ -293,12 +418,28 @@ fn run(argv: &[String]) -> ExitCode {
         Ok(a) => a,
         Err(e) => return fail(1, format!("{e}\n\n{USAGE}")),
     };
+    let require_intel_libm = match libm::intel_required_by_env() {
+        Ok(by_env) => args.require_intel_libm || by_env,
+        Err(e) => return fail(1, e),
+    };
     if let Some(mb) = args.spd_cache_mb {
         let mut options = fast_unsteady_linalg::spd_reuse::Options::from_env();
         options.pattern_cache = mb > 0;
         options.budget_bytes = mb.saturating_mul(1 << 20);
         // The options are read by the first solver, after this point.
         let _ = fast_unsteady_linalg::spd_reuse::configure(options);
+    }
+    #[cfg(feature = "faer")]
+    if let Some(n) = args.faer_threads {
+        if n > 1 && !cfg!(feature = "faer-parallel") {
+            return fail(
+                1,
+                "--faer-threads > 1 requires a build with the `faer-parallel` feature",
+            );
+        }
+        let mut options = fast_unsteady_linalg::faer_spd::FaerOptions::from_env();
+        options.threads = n;
+        let _ = fast_unsteady_linalg::faer_spd::configure(options);
     }
     match cmd.as_str() {
         "inspect" | "capabilities" => {
@@ -309,7 +450,7 @@ fn run(argv: &[String]) -> ExitCode {
                 Ok(b) => b,
                 Err(e) => return bundle_error(e),
             };
-            let (caps, _) = match dispatch::assess(&b) {
+            let (caps, _) = match dispatch::assess(&b, args.dispatch_options()) {
                 Ok(c) => c,
                 Err(e) => return fail(1, e),
             };
@@ -331,7 +472,7 @@ fn run(argv: &[String]) -> ExitCode {
             let [hdf] = args.positional.as_slice() else {
                 return fail(1, USAGE);
             };
-            let Some(out) = args.out else {
+            let Some(out) = args.out.clone() else {
                 return fail(1, "solve needs --out");
             };
             if out.exists() {
@@ -345,6 +486,15 @@ fn run(argv: &[String]) -> ExitCode {
                     Err(e) => return fail(1, e),
                 }
             };
+            // Placeholder solves compute no hydraulics, so the requirement does not apply.
+            if let Some(source) = powf_source.as_ref()
+                && require_intel_libm
+            {
+                let missing = missing_intel_libm(source, None);
+                if !missing.is_empty() {
+                    return intel_libm_refused(&libm_report(source, None), &missing);
+                }
+            }
             let t_open = Instant::now();
             let b = match Bundle::open(Path::new(hdf), args.x.as_deref()) {
                 Ok(b) => b,
@@ -352,7 +502,7 @@ fn run(argv: &[String]) -> ExitCode {
             };
             let open_s = t_open.elapsed().as_secs_f64();
             // Refusal happens here, before anything is read for writing or written.
-            let (caps, route) = match dispatch::assess(&b) {
+            let (caps, route) = match dispatch::assess(&b, args.dispatch_options()) {
                 Ok(c) => c,
                 Err(e) => return fail(1, e),
             };
@@ -380,8 +530,20 @@ fn run(argv: &[String]) -> ExitCode {
             {
                 return fail(1, e);
             }
+            let two_d_pow = matches!(route, Route::TwoD(_)).then(fast_unsteady_2d::libm_source);
+            if let Some(source) = powf_source.as_ref() {
+                let missing = missing_intel_libm(source, two_d_pow.as_ref());
+                if require_intel_libm && !missing.is_empty() {
+                    return intel_libm_refused(&libm_report(source, two_d_pow.as_ref()), &missing);
+                }
+            }
+            if let Some(warning) = rust_2d_pow_warning(cfg!(windows), two_d_pow.as_ref()) {
+                eprintln!("{warning}");
+            }
             let t0 = Instant::now();
-            let libm = powf_source.as_ref().map(libm_report);
+            let libm = powf_source
+                .as_ref()
+                .map(|source| libm_report(source, two_d_pow.as_ref()));
             let mut engine_report = serde_json::Value::Null;
             let mut xs_count = b.summary.cross_sections as usize;
             let tree = match route {
@@ -420,11 +582,16 @@ fn run(argv: &[String]) -> ExitCode {
                         ),
                         None => return refused_at_solve(&libm, route, "no 2D solver".into()),
                     };
-                    let solved =
-                        match fast_unsteady_2d::route::solve(&b, engine, backend, args.threads) {
-                            Ok(s) => s,
-                            Err(e) => return refused_at_solve(&libm, route, e),
-                        };
+                    let solved = match fast_unsteady_2d::route::solve(
+                        &b,
+                        engine,
+                        backend,
+                        args.threads,
+                        args.corrections,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => return refused_at_solve(&libm, route, e),
+                    };
                     eprint!("{}", fast_unsteady_2d::prof::report());
                     let reuse = fast_unsteady_linalg::spd_reuse::options();
                     let stats = fast_unsteady_linalg::spd_reuse::cache_stats();
@@ -516,6 +683,22 @@ fn run(argv: &[String]) -> ExitCode {
                     Err(e) => return fail(1, e),
                 };
             let image_s = t_img.elapsed().as_secs_f64();
+            let equations = fast_unsteady_bundle::ruleset::TwoDEquations::from_plan_parameters(
+                &b.summary.plan_parameters,
+            );
+            let ruleset = b.summary.ruleset.map(|r| {
+                if r.qualified_2d(
+                    equations,
+                    fast_unsteady_linalg::mkl_version().map(|(v, _)| v),
+                ) {
+                    r.label().to_owned()
+                } else {
+                    format!("{} (unqualified)", r.label())
+                }
+            });
+            let mut tree = tree;
+            let corrections = args.corrections.applied();
+            tree.record_corrections(&corrections);
             let (n_ds, n_groups) = (tree.datasets.len(), tree.groups.len());
             tree.apply(&mut image);
             let t_w = Instant::now();
@@ -527,6 +710,10 @@ fn run(argv: &[String]) -> ExitCode {
                 "schema": "fast-unsteady-solve/v1",
                 "verdict": "written",
                 "producer": PRODUCER,
+                "ruleset": b.summary.ruleset,
+                "ruleset_label": ruleset,
+                "mkl_runtime": fast_unsteady_linalg::mkl_version().map(|(_, text)| text),
+                "corrections": corrections,
                 "placeholder": args.placeholder,
                 "solution": if args.placeholder { PLACEHOLDER_SOLUTION } else { "computed" },
                 "libm": libm,
@@ -553,11 +740,15 @@ fn run(argv: &[String]) -> ExitCode {
                 Ok(source) => source,
                 Err(e) => return fail(1, e),
             };
+            let missing = missing_intel_libm(&powf_source, None);
+            if require_intel_libm && !missing.is_empty() {
+                return fail(3, format!("refused: {}", intel_libm_detail(&missing)));
+            }
             let b = match Bundle::open(Path::new(hdf), args.x.as_deref()) {
                 Ok(b) => b,
                 Err(e) => return bundle_error(e),
             };
-            let route = match dispatch::assess(&b) {
+            let route = match dispatch::assess(&b, args.dispatch_options()) {
                 Ok((_, Some(route))) => route,
                 Ok((caps, None)) => {
                     let keys: Vec<_> = caps.refusals().map(|f| f.key.as_str()).collect();
@@ -641,7 +832,7 @@ fn run(argv: &[String]) -> ExitCode {
             ic_runs.sort_by(f64::total_cmp);
             print(&json!({
                 "schema": "fast-unsteady-time/v1",
-                "libm": libm_report(&powf_source),
+                "libm": libm_report(&powf_source, None),
                 "ic_source": model.ic.source,
                 "ic_s_median": ic_runs.get(ic_runs.len() / 2),
                 "input": hdf,
@@ -680,5 +871,73 @@ fn run(argv: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         other => fail(1, format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libm::PowfSource;
+
+    fn intel() -> PowfSource {
+        PowfSource::IntelDll(r"C:\HEC\x64\libmmd.dll".into())
+    }
+
+    #[test]
+    fn two_d_pow_is_reported_on_2d_routes_only() {
+        let one_d = libm_report(&PowfSource::Rust, None);
+        assert!(one_d.get("two_d_pow").is_none(), "{one_d}");
+        assert_eq!(one_d["unsteady_friction_powf"], "Rust");
+
+        let rust = libm_report(&PowfSource::Rust, Some(&PowfSource::Rust));
+        assert_eq!(rust["two_d_pow"], "Rust");
+
+        let loaded = libm_report(&intel(), Some(&intel()));
+        assert_eq!(
+            loaded["two_d_pow"],
+            json!({"IntelDll": r"C:\HEC\x64\libmmd.dll"})
+        );
+        assert_eq!(loaded["two_d_pow"], loaded["unsteady_friction_powf"]);
+    }
+
+    #[test]
+    fn requirement_refuses_rust_and_accepts_intel() {
+        assert!(missing_intel_libm(&intel(), None).is_empty());
+        assert!(missing_intel_libm(&intel(), Some(&intel())).is_empty());
+        assert_eq!(
+            missing_intel_libm(&PowfSource::Rust, None),
+            ["unsteady_friction_powf"]
+        );
+        assert_eq!(
+            missing_intel_libm(&intel(), Some(&PowfSource::Rust)),
+            ["two_d_pow"]
+        );
+        assert_eq!(
+            missing_intel_libm(&PowfSource::Rust, Some(&PowfSource::Rust)),
+            ["unsteady_friction_powf", "two_d_pow"]
+        );
+        let detail = intel_libm_detail(&["two_d_pow"]);
+        assert!(
+            detail.starts_with("--require-intel-libm: two_d_pow"),
+            "{detail}"
+        );
+        assert!(detail.contains("FAST_UNSTEADY_INTEL_LIBM"), "{detail}");
+    }
+
+    #[test]
+    fn rust_2d_pow_warns_on_windows_only() {
+        let warning = rust_2d_pow_warning(true, Some(&PowfSource::Rust)).expect("warning");
+        assert!(!warning.contains('\n'), "one line: {warning}");
+        assert!(warning.contains("FAST_UNSTEADY_INTEL_LIBM"), "{warning}");
+        assert_eq!(rust_2d_pow_warning(false, Some(&PowfSource::Rust)), None);
+        assert_eq!(rust_2d_pow_warning(true, Some(&intel())), None);
+        assert_eq!(rust_2d_pow_warning(true, None), None);
+    }
+
+    #[test]
+    fn require_flag_parses() {
+        let args = parse(&["x.hdf".into(), "--require-intel-libm".into()]).unwrap();
+        assert!(args.require_intel_libm);
+        assert!(!parse(&["x.hdf".into()]).unwrap().require_intel_libm);
     }
 }

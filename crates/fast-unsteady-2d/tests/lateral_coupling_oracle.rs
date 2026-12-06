@@ -60,6 +60,7 @@ fn muncie_p03_p04_breach_disabled() {
         eprintln!("skipping Muncie coupling oracle: set FAST_UNSTEADY_MUNCIE_CASES");
         return;
     };
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     let base = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series";
     for plan in ["03", "04"] {
         let case = root.join(format!("MU{plan}"));
@@ -149,6 +150,7 @@ fn muncie_p03_active_exchange() {
         eprintln!("skipping active Muncie coupling oracle: set FAST_UNSTEADY_MUNCIE_ACTIVE");
         return;
     };
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     let bundle = Bundle::open(&case.join("pre/Muncie.p03.tmp.hdf"), None).unwrap();
     let native = H5::open(&case.join("c1/Muncie.p03.hdf")).unwrap();
     let model = LateralCoupledModel::read(&bundle).unwrap();
@@ -239,6 +241,7 @@ fn muncie_p03_iterative_exchange() {
         eprintln!("skipping iterative Muncie coupling oracle: set FAST_UNSTEADY_MUNCIE_ITERATIVE");
         return;
     };
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     for (variant, source, native_dir) in [("MU03i3", "pre", "c1"), ("MU03i3Tight", "source", "out")]
     {
         let case = case.join(variant);

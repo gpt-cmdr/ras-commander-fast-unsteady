@@ -35,6 +35,8 @@ use fast_unsteady_h5::{Attr, Dataset, File};
 pub const PLACEHOLDER_ATTR: &str = "Fast Unsteady Placeholder";
 /// Producer identity on `Results/Unsteady`.
 pub const PRODUCER_ATTR: &str = "Fast Unsteady Producer";
+/// Attribute on `Results/Unsteady` listing the applied native-defect corrections.
+pub const CORRECTIONS_ATTR: &str = "Fast Unsteady Corrections";
 pub const PRODUCER: &str = concat!("ras-commander-fast-unsteady ", env!("CARGO_PKG_VERSION"));
 pub const PLACEHOLDER_SOLUTION: &str =
     "PLACEHOLDER - fast-unsteady P0 skeleton, no hydraulics computed";
@@ -63,6 +65,22 @@ impl ResultsTree {
         let path = format!("{UNSTEADY}/Geometry Info/Node Info");
         self.datasets.retain(|dataset| dataset.name != path);
         self.datasets.push(string_dataset(&path, 132, names, false));
+    }
+
+    /// Record the applied native-defect corrections on `Results/Unsteady`
+    /// (`Fast Unsteady Corrections`, semicolon separated). Nothing is written without any.
+    pub fn record_corrections(&mut self, applied: &[&str]) {
+        if applied.is_empty() {
+            return;
+        }
+        let attr = attr_str(CORRECTIONS_ATTR, &applied.join("; "));
+        match self.groups.iter_mut().find(|(path, _)| path == UNSTEADY) {
+            Some((_, attrs)) => {
+                attrs.retain(|a| a.name != CORRECTIONS_ATTR);
+                attrs.push(attr);
+            }
+            None => self.group(UNSTEADY, vec![attr]),
+        }
     }
 
     /// Replaces any `Results` tree in `image` with this one.
@@ -189,6 +207,9 @@ pub struct VolumeAccounting {
     pub diversions: f32,
     pub volume_start: f32,
     pub volume_end: f32,
+    /// 2D precipitation excess `[acre-feet, inches over the physical cell area]`, when the plan
+    /// carries rainfall. Native books the excess into the inflow as well.
+    pub precipitation_excess: Option<[f32; 2]>,
 }
 
 /// The `DSS Hydrograph Output` and `DSS Profile Output` blocks: the stored series at the

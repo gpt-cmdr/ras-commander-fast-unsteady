@@ -14,10 +14,47 @@
 //! Every non-FD path is default-deny: a feature the bundle report calls supported but the path
 //! has not been qualified with becomes a `route.unqualified_feature` refusal. Refusal keys are
 //! stable; ras-commander reports them.
+//!
+//! **Rule sets.** A plan compiled by HEC-RAS 6.6 is assessed under the 6.6 rule set
+//! ([`fast_unsteady_bundle::ruleset`]). It is admitted only on 2D-only routes, and only when the
+//! rule set is qualified there or [`Options::allow_unqualified_ruleset`] is set. The 1D routes
+//! and the coupled 1D + 2D route always refuse it.
 
 use fast_unsteady_2d::route;
 use fast_unsteady_bundle::capability::{CapabilityReport, Feature, Support};
+use fast_unsteady_bundle::ruleset::{RuleSet, TwoDEquations};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
+
+/// Caller choices that change what the dispatcher admits.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Admit a rule set that is not yet qualified on the plan's 2D-only route
+    /// (`--allow-unqualified-ruleset`). For qualification runs; the reports and the result file
+    /// record it.
+    pub allow_unqualified_ruleset: bool,
+    /// Admit 2D gridded rainfall before it is qualified
+    /// (`--allow-unqualified-feature event.2d_rainfall`; 2D-only plans).
+    pub allow_unqualified_rain: bool,
+    /// Admit Courant-controlled 2D stepping before it is qualified
+    /// (`--allow-unqualified-feature plan.2d_adaptive_time_step`; 2D-only plans).
+    pub allow_unqualified_adaptive: bool,
+}
+
+impl Options {
+    /// Whether the caller opted in to an unqualified route-precheck key.
+    fn admits_unqualified(self, key: &str) -> bool {
+        (key == route::UNQUALIFIED_RAIN && self.allow_unqualified_rain)
+            || (key == route::UNQUALIFIED_ADAPTIVE && self.allow_unqualified_adaptive)
+    }
+}
+
+/// Precheck keys `--allow-unqualified-feature` accepts.
+pub const UNQUALIFIED_FEATURE_KEYS: &[&str] =
+    &[route::UNQUALIFIED_RAIN, route::UNQUALIFIED_ADAPTIVE];
+
+/// The capability key of a non-default rule set.
+const RULESET_66: &str = "ruleset.hecras_6_6";
+const RULESET_70: &str = "ruleset.hecras_7_0";
 
 /// The path a plan takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +95,7 @@ const COUPLED_CONVERTS: &[&str] = &[
 
 /// Supported bundle features qualified on every non-FD path.
 const COMMON_OK: &[&str] = &[
+    "ruleset.hecras_7_0",
     "input.results_present",
     "units.us_customary",
     "event.observed_high_water_marks",
@@ -73,7 +111,16 @@ const FV_OK: &[&str] = &[
     "geometry.river_crossings",
     "geometry.fv_lateral_pool",
 ];
-const TWO_D_ONLY_OK: &[&str] = &["plan.1d_finite_difference", "plan.1d_pardiso_solver"];
+const TWO_D_ONLY_OK: &[&str] = &[
+    "plan.1d_finite_difference",
+    "plan.1d_pardiso_solver",
+    // Metadata that does not reach the 2D solve.
+    "event.meteorology_disabled",
+    "geometry.infiltration_layer_unused",
+    "geometry.auto_update_parameters",
+    // Read by the 2D model; the route precheck refuses rainfall until it is qualified.
+    "event.gridded_precipitation",
+];
 const COUPLED_OK: &[&str] = &[
     "plan.1d_finite_difference",
     "plan.1d_pardiso_solver",
@@ -144,10 +191,10 @@ fn deny_unqualified(features: &mut Vec<Feature>, allowed: &[&str], path: &str) {
 }
 
 /// The capability report the CLI acts on, and the route when the plan is supported.
-pub fn assess(b: &Bundle) -> Result<(CapabilityReport, Option<Route>), String> {
+pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<Route>), String> {
     let mut report = fast_unsteady_bundle::capability::assess(b)?;
     let route = if has_2d(b)? {
-        two_d(b, &mut report.features)?
+        two_d(b, options, &mut report.features)?
     } else if is_fv(b) {
         Some(fv(b, &mut report.features)?)
     } else {
@@ -208,13 +255,106 @@ fn fv(b: &Bundle, features: &mut Vec<Feature>) -> Result<Route, String> {
     Ok(route)
 }
 
-fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, String> {
+/// Admits or explains the plan's rule set on a 2D path. Returns the rule-set key the path may
+/// allow, if any. `mkl` is the oneMKL runtime this process loaded: 6.6 SWE-ELM is qualified only
+/// on the oneMKL 2021.3 runtime HEC-RAS 6.6 ships (the HEC-RAS 6.6 build), and 7.0 SWE-ELM only
+/// on the standard build's runtime.
+fn two_d_ruleset(
+    ruleset: Option<RuleSet>,
+    equations: TwoDEquations,
+    mkl: Option<(u32, u32)>,
+    options: Options,
+    two_d_only: bool,
+    features: &mut [Feature],
+) -> Option<&'static str> {
+    let ruleset = ruleset?;
+    let key = match ruleset {
+        RuleSet::Hecras70 => RULESET_70,
+        RuleSet::Hecras66 => RULESET_66,
+    };
+    let f = features.iter_mut().find(|f| f.key == key)?;
+    let admitted = match ruleset {
+        RuleSet::Hecras70 => None,
+        RuleSet::Hecras66 => Some(RULESET_66),
+    };
+    if ruleset == RuleSet::Hecras66 && !two_d_only {
+        f.detail = format!(
+            "{}; the coupled 1D + 2D route runs only under the 7.0 rule set",
+            f.detail
+        );
+        return None;
+    }
+    if ruleset.qualified_2d(equations, mkl) {
+        f.support = Support::Supported;
+        if ruleset == RuleSet::Hecras66 {
+            let what = match equations {
+                TwoDEquations::DiffusionWave => "diffusion wave: qualified",
+                TwoDEquations::ShallowWater => "SWE-ELM: qualified on the oneMKL 2021.3 runtime",
+            };
+            f.detail = format!("{} ({what})", f.detail);
+        }
+        return admitted;
+    }
+    if ruleset == RuleSet::Hecras70 {
+        f.support = Support::Refused {
+            planned: "standard build".into(),
+        };
+    }
+    f.detail = match ruleset {
+        RuleSet::Hecras66 => format!(
+            "{}; 6.6 SWE-ELM is qualified only on the oneMKL 2021.3 runtime HEC-RAS 6.6 ships              (the HEC-RAS 6.6 build of fast-unsteady); this process loaded {}",
+            f.detail,
+            mkl_label(mkl)
+        ),
+        RuleSet::Hecras70 => format!(
+            "{}; 7.0 SWE-ELM is qualified on the standard build's oneMKL runtime; this process              loaded {} (the HEC-RAS 6.6 build)",
+            f.detail,
+            mkl_label(mkl)
+        ),
+    };
+    if options.allow_unqualified_ruleset {
+        f.support = Support::Supported;
+        f.detail = format!(
+            "{} (admitted unqualified by --allow-unqualified-ruleset; results are for              qualification only)",
+            f.detail
+        );
+        return admitted;
+    }
+    f.detail = format!(
+        "{}; pass --allow-unqualified-ruleset to solve it for qualification",
+        f.detail
+    );
+    None
+}
+
+fn mkl_label(mkl: Option<(u32, u32)>) -> String {
+    mkl.map_or_else(
+        || "no oneMKL runtime".to_owned(),
+        |(year, update)| format!("oneMKL {year}.{update}"),
+    )
+}
+
+fn two_d(
+    b: &Bundle,
+    options: Options,
+    features: &mut Vec<Feature>,
+) -> Result<Option<Route>, String> {
     let two_d_only = b
         .summary
         .plan_parameters
         .get("2D Only")
         .and_then(Value::as_text)
         == Some("True");
+    let equations = TwoDEquations::from_plan_parameters(&b.summary.plan_parameters);
+    let mkl = fast_unsteady_linalg::mkl_version().map(|(v, _)| v);
+    let ruleset_ok = two_d_ruleset(
+        b.summary.ruleset,
+        equations,
+        mkl,
+        options,
+        two_d_only,
+        features,
+    );
     let converts = if two_d_only {
         TWO_D_ONLY_CONVERTS
     } else {
@@ -226,10 +366,21 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
         "geometry.storage_areas",
         "geometry.calibration_region_output",
     ];
-    let mut pre: Vec<Feature> = route::precheck(b)?
-        .into_iter()
-        .map(|r| refuse(r.key, r.detail, r.planned))
-        .collect();
+    let mut admitted = Vec::new();
+    let mut pre: Vec<Feature> = Vec::new();
+    for r in route::precheck(b)? {
+        if two_d_only && options.admits_unqualified(r.key) {
+            admitted.push(ok(
+                r.key,
+                format!(
+                    "{} (admitted unqualified by --allow-unqualified-feature; results are for qualification only)",
+                    r.detail
+                ),
+            ));
+        } else {
+            pre.push(refuse(r.key, r.detail, r.planned));
+        }
+    }
     if route::Backend::default_available().is_none() {
         pre.push(refuse(
             "route.backend_unavailable",
@@ -237,11 +388,13 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
             "build",
         ));
     }
-    // Build the model only when nothing else refuses the plan.
+    // Build the model only when nothing else refuses the plan. A refused rule set does not
+    // stop the build on a 2D-only plan, so the report still lists every other refusal.
     let blocking = features.iter().any(|f| {
         is_refused(f)
             && !converts.contains(&f.key.as_str())
             && !structural.contains(&f.key.as_str())
+            && !(two_d_only && f.key == RULESET_66)
     });
     let built = if pre.is_empty() && !blocking {
         Some(route::build(b)?)
@@ -270,6 +423,8 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
                 COUPLED_OK
             });
             allowed.extend(converts);
+            allowed.extend(ruleset_ok);
+            allowed.extend(admitted.iter().map(|f| f.key.as_str()));
             if r.accounts_structures {
                 allowed.push("geometry.structures");
             }
@@ -290,6 +445,7 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
         None => {}
     }
     features.extend(pre);
+    features.extend(admitted);
     Ok(result)
 }
 
@@ -357,5 +513,184 @@ mod tests {
         assert_eq!(added.len(), 1);
         assert_eq!(added[0].0, "route.unqualified_feature");
         assert!(added[0].1.starts_with("ic.restart_file: "));
+    }
+
+    const SWE: TwoDEquations = TwoDEquations::ShallowWater;
+    const MKL26: Option<(u32, u32)> = Some((2026, 1));
+    const MKL21: Option<(u32, u32)> = Some((2021, 3));
+
+    #[test]
+    fn ruleset_66_diffusion_wave_is_qualified_on_2d_only_plans() {
+        let dw = TwoDEquations::DiffusionWave;
+        let mut f = ruleset_66();
+        let got = two_d_ruleset(
+            Some(RuleSet::Hecras66),
+            dw,
+            MKL26,
+            Options::default(),
+            true,
+            &mut f,
+        );
+        assert_eq!(got, Some(RULESET_66));
+        assert!(!is_refused(&f[0]));
+        assert!(f[0].detail.contains("qualified") && !f[0].detail.contains("unqualified"));
+        let mut f = ruleset_66();
+        assert_eq!(
+            two_d_ruleset(
+                Some(RuleSet::Hecras66),
+                dw,
+                MKL26,
+                Options::default(),
+                false,
+                &mut f
+            ),
+            None
+        );
+        assert!(is_refused(&f[0]), "coupled 1D + 2D stays 7.0-only");
+    }
+
+    #[test]
+    fn swe_qualification_follows_the_mkl_runtime() {
+        // 6.6 SWE-ELM: qualified only on oneMKL 2021.3 (the HEC-RAS 6.6 build).
+        let mut f = ruleset_66();
+        let got = two_d_ruleset(
+            Some(RuleSet::Hecras66),
+            SWE,
+            MKL21,
+            Options::default(),
+            true,
+            &mut f,
+        );
+        assert_eq!(got, Some(RULESET_66));
+        assert!(!is_refused(&f[0]) && f[0].detail.contains("oneMKL 2021.3"));
+        let mut f = ruleset_66();
+        assert_eq!(
+            two_d_ruleset(
+                Some(RuleSet::Hecras66),
+                SWE,
+                MKL26,
+                Options::default(),
+                true,
+                &mut f
+            ),
+            None
+        );
+        assert!(is_refused(&f[0]) && f[0].detail.contains("loaded oneMKL 2026.1"));
+
+        // 7.0 SWE-ELM in the HEC-RAS 6.6 build: refused unless the caller opts in.
+        let seventy = || vec![ok(RULESET_70, "HEC-RAS 7.0.2 October 2026")];
+        let mut f = seventy();
+        two_d_ruleset(
+            Some(RuleSet::Hecras70),
+            SWE,
+            MKL21,
+            Options::default(),
+            true,
+            &mut f,
+        );
+        assert!(is_refused(&f[0]) && f[0].detail.contains("HEC-RAS 6.6 build"));
+        let opt_in = Options {
+            allow_unqualified_ruleset: true,
+            ..Default::default()
+        };
+        let mut f = seventy();
+        two_d_ruleset(Some(RuleSet::Hecras70), SWE, MKL21, opt_in, true, &mut f);
+        assert!(!is_refused(&f[0]) && f[0].detail.contains("admitted unqualified"));
+        // Diffusion wave is not runtime-sensitive.
+        let mut f = seventy();
+        two_d_ruleset(
+            Some(RuleSet::Hecras70),
+            TwoDEquations::DiffusionWave,
+            MKL21,
+            Options::default(),
+            true,
+            &mut f,
+        );
+        assert!(!is_refused(&f[0]));
+    }
+
+    fn ruleset_66() -> Vec<Feature> {
+        vec![refuse(
+            RULESET_66,
+            "HEC-RAS 6.6 September 2024",
+            "2D 6.6 qualification",
+        )]
+    }
+
+    #[test]
+    fn ruleset_66_is_refused_by_default_and_on_coupled_plans() {
+        let mut f = ruleset_66();
+        let got = two_d_ruleset(
+            Some(RuleSet::Hecras66),
+            SWE,
+            MKL26,
+            Options::default(),
+            true,
+            &mut f,
+        );
+        assert_eq!(got, None);
+        assert!(is_refused(&f[0]));
+        assert!(f[0].detail.contains("--allow-unqualified-ruleset"));
+
+        let opt_in = Options {
+            allow_unqualified_ruleset: true,
+            ..Default::default()
+        };
+        let mut f = ruleset_66();
+        assert_eq!(
+            two_d_ruleset(Some(RuleSet::Hecras66), SWE, MKL26, opt_in, false, &mut f),
+            None
+        );
+        assert!(is_refused(&f[0]), "coupled 1D + 2D stays 7.0-only");
+    }
+
+    #[test]
+    fn ruleset_66_opt_in_admits_2d_only_and_is_recorded() {
+        let opt_in = Options {
+            allow_unqualified_ruleset: true,
+            ..Default::default()
+        };
+        let mut f = ruleset_66();
+        let got = two_d_ruleset(Some(RuleSet::Hecras66), SWE, MKL26, opt_in, true, &mut f);
+        assert_eq!(got, Some(RULESET_66));
+        assert!(!is_refused(&f[0]));
+        assert!(f[0].detail.contains("admitted unqualified"));
+        // The admitted key must survive the default-deny pass on the 2D path.
+        let mut allowed = COMMON_OK.to_vec();
+        allowed.extend(got);
+        deny_unqualified(&mut f, &allowed, "test");
+        assert_eq!(f.len(), 1);
+    }
+
+    #[test]
+    fn ruleset_70_is_common_and_untouched() {
+        assert!(COMMON_OK.contains(&"ruleset.hecras_7_0"));
+        let mut f = vec![ok("ruleset.hecras_7_0", "HEC-RAS 7.0.2 October 2026")];
+        let opt_in = Options {
+            allow_unqualified_ruleset: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            two_d_ruleset(Some(RuleSet::Hecras70), SWE, MKL26, opt_in, true, &mut f),
+            None
+        );
+        assert!(!is_refused(&f[0]));
+    }
+
+    #[test]
+    fn unqualified_feature_opt_in_is_per_key() {
+        let none = Options::default();
+        assert!(!none.admits_unqualified(route::UNQUALIFIED_RAIN));
+        let rain = Options {
+            allow_unqualified_rain: true,
+            ..Default::default()
+        };
+        assert!(rain.admits_unqualified(route::UNQUALIFIED_RAIN));
+        assert!(!rain.admits_unqualified(route::UNQUALIFIED_ADAPTIVE));
+        assert!(!rain.admits_unqualified("geometry.2d_reference_output"));
+        assert_eq!(
+            UNQUALIFIED_FEATURE_KEYS,
+            ["event.2d_rainfall", "plan.2d_adaptive_time_step"]
+        );
     }
 }

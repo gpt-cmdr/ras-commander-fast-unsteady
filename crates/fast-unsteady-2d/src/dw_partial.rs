@@ -1,8 +1,8 @@
 //! Local corrections after the full DW solve isolates a persistent stage change.
 
 use crate::dw::{
-    FaceTerm, PreparedFaces, RESIDUAL_AREA_FRACTION, StageFace, StepControls, pressure_product,
-    update_maximum,
+    FaceTerm, PreparedFaces, RESIDUAL_AREA_FRACTION, StageFace, StepControls,
+    pressure_product_with, update_maximum,
 };
 use crate::mesh::Mesh;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
@@ -182,10 +182,7 @@ impl PartialGrid {
         };
         // Keep the zeroed cut entries in the full pressure stencil. They determine
         // the grouping of the remaining products. The system solved is the local CSR.
-        let mut pressure_matrix = CsrMatrix {
-            pattern: full.pattern.clone(),
-            values: vec![0.0; full.values.len()],
-        };
+        let mut pressure_values = vec![0.0; full.values.len()];
         let mut pressure_diagonal = vec![0.0; mesh.physical_cell_count];
         let mut cut_discharges = vec![None; mesh.faces.len()];
         let mut target = Vec::with_capacity(len);
@@ -237,24 +234,34 @@ impl PartialGrid {
                 diagonal
             });
             let row = &full.pattern.row_ptr;
-            for index in row[cell] + 1..row[cell + 1] {
-                let col = full.pattern.col_idx[index];
+            let entries = row[cell] + 1..row[cell + 1];
+            for ((&col, &full_value), pressure_value) in full.pattern.col_idx[entries.clone()]
+                .iter()
+                .zip(&full.values[entries.clone()])
+                .zip(&mut pressure_values[entries])
+            {
                 if positions[col] != usize::MAX {
                     matrix.pattern.col_idx.push(positions[col]);
                     let value = if self.keeps(cell, col) {
-                        full.values[index]
+                        full_value
                     } else {
                         0.0
                     };
                     matrix.values.push(value);
-                    pressure_matrix.values[index] = value;
+                    *pressure_value = value;
                 }
             }
             matrix.pattern.row_ptr.push(matrix.values.len());
         }
 
         let mut pressure = vec![0.0; mesh.physical_cell_count];
-        pressure_product(&pressure_matrix, &pressure_diagonal, stage, &mut pressure);
+        pressure_product_with(
+            &full.pattern,
+            &pressure_values,
+            &pressure_diagonal,
+            stage,
+            &mut pressure,
+        );
         let mut first_residual = (0.0, -1);
         for (balance, &cell) in rhs.iter_mut().zip(&self.cells) {
             *balance -= pressure[cell];
@@ -270,7 +277,7 @@ impl PartialGrid {
             .map_err(|error| error.to_string())?;
         let mut delta = vec![0.0; len];
         solver
-            .factor_solve(&matrix, &rhs, &mut delta)
+            .factor_solve_analyzed(&matrix, &rhs, &mut delta)
             .map_err(|error| error.to_string())?;
 
         // Native iterates on the local grid with the matrix of its first solve: each further
@@ -291,8 +298,9 @@ impl PartialGrid {
                 }
                 corrected[cell] += correction;
             }
-            pressure_product(
-                &pressure_matrix,
+            pressure_product_with(
+                &full.pattern,
+                &pressure_values,
                 &pressure_diagonal,
                 &corrected,
                 &mut pressure,
@@ -336,7 +344,7 @@ impl PartialGrid {
             inner += 1;
             before_last = maximum_depth;
             solver
-                .factor_solve(&matrix, &rhs, &mut delta)
+                .solve(&rhs, &mut delta)
                 .map_err(|error| error.to_string())?;
         };
         Ok(Some(PartialCorrection {

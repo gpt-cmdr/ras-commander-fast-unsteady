@@ -21,6 +21,7 @@ fn bald_eagle_p19_swe_no_breach() {
         eprintln!("set FAST_UNSTEADY_BE19_SWE_BUNDLE, _NATIVE and _OUT");
         return;
     };
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     let bundle = Bundle::open(Path::new(&bundle), None).unwrap();
     let native = H5::open(Path::new(&native)).unwrap();
     let start = Instant::now();

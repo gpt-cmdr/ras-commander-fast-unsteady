@@ -2,7 +2,7 @@
 
 use super::FaceContinuityFlux;
 use crate::boundary::{BoundaryKind, BoundaryLine};
-use crate::forcing::{distribute_flow, sampled_flow, sampled_stage, table_section};
+use crate::forcing::{FlowFace, distribute_flow, sampled_flow, sampled_stage, table_section};
 use crate::geometry::FlowArea;
 use crate::htab::FaceHydraulics;
 use std::collections::BTreeMap;
@@ -164,37 +164,39 @@ impl<'a> PrescribedBoundaries<'a> {
         let mesh = &area.mesh;
         self.faces.clear();
         let flow_face_stages = &mut self.flow_face_stages;
-        let mut push = |index, elevation: f64, prescription, normal_depth_slope| {
-            let (cell, outward_sign) = mesh.boundary_cell(index).unwrap();
-            let output_elevation = match prescription {
-                Prescription::Flow(_) => {
-                    if elevation > f64::from(mesh.faces[index].minimum_elevation) {
-                        flow_face_stages[index] = elevation as f32;
+        // A flow face passes the per-face stage to store (`None` keeps the stored one).
+        let mut push =
+            |index, elevation: f64, face_stage: Option<f32>, prescription, normal_depth_slope| {
+                let (cell, outward_sign) = mesh.boundary_cell(index).unwrap();
+                let output_elevation = match prescription {
+                    Prescription::Flow(_) => {
+                        if let Some(face_stage) = face_stage {
+                            flow_face_stages[index] = face_stage;
+                        }
+                        flow_face_stages[index]
                     }
-                    flow_face_stages[index]
+                    Prescription::Stage
+                    | Prescription::NormalDepth(_)
+                    | Prescription::Connection(_) => elevation as f32,
+                };
+                let elevation = elevation.max(f64::from(mesh.faces[index].minimum_elevation));
+                let (section, radius) = table_section(area, index, elevation);
+                let mut face = PrescribedFace {
+                    index,
+                    cell,
+                    outward_sign,
+                    elevation,
+                    output_elevation,
+                    normal_depth_slope,
+                    section,
+                    radius,
+                    prescription,
+                };
+                if let Some(slope) = normal_depth_slope {
+                    face.set_normal_depth_discharge(slope);
                 }
-                Prescription::Stage
-                | Prescription::NormalDepth(_)
-                | Prescription::Connection(_) => elevation as f32,
+                self.faces.push(face);
             };
-            let elevation = elevation.max(f64::from(mesh.faces[index].minimum_elevation));
-            let (section, radius) = table_section(area, index, elevation);
-            let mut face = PrescribedFace {
-                index,
-                cell,
-                outward_sign,
-                elevation,
-                output_elevation,
-                normal_depth_slope,
-                section,
-                radius,
-                prescription,
-            };
-            if let Some(slope) = normal_depth_slope {
-                face.set_normal_depth_discharge(slope);
-            }
-            self.faces.push(face);
-        };
         for (i, line) in self.lines.iter().enumerate() {
             match &line.kind {
                 BoundaryKind::Flow {
@@ -208,14 +210,30 @@ impl<'a> PrescribedBoundaries<'a> {
                         flow,
                         *energy_slope,
                         self.flow_stage[i],
-                        |face, discharge, _, mut elevation| {
+                        stage,
+                        |FlowFace {
+                             face,
+                             discharge,
+                             mut elevation,
+                             stage: mut face_stage,
+                             ..
+                         }| {
                             if discharge == 0.0
                                 && warmup_ramp.is_some()
                                 && let Some(initial) = self.initial_flow_stage[i]
                             {
                                 elevation = f64::from(initial);
+                                face_stage = (elevation
+                                    > f64::from(mesh.faces[face].minimum_elevation))
+                                .then_some(initial);
                             }
-                            push(face, elevation, Prescription::Flow(discharge), None);
+                            push(
+                                face,
+                                elevation,
+                                face_stage,
+                                Prescription::Flow(discharge),
+                                None,
+                            );
                         },
                     )?;
                 }
@@ -225,6 +243,7 @@ impl<'a> PrescribedBoundaries<'a> {
                         push(
                             face.index,
                             stage[cell],
+                            None,
                             Prescription::NormalDepth(0.0),
                             Some(*energy_slope),
                         );
@@ -236,7 +255,7 @@ impl<'a> PrescribedBoundaries<'a> {
                 } => {
                     let elevation = sampled_stage(series, seconds, *use_initial_stage, warmup_ramp);
                     for face in &line.faces {
-                        push(face.index, elevation, Prescription::Stage, None);
+                        push(face.index, elevation, None, Prescription::Stage, None);
                     }
                 }
             }
@@ -252,6 +271,7 @@ impl<'a> PrescribedBoundaries<'a> {
             push(
                 face,
                 stage[cell],
+                None,
                 Prescription::Connection(-f64::from(sign) * inflow),
                 None,
             );

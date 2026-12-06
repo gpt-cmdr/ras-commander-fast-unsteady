@@ -115,7 +115,10 @@ pub fn describe_error(code: MklInt) -> &'static str {
 #[derive(Clone, Copy)]
 enum NativeSpd {
     /// Diffusion-wave and SWE-ELM direct solves.
-    Direct { variable_pattern: bool },
+    Direct {
+        variable_pattern: bool,
+        legacy_cnr: bool,
+    },
     /// SWE-ELM SLS pressure solve.
     Sls,
 }
@@ -245,10 +248,24 @@ impl PardisoSolver {
         match self.native_spd {
             Some(NativeSpd::Direct {
                 variable_pattern: false,
-            }) => 1,
+                legacy_cnr,
+            }) => {
+                if legacy_cnr {
+                    4
+                } else {
+                    1
+                }
+            }
             Some(NativeSpd::Direct {
                 variable_pattern: true,
-            }) => 2,
+                legacy_cnr,
+            }) => {
+                if legacy_cnr {
+                    5
+                } else {
+                    2
+                }
+            }
             Some(NativeSpd::Sls) => 3,
             None => 0,
         }
@@ -335,8 +352,16 @@ impl PardisoSolver {
     /// Use the 1-core engine-direct settings and phase sequence observed in native 2D reference runs.
     /// Set `variable_pattern` for the active-cell solver instance.
     pub fn native_spd(variable_pattern: bool) -> Self {
+        Self::native_spd_with_legacy_cnr(variable_pattern, false)
+    }
+
+    /// Use the 6.6 direct solver's PARDISO defaults when requested.
+    pub fn native_spd_with_legacy_cnr(variable_pattern: bool, legacy_cnr: bool) -> Self {
         let mut solver = Self::new(MatrixType::RealSpd, Precision::Double);
-        solver.native_spd = Some(NativeSpd::Direct { variable_pattern });
+        solver.native_spd = Some(NativeSpd::Direct {
+            variable_pattern,
+            legacy_cnr,
+        });
         solver
     }
 
@@ -512,7 +537,10 @@ impl PardisoSolver {
         if equal {
             spd_reuse::count("mkl.values_equal_last_factor");
         }
-        self.values_f64.copy_from_slice(&matrix.values);
+        // Bitwise-equal values need no copy.
+        if !equal {
+            self.values_f64.copy_from_slice(&matrix.values);
+        }
         self.rhs_f64.copy_from_slice(rhs);
         let b: *mut c_void = self.rhs_f64.as_mut_ptr().cast();
         let xp: *mut c_void = x.as_mut_ptr().cast();
@@ -564,10 +592,13 @@ impl PardisoSolver {
             self.iparm[2] = 1;
             self.iparm[iparm::ZERO_BASED] = 0;
             match mode {
-                NativeSpd::Direct { variable_pattern } => {
+                NativeSpd::Direct {
+                    variable_pattern,
+                    legacy_cnr,
+                } => {
                     self.iparm[iparm::ORDERING] = if variable_pattern { 3 } else { 2 };
                     self.iparm[7] = 0;
-                    self.iparm[iparm::CNR] = 1;
+                    self.iparm[iparm::CNR] = i32::from(!legacy_cnr);
                 }
                 NativeSpd::Sls => {
                     self.iparm[iparm::ORDERING] = 3;

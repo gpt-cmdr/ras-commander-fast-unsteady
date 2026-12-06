@@ -69,6 +69,23 @@ impl SteadyModel {
         )
     }
 
+    pub(crate) fn build_placeholder(
+        x_path: &std::path::Path,
+        net: &Network,
+        stations: &[String],
+        p: &Params,
+        allow_zero_pilot: bool,
+    ) -> Result<Self, Refusal> {
+        Self::from_geometry(
+            XGeometry::read_placeholder(x_path, allow_zero_pilot)?,
+            net,
+            stations,
+            p.gravity,
+            p.friction,
+            false,
+        )
+    }
+
     pub(crate) fn build_structures(
         x_path: &std::path::Path,
         net: &Network,

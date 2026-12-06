@@ -56,7 +56,7 @@ pub fn projected_inverse_distances(mesh: &Mesh) -> Result<Vec<f64>, String> {
         .iter()
         .enumerate()
         .map(|(i, face)| {
-            mesh.projected_distance(i, &centers, face.solver_normal())
+            mesh.projected_distance(i, &centers, mesh.swe_normal(face))
                 .map(|distance| 1.0 / distance)
         })
         .collect()
@@ -186,6 +186,7 @@ pub struct ActivePressure {
     rhs: Vec<f64>,
     links: Vec<InteriorLink>,
     product_rows: Option<Vec<Vec<Option<usize>>>>,
+    reverse_upper_product: bool,
     cells: Vec<usize>,
     face_count: usize,
 }
@@ -256,6 +257,7 @@ impl ActivePressure {
             rhs: vec![0.0; n],
             links,
             product_rows,
+            reverse_upper_product: mesh.legacy_swe,
             cells: active.to_vec(),
             face_count: mesh.faces.len(),
         })
@@ -372,6 +374,7 @@ impl ActivePressure {
             rows,
             &mut self.rhs,
             self.product_rows.as_deref(),
+            self.reverse_upper_product,
         );
         let values = &mut self.matrix.values;
         values.copy_from_slice(&self.hydraulic);
@@ -494,12 +497,25 @@ fn native_pressure_product(
     rows: &[FixedContinuityRow],
     product: &mut [f64],
     product_rows: Option<&[Vec<Option<usize>>]>,
+    reverse_upper_product: bool,
 ) {
     let ptr = &pattern.row_ptr;
     let col = &pattern.col_idx;
     let term = |entry: usize| values[entry] * rows[col[entry]].stage;
     for (row, (bounds, out)) in ptr.windows(2).zip(product.iter_mut()).enumerate() {
-        *out = if let Some(padded) = product_rows {
+        *out = if reverse_upper_product {
+            let mut lanes = [0.0; 8];
+            let (blocks, tail) = col[bounds[0]..bounds[1]].as_chunks::<8>();
+            for (block, _) in blocks.iter().enumerate() {
+                for (lane, sum) in lanes.iter_mut().enumerate() {
+                    *sum += term(bounds[0] + block * 8 + lane);
+                }
+            }
+            (bounds[1] - tail.len()..bounds[1]).rev().fold(
+                lanes.into_iter().fold(0.0, |sum, lane| sum + lane),
+                |sum, entry| sum + term(entry),
+            )
+        } else if let Some(padded) = product_rows {
             let slots = &padded[row];
             super::ordered_row_product(0, slots.len(), |i| slots[i].map_or(0.0, term))
         } else {

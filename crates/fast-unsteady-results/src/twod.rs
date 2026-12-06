@@ -13,12 +13,16 @@ use std::collections::BTreeSet;
 
 mod boundary;
 mod connection;
+mod courant;
 mod diagnostics;
 mod mesh_link;
 mod summary;
 pub use boundary::{BoundarySamples, BoundarySeries, add_boundary_lines};
 pub use connection::{PoolGeometry, PoolResult, PoolSample, PoolVolume, add_pool_connection};
-pub use diagnostics::{AreaIteration, AreaIterations, add_iterations};
+pub use courant::{
+    CourantAxes, RowCourant, add_courant, add_face_courant_summary, courant_step_series,
+};
+pub use diagnostics::{AreaIteration, AreaIterations, add_iterations, add_iterations_at};
 pub use mesh_link::{MeshLinkGeometry, MeshLinkSample, add_area_volume_attributes, add_mesh_link};
 pub use summary::{
     AreaSummary, Extremum, add_area_summary, add_coupled_run_summary, add_run_summary,
@@ -32,7 +36,10 @@ pub struct AreaSeries<'a> {
     pub face_velocity: &'a [f32],
 }
 
-const DSS_HYDROGRAPH: &str = "DSS Hydrograph Output";
+pub const DSS_HYDROGRAPH: &str = "DSS Hydrograph Output";
+/// The hydrograph block native adds under Courant stepping: accepted steps around each
+/// hydrograph instant.
+pub const DSS_ADAPTIVE_HYDROGRAPH: &str = "DSS Adaptive Hydrograph Output";
 const DSS_PROFILE: &str = "DSS Profile Output";
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +81,8 @@ pub struct AreaComputation {
     pub maximum_velocity: (f32, i32),
     pub maximum_stage: (f32, i32),
     pub minimum_stage: (f32, i32),
+    /// Courant number of the step ending at this row and its face (Courant stepping only).
+    pub courant: Option<(f32, i32)>,
 }
 
 /// Append the diagnostics available from the accepted 2D state.
@@ -165,6 +174,36 @@ fn add_computations(tree: &mut ResultsTree, series: &str, area: &str, samples: &
             vec![attr_str("Description", description)],
         ));
     }
+    if !samples.is_empty() && samples.iter().all(|s| s.courant.is_some()) {
+        let courant: Vec<_> = samples.iter().filter_map(|s| s.courant).collect();
+        tree.datasets.push(f32_dataset(
+            &format!("{root}/Max Courant"),
+            &shape,
+            &courant.iter().map(|c| c.0).collect::<Vec<_>>(),
+            vec![attr_str("Description", "Maximum Courant Values")],
+        ));
+        tree.datasets.push(i32_dataset(
+            &format!("{root}/Max Courant Face"),
+            &shape,
+            &courant.iter().map(|c| c.1).collect::<Vec<_>>(),
+            vec![attr_str(
+                "Description",
+                "Face Index of Maximum Courant Values",
+            )],
+        ));
+    }
+}
+
+/// Append diagnostics to a named hydrograph block (`DSS Hydrograph Output` or
+/// [`DSS_ADAPTIVE_HYDROGRAPH`]).
+pub fn add_block_computations(
+    tree: &mut ResultsTree,
+    block: &str,
+    area: &str,
+    samples: &[AreaComputation],
+) {
+    let root = format!("{UNSTEADY}/Output/Output Blocks/{block}/Unsteady Time Series");
+    add_computations(tree, &root, area, samples);
 }
 
 /// Produce the time axes and primary spatial series for a development comparison.
@@ -381,6 +420,94 @@ fn series_time_axes(
         22,
         &stamps_ms,
         true,
+    ));
+    Ok(())
+}
+
+/// Append `Cell Cumulative Precipitation Depth` (inches, base-output rows by all cells, ghost
+/// cells zero) in the native 7.0.2 attribute set.
+pub fn add_cumulative_precipitation(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    cells: usize,
+    depth_inches: &[f32],
+) -> Result<(), String> {
+    add_cumulative_depth(
+        tree,
+        area,
+        rows,
+        cells,
+        depth_inches,
+        "Cumulative Precipitation Depth",
+        false,
+    )
+}
+
+/// Write `Cell Cumulative Excess Depth` and `Cell Cumulative Infiltration Depth` (inches,
+/// rows x all cells) for an area with curve-number infiltration. Nothing when both are empty.
+pub fn add_cumulative_losses(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    cells: usize,
+    infiltration_inches: &[f32],
+    excess_inches: &[f32],
+) -> Result<(), String> {
+    if infiltration_inches.is_empty() && excess_inches.is_empty() {
+        return Ok(());
+    }
+    for (name, values) in [
+        ("Cumulative Excess Depth", excess_inches),
+        ("Cumulative Infiltration Depth", infiltration_inches),
+    ] {
+        add_cumulative_depth(tree, area, rows, cells, values, name, true)?;
+    }
+    Ok(())
+}
+
+/// A per-cell cumulative depth series in inches. Native marks the loss series (not the
+/// rainfall) `Can Interpolate = False`.
+fn add_cumulative_depth(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    cells: usize,
+    depth_inches: &[f32],
+    name: &str,
+    loss_series: bool,
+) -> Result<(), String> {
+    if rows.checked_mul(cells) != Some(depth_inches.len()) {
+        return Err(format!("{area}: incorrect {name} size"));
+    }
+    let finite = || depth_inches.iter().copied().filter(|x| x.is_finite());
+    let mut attrs = Vec::new();
+    if loss_series {
+        attrs.push(attr_str("Can Interpolate", "False"));
+    }
+    attrs.extend([
+        attr_str("Can Plot", "True"),
+        attr_str("Columns", "Cell"),
+        attr_str("Coverage", "Average"),
+        attr_str("Location", "Cell"),
+    ]);
+    if let Some(value) = finite().reduce(f32::max) {
+        attrs.push(attr_f32("Maximum Value of Data Set", value));
+    }
+    if let Some(value) = finite().reduce(f32::min) {
+        attrs.push(attr_f32("Minimum Value of Data Set", value));
+    }
+    attrs.extend([
+        attr_str("Name", name),
+        attr_str("Orientation", "Scalar"),
+        attr_str("Rows", "Time"),
+        attr_str("Units", "in"),
+    ]);
+    tree.datasets.push(f32_dataset(
+        &format!("{BASE_TS}/2D Flow Areas/{area}/Cell {name}"),
+        &[rows as u64, cells as u64],
+        depth_inches,
+        attrs,
     ));
     Ok(())
 }

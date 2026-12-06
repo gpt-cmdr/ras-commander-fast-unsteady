@@ -1,9 +1,11 @@
 //! Standalone DW prototype. The production capability gate still refuses 2D solves.
 
+mod adaptive_run;
 mod lateral;
+pub use adaptive_run::{CourantOutput, StepCourant};
 pub use lateral::{LateralCoupledModel, LateralCoupledOutput};
 
-use crate::adaptive::{NativeCourantControls, NativeStepController};
+use crate::adaptive::NativeCourantControls;
 use crate::boundary::{self, BoundaryKind, BoundaryLine};
 pub use crate::coupling::ConnectionSample;
 use crate::coupling::{PoolConnection, PoolRun, Series, warmup_outflow_fraction};
@@ -13,8 +15,8 @@ use crate::geometry::{FlowArea, Geometry};
 use crate::infiltration::{CurveNumberLoss, LossState};
 use crate::mesh::Mesh;
 use crate::mesh_connection::{CrestPiece, MeshConnection, MeshExchange};
-use crate::precipitation::GriddedRain;
-use fast_unsteady_bundle::{Bundle, hdf::Value};
+use crate::precipitation::{GriddedRain, RainState};
+use fast_unsteady_bundle::{Bundle, hdf::Value, ruleset::RuleSet};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::{Instant, axis, parse_datetime, parse_interval};
 use fast_unsteady_results::twod::{
@@ -50,6 +52,10 @@ pub struct Model {
     initial_elevations: Vec<Option<f32>>,
     pub(crate) connection_warmup_steps: usize,
     pub native_courant: Option<NativeCourantControls>,
+    /// The HEC-RAS release whose rules the run follows (docs/rulesets.md).
+    pub ruleset: RuleSet,
+    /// Opt-in corrections of native defects (docs/native-defects.md); none by default.
+    pub corrections: crate::corrections::Corrections,
     pub boundaries: Vec<Vec<BoundaryLine>>,
     pub areas: Vec<AreaControls>,
     pub start: Instant,
@@ -103,6 +109,7 @@ impl MeshLink {
                     usize::try_from(connection.node_pointer)
                         .map_err(|_| "invalid connection node pointer")?,
                     &connection.gates[0].name,
+                    connection.ruleset,
                 )?;
                 Ok(Self {
                     pieces: connection.crest_pieces()?,
@@ -201,6 +208,8 @@ pub struct AreaOutput {
     pub face_count: usize,
     pub computations: Vec<AreaComputation>,
     pub hydrograph_computations: Vec<AreaComputation>,
+    /// DSS Adaptive Hydrograph Output rows (Courant stepping only).
+    pub adaptive_computations: Vec<AreaComputation>,
     pub iterations: Vec<AreaIteration>,
     pub boundaries: Vec<BoundarySeries>,
     pub summary: Option<AreaSummary>,
@@ -210,7 +219,14 @@ pub struct AreaOutput {
     pub split_volume: [f32; 4],
     /// Starting and ending storage and external inflow and outflow, ft³.
     pub external_volume: [f64; 4],
+    /// Infiltrated depth since the last curve-number reset per base-output row and cell,
+    /// inches (empty without infiltration).
     pub cumulative_infiltration_inches: Vec<f32>,
+    /// Running sum of the rainfall excess per base-output row and cell, inches (empty without
+    /// infiltration).
+    pub cumulative_excess_inches: Vec<f32>,
+    /// Gross cumulative rainfall per base-output row and cell, inches (empty without rain).
+    pub cumulative_precipitation_inches: Vec<f32>,
 }
 
 impl AreaOutput {
@@ -227,6 +243,7 @@ impl AreaOutput {
             face_count: mesh.faces.len(),
             computations: Vec::with_capacity(rows),
             hydrograph_computations: Vec::new(),
+            adaptive_computations: Vec::new(),
             iterations: Vec::new(),
             boundaries: boundaries
                 .iter()
@@ -237,6 +254,8 @@ impl AreaOutput {
             split_volume: [0.0; 4],
             external_volume: [0.0; 4],
             cumulative_infiltration_inches: Vec::new(),
+            cumulative_excess_inches: Vec::new(),
+            cumulative_precipitation_inches: Vec::new(),
         }
     }
 }
@@ -301,6 +320,23 @@ impl Model {
                 .ok_or("fixed-step result tree requires recorded summaries")?;
             add_area_summary(&mut tree, area.name, summary)?;
             add_dss_hydrograph_computations(&mut tree, area.name, &values.hydrograph_computations);
+            if !values.cumulative_precipitation_inches.is_empty() {
+                fast_unsteady_results::twod::add_cumulative_precipitation(
+                    &mut tree,
+                    area.name,
+                    output.times.len(),
+                    values.cell_count,
+                    &values.cumulative_precipitation_inches,
+                )?;
+            }
+            fast_unsteady_results::twod::add_cumulative_losses(
+                &mut tree,
+                area.name,
+                output.times.len(),
+                values.cell_count,
+                &values.cumulative_infiltration_inches,
+                &values.cumulative_excess_inches,
+            )?;
         }
         let cores = bundle
             .summary
@@ -606,6 +642,8 @@ impl Model {
             initial_elevations,
             connection_warmup_steps,
             native_courant: NativeCourantControls::read(h)?,
+            ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
+            corrections: Default::default(),
             boundaries,
             areas: controls,
             start,
@@ -673,11 +711,10 @@ impl Model {
         workers: Option<Arc<rayon::ThreadPool>>,
     ) -> Result<Output, String> {
         let hydrograph_due = |time| hydrograph_seconds.is_some_and(|interval| time % interval == 0);
-        let mut native_courant = self
-            .native_courant
-            .filter(|_| options.courant.is_none())
-            .map(|control| NativeStepController::new(control, self.base_step_seconds))
-            .transpose()?;
+        // Native Courant stepping runs on its own clock (`run_native_courant`).
+        if self.native_courant.is_some() && options.courant.is_none() {
+            return Err("native Courant stepping requires the adaptive run".into());
+        }
         let times = axis(self.start, self.end, self.output_seconds)?;
         let base = self.base_step_seconds;
         let minimum = match options.courant {
@@ -704,8 +741,7 @@ impl Model {
             runs.iter().map(|run| run.state.stage.clone()).collect()
         };
         if !self.mesh_links.is_empty() {
-            if options.courant.is_some() || native_courant.is_some() || self.precipitation.is_some()
-            {
+            if options.courant.is_some() || self.precipitation.is_some() {
                 return Err("two-mesh routing requires a fixed clock without precipitation".into());
             }
             let steps = self.connection_warmup_steps;
@@ -745,6 +781,8 @@ impl Model {
             }
         }
         let mut time = 0;
+        // Native's fixed-step clock in hours (the rain interpolation time).
+        let mut rain_hours = 0.0_f64;
         let mut proposed = base;
         let mut accepted_step = base;
         let mut step_seconds = Vec::with_capacity(times.len());
@@ -808,13 +846,13 @@ impl Model {
                             area.sources.fill(0.0);
                             rainfall(i, time as f64 + step as f64 * 0.5, &mut area.sources)?;
                         } else if let Some(rain) = &self.precipitation {
-                            rain.step_depth_ft(i, time as f64, next as f64, &mut area.sources)?;
-                            if let Some(loss) = &mut area.loss {
-                                loss.route_trial(step as f64, &mut area.sources)?;
-                            }
-                            for rate in &mut area.sources {
-                                *rate /= step as f64;
-                            }
+                            area.rain_sources(
+                                rain,
+                                i,
+                                rain_hours,
+                                rain_hours + step as f64 / 3600.0,
+                                step as f64,
+                            )?;
                         }
                         if options.rainfall.is_some() || self.precipitation.is_some() {
                             for (rate, cell) in
@@ -836,7 +874,7 @@ impl Model {
                                 .map_or(&[][..], |step| step.face_flows.as_slice()),
                         };
                         let state = area.advance(next as f64, step as f64, None, flows)?;
-                        if options.courant.is_some() || native_courant.is_some() {
+                        if options.courant.is_some() {
                             maximum_courant = maximum_courant
                                 .max(area.forcing.maximum_courant(step as f64, &state.discharge));
                         }
@@ -855,10 +893,6 @@ impl Model {
                         } else {
                             step
                         };
-                    }
-                    if let Some(courant) = &mut native_courant {
-                        courant.accept(next, maximum_courant);
-                        proposed = courant.next_seconds();
                     }
                     if !exchanges.is_empty() {
                         let hour = (next as f64 / 3600.0) as f32;
@@ -933,6 +967,11 @@ impl Model {
                         }
                         run.state = state;
                         run.last_step_seconds = step as f64;
+                        if let Some(depths) = &mut run.rain {
+                            for (total, step) in depths.total.iter_mut().zip(&depths.step) {
+                                *total += step;
+                            }
+                        }
                         if options.rainfall.is_none()
                             && let Some(loss) = &mut run.loss
                         {
@@ -944,6 +983,7 @@ impl Model {
                     }
                     drop(p_accept);
                     time = next;
+                    rain_hours += step as f64 / 3600.0;
                     computation_times.push(self.start + time);
                     accepted_step = step;
                     if time < target && hydrograph_due(time) {
@@ -1013,7 +1053,24 @@ impl Model {
         solver: Box<dyn LinearSolver>,
         summaries: bool,
         workers: Option<Arc<rayon::ThreadPool>>,
+        pool: Option<&mut PoolRun<'_>>,
+    ) -> Result<AreaRun<'_>, String> {
+        let warm_step = self.areas[i].warm_step_seconds;
+        self.start_area_with_warm_step(i, rows, solver, summaries, workers, pool, warm_step)
+    }
+
+    /// Start an area with an explicit warmup step (Courant stepping caps it at the starting
+    /// step).
+    #[allow(clippy::too_many_arguments)]
+    fn start_area_with_warm_step(
+        &self,
+        i: usize,
+        rows: usize,
+        solver: Box<dyn LinearSolver>,
+        summaries: bool,
+        workers: Option<Arc<rayon::ThreadPool>>,
         mut pool: Option<&mut PoolRun<'_>>,
+        warm_step_seconds: f64,
     ) -> Result<AreaRun<'_>, String> {
         let area = &self.geometry.areas[i];
         let mesh = &area.mesh;
@@ -1040,8 +1097,21 @@ impl Model {
             },
             output: AreaOutput::new(mesh, bc, rows, summaries),
             loss: self.infiltration[i].as_ref().map(CurveNumberLoss::state),
+            rain: self.precipitation.as_ref().map(|rain| RainDepths {
+                step: vec![0.0; mesh.physical_cell_count],
+                total: vec![0.0; mesh.physical_cell_count],
+                state: rain.state(i),
+            }),
             velocity_envelope_started: vec![false; if summaries { mesh.faces.len() } else { 0 }],
-            volume: VolumeTally::default(),
+            volume: VolumeTally {
+                rain_area: self.precipitation.as_ref().map(|_| {
+                    mesh.cells[..mesh.physical_cell_count]
+                        .iter()
+                        .map(|cell| f64::from(cell.surface_area))
+                        .sum()
+                }),
+                ..VolumeTally::default()
+            },
             sources: vec![0.0; mesh.physical_cell_count],
             boundary_flows_at_start: !self.mesh_links.is_empty(),
         };
@@ -1052,31 +1122,23 @@ impl Model {
             .filter(|side| side.area == i)
             .flat_map(|side| side.faces.iter().copied())
             .collect();
-        if pool.is_none() && !link_faces.is_empty() {
-            let mut seeds: Vec<_> = bc
-                .iter()
-                .flat_map(|line| line.faces.iter().map(|face| face.index))
-                .chain(link_faces.iter().copied())
-                .filter_map(|face| mesh.boundary_cell(face).map(|(cell, _)| cell))
-                .collect();
-            seeds.sort_unstable();
-            seeds.dedup();
-            run.engine.set_active_boundary_cells(seeds);
-        }
-        if let Some(pool) = pool.as_ref() {
-            let mut seeds: Vec<_> = bc
-                .iter()
-                .flat_map(|line| line.faces.iter().map(|face| face.index))
-                .chain(pool.all_connection_faces().iter().copied())
-                .filter_map(|face| mesh.boundary_cell(face).map(|(cell, _)| cell))
-                .collect();
-            seeds.sort_unstable();
-            seeds.dedup();
-            run.engine.set_active_boundary_cells(seeds);
-        }
-        // The area warmup clock truncates the quotient with a binary32 step in hours.
-        let step_hours = (setup.warm_step_seconds / 3600.0) as f32;
-        let area_steps = (setup.warm_seconds as f64 / 3600.0 / f64::from(step_hours)) as usize;
+        // Native evaluates the step-start active grid for every DW area. Besides the wet cells,
+        // it seeds every external boundary-condition-line cell and the cells of connection faces:
+        // the storage connection's faces, else the two-mesh link faces.
+        let connection_faces = match pool.as_ref() {
+            Some(pool) => pool.all_connection_faces(),
+            None => &link_faces[..],
+        };
+        let mut seeds: Vec<_> = bc
+            .iter()
+            .flat_map(|line| line.faces.iter().map(|face| face.index))
+            .chain(connection_faces.iter().copied())
+            .filter_map(|face| mesh.boundary_cell(face).map(|(cell, _)| cell))
+            .collect();
+        seeds.sort_unstable();
+        seeds.dedup();
+        run.engine.set_active_boundary_cells(seeds);
+        let area_steps = area_warmup_steps(setup.warm_seconds, warm_step_seconds);
         let connection_steps = if pool.is_some() {
             self.connection_warmup_steps
         } else {
@@ -1092,12 +1154,12 @@ impl Model {
         }
         let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
         for step in 1..=steps {
-            run.last_step_seconds = setup.warm_step_seconds;
+            run.last_step_seconds = warm_step_seconds;
             // Native carries the elapsed warmup time in double precision and rounds the
             // ramp weight once to float32 (BaldEagle p18 solo step 65: 722.22223 cfs, not the
             // 722.22229 that a float32 step-hours product gives).
             let weight = if ramp_hours > 0.0 {
-                let elapsed_hours = step as f64 * setup.warm_step_seconds / 3600.0;
+                let elapsed_hours = step as f64 * warm_step_seconds / 3600.0;
                 ((elapsed_hours / f64::from(ramp_hours)) as f32).min(1.0)
             } else {
                 1.0
@@ -1110,7 +1172,7 @@ impl Model {
                     } else {
                         pool.trial(
                             0.0,
-                            setup.warm_step_seconds,
+                            warm_step_seconds,
                             &run.state.stage,
                             warmup_outflow_fraction(steps - step, connection_steps),
                         )
@@ -1120,7 +1182,7 @@ impl Model {
             let flows = trial
                 .as_ref()
                 .map_or(&[][..], |step| step.face_flows.as_slice());
-            run.state = run.advance(0.0, setup.warm_step_seconds, Some(weight), flows)?;
+            run.state = run.advance(0.0, warm_step_seconds, Some(weight), flows)?;
             if let Some((pool, trial)) = pool.as_mut().zip(trial) {
                 if step > area_steps {
                     run.forcing.record_connection_velocities(
@@ -1216,6 +1278,13 @@ impl CourantControl {
     }
 }
 
+/// Gross rainfall depths per physical cell, ft, and the native interpolation state.
+struct RainDepths {
+    step: Vec<f64>,
+    total: Vec<f64>,
+    state: RainState,
+}
+
 struct AreaRun<'a> {
     geometry: &'a FlowArea,
     last_step_seconds: f64,
@@ -1226,6 +1295,9 @@ struct AreaRun<'a> {
     sources: Vec<f64>,
     output: AreaOutput,
     loss: Option<LossState<'a>>,
+    /// Gross rainfall of the trial step and its accepted running total per physical cell, ft
+    /// (`None` without rainfall).
+    rain: Option<RainDepths>,
     velocity_envelope_started: Vec<bool>,
     volume: VolumeTally,
     /// Report flow-boundary discharges on the first output row as on later rows. Native does
@@ -1241,6 +1313,37 @@ impl AreaRun<'_> {
             self.volume.initial_storage = self.storage();
         }
         self.record_summary(0);
+    }
+
+    /// Fill `sources` with the step's rain rate in ft/s (native interpolation) and book the
+    /// gross step depth. With infiltration, the loss model routes the gross depth first.
+    fn rain_sources(
+        &mut self,
+        rain: &GriddedRain,
+        area: usize,
+        begin_hours: f64,
+        end_hours: f64,
+        step_seconds: f64,
+    ) -> Result<(), String> {
+        let depths = self.rain.as_mut().ok_or("rain state missing")?;
+        rain.step_rates(
+            area,
+            &mut depths.state,
+            begin_hours,
+            end_hours,
+            step_seconds,
+            &mut self.sources,
+        )?;
+        let span = (end_hours - begin_hours) * 3600.0;
+        for (depth, &rate) in depths.step.iter_mut().zip(&self.sources) {
+            *depth = rate * span;
+        }
+        if let Some(loss) = &mut self.loss {
+            // Native routes the step's gross rate through the loss model and discharges the
+            // excess rate (rain rate less infiltration rate, floored at +0) over the same step.
+            loss.route_trial(step_seconds, &mut self.sources)?;
+        }
+        Ok(())
     }
 
     fn storage(&self) -> f64 {
@@ -1280,6 +1383,8 @@ impl AreaRun<'_> {
         for &(face, discharge) in connection_flows {
             self.forcing.add_connection_flow(face, discharge);
         }
+        self.forcing
+            .limit_withdrawals(&self.state.discharge, seconds);
         let (terms, prepared) = self.forcing.prepared_terms();
         self.engine
             .step_weighted(
@@ -1335,7 +1440,11 @@ impl AreaRun<'_> {
     }
 
     fn record_summary(&mut self, elapsed_seconds: i64) {
-        let initial = elapsed_seconds == 0;
+        self.record_summary_seconds(elapsed_seconds as f64);
+    }
+
+    fn record_summary_seconds(&mut self, elapsed_seconds: f64) {
+        let initial = elapsed_seconds == 0.0;
         let starting = usize::from(!initial);
         if self
             .output
@@ -1351,7 +1460,7 @@ impl AreaRun<'_> {
         let mesh = &self.geometry.mesh;
         let first_main_step = self.output.iterations.len() == 2;
         let diagnostic = self.engine.diagnostics();
-        let days = ((elapsed_seconds as f64 / 3600.0) as f32) / 24.0;
+        let days = ((elapsed_seconds / 3600.0) as f32) / 24.0;
         if initial {
             summary.minimum_velocity.fill(Extremum {
                 value: f64::from(3.4e38_f32),
@@ -1419,7 +1528,7 @@ impl AreaRun<'_> {
                 &self.state.discharge,
                 initial && !self.boundary_flows_at_start,
             );
-            let flow = samples.iter().map(|row| row[1]).sum::<f32>();
+            let flow = crate::forcing::line_total(samples.iter().map(|row| row[1]));
             for block in [
                 base.then_some(&mut line.base),
                 dss.then_some(&mut line.hydrograph),
@@ -1439,13 +1548,29 @@ impl AreaRun<'_> {
             self.output
                 .water_surface
                 .resize(start + mesh.cells.len(), 0.0);
+            if let Some(depths) = &self.rain {
+                self.output
+                    .cumulative_precipitation_inches
+                    .extend(depths.total.iter().map(|&depth| depth as f32 * 12.0));
+                self.output
+                    .cumulative_precipitation_inches
+                    .resize(start + mesh.cells.len(), 0.0);
+            }
             if let Some(loss) = &self.loss {
+                // As the rainfall: binary32 of the depth in feet, times 12 in binary32.
                 self.output.cumulative_infiltration_inches.extend(
                     loss.cumulative_depth_ft()
                         .map(|depth| (12.0 * depth) as f32),
                 );
                 self.output
                     .cumulative_infiltration_inches
+                    .resize(start + mesh.cells.len(), 0.0);
+                self.output.cumulative_excess_inches.extend(
+                    loss.cumulative_excess_ft()
+                        .map(|depth| (12.0 * depth) as f32),
+                );
+                self.output
+                    .cumulative_excess_inches
                     .resize(start + mesh.cells.len(), 0.0);
             }
         }
@@ -1511,11 +1636,11 @@ impl AreaRun<'_> {
         let stage_extreme = |(stage, cell): (f64, i32)| (stage as f32, cell);
         let computation = AreaComputation {
             step_seconds: self.last_step_seconds as f32,
-            // Native output converts the rounded cubic-foot total to acre-feet.
-            volume_acre_feet: volume as f32 / 43560.0,
+            volume_acre_feet: mesh.reported_acre_feet(volume),
             maximum_velocity,
             maximum_stage: stage_extreme(maximum),
             minimum_stage: stage_extreme(minimum),
+            courant: None,
         };
         if base {
             self.output.computations.push(computation);
@@ -1535,6 +1660,9 @@ struct VolumeTally {
     internal_outflow: f64,
     flux_out: f64,
     source_volume: f64,
+    /// Physical cell surface area, ft², when the area receives rainfall: native then reports
+    /// the source volume as precipitation excess and books it into the inflow.
+    rain_area: Option<f64>,
 }
 
 impl VolumeTally {
@@ -1571,6 +1699,22 @@ impl VolumeTally {
         let outflow = self.flux_out + self.internal_outflow;
         let error = (end - self.initial_storage) - ((inflow + self.source_volume) - outflow);
         let denominator = self.initial_storage + inflow + self.source_volume;
+        // With rainfall, native's Cum Inflow includes the precipitation excess (BaldEagle p06,
+        // 7.0.2: Vol Ending - Vol Starting - (Cum Inflow - Cum Outflow) = Error).
+        let reported_inflow = match self.rain_area {
+            Some(_) => inflow + self.source_volume,
+            None => inflow,
+        };
+        let precipitation_excess = self.rain_area.map(|area| {
+            [
+                (self.source_volume / Self::FT3_PER_ACRE_FOOT) as f32,
+                if area > 0.0 {
+                    (12.0 * self.source_volume / area) as f32
+                } else {
+                    0.0
+                },
+            ]
+        });
         VolumeAccounting {
             error: (error / Self::FT3_PER_ACRE_FOOT) as f32,
             error_percent: if denominator > 0.0 {
@@ -1578,7 +1722,8 @@ impl VolumeTally {
             } else {
                 0.0
             },
-            flux_in: (inflow / Self::FT3_PER_ACRE_FOOT) as f32,
+            precipitation_excess,
+            flux_in: (reported_inflow / Self::FT3_PER_ACRE_FOOT) as f32,
             flux_out: (outflow / Self::FT3_PER_ACRE_FOOT) as f32,
             volume_start: (self.initial_storage / Self::FT3_PER_ACRE_FOOT) as f32,
             volume_end: (end / Self::FT3_PER_ACRE_FOOT) as f32,
@@ -1606,6 +1751,7 @@ fn boundary_series(mesh: &Mesh, line: &BoundaryLine) -> BoundarySeries {
         flow_cell_ids: flow_cells,
         base: Default::default(),
         hydrograph: Default::default(),
+        adaptive: Default::default(),
     }
 }
 
@@ -1637,6 +1783,28 @@ impl AreaControlReader<'_> {
     }
 }
 
+/// Count 2D area warmup steps as native's double-precision elapsed-time loop does.
+///
+/// The warmup step is capped at the starting computation step (`f64` hours), and the elapsed
+/// time advances `t += dt_sec` in double precision until `t + dt_sec >= total`
+/// where `total = f64::from((warm_seconds / 3600.0) as f32) * 3600.0`.
+fn area_warmup_steps(warm_seconds: i64, warm_step_seconds: f64) -> usize {
+    if warm_seconds <= 0 || !warm_step_seconds.is_finite() || warm_step_seconds <= 0.0 {
+        return 0;
+    }
+    let dt_sec = (warm_step_seconds / 3600.0) * 3600.0;
+    let total = f64::from((warm_seconds as f64 / 3600.0) as f32) * 3600.0;
+    let mut elapsed = 0.0;
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        elapsed += dt_sec;
+        if elapsed + dt_sec >= total {
+            return steps;
+        }
+    }
+}
+
 /// The DW face workers for `threads` threads: the caller plus `threads - 1` pool threads
 /// (`FaceForcing` runs one partition on the calling thread), or `None` for one thread.
 pub(crate) fn worker_pool(threads: usize) -> Result<Option<Arc<rayon::ThreadPool>>, String> {
@@ -1648,5 +1816,23 @@ pub(crate) fn worker_pool(threads: usize) -> Result<Option<Arc<rayon::ThreadPool
             .build()
             .map(|pool| Some(Arc::new(pool)))
             .map_err(|e| format!("DW worker pool: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::area_warmup_steps;
+
+    #[test]
+    fn area_warmup_steps_match_native_loop() {
+        assert_eq!(area_warmup_steps(0, 20.0), 0);
+        // BaldEagle 20 s fixed step: 1 h -> 179, 2 h -> 359.
+        assert_eq!(area_warmup_steps(3600, 20.0), 179);
+        assert_eq!(area_warmup_steps(7200, 20.0), 359);
+        // Chippewa 0.01_f32 h warmup (~36 s) -> 100 steps.
+        assert_eq!(area_warmup_steps(3600, f64::from(0.01_f32) * 3600.0), 100);
+        // Chippewa Courant starting steps: 225/22 s -> 352, 225/7 s -> 111.
+        assert_eq!(area_warmup_steps(3600, 225.0 / 22.0), 352);
+        assert_eq!(area_warmup_steps(3600, 225.0 / 7.0), 111);
     }
 }

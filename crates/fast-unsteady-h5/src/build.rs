@@ -134,37 +134,28 @@ fn result_dataset(
     }
 }
 
+/// Little-endian bytes of `values` in one pre-sized buffer (no regrowth on large datasets).
+fn le_bytes<T: Copy, const N: usize>(values: &[T], bytes: fn(T) -> [u8; N]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * N);
+    for &value in values {
+        out.extend_from_slice(&bytes(value));
+    }
+    out
+}
+
 pub fn f32_dataset(path: &str, shape: &[u64], values: &[f32], attrs: Vec<Attr>) -> Dataset {
     assert_eq!(values.len() as u64, shape.iter().product::<u64>());
-    result_dataset(
-        path,
-        F32,
-        shape,
-        values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        attrs,
-    )
+    result_dataset(path, F32, shape, le_bytes(values, f32::to_le_bytes), attrs)
 }
 
 pub fn f64_dataset(path: &str, shape: &[u64], values: &[f64], attrs: Vec<Attr>) -> Dataset {
     assert_eq!(values.len() as u64, shape.iter().product::<u64>());
-    result_dataset(
-        path,
-        F64,
-        shape,
-        values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        attrs,
-    )
+    result_dataset(path, F64, shape, le_bytes(values, f64::to_le_bytes), attrs)
 }
 
 pub fn i32_dataset(path: &str, shape: &[u64], values: &[i32], attrs: Vec<Attr>) -> Dataset {
     assert_eq!(values.len() as u64, shape.iter().product::<u64>());
-    result_dataset(
-        path,
-        I32,
-        shape,
-        values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        attrs,
-    )
+    result_dataset(path, I32, shape, le_bytes(values, i32::to_le_bytes), attrs)
 }
 
 /// A one-dimensional dataset of fixed-width strings.

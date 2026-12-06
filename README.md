@@ -49,6 +49,17 @@ the Intel license texts. Keep the files together in one folder.
 
 Release archives are large (several hundred MB unpacked) because they include the oneMKL runtime.
 
+Each platform has two archives:
+
+- `fast-unsteady-<version>-<target>`: the standard build, with oneMKL 2026.1. Use it for HEC-RAS 7.0
+  plans and for 6.6 diffusion-wave plans.
+- `fast-unsteady-<version>-hecras66-<target>`: the HEC-RAS 6.6 build, with the oneMKL 2021.3 runtime
+  HEC-RAS 6.6 ships. 6.6 SWE-ELM parity depends on that PARDISO build, so 6.6 SWE-ELM plans are
+  qualified only here. It refuses 7.0 SWE-ELM plans unless `--allow-unqualified-ruleset` is given.
+  See [docs/rulesets.md](docs/rulesets.md).
+
+The solve report records the loaded runtime in `mkl_runtime`.
+
 ## Use
 
 ```powershell
@@ -132,6 +143,10 @@ python -I scripts/fetch-onemkl.py build/onemkl
 # Windows: set LIB to build\onemkl\lib;  Linux: set RUSTFLAGS to -L build/onemkl/lib
 cargo build --release -p ras-commander-fast-unsteady-cli --features release
 ```
+
+For the HEC-RAS 6.6 build, stage oneMKL 2021.3.0 instead
+(`python -I scripts/fetch-onemkl.py build/onemkl-2021 --version 2021.3.0`), link against it, and
+build into a separate target directory.
 
 At run time the oneMKL files in `build/onemkl/runtime` must sit next to the executable or on the
 library search path.

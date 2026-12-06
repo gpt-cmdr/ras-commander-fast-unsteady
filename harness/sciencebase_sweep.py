@@ -3,6 +3,7 @@
 usage: python sweep-release.py <exe> <oracle_root> <out_dir>
 Records: <oracle_root>/corpus-sciencebase/retry/*.json. Their absolute paths are re-rooted at\n<oracle_root> after the first "fast-unsteady" folder.
 Compares with harness/compare.py at L1 and L2 (0.01 ft); prints one JSON line per case.
+Every solve runs with --require-intel-libm: set FAST_UNSTEADY_INTEL_LIBM (docs/libm.md).
 """
 import json
 import os
@@ -36,7 +37,8 @@ for rec in sorted((root / "corpus-sciencebase/retry").glob("*.json")):
     if result.exists():
         result.unlink()
     t0 = time.perf_counter()
-    proc = subprocess.run([str(exe), "solve", str(bundle), "--out", str(result)], capture_output=True, timeout=900)
+    proc = subprocess.run([str(exe), "solve", str(bundle), "--out", str(result), "--require-intel-libm"],
+                          capture_output=True, timeout=900)
     status["rust_process_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     (folder / "solve.json").write_bytes(proc.stdout)
     (folder / "solve.stderr").write_bytes(proc.stderr)

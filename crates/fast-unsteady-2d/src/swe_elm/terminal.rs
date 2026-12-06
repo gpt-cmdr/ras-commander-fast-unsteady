@@ -9,7 +9,7 @@ use super::advection::{
 use super::velocity::terminal_face_velocity;
 use super::{face_velocity_components, ordered_row_product};
 use crate::geometry::{AREAS, FlowArea, ranges, rows};
-use crate::mesh::{Face, Mesh};
+use crate::mesh::Mesh;
 
 #[derive(Clone, Copy)]
 struct FaceSector {
@@ -27,6 +27,7 @@ type TangentTerms = [(usize, f64); 3];
 
 struct DoubleC {
     normal: [f64; 2],
+    legacy_swe: bool,
     side: [TangentTerms; 2],
     boundary_side: Option<usize>,
 }
@@ -95,7 +96,11 @@ pub struct ActiveTerminalStencils<'a> {
 impl TerminalVelocityFit {
     pub fn read(h5: &H5, area: &FlowArea) -> Result<Self, String> {
         let mesh = &area.mesh;
-        let normals: Vec<_> = mesh.faces.iter().map(Face::solver_normal).collect();
+        let normals: Vec<_> = mesh
+            .faces
+            .iter()
+            .map(|face| mesh.swe_normal(face))
+            .collect();
         let faces = mesh
             .faces
             .iter()
@@ -110,6 +115,7 @@ impl TerminalVelocityFit {
                 }
                 DoubleC {
                     normal: normals[i],
+                    legacy_swe: mesh.legacy_swe,
                     side,
                     boundary_side,
                 }
@@ -356,10 +362,12 @@ impl DoubleC {
         let [nx, ny] = self.normal;
         let vn = normal_velocity[face];
         let mut tangent = self.side.map(|row| {
-            ordered_row_product(0, row.len(), |i| {
-                let (face, coefficient) = row[i];
-                coefficient * normal_velocity[face]
-            })
+            let term = |(face, coefficient): (usize, f64)| coefficient * normal_velocity[face];
+            if self.legacy_swe {
+                row.into_iter().fold(0.0, |sum, entry| sum + term(entry))
+            } else {
+                ordered_row_product(0, row.len(), |i| term(row[i]))
+            }
         });
         if let Some(side) = self.boundary_side {
             tangent = [tangent[side]; 2];

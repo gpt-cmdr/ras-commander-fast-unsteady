@@ -46,10 +46,34 @@ pub fn add_iterations(
         .ok_or("missing 2D iteration areas")?
         .steps
         .len();
+    if base_stride == 0 || hydrograph_stride == 0 {
+        return Err("inconsistent 2D iteration axes".into());
+    }
+    let base: Vec<_> = (0..rows).step_by(base_stride).collect();
+    let hydrograph: Vec<_> = (0..rows).step_by(hydrograph_stride).collect();
+    add_iterations_at(tree, areas, &base, &[(DSS_HYDROGRAPH, &hydrograph)])
+}
+
+/// Write the computation-block records and sample them at the given computation rows: the
+/// base-output rows, then each named hydrograph block with its rows.
+pub fn add_iterations_at(
+    tree: &mut ResultsTree,
+    areas: &[AreaIterations<'_>],
+    base_rows: &[usize],
+    blocks: &[(&str, &[usize])],
+) -> Result<(), String> {
+    let rows = areas
+        .first()
+        .ok_or("missing 2D iteration areas")?
+        .steps
+        .len();
     if rows == 0
-        || base_stride == 0
-        || hydrograph_stride == 0
+        || base_rows.is_empty()
         || areas.iter().any(|area| area.steps.len() != rows)
+        || base_rows
+            .iter()
+            .chain(blocks.iter().flat_map(|b| b.1.iter()))
+            .any(|&row| row >= rows)
     {
         return Err("inconsistent 2D iteration axes".into());
     }
@@ -100,30 +124,33 @@ pub fn add_iterations(
         vec![attr_str("2D Iteration Error", "ft")],
     ));
 
-    let dss = format!("{UNSTEADY}/Output/Output Blocks/{DSS_HYDROGRAPH}/Unsteady Time Series");
+    let every: Vec<_> = (0..rows).collect();
     for area in areas {
         let prefix = format!("2D Flow Areas/{}", area.name);
         write(
             tree,
             &format!("{COMPUTATION}/{prefix}"),
             area.steps,
-            1,
+            &every,
             false,
         );
         write(
             tree,
             &format!("{BASE_TS}/{prefix}/Computations"),
             area.steps,
-            base_stride,
+            base_rows,
             true,
         );
-        write(
-            tree,
-            &format!("{dss}/{prefix}/Computations"),
-            area.steps,
-            hydrograph_stride,
-            true,
-        );
+        for (block, block_rows) in blocks {
+            let dss = format!("{UNSTEADY}/Output/Output Blocks/{block}/Unsteady Time Series");
+            write(
+                tree,
+                &format!("{dss}/{prefix}/Computations"),
+                area.steps,
+                block_rows,
+                true,
+            );
+        }
     }
     Ok(())
 }
@@ -132,12 +159,12 @@ fn write(
     tree: &mut ResultsTree,
     path: &str,
     steps: &[AreaIteration],
-    stride: usize,
+    selected: &[usize],
     sampled: bool,
 ) {
-    let rows = [steps.len().div_ceil(stride) as u64, 1];
+    let rows = [selected.len() as u64, 1];
     let integer = |name, description, pick: fn(&AreaIteration) -> i32| {
-        let values: Vec<_> = steps.iter().step_by(stride).map(pick).collect();
+        let values: Vec<_> = selected.iter().map(|&row| pick(&steps[row])).collect();
         i32_dataset(
             &format!("{path}/{name}"),
             &rows,
@@ -146,7 +173,7 @@ fn write(
         )
     };
     let number = |name, description, units, pick: fn(&AreaIteration) -> f32| {
-        let values: Vec<_> = steps.iter().step_by(stride).map(pick).collect();
+        let values: Vec<_> = selected.iter().map(|&row| pick(&steps[row])).collect();
         f32_dataset(
             &format!("{path}/{name}"),
             &rows,

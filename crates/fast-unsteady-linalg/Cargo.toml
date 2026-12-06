@@ -23,15 +23,20 @@ mkl = []
 # Link Intel oneMKL's single dynamic library (mkl_rt) and make real PARDISO calls. Needs MKL on
 # the library search path (MKLROOT\lib, or LIB on Windows).
 mkl-link = ["mkl"]
-# Pure-Rust sparse LU backend (faer).
+# Pure-Rust sparse LU/Cholesky backend (faer).
 faer = ["dep:faer"]
+# Opt-in multi-threaded faer supernodal Cholesky and nested dissection (Par::Seq remains the default).
+faer-parallel = ["faer", "faer/rayon", "dep:rayon", "dep:spindle"]
 # Prototype counters for backend calls, patterns and value reuse (`spd_reuse::report`).
 solver-stats = []
 
 [dependencies]
-# No rayon (single-threaded, so results do not depend on thread count), no rand, no npy.
+# `rayon` is only pulled in by the opt-in `faer-parallel` feature; default 1-thread runs use Par::Seq,
+# so results do not depend on thread count. No rand, no npy.
 # faer-fast: faer 0.24.4 with a pre-permuted numeric plan (bitwise the faer 0.24.4 factors).
 faer = { package = "faer-fast", version = "=0.24.401", optional = true, default-features = false, features = ["std", "sparse-linalg"] }
+rayon = { version = "1.12", optional = true }
+spindle = { version = "0.2.6", optional = true }
 
 [[example]]
 name = "spd_scaling"

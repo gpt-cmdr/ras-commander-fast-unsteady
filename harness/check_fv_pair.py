@@ -1,4 +1,7 @@
-"""Solve and compare both one-core P3 reference plans on faer and MKL."""
+"""Solve and compare both one-core P3 reference plans on faer and MKL.
+
+Every solve runs with --require-intel-libm: set FAST_UNSTEADY_INTEL_LIBM (docs/libm.md).
+"""
 
 import argparse
 import json
@@ -81,7 +84,10 @@ def main():
             report_dir.mkdir()
             candidate = report_dir / "candidate.hdf"
             result = subprocess.run(
-                [executable.resolve(), "solve", bundle, "--out", candidate, "--fv-backend", backend],
+                [
+                    executable.resolve(), "solve", bundle, "--out", candidate,
+                    "--fv-backend", backend, "--require-intel-libm",
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
