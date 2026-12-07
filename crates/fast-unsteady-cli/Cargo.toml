@@ -24,6 +24,8 @@ faer = ["fast-unsteady-fd1d/faer", "fast-unsteady-fv1d/faer", "fast-unsteady-2d/
 faer-rayon = ["faer", "fast-unsteady-linalg/faer-rayon", "fast-unsteady-2d/faer-rayon"]
 # Development phase and solver counters on stderr after a 2D solve.
 phase-profile = ["fast-unsteady-2d/phase-profile"]
+# Opt-in pure-Rust wgpu GPU explicit 2D engine (`--rust-mode fast-gpu`).
+gpu-wgpu = ["fast-unsteady-2d/gpu-wgpu"]
 mkl-link = [
     "fast-unsteady-fd1d/mkl-link",
     "fast-unsteady-fv1d/mkl-link",

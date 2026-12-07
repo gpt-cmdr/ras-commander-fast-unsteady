@@ -17,6 +17,7 @@
 
 use crate::adaptive::NativeCourantControls;
 use crate::boundary::BoundaryKind;
+pub use crate::gpu_model::GpuRunStats;
 pub use crate::imex_model::ImexRunStats;
 use crate::model::{LateralCoupledModel, Model};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
@@ -61,6 +62,8 @@ pub enum RustMode {
     Strict,
     /// Experimental Fast non-parity (<= 0.10 ft WSE target) CPU Spatial IMEX mode (`P05-A`).
     FastImex,
+    /// Experimental Fast non-parity pure-Rust `wgpu` AoSoA-32 Fixed64 explicit GPU mode (`P08`).
+    FastGpu,
 }
 
 impl RustMode {
@@ -69,6 +72,7 @@ impl RustMode {
         match self {
             Self::Strict => "strict",
             Self::FastImex => "fast-imex",
+            Self::FastGpu => "fast-gpu",
         }
     }
 
@@ -76,6 +80,7 @@ impl RustMode {
         match name {
             "strict" => Some(Self::Strict),
             "fast-imex" => Some(Self::FastImex),
+            "fast-gpu" => Some(Self::FastGpu),
             _ => None,
         }
     }
@@ -349,12 +354,19 @@ pub fn build_with_mode(bundle: &Bundle, mode: RustMode) -> Result<Result<Route, 
             "P4",
         )))
     };
-    if mode == RustMode::FastImex {
+    if matches!(mode, RustMode::FastImex | RustMode::FastGpu) {
+        let label = mode.name();
+        if mode == RustMode::FastGpu && !cfg!(feature = "gpu-wgpu") {
+            return Ok(Err(refusal(
+                "route.backend_unavailable",
+                "fast-gpu mode is unavailable in this build (rebuild with --features gpu-wgpu)",
+                "build",
+            )));
+        }
         if !two_d_only {
             return rejected(
                 Engine::CoupledDiffusionWave,
-                "fast-imex supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"
-                    .into(),
+                format!("{label} supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"),
             );
         }
         let engine = if swe {
@@ -366,19 +378,19 @@ pub fn build_with_mode(bundle: &Bundle, mode: RustMode) -> Result<Result<Route, 
         if areas != 1 {
             return rejected(
                 engine,
-                format!("fast-imex supports single-area standalone 2D plans only (found {areas} 2D flow areas)"),
+                format!("{label} supports single-area standalone 2D plans only (found {areas} 2D flow areas)"),
             );
         }
         if structures > 0 {
             return rejected(
                 engine,
-                format!("fast-imex does not support hydraulic structures ({structures} present)"),
+                format!("{label} does not support hydraulic structures ({structures} present)"),
             );
         }
         if storage > 0 {
             return rejected(
                 engine,
-                format!("fast-imex does not support storage areas ({storage} present)"),
+                format!("{label} does not support storage areas ({storage} present)"),
             );
         }
         let model =
@@ -389,13 +401,13 @@ pub fn build_with_mode(bundle: &Bundle, mode: RustMode) -> Result<Result<Route, 
         if model.pool_connection.is_some() {
             return rejected(
                 engine,
-                "fast-imex does not support storage-area pool connections".into(),
+                format!("{label} does not support storage-area pool connections"),
             );
         }
         if model.mesh_link_count() > 0 {
             return rejected(
                 engine,
-                "fast-imex does not support two-mesh SA/2D connections".into(),
+                format!("{label} does not support two-mesh SA/2D connections"),
             );
         }
         if let Err(e) = DssIntervals::read(bundle, model.base_step_seconds) {
@@ -413,10 +425,10 @@ pub fn build_with_mode(bundle: &Bundle, mode: RustMode) -> Result<Result<Route, 
             accounts_infiltration: has_infil,
             detail: match (has_precip, has_infil) {
                 (true, true) => {
-                    "one 2D flow area (fast-imex with gridded precipitation and infiltration)".into()
+                    format!("one 2D flow area ({label} with gridded precipitation and infiltration)")
                 }
-                (true, false) => "one 2D flow area (fast-imex with gridded precipitation)".into(),
-                _ => "one 2D flow area (fast-imex)".into(),
+                (true, false) => format!("one 2D flow area ({label} with gridded precipitation)"),
+                _ => format!("one 2D flow area ({label})"),
             },
         }));
     }
@@ -559,6 +571,8 @@ pub struct Solved {
     pub linear_solver: &'static str,
     /// Spatial IMEX run statistics when executed under [`RustMode::FastImex`].
     pub imex: Option<ImexRunStats>,
+    /// GPU explicit run statistics when executed under [`RustMode::FastGpu`].
+    pub gpu: Option<GpuRunStats>,
 }
 
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
@@ -615,7 +629,6 @@ fn dw_solver(backend: Backend) -> Result<(MakeSolver, &'static str), String> {
 /// Run a routed 2D plan in strict L1 parity mode. SWE-ELM shares its face and fit loops among
 /// `threads` workers (one: serial); the result is the one-thread result bit for bit, and the
 /// linear solver keeps one thread. Diffusion wave runs one worker: threading measured slower there.
-#[cfg(any(feature = "faer", feature = "mkl-link"))]
 pub fn solve(
     bundle: &Bundle,
     engine: Engine,
@@ -629,7 +642,7 @@ pub fn solve(
 ///
 /// [`RustMode::Strict`] preserves the exact L1 parity execution paths unchanged.
 /// [`RustMode::FastImex`] runs single-area standalone 2D plans through [`Model::run_imex_with_solver_factory`].
-#[cfg(any(feature = "faer", feature = "mkl-link"))]
+/// [`RustMode::FastGpu`] runs single-area standalone 2D plans on GPU through [`Model::run_gpu`].
 pub fn solve_with_mode(
     bundle: &Bundle,
     engine: Engine,
@@ -645,147 +658,172 @@ pub fn solve_with_mode(
             engine.name()
         ));
     }
-    #[cfg(feature = "mkl-link")]
-    let _mkl_threads = (backend == Backend::Mkl).then(OneMklThread::new);
     let start = std::time::Instant::now();
-    if mode == RustMode::FastImex {
+    if mode == RustMode::FastGpu {
         if engine == Engine::CoupledDiffusionWave {
             return Err(
-                "fast-imex supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"
+                "fast-gpu supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"
                     .into(),
             );
         }
-        if !backend.available() {
-            return Err(format!(
-                "2D backend {} is unavailable in this build",
-                backend.name()
-            ));
-        }
-        let equation = if engine == Engine::SweElm {
-            "SWE-ELM"
-        } else {
-            "Diffusion Wave"
-        };
-        let model = Model::read_equation(bundle, equation)?;
-        let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
-        let config = crate::imex_model::imex_config_from_env(threads)?;
-        let make_solver = |n_imp: usize| -> Result<Box<dyn LinearSolver>, String> {
-            let _ = n_imp;
-            match backend {
-                #[cfg(feature = "faer")]
-                Backend::Faer => crate::imex_model::default_faer_imex_solver(n_imp),
-                #[cfg(feature = "mkl-link")]
-                Backend::Mkl => Ok(crate::dw::mkl_solver()),
-                #[allow(unreachable_patterns)]
-                _ => unreachable!("backend availability is checked above"),
-            }
-        };
-        let (output, stats) =
-            model.run_imex_with_solver_factory(dss.hydrograph_seconds, config, make_solver)?;
-        let run_s = start.elapsed().as_secs_f64();
-        let tree = model.fixed_step_result_tree(bundle, &output)?;
-        let linear_solver = if stats.omega_i_cells == 0 {
-            "spatial-imex-explicit"
-        } else {
-            match backend {
-                Backend::Faer => "spatial-imex-faer",
-                Backend::Mkl => "spatial-imex-mkl",
-            }
-        };
-        return Ok(Solved {
-            tree,
-            run_s,
-            linear_solver,
-            imex: Some(stats),
-        });
-    }
-    match engine {
-        Engine::DiffusionWave => {
-            let (make, name) = dw_solver(backend)?;
-            let model = Model::read(bundle)?;
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            let equation = if engine == Engine::SweElm {
+                "SWE-ELM"
+            } else {
+                "Diffusion Wave"
+            };
+            let model = Model::read_equation(bundle, equation)?;
             let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
-            let output = model.run_fixed_step_outputs(make, dss.hydrograph_seconds)?;
+            let (output, stats) = model.run_gpu(dss.hydrograph_seconds)?;
             let run_s = start.elapsed().as_secs_f64();
             let tree = model.fixed_step_result_tree(bundle, &output)?;
-            Ok(Solved {
+            return Ok(Solved {
                 tree,
                 run_s,
-                linear_solver: name,
+                linear_solver: "wgpu-explicit-lia-fixed64",
                 imex: None,
-            })
+                gpu: Some(stats),
+            });
         }
-        Engine::SweElm => {
+        #[cfg(not(feature = "gpu-wgpu"))]
+        {
+            let _ = (backend, threads, start);
+            return Err(
+                "fast-gpu mode is unavailable in this build (rebuild with --features gpu-wgpu)"
+                    .into(),
+            );
+        }
+    }
+    #[cfg(not(any(feature = "faer", feature = "mkl-link")))]
+    {
+        let _ = (bundle, engine, threads, start);
+        return Err(format!(
+            "2D backend {} is unavailable in this build",
+            backend.name()
+        ));
+    }
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    {
+        #[cfg(feature = "mkl-link")]
+        let _mkl_threads = (backend == Backend::Mkl).then(OneMklThread::new);
+        if mode == RustMode::FastImex {
+            if engine == Engine::CoupledDiffusionWave {
+                return Err(
+                    "fast-imex supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"
+                        .into(),
+                );
+            }
             if !backend.available() {
                 return Err(format!(
                     "2D backend {} is unavailable in this build",
                     backend.name()
                 ));
             }
-            let make = |_partial: bool| -> Box<dyn LinearSolver> {
+            let equation = if engine == Engine::SweElm {
+                "SWE-ELM"
+            } else {
+                "Diffusion Wave"
+            };
+            let model = Model::read_equation(bundle, equation)?;
+            let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
+            let config = crate::imex_model::imex_config_from_env(threads)?;
+            let make_solver = |n_imp: usize| -> Result<Box<dyn LinearSolver>, String> {
+                let _ = n_imp;
                 match backend {
-                    #[cfg(feature = "mkl-link")]
-                    Backend::Mkl => Box::new(
-                        fast_unsteady_linalg::pardiso::PardisoSolver::native_spd(_partial),
-                    ),
                     #[cfg(feature = "faer")]
-                    Backend::Faer => crate::dw::faer_solver(),
+                    Backend::Faer => crate::imex_model::default_faer_imex_solver(n_imp),
+                    #[cfg(feature = "mkl-link")]
+                    Backend::Mkl => Ok(crate::dw::mkl_solver()),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!("backend availability is checked above"),
                 }
             };
-            let tree =
-                crate::swe_elm::model::fixed_step_results_with_threads(bundle, make, threads)?;
-            Ok(Solved {
+            let (output, stats) =
+                model.run_imex_with_solver_factory(dss.hydrograph_seconds, config, make_solver)?;
+            let run_s = start.elapsed().as_secs_f64();
+            let tree = model.fixed_step_result_tree(bundle, &output)?;
+            let linear_solver = if stats.omega_i_cells == 0 {
+                "spatial-imex-explicit"
+            } else {
+                match backend {
+                    Backend::Faer => "spatial-imex-faer",
+                    Backend::Mkl => "spatial-imex-mkl",
+                }
+            };
+            return Ok(Solved {
                 tree,
-                run_s: start.elapsed().as_secs_f64(),
-                linear_solver: match backend {
-                    Backend::Mkl => "mkl-pardiso-native-spd",
-                    Backend::Faer => "faer-sparse-cholesky",
-                },
-                imex: None,
-            })
+                run_s,
+                linear_solver,
+                imex: Some(stats),
+                gpu: None,
+            });
         }
-        Engine::CoupledDiffusionWave => {
-            let (make, name) = dw_solver(backend)?;
-            let model = LateralCoupledModel::read(bundle)?;
-            let started = std::time::Instant::now();
-            let output = model.run(make)?;
-            let seconds = started.elapsed().as_secs_f64();
-            let tree = model.fixed_step_result_tree(bundle, &output, seconds)?;
-            Ok(Solved {
-                tree,
-                run_s: seconds,
-                linear_solver: name,
-                imex: None,
-            })
+        match engine {
+            Engine::DiffusionWave => {
+                let (make, name) = dw_solver(backend)?;
+                let model = Model::read(bundle)?;
+                let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
+                let output = model.run_fixed_step_outputs(make, dss.hydrograph_seconds)?;
+                let run_s = start.elapsed().as_secs_f64();
+                let tree = model.fixed_step_result_tree(bundle, &output)?;
+                Ok(Solved {
+                    tree,
+                    run_s,
+                    linear_solver: name,
+                    imex: None,
+                    gpu: None,
+                })
+            }
+            Engine::SweElm => {
+                if !backend.available() {
+                    return Err(format!(
+                        "2D backend {} is unavailable in this build",
+                        backend.name()
+                    ));
+                }
+                let make = |_partial: bool| -> Box<dyn LinearSolver> {
+                    match backend {
+                        #[cfg(feature = "mkl-link")]
+                        Backend::Mkl => Box::new(
+                            fast_unsteady_linalg::pardiso::PardisoSolver::native_spd(_partial),
+                        ),
+                        #[cfg(feature = "faer")]
+                        Backend::Faer => crate::dw::faer_solver(),
+                        #[allow(unreachable_patterns)]
+                        _ => unreachable!("backend availability is checked above"),
+                    }
+                };
+                let tree =
+                    crate::swe_elm::model::fixed_step_results_with_threads(bundle, make, threads)?;
+                Ok(Solved {
+                    tree,
+                    run_s: start.elapsed().as_secs_f64(),
+                    linear_solver: match backend {
+                        Backend::Mkl => "mkl-pardiso-native-spd",
+                        Backend::Faer => "faer-sparse-cholesky",
+                    },
+                    imex: None,
+                    gpu: None,
+                })
+            }
+            Engine::CoupledDiffusionWave => {
+                let (make, name) = dw_solver(backend)?;
+                let model = LateralCoupledModel::read(bundle)?;
+                let started = std::time::Instant::now();
+                let output = model.run(make)?;
+                let seconds = started.elapsed().as_secs_f64();
+                let tree = model.fixed_step_result_tree(bundle, &output, seconds)?;
+                Ok(Solved {
+                    tree,
+                    run_s: seconds,
+                    linear_solver: name,
+                    imex: None,
+                    gpu: None,
+                })
+            }
         }
     }
-}
-
-/// Without a backend feature no 2D plan can run.
-#[cfg(not(any(feature = "faer", feature = "mkl-link")))]
-pub fn solve(
-    bundle: &Bundle,
-    engine: Engine,
-    backend: Backend,
-    threads: usize,
-) -> Result<Solved, String> {
-    solve_with_mode(bundle, engine, backend, threads, RustMode::Strict)
-}
-
-/// Without a backend feature no 2D plan can run.
-#[cfg(not(any(feature = "faer", feature = "mkl-link")))]
-pub fn solve_with_mode(
-    _bundle: &Bundle,
-    _engine: Engine,
-    backend: Backend,
-    _threads: usize,
-    _mode: RustMode,
-) -> Result<Solved, String> {
-    Err(format!(
-        "2D backend {} is unavailable in this build",
-        backend.name()
-    ))
 }
 
 #[cfg(test)]
@@ -807,8 +845,10 @@ mod tests {
         assert_eq!(RustMode::default(), RustMode::Strict);
         assert_eq!(RustMode::Strict.name(), "strict");
         assert_eq!(RustMode::FastImex.name(), "fast-imex");
+        assert_eq!(RustMode::FastGpu.name(), "fast-gpu");
         assert_eq!(RustMode::parse("strict"), Some(RustMode::Strict));
         assert_eq!(RustMode::parse("fast-imex"), Some(RustMode::FastImex));
+        assert_eq!(RustMode::parse("fast-gpu"), Some(RustMode::FastGpu));
         assert_eq!(RustMode::parse("turbo"), None);
         assert_eq!(RustMode::parse("other"), None);
     }

@@ -156,10 +156,13 @@ pub fn assess_with_mode(
     let mut report = fast_unsteady_bundle::capability::assess(b)?;
     let route = if has_2d(b)? {
         two_d(b, &mut report.features, mode)?
-    } else if mode == route::RustMode::FastImex {
+    } else if matches!(mode, route::RustMode::FastImex | route::RustMode::FastGpu) {
         report.features.push(refuse(
             "route.rust_mode_unsupported",
-            "fast-imex mode supports single-area standalone 2D plans only",
+            format!(
+                "{} mode supports single-area standalone 2D plans only",
+                mode.name()
+            ),
             "P4",
         ));
         None
@@ -240,26 +243,35 @@ fn two_d(
         COUPLED_CONVERTS
     };
     // Refusals a built route may account for; they do not stop the model being built.
-    let structural: &[&str] = if mode == route::RustMode::FastImex && two_d_only {
-        &[
-            "geometry.structures",
-            "geometry.storage_areas",
-            "geometry.calibration_region_output",
-            "event.meteorology",
-            "geometry.2d_infiltration",
-        ]
-    } else {
-        &[
-            "geometry.structures",
-            "geometry.storage_areas",
-            "geometry.calibration_region_output",
-        ]
-    };
+    let structural: &[&str] =
+        if matches!(mode, route::RustMode::FastImex | route::RustMode::FastGpu) && two_d_only {
+            &[
+                "geometry.structures",
+                "geometry.storage_areas",
+                "geometry.calibration_region_output",
+                "event.meteorology",
+                "geometry.2d_infiltration",
+            ]
+        } else {
+            &[
+                "geometry.structures",
+                "geometry.storage_areas",
+                "geometry.calibration_region_output",
+            ]
+        };
     let mut pre: Vec<Feature> = route::precheck(b)?
         .into_iter()
         .map(|r| refuse(r.key, r.detail, r.planned))
         .collect();
-    if route::Backend::default_available().is_none() {
+    if mode == route::RustMode::FastGpu {
+        if !cfg!(feature = "gpu-wgpu") {
+            pre.push(refuse(
+                "route.backend_unavailable",
+                "fast-gpu mode is unavailable in this build (rebuild with --features gpu-wgpu)",
+                "build",
+            ));
+        }
+    } else if route::Backend::default_available().is_none() {
         pre.push(refuse(
             "route.backend_unavailable",
             "this build has no 2D linear-solver backend (build with faer or mkl-link)",

@@ -9,6 +9,7 @@ mod dw_gradient;
 mod dw_partial;
 pub mod forcing;
 pub mod geometry;
+pub mod gpu_model;
 pub mod htab;
 pub mod imex;
 pub mod imex_model;

@@ -6,6 +6,7 @@ members = [
     "crates/fast-unsteady-results",
     "crates/fast-unsteady-linalg",
     "crates/fast-unsteady-accel-abi",
+    "crates/fast-unsteady-gpu-wgpu",
     "crates/fast-unsteady-2d",
     "crates/fast-unsteady-fd1d",
     "crates/fast-unsteady-fv1d",
@@ -38,6 +39,8 @@ fast-unsteady-h5 = { package = "ras-commander-fast-unsteady-h5", version = "=0.1
 fast-unsteady-bundle = { package = "ras-commander-fast-unsteady-bundle", version = "=0.1.1-exp", path = "crates/fast-unsteady-bundle" }
 fast-unsteady-results = { package = "ras-commander-fast-unsteady-results", version = "=0.1.1-exp", path = "crates/fast-unsteady-results" }
 fast-unsteady-linalg = { package = "ras-commander-fast-unsteady-linalg", version = "=0.1.1-exp", path = "crates/fast-unsteady-linalg" }
+fast-unsteady-accel-abi = { package = "ras-commander-fast-unsteady-accel-abi", version = "=0.1.1-exp", path = "crates/fast-unsteady-accel-abi" }
+fast-unsteady-gpu-wgpu = { package = "ras-commander-fast-unsteady-gpu-wgpu", version = "=0.1.1-exp", path = "crates/fast-unsteady-gpu-wgpu", default-features = false }
 fast-unsteady-fd1d = { package = "ras-commander-fast-unsteady-fd1d", version = "=0.1.1-exp", path = "crates/fast-unsteady-fd1d" }
 fast-unsteady-fv1d = { package = "ras-commander-fast-unsteady-fv1d", version = "=0.1.1-exp", path = "crates/fast-unsteady-fv1d", default-features = false }
 

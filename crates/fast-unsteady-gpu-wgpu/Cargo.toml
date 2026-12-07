@@ -1,0 +1,31 @@
+[package]
+name = "ras-commander-fast-unsteady-gpu-wgpu"
+description = "Pure-Rust wgpu AoSoA-32 Fixed64 explicit 2D subgrid local-inertial engine for fast-unsteady (experimental)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_gpu_wgpu"
+
+[features]
+default = []
+# Opt-in GPU backend: zero wgpu/Vulkan/DX12/Metal dependencies are compiled unless enabled.
+gpu-wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+fast-unsteady-accel-abi.workspace = true
+wgpu = { version = "30.0.2", optional = true }
+pollster = { version = "0.4.0", optional = true }
+bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
+
+[[example]]
+name = "gpu_bench"
+required-features = ["gpu-wgpu"]

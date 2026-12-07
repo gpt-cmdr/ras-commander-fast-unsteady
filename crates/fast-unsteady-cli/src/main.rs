@@ -32,10 +32,10 @@ USAGE:
   fast-unsteady inspect <PLAN_HDF> [--x XNN]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--rust-mode strict|fast-imex] [--x XNN]
+  fast-unsteady capabilities <PLAN_HDF> [--rust-mode strict|fast-imex|fast-gpu] [--x XNN]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--threads N] [--x XNN]
-        [--rust-mode strict|fast-imex] [--spd-cache-mb N]
+        [--rust-mode strict|fast-imex|fast-gpu] [--spd-cache-mb N]
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
@@ -47,7 +47,10 @@ USAGE:
       --rust-mode strict (default) runs the L1 parity path; --rust-mode fast-imex runs an
       experimental Fast non-parity (<= 0.10 ft WSE target) CPU Spatial IMEX mode for
       single-area standalone 2D plans (respecting FAST_UNSTEADY_IMEX_SLIVER_FT,
-      FAST_UNSTEADY_IMEX_CFL, and FAST_UNSTEADY_IMEX_MAX_IMP_FRAC). (turbo is not in this build.)
+      FAST_UNSTEADY_IMEX_CFL, and FAST_UNSTEADY_IMEX_MAX_IMP_FRAC); --rust-mode fast-gpu
+      runs the opt-in pure-Rust wgpu AoSoA-32 Fixed64 explicit GPU engine (requires building
+      with --features gpu-wgpu; respects FAST_UNSTEADY_GPU_CFL and FAST_UNSTEADY_GPU_THETA).
+      (turbo is not in this build.)
       --spd-cache-mb sets the per-thread byte budget of the SPD pattern cache (0: off).
       --ic-oracle applies to FD 1D only. --threads N defaults to 1 in strict mode (giving
       SWE-ELM plans N workers for their face loops, bitwise identical to 1 thread; other
@@ -97,7 +100,7 @@ impl Args {
         match self.threads {
             Some(n) => n,
             None => match self.rust_mode {
-                RustMode::Strict => 1,
+                RustMode::Strict | RustMode::FastGpu => 1,
                 RustMode::FastImex => std::thread::available_parallelism()
                     .map(std::num::NonZeroUsize::get)
                     .unwrap_or(1),
@@ -141,14 +144,31 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--rust-mode" => {
                 let mode = it
                     .next()
-                    .ok_or("--rust-mode needs strict or fast-imex")?;
+                    .ok_or("--rust-mode needs strict, fast-imex, or fast-gpu")?;
                 match mode.as_str() {
                     "strict" => a.rust_mode = RustMode::Strict,
                     "fast-imex" => a.rust_mode = RustMode::FastImex,
+                    "fast-gpu" => {
+                        #[cfg(feature = "gpu-wgpu")]
+                        {
+                            a.rust_mode = RustMode::FastGpu;
+                        }
+                        #[cfg(not(feature = "gpu-wgpu"))]
+                        {
+                            return Err(
+                                "--rust-mode fast-gpu is unavailable in this build (rebuild with --features gpu-wgpu)"
+                                    .into(),
+                            );
+                        }
+                    }
                     "turbo" => {
                         return Err("--rust-mode turbo is not available in this build".into());
                     }
-                    _ => return Err(format!("unknown rust mode {mode} (expected strict or fast-imex)")),
+                    _ => {
+                        return Err(format!(
+                            "unknown rust mode {mode} (expected strict, fast-imex, or fast-gpu)"
+                        ));
+                    }
                 }
             }
             "--spd-cache-mb" => {
@@ -433,20 +453,29 @@ fn run(argv: &[String]) -> ExitCode {
                 Route::TwoD(engine) => {
                     let cells = fast_unsteady_2d::route::physical_cells(&b).ok();
                     let threads = effective_threads;
-                    let (backend, reason) = match args.backend.as_deref() {
-                        Some(name) => (
-                            Backend::parse(name).expect("--solver is validated"),
-                            "--solver",
-                        ),
-                        None if args.rust_mode == RustMode::FastImex && Backend::Faer.available() => {
-                            (Backend::Faer, "default (fast-imex)")
+                    let (backend, backend_name, reason) = if args.rust_mode == RustMode::FastGpu {
+                        (Backend::Faer, "wgpu", "default (fast-gpu)")
+                    } else {
+                        match args.backend.as_deref() {
+                            Some(name) => {
+                                let b = Backend::parse(name).expect("--solver is validated");
+                                (b, b.name(), "--solver")
+                            }
+                            None if args.rust_mode == RustMode::FastImex
+                                && Backend::Faer.available() =>
+                            {
+                                (Backend::Faer, Backend::Faer.name(), "default (fast-imex)")
+                            }
+                            None if Backend::Mkl.available() => {
+                                (Backend::Mkl, Backend::Mkl.name(), "default")
+                            }
+                            None if Backend::Faer.available() => (
+                                Backend::Faer,
+                                Backend::Faer.name(),
+                                "default fallback: this build has no linked oneMKL",
+                            ),
+                            None => return refused_at_solve(&libm, route, "no 2D solver".into()),
                         }
-                        None if Backend::Mkl.available() => (Backend::Mkl, "default"),
-                        None if Backend::Faer.available() => (
-                            Backend::Faer,
-                            "default fallback: this build has no linked oneMKL",
-                        ),
-                        None => return refused_at_solve(&libm, route, "no 2D solver".into()),
                     };
                     let solved = match fast_unsteady_2d::route::solve_with_mode(
                         &b,
@@ -463,6 +492,8 @@ fn run(argv: &[String]) -> ExitCode {
                     let stats = fast_unsteady_linalg::spd_reuse::cache_stats();
                     let reported_threads = if let Some(imex) = solved.imex {
                         imex.threads_used
+                    } else if solved.gpu.is_some() {
+                        1
                     } else if engine == Engine2d::SweElm {
                         threads
                     } else {
@@ -472,8 +503,8 @@ fn run(argv: &[String]) -> ExitCode {
                         "engine": engine.name(),
                         "route": route.name(),
                         "rust_mode": args.rust_mode.name(),
-                        "backend": backend.name(),
-                        "solver": backend.name(),
+                        "backend": backend_name,
+                        "solver": backend_name,
                         "solver_choice": reason,
                         "cells": cells,
                         "spd_reuse": {
@@ -489,7 +520,7 @@ fn run(argv: &[String]) -> ExitCode {
                         },
                         "faer": faer_report(),
                         "linear_solver": solved.linear_solver,
-                        "mkl_threads": (backend == Backend::Mkl)
+                        "mkl_threads": (args.rust_mode != RustMode::FastGpu && backend == Backend::Mkl)
                             .then_some(fast_unsteady_2d::route::MKL_THREADS),
                         "ic_source": "computed",
                         "powf": powf_source,
@@ -509,6 +540,21 @@ fn run(argv: &[String]) -> ExitCode {
                                 "total_substeps": imex.total_substeps,
                                 "max_relative_mass_error": imex.max_relative_mass_error,
                                 "threads_used": imex.threads_used,
+                            }),
+                        );
+                    }
+                    if let Some(gpu) = solved.gpu
+                        && let Some(obj) = report.as_object_mut()
+                    {
+                        obj.insert(
+                            "gpu".into(),
+                            json!({
+                                "adapter": gpu.adapter,
+                                "backend": gpu.backend,
+                                "vram_bytes": gpu.vram_bytes,
+                                "total_substeps": gpu.total_substeps,
+                                "max_relative_mass_error": gpu.max_relative_mass_error,
+                                "gpu_compute_s": gpu.gpu_compute_s,
                             }),
                         );
                     }
@@ -786,6 +832,20 @@ mod tests {
         .unwrap();
         assert_eq!(imex_t.rust_mode, RustMode::FastImex);
         assert_eq!(imex_t.effective_threads(), 2);
+
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            let gpu = parse(&s(&["plan.p01.hdf", "--rust-mode", "fast-gpu"])).unwrap();
+            assert_eq!(gpu.rust_mode, RustMode::FastGpu);
+            assert_eq!(gpu.effective_threads(), 1);
+        }
+        #[cfg(not(feature = "gpu-wgpu"))]
+        {
+            let gpu_err = parse(&s(&["plan.p01.hdf", "--rust-mode", "fast-gpu"]))
+                .err()
+                .expect("fast-gpu should be refused without gpu-wgpu feature");
+            assert!(gpu_err.contains("--features gpu-wgpu"), "{gpu_err}");
+        }
     }
 
     #[test]

@@ -98,18 +98,18 @@ pub fn default_faer_imex_solver(n_imp: usize) -> Result<Box<dyn LinearSolver>, S
     Ok(Box::new(FaerSpdSolver::with_options(opts)))
 }
 
-struct ImexBoundaryDriver {
-    bc_terms: Vec<ImexBoundaryTerm>,
+pub(crate) struct ImexBoundaryDriver {
+    pub(crate) bc_terms: Vec<ImexBoundaryTerm>,
     flow_stages: Vec<Option<f32>>,
     flow_face_stages: Vec<f32>,
-    stage_elevations: Vec<Option<f64>>,
+    pub(crate) stage_elevations: Vec<Option<f64>>,
     last_flow_value: Vec<Option<f64>>,
     /// Precomputed `(face, physical_cell, orient)` for every external boundary face.
-    boundary_faces: Vec<(usize, usize, i32)>,
+    pub(crate) boundary_faces: Vec<(usize, usize, i32)>,
 }
 
 impl ImexBoundaryDriver {
-    fn new(area: &FlowArea, boundaries: &[BoundaryLine]) -> Self {
+    pub(crate) fn new(area: &FlowArea, boundaries: &[BoundaryLine]) -> Self {
         let mesh = &area.mesh;
         let f_count = mesh.faces.len();
         let mut bc_terms = vec![ImexBoundaryTerm::Closed; f_count];
@@ -139,7 +139,7 @@ impl ImexBoundaryDriver {
         }
     }
 
-    fn update(
+    pub(crate) fn update(
         &mut self,
         area: &FlowArea,
         boundaries: &[BoundaryLine],
@@ -192,12 +192,12 @@ impl ImexBoundaryDriver {
         Ok(())
     }
 
-    fn ghost_stage_at_face(&self, area: &FlowArea, face: usize, cell_stage: f64) -> f64 {
+    pub(crate) fn ghost_stage_at_face(&self, area: &FlowArea, face: usize, cell_stage: f64) -> f64 {
         let elevation = self.stage_elevations[face].unwrap_or(cell_stage);
         elevation.max(f64::from(area.mesh.faces[face].minimum_elevation))
     }
 
-    fn boundary_output(
+    pub(crate) fn boundary_output(
         &self,
         area: &FlowArea,
         boundaries: &[BoundaryLine],
@@ -366,7 +366,7 @@ fn effective_explicit_dt(
     dt_min
 }
 
-fn choose_substeps(remaining: f64, dt_cfl: f64, cap: usize) -> usize {
+pub(crate) fn choose_substeps(remaining: f64, dt_cfl: f64, cap: usize) -> usize {
     if dt_cfl.is_finite() && dt_cfl > 0.0 && remaining > dt_cfl {
         let raw = (remaining / dt_cfl).ceil();
         if !raw.is_finite() || raw >= cap as f64 {
@@ -495,7 +495,7 @@ fn record_starting_state(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_summary(
+pub(crate) fn record_summary(
     summary: &mut AreaSummary,
     velocity_envelope_started: &mut [bool],
     area: &FlowArea,
@@ -564,10 +564,38 @@ fn record_output_row(
     base: bool,
     dss: bool,
 ) {
+    record_output_row_from_slices(
+        output,
+        area,
+        boundaries,
+        bc_driver,
+        solver.stage(),
+        solver.discharge(),
+        solver.velocity(),
+        solver.total_volume(),
+        loss,
+        last_step_seconds,
+        base,
+        dss,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_output_row_from_slices(
+    output: &mut AreaOutput,
+    area: &FlowArea,
+    boundaries: &[BoundaryLine],
+    bc_driver: &ImexBoundaryDriver,
+    stage: &[f64],
+    discharge: &[f64],
+    velocity: &[f64],
+    total_volume: f64,
+    loss: Option<&crate::infiltration::LossState<'_>>,
+    last_step_seconds: f64,
+    base: bool,
+    dss: bool,
+) {
     let mesh = &area.mesh;
-    let stage = solver.stage();
-    let discharge = solver.discharge();
-    let velocity = solver.velocity();
     let start = output.water_surface.len();
     let initial = start == 0;
 
@@ -643,7 +671,7 @@ fn record_output_row(
 
     let computation = AreaComputation {
         step_seconds: last_step_seconds as f32,
-        volume_acre_feet: solver.total_volume() as f32 / FT3_PER_ACRE_FOOT as f32,
+        volume_acre_feet: total_volume as f32 / FT3_PER_ACRE_FOOT as f32,
         maximum_velocity,
         maximum_stage: (maximum.0 as f32, maximum.1),
         minimum_stage: (minimum.0 as f32, minimum.1),

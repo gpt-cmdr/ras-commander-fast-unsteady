@@ -1631,7 +1631,7 @@ fn sym_pressure_product(
 }
 
 /// Compute cell centroids and projected normal face separations directly from [`MeshSoa`].
-fn compute_face_distances(mesh: &MeshSoa) -> Result<(Vec<f64>, Vec<f64>), String> {
+pub(crate) fn compute_face_distances(mesh: &MeshSoa) -> Result<(Vec<f64>, Vec<f64>), String> {
     let n = mesh.physical_cell_count;
     let mut centers = Vec::with_capacity(n);
     for c in 0..n {

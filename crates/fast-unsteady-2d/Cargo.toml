@@ -23,10 +23,13 @@ mkl = ["fast-unsteady-linalg/mkl"]
 mkl-link = ["mkl", "fast-unsteady-linalg/mkl-link", "fast-unsteady-fd1d/mkl-link"]
 # Development wall-time counters per engine phase (`prof::report`).
 phase-profile = ["fast-unsteady-linalg/solver-stats"]
+# Opt-in pure-Rust wgpu AoSoA-32 Fixed64 explicit GPU engine (`--rust-mode fast-gpu`).
+gpu-wgpu = ["dep:fast-unsteady-gpu-wgpu", "fast-unsteady-gpu-wgpu/gpu-wgpu"]
 
 [dependencies]
 fast-unsteady-bundle.workspace = true
 fast-unsteady-fd1d.workspace = true
+fast-unsteady-gpu-wgpu = { workspace = true, optional = true }
 fast-unsteady-h5.workspace = true
 fast-unsteady-linalg.workspace = true
 fast-unsteady-results.workspace = true
