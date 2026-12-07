@@ -82,7 +82,7 @@ impl<'a> FaceForcing<'a> {
     }
 
     fn section(&self, face: usize, stage: f64) -> (f64, f64, f64) {
-        section_with_exponent(self.area, face, stage, 2.0 / 3.0)
+        section_two_thirds(self.area, face, stage)
     }
 
     pub(crate) fn set_workers(&mut self, workers: Option<Arc<ThreadPool>>) {
@@ -150,7 +150,7 @@ impl<'a> FaceForcing<'a> {
                         f64::from(face.minimum_elevation),
                     );
                     let (section_area, conductance, radius) =
-                        section_with_exponent(area, i, face_stage, 2.0 / 3.0);
+                        section_two_thirds(area, i, face_stage);
                     *wetted = section_area;
                     if radius > MINIMUM_FACE_RADIUS_FT {
                         *normal = gradients[i].normal(stage[a], stage[b]);
@@ -301,10 +301,9 @@ impl<'a> FaceForcing<'a> {
             } = *term
                 && conductance > 0.0
             {
-                let (h, radius) = table_section(self.area, face, elevation);
+                let (h, _, r23) = table_section_r23(self.area, face, elevation);
                 // The later outer iterations multiply by area before dividing by roughness.
-                self.corrected_stage_weights[face] =
-                    (crate::native_pow::pow(radius, 2.0 / 3.0) * h.area) / h.manning_n;
+                self.corrected_stage_weights[face] = (r23 * h.area) / h.manning_n;
             }
         }
         for (face, term) in self.terms.iter_mut().enumerate() {
@@ -645,6 +644,58 @@ pub(crate) fn table_section(area: &FlowArea, face: usize, stage: f64) -> (FaceHy
     } else {
         compute()
     }
+}
+
+/// Like [`table_section`], also caching `native_pow::pow(radius, 2.0 / 3.0)` inside `FaceMemo`.
+pub(crate) fn table_section_r23(
+    area: &FlowArea,
+    face: usize,
+    stage: f64,
+) -> (FaceHydraulics, f64, f64) {
+    let geom = &area.mesh.faces[face];
+    let curve = area.tables.face_area.curve(face);
+    let compute = || face_section(curve, f64::from(geom.length), stage, MANNING_ENGLISH_SCALE);
+    let pow23 = |r: f64| crate::native_pow::pow(r, 2.0 / 3.0);
+    if crate::tuning::switches().face_memo && !stage.is_nan() {
+        area.tables
+            .face_memo
+            .get_or_with_pow::<4>(face, stage, compute, pow23)
+    } else {
+        let (h, r) = compute();
+        let p = if r > 0.0 { pow23(r) } else { 0.0 };
+        (h, r, p)
+    }
+}
+
+/// Like [`table_section`], also caching `native_pow::pow(radius, 4.0 / 3.0)` inside `FaceMemo`.
+pub(crate) fn table_section_r43(
+    area: &FlowArea,
+    face: usize,
+    stage: f64,
+) -> (FaceHydraulics, f64, f64) {
+    let geom = &area.mesh.faces[face];
+    let curve = area.tables.face_area.curve(face);
+    let compute = || face_section(curve, f64::from(geom.length), stage, MANNING_ENGLISH_SCALE);
+    let pow43 = |r: f64| crate::native_pow::pow(r, 4.0 / 3.0);
+    if crate::tuning::switches().face_memo && !stage.is_nan() {
+        area.tables
+            .face_memo
+            .get_or_with_pow::<5>(face, stage, compute, pow43)
+    } else {
+        let (h, r) = compute();
+        let p = if r > 0.0 { pow43(r) } else { 0.0 };
+        (h, r, p)
+    }
+}
+
+fn section_two_thirds(area: &FlowArea, face: usize, stage: f64) -> (f64, f64, f64) {
+    let (h, radius, r23) = table_section_r23(area, face, stage);
+    let conveyance = if h.area <= 0.0 || radius <= 0.0 || h.manning_n <= 0.0 {
+        0.0
+    } else {
+        (r23 / h.manning_n) * h.area
+    };
+    (h.area, conveyance, radius)
 }
 
 fn section_with_exponent(

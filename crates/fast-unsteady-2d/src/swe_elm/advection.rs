@@ -87,7 +87,7 @@ pub fn trace_from_face(
         let (cell, continues) = match entry {
             TracePoint::Face(point) => {
                 let face = &mesh.faces[point.face];
-                let projection = dot(face.solver_normal(), velocity);
+                let projection = dot(mesh.face_solver_normal(point.face), velocity);
                 let toward_right =
                     projection * projection.abs() > TRACE_EPSILON_SQUARED * dot(velocity, velocity);
                 (face.cells[usize::from(toward_right)], true)

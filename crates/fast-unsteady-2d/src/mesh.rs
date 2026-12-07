@@ -12,6 +12,8 @@ pub struct Mesh {
     /// Oriented edge vector of each `cell_faces` entry: end minus start point of the face,
     /// negated when the orientation is negative (the SWE characteristic trace's subtraction).
     pub(crate) cell_edge_vectors: Vec<[f64; 2]>,
+    /// Precomputed [`Face::solver_normal`] for each face (eliminates `sqrt` + 2 divs per hop).
+    pub(crate) face_solver_normals: Vec<[f64; 2]>,
 }
 
 #[derive(Debug)]
@@ -56,7 +58,7 @@ pub struct OrientedFace {
 }
 
 impl Mesh {
-    /// Build a mesh and its precomputed oriented edge vectors.
+    /// Build a mesh and its precomputed oriented edge vectors and solver normals.
     pub(crate) fn with_edge_vectors(
         cells: Vec<Cell>,
         faces: Vec<Face>,
@@ -64,6 +66,7 @@ impl Mesh {
         physical_cell_count: usize,
         cell_faces: Vec<OrientedFace>,
     ) -> Self {
+        let face_solver_normals: Vec<[f64; 2]> = faces.iter().map(Face::solver_normal).collect();
         let mut mesh = Self {
             cells,
             faces,
@@ -71,6 +74,7 @@ impl Mesh {
             physical_cell_count,
             cell_faces,
             cell_edge_vectors: Vec::new(),
+            face_solver_normals,
         };
         mesh.cell_edge_vectors = mesh
             .cell_faces
@@ -78,6 +82,11 @@ impl Mesh {
             .map(|oriented| mesh.oriented_edge_vector(oriented))
             .collect();
         mesh
+    }
+
+    #[inline]
+    pub(crate) fn face_solver_normal(&self, face: usize) -> [f64; 2] {
+        self.face_solver_normals[face]
     }
 
     pub fn is_physical_cell(&self, cell: usize) -> bool {
