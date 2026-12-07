@@ -173,6 +173,8 @@ fn faer_report() -> serde_json::Value {
             "direct": o.direct,
             "supernodal": format!("{:?}", o.supernodal),
             "small_rhs": o.small_rhs,
+            "ordering": format!("{:?}", o.ordering),
+            "threads": o.threads,
             "analyses_simplicial": simplicial,
             "analyses_supernodal": supernodal,
         })

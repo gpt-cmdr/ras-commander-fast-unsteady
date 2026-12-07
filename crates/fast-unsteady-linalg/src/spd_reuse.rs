@@ -2,7 +2,7 @@
 //!
 //! | Option | Default | Effect |
 //! |---|---|---|
-//! | pattern cache | **on** (`FAST_UNSTEADY_SPD_PATTERN_CACHE=0` turns it off) | Keep the analysed handle (MKL `pt`, or faer's symbolic and numeric state) of each CSR pattern when the solver moves to another pattern or is dropped. A later analysis of the same pattern reuses it: MKL continues with phase 23 instead of release and 13; faer skips `factorize_symbolic_cholesky`. Bounded per thread by bytes (`FAST_UNSTEADY_SPD_CACHE_MB`, default 256 MiB) and by entries (`FAST_UNSTEADY_SPD_CACHE_CAPACITY`, default 256), least recently used first. |
+//! | pattern cache | **on** (`FAST_UNSTEADY_SPD_PATTERN_CACHE=0` turns it off) | Keep the analysed handle (MKL `pt`, or faer's symbolic and numeric state) of each CSR pattern when the solver moves to another pattern or is dropped. A later analysis of the same pattern reuses it: MKL continues with phase 23 instead of release and 13; faer skips `factorize_symbolic_cholesky`. Bounded per thread by bytes (`FAST_UNSTEADY_SPD_CACHE_MB`, default 1024 MiB) and by entries (`FAST_UNSTEADY_SPD_CACHE_CAPACITY`, default 256), least recently used first. |
 //! | factor skip | **on** (`FAST_UNSTEADY_SPD_SKIP_EQUAL=0` turns it off) | When a factor call's values are bitwise equal to the values last factored on the same handle, skip the numeric factorization (MKL phase 33 instead of 23; faer solve only). |
 //! | split phases | off (`FAST_UNSTEADY_PARDISO_SPLIT=1`) | Diagnostic: issue MKL phases 11, 22 and 33 separately instead of 13 and 23. |
 //!
@@ -31,8 +31,8 @@ pub struct Options {
     pub budget_bytes: usize,
 }
 
-/// Per-thread default byte budget of the pattern cache.
-pub const DEFAULT_BUDGET_BYTES: usize = 256 << 20;
+/// Per-thread default byte budget of the pattern cache (1 GiB).
+pub const DEFAULT_BUDGET_BYTES: usize = 1024 << 20;
 
 impl Default for Options {
     fn default() -> Self {

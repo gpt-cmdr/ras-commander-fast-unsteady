@@ -90,6 +90,23 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// Symmetric matrix-vector product `y = A * x` for an upper-triangular CSR matrix.
+fn sym_upper_mul_vec(a: &CsrMatrix, x: &[f64]) -> Vec<f64> {
+    let p = &a.pattern;
+    let mut y = vec![0.0; p.n];
+    for i in 0..p.n {
+        for k in p.row_ptr[i]..p.row_ptr[i + 1] {
+            let j = p.col_idx[k];
+            let v = a.values[k];
+            y[i] += v * x[j];
+            if j != i {
+                y[j] += v * x[i];
+            }
+        }
+    }
+    y
+}
+
 fn bench(name: &str, mut solver: Box<dyn LinearSolver>, a: &CsrMatrix, b: &[f64]) {
     let n = a.pattern.n;
     let mut x = vec![0.0; n];
@@ -111,8 +128,7 @@ fn bench(name: &str, mut solver: Box<dyn LinearSolver>, a: &CsrMatrix, b: &[f64]
     }
     // Relative residual of the last solve (system `a` or `a2`).
     let last = if times.len() % 2 == 1 { &a2 } else { a };
-    let r = last
-        .mul_vec(&x)
+    let r = sym_upper_mul_vec(last, &x)
         .iter()
         .zip(b)
         .map(|(ax, bi)| (ax - bi) * (ax - bi))
@@ -121,9 +137,11 @@ fn bench(name: &str, mut solver: Box<dyn LinearSolver>, a: &CsrMatrix, b: &[f64]
         / b.iter().map(|v| v * v).sum::<f64>().sqrt();
     #[cfg(feature = "faer")]
     let kind = fast_unsteady_linalg::faer_spd::last_kind().unwrap_or("-");
+    #[cfg(feature = "faer")]
+    let fill = fast_unsteady_linalg::faer_spd::last_len_val().unwrap_or(0);
     #[cfg(not(feature = "faer"))]
-    let kind = "-";
-    println!("{name:<10} relative_residual={r:.2e} faer_kind={kind}");
+    let (kind, fill) = ("-", 0usize);
+    println!("{name:<10} relative_residual={r:.2e} faer_kind={kind} L_nnz={fill}");
     println!(
         "{name:<10} n={n:>7} nnz={:>8} analyze_call={:>9.3} ms first_factor_solve={:>9.3} ms refactor_solve_median={:>9.3} ms reps={}",
         a.pattern.nnz(),
