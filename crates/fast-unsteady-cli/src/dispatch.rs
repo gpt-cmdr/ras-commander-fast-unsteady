@@ -143,11 +143,26 @@ fn deny_unqualified(features: &mut Vec<Feature>, allowed: &[&str], path: &str) {
     features.extend(extra);
 }
 
-/// The capability report the CLI acts on, and the route when the plan is supported.
+/// The capability report the CLI acts on (in strict parity mode), and the route when supported.
 pub fn assess(b: &Bundle) -> Result<(CapabilityReport, Option<Route>), String> {
+    assess_with_mode(b, route::RustMode::Strict)
+}
+
+/// The capability report the CLI acts on under `mode`, and the route when the plan is supported.
+pub fn assess_with_mode(
+    b: &Bundle,
+    mode: route::RustMode,
+) -> Result<(CapabilityReport, Option<Route>), String> {
     let mut report = fast_unsteady_bundle::capability::assess(b)?;
     let route = if has_2d(b)? {
-        two_d(b, &mut report.features)?
+        two_d(b, &mut report.features, mode)?
+    } else if mode == route::RustMode::FastImex {
+        report.features.push(refuse(
+            "route.rust_mode_unsupported",
+            "fast-imex mode supports single-area standalone 2D plans only",
+            "P4",
+        ));
+        None
     } else if is_fv(b) {
         Some(fv(b, &mut report.features)?)
     } else {
@@ -208,7 +223,11 @@ fn fv(b: &Bundle, features: &mut Vec<Feature>) -> Result<Route, String> {
     Ok(route)
 }
 
-fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, String> {
+fn two_d(
+    b: &Bundle,
+    features: &mut Vec<Feature>,
+    mode: route::RustMode,
+) -> Result<Option<Route>, String> {
     let two_d_only = b
         .summary
         .plan_parameters
@@ -221,11 +240,21 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
         COUPLED_CONVERTS
     };
     // Refusals a built route may account for; they do not stop the model being built.
-    let structural = [
-        "geometry.structures",
-        "geometry.storage_areas",
-        "geometry.calibration_region_output",
-    ];
+    let structural: &[&str] = if mode == route::RustMode::FastImex && two_d_only {
+        &[
+            "geometry.structures",
+            "geometry.storage_areas",
+            "geometry.calibration_region_output",
+            "event.meteorology",
+            "geometry.2d_infiltration",
+        ]
+    } else {
+        &[
+            "geometry.structures",
+            "geometry.storage_areas",
+            "geometry.calibration_region_output",
+        ]
+    };
     let mut pre: Vec<Feature> = route::precheck(b)?
         .into_iter()
         .map(|r| refuse(r.key, r.detail, r.planned))
@@ -244,7 +273,7 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
             && !structural.contains(&f.key.as_str())
     });
     let built = if pre.is_empty() && !blocking {
-        Some(route::build(b)?)
+        Some(route::build_with_mode(b, mode)?)
     } else {
         None
     };
@@ -257,7 +286,9 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
                     || (f.key == "geometry.structures" && r.accounts_structures)
                     || (f.key == "geometry.storage_areas" && r.accounts_storage_areas)
                     || (f.key == "geometry.calibration_region_output"
-                        && r.accounts_calibration_regions);
+                        && r.accounts_calibration_regions)
+                    || (f.key == "event.meteorology" && r.accounts_precipitation)
+                    || (f.key == "geometry.2d_infiltration" && r.accounts_infiltration);
                 if accounted {
                     f.support = Support::Supported;
                     f.detail = format!("{} (handled by the {path} path)", f.detail);
@@ -281,6 +312,12 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
             }
             if r.accounts_calibration_regions {
                 allowed.push("geometry.calibration_region_output");
+            }
+            if r.accounts_precipitation {
+                allowed.push("event.meteorology");
+            }
+            if r.accounts_infiltration {
+                allowed.push("geometry.2d_infiltration");
             }
             deny_unqualified(features, &allowed, path);
             features.push(ok(&format!("engine.{path}"), r.detail));

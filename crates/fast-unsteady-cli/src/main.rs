@@ -6,7 +6,7 @@
 mod dispatch;
 
 use dispatch::Route;
-use fast_unsteady_2d::route::{Backend, Engine as Engine2d};
+use fast_unsteady_2d::route::{Backend, Engine as Engine2d, RustMode};
 use fast_unsteady_bundle::{Bundle, BundleError};
 use fast_unsteady_fd1d::{engine::Engine, libm, model::Model, report};
 use fast_unsteady_fv1d::plan::PlanResult;
@@ -32,10 +32,10 @@ USAGE:
   fast-unsteady inspect <PLAN_HDF> [--x XNN]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--x XNN]
+  fast-unsteady capabilities <PLAN_HDF> [--rust-mode strict|fast-imex] [--x XNN]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--threads N] [--x XNN]
-        [--rust-mode strict] [--spd-cache-mb N]
+        [--rust-mode strict|fast-imex] [--spd-cache-mb N]
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
@@ -43,12 +43,15 @@ USAGE:
       proof solver) or faer (opt-in; not bitwise on SWE-ELM and some FV plans, see the
       README). A build without linked oneMKL falls back to faer and says so. --backend and
       --fv-backend are deprecated aliases of --solver. engine_report.solver records the
-      solver that ran and engine_report.solver_choice why. --rust-mode strict is the default
-      (turbo is not in this build).
+      solver that ran and engine_report.solver_choice why.
+      --rust-mode strict (default) runs the L1 parity path; --rust-mode fast-imex runs an
+      experimental Fast non-parity (<= 0.10 ft WSE target) CPU Spatial IMEX mode for
+      single-area standalone 2D plans (respecting FAST_UNSTEADY_IMEX_SLIVER_FT,
+      FAST_UNSTEADY_IMEX_CFL, and FAST_UNSTEADY_IMEX_MAX_IMP_FRAC). (turbo is not in this build.)
       --spd-cache-mb sets the per-thread byte budget of the SPD pattern cache (0: off).
-      --ic-oracle applies to FD 1D only. --threads N gives SWE-ELM plans N workers for their
-      face loops (default 1); the result is bitwise the one-thread result. Other routes
-      run one worker.
+      --ic-oracle applies to FD 1D only. --threads N defaults to 1 in strict mode (giving
+      SWE-ELM plans N workers for their face loops, bitwise identical to 1 thread; other
+      strict routes run one worker) and to available CPU parallelism in fast-imex mode.
       The initial stages are the steady backwater profile computed from the bundle; with
       --ic-oracle they are read from a native results HDF of the same plan instead (labelled).
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --placeholder [--x XNN]
@@ -84,9 +87,23 @@ struct Args {
     ic_oracle: Option<PathBuf>,
     backend: Option<String>,
     repeat: usize,
-    threads: usize,
-    rust_mode: String,
+    threads: Option<usize>,
+    rust_mode: RustMode,
     spd_cache_mb: Option<usize>,
+}
+
+impl Args {
+    fn effective_threads(&self) -> usize {
+        match self.threads {
+            Some(n) => n,
+            None => match self.rust_mode {
+                RustMode::Strict => 1,
+                RustMode::FastImex => std::thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(1),
+            },
+        }
+    }
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -98,8 +115,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         ic_oracle: None,
         backend: None,
         repeat: 20,
-        threads: 1,
-        rust_mode: "strict".into(),
+        threads: None,
+        rust_mode: RustMode::Strict,
         spd_cache_mb: None,
     };
     let mut it = args.iter();
@@ -122,13 +139,16 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.backend = Some(backend.clone());
             }
             "--rust-mode" => {
-                let mode = it.next().ok_or("--rust-mode needs strict")?;
+                let mode = it
+                    .next()
+                    .ok_or("--rust-mode needs strict or fast-imex")?;
                 match mode.as_str() {
-                    "strict" => a.rust_mode = mode.clone(),
+                    "strict" => a.rust_mode = RustMode::Strict,
+                    "fast-imex" => a.rust_mode = RustMode::FastImex,
                     "turbo" => {
                         return Err("--rust-mode turbo is not available in this build".into());
                     }
-                    _ => return Err(format!("unknown rust mode {mode}")),
+                    _ => return Err(format!("unknown rust mode {mode} (expected strict or fast-imex)")),
                 }
             }
             "--spd-cache-mb" => {
@@ -140,14 +160,15 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 );
             }
             "--threads" => {
-                a.threads = it
+                let n: usize = it
                     .next()
                     .ok_or("--threads needs a value")?
                     .parse()
                     .map_err(|_| "--threads needs an integer")?;
-                if a.threads == 0 {
+                if n == 0 {
                     return Err("--threads must be at least 1".into());
                 }
+                a.threads = Some(n);
             }
             "--repeat" => {
                 a.repeat = it
@@ -311,7 +332,7 @@ fn run(argv: &[String]) -> ExitCode {
                 Ok(b) => b,
                 Err(e) => return bundle_error(e),
             };
-            let (caps, _) = match dispatch::assess(&b) {
+            let (caps, _) = match dispatch::assess_with_mode(&b, args.rust_mode) {
                 Ok(c) => c,
                 Err(e) => return fail(1, e),
             };
@@ -333,6 +354,7 @@ fn run(argv: &[String]) -> ExitCode {
             let [hdf] = args.positional.as_slice() else {
                 return fail(1, USAGE);
             };
+            let effective_threads = args.effective_threads();
             let Some(out) = args.out else {
                 return fail(1, "solve needs --out");
             };
@@ -354,7 +376,7 @@ fn run(argv: &[String]) -> ExitCode {
             };
             let open_s = t_open.elapsed().as_secs_f64();
             // Refusal happens here, before anything is read for writing or written.
-            let (caps, route) = match dispatch::assess(&b) {
+            let (caps, route) = match dispatch::assess_with_mode(&b, args.rust_mode) {
                 Ok(c) => c,
                 Err(e) => return fail(1, e),
             };
@@ -395,7 +417,7 @@ fn run(argv: &[String]) -> ExitCode {
                     engine_report = json!({
                         "engine": "fv1d",
                         "route": route.name(),
-                        "rust_mode": args.rust_mode,
+                        "rust_mode": args.rust_mode.name(),
                         "solver": solver_of(backend),
                         "solver_choice": if args.backend.is_some() { "--solver" } else { "default" },
                         "backend": backend,
@@ -410,11 +432,15 @@ fn run(argv: &[String]) -> ExitCode {
                 }
                 Route::TwoD(engine) => {
                     let cells = fast_unsteady_2d::route::physical_cells(&b).ok();
+                    let threads = effective_threads;
                     let (backend, reason) = match args.backend.as_deref() {
                         Some(name) => (
                             Backend::parse(name).expect("--solver is validated"),
                             "--solver",
                         ),
+                        None if args.rust_mode == RustMode::FastImex && Backend::Faer.available() => {
+                            (Backend::Faer, "default (fast-imex)")
+                        }
                         None if Backend::Mkl.available() => (Backend::Mkl, "default"),
                         None if Backend::Faer.available() => (
                             Backend::Faer,
@@ -422,18 +448,30 @@ fn run(argv: &[String]) -> ExitCode {
                         ),
                         None => return refused_at_solve(&libm, route, "no 2D solver".into()),
                     };
-                    let solved =
-                        match fast_unsteady_2d::route::solve(&b, engine, backend, args.threads) {
-                            Ok(s) => s,
-                            Err(e) => return refused_at_solve(&libm, route, e),
-                        };
+                    let solved = match fast_unsteady_2d::route::solve_with_mode(
+                        &b,
+                        engine,
+                        backend,
+                        threads,
+                        args.rust_mode,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => return refused_at_solve(&libm, route, e),
+                    };
                     eprint!("{}", fast_unsteady_2d::prof::report());
                     let reuse = fast_unsteady_linalg::spd_reuse::options();
                     let stats = fast_unsteady_linalg::spd_reuse::cache_stats();
-                    engine_report = json!({
+                    let reported_threads = if let Some(imex) = solved.imex {
+                        imex.threads_used
+                    } else if engine == Engine2d::SweElm {
+                        threads
+                    } else {
+                        1
+                    };
+                    let mut report = json!({
                         "engine": engine.name(),
                         "route": route.name(),
-                        "rust_mode": args.rust_mode,
+                        "rust_mode": args.rust_mode.name(),
                         "backend": backend.name(),
                         "solver": backend.name(),
                         "solver_choice": reason,
@@ -456,9 +494,25 @@ fn run(argv: &[String]) -> ExitCode {
                         "ic_source": "computed",
                         "powf": powf_source,
                         "run_s": solved.run_s,
-                        "threads": if engine == Engine2d::SweElm { args.threads } else { 1 },
+                        "threads": reported_threads,
                         "placeholder_reach": engine != Engine2d::CoupledDiffusionWave,
                     });
+                    if let Some(imex) = solved.imex
+                        && let Some(obj) = report.as_object_mut()
+                    {
+                        obj.insert(
+                            "imex".into(),
+                            json!({
+                                "omega_e_cells": imex.omega_e_cells,
+                                "omega_i_cells": imex.omega_i_cells,
+                                "symbolic_analyses": imex.symbolic_analyses,
+                                "total_substeps": imex.total_substeps,
+                                "max_relative_mass_error": imex.max_relative_mass_error,
+                                "threads_used": imex.threads_used,
+                            }),
+                        );
+                    }
+                    engine_report = report;
                     solved.tree
                 }
                 Route::Fd1d => {
@@ -682,5 +736,71 @@ fn run(argv: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         other => fail(1, format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_rust_mode_and_thread_defaults() {
+        let def = parse(&s(&["plan.p01.hdf", "--out", "out.hdf"])).unwrap();
+        assert_eq!(def.rust_mode, RustMode::Strict);
+        assert_eq!(def.threads, None);
+        assert_eq!(def.effective_threads(), 1);
+
+        let strict = parse(&s(&["plan.p01.hdf", "--rust-mode", "strict"])).unwrap();
+        assert_eq!(strict.rust_mode, RustMode::Strict);
+        assert_eq!(strict.effective_threads(), 1);
+
+        let strict_t = parse(&s(&[
+            "plan.p01.hdf",
+            "--rust-mode",
+            "strict",
+            "--threads",
+            "4",
+        ]))
+        .unwrap();
+        assert_eq!(strict_t.effective_threads(), 4);
+
+        let imex = parse(&s(&["plan.p01.hdf", "--rust-mode", "fast-imex"])).unwrap();
+        assert_eq!(imex.rust_mode, RustMode::FastImex);
+        assert_eq!(imex.threads, None);
+        let avail = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        assert_eq!(imex.effective_threads(), avail);
+
+        let imex_t = parse(&s(&[
+            "plan.p01.hdf",
+            "--rust-mode",
+            "fast-imex",
+            "--threads",
+            "2",
+        ]))
+        .unwrap();
+        assert_eq!(imex_t.rust_mode, RustMode::FastImex);
+        assert_eq!(imex_t.effective_threads(), 2);
+    }
+
+    #[test]
+    fn parse_rejects_invalid_rust_modes_and_zero_threads() {
+        let turbo_err = parse(&s(&["plan.p01.hdf", "--rust-mode", "turbo"]))
+            .err()
+            .expect("turbo should be rejected");
+        assert!(turbo_err.contains("turbo"), "{turbo_err}");
+
+        let bad_err = parse(&s(&["plan.p01.hdf", "--rust-mode", "bogus"]))
+            .err()
+            .expect("unknown rust mode should be rejected");
+        assert!(bad_err.contains("unknown rust mode"), "{bad_err}");
+
+        assert!(parse(&s(&["plan.p01.hdf", "--rust-mode"])).is_err());
+        assert!(parse(&s(&["plan.p01.hdf", "--threads", "0"])).is_err());
     }
 }

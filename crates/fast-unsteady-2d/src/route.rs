@@ -17,12 +17,12 @@
 
 use crate::adaptive::NativeCourantControls;
 use crate::boundary::BoundaryKind;
+pub use crate::imex_model::ImexRunStats;
 use crate::model::{LateralCoupledModel, Model};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::ResultsTree;
-#[cfg(any(feature = "faer", feature = "mkl-link"))]
 use fast_unsteady_results::twod::DssIntervals;
 
 const AREAS: &str = "Geometry/2D Flow Areas/Attributes";
@@ -49,6 +49,34 @@ impl Engine {
             Self::DiffusionWave => "2d_diffusion_wave",
             Self::SweElm => "2d_swe_elm",
             Self::CoupledDiffusionWave => "1d_2d_coupled_diffusion_wave",
+        }
+    }
+}
+
+/// Execution mode for 2D plans (`--rust-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RustMode {
+    /// L1 parity mode (default; bitwise identical to native HEC-RAS).
+    #[default]
+    Strict,
+    /// Experimental Fast non-parity (<= 0.10 ft WSE target) CPU Spatial IMEX mode (`P05-A`).
+    FastImex,
+}
+
+impl RustMode {
+    /// Stable mode name accepted by `--rust-mode` and reported in `engine_report.rust_mode`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::FastImex => "fast-imex",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "strict" => Some(Self::Strict),
+            "fast-imex" => Some(Self::FastImex),
+            _ => None,
         }
     }
 }
@@ -259,6 +287,10 @@ pub struct Route {
     pub accounts_lateral_inflows: bool,
     /// The engine writes the `Calibration Regions` output of land-cover calibration regions.
     pub accounts_calibration_regions: bool,
+    /// The path models gridded meteorological precipitation (`Event Conditions/Meteorology`).
+    pub accounts_precipitation: bool,
+    /// The path models SCS curve-number infiltration (`Geometry/Infiltration`, `Percent Impervious`).
+    pub accounts_infiltration: bool,
     pub detail: String,
 }
 
@@ -290,9 +322,19 @@ fn inflows_enter_pool(bundle: &Bundle, pool: &str) -> bool {
     all == pooled
 }
 
-/// Construct the model the solve would use and report the path. A construction error is a
-/// `route.model_rejected` refusal.
+/// Construct the model the solve would use and report the path (in strict parity mode).
+/// A construction error is a `route.model_rejected` refusal.
 pub fn build(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
+    build_with_mode(bundle, RustMode::Strict)
+}
+
+/// Construct the model the solve would use under `mode` and report the path.
+///
+/// [`RustMode::Strict`] keeps the exact L1 parity refusal gates unchanged.
+/// [`RustMode::FastImex`] admits single-area standalone 2D plans (including gridded precipitation
+/// and SCS curve-number infiltration) and cleanly refuses coupled 1D+2D, multi-area, pool, and
+/// two-mesh plans.
+pub fn build_with_mode(bundle: &Bundle, mode: RustMode) -> Result<Result<Route, Refusal>, String> {
     let parameters = &bundle.summary.plan_parameters;
     let two_d_only = parameters.get("2D Only").and_then(Value::as_text) == Some("True");
     let swe = texts(parameters.get("2D Equation Set"))
@@ -307,6 +349,77 @@ pub fn build(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
             "P4",
         )))
     };
+    if mode == RustMode::FastImex {
+        if !two_d_only {
+            return rejected(
+                Engine::CoupledDiffusionWave,
+                "fast-imex supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"
+                    .into(),
+            );
+        }
+        let engine = if swe {
+            Engine::SweElm
+        } else {
+            Engine::DiffusionWave
+        };
+        let areas = rows(bundle, AREAS)?;
+        if areas != 1 {
+            return rejected(
+                engine,
+                format!("fast-imex supports single-area standalone 2D plans only (found {areas} 2D flow areas)"),
+            );
+        }
+        if structures > 0 {
+            return rejected(
+                engine,
+                format!("fast-imex does not support hydraulic structures ({structures} present)"),
+            );
+        }
+        if storage > 0 {
+            return rejected(
+                engine,
+                format!("fast-imex does not support storage areas ({storage} present)"),
+            );
+        }
+        let model =
+            match Model::read_equation(bundle, if swe { "SWE-ELM" } else { "Diffusion Wave" }) {
+                Ok(m) => m,
+                Err(e) => return rejected(engine, e),
+            };
+        if model.pool_connection.is_some() {
+            return rejected(
+                engine,
+                "fast-imex does not support storage-area pool connections".into(),
+            );
+        }
+        if model.mesh_link_count() > 0 {
+            return rejected(
+                engine,
+                "fast-imex does not support two-mesh SA/2D connections".into(),
+            );
+        }
+        if let Err(e) = DssIntervals::read(bundle, model.base_step_seconds) {
+            return rejected(engine, e);
+        }
+        let has_precip = model.precipitation.is_some();
+        let has_infil = model.has_infiltration();
+        return Ok(Ok(Route {
+            engine,
+            accounts_structures: false,
+            accounts_storage_areas: false,
+            accounts_lateral_inflows: false,
+            accounts_calibration_regions: false,
+            accounts_precipitation: has_precip,
+            accounts_infiltration: has_infil,
+            detail: match (has_precip, has_infil) {
+                (true, true) => {
+                    "one 2D flow area (fast-imex with gridded precipitation and infiltration)".into()
+                }
+                (true, false) => "one 2D flow area (fast-imex with gridded precipitation)".into(),
+                _ => "one 2D flow area (fast-imex)".into(),
+            },
+        }));
+    }
     if two_d_only {
         let engine = if swe {
             Engine::SweElm
@@ -342,6 +455,8 @@ pub fn build(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
                 accounts_storage_areas: false,
                 accounts_lateral_inflows: false,
                 accounts_calibration_regions: engine.writes_calibration_regions(),
+                accounts_precipitation: false,
+                accounts_infiltration: false,
                 detail: "two 2D flow areas joined by the qualified SA/2D Dam connection".into(),
             }));
         }
@@ -365,6 +480,8 @@ pub fn build(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
             accounts_storage_areas: pool.is_some(),
             accounts_lateral_inflows: pool.is_some_and(|pool| inflows_enter_pool(bundle, &pool)),
             accounts_calibration_regions: engine.writes_calibration_regions(),
+            accounts_precipitation: false,
+            accounts_infiltration: false,
             detail: if connection {
                 "one 2D flow area with one gated storage-area connection".into()
             } else {
@@ -384,6 +501,8 @@ pub fn build(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
             accounts_storage_areas: false,
             accounts_lateral_inflows: false,
             accounts_calibration_regions: engine.writes_calibration_regions(),
+            accounts_precipitation: false,
+            accounts_infiltration: false,
             detail: format!(
                 "one reach and one 2D flow area linked by {laterals} lateral structure(s)"
             ),
@@ -438,6 +557,8 @@ pub struct Solved {
     pub run_s: f64,
     /// The correction solver used, as the oracles name it.
     pub linear_solver: &'static str,
+    /// Spatial IMEX run statistics when executed under [`RustMode::FastImex`].
+    pub imex: Option<ImexRunStats>,
 }
 
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
@@ -491,15 +612,30 @@ fn dw_solver(backend: Backend) -> Result<(MakeSolver, &'static str), String> {
     }
 }
 
-/// Run a routed 2D plan. SWE-ELM shares its face and fit loops among `threads` workers
-/// (one: serial); the result is the one-thread result bit for bit, and the linear solver
-/// keeps one thread. Diffusion wave runs one worker: threading measured slower there.
+/// Run a routed 2D plan in strict L1 parity mode. SWE-ELM shares its face and fit loops among
+/// `threads` workers (one: serial); the result is the one-thread result bit for bit, and the
+/// linear solver keeps one thread. Diffusion wave runs one worker: threading measured slower there.
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 pub fn solve(
     bundle: &Bundle,
     engine: Engine,
     backend: Backend,
     threads: usize,
+) -> Result<Solved, String> {
+    solve_with_mode(bundle, engine, backend, threads, RustMode::Strict)
+}
+
+/// Run a routed 2D plan under `mode`.
+///
+/// [`RustMode::Strict`] preserves the exact L1 parity execution paths unchanged.
+/// [`RustMode::FastImex`] runs single-area standalone 2D plans through [`Model::run_imex_with_solver_factory`].
+#[cfg(any(feature = "faer", feature = "mkl-link"))]
+pub fn solve_with_mode(
+    bundle: &Bundle,
+    engine: Engine,
+    backend: Backend,
+    threads: usize,
+    mode: RustMode,
 ) -> Result<Solved, String> {
     // Callers that skip the capability report must not get results missing the regions' output.
     let regions = calibration_regions(bundle)?;
@@ -512,6 +648,57 @@ pub fn solve(
     #[cfg(feature = "mkl-link")]
     let _mkl_threads = (backend == Backend::Mkl).then(OneMklThread::new);
     let start = std::time::Instant::now();
+    if mode == RustMode::FastImex {
+        if engine == Engine::CoupledDiffusionWave {
+            return Err(
+                "fast-imex supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"
+                    .into(),
+            );
+        }
+        if !backend.available() {
+            return Err(format!(
+                "2D backend {} is unavailable in this build",
+                backend.name()
+            ));
+        }
+        let equation = if engine == Engine::SweElm {
+            "SWE-ELM"
+        } else {
+            "Diffusion Wave"
+        };
+        let model = Model::read_equation(bundle, equation)?;
+        let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
+        let config = crate::imex_model::imex_config_from_env(threads)?;
+        let make_solver = |n_imp: usize| -> Result<Box<dyn LinearSolver>, String> {
+            let _ = n_imp;
+            match backend {
+                #[cfg(feature = "faer")]
+                Backend::Faer => crate::imex_model::default_faer_imex_solver(n_imp),
+                #[cfg(feature = "mkl-link")]
+                Backend::Mkl => Ok(crate::dw::mkl_solver()),
+                #[allow(unreachable_patterns)]
+                _ => unreachable!("backend availability is checked above"),
+            }
+        };
+        let (output, stats) =
+            model.run_imex_with_solver_factory(dss.hydrograph_seconds, config, make_solver)?;
+        let run_s = start.elapsed().as_secs_f64();
+        let tree = model.fixed_step_result_tree(bundle, &output)?;
+        let linear_solver = if stats.omega_i_cells == 0 {
+            "spatial-imex-explicit"
+        } else {
+            match backend {
+                Backend::Faer => "spatial-imex-faer",
+                Backend::Mkl => "spatial-imex-mkl",
+            }
+        };
+        return Ok(Solved {
+            tree,
+            run_s,
+            linear_solver,
+            imex: Some(stats),
+        });
+    }
     match engine {
         Engine::DiffusionWave => {
             let (make, name) = dw_solver(backend)?;
@@ -524,6 +711,7 @@ pub fn solve(
                 tree,
                 run_s,
                 linear_solver: name,
+                imex: None,
             })
         }
         Engine::SweElm => {
@@ -554,6 +742,7 @@ pub fn solve(
                     Backend::Mkl => "mkl-pardiso-native-spd",
                     Backend::Faer => "faer-sparse-cholesky",
                 },
+                imex: None,
             })
         }
         Engine::CoupledDiffusionWave => {
@@ -567,6 +756,7 @@ pub fn solve(
                 tree,
                 run_s: seconds,
                 linear_solver: name,
+                imex: None,
             })
         }
     }
@@ -575,10 +765,22 @@ pub fn solve(
 /// Without a backend feature no 2D plan can run.
 #[cfg(not(any(feature = "faer", feature = "mkl-link")))]
 pub fn solve(
+    bundle: &Bundle,
+    engine: Engine,
+    backend: Backend,
+    threads: usize,
+) -> Result<Solved, String> {
+    solve_with_mode(bundle, engine, backend, threads, RustMode::Strict)
+}
+
+/// Without a backend feature no 2D plan can run.
+#[cfg(not(any(feature = "faer", feature = "mkl-link")))]
+pub fn solve_with_mode(
     _bundle: &Bundle,
     _engine: Engine,
     backend: Backend,
     _threads: usize,
+    _mode: RustMode,
 ) -> Result<Solved, String> {
     Err(format!(
         "2D backend {} is unavailable in this build",
@@ -588,7 +790,7 @@ pub fn solve(
 
 #[cfg(test)]
 mod tests {
-    use super::Engine;
+    use super::{Engine, RustMode};
 
     /// Only the coupled path writes `Calibration Regions`; the dispatcher converts the bundle
     /// report's `geometry.calibration_region_output` refusal on that path alone, and `solve`
@@ -598,5 +800,16 @@ mod tests {
         assert!(Engine::CoupledDiffusionWave.writes_calibration_regions());
         assert!(!Engine::DiffusionWave.writes_calibration_regions());
         assert!(!Engine::SweElm.writes_calibration_regions());
+    }
+
+    #[test]
+    fn rust_mode_parsing_and_names() {
+        assert_eq!(RustMode::default(), RustMode::Strict);
+        assert_eq!(RustMode::Strict.name(), "strict");
+        assert_eq!(RustMode::FastImex.name(), "fast-imex");
+        assert_eq!(RustMode::parse("strict"), Some(RustMode::Strict));
+        assert_eq!(RustMode::parse("fast-imex"), Some(RustMode::FastImex));
+        assert_eq!(RustMode::parse("turbo"), None);
+        assert_eq!(RustMode::parse("other"), None);
     }
 }

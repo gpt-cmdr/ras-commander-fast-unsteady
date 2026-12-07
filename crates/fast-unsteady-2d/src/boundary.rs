@@ -16,6 +16,15 @@ pub struct Hydrograph {
 }
 
 impl Hydrograph {
+    #[cfg(test)]
+    pub(crate) fn from_hours(origin_seconds: f64, times: Vec<f32>, values: Vec<f32>) -> Self {
+        Self {
+            origin_seconds,
+            times,
+            values,
+        }
+    }
+
     /// Calendar-aligned interpolation. The time is in seconds from simulation start.
     pub fn at(&self, seconds: f64) -> f64 {
         let time = ((seconds - self.origin_seconds) / 3600.0) as f32;

@@ -8,7 +8,7 @@ pub struct CurveNumberLoss {
     reset_seconds: f64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct Parameters {
     retention: f64,
     abstraction: f64,
@@ -32,6 +32,32 @@ pub struct LossState<'a> {
 }
 
 impl CurveNumberLoss {
+    #[cfg(test)]
+    pub(crate) fn uniform_for_test(
+        cells: usize,
+        cn: f32,
+        abstraction_ratio: f32,
+        min_rate_in_hr: f32,
+        impervious_pct: f32,
+        reset_hours: f32,
+    ) -> Self {
+        let retention = (1000.0 / f64::from(cn) - 10.0) / 12.0;
+        let param = Parameters {
+            retention,
+            abstraction: f64::from(abstraction_ratio) * retention,
+            minimum_rate: f64::from(min_rate_in_hr) / (12.0 * 3600.0),
+            pervious_fraction: 1.0 - f64::from(impervious_pct) / 100.0,
+        };
+        let mut params = Vec::with_capacity(cells);
+        for _ in 0..cells {
+            params.push(Parameters { ..param });
+        }
+        Self {
+            cells: params,
+            reset_seconds: 3600.0 * f64::from(reset_hours),
+        }
+    }
+
     /// Read native curve numbers, abstraction ratios, rates in in/hr, and impervious area.
     pub fn read(h5: &H5, area: &str, cells: usize) -> Result<Option<Self>, String> {
         let area = format!("Geometry/2D Flow Areas/{area}");

@@ -156,7 +156,7 @@ impl Default for ImexConfig {
 }
 
 impl ImexConfig {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if !(self.sliver_dx_ft.is_finite() && self.sliver_dx_ft >= 0.0) {
             return Err("ImexConfig::sliver_dx_ft must be finite and >= 0".into());
         }
@@ -635,6 +635,14 @@ impl SpatialImexSolver {
 
     pub fn soa(&self) -> &FlowAreaSoa {
         &self.soa
+    }
+
+    pub fn cell_min_dx(&self) -> &[f64] {
+        &self.cell_min_dx
+    }
+
+    pub fn cell_is_implicit(&self) -> &[bool] {
+        &self.cell_is_implicit
     }
 
     /// Initialize interior face velocities to local Manning equilibrium

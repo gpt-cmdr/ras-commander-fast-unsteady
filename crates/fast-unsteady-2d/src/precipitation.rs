@@ -80,6 +80,19 @@ impl AreaRain {
 }
 
 impl GriddedRain {
+    #[cfg(test)]
+    pub(crate) fn uniform_for_test(times: Vec<f64>, depths_in: Vec<f32>, cell_count: usize) -> Self {
+        let stencil = vec![0..1; cell_count];
+        let indexes = vec![0i32; cell_count];
+        let weights = vec![1.0_f32; cell_count];
+        Self {
+            times,
+            width: 1,
+            values: depths_in,
+            areas: vec![AreaRain::from_stencil(cell_count, &stencil, &indexes, &weights).unwrap()],
+        }
+    }
+
     /// Read the native solver's US customary period-accumulation rainfall product.
     pub fn read(h5: &H5, geometry: &Geometry, origin: Instant) -> Result<Option<Self>, String> {
         let (groups, datasets) = h5.members(METEOROLOGY)?;

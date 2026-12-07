@@ -43,11 +43,11 @@ pub struct AreaControls {
 pub struct Model {
     pub geometry: Geometry,
     pub precipitation: Option<GriddedRain>,
-    infiltration: Vec<Option<CurveNumberLoss>>,
+    pub(crate) infiltration: Vec<Option<CurveNumberLoss>>,
     pub(crate) pool_connection: Option<PoolConnection>,
     mesh_links: Vec<MeshLink>,
     /// Authored initial water surface of each area (`Initial Storage Elev`), if any.
-    initial_elevations: Vec<Option<f32>>,
+    pub(crate) initial_elevations: Vec<Option<f32>>,
     pub(crate) connection_warmup_steps: usize,
     pub native_courant: Option<NativeCourantControls>,
     pub boundaries: Vec<Vec<BoundaryLine>>,
@@ -405,6 +405,43 @@ impl Model {
     /// Number of admitted two-mesh connections (qualified Dam form).
     pub fn mesh_link_count(&self) -> usize {
         self.mesh_links.len()
+    }
+
+    /// Whether any 2D flow area carries SCS curve-number infiltration losses.
+    pub fn has_infiltration(&self) -> bool {
+        self.infiltration.iter().any(Option::is_some)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_imex_test(
+        geometry: Geometry,
+        precipitation: Option<GriddedRain>,
+        infiltration: Vec<Option<CurveNumberLoss>>,
+        initial_elevations: Vec<Option<f32>>,
+        boundaries: Vec<Vec<BoundaryLine>>,
+        areas: Vec<AreaControls>,
+        start: Instant,
+        end: Instant,
+        output_seconds: i64,
+        base_step_seconds: i64,
+    ) -> Self {
+        Self {
+            geometry,
+            precipitation,
+            infiltration,
+            pool_connection: None,
+            mesh_links: Vec::new(),
+            initial_elevations,
+            connection_warmup_steps: 0,
+            native_courant: None,
+            boundaries,
+            areas,
+            start,
+            end,
+            output_seconds,
+            base_step_seconds,
+        }
     }
 
     /// Read a 2D-only DW plan. Two 2D areas joined by an SA/2D connection are admitted only in
@@ -1587,7 +1624,7 @@ impl VolumeTally {
     }
 }
 
-fn boundary_series(mesh: &Mesh, line: &BoundaryLine) -> BoundarySeries {
+pub(crate) fn boundary_series(mesh: &Mesh, line: &BoundaryLine) -> BoundarySeries {
     let face_ids: Vec<_> = line.faces.iter().map(|face| face.index as i32).collect();
     let flow_cells: Option<Vec<_>> = matches!(line.kind, BoundaryKind::Flow { .. }).then(|| {
         line.faces
