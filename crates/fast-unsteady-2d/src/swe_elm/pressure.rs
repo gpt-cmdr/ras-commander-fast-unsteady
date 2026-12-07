@@ -52,11 +52,9 @@ impl FrozenFaceMomentum {
 /// segment at the intersecting face before projecting the two pieces.
 pub fn projected_inverse_distances(mesh: &Mesh) -> Result<Vec<f64>, String> {
     let centers = mesh.hydraulic_cell_centers()?;
-    mesh.faces
-        .iter()
-        .enumerate()
-        .map(|(i, face)| {
-            mesh.projected_distance(i, &centers, face.solver_normal())
+    (0..mesh.faces.len())
+        .map(|i| {
+            mesh.projected_distance(i, &centers, mesh.face_solver_normal(i))
                 .map(|distance| 1.0 / distance)
         })
         .collect()
@@ -81,6 +79,25 @@ pub fn interior_face_hydraulics(
     let stage = swe_interior_face_stage(stage, invert, f64::from(geometry.minimum_elevation));
     let (section, radius) = crate::forcing::table_section(area, face, stage);
     (stage, section, radius)
+}
+
+/// Like [`interior_face_hydraulics`], also returning cached `pow(radius, 4/3)` from `FaceMemo`.
+pub(super) fn interior_face_hydraulics_r43(
+    area: &FlowArea,
+    face: usize,
+    previous: [f64; 2],
+    iterate: [f64; 2],
+    iterate_weight: f64,
+) -> (f64, FaceHydraulics, f64, f64) {
+    let geometry = &area.mesh.faces[face];
+    let old_weight = 1.0 - iterate_weight;
+    let stage = [0, 1].map(|i| old_weight * previous[i] + iterate_weight * iterate[i]);
+    let invert = geometry
+        .cells
+        .map(|cell| f64::from(area.mesh.cells[cell].minimum_elevation));
+    let stage = swe_interior_face_stage(stage, invert, f64::from(geometry.minimum_elevation));
+    let (section, radius, r43) = crate::forcing::table_section_r43(area, face, stage);
+    (stage, section, radius, r43)
 }
 
 /// Manning friction multiplier from evaluated wetted face properties and the
