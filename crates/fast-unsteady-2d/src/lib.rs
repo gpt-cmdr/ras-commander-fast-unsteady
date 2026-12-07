@@ -19,6 +19,7 @@ pub mod par;
 pub mod precipitation;
 pub mod prof;
 pub mod route;
+pub mod soa;
 mod structure_velocity;
 pub mod swe_elm;
 pub mod tuning;
