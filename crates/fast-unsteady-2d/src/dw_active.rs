@@ -20,6 +20,8 @@ pub(crate) struct ActiveDomain {
 struct Structure {
     key: Key,
     cells: Vec<usize>,
+    /// Bitset of physical cells in `cells` for O(1) membership checks in `solve`.
+    cell_active: Vec<u64>,
     /// Physical and ghost cells of the native grid, sorted.
     grid_cells: Vec<usize>,
     entries: Vec<usize>,
@@ -27,6 +29,13 @@ struct Structure {
     matrix: CsrMatrix,
     rhs: Vec<f64>,
     delta: Vec<f64>,
+}
+
+impl Structure {
+    #[inline]
+    fn contains_cell(&self, cell: usize) -> bool {
+        (self.cell_active[cell / 64] & (1u64 << (cell % 64))) != 0
+    }
 }
 
 /// What `select` depends on besides the fixed mesh, full pattern and backend: which cells are
@@ -54,9 +63,9 @@ impl Key {
 
 /// The last step's active-domain selection, kept for the next step (`tuning::active_reuse`).
 /// `select` is a pure function of the key for one mesh, full pattern and backend, so a step whose
-/// wet set and boundary cells are unchanged reuses the structure (BFS halo, sub-pattern, entry
-/// maps) instead of rebuilding it. The linear solver is still created and dropped exactly where it
-/// was before, so the solver call sequence is unchanged.
+/// wet set and boundary cells are unchanged reuses the structure AND its analysed linear solver
+/// handle directly (avoiding per-step solver drop/recreation, FNV-1a CSR hashing, and LRU
+/// oversize eviction on large meshes while preserving exact bitwise parity).
 #[derive(Default)]
 pub(crate) struct ActiveCache {
     last: Option<Cached>,
@@ -65,27 +74,23 @@ pub(crate) struct ActiveCache {
 enum Cached {
     /// `select` returned no domain (grid over the size limit, or no solver for the backend).
     None(Key),
-    /// A structure to lend to the next domain with the same key.
-    Ready(Box<Structure>),
+    /// A full active domain (structure + analysed solver handle) to reuse when the key matches.
+    Ready(Box<ActiveDomain>),
 }
 
 impl ActiveCache {
-    /// Return a domain's structure for reuse; its solver is dropped here.
+    /// Park a domain (including its analysed solver handle) for reuse on the next step.
     pub(crate) fn park(&mut self, domain: Option<ActiveDomain>) {
-        if let Some(domain) = domain {
-            let ActiveDomain {
-                structure, solver, ..
-            } = domain;
-            drop(solver);
-            if crate::tuning::switches().active_reuse {
-                self.last = Some(Cached::Ready(Box::new(structure)));
-            }
+        if let Some(domain) = domain
+            && crate::tuning::switches().active_reuse
+        {
+            self.last = Some(Cached::Ready(Box::new(domain)));
         }
     }
 }
 
 impl ActiveDomain {
-    /// [`Self::select`], reusing the previous step's structure when its key is unchanged.
+    /// [`Self::select`], reusing the previous step's structure and solver when its key is unchanged.
     pub(crate) fn select_cached(
         cache: &mut ActiveCache,
         mesh: &Mesh,
@@ -106,14 +111,9 @@ impl ActiveDomain {
                 cache.last = Some(Cached::None(last));
                 return None;
             }
-            Some(Cached::Ready(mut structure)) if structure.key == key => {
-                let solver = variable_pattern_solver(backend)?;
-                structure.delta.fill(0.0);
-                return Some(Self {
-                    structure: *structure,
-                    solver,
-                    analyzed: false,
-                });
+            Some(Cached::Ready(mut domain)) if domain.structure.key == key => {
+                domain.structure.delta.fill(0.0);
+                return Some(*domain);
             }
             _ => {}
         }
@@ -183,20 +183,6 @@ impl ActiveDomain {
         }
         let cells: Vec<_> = (0..n).filter(|&cell| levels[cell] != u8::MAX).collect();
         let count = cells.len();
-        // Native marks ghost cells too: each one reached from a cell that still expands.
-        let mut ghosts: Vec<usize> = cells
-            .iter()
-            .filter(|&&cell| levels[cell] < WET_HOPS)
-            .flat_map(|&cell| {
-                mesh.cell_faces(cell).iter().filter_map(move |entry| {
-                    let [a, b] = mesh.faces[entry.face].cells;
-                    let other = if a == cell { b } else { a };
-                    (other >= n).then_some(other)
-                })
-            })
-            .collect();
-        ghosts.sort_unstable();
-        ghosts.dedup();
         // The native grid also carries the ghosts of fringe cells. They count toward the
         // size limit, and a later local grid may seed them.
         let mut grid_cells = cells.clone();
@@ -217,8 +203,10 @@ impl ActiveDomain {
             return Err(key);
         };
         let mut positions = vec![usize::MAX; n];
+        let mut cell_active = vec![0u64; n.div_ceil(64)];
         for (position, &cell) in cells.iter().enumerate() {
             positions[cell] = position;
+            cell_active[cell / 64] |= 1u64 << (cell % 64);
         }
         let mut pattern = CsrPattern {
             n: count,
@@ -253,6 +241,7 @@ impl ActiveDomain {
             structure: Structure {
                 key,
                 cells,
+                cell_active,
                 grid_cells,
                 entries,
                 excluded_couplings,
@@ -293,7 +282,7 @@ impl ActiveDomain {
             || rhs
                 .iter()
                 .enumerate()
-                .any(|(cell, &value)| value != 0.0 && this.cells.binary_search(&cell).is_err())
+                .any(|(cell, &value)| value != 0.0 && !this.contains_cell(cell))
         {
             return Ok(false);
         }
