@@ -335,14 +335,71 @@ impl HtabSoa {
         surface_area: f64,
         elevation: f64,
     ) -> (f64, f64) {
+        let mut hint = self.cell_seg_hints[cell];
+        let out = self.cell_storage_with_hint(cell, surface_area, elevation, &mut hint);
+        self.cell_seg_hints[cell] = hint;
+        out
+    }
+
+    /// Thread-safe hint-accelerated cell storage lookup using a caller-owned `u8` segment hint.
+    /// Bitwise identical to [`crate::htab::cell_storage`].
+    #[inline]
+    pub fn cell_storage_with_hint(
+        &self,
+        cell: usize,
+        surface_area: f64,
+        elevation: f64,
+        hint: &mut u8,
+    ) -> (f64, f64) {
         let range = self.cell_range(cell);
         let elevs = &self.cell_elev[range.clone()];
         let vols = &self.cell_volume[range];
         if elevs.is_empty() || elevation.is_nan() {
             return (0.0, 0.0);
         }
-        let upper = elev_lookup_hinted(elevs, elevation, &mut self.cell_seg_hints[cell]).max(1);
+        let upper = elev_lookup_hinted(elevs, elevation, hint).max(1);
         eval_cell_storage(elevs, vols, surface_area, elevation, upper)
+    }
+
+    /// Exact piecewise-linear inverse $z = V_i^{-1}(V)$ using a caller-owned `u8` segment hint.
+    ///
+    /// Satisfies `cell_storage_with_hint(cell, sa, invert_cell_volume_with_hint(cell, sa, v, &mut h), &mut _).0 == v`
+    /// to FP64 machine precision for all non-negative volumes `v >= 0.0`.
+    #[inline]
+    pub fn invert_cell_volume_with_hint(
+        &self,
+        cell: usize,
+        surface_area: f64,
+        volume: f64,
+        hint: &mut u8,
+    ) -> f64 {
+        let range = self.cell_range(cell);
+        let elevs = &self.cell_elev[range.clone()];
+        let vols = &self.cell_volume[range];
+        if elevs.is_empty() {
+            return 0.0;
+        }
+        if !volume.is_finite() || volume <= 0.0 {
+            *hint = 0;
+            return f64::from(elevs[0]);
+        }
+        let upper = elev_lookup_hinted(vols, volume, hint).max(1);
+        let low_v = f64::from(vols[upper - 1]);
+        let low_z = f64::from(elevs[upper - 1]);
+        if upper < vols.len() {
+            let high_v = f64::from(vols[upper]);
+            let high_z = f64::from(elevs[upper]);
+            let dv = high_v - low_v;
+            if dv > 0.0 {
+                low_z + (volume - low_v) * ((high_z - low_z) / dv)
+            } else {
+                low_z
+            }
+        } else if surface_area > 0.0 {
+            low_z + (volume - low_v) / surface_area
+        } else {
+            low_z
+        }
     }
 
     /// Evaluate face hydraulics and hydraulic radius (bitwise identical to [`crate::htab::face_section`]).
@@ -372,12 +429,29 @@ impl HtabSoa {
         elevation: f64,
         manning_scale: f64,
     ) -> (FaceHydraulics, f64) {
+        let mut hint = self.face_seg_hints[face];
+        let out = self.face_section_with_hint(face, length, elevation, manning_scale, &mut hint);
+        self.face_seg_hints[face] = hint;
+        out
+    }
+
+    /// Thread-safe hint-accelerated face section lookup using a caller-owned `u8` segment hint.
+    /// Bitwise identical to [`crate::htab::face_section`].
+    #[inline]
+    pub fn face_section_with_hint(
+        &self,
+        face: usize,
+        length: f64,
+        elevation: f64,
+        manning_scale: f64,
+        hint: &mut u8,
+    ) -> (FaceHydraulics, f64) {
         let range = self.face_range(face);
         let elevs = &self.face_elev[range.clone()];
         if elevs.is_empty() || elevation.is_nan() {
             return (FaceHydraulics::default(), 0.0);
         }
-        let upper = elev_lookup_hinted(elevs, elevation, &mut self.face_seg_hints[face]);
+        let upper = elev_lookup_hinted(elevs, elevation, hint);
         self.eval_face_section(range, length, elevation, manning_scale, upper)
     }
 
@@ -726,6 +800,44 @@ mod tests {
                     assert_eq!(h.manning_n.to_bits(), eh.manning_n.to_bits());
                     assert_eq!(r.to_bits(), er.to_bits());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn invert_cell_volume_round_trips_to_machine_precision() {
+        let area = sample_flow_area();
+        let soa = FlowAreaSoa::from_flow_area(&area).unwrap();
+        for c in 0..soa.mesh.physical_cell_count {
+            let sa = f64::from(soa.mesh.cell_surface_area[c]);
+            let min_z = f64::from(soa.mesh.cell_min_elev[c]);
+            let mut inv_hint = 0u8;
+            let mut fwd_hint = 0u8;
+
+            assert_eq!(
+                soa.tables
+                    .invert_cell_volume_with_hint(c, sa, -10.0, &mut inv_hint),
+                min_z
+            );
+            assert_eq!(
+                soa.tables
+                    .invert_cell_volume_with_hint(c, sa, 0.0, &mut inv_hint),
+                min_z
+            );
+
+            for &v in &[0.001, 5.0, 20.0, 75.5, 140.0, 300.0, 440.0, 450.0, 1234.5] {
+                let z = soa
+                    .tables
+                    .invert_cell_volume_with_hint(c, sa, v, &mut inv_hint);
+                let (v_back, slope) = soa
+                    .tables
+                    .cell_storage_with_hint(c, sa, z, &mut fwd_hint);
+                let scale = v.abs().max(z.abs() * slope).max(1.0);
+                let rel_err = (v_back - v).abs() / scale;
+                assert!(
+                    rel_err < 1e-14,
+                    "cell {c} v={v} -> z={z} -> v_back={v_back} (rel_err={rel_err:.3e})"
+                );
             }
         }
     }

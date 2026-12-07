@@ -10,6 +10,10 @@ pub struct Tables<const COLS: usize> {
 }
 
 impl<const COLS: usize> Tables<COLS> {
+    pub fn new(ranges: Vec<Range<usize>>, values: Vec<[f32; COLS]>) -> Self {
+        Self { ranges, values }
+    }
+
     pub fn curve(&self, index: usize) -> &[[f32; COLS]] {
         &self.values[self.ranges[index].clone()]
     }
@@ -23,6 +27,17 @@ pub struct HydraulicTables {
     pub face_area: Tables<4>,
     /// Last `face_section` result per face at the model's own length and Manning scale.
     pub(crate) face_memo: FaceMemo,
+}
+
+impl HydraulicTables {
+    pub fn new(cell_volume: Tables<2>, face_area: Tables<4>) -> Self {
+        let face_count = face_area.ranges.len();
+        Self {
+            cell_volume,
+            face_area,
+            face_memo: FaceMemo::new(face_count),
+        }
+    }
 }
 
 /// One memo slot per face, keyed by the elevation's bits. `face_section` is a pure function of

@@ -10,6 +10,7 @@ mod dw_partial;
 pub mod forcing;
 pub mod geometry;
 pub mod htab;
+pub mod imex;
 pub mod infiltration;
 pub mod mesh;
 pub mod mesh_connection;

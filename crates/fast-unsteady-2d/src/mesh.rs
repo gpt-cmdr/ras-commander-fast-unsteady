@@ -24,6 +24,22 @@ pub struct Cell {
     pub(crate) faces: Range<usize>,
 }
 
+impl Cell {
+    pub fn new(
+        center: [f64; 2],
+        minimum_elevation: f32,
+        surface_area: f32,
+        faces: Range<usize>,
+    ) -> Self {
+        Self {
+            center,
+            minimum_elevation,
+            surface_area,
+            faces,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Face {
     /// Native negative and positive sides, including ghost cells.
@@ -58,6 +74,17 @@ pub struct OrientedFace {
 }
 
 impl Mesh {
+    /// Build a mesh and its precomputed oriented edge vectors and solver normals.
+    pub fn new(
+        cells: Vec<Cell>,
+        faces: Vec<Face>,
+        face_points: Vec<[f64; 2]>,
+        physical_cell_count: usize,
+        cell_faces: Vec<OrientedFace>,
+    ) -> Self {
+        Self::with_edge_vectors(cells, faces, face_points, physical_cell_count, cell_faces)
+    }
+
     /// Build a mesh and its precomputed oriented edge vectors and solver normals.
     pub(crate) fn with_edge_vectors(
         cells: Vec<Cell>,
