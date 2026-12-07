@@ -145,9 +145,18 @@ fn deny_unqualified(features: &mut Vec<Feature>, allowed: &[&str], path: &str) {
 
 /// The capability report the CLI acts on, and the route when the plan is supported.
 pub fn assess(b: &Bundle) -> Result<(CapabilityReport, Option<Route>), String> {
+    assess_for_solver(b, None)
+}
+
+/// Like [`assess`], accounting for an explicitly requested `--solver` (for example, `amg` is
+/// always compiled in for 2D SPD plans even when neither `faer` nor `mkl-link` is enabled).
+pub fn assess_for_solver(
+    b: &Bundle,
+    requested_solver: Option<&str>,
+) -> Result<(CapabilityReport, Option<Route>), String> {
     let mut report = fast_unsteady_bundle::capability::assess(b)?;
     let route = if has_2d(b)? {
-        two_d(b, &mut report.features)?
+        two_d(b, &mut report.features, requested_solver)?
     } else if is_fv(b) {
         Some(fv(b, &mut report.features)?)
     } else {
@@ -208,7 +217,11 @@ fn fv(b: &Bundle, features: &mut Vec<Feature>) -> Result<Route, String> {
     Ok(route)
 }
 
-fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, String> {
+fn two_d(
+    b: &Bundle,
+    features: &mut Vec<Feature>,
+    requested_solver: Option<&str>,
+) -> Result<Option<Route>, String> {
     let two_d_only = b
         .summary
         .plan_parameters
@@ -230,10 +243,14 @@ fn two_d(b: &Bundle, features: &mut Vec<Feature>) -> Result<Option<Route>, Strin
         .into_iter()
         .map(|r| refuse(r.key, r.detail, r.planned))
         .collect();
-    if route::Backend::default_available().is_none() {
+    let solver_available = match requested_solver {
+        Some(name) => route::Backend::parse(name).is_some_and(route::Backend::available),
+        None => route::Backend::default_available().is_some(),
+    };
+    if !solver_available {
         pre.push(refuse(
             "route.backend_unavailable",
-            "this build has no 2D linear-solver backend (build with faer or mkl-link)",
+            "this build has no 2D linear-solver backend (build with faer or mkl-link, or pass --solver amg)",
             "build",
         ));
     }
@@ -342,6 +359,7 @@ mod tests {
         );
         assert_eq!(route::Backend::parse("mkl"), Some(route::Backend::Mkl));
         assert_eq!(route::Backend::parse("faer"), Some(route::Backend::Faer));
+        assert_eq!(route::Backend::parse("amg"), Some(route::Backend::Amg));
         assert_eq!(route::Backend::parse("skyline"), None);
     }
 

@@ -679,10 +679,330 @@ pub fn faer_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::default())
 }
 
+/// Pure-Rust $O(N)$ double-pairwise aggregation AMG-FCG backend (`--solver amg`).
+pub fn amg_solver() -> Box<dyn LinearSolver> {
+    Box::new(fast_unsteady_linalg::amg::AmgSpdSolver::default())
+}
+
 /// The native-style one-core MKL backend with a fixed symbolic pattern.
 #[cfg(feature = "mkl")]
 pub fn mkl_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::pardiso::PardisoSolver::native_spd(
         false,
     ))
+}
+
+#[cfg(all(test, feature = "faer"))]
+mod tests {
+    use super::*;
+    use crate::htab::{FaceMemo, HydraulicTables, Tables};
+    use crate::mesh::{Cell, Face, Mesh, OrientedFace};
+
+    /// Build a synthetic `nx x ny` rectangular 2D flow area with sloping terrain, an incised
+    /// central channel, nonlinear subgrid cell-volume curves (narrow bottom + wide overbank),
+    /// and ghost cells on the west (inflow) and east (outflow) boundaries.
+    fn synthetic_flow_area(nx: usize, ny: usize, dx: f64) -> (FlowArea, Vec<usize>, Vec<usize>) {
+        let phys = nx * ny;
+        // Ghost cells: `ny` on the west boundary (indices phys..phys+ny), `ny` on east.
+        let total_cells = phys + 2 * ny;
+        let area_cell = (dx * dx) as f32;
+
+        // Corner face-points on an `(nx + 1) x (ny + 1)` lattice.
+        let mut face_points = Vec::with_capacity((nx + 1) * (ny + 1));
+        for y in 0..=ny {
+            for x in 0..=nx {
+                face_points.push([x as f64 * dx, y as f64 * dx]);
+            }
+        }
+        let pt = |x: usize, y: usize| y * (nx + 1) + x;
+
+        let mut min_elev = vec![0.0f32; total_cells];
+        for y in 0..ny {
+            let cy = (y as f64 + 0.5) / ny as f64;
+            for x in 0..nx {
+                let cx = (x as f64 + 0.5) / nx as f64;
+                // Gentle slope from west (104 ft) to east (100 ft) + incised central channel.
+                let slope = 104.0 - 4.0 * cx;
+                let bank = if (cy - 0.5).abs() < 0.15 { 0.0 } else { 3.0 };
+                min_elev[y * nx + x] = (slope + bank) as f32;
+            }
+        }
+        for y in 0..ny {
+            min_elev[phys + y] = min_elev[y * nx];
+            min_elev[phys + ny + y] = min_elev[y * nx + (nx - 1)];
+        }
+
+        let mut faces = Vec::new();
+        let mut cell_face_lists: Vec<Vec<OrientedFace>> = vec![Vec::new(); total_cells];
+        let mut push_face = |c0: usize, c1: usize, p0: usize, p1: usize, normal: [f32; 2]| {
+            let idx = faces.len();
+            let z = min_elev[c0].max(min_elev[c1]);
+            faces.push(Face {
+                cells: [c0, c1],
+                points: [p0, p1],
+                unit_normal: normal,
+                length: dx as f32,
+                minimum_elevation: z,
+            });
+            cell_face_lists[c0].push(OrientedFace {
+                face: idx,
+                orientation: 1,
+            });
+            cell_face_lists[c1].push(OrientedFace {
+                face: idx,
+                orientation: -1,
+            });
+            idx
+        };
+
+        // Interior x-faces and y-faces.
+        for y in 0..ny {
+            for x in 0..(nx - 1) {
+                let a = y * nx + x;
+                let b = a + 1;
+                push_face(a, b, pt(x + 1, y), pt(x + 1, y + 1), [1.0, 0.0]);
+            }
+        }
+        for y in 0..(ny - 1) {
+            for x in 0..nx {
+                let a = y * nx + x;
+                let b = a + nx;
+                push_face(a, b, pt(x, y + 1), pt(x + 1, y + 1), [0.0, 1.0]);
+            }
+        }
+        // West and east external boundary faces.
+        let mut west_faces = Vec::with_capacity(ny);
+        let mut east_faces = Vec::with_capacity(ny);
+        for y in 0..ny {
+            let cell_w = y * nx;
+            let ghost_w = phys + y;
+            west_faces.push(push_face(
+                cell_w,
+                ghost_w,
+                pt(0, y),
+                pt(0, y + 1),
+                [-1.0, 0.0],
+            ));
+            let cell_e = y * nx + (nx - 1);
+            let ghost_e = phys + ny + y;
+            east_faces.push(push_face(
+                cell_e,
+                ghost_e,
+                pt(nx, y),
+                pt(nx, y + 1),
+                [1.0, 0.0],
+            ));
+        }
+
+        let mut flat_cell_faces = Vec::new();
+        let mut cells = Vec::with_capacity(total_cells);
+        for (i, list) in cell_face_lists.into_iter().enumerate() {
+            let start = flat_cell_faces.len();
+            flat_cell_faces.extend(list);
+            let end = flat_cell_faces.len();
+            let center = if i < phys {
+                let x = i % nx;
+                let y = i / nx;
+                [(x as f64 + 0.5) * dx, (y as f64 + 0.5) * dx]
+            } else if i < phys + ny {
+                let y = i - phys;
+                [-0.5 * dx, (y as f64 + 0.5) * dx]
+            } else {
+                let y = i - (phys + ny);
+                [(nx as f64 + 0.5) * dx, (y as f64 + 0.5) * dx]
+            };
+            cells.push(Cell {
+                center,
+                minimum_elevation: min_elev[i],
+                surface_area: area_cell,
+                faces: start..end,
+            });
+        }
+
+        // Nonlinear piecewise-linear subgrid cell-volume curves (4 breakpoints: narrow trough -> full cell).
+        let mut vol_ranges = Vec::with_capacity(total_cells);
+        let mut vol_values = Vec::with_capacity(phys * 4);
+        for (i, &z0) in min_elev.iter().enumerate() {
+            let start = vol_values.len();
+            if i < phys {
+                let a = area_cell;
+                vol_values.push([z0, 0.0]);
+                vol_values.push([z0 + 0.5, 0.15 * a * 0.5]);
+                vol_values.push([z0 + 2.0, 0.15 * a * 0.5 + 0.55 * a * 1.5]);
+                vol_values.push([z0 + 10.0, 0.15 * a * 0.5 + 0.55 * a * 1.5 + a * 8.0]);
+            }
+            vol_ranges.push(start..vol_values.len());
+        }
+
+        let face_count = faces.len();
+        let mesh = Mesh::with_edge_vectors(cells, faces, face_points, phys, flat_cell_faces);
+        let tables = HydraulicTables {
+            cell_volume: Tables {
+                ranges: vol_ranges,
+                values: vol_values,
+            },
+            face_area: Tables {
+                ranges: vec![0..0; face_count],
+                values: Vec::new(),
+            },
+            face_memo: FaceMemo::new(face_count),
+        };
+        (
+            FlowArea {
+                name: "Synthetic2D".into(),
+                mesh,
+                tables,
+            },
+            west_faces,
+            east_faces,
+        )
+    }
+
+    #[test]
+    fn dw_amg_matches_faer_across_wetting_drying_and_partial_grids() {
+        // 30x30 = 900 physical cells (> 256 coarsest cutoff => exercises multi-level AMG-FCG),
+        // wetting front across initially dry upland + incised channel + stage/flux BCs +
+        // ActiveDomain + PartialGrid (< 30% active subgrid).
+        let (nx, ny) = (30, 30);
+        let dx = 50.0;
+        let (area, west_faces, east_faces) = synthetic_flow_area(nx, ny, dx);
+        let n = area.mesh.physical_cell_count;
+        let face_count = area.mesh.faces.len();
+
+        let mut dw_faer = DiffusionWave::new(&area, faer_solver()).unwrap();
+        let mut dw_amg = DiffusionWave::new(&area, amg_solver()).unwrap();
+        // Register west channel inlet boundary cells so the 5-hop ActiveDomain stays < 30%.
+        let boundary_cells: Vec<usize> = (13..17).map(|y| y * nx).collect();
+        dw_faer.set_active_boundary_cells(boundary_cells.clone());
+        dw_amg.set_active_boundary_cells(boundary_cells);
+
+        // Start completely dry except a shallow pond at the west channel inlet.
+        let mut stage_faer: Vec<f64> = (0..n)
+            .map(|i| f64::from(area.mesh.cells[i].minimum_elevation))
+            .collect();
+        for y in 13..17 {
+            let c = y * nx;
+            stage_faer[c] += 2.5;
+        }
+        let mut stage_amg = stage_faer.clone();
+
+        let controls = StepControls {
+            seconds: 15.0,
+            theta: 1.0,
+            stage_tolerance: 0.005,
+            volume_tolerance: 0.005,
+            max_iterations: 20,
+        };
+        let mut max_wse_diff = 0.0f64;
+        let mut saw_partial = false;
+        let mut saw_full = false;
+
+        for step_idx in 0..12 {
+            let build_terms = |stage: &[f64]| {
+                let mut terms = vec![FaceTerm::Closed; face_count];
+                let mut weights = vec![0.0; face_count];
+                let mut outer_stage_weights = vec![0.0; face_count];
+                let mut pressure = vec![
+                    FacePressure {
+                        factor: 0.0,
+                        inverse_distance: 1.0 / dx,
+                    };
+                    face_count
+                ];
+                for (fi, face) in area.mesh.faces.iter().enumerate() {
+                    let [a, b] = face.cells;
+                    if a < n && b < n {
+                        let depth_a = (stage[a] - f64::from(face.minimum_elevation)).max(0.0);
+                        let depth_b = (stage[b] - f64::from(face.minimum_elevation)).max(0.0);
+                        let h = 0.5 * (depth_a + depth_b);
+                        if h > 1e-4 {
+                            let k = 80.0 * h.powf(5.0 / 3.0) + 1e-3;
+                            terms[fi] = FaceTerm::Interior { conductance: k };
+                            weights[fi] = controls.theta * controls.seconds * k;
+                            pressure[fi].factor = k * dx;
+                        }
+                    }
+                }
+                let inflow_q = 400.0 + 150.0 * (step_idx as f64);
+                for &fi in &west_faces[13..17] {
+                    terms[fi] = FaceTerm::Flux {
+                        discharge: -inflow_q,
+                    };
+                }
+                for &fi in &east_faces[13..17] {
+                    let cell = area.mesh.faces[fi].cells[0];
+                    let elev = f64::from(area.mesh.cells[cell].minimum_elevation) + 0.5;
+                    let k = 250.0;
+                    terms[fi] = FaceTerm::Stage {
+                        conductance: k,
+                        elevation: elev,
+                    };
+                    weights[fi] = controls.theta * controls.seconds * k;
+                    outer_stage_weights[fi] = weights[fi];
+                }
+                (terms, weights, outer_stage_weights, pressure)
+            };
+
+            let mut sources = vec![0.0; n];
+            // Later steps add a remote rainfall patch to force full-mesh multi-level AMG solves
+            // as well as partial-grid outer corrections!
+            if step_idx >= 5 {
+                for y in 2..6 {
+                    for x in 22..26 {
+                        sources[y * nx + x] = 80.0;
+                    }
+                }
+            }
+
+            let (terms_f, w_f, ow_f, p_f) = build_terms(&stage_faer);
+            let prep_f = PreparedFaces {
+                weights: &w_f,
+                outer_stage_weights: &ow_f,
+                pressure: &p_f,
+            };
+            let res_f = dw_faer
+                .step_weighted(&stage_faer, &terms_f, &sources, controls, Some(prep_f))
+                .unwrap();
+
+            let (terms_a, w_a, ow_a, p_a) = build_terms(&stage_amg);
+            let prep_a = PreparedFaces {
+                weights: &w_a,
+                outer_stage_weights: &ow_a,
+                pressure: &p_a,
+            };
+            let res_a = dw_amg
+                .step_weighted(&stage_amg, &terms_a, &sources, controls, Some(prep_a))
+                .unwrap();
+
+            if dw_amg.diagnostics().percent_active < 99.9 {
+                saw_partial = true;
+            } else {
+                saw_full = true;
+            }
+            for (&zf, &za) in res_f.stage.iter().zip(&res_a.stage) {
+                max_wse_diff = max_wse_diff.max((zf - za).abs());
+            }
+            stage_faer = res_f.stage;
+            stage_amg = res_a.stage;
+        }
+
+        let wet_cells = stage_amg
+            .iter()
+            .enumerate()
+            .filter(|&(i, &z)| z > f64::from(area.mesh.cells[i].minimum_elevation) + 1e-4)
+            .count();
+        assert!(
+            wet_cells > 30,
+            "expected wetting front expansion, got {wet_cells} wet cells"
+        );
+        assert!(saw_partial, "expected partial/active subgrid solve to be exercised");
+        assert!(saw_full, "expected full-mesh multi-level AMG solve to be exercised");
+        eprintln!(
+            "2D DW AMG vs faer (30x30, 12 steps, {wet_cells} wet cells): max |WSE_amg - WSE_faer| = {max_wse_diff:.3e} ft"
+        );
+        assert!(
+            max_wse_diff < 1e-5,
+            "2D DW WSE parity diff {max_wse_diff:.3e} ft >= 1e-5 ft (L2 gate 0.01 ft)"
+        );
+    }
 }

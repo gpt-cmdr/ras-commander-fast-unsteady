@@ -14,9 +14,11 @@
 //! | `pardiso::PardisoSolver` | `mkl` | Typed MKL PARDISO bindings. Returns [`SolverError::Unavailable`] unless `mkl-link` is enabled. The intended parity backend. |
 //! | `faer_backend::FaerSolver` | `faer` | Pure-Rust sparse LU, candidate default after the reference-matrix replay benchmark. |
 //! | `faer_spd::FaerSpdSolver` | `faer` | Pure-Rust sparse Cholesky for upper-triangular SPD systems. Default for Q1D; also used by the 2D engines. |
+//! | [`amg::AmgSpdSolver`] | always | Pure-Rust $O(N)$ double-pairwise aggregation AMG-FCG (Notay 2010, full FP64) for upper-triangular SPD systems (`--solver amg`). |
 //!
 //! The interchange format is zero-based CSR ([`CsrPattern`], [`CsrMatrix`]).
 
+pub mod amg;
 pub mod hec_skyline;
 pub mod nd;
 pub mod skyline;
