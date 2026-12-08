@@ -1870,6 +1870,19 @@ impl LinearSolver for AmgSpdSolver {
             ));
         }
 
+        if !opts.tol.is_finite() || opts.tol <= 0.0 {
+            self.factored = false;
+            return Err(SolverError::Backend(
+                "AMG tol must be finite and greater than zero".into(),
+            ));
+        }
+        if opts.max_iters == 0 {
+            self.factored = false;
+            return Err(SolverError::Backend(
+                "AMG max_iters must be greater than zero".into(),
+            ));
+        }
+
         // Fast skip when all values are bitwise identical to the previous factorization.
         let reuse = spd_reuse::options();
         if self.factored && spd_reuse::bitwise_equal(&self.last_values, &matrix.values) {
@@ -2206,6 +2219,37 @@ mod tests {
         assert_eq!(ordinary.full_builds(), 1);
         assert_eq!(ordinary.diag_refreshes(), 1);
         assert_eq!(x.map(f64::to_bits), expected.map(f64::to_bits));
+    }
+
+    #[test]
+    fn invalid_convergence_options_fail_before_factor_or_solve() {
+        let a = disconnected_two_row_blocks(1, 5.0);
+        for coarsest_size in [1, 256] {
+            for (tol, max_iters, field) in [
+                (f64::NAN, 100, "tol"),
+                (f64::INFINITY, 100, "tol"),
+                (0.0, 100, "tol"),
+                (-1e-10, 100, "tol"),
+                (1e-10, 0, "max_iters"),
+            ] {
+                let mut solver = AmgSpdSolver::with_options(AmgOptions {
+                    tol,
+                    max_iters,
+                    coarsest_size,
+                    ..AmgOptions::default()
+                });
+                solver.analyze(&a.pattern).unwrap();
+                let mut x = [7.0, 9.0];
+                let error = solver
+                    .factor_solve(&a, &[1.0, 0.0], &mut x)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(field), "{error}");
+                assert_eq!(x, [7.0, 9.0]);
+                assert!(!solver.factored);
+                assert_eq!(solver.full_builds(), 0);
+            }
+        }
     }
 
     #[test]
