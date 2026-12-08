@@ -1550,7 +1550,7 @@ impl Hierarchy {
             *residual = b_row - ax_row;
             sum += *residual * *residual;
         }
-        sum.sqrt()
+        norm_from_sum_of_squares(sum, &self.fcg.r)
     }
 
     /// Solve `A x = rhs` via outer Flexible CG (`FCG(m_max)`) preconditioned by the K-cycle.
@@ -1606,14 +1606,14 @@ impl Hierarchy {
                 self.fcg.r[p] = v;
                 sum += v * v;
             }
-            sum.sqrt()
+            norm_from_sum_of_squares(sum, &self.fcg.r)
         } else {
             let mut sum = 0.0;
             for (r_slot, &v) in self.fcg.r.iter_mut().zip(rhs.iter()).take(n) {
                 *r_slot = v;
                 sum += v * v;
             }
-            sum.sqrt()
+            norm_from_sum_of_squares(sum, &self.fcg.r)
         };
 
         if !b_norm.is_finite() {
@@ -1621,6 +1621,7 @@ impl Hierarchy {
                 "AMG right-hand side contains a non-finite value".into(),
             ));
         }
+        // The scaled fallback preserves every representable nonzero RHS norm.
         if b_norm == 0.0 {
             x_out.fill(0.0);
             return Ok((0, 0.0));
@@ -1676,7 +1677,7 @@ impl Hierarchy {
                 self.fcg.r[i] = ri;
                 r_norm_sq += ri * ri;
             }
-            let r_norm = r_norm_sq.sqrt();
+            let r_norm = norm_from_sum_of_squares(r_norm_sq, &self.fcg.r);
             if !r_norm.is_finite() {
                 breakdown = true;
                 break;
@@ -1728,6 +1729,27 @@ impl Hierarchy {
         }
         Ok((iters, rel_res))
     }
+}
+
+/// Keep the original accumulation in its normal range. Recompute only
+/// when squaring may have lost a nonzero residual or overflowed.
+#[inline]
+fn norm_from_sum_of_squares(sum: f64, values: &[f64]) -> f64 {
+    if sum.is_normal() || sum.is_nan() {
+        return sum.sqrt();
+    }
+    let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    let scaled_sum: f64 = values
+        .iter()
+        .map(|value| {
+            let scaled = value / scale;
+            scaled * scaled
+        })
+        .sum();
+    scale * scaled_sum.sqrt()
 }
 
 #[inline]
@@ -2250,6 +2272,52 @@ mod tests {
                 assert_eq!(solver.full_builds(), 0);
             }
         }
+    }
+
+    #[test]
+    fn round3_fcg_extreme_norms_verify_before_returning_a_correction() {
+        let a = disconnected_two_row_blocks(1, 5.0);
+        let options = AmgOptions {
+            coarsest_size: 1,
+            ..AmgOptions::default()
+        };
+        let mut solver = AmgSpdSolver::with_options(options);
+        solver.analyze(&a.pattern).unwrap();
+        solver.factor(&a).unwrap();
+        assert!(solver.num_levels() > 1);
+
+        for magnitude in [1e-170, 1e-150, 1e200] {
+            let rhs = [magnitude, 0.0];
+            let hierarchy = solver.hierarchy.as_mut().unwrap();
+            hierarchy.fcg.x_perm.fill(0.0);
+            assert_eq!(hierarchy.true_residual_norm(&rhs), magnitude);
+
+            let mut x = [7.0, 9.0];
+            match solver.solve(&rhs, &mut x) {
+                Ok(()) => {
+                    let ax = sym_upper_mul(&a, &x);
+                    let measured = (rhs[0] - ax[0]).hypot(rhs[1] - ax[1]) / magnitude;
+                    assert!(solver.last_iterations() > 0);
+                    assert!(measured <= options.tol);
+                    assert!((solver.last_relative_residual() - measured).abs() <= measured * 1e-15);
+                }
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("true relative residual"),
+                        "{error}"
+                    );
+                    assert_eq!(x, [7.0, 9.0]);
+                }
+            }
+        }
+
+        // A tiny nonzero residual after using a normal-range RHS must not
+        // become zero just because squaring the difference underflows.
+        let hierarchy = solver.hierarchy.as_mut().unwrap();
+        hierarchy.fcg.x_perm.copy_from_slice(&[1e-150, 0.0]);
+        let ax = sym_upper_mul(&a, &[1e-150, 0.0]);
+        let rhs = [ax[0].next_up(), ax[1]];
+        assert_eq!(hierarchy.true_residual_norm(&rhs), rhs[0] - ax[0]);
     }
 
     #[test]
