@@ -653,7 +653,7 @@ impl SyncMutPtr {
 unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}
 
-/// Insertion sort for small CSR row slices (typical degree 4ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ12).
+/// Insertion sort for small CSR row slices (typical degree 4ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“12).
 #[inline]
 fn sort_row_slice(cols: &mut [u32], vals: &mut [f64]) {
     let len = cols.len();
@@ -1335,7 +1335,7 @@ impl Hierarchy {
         Ok(())
     }
 
-    /// Recursive NotayÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œVassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
+    /// Recursive NotayÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
     /// `levels[lvl].b`.
     fn kcycle(&mut self, lvl: usize) {
         let last = self.levels.len() - 1;
@@ -1393,7 +1393,7 @@ impl Hierarchy {
         }
 
         // 4. Coarse-grid correction: direct solve at coarsest level, V-cycle if coarsening ratio
-        //    is low, or 2-step NotayÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œVassilevski K-cycle otherwise.
+        //    is low, or 2-step NotayÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“Vassilevski K-cycle otherwise.
         if lvl + 1 == last || !use_kcycle {
             self.kcycle(lvl + 1);
         } else {
@@ -1857,20 +1857,19 @@ impl LinearSolver for AmgSpdSolver {
                     self.diag_refreshes += 1;
                     return Ok(());
                 }
-                Err(e) => {
-                    self.factored = false;
-                    return Err(e);
-                }
+                Err(_) => spd_reuse::count("amg.diag_refresh_rebuild"),
             }
         }
 
-        // Full double-pairwise aggregation + Galerkin hierarchy build.
+        // A refresh can fail after mutating some levels. Discard all stale state
+        // before trying one full build and publish the new factor only on success.
         self.factored = false;
+        self.hierarchy = None;
+        self.last_values.clear();
         let _timer = spd_reuse::timer("amg.setup");
         spd_reuse::count("amg.full_setup");
         let h = Hierarchy::build(matrix, opts)?;
         self.hierarchy = Some(h);
-        self.last_values.clear();
         self.last_values.extend_from_slice(&matrix.values);
         self.factored = true;
         self.full_builds += 1;
@@ -2053,6 +2052,46 @@ mod tests {
         assert_eq!(dense.a[0], 3.0);
         assert!((x[0] - 1.0 / 3.0).abs() < f64::EPSILON);
         assert_eq!(solver.diag_refreshes(), 1);
+    }
+
+    #[test]
+    fn rejected_diagonal_refresh_rebuilds_a_valid_matrix() {
+        let mut a = disconnected_two_row_blocks(1, (1u64 << 56) as f64);
+        let mut solver = AmgSpdSolver::with_options(AmgOptions {
+            coarsest_size: 1,
+            ..AmgOptions::default()
+        });
+        solver.analyze(&a.pattern).unwrap();
+        solver.factor(&a).unwrap();
+        assert!(solver.num_levels() > 1);
+        a.values[0] = 2.0;
+        a.values[2] = 2.0;
+        let mut x = [0.0; 2];
+        solver.factor_solve(&a, &[1.0, 0.0], &mut x).unwrap();
+        assert_eq!(solver.full_builds(), 2);
+        assert_eq!(solver.diag_refreshes(), 0);
+        assert!((x[0] - 2.0 / 3.0).abs() < 1e-10);
+        assert!((x[1] - 1.0 / 3.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn failed_refresh_and_rebuild_leave_solver_unfactored() {
+        let mut a = disconnected_two_row_blocks(1, 2.0);
+        let mut solver = AmgSpdSolver::default();
+        solver.analyze(&a.pattern).unwrap();
+        solver.factor(&a).unwrap();
+        a.values[2] = 0.0;
+        assert!(matches!(
+            solver.factor(&a),
+            Err(SolverError::ZeroPivot { row: 1 })
+        ));
+        assert!(!solver.factored);
+        assert!(solver.hierarchy.is_none());
+        assert!(solver.last_values.is_empty());
+        assert!(matches!(
+            solver.solve(&[1.0, 0.0], &mut [0.0; 2]),
+            Err(SolverError::OutOfOrder(_))
+        ));
     }
 
     struct TestRng(u64);
