@@ -1,3 +1,7 @@
+% Verified bibliography for Paper 1 (paper-p06-gpu-semi-implicit).
+% All DOIs and publication metadata audited against Crossref/publisher records (2026-12-08).
+
+% ---------------------------------------------------------------- Subgrid & Casulli Hydraulics
 @article{casulli2000,
   author  = {Casulli, Vincenzo and Walters, Roy A.},
   title   = {An unstructured grid, three-dimensional model based on the shallow water equations},
@@ -49,7 +53,7 @@
   year    = {2010},
   volume  = {32},
   number  = {4},
-  pages   = {2255--2274},
+  pages   = {2255--2273},
   doi     = {10.1137/100786320}
 }
 
@@ -61,9 +65,10 @@
   volume  = {90},
   number  = {3},
   pages   = {140--155},
-  doi     = {10.1002/fld.4686}
+  doi     = {10.1002/fld.4715}
 }
 
+% ---------------------------------------------------------------- Direct Factorization & Ordering
 @article{george1973,
   author  = {George, Alan},
   title   = {Nested dissection of a regular finite element mesh},
@@ -75,6 +80,17 @@
   doi     = {10.1137/0710032}
 }
 
+@article{hoffman1973,
+  author  = {Hoffman, Alan J. and Martin, Michael S. and Rose, Donald J.},
+  title   = {Complexity bounds for regular finite difference and finite element grids},
+  journal = {SIAM Journal on Numerical Analysis},
+  year    = {1973},
+  volume  = {10},
+  number  = {2},
+  pages   = {364--369},
+  doi     = {10.1137/0710033}
+}
+
 @article{lipton1979,
   author  = {Lipton, Richard J. and Rose, Donald J. and Tarjan, Robert E.},
   title   = {Generalized nested dissection},
@@ -84,6 +100,15 @@
   number  = {2},
   pages   = {346--358},
   doi     = {10.1137/0716027}
+}
+
+% ---------------------------------------------------------------- M-Matrices, Inexact Newton, AMG & Mixed Precision
+@book{berman1994,
+  author    = {Berman, Abraham and Plemmons, Robert J.},
+  title     = {Nonnegative Matrices in the Mathematical Sciences},
+  publisher = {Society for Industrial and Applied Mathematics},
+  year      = {1994},
+  doi       = {10.1137/1.9781611971262}
 }
 
 @article{eisenstat1996,
@@ -119,6 +144,28 @@
   doi     = {10.1016/S0377-0427(00)00516-1}
 }
 
+@article{henson2002,
+  author  = {Henson, Van Emden and Yang, Ulrike Meier},
+  title   = {{BoomerAMG}: A parallel algebraic multigrid solver and preconditioner},
+  journal = {Applied Numerical Mathematics},
+  year    = {2002},
+  volume  = {41},
+  number  = {1},
+  pages   = {155--177},
+  doi     = {10.1016/S0168-9274(01)00115-5}
+}
+
+@article{falgout2005,
+  author  = {Falgout, Robert D. and Vassilevski, Panayot S. and Zikatanov, Ludmil T.},
+  title   = {On two-grid convergence estimates},
+  journal = {Numerical Linear Algebra with Applications},
+  year    = {2005},
+  volume  = {12},
+  number  = {5--6},
+  pages   = {471--494},
+  doi     = {10.1002/nla.437}
+}
+
 @article{notay2008,
   author  = {Notay, Yvan and Vassilevski, Panayot S.},
   title   = {Recursive {Krylov}-based multigrid cycles},
@@ -127,7 +174,7 @@
   volume  = {15},
   number  = {5},
   pages   = {473--487},
-  doi     = {10.1002/nla.563}
+  doi     = {10.1002/nla.542}
 }
 
 @article{goeddeke2008,
@@ -148,7 +195,7 @@
   year    = {2010},
   volume  = {37},
   pages   = {123--146},
-  doi     = {10.33755/ejna.2010.1.33}
+  url     = {https://etna.ricam.oeaw.ac.at/vol.37.2010/pp123-146.dir/pp123-146.pdf}
 }
 
 @article{napov2012,
@@ -156,7 +203,32 @@
   title   = {An algebraic multigrid method with guaranteed convergence rate},
   journal = {SIAM Journal on Scientific Computing},
   year    = {2012},
+  volume  = {34},
+  number  = {2},
+  pages   = {A1079--A1109},
   doi     = {10.1137/100818509}
+}
+
+@article{notay2012,
+  author  = {Notay, Yvan},
+  title   = {Aggregation-based algebraic multigrid for convection-diffusion equations},
+  journal = {SIAM Journal on Scientific Computing},
+  year    = {2012},
+  volume  = {34},
+  number  = {4},
+  pages   = {A2288--A2316},
+  doi     = {10.1137/110835347}
+}
+
+@article{naumov2015,
+  author  = {Naumov, Maxim and Arsaev, M. and Castonguay, P. and Cohen, J. and Demouth, J. and Eaton, J. and Layton, S. and Markovskiy, N. and Reguly, I. and Sakharnykh, N. and Sellappan, V. and Strzodka, R.},
+  title   = {{AmgX}: A library for {GPU} accelerated algebraic multigrid and preconditioned iterative methods},
+  journal = {SIAM Journal on Scientific Computing},
+  year    = {2015},
+  volume  = {37},
+  number  = {5},
+  pages   = {S602--S626},
+  doi     = {10.1137/140980260}
 }
 
 @article{carson2018,
@@ -170,14 +242,26 @@
   doi     = {10.1137/17M1140819}
 }
 
-@misc{lottes2022,
-  author        = {Lottes, James},
-  title         = {Optimal polynomial smoothers for multigrid {V}-cycles},
-  year          = {2022},
-  eprint        = {2202.08830},
-  archiveprefix = {arXiv},
-  primaryclass  = {math.NA},
-  note          = {4th-kind Chebyshev polynomial smoothers}
+@article{demidov2019,
+  author  = {Demidov, Denis},
+  title   = {{AMGCL}: An efficient, flexible, and extensible algebraic multigrid implementation},
+  journal = {Lobachevskii Journal of Mathematics},
+  year    = {2019},
+  volume  = {40},
+  number  = {5},
+  pages   = {535--546},
+  doi     = {10.1134/S1995080219050056}
+}
+
+@article{mccormick2021,
+  author  = {McCormick, Stephen F. and Benzaken, Joseph and Tamstorf, Rasmus},
+  title   = {Algebraic error analysis for mixed-precision multigrid solvers},
+  journal = {SIAM Journal on Scientific Computing},
+  year    = {2021},
+  volume  = {43},
+  number  = {5},
+  pages   = {S392--S419},
+  doi     = {10.1137/20M1348571}
 }
 
 @article{anzt2022,
@@ -191,6 +275,18 @@
   doi     = {10.1145/3480935}
 }
 
+@article{lottes2023,
+  author  = {Lottes, James},
+  title   = {Optimal polynomial smoothers for multigrid {V}-cycles},
+  journal = {Numerical Linear Algebra with Applications},
+  year    = {2023},
+  volume  = {30},
+  number  = {6},
+  pages   = {e2518},
+  doi     = {10.1002/nla.2518}
+}
+
+% ---------------------------------------------------------------- Hydrodynamic Engines & Schemes
 @article{hunter2005,
   author  = {Hunter, Neil M. and Horritt, Matthew S. and Bates, Paul D. and Wilson, Matthew D. and Werner, Micha G. F.},
   title   = {An adaptive time step solution for raster-based storage cell modelling of floodplain inundation},
@@ -257,7 +353,7 @@
 }
 
 @article{garciafeal2018,
-  author  = {Garc{\'i}a-Feal, Orlando and Gonz{\'a}lez-Cao, Jos{\'e} and G{\'o}mez-Gesteira, Moncho and Cea, Luis and Dom{\'i}nguez, Jos{\'e} M. and Formella, Arno},
+  author  = {Garc{\'i}a-Feal, Orlando and Gonz{\'a}lez-Cao, Jos{\'e} and G{\'o}mez-Gesteira, Moncho and Cea, Luis and Dom{\'i}nguez, Jos{\'e} Manuel and Formella, Arno},
   title   = {An accelerated tool for flood modelling based on {Iber}},
   journal = {Water},
   year    = {2018},
@@ -310,7 +406,7 @@
 }
 
 @incollection{vetsch2024,
-  author    = {Vetsch, David F. and Frei, Sandro and Halso, M. C. and Schierjott, J. C. and B{\"u}rgler, Matthias and Vanzo, Davide},
+  author    = {Vetsch, David F. and Frei, Seline and Halso, Matthew C. and Schierjott, Jana C. and B{\"u}rgler, Matthias and Vanzo, Davide},
   title     = {{BASEMENT} v4---A multipurpose modelling environment for simulation of flood hazards and river morphodynamics across scales},
   booktitle = {Advances in Hydroinformatics --- SimHydro 2023},
   volume    = {1},
@@ -326,23 +422,24 @@
   journal = {Geoscientific Model Development},
   year    = {2023},
   volume  = {16},
+  number  = {3},
   pages   = {977--1008},
   doi     = {10.5194/gmd-16-977-2023}
 }
 
 @article{sharifian2023,
-  author  = {Sharifian, Mohammad Kazem and Kesserwani, Georges and Chowdhury, Alovya A. and Neal, Jeffrey and Bates, Paul},
+  author  = {Sharifian, Mohammad Kazem and Kesserwani, Georges and Chowdhury, Alovya Ahmed and Neal, Jeffrey and Bates, Paul},
   title   = {{LISFLOOD-FP} 8.1: new {GPU}-accelerated solvers for faster fluvial/pluvial flood simulations},
   journal = {Geoscientific Model Development},
   year    = {2023},
   volume  = {16},
-  number  = {8},
+  number  = {9},
   pages   = {2391--2413},
   doi     = {10.5194/gmd-16-2391-2023}
 }
 
 @article{sanudo2025,
-  author  = {Sa{\~n}udo, Esteban and Garc{\'i}a-Feal, Orlando and Hagen, L. and Cea, Luis and Puertas, Jer{\'o}nimo and Montalvo, C. and Alvarado-Vicencio, R. and Hofmann, J.},
+  author  = {Sa{\~n}udo, E. and Garc{\'i}a-Feal, O. and Hagen, L. and Cea, L. and Puertas, J. and Montalvo, C. and Alvarado-Vicencio, R. and Hofmann, J.},
   title   = {{IberSWMM+}: A high-performance computing solver for 2{D}-1{D} pluvial flood modelling in urban environments},
   journal = {Journal of Hydrology},
   year    = {2025},
@@ -352,8 +449,8 @@
 }
 
 @article{sim2026,
-  author  = {Sim, S.-B. and Kim, H.-J.},
-  title   = {Numerical differences and computational performance across floating-point precision configurations in a {GPU}-accelerated 1{D}--2{D} urban flood model ({KICT-UF-HPC})},
+  author  = {Sim, Sang-Bo and Kim, Hyung-Jun},
+  title   = {Numerical differences and computational performance across floating-point precision configurations in a {GPU}-accelerated 1{D}--2{D} urban flood model},
   journal = {Water},
   year    = {2026},
   volume  = {18},
@@ -362,35 +459,96 @@
   doi     = {10.3390/w18202555}
 }
 
+% ---------------------------------------------------------------- Formal Verification & GPU Concurrency Prior Art
+@article{boldo2014trusting,
+  author  = {Boldo, Sylvie and Cl{\'e}ment, Fran{\c{c}}ois and Filli{\^a}tre, Jean-Christophe and Mayero, Micaela and Melquiond, Guillaume and Weis, Pierre},
+  title   = {Trusting computations: A mechanized proof from partial differential equations to actual program},
+  journal = {Computers \& Mathematics with Applications},
+  year    = {2014},
+  volume  = {68},
+  number  = {3},
+  pages   = {325--352},
+  doi     = {10.1016/j.camwa.2014.06.004}
+}
+
+@inproceedings{kellison2023laproof,
+  author    = {Kellison, Ariel E. and Appel, Andrew W. and Tekriwal, Mohit and Bindel, David},
+  title     = {{LAProof}: A library of formal proofs of accuracy and correctness for linear algebra programs},
+  booktitle = {2023 IEEE 30th Symposium on Computer Arithmetic (ARITH)},
+  pages     = {36--43},
+  year      = {2023},
+  doi       = {10.1109/ARITH58626.2023.00021}
+}
+
+@inproceedings{lustig2019ptx,
+  author    = {Lustig, Daniel and Sahasrabuddhe, Sameer and Giroux, Olivier},
+  title     = {A formal analysis of the {NVIDIA PTX} memory consistency model},
+  booktitle = {Proceedings of the Twenty-Fourth International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS)},
+  pages     = {257--270},
+  year      = {2019},
+  doi       = {10.1145/3297858.3304043}
+}
+
+@misc{deepmind2026formalpapers,
+  author       = {{Google DeepMind}},
+  title        = {\texttt{formal-papers} and \texttt{PaperLib} ({Lean} 4)},
+  year         = {2026},
+  howpublished = {\url{https://github.com/google-deepmind/formal-papers}},
+  note         = {Commit \texttt{e40841e}; accessed 2026-12-08}
+}
+
+@misc{qiang2026tensorlean,
+  author        = {Qiang, Wei and Yang, Ganxiang and Rong, Yi and Gu, Ronghui},
+  title         = {{TensorLean}: Formal verification of production {GPU} kernels},
+  year          = {2026},
+  eprint        = {2612.05654},
+  archiveprefix = {arXiv},
+  primaryclass  = {cs.PL}
+}
+
+% ---------------------------------------------------------------- Agency / Vendor Manuals & Software
 @manual{hecras702,
   author       = {{U.S. Army Corps of Engineers, Hydrologic Engineering Center}},
-  title        = {{HEC-RAS} River Analysis System, Version 7.0.2},
+  title        = {{HEC-RAS} River Analysis System, Version 7.0.2, Hydraulic Reference Manual and Release Notes},
   organization = {Hydrologic Engineering Center (HEC)},
   address      = {Davis, CA},
-  year         = {2025},
-  url          = {https://www.hec.usace.army.mil/software/hec-ras/}
+  year         = {2026},
+  url          = {https://www.hec.usace.army.mil/confluence/rasdocs/rasrn/latest},
+  note         = {Accessed 2026-12-08}
 }
 
 @manual{hecras2025,
   author       = {{U.S. Army Corps of Engineers, Hydrologic Engineering Center}},
-  title        = {{HEC-RAS} 2025 Technical Reference, {GPU} Solver Documentation, and Release Notes (Builds 0.1.0.1506--0.1.0.5048-dev)},
+  title        = {{HEC-RAS} 2025 Beta Documentation: {GPU} Solver and Release Notes (through build 0.1.0.5048-dev)},
   organization = {Hydrologic Engineering Center (HEC)},
   address      = {Davis, CA},
   year         = {2026},
-  url          = {https://www.hec.usace.army.mil/confluence/rasdocs/hecras/latest/}
+  url          = {https://www.hec.usace.army.mil/confluence/hecras/latest/gpu-solver},
+  note         = {Accessed 2026-12-08}
 }
 
 @manual{tuflowhpc,
   author       = {{BMT}},
-  title        = {{TUFLOW HPC} User Manual and Hardware Benchmarking Wiki},
+  title        = {{TUFLOW} Classic/{HPC} User Manual 2026.0, Section: Solvers},
   organization = {BMT},
-  year         = {2025},
-  url          = {https://docs.tuflow.com/}
+  year         = {2026},
+  url          = {https://docs.tuflow.com/classic-hpc/manual/2026.0/Solvers-2.html},
+  note         = {Accessed 2026-12-08}
+}
+
+@manual{computeSanitizer,
+  author       = {{NVIDIA Corporation}},
+  title        = {{NVIDIA} Compute Sanitizer User Manual (v2026.4.0)},
+  organization = {NVIDIA Corporation},
+  year         = {2026},
+  url          = {https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html},
+  note         = {Accessed 2026-12-08}
 }
 
 @misc{openswmm6,
-  author       = {Buahin, Caleb and {HydroCouple Contributors}},
-  title        = {{OpenSWMM Engine v6} (\texttt{HydroCouple/openswmm.engine})},
+  author       = {{HydroCouple Contributors}},
+  title        = {{OpenSWMM} Engine (\texttt{HydroCouple/openswmm.engine})},
   year         = {2026},
-  howpublished = {\url{https://github.com/HydroCouple/openswmm.engine}}
+  howpublished = {\url{https://github.com/HydroCouple/openswmm.engine}},
+  note         = {Accessed 2026-12-08}
 }
