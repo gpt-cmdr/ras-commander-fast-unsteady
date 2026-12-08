@@ -613,7 +613,7 @@ impl SyncMutPtr {
 unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}
 
-/// Insertion sort for small CSR row slices (typical degree 4–12).
+/// Insertion sort for small CSR row slices (typical degree 4â€“12).
 #[inline]
 fn sort_row_slice(cols: &mut [u32], vals: &mut [f64]) {
     let len = cols.len();
@@ -1316,7 +1316,7 @@ impl Hierarchy {
         Ok(())
     }
 
-    /// Recursive Notay–Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
+    /// Recursive Notayâ€“Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
     /// `levels[lvl].b`.
     fn kcycle(&mut self, lvl: usize) {
         let last = self.levels.len() - 1;
@@ -1374,7 +1374,7 @@ impl Hierarchy {
         }
 
         // 4. Coarse-grid correction: direct solve at coarsest level, V-cycle if coarsening ratio
-        //    is low, or 2-step Notay–Vassilevski K-cycle otherwise.
+        //    is low, or 2-step Notayâ€“Vassilevski K-cycle otherwise.
         if lvl + 1 == last || !use_kcycle {
             self.kcycle(lvl + 1);
         } else {
@@ -1465,6 +1465,24 @@ impl Hierarchy {
         }
     }
 
+    /// Recompute the residual from the current iterate in the solver's row order.
+    fn true_residual_norm(&mut self, rhs: &[f64]) -> f64 {
+        self.levels[0]
+            .a
+            .spmv(&self.fcg.x_perm, &mut self.fcg.w, self.threads);
+        let b = if self.fine_inv_perm.is_some() {
+            self.fcg.b_perm.as_slice()
+        } else {
+            rhs
+        };
+        let mut sum = 0.0;
+        for ((residual, &b_row), &ax_row) in self.fcg.r.iter_mut().zip(b).zip(&self.fcg.w) {
+            *residual = b_row - ax_row;
+            sum += *residual * *residual;
+        }
+        sum.sqrt()
+    }
+
     /// Solve `A x = rhs` via outer Flexible CG (`FCG(m_max)`) preconditioned by the K-cycle.
     /// Returns `(iterations, final_relative_residual)`.
     fn solve_fcg(
@@ -1530,7 +1548,8 @@ impl Hierarchy {
 
         let mut iters = 0usize;
         let mut hist_count = 0usize;
-        let mut rel_res = 1.0f64;
+        let mut verified_norm = None;
+        let mut breakdown = false;
 
         for k in 0..max_iters {
             iters = k + 1;
@@ -1574,13 +1593,14 @@ impl Hierarchy {
             let delta = dot(&self.fcg.d_hist[slot], &self.fcg.q_hist[slot]);
             let gamma = dot(&self.fcg.d_hist[slot], &self.fcg.r);
 
-            if !delta.is_finite() || delta <= 0.0 || !gamma.is_finite() {
+            let alpha = gamma / delta;
+            if !delta.is_finite() || delta <= 0.0 || !gamma.is_finite() || !alpha.is_finite() {
+                breakdown = true;
                 break;
             }
             self.fcg.delta_hist[slot] = delta;
             hist_count += 1;
 
-            let alpha = gamma / delta;
             let d_cur = &self.fcg.d_hist[slot];
             let q_cur = &self.fcg.q_hist[slot];
             let mut r_norm_sq = 0.0;
@@ -1591,46 +1611,32 @@ impl Hierarchy {
                 r_norm_sq += ri * ri;
             }
             let r_norm = r_norm_sq.sqrt();
-            rel_res = r_norm / b_norm;
-
+            if !r_norm.is_finite() {
+                breakdown = true;
+                break;
+            }
             if r_norm <= target_norm {
-                // Verify true residual when many iterations elapsed (guards against drift at kappa > 1e10).
-                if iters >= 12 {
-                    self.levels[0]
-                        .a
-                        .spmv(&self.fcg.x_perm, &mut self.fcg.w, threads);
-                    let mut true_sq = 0.0;
-                    if self.fine_inv_perm.is_some() {
-                        for i in 0..n {
-                            let ri = self.fcg.b_perm[i] - self.fcg.w[i];
-                            self.fcg.r[i] = ri;
-                            true_sq += ri * ri;
-                        }
-                    } else {
-                        for ((r_slot, &bi), &wi) in self
-                            .fcg
-                            .r
-                            .iter_mut()
-                            .zip(rhs.iter())
-                            .zip(&self.fcg.w)
-                            .take(n)
-                        {
-                            let ri = bi - wi;
-                            *r_slot = ri;
-                            true_sq += ri * ri;
-                        }
-                    }
-                    let true_norm = true_sq.sqrt();
-                    rel_res = true_norm / b_norm;
-                    if true_norm <= target_norm {
-                        break;
-                    }
-                    // Restart FCG orthogonalization window cleanly from the exact residual.
-                    hist_count = 0;
-                } else {
+                let true_norm = self.true_residual_norm(rhs);
+                if true_norm <= target_norm {
+                    verified_norm = Some(true_norm);
                     break;
                 }
+                // Restart FCG from the exact residual if the recurrence lost accuracy.
+                hist_count = 0;
             }
+        }
+
+        let true_norm = verified_norm.unwrap_or_else(|| self.true_residual_norm(rhs));
+        let rel_res = true_norm / b_norm;
+        if breakdown || !rel_res.is_finite() || rel_res > tol {
+            let reason = if breakdown {
+                "breakdown"
+            } else {
+                "did not converge"
+            };
+            return Err(SolverError::Backend(format!(
+                "AMG FCG {reason} after {iters} iterations: true relative residual {rel_res:.6e} (tolerance {tol:.6e})"
+            )));
         }
 
         // Scatter solution back to caller order.
@@ -1878,6 +1884,74 @@ impl LinearSolver for AmgSpdSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn disconnected_two_row_blocks(blocks: usize, diagonal: f64) -> CsrMatrix {
+        let mut row_ptr = vec![0];
+        let mut col_idx = Vec::new();
+        let mut values = Vec::new();
+        for block in 0..blocks {
+            let first = 2 * block;
+            col_idx.extend([first, first + 1]);
+            values.extend([diagonal, -1.0]);
+            row_ptr.push(col_idx.len());
+            col_idx.push(first + 1);
+            values.push(diagonal);
+            row_ptr.push(col_idx.len());
+        }
+        CsrMatrix {
+            pattern: CsrPattern {
+                n: 2 * blocks,
+                row_ptr,
+                col_idx,
+            },
+            values,
+        }
+    }
+
+    #[test]
+    fn fcg_iteration_limit_rejects_unverified_correction() {
+        let a = disconnected_two_row_blocks(129, 2.0);
+        let mut rhs = vec![0.0; a.pattern.n];
+        rhs[0] = 1.0;
+        let mut x = vec![7.0; a.pattern.n];
+        let mut solver = AmgSpdSolver::with_options(AmgOptions {
+            max_iters: 1,
+            ..AmgOptions::default()
+        });
+        solver.analyze(&a.pattern).unwrap();
+        let error = solver
+            .factor_solve(&a, &rhs, &mut x)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("did not converge after 1 iterations"),
+            "{error}"
+        );
+        assert!(error.contains("true relative residual"), "{error}");
+        assert!(x.iter().all(|&value| value == 7.0));
+    }
+
+    #[test]
+    fn fcg_breakdown_rejects_unverified_correction() {
+        let a = disconnected_two_row_blocks(129, 2.0);
+        let mut rhs = vec![0.0; a.pattern.n];
+        rhs[0] = 1.0;
+        let mut x = vec![7.0; a.pattern.n];
+        let mut hierarchy = Hierarchy::build(&a, AmgOptions::default()).unwrap();
+        // Force zero curvature after construction while keeping the residual finite.
+        hierarchy.levels[0].a.diag.fill(0.0);
+        hierarchy.levels[0].a.off_val.fill(0.0);
+        let error = hierarchy
+            .solve_fcg(&rhs, &mut x, 1e-10, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("breakdown after 1 iterations"), "{error}");
+        assert!(
+            error.contains("true relative residual 1.000000e0"),
+            "{error}"
+        );
+        assert!(x.iter().all(|&value| value == 7.0));
+    }
 
     struct TestRng(u64);
     impl TestRng {
