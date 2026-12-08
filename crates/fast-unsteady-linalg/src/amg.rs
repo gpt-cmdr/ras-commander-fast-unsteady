@@ -653,7 +653,7 @@ impl SyncMutPtr {
 unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}
 
-/// Insertion sort for small CSR row slices (typical degree 4ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“12).
+/// Insertion sort for small CSR row slices (typical degree 4ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ12).
 #[inline]
 fn sort_row_slice(cols: &mut [u32], vals: &mut [f64]) {
     let len = cols.len();
@@ -1008,10 +1008,10 @@ impl DenseCholesky {
         Ok(chol)
     }
 
-    fn update_diag_and_factorize(&mut self, delta: &[f64]) -> Result<(), SolverError> {
+    fn set_diagonal_and_factorize(&mut self, diagonal: &[f64]) -> Result<(), SolverError> {
         let n = self.n;
-        for (i, &dd) in delta.iter().enumerate().take(n) {
-            self.a[i * n + i] += dd;
+        for (i, &value) in diagonal.iter().enumerate() {
+            self.a[i * n + i] = value;
         }
         self.factorize()
     }
@@ -1329,13 +1329,13 @@ impl Hierarchy {
         }
         // Step 3: Update coarsest dense Cholesky diagonal and re-factorize.
         if let Some(chol) = self.coarsest.as_mut() {
-            let last_delta = &self.levels[num_levels - 1].diag_delta;
-            chol.update_diag_and_factorize(last_delta)?;
+            let current = &self.levels[num_levels - 1].a.diag;
+            chol.set_diagonal_and_factorize(current)?;
         }
         Ok(())
     }
 
-    /// Recursive NotayÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
+    /// Recursive NotayÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œVassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
     /// `levels[lvl].b`.
     fn kcycle(&mut self, lvl: usize) {
         let last = self.levels.len() - 1;
@@ -1393,7 +1393,7 @@ impl Hierarchy {
         }
 
         // 4. Coarse-grid correction: direct solve at coarsest level, V-cycle if coarsening ratio
-        //    is low, or 2-step NotayÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“Vassilevski K-cycle otherwise.
+        //    is low, or 2-step NotayÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œVassilevski K-cycle otherwise.
         if lvl + 1 == last || !use_kcycle {
             self.kcycle(lvl + 1);
         } else {
@@ -2025,6 +2025,34 @@ mod tests {
             }
         ));
         assert_eq!(entered.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn fine_dense_refresh_copies_the_requested_diagonal() {
+        let mut a = CsrMatrix {
+            pattern: CsrPattern {
+                n: 1,
+                row_ptr: vec![0, 1],
+                col_idx: vec![0],
+            },
+            values: vec![(1u64 << 54) as f64],
+        };
+        let mut solver = AmgSpdSolver::default();
+        let mut x = [0.0];
+        solver.analyze(&a.pattern).unwrap();
+        solver.factor(&a).unwrap();
+        a.values[0] = 3.0;
+        solver.factor_solve(&a, &[1.0], &mut x).unwrap();
+        let dense = solver
+            .hierarchy
+            .as_ref()
+            .unwrap()
+            .coarsest
+            .as_ref()
+            .unwrap();
+        assert_eq!(dense.a[0], 3.0);
+        assert!((x[0] - 1.0 / 3.0).abs() < f64::EPSILON);
+        assert_eq!(solver.diag_refreshes(), 1);
     }
 
     struct TestRng(u64);
