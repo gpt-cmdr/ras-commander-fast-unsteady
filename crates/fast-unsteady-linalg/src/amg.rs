@@ -613,7 +613,7 @@ impl SyncMutPtr {
 unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}
 
-/// Insertion sort for small CSR row slices (typical degree 4â€“12).
+/// Insertion sort for small CSR row slices (typical degree 4Ã¢â‚¬â€œ12).
 #[inline]
 fn sort_row_slice(cols: &mut [u32], vals: &mut [f64]) {
     let len = cols.len();
@@ -858,18 +858,19 @@ fn galerkin_coarsen(a: &SymCsr, agg: &[u32], n_c: usize) -> Result<SymCsr, Solve
         }
     }
 
-    let mut diag = Vec::with_capacity(n_c);
-    let mut inv_diag = Vec::with_capacity(n_c);
+    // Accumulate the upper triangle once. Mirroring those entries after accumulation
+    // makes the value and exact-zero decision identical in both directions.
     let mut row_ptr = Vec::with_capacity(n_c + 1);
-    let mut diag_split = Vec::with_capacity(n_c);
     let mut col_idx = Vec::with_capacity(a.col_idx.len() / 2 + n_c);
-    let mut off_val = Vec::with_capacity(a.off_val.len() / 2 + n_c);
-    row_ptr.push(0u32);
-
+    let mut values = Vec::with_capacity(a.off_val.len() / 2 + n_c);
     let mut marker = vec![u32::MAX; n_c];
-    let mut slot = vec![0u32; n_c];
+    let mut slot = vec![0usize; n_c];
+    row_ptr.push(0);
 
     for big_i in 0..n_c {
+        let diagonal_slot = col_idx.len();
+        col_idx.push(big_i as u32);
+        values.push(0.0);
         let row_start = col_idx.len();
         let mut diag_sum = 0.0f64;
         let a_start = agg_ptr[big_i] as usize;
@@ -877,68 +878,46 @@ fn galerkin_coarsen(a: &SymCsr, agg: &[u32], n_c: usize) -> Result<SymCsr, Solve
         for &node_u32 in &agg_nodes[a_start..a_end] {
             let i = node_u32 as usize;
             diag_sum += a.diag[i];
-            let s = a.row_ptr[i] as usize;
-            let e = a.row_ptr[i + 1] as usize;
-            for k in s..e {
-                let j = a.col_idx[k] as usize;
-                let big_j = agg[j];
+            let start = a.row_ptr[i] as usize;
+            let end = a.row_ptr[i + 1] as usize;
+            for k in start..end {
+                let big_j = agg[a.col_idx[k] as usize];
                 if big_j == UNAGGREGATED {
                     continue;
                 }
-                let val = a.off_val[k];
                 let bj = big_j as usize;
                 if bj == big_i {
-                    // Internal edge: both (i, j) and (j, i) are summed cleanly into diagonal.
-                    diag_sum += val;
-                } else if marker[bj] != big_i as u32 {
-                    marker[bj] = big_i as u32;
-                    slot[bj] = col_idx.len() as u32;
-                    col_idx.push(big_j);
-                    off_val.push(val);
-                } else {
-                    off_val[slot[bj] as usize] += val;
+                    // Both directions of an internal fine edge enter the Galerkin diagonal.
+                    diag_sum += a.off_val[k];
+                } else if bj > big_i {
+                    if marker[bj] == big_i as u32 {
+                        values[slot[bj]] += a.off_val[k];
+                    } else {
+                        marker[bj] = big_i as u32;
+                        slot[bj] = col_idx.len();
+                        col_idx.push(big_j);
+                        values.push(a.off_val[k]);
+                    }
                 }
             }
         }
-        // Compact out any exact zero cancellation in off-diagonals.
-        let mut write = row_start;
-        for read in row_start..col_idx.len() {
-            if off_val[read] != 0.0 {
-                col_idx[write] = col_idx[read];
-                off_val[write] = off_val[read];
-                write += 1;
-            }
-        }
-        col_idx.truncate(write);
-        off_val.truncate(write);
-
-        sort_row_slice(
-            &mut col_idx[row_start..write],
-            &mut off_val[row_start..write],
-        );
-        let split_rel = col_idx[row_start..write].partition_point(|&c| (c as usize) < big_i);
-        diag_split.push((row_start + split_rel) as u32);
-        let ptr = u32::try_from(write)
-            .map_err(|_| SolverError::Pattern("coarse AMG nnz exceeds u32::MAX".into()))?;
-        row_ptr.push(ptr);
-
         if !diag_sum.is_finite() || diag_sum <= 0.0 {
             return Err(SolverError::Backend(format!(
                 "non-positive coarse Galerkin diagonal {diag_sum} at aggregate {big_i}"
             )));
         }
-        diag.push(diag_sum);
-        inv_diag.push(1.0 / diag_sum);
+        values[diagonal_slot] = diag_sum;
+        sort_row_slice(&mut col_idx[row_start..], &mut values[row_start..]);
+        row_ptr.push(col_idx.len());
     }
 
-    Ok(SymCsr {
-        n: n_c,
-        diag,
-        inv_diag,
-        row_ptr,
-        diag_split,
-        col_idx,
-        off_val,
+    SymCsr::from_upper(&CsrMatrix {
+        pattern: CsrPattern {
+            n: n_c,
+            row_ptr,
+            col_idx: col_idx.into_iter().map(|i| i as usize).collect(),
+        },
+        values,
     })
 }
 
@@ -1316,7 +1295,7 @@ impl Hierarchy {
         Ok(())
     }
 
-    /// Recursive Notayâ€“Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
+    /// Recursive NotayÃ¢â‚¬â€œVassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
     /// `levels[lvl].b`.
     fn kcycle(&mut self, lvl: usize) {
         let last = self.levels.len() - 1;
@@ -1374,7 +1353,7 @@ impl Hierarchy {
         }
 
         // 4. Coarse-grid correction: direct solve at coarsest level, V-cycle if coarsening ratio
-        //    is low, or 2-step Notayâ€“Vassilevski K-cycle otherwise.
+        //    is low, or 2-step NotayÃ¢â‚¬â€œVassilevski K-cycle otherwise.
         if lvl + 1 == last || !use_kcycle {
             self.kcycle(lvl + 1);
         } else {
@@ -1951,6 +1930,34 @@ mod tests {
             "{error}"
         );
         assert!(x.iter().all(|&value| value == 7.0));
+    }
+
+    #[test]
+    fn galerkin_edges_use_one_sum_and_prune_for_both_directions() {
+        // The canonical traversal adds large, -large, then 1. The reverse traversal
+        // would add large, 1, then -large and lose the unit contribution.
+        let large = (1u64 << 54) as f64;
+        let d = 4.0 * large;
+        let matrix = CsrMatrix {
+            pattern: CsrPattern {
+                n: 6,
+                row_ptr: vec![0, 2, 4, 6, 7, 8, 9],
+                col_idx: vec![0, 3, 1, 5, 2, 4, 3, 4, 5],
+            },
+            values: vec![d, large, d, -large, d, 1.0, d, d, d],
+        };
+        let fine = SymCsr::from_upper(&matrix).unwrap();
+        let coarse = galerkin_coarsen(&fine, &[0, 0, 0, 1, 1, 1], 2).unwrap();
+        assert_eq!(coarse.row_ptr, [0, 1, 2]);
+        assert_eq!(coarse.col_idx, [1, 0]);
+        assert_eq!(coarse.off_val, [1.0, 1.0]);
+        let (_, _, colors) = greedy_color(&coarse);
+        assert_eq!(colors, [0, 1, 2]);
+
+        let pruned = galerkin_coarsen(&fine, &[1, 1, 1, 0, 0, 0], 2).unwrap();
+        assert_eq!(pruned.row_ptr, [0, 0, 0]);
+        assert!(pruned.col_idx.is_empty());
+        assert!(pruned.off_val.is_empty());
     }
 
     struct TestRng(u64);
