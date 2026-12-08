@@ -179,13 +179,25 @@
       "case": "dw-be19",
       "requested_amg_threads": 8,
       "repeats": 3,
-      "agreement": "byte-identical"
+      "agreement": "byte-identical",
+      "colored_parallel_path_exercised": false,
+      "note": "The pressure system is below the 65,536-row threshold (PAR_THRESHOLD in amg.rs), so the solver ran the sequential smoother."
     },
     {
       "case": "swe-be19",
       "requested_amg_threads": 8,
       "repeats": 3,
-      "agreement": "byte-identical"
+      "agreement": "byte-identical",
+      "colored_parallel_path_exercised": false,
+      "note": "The pressure system is below the 65,536-row threshold (PAR_THRESHOLD in amg.rs), so the solver ran the sequential smoother."
+    },
+    {
+      "case": "synthetic SPD grids, 99,856 and 499,849 rows",
+      "requested_amg_threads": 8,
+      "repeats": 3,
+      "agreement": "bitwise-identical solutions",
+      "colored_parallel_path_exercised": true,
+      "note": "Three fresh eight-worker solves at each size; each met the true relative residual tolerance."
     }
   ]
 }
