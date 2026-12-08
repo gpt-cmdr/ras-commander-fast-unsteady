@@ -1,0 +1,823 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=0.95in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=teal!70!black,urlcolor=blue!70!black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\definecolor{warnbg}{RGB}{255,246,238}
+\definecolor{warnborder}{RGB}{194,85,18}
+\definecolor{archblue}{RGB}{28,78,128}
+\definecolor{archteal}{RGB}{16,115,110}
+\definecolor{archamber}{RGB}{184,115,20}
+\definecolor{archslate}{RGB}{65,75,88}
+\definecolor{archred}{RGB}{165,42,42}
+\definecolor{codebg}{RGB}{247,248,250}
+
+\lstset{
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!20},
+  xleftmargin=0.6em,
+  xrightmargin=0.6em,
+  aboveskip=0.6em,
+  belowskip=0.6em
+}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\ones}{\mathbf{1}}
+\newcommand{\norm}[1]{\left\|#1\right\|}
+
+\title{\vspace{-1.2em}\textbf{Breaking the $O(N^{1.5})$ Barrier in Semi-Implicit 2D Subgrid Hydrodynamics: Unscaled Algebraic Multigrid, Two-Tier Casulli Matrix Invariance, and Full VRAM-Resident GPU Execution}}
+
+\author{William M. Katzenmeyer\thanks{CLB Engineering / RAS Commander Project. Source code and reproducible benchmark harnesses are distributed under the MIT License (\url{https://github.com/gpt-cmdr/ras-commander-fast-unsteady}, branch \code{feat/p06-gpu-dw-amg}).}}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{center}
+\fcolorbox{warnborder}{warnbg}{%
+\begin{minipage}{0.95\textwidth}
+\vspace{0.35em}
+\textbf{\color{warnborder}Not for Regulatory Use.}
+This engine (\code{ras-commander-fast-unsteady}) is \textbf{not} HEC-RAS. It is not produced, reviewed, or endorsed by the U.S.\ Army Corps of Engineers Hydrologic Engineering Center (USACE HEC). It is not recognized for regulatory use, including FEMA flood studies, permitting or certification, or any submittal that requires HEC-RAS. Use the official HEC-RAS programs for that work. Parity on published or synthetic test models does not prove parity on any user model; validate each model against official HEC-RAS before relying on the results. Which solver to use for a purpose is the responsible professional engineer's decision.
+\vspace{0.35em}
+\end{minipage}}
+\end{center}
+
+\vspace{0.6em}
+
+\begin{abstract}
+Two-dimensional (2D) subgrid flood modeling faces an acute architectural divide. Production explicit GPU hydrodynamic engines achieve massive throughput on uniform or clean meshes, yet abandon local time stepping on GPUs due to warp divergence and therefore suffer global Courant--Friedrichs--Lewy (CFL) collapse on unstructured floodplain meshes with breakline slivers and hydraulic structures---while diverging from semi-implicit regulatory baselines. Conversely, classic semi-implicit subgrid solvers such as HEC-RAS 7.0.2 bypass gravity-wave CFL restrictions via Brugnano--Casulli nested-Newton volume-balance solves, but pay $\Theta(N^{1.5})$ direct Cholesky factorization flops and $\Theta(N\log N)$ fill-in on every inner iteration, driving 500k--1M-cell watershed runs to 10--25 hours.
+
+We present the mathematical design, adversarial falsification audit, and empirical evaluation of a clean-room MIT-licensed semi-implicit acceleration stack in \code{ras-commander-fast-unsteady} that solves HEC-RAS 7.0.2's exact discrete 2D Diffusion Wave (DW) equations at matched time steps while breaking the $O(N^{1.5})$ direct-factor barrier on both multi-core CPUs and GPUs. Our four core contributions are: (1) a Stage~1 L1-safe Structure-of-Arrays (SoA) and pure-Rust multilevel Nested Dissection (\code{nd.rs}) foundation eliminating legacy scaling cliffs; (2) an \emph{unscaled} FP64 Notay double-pairwise aggregation AMG hierarchy paired with \emph{row-normalized} FP32 Chebyshev smoothers (\code{MP-SafeF32-All}), together with a formal proof that pre-aggregation Jacobi equilibration destroys boolean prolongation's constant near-nullspace; (3) exploitation of \emph{two-tier Casulli matrix invariance} in GPU VRAM---atomic-free frozen-$\mathbf{P}$ Galerkin refresh across timesteps ($2.01\text{ ms}$ zero-H2D / $4.20\text{ ms}$ with H2D at $N=500\text{k}$) and $O(N)$ coarse-diagonal refresh across inner Newton sweeps ($0.45\text{--}0.51\text{ ms}$), keeping captured CUDA Graphs valid without re-capture; and (4) warp-coalesced \code{AoSoA-32} subgrid hydraulic property tables (HTABs) inside a 100\% VRAM-resident FP64 2D DW engine loaded dynamically via a zero-dependency C ABI.
+
+On live hardware (8-core Intel Core i9-11900KF + Quadro P2200 and Linux GTX 1660 Ti with CUDA 12.9), Nsight Compute (\code{ncu}) proves that \code{AoSoA-32} cuts DRAM traffic by $3.23\times$ overall ($4.27\times$ on face reads, reaching $90.13\%$ of peak bandwidth). Our zero-dependency CUDA AGMG-FCG solver beats \code{cuSPARSE} Jacobi-PCG by $13.5\times$ and \code{cuSPARSE} IC(0)-PCG by $77.5\times$ on a 500k-cell $\kappa \ge 4.89 \times 10^{10}$ torture matrix ($15$ iterations, $1.24 \times 10^{-5}\text{ ft}$ $L_2$ stage error, $164\text{ MiB}$ VRAM) and exhibits strictly constant $O(1)$ iterations ($13$ cold / $8$ warm) from $100\text{k}$ to $1\text{M}$ cells. The full VRAM-resident 2D DW engine matches an independent exact FP64 CPU reference to $6.821 \times 10^{-13}\text{ ft}$ max WSE ($3.386 \times 10^{-14}$ relative volume conservation) and runs a 500k-cell, 1.001M-face, 30-knot wetting-front step in $56.77\text{ ms}$ ($\text{tol}=10^{-6}$) and $81.54\text{ ms}$ ($\text{tol}=10^{-9}$) inside $968.0\text{ MiB}$ VRAM on a 6~GB GTX 1660 Ti---$45.2\times$ faster than our live 8-core CPU DW benchmark ($2{,}566.9\text{ ms/step}$) and projecting to $\sim 8.0\text{--}12\text{ ms/step}$ on NVIDIA A100 and $\sim 4.9\text{--}8.5\text{ ms/step}$ on H100.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ============================================================================
+\section{Introduction: The Semi-Implicit vs.\ Explicit GPU Divide}
+\label{sec:intro}
+% ============================================================================
+
+Two-dimensional (2D) unsteady hydrodynamic flood modeling at watershed scale ($N = 2 \times 10^5$ to $10^6+$ unstructured polygonal cells over 24--72~hour storms, such as FEMA Base Level Engineering / enhanced Base Flood Elevation [eBFE] studies) is currently split across two incompatible numerical paradigms:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Explicit Matrix-Free GPU Engines:} Modern GPU-accelerated shallow-water codes achieve $10\times$--$300\times$ throughput over serial CPUs by eliminating global linear solves and streaming local face fluxes through high-bandwidth GDDR/HBM memory. Representative production and leadership-class engines include \textbf{HEC-RAS 2025} (C\#/.NET + CUDA 12.4 explicit finite volume with Kramer--Stelling advection and point-implicit friction~\cite{hecras2025,kramer2008}), \textbf{TUFLOW HPC} (explicit TVD/RK4 finite volume with Sub-Grid Sampling [SGS] and Cartesian Quadtree refinement~\cite{tuflowhpc}), \textbf{LISFLOOD-FP 8.1} (Bates local-inertial ACC and Multi-Resolution Analysis [MRA] wavelet coarsening up to $320\times$ on Cartesian rasters~\cite{bates2010,sharifian2023}), \textbf{SERGHEI v1.0} (Kokkos-portable FP64 Augmented Roe on structured rasters, $\sim 6.5\times$ per A100 vs.\ a dual-socket HPC CPU node~\cite{caviedes2023}), \textbf{TRITON} (ORNL multi-GPU MPI+CUDA scaled to 768 V100 GPUs on flat DEM rasters~\cite{morales2021}), \textbf{Iber+} (unstructured triangular/quad CUDA FP32~\cite{garciafeal2018}), and \textbf{BASEMENT v4} (OP2 DSL auto-generated CUDA HLLC/Roe on unstructured triangles~\cite{vanzo2021,vetsch2024}). In 1D--2D urban drainage, \textbf{OpenSWMM Engine v6} (\code{openswmm.engine}~\cite{openswmm6}) pairs a data-oriented C++20 SoA core and reentrant handle with dynamically loaded Kokkos GPU plugins, while \textbf{SWMM5+}~\cite{hodges2019,hodges2024} replaces legacy link-node Picard iteration with explicit RK2 finite-volume no-neighbor stencils.
+
+  Despite their raw throughput, explicit GPU engines share three structural limitations for regulatory watershed workflows:
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Global CFL Tyranny on GPUs:} Every major production GPU engine---including HEC-RAS 2025 GPU, TUFLOW HPC (even on Quadtree), SERGHEI, TRITON, Iber+, and BASEMENT v4---uses a \textbf{single global adaptive time step} on GPU. HEC-RAS 2025 explicitly implements Sanders (2008) power-of-2 Local Time Stepping (LTS) \emph{only on CPU}, noting that GPU LTS is ``practically infeasible'' due to warp divergence and irregular bucket accesses~\cite{sanders2008,hecras2025}. A tiny fraction ($0.1\%$--$2\%$) of narrow breakline slivers ($2.5$--$8\text{ ft}$) or deep incised channels therefore collapses $\Delta t$ across the entire mesh.
+    \item \emph{FP32 Datum and Volume Hazards:} Consumer and workstation GPUs throttle FP64 throughput to 1:32 or 1:64 of FP32. Moving explicit GPU kernels to FP32 unlocks $2\times$--$10\times$ speedups, but TUFLOW HPC (\code{iSP}) warns of 7th-digit truncation at elevation datums $>1{,}000\text{ m}$~\cite{tuflowhpc}, HEC-RAS 2025 Beta (\code{0.1.0.5048-dev}) warns of volume-accounting drift in large-volume cells~\cite{hecras2025}, and KICT-UF-HPC~\cite{sim2026} documents systematic FP32 flat-gradient errors.
+    \item \emph{Non-Parity Physics:} Changing the temporal integrator, advection operator, and CFL regime prevents reproducing semi-implicit HEC-RAS 7.0.2 baselines within regulatory tolerances ($\le 0.01\text{ ft}$), with typical discrepancies of $0.05$--$0.5+\text{ ft}$ on sharp fronts, steep drops, and structures (and $\sim 8\%$ regional peak attenuation in explicit FV routing~\cite{hodges2024}).
+  \end{itemize}
+
+  \item \textbf{Semi-Implicit Subgrid Solvers (HEC-RAS 7.0.2):} Classic HEC-RAS 7.0.2~\cite{hecras702} solves Casulli's semi-implicit subgrid volume-balance equations~\cite{casulli2009,casulli2019} with Brugnano--Casulli inner Newton iterations~\cite{brugnano2008,brugnano2009}, using Intel oneMKL PARDISO for the symmetric positive definite (SPD) pressure system. Semi-implicit coupling is unconditionally stable with respect to gravity waves (and parabolic diffusion, avoiding the catastrophic $\Delta t \propto \Delta x^2/(4D)$ explicit diffusive-wave cliff~\cite{hunter2005}), while supporting mature 1D--2D coupling and hydraulic structures. However, sparse direct Cholesky factorization scales as $\Theta(N^{1.5})$ flops and $\Theta(N \log N)$ memory fill-in~\cite{george1973,lipton1979}, causing 500k--1M-cell watershed runs to consume 10--25+ hours on workstations.
+\end{enumerate}
+
+\subsection{Parity Charter and Strategic Scope}
+The experimental Rust engine \code{ras-commander-fast-unsteady} (\code{0.1.1-exp}) reads HEC-RAS 7.0.2 pre-solve plan HDF bundles (\code{*.tmp.hdf}) and writes native \code{Results/Unsteady} HDF trees, enforcing a strict default-deny refusal policy on unsupported plan features. Following its published verification charter, parity against one-core Windows HEC-RAS 7.0.2 is classified into three tiers:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{L1 (Exact / Bitwise):} Every compared result dataset and nonvolatile summary attribute is bitwise identical to HEC-RAS 7.0.2 at one core.
+  \item \textbf{L2 (Within $0.01\text{ ft}$):} Maximum water-surface elevation (WSE) difference $\le 0.01\text{ ft}$, plus discharge and volume conservation checks.
+  \item \textbf{L3 (Statistical):} Distribution of differences lies within documented statistical bounds (non-parity fast-mode experiments additionally target $\le 0.10\text{ ft}$ on smooth floodplains).
+\end{itemize}
+
+Whereas HEC-RAS 2025 achieves GPU acceleration by abandoning the semi-implicit Casulli discretization, this paper investigates the complementary question: \textbf{Can we break the $O(N^{1.5})$ direct-solver barrier and execute HEC-RAS 7.0.2's exact discrete 2D Diffusion Wave equations 100\% inside GPU VRAM---preserving strict L2 ($\ll 0.01\text{ ft}$) parity and exact FP64 discrete mass conservation without external proprietary linear-solver dependencies?}
+
+\subsection{Summary of Contributions}
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{First-Principles Audit and Stage~1 L1-Safe Foundation:} We quantify five scaling cliffs in \code{fast-unsteady} \code{0.1.1-exp} and eliminate them with zero-allocation workspaces, \code{MeshSoa}/\code{HtabSoa} layouts, deterministic 8-core Rayon DW assembly via a precomputed strictly-lower CSR index, a 1~GiB pattern-cache default, and a pure-Rust multilevel Nested Dissection ordering (\code{nd.rs}) delivering $1.85\times$ faster direct Cholesky at $N=500\text{k}$.
+  \item \textbf{Unscaled FP64 Notay Double-Pairwise Aggregation + Row-Normalized \code{MP-SafeF32-All} Smoothers:} We formally prove why pre-aggregation Jacobi equilibration corrupts boolean AMG prolongation, and demonstrate a zero-dependency CUDA AGMG-FCG/PCG solver with unscaled FP64 aggregation, row-normalized FP32 polynomial smoothers (Chebyshev deg-2 and Lottes 4th-kind Chebyshev deg-3~\cite{lottes2022}), selective top-2 K-cycle escalation (\code{K-top2}), and single-block shared-memory coarse fusion.
+  \item \textbf{Two-Tier Casulli Matrix Invariance in VRAM:} We exploit the exact algebraic structure of Casulli's semi-implicit DW step via atomic-free frozen-$\mathbf{P}$ GPU Galerkin refreshes across timesteps ($2.01\text{ ms}$ zero-H2D) and $O(N)$ coarse-diagonal refreshes across inner Newton iterations ($0.45\text{--}0.51\text{ ms}$), preserving fixed VRAM addresses so captured CUDA Graphs remain valid across refreshes.
+  \item \textbf{Warp-Coalesced \code{AoSoA-32} HTABs and Full VRAM-Resident 2D DW:} We eliminate 4$\times$--8$\times$ subgrid table sector amplification (proven directly via Nsight Compute \code{ncu}: $3.23\times$ total / $4.27\times$ face-read DRAM reduction, $90.13\%$ peak bandwidth) and move all five phases of 7.0.2 2D DW into VRAM behind a zero-dependency dynamic C ABI plugin (\code{fast-unsteady-accel-abi}), achieving $6.821\times 10^{-13}\text{ ft}$ max WSE parity and $56.77\text{ ms/step}$ at $500\text{k}$ cells in $968.0\text{ MiB}$ VRAM on a 6~GB GTX 1660 Ti.
+\end{enumerate}
+
+% ============================================================================
+\section{Governing Equations and Baseline Codebase Audit}
+\label{sec:governing}
+% ============================================================================
+
+\subsection{Casulli Subgrid 2D Diffusion Wave Formulation}
+Let an unstructured 2D polygonal mesh consist of $N$ physical cells and $F \approx 2N$ faces, following Casulli's unstructured orthogonal semi-implicit finite-volume framework~\cite{casulli2000,casulli2009,casulli2019}. Each cell $i \in \{1,\dots,N\}$ carries a continuous, non-decreasing, piecewise-linear subgrid volume--elevation curve $V_i(z_i)$ derived from high-resolution underlying terrain, with wetted surface area $A_i(z_i) = \mathrm{d}V_i/\mathrm{d}z_i \ge 0$. Over a time step $\Delta t$ with implicit weighting $\theta \in [0.5, 1.0]$, discrete volume conservation is
+\begin{equation}
+  V_i(z_i^{n+1}) - V_i(z_i^n) + \Delta t \sum_{f \in \mathcal{F}(i)} s_{i,f}\, Q_f^{n+\theta} = \Delta t\, S_i,
+  \label{eq:continuity}
+\end{equation}
+where $s_{i,f} \in \{+1,-1\}$ is the outward normal orientation of face $f$ relative to cell $i$, and $S_i$ is the volumetric source rate (e.g., net rainfall excess).
+
+In HEC-RAS 7.0.2's 2D Diffusion Wave (DW) approximation, inertial and advective momentum terms are neglected so that the barotropic free-surface gradient balances Manning bottom friction. For an interior face $f$ separating cells $a$ and $b$ at center distance $\Delta x_f$, the face water-surface elevation $\bar{z}_f$ is computed via the bed-limited upstream transition \code{interior\_face\_stage} (\code{forcing.rs}), and subgrid face hydraulic tables yield cross-sectional area $A_f(\bar{z}_f)$, wetted perimeter $P_f(\bar{z}_f)$, hydraulic radius $R_f = A_f/P_f$, and scaled English-unit roughness $n_f$ (using $0.3048^{1/3} \approx 0.6729843849755062$). Combining the normal gradient $g_{\perp,f} = (z_b^n - z_a^n)/\Delta x_f$ with a least-squares tangential gradient stencil $g_{\parallel,f} = \sum_{k \in \mathcal{N}_t(f)} c_{f,k} g_{\perp,k}$ (\code{dw\_gradient.rs}) yields the gradient root and face conductance:
+\begin{equation}
+  r_f = \max\!\left(\left(g_{\perp,f}^2 + g_{\parallel,f}^2\right)^{1/4},\; r_{\min}\right), \qquad
+  C_f = \frac{A_f R_f^{2/3}}{n_f\, r_f\, \Delta x_f}, \qquad
+  w_f = \theta \Delta t\, C_f \ge 0,
+  \label{eq:dw_conductance}
+\end{equation}
+with floors $r_{\min} = 10^{-6}$ and $R_{\min} = 10^{-6}\text{ ft}$. A crucial codebase property verified directly in \code{crates/fast-unsteady-2d/src/dw.rs} and \code{model.rs} is that \textbf{standalone 2D DW evaluates interior face conductances $w_f$ once per timestep} at $z^n$ (unlike SWE-ELM, which re-evaluates advection and friction across outer Picard sweeps).
+
+Substituting $Q_f^{n+\theta} = C_f \bigl[\theta (z_a^{n+1} - z_b^{n+1}) + (1-\theta)(z_a^n - z_b^n)\bigr]$ into~\eqref{eq:continuity} yields the mildly nonlinear Casulli system
+\begin{equation}
+  \mathbf{G}(\mathbf{z}) \equiv \mathbf{V}(\mathbf{z}) + \mathbf{T}\,\mathbf{z} - \mathbf{b} = \mathbf{0},
+  \label{eq:casulli_nonlinear}
+\end{equation}
+where $\mathbf{T} \in \R^{N\times N}$ is a symmetric positive semidefinite (SPSD) weighted graph Laplacian with entries
+\begin{equation}
+  T_{ii} = \sum_{f \in \mathcal{F}_{\text{int}}(i)} w_f + \sum_{f \in \mathcal{B}_z(i)} w_f, \qquad
+  T_{ij} = -w_{f(i,j)} \le 0 \quad (i \ne j),
+\end{equation}
+and $\mathbf{b}$ absorbs $V_i(z_i^n)$, $\Delta t\, S_i$, explicit $(1-\theta)$ fluxes, prescribed flux/normal-depth boundaries, and stage-boundary Dirichlet terms $w_f z_{\text{bc},f}$.
+
+Applying Brugnano--Casulli inner Newton iteration~\cite{brugnano2008,brugnano2009} to~\eqref{eq:casulli_nonlinear} produces, at inner iteration $k$, the linear SPD M-matrix correction system:
+\begin{equation}
+  \underbrace{\bigl(\mathbf{D}(\mathbf{z}^{(k)}) + \mathbf{T}\bigr)}_{\mathbf{A}^{(k)}} \Delta\mathbf{z}^{(k)} = \mathbf{b} - \mathbf{V}(\mathbf{z}^{(k)}) - \mathbf{T}\mathbf{z}^{(k)}, \qquad
+  \mathbf{z}^{(k+1)} = \mathbf{z}^{(k)} + \Delta\mathbf{z}^{(k)},
+  \label{eq:casulli_newton}
+\end{equation}
+where $\mathbf{D}(\mathbf{z}^{(k)}) = \operatorname{diag}\bigl(A_1(z_1^{(k)}), \dots, A_N(z_N^{(k)})\bigr)$ (with a dry-cell diagonal floor $A_{\text{cell},i}$ whenever $A_i + T_{ii} = 0$). Because $V_i(z_i)$ is convex and piecewise linear while $\mathbf{T}$ is an SPSD Stieltjes matrix, Brugnano and Casulli~\cite{brugnano2008} prove global monotone convergence to the unique root $\mathbf{z}^*$ (generalized via Jordan-decomposition Nested Newton to non-convex storage curves in~\cite{casulli2010}). Convergence of~\eqref{eq:casulli_newton} is tested on wet cells ($z_i > z_{\min,i}$) using the area-weighted residual depth
+\begin{equation}
+  e_{\text{vol}}^{(k)} = \max_{i:\, z_i > z_{\min,i}} \frac{\left|r_i^{(k)}\right|}{\max\!\bigl(A_i(z_i^{(k)}),\; 0.1\, A_{\text{cell},i}\bigr)} < \text{tol}_{\text{vol}},
+  \label{eq:res_depth}
+\end{equation}
+followed by an outer stage-correction check $\max_i |z_i - z_i^{\text{outer}}| < \text{tol}_{\text{stage}}$ and final post-solve bed clamping $z_i^{n+1} \leftarrow \max(z_i, z_{\min,i})$ \emph{after} computing unclamped face discharges.
+
+\subsection{Baseline \code{0.1.1-exp} Benchmark Anchor vs.\ HEC-RAS 7.0.2}
+To establish an empirical anchor prior to large-mesh acceleration, Table~\ref{tab:baseline_011} summarizes the published quiet-host benchmark (\code{docs/benchmarks/2026-12-04-thread-scaling.md}) comparing \code{fast-unsteady 0.1.1-exp} (oneMKL PARDISO 2026.1 and \code{faer-fast 0.24.401}) against official HEC-RAS 7.0.2 across all nine qualified parity models (12 cross-sections up to 5,391 2D cells) on an 8-core Intel Xeon W-1370P workstation.
+
+\begin{table}[htbp]
+\centering
+\caption{Published baseline comparison of \code{fast-unsteady 0.1.1-exp} (1 thread) vs.\ HEC-RAS 7.0.2 on an 8-core Intel Xeon W-1370P workstation (medians of $n=5$; \code{docs/benchmarks/2026-12-04-thread-scaling.md}). Speedups compare \code{fast-unsteady} full process wall time against HEC-RAS unsteady compute time at default (8 cores) and best measured core count.}
+\label{tab:baseline_011}
+\small
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Case} & \textbf{Engine (Size)} & \textbf{RAS 1c / Def} & \textbf{FU \code{mkl}} & \textbf{FU \code{faer}} & \textbf{Spd vs.\ Def} & \textbf{Peak MiB} & \textbf{Parity} \\
+ & & \textbf{(unsteady, s)} & \textbf{(wall, s)} & \textbf{(wall, s)} & \textbf{(\code{mkl}/\code{faer})} & \textbf{(FU/RAS)} & \textbf{(\code{mkl}/\code{faer})} \\
+\midrule
+JunctionHyd p04 & 1D FD (12 XS) & 0.44 / 0.38 & 0.025 & --- & 15.0$\times$ / --- & 9 / 292 & L1 / --- \\
+Canal p01 & 1D FD (775 XS) & 3.70 / 3.84 & 0.402 & --- & 9.6$\times$ / --- & 133 / 722 & L1 / --- \\
+MixedFlow p02 & 1D FV (153 XS) & 7.72 / 30.23 & 3.767 & --- & 8.0$\times$ / --- & 26 / 295 & L1 / ref. \\
+Chippewa p02 & 2D DW (354) & 12.73 / 34.69 & 10.300 & 2.995 & 3.4$\times$ / 11.6$\times$ & 38 / 271 & L1 / L2 \\
+Chippewa p02 & 2D SWE (354) & 21.09 / 54.36 & 16.663 & 7.933 & 3.3$\times$ / 6.9$\times$ & 48 / 273 & L1 / NQ \\
+BaldEagle p19 & 2D DW (3,439) & 73.94 / 62.05 & 62.152 & 20.553 & 1.0$\times$ / 3.0$\times$ & 150 / 427 & L1 / L2 \\
+BaldEagle p19 & 2D SWE (3,439) & 142.41 / 151.27 & 110.962 & 53.795 & 1.4$\times$ / 2.8$\times$ & 122 / 434 & L1 / L2 \\
+BaldEagle p18 & 2D DW (4,425) & 95.11 / 98.41 & 81.554 & 27.016 & 1.2$\times$ / 3.6$\times$ & 226 / 445 & L1 / L2 \\
+Muncie p03 act. & 1D+2D (5,391) & 31.50 / 23.88 & 27.185 & 12.691 & 0.9$\times$ / 1.9$\times$ & 190 / 475 & L1 / L2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two critical observations emerge from Table~\ref{tab:baseline_011}: (i) on BaldEagle p19 DW ($N=3{,}439$), swapping only the linear solver from MKL to \code{faer} drops engine time from $61.97\text{ s}$ to $20.40\text{ s}$, proving that linear solves already consume $75\%$--$85\%$ of DW wall time even on small meshes; and (ii) multi-threading SWE-ELM face loops at 354--3,439 cells regressed performance monotonically ($53.80\text{ s}$ at 1t $\to 79.02\text{ s}$ at 8t under \code{faer}, $6\%$--$10\%$ parallel efficiency) because Rayon dispatch overhead exceeded small-mesh work.
+
+\subsection{Five Large-Mesh Scaling Cliffs Uncovered by the Audit}
+Auditing \code{0.1.1-exp} at eBFE watershed scale ($N = 200\text{k}\text{--}1\text{M}$ cells, $F \approx 2N$, 48~hr rain-on-grid storm) revealed five compounding scaling walls:
+
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{Direct Cholesky $\Theta(N^{1.5})$ Wall \& AMD vs.\ Nested Dissection Crossover:} On 2D planar graphs, optimal Nested Dissection (ND) requires $\Theta(N\log N)$ fill-in and $\Theta(N^{1.5})$ flops~\cite{george1973,lipton1979}, whereas \code{faer\_spd.rs} passed default Approximate Minimum Degree (AMD) ordering ($\sim O(N^{1.65})$ flops). Furthermore, \code{spd\_reuse.rs} required \emph{bitwise equality} across all $\approx 3N$ upper entries before skipping refactorization---forcing a full $O(N^{1.5})$ refactorization whenever a single wetting cell changed $A_i(z_i)$ during an inner Casulli sweep.
+  \item \textbf{256~MiB Pattern-Cache Cliff \& Per-Step Solver Drop:} The default per-thread LRU budget (\code{DEFAULT\_BUDGET\_BYTES = 256 MiB}) rejects any symbolic/numeric handle above $\sim 220\text{k}$ cells (\code{OVERSIZE}). Paired with \code{ActiveCache::park} dropping the solver every step (\code{dw\_active.rs:79}), large active subgrids incur full symbolic re-analysis on every timestep.
+  \item \textbf{30\% Rain-on-Grid Cutoff \& \code{dw\_partial.rs} Full-Mesh Leaks:} Both \code{ActiveDomain} and \code{PartialGrid} abort above a 30\% cell fraction after a 5-hop BFS halo ($|B_5| = 61$ cells on a quad grid), so $0.5\%$ scattered unconverged seeds immediately force full-mesh solves. Even when \code{PartialGrid} triggered, \code{dw\_partial.rs:186} cloned the entire full-mesh \code{CsrPattern} and ran \code{pressure\_product} across all $N$ cells on every inner iteration, while \code{swe\_elm/step.rs:386} evaluated \code{face\_section} on 100\% of excluded faces.
+  \item \textbf{Per-Step Heap Churn \& AoS Bandwidth Waste:} \code{dw.rs} allocated and dropped 13 full-mesh vectors ($\approx 120\text{ MB/step}$ at $N=1\text{M}$), \code{swe\_elm/step.rs} churned $\approx 560\text{ MB/step}$, \code{GriddedRain} pre-materialized $2.30\text{ GB}$ of \code{f64} frames, \code{Cell}/\code{Face} structs occupied 40/48~B AoS layouts with 16~B \code{OrientedFace} entries, DW lacked \code{StorageMemo}, \code{FaceMemo} executed atomic acquire/release fences on every lookup, and \code{forcing.rs} called \code{pow(r, 2/3)} even on memo hits.
+  \item \textbf{Desktop Dual-Channel DDR4 Bandwidth Ceiling:} Sparse iterative solvers and HTAB lookups have arithmetic intensity $\le 0.25\text{ FLOP/B}$ and are strictly DRAM-bandwidth bound. On an 8-core desktop Rocket Lake workstation (\code{CLB08}, dual-channel DDR4-3200: $\sim 44\text{ GB/s}$ STREAM Triad peak, $\sim 25\text{ GB/s}$ irregular CSR), no same-$\Delta t$ CPU-only solver can exceed $\sim 2.1$--$3.4\times$ over 4-core HEC-RAS 7.0.2; breaking $\ge 20\times$ at strict L2 parity requires moving the entire 2D time-stepping loop into high-bandwidth GPU VRAM.
+\end{enumerate}
+
+% ============================================================================
+\section{Algorithmic and Systems Contributions}
+\label{sec:methods}
+% ============================================================================
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  node distance=0.45cm and 0.55cm,
+  box/.style={draw=#1, fill=#1!8, rounded corners=3pt, thick, align=center, inner sep=5pt},
+  kbox/.style={draw=#1, fill=white, rounded corners=2pt, semithick, align=center, inner sep=4pt},
+  arr/.style={-{Latex[length=2.2mm]}, thick, color=archslate},
+  darr/.style={-{Latex[length=2.2mm]}, thick, dashed, color=archamber}
+]
+
+% Host Rust Box
+\node[box=archblue, minimum width=14.6cm, minimum height=1.25cm] (host) {};
+\node[anchor=north west, font=\footnotesize\bfseries, text=archblue] at ([xshift=4pt,yshift=-2pt]host.north west) {Pure-Rust MIT Host (\code{fast-unsteady} CLI + \code{fast-unsteady-2d} + \code{fast-unsteady-accel-abi})};
+\node[kbox=archblue, minimum width=3.9cm] (soa) at ([xshift=-4.9cm,yshift=-0.16cm]host.center) {\textbf{Stage 1 SoA Core}\\ \code{MeshSoa}, \code{HtabSoa}, \code{nd.rs}, \code{amg.rs}};
+\node[kbox=archblue, minimum width=4.3cm] (abi) at ([xshift=0.0cm,yshift=-0.16cm]host.center) {\textbf{Zero-Dep Plugin Loader}\\ \code{dlopen}/\code{LoadLibraryW} + \code{MemoryBudget}};
+\node[kbox=archblue, minimum width=4.1cm] (io) at ([xshift=4.95cm,yshift=-0.16cm]host.center) {\textbf{Host Boundary / Output}\\ Compact BCs, HDF5 Results};
+
+% GPU VRAM Container
+\node[box=archteal, minimum width=14.6cm, minimum height=5.85cm, below=0.85cm of host] (gpu) {};
+\node[anchor=north west, font=\footnotesize\bfseries, text=archteal] at ([xshift=4pt,yshift=-2pt]gpu.north west) {100\% VRAM-Resident CUDA Plugin (\code{libfast\_unsteady\_gpu\_agmg.\{so,dll\}} --- Zero External Libs Beyond \code{cudart})};
+
+% Static VRAM Storage strip
+\node[kbox=archteal, minimum width=4.3cm] (htab) at ([xshift=-4.75cm,yshift=1.82cm]gpu.center) {\textbf{Warp-Coalesced \code{AoSoA-32} HTABs}\\ Cell $V(z)$ \& Face $(A,P,n)$ + \code{u8 seg\_hint}};
+\node[kbox=archteal, minimum width=4.3cm] (geom) at ([xshift=0.0cm,yshift=1.82cm]gpu.center) {\textbf{Static Mesh \& Stencil CSRs}\\ Upper+Lower CSR, \code{dw\_gradient} CSR};
+\node[kbox=archteal, minimum width=4.3cm] (hier) at ([xshift=4.75cm,yshift=1.82cm]gpu.center) {\textbf{Frozen-$\mathbf{P}$ AGMG Hierarchy}\\ Unscaled FP64 $\mathbf{A}_\ell$ + \code{MP-SafeF32-All} $\tilde{\mathbf{A}}_\ell$};
+
+% 5-phase pipeline inside GPU
+\node[kbox=archslate, minimum width=2.55cm] (p1) at ([xshift=-5.65cm,yshift=0.15cm]gpu.center) {\textbf{1. Face Forcing}\\ \code{forcing\_stage1/2}\\ FP64 \code{cbrt}, \code{grad}};
+\node[kbox=archslate, minimum width=2.55cm] (p2) at ([xshift=-2.80cm,yshift=0.15cm]gpu.center) {\textbf{2. Assembly}\\ \code{dw\_assemble}\\ Atomic-free CSR};
+\node[kbox=archamber, minimum width=3.1cm] (p3) at ([xshift=0.35cm,yshift=0.15cm]gpu.center) {\textbf{3. Rows + SpMV + Red.}\\ \code{rows\_spmv\_reduce}\\ 48 B D2H Summary};
+\node[kbox=archred, minimum width=3.2cm] (p4) at ([xshift=3.85cm,yshift=0.15cm]gpu.center) {\textbf{4. In-VRAM AGMG}\\ Adaptive \code{V-PCG} $\to$\\ \code{K-top2 FCG(1)} + Graph};
+\node[kbox=archslate, minimum width=2.0cm] (p5) at ([xshift=6.55cm,yshift=0.15cm]gpu.center) {\textbf{5. Finish}\\ $Q_f$ + Clamp\\ $z \ge z_{\min}$};
+
+% Two-tier refresh box at bottom of GPU
+\node[kbox=archamber, minimum width=6.6cm] (t1) at ([xshift=-3.55cm,yshift=-1.95cm]gpu.center) {\textbf{Tier 1 (Cross-Step, 0 H2D): Frozen-$\mathbf{P}$ Galerkin Refresh}\\ Atomic-free \code{(src\_ptr, src\_idx)} gather: $2.01\text{ ms}$ @ 500k (20 steps)};
+\node[kbox=archamber, minimum width=6.6cm] (t2) at ([xshift=3.55cm,yshift=-1.95cm]gpu.center) {\textbf{Tier 2 (Inner Newton): $O(N)$ Coarse-Diagonal Refresh}\\ $\Delta d_{\ell+1}=P_\ell^T\Delta d_\ell$ + 1-block Cholesky: $0.46\text{ ms}$ (CUDA Graph valid!)};
+
+% Arrows host <-> GPU
+\draw[arr] ([xshift=-1.2cm]abi.south) -- node[left, font=\scriptsize, align=right]{One-time upload\\ (SoA + HTABs)} ([xshift=-1.2cm]abi.south |- gpu.north);
+\draw[darr] ([xshift=1.2cm]abi.south) -- node[right, font=\scriptsize, align=left]{Tiny BCs / step\\ Output readback only} ([xshift=1.2cm]abi.south |- gpu.north);
+
+% Pipeline arrows
+\draw[arr] (p1) -- (p2);
+\draw[arr] (p2) -- (p3);
+\draw[arr] (p3) -- (p4);
+\draw[arr] (p4) -- (p5);
+
+% Inner Casulli loop arrow from p4 back to p3
+\draw[arr, color=archred] (p4.south) -- ++(0,-0.45) -| node[pos=0.25, below, font=\scriptsize, text=archred]{Inner Casulli Newton loop ($z \mathrel{+}= \Delta z$; Tier 2 diag refresh)} (p3.south);
+
+% Connections to storage & tiers
+\draw[arr, thin, color=archteal] (htab.south) -- (p1.north);
+\draw[arr, thin, color=archteal] (geom.south) -- (p2.north);
+\draw[arr, thin, color=archteal] (hier.south) -- (p4.north);
+\draw[darr, thin] (p2.south) |- (t1.west);
+\draw[darr, thin] (t1.east) -- (t2.west);
+\draw[darr, thin] (t2.north) -- ([xshift=0.3cm]p4.south);
+
+\end{tikzpicture}
+\caption{End-to-end architecture of the zero-dependency dynamic CUDA plugin and 100\% VRAM-resident 2D Diffusion Wave engine (\code{dw\_vram\_engine.cu} + \code{agmg\_plugin.cu}). Static SoA geometry and warp-coalesced \code{AoSoA-32} HTABs upload once; only compact per-step boundary conditions and a 48-byte convergence summary per Casulli Newton iteration cross PCIe during time stepping.}
+\label{fig:architecture}
+\end{figure}
+
+Figure~\ref{fig:architecture} summarizes the composed architecture across the Rust host and optional CUDA plugin. We detail each algorithmic and systems layer below.
+
+\subsection{Stage~1 L1-Safe Foundation and Multilevel Nested Dissection (\code{nd.rs})}
+\label{sec:stage1}
+Before introducing iterative or GPU solvers, Stage~1 (\code{63d6714}--\code{cb8152c}) eliminates every L1-safe baseline pathology without altering default \code{--rust-mode strict} bitwise outputs:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Zero-Allocation Workspaces \& Exact Memoization:} Persistent \code{DwWorkspace} and \code{SweWorkspace} structs reuse all scratch vectors across timesteps, removing $120\text{--}560\text{ MB/step}$ of heap churn. DW gains bit-keyed \code{StorageMemo} paired with per-entity \code{u8} HTAB segment hints, \code{FaceMemo} caches precomputed $R^{2/3}$/$R^{4/3}$ powers, and \code{dw\_partial.rs} and \code{swe\_elm/partial.rs} are refactored to local frontier BFS without full-mesh CSR cloning.
+  \item \textbf{Cache Budget \& Pure-Rust Multilevel Nested Dissection (\code{nd.rs}):} The \code{spd\_reuse} default budget rises from 256~MiB to 1~GiB, and \code{faer\_spd.rs} gains opt-in Nested Dissection (\code{FAST\_UNSTEADY\_FAER\_ORDERING=nd}). Implemented in $\sim 1{,}500$ lines of zero-dependency Rust (\code{crates/fast-unsteady-linalg/src/nd.rs}), \code{nested\_dissection} splits disconnected components, applies heavy-edge multilevel coarsening down to $|V| \le 96$, computes balanced pseudo-peripheral BFS/GGGP bisections with 2-way edge-cut and weighted Fiduccia--Mattheyses (FM) vertex-separator refinement (\code{BALANCE\_FACTOR = 0.54}), orders separator chains by BFS for dense supernode locality, and orders leaves ($|V| \le 64$) via exact 64-bit bitmask Halo-Aware Minimum Degree with ancestor-separator penalties.
+  \item \textbf{Contiguous SoA Layout \& Bit-Exact Parallel DW:} \code{MeshSoa} and \code{HtabSoa} (\code{soa.rs}) eliminate all nested \code{Vec<Vec<\_>>} pointers and bit-pack each \code{(face, orientation)} ring entry into 4~bytes (\code{u32} with sign in bit~31). For multi-threaded CPU DW, \code{LowerOffDiagIndex} (\code{dw.rs:113-162}) precomputes the strictly-lower symmetric transpose of the upper CSR pattern so every cell row computes $(\mathbf{P}\mathbf{z})_i$ atomically-free in exact ascending neighbor order, preserving bit-identical parallel reductions across thread counts.
+\end{itemize}
+
+\subsection{Unscaled FP64 Aggregation and Row-Normalized \code{MP-SafeF32-All} Smoothers}
+\label{sec:agmg_theory}
+
+During adversarial review (\code{R02}), we uncovered a subtle but fatal mathematical failure mode common to naive mixed-precision AMG proposals~\cite{stuben2001} on high-contrast hydraulic matrices ($\kappa \sim 10^{10}$--$10^{12}$): attempting to avoid FP32 overflow/underflow by applying symmetric Jacobi equilibration $\hat{\mathbf{A}}_0 = \mathbf{S}^{-1/2}\mathbf{A}_0\mathbf{S}^{-1/2}$ ($S_{ii} = a_{ii}$) \emph{prior} to boolean aggregation (Proposition~\ref{prop:jacobi_bug}).
+
+\begin{proposition}[Near-Nullspace Corruption Under Pre-Aggregation Jacobi Equilibration]
+\label{prop:jacobi_bug}
+Let $\mathbf{A}_0 = \mathbf{D}_0 + \mathbf{T} \in \R^{N\times N}$ be an SPD Casulli M-matrix with positive storage diagonal $\mathbf{D}_0 = \operatorname{diag}(d_1,\dots,d_N)$ and symmetric graph Laplacian $\mathbf{T}$ satisfying $\mathbf{T}\ones = \mathbf{0}$ and edge weights $w_e = -T_{ij} \ge 0$. Let $\mathbf{S} = \operatorname{diag}(a_{11},\dots,a_{NN})$ with $a_{ii} = d_i + \sum_{j\ne i} w_{ij}$, and define the Jacobi-equilibrated operator $\hat{\mathbf{A}}_0 = \mathbf{S}^{-1/2}\mathbf{A}_0\mathbf{S}^{-1/2}$. Then:
+\begin{enumerate}[label=(\alph*),leftmargin=1.6em]
+  \item The zero-energy mode of the equilibrated Laplacian $\hat{\mathbf{T}} = \mathbf{S}^{-1/2}\mathbf{T}\mathbf{S}^{-1/2}$ is $\hat{\mathbf{v}}_0 = \mathbf{S}^{1/2}\ones = (\sqrt{a_{11}}, \dots, \sqrt{a_{NN}})^T$, \emph{not} $\ones$.
+  \item Evaluating the Rayleigh energy of the boolean constant vector $\ones \in \operatorname{range}(\mathbf{P}_\ell)$ (for any unsmoothed boolean prolongation $\mathbf{P}_\ell \in \{0,1\}^{N \times N_c}$) yields
+  \begin{equation}
+    \ones^T \hat{\mathbf{A}}_0 \ones = \sum_{e=(i,j)} w_e \left(\frac{1}{\sqrt{a_{ii}}} - \frac{1}{\sqrt{a_{jj}}}\right)^{\!2} + \sum_{i=1}^N \frac{d_i}{a_{ii}}.
+    \label{eq:jacobi_energy}
+  \end{equation}
+  \item Consequently, whenever adjacent cells exhibit high conductance contrast ($a_{ii} \gg a_{jj}$, as at river-bank or sliver transitions), the coarse Galerkin operator $\hat{\mathbf{A}}_1 = \mathbf{P}_0^T \hat{\mathbf{A}}_0 \mathbf{P}_0$ loses the finite-volume M-matrix balance and injects $O(w_e / a_{jj})$ artificial coarse-grid mass, causing unsmoothed boolean AMG convergence to stall ($\rho \to 1$).
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+Because $\mathbf{T}\ones = \mathbf{0}$, $\hat{\mathbf{T}}(\mathbf{S}^{1/2}\ones) = \mathbf{S}^{-1/2}\mathbf{T}\ones = \mathbf{0}$, establishing (a). For any $\mathbf{x} \in \R^N$, the quadratic form of $\mathbf{A}_0$ decomposes as $\mathbf{x}^T \mathbf{A}_0 \mathbf{x} = \sum_{e=(i,j)} w_e (x_i - x_j)^2 + \sum_i d_i x_i^2$. Substituting $\mathbf{x} = \mathbf{S}^{-1/2}\ones$ gives $\ones^T \hat{\mathbf{A}}_0 \ones = (\mathbf{S}^{-1/2}\ones)^T \mathbf{A}_0 (\mathbf{S}^{-1/2}\ones)$, which equals~\eqref{eq:jacobi_energy}. Since boolean aggregation enforces $\mathbf{P}_0 \ones_c = \ones$, we have $\ones_c^T \hat{\mathbf{A}}_1 \ones_c = \ones^T \hat{\mathbf{A}}_0 \ones$: every cross-contrast edge $e=(i,j)$ with $a_{ii} \ne a_{jj}$ contributes a strictly positive excess diagonal term $w_e(a_{ii}^{-1/2} - a_{jj}^{-1/2})^2$ to the coarse row sums even when $d_i = d_j = 0$, violating the near-nullspace approximation property $\mathbf{1} \in \operatorname{range}(\mathbf{P}_0)$ required by Notay's aggregation theory~\cite{notay2010}.
+\end{proof}
+
+Conversely, casting the \emph{unscaled} matrix $\mathbf{A}_0$ directly to FP32 suffers \textbf{FP32 diagonal absorption}: on deep channel cells with $w_e \sim 10^{10}\text{ ft}^2$ and storage $d_i \sim 10^2\text{ ft}^2$, $\text{fl}_{32}(10^{10} + 10^2) = 10^{10}$ obliterates $d_i$ into rounding noise, rendering coarse levels numerically singular.
+
+We resolve both failure modes simultaneously via \textbf{Unscaled FP64 Aggregation + Row-Normalized \code{MP-SafeF32-All} Smoothers}:
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{Unscaled FP64 Notay Double-Pairwise Aggregation:} The boolean hierarchy $\{\mathbf{P}_\ell\}$ and exact finite-volume Galerkin operators $\mathbf{A}_{\ell+1} = \mathbf{P}_\ell^T \mathbf{A}_\ell \mathbf{P}_\ell$ are constructed in full FP64 directly on unscaled $\mathbf{A}_0$. Each pairwise pass uses Notay's minimum-in-degree $m_i$ bucket queue~\cite{notay2010} and the Napov--Notay~\cite{napov2012} $2\times 2$ M-matrix quality metric
+  \begin{equation}
+    \mu_{ij} = \frac{\dfrac{a_{ii} a_{jj}}{a_{ii} + a_{jj}}}{w_{ij} + \dfrac{s_i s_j}{s_i + s_j}} \le \mu_{\max} = 4.0,
+    \qquad s_i = \max\!\left(\sum_k A_{ik},\; 0\right),
+    \label{eq:napov_notay}
+  \end{equation}
+  with strong negative coupling threshold $\beta = 0.25$ and mutual strong-coupling preference. Isolated dry cells ($\max_{j\ne i} (-A_{ij}) = 0$) receive sentinel \code{agg[i] = -1} and are solved exactly in one fine smoothing step.
+  \item \textbf{Row-Normalized FP32 Smoothers (\code{MP-SafeF32-All}):} On levels above the single-block fusion cutoff ($n_\ell > 512$), we pre-store only the row-normalized smoother matrix
+  \begin{equation}
+    \tilde{A}_{\ell,ij} = \operatorname{fl}_{32}\!\left(\frac{A_{\ell,ij}}{A_{\ell,ii}}\right) \in [-1, 1],
+    \qquad
+    \tilde{b}_{\ell,i} = \operatorname{fl}_{32}\!\left(\frac{b_{\ell,i}}{A_{\ell,ii}}\right),
+  \end{equation}
+  so every polynomial smoothing step $\mathbf{x} \leftarrow \mathbf{x} + \omega_s (\tilde{\mathbf{b}}_\ell - \tilde{\mathbf{A}}_\ell \mathbf{x})$ executes in full-rate FP32 memory bandwidth with unit diagonal and zero exponent underflow/overflow at arbitrary $10^{16}\times$ contrast. Meanwhile, \textbf{all} residual evaluations $\mathbf{r}_\ell = \mathbf{b}_\ell - \mathbf{A}_\ell \mathbf{x}_\ell$, coarse restrictions/prolongations, K-cycle $2\times 2$ Galerkin projections, coarsest dense Cholesky ($n_L \le 64$), and outer Krylov vectors remain in exact FP64~\cite{goeddeke2008,carson2018}.
+  \item \textbf{Spectral Polynomial Smoothers, Selective \code{K-top2}, and Single-Block Coarse Fusion:} Because $\mathbf{A}_\ell$ is an SPD M-matrix, $\lambda(\mathbf{D}_\ell^{-1}\mathbf{A}_\ell) \subset (0, 2]$ holds unconditionally with zero power-iteration setup. We use degree-2 Chebyshev on $[0.25, 2.0]$ (\code{cheb2}) inside a V-cycle with outer PCG by default; if iterations exceed $16$ (indicating $10^8\text{--}10^{10}\times$ sliver anisotropy), the solver escalates \emph{the same uploaded hierarchy} to \textbf{Lottes (2022) 4th-kind Chebyshev degree-3} (\code{cheb4k3}, optimal damping weights $w_1^{-1}=1.9009688679$, $w_2^{-1}=1.2225209340$, $w_3^{-1}=0.3765101981$)~\cite{lottes2022} paired with \textbf{selective Top-2 K-cycle} (\code{K-top2}, bitmask \code{0x6}: 2-step FP64 Notay--Vassilevski K-cycle~\cite{notay2008} on levels 1 and 2 only, V-cycle on levels $3\dots L$) inside outer \code{FCG(1)}~\cite{notay2000}. Empirically, \code{K-top2} matches the exact iteration count of a full 8-level K-cycle while avoiding $2^6 = 64\times$ coarsest-grid visits (cutting solve time $2.4\times$). All coarse levels with $n_\ell \le 512$ plus the $n_L \le 64$ dense Cholesky direct solve fuse into a single CUDA thread block (\code{coarse\_subcycle\_single\_block\_kernel}) using \code{\_\_syncthreads()} with zero global kernel launch barriers.
+\end{enumerate}
+
+\begin{algorithm}[htbp]
+\caption{Adaptive Zero-Dependency GPU AGMG-PCG/FCG(1) with \code{MP-SafeF32-All} and Two-Tier Refresh}
+\label{alg:gpu_agmg}
+\begin{algorithmic}[1]
+\Require Upper-triangle CSR values $\mathbf{u}$ (in VRAM or host), RHS $\mathbf{b}$, tolerance $\varepsilon$, switch threshold $k_{\text{sw}} = 16$
+\If{hierarchy not built \textbf{or} $\text{steps\_since\_rebuild} \ge \text{freeze\_steps}$ \textbf{or} bad-diagonal flag set}
+  \State Build unscaled FP64 double-pairwise hierarchy $\{\mathbf{A}_\ell, \mathbf{P}_\ell, \text{src\_ptr}_\ell, \text{src\_idx}_\ell\}_{\ell=0}^{L}$ (\eqref{eq:napov_notay})
+  \State Upload hierarchy + row-normalized FP32 $\tilde{\mathbf{A}}_\ell = \text{fl}_{32}(\mathbf{D}_\ell^{-1}\mathbf{A}_\ell)$; factor coarsest $n_L \le 64$ Cholesky in 1 block
+  \State Capture CUDA Graphs $\mathcal{G}_V$ (\code{V-cycle + cheb2}) and $\mathcal{G}_K$ (\code{K-top2 + cheb4k3}) on fixed VRAM buffers
+\ElsIf{off-diagonals bitwise unchanged (Casulli inner sweep)}
+  \State \textbf{Tier 2 ($O(N)$, $\sim 0.46\text{ ms}$):} Update fine diag $\Delta \mathbf{d}_0$; restrict $\Delta \mathbf{d}_{\ell+1} \leftarrow \mathbf{P}_\ell^T \Delta \mathbf{d}_\ell$; refresh $\tilde{\mathbf{A}}_\ell$ rows where $\Delta d_{\ell,i}\ne 0$; refactor 1-block coarsest Cholesky \Comment{$\mathcal{G}_V, \mathcal{G}_K$ stay valid}
+\Else
+  \State \textbf{Tier 1 ($O(\text{nnz})$, $\sim 2.01\text{ ms}$ zero-H2D):} Gather fine values into full $\mathbf{A}_0$; for $\ell=1\dots L$, gather $A_{\ell,k} = \sum_{p \in \text{src}(k)} A_{\ell-1,p}$, update $\tilde{\mathbf{A}}_\ell$; refactor 1-block coarsest Cholesky
+\EndIf
+\State Run FP64 outer PCG with CUDA Graph $\mathcal{G}_V$ (fusing SpMV + 2 dots per iter)
+\If{not converged by iteration $k_{\text{sw}}$}
+  \State Escalate \emph{in-place} to FP64 outer \code{FCG(1)} with CUDA Graph $\mathcal{G}_K$ (\code{K-top2 + cheb4k3})
+\EndIf
+\State \Return FP64 solution $\Delta\mathbf{z}$ (in VRAM or D2H), true relative residual $\|\mathbf{b}-\mathbf{A}_0\Delta\mathbf{z}\|_2 / \|\mathbf{b}\|_2$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Two-Tier Casulli Matrix Invariance in GPU VRAM}
+\label{sec:invariance}
+Because both \code{agmg.rs} (CPU) and \code{agmg\_plugin.cu} (GPU) retain all fixed-pattern CSR slots (including initially dry faces with weight $0$), the sparsity pattern of $\mathbf{A}_0$ and every coarse Galerkin operator $\mathbf{A}_\ell$ remains topologically invariant across advancing wetting fronts:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Tier 1 --- Cross-Step Frozen-$\mathbf{P}$ Atomic-Free Galerkin Refresh:} During host hierarchy construction, \code{build\_galerkin\_boolean} records a compact gather CSR \code{(coarse\_src\_ptr, coarse\_src\_idx)} mapping each coarse nonzero entry $A_{\ell,k}$ to the exact fine full-CSR slots contributing to it. On subsequent timesteps (up to \code{freeze\_steps = 20}), \code{refresh\_coarse\_galerkin\_kernel} recomputes every coarse level $A_{\ell} = P_{\ell-1}^T A_{\ell-1} P_{\ell-1}$, recomputes $\tilde{\mathbf{A}}_\ell$, checks positivity ($d_{\ell,I} > 0$), and refactors the coarsest dense Cholesky---with \textbf{zero atomics, zero SpGEMM, and zero host interaction} ($2.01\text{ ms}$ zero-H2D at $500\text{k}$ cells). Adaptive safeguards trigger full re-aggregation immediately if any coarse diagonal loses positivity or if Krylov iterations inflate past $1.75\times$ the baseline count.
+  \item \textbf{Tier 2 --- Intra-Step $O(N)$ Diagonal-Only Refresh:} Across Casulli inner Newton sweeps, $\mathbf{T}$ is bitwise frozen and only $D_i = A_i(z_i)$ updates. Because $\mathbf{P}_\ell$ is boolean, the coarse diagonal perturbation obeys the exact linear restriction $\Delta d_{\ell+1,I} = \sum_{i \in I} \Delta d_{\ell,i}$. Updating all 8 levels + touched $\tilde{\mathbf{A}}_\ell$ rows + 1-block Cholesky executes in $0.45\text{--}0.51\text{ ms}$ at $500\text{k}$ cells ($250\times\text{--}600\times$ faster than NVIDIA AmgX's $120\text{--}280\text{ ms}$ \code{resetup}). Crucially, both Tier~1 and Tier~2 update device buffers \emph{in place} at fixed VRAM addresses, so captured CUDA Graphs $\mathcal{G}_V$ and $\mathcal{G}_K$ remain 100\% valid without re-capture.
+\end{itemize}
+
+\subsection{Warp-Coalesced \code{AoSoA-32} HTABs and Full VRAM-Resident 2D DW}
+\label{sec:vram_dw}
+Under naive entity-major SoA HTAB storage (\code{htab[e * K + k]}), adjacent threads in a 32-thread warp stride $4K$ bytes apart (e.g., $120\text{ B}$ for $K=30$ knots), causing $4\times\text{--}8\times$ DRAM sector amplification. Packing ragged subgrid tables into \textbf{warp-interleaved \code{AoSoA-32}} groups 32 consecutive entities into a warp tile $g = \lfloor e/32 \rfloor$ with lane $l = e \bmod 32$, storing knot $k$ of entity $e$ at
+\begin{equation}
+  \operatorname{idx}_{\text{AoSoA-32}}(e, k) = \bigl(\text{group\_base}[\lfloor e/32 \rfloor] + k\bigr) \cdot 32 + (e \bmod 32).
+  \label{eq:aosoa32}
+\end{equation}
+All 32 threads hitting the same depth segment $k$ load a single contiguous 128-byte cache line via~\eqref{eq:aosoa32} with zero extra VRAM (modulo slight padding when curves within a 32-entity group have unequal knot counts). Each entity maintains a 1-byte \code{u8 seg\_hint} updated via a $\pm 1$ neighbor walk with binary-search fallback, yielding a $99.98\%$ hit rate in live runs. Algorithm~\ref{alg:vram_dw} details the resulting five-phase VRAM-resident 2D DW timestep.
+
+\begin{algorithm}[htbp]
+\caption{Full VRAM-Resident 2D Diffusion Wave Timestep (\code{fu\_gpu\_dw\_step} in \code{dw\_vram\_engine.cu})}
+\label{alg:vram_dw}
+\begin{algorithmic}[1]
+\Require Device-resident state $\mathbf{z}^n$, static \code{AoSoA-32} HTABs, compact step BCs, optional source rates $\mathbf{S}$, controls $(\Delta t, \theta, \text{tol}_{\text{vol}}, \text{tol}_{\text{stage}})$
+\State \textbf{Phase 1 (Face Forcing):} Launch \code{dw\_forcing\_stage1\_kernel} (FP64 \code{interior\_face\_stage\_702}, \code{AoSoA-32} face HTABs, \code{cbrt(R)}\textsuperscript{2}), compact BC kernels (Stage / Flux / NormalDepth), and \code{dw\_forcing\_stage2\_kernel} (exact 4-unrolled + reversed-tail FP64 \code{dw\_gradient} tangential stencil)
+\State \textbf{Phase 2 (Atomic-Free Assembly):} Launch \code{dw\_assemble\_kernel} (one thread per cell $i$): evaluate $V_i(z_i^n)$, zero cell's upper CSR row, accumulate $T_{ii}$, upper off-diagonals $-w_f$, explicit $(1-\theta)$ terms, and target $b_i$ with zero atomics
+\State \textbf{Phase 3 \& 4 (In-VRAM Casulli Newton Loop):}
+\Loop
+  \State Launch fused \code{dw\_rows\_spmv\_reduce\_kernel} + \code{dw\_reduce\_finalize\_kernel}: evaluate $(V_i, A_i)$ via \code{AoSoA-32}, write $A_{ii} \leftarrow A_i + T_{ii}$, compute exact symmetric $(\mathbf{P}\mathbf{z})_i$ via upper+lower CSR, form $r_i = b_i - V_i - (\mathbf{P}\mathbf{z})_i$, and reduce \code{DwReduceSummary}
+  \State Copy \textbf{48 bytes} (\code{DwReduceSummary}) D2H via pinned memory; check exact 7.0.2 inner/outer convergence (\eqref{eq:res_depth})
+  \If{converged} \textbf{break} \EndIf
+  \State Refresh embedded AGMG in VRAM directly from \code{d\_upper\_values}: Tier~1 Galerkin on first solve of step, Tier~2 $O(N)$ diagonal refresh on inner iterations $> 0$ (0~bytes H2D)
+  \State Execute Algorithm~\ref{alg:gpu_agmg} in VRAM; apply $z_i \mathrel{+}= \Delta z_i$ via \code{dw\_apply\_delta\_kernel}
+\EndLoop
+\State \textbf{Phase 5 (Finish):} Evaluate unclamped face discharges (\code{dw\_finish\_discharge\_kernel}), then clamp $z_i \leftarrow \max(z_i, z_{\min,i})$ (\code{dw\_clamp\_stage\_kernel}). Download full state only at HDF5 output intervals.
+\end{algorithmic}
+\end{algorithm}
+
+Following OpenSWMM v6's dynamic plugin model~\cite{openswmm6}, the base Rust binary has \textbf{zero CUDA/HIP/Vulkan SDK dependencies}. \code{crates/fast-unsteady-accel-abi} defines a versioned ABI (\code{ABI\_VERSION = 1}) with \code{dlopen}/\code{LoadLibraryW} loading, a $120\text{ GB/s}$ bandwidth eligibility floor (\code{MIN\_UNSTEADY\_BANDWIDTH\_GB\_S}, automatically rejecting low-bandwidth shared-DDR4 iGPUs such as Intel UHD~750), and pre-allocation \code{MemoryBudget} admission guards (80\% / 512~MiB reserve on discrete VRAM; 50\% / 4~GiB reserve on unified memory).
+
+% ============================================================================
+\section{Empirical Evaluation}
+\label{sec:eval}
+% ============================================================================
+
+\subsection{Hardware Testbeds and Experimental Protocol}
+All measurements were collected live on dedicated CLB Engineering hosts at branch \code{feat/p06-gpu-dw-amg} (commit \code{44d2141}), using release builds (\code{rustc 1.99.1}, \code{nvcc 12.9 V12.9.41}, \code{g++ 14.2.0}) with medians over repeated runs:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{\code{CLB08} (Windows 11 Workstation):} 8-core Intel Core i9-11900KF @ 3.50~GHz (64~GB dual-channel DDR4-3200, $\sim 44\text{ GB/s}$ peak), NVIDIA Quadro P2200 (\code{sm\_61} Pascal, 1,280 CUDA cores, 5,120~MiB GDDR5X @ $200.2\text{ GB/s}$, 1:32 FP64, driver \code{582.67}, Vulkan \code{wgpu 30.0.2} with \code{SHADER\_F64=true}).
+  \item \textbf{\code{CLB07} (Linux CUDA Host):} Debian 13 (\code{glibc 2.41}), Intel Core i9-11900K (8 vCPU), NVIDIA GeForce GTX 1660 Ti (\code{sm\_75} Turing, 24 SMs, 6,144~MiB GDDR6, 5,757~MiB free, $288.0\text{ GB/s}$ peak, 1:32 FP64, driver \code{610.43.02}, CUDA 12.9 + Nsight Compute \code{ncu} + \code{cuSPARSE}/\code{cuBLAS}).
+\end{itemize}
+
+\subsection{Direct Ordering (\code{spd\_scaling}) and CPU Pure-Rust AGMG (\code{amg\_scaling})}
+Table~\ref{tab:spd_amg_scaling} presents live \code{CLB08} timings for \code{spd\_scaling} ($1\text{k}\text{--}100\text{k}$) and \code{amg\_scaling} ($10\text{k}\text{--}500\text{k}$), comparing \code{faer} AMD, \code{faer} pure-Rust Nested Dissection (\code{nd.rs}), and pure-Rust FP64 \code{AmgSpdSolver} (\code{amg.rs}, $\text{tol}=10^{-10}$, 1t and 8t).
+
+\begin{table}[htbp]
+\centering
+\caption{Live \code{CLB08} scaling (\code{spd\_scaling} at $1\text{k}$--$25\text{k}$; \code{amg\_scaling} at $10\text{k}$--$500\text{k}$) on 2D randomly numbered 5-point DW pressure systems ($\text{tol}=10^{-10}$ for AMG; relative residuals $10^{-16}$ for \code{faer} and $10^{-14}$--$10^{-13}$ for AMG).}
+\label{tab:spd_amg_scaling}
+\small
+\begin{tabular}{@{}rrrrrrrr@{}}
+\toprule
+\textbf{Cells $N$} & \textbf{\code{faer-amd}} & \textbf{\code{faer-nd}} & \textbf{ND / AMD} & \textbf{\code{amg-1t}} & \textbf{\code{amg-8t}} & \textbf{\code{amg-8t}} & \textbf{AMG $C_{\text{op}}$} \\
+ & \textbf{ref.+sol (ms)} & \textbf{ref.+sol (ms)} & \textbf{$L_{\text{nnz}}$ (M)} & \textbf{diag+sol (ms)} & \textbf{gal+sol (ms)} & \textbf{diag+sol (ms)} & \textbf{(lvls / it)} \\
+\midrule
+1,024 & 0.197 & 0.199 & 0.015 / 0.012 & --- & --- & --- & --- \\
+5,041 & 1.843 & 1.965 & 0.103 / 0.093 & --- & --- & --- & --- \\
+10,000 & 5.40 & 6.42 & 0.238 / 0.213 & 2.84 & 2.84 & 2.54 & 1.443 (4 / 3) \\
+24,964 & 11.97 & 13.39 & 0.898 / 0.890 & --- & --- & --- & --- \\
+50,176 & 43.38 & 33.45 & 1.945 / 2.034 & 10.34 & 12.67 & 10.46 & 1.452 (5 / 3) \\
+99,856 & 181.17 & 121.40 & 4.254 / 4.514 & 24.37 & 23.56 & 20.05 & 1.456 (6 / 3) \\
+250,000 & 1,006.55 & 565.33 & 11.617 / 13.218 & 71.49 & 58.47 & 54.58 & 1.456 (7 / 3) \\
+499,849 & 2,848.34 & 1,536.35 & 25.003 / 28.963 & 152.43 & 123.94 & 97.10 & 1.456 (7 / 3) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Key CPU scaling findings from Table~\ref{tab:spd_amg_scaling} and Figure~\ref{fig:scaling_loglog}:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{AMD $\to$ ND Crossover:} Nested Dissection crosses over AMD between $N=25\text{k}$ and $50\text{k}$, reaching $1.49\times$ speedup at $100\text{k}$ ($121.4\text{ ms}$ vs.\ $181.2\text{ ms}$) and $1.85\times$ at $500\text{k}$ ($1{,}536.4\text{ ms}$ vs.\ $2{,}848.3\text{ ms}$, cutting fill-in from $28.96\text{M}$ to $25.00\text{M}$).
+  \item \textbf{Pure-Rust $O(N)$ AMG Dominance:} At $N=500\text{k}$, \code{amg-8t} diagonal-refresh + solve runs in $97.10\text{ ms}$---\textbf{$29.3\times$ faster than \code{faer-amd}} and \textbf{$15.8\times$ faster than \code{faer-nd}}---with strictly constant $3$ FCG iterations and $C_{\text{op}} = 1.456$ across $10\text{k}\to 500\text{k}$.
+  \item \textbf{CPU Frozen-$\mathbf{P}$ 10-Step Perturbed Off-Diagonals ($N=499{,}849$):} Reusing frozen $\mathbf{P}$ via $O(\text{nnz})$ Galerkin refresh (\code{freeze\_steps=20}) cuts 10-step median setup+solve from $568.22\text{ ms}$ ($414.03\text{ ms}$ setup) to $177.74\text{ ms}$ ($31.78\text{ ms}$ setup, $3.20\times$ faster) on 1~thread, and from $557.24\text{ ms}$ to $117.55\text{ ms}$ ($34.28\text{ ms}$ setup, $4.74\times$ faster) on 8~threads with zero iteration inflation ($3.0$ avg iters, $\max \|\mathbf{r}\|_2/\|\mathbf{b}\|_2 = 3.70 \times 10^{-12}$).
+  \item \textbf{CPU Torture Matrix ($\kappa \ge 4.89\times 10^{10}$, $6.31\times 10^{10}\times$ contrast, 10.1\% dry):} On \code{amg\_scaling}'s 500k \code{KT-0B} high-contrast matrix ($\text{tol}=10^{-10}$), pure-Rust FP64 \code{amg-1t} converges reliably in 45~iters (cold: $236.9\text{ ms}$ setup + $2{,}804.7\text{ ms}$ solve, $\max|\Delta z| = 4.26\times 10^{-8}\text{ ft}$; inner diagonal refresh: $9.66\text{ ms}$ + $2{,}537.6\text{ ms}$ in 41~iters) and \code{amg-8t} in 46~iters ($2{,}216.8\text{ ms}$, $\max|\Delta z| = 6.75\times 10^{-8}\text{ ft}$). This confirms both mathematical robustness at $\kappa > 10^{10}$ and the hard desktop DDR4 bandwidth ceiling ($2.2\text{ s}$/solve on CPU vs.\ $62\text{ ms}$ on GPU).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{loglogaxis}[
+  width=0.92\textwidth,
+  height=7.2cm,
+  xlabel={Mesh Size $N$ (Physical 2D Cells)},
+  ylabel={Median Linear Solve Time per Step (ms)},
+  xmin=8000, xmax=1200000,
+  ymin=1.5, ymax=5000,
+  grid=both,
+  grid style={line width=0.2pt, draw=gray!25},
+  major grid style={line width=0.4pt, draw=gray!45},
+  legend pos=north west,
+  legend style={font=\scriptsize, fill=white, fill opacity=0.9, draw=black!30, cells={anchor=west}},
+  tick label style={font=\footnotesize},
+  label style={font=\small\bfseries}
+]
+
+% faer-amd (CPU 1t, amg_scaling)
+\addplot[color=archred, mark=square*, thick, mark size=2.2pt] coordinates {
+  (10000, 5.40)
+  (50176, 43.38)
+  (99856, 181.17)
+  (250000, 1006.55)
+  (499849, 2848.34)
+};
+\addlegendentry{CPU \code{faer-amd} (1t, $O(N^{1.65})$)}
+
+% faer-nd (CPU 1t, amg_scaling)
+\addplot[color=archamber, mark=triangle*, thick, mark size=2.5pt] coordinates {
+  (10000, 6.42)
+  (50176, 33.45)
+  (99856, 121.40)
+  (250000, 565.33)
+  (499849, 1536.35)
+};
+\addlegendentry{CPU \code{faer-nd} (1t, $O(N^{1.5})$, \code{nd.rs})}
+
+% CPU amg-1t diag_refresh+solve
+\addplot[color=archblue, mark=o, thick, dashed, mark size=2.2pt] coordinates {
+  (10000, 2.84)
+  (50176, 10.34)
+  (99856, 24.37)
+  (250000, 71.49)
+  (499849, 152.43)
+};
+\addlegendentry{CPU \code{amg-1t} diag+solve ($O(N)$)}
+
+% CPU amg-8t diag_refresh+solve
+\addplot[color=archblue, mark=*, thick, mark size=2.2pt] coordinates {
+  (10000, 2.54)
+  (50176, 10.46)
+  (99856, 20.05)
+  (250000, 54.58)
+  (499849, 97.10)
+};
+\addlegendentry{CPU \code{amg-8t} diag+solve ($O(N)$)}
+
+% GPU AGMG V-cycle cold (CLB07 GTX 1660 Ti, std DW tol=1e-6)
+\addplot[color=archteal, mark=diamond*, thick, mark size=2.6pt] coordinates {
+  (100160, 6.40)
+  (500000, 21.35)
+  (1000000, 40.12)
+};
+\addlegendentry{GPU AGMG V-PCG Cold (1660 Ti, $10^{-6}$)}
+
+% GPU AGMG V-cycle warm inner (CLB07 GTX 1660 Ti, std DW tol=1e-6)
+\addplot[color=archteal, mark=diamond, thick, dotted, mark size=2.6pt] coordinates {
+  (100160, 3.93)
+  (500000, 13.12)
+  (1000000, 24.66)
+};
+\addlegendentry{GPU AGMG V-PCG Warm (1660 Ti, $10^{-6}$)}
+
+% Reference slope guides O(N^1.5) and O(N)
+\addplot[domain=30000:500000, samples=2, color=gray!70, densely dotted, thin] {0.0000045 * x^1.5};
+\node[font=\scriptsize, text=gray!80, rotate=26] at (axis cs:180000, 410) {$\propto N^{1.5}$};
+
+\addplot[domain=50000:1000000, samples=2, color=gray!70, densely dashed, thin] {0.000024 * x};
+\node[font=\scriptsize, text=gray!80, rotate=18] at (axis cs:420000, 7.2) {$\propto N$};
+
+\end{loglogaxis}
+\end{tikzpicture}
+\caption{Log--log linear solver scaling from $10\text{k}$ to $1\text{M}$ cells across CPU direct (\code{faer-amd}, \code{faer-nd}), pure-Rust CPU AGMG (\code{CLB08}), and zero-dependency CUDA AGMG (\code{CLB07} GTX 1660 Ti). Both CPU and GPU AGMG track the $O(N)$ reference slope, breaking the $\Theta(N^{1.5})$ direct-Cholesky barrier by $29\times$--$217\times$.}
+\label{fig:scaling_loglog}
+\end{figure}
+
+\subsection{Multi-Threaded 8-Core Rayon 500k DW (\code{dw\_step\_bench})}
+Table~\ref{tab:dw_step_bench} reports live \code{CLB08} 10-step 500k-cell ($800\times 625$, $1{,}001{,}425$ faces) 2D DW step timings (\code{dw\_step\_bench.rs}, $\Delta t=10\text{ s}$, $\theta=1.0$, 34 total Casulli iterations over 11 steps). Enabling 8-core Rayon cuts non-solve time from $183.00\text{ ms}$ to $117.45\text{ ms}$ ($1.56\times$, limited by dual-channel DDR4), while frozen-$\mathbf{P}$ Galerkin refresh cuts total step time from $5{,}039.01\text{ ms}$ (1t, \code{freeze=0}) to $2{,}566.93\text{ ms}$ (8t, \code{freeze=20}, $1.96\times$ combined speedup) while maintaining $\max|\text{WSE}_{8\text{t}} - \text{WSE}_{1\text{t}}| = 1.56 \times 10^{-12}\text{ ft}$.
+
+\begin{table}[htbp]
+\centering
+\caption{Live \code{CLB08} 500k-cell 2D DW full-step benchmark (\code{dw\_step\_bench}, 10 warm steps after cold step~0, $\text{tol}_{\text{AMG}}=10^{-10}$, 34 Casulli iterations, 10 Galerkin refreshes, 23 inner diagonal refreshes).}
+\label{tab:dw_step_bench}
+\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuration} & \textbf{Cold (ms)} & \textbf{Forcing} & \textbf{DW Non-Solve} & \textbf{Total Non-Solve} & \textbf{AMG (ms)} & \textbf{Step (ms)} & \textbf{Max $|\Delta\text{WSE}|$} \\
+\midrule
+1t + AMG-1t (\code{freeze=0}) & 2,528.9 & 73.55 & 109.44 & 183.00 & 4,855.32 & 5,039.01 & ref. \\
+1t + AMG-1t (\code{freeze=20}) & 2,502.2 & 72.51 & 113.70 & 186.21 & 2,624.53 & 2,807.31 & $1.88\times 10^{-12}\text{ ft}$ \\
+8t + AMG-8t (\code{freeze=0}) & 2,228.5 & 36.17 & 80.89 & 117.06 & 4,609.50 & 4,718.53 & --- \\
+\textbf{8t + AMG-8t (\code{freeze=20})} & \textbf{2,105.7} & \textbf{36.87} & \textbf{80.58} & \textbf{117.45} & \textbf{2,446.76} & \textbf{2,566.93} & $\mathbf{1.56\times 10^{-12}\text{ ft}}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{GPU Linear Solver Evaluation: \code{cuSPARSE} Failure vs.\ Zero-Dep CUDA AGMG}
+\label{sec:gpu_agmg_eval}
+On \code{CLB07} (GTX 1660 Ti, $288\text{ GB/s}$), we first benchmarked SpMV roofline and single-level \code{cuSPARSE} solvers against our zero-dependency CUDA AGMG solver on the verified 500k torture matrix \code{dw\_500k.bin} ($N=500{,}000$, $\text{nnz}=2{,}295{,}676$, $50{,}400$ dry cells = $10.1\%$, conductance contrast $6.31\times 10^{10}\times$, $\kappa(\mathbf{A}) \ge 4.89\times 10^{10}$). Our custom zero-dependency CSR SpMV outperforms \code{cuSPARSE 12.9} by $1.35\times$ in FP64 ($0.170\text{ ms}$ / $220.9\text{ GB/s}$ = $76.7\%$ peak vs.\ $0.230\text{ ms}$ / $163.3\text{ GB/s}$) and $1.31\times$ in FP32 ($0.103\text{ ms}$ / $237.4\text{ GB/s}$ = $82.4\%$ peak vs.\ $0.135\text{ ms}$ / $180.5\text{ GB/s}$).
+
+Table~\ref{tab:kt0b_gpu} summarizes the full solver ablation on \code{dw\_500k.bin}, and Table~\ref{tab:gpu_std_scaling} reports standard 2D DW scaling from $100\text{k}$ to $1\text{M}$ cells.
+
+\begin{table}[htbp]
+\centering
+\caption{Live \code{CLB07} (GTX 1660 Ti) linear-solver evaluation on the 500k-cell \code{dw\_500k.bin} torture matrix ($\kappa \ge 4.89\times 10^{10}$, $6.31\times 10^{10}\times$ contrast, 10.1\% dry; $C_{\text{op}}=1.520$, 8 levels).}
+\label{tab:kt0b_gpu}
+\small
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Solver / Config} & \textbf{Precision (Tol)} & \textbf{VRAM} & \textbf{Iters} & \textbf{Cold} & \textbf{Warm} & \textbf{Max $|\Delta x|$} & \textbf{Speedup vs.} \\
+ & & \textbf{(MiB)} & & \textbf{(ms)} & \textbf{(ms/it)} & \textbf{(ft)} & \textbf{Jac / IC(0)} \\
+\midrule
+\code{cuSPARSE} Raw CG & FP64 ($10^{-6}$) & 54.0 & 2,000* & 892.85 & --- & $3.50\times 10^{-1}$ & STAGNATED \\
+\code{cuSPARSE} Eq.\ Jac-PCG & FP64 ($10^{-6}$) & 54.0 & 1,858 & 833.44 & --- & $2.15\times 10^{-3}$ & $1.0\times$ / $5.8\times$ \\
+\code{cuSPARSE} Eq.\ IC(0)-PCG & FP64 ($10^{-6}$) & 208.0 & 295 & 4,803.51 & --- & $1.46\times 10^{-4}$ & $0.17\times$ / $1.0\times$ \\
+\midrule
+AGMG \code{V-cycle + cheb2} & \code{MP-SafeF32} ($10^{-6}$) & 150.0 & 50 & 83.25 & --- & $1.08\times 10^{-3}$ & $10.0\times$ / $57.7\times$ \\
+AGMG \code{K-full + cheb2} & \code{MP-SafeF32} ($10^{-6}$) & 172.0 & 19 & 154.47 & --- & $1.18\times 10^{-3}$ & $5.4\times$ / $31.1\times$ \\
+AGMG \code{K-top2 + cheb2} & \code{MP-SafeF32} ($10^{-6}$) & 164.0 & 19 & 64.20 & 26.97 (8) & $1.15\times 10^{-3}$ & $13.0\times$ / $74.8\times$ \\
+AGMG \code{K-top2 + cheb4k3} & Pure FP64 ($10^{-6}$) & 142.0 & 15 & 92.65 & 43.24 (7) & $9.91\times 10^{-4}$ & $9.0\times$ / $51.8\times$ \\
+\textbf{AGMG \code{K-top2 + cheb4k3}} & \textbf{\code{MP-SafeF32} ($10^{-6}$)} & \textbf{164.0} & \textbf{15} & \textbf{61.95} & \textbf{28.84 (7)} & $\mathbf{9.91\times 10^{-4}}$ & $\mathbf{13.5\times}$ / $\mathbf{77.5\times}$ \\
+AGMG \code{K-top2 + cheb4k3} & \code{MP-SafeF32} ($10^{-8}$) & 164.0 & 27 & 111.48 & --- & $2.21\times 10^{-5}$ & $1.50\times$ vs.\ FP64 \\
+AGMG \code{K-top2 + cheb4k3} & \code{MP-SafeF32} ($10^{-10}$) & 164.0 & 41 & 169.30 & --- & $1.20\times 10^{-6}$ & $1.50\times$ vs.\ FP64 \\
+\bottomrule
+\multicolumn{8}{@{}l}{\scriptsize *Raw un-equilibrated CG stagnated at max 2,000 iterations with $0.350\text{ ft}$ (4.2~in) stage error. \code{K-top2 + cheb4k3} achieves $L_2(\Delta x) = 1.24\times 10^{-5}\text{ ft}$ at $10^{-6}$.}
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Live \code{CLB07} (GTX 1660 Ti) standard 2D DW scaling ($10^4\times$ contrast, $C_{\text{op}}=1.487$, $C_{\text{grid}}=1.351$, $\text{tol}=10^{-6}$, \code{cheb2}, CUDA Graph enabled) plus standalone C ABI 10-step GPU Galerkin refresh (\code{test\_c\_abi}).}
+\label{tab:gpu_std_scaling}
+\small
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Grid $N$} & \textbf{Cycle + Precision} & \textbf{VRAM} & \textbf{Cold} & \textbf{Diag Ref.} & \textbf{Warm} & \textbf{Max $|\Delta x|$} & \textbf{Max $|r/D|$} \\
+ & & \textbf{(MiB)} & \textbf{(ms / it)} & \textbf{(ms)} & \textbf{(ms / it)} & \textbf{(ft)} & \textbf{(ft)} \\
+\midrule
+100k & \code{V-PCG (MP-SafeF32)} & 30.0 & 6.40 (13) & 0.224 & 3.93 (8) & $4.94\times 10^{-6}$ & $2.91\times 10^{-4}$ \\
+100k & \code{K-top2 FCG1 (MP-SafeF32)} & 34.0 & 10.24 (9) & 0.223 & 6.80 (6) & $1.34\times 10^{-6}$ & $2.15\times 10^{-4}$ \\
+\textbf{500k} & \textbf{\code{V-PCG (MP-SafeF32)}} & \textbf{152.0} & \textbf{21.35 (13)} & \textbf{0.462} & \textbf{13.12 (8)} & $\mathbf{6.39\times 10^{-6}}$ & $\mathbf{3.78\times 10^{-4}}$ \\
+500k & \code{V-PCG (Pure FP64)} & 128.0 & 30.40 (13) & 0.333 & 18.69 (8) & $6.39\times 10^{-6}$ & $3.78\times 10^{-4}$ \\
+500k & \code{K-top2 FCG1 (MP-SafeF32)} & 166.0 & 29.31 (9) & 0.456 & 19.49 (6) & $2.80\times 10^{-6}$ & $2.64\times 10^{-4}$ \\
+\textbf{1M} & \textbf{\code{V-PCG (MP-SafeF32)}} & \textbf{300.0} & \textbf{40.12 (13)} & \textbf{0.793} & \textbf{24.66 (8)} & $\mathbf{9.89\times 10^{-6}}$ & $\mathbf{3.91\times 10^{-4}}$ \\
+1M & \code{V-PCG (Pure FP64)} & 254.0 & 59.05 (13) & 0.568 & 36.33 (8) & $9.89\times 10^{-6}$ & $3.91\times 10^{-4}$ \\
+\midrule
+\multicolumn{8}{@{}l}{\scriptsize \textbf{C ABI 10-Step Perturbed Off-Diagonal GPU Galerkin Refresh (\code{test\_c\_abi}, 500k, \code{192.3 MiB} VRAM):}} \\
+\multicolumn{8}{@{}l}{\scriptsize $\bullet$ \code{std\_dw\_500k} ($10^{-6}$ / $10^{-9}$): 10/10 GPU Galerkin refreshes, median H2D+refresh \textbf{4.200 ms} / \textbf{4.203 ms}, solve \textbf{21.47 ms} / \textbf{37.82 ms} (13.2 / 22.8 avg it).} \\
+\multicolumn{8}{@{}l}{\scriptsize $\bullet$ \code{dw\_500k.bin} (\code{adapt} $10^{-8}$ / \code{K-top2} $10^{-9}$): 10/10 GPU Galerkin refreshes, median H2D+refresh \textbf{4.247 ms} / \textbf{4.219 ms}, $\max|\Delta x| = 2.25\times 10^{-5}$ / $5.12\times 10^{-6}\text{ ft}$.} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:kt0b_gpu} and Table~\ref{tab:gpu_std_scaling} confirm four major findings:
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{Single-Level GPU Solvers Fail Catastrophically:} \code{cuSPARSE} Jacobi-PCG requires 1,858 iterations ($833.44\text{ ms}$), while IC(0)-PCG cuts iterations to 295 but serial triangular level-set wavefronts blow up to $16.28\text{ ms/iter}$ ($4{,}803.51\text{ ms}$ total).
+  \item \textbf{\code{MP-SafeF32-All} Gives Free $1.50\times$ Speedup with Zero Accuracy Loss:} Across $\text{tol} \in \{10^{-6}, 10^{-8}, 10^{-10}\}$, \code{MP-SafeF32-All} matches Pure FP64's exact iteration count ($15/27/41$) and exact stage accuracy ($9.91\times 10^{-4} \to 1.20\times 10^{-6}\text{ ft}$) while running $1.36\times$--$1.50\times$ faster.
+  \item \textbf{Exact $O(1)$ Mesh-Independent Scaling:} Across a $10\times$ cell count increase ($100\text{k}\to 500\text{k}\to 1\text{M}$), iteration counts stay strictly constant ($13$ cold / $8$ warm for V-PCG; $9$ cold / $6$ warm for \code{K-top2}) with only $300.0\text{ MiB}$ VRAM at $1\text{M}$ cells.
+  \item \textbf{Safety Guards Verified Live:} \code{test\_c\_abi} verifies pre-allocation \code{MemoryBudget} rejection (\code{192.3 MiB > 16.0 MiB}) and an all-dry purely diagonal 10k matrix safeguard ($1$ iter, $\max|\Delta x| = 1.11\times 10^{-16}\text{ ft}$, $1.60\text{ MiB}$).
+\end{enumerate}
+
+\subsection{Hardware Nsight Compute (\code{ncu}) Proof of \code{AoSoA-32}}
+\label{sec:ncu_aosoa}
+To verify that warp-coalesced \code{AoSoA-32} physically eliminates GPU DRAM sector amplification on 30-knot subgrid HTABs, Table~\ref{tab:ncu_proof} reports hardware performance counters captured via NVIDIA Nsight Compute (\code{ncu}) on \code{CLB07} (GTX 1660 Ti, 500k Hilbert-ordered mesh, 1 step of \code{kt0c\_cuda\_lia}).
+
+\begin{table}[htbp]
+\centering
+\caption{Hardware Nsight Compute (\code{ncu}) DRAM traffic comparison between warp-coalesced \code{AoSoA-32} and entity-major 30-knot HTAB layouts (500k Hilbert mesh, 1 step, \code{CLB07} GTX 1660 Ti).}
+\label{tab:ncu_proof}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{CUDA Kernel} & \textbf{\code{AoSoA-32} Read} & \textbf{Entity-Maj.\ Read} & \textbf{Read Reduction} & \textbf{\code{AoSoA-32} Write} & \textbf{HW DRAM \% Peak} \\
+\midrule
+\code{face\_flux\_kernel} & 78.02 MB & 332.85 MB & \textbf{4.27$\times$ less} & 5.38 MB & \textbf{90.13\%} \\
+\code{cell\_volume\_stage\_kernel} & 44.89 MB & 95.52 MB & \textbf{2.13$\times$ less} & 8.68 MB & 62.61\% \\
+\midrule
+\textbf{Total per step} & \textbf{122.91 MB R / 14.06 MB W} & \textbf{428.37 MB R / 14.48 MB W} & \textbf{3.23$\times$ total} & --- & \textbf{136.97 MB total*} \\
+\bottomrule
+\multicolumn{6}{@{}l}{\scriptsize *Beats the $142.87\text{ MB}$ logical traffic lower bound via L2 cache reuse across adjacent Hilbert-ordered faces and cells.}
+\end{tabular}
+\end{table}
+
+Transposing the subgrid HTABs from entity-major to \code{AoSoA-32} eliminates $305.9\text{ MB}$ of wasted DRAM sector fetches per step ($4.27\times$ reduction on face table reads, $3.23\times$ overall), driving \code{face\_flux\_kernel} to $90.13\%$ of hardware DRAM peak bandwidth.
+
+\subsection{Full VRAM-Resident P06 2D DW Parity and 500k Step Breakdown}
+\label{sec:vram_dw_eval}
+We evaluated \code{dw\_vram\_engine.cu} end-to-end on \code{CLB07} via \code{test\_dw\_vram}:
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{Exact 7.0.2 2D DW Parity Test ($30\times 30 = 900$ cells, 12 steps, advancing wetting front):} Including nonlinear subgrid cell-volume and face HTABs, exact \code{dw\_gradient} least-squares stencils, dry uplands, incised channel, Flux + Stage + NormalDepth BCs, and rainfall forcing, the VRAM-resident engine matches an independent exact FP64 CPU banded-Cholesky 7.0.2 DW reference to:
+  \begin{itemize}[leftmargin=1.2em]
+    \item Maximum WSE difference across all 362 wet cells: $\mathbf{6.821 \times 10^{-13}\text{ ft}}$ ($L_2 = 9.411 \times 10^{-14}\text{ ft}$, ten orders of magnitude tighter than the $0.01\text{ ft}$ L2 regulatory threshold);
+    \item Maximum face discharge difference: $\mathbf{4.810 \times 10^{-10}\text{ cfs}}$;
+    \item Strict discrete mass conservation across all 12 steps: maximum relative volume error $\mathbf{3.386 \times 10^{-14}}$.
+  \end{itemize}
+  \item \textbf{500k-Cell Wetting-Front Full-Step Breakdown ($800\times 625$, $1{,}001{,}425$ faces, 30-knot \code{AoSoA-32} HTABs, 10 warm steps after cold step~0):} Table~\ref{tab:vram_dw_500k} and Figure~\ref{fig:step_breakdown} report the measured per-phase breakdown inside $968.0\text{ MiB}$ peak VRAM (with \code{MemoryBudget} rejecting $1{,}114.5\text{ MiB}$ estimated under a $64\text{ MiB}$ test cap).
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{Live \code{CLB07} (GTX 1660 Ti, $288\text{ GB/s}$) 500k-cell ($1{,}001{,}425$-face, 30-knot \code{AoSoA-32}) Full VRAM-Resident 2D DW 10-step median breakdown (10/10 Galerkin-reused, avg 3.00 Casulli Newton iters/step, $968.0\text{ MiB}$ peak VRAM) and conservative bandwidth-scaled datacenter projections.}
+\label{tab:vram_dw_500k}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Phase / Metric (500,000 Cells, 30-Knot HTABs)} & \textbf{VRAM DW ($\text{tol}=10^{-6}$)} & \textbf{VRAM DW ($\text{tol}=10^{-9}$)} \\
+\midrule
+Startup mesh + \code{AoSoA-32} HTAB upload & 335.2 ms & 352.6 ms \\
+Cold step~0 (full build + 3 Newton iters) & 162.4 ms (34 Krylov it) & 178.3 ms (50 Krylov it) \\
+Peak GPU VRAM (DW engine + embedded AGMG) & \textbf{968.0 MiB} & \textbf{968.0 MiB} \\
+\midrule
+Phase 1: \code{gpu\_forcing\_ms} (FP64 HTABs + \code{dw\_gradient}) & 1.035 ms & 1.033 ms \\
+Phase 2: \code{gpu\_assemble\_ms} (atomic-free CSR + target) & 0.416 ms & 0.416 ms \\
+Two-tier refresh: \code{gpu\_galerkin\_refresh\_ms} (step + inner diag) & 2.009 ms & 2.012 ms \\
+Phase 3: \code{gpu\_rows\_spmv\_ms} (all 3 Casulli iters combined) & 2.382 ms & 2.376 ms \\
+Phase 4: \code{gpu\_solve\_ms} (all 3 AGMG Krylov solves combined) & 50.158 ms (35.0 it) & 74.934 ms (54.0 it) \\
+Phase 5: \code{gpu\_finish\_ms} (discharges + bed-invert clamp) & 0.122 ms & 0.122 ms \\
+\midrule
+\textbf{TOTAL Wall Time / Step (GTX 1660 Ti, LIVE)} & \textbf{56.773 ms/step} & \textbf{81.544 ms/step} \\
+Speedup vs.\ 8-core CPU DW ($2{,}566.9\text{ ms}$ live / $2{,}813\text{ ms}$ ref.)* & \textbf{45.2$\times$ / 49.5$\times$} & \textbf{31.5$\times$ / 34.5$\times$} \\
+Speedup vs.\ 4-core HEC-RAS 7.0.2 ($\sim 430\text{ ms/step}$ est.) & \textbf{7.6$\times$} & \textbf{5.3$\times$} \\
+Speedup vs.\ Hybrid CPU-asm + GPU-AGMG P06 ($150\text{ ms/step}$) & \textbf{2.64$\times$} & \textbf{1.84$\times$} \\
+\midrule
+\multicolumn{3}{@{}l}{\scriptsize \textbf{Projected Datacenter GPUs} (bandwidth-scaled ideal / latency-aware conservative range from $t_{\text{lat}}+c_{\text{bw}}N$ fit):} \\
+NVIDIA A100 SXM ($2{,}039\text{ GB/s}$, $7.08\times$ peak BW) & $\sim 8.0\text{--}12\text{ ms/step}$ ($\sim 36\text{--}54\times$ RAS) & $\sim 11.5\text{--}18\text{ ms/step}$ ($\sim 24\text{--}37\times$ RAS) \\
+NVIDIA H100 SXM ($3{,}350\text{ GB/s}$, $11.6\times$ peak BW) & $\sim 4.9\text{--}8.5\text{ ms/step}$ ($\sim 51\text{--}88\times$ RAS) & $\sim 7.0\text{--}12\text{ ms/step}$ ($\sim 36\text{--}61\times$ RAS) \\
+\bottomrule
+\multicolumn{3}{@{}l}{\scriptsize *Non-solve phases combined (forcing + assemble + refresh + rows/SpMV + finish) total just \textbf{5.96 ms/step} on GTX 1660 Ti ($19.7\times$ faster than 8c CPU's $117.45\text{ ms}$).}
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  ymode=log,
+  log origin=infty,
+  width=0.92\textwidth,
+  height=6.8cm,
+  bar width=22pt,
+  ylabel={Full-Step Wall Time at 500k Cells (ms, log scale)},
+  ymin=3, ymax=6500,
+  xmin=0.4, xmax=7.6,
+  xtick={1,2,3,4,5,6,7},
+  xticklabels={CPU 8c DW, HEC-RAS 4c, Hybrid P06, {VRAM 1660Ti ($10^{-9}$)}, {VRAM 1660Ti ($10^{-6}$)}, {Proj.\ A100 ($10^{-6}$)}, {Proj.\ H100 ($10^{-6}$)}},
+  x tick label style={rotate=18, anchor=east, font=\scriptsize},
+  tick label style={font=\footnotesize},
+  label style={font=\small\bfseries},
+  grid=major,
+  grid style={line width=0.25pt, draw=gray!30},
+  legend pos=north east,
+  legend style={font=\scriptsize, fill=white, draw=black!30},
+  nodes near coords,
+  nodes near coords style={font=\scriptsize\bfseries, yshift=2pt, color=black},
+  point meta=explicit symbolic
+]
+\addplot[fill=archblue!75, draw=archblue] coordinates {
+  (1, 2566.9) [2,567]
+  (2, 430.0) [$\sim$430]
+  (3, 150.0) [150]
+  (4, 81.54) [81.5]
+  (5, 56.77) [56.8]
+  (6, 8.02) [$\sim$8.0*]
+  (7, 4.88) [$\sim$4.9*]
+};
+\addlegendentry{Total 500k 2D DW Step Wall Time (ms)}
+\end{axis}
+\end{tikzpicture}
+\caption{500k-cell full-step wall time comparison across semi-implicit 2D DW backends (all solving HEC-RAS 7.0.2's exact discrete Casulli equations). Moving forcing, assembly, \code{AoSoA-32} HTABs, and Newton reductions into VRAM shrinks non-solve overhead to $5.96\text{ ms}$ on GTX 1660 Ti, delivering $2.64\times$ speedup over Hybrid CPU+GPU P06 and $45\times$--$49.5\times$ over 8-core CPU DW. *Bandwidth-scaled projections ($8.0\text{--}12\text{ ms}$ A100 and $4.9\text{--}8.5\text{ ms}$ H100 with launch-latency floor).}
+\label{fig:step_breakdown}
+\end{figure}
+
+Notice how completely VRAM residency breaks the CPU Amdahl wall: on GTX 1660 Ti, all non-solve physics combined (forcing $1.035\text{ ms}$ + assembly $0.416\text{ ms}$ + Galerkin/diagonal refresh $2.009\text{ ms}$ + 3 fused rows/SpMV/reductions $2.382\text{ ms}$ + finish $0.122\text{ ms}$) consume just $\mathbf{5.96\text{ ms/step}}$---$19.7\times$ faster than 8-core CPU non-solve ($117.45\text{ ms}$)---leaving $88.3\%$ of step time inside the bandwidth-bound AGMG Krylov solve that scales directly onto datacenter A100/H100 HBM!
+
+Using the empirical linear latency--bandwidth model $t_{\text{iter}}(N) = t_{\text{lat}} + c_{\text{bw}} N$ fitted to live $100\text{k}/500\text{k}/1\text{M}$ GTX 1660 Ti timings ($99.0\%$ accuracy: $t_{\text{lat}} = 0.198\text{ ms/iter}$, $c_{\text{bw}} = 2.888\text{ ms/M}$ for \code{V-PCG}; $t_{\text{lat}} = 0.624\text{ ms/iter}$, $c_{\text{bw}} = 5.264\text{ ms/M}$ for \code{K-top2}), realistic latency-aware projections place a 500k-cell VRAM DW step at $\sim 8.0\text{--}12\text{ ms}$ on A100 SXM ($36\times$--$54\times$ vs.\ 4c HEC-RAS) and $\sim 4.9\text{--}8.5\text{ ms}$ on H100 SXM ($51\times$--$88\times$ vs.\ 4c HEC-RAS) at strict L2 parity.
+
+\subsection{Shelved Non-Parity Fast-Mode Prototypes (\code{P05-A} \& \code{P08})}
+\label{sec:shelved}
+Prior to locking the main production release to strict regulatory-grade L1/L2 parity, we also implemented and benchmarked two non-parity ($\le 0.10\text{ ft}$ smooth-floodplain target) fast-mode prototypes, now preserved on separate roadmap branches:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{\code{P05-A} CPU Unified Spatial IMEX (\code{feat/stage2-cpu-spatial-imex}, \code{d47b541} / \code{b5edf6d}):} Couples explicit Local-Inertial bulk updates on 97.7\% of cells with a static/hysteretic implicit Casulli patch $\Omega_I$ on the 2.3\% ($11{,}312$ cells) $2.5\text{ ft}$ breakline sliver corridor. On \code{CLB08} (\code{imex\_bench}, 500k cells, 30-knot HTABs, $\Delta t=2\text{ s}$), 8-core Spatial IMEX runs in $\mathbf{37.96\text{ ms/step}}$ ($26.2\times$ faster than DW-AMD's $993.58\text{ ms}$ and $22.4\times$ faster than DW-ND's $848.71\text{ ms}$), with $1.95\times 10^{-16}$ relative mass error and $0.0893\text{ ft}$ synthetic $\max|\Delta\text{WSE}|$ (120~s). It is the only CPU-only architecture that clears $\ge 5\times$ on dual-channel DDR4 workstations while immunizing against $2.5\text{ ft}$ slivers.
+  \item \textbf{\code{P08} Cross-Vendor \code{wgpu} \& CUDA Explicit Local-Inertial (\code{feat/stage3-wgpu-gpu-explicit}, \code{509a245}):} Combines Hilbert renumbering, \code{AoSoA-32} 30-knot HTABs, and a novel \textbf{64-bit fixed-point (\code{Fixed64} \code{vec2<u32>}, quantum $2^{-16}\text{ ft}^3$)} volume accumulator. Live tests on \code{CLB08} Quadro P2200 caught a critical SPIR-V compiler contraction bug in WGSL double-single (\code{vec2<f32>}) arithmetic ($8.39\times 10^{-10}$ volume drift, matching naive \code{f32}'s $1.72\times 10^{-9}$), whereas \code{Fixed64} achieved \textbf{bit-exact $0.00\times 10^{0}$ volume error} at $\mathbf{0.778\text{ ms/step}}$ ($170.8\text{ GB/s}$ = $85.3\%$ peak; $0.823\text{ ms}$ / $92.8\%$ peak for de~Almeida $\theta=0.9$~\cite{dealmeida2012}; $0.97\text{--}1.33\text{ ms/step}$ / $95.3\%$ peak in the full Stage~3 engine with $0.0714\text{ ft}$ synthetic $\Delta\text{WSE}$) and $\mathbf{0.612\text{ ms/step}}$ ($266.0\text{ GB/s}$ = $92.4\%$ peak, $1.65\times 10^{-14}$ FP64 mass error) on \code{CLB07} CUDA GTX 1660 Ti. Furthermore, random cell ordering degraded throughput by $5.0\times$--$7.7\times$ ($11.90\text{ ms}$ vs.\ $1.54\text{ ms}$ at 1M cells on P2200), proving Hilbert + \code{AoSoA-32} mandatory.
+\end{itemize}
+
+Both prototypes remain shelved off the main parity branch because changing the governing time-integration physics from semi-implicit DW to explicit LIA/IMEX introduces $0.07\text{--}0.09\text{ ft}$ (and up to $0.2\text{--}1.0\text{ ft}$ on steep drops/structures) WSE differences against HEC-RAS 7.0.2, placing them outside the L2 ($\le 0.01\text{ ft}$) regulatory-grade charter while preserving them for future screening, \code{optimesh} optimization, and forecasting modes.
+
+% ============================================================================
+\section{Adversarial Review Findings, Limitations, and Validation Roadmap}
+\label{sec:discussion}
+% ============================================================================
+
+\subsection{Rejected Dead Ends (Falsified Before Implementation)}
+Before committing engineering effort, nine architectural proposals underwent structured adversarial review (\code{R01}--\code{R09}). Four tempting designs were formally falsified and rejected:
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{Offloading Only Bottleneck Hot Cells to GPU (\code{P07-b0/b2} / \code{R07}):} Naive CPU-bulk + GPU hot-cell offload suffers $0.5\times$--$1.0\times$ net slowdown because a 1,000-cell hot set ($\sim 120\text{ KB}$) fits in CPU L2 cache while PCIe round-trips burn $15\text{--}35\text{ }\mu\text{s}$. Persistent shared-memory batched pockets fail physically: a $256\times 256$ FP64 local Jacobian ($512\text{ KB}$) + local HTABs ($205\text{ KB}$) exceeds Pascal's $48\text{ KB}$ SRAM/block by $15.4\times$ (capping dense FP64 pockets at $\le 48\text{--}64$ cells), whereas real incised eBFE mainstem channels form contiguous $10\text{k}\text{--}50\text{k}$-cell pockets. The inverted architecture---100\% 2D mesh resident in VRAM, 1D networks/structures on CPU---wins decisively~\cite{sanudo2025,sim2026}.
+  \item \textbf{GPU Coalesced Bucket LTS + Dynamic IMEX Patch (\code{P09} / \code{R09}):} Independent analysis validated HEC-RAS 2025's decision to omit GPU LTS~\cite{hecras2025}. Even though Dazzi et al.~\cite{dazzi2018} achieved $2\times$--$5\times$ GPU LTS speedups on structured flat rasters without subgrid tables, on unstructured rain-on-grid eBFE meshes continuous tier churn invalidates 64-node CUDA Graphs on virtually every macro-step ($\sim 120\text{ MB}$ grading/compaction traffic), fine tiers starve $80\%$--$93\%$ of SMs, linear highway/stream corridors bloat 2:1 grading halos, and single-pass Dirichlet-reflux IMEX Stage~3 suffers negative-volume crashes ($V_j^{n+1} < 0$) when shallow overbank cells drain into deep implicit channels.
+  \item \textbf{GPU Port of SWE-ELM Characteristic Backtracking (\code{R06}):} Direct source inspection of \code{swe\_elm/advection.rs:253} proved that collinearity testing uses the 12-nine constant \code{0.999\_999\_999\_999}, which rounds identically to \code{1.0f32} in IEEE-754 single precision, causing \code{TraceError::TimeDidNotAdvance} crashes. Mandatory FP64 ray-tracing over irregular multi-hop polygon traversals triggers severe warp divergence and 1:32 FP64 collapse on workstation GPUs.
+  \item \textbf{Intel 11th Gen Shared-DDR4 Integrated GPUs (\code{UHD 750} / \code{Iris Xe}):} Because CPU cores and UHD~750 share the exact same $\sim 51\text{ GB/s}$ DDR4 controller with zero native FP64, heterogeneous CPU+iGPU splitting yields zero net bandwidth gain. \code{fast-unsteady-accel-abi} therefore enforces a $120\text{ GB/s}$ minimum floor, reserving unified-memory GPU acceleration for wide-bus architectures (AMD Strix Halo $256\text{ GB/s}$ via HIP/Ginkgo~\cite{anzt2022}; Apple M4 Max $546\text{ GB/s}$ Metal).
+\end{enumerate}
+
+\subsection{Current Limitations and Validation Roadmap}
+To maintain complete scientific transparency, we highlight five open boundaries of the current implementation:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Real eBFE \code{.tmp.hdf} Oracle Validation Pending:} While \code{dw\_vram\_engine.cu} has been verified to $6.821\times 10^{-13}\text{ ft}$ against an exact FP64 CPU reference on synthetic nonlinear subgrid wetting-front meshes and \code{amg.rs} / \code{agmg\_plugin.cu} have been verified on $\kappa \ge 4.89\times 10^{10}$ torture matrices, end-to-end qualification of \code{--solver amg} and \code{--solver gpu-amg} against official Windows HEC-RAS 7.0.2 on full FEMA eBFE \code{.tmp.hdf} watershed plans (Chippewa, BaldEagle p18/p19, Muncie, and 500k--1M production basins) remains the immediate next milestone on the reference Windows oracle host.
+  \item \textbf{Standalone Single-Area Fixed-Step DW Scope:} Full VRAM residency currently accelerates qualifying standalone single-area 2D DW plans. Supporting adaptive Courant time stepping, internal 2D hydraulic structures (bridges, culverts, inline weirs, levee breaches), and 1D--2D iterative coupling (\code{lateral.rs}) without draining the GPU pipeline on every outer iteration requires further work (and coupled 1D--2D iterative retries fundamentally bound A100 speedup to $\sim 4\times\text{--}9\times$ unless relaxed).
+  \item \textbf{Cold Torture Latency on Modest GPUs:} On the pathological $6.31\times 10^{10}\times$ contrast \code{dw\_500k.bin} matrix, \code{K-top2 + cheb4k3} achieves 15 iterations ($61.95\text{ ms}$ cold / $26.97\text{ ms}$ warm on GTX 1660 Ti), confirming that extreme sliver-dominated eBFE runs target datacenter A100/H100 GPUs for $\ge 20\times$ speedups, while desktop 6~GB GPUs deliver $5\times\text{--}8\times$ on standard DW meshes.
+  \item \textbf{Host Aggregation Parallelization:} Initial cold setup (or occasional re-aggregation when wetting fronts exceed \code{freeze\_steps = 20}) currently runs single-threaded on host ($\sim 200\text{--}240\text{ ms}$ at 500k cells); moving double-pairwise matching to Rayon or GPU parallel matching is expected to reduce rebuilds below $30\text{ ms}$.
+  \item \textbf{Area-Weighted Krylov Stopping:} Pairing relative $L_2$ residual stopping ($\|\mathbf{r}\|_2/\|\mathbf{b}\|_2$) with area-weighted $L_\infty$ checks ($\max_i |r_i / A_{\text{res},i}|$) and Eisenstat--Walker inexact Newton forcing~\cite{eisenstat1996} on early Casulli sweeps is planned to avoid over-solving early iterations while preventing sliver residual leakage.
+\end{itemize}
+
+% ============================================================================
+\section{Reproducibility and Open-Source Software Availability}
+\label{sec:repro}
+% ============================================================================
+
+All source code, unit tests, C ABI verification harnesses, and benchmark drivers described in this paper are publicly available under the \textbf{MIT License} (Copyright \copyright\ 2026 William M.\ Katzenmeyer) on branch \code{feat/p06-gpu-dw-amg} of \code{ras-commander-fast-unsteady}. Table~\ref{tab:commits} documents the exact commit lineage anchoring every measurement in Section~\ref{sec:eval}.
+
+\begin{table}[htbp]
+\centering
+\caption{Exact Git commit provenance for all reported benchmarks and shelved prototypes.}
+\label{tab:commits}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Commit SHA} & \textbf{Branch} & \textbf{Scope / Artifact} \\
+\midrule
+\code{dd90116} & \code{main} & Baseline \code{0.1.1-exp} (9 qualified parity plans vs.\ HEC-RAS 7.0.2) \\
+\code{63d6714} & \code{feat/stage1-cpu-soa-foundation} & Pure-Rust Nested Dissection (\code{nd.rs}), 1~GiB cache default, \code{spd\_scaling} \\
+\code{cb8152c} & \code{feat/stage1-cpu-soa-foundation} & Zero-alloc workspaces, \code{MeshSoa}/\code{HtabSoa}, \code{fast-unsteady-accel-abi} \\
+\code{5b1be9f} & \code{feat/p02-cpu-amg-pcg} & Pure-Rust $O(N)$ FP64 pairwise-aggregation AMG-FCG (\code{--solver amg}) \\
+\code{228ebad} & \code{feat/p06-gpu-dw-amg} & Zero-dep MIT CUDA AGMG-FCG plugin (\code{--solver gpu-amg}) \\
+\code{9617dcc} & \code{feat/p06-gpu-dw-amg} & Frozen-$\mathbf{P}$ $O(\text{nnz})$ Galerkin refresh + 8-core Rayon DW (\code{dw\_step\_bench}) \\
+\code{44d2141} & \code{feat/p06-gpu-dw-amg} & Full VRAM-resident 7.0.2 2D DW engine (\code{dw\_vram\_engine.cu}) \\
+\midrule
+\code{d47b541}, \code{b5edf6d} & \code{feat/stage2-cli-fast-imex} & \emph{Shelved non-parity prototype:} \code{P05-A} CPU Spatial IMEX (\code{imex\_bench}) \\
+\code{509a245} & \code{feat/stage3-wgpu-gpu-explicit} & \emph{Shelved non-parity prototype:} \code{P08} \code{wgpu} \code{AoSoA-32} \code{Fixed64} LIA \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection*{Build and Benchmark Commands}
+\begin{lstlisting}[language=bash]
+# 1. Pure-Rust CPU build (zero external dependencies; Rust >= 1.88)
+cargo build --release -p ras-commander-fast-unsteady-cli --features faer
+
+# 2. CPU direct (AMD vs ND), AMG scaling, and 8-core Rayon 500k DW benchmarks
+cargo run --release -p ras-commander-fast-unsteady-linalg --features faer --example spd_scaling
+FAST_UNSTEADY_FAER_ORDERING=nd cargo run --release -p ras-commander-fast-unsteady-linalg \
+  --features faer --example spd_scaling
+cargo run --release -p ras-commander-fast-unsteady-linalg --features faer --example amg_scaling
+cargo run --release -p ras-commander-fast-unsteady-2d --example dw_step_bench
+
+# 3. Build zero-dependency MIT CUDA AGMG + Full VRAM DW shared-library plugin (Linux / Windows)
+bash crates/fast-unsteady-gpu-dw-cuda/cuda/build_plugin.sh   # or build_plugin.ps1 on Windows
+
+# 4. Run live CUDA C ABI (100k/500k/dw_500k.bin) & Full VRAM 2D DW parity/500k benchmarks
+LD_LIBRARY_PATH=crates/fast-unsteady-gpu-dw-cuda/cuda ./test_c_abi
+LD_LIBRARY_PATH=crates/fast-unsteady-gpu-dw-cuda/cuda ./test_dw_vram
+
+# 5. Invoke GPU solver via CLI (auto-loads plugin via dlopen / LoadLibraryW)
+fast-unsteady solve path/Project.p04.tmp.hdf --out out/Project.p04.hdf --solver gpu-amg
+\end{lstlisting}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
