@@ -240,7 +240,11 @@ fn bench_amg(
 }
 
 /// Synthetic 500k (800 x 625) $\kappa \approx 10^{11}$ eBFE-style DW SPD matrix.
-fn generate_high_contrast_500k(nx: usize, ny: usize, seed: u64) -> (CsrMatrix, CsrMatrix, Vec<f64>, Vec<f64>, Vec<f64>) {
+fn generate_high_contrast_500k(
+    nx: usize,
+    ny: usize,
+    seed: u64,
+) -> (CsrMatrix, CsrMatrix, Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = nx * ny;
     let mut rng = Rng(seed);
     let mut is_channel = vec![false; n];
@@ -507,7 +511,14 @@ fn main() {
         let reps = if n >= 250_000 { 3 } else { 5 };
         println!("\n--- N = {n} cells (upper nnz = {}) ---", a1.pattern.nnz());
         bench_faer("faer-amd", Ordering::Amd, &a1, &a_full, &b, reps);
-        bench_faer("faer-nd", Ordering::NestedDissection, &a1, &a_full, &b, reps);
+        bench_faer(
+            "faer-nd",
+            Ordering::NestedDissection,
+            &a1,
+            &a_full,
+            &b,
+            reps,
+        );
         bench_amg("amg-1t", 1, &a1, &a_diag, &a_full, &b, reps);
         bench_amg("amg-8t", 8, &a1, &a_diag, &a_full, &b, reps);
     }

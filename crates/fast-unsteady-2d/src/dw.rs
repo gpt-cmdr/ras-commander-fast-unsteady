@@ -995,8 +995,14 @@ mod tests {
             wet_cells > 30,
             "expected wetting front expansion, got {wet_cells} wet cells"
         );
-        assert!(saw_partial, "expected partial/active subgrid solve to be exercised");
-        assert!(saw_full, "expected full-mesh multi-level AMG solve to be exercised");
+        assert!(
+            saw_partial,
+            "expected partial/active subgrid solve to be exercised"
+        );
+        assert!(
+            saw_full,
+            "expected full-mesh multi-level AMG solve to be exercised"
+        );
         eprintln!(
             "2D DW AMG vs faer (30x30, 12 steps, {wet_cells} wet cells): max |WSE_amg - WSE_faer| = {max_wse_diff:.3e} ft"
         );

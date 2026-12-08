@@ -259,7 +259,10 @@ impl SymCsr {
                 col_idx[d_k] = perm[self.col_idx[s_k] as usize];
                 off_val[d_k] = self.off_val[s_k];
             }
-            sort_row_slice(&mut col_idx[dst_start..dst_end], &mut off_val[dst_start..dst_end]);
+            sort_row_slice(
+                &mut col_idx[dst_start..dst_end],
+                &mut off_val[dst_start..dst_end],
+            );
             let split_rel = col_idx[dst_start..dst_end].partition_point(|&c| (c as usize) < new_i);
             diag_split[new_i] = (dst_start + split_rel) as u32;
         }
@@ -688,8 +691,7 @@ fn greedy_color(a: &SymCsr) -> (Vec<u32>, Vec<u32>, Vec<usize>) {
             let e = a.row_ptr[i + 1] as usize;
             for k in s..e {
                 debug_assert_ne!(
-                    color[i],
-                    color[a.col_idx[k] as usize],
+                    color[i], color[a.col_idx[k] as usize],
                     "adjacent nodes share a color"
                 );
             }
@@ -910,7 +912,10 @@ fn galerkin_coarsen(a: &SymCsr, agg: &[u32], n_c: usize) -> Result<SymCsr, Solve
         col_idx.truncate(write);
         off_val.truncate(write);
 
-        sort_row_slice(&mut col_idx[row_start..write], &mut off_val[row_start..write]);
+        sort_row_slice(
+            &mut col_idx[row_start..write],
+            &mut off_val[row_start..write],
+        );
         let split_rel = col_idx[row_start..write].partition_point(|&c| (c as usize) < big_i);
         diag_split.push((row_start + split_rel) as u32);
         let ptr = u32::try_from(write)
@@ -1602,8 +1607,13 @@ impl Hierarchy {
                             true_sq += ri * ri;
                         }
                     } else {
-                        for ((r_slot, &bi), &wi) in
-                            self.fcg.r.iter_mut().zip(rhs.iter()).zip(&self.fcg.w).take(n)
+                        for ((r_slot, &bi), &wi) in self
+                            .fcg
+                            .r
+                            .iter_mut()
+                            .zip(rhs.iter())
+                            .zip(&self.fcg.w)
+                            .take(n)
                         {
                             let ri = bi - wi;
                             *r_slot = ri;
@@ -2126,7 +2136,11 @@ mod tests {
         solver.factor_solve(&a, &b2, &mut x).unwrap();
         let r2 = rel_residual(&a, &x, &b2);
         assert!(r2 < 1e-10, "diag-refresh relative residual {r2:.3e}");
-        assert_eq!(solver.full_builds(), 1, "must reuse hierarchy on diag-only change");
+        assert_eq!(
+            solver.full_builds(),
+            1,
+            "must reuse hierarchy on diag-only change"
+        );
         assert_eq!(solver.diag_refreshes(), 1, "must record O(N) diag refresh");
         let max_err = x
             .iter()
