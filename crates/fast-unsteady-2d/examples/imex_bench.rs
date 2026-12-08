@@ -1,4 +1,4 @@
-//! CLB08 Scaling & Speedup Benchmark: Stage 2 Spatial IMEX (`P05-A`) vs. Stage 1 DiffusionWave.
+//! Scaling and speedup benchmark: Stage 2 Spatial IMEX (`P05-A`) vs. Stage 1 DiffusionWave.
 //!
 //! Builds synthetic 2D subgrid meshes with a realistic 2% breakline sliver corridor (2.5 ft
 //! slivers embedded inside a 100 ft floodplain, 30-knot subgrid volume & face HTAB curves) at
