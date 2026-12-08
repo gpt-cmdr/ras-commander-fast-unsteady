@@ -1541,35 +1541,37 @@ impl Hierarchy {
     ) -> Result<(usize, f64), SolverError> {
         let n = self.levels[0].a.n;
 
-        // Direct solve fast path when level 0 itself is solved by dense Cholesky (`n <= coarsest_size`).
+        // Fine-level dense matrices are smaller than the coloring threshold, so
+        // the matrix, RHS and correction all use caller row order here.
         if self.levels.len() == 1
             && let Some(chol) = &self.coarsest
         {
-            if let Some(inv_perm) = &self.fine_inv_perm {
-                for (p, &oi) in inv_perm.iter().enumerate() {
-                    self.fcg.b_perm[p] = rhs[oi as usize];
-                }
-                chol.solve(&self.fcg.b_perm, &mut self.fcg.x_perm);
-            } else {
-                chol.solve(rhs, &mut self.fcg.x_perm);
-            }
+            debug_assert!(self.fine_inv_perm.is_none());
+            chol.solve(rhs, &mut self.fcg.x_perm);
             if let Some(row) = self.fcg.x_perm.iter().position(|value| !value.is_finite()) {
-                let original = self
-                    .fine_inv_perm
-                    .as_ref()
-                    .map_or(row, |perm| perm[row] as usize);
                 return Err(SolverError::Backend(format!(
-                    "AMG direct solve produced a non-finite solution at row {original}"
+                    "AMG direct solve produced a non-finite solution at row {row}"
                 )));
             }
-            if let Some(inv_perm) = &self.fine_inv_perm {
-                for (p, &oi) in inv_perm.iter().enumerate() {
-                    x_out[oi as usize] = self.fcg.x_perm[p];
-                }
+
+            self.levels[0].a.spmv(&self.fcg.x_perm, &mut self.fcg.w, 1);
+            let b_norm = rhs.iter().copied().fold(0.0_f64, f64::hypot);
+            let true_norm = rhs
+                .iter()
+                .zip(&self.fcg.w)
+                .fold(0.0_f64, |norm, (&b, &ax)| norm.hypot(b - ax));
+            let rel_res = if true_norm == 0.0 {
+                0.0
             } else {
-                x_out.copy_from_slice(&self.fcg.x_perm);
+                true_norm / b_norm
+            };
+            if !b_norm.is_finite() || !true_norm.is_finite() || true_norm > tol * b_norm {
+                return Err(SolverError::Backend(format!(
+                    "AMG direct solve did not converge after 0 iterations: true relative residual {rel_res:.6e} (tolerance {tol:.6e})"
+                )));
             }
-            return Ok((0, 0.0));
+            x_out.copy_from_slice(&self.fcg.x_perm);
+            return Ok((0, rel_res));
         }
 
         // Gather RHS into permuted order (if fine level 0 was color-permuted) and compute ||b||_2.
@@ -2114,6 +2116,34 @@ mod tests {
             solver.solve(&[1.0, 0.0], &mut [0.0; 2]),
             Err(SolverError::OutOfOrder(_))
         ));
+    }
+
+    #[test]
+    fn dense_direct_solve_rejects_inaccurate_finite_correction() {
+        let mut a = disconnected_two_row_blocks(1, 1e10 + 1.0);
+        a.values[1] = -1e10;
+        let mut solver = AmgSpdSolver::default();
+        let mut x = [7.0, 9.0];
+        solver.analyze(&a.pattern).unwrap();
+        let error = solver
+            .factor_solve(&a, &[1.0, 0.0], &mut x)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("true relative residual"), "{error}");
+        assert_eq!(x, [7.0, 9.0]);
+    }
+
+    #[test]
+    fn dense_direct_solve_reports_measured_relative_residual() {
+        let a = disconnected_two_row_blocks(1, 5.0);
+        let rhs = [1.0, 0.0];
+        let mut solver = AmgSpdSolver::default();
+        let mut x = [0.0; 2];
+        solver.analyze(&a.pattern).unwrap();
+        solver.factor_solve(&a, &rhs, &mut x).unwrap();
+        let residual = rel_residual(&a, &x, &rhs);
+        assert!(residual > 0.0);
+        assert_eq!(solver.last_relative_residual(), residual);
     }
 
     #[test]
