@@ -1230,6 +1230,17 @@ fn kcycle_correction(
     }
 }
 
+enum DiagRefreshError {
+    CoarsePivot,
+    Other(SolverError),
+}
+
+impl From<SolverError> for DiagRefreshError {
+    fn from(error: SolverError) -> Self {
+        Self::Other(error)
+    }
+}
+
 struct Hierarchy {
     levels: Vec<AmgLevel>,
     coarsest: Option<DenseCholesky>,
@@ -1358,7 +1369,7 @@ impl Hierarchy {
     ///
     /// Propagates $\Delta D_c[I] = \sum_{i \in I} \Delta D_f[i]$ up the hierarchy and
     /// re-factorizes only the small coarsest dense Cholesky factor.
-    fn refresh_diagonals(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError> {
+    fn refresh_diagonals(&mut self, matrix: &CsrMatrix) -> Result<(), DiagRefreshError> {
         let p = &matrix.pattern;
         let n0 = self.levels[0].a.n;
         // Step 1: Compute level-0 diagonal delta and update level-0 diag / inv_diag.
@@ -1369,7 +1380,7 @@ impl Hierarchy {
                     let oi = old_i as usize;
                     let new_d = matrix.values[p.row_ptr[oi]];
                     if !new_d.is_finite() || new_d <= 0.0 {
-                        return Err(SolverError::ZeroPivot { row: oi });
+                        return Err(SolverError::ZeroPivot { row: oi }.into());
                     }
                     let delta = new_d - lvl0.a.diag[new_i];
                     lvl0.diag_delta[new_i] = delta;
@@ -1381,7 +1392,7 @@ impl Hierarchy {
                 for i in 0..n0 {
                     let new_d = matrix.values[p.row_ptr[i]];
                     if !new_d.is_finite() || new_d <= 0.0 {
-                        return Err(SolverError::ZeroPivot { row: i });
+                        return Err(SolverError::ZeroPivot { row: i }.into());
                     }
                     let delta = new_d - lvl0.a.diag[i];
                     lvl0.diag_delta[i] = delta;
@@ -1417,7 +1428,8 @@ impl Hierarchy {
                     return Err(SolverError::Backend(format!(
                         "non-positive coarse diagonal {new_d} at level {} row {i}",
                         l + 1
-                    )));
+                    ))
+                    .into());
                 }
                 // Rebuild if cancellation can amplify roundoff by more than
                 // about 1/sqrt(epsilon). Sum absolute fine changes across
@@ -1430,7 +1442,8 @@ impl Hierarchy {
                     return Err(SolverError::Backend(format!(
                         "AMG diagonal refresh cancelled at level {} row {i}",
                         l + 1
-                    )));
+                    ))
+                    .into());
                 }
                 coarse.diag_refresh_magnitude[i] = history;
                 coarse.a.diag[i] = new_d;
@@ -1440,7 +1453,13 @@ impl Hierarchy {
         // Step 3: Update coarsest dense Cholesky diagonal and re-factorize.
         if let Some(chol) = self.coarsest.as_mut() {
             let current = &self.levels[num_levels - 1].a.diag;
-            chol.set_diagonal_and_factorize(current)?;
+            chol.set_diagonal_and_factorize(current)
+                .map_err(|error| match error {
+                    SolverError::ZeroPivot { .. } if num_levels > 1 => {
+                        DiagRefreshError::CoarsePivot
+                    }
+                    other => DiagRefreshError::Other(other),
+                })?;
         }
         Ok(())
     }
@@ -1868,6 +1887,10 @@ pub struct AmgSpdSolver {
     last_iterations: usize,
     last_relative_residual: f64,
     full_builds: u64,
+    #[cfg(test)]
+    full_build_attempts: u64,
+    #[cfg(test)]
+    refresh_pivot_rebuilds: u64,
     diag_refreshes: u64,
     skipped_factors: u64,
 }
@@ -2003,7 +2026,14 @@ impl LinearSolver for AmgSpdSolver {
                     self.diag_refreshes += 1;
                     return Ok(());
                 }
-                Err(err @ SolverError::ZeroPivot { .. }) => {
+                Err(DiagRefreshError::CoarsePivot) => {
+                    spd_reuse::count("amg.refresh_pivot_rebuild");
+                    #[cfg(test)]
+                    {
+                        self.refresh_pivot_rebuilds += 1;
+                    }
+                }
+                Err(DiagRefreshError::Other(err @ SolverError::ZeroPivot { .. })) => {
                     self.factored = false;
                     self.hierarchy = None;
                     self.last_values.clear();
@@ -2020,6 +2050,10 @@ impl LinearSolver for AmgSpdSolver {
         self.last_values.clear();
         let _timer = spd_reuse::timer("amg.setup");
         spd_reuse::count("amg.full_setup");
+        #[cfg(test)]
+        {
+            self.full_build_attempts += 1;
+        }
         let h = Hierarchy::build(matrix, opts)?;
         self.hierarchy = Some(h);
         self.last_values.extend_from_slice(&matrix.values);
@@ -2267,6 +2301,90 @@ mod tests {
         assert_eq!(solver.diag_refreshes(), 0);
         assert!((x[0] - 2.0 / 3.0).abs() < 1e-10);
         assert!((x[1] - 1.0 / 3.0).abs() < 1e-10);
+    }
+
+    fn shifted_four_row_chain(diagonal_shift: f64) -> CsrMatrix {
+        CsrMatrix {
+            pattern: CsrPattern {
+                n: 4,
+                row_ptr: vec![0, 2, 4, 6, 7],
+                col_idx: vec![0, 1, 1, 2, 2, 3, 3],
+            },
+            values: vec![
+                2.0 + diagonal_shift,
+                -2.0,
+                3.0 + diagonal_shift,
+                -1.0,
+                3.0 + diagonal_shift,
+                -2.0,
+                2.0 + diagonal_shift,
+            ],
+        }
+    }
+
+    #[test]
+    fn coarse_refresh_pivot_rebuilds_positive_definite_input_once() {
+        // The fine Laplacian gains a small positive diagonal shift. Computing deltas
+        // from the old large shift rounds this small term away, so the cached two-row
+        // Galerkin matrix has a zero pivot. Fresh Galerkin assembly preserves it.
+        let old = shifted_four_row_chain((1_u64 << 20) as f64);
+        let updated = shifted_four_row_chain(2_f64.powi(-40));
+        let options = AmgOptions {
+            coarsest_size: 2,
+            ..AmgOptions::default()
+        };
+        let mut probe = Hierarchy::build(&old, options).unwrap();
+        assert!(matches!(
+            probe.refresh_diagonals(&updated),
+            Err(DiagRefreshError::CoarsePivot)
+        ));
+
+        let mut solver = AmgSpdSolver::with_options(options);
+        solver.analyze(&old.pattern).unwrap();
+        solver.factor(&old).unwrap();
+        let mut x = [0.0; 4];
+        solver
+            .factor_solve(&updated, &[1.0, -1.0, 1.0, -1.0], &mut x)
+            .unwrap();
+        assert_eq!(solver.full_build_attempts, 2);
+        assert_eq!(solver.refresh_pivot_rebuilds, 1);
+        assert_eq!(solver.full_builds(), 2);
+        assert_eq!(solver.diag_refreshes(), 0);
+        assert!(solver.last_relative_residual() <= options.tol);
+    }
+
+    #[test]
+    fn coarse_refresh_pivot_rejects_indefinite_input_after_one_rebuild() {
+        // The negative shift makes the fine matrix indefinite along the constant
+        // vector. The refresh loses that shift and the fresh Galerkin pivot is negative.
+        let old = shifted_four_row_chain((1_u64 << 20) as f64);
+        let updated = shifted_four_row_chain(-2_f64.powi(-40));
+        let options = AmgOptions {
+            coarsest_size: 2,
+            ..AmgOptions::default()
+        };
+        let mut probe = Hierarchy::build(&old, options).unwrap();
+        assert!(matches!(
+            probe.refresh_diagonals(&updated),
+            Err(DiagRefreshError::CoarsePivot)
+        ));
+
+        let mut solver = AmgSpdSolver::with_options(options);
+        solver.analyze(&old.pattern).unwrap();
+        solver.factor(&old).unwrap();
+        let mut x = [7.0; 4];
+        assert_eq!(
+            solver.factor_solve(&updated, &[1.0, -1.0, 1.0, -1.0], &mut x),
+            Err(SolverError::ZeroPivot { row: 1 })
+        );
+        assert_eq!(solver.full_build_attempts, 2);
+        assert_eq!(solver.refresh_pivot_rebuilds, 1);
+        assert_eq!(x, [7.0; 4]);
+        assert_eq!(solver.full_builds(), 1);
+        assert_eq!(solver.diag_refreshes(), 0);
+        assert!(!solver.factored);
+        assert!(solver.hierarchy.is_none());
+        assert!(solver.last_values.is_empty());
     }
 
     #[test]
