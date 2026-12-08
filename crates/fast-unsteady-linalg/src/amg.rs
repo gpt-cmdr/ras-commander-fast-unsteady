@@ -1653,7 +1653,7 @@ impl Hierarchy {
             }
             if r_norm <= target_norm {
                 let true_norm = self.true_residual_norm(rhs);
-                if true_norm <= target_norm {
+                if true_norm.is_finite() && true_norm <= target_norm {
                     verified_norm = Some(true_norm);
                     break;
                 }
@@ -1664,7 +1664,7 @@ impl Hierarchy {
 
         let true_norm = verified_norm.unwrap_or_else(|| self.true_residual_norm(rhs));
         let rel_res = true_norm / b_norm;
-        if breakdown || !rel_res.is_finite() || rel_res > tol {
+        if breakdown || !true_norm.is_finite() || true_norm > target_norm {
             let reason = if breakdown {
                 "breakdown"
             } else {
