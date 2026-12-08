@@ -21,6 +21,7 @@ default = []
 # The shipped configuration: oneMKL PARDISO (default at run time) and faer (opt-in).
 release = ["faer", "mkl-link"]
 faer = ["fast-unsteady-fd1d/faer", "fast-unsteady-fv1d/faer", "fast-unsteady-2d/faer"]
+faer-rayon = ["faer", "fast-unsteady-linalg/faer-rayon", "fast-unsteady-2d/faer-rayon"]
 # Development phase and solver counters on stderr after a 2D solve.
 phase-profile = ["fast-unsteady-2d/phase-profile"]
 mkl-link = [

@@ -18,6 +18,7 @@ name = "fast_unsteady_2d"
 [features]
 default = ["faer"]
 faer = ["fast-unsteady-linalg/faer", "fast-unsteady-fd1d/faer"]
+faer-rayon = ["faer", "fast-unsteady-linalg/faer-rayon"]
 mkl = ["fast-unsteady-linalg/mkl"]
 mkl-link = ["mkl", "fast-unsteady-linalg/mkl-link", "fast-unsteady-fd1d/mkl-link"]
 # Development wall-time counters per engine phase (`prof::report`).

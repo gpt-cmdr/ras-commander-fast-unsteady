@@ -5,6 +5,7 @@ members = [
     "crates/fast-unsteady-bundle",
     "crates/fast-unsteady-results",
     "crates/fast-unsteady-linalg",
+    "crates/fast-unsteady-accel-abi",
     "crates/fast-unsteady-2d",
     "crates/fast-unsteady-fd1d",
     "crates/fast-unsteady-fv1d",

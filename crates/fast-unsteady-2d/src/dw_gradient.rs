@@ -1,6 +1,6 @@
 //! Normal and tangential water-surface gradients for diffusion-wave conductance.
 
-use crate::mesh::{Face, Mesh};
+use crate::mesh::Mesh;
 
 pub(crate) struct FaceGradient {
     pub(crate) inverse_distance: f64,
@@ -10,7 +10,7 @@ pub(crate) struct FaceGradient {
 
 impl FaceGradient {
     pub(crate) fn build(mesh: &Mesh) -> Result<Vec<Self>, String> {
-        let normals: Vec<_> = mesh.faces.iter().map(Face::solver_normal).collect();
+        let normals = &mesh.face_solver_normals;
         let centers = mesh.hydraulic_cell_centers()?;
 
         let mut gradients = Vec::with_capacity(mesh.faces.len());

@@ -1,8 +1,7 @@
 //! Local corrections after the full DW solve isolates a persistent stage change.
 
 use crate::dw::{
-    FaceTerm, PreparedFaces, RESIDUAL_AREA_FRACTION, StageFace, StepControls, pressure_product,
-    update_maximum,
+    FaceTerm, PreparedFaces, RESIDUAL_AREA_FRACTION, StageFace, StepControls, update_maximum,
 };
 use crate::mesh::Mesh;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
@@ -159,7 +158,7 @@ impl PartialGrid {
         &self,
         step: PartialStep<'_>,
         stage: &[f64],
-        storage_at: impl Fn(usize, f64) -> (f64, f64),
+        mut storage_at: impl FnMut(usize, f64) -> (f64, f64),
         backend: &str,
     ) -> Result<Option<PartialCorrection>, String> {
         let Some(mut solver) = variable_pattern_solver(backend) else {
@@ -171,6 +170,18 @@ impl PartialGrid {
         for (position, &cell) in self.cells.iter().enumerate() {
             positions[cell] = position;
         }
+        // Group stage BC faces by local active row once, preserving step.stage_faces order.
+        let mut active_stage_faces: Vec<(usize, StageFace)> = step
+            .stage_faces
+            .iter()
+            .filter_map(|&sf| {
+                let pos = positions[sf.cell];
+                (pos != usize::MAX).then_some((pos, sf))
+            })
+            .collect();
+        active_stage_faces.sort_by_key(|&(pos, _)| pos);
+        let mut stage_cursor = 0usize;
+
         let full = step.full;
         let mut matrix = CsrMatrix {
             pattern: CsrPattern {
@@ -180,17 +191,10 @@ impl PartialGrid {
             },
             values: Vec::new(),
         };
-        // Keep the zeroed cut entries in the full pressure stencil. They determine
-        // the grouping of the remaining products. The system solved is the local CSR.
-        let mut pressure_matrix = CsrMatrix {
-            pattern: full.pattern.clone(),
-            values: vec![0.0; full.values.len()],
-        };
-        let mut pressure_diagonal = vec![0.0; mesh.physical_cell_count];
-        let mut cut_discharges = vec![None; mesh.faces.len()];
+        let mut local_diagonal = Vec::with_capacity(len);
         let mut target = Vec::with_capacity(len);
         let mut rhs = Vec::with_capacity(len);
-        for &cell in &self.cells {
+        for (pos, &cell) in self.cells.iter().enumerate() {
             let (volume, area) = storage_at(cell, stage[cell]);
             let mut weights = 0.0;
             // Native rebuilds a local cell's balance from its stored volume and takes the
@@ -214,22 +218,24 @@ impl PartialGrid {
                 if self.keeps(a, b) {
                     weights -= full.values[slot];
                 } else if full.values[slot] != 0.0 {
-                    let discharge = *cut_discharges[face].get_or_insert_with(|| {
-                        step.prepared.pressure[face].cut_discharge(stage[a], stage[b])
-                    });
+                    let discharge = step.prepared.pressure[face].cut_discharge(stage[a], stage[b]);
                     balance -= (discharge * step.controls.seconds) * f64::from(entry.orientation);
                 }
             }
-            for boundary in step.stage_faces.iter().filter(|face| face.cell == cell) {
+            while stage_cursor < active_stage_faces.len()
+                && active_stage_faces[stage_cursor].0 == pos
+            {
+                let boundary = active_stage_faces[stage_cursor].1;
                 let weight = step.prepared.outer_stage_weights[boundary.index];
                 weights += weight;
                 balance += weight * boundary.elevation;
+                stage_cursor += 1;
             }
 
-            pressure_diagonal[cell] = weights;
+            local_diagonal.push(weights);
             target.push(balance);
             rhs.push(balance - volume);
-            matrix.pattern.col_idx.push(positions[cell]);
+            matrix.pattern.col_idx.push(pos);
             let diagonal = weights + area;
             matrix.values.push(if diagonal == 0.0 {
                 f64::from(mesh.cells[cell].surface_area)
@@ -247,17 +253,25 @@ impl PartialGrid {
                         0.0
                     };
                     matrix.values.push(value);
-                    pressure_matrix.values[index] = value;
                 }
             }
             matrix.pattern.row_ptr.push(matrix.values.len());
         }
 
-        let mut pressure = vec![0.0; mesh.physical_cell_count];
-        pressure_product(&pressure_matrix, &pressure_diagonal, stage, &mut pressure);
+        let mut pressure = vec![0.0; len];
+        local_pressure_product(
+            full,
+            &matrix,
+            &local_diagonal,
+            &self.cells,
+            &positions,
+            &self.levels,
+            stage,
+            &mut pressure,
+        );
         let mut first_residual = (0.0, -1);
-        for (balance, &cell) in rhs.iter_mut().zip(&self.cells) {
-            *balance -= pressure[cell];
+        for ((balance, &p), &cell) in rhs.iter_mut().zip(&pressure).zip(&self.cells) {
+            *balance -= p;
             if stage[cell] > f64::from(mesh.cells[cell].minimum_elevation) {
                 let area = storage_at(cell, stage[cell])
                     .1
@@ -278,22 +292,27 @@ impl PartialGrid {
         // The correction it tests and reports is the last increment (BaldEagle p18 at
         // 35.04 h: a first local correction of 0.0115 ft, then a second of 1e-13 ft).
         let mut corrected = stage.to_vec();
+        let mut before_local = vec![0.0; len];
         let mut inner = 1;
         // Native reports the residual it evaluated before the last solve.
         let mut before_last = first_residual;
         let (maximum_volume_residual, maximum_depth, maximum_correction, reference) = loop {
-            let before = corrected.clone();
-            for (&cell, &correction) in self.cells.iter().zip(&delta) {
+            for (pos, (&cell, &correction)) in self.cells.iter().zip(&delta).enumerate() {
                 if !correction.is_finite() {
                     return Err(format!(
                         "cell {cell}: non-finite partial DW stage correction"
                     ));
                 }
+                before_local[pos] = corrected[cell];
                 corrected[cell] += correction;
             }
-            pressure_product(
-                &pressure_matrix,
-                &pressure_diagonal,
+            local_pressure_product(
+                full,
+                &matrix,
+                &local_diagonal,
+                &self.cells,
+                &positions,
+                &self.levels,
                 &corrected,
                 &mut pressure,
             );
@@ -301,16 +320,18 @@ impl PartialGrid {
             let mut maximum_depth = (0.0, -1);
             let mut maximum_correction = (0.0, -1);
             let mut settled = true;
-            for ((&cell, &balance), next) in self.cells.iter().zip(&target).zip(&mut rhs) {
+            for (pos, ((&cell, &balance), next)) in
+                self.cells.iter().zip(&target).zip(&mut rhs).enumerate()
+            {
                 let geometry = &mesh.cells[cell];
                 let elevation = corrected[cell];
                 let (volume, area) = storage_at(cell, elevation);
-                *next = (balance - volume) - pressure[cell];
+                *next = (balance - volume) - pressure[pos];
                 let residual = next.abs();
                 maximum_volume_residual = maximum_volume_residual.max(residual);
                 if elevation > f64::from(geometry.minimum_elevation) {
                     let area = area.max(RESIDUAL_AREA_FRACTION * f64::from(geometry.surface_area));
-                    let increment = (elevation - before[cell]).abs();
+                    let increment = (elevation - before_local[pos]).abs();
                     update_maximum(&mut maximum_depth, residual / area, cell);
                     update_maximum(&mut maximum_correction, increment, cell);
                     if increment >= step.controls.stage_tolerance
@@ -321,11 +342,15 @@ impl PartialGrid {
                 }
             }
             if settled {
+                let mut reference = corrected.clone();
+                for (&cell, &prev) in self.cells.iter().zip(&before_local) {
+                    reference[cell] = prev;
+                }
                 break (
                     maximum_volume_residual,
                     maximum_depth,
                     maximum_correction,
-                    before,
+                    reference,
                 );
             }
             // If the local grid does not settle the balance, continue on the full mesh
@@ -356,6 +381,61 @@ impl PartialGrid {
     }
 }
 
+/// Compute the local rows of `pressure_product` over `cells` only, without cloning the full
+/// CSR pattern or iterating over inactive rows. Preserves the exact native 4-way grouping and
+/// reversed tail (including zeroed cut slots in `full.pattern`) so every entry in `out` is
+/// bitwise identical to running `dw::pressure_product` on the full mesh.
+#[allow(clippy::too_many_arguments)]
+fn local_pressure_product(
+    full: &CsrMatrix,
+    local_matrix: &CsrMatrix,
+    local_diagonal: &[f64],
+    cells: &[usize],
+    positions: &[usize],
+    levels: &[u8],
+    stage: &[f64],
+    out: &mut [f64],
+) {
+    let full_pattern = &full.pattern;
+    let keeps = |a: usize, b: usize| {
+        let (la, lb) = (levels[a], levels[b]);
+        la != OUTSIDE && lb != OUTSIDE && (la < FRINGE || lb < FRINGE)
+    };
+    for (pos, (&cell, value)) in cells.iter().zip(out.iter_mut()).enumerate() {
+        let start = full_pattern.row_ptr[cell];
+        let end = full_pattern.row_ptr[cell + 1];
+        let product = |index: usize| {
+            if index == start {
+                local_diagonal[pos] * stage[cell]
+            } else {
+                let col = full_pattern.col_idx[index];
+                let coefficient = if positions[col] != usize::MAX && keeps(cell, col) {
+                    full.values[index]
+                } else {
+                    0.0
+                };
+                coefficient * stage[col]
+            }
+        };
+        let tail = start + (end - start) / 4 * 4;
+        let mut sum = 0.0;
+        for i in (start..tail).step_by(4) {
+            sum += (product(i) + product(i + 2)) + (product(i + 1) + product(i + 3));
+        }
+        for i in (tail..end).rev() {
+            sum += product(i);
+        }
+        *value = sum;
+    }
+    let local_pattern = &local_matrix.pattern;
+    for (pos, &cell) in cells.iter().enumerate() {
+        let z = stage[cell];
+        for index in local_pattern.row_ptr[pos] + 1..local_pattern.row_ptr[pos + 1] {
+            out[local_pattern.col_idx[index]] += local_matrix.values[index] * z;
+        }
+    }
+}
+
 pub(crate) fn variable_pattern_solver(backend: &str) -> Option<Box<dyn LinearSolver>> {
     match backend {
         #[cfg(feature = "mkl-link")]
@@ -365,5 +445,134 @@ pub(crate) fn variable_pattern_solver(backend: &str) -> Option<Box<dyn LinearSol
         #[cfg(feature = "faer")]
         "faer-sparse-cholesky" => Some(crate::dw::faer_solver()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dw::pressure_product;
+
+    #[test]
+    fn local_pressure_product_is_bitwise_identical_to_full_mesh() {
+        // 6x6 grid with diagonal + 6-neighbor couplings (triggers 4-way unroll + reversed tail).
+        let side = 6usize;
+        let n = side * side;
+        let mut row_ptr = vec![0];
+        let mut col_idx = Vec::new();
+        let mut values = Vec::new();
+        for r in 0..side {
+            for c in 0..side {
+                let u = r * side + c;
+                col_idx.push(u);
+                values.push(100.0 + u as f64);
+                let mut nbrs = Vec::new();
+                for (dr, dc) in [(0, 1), (1, 0), (1, 1), (1, 2), (2, 0)] {
+                    if r + dr < side && c + dc < side {
+                        nbrs.push((r + dr) * side + (c + dc));
+                    }
+                }
+                nbrs.sort_unstable();
+                nbrs.dedup();
+                for v in nbrs {
+                    col_idx.push(v);
+                    values.push(-((u + v + 1) as f64 * 0.37));
+                }
+                row_ptr.push(col_idx.len());
+            }
+        }
+        let full = CsrMatrix {
+            pattern: CsrPattern {
+                n,
+                row_ptr,
+                col_idx,
+            },
+            values,
+        };
+        // Mark an active subset with interior (level < FRINGE) and fringe (level == FRINGE) cells.
+        let mut levels = vec![OUTSIDE; n];
+        for r in 1..5 {
+            for c in 1..5 {
+                let u = r * side + c;
+                levels[u] = if r == 1 || r == 4 || c == 1 || c == 4 {
+                    FRINGE
+                } else {
+                    1
+                };
+            }
+        }
+        let cells: Vec<usize> = (0..n).filter(|&u| levels[u] != OUTSIDE).collect();
+        let len = cells.len();
+        let mut positions = vec![usize::MAX; n];
+        for (p, &c) in cells.iter().enumerate() {
+            positions[c] = p;
+        }
+        let keeps = |a: usize, b: usize| {
+            let (la, lb) = (levels[a], levels[b]);
+            la != OUTSIDE && lb != OUTSIDE && (la < FRINGE || lb < FRINGE)
+        };
+
+        let mut local_matrix = CsrMatrix {
+            pattern: CsrPattern {
+                n: len,
+                row_ptr: vec![0],
+                col_idx: Vec::new(),
+            },
+            values: Vec::new(),
+        };
+        let mut full_pressure_matrix = CsrMatrix {
+            pattern: full.pattern.clone(),
+            values: vec![0.0; full.values.len()],
+        };
+        let mut full_diag = vec![0.0; n];
+        let mut local_diag = Vec::with_capacity(len);
+        for (pos, &cell) in cells.iter().enumerate() {
+            let d = 12.5 + cell as f64 * 1.13;
+            full_diag[cell] = d;
+            local_diag.push(d);
+            local_matrix.pattern.col_idx.push(pos);
+            local_matrix.values.push(d);
+            for index in full.pattern.row_ptr[cell] + 1..full.pattern.row_ptr[cell + 1] {
+                let col = full.pattern.col_idx[index];
+                if positions[col] != usize::MAX {
+                    local_matrix.pattern.col_idx.push(positions[col]);
+                    let val = if keeps(cell, col) {
+                        full.values[index]
+                    } else {
+                        0.0
+                    };
+                    local_matrix.values.push(val);
+                    full_pressure_matrix.values[index] = val;
+                }
+            }
+            local_matrix.pattern.row_ptr.push(local_matrix.values.len());
+        }
+
+        let stage: Vec<f64> = (0..n).map(|i| -5.0 + i as f64 * 0.73).collect();
+        let mut expected_full = vec![0.0; n];
+        pressure_product(
+            &full_pressure_matrix,
+            &full_diag,
+            &stage,
+            &mut expected_full,
+        );
+        let mut actual_local = vec![0.0; len];
+        local_pressure_product(
+            &full,
+            &local_matrix,
+            &local_diag,
+            &cells,
+            &positions,
+            &levels,
+            &stage,
+            &mut actual_local,
+        );
+        for (pos, &cell) in cells.iter().enumerate() {
+            assert_eq!(
+                actual_local[pos].to_bits(),
+                expected_full[cell].to_bits(),
+                "mismatch at cell {cell}"
+            );
+        }
     }
 }

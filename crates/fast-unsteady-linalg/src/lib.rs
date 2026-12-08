@@ -18,6 +18,7 @@
 //! The interchange format is zero-based CSR ([`CsrPattern`], [`CsrMatrix`]).
 
 pub mod hec_skyline;
+pub mod nd;
 pub mod skyline;
 pub mod spd_reuse;
 

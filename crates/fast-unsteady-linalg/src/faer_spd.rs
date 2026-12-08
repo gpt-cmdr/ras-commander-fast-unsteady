@@ -8,19 +8,33 @@
 //! | `FAST_UNSTEADY_FAER_DIRECT` | on | u32 indices and the fork's pre-permuted numeric plan (`llt_numeric_plan`): each refactorization gathers the values into the permuted structure built once at analysis, instead of permuting the matrix again. Bitwise identical factors. `0` restores the usize path that permutes on every factorization. |
 //! | `FAST_UNSTEADY_FAER_SUPERNODAL` | `auto` | faer's simplicial/supernodal choice: `auto` (faer's flop-ratio threshold 1.0), `simplicial`, `supernodal`, a ratio multiplier such as `0.4`, or `rows:N` (supernodal from N rows). Changes the factorization, so it is a validated-level change, not a bitwise one. |
 //! | `FAST_UNSTEADY_FAER_SMALL_RHS` | off | the fork's scalar one-RHS solve path for small supernodes (supernodal factors only; last bits may differ). |
+//! | `FAST_UNSTEADY_FAER_ORDERING` | `amd` | symmetric fill-reducing ordering: `amd` (default, bitwise backward-compatible) or `nd` (pure-Rust Nested Dissection for $O(N \log N)$ fill-in on large 2D meshes). |
+//! | `FAST_UNSTEADY_FAER_THREADS` | `1` | faer parallelism (requires `--features faer-rayon`): `1` uses `Par::Seq` (default, deterministic); `0` uses all rayon threads; `N > 1` uses `Par::rayon(N)`. Without `faer-rayon`, always uses `Par::Seq`. |
 
+use crate::nd::{nested_dissection, nested_dissection_u32};
 use crate::spd_reuse::{self, Lru};
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+use faer::perm::PermRef;
 use faer::sparse::linalg::SupernodalThreshold;
 use faer::sparse::linalg::cholesky::{
     CholeskySymbolicParams, LltNumericPlan, LltRef, SymbolicCholesky, SymbolicCholeskyRaw,
-    factorize_symbolic_cholesky,
+    SymmetricOrdering, factorize_symbolic_cholesky,
 };
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Conj, MatMut, Par, Side};
 use std::cell::RefCell;
 use std::sync::OnceLock;
+
+/// Fill-reducing ordering for sparse Cholesky.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ordering {
+    /// Approximate Minimum Degree (faer's default; strict small-mesh backward compatibility).
+    #[default]
+    Amd,
+    /// Pure-Rust Nested Dissection (pseudo-peripheral BFS + FM vertex separators).
+    NestedDissection,
+}
 
 /// How faer chooses between the simplicial and supernodal factorizations.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +55,9 @@ pub struct FaerOptions {
     pub direct: bool,
     pub supernodal: Supernodal,
     pub small_rhs: bool,
+    pub ordering: Ordering,
+    /// Thread count for faer numeric factorization and solve (`1` = `Par::Seq`, `0` = all rayon threads).
+    pub threads: usize,
 }
 
 impl Default for FaerOptions {
@@ -49,6 +66,8 @@ impl Default for FaerOptions {
             direct: true,
             supernodal: Supernodal::Auto,
             small_rhs: false,
+            ordering: Ordering::Amd,
+            threads: 1,
         }
     }
 }
@@ -73,10 +92,41 @@ impl FaerOptions {
                 },
             })
             .unwrap_or(d.supernodal);
+        let ordering = std::env::var("FAST_UNSTEADY_FAER_ORDERING")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "amd" => Some(Ordering::Amd),
+                "nd" | "nested_dissection" | "nested-dissection" => {
+                    Some(Ordering::NestedDissection)
+                }
+                _ => None,
+            })
+            .unwrap_or(d.ordering);
+        let threads = std::env::var("FAST_UNSTEADY_FAER_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(d.threads);
         Self {
             direct: on("FAST_UNSTEADY_FAER_DIRECT", d.direct),
             supernodal,
             small_rhs: on("FAST_UNSTEADY_FAER_SMALL_RHS", d.small_rhs),
+            ordering,
+            threads,
+        }
+    }
+
+    fn par(&self) -> Par {
+        #[cfg(feature = "faer-rayon")]
+        {
+            match self.threads {
+                1 => Par::Seq,
+                n => Par::rayon(n),
+            }
+        }
+        #[cfg(not(feature = "faer-rayon"))]
+        {
+            let _ = self.threads;
+            Par::Seq
         }
     }
 
@@ -112,6 +162,11 @@ pub fn last_kind() -> Option<&'static str> {
     LAST_KIND.with(|k| k.get())
 }
 
+/// Number of stored factor nonzeros (`L.len_val()`) of the last analysed pattern of this thread.
+pub fn last_len_val() -> Option<usize> {
+    LAST_LEN_VAL.with(|v| v.get())
+}
+
 static SIMPLICIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUPERNODAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -124,6 +179,18 @@ pub fn kind_counts() -> (u64, u64) {
 #[derive(Default)]
 pub struct FaerSpdSolver {
     analysis: Option<Analysis>,
+    custom_options: Option<FaerOptions>,
+}
+
+impl FaerSpdSolver {
+    /// Construct a solver with explicit [`FaerOptions`] (bypassing the global pattern cache so
+    /// differing orderings or thread counts do not collide).
+    pub fn with_options(options: FaerOptions) -> Self {
+        Self {
+            analysis: None,
+            custom_options: Some(options),
+        }
+    }
 }
 
 enum Symbolic {
@@ -185,6 +252,7 @@ thread_local! {
     /// Pattern cache (`spd_reuse`): analyses parked by pattern.
     static PARKED: RefCell<Lru<Analysis>> = RefCell::new(Lru::default());
     static LAST_KIND: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static LAST_LEN_VAL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// faer reports a non-positive pivot one-based on its simplicial path and zero-based on its
@@ -222,8 +290,12 @@ fn narrow(values: &[usize]) -> Result<Vec<u32>, SolverError> {
 }
 
 impl FaerSpdSolver {
+    fn active_options(&self) -> FaerOptions {
+        self.custom_options.unwrap_or_else(|| *options())
+    }
+
     fn park(&mut self) {
-        if !spd_reuse::options().pattern_cache {
+        if self.custom_options.is_some() || !spd_reuse::options().pattern_cache {
             return;
         }
         if let Some(analysis) = self.analysis.take() {
@@ -237,8 +309,11 @@ impl FaerSpdSolver {
         }
     }
 
-    fn symbolic(pattern: &CsrPattern) -> Result<(Symbolic, StackReq), SolverError> {
-        let faer_options = options();
+    fn symbolic(
+        pattern: &CsrPattern,
+        faer_options: FaerOptions,
+    ) -> Result<(Symbolic, StackReq), SolverError> {
+        let par = faer_options.par();
         let params = CholeskySymbolicParams {
             supernodal_flop_ratio_threshold: faer_options.threshold(pattern.n),
             ..Default::default()
@@ -249,25 +324,49 @@ impl FaerSpdSolver {
             let lower = SymbolicSparseColMatRef::new_checked(
                 pattern.n, pattern.n, &col_ptr, None, &row_idx,
             );
-            let symbolic =
-                factorize_symbolic_cholesky(lower, Side::Lower, Default::default(), params)
-                    .map_err(symbolic_error)?;
+            let symbolic = match faer_options.ordering {
+                Ordering::Amd => {
+                    factorize_symbolic_cholesky(lower, Side::Lower, SymmetricOrdering::Amd, params)
+                }
+                Ordering::NestedDissection => {
+                    let (fwd, inv) = nested_dissection_u32(pattern)
+                        .ok_or_else(|| SolverError::Pattern("ND index exceeds i32::MAX".into()))?;
+                    let perm = PermRef::new_checked(&fwd, &inv, pattern.n);
+                    factorize_symbolic_cholesky(
+                        lower,
+                        Side::Lower,
+                        SymmetricOrdering::Custom(perm),
+                        params,
+                    )
+                }
+            }
+            .map_err(symbolic_error)?;
             let plan = symbolic.llt_numeric_plan(lower, Side::Lower);
             let layout = symbolic
-                .factorize_numeric_llt_with_plan_scratch::<f64>(Par::Seq, Default::default())
-                .or(symbolic.solve_in_place_scratch::<f64>(1, Par::Seq));
+                .factorize_numeric_llt_with_plan_scratch::<f64>(par, Default::default())
+                .or(symbolic.solve_in_place_scratch::<f64>(1, par));
             Ok((Symbolic::Direct { symbolic, plan }, layout))
         } else {
-            let symbolic = factorize_symbolic_cholesky(
-                as_lower_csc(pattern),
-                Side::Lower,
-                Default::default(),
-                params,
-            )
+            let lower = as_lower_csc(pattern);
+            let symbolic = match faer_options.ordering {
+                Ordering::Amd => {
+                    factorize_symbolic_cholesky(lower, Side::Lower, SymmetricOrdering::Amd, params)
+                }
+                Ordering::NestedDissection => {
+                    let (fwd, inv) = nested_dissection(pattern);
+                    let perm = PermRef::new_checked(&fwd, &inv, pattern.n);
+                    factorize_symbolic_cholesky(
+                        lower,
+                        Side::Lower,
+                        SymmetricOrdering::Custom(perm),
+                        params,
+                    )
+                }
+            }
             .map_err(symbolic_error)?;
             let layout = symbolic
-                .factorize_numeric_llt_scratch::<f64>(Par::Seq, Default::default())
-                .or(symbolic.solve_in_place_scratch::<f64>(1, Par::Seq));
+                .factorize_numeric_llt_scratch::<f64>(par, Default::default())
+                .or(symbolic.solve_in_place_scratch::<f64>(1, par));
             Ok((Symbolic::Wide(symbolic), layout))
         }
     }
@@ -286,17 +385,19 @@ impl LinearSolver for FaerSpdSolver {
 
     fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError> {
         pattern.validate_spd_upper()?;
-        let options = spd_reuse::options();
-        if spd_reuse::STATS || options.pattern_cache {
+        let faer_options = self.active_options();
+        let use_cache = self.custom_options.is_none() && spd_reuse::options().pattern_cache;
+        if spd_reuse::STATS || use_cache {
             let key = spd_reuse::csr_key(pattern);
             spd_reuse::pattern("faer", key);
-            if options.pattern_cache {
+            if use_cache {
                 self.park();
                 if let Some(found) =
                     PARKED.with(|p| p.borrow_mut().take(key, |a| &a.pattern == pattern))
                 {
                     spd_reuse::count("faer.cache_hit");
                     spd_reuse::note_hit(true);
+                    LAST_LEN_VAL.with(|v| v.set(Some(found.symbolic.len_val())));
                     self.analysis = Some(found);
                     return Ok(());
                 }
@@ -305,8 +406,9 @@ impl LinearSolver for FaerSpdSolver {
             }
         }
         let _timer = spd_reuse::timer("faer.symbolic");
-        let (symbolic, layout) = Self::symbolic(pattern)?;
+        let (symbolic, layout) = Self::symbolic(pattern, faer_options)?;
         let supernodal = symbolic.supernodal();
+        let len_val = symbolic.len_val();
         if supernodal { &SUPERNODAL } else { &SIMPLICIAL }
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LAST_KIND.with(|k| {
@@ -316,11 +418,12 @@ impl LinearSolver for FaerSpdSolver {
                 "simplicial"
             }))
         });
+        LAST_LEN_VAL.with(|v| v.set(Some(len_val)));
         let scratch_bytes = layout.size_bytes();
         let scratch = MemBuffer::new(layout);
         self.analysis = Some(Analysis {
             pattern: pattern.clone(),
-            values: vec![0.0; symbolic.len_val()],
+            values: vec![0.0; len_val],
             symbolic,
             scratch,
             factored: false,
@@ -331,6 +434,7 @@ impl LinearSolver for FaerSpdSolver {
     }
 
     fn factor(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError> {
+        let par = self.active_options().par();
         let a = self
             .analysis
             .as_mut()
@@ -368,7 +472,7 @@ impl LinearSolver for FaerSpdSolver {
                         mat,
                         Side::Lower,
                         Default::default(),
-                        Par::Seq,
+                        par,
                         MemStack::new(&mut a.scratch),
                         Default::default(),
                     )
@@ -381,7 +485,7 @@ impl LinearSolver for FaerSpdSolver {
                         &matrix.values,
                         plan,
                         Default::default(),
-                        Par::Seq,
+                        par,
                         MemStack::new(&mut a.scratch),
                         Default::default(),
                     )
@@ -397,6 +501,7 @@ impl LinearSolver for FaerSpdSolver {
     }
 
     fn solve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolverError> {
+        let par = self.active_options().par();
         let a = self
             .analysis
             .as_mut()
@@ -411,14 +516,12 @@ impl LinearSolver for FaerSpdSolver {
         let x = MatMut::from_column_major_slice_mut(x, n, 1);
         let stack = MemStack::new(&mut a.scratch);
         match &a.symbolic {
-            Symbolic::Wide(symbolic) => LltRef::new(symbolic, &a.values).solve_in_place_with_conj(
-                Conj::No,
-                x,
-                Par::Seq,
-                stack,
-            ),
-            Symbolic::Direct { symbolic, .. } => LltRef::new(symbolic, &a.values)
-                .solve_in_place_with_conj(Conj::No, x, Par::Seq, stack),
+            Symbolic::Wide(symbolic) => {
+                LltRef::new(symbolic, &a.values).solve_in_place_with_conj(Conj::No, x, par, stack)
+            }
+            Symbolic::Direct { symbolic, .. } => {
+                LltRef::new(symbolic, &a.values).solve_in_place_with_conj(Conj::No, x, par, stack)
+            }
         }
         Ok(())
     }
@@ -497,6 +600,7 @@ mod tests {
                 factored: false,
                 input: Vec::new(),
             }),
+            custom_options: None,
         };
         let rhs: Vec<f64> = (0..matrix.pattern.n)
             .map(|i| (i % 7) as f64 - 3.0)
@@ -556,6 +660,7 @@ mod tests {
                 factored: false,
                 input: Vec::new(),
             }),
+            custom_options: None,
         };
         let result = solver.factor(matrix);
         solver.analysis = None;
@@ -705,6 +810,52 @@ mod tests {
                 worst / scale
             );
             assert!(worst <= 1e-12 * scale);
+        }
+    }
+
+    #[test]
+    fn nested_dissection_matches_amd_solution_and_reduces_fill() {
+        // 160x160 = 25,600 cells (above the ~15k-25k AMD-vs-ND crossover on 2D grids).
+        let m = grid(160, 17);
+        let rhs: Vec<f64> = (0..m.pattern.n)
+            .map(|i| ((i * 31) % 19) as f64 - 9.0)
+            .collect();
+
+        let mut amd = FaerSpdSolver::with_options(FaerOptions {
+            ordering: Ordering::Amd,
+            ..FaerOptions::default()
+        });
+        amd.analyze(&m.pattern).unwrap();
+        let amd_fill = last_len_val().unwrap();
+        let mut x_amd = vec![0.0; m.pattern.n];
+        amd.factor_solve(&m, &rhs, &mut x_amd).unwrap();
+
+        for (direct, threads) in [(true, 1), (false, 1), (true, 2)] {
+            let mut nd = FaerSpdSolver::with_options(FaerOptions {
+                direct,
+                ordering: Ordering::NestedDissection,
+                threads,
+                ..FaerOptions::default()
+            });
+            nd.analyze(&m.pattern).unwrap();
+            let nd_fill = last_len_val().unwrap();
+            let mut x_nd = vec![0.0; m.pattern.n];
+            nd.factor_solve(&m, &rhs, &mut x_nd).unwrap();
+
+            let scale = x_amd.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            let worst = x_amd
+                .iter()
+                .zip(&x_nd)
+                .fold(0.0f64, |a, (u, v)| a.max((u - v).abs()));
+            assert!(
+                worst <= 1e-11 * scale,
+                "direct={direct} threads={threads} rel_err={:.3e}",
+                worst / scale
+            );
+            assert!(
+                nd_fill < amd_fill,
+                "expected ND fill ({nd_fill}) < AMD fill ({amd_fill}) on 160x160 grid"
+            );
         }
     }
 }
