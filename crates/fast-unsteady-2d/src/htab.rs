@@ -472,9 +472,7 @@ mod tests {
 
     #[test]
     fn hinted_lookup_handles_curves_longer_than_u8_max() {
-        let curve: Vec<[f32; 2]> = (0..300)
-            .map(|i| [i as f32 * 0.5, (i * i) as f32])
-            .collect();
+        let curve: Vec<[f32; 2]> = (0..300).map(|i| [i as f32 * 0.5, (i * i) as f32]).collect();
         let mut hint = 0u8;
         for z in [-1.0, 0.0, 64.0, 127.5, 130.25, 149.5, 200.0, 10.25, 149.25] {
             let expected = cell_storage(&curve, 500.0, z);

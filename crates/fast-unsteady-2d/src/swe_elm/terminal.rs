@@ -111,9 +111,7 @@ impl TerminalVelocityFit {
             .enumerate()
             .map(|(i, face)| {
                 let boundary_side = mesh.boundary_cell(i).map(|(_, sign)| usize::from(sign < 0));
-                let mut side = face
-                    .cells
-                    .map(|cell| tangent_terms(mesh, normals, i, cell));
+                let mut side = face.cells.map(|cell| tangent_terms(mesh, normals, i, cell));
                 if let Some(physical) = boundary_side {
                     side[1 - physical] = side[physical];
                 }
