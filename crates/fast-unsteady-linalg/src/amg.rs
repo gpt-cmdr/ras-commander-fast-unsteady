@@ -1143,6 +1143,31 @@ impl FcgWorkspace {
             coeffs: vec![0.0; m],
         }
     }
+
+    /// Apply each projection before the cyclic history slot is overwritten.
+    #[inline]
+    fn project_history(&mut self, k: usize, num_prev: usize) {
+        let window = self.d_hist.len();
+        let coeffs = &mut self.coeffs[..num_prev];
+        for (j, coeff) in coeffs.iter_mut().enumerate() {
+            let prev_slot = (k + window - 1 - j) % window;
+            let denom = self.delta_hist[prev_slot];
+            *coeff = if denom > 0.0 {
+                dot(&self.w, &self.q_hist[prev_slot]) / denom
+            } else {
+                0.0
+            };
+        }
+        for (j, &c) in coeffs.iter().enumerate() {
+            if c != 0.0 {
+                let prev_slot = (k + window - 1 - j) % window;
+                let d_prev = &self.d_hist[prev_slot];
+                for (wi, &di) in self.w.iter_mut().zip(d_prev) {
+                    *wi -= c * di;
+                }
+            }
+        }
+    }
 }
 
 struct Hierarchy {
@@ -1597,29 +1622,9 @@ impl Hierarchy {
             let slot = k % window;
             let num_prev = hist_count.min(window);
             // First compute projections against existing slots before overwriting `slot`.
-            let coeffs = &mut self.fcg.coeffs[..num_prev];
-            for (j, coeff) in coeffs.iter_mut().enumerate() {
-                let prev_slot = (k + window - 1 - j) % window;
-                let denom = self.fcg.delta_hist[prev_slot];
-                *coeff = if denom > 0.0 {
-                    dot(&self.fcg.w, &self.fcg.q_hist[prev_slot]) / denom
-                } else {
-                    0.0
-                };
-            }
-
-            // Copy w into d_new (stored in `d_hist[slot]`, after computing coeffs against other slots).
-            // Note: when `num_prev == window`, `prev_slot` for `j == window - 1` equals `slot`,
-            // so we accumulate into `w` first and then swap/copy into `d_hist[slot]`!
-            for (j, &c) in coeffs.iter().enumerate() {
-                if c != 0.0 {
-                    let prev_slot = (k + window - 1 - j) % window;
-                    let d_prev = &self.fcg.d_hist[prev_slot];
-                    for (wi, &di) in self.fcg.w.iter_mut().zip(d_prev) {
-                        *wi -= c * di;
-                    }
-                }
-            }
+            // The oldest history slot can be the next write slot. Apply all its projections
+            // before copying the new direction over it.
+            self.fcg.project_history(k, num_prev);
             self.fcg.d_hist[slot].copy_from_slice(&self.fcg.w);
 
             // q_k = A * d_k
@@ -2133,10 +2138,22 @@ mod tests {
     }
 
     #[test]
-    fn fcg_workspace_uses_the_full_configured_window() {
-        let workspace = FcgWorkspace::new(2, 16);
-        assert_eq!(workspace.d_hist.len(), 16);
-        assert_eq!(workspace.coeffs.len(), workspace.d_hist.len());
+    fn fcg_workspace_projects_against_all_sixteen_directions() {
+        let options = AmgOptions {
+            fcg_window: 16,
+            ..AmgOptions::default()
+        };
+        let mut workspace = FcgWorkspace::new(16, options.fcg_window);
+        for (i, value) in workspace.w.iter_mut().enumerate() {
+            *value = (i + 1) as f64;
+            workspace.d_hist[i][i] = 1.0;
+            workspace.q_hist[i][i] = 1.0;
+            workspace.delta_hist[i] = 1.0;
+        }
+        workspace.project_history(16, 16);
+        // Limiting either the coefficient calculation or application to eight
+        // directions would leave eight components nonzero.
+        assert_eq!(workspace.w, [0.0; 16]);
     }
 
     struct TestRng(u64);
