@@ -1892,10 +1892,10 @@ impl LinearSolver for AmgSpdSolver {
             ));
         }
 
-        if !opts.tol.is_finite() || opts.tol <= 0.0 {
+        if !(opts.tol > 0.0 && opts.tol < 1.0) {
             self.factored = false;
             return Err(SolverError::Backend(
-                "AMG tol must be finite and greater than zero".into(),
+                "AMG tol must be finite and strictly between zero and one".into(),
             ));
         }
         if opts.max_iters == 0 {
@@ -2318,6 +2318,26 @@ mod tests {
         let ax = sym_upper_mul(&a, &[1e-150, 0.0]);
         let rhs = [ax[0].next_up(), ax[1]];
         assert_eq!(hierarchy.true_residual_norm(&rhs), rhs[0] - ax[0]);
+    }
+
+    #[test]
+    fn round3_amg_rejects_tolerance_at_or_above_one() {
+        let a = disconnected_two_row_blocks(1, 5.0);
+        for tol in [1.0, 2.0] {
+            for coarsest_size in [1, 256] {
+                let mut solver = AmgSpdSolver::with_options(AmgOptions {
+                    tol,
+                    coarsest_size,
+                    ..AmgOptions::default()
+                });
+                solver.analyze(&a.pattern).unwrap();
+                let mut x = [7.0, 9.0];
+                let error = solver.factor_solve(&a, &[1.0, 0.0], &mut x).unwrap_err();
+                assert!(error.to_string().contains("tol"), "{error}");
+                assert_eq!(x, [7.0, 9.0]);
+                assert!(!solver.factored);
+            }
+        }
     }
 
     #[test]
