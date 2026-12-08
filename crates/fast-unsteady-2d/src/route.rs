@@ -19,10 +19,8 @@ use crate::adaptive::NativeCourantControls;
 use crate::boundary::BoundaryKind;
 use crate::model::{LateralCoupledModel, Model};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
-#[cfg(any(feature = "faer", feature = "mkl-link"))]
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::ResultsTree;
-#[cfg(any(feature = "faer", feature = "mkl-link"))]
 use fast_unsteady_results::twod::DssIntervals;
 
 const AREAS: &str = "Geometry/2D Flow Areas/Attributes";
@@ -58,6 +56,7 @@ impl Engine {
 pub enum Backend {
     Faer,
     Mkl,
+    Amg,
 }
 
 impl Backend {
@@ -65,6 +64,7 @@ impl Backend {
         match self {
             Self::Faer => "faer",
             Self::Mkl => "mkl",
+            Self::Amg => "amg",
         }
     }
 
@@ -72,6 +72,7 @@ impl Backend {
         match name {
             "faer" => Some(Self::Faer),
             "mkl" => Some(Self::Mkl),
+            "amg" => Some(Self::Amg),
             _ => None,
         }
     }
@@ -81,6 +82,7 @@ impl Backend {
         match self {
             Self::Faer => cfg!(feature = "faer"),
             Self::Mkl => cfg!(feature = "mkl-link"),
+            Self::Amg => true,
         }
     }
 
@@ -440,7 +442,6 @@ pub struct Solved {
     pub linear_solver: &'static str,
 }
 
-#[cfg(any(feature = "faer", feature = "mkl-link"))]
 type MakeSolver = fn() -> Box<dyn LinearSolver>;
 
 #[cfg(feature = "mkl-link")]
@@ -476,13 +477,13 @@ impl Drop for OneMklThread {
 /// oneMKL threads a 2D MKL solve uses (the CLI reports it).
 pub const MKL_THREADS: usize = 1;
 
-#[cfg(any(feature = "faer", feature = "mkl-link"))]
 fn dw_solver(backend: Backend) -> Result<(MakeSolver, &'static str), String> {
     match backend {
         #[cfg(feature = "mkl-link")]
         Backend::Mkl => Ok((crate::dw::mkl_solver, "mkl-pardiso-native-spd")),
         #[cfg(feature = "faer")]
         Backend::Faer => Ok((crate::dw::faer_solver, "faer-sparse-cholesky")),
+        Backend::Amg => Ok((crate::dw::amg_solver, "amg-spd")),
         #[allow(unreachable_patterns)]
         other => Err(format!(
             "2D backend {} is unavailable in this build",
@@ -494,7 +495,6 @@ fn dw_solver(backend: Backend) -> Result<(MakeSolver, &'static str), String> {
 /// Run a routed 2D plan. SWE-ELM shares its face and fit loops among `threads` workers
 /// (one: serial); the result is the one-thread result bit for bit, and the linear solver
 /// keeps one thread. Diffusion wave runs one worker: threading measured slower there.
-#[cfg(any(feature = "faer", feature = "mkl-link"))]
 pub fn solve(
     bundle: &Bundle,
     engine: Engine,
@@ -541,6 +541,7 @@ pub fn solve(
                     ),
                     #[cfg(feature = "faer")]
                     Backend::Faer => crate::dw::faer_solver(),
+                    Backend::Amg => crate::dw::amg_solver(),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!("backend availability is checked above"),
                 }
@@ -553,6 +554,7 @@ pub fn solve(
                 linear_solver: match backend {
                     Backend::Mkl => "mkl-pardiso-native-spd",
                     Backend::Faer => "faer-sparse-cholesky",
+                    Backend::Amg => "amg-spd",
                 },
             })
         }
@@ -570,20 +572,6 @@ pub fn solve(
             })
         }
     }
-}
-
-/// Without a backend feature no 2D plan can run.
-#[cfg(not(any(feature = "faer", feature = "mkl-link")))]
-pub fn solve(
-    _bundle: &Bundle,
-    _engine: Engine,
-    backend: Backend,
-    _threads: usize,
-) -> Result<Solved, String> {
-    Err(format!(
-        "2D backend {} is unavailable in this build",
-        backend.name()
-    ))
 }
 
 #[cfg(test)]

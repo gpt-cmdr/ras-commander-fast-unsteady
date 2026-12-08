@@ -40,3 +40,7 @@ faer = { package = "faer-fast", version = "=0.24.401", optional = true, default-
 [[example]]
 name = "spd_scaling"
 required-features = ["faer"]
+
+[[example]]
+name = "amg_scaling"
+required-features = ["faer"]

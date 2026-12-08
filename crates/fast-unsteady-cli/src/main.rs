@@ -34,14 +34,20 @@ USAGE:
       validate it, identify the .b## and .x## sidecars and print a JSON report.
   fast-unsteady capabilities <PLAN_HDF> [--x XNN]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused.
-  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--threads N] [--x XNN]
+  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N]
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
       FD 1D plans that select the PARDISO solver: mkl (the default; oneMKL PARDISO, the L1
-      proof solver) or faer (opt-in; not bitwise on SWE-ELM and some FV plans, see the
-      README). A build without linked oneMKL falls back to faer and says so. --backend and
+      proof solver), faer (opt-in; not bitwise on SWE-ELM and some FV plans, see the README),
+      or amg (opt-in pure-Rust O(N) double-pairwise aggregation AMG-FCG for symmetric SPD 2D
+      DW, 2D SWE-ELM, and 1D-2D coupled plans; refused for unsymmetric 1D FV / FD 1D plans).
+      AMG reached L2 or better on nine qualified plans. In one-thread synthetic tests,
+      full refresh plus solve at 100k/500k rows was 2.5x/5.3x faster than faer AMD and
+      1.7x/3.0x faster than faer ND. Whole-plan elapsed time was 1.0–3.8x the default
+      oneMKL time on those nine plans, with lower peak working set.
+      A build without linked oneMKL falls back to faer and says so. --backend and
       --fv-backend are deprecated aliases of --solver. engine_report.solver records the
       solver that ran and engine_report.solver_choice why. --rust-mode strict is the default
       (turbo is not in this build).
@@ -112,8 +118,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.ic_oracle = Some(it.next().ok_or("--ic-oracle needs a value")?.into())
             }
             flag @ ("--solver" | "--backend" | "--fv-backend") => {
-                let backend = it.next().ok_or(format!("{flag} needs mkl or faer"))?;
-                if !matches!(backend.as_str(), "faer" | "mkl") {
+                let backend = it.next().ok_or(format!("{flag} needs mkl, faer, or amg"))?;
+                if !matches!(backend.as_str(), "faer" | "mkl" | "amg") {
                     return Err(format!("unsupported solver {backend}"));
                 }
                 if a.backend.is_some() {
@@ -187,12 +193,14 @@ fn print(v: &serde_json::Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());
 }
 
-/// The user-facing solver name (`mkl` or `faer`) for a backend label.
+/// The user-facing solver name (`mkl`, `faer`, or `amg`) for a backend label.
 fn solver_of(backend: &str) -> &'static str {
     if backend.starts_with("mkl") || backend.starts_with("oneMKL") {
         "mkl"
     } else if backend.starts_with("faer") {
         "faer"
+    } else if backend.starts_with("amg") {
+        "amg"
     } else {
         "native-skyline"
     }
@@ -205,6 +213,10 @@ fn select_fd_solver(requested: Option<&str>) -> Result<(), String> {
         None => Ok(()),
         Some("mkl") => set_sparse_backend(SparseBackend::Mkl),
         Some("faer") => set_sparse_backend(SparseBackend::Faer),
+        Some("amg") => Err(
+            "solver amg is for symmetric SPD 2D systems only; FD 1D requires LU/skyline (use --solver mkl or --solver faer)"
+                .into(),
+        ),
         Some(other) => Err(format!("unsupported solver {other}")),
     }
 }
@@ -234,6 +246,10 @@ fn solve_fv(
         "mkl" => {
             solve(b, &mut fast_unsteady_fv1d::native_parity_solver()).map(|r| (r, "mkl-pardiso"))
         }
+        "amg" => Err(
+            "solver amg is for symmetric SPD 2D systems only; FV 1D requires LU (use --solver mkl or --solver faer)"
+                .into(),
+        ),
         name => Err(format!("FV backend {name} is unavailable in this build")),
     }
 }
@@ -354,7 +370,7 @@ fn run(argv: &[String]) -> ExitCode {
             };
             let open_s = t_open.elapsed().as_secs_f64();
             // Refusal happens here, before anything is read for writing or written.
-            let (caps, route) = match dispatch::assess(&b) {
+            let (caps, route) = match dispatch::assess_for_solver(&b, args.backend.as_deref()) {
                 Ok(c) => c,
                 Err(e) => return fail(1, e),
             };
@@ -682,5 +698,26 @@ fn run(argv: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         other => fail(1, format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_accepts_amg_solver_and_rejects_unknown() {
+        let amg = parse(&s(&["plan.p01.hdf", "--out", "out.hdf", "--solver", "amg"])).unwrap();
+        assert_eq!(amg.backend.as_deref(), Some("amg"));
+        assert_eq!(solver_of("amg-spd"), "amg");
+
+        let fd_err = select_fd_solver(Some("amg")).unwrap_err();
+        assert!(fd_err.contains("symmetric SPD 2D"), "{fd_err}");
+
+        assert!(parse(&s(&["plan.p01.hdf", "--solver", "bogus"])).is_err());
     }
 }

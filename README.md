@@ -97,6 +97,25 @@ plans solve 2–15× faster; 2D plans run at 0.6–3.4× HEC-RAS speed with the 
 1.3–11.6× with faer. Peak memory is below the HEC-RAS process tree's on every case. The recommended
 setting is one thread.
 
+### Opt-in CPU AMG
+
+Select CPU AMG with `--solver amg` for symmetric 2D pressure systems. The shipped default
+is oneMKL. The [CPU AMG records](equivalence/cpu-amg.json) verify L2 or better against
+HEC-RAS 7.0.2 and faer on all nine plans after the convergence fixes.
+For the no-breach BaldEagle p19 SWE-ELM case, the maximum WSE difference against faer
+rose from 0.00384521484375 ft to 0.0048828125 ft. The case remains L2.
+
+Multithreaded AMG (`FAST_UNSTEADY_AMG_THREADS`) uses the parallel colored smoother only for
+pressure systems of at least 65,536 rows. That path has been shown bitwise deterministic
+only on synthetic systems. Its L2 parity on a hydraulic model is unproven: all nine
+qualified plans are below that size, so they ran the sequential smoother.
+
+In the one-thread synthetic benchmark, AMG's full refresh plus solve was 2.5x and 5.3x
+faster than faer AMD at 100k and 500k rows, respectively. It was 1.7x and 3.0x faster
+than faer nested dissection at those sizes. Across the nine hydraulic plans, AMG
+end-to-end elapsed time was 1.0–3.8x the default oneMKL time, with lower peak working
+set on every plan. The recorded timings predate the convergence fixes.
+
 ### Performance options
 
 These options do not change results; each is checked bitwise against the default run.
