@@ -34,7 +34,7 @@
 
 use crate::spd_reuse;
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
-use std::sync::{Barrier, OnceLock};
+use std::sync::{Barrier, Condvar, Mutex, OnceLock};
 
 /// Sentinel aggregate ID for isolated (zero off-diagonal) rows solved directly by the fine smoother.
 const UNAGGREGATED: u32 = u32::MAX;
@@ -126,6 +126,43 @@ pub fn configure(options: AmgOptions) -> Result<(), AmgOptions> {
 /// Process-wide default AMG options.
 pub fn options() -> &'static AmgOptions {
     OPTIONS.get_or_init(AmgOptions::from_env)
+}
+
+/// Start a barrier-based sweep only after every worker has been created.
+fn run_sweep_workers(
+    threads: usize,
+    allow_spawn: impl Fn(usize) -> bool,
+    worker: impl Fn(usize, &Barrier) + Sync,
+) -> bool {
+    let barrier = Barrier::new(threads);
+    let decision = Mutex::new(None);
+    let ready = Condvar::new();
+    std::thread::scope(|scope| {
+        let mut all_started = true;
+        for tid in 0..threads {
+            let (decision, ready, worker, barrier) = (&decision, &ready, &worker, &barrier);
+            if !allow_spawn(tid)
+                || std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let start = ready
+                            .wait_while(decision.lock().unwrap(), |value| value.is_none())
+                            .unwrap();
+                        let run = *start == Some(true);
+                        drop(start);
+                        if run {
+                            worker(tid, barrier);
+                        }
+                    })
+                    .is_err()
+            {
+                all_started = false;
+                break;
+            }
+        }
+        *decision.lock().unwrap() = Some(all_started);
+        ready.notify_all();
+        all_started
+    })
 }
 
 /// Full symmetric CSR matrix with diagonal separated from strictly off-diagonal entries.
@@ -419,61 +456,35 @@ impl SymCsr {
             return;
         }
         let n = self.n;
-        let barrier = Barrier::new(threads);
         let x_ptr = SyncMutPtr(x.as_mut_ptr());
         let r_ptr = SyncMutPtr(r.as_mut_ptr());
         let r_chunk = n.div_ceil(threads);
-        std::thread::scope(|s| {
-            for tid in 0..threads {
-                let barrier = &barrier;
-                s.spawn(move || {
-                    // 1. Forward colored GS from x = 0 (lower triangle only).
-                    for c in 0..num_colors {
-                        let lo = color_offsets[c];
-                        let hi = color_offsets[c + 1];
-                        let chunk = (hi - lo).div_ceil(threads);
-                        let t_lo = (lo + tid * chunk).min(hi);
-                        let t_hi = (t_lo + chunk).min(hi);
-                        if c == 0 {
-                            for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
-                                // SAFETY: disjoint `t_lo..t_hi` inside color 0.
-                                unsafe {
-                                    x_ptr.write(i, bi * self.inv_diag[i]);
-                                }
-                            }
-                        } else {
-                            for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
-                                let mut sum = bi;
-                                let s_idx = self.row_ptr[i] as usize;
-                                let m_idx = self.diag_split[i] as usize;
-                                for k in s_idx..m_idx {
-                                    let j = self.col_idx[k] as usize;
-                                    // SAFETY: `j < lo` finalized before preceding barrier.
-                                    let xj = unsafe { x_ptr.read(j) };
-                                    sum -= self.off_val[k] * xj;
-                                }
-                                // SAFETY: disjoint `t_lo..t_hi` inside color `c`.
-                                unsafe {
-                                    x_ptr.write(i, sum * self.inv_diag[i]);
-                                }
+        if !run_sweep_workers(
+            threads,
+            |_| true,
+            |tid, barrier| {
+                // 1. Forward colored GS from x = 0 (lower triangle only).
+                for c in 0..num_colors {
+                    let lo = color_offsets[c];
+                    let hi = color_offsets[c + 1];
+                    let chunk = (hi - lo).div_ceil(threads);
+                    let t_lo = (lo + tid * chunk).min(hi);
+                    let t_hi = (t_lo + chunk).min(hi);
+                    if c == 0 {
+                        for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
+                            // SAFETY: disjoint `t_lo..t_hi` inside color 0.
+                            unsafe {
+                                x_ptr.write(i, bi * self.inv_diag[i]);
                             }
                         }
-                        barrier.wait();
-                    }
-                    // 2. Backward colored GS (colors C-1 down to 0).
-                    for c in (0..num_colors).rev() {
-                        let lo = color_offsets[c];
-                        let hi = color_offsets[c + 1];
-                        let chunk = (hi - lo).div_ceil(threads);
-                        let t_lo = (lo + tid * chunk).min(hi);
-                        let t_hi = (t_lo + chunk).min(hi);
+                    } else {
                         for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
                             let mut sum = bi;
                             let s_idx = self.row_ptr[i] as usize;
-                            let e_idx = self.row_ptr[i + 1] as usize;
-                            for k in s_idx..e_idx {
+                            let m_idx = self.diag_split[i] as usize;
+                            for k in s_idx..m_idx {
                                 let j = self.col_idx[k] as usize;
-                                // SAFETY: coloring guarantees `j < lo || j >= hi`.
+                                // SAFETY: `j < lo` finalized before preceding barrier.
                                 let xj = unsafe { x_ptr.read(j) };
                                 sum -= self.off_val[k] * xj;
                             }
@@ -482,28 +493,56 @@ impl SymCsr {
                                 x_ptr.write(i, sum * self.inv_diag[i]);
                             }
                         }
-                        barrier.wait();
                     }
-                    // 3. Exact residual r = b - A x (x is now fully read-only).
-                    let r_lo = (tid * r_chunk).min(n);
-                    let r_hi = (r_lo + r_chunk).min(n);
-                    for (i, &bi) in b.iter().enumerate().take(r_hi).skip(r_lo) {
-                        // SAFETY: all threads finished writing `x` before the preceding barrier.
-                        let mut sum = self.diag[i] * unsafe { x_ptr.read(i) };
+                    barrier.wait();
+                }
+                // 2. Backward colored GS (colors C-1 down to 0).
+                for c in (0..num_colors).rev() {
+                    let lo = color_offsets[c];
+                    let hi = color_offsets[c + 1];
+                    let chunk = (hi - lo).div_ceil(threads);
+                    let t_lo = (lo + tid * chunk).min(hi);
+                    let t_hi = (t_lo + chunk).min(hi);
+                    for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
+                        let mut sum = bi;
                         let s_idx = self.row_ptr[i] as usize;
                         let e_idx = self.row_ptr[i + 1] as usize;
                         for k in s_idx..e_idx {
                             let j = self.col_idx[k] as usize;
-                            sum += self.off_val[k] * unsafe { x_ptr.read(j) };
+                            // SAFETY: coloring guarantees `j < lo || j >= hi`.
+                            let xj = unsafe { x_ptr.read(j) };
+                            sum -= self.off_val[k] * xj;
                         }
-                        // SAFETY: disjoint `r_lo..r_hi`.
+                        // SAFETY: disjoint `t_lo..t_hi` inside color `c`.
                         unsafe {
-                            r_ptr.write(i, bi - sum);
+                            x_ptr.write(i, sum * self.inv_diag[i]);
                         }
                     }
-                });
-            }
-        });
+                    barrier.wait();
+                }
+                // 3. Exact residual r = b - A x (x is now fully read-only).
+                let r_lo = (tid * r_chunk).min(n);
+                let r_hi = (r_lo + r_chunk).min(n);
+                for (i, &bi) in b.iter().enumerate().take(r_hi).skip(r_lo) {
+                    // SAFETY: all threads finished writing `x` before the preceding barrier.
+                    let mut sum = self.diag[i] * unsafe { x_ptr.read(i) };
+                    let s_idx = self.row_ptr[i] as usize;
+                    let e_idx = self.row_ptr[i + 1] as usize;
+                    for k in s_idx..e_idx {
+                        let j = self.col_idx[k] as usize;
+                        sum += self.off_val[k] * unsafe { x_ptr.read(j) };
+                    }
+                    // SAFETY: disjoint `r_lo..r_hi`.
+                    unsafe {
+                        r_ptr.write(i, bi - sum);
+                    }
+                }
+            },
+        ) {
+            self.forward_gs_zero_seq(b, x);
+            self.backward_gs_seq(b, x);
+            self.residual(b, x, r, 1);
+        }
     }
 
     /// Fused parallel SGS post-smooth (`forward` + `backward`) inside a single `std::thread::scope`.
@@ -514,61 +553,62 @@ impl SymCsr {
             self.backward_gs_seq(b, x);
             return;
         }
-        let barrier = Barrier::new(threads);
         let x_ptr = SyncMutPtr(x.as_mut_ptr());
-        std::thread::scope(|s| {
-            for tid in 0..threads {
-                let barrier = &barrier;
-                s.spawn(move || {
-                    for c in 0..num_colors {
-                        let lo = color_offsets[c];
-                        let hi = color_offsets[c + 1];
-                        let chunk = (hi - lo).div_ceil(threads);
-                        let t_lo = (lo + tid * chunk).min(hi);
-                        let t_hi = (t_lo + chunk).min(hi);
-                        for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
-                            let mut sum = bi;
-                            let s_idx = self.row_ptr[i] as usize;
-                            let e_idx = self.row_ptr[i + 1] as usize;
-                            for k in s_idx..e_idx {
-                                let j = self.col_idx[k] as usize;
-                                // SAFETY: coloring guarantees `j < lo || j >= hi`.
-                                let xj = unsafe { x_ptr.read(j) };
-                                sum -= self.off_val[k] * xj;
-                            }
-                            // SAFETY: disjoint `t_lo..t_hi` inside color `c`.
-                            unsafe {
-                                x_ptr.write(i, sum * self.inv_diag[i]);
-                            }
+        if !run_sweep_workers(
+            threads,
+            |_| true,
+            |tid, barrier| {
+                for c in 0..num_colors {
+                    let lo = color_offsets[c];
+                    let hi = color_offsets[c + 1];
+                    let chunk = (hi - lo).div_ceil(threads);
+                    let t_lo = (lo + tid * chunk).min(hi);
+                    let t_hi = (t_lo + chunk).min(hi);
+                    for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
+                        let mut sum = bi;
+                        let s_idx = self.row_ptr[i] as usize;
+                        let e_idx = self.row_ptr[i + 1] as usize;
+                        for k in s_idx..e_idx {
+                            let j = self.col_idx[k] as usize;
+                            // SAFETY: coloring guarantees `j < lo || j >= hi`.
+                            let xj = unsafe { x_ptr.read(j) };
+                            sum -= self.off_val[k] * xj;
                         }
-                        barrier.wait();
-                    }
-                    for c in (0..num_colors).rev() {
-                        let lo = color_offsets[c];
-                        let hi = color_offsets[c + 1];
-                        let chunk = (hi - lo).div_ceil(threads);
-                        let t_lo = (lo + tid * chunk).min(hi);
-                        let t_hi = (t_lo + chunk).min(hi);
-                        for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
-                            let mut sum = bi;
-                            let s_idx = self.row_ptr[i] as usize;
-                            let e_idx = self.row_ptr[i + 1] as usize;
-                            for k in s_idx..e_idx {
-                                let j = self.col_idx[k] as usize;
-                                // SAFETY: coloring guarantees `j < lo || j >= hi`.
-                                let xj = unsafe { x_ptr.read(j) };
-                                sum -= self.off_val[k] * xj;
-                            }
-                            // SAFETY: disjoint `t_lo..t_hi` inside color `c`.
-                            unsafe {
-                                x_ptr.write(i, sum * self.inv_diag[i]);
-                            }
+                        // SAFETY: disjoint `t_lo..t_hi` inside color `c`.
+                        unsafe {
+                            x_ptr.write(i, sum * self.inv_diag[i]);
                         }
-                        barrier.wait();
                     }
-                });
-            }
-        });
+                    barrier.wait();
+                }
+                for c in (0..num_colors).rev() {
+                    let lo = color_offsets[c];
+                    let hi = color_offsets[c + 1];
+                    let chunk = (hi - lo).div_ceil(threads);
+                    let t_lo = (lo + tid * chunk).min(hi);
+                    let t_hi = (t_lo + chunk).min(hi);
+                    for (i, &bi) in b.iter().enumerate().take(t_hi).skip(t_lo) {
+                        let mut sum = bi;
+                        let s_idx = self.row_ptr[i] as usize;
+                        let e_idx = self.row_ptr[i + 1] as usize;
+                        for k in s_idx..e_idx {
+                            let j = self.col_idx[k] as usize;
+                            // SAFETY: coloring guarantees `j < lo || j >= hi`.
+                            let xj = unsafe { x_ptr.read(j) };
+                            sum -= self.off_val[k] * xj;
+                        }
+                        // SAFETY: disjoint `t_lo..t_hi` inside color `c`.
+                        unsafe {
+                            x_ptr.write(i, sum * self.inv_diag[i]);
+                        }
+                    }
+                    barrier.wait();
+                }
+            },
+        ) {
+            self.forward_gs_seq(b, x);
+            self.backward_gs_seq(b, x);
+        }
     }
 
     /// Backward Gauss-Seidel sweep: `(D + U) x_new = b - L x_old`.
@@ -613,7 +653,7 @@ impl SyncMutPtr {
 unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}
 
-/// Insertion sort for small CSR row slices (typical degree 4Ã¢â‚¬â€œ12).
+/// Insertion sort for small CSR row slices (typical degree 4ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“12).
 #[inline]
 fn sort_row_slice(cols: &mut [u32], vals: &mut [f64]) {
     let len = cols.len();
@@ -1295,7 +1335,7 @@ impl Hierarchy {
         Ok(())
     }
 
-    /// Recursive NotayÃ¢â‚¬â€œVassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
+    /// Recursive NotayÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
     /// `levels[lvl].b`.
     fn kcycle(&mut self, lvl: usize) {
         let last = self.levels.len() - 1;
@@ -1353,7 +1393,7 @@ impl Hierarchy {
         }
 
         // 4. Coarse-grid correction: direct solve at coarsest level, V-cycle if coarsening ratio
-        //    is low, or 2-step NotayÃ¢â‚¬â€œVassilevski K-cycle otherwise.
+        //    is low, or 2-step NotayÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“Vassilevski K-cycle otherwise.
         if lvl + 1 == last || !use_kcycle {
             self.kcycle(lvl + 1);
         } else {
@@ -1958,6 +1998,33 @@ mod tests {
         assert_eq!(pruned.row_ptr, [0, 0, 0]);
         assert!(pruned.col_idx.is_empty());
         assert!(pruned.off_val.is_empty());
+    }
+
+    #[test]
+    fn sweep_workers_abort_before_the_barrier_on_partial_startup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let entered = AtomicUsize::new(0);
+        let started = run_sweep_workers(
+            3,
+            |tid| tid != 1,
+            |_, barrier| {
+                entered.fetch_add(1, Ordering::Relaxed);
+                barrier.wait();
+            },
+        );
+        assert!(!started);
+        assert_eq!(entered.load(Ordering::Relaxed), 0);
+
+        assert!(run_sweep_workers(
+            3,
+            |_| true,
+            |_, barrier| {
+                entered.fetch_add(1, Ordering::Relaxed);
+                barrier.wait();
+            }
+        ));
+        assert_eq!(entered.load(Ordering::Relaxed), 3);
     }
 
     struct TestRng(u64);
