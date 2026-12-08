@@ -347,6 +347,10 @@ pub struct SpatialImexSolver {
     limit_in_queue: Vec<bool>,
     limit_touched: Vec<usize>,
     limit_is_touched: Vec<bool>,
+    /// Trims applied to each cell in this limiter call; [`LIMITER_DONE`] once donor limited.
+    limit_visits: Vec<u8>,
+    /// Sink volume still requested from each cell the limiter is trimming, in ft^3.
+    limit_sink: Vec<f64>,
 }
 
 impl SpatialImexSolver {
@@ -606,6 +610,8 @@ impl SpatialImexSolver {
             limit_in_queue: vec![false; n],
             limit_touched: Vec::new(),
             limit_is_touched: vec![false; n],
+            limit_visits: vec![0; n],
+            limit_sink: vec![0.0; n],
         })
     }
 
@@ -919,16 +925,16 @@ impl SpatialImexSolver {
         // ------------------------------------------------------------------
         // Step E: Sparse conservative positivity-preserving outflow limiter (cold path).
         // ------------------------------------------------------------------
-        let limited_cells = if any_underflow {
-            let count = self.apply_conservative_positivity_limiter(dt);
+        let (limited_cells, unrealized_sink_volume) = if any_underflow {
+            let limited = self.apply_conservative_positivity_limiter(dt, source_rates);
             total_volume = kahan_sum(&self.volume);
-            count
+            limited
         } else {
-            0
+            (0, 0.0)
         };
 
         // Compute exact net volume entering the domain over this step (for conservation audits).
-        let source_vol = total_source_rate * dt;
+        let source_vol = total_source_rate * dt + unrealized_sink_volume;
         let mut bc_outflow_vol = 0.0_f64;
         for bc in &self.boundary_faces {
             bc_outflow_vol += f64::from(bc.orient) * self.face_q[bc.face];
@@ -1417,9 +1423,23 @@ impl SpatialImexSolver {
         )
     }
 
-    /// Sparse, strictly mass-conserving outflow flux limiter guaranteeing $V_i^{n+1} \ge 0$
-    /// across all cells without modifying $\Omega_I$ topology.
-    fn apply_conservative_positivity_limiter(&mut self, dt: f64) -> usize {
+    /// Sparse, mass-conserving outflow limiter leaving $V_i^{n+1} \ge 0$ in every cell, for any
+    /// face discharges and any sink rates, provided $V_i^n \ge 0$. Returns the number of cells
+    /// trimmed and the sink volume that could not be taken.
+    ///
+    /// A cell in deficit has all of its outflows (faces and sink) scaled by one factor, and each
+    /// face keeps a single discharge shared by both sides, so no water is made or lost. The first
+    /// [`LIMITER_INFLOW_CREDIT_VISITS`] trims remove only the deficit, which lets a cell pass on
+    /// the water it is still receiving. Trimming a neighbour can reopen that deficit, and around a
+    /// circulation it can do so indefinitely, so the next trim is the donor limit
+    /// $\min(1, A_i / O_i)$ with $A_i = V_i^n + \Delta t\,\max(s_i, 0)$ and $O_i$ the outflow
+    /// volume. That limit counts on no inflow, so the cell cannot go negative again. Each cell is
+    /// therefore trimmed a bounded number of times and the queue always empties.
+    fn apply_conservative_positivity_limiter(
+        &mut self,
+        dt: f64,
+        source_rates: &[f64],
+    ) -> (usize, f64) {
         let mesh = &self.soa.mesh;
         let tables = &self.soa.tables;
         let n = mesh.physical_cell_count;
@@ -1436,37 +1456,52 @@ impl SpatialImexSolver {
         }
 
         let mut limited_cells = 0usize;
-        let max_passes = (n * 4).max(64);
-        let mut pops = 0usize;
+        let mut unrealized_sink = 0.0_f64;
 
         while let Some(c) = self.limit_queue.pop_front() {
             self.limit_in_queue[c] = false;
-            pops += 1;
-            if pops > max_passes {
-                break;
-            }
-            if self.volume[c] >= 0.0 {
+            let visits = self.limit_visits[c];
+            if self.volume[c] >= 0.0 || visits == LIMITER_DONE {
                 continue;
             }
             let deficit = -self.volume[c];
-            let mut out_vol = 0.0_f64;
+            if visits == 0 {
+                self.limit_sink[c] = dt * (-source_rates[c]).max(0.0);
+            }
+            let mut out_vol = self.limit_sink[c];
+            let mut in_vol = 0.0_f64;
             for &packed in mesh.cell_faces_packed(c) {
                 let (f, orient) = unpack_oriented_face(packed);
                 let out_q = f64::from(orient) * self.face_q[f];
                 if out_q > 0.0 {
                     out_vol += dt * out_q;
+                } else {
+                    in_vol -= dt * out_q;
                 }
             }
-            if out_vol <= 0.0 {
+            if out_vol <= 0.0 || deficit <= LIMITER_ROUNDING * (out_vol + in_vol) {
                 continue;
             }
-            limited_cells += 1;
-            let scale = if deficit >= out_vol {
-                0.0
+            if visits == 0 {
+                limited_cells += 1;
+            }
+            let scale = if visits < LIMITER_INFLOW_CREDIT_VISITS {
+                self.limit_visits[c] = visits + 1;
+                (out_vol - deficit) / out_vol
             } else {
-                // Trim slightly below the exact ratio only if rounding would leave -1e-18.
-                ((out_vol - deficit) / out_vol).clamp(0.0, 1.0)
-            };
+                self.limit_visits[c] = LIMITER_DONE;
+                // `volume + outflow - inflow` is unchanged by trimming and equals A_i.
+                (self.volume[c] + out_vol - in_vol) / out_vol
+            }
+            .clamp(0.0, 1.0);
+
+            let sink = self.limit_sink[c];
+            if sink > 0.0 {
+                let kept = sink * scale;
+                self.limit_sink[c] = kept;
+                self.volume[c] += sink - kept;
+                unrealized_sink += sink - kept;
+            }
 
             for &packed in mesh.cell_faces_packed(c) {
                 let (f, orient) = unpack_oriented_face(packed);
@@ -1508,27 +1543,32 @@ impl SpatialImexSolver {
             }
         }
 
-        // Re-invert stages for all touched cells and clear scratch flags.
+        // Re-invert stages for all touched cells and clear scratch state.
         for &c in &self.limit_touched {
-            if self.volume[c] < 0.0 && self.volume[c] > -1e-12 {
+            // Only rounding residue can still be below zero here.
+            if self.volume[c] < 0.0 {
                 self.volume[c] = 0.0;
             }
             let sa = f64::from(mesh.cell_surface_area[c]);
-            self.stage[c] = tables.invert_cell_volume_with_hint(
-                c,
-                sa,
-                self.volume[c].max(0.0),
-                &mut self.cell_hints[c],
-            );
+            self.stage[c] =
+                tables.invert_cell_volume_with_hint(c, sa, self.volume[c], &mut self.cell_hints[c]);
             self.limit_is_touched[c] = false;
             self.limit_in_queue[c] = false;
+            self.limit_visits[c] = 0;
         }
         self.limit_touched.clear();
         self.limit_queue.clear();
 
-        limited_cells
+        (limited_cells, unrealized_sink)
     }
 }
+
+/// Deficit-only trims a cell gets before the limiter applies the donor limit.
+const LIMITER_INFLOW_CREDIT_VISITS: u8 = 8;
+/// `limit_visits` value of a donor-limited cell.
+const LIMITER_DONE: u8 = u8::MAX;
+/// Deficit, relative to a cell's through-volume, treated as floating-point residue.
+const LIMITER_ROUNDING: f64 = 64.0 * f64::EPSILON;
 
 /// Well-balanced wet-face check: prevents dry banks with high bed elevation from pushing water
 /// downhill into adjacent lower wet cells (guaranteeing exact machine-precision lake-at-rest).
@@ -2517,6 +2557,175 @@ mod tests {
         assert_eq!(all_imp.partition().explicit_cells, 0);
         assert_eq!(all_imp.partition().implicit_cells, n);
         assert_eq!(all_imp.partition().symbolic_analyses, 1);
+    }
+
+    /// Interior face joining `from` to `to`, and the sign of a discharge moving that way.
+    fn face_towards(solver: &SpatialImexSolver, from: usize, to: usize) -> (usize, f64) {
+        let mesh = &solver.soa.mesh;
+        (0..mesh.face_count)
+            .find_map(|f| {
+                let a = mesh.face_cell_a[f] as usize;
+                let b = mesh.face_cell_b[f] as usize;
+                if (a, b) == (from, to) {
+                    Some((f, 1.0))
+                } else if (a, b) == (to, from) {
+                    Some((f, -1.0))
+                } else {
+                    None
+                }
+            })
+            .expect("cells share a face")
+    }
+
+    fn assert_non_negative_and_conserved(
+        solver: &SpatialImexSolver,
+        initial_volume: f64,
+        net_inflow_volume: f64,
+        throughput: f64,
+    ) {
+        for (c, &v) in solver.volume().iter().enumerate() {
+            assert!(v >= 0.0, "cell {c} left with negative volume {v}");
+        }
+        let error = (solver.total_volume() - (initial_volume + net_inflow_volume)).abs();
+        assert!(
+            error <= 1e-12 * throughput.max(1.0),
+            "mass error {error:.3e} ft^3 over a throughput of {throughput:.3e} ft^3"
+        );
+    }
+
+    fn all_explicit() -> ImexConfig {
+        ImexConfig {
+            partition_mode: PartitionMode::AllExplicit,
+            ..ImexConfig::default()
+        }
+    }
+
+    /// Thin flat pool on a 2 x 2 block carrying a strong circulation, with one cell also leaking
+    /// through an outer face. The deficit shrinks only by a factor per lap, so a limiter that stops
+    /// after a fixed number of passes leaves a negative volume.
+    #[test]
+    fn limiter_leaves_no_negative_volume_in_a_leaking_circulation() {
+        let (area, upstream_faces, _) =
+            build_synthetic_corridor_area(&[100.0, 100.0], 100.0, 2, 0.0, 1e-6, 16, false);
+        let mut solver = SpatialImexSolver::new(&area, &[100.1; 4], all_explicit()).unwrap();
+        for (from, to) in [(0, 1), (1, 3), (3, 2), (2, 0)] {
+            let (f, sign) = face_towards(&solver, from, to);
+            solver.face_u[f] = sign * 100.0;
+        }
+        let mut bcs = vec![ImexBoundaryTerm::Closed; area.mesh.faces.len()];
+        bcs[upstream_faces[0]] = ImexBoundaryTerm::Flux { discharge: 50.0 };
+
+        let initial = solver.total_volume();
+        let dt = 100.0;
+        let report = solver.step(dt, &[0.0; 4], &bcs).unwrap();
+
+        assert!(report.limited_cells > 0);
+        assert_non_negative_and_conserved(
+            &solver,
+            initial,
+            report.net_boundary_inflow_volume,
+            4.0 * dt * 1000.0,
+        );
+    }
+
+    /// A sink that asks for more water than the cell holds may only take what is there, and the
+    /// step report must book the realised volume rather than the requested one.
+    #[test]
+    fn limiter_caps_a_sink_at_the_available_volume() {
+        let (area, _, _) =
+            build_synthetic_corridor_area(&[100.0, 100.0], 100.0, 1, 0.0, 0.04, 16, false);
+        let mut solver = SpatialImexSolver::new(&area, &[100.1; 2], all_explicit()).unwrap();
+        let initial = solver.total_volume();
+        let report = solver.step(10.0, &[-1000.0, 0.0], &[]).unwrap();
+        assert_non_negative_and_conserved(
+            &solver,
+            initial,
+            report.net_boundary_inflow_volume,
+            initial,
+        );
+    }
+
+    /// A nearly dry cell passing a large flow straight through is not short of water, so the
+    /// limiter must leave it alone even though one step's outflow is far above its storage.
+    #[test]
+    fn limiter_does_not_throttle_balanced_through_flow() {
+        let (area, upstream_faces, downstream_faces) =
+            build_synthetic_corridor_area(&[100.0, 100.0, 100.0], 100.0, 1, 0.0, 1e-6, 16, false);
+        let mut solver = SpatialImexSolver::new(&area, &[100.1; 3], all_explicit()).unwrap();
+        for (from, to) in [(0, 1), (1, 2)] {
+            let (f, sign) = face_towards(&solver, from, to);
+            solver.face_u[f] = sign * 100.0;
+        }
+        let (f01, _) = face_towards(&solver, 0, 1);
+        let mut bcs = vec![ImexBoundaryTerm::Closed; area.mesh.faces.len()];
+        // Feed and drain at the discharge the interior faces will carry.
+        let q = {
+            let mut probe = SpatialImexSolver::new(&area, &[100.1; 3], all_explicit()).unwrap();
+            probe.face_u[f01] = 100.0;
+            probe.step(1e-3, &[0.0; 3], &[]).unwrap();
+            probe.face_q[f01].abs()
+        };
+        bcs[upstream_faces[0]] = ImexBoundaryTerm::Flux { discharge: -q };
+        bcs[downstream_faces[0]] = ImexBoundaryTerm::Flux { discharge: q };
+
+        let report = solver.step(10.0, &[0.0; 3], &bcs).unwrap();
+
+        // 10 s of through-flow is about ten times the storage of a cell.
+        assert!(10.0 * q > 5.0 * 1000.0);
+        assert_eq!(report.limited_cells, 0);
+        let (f12, _) = face_towards(&solver, 1, 2);
+        assert!(solver.face_q[f12].abs() > 0.99 * q);
+        assert!(solver.face_q[f01].abs() > 0.99 * q);
+        assert!(solver.volume().iter().all(|&v| v >= 0.0));
+        assert!(report.net_boundary_inflow_volume.abs() < 1e-9);
+    }
+
+    /// Random velocity fields, rain and sinks on thin water, far beyond any stable step: every
+    /// cell must stay non-negative and the volume ledger must close.
+    #[test]
+    fn limiter_is_non_negative_and_conservative_for_arbitrary_fluxes() {
+        let (area, upstream_faces, downstream_faces) =
+            build_synthetic_corridor_area(&[100.0; 7], 100.0, 6, 0.002, 0.01, 16, true);
+        let n = area.mesh.physical_cell_count;
+        let f_count = area.mesh.faces.len();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut limited_steps = 0;
+        for _ in 0..200 {
+            let init_stage: Vec<f64> = (0..n)
+                .map(|c| f64::from(area.mesh.cells[c].minimum_elevation) + 0.5 * unit())
+                .collect();
+            let mut solver = SpatialImexSolver::new(&area, &init_stage, all_explicit()).unwrap();
+            for u in &mut solver.face_u {
+                *u = 40.0 * (unit() - 0.5);
+            }
+            let sources: Vec<f64> = (0..n).map(|_| 40.0 * (unit() - 0.5)).collect();
+            let mut bcs = vec![ImexBoundaryTerm::Closed; f_count];
+            for &f in upstream_faces.iter().chain(&downstream_faces) {
+                bcs[f] = ImexBoundaryTerm::Flux {
+                    discharge: 200.0 * (unit() - 0.5),
+                };
+            }
+            let initial = solver.total_volume();
+            let dt = 5.0 + 200.0 * unit();
+            let report = solver.step(dt, &sources, &bcs).unwrap();
+            limited_steps += usize::from(report.limited_cells > 0);
+            assert_non_negative_and_conserved(
+                &solver,
+                initial,
+                report.net_boundary_inflow_volume,
+                dt * f_count as f64 * 200.0,
+            );
+        }
+        assert!(
+            limited_steps > 100,
+            "limiter exercised only {limited_steps} times"
+        );
     }
 
     #[test]
