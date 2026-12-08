@@ -101,7 +101,7 @@ impl BandwidthTier {
 pub enum AccuracyTier {
     /// Bit-for-bit identical to strict reference CPU execution.
     L1Bitwise,
-    /// Semi-implicit parity within <= 0.01 ft WSE against HEC-RAS 7.0.2.
+    /// Semi-implicit accuracy tier, evaluated against a retained HEC-RAS reference for each backend and plan.
     L2Parity,
     /// Explicit / fast-mode parity within <= 0.10 ft WSE on smooth floodplains.
     FastExplicit,
