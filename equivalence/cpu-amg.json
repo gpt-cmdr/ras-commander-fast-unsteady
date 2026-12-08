@@ -1,5 +1,5 @@
 {
-  "status": "verified after the fail-closed AMG corrections",
+  "status": "verified after the dense residual, refresh cancellation, and convergence option checks",
   "reference": "Retained native HEC-RAS results",
   "metrics": "L1/L2 from harness/compare.py; absolute WSE differences in feet",
   "times": "Retained native Summary Computation Time Total and median of three AMG engine runs on the timing revision",
@@ -19,7 +19,9 @@
       "hec_ras_datasets": 84,
       "hec_ras_computation_time_total_s": 23.0,
       "cpu_amg_median_engine_time_s": 37.953,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     },
     {
       "project": "BaldEagle",
@@ -36,7 +38,9 @@
       "hec_ras_datasets": 136,
       "hec_ras_computation_time_total_s": 82.0,
       "cpu_amg_median_engine_time_s": 132.408,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     },
     {
       "project": "Muncie",
@@ -53,7 +57,9 @@
       "hec_ras_datasets": 172,
       "hec_ras_computation_time_total_s": 2.0,
       "cpu_amg_median_engine_time_s": 3.848,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     },
     {
       "project": "Muncie",
@@ -70,7 +76,9 @@
       "hec_ras_datasets": 192,
       "hec_ras_computation_time_total_s": 1.0,
       "cpu_amg_median_engine_time_s": 3.837,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     },
     {
       "project": "Muncie",
@@ -87,7 +95,9 @@
       "hec_ras_datasets": 172,
       "hec_ras_computation_time_total_s": 38.0,
       "cpu_amg_median_engine_time_s": 32.242,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     },
     {
       "project": "Muncie",
@@ -104,7 +114,9 @@
       "hec_ras_datasets": 172,
       "hec_ras_computation_time_total_s": 33.0,
       "cpu_amg_median_engine_time_s": 32.221,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     },
     {
       "project": "Muncie",
@@ -121,7 +133,9 @@
       "hec_ras_datasets": 172,
       "hec_ras_computation_time_total_s": 132.0,
       "cpu_amg_median_engine_time_s": 98.224,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     },
     {
       "project": "BaldEagle",
@@ -138,7 +152,9 @@
       "hec_ras_datasets": 202,
       "hec_ras_computation_time_total_s": 105.0,
       "cpu_amg_median_engine_time_s": 213.335,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     },
     {
       "project": "BaldEagle",
@@ -155,13 +171,15 @@
       "hec_ras_datasets": 136,
       "hec_ras_computation_time_total_s": 165.0,
       "cpu_amg_median_engine_time_s": 118.623,
-      "surfaced_fcg_termination_errors": 0
+      "surfaced_fcg_termination_errors": 0,
+      "diagonal_refresh_rebuilds": 0,
+      "diagonal_refresh_cancellation_detections": 0
     }
   ],
   "cpu_amg_timing_revision": "bdc187ccc4d2c039049cce38dad89c98d427051d",
-  "cpu_amg_correctness_revision": "67ab8c37b0c52cd76b0643c6b6a5c9dc8e5aff5b",
-  "cpu_amg_correctness_tree": "164bdf302d72bba439b701254748b747ab6e068d",
-  "termination": "The rerun retained outcome status. Per-solve iteration counts were unavailable.",
+  "cpu_amg_correctness_revision": "888e310282e72085c9c1408f5f81e56a653bd6e9",
+  "cpu_amg_correctness_tree": "15c47db22e67f1b2ea4113a9a54360435c48a67c",
+  "termination": "The nine qualification runs and six determinism repeats completed without a surfaced dense or FCG termination error. Per-solve iteration counts were unavailable.",
   "changes_from_initial_qualification": [
     {
       "case": "swe-be19",
@@ -208,5 +226,9 @@
       "required_before": "any default-on or large-model claim",
       "closure_evidence": "One qualified hydraulic plan with more than 65,536 pressure rows and a retained HEC-RAS 7.0.2 reference, run at 8 AMG threads with repeats, reaching L2 or better."
     }
-  ]
+  ],
+  "previous_cpu_amg_correctness_revision": "67ab8c37b0c52cd76b0643c6b6a5c9dc8e5aff5b",
+  "previous_cpu_amg_correctness_tree": "164bdf302d72bba439b701254748b747ab6e068d",
+  "diagonal_refresh_diagnostics": "The counts are from a separate correctness-only binary with diagnostic markers.",
+  "changes_from_previous_qualification": []
 }
