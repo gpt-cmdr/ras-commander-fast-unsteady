@@ -254,6 +254,11 @@ impl ActiveDomain {
         })
     }
 
+    /// The physical cells solved by this domain.
+    pub(crate) fn cells(&self) -> &[usize] {
+        &self.structure.cells
+    }
+
     /// The physical and ghost cells that a later local grid selection may seed.
     pub(crate) fn grid_cells(&self) -> &[usize] {
         &self.structure.grid_cells

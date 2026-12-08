@@ -5,6 +5,17 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Experimental options
+
+- `FAST_UNSTEADY_NEWTON_SAFEGUARD=1` (off by default) safeguards the diffusion-wave Newton loop
+  against inexact linear solves such as `--solver amg`: after each solve a minimal uniform lift,
+  clipped to no rise after the first solve of an outer iteration, keeps every full-mesh iterate a
+  supersolution (to rounding, for convex storage tables). With it on, `--solver gpu-amg` uses the
+  CPU Newton loop instead of the VRAM-resident engine, and stages below a cell invert are raised to
+  it at the start of each outer iteration. The local partial-grid correction and SWE-ELM are not
+  safeguarded, and convergence is not guaranteed. `FAST_UNSTEADY_NEWTON_SAFEGUARD_LOG=1` prints
+  lift and activation counts per flow area. With the variable unset, results are unchanged.
+
 ### Scope guard
 
 - Plans with land-cover calibration regions (`LCMann Region` in the geometry) are refused with

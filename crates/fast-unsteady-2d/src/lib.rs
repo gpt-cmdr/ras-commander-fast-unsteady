@@ -7,6 +7,7 @@ pub mod dw;
 mod dw_active;
 mod dw_gradient;
 mod dw_partial;
+mod dw_safeguard;
 pub mod forcing;
 pub mod geometry;
 pub mod htab;
