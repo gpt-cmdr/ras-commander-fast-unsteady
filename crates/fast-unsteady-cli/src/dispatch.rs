@@ -243,8 +243,9 @@ fn two_d(
         .into_iter()
         .map(|r| refuse(r.key, r.detail, r.planned))
         .collect();
+    let requested_backend = requested_solver.and_then(route::Backend::parse);
     let solver_available = match requested_solver {
-        Some(name) => route::Backend::parse(name).is_some_and(route::Backend::available),
+        Some(_) => requested_backend.is_some_and(route::Backend::available),
         None => route::Backend::default_available().is_some(),
     };
     if !solver_available {
@@ -300,6 +301,11 @@ fn two_d(
                 allowed.push("geometry.calibration_region_output");
             }
             deny_unqualified(features, &allowed, path);
+            if let Some(refusal) =
+                requested_backend.and_then(|b| route::solver_refusal(r.engine, b))
+            {
+                features.push(refuse(refusal.key, refusal.detail, refusal.planned));
+            }
             features.push(ok(&format!("engine.{path}"), r.detail));
             result = Some(Route::TwoD(r.engine));
         }
@@ -361,6 +367,44 @@ mod tests {
         assert_eq!(route::Backend::parse("faer"), Some(route::Backend::Faer));
         assert_eq!(route::Backend::parse("amg"), Some(route::Backend::Amg));
         assert_eq!(route::Backend::parse("skyline"), None);
+    }
+
+    #[test]
+    fn swe_elm_capabilities_refuse_amg_and_admit_the_default() {
+        let Some(path) = std::env::var_os("FAST_UNSTEADY_SWE_TRIAL_BUNDLE") else {
+            eprintln!("set FAST_UNSTEADY_SWE_TRIAL_BUNDLE to run the SWE-ELM capabilities test");
+            return;
+        };
+        let bundle = Bundle::open(std::path::Path::new(&path), None).unwrap();
+        let (report, selected) = assess_for_solver(&bundle, Some("amg")).unwrap();
+        assert!(!report.is_supported());
+        assert_eq!(selected, None);
+        let refusal = report
+            .refusals()
+            .find(|f| f.key == "solver.amg_route_unqualified")
+            .expect("SWE-ELM AMG refusal");
+        assert!(refusal.detail.contains("use the default solver"));
+        assert!(matches!(&refusal.support, Support::Refused { planned } if planned == "P4b"));
+
+        if route::Backend::default_available().is_some() {
+            let (report, selected) = assess(&bundle).unwrap();
+            assert!(report.is_supported(), "{:?}", report.features);
+            assert_eq!(selected, Some(Route::TwoD(route::Engine::SweElm)));
+        }
+    }
+
+    #[test]
+    fn diffusion_wave_capabilities_admit_amg() {
+        let Some(path) = std::env::var_os("FAST_UNSTEADY_DW_TRIAL_BUNDLE") else {
+            eprintln!(
+                "set FAST_UNSTEADY_DW_TRIAL_BUNDLE to run the diffusion-wave capabilities test"
+            );
+            return;
+        };
+        let bundle = Bundle::open(std::path::Path::new(&path), None).unwrap();
+        let (report, selected) = assess_for_solver(&bundle, Some("amg")).unwrap();
+        assert!(report.is_supported(), "{:?}", report.features);
+        assert_eq!(selected, Some(Route::TwoD(route::Engine::DiffusionWave)));
     }
 
     #[test]

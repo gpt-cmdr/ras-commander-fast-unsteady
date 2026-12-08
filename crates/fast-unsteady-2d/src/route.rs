@@ -108,6 +108,17 @@ fn refusal(key: &'static str, detail: impl Into<String>, planned: &'static str) 
     }
 }
 
+/// A route-specific refusal for a requested linear solver.
+pub fn solver_refusal(engine: Engine, backend: Backend) -> Option<Refusal> {
+    (engine == Engine::SweElm && backend == Backend::Amg).then(|| {
+        refusal(
+            "solver.amg_route_unqualified",
+            "solver amg is not qualified on the 2D SWE-ELM route; use the default solver (omit --solver)",
+            "P4b",
+        )
+    })
+}
+
 fn texts(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::Texts(v)) => v.clone(),
@@ -501,6 +512,9 @@ pub fn solve(
     backend: Backend,
     threads: usize,
 ) -> Result<Solved, String> {
+    if let Some(refusal) = solver_refusal(engine, backend) {
+        return Err(format!("{}: {}", refusal.key, refusal.detail));
+    }
     // Callers that skip the capability report must not get results missing the regions' output.
     let regions = calibration_regions(bundle)?;
     if regions > 0 && !engine.writes_calibration_regions() {
@@ -541,7 +555,6 @@ pub fn solve(
                     ),
                     #[cfg(feature = "faer")]
                     Backend::Faer => crate::dw::faer_solver(),
-                    Backend::Amg => crate::dw::amg_solver(),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!("backend availability is checked above"),
                 }
@@ -554,7 +567,7 @@ pub fn solve(
                 linear_solver: match backend {
                     Backend::Mkl => "mkl-pardiso-native-spd",
                     Backend::Faer => "faer-sparse-cholesky",
-                    Backend::Amg => "amg-spd",
+                    Backend::Amg => unreachable!("AMG was refused before the solve"),
                 },
             })
         }
@@ -576,7 +589,34 @@ pub fn solve(
 
 #[cfg(test)]
 mod tests {
-    use super::Engine;
+    use super::*;
+
+    #[test]
+    fn only_swe_elm_refuses_the_amg_backend() {
+        let refusal = solver_refusal(Engine::SweElm, Backend::Amg).unwrap();
+        assert_eq!(refusal.key, "solver.amg_route_unqualified");
+        assert_eq!(refusal.planned, "P4b");
+        assert!(refusal.detail.contains("use the default solver"));
+        assert!(solver_refusal(Engine::DiffusionWave, Backend::Amg).is_none());
+        assert!(solver_refusal(Engine::CoupledDiffusionWave, Backend::Amg).is_none());
+        assert!(solver_refusal(Engine::SweElm, Backend::Mkl).is_none());
+        assert!(solver_refusal(Engine::SweElm, Backend::Faer).is_none());
+    }
+
+    #[test]
+    fn solve_refuses_swe_elm_amg_without_a_capability_report() {
+        let Some(path) = std::env::var_os("FAST_UNSTEADY_SWE_TRIAL_BUNDLE") else {
+            eprintln!("set FAST_UNSTEADY_SWE_TRIAL_BUNDLE to run the route::solve guard test");
+            return;
+        };
+        let bundle = Bundle::open(std::path::Path::new(&path), None).unwrap();
+        let error = solve(&bundle, Engine::SweElm, Backend::Amg, 1).unwrap_err();
+        assert!(
+            error.starts_with("solver.amg_route_unqualified:"),
+            "{error}"
+        );
+        assert!(error.contains("use the default solver"), "{error}");
+    }
 
     /// Only the coupled path writes `Calibration Regions`; the dispatcher converts the bundle
     /// report's `geometry.calibration_region_output` refusal on that path alone, and `solve`

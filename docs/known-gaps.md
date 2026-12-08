@@ -35,7 +35,7 @@ These gaps affect only opt-in solvers. They don't change the default solver.
 
 | Solver | Gap |
 |---|---|
-| CPU AMG (`--solver amg`) | Not qualified on the 2D SWE-ELM route. One SWE-ELM plan fails L2 (Chippewa p02, sediment off: 0.371 ft WSE, 0.44 % relative flow); one passes. `--solver amg` is not refused on this route, so select the default solver for SWE-ELM plans. Status: [`equivalence/cpu-amg.json`](../equivalence/cpu-amg.json) `route_qualification`. |
+| CPU AMG (`--solver amg`) | Not qualified on the 2D SWE-ELM route. One SWE-ELM plan fails L2 (Chippewa p02, sediment off: 0.371 ft WSE, 0.44 % relative flow); one passes. `--solver amg` is refused with `solver.amg_route_unqualified` before writing results. Use the default solver for SWE-ELM plans. Status: [`equivalence/cpu-amg.json`](../equivalence/cpu-amg.json) `route_qualification`. |
 
 ## Structure and boundary-condition gaps
 
