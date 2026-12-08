@@ -13,7 +13,7 @@ HEC-RAS plan HDF layout, so RAS Commander's `Hdf*` readers open its output like 
 > "n". Unsteady-flow modelling has rarely been described as fun. Now it is.
 
 The repository, crates, binary (`fast-unsteady`), CLI options and JSON field names keep their
-`fast-unsteady` names; "fun" is only the short name in prose.
+existing names; "fun" is only the short name in prose.
 
 > **Not for regulatory use.** This engine is not HEC-RAS. It is not produced, reviewed or endorsed by
 > the U.S. Army Corps of Engineers Hydrologic Engineering Center. It is not recognized for
