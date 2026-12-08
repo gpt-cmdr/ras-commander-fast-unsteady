@@ -17,9 +17,7 @@ mod inner {
         PARAM_FLAG_RECORD_BC_ACCUM, PARAM_FLAG_USE_VEL, ParamsGpu, VOLUME_QUANTUM_INV,
         WORKGROUP_SIZE, fixed64_to_u64, pack_aosoa32_warps, pack_u8_hints, volume_ft3_to_fixed64,
     };
-    use crate::shaders::{
-        WGSL_CELL_LIMIT, WGSL_CELL_UPDATE, WGSL_FACE_FLUX, WGSL_FACE_LIMIT,
-    };
+    use crate::shaders::{WGSL_CELL_LIMIT, WGSL_CELL_UPDATE, WGSL_FACE_FLUX, WGSL_FACE_LIMIT};
     use fast_unsteady_accel_abi::MemoryBudget;
     use std::time::Instant;
     use wgpu::util::DeviceExt;
@@ -214,8 +212,8 @@ mod inner {
                     }
                 }
                 if curve.is_empty() {
-                    let n_eng = manning_override_eng
-                        .unwrap_or((0.035 * MANNING_ENGLISH_SCALE) as f32);
+                    let n_eng =
+                        manning_override_eng.unwrap_or((0.035 * MANNING_ENGLISH_SCALE) as f32);
                     curve.push([0.0, 0.0, 0.0, n_eng]);
                     curve.push([1.0, len as f32, 1.0, n_eng]);
                 } else if curve.len() == 1 {
@@ -421,14 +419,16 @@ mod inner {
             // 7. Compute exact VRAM footprint and enforce MemoryBudget admission BEFORE allocation!
             let params_bytes = std::mem::size_of::<ParamsGpu>() as u64;
             let face_meta_bytes = (face_meta_gpu.len() * std::mem::size_of::<FaceMetaGpu>()) as u64;
-            let face_htab_bytes = (face_htab_packed.data.len() * std::mem::size_of::<[f32; 4]>()) as u64;
+            let face_htab_bytes =
+                (face_htab_packed.data.len() * std::mem::size_of::<[f32; 4]>()) as u64;
             let bc_terms_bytes = (n_bc_slots * std::mem::size_of::<BcTermGpu>()) as u64;
             let bc_accum_bytes = (n_bc_slots * std::mem::size_of::<[u32; 4]>()) as u64;
             let face_qu_bytes = (n_faces * std::mem::size_of::<[f32; 2]>()) as u64;
             let face_hint_bytes = (face_hint_words.len() * 4) as u64;
             let cell_meta_bytes = (cell_meta_gpu.len() * std::mem::size_of::<CellMetaGpu>()) as u64;
             let cell_faces_bytes = (cell_faces.len() * 4) as u64;
-            let cell_htab_bytes = (cell_htab_packed.data.len() * std::mem::size_of::<[f32; 2]>()) as u64;
+            let cell_htab_bytes =
+                (cell_htab_packed.data.len() * std::mem::size_of::<[f32; 2]>()) as u64;
             let cell_source_bytes = (n_cells * 4) as u64;
             let cell_vol_bytes = (n_cells * std::mem::size_of::<[u32; 2]>()) as u64;
             let cell_z_bytes = (n_cells * std::mem::size_of::<[f32; 2]>()) as u64;
@@ -767,61 +767,172 @@ mod inner {
                 label: Some("face_flux_bg"),
                 layout: &face_flux_pipeline.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: face_meta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: cell_z_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: face_htab_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: bc_terms_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: face_qu_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: face_hint_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: cell_vel_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: face_dv_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: face_carry_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: face_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cell_z_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: face_htab_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: bc_terms_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: face_qu_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: face_hint_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: cell_vel_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: face_dv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: face_carry_buf.as_entire_binding(),
+                    },
                 ],
             });
             let cell_limit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("cell_limit_bg"),
                 layout: &cell_limit_pipeline.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: cell_meta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: cell_faces_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: face_dv_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: cell_vol_u64_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: cell_source_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: cell_source_carry_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: cell_budget_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: cell_source_total_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cell_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cell_faces_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: face_dv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: cell_vol_u64_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: cell_source_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: cell_source_carry_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: cell_budget_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: cell_source_total_buf.as_entire_binding(),
+                    },
                 ],
             });
             let face_limit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("face_limit_bg"),
                 layout: &face_limit_pipeline.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: face_meta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: cell_budget_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: face_qu_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: bc_accum_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: face_dv_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: face_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cell_budget_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: face_qu_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: bc_accum_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: face_dv_buf.as_entire_binding(),
+                    },
                 ],
             });
             let cell_update_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("cell_update_bg"),
                 layout: &cell_update_pipeline.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: cell_meta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: cell_faces_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: face_qu_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: cell_htab_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: cell_budget_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: cell_vol_u64_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: cell_z_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: cell_hint_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: cell_vel_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: face_dv_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 11, resource: diag_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cell_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cell_faces_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: face_qu_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: cell_htab_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: cell_budget_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: cell_vol_u64_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: cell_z_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: cell_hint_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: cell_vel_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: face_dv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: diag_buf.as_entire_binding(),
+                    },
                 ],
             });
 
@@ -1030,7 +1141,10 @@ mod inner {
         }
 
         /// Upload external boundary conditions (native HEC-RAS face order, or `&[]` for all closed).
-        pub fn set_boundaries(&mut self, bc_terms_orig: &[GpuBoundaryTerm]) -> Result<(), AccelError> {
+        pub fn set_boundaries(
+            &mut self,
+            bc_terms_orig: &[GpuBoundaryTerm],
+        ) -> Result<(), AccelError> {
             if !bc_terms_orig.is_empty() && bc_terms_orig.len() != self.n_faces {
                 return Err(AccelError::Backend(format!(
                     "boundary_terms length {} disagrees with face_count {}",
@@ -1076,7 +1190,11 @@ mod inner {
         /// Execute `n_steps` explicit substeps of size `dt` in a SINGLE batched GPU command encoder.
         ///
         /// Does not read back full cell/face arrays (call [`Self::readback_state`] when output is due).
-        pub fn step_batch(&mut self, dt: f64, n_steps: usize) -> Result<GpuBatchReport, AccelError> {
+        pub fn step_batch(
+            &mut self,
+            dt: f64,
+            n_steps: usize,
+        ) -> Result<GpuBatchReport, AccelError> {
             if !(dt.is_finite() && dt > 0.0) {
                 return Err(AccelError::Backend(format!("invalid GPU dt={dt}")));
             }
@@ -1305,7 +1423,13 @@ mod inner {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("readback_state"),
                 });
-            encoder.copy_buffer_to_buffer(&self.cell_vol_u64_buf, 0, &self.vol_read_buf, 0, vol_bytes);
+            encoder.copy_buffer_to_buffer(
+                &self.cell_vol_u64_buf,
+                0,
+                &self.vol_read_buf,
+                0,
+                vol_bytes,
+            );
             encoder.copy_buffer_to_buffer(&self.cell_z_buf, 0, &self.z_read_buf, 0, z_bytes);
             encoder.copy_buffer_to_buffer(&self.face_qu_buf, 0, &self.qu_read_buf, 0, qu_bytes);
             self.queue.submit(Some(encoder.finish()));
@@ -1883,7 +2007,11 @@ mod gpu_tests {
         );
 
         let (mesh, _, _) = build_synthetic_mesh(16, 16, 50.0, 20, 5280.0, false);
-        let init_stage: Vec<f64> = mesh.cell_min_elev.iter().map(|&z| f64::from(z) + 1.0).collect();
+        let init_stage: Vec<f64> = mesh
+            .cell_min_elev
+            .iter()
+            .map(|&z| f64::from(z) + 1.0)
+            .collect();
 
         // Enforce MemoryBudget rejection BEFORE VRAM allocation!
         let tiny_budget = MemoryBudget {
@@ -2095,7 +2223,10 @@ mod gpu_tests {
             .discharge()
             .iter()
             .fold(0.0_f64, |m, &q| m.max(q.abs()));
-        assert_eq!(max_q, 0.0, "lake-at-rest produced nonzero discharge {max_q}");
+        assert_eq!(
+            max_q, 0.0,
+            "lake-at-rest produced nonzero discharge {max_q}"
+        );
         for (i, &expected_z) in init_stage.iter().enumerate() {
             let z_err = (solver.stage()[i] - expected_z).abs();
             assert!(
@@ -2132,7 +2263,11 @@ mod gpu_tests {
                 let dx_c = i as f64 - 10.0;
                 let dy_c = j as f64 - 20.0;
                 let r2 = dx_c * dx_c + dy_c * dy_c;
-                let h = if r2 < 36.0 { 8.0 * (1.0 - r2 / 36.0) } else { 0.0 };
+                let h = if r2 < 36.0 {
+                    8.0 * (1.0 - r2 / 36.0)
+                } else {
+                    0.0
+                };
                 init_stage.push(z_min + h);
             }
         }
@@ -2154,7 +2289,10 @@ mod gpu_tests {
             .discharge()
             .iter()
             .fold(0.0_f64, |m, &q| m.max(q.abs()));
-        assert!(max_q > 10.0, "wave should actively propagate, max_q={max_q}");
+        assert!(
+            max_q > 10.0,
+            "wave should actively propagate, max_q={max_q}"
+        );
         assert!(
             rel_err < 1e-12,
             "wetting/drying Fixed64 mass conservation violated: rel_err={rel_err:.3e}, diff_quanta={}",
@@ -2172,7 +2310,11 @@ mod gpu_tests {
         let nx = 20;
         let ny = 6;
         let (mesh, left_faces, right_faces) = build_synthetic_mesh(nx, ny, 50.0, 20, datum, false);
-        let init_stage: Vec<f64> = mesh.cell_min_elev.iter().map(|&z| f64::from(z) + 1.5).collect();
+        let init_stage: Vec<f64> = mesh
+            .cell_min_elev
+            .iter()
+            .map(|&z| f64::from(z) + 1.5)
+            .collect();
 
         let mut solver =
             WgpuExplicitSolver::new(&mesh, &init_stage, GpuSolverConfig::default()).unwrap();
