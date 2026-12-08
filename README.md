@@ -112,9 +112,10 @@ that exercise AMG are below that size and use the sequential smoother.
 
 In the one-thread synthetic benchmark, AMG's full refresh plus solve was 2.5x and 5.3x
 faster than faer AMD at 100k and 500k rows, respectively. It was 1.7x and 3.0x faster
-than faer nested dissection at those sizes. Across the nine hydraulic plans, AMG
-end-to-end elapsed time was 1.0–3.8x the default oneMKL time, with lower peak working
-set on every plan. The recorded timings predate the convergence fixes.
+than faer nested dissection at those sizes. Across the seven plans that exercise AMG,
+end-to-end elapsed time was 1.1–3.8x the default oneMKL time, with lower peak working
+set on every plan. The two Muncie control plans make no pressure solves, so AMG doesn't
+affect their run time. The recorded timings predate the convergence fixes.
 
 ### Performance options
 
