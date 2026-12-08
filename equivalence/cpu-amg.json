@@ -543,7 +543,11 @@
           "failure": {
             "unexplained_wet_dry_disagreements": 195,
             "native_volume_error_acre_ft": 0.284021,
-            "amg_volume_error_acre_ft": 0.832745
+            "amg_volume_error_acre_ft": 0.832745,
+            "amg_exit_code": 0,
+            "default_exit_code": 0,
+            "native_comparison_sha256": "cba77a3cacfbd324779f7905ce719297eb2a03b68816b7227ac0e60c35b56818",
+            "default_comparison_sha256": "1ef085827c18da4609c19db14536a46eaf60694370cab9d08dbc2d5eaeaa920d"
           },
           "receipt_sha256": "0d071ba5cf7fcca3a5b94ad1fefa443c99a2d3b4a631ade01d2decf725ff3b78"
         }
