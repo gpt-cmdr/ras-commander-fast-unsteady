@@ -100,7 +100,17 @@ setting is one thread.
 ### Opt-in CPU AMG
 
 Select CPU AMG with `--solver amg` for symmetric 2D pressure systems. The shipped default
-is oneMKL. 7 of 9 qualified plans exercise AMG, all at L2; 2 Muncie plans make no pressure solves and serve as controls.
+is oneMKL.
+
+> **Not qualified on the 2D SWE-ELM route.** In the 2026-12-08 equivalence sweep, which is still
+> running, AMG failed L2 on Chippewa p02 SWE-ELM (sediment off): the maximum WSE difference was
+> 0.371 ft and the maximum relative flow difference was 0.44 %. The default solver matches
+> HEC-RAS 7.0.2 bitwise on that plan. AMG passed on one SWE-ELM plan (BaldEagle p19, no breach).
+> Use the default solver for SWE-ELM plans. The engine does not yet refuse `--solver amg` on this
+> route. See [`route_qualification`](equivalence/cpu-amg.json).
+
+In the earlier qualification, 7 of 9 plans exercised AMG, all at L2; 2 Muncie plans make no
+pressure solves and serve as controls.
 The [CPU AMG records](equivalence/cpu-amg.json) report results against HEC-RAS 7.0.2 and faer.
 For the no-breach BaldEagle p19 SWE-ELM case, the maximum WSE difference against faer
 rose from 0.00384521484375 ft to 0.0048828125 ft. The case remains L2.

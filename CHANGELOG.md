@@ -5,6 +5,15 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Opt-in CPU AMG qualification
+
+- CPU AMG (`--solver amg`) is marked not qualified on the 2D SWE-ELM route. The 2026-12-08
+  equivalence sweep against HEC-RAS 7.0.2 found an L2 failure on Chippewa p02 SWE-ELM (sediment
+  off): the maximum WSE difference was 0.371 ft and the maximum relative flow difference was
+  0.44 %, with no fail-closed counter events. The default solver matches HEC-RAS bitwise on that
+  plan. The README, `docs/known-gaps.md` and `equivalence/cpu-amg.json` (`route_qualification`,
+  `equivalence_sweeps`) record the result. The default solver is unchanged.
+
 ### Scope guard
 
 - Plans with land-cover calibration regions (`LCMann Region` in the geometry) are refused with

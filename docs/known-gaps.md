@@ -29,6 +29,14 @@ not recognize is refused even if it has no specific key below.
 | `plan.hdf_write_warmup` | Writing warm-up steps to the HDF in finite-volume plans. |
 | `route.backend_unavailable` | The build has no linear solver for the plan (only possible in custom builds without the `faer` or `mkl-link` features). |
 
+## Opt-in solver gaps
+
+These gaps affect only opt-in solvers. They don't change the default solver.
+
+| Solver | Gap |
+|---|---|
+| CPU AMG (`--solver amg`) | Not qualified on the 2D SWE-ELM route. One SWE-ELM plan fails L2 (Chippewa p02, sediment off: 0.371 ft WSE, 0.44 % relative flow); one passes. `--solver amg` is not refused on this route, so select the default solver for SWE-ELM plans. Status: [`equivalence/cpu-amg.json`](../equivalence/cpu-amg.json) `route_qualification`. |
+
 ## Structure and boundary-condition gaps
 
 Specific structure and boundary forms that have not been qualified are refused with keys in these
