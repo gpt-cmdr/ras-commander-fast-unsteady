@@ -42,7 +42,8 @@ USAGE:
       FD 1D plans that select the PARDISO solver: mkl (the default; oneMKL PARDISO, the L1
       proof solver), faer (opt-in; not bitwise on SWE-ELM and some FV plans, see the README),
       or amg (opt-in pure-Rust O(N) double-pairwise aggregation AMG-FCG for symmetric SPD 2D
-      DW, 2D SWE-ELM, and 1D-2D coupled plans; refused for unsymmetric 1D FV / FD 1D plans).
+      DW and 1D-2D coupled plans; refused on 2D SWE-ELM with solver.amg_route_unqualified and
+      for unsymmetric 1D FV / FD 1D plans).
       AMG reached L2 or better on nine qualified plans. In one-thread synthetic tests,
       full refresh plus solve at 100k/500k rows was 2.5x/5.3x faster than faer AMD and
       1.7x/3.0x faster than faer ND. Whole-plan elapsed time was 1.0–3.8x the default
