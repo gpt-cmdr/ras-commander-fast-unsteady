@@ -30,10 +30,14 @@
 //! | `FAST_UNSTEADY_AMG_MAX_ITERS` | `100` | Maximum outer FCG iterations per solve. |
 //! | `FAST_UNSTEADY_AMG_THREADS` | `1` | Thread count (`1` = sequential deterministic; `0` = all logical cores; `N > 1` = N threads). |
 //! | `FAST_UNSTEADY_AMG_FREEZE_STEPS` | `20` | Timesteps to reuse frozen aggregation $\mathbf{P}$ via $O(\text{nnz})$ Galerkin refresh (`0` = disable). |
+//! | `FAST_UNSTEADY_AMG_QUALITY_LOG` | off | `1` prints the frozen pairs' conductance-only quality bound to stderr after each solve; changes no result. |
 
 use crate::spd_reuse;
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
 use std::sync::{Barrier, OnceLock};
+
+mod quality;
+pub use quality::{PAIR_QUALITY_GAMMAS, PairQuality, pair_conductance_bound};
 
 /// Sentinel aggregate ID for isolated (zero off-diagonal) rows solved directly by the fine smoother.
 const UNAGGREGATED: u32 = u32::MAX;
@@ -1977,6 +1981,9 @@ pub struct AmgSpdSolver {
     galerkin_refreshes: u64,
     diag_refreshes: u64,
     skipped_factors: u64,
+    quality_override: Option<bool>,
+    /// Observe-only pair-quality log of the current hierarchy; `None` unless asked for.
+    quality: Option<Box<quality::QualityLog>>,
 }
 
 impl AmgSpdSolver {
@@ -2039,6 +2046,37 @@ impl AmgSpdSolver {
     pub fn skipped_factors(&self) -> u64 {
         self.skipped_factors
     }
+
+    /// Turn the observe-only pair-quality log on or off (default:
+    /// `FAST_UNSTEADY_AMG_QUALITY_LOG=1`), from the next full hierarchy build.
+    pub fn set_quality_log(&mut self, enabled: bool) {
+        self.quality_override = Some(enabled);
+        if !enabled {
+            self.quality = None;
+        }
+    }
+
+    /// The bound over the frozen pairs at the current conductances, when the log is on.
+    pub fn pair_quality(&self) -> Option<&PairQuality> {
+        self.quality.as_ref().map(|q| &q.current)
+    }
+
+    fn start_quality_log(&mut self, beta: f64) {
+        let enabled = self.quality_override.unwrap_or_else(quality::env_enabled);
+        self.quality = self.hierarchy.as_ref().filter(|_| enabled).map(|h| {
+            Box::new(quality::QualityLog::new(
+                &h.levels[0].a,
+                beta,
+                h.levels.len() > 1,
+            ))
+        });
+    }
+
+    fn log_quality(&self, iters: usize, residual: f64) {
+        if let (Some(q), Some(h)) = (&self.quality, &self.hierarchy) {
+            q.log(h.levels[0].a.n, self.steps_since_rebuild, iters, residual);
+        }
+    }
 }
 
 impl LinearSolver for AmgSpdSolver {
@@ -2061,6 +2099,7 @@ impl LinearSolver for AmgSpdSolver {
         self.steps_since_rebuild = 0;
         self.base_iters = None;
         self.last_iterations = 0;
+        self.quality = None;
         Ok(())
     }
 
@@ -2110,6 +2149,10 @@ impl LinearSolver for AmgSpdSolver {
                     }
                     self.last_factor_was_galerkin = false;
                     self.diag_refreshes += 1;
+                    if let Some(q) = self.quality.as_mut() {
+                        // Off-diagonals unchanged, so the bounds are too.
+                        q.factor = "diag";
+                    }
                     return Ok(());
                 }
                 Err(e) => {
@@ -2139,6 +2182,9 @@ impl LinearSolver for AmgSpdSolver {
                     self.last_factor_was_galerkin = true;
                     self.steps_since_rebuild += 1;
                     self.galerkin_refreshes += 1;
+                    if let Some(q) = self.quality.as_mut() {
+                        q.update(&h.levels[0].a);
+                    }
                     return Ok(());
                 }
                 Ok(RefreshOutcome::NeedsRebuild) => {
@@ -2165,6 +2211,7 @@ impl LinearSolver for AmgSpdSolver {
         self.base_iters = None;
         self.last_iterations = 0;
         self.full_builds += 1;
+        self.start_quality_log(opts.beta);
         Ok(())
     }
 
@@ -2197,6 +2244,11 @@ impl LinearSolver for AmgSpdSolver {
             // Sudden conductance/anisotropy shock broke frozen-P convergence: rebuild aggregation
             // immediately and re-solve to full tolerance on this same step.
             spd_reuse::count("amg.galerkin_mid_solve_rebuild");
+            // The frozen solve that failed is the sample a rebuild trigger has to predict.
+            if let Some(q) = self.quality.as_mut() {
+                q.factor = "galerkin-failed";
+            }
+            self.log_quality(iters, rel_res);
             let pattern = self
                 .pattern
                 .as_ref()
@@ -2215,6 +2267,11 @@ impl LinearSolver for AmgSpdSolver {
             self.base_iters = Some(iters2);
             self.last_iterations = iters2;
             self.last_relative_residual = rel_res2;
+            self.start_quality_log(opts.beta);
+            if let Some(q) = self.quality.as_mut() {
+                q.factor = "mid-solve-rebuild";
+            }
+            self.log_quality(iters2, rel_res2);
             return Ok(());
         }
         self.last_iterations = iters;
@@ -2222,6 +2279,7 @@ impl LinearSolver for AmgSpdSolver {
         if self.base_iters.is_none() {
             self.base_iters = Some(iters);
         }
+        self.log_quality(iters, rel_res);
         Ok(())
     }
 }
@@ -2273,7 +2331,7 @@ mod tests {
     }
 
     /// 2D Poisson + mass upper-triangular SPD matrix (size `side x side`).
-    fn poisson_2d(side: usize, mass: f64) -> CsrMatrix {
+    pub(super) fn poisson_2d(side: usize, mass: f64) -> CsrMatrix {
         let n = side * side;
         let mut row_ptr = vec![0];
         let mut col_idx = Vec::with_capacity(3 * n);
@@ -2649,7 +2707,11 @@ mod tests {
     }
 
     /// Perturb off-diagonals and update diagonals to preserve M-matrix SPD mass balance.
-    fn perturb_off_diagonals(base: &CsrMatrix, step: usize, scale_jump: bool) -> CsrMatrix {
+    pub(super) fn perturb_off_diagonals(
+        base: &CsrMatrix,
+        step: usize,
+        scale_jump: bool,
+    ) -> CsrMatrix {
         let p = &base.pattern;
         let n = p.n;
         let mut mat = base.clone();

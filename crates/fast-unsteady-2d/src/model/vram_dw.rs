@@ -253,6 +253,13 @@ impl Model {
             Err(_) if !vram_dw_env_forced() => return Ok(None),
             Err(e) => return Err(e),
         };
+        if crate::dw::volume_audit_env_enabled() {
+            // Silence must not read as a clean ledger.
+            eprintln!(
+                "volume-audit: not collected on the VRAM-resident DW path; \
+                 set FAST_UNSTEADY_GPU_DW_VRAM=0 to audit the host step"
+            );
+        }
 
         let times = axis(self.start, self.end, self.output_seconds)?;
         let hydrograph_due = |time: i64| time % hydrograph_seconds == 0;

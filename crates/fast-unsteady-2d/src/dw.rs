@@ -17,6 +17,13 @@ pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
 const DW_PAR_THRESHOLD: usize = 4096;
 const DW_PAR_GRAIN: usize = 2048;
 
+mod audit;
+#[cfg(test)]
+mod determinism_tests;
+pub use audit::VolumeAudit;
+#[cfg(feature = "gpu-cuda")]
+pub(crate) use audit::env_enabled as volume_audit_env_enabled;
+
 /// Face term in the outward direction of native connectivity column zero.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum FaceTerm {
@@ -249,6 +256,8 @@ pub struct DiffusionWave<'a> {
     work: DwWorkspace,
     workers: Option<Arc<ThreadPool>>,
     lower_off_diag: Option<LowerOffDiagIndex>,
+    /// Observe-only volume ledger; `None` unless asked for.
+    audit: Option<Box<audit::Auditor>>,
 }
 
 impl<'a> DiffusionWave<'a> {
@@ -302,7 +311,19 @@ impl<'a> DiffusionWave<'a> {
             work: DwWorkspace::new(n, mesh.faces.len()),
             workers: None,
             lower_off_diag: None,
+            audit: audit::env_enabled().then(Box::default),
         })
+    }
+
+    /// Turn the observe-only volume ledger on or off (default: `FAST_UNSTEADY_VOLUME_AUDIT=1`).
+    /// Results are the same either way.
+    pub fn set_volume_audit(&mut self, enabled: bool) {
+        self.audit = enabled.then(Box::default);
+    }
+
+    /// The ledger of the last accepted step, when the volume audit is on.
+    pub fn volume_audit(&self) -> Option<&VolumeAudit> {
+        self.audit.as_ref().and_then(|a| a.last.as_ref())
     }
 
     /// Attach or clear a Rayon worker pool for multi-threaded 2D DW assembly, symmetric pressure
@@ -860,12 +881,36 @@ impl<'a> DiffusionWave<'a> {
                             .map_or(100.0, |grid| grid.percent(n)),
                     );
                     self.active_cache.park(active.take());
-                    return Ok(self.finish_step(
+                    let step = self.finish_step(
                         final_stage,
                         face_terms,
                         iterations,
                         maximum_volume_residual,
-                    ));
+                    );
+                    if let Some(auditor) = self.audit.as_mut() {
+                        let work = &self.work;
+                        auditor.record(
+                            &audit::StepSystem {
+                                area,
+                                previous_stage,
+                                source_rates,
+                                face_terms,
+                                face_weights: &work.face_weights,
+                                stage_weights: prepared
+                                    .filter(|_| outer_iterations > 1)
+                                    .map_or(&work.face_weights, |p| p.outer_stage_weights),
+                                stage_faces: &work.stage_faces,
+                                target: &work.target,
+                                controls,
+                            },
+                            &work.stage,
+                            Some(&work.rhs),
+                            &step.discharge,
+                            iterations,
+                            reported_residual.0,
+                        );
+                    }
+                    return Ok(step);
                 }
                 // Native evaluates a local grid at the start of every later outer iteration.
                 let p_partial = crate::prof::phase("dw.partial");
@@ -908,12 +953,36 @@ impl<'a> DiffusionWave<'a> {
                         grid.active_percent(),
                     );
                     self.active_cache.park(active.take());
-                    return Ok(self.finish_step(
+                    let unclamped = self.audit.is_some().then(|| partial.stage.clone());
+                    let step = self.finish_step(
                         partial.stage,
                         face_terms,
                         iterations + 1,
                         partial.maximum_volume_residual,
-                    ));
+                    );
+                    if let (Some(auditor), Some(stage)) = (self.audit.as_mut(), unclamped) {
+                        let work = &self.work;
+                        auditor.record(
+                            &audit::StepSystem {
+                                area,
+                                previous_stage,
+                                source_rates,
+                                face_terms,
+                                face_weights: &work.face_weights,
+                                // The local grid solves with the outer-iteration weights.
+                                stage_weights: prepared.outer_stage_weights,
+                                stage_faces: &work.stage_faces,
+                                target: &work.target,
+                                controls,
+                            },
+                            &stage,
+                            None,
+                            &step.discharge,
+                            iterations + partial.solves,
+                            partial.residual.0,
+                        );
+                    }
+                    return Ok(step);
                 }
                 drop(p_partial);
                 work.outer_stage.copy_from_slice(&work.stage);
@@ -1265,7 +1334,11 @@ mod tests {
     /// Build a synthetic `nx x ny` rectangular 2D flow area with sloping terrain, an incised
     /// central channel, nonlinear subgrid cell-volume curves (narrow bottom + wide overbank),
     /// and ghost cells on the west (inflow) and east (outflow) boundaries.
-    fn synthetic_flow_area(nx: usize, ny: usize, dx: f64) -> (FlowArea, Vec<usize>, Vec<usize>) {
+    pub(super) fn synthetic_flow_area(
+        nx: usize,
+        ny: usize,
+        dx: f64,
+    ) -> (FlowArea, Vec<usize>, Vec<usize>) {
         let phys = nx * ny;
         // Ghost cells: `ny` on the west boundary (indices phys..phys+ny), `ny` on east.
         let total_cells = phys + 2 * ny;

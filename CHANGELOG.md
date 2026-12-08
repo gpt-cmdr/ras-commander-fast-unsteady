@@ -5,6 +5,25 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Diagnostics (observe-only, off by default)
+
+Neither changes a result, a solver decision or an output file; each prints to stderr.
+
+- `FAST_UNSTEADY_VOLUME_AUDIT=1`: one line per accepted CPU/hybrid diffusion-wave step with the
+  volume defect `ΔV - Δt·BC`, the residual sum it must equal, `Σ|r|` split into wet and dry cells,
+  and a flag when a dry cell would fail the wet-cell volume test. The acceptance test skips dry
+  cells, so an accepted step can create water; a two-cell test reproduces 1,027 ft³ created out of
+  15,000 ft³. This has not been compared with HEC-RAS's own volume accounting. Not collected on the
+  VRAM-resident GPU path.
+- `FAST_UNSTEADY_AMG_QUALITY_LOG=1` (CPU `--solver amg`): after each solve, the distribution of the
+  storage-independent bound `max(t_i, t_j) / w_ij` over the frozen first-pass pairs, beside the
+  iteration count. It does not drive rebuilds.
+
+### Tests
+
+- The serial and parallel symmetric pressure products are compared bit for bit on rows long enough
+  to run the group-of-four loop, which the rectangular-grid determinism test never reached.
+
 ### Scope guard
 
 - Plans with land-cover calibration regions (`LCMann Region` in the geometry) are refused with
