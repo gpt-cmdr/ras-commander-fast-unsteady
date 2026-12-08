@@ -7,6 +7,11 @@
 //!    eBFE stress matrix ($10^{10}\times$ conductance contrast + 1000:1 breakline slivers +
 //!    10% isolated dry cells + Casulli inner-sweep diagonal refresh).
 //!
+//! On the one-thread qualification run, full refresh plus solve at 100k/500k rows was
+//! 2.5x/5.3x faster than faer AMD and 1.7x/3.0x faster than faer ND. The AMG diagonal
+//! refresh is reported as a separate stage because it reuses the unchanged off-diagonals.
+//! Whole-plan timing is described in the README.
+//!
 //! Usage:
 //!   cargo run --release -p ras-commander-fast-unsteady-linalg --features faer --example amg_scaling
 

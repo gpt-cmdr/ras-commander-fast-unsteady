@@ -679,7 +679,7 @@ pub fn faer_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::default())
 }
 
-/// Pure-Rust $O(N)$ double-pairwise aggregation AMG-FCG backend (`--solver amg`).
+/// Opt-in double-pairwise aggregation AMG-FCG backend (`--solver amg`), qualified at L2.
 pub fn amg_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::amg::AmgSpdSolver::default())
 }

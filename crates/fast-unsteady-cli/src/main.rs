@@ -43,6 +43,10 @@ USAGE:
       proof solver), faer (opt-in; not bitwise on SWE-ELM and some FV plans, see the README),
       or amg (opt-in pure-Rust O(N) double-pairwise aggregation AMG-FCG for symmetric SPD 2D
       DW, 2D SWE-ELM, and 1D-2D coupled plans; refused for unsymmetric 1D FV / FD 1D plans).
+      AMG reached L2 or better on nine qualified plans. In one-thread synthetic tests,
+      full refresh plus solve at 100k/500k rows was 2.5x/5.3x faster than faer AMD and
+      1.7x/3.0x faster than faer ND. Whole-plan elapsed time was 1.0–3.8x the default
+      oneMKL time on those nine plans, with lower peak working set.
       A build without linked oneMKL falls back to faer and says so. --backend and
       --fv-backend are deprecated aliases of --solver. engine_report.solver records the
       solver that ran and engine_report.solver_choice why. --rust-mode strict is the default

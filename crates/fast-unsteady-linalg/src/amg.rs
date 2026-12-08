@@ -5,8 +5,10 @@
 //! following Notay (2010) double-pairwise aggregation with K-cycle (Notay & Vassilevski 2008)
 //! and outer Flexible Conjugate Gradient (`FCG`, Notay 2000) in full FP64 precision.
 //!
-//! Key design safeguards (preserving strict L2 $\le 0.01\text{ ft}$ regulatory parity even at
-//! $\kappa > 10^{10}$ with $10^{10}\times$ conductance contrast and isolated dry cells):
+//! The opt-in CPU AMG path reached L2 or better on the nine qualified hydraulic plans.
+//! The synthetic high-contrast tests check algebraic accuracy.
+//!
+//! Key design safeguards:
 //! - **Full FP64 hierarchy and outer FCG**: avoids FP32 diagonal absorption on high-contrast river
 //!   cells and never applies Jacobi equilibration before boolean aggregation (which would destroy
 //!   the constant near-nullspace $\mathbf{1}$).
