@@ -1084,6 +1084,27 @@ static int run_500k_benchmark(double agmg_tol, const DwTestMesh& mesh) {
     std::printf("      NVIDIA H100 SXM (3,350 GB/s, 11.6x): ~%5.2f ms/step (~%.0fx vs 8c CPU, ~%.0fx vs HEC-RAS 7.0.2)\n",
                 m_tot / 11.63, 2813.0 / (m_tot / 11.63), 430.0 / (m_tot / 11.63));
 
+    // FNV-1a over the final stage and discharge bytes. Two runs of one build must print the
+    // same value.
+    std::vector<double> stage(mesh.num_cells), q(mesh.num_faces);
+    rc = fu_gpu_dw_read_state(h, stage.data(), q.data());
+    if (rc != FU_GPU_AGMG_OK) {
+        std::fprintf(stderr, "  [FAIL] 500k read_state rc=%d: %s\n", rc, fu_gpu_dw_last_error(h));
+        fu_gpu_dw_destroy(h);
+        return 1;
+    }
+    uint64_t hash = 14695981039346656037ULL;
+    auto mix = [&hash](const std::vector<double>& v) {
+        const unsigned char* bytes = reinterpret_cast<const unsigned char*>(v.data());
+        for (size_t i = 0; i < v.size() * sizeof(double); ++i) {
+            hash = (hash ^ bytes[i]) * 1099511628211ULL;
+        }
+    };
+    mix(stage);
+    mix(q);
+    std::printf("    Final state FNV-1a64 [tol=%.0e] = %016llx (total Newton %d, total Krylov %d)\n",
+                agmg_tol, static_cast<unsigned long long>(hash), sum_newton, sum_krylov);
+
     fu_gpu_dw_destroy(h);
     return 0;
 }
