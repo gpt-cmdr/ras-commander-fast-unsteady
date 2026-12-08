@@ -1,4 +1,4 @@
-"""Compare a candidate result HDF with a native HEC-RAS baseline on the parity ladder.
+"""Compare a candidate result HDF with a baseline (HEC-RAS or fast-unsteady) on the parity ladder.
 
 Levels (README "Parity ladder"):
 
@@ -45,8 +45,17 @@ SUMMARY = "Results/Unsteady/Summary"
 VOLUME = "Results/Unsteady/Summary/Volume Accounting"
 TS = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series"
 PLACEHOLDER_ATTR = "Fast Unsteady Placeholder"
+# Written on Results/Unsteady by every fast-unsteady result file; HEC-RAS never writes it.
+PRODUCER_ATTR = "Fast Unsteady Producer"
 # Attributes that record the run clock; they differ between any two native runs.
 VOLATILE_ATTRS = {"Run Time Window", "Computation Time Total", "Computation Time DSS"}
+
+
+def result_source(unsteady) -> str:
+    """Name the program that wrote a result file: "fast-unsteady" or "HEC-RAS"."""
+    if unsteady is None:
+        return "unknown"
+    return "fast-unsteady" if PRODUCER_ATTR in unsteady.attrs else "HEC-RAS"
 
 
 def category(path: str) -> str:
@@ -451,6 +460,7 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             rep[side]["program_version"] = _scalar(u.attrs.get("Program Version", b"")) if u else None
             rep[side]["placeholder"] = bool(u is not None and _scalar(
                 u.attrs.get(PLACEHOLDER_ATTR, b"")) == "TRUE")
+            rep[side]["source"] = result_source(u)
             s = f.get(SUMMARY)
             rep[side]["solution"] = _scalar(s.attrs.get("Solution", b"")) if s else None
         DA, DB = walk(fa), walk(fb)
@@ -539,7 +549,8 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
     if vol_a is None or vol_b is None or not np.isfinite(vol_b):
         l2_fail.append(f"volume accounting error not comparable (baseline {vol_a}, candidate {vol_b})")
     elif abs(vol_b) > abs(vol_a) + volume_tol:
-        l2_fail.append(f"|volume error| {abs(vol_b):.6g} > |native| {abs(vol_a):.6g} + {volume_tol}")
+        l2_fail.append(f"|volume error| {abs(vol_b):.6g} > |baseline ({rep['baseline']['source']})| "
+                       f"{abs(vol_a):.6g} + {volume_tol}")
     metrics["wet_dry_extent"] = extent["status"]
     metrics["wet_dry"] = extent
     if extent.get("unexplained"):
@@ -588,12 +599,12 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         "",
         f"**Verdict: {rep['verdict']}**" + ("" if rep["at_parity"] else " (not at parity)"),
         "",
-        "| | Path | SHA-256 | Program version | Placeholder |",
-        "|---|---|---|---|---|",
+        "| | Path | SHA-256 | Source | Program version | Placeholder |",
+        "|---|---|---|---|---|---|",
     ]
     for side in ("baseline", "candidate"):
         s = rep[side]
-        lines.append(f"| {side} | `{s['path']}` | `{s['sha256'][:16]}…` | {s['program_version']} | "
+        lines.append(f"| {side} | `{s['path']}` | `{s['sha256'][:16]}…` | {s['source']} | {s['program_version']} | "
                      f"{'yes' if s['placeholder'] else 'no'} |")
     if rep["candidate"]["placeholder"]:
         lines += ["", "The candidate is marked as a placeholder (`Fast Unsteady Placeholder = TRUE`): "
@@ -613,7 +624,7 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         "## L2 (engineering)",
         "",
         f"Tolerances: |dWSE| <= {rep['tolerances']['wse_ft']} ft; |dQ| <= {rep['tolerances']['flow_rel']} "
-        f"x max|Q|; volume error within native's + {rep['tolerances']['volume_acre_ft']} acre-ft.",
+        f"x max|Q|; volume error within the baseline's + {rep['tolerances']['volume_acre_ft']} acre-ft.",
         "",
         "| Metric | Value |",
         "|---|---|",
