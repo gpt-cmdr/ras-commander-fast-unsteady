@@ -982,12 +982,10 @@ struct DenseCholesky {
     a: Vec<f64>,
     /// Lower-triangular Cholesky factor $L$ (row-major `n * n`).
     l: Vec<f64>,
-    /// Whether this coarsest solve is level 0 (strict SPD pivot error) vs a coarse Galerkin level.
-    is_fine_level: bool,
 }
 
 impl DenseCholesky {
-    fn from_sym_csr(mat: &SymCsr, is_fine_level: bool) -> Result<Self, SolverError> {
+    fn from_sym_csr(mat: &SymCsr) -> Result<Self, SolverError> {
         let n = mat.n;
         let mut a = vec![0.0f64; n * n];
         for i in 0..n {
@@ -1003,7 +1001,6 @@ impl DenseCholesky {
             n,
             a,
             l: vec![0.0; n * n],
-            is_fine_level,
         };
         chol.factorize()?;
         Ok(chol)
@@ -1028,11 +1025,8 @@ impl DenseCholesky {
                 s -= ljk * ljk;
             }
             if !s.is_finite() || s <= 0.0 {
-                if self.is_fine_level {
-                    return Err(SolverError::ZeroPivot { row: j });
-                }
-                // Guard against tiny floating-point roundoff on ultra-high-contrast coarse levels.
-                s = (1e-15 * self.a[j * n + j].abs()).max(1e-30);
+                spd_reuse::count("amg.dense_pivot_rejected");
+                return Err(SolverError::ZeroPivot { row: j });
             }
             let ljj = s.sqrt();
             self.l[row_j + j] = ljj;
@@ -1175,6 +1169,78 @@ impl FcgWorkspace {
     }
 }
 
+enum KCycleCorrection {
+    FiniteFallback(f64),
+    Pair { first: f64, second: f64 },
+}
+
+fn kcycle_require_finite(
+    level: usize,
+    stage: &'static str,
+    values: &[f64],
+) -> Result<(), SolverError> {
+    if values.iter().all(|value| value.is_finite()) {
+        Ok(())
+    } else {
+        spd_reuse::count("amg.kcycle_breakdown");
+        Err(SolverError::Backend(format!(
+            "AMG K-cycle arithmetic breakdown at level {level}: non-finite {stage}"
+        )))
+    }
+}
+
+/// A finite nonpositive curvature leaves the first direction unscaled.
+fn kcycle_first_scale(level: usize, rho1: f64, alpha1: f64) -> Result<Option<f64>, SolverError> {
+    kcycle_require_finite(level, "first direction dot product", &[rho1, alpha1])?;
+    if rho1 <= 0.0 {
+        spd_reuse::count("amg.kcycle_finite_first_fallback");
+        return Ok(None);
+    }
+    let scale = alpha1 / rho1;
+    kcycle_require_finite(level, "first direction scale", &[scale])?;
+    Ok(Some(scale))
+}
+
+/// A finite, nearly dependent second direction leaves the first correction in use.
+fn kcycle_correction(
+    level: usize,
+    rho1: f64,
+    alpha1: f64,
+    gamma: f64,
+    beta: f64,
+    alpha2: f64,
+) -> Result<KCycleCorrection, SolverError> {
+    kcycle_require_finite(
+        level,
+        "second direction dot product",
+        &[rho1, alpha1, gamma, beta, alpha2],
+    )?;
+    let denominator = beta - (gamma * gamma) / rho1;
+    kcycle_require_finite(level, "second direction denominator", &[denominator])?;
+    if denominator > 1e-30 * beta.abs() {
+        let second = alpha2 / denominator;
+        let first = (alpha1 - gamma * second) / rho1;
+        kcycle_require_finite(level, "two-direction scale", &[first, second])?;
+        Ok(KCycleCorrection::Pair { first, second })
+    } else {
+        let scale = alpha1 / rho1;
+        kcycle_require_finite(level, "first direction fallback scale", &[scale])?;
+        spd_reuse::count("amg.kcycle_finite_second_fallback");
+        Ok(KCycleCorrection::FiniteFallback(scale))
+    }
+}
+
+enum DiagRefreshError {
+    CoarsePivot,
+    Other(SolverError),
+}
+
+impl From<SolverError> for DiagRefreshError {
+    fn from(error: SolverError) -> Self {
+        Self::Other(error)
+    }
+}
+
 struct Hierarchy {
     levels: Vec<AmgLevel>,
     coarsest: Option<DenseCholesky>,
@@ -1208,9 +1274,8 @@ impl Hierarchy {
             total_nnz += cur_a.nnz();
             // Stop coarsening if small enough for direct dense Cholesky or max depth reached.
             if cur_a.n <= opts.coarsest_size || levels.len() + 1 >= MAX_LEVELS {
-                let is_fine = levels.is_empty();
                 let chol = if cur_a.n <= 2048 {
-                    Some(DenseCholesky::from_sym_csr(&cur_a, is_fine)?)
+                    Some(DenseCholesky::from_sym_csr(&cur_a)?)
                 } else {
                     None
                 };
@@ -1259,9 +1324,8 @@ impl Hierarchy {
 
             // Guard against coarsening stagnation (e.g., dense hub or disconnected tiny components).
             if a_next.n >= cur_a.n || (cur_a.n as f64) / (a_next.n as f64) < 1.15 {
-                let is_fine = levels.is_empty();
                 let chol = if cur_a.n <= 2048 {
-                    Some(DenseCholesky::from_sym_csr(&cur_a, is_fine)?)
+                    Some(DenseCholesky::from_sym_csr(&cur_a)?)
                 } else {
                     None
                 };
@@ -1305,7 +1369,7 @@ impl Hierarchy {
     ///
     /// Propagates $\Delta D_c[I] = \sum_{i \in I} \Delta D_f[i]$ up the hierarchy and
     /// re-factorizes only the small coarsest dense Cholesky factor.
-    fn refresh_diagonals(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError> {
+    fn refresh_diagonals(&mut self, matrix: &CsrMatrix) -> Result<(), DiagRefreshError> {
         let p = &matrix.pattern;
         let n0 = self.levels[0].a.n;
         // Step 1: Compute level-0 diagonal delta and update level-0 diag / inv_diag.
@@ -1316,7 +1380,7 @@ impl Hierarchy {
                     let oi = old_i as usize;
                     let new_d = matrix.values[p.row_ptr[oi]];
                     if !new_d.is_finite() || new_d <= 0.0 {
-                        return Err(SolverError::ZeroPivot { row: oi });
+                        return Err(SolverError::ZeroPivot { row: oi }.into());
                     }
                     let delta = new_d - lvl0.a.diag[new_i];
                     lvl0.diag_delta[new_i] = delta;
@@ -1328,7 +1392,7 @@ impl Hierarchy {
                 for i in 0..n0 {
                     let new_d = matrix.values[p.row_ptr[i]];
                     if !new_d.is_finite() || new_d <= 0.0 {
-                        return Err(SolverError::ZeroPivot { row: i });
+                        return Err(SolverError::ZeroPivot { row: i }.into());
                     }
                     let delta = new_d - lvl0.a.diag[i];
                     lvl0.diag_delta[i] = delta;
@@ -1364,7 +1428,8 @@ impl Hierarchy {
                     return Err(SolverError::Backend(format!(
                         "non-positive coarse diagonal {new_d} at level {} row {i}",
                         l + 1
-                    )));
+                    ))
+                    .into());
                 }
                 // Rebuild if cancellation can amplify roundoff by more than
                 // about 1/sqrt(epsilon). Sum absolute fine changes across
@@ -1377,7 +1442,8 @@ impl Hierarchy {
                     return Err(SolverError::Backend(format!(
                         "AMG diagonal refresh cancelled at level {} row {i}",
                         l + 1
-                    )));
+                    ))
+                    .into());
                 }
                 coarse.diag_refresh_magnitude[i] = history;
                 coarse.a.diag[i] = new_d;
@@ -1387,14 +1453,20 @@ impl Hierarchy {
         // Step 3: Update coarsest dense Cholesky diagonal and re-factorize.
         if let Some(chol) = self.coarsest.as_mut() {
             let current = &self.levels[num_levels - 1].a.diag;
-            chol.set_diagonal_and_factorize(current)?;
+            chol.set_diagonal_and_factorize(current)
+                .map_err(|error| match error {
+                    SolverError::ZeroPivot { .. } if num_levels > 1 => {
+                        DiagRefreshError::CoarsePivot
+                    }
+                    other => DiagRefreshError::Other(other),
+                })?;
         }
         Ok(())
     }
 
     /// Recursive Notay–Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
     /// `levels[lvl].b`.
-    fn kcycle(&mut self, lvl: usize) {
+    fn kcycle(&mut self, lvl: usize) -> Result<(), SolverError> {
         let last = self.levels.len() - 1;
         let threads = self.threads;
 
@@ -1417,7 +1489,7 @@ impl Hierarchy {
                     level.a.backward_gs_seq(&level.b, &mut level.x);
                 }
             }
-            return;
+            return Ok(());
         }
 
         // 1. Pre-smooth from x = 0: 1 full Symmetric Gauss-Seidel (SGS) sweep (forward + backward).
@@ -1452,22 +1524,19 @@ impl Hierarchy {
         // 4. Coarse-grid correction: direct solve at coarsest level, V-cycle if coarsening ratio
         //    is low, or 2-step Notay–Vassilevski K-cycle otherwise.
         if lvl + 1 == last || !use_kcycle {
-            self.kcycle(lvl + 1);
+            self.kcycle(lvl + 1)?;
         } else {
             // Step 1: c1 = B_{l+1}(b_c)
-            self.kcycle(lvl + 1);
+            self.kcycle(lvl + 1)?;
             let early_exit = {
                 let c_lvl = &mut self.levels[lvl + 1];
                 c_lvl.c1.copy_from_slice(&c_lvl.x);
                 c_lvl.a.spmv(&c_lvl.c1, &mut c_lvl.v1, threads);
                 let rho1 = dot(&c_lvl.c1, &c_lvl.v1);
                 let alpha1 = dot(&c_lvl.c1, &c_lvl.b);
-                if !rho1.is_finite() || rho1 <= 0.0 || !alpha1.is_finite() {
-                    true
-                } else {
+                if let Some(scale) = kcycle_first_scale(lvl + 1, rho1, alpha1)? {
                     // Use D^{-1}-weighted norm for early-exit check so 10^10x channel/fringe
                     // contrast cannot mask slow convergence in low-conductance regions!
-                    let scale = alpha1 / rho1;
                     let mut norm_b_sq = 0.0;
                     let mut norm_t_sq = 0.0;
                     for i in 0..c_lvl.a.n {
@@ -1478,6 +1547,7 @@ impl Hierarchy {
                         norm_b_sq += (bi * bi) * inv_d;
                         norm_t_sq += (ti * ti) * inv_d;
                     }
+                    kcycle_require_finite(lvl + 1, "weighted norm", &[norm_b_sq, norm_t_sq])?;
                     if norm_t_sq <= (KCYCLE_T * KCYCLE_T) * norm_b_sq {
                         for (xi, &c1i) in c_lvl.x.iter_mut().zip(&c_lvl.c1) {
                             *xi = scale * c1i;
@@ -1487,14 +1557,17 @@ impl Hierarchy {
                         std::mem::swap(&mut c_lvl.b, &mut c_lvl.t_tilde);
                         false
                     }
+                } else {
+                    true
                 }
             };
 
             if !early_exit {
                 // Step 2: c2 = B_{l+1}(t_tilde)
-                self.kcycle(lvl + 1);
+                let second = self.kcycle(lvl + 1);
                 let c_lvl = &mut self.levels[lvl + 1];
                 std::mem::swap(&mut c_lvl.b, &mut c_lvl.t_tilde);
+                second?;
                 c_lvl.c2.copy_from_slice(&c_lvl.x);
                 c_lvl.a.spmv(&c_lvl.c2, &mut c_lvl.v2, threads);
 
@@ -1503,17 +1576,16 @@ impl Hierarchy {
                 let gamma = dot(&c_lvl.c2, &c_lvl.v1);
                 let beta = dot(&c_lvl.c2, &c_lvl.v2);
                 let alpha2 = dot(&c_lvl.c2, &c_lvl.t_tilde);
-                let denom = beta - (gamma * gamma) / rho1;
-                if denom > 1e-30 * beta.abs() && denom.is_finite() {
-                    let tau2 = alpha2 / denom;
-                    let tau1 = (alpha1 - gamma * tau2) / rho1;
-                    for i in 0..c_lvl.a.n {
-                        c_lvl.x[i] = tau1 * c_lvl.c1[i] + tau2 * c_lvl.c2[i];
+                match kcycle_correction(lvl + 1, rho1, alpha1, gamma, beta, alpha2)? {
+                    KCycleCorrection::Pair { first, second } => {
+                        for i in 0..c_lvl.a.n {
+                            c_lvl.x[i] = first * c_lvl.c1[i] + second * c_lvl.c2[i];
+                        }
                     }
-                } else {
-                    let scale = alpha1 / rho1;
-                    for (xi, &c1i) in c_lvl.x.iter_mut().zip(&c_lvl.c1) {
-                        *xi = scale * c1i;
+                    KCycleCorrection::FiniteFallback(scale) => {
+                        for (xi, &c1i) in c_lvl.x.iter_mut().zip(&c_lvl.c1) {
+                            *xi = scale * c1i;
+                        }
                     }
                 }
             }
@@ -1539,6 +1611,7 @@ impl Hierarchy {
                 fine.a.backward_gs_seq(&fine.b, &mut fine.x);
             }
         }
+        Ok(())
     }
 
     /// Recompute the residual from the current iterate in the solver's row order.
@@ -1651,7 +1724,7 @@ impl Hierarchy {
             iters = k + 1;
             // w = B_AGMG(r)
             self.levels[0].b.copy_from_slice(&self.fcg.r);
-            self.kcycle(0);
+            self.kcycle(0)?;
             self.fcg.w.copy_from_slice(&self.levels[0].x);
 
             // Orthogonalize d_k against up to `window` previous search directions.
@@ -1814,6 +1887,10 @@ pub struct AmgSpdSolver {
     last_iterations: usize,
     last_relative_residual: f64,
     full_builds: u64,
+    #[cfg(test)]
+    full_build_attempts: u64,
+    #[cfg(test)]
+    refresh_pivot_rebuilds: u64,
     diag_refreshes: u64,
     skipped_factors: u64,
 }
@@ -1949,6 +2026,19 @@ impl LinearSolver for AmgSpdSolver {
                     self.diag_refreshes += 1;
                     return Ok(());
                 }
+                Err(DiagRefreshError::CoarsePivot) => {
+                    spd_reuse::count("amg.refresh_pivot_rebuild");
+                    #[cfg(test)]
+                    {
+                        self.refresh_pivot_rebuilds += 1;
+                    }
+                }
+                Err(DiagRefreshError::Other(err @ SolverError::ZeroPivot { .. })) => {
+                    self.factored = false;
+                    self.hierarchy = None;
+                    self.last_values.clear();
+                    return Err(err);
+                }
                 Err(_) => spd_reuse::count("amg.diag_refresh_rebuild"),
             }
         }
@@ -1960,6 +2050,10 @@ impl LinearSolver for AmgSpdSolver {
         self.last_values.clear();
         let _timer = spd_reuse::timer("amg.setup");
         spd_reuse::count("amg.full_setup");
+        #[cfg(test)]
+        {
+            self.full_build_attempts += 1;
+        }
         let h = Hierarchy::build(matrix, opts)?;
         self.hierarchy = Some(h);
         self.last_values.extend_from_slice(&matrix.values);
@@ -2147,6 +2241,49 @@ mod tests {
     }
 
     #[test]
+    fn dense_cholesky_refuses_indefinite_coarse_matrix_on_setup_and_refresh() {
+        let valid = SymCsr::from_upper(&disconnected_two_row_blocks(1, 2.0)).unwrap();
+        let indefinite = SymCsr::from_upper(&disconnected_two_row_blocks(1, 0.5)).unwrap();
+
+        // Both diagonal entries are positive, but the second Schur pivot is negative.
+        assert!(matches!(
+            DenseCholesky::from_sym_csr(&indefinite),
+            Err(SolverError::ZeroPivot { row: 1 })
+        ));
+
+        let mut factor = DenseCholesky::from_sym_csr(&valid).unwrap();
+        assert!(matches!(
+            factor.set_diagonal_and_factorize(&indefinite.diag),
+            Err(SolverError::ZeroPivot { row: 1 })
+        ));
+    }
+
+    #[test]
+    fn kcycle_distinguishes_finite_fallback_from_arithmetic_breakdown() {
+        assert!(matches!(kcycle_first_scale(1, 0.0, 0.0), Ok(None)));
+        assert!(matches!(
+            kcycle_first_scale(1, f64::NAN, 0.0),
+            Err(SolverError::Backend(message)) if message.contains("first direction dot product")
+        ));
+        assert!(matches!(
+            kcycle_first_scale(1, 0.5, f64::MAX),
+            Err(SolverError::Backend(message)) if message.contains("first direction scale")
+        ));
+        assert!(matches!(
+            kcycle_correction(1, 2.0, 1.0, 2.0, 2.0, 1.0),
+            Ok(KCycleCorrection::FiniteFallback(scale)) if scale == 0.5
+        ));
+        assert!(matches!(
+            kcycle_correction(1, 4.0, 2.0, 0.0, 2.0, 1.0),
+            Ok(KCycleCorrection::Pair { first, second }) if first == 0.5 && second == 0.5
+        ));
+        assert!(matches!(
+            kcycle_correction(1, 2.0, 1.0, f64::MAX, 2.0, 1.0),
+            Err(SolverError::Backend(message)) if message.contains("second direction denominator")
+        ));
+    }
+
+    #[test]
     fn rejected_diagonal_refresh_rebuilds_a_valid_matrix() {
         let mut a = disconnected_two_row_blocks(1, (1u64 << 56) as f64);
         let mut solver = AmgSpdSolver::with_options(AmgOptions {
@@ -2164,6 +2301,90 @@ mod tests {
         assert_eq!(solver.diag_refreshes(), 0);
         assert!((x[0] - 2.0 / 3.0).abs() < 1e-10);
         assert!((x[1] - 1.0 / 3.0).abs() < 1e-10);
+    }
+
+    fn shifted_four_row_chain(diagonal_shift: f64) -> CsrMatrix {
+        CsrMatrix {
+            pattern: CsrPattern {
+                n: 4,
+                row_ptr: vec![0, 2, 4, 6, 7],
+                col_idx: vec![0, 1, 1, 2, 2, 3, 3],
+            },
+            values: vec![
+                2.0 + diagonal_shift,
+                -2.0,
+                3.0 + diagonal_shift,
+                -1.0,
+                3.0 + diagonal_shift,
+                -2.0,
+                2.0 + diagonal_shift,
+            ],
+        }
+    }
+
+    #[test]
+    fn coarse_refresh_pivot_rebuilds_positive_definite_input_once() {
+        // The fine Laplacian gains a small positive diagonal shift. Computing deltas
+        // from the old large shift rounds this small term away, so the cached two-row
+        // Galerkin matrix has a zero pivot. Fresh Galerkin assembly preserves it.
+        let old = shifted_four_row_chain((1_u64 << 20) as f64);
+        let updated = shifted_four_row_chain(2_f64.powi(-40));
+        let options = AmgOptions {
+            coarsest_size: 2,
+            ..AmgOptions::default()
+        };
+        let mut probe = Hierarchy::build(&old, options).unwrap();
+        assert!(matches!(
+            probe.refresh_diagonals(&updated),
+            Err(DiagRefreshError::CoarsePivot)
+        ));
+
+        let mut solver = AmgSpdSolver::with_options(options);
+        solver.analyze(&old.pattern).unwrap();
+        solver.factor(&old).unwrap();
+        let mut x = [0.0; 4];
+        solver
+            .factor_solve(&updated, &[1.0, -1.0, 1.0, -1.0], &mut x)
+            .unwrap();
+        assert_eq!(solver.full_build_attempts, 2);
+        assert_eq!(solver.refresh_pivot_rebuilds, 1);
+        assert_eq!(solver.full_builds(), 2);
+        assert_eq!(solver.diag_refreshes(), 0);
+        assert!(solver.last_relative_residual() <= options.tol);
+    }
+
+    #[test]
+    fn coarse_refresh_pivot_rejects_indefinite_input_after_one_rebuild() {
+        // The negative shift makes the fine matrix indefinite along the constant
+        // vector. The refresh loses that shift and the fresh Galerkin pivot is negative.
+        let old = shifted_four_row_chain((1_u64 << 20) as f64);
+        let updated = shifted_four_row_chain(-2_f64.powi(-40));
+        let options = AmgOptions {
+            coarsest_size: 2,
+            ..AmgOptions::default()
+        };
+        let mut probe = Hierarchy::build(&old, options).unwrap();
+        assert!(matches!(
+            probe.refresh_diagonals(&updated),
+            Err(DiagRefreshError::CoarsePivot)
+        ));
+
+        let mut solver = AmgSpdSolver::with_options(options);
+        solver.analyze(&old.pattern).unwrap();
+        solver.factor(&old).unwrap();
+        let mut x = [7.0; 4];
+        assert_eq!(
+            solver.factor_solve(&updated, &[1.0, -1.0, 1.0, -1.0], &mut x),
+            Err(SolverError::ZeroPivot { row: 1 })
+        );
+        assert_eq!(solver.full_build_attempts, 2);
+        assert_eq!(solver.refresh_pivot_rebuilds, 1);
+        assert_eq!(x, [7.0; 4]);
+        assert_eq!(solver.full_builds(), 1);
+        assert_eq!(solver.diag_refreshes(), 0);
+        assert!(!solver.factored);
+        assert!(solver.hierarchy.is_none());
+        assert!(solver.last_values.is_empty());
     }
 
     #[test]
