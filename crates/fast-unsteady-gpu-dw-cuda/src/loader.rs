@@ -128,7 +128,7 @@ pub struct CudaSolveConfig {
     pub use_cuda_graph: i32,
     pub coarsest_max: i32,
     pub fuse_threshold: i32,
-    pub _pad0: i32,
+    pub freeze_steps: i32,
     pub beta: f64,
     pub mu_max: f64,
 }
@@ -147,7 +147,7 @@ impl Default for CudaSolveConfig {
             use_cuda_graph: 1,
             coarsest_max: 64,
             fuse_threshold: 512,
-            _pad0: 0,
+            freeze_steps: 20,
             beta: 0.25,
             mu_max: 4.0,
         }
@@ -163,7 +163,7 @@ pub struct CudaSolveInfo {
     pub num_levels: i32,
     pub used_diag_refresh: i32,
     pub used_k_cycle: i32,
-    pub _pad0: i32,
+    pub galerkin_refreshes: i32,
     pub vram_used_bytes: u64,
     pub rel_residual: f64,
     pub setup_ms: f64,

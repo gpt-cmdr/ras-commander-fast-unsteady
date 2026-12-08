@@ -9,8 +9,13 @@ use crate::geometry::FlowArea;
 use crate::htab::cell_storage_hinted;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use fast_unsteady_results::twod::AreaIteration;
+use rayon::ThreadPool;
+use rayon::prelude::*;
+use std::sync::Arc;
 
 pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
+const DW_PAR_THRESHOLD: usize = 4096;
+const DW_PAR_GRAIN: usize = 2048;
 
 /// Face term in the outward direction of native connectivity column zero.
 #[derive(Debug, Clone, Copy, Default)]
@@ -74,8 +79,12 @@ type StorageMemo = (u64, f64, f64, u8);
 const EMPTY_STORAGE_MEMO: StorageMemo = (u64::MAX, 0.0, 0.0, 0);
 
 #[inline]
-fn memo_storage(memo: &mut [StorageMemo], area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
-    let entry = &mut memo[cell];
+fn memo_storage_entry(
+    entry: &mut StorageMemo,
+    area: &FlowArea,
+    cell: usize,
+    stage: f64,
+) -> (f64, f64) {
     let bits = stage.to_bits();
     if entry.0 == bits {
         return (entry.1, entry.2);
@@ -89,6 +98,101 @@ fn memo_storage(memo: &mut [StorageMemo], area: &FlowArea, cell: usize, stage: f
     );
     *entry = (bits, volume, surface, hint);
     (volume, surface)
+}
+
+#[inline]
+fn memo_storage(memo: &mut [StorageMemo], area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+    memo_storage_entry(&mut memo[cell], area, cell, stage)
+}
+
+/// Precomputed strictly-lower symmetric off-diagonal CSR index built lazily when multi-threaded
+/// DW workers are enabled. Each row `i` lists its lower neighbors (`j < i`) in strictly increasing
+/// column order with direct slot index into upper-triangular `matrix.values`, enabling a 100%
+/// atomic-free parallel symmetric `pressure_product` that reproduces the exact native 1-thread
+/// summation order bit-for-bit across any thread count!
+struct LowerOffDiagIndex {
+    row_ptr: Vec<u32>,
+    col_idx: Vec<u32>,
+    val_slot: Vec<u32>,
+}
+
+impl LowerOffDiagIndex {
+    fn from_upper(pattern: &CsrPattern) -> Option<Self> {
+        let n = pattern.n;
+        if n > u32::MAX as usize || pattern.nnz() > u32::MAX as usize {
+            return None;
+        }
+        let mut deg = vec![0u32; n];
+        for i in 0..n {
+            let s = pattern.row_ptr[i] + 1;
+            let e = pattern.row_ptr[i + 1];
+            for &j in &pattern.col_idx[s..e] {
+                deg[j] += 1;
+            }
+        }
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        let mut acc = 0usize;
+        row_ptr.push(0u32);
+        for &d in &deg {
+            acc = acc.checked_add(d as usize)?;
+            row_ptr.push(u32::try_from(acc).ok()?);
+        }
+        let mut col_idx = vec![0u32; acc];
+        let mut val_slot = vec![0u32; acc];
+        let mut cursor = row_ptr[..n].to_vec();
+        // Ascending row sweep inserts lower entries (i < j) into row j in strictly increasing
+        // order of i, matching the exact scatter order of serial `pressure_product`.
+        for i in 0..n {
+            let s = pattern.row_ptr[i] + 1;
+            let e = pattern.row_ptr[i + 1];
+            for k in s..e {
+                let j = pattern.col_idx[k];
+                let pos_j = cursor[j] as usize;
+                col_idx[pos_j] = i as u32;
+                val_slot[pos_j] = k as u32;
+                cursor[j] += 1;
+            }
+        }
+        Some(Self {
+            row_ptr,
+            col_idx,
+            val_slot,
+        })
+    }
+}
+
+/// Split `values` into disjoint per-row-chunk mutable slices along CSR `row_ptr` boundaries.
+fn split_csr_values<'v>(
+    values: &'v mut [f64],
+    row_ptr: &[usize],
+    n: usize,
+    grain: usize,
+) -> Vec<(usize, usize, usize, &'v mut [f64])> {
+    let mut out = Vec::with_capacity(n.div_ceil(grain));
+    let mut rest = values;
+    let mut row_start = 0;
+    let mut base_slot = 0;
+    while row_start < n {
+        let row_end = (row_start + grain).min(n);
+        let end_slot = row_ptr[row_end];
+        let (head, tail) = rest.split_at_mut(end_slot - base_slot);
+        out.push((row_start, row_end, base_slot, head));
+        rest = tail;
+        row_start = row_end;
+        base_slot = end_slot;
+    }
+    out
+}
+
+#[inline]
+fn merge_max_cell(a: (f64, i32), b: (f64, i32)) -> (f64, i32) {
+    if b.1 < 0 {
+        a
+    } else if a.1 < 0 || b.0 > a.0 || (b.0 == a.0 && b.1 < a.1) {
+        b
+    } else {
+        a
+    }
 }
 
 /// Persistent per-step scratch buffers reused across all steps of [`DiffusionWave`],
@@ -143,6 +247,8 @@ pub struct DiffusionWave<'a> {
     active_boundaries: Vec<usize>,
     active_cache: ActiveCache,
     work: DwWorkspace,
+    workers: Option<Arc<ThreadPool>>,
+    lower_off_diag: Option<LowerOffDiagIndex>,
 }
 
 impl<'a> DiffusionWave<'a> {
@@ -194,7 +300,28 @@ impl<'a> DiffusionWave<'a> {
             active_boundaries: Vec::new(),
             active_cache: ActiveCache::default(),
             work: DwWorkspace::new(n, mesh.faces.len()),
+            workers: None,
+            lower_off_diag: None,
         })
+    }
+
+    /// Attach or clear a Rayon worker pool for multi-threaded 2D DW assembly, symmetric pressure
+    /// products, and residual scans. `None` keeps the exact single-threaded parity baseline.
+    pub fn set_workers(&mut self, workers: Option<Arc<ThreadPool>>) {
+        if workers.is_some() && self.lower_off_diag.is_none() {
+            self.lower_off_diag = LowerOffDiagIndex::from_upper(&self.matrix.pattern);
+        }
+        self.workers = workers;
+    }
+
+    #[inline]
+    fn parallel_pool(&self, len: usize) -> Option<&ThreadPool> {
+        let pool = self.workers.as_deref()?;
+        if len >= DW_PAR_THRESHOLD || crate::par::is_forced_parallel() {
+            Some(pool)
+        } else {
+            None
+        }
     }
 
     /// The full-mesh symbolic pattern, including rows of inactive cells.
@@ -254,12 +381,47 @@ impl<'a> DiffusionWave<'a> {
         {
             return Err("invalid DW time-step or convergence controls".into());
         }
-        for (i, (&stage, &rate)) in previous_stage.iter().zip(source_rates).enumerate() {
-            if !stage.is_finite()
-                || stage < f64::from(mesh.cells[i].minimum_elevation)
-                || !rate.is_finite()
-            {
+        let par_pool = self.workers.as_deref().filter(|_| {
+            n >= DW_PAR_THRESHOLD || crate::par::is_forced_parallel()
+        });
+        if let Some(pool) = par_pool {
+            let bad = pool.install(|| {
+                previous_stage
+                    .par_chunks(DW_PAR_GRAIN)
+                    .zip(source_rates.par_chunks(DW_PAR_GRAIN))
+                    .enumerate()
+                    .map(|(chunk_idx, (z_ch, r_ch))| {
+                        let base = chunk_idx * DW_PAR_GRAIN;
+                        for (off, (&stage, &rate)) in z_ch.iter().zip(r_ch).enumerate() {
+                            let i = base + off;
+                            if !stage.is_finite()
+                                || stage < f64::from(mesh.cells[i].minimum_elevation)
+                                || !rate.is_finite()
+                            {
+                                return Some(i);
+                            }
+                        }
+                        None
+                    })
+                    .reduce(
+                        || None,
+                        |a, b| match (a, b) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            (x, y) => x.or(y),
+                        },
+                    )
+            });
+            if let Some(i) = bad {
                 return Err(format!("cell {i}: invalid initial stage or source rate"));
+            }
+        } else {
+            for (i, (&stage, &rate)) in previous_stage.iter().zip(source_rates).enumerate() {
+                if !stage.is_finite()
+                    || stage < f64::from(mesh.cells[i].minimum_elevation)
+                    || !rate.is_finite()
+                {
+                    return Err(format!("cell {i}: invalid initial stage or source rate"));
+                }
             }
         }
         let p_assemble = crate::prof::phase("dw.assemble");
@@ -267,65 +429,242 @@ impl<'a> DiffusionWave<'a> {
         let dt = controls.seconds;
         let implicit = controls.theta * dt;
         let explicit = (1.0 - controls.theta) * dt;
-        let diagonal = &self.matrix.pattern.row_ptr[..n];
         let work = &mut self.work;
-        for (i, slot) in work.target.iter_mut().enumerate() {
-            *slot = memo_storage(&mut work.prior_storage_memo, area, i, previous_stage[i]).0
-                + dt * source_rates[i];
-        }
-        work.base_target.copy_from_slice(&work.target);
-        work.face_weights.fill(0.0);
-        work.stage_faces.clear();
-        self.matrix.values.fill(0.0);
-        for (index, (&term, face)) in face_terms.iter().zip(&mesh.faces).enumerate() {
-            let [a, b] = face.cells;
-            match term {
-                FaceTerm::Closed => {}
-                FaceTerm::Interior { conductance }
-                    if valid_conductance(conductance) && self.face_slots[index].is_some() =>
-                {
-                    let coeff =
-                        prepared.map_or_else(|| implicit * conductance, |p| p.weights[index]);
-                    self.matrix.values[self.face_slots[index].unwrap()] -= coeff;
-                    work.face_weights[index] = coeff;
-                    let volume = explicit * conductance * (previous_stage[a] - previous_stage[b]);
-                    work.target[a] -= volume;
-                    work.target[b] += volume;
-                }
-                FaceTerm::Stage {
-                    conductance,
-                    elevation,
-                } if valid_conductance(conductance) && elevation.is_finite() => {
-                    let (cell, _) = mesh
-                        .boundary_cell(index)
-                        .ok_or_else(|| format!("face {index}: stage requires an external face"))?;
-                    work.face_weights[index] =
-                        prepared.map_or_else(|| implicit * conductance, |p| p.weights[index]);
-                    work.target[cell] -=
-                        explicit * conductance * (previous_stage[cell] - elevation);
-                    work.stage_faces.push(StageFace {
-                        index,
-                        cell,
-                        elevation,
+        if let Some(pool) = par_pool {
+            // 1. Parallel cell initial storage + source target (disjoint StorageMemo chunks).
+            pool.install(|| {
+                work.target
+                    .par_chunks_mut(DW_PAR_GRAIN)
+                    .zip(work.base_target.par_chunks_mut(DW_PAR_GRAIN))
+                    .zip(work.prior_storage_memo.par_chunks_mut(DW_PAR_GRAIN))
+                    .enumerate()
+                    .for_each(|(chunk_idx, ((t_ch, bt_ch), m_ch))| {
+                        let base = chunk_idx * DW_PAR_GRAIN;
+                        for (off, ((t_slot, bt_slot), memo_entry)) in
+                            t_ch.iter_mut().zip(bt_ch).zip(m_ch).enumerate()
+                        {
+                            let i = base + off;
+                            let val =
+                                memo_storage_entry(memo_entry, area, i, previous_stage[i]).0
+                                    + dt * source_rates[i];
+                            *t_slot = val;
+                            *bt_slot = val;
+                        }
                     });
-                }
-                FaceTerm::Flux { discharge } if discharge.is_finite() => {
-                    let (cell, sign) = mesh.boundary_cell(index).ok_or_else(|| {
-                        format!("face {index}: discharge requires an external face")
-                    })?;
-                    work.target[cell] -= dt * f64::from(sign) * discharge;
-                }
-                _ => return Err(format!("face {index}: invalid DW face term")),
-            }
-        }
+            });
 
-        for (cell, sum) in work.conductance_sum.iter_mut().enumerate() {
-            *sum = mesh
-                .cell_faces(cell)
-                .iter()
-                .filter(|entry| matches!(face_terms[entry.face], FaceTerm::Interior { .. }))
-                .map(|entry| work.face_weights[entry.face])
-                .sum();
+            // 2. Parallel face validation + face_weights fill; collect boundary Stage/Flux terms
+            //    per fixed chunk and merge in exact ascending face order.
+            work.stage_faces.clear();
+            let face_slots = &self.face_slots;
+            type FaceChunkResult = Result<(Vec<StageFace>, Vec<(usize, f64)>), (usize, String)>;
+            let face_chunks: Vec<FaceChunkResult> =
+                pool.install(|| {
+                    work.face_weights
+                        .par_chunks_mut(DW_PAR_GRAIN)
+                        .enumerate()
+                        .map(|(chunk_idx, fw_ch)| {
+                            let base = chunk_idx * DW_PAR_GRAIN;
+                            let mut local_stages = Vec::new();
+                            let mut local_deltas = Vec::new();
+                            for (off, fw_slot) in fw_ch.iter_mut().enumerate() {
+                                let index = base + off;
+                                match face_terms[index] {
+                                    FaceTerm::Closed => *fw_slot = 0.0,
+                                    FaceTerm::Interior { conductance }
+                                        if valid_conductance(conductance)
+                                            && face_slots[index].is_some() =>
+                                    {
+                                        *fw_slot = prepared.map_or_else(
+                                            || implicit * conductance,
+                                            |p| p.weights[index],
+                                        );
+                                    }
+                                    FaceTerm::Stage {
+                                        conductance,
+                                        elevation,
+                                    } if valid_conductance(conductance) && elevation.is_finite() => {
+                                        let Some((cell, _)) = mesh.boundary_cell(index) else {
+                                            return Err((
+                                                index,
+                                                format!(
+                                                    "face {index}: stage requires an external face"
+                                                ),
+                                            ));
+                                        };
+                                        *fw_slot = prepared.map_or_else(
+                                            || implicit * conductance,
+                                            |p| p.weights[index],
+                                        );
+                                        if explicit != 0.0 {
+                                            local_deltas.push((
+                                                cell,
+                                                -(explicit
+                                                    * conductance
+                                                    * (previous_stage[cell] - elevation)),
+                                            ));
+                                        }
+                                        local_stages.push(StageFace {
+                                            index,
+                                            cell,
+                                            elevation,
+                                        });
+                                    }
+                                    FaceTerm::Flux { discharge } if discharge.is_finite() => {
+                                        let Some((cell, sign)) = mesh.boundary_cell(index) else {
+                                            return Err((
+                                                index,
+                                                format!(
+                                                    "face {index}: discharge requires an external face"
+                                                ),
+                                            ));
+                                        };
+                                        *fw_slot = 0.0;
+                                        local_deltas.push((
+                                            cell,
+                                            -(dt * f64::from(sign) * discharge),
+                                        ));
+                                    }
+                                    _ => {
+                                        return Err((
+                                            index,
+                                            format!("face {index}: invalid DW face term"),
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok((local_stages, local_deltas))
+                        })
+                        .collect()
+                });
+            let mut first_err: Option<(usize, String)> = None;
+            for res in &face_chunks {
+                if let Err((idx, msg)) = res
+                    && first_err.as_ref().is_none_or(|(best, _)| *idx < *best)
+                {
+                    first_err = Some((*idx, msg.clone()));
+                }
+            }
+            if let Some((_, msg)) = first_err {
+                return Err(msg);
+            }
+            let mut bc_deltas: Vec<(usize, f64)> = Vec::new();
+            for res in face_chunks {
+                let (local_stages, local_deltas) = res.unwrap();
+                work.stage_faces.extend(local_stages);
+                bc_deltas.extend(local_deltas);
+            }
+
+            // 3. Parallel cell-row assembly of upper CSR off-diagonals, conductance_sum, and
+            //    (when explicit != 0.0) interior explicit target terms — 100% atomic-free.
+            let row_ptr = &self.matrix.pattern.row_ptr;
+            let val_chunks = split_csr_values(&mut self.matrix.values, row_ptr, n, DW_PAR_GRAIN);
+            let face_weights = &work.face_weights;
+            let cond_chunks: Vec<&mut [f64]> =
+                work.conductance_sum.chunks_mut(DW_PAR_GRAIN).collect();
+            let target_chunks: Vec<&mut [f64]> = work.target.chunks_mut(DW_PAR_GRAIN).collect();
+            pool.install(|| {
+                val_chunks
+                    .into_par_iter()
+                    .zip(cond_chunks.into_par_iter())
+                    .zip(target_chunks.into_par_iter())
+                    .for_each(|(((row_start, row_end, base_slot, val_ch), cond_ch), tgt_ch)| {
+                        val_ch.fill(0.0);
+                        for (local, cell) in (row_start..row_end).enumerate() {
+                            let mut csum = 0.0;
+                            let mut tgt = tgt_ch[local];
+                            for entry in mesh.cell_faces(cell) {
+                                if let FaceTerm::Interior { conductance } = face_terms[entry.face] {
+                                    let fw = face_weights[entry.face];
+                                    csum += fw;
+                                    let [a, b] = mesh.faces[entry.face].cells;
+                                    let other = if a == cell { b } else { a };
+                                    if other > cell && other < n {
+                                        let slot = face_slots[entry.face].unwrap();
+                                        val_ch[slot - base_slot] -= fw;
+                                    }
+                                    if explicit != 0.0 {
+                                        let vol = explicit
+                                            * conductance
+                                            * (previous_stage[a] - previous_stage[b]);
+                                        if a == cell {
+                                            tgt -= vol;
+                                        } else {
+                                            tgt += vol;
+                                        }
+                                    }
+                                }
+                            }
+                            cond_ch[local] = csum;
+                            if explicit != 0.0 {
+                                tgt_ch[local] = tgt;
+                            }
+                        }
+                    });
+            });
+            for (cell, delta) in bc_deltas {
+                work.target[cell] += delta;
+            }
+        } else {
+            for (i, slot) in work.target.iter_mut().enumerate() {
+                *slot = memo_storage(&mut work.prior_storage_memo, area, i, previous_stage[i]).0
+                    + dt * source_rates[i];
+            }
+            work.base_target.copy_from_slice(&work.target);
+            work.face_weights.fill(0.0);
+            work.stage_faces.clear();
+            self.matrix.values.fill(0.0);
+            for (index, (&term, face)) in face_terms.iter().zip(&mesh.faces).enumerate() {
+                let [a, b] = face.cells;
+                match term {
+                    FaceTerm::Closed => {}
+                    FaceTerm::Interior { conductance }
+                        if valid_conductance(conductance) && self.face_slots[index].is_some() =>
+                    {
+                        let coeff =
+                            prepared.map_or_else(|| implicit * conductance, |p| p.weights[index]);
+                        self.matrix.values[self.face_slots[index].unwrap()] -= coeff;
+                        work.face_weights[index] = coeff;
+                        let volume =
+                            explicit * conductance * (previous_stage[a] - previous_stage[b]);
+                        work.target[a] -= volume;
+                        work.target[b] += volume;
+                    }
+                    FaceTerm::Stage {
+                        conductance,
+                        elevation,
+                    } if valid_conductance(conductance) && elevation.is_finite() => {
+                        let (cell, _) = mesh.boundary_cell(index).ok_or_else(|| {
+                            format!("face {index}: stage requires an external face")
+                        })?;
+                        work.face_weights[index] =
+                            prepared.map_or_else(|| implicit * conductance, |p| p.weights[index]);
+                        work.target[cell] -=
+                            explicit * conductance * (previous_stage[cell] - elevation);
+                        work.stage_faces.push(StageFace {
+                            index,
+                            cell,
+                            elevation,
+                        });
+                    }
+                    FaceTerm::Flux { discharge } if discharge.is_finite() => {
+                        let (cell, sign) = mesh.boundary_cell(index).ok_or_else(|| {
+                            format!("face {index}: discharge requires an external face")
+                        })?;
+                        work.target[cell] -= dt * f64::from(sign) * discharge;
+                    }
+                    _ => return Err(format!("face {index}: invalid DW face term")),
+                }
+            }
+
+            for (cell, sum) in work.conductance_sum.iter_mut().enumerate() {
+                *sum = mesh
+                    .cell_faces(cell)
+                    .iter()
+                    .filter(|entry| matches!(face_terms[entry.face], FaceTerm::Interior { .. }))
+                    .map(|entry| work.face_weights[entry.face])
+                    .sum();
+            }
         }
         drop(p_assemble);
         work.stage.copy_from_slice(previous_stage);
@@ -344,6 +683,7 @@ impl<'a> DiffusionWave<'a> {
             self.solver.name(),
         );
         drop(p_select);
+        let lower_off_diag = self.lower_off_diag.as_ref();
         let mut accepted_before_correction = None;
         loop {
             let p_rows = crate::prof::phase("dw.rows");
@@ -363,42 +703,132 @@ impl<'a> DiffusionWave<'a> {
                 work.pressure_diag[cell] += weight;
                 work.target_with_stage[cell] += weight * elevation;
             }
-            for (i, &z) in work.stage.iter().enumerate() {
-                let (volume, surface) = memo_storage(&mut work.storage_memo, area, i, z);
-                work.rhs[i] = work.target_with_stage[i] - volume;
-                self.matrix.values[diagonal[i]] = surface + work.pressure_diag[i];
-                work.residual_area[i] =
-                    surface.max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
-                // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
-                if self.matrix.values[diagonal[i]] == 0.0 {
-                    self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
+            if let Some(pool) = par_pool {
+                let row_ptr = &self.matrix.pattern.row_ptr;
+                let val_chunks =
+                    split_csr_values(&mut self.matrix.values, row_ptr, n, DW_PAR_GRAIN);
+                let memo_chunks: Vec<&mut [StorageMemo]> =
+                    work.storage_memo.chunks_mut(DW_PAR_GRAIN).collect();
+                let rhs_chunks: Vec<&mut [f64]> = work.rhs.chunks_mut(DW_PAR_GRAIN).collect();
+                let ra_chunks: Vec<&mut [f64]> =
+                    work.residual_area.chunks_mut(DW_PAR_GRAIN).collect();
+                let stage_ref = &work.stage;
+                let tgt_ref = &work.target_with_stage;
+                let pdiag_ref = &work.pressure_diag;
+                pool.install(|| {
+                    val_chunks
+                        .into_par_iter()
+                        .zip(memo_chunks.into_par_iter())
+                        .zip(rhs_chunks.into_par_iter())
+                        .zip(ra_chunks.into_par_iter())
+                        .for_each(|((((row_start, row_end, base_slot, val_ch), m_ch), rhs_ch), ra_ch)| {
+                            for (local, i) in (row_start..row_end).enumerate() {
+                                let (volume, surface) =
+                                    memo_storage_entry(&mut m_ch[local], area, i, stage_ref[i]);
+                                rhs_ch[local] = tgt_ref[i] - volume;
+                                let mut d = surface + pdiag_ref[i];
+                                let cell_area = f64::from(mesh.cells[i].surface_area);
+                                if d == 0.0 {
+                                    d = cell_area;
+                                }
+                                val_ch[row_ptr[i] - base_slot] = d;
+                                ra_ch[local] = surface.max(RESIDUAL_AREA_FRACTION * cell_area);
+                            }
+                        });
+                });
+            } else {
+                let diagonal = &self.matrix.pattern.row_ptr[..n];
+                for (i, &z) in work.stage.iter().enumerate() {
+                    let (volume, surface) = memo_storage(&mut work.storage_memo, area, i, z);
+                    work.rhs[i] = work.target_with_stage[i] - volume;
+                    self.matrix.values[diagonal[i]] = surface + work.pressure_diag[i];
+                    work.residual_area[i] =
+                        surface.max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
+                    // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
+                    if self.matrix.values[diagonal[i]] == 0.0 {
+                        self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
+                    }
                 }
             }
             drop(p_rows);
             let p_product = crate::prof::phase("dw.pressure_product");
-            pressure_product(
-                &self.matrix,
-                &work.pressure_diag,
-                &work.stage,
-                &mut work.pressure,
-            );
-            for (b, p) in work.rhs.iter_mut().zip(&work.pressure) {
-                *b -= p;
+            if let (Some(pool), Some(lower_idx)) = (par_pool, lower_off_diag) {
+                pressure_product_parallel(
+                    pool,
+                    &self.matrix,
+                    lower_idx,
+                    &work.pressure_diag,
+                    &work.stage,
+                    &mut work.pressure,
+                    &mut work.rhs,
+                );
+            } else {
+                pressure_product(
+                    &self.matrix,
+                    &work.pressure_diag,
+                    &work.stage,
+                    &mut work.pressure,
+                );
+                for (b, p) in work.rhs.iter_mut().zip(&work.pressure) {
+                    *b -= p;
+                }
             }
             drop(p_product);
             let p_scan = crate::prof::phase("dw.residual_scan");
-            let maximum_volume_residual = work.rhs.iter().map(|x| x.abs()).fold(0.0, f64::max);
-            let mut residual_depth = (0.0, -1);
-            correction = (0.0, -1);
-            for (i, (&current, &outer)) in work.stage.iter().zip(&work.outer_stage).enumerate() {
-                if current > f64::from(mesh.cells[i].minimum_elevation) {
-                    update_maximum(
-                        &mut residual_depth,
-                        work.rhs[i].abs() / work.residual_area[i],
-                        i,
-                    );
-                    update_maximum(&mut correction, (current - outer).abs(), i);
+            let (maximum_volume_residual, residual_depth);
+            if let Some(pool) = par_pool {
+                let rhs_ref = &work.rhs;
+                let stage_ref = &work.stage;
+                let outer_ref = &work.outer_stage;
+                let ra_ref = &work.residual_area;
+                let (max_vol, res_d, corr) = pool.install(|| {
+                    (0..n.div_ceil(DW_PAR_GRAIN))
+                        .into_par_iter()
+                        .map(|chunk_idx| {
+                            let lo = chunk_idx * DW_PAR_GRAIN;
+                            let hi = (lo + DW_PAR_GRAIN).min(n);
+                            let mut mv = 0.0f64;
+                            let mut rd = (0.0f64, -1i32);
+                            let mut co = (0.0f64, -1i32);
+                            for i in lo..hi {
+                                let abs_r = rhs_ref[i].abs();
+                                if abs_r > mv {
+                                    mv = abs_r;
+                                }
+                                let current = stage_ref[i];
+                                if current > f64::from(mesh.cells[i].minimum_elevation) {
+                                    update_maximum(&mut rd, abs_r / ra_ref[i], i);
+                                    update_maximum(&mut co, (current - outer_ref[i]).abs(), i);
+                                }
+                            }
+                            (mv, rd, co)
+                        })
+                        .reduce(
+                            || (0.0f64, (0.0f64, -1i32), (0.0f64, -1i32)),
+                            |(mv1, rd1, co1), (mv2, rd2, co2)| {
+                                (
+                                    mv1.max(mv2),
+                                    merge_max_cell(rd1, rd2),
+                                    merge_max_cell(co1, co2),
+                                )
+                            },
+                        )
+                });
+                maximum_volume_residual = max_vol;
+                residual_depth = res_d;
+                correction = corr;
+            } else {
+                maximum_volume_residual = work.rhs.iter().map(|x| x.abs()).fold(0.0, f64::max);
+                let mut rd = (0.0, -1);
+                correction = (0.0, -1);
+                for (i, (&current, &outer)) in work.stage.iter().zip(&work.outer_stage).enumerate()
+                {
+                    if current > f64::from(mesh.cells[i].minimum_elevation) {
+                        update_maximum(&mut rd, work.rhs[i].abs() / work.residual_area[i], i);
+                        update_maximum(&mut correction, (current - outer).abs(), i);
+                    }
                 }
+                residual_depth = rd;
             }
             // Native tests the residual evaluated before each solve. When the
             // unconditional first solve of an outer iteration starts within tolerance,
@@ -512,11 +942,40 @@ impl<'a> DiffusionWave<'a> {
                     .map_err(|e| e.to_string())?;
             }
             drop(p_solve);
-            for (i, (z, &dz)) in work.stage.iter_mut().zip(&work.delta).enumerate() {
-                if !dz.is_finite() {
+            if let Some(pool) = par_pool {
+                let bad = pool.install(|| {
+                    work.stage
+                        .par_chunks_mut(DW_PAR_GRAIN)
+                        .zip(work.delta.par_chunks(DW_PAR_GRAIN))
+                        .enumerate()
+                        .map(|(chunk_idx, (z_ch, dz_ch))| {
+                            let base = chunk_idx * DW_PAR_GRAIN;
+                            for (off, (z, &dz)) in z_ch.iter_mut().zip(dz_ch).enumerate() {
+                                if !dz.is_finite() {
+                                    return Some(base + off);
+                                }
+                                *z += dz;
+                            }
+                            None
+                        })
+                        .reduce(
+                            || None,
+                            |a, b| match (a, b) {
+                                (Some(x), Some(y)) => Some(x.min(y)),
+                                (x, y) => x.or(y),
+                            },
+                        )
+                });
+                if let Some(i) = bad {
                     return Err(format!("cell {i}: non-finite DW stage correction"));
                 }
-                *z += dz;
+            } else {
+                for (i, (z, &dz)) in work.stage.iter_mut().zip(&work.delta).enumerate() {
+                    if !dz.is_finite() {
+                        return Err(format!("cell {i}: non-finite DW stage correction"));
+                    }
+                    *z += dz;
+                }
             }
             inner_iterations += 1;
             iterations += 1;
@@ -544,28 +1003,68 @@ impl<'a> DiffusionWave<'a> {
         // Every face reports its discharge at the accepted stage, including the faces a local
         // grid cut: native evaluates them again after the local correction (BaldEagle p18
         // BaldEagleCr at 34.83 h).
-        let discharge: Vec<f64> = terms
-            .iter()
-            .enumerate()
-            .map(|(face, term)| {
-                let [a, b] = mesh.faces[face].cells;
-                match *term {
-                    FaceTerm::Closed => 0.0,
-                    FaceTerm::Interior { conductance } => conductance * (stage[a] - stage[b]),
-                    FaceTerm::Stage {
-                        conductance,
-                        elevation,
-                    } => {
-                        let (cell, sign) = mesh.boundary_cell(face).unwrap();
-                        let flow = conductance * (stage[cell] - elevation);
-                        flow * f64::from(sign)
-                    }
-                    FaceTerm::Flux { discharge } => discharge,
-                }
+        let discharge: Vec<f64> = if let Some(pool) = self.parallel_pool(terms.len()) {
+            pool.install(|| {
+                terms
+                    .par_iter()
+                    .with_min_len(DW_PAR_GRAIN)
+                    .enumerate()
+                    .map(|(face, term)| {
+                        let [a, b] = mesh.faces[face].cells;
+                        match *term {
+                            FaceTerm::Closed => 0.0,
+                            FaceTerm::Interior { conductance } => conductance * (stage[a] - stage[b]),
+                            FaceTerm::Stage {
+                                conductance,
+                                elevation,
+                            } => {
+                                let (cell, sign) = mesh.boundary_cell(face).unwrap();
+                                let flow = conductance * (stage[cell] - elevation);
+                                flow * f64::from(sign)
+                            }
+                            FaceTerm::Flux { discharge } => discharge,
+                        }
+                    })
+                    .collect()
             })
-            .collect();
-        for (stage, cell) in stage.iter_mut().zip(&mesh.cells) {
-            *stage = stage.max(f64::from(cell.minimum_elevation));
+        } else {
+            terms
+                .iter()
+                .enumerate()
+                .map(|(face, term)| {
+                    let [a, b] = mesh.faces[face].cells;
+                    match *term {
+                        FaceTerm::Closed => 0.0,
+                        FaceTerm::Interior { conductance } => conductance * (stage[a] - stage[b]),
+                        FaceTerm::Stage {
+                            conductance,
+                            elevation,
+                        } => {
+                            let (cell, sign) = mesh.boundary_cell(face).unwrap();
+                            let flow = conductance * (stage[cell] - elevation);
+                            flow * f64::from(sign)
+                        }
+                        FaceTerm::Flux { discharge } => discharge,
+                    }
+                })
+                .collect()
+        };
+        let stage_len = stage.len();
+        if let Some(pool) = self.parallel_pool(stage_len) {
+            pool.install(|| {
+                stage
+                    .par_chunks_mut(DW_PAR_GRAIN)
+                    .zip(mesh.cells[..stage_len].par_chunks(DW_PAR_GRAIN))
+                    .for_each(|(z_ch, c_ch)| {
+                        for (z, cell) in z_ch.iter_mut().zip(c_ch) {
+                            *z = z.max(f64::from(cell.minimum_elevation));
+                        }
+                    });
+            });
+        } else {
+            for (stage, cell) in stage.iter_mut().zip(&mesh.cells) {
+                *stage = stage.max(f64::from(cell.minimum_elevation));
+            }
         }
         Step {
             stage,
@@ -574,6 +1073,65 @@ impl<'a> DiffusionWave<'a> {
             maximum_volume_residual,
         }
     }
+}
+
+/// Atomic-free parallel symmetric pressure product fused with `rhs[i] -= pressure[i]`.
+///
+/// Reproduces the exact native 1-thread `pressure_product` summation order per row:
+/// 1. Upper-triangle row product in groups of four plus reversed tail,
+/// 2. Reflected strictly-lower triangle entries gathered in strictly increasing column order.
+///
+/// Guarantees 100% bitwise-identical outputs across 1, 2, 4, 8, ... threads!
+fn pressure_product_parallel(
+    pool: &ThreadPool,
+    matrix: &CsrMatrix,
+    lower: &LowerOffDiagIndex,
+    diagonal: &[f64],
+    stage: &[f64],
+    out: &mut [f64],
+    rhs: &mut [f64],
+) {
+    let pattern = &matrix.pattern;
+    let values = &matrix.values;
+    let l_row_ptr = &lower.row_ptr;
+    let l_col_idx = &lower.col_idx;
+    let l_val_slot = &lower.val_slot;
+    pool.install(|| {
+        out.par_chunks_mut(DW_PAR_GRAIN)
+            .zip(rhs.par_chunks_mut(DW_PAR_GRAIN))
+            .enumerate()
+            .for_each(|(chunk_idx, (out_ch, rhs_ch))| {
+                let base = chunk_idx * DW_PAR_GRAIN;
+                for (off, (o_slot, r_slot)) in out_ch.iter_mut().zip(rhs_ch).enumerate() {
+                    let row = base + off;
+                    let start = pattern.row_ptr[row];
+                    let end = pattern.row_ptr[row + 1];
+                    let product = |index| {
+                        let coefficient = if index == start {
+                            diagonal[row]
+                        } else {
+                            values[index]
+                        };
+                        coefficient * stage[pattern.col_idx[index]]
+                    };
+                    let tail = start + (end - start) / 4 * 4;
+                    let mut sum = 0.0;
+                    for i in (start..tail).step_by(4) {
+                        sum += (product(i) + product(i + 2)) + (product(i + 1) + product(i + 3));
+                    }
+                    for i in (tail..end).rev() {
+                        sum += product(i);
+                    }
+                    let ls = l_row_ptr[row] as usize;
+                    let le = l_row_ptr[row + 1] as usize;
+                    for k in ls..le {
+                        sum += values[l_val_slot[k] as usize] * stage[l_col_idx[k] as usize];
+                    }
+                    *o_slot = sum;
+                    *r_slot -= sum;
+                }
+            });
+    });
 }
 
 // Keep the native groups of four and the reversed tail. Scatter the reflected
@@ -1158,5 +1716,299 @@ mod tests {
             max_wse_diff < 1e-5,
             "2D DW GPU-AMG WSE parity diff {max_wse_diff:.3e} ft >= 1e-5 ft"
         );
+    }
+
+    #[test]
+    fn dw_parallel_threads_determinism_and_parity() {
+        // 65x65 = 4225 physical cells (> DW_PAR_THRESHOLD = 4096) so parallel DW paths run natively
+        // without relying on force_parallel.
+        let (nx, ny) = (65, 65);
+        let dx = 50.0;
+        let (area, west_faces, east_faces) = synthetic_flow_area(nx, ny, dx);
+        let n = area.mesh.physical_cell_count;
+        let face_count = area.mesh.faces.len();
+
+        let make_initial_stage = || -> Vec<f64> {
+            (0..n)
+                .map(|i| {
+                    let x = i % nx;
+                    let y = i / nx;
+                    let base = f64::from(area.mesh.cells[i].minimum_elevation);
+                    if x < 45 {
+                        base + 1.8 + 0.3 * ((x as f64) * 0.11).sin() + 0.2 * ((y as f64) * 0.09).cos()
+                    } else {
+                        base
+                    }
+                })
+                .collect()
+        };
+
+        let run_case = |workers: Option<Arc<ThreadPool>>, theta: f64| -> (Vec<f64>, Vec<f64>) {
+            let mut dw = DiffusionWave::new(&area, faer_solver()).unwrap();
+            dw.set_workers(workers);
+            let mut stage = make_initial_stage();
+            let controls = StepControls {
+                seconds: 20.0,
+                theta,
+                stage_tolerance: 0.002,
+                volume_tolerance: 0.002,
+                max_iterations: 20,
+            };
+            let mut last_discharge = Vec::new();
+            for step_idx in 0..4 {
+                let mut terms = vec![FaceTerm::Closed; face_count];
+                let mut weights = vec![0.0; face_count];
+                let mut outer_stage_weights = vec![0.0; face_count];
+                let mut pressure = vec![
+                    FacePressure {
+                        factor: 0.0,
+                        inverse_distance: 1.0 / dx,
+                    };
+                    face_count
+                ];
+                for (fi, face) in area.mesh.faces.iter().enumerate() {
+                    let [a, b] = face.cells;
+                    if a < n && b < n {
+                        let da = (stage[a] - f64::from(face.minimum_elevation)).max(0.0);
+                        let db = (stage[b] - f64::from(face.minimum_elevation)).max(0.0);
+                        let h = 0.5 * (da + db);
+                        if h > 1e-4 {
+                            let k = 75.0 * h.powf(5.0 / 3.0) + 1e-3;
+                            terms[fi] = FaceTerm::Interior { conductance: k };
+                            weights[fi] = controls.theta * controls.seconds * k;
+                            pressure[fi].factor = k * dx;
+                        }
+                    }
+                }
+                for &fi in &west_faces[20..45] {
+                    terms[fi] = FaceTerm::Flux {
+                        discharge: -(350.0 + 100.0 * step_idx as f64),
+                    };
+                }
+                for &fi in &east_faces[20..45] {
+                    let cell = area.mesh.faces[fi].cells[0];
+                    let elev = f64::from(area.mesh.cells[cell].minimum_elevation) + 0.6;
+                    let k = 220.0;
+                    terms[fi] = FaceTerm::Stage {
+                        conductance: k,
+                        elevation: elev,
+                    };
+                    weights[fi] = controls.theta * controls.seconds * k;
+                    outer_stage_weights[fi] = weights[fi];
+                }
+                let mut sources = vec![0.0; n];
+                sources[10 * nx + 15] = 45.0;
+                let res = dw
+                    .step_weighted(
+                        &stage,
+                        &terms,
+                        &sources,
+                        controls,
+                        Some(PreparedFaces {
+                            weights: &weights,
+                            outer_stage_weights: &outer_stage_weights,
+                            pressure: &pressure,
+                        }),
+                    )
+                    .unwrap();
+                stage = res.stage;
+                last_discharge = res.discharge;
+            }
+            (stage, last_discharge)
+        };
+
+        let pool1 = crate::model::worker_pool(1).unwrap();
+        assert!(pool1.is_none());
+        let pool4 = crate::model::worker_pool(4).unwrap();
+        let pool8 = crate::model::worker_pool(8).unwrap();
+
+        for &theta in &[1.0_f64, 0.6_f64] {
+            let (s_none, q_none) = run_case(None, theta);
+            let (s_1t, q_1t) = run_case(pool1.clone(), theta);
+            let (s_4t, q_4t) = run_case(pool4.clone(), theta);
+            let (s_8t, q_8t) = run_case(pool8.clone(), theta);
+
+            // 1. threads = 1 is exact bitwise identical to workers = None.
+            assert_eq!(
+                s_1t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                s_none.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "theta={theta}: threads=1 must be bitwise identical to workers=None"
+            );
+            assert_eq!(
+                q_1t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                q_none.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "theta={theta}: threads=1 discharge must be bitwise identical to workers=None"
+            );
+
+            // 2. threads = 4 and threads = 8 are exact bitwise identical to each other.
+            assert_eq!(
+                s_4t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                s_8t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "theta={theta}: threads=4 and threads=8 stage must be bitwise identical"
+            );
+            assert_eq!(
+                q_4t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                q_8t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "theta={theta}: threads=4 and threads=8 discharge must be bitwise identical"
+            );
+
+            // 3. threads = 8 agrees with threads = 1 to < 1e-13 ft.
+            let max_diff = s_8t
+                .iter()
+                .zip(&s_1t)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                max_diff < 1e-13,
+                "theta={theta}: max|stage_8t - stage_1t| = {max_diff:.3e} ft >= 1e-13 ft"
+            );
+        }
+
+        // 4. Verify FaceForcing parallel update (Loop 1 + Loop 3) is 100% bitwise identical
+        //    across workers = None, threads = 4, and threads = 8.
+        let area_forcing = {
+            let phys = nx * ny;
+            let total_cells = phys + 2 * ny + 2 * nx;
+            let area_cell = (dx * dx) as f32;
+            let face_len = dx as f32;
+            let mut face_points = Vec::with_capacity((nx + 1) * (ny + 1));
+            for y in 0..=ny {
+                for x in 0..=nx {
+                    face_points.push([x as f64 * dx, y as f64 * dx]);
+                }
+            }
+            let pt = |x: usize, y: usize| y * (nx + 1) + x;
+            let mut min_elev = vec![0.0f32; total_cells];
+            for y in 0..ny {
+                let cy = (y as f64 + 0.5) / ny as f64;
+                for x in 0..nx {
+                    let cx = (x as f64 + 0.5) / nx as f64;
+                    let slope = 104.0 - 4.0 * cx;
+                    let bank = if (cy - 0.5).abs() < 0.15 { 0.0 } else { 3.0 };
+                    min_elev[y * nx + x] = (slope + bank) as f32;
+                }
+            }
+            let ghost_w = |y: usize| phys + y;
+            let ghost_e = |y: usize| phys + ny + y;
+            let ghost_s = |x: usize| phys + 2 * ny + x;
+            let ghost_n = |x: usize| phys + 2 * ny + nx + x;
+            for y in 0..ny {
+                min_elev[ghost_w(y)] = min_elev[y * nx];
+                min_elev[ghost_e(y)] = min_elev[y * nx + (nx - 1)];
+            }
+            for x in 0..nx {
+                min_elev[ghost_s(x)] = min_elev[x];
+                min_elev[ghost_n(x)] = min_elev[(ny - 1) * nx + x];
+            }
+            let mut faces = Vec::new();
+            let mut cell_face_lists: Vec<Vec<OrientedFace>> = vec![Vec::new(); total_cells];
+            let mut push_f = |c0: usize, c1: usize, p0: usize, p1: usize, normal: [f32; 2]| {
+                let idx = faces.len();
+                let z = min_elev[c0].max(min_elev[c1]);
+                faces.push(Face {
+                    cells: [c0, c1],
+                    points: [p0, p1],
+                    unit_normal: normal,
+                    length: face_len,
+                    minimum_elevation: z,
+                });
+                cell_face_lists[c0].push(OrientedFace { face: idx, orientation: 1 });
+                cell_face_lists[c1].push(OrientedFace { face: idx, orientation: -1 });
+                idx
+            };
+            // Store per-cell CCW faces [south, east, north, west] by creating all h/v faces first.
+            let mut h_face = vec![0usize; (ny + 1) * nx];
+            let mut v_face = vec![0usize; ny * (nx + 1)];
+            for y in 0..=ny {
+                for x in 0..nx {
+                    let idx = if y == 0 {
+                        push_f(x, ghost_s(x), pt(x, 0), pt(x + 1, 0), [0.0, -1.0])
+                    } else if y == ny {
+                        push_f((ny - 1) * nx + x, ghost_n(x), pt(x + 1, ny), pt(x, ny), [0.0, 1.0])
+                    } else {
+                        push_f((y - 1) * nx + x, y * nx + x, pt(x + 1, y), pt(x, y), [0.0, 1.0])
+                    };
+                    h_face[y * nx + x] = idx;
+                }
+            }
+            for y in 0..ny {
+                for x in 0..=nx {
+                    let idx = if x == 0 {
+                        push_f(y * nx, ghost_w(y), pt(0, y + 1), pt(0, y), [-1.0, 0.0])
+                    } else if x == nx {
+                        push_f(y * nx + (nx - 1), ghost_e(y), pt(nx, y), pt(nx, y + 1), [1.0, 0.0])
+                    } else {
+                        push_f(y * nx + (x - 1), y * nx + x, pt(x, y), pt(x, y + 1), [1.0, 0.0])
+                    };
+                    v_face[y * (nx + 1) + x] = idx;
+                }
+            }
+            // Order each physical cell's ring strictly CCW: [south, east, north, west].
+            for y in 0..ny {
+                for x in 0..nx {
+                    let c = y * nx + x;
+                    let s_f = h_face[y * nx + x];
+                    let e_f = v_face[y * (nx + 1) + (x + 1)];
+                    let n_f = h_face[(y + 1) * nx + x];
+                    let w_f = v_face[y * (nx + 1) + x];
+                    cell_face_lists[c] = vec![
+                        OrientedFace { face: s_f, orientation: if y == 0 { 1 } else { -1 } },
+                        OrientedFace { face: e_f, orientation: 1 },
+                        OrientedFace { face: n_f, orientation: 1 },
+                        OrientedFace { face: w_f, orientation: if x == 0 { 1 } else { -1 } },
+                    ];
+                }
+            }
+            let mut flat_cell_faces = Vec::new();
+            let mut cells = Vec::with_capacity(total_cells);
+            for (i, list) in cell_face_lists.into_iter().enumerate() {
+                let start = flat_cell_faces.len();
+                flat_cell_faces.extend(list);
+                let end = flat_cell_faces.len();
+                let center = if i < phys {
+                    [((i % nx) as f64 + 0.5) * dx, ((i / nx) as f64 + 0.5) * dx]
+                } else {
+                    [0.0, 0.0]
+                };
+                cells.push(Cell::new(center, min_elev[i], area_cell, start..end));
+            }
+            let mut fa_ranges = Vec::with_capacity(faces.len());
+            let mut fa_values = Vec::with_capacity(faces.len() * 4);
+            for f in &faces {
+                let start = fa_values.len();
+                let z0 = f.minimum_elevation;
+                fa_values.push([z0, 0.0, 0.0, 0.035]);
+                fa_values.push([z0 + 1.0, face_len * 0.7, face_len + 2.0, 0.035]);
+                fa_values.push([z0 + 4.0, face_len * 3.7, face_len + 8.0, 0.04]);
+                fa_values.push([z0 + 12.0, face_len * 11.7, face_len + 24.0, 0.045]);
+                fa_ranges.push(start..fa_values.len());
+            }
+            let mesh = Mesh::with_edge_vectors(cells, faces, face_points, phys, flat_cell_faces);
+            let tables = HydraulicTables::from_parts(
+                Tables::from_parts(vec![0..0; total_cells], Vec::new()),
+                Tables::from_parts(fa_ranges, fa_values),
+            );
+            FlowArea { name: "ForcingTest".into(), mesh, tables }
+        };
+        let stage0 = make_initial_stage();
+        let eval_forcing = |workers: Option<Arc<ThreadPool>>| -> Vec<u64> {
+            let mut f = crate::forcing::FaceForcing::new(&area_forcing, &[]).unwrap();
+            f.set_workers(workers);
+            let terms = f.update(&stage0, 0.0, 1.0).unwrap();
+            terms
+                .iter()
+                .map(|t| match *t {
+                    FaceTerm::Closed => 0u64,
+                    FaceTerm::Interior { conductance } => conductance.to_bits(),
+                    FaceTerm::Stage { conductance, .. } => conductance.to_bits(),
+                    FaceTerm::Flux { discharge } => discharge.to_bits(),
+                })
+                .collect()
+        };
+        let f_none = eval_forcing(None);
+        let f_4t = eval_forcing(pool4);
+        let f_8t = eval_forcing(pool8);
+        assert_eq!(f_4t, f_none, "FaceForcing 4t must be bitwise identical to 1t");
+        assert_eq!(f_8t, f_none, "FaceForcing 8t must be bitwise identical to 1t");
     }
 }

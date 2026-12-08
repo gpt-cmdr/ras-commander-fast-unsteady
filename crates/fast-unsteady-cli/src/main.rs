@@ -50,9 +50,9 @@ USAGE:
       solver that ran and engine_report.solver_choice why. --rust-mode strict is the default
       (turbo is not in this build).
       --spd-cache-mb sets the per-thread byte budget of the SPD pattern cache (0: off).
-      --ic-oracle applies to FD 1D only. --threads N gives SWE-ELM plans N workers for their
-      face loops (default 1); the result is bitwise the one-thread result. Other routes
-      run one worker.
+      --ic-oracle applies to FD 1D only. --threads N gives 2D DW and SWE-ELM plans N workers
+      for their face/cell loops (default 1); at --threads 1, DW stays 100% bitwise identical
+      to the sequential baseline, and multi-thread DW is bitwise identical across 2, 4, 8 threads.
       The initial stages are the steady backwater profile computed from the bundle; with
       --ic-oracle they are read from a native results HDF of the same plan instead (labelled).
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --placeholder [--x XNN]
@@ -202,6 +202,7 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
             "vram_bytes": s.vram_bytes,
             "solves": s.solves,
             "diag_refreshes": s.diag_refreshes,
+            "galerkin_refreshes": s.galerkin_refreshes,
             "cpu_fallbacks": s.cpu_fallbacks,
             "total_iters": s.total_iters,
             "gpu_solve_s": s.gpu_solve_s,
@@ -498,7 +499,7 @@ fn run(argv: &[String]) -> ExitCode {
                         "ic_source": "computed",
                         "powf": powf_source,
                         "run_s": solved.run_s,
-                        "threads": if engine == Engine2d::SweElm { args.threads } else { 1 },
+                        "threads": args.threads,
                         "placeholder_reach": engine != Engine2d::CoupledDiffusionWave,
                     });
                     solved.tree

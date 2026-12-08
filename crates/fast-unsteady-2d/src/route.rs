@@ -521,9 +521,8 @@ fn ensure_gpu_amg_ready(backend: Backend) -> Result<(), String> {
     }
 }
 
-/// Run a routed 2D plan. SWE-ELM shares its face and fit loops among `threads` workers
-/// (one: serial); the result is the one-thread result bit for bit, and the linear solver
-/// keeps one thread. Diffusion wave runs one worker: threading measured slower there.
+/// Run a routed 2D plan. SWE-ELM and Diffusion Wave share their face, assembly, and residual
+/// loops among `threads` workers (one: untouched sequential parity baseline).
 pub fn solve(
     bundle: &Bundle,
     engine: Engine,
@@ -547,7 +546,8 @@ pub fn solve(
             let (make, name) = dw_solver(backend)?;
             let model = Model::read(bundle)?;
             let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
-            let output = model.run_fixed_step_outputs(make, dss.hydrograph_seconds)?;
+            let output =
+                model.run_fixed_step_outputs_with_threads(make, dss.hydrograph_seconds, threads)?;
             let run_s = start.elapsed().as_secs_f64();
             let tree = model.fixed_step_result_tree(bundle, &output)?;
             Ok(Solved {
@@ -595,7 +595,7 @@ pub fn solve(
             let (make, name) = dw_solver(backend)?;
             let model = LateralCoupledModel::read(bundle)?;
             let started = std::time::Instant::now();
-            let output = model.run(make)?;
+            let output = model.run_with_threads(make, threads)?;
             let seconds = started.elapsed().as_secs_f64();
             let tree = model.fixed_step_result_tree(bundle, &output, seconds)?;
             Ok(Solved {

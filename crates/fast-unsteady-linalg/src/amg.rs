@@ -29,6 +29,7 @@
 //! | `FAST_UNSTEADY_AMG_TOL` | `1e-10` | Relative residual stopping tolerance $\|r\|_2 / \|b\|_2 \le \text{tol}$. |
 //! | `FAST_UNSTEADY_AMG_MAX_ITERS` | `100` | Maximum outer FCG iterations per solve. |
 //! | `FAST_UNSTEADY_AMG_THREADS` | `1` | Thread count (`1` = sequential deterministic; `0` = all logical cores; `N > 1` = N threads). |
+//! | `FAST_UNSTEADY_AMG_FREEZE_STEPS` | `20` | Timesteps to reuse frozen aggregation $\mathbf{P}$ via $O(\text{nnz})$ Galerkin refresh (`0` = disable). |
 
 use crate::spd_reuse;
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
@@ -36,6 +37,12 @@ use std::sync::{Barrier, OnceLock};
 
 /// Sentinel aggregate ID for isolated (zero off-diagonal) rows solved directly by the fine smoother.
 const UNAGGREGATED: u32 = u32::MAX;
+/// Sentinel slot in `off_to_coarse` when a fine off-diagonal has an unaggregated endpoint.
+const SLOT_SKIP: u32 = u32::MAX;
+/// Sentinel slot in `off_to_coarse` when both endpoints share the same aggregate (adds to coarse diag).
+const SLOT_DIAG: u32 = u32::MAX - 1;
+/// Sentinel slot in `upper_to_off` for diagonal entries or omitted exact-zero off-diagonals.
+const UNMAPPED_UPPER: u32 = u32::MAX;
 /// Minimum level dimension before enabling multi-threaded SpMV and colored Gauss-Seidel.
 /// Smaller levels fit in L2/L3 cache and execute faster sequentially without OS thread-spawn overhead.
 const PAR_THRESHOLD: usize = 65_536;
@@ -63,6 +70,9 @@ pub struct AmgOptions {
     pub fcg_window: usize,
     /// Direct dense Cholesky cutoff dimension for the coarsest level.
     pub coarsest_size: usize,
+    /// Number of off-diagonal timesteps to reuse frozen aggregation $\mathbf{P}$ via $O(\text{nnz})$
+    /// Galerkin value refresh (`0` disables cross-step $\mathbf{P}$ reuse).
+    pub freeze_steps: usize,
 }
 
 impl Default for AmgOptions {
@@ -74,6 +84,7 @@ impl Default for AmgOptions {
             beta: 0.25,
             fcg_window: 4,
             coarsest_size: 256,
+            freeze_steps: 20,
         }
     }
 }
@@ -96,10 +107,15 @@ impl AmgOptions {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(d.threads);
+        let freeze_steps = std::env::var("FAST_UNSTEADY_AMG_FREEZE_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(d.freeze_steps);
         Self {
             tol,
             max_iters,
             threads,
+            freeze_steps,
             ..d
         }
     }
@@ -148,7 +164,10 @@ impl SymCsr {
 
     /// Build full symmetric CSR from upper-triangular `CsrMatrix`, omitting exact-zero
     /// off-diagonal entries so isolated dry cells have empty neighbor lists.
-    fn from_upper(matrix: &CsrMatrix) -> Result<Self, SolverError> {
+    ///
+    /// Also returns `upper_to_off` (length `matrix.values.len()`), mapping each included
+    /// upper-triangular off-diagonal slot `k` to its `(upper_slot, lower_slot)` pair in `off_val`.
+    fn from_upper_mapped(matrix: &CsrMatrix) -> Result<(Self, Vec<(u32, u32)>), SolverError> {
         let p = &matrix.pattern;
         let n = p.n;
         let mut deg = vec![0u32; n];
@@ -163,13 +182,9 @@ impl SymCsr {
             }
             diag[i] = d;
             inv_diag[i] = 1.0 / d;
-            for k in (start + 1)..end {
-                let v = matrix.values[k];
-                if v != 0.0 {
-                    let j = p.col_idx[k];
-                    deg[i] += 1;
-                    deg[j] += 1;
-                }
+            for &j in &p.col_idx[start + 1..end] {
+                deg[i] += 1;
+                deg[j] += 1;
             }
         }
         let mut row_ptr = Vec::with_capacity(n + 1);
@@ -187,50 +202,65 @@ impl SymCsr {
         let mut off_val = vec![0.0f64; acc];
         let mut cursor = row_ptr[..n].to_vec();
         let mut diag_split = vec![0u32; n];
+        let mut upper_to_off = vec![(UNMAPPED_UPPER, UNMAPPED_UPPER); matrix.values.len()];
 
         // Fill strictly lower entries first by scanning rows i in ascending order: when row i
         // appends i into row j > i, columns appended to row j arrive in strictly ascending order!
+        // Keep all fixed-pattern entries (even if initially 0.0 on dry faces) so frozen-P
+        // Galerkin value refresh handles advancing wetting fronts without rebuilding P, and
+        // greedy graph coloring stays race-free if a dry face wets up on a later timestep.
         for i in 0..n {
             let start = p.row_ptr[i];
             let end = p.row_ptr[i + 1];
-            for k in (start + 1)..end {
-                let v = matrix.values[k];
-                if v != 0.0 {
-                    let j = p.col_idx[k];
-                    let pos_j = cursor[j] as usize;
-                    col_idx[pos_j] = i as u32;
-                    off_val[pos_j] = v;
-                    cursor[j] += 1;
-                }
+            for ((&v, &j), slot) in matrix.values[start + 1..end]
+                .iter()
+                .zip(&p.col_idx[start + 1..end])
+                .zip(&mut upper_to_off[start + 1..end])
+            {
+                let pos_j = cursor[j] as usize;
+                col_idx[pos_j] = i as u32;
+                off_val[pos_j] = v;
+                slot.1 = pos_j as u32;
+                cursor[j] += 1;
             }
             // At this point, all lower entries (col < i) for row i have been written.
             diag_split[i] = cursor[i];
             // Now append upper entries (col > i) for row i (already sorted in upper CSR!).
-            for k in (start + 1)..end {
-                let v = matrix.values[k];
-                if v != 0.0 {
-                    let j = p.col_idx[k];
-                    let pos_i = cursor[i] as usize;
-                    col_idx[pos_i] = j as u32;
-                    off_val[pos_i] = v;
-                    cursor[i] += 1;
-                }
+            for ((&v, &j), slot) in matrix.values[start + 1..end]
+                .iter()
+                .zip(&p.col_idx[start + 1..end])
+                .zip(&mut upper_to_off[start + 1..end])
+            {
+                let pos_i = cursor[i] as usize;
+                col_idx[pos_i] = j as u32;
+                off_val[pos_i] = v;
+                slot.0 = pos_i as u32;
+                cursor[i] += 1;
             }
         }
-        Ok(Self {
-            n,
-            diag,
-            inv_diag,
-            row_ptr,
-            diag_split,
-            col_idx,
-            off_val,
-        })
+        Ok((
+            Self {
+                n,
+                diag,
+                inv_diag,
+                row_ptr,
+                diag_split,
+                col_idx,
+                off_val,
+            },
+            upper_to_off,
+        ))
     }
 
     /// Permute rows and columns so `new_row = perm[old_row]` (`old_row = inv_perm[new_row]`),
     /// preserving strictly increasing off-diagonal column order and exact `diag_split`.
     fn permute(&self, perm: &[u32], inv_perm: &[u32]) -> Self {
+        self.permute_with_map(perm, inv_perm).0
+    }
+
+    /// Like [`Self::permute`], also returning `old_off_to_new` mapping each old `off_val` index
+    /// to its new index in the permuted matrix.
+    fn permute_with_map(&self, perm: &[u32], inv_perm: &[u32]) -> (Self, Vec<u32>) {
         let n = self.n;
         let mut diag = vec![0.0; n];
         let mut inv_diag = vec![0.0; n];
@@ -244,6 +274,8 @@ impl SymCsr {
         }
         let mut col_idx = vec![0u32; self.col_idx.len()];
         let mut off_val = vec![0.0; self.off_val.len()];
+        let mut src_pos = vec![0u32; self.off_val.len()];
+        let mut old_off_to_new = vec![0u32; self.off_val.len()];
         let mut diag_split = vec![0u32; n];
         for (new_i, &old_i) in inv_perm.iter().enumerate() {
             let oi = old_i as usize;
@@ -256,20 +288,31 @@ impl SymCsr {
             for (d_k, s_k) in (dst_start..dst_end).zip(src_start..src_end) {
                 col_idx[d_k] = perm[self.col_idx[s_k] as usize];
                 off_val[d_k] = self.off_val[s_k];
+                src_pos[d_k] = s_k as u32;
             }
-            sort_row_slice(&mut col_idx[dst_start..dst_end], &mut off_val[dst_start..dst_end]);
+            sort_row_slice_with_src(
+                &mut col_idx[dst_start..dst_end],
+                &mut off_val[dst_start..dst_end],
+                &mut src_pos[dst_start..dst_end],
+            );
+            for (d_k, &s_k) in (dst_start..dst_end).zip(&src_pos[dst_start..dst_end]) {
+                old_off_to_new[s_k as usize] = d_k as u32;
+            }
             let split_rel = col_idx[dst_start..dst_end].partition_point(|&c| (c as usize) < new_i);
             diag_split[new_i] = (dst_start + split_rel) as u32;
         }
-        Self {
-            n,
-            diag,
-            inv_diag,
-            row_ptr,
-            diag_split,
-            col_idx,
-            off_val,
-        }
+        (
+            Self {
+                n,
+                diag,
+                inv_diag,
+                row_ptr,
+                diag_split,
+                col_idx,
+                off_val,
+            },
+            old_off_to_new,
+        )
     }
 
     /// `y = A * x` (sequential or parallel via `std::thread::scope`).
@@ -626,6 +669,27 @@ fn sort_row_slice(cols: &mut [u32], vals: &mut [f64]) {
     }
 }
 
+/// Insertion sort for small CSR row slices carrying source-slot indices alongside values.
+#[inline]
+fn sort_row_slice_with_src(cols: &mut [u32], vals: &mut [f64], srcs: &mut [u32]) {
+    let len = cols.len();
+    for i in 1..len {
+        let c = cols[i];
+        let v = vals[i];
+        let s = srcs[i];
+        let mut j = i;
+        while j > 0 && cols[j - 1] > c {
+            cols[j] = cols[j - 1];
+            vals[j] = vals[j - 1];
+            srcs[j] = srcs[j - 1];
+            j -= 1;
+        }
+        cols[j] = c;
+        vals[j] = v;
+        srcs[j] = s;
+    }
+}
+
 /// Greedy distance-1 graph coloring for a symmetric CSR matrix.
 ///
 /// Returns `(perm, inv_perm, color_offsets)` where `perm[old] = new`, `inv_perm[new] = old`,
@@ -715,14 +779,21 @@ fn pairwise_aggregate(a: &SymCsr, beta: f64) -> (Vec<u32>, usize) {
         if s == e {
             continue;
         }
-        active[i] = true;
         let mut mx = 0.0f64;
-        for k in s..e {
-            let neg = -a.off_val[k];
-            if neg > mx {
-                mx = neg;
+        let mut has_nz = false;
+        for &v in &a.off_val[s..e] {
+            if v != 0.0 {
+                has_nz = true;
+                let neg = -v;
+                if neg > mx {
+                    mx = neg;
+                }
             }
         }
+        if !has_nz {
+            continue;
+        }
+        active[i] = true;
         max_neg[i] = mx;
     }
 
@@ -896,18 +967,9 @@ fn galerkin_coarsen(a: &SymCsr, agg: &[u32], n_c: usize) -> Result<SymCsr, Solve
                 }
             }
         }
-        // Compact out any exact zero cancellation in off-diagonals.
-        let mut write = row_start;
-        for read in row_start..col_idx.len() {
-            if off_val[read] != 0.0 {
-                col_idx[write] = col_idx[read];
-                off_val[write] = off_val[read];
-                write += 1;
-            }
-        }
-        col_idx.truncate(write);
-        off_val.truncate(write);
-
+        // Keep all touched coarse off-diagonal slots (no zero compaction) so frozen-P Galerkin
+        // value refresh across timesteps always has a guaranteed slot for every fine edge.
+        let write = col_idx.len();
         sort_row_slice(&mut col_idx[row_start..write], &mut off_val[row_start..write]);
         let split_rel = col_idx[row_start..write].partition_point(|&c| (c as usize) < big_i);
         diag_split.push((row_start + split_rel) as u32);
@@ -933,6 +995,39 @@ fn galerkin_coarsen(a: &SymCsr, agg: &[u32], n_c: usize) -> Result<SymCsr, Solve
         col_idx,
         off_val,
     })
+}
+
+/// Build a compact fine-off-diagonal -> coarse-slot mapping so frozen-$\mathbf{P}$ Galerkin
+/// value refresh updates $A_{l+1} = P_l^T A_l P_l$ in pure $O(\text{nnz})$ arithmetic with zero
+/// hash maps or allocations.
+fn build_off_to_coarse_map(fine: &SymCsr, coarse: &SymCsr, agg: &[u32]) -> Vec<u32> {
+    let mut map = vec![SLOT_SKIP; fine.off_val.len()];
+    for (i, &big_i) in agg.iter().enumerate().take(fine.n) {
+        if big_i == UNAGGREGATED {
+            continue;
+        }
+        let bi = big_i as usize;
+        let c_start = coarse.row_ptr[bi] as usize;
+        let c_end = coarse.row_ptr[bi + 1] as usize;
+        let c_cols = &coarse.col_idx[c_start..c_end];
+        let f_start = fine.row_ptr[i] as usize;
+        let f_end = fine.row_ptr[i + 1] as usize;
+        for (&col, slot) in fine.col_idx[f_start..f_end]
+            .iter()
+            .zip(&mut map[f_start..f_end])
+        {
+            let big_j = agg[col as usize];
+            if big_j == UNAGGREGATED {
+                continue;
+            }
+            if big_j == big_i {
+                *slot = SLOT_DIAG;
+            } else if let Ok(rel) = c_cols.binary_search(&big_j) {
+                *slot = (c_start + rel) as u32;
+            }
+        }
+    }
+    map
 }
 
 /// Compose two boolean aggregation maps `agg_out[i] = agg2[agg1[i]]`.
@@ -986,6 +1081,21 @@ impl DenseCholesky {
         let n = self.n;
         for (i, &dd) in delta.iter().enumerate().take(n) {
             self.a[i * n + i] += dd;
+        }
+        self.factorize()
+    }
+
+    fn update_from_sym_csr(&mut self, mat: &SymCsr) -> Result<(), SolverError> {
+        let n = self.n;
+        self.a.fill(0.0);
+        for i in 0..n {
+            self.a[i * n + i] = mat.diag[i];
+            let s = mat.row_ptr[i] as usize;
+            let e = mat.row_ptr[i + 1] as usize;
+            for k in s..e {
+                let j = mat.col_idx[k] as usize;
+                self.a[i * n + j] = mat.off_val[k];
+            }
         }
         self.factorize()
     }
@@ -1050,6 +1160,9 @@ struct AmgLevel {
     /// Mapping from fine row `i` on this level to coarse row `I` on `level + 1` (`UNAGGREGATED`
     /// for isolated rows). Empty on the coarsest level.
     agg: Vec<u32>,
+    /// Mapping from fine `a.off_val[k]` to coarse `off_val` slot (or `SLOT_DIAG` / `SLOT_SKIP`)
+    /// for pure $O(\text{nnz})$ frozen-$\mathbf{P}$ Galerkin value refresh. Empty on coarsest level.
+    off_to_coarse: Vec<u32>,
     /// Optional color block offsets when `threads > 1` and `a.n >= PAR_THRESHOLD`.
     color_offsets: Option<Vec<usize>>,
     /// Whether to apply a 2-step K-cycle when recursing into `level + 1` (false => V-cycle).
@@ -1069,11 +1182,18 @@ struct AmgLevel {
 }
 
 impl AmgLevel {
-    fn new(a: SymCsr, agg: Vec<u32>, color_offsets: Option<Vec<usize>>, use_kcycle: bool) -> Self {
+    fn new(
+        a: SymCsr,
+        agg: Vec<u32>,
+        off_to_coarse: Vec<u32>,
+        color_offsets: Option<Vec<usize>>,
+        use_kcycle: bool,
+    ) -> Self {
         let n = a.n;
         Self {
             a,
             agg,
+            off_to_coarse,
             color_offsets,
             use_kcycle,
             b: vec![0.0; n],
@@ -1087,6 +1207,12 @@ impl AmgLevel {
             diag_delta: vec![0.0; n],
         }
     }
+}
+
+/// Outcome of attempting an $O(\text{nnz})$ frozen-$\mathbf{P}$ Galerkin value refresh.
+enum RefreshOutcome {
+    Refreshed,
+    NeedsRebuild,
 }
 
 /// Outer Flexible CG workspace (length `n`, zero allocations during `solve`).
@@ -1119,8 +1245,13 @@ impl FcgWorkspace {
 struct Hierarchy {
     levels: Vec<AmgLevel>,
     coarsest: Option<DenseCholesky>,
-    /// Optional fine-level permutation (`inv_perm[new_row] = old_row`) when level 0 is colored.
+    /// Optional fine-level permutation (`perm[old_row] = new_row`, `inv_perm[new_row] = old_row`)
+    /// when level 0 is colored.
+    fine_perm: Option<Vec<u32>>,
     fine_inv_perm: Option<Vec<u32>>,
+    /// Mapping from input upper-triangular CSR off-diagonal slots to `(slot_a, slot_b)` in
+    /// `levels[0].a.off_val` (or `(UNMAPPED_UPPER, UNMAPPED_UPPER)` for diagonals/omitted zeros).
+    upper_to_off: Vec<(u32, u32)>,
     operator_complexity: f64,
     threads: usize,
     fcg: FcgWorkspace,
@@ -1129,17 +1260,23 @@ struct Hierarchy {
 impl Hierarchy {
     fn build(matrix: &CsrMatrix, opts: AmgOptions) -> Result<Self, SolverError> {
         let threads = opts.effective_threads();
-        let fine_raw = SymCsr::from_upper(matrix)?;
+        let (fine_raw, mut upper_to_off) = SymCsr::from_upper_mapped(matrix)?;
         let fine_nnz = fine_raw.nnz().max(1);
 
         // Optionally color-reorder fine level 0 for lock-free parallel SGS when `threads > 1`.
-        let (mut cur_a, fine_inv_perm, mut cur_colors) =
+        let (mut cur_a, fine_perm, fine_inv_perm, mut cur_colors) =
             if threads > 1 && fine_raw.n >= PAR_THRESHOLD {
                 let (perm, inv_perm, offsets) = greedy_color(&fine_raw);
-                let permuted = fine_raw.permute(&perm, &inv_perm);
-                (permuted, Some(inv_perm), Some(offsets))
+                let (permuted, old_off_to_new) = fine_raw.permute_with_map(&perm, &inv_perm);
+                for slot in &mut upper_to_off {
+                    if slot.0 != UNMAPPED_UPPER {
+                        slot.0 = old_off_to_new[slot.0 as usize];
+                        slot.1 = old_off_to_new[slot.1 as usize];
+                    }
+                }
+                (permuted, Some(perm), Some(inv_perm), Some(offsets))
             } else {
-                (fine_raw, None, None)
+                (fine_raw, None, None, None)
             };
 
         let mut levels: Vec<AmgLevel> = Vec::new();
@@ -1155,13 +1292,21 @@ impl Hierarchy {
                 } else {
                     None
                 };
-                levels.push(AmgLevel::new(cur_a, Vec::new(), cur_colors, false));
+                levels.push(AmgLevel::new(
+                    cur_a,
+                    Vec::new(),
+                    Vec::new(),
+                    cur_colors,
+                    false,
+                ));
                 let operator_complexity = total_nnz as f64 / fine_nnz as f64;
                 let n0 = levels[0].a.n;
                 return Ok(Self {
                     levels,
                     coarsest: chol,
+                    fine_perm,
                     fine_inv_perm,
+                    upper_to_off,
                     operator_complexity,
                     threads,
                     fcg: FcgWorkspace::new(n0, opts.fcg_window),
@@ -1172,13 +1317,15 @@ impl Hierarchy {
             let (agg1, n1) = pairwise_aggregate(&cur_a, opts.beta);
             if n1 == 0 {
                 // Every row on this level is isolated (dry): exact fine-level solve, no coarse grid.
-                levels.push(AmgLevel::new(cur_a, agg1, cur_colors, false));
+                levels.push(AmgLevel::new(cur_a, agg1, Vec::new(), cur_colors, false));
                 let operator_complexity = total_nnz as f64 / fine_nnz as f64;
                 let n0 = levels[0].a.n;
                 return Ok(Self {
                     levels,
                     coarsest: None,
+                    fine_perm,
                     fine_inv_perm,
+                    upper_to_off,
                     operator_complexity,
                     threads,
                     fcg: FcgWorkspace::new(n0, opts.fcg_window),
@@ -1206,13 +1353,21 @@ impl Hierarchy {
                 } else {
                     None
                 };
-                levels.push(AmgLevel::new(cur_a, Vec::new(), cur_colors, false));
+                levels.push(AmgLevel::new(
+                    cur_a,
+                    Vec::new(),
+                    Vec::new(),
+                    cur_colors,
+                    false,
+                ));
                 let operator_complexity = total_nnz as f64 / fine_nnz as f64;
                 let n0 = levels[0].a.n;
                 return Ok(Self {
                     levels,
                     coarsest: chol,
+                    fine_perm,
                     fine_inv_perm,
+                    upper_to_off,
                     operator_complexity,
                     threads,
                     fcg: FcgWorkspace::new(n0, opts.fcg_window),
@@ -1220,7 +1375,7 @@ impl Hierarchy {
             }
 
             // Optionally color-reorder the next level and compose the permutation into `agg_total`
-            // so prolongation, restriction, and O(N) diagonal refresh need no extra indirection!
+            // so prolongation, restriction, and O(N) refresh need no extra indirection!
             let next_colors = if threads > 1 && a_next.n >= PAR_THRESHOLD {
                 let (perm_next, inv_perm_next, offsets_next) = greedy_color(&a_next);
                 a_next = a_next.permute(&perm_next, &inv_perm_next);
@@ -1234,12 +1389,130 @@ impl Hierarchy {
                 None
             };
 
+            let off_to_coarse = build_off_to_coarse_map(&cur_a, &a_next, &agg_total);
             let ratio = cur_a.n as f64 / a_next.n as f64;
             let use_kcycle = ratio >= MIN_KCYCLE_COARSENING;
-            levels.push(AmgLevel::new(cur_a, agg_total, cur_colors, use_kcycle));
+            levels.push(AmgLevel::new(
+                cur_a,
+                agg_total,
+                off_to_coarse,
+                cur_colors,
+                use_kcycle,
+            ));
             cur_a = a_next;
             cur_colors = next_colors;
         }
+    }
+
+    /// Pure $O(\text{nnz})$ frozen-$\mathbf{P}$ Galerkin value refresh across timesteps when
+    /// off-diagonals changed on the same sparsity pattern (no graph matching, no hash maps,
+    /// zero allocations).
+    ///
+    /// Returns [`RefreshOutcome::NeedsRebuild`] if a previously exact-zero (dry) face became
+    /// nonzero or if any coarse Galerkin diagonal becomes non-positive (`<= 0.0`).
+    fn refresh_galerkin(&mut self, matrix: &CsrMatrix) -> Result<RefreshOutcome, SolverError> {
+        let p = &matrix.pattern;
+        let n0 = self.levels[0].a.n;
+
+        // Step 1: Validate fine diagonals and verify no previously omitted exact-zero off-diagonal
+        // became nonzero before mutating level 0.
+        for oi in 0..n0 {
+            let start = p.row_ptr[oi];
+            let end = p.row_ptr[oi + 1];
+            let d = matrix.values[start];
+            if !d.is_finite() || d <= 0.0 {
+                return Err(SolverError::ZeroPivot { row: oi });
+            }
+            for k in (start + 1)..end {
+                if self.upper_to_off[k].0 == UNMAPPED_UPPER && matrix.values[k] != 0.0 {
+                    return Ok(RefreshOutcome::NeedsRebuild);
+                }
+            }
+        }
+
+        // Update level-0 diagonal and off-diagonal values in-place.
+        {
+            let lvl0 = &mut self.levels[0];
+            if let Some(perm) = &self.fine_perm {
+                for (oi, &new_row) in perm.iter().enumerate() {
+                    let ni = new_row as usize;
+                    let start = p.row_ptr[oi];
+                    let end = p.row_ptr[oi + 1];
+                    let d = matrix.values[start];
+                    lvl0.a.diag[ni] = d;
+                    lvl0.a.inv_diag[ni] = 1.0 / d;
+                    for k in (start + 1)..end {
+                        let (sa, sb) = self.upper_to_off[k];
+                        if sa != UNMAPPED_UPPER {
+                            let v = matrix.values[k];
+                            lvl0.a.off_val[sa as usize] = v;
+                            lvl0.a.off_val[sb as usize] = v;
+                        }
+                    }
+                }
+            } else {
+                for oi in 0..n0 {
+                    let start = p.row_ptr[oi];
+                    let end = p.row_ptr[oi + 1];
+                    let d = matrix.values[start];
+                    lvl0.a.diag[oi] = d;
+                    lvl0.a.inv_diag[oi] = 1.0 / d;
+                    for k in (start + 1)..end {
+                        let (sa, sb) = self.upper_to_off[k];
+                        if sa != UNMAPPED_UPPER {
+                            let v = matrix.values[k];
+                            lvl0.a.off_val[sa as usize] = v;
+                            lvl0.a.off_val[sb as usize] = v;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 2: Propagate exact FP64 Galerkin values A_{l+1} = P_l^T A_l P_l up all levels.
+        let num_levels = self.levels.len();
+        for l in 0..(num_levels - 1) {
+            let (left, right) = self.levels.split_at_mut(l + 1);
+            let fine = &left[l];
+            let coarse = &mut right[0];
+            coarse.a.diag.fill(0.0);
+            coarse.a.off_val.fill(0.0);
+            let f_diag = &fine.a.diag;
+            let f_rp = &fine.a.row_ptr;
+            let f_off = &fine.a.off_val;
+            let f_map = &fine.off_to_coarse;
+            let c_diag = &mut coarse.a.diag;
+            let c_off = &mut coarse.a.off_val;
+            for (i, &big_i) in fine.agg.iter().enumerate().take(fine.a.n) {
+                if big_i == UNAGGREGATED {
+                    continue;
+                }
+                let mut d_add = f_diag[i];
+                let s = f_rp[i] as usize;
+                let e = f_rp[i + 1] as usize;
+                for k in s..e {
+                    let dst = f_map[k];
+                    if dst == SLOT_DIAG {
+                        d_add += f_off[k];
+                    } else if dst != SLOT_SKIP {
+                        c_off[dst as usize] += f_off[k];
+                    }
+                }
+                c_diag[big_i as usize] += d_add;
+            }
+            for (d, inv_d) in coarse.a.diag.iter().zip(&mut coarse.a.inv_diag) {
+                if !d.is_finite() || *d <= 0.0 {
+                    return Ok(RefreshOutcome::NeedsRebuild);
+                }
+                *inv_d = 1.0 / *d;
+            }
+        }
+
+        // Step 3: Re-factor only the tiny coarsest dense Cholesky matrix.
+        if let Some(chol) = self.coarsest.as_mut() {
+            chol.update_from_sym_csr(&self.levels[num_levels - 1].a)?;
+        }
+        Ok(RefreshOutcome::Refreshed)
     }
 
     /// $O(N)$ diagonal-only refresh when off-diagonals are bitwise unchanged.
@@ -1695,9 +1968,13 @@ pub struct AmgSpdSolver {
     hierarchy: Option<Hierarchy>,
     last_values: Vec<f64>,
     factored: bool,
+    last_factor_was_galerkin: bool,
     last_iterations: usize,
     last_relative_residual: f64,
+    steps_since_rebuild: usize,
+    base_iters: Option<usize>,
     full_builds: u64,
+    galerkin_refreshes: u64,
     diag_refreshes: u64,
     skipped_factors: u64,
 }
@@ -1743,6 +2020,16 @@ impl AmgSpdSolver {
         self.full_builds
     }
 
+    /// Alias for [`Self::full_builds`]: number of full aggregation rebuilds performed.
+    pub fn full_rebuilds(&self) -> u64 {
+        self.full_builds
+    }
+
+    /// Number of $O(\text{nnz})$ frozen-$\mathbf{P}$ Galerkin value refreshes performed.
+    pub fn galerkin_refreshes(&self) -> u64 {
+        self.galerkin_refreshes
+    }
+
     /// Number of $O(N)$ diagonal-only hierarchy refreshes performed by this solver instance.
     pub fn diag_refreshes(&self) -> u64 {
         self.diag_refreshes
@@ -1770,6 +2057,10 @@ impl LinearSolver for AmgSpdSolver {
         self.hierarchy = None;
         self.last_values.clear();
         self.factored = false;
+        self.last_factor_was_galerkin = false;
+        self.steps_since_rebuild = 0;
+        self.base_iters = None;
+        self.last_iterations = 0;
         Ok(())
     }
 
@@ -1817,8 +2108,41 @@ impl LinearSolver for AmgSpdSolver {
                         let d_idx = pattern.row_ptr[i];
                         self.last_values[d_idx] = matrix.values[d_idx];
                     }
+                    self.last_factor_was_galerkin = false;
                     self.diag_refreshes += 1;
                     return Ok(());
+                }
+                Err(e) => {
+                    self.factored = false;
+                    return Err(e);
+                }
+            }
+        }
+
+        // Fast O(nnz) frozen-P Galerkin value refresh when off-diagonals changed on the same
+        // sparsity pattern, subject to adaptive re-aggregation guards.
+        let iter_degraded = self
+            .base_iters
+            .is_some_and(|base| self.last_iterations > 12usize.max(2 * base));
+        if self.factored
+            && opts.freeze_steps > 0
+            && self.steps_since_rebuild < opts.freeze_steps
+            && !iter_degraded
+            && let Some(h) = self.hierarchy.as_mut()
+        {
+            let _timer = spd_reuse::timer("amg.galerkin_refresh");
+            match h.refresh_galerkin(matrix) {
+                Ok(RefreshOutcome::Refreshed) => {
+                    spd_reuse::count("amg.galerkin_refresh");
+                    self.last_values.clear();
+                    self.last_values.extend_from_slice(&matrix.values);
+                    self.last_factor_was_galerkin = true;
+                    self.steps_since_rebuild += 1;
+                    self.galerkin_refreshes += 1;
+                    return Ok(());
+                }
+                Ok(RefreshOutcome::NeedsRebuild) => {
+                    spd_reuse::count("amg.galerkin_rebuild_trigger");
                 }
                 Err(e) => {
                     self.factored = false;
@@ -1836,6 +2160,10 @@ impl LinearSolver for AmgSpdSolver {
         self.last_values.clear();
         self.last_values.extend_from_slice(&matrix.values);
         self.factored = true;
+        self.last_factor_was_galerkin = false;
+        self.steps_since_rebuild = 0;
+        self.base_iters = None;
+        self.last_iterations = 0;
         self.full_builds += 1;
         Ok(())
     }
@@ -1852,13 +2180,48 @@ impl LinearSolver for AmgSpdSolver {
             return Err(SolverError::DimensionMismatch("vector length".into()));
         }
         let _timer = spd_reuse::timer("amg.solve");
-        let h = self
-            .hierarchy
-            .as_mut()
-            .ok_or(SolverError::OutOfOrder("solve before factor"))?;
-        let (iters, rel_res) = h.solve_fcg(rhs, x, opts.tol, opts.max_iters)?;
+        let iter_cap = if self.last_factor_was_galerkin {
+            let guard = self.base_iters.map_or(opts.max_iters, |b| 24usize.max(3 * b));
+            opts.max_iters.min(guard)
+        } else {
+            opts.max_iters
+        };
+        let (iters, rel_res) = {
+            let h = self
+                .hierarchy
+                .as_mut()
+                .ok_or(SolverError::OutOfOrder("solve before factor"))?;
+            h.solve_fcg(rhs, x, opts.tol, iter_cap)?
+        };
+        if self.last_factor_was_galerkin && rel_res > opts.tol {
+            // Sudden conductance/anisotropy shock broke frozen-P convergence: rebuild aggregation
+            // immediately and re-solve to full tolerance on this same step.
+            spd_reuse::count("amg.galerkin_mid_solve_rebuild");
+            let pattern = self
+                .pattern
+                .as_ref()
+                .ok_or(SolverError::OutOfOrder("solve before factor"))?
+                .clone();
+            let mat = CsrMatrix {
+                pattern,
+                values: self.last_values.clone(),
+            };
+            let mut h_new = Hierarchy::build(&mat, opts)?;
+            let (iters2, rel_res2) = h_new.solve_fcg(rhs, x, opts.tol, opts.max_iters)?;
+            self.hierarchy = Some(h_new);
+            self.last_factor_was_galerkin = false;
+            self.steps_since_rebuild = 0;
+            self.full_builds += 1;
+            self.base_iters = Some(iters2);
+            self.last_iterations = iters2;
+            self.last_relative_residual = rel_res2;
+            return Ok(());
+        }
         self.last_iterations = iters;
         self.last_relative_residual = rel_res;
+        if self.base_iters.is_none() {
+            self.base_iters = Some(iters);
+        }
         Ok(())
     }
 }
@@ -2210,6 +2573,24 @@ mod tests {
             .map(|(xi, ti)| (xi - ti).abs())
             .fold(0.0, f64::max);
         assert!(max_err < 1e-8, "parallel AMG max error {max_err:.3e}");
+
+        // Exercise colored fine_perm + upper_to_off frozen-P Galerkin refresh on 4 threads.
+        let a_next = perturb_off_diagonals(&a, 1, false);
+        let b_next = sym_upper_mul(&a_next, &x_true);
+        solver.factor_solve(&a_next, &b_next, &mut x).unwrap();
+        assert_eq!(solver.full_rebuilds(), 1);
+        assert_eq!(solver.galerkin_refreshes(), 1);
+        let r_next = rel_residual(&a_next, &x, &b_next);
+        assert!(r_next < 1e-10, "parallel Galerkin refresh rel_res={r_next:.3e}");
+        let max_err_next = x
+            .iter()
+            .zip(&x_true)
+            .map(|(xi, ti)| (xi - ti).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            max_err_next < 1e-8,
+            "parallel Galerkin refresh max error {max_err_next:.3e}"
+        );
     }
 
     #[cfg(feature = "faer")]
@@ -2265,5 +2646,203 @@ mod tests {
         };
         solver.analyze(&bad.pattern).unwrap();
         assert_eq!(solver.factor(&bad), Err(SolverError::ZeroPivot { row: 1 }));
+    }
+
+    /// Perturb off-diagonals and update diagonals to preserve M-matrix SPD mass balance.
+    fn perturb_off_diagonals(base: &CsrMatrix, step: usize, scale_jump: bool) -> CsrMatrix {
+        let p = &base.pattern;
+        let n = p.n;
+        let mut mat = base.clone();
+        // Extract base cell mass: diag_i + sum_{j != i} a_ij
+        let mut mass = vec![0.0; n];
+        for i in 0..n {
+            let s = p.row_ptr[i];
+            let e = p.row_ptr[i + 1];
+            mass[i] += base.values[s];
+            for k in (s + 1)..e {
+                let j = p.col_idx[k];
+                let v = base.values[k];
+                mass[i] += v;
+                mass[j] += v;
+            }
+        }
+        let mut new_diag = mass;
+        for i in 0..n {
+            let s = p.row_ptr[i];
+            let e = p.row_ptr[i + 1];
+            for k in (s + 1)..e {
+                let j = p.col_idx[k];
+                let v0 = base.values[k];
+                let mult = if scale_jump {
+                    // Sudden strong orthogonal anisotropy jump (simulates wetting-front / breakline shock)
+                    if j == i + 1 {
+                        1e4
+                    } else {
+                        1e-2
+                    }
+                } else {
+                    1.0 + 0.08 * (step as f64) * (((i + j) % 7) as f64 / 6.0 + 0.25)
+                };
+                let v = v0 * mult;
+                mat.values[k] = v;
+                new_diag[i] -= v;
+                new_diag[j] -= v;
+            }
+        }
+        for (&row_start, &d) in p.row_ptr[..n].iter().zip(&new_diag) {
+            mat.values[row_start] = d;
+        }
+        mat
+    }
+
+    #[test]
+    fn frozen_p_galerkin_refresh_multistep_and_adaptive_reaggregation() {
+        let base = poisson_2d(48, 0.2);
+        let n = base.pattern.n;
+        let x_true: Vec<f64> = (0..n).map(|i| 0.3 * ((i as f64) * 0.017).sin() + 0.1).collect();
+        let mut x = vec![0.0; n];
+
+        let mut solver = AmgSpdSolver::with_options(AmgOptions {
+            tol: 1e-11,
+            max_iters: 100,
+            threads: 1,
+            freeze_steps: 5,
+            ..AmgOptions::default()
+        });
+        solver.analyze(&base.pattern).unwrap();
+
+        // Step 0: initial full build
+        let b0 = sym_upper_mul(&base, &x_true);
+        solver.factor_solve(&base, &b0, &mut x).unwrap();
+        assert_eq!(solver.full_rebuilds(), 1);
+        assert_eq!(solver.galerkin_refreshes(), 0);
+        assert!(rel_residual(&base, &x, &b0) < 1e-10);
+
+        // Steps 1..=5: smoothly varying off-diagonals -> must use frozen-P Galerkin refresh!
+        for step in 1..=5 {
+            let m = perturb_off_diagonals(&base, step, false);
+            let b = sym_upper_mul(&m, &x_true);
+            solver.factor_solve(&m, &b, &mut x).unwrap();
+            let r = rel_residual(&m, &x, &b);
+            assert!(r < 1e-10, "step {step} rel_res={r:.3e}");
+        }
+        assert_eq!(solver.full_rebuilds(), 1);
+        assert_eq!(solver.galerkin_refreshes(), 5);
+
+        // Step 6: steps_since_rebuild == freeze_steps (5) -> must trigger full rebuild!
+        let m6 = perturb_off_diagonals(&base, 6, false);
+        let b6 = sym_upper_mul(&m6, &x_true);
+        solver.factor_solve(&m6, &b6, &mut x).unwrap();
+        assert_eq!(solver.full_rebuilds(), 2);
+        assert_eq!(solver.galerkin_refreshes(), 5);
+        assert!(rel_residual(&m6, &x, &b6) < 1e-10);
+
+        // Step 7: sudden wetting-front anisotropy shock -> triggers adaptive re-aggregation
+        // (either mid-solve if frozen-P stalls, or on the next step if iterations spike).
+        let m_shock = perturb_off_diagonals(&base, 7, true);
+        let b_shock = sym_upper_mul(&m_shock, &x_true);
+        solver.factor_solve(&m_shock, &b_shock, &mut x).unwrap();
+        assert!(
+            rel_residual(&m_shock, &x, &b_shock) < 1e-10,
+            "shock rel_res={:.3e}",
+            rel_residual(&m_shock, &x, &b_shock)
+        );
+        let m_after = perturb_off_diagonals(&m_shock, 1, false);
+        let b_after = sym_upper_mul(&m_after, &x_true);
+        solver.factor_solve(&m_after, &b_after, &mut x).unwrap();
+        assert!(rel_residual(&m_after, &x, &b_after) < 1e-10);
+        assert!(
+            solver.full_rebuilds() >= 3,
+            "expected adaptive re-aggregation on/after conductance shock, full_rebuilds={}",
+            solver.full_rebuilds()
+        );
+
+        // Verify newly-wetting exact-zero off-diagonal on the fixed sparsity pattern refreshes
+        // cleanly via frozen-P Galerkin refresh (without wasting a full rebuild!).
+        let mut dry_base = base.clone();
+        let edge_k = dry_base.pattern.row_ptr[10] + 1;
+        let orig_v = dry_base.values[edge_k];
+        dry_base.values[edge_k] = 0.0;
+        let mut s_wet = AmgSpdSolver::with_options(AmgOptions {
+            tol: 1e-11,
+            freeze_steps: 20,
+            ..AmgOptions::default()
+        });
+        s_wet.analyze(&dry_base.pattern).unwrap();
+        let b_dry = sym_upper_mul(&dry_base, &x_true);
+        s_wet.factor_solve(&dry_base, &b_dry, &mut x).unwrap();
+        assert_eq!(s_wet.full_rebuilds(), 1);
+        dry_base.values[edge_k] = orig_v; // dry face wets!
+        let b_wet = sym_upper_mul(&dry_base, &x_true);
+        s_wet.factor_solve(&dry_base, &b_wet, &mut x).unwrap();
+        assert_eq!(
+            s_wet.full_rebuilds(),
+            1,
+            "newly wet face on fixed pattern must reuse frozen P"
+        );
+        assert_eq!(s_wet.galerkin_refreshes(), 1);
+        assert!(rel_residual(&dry_base, &x, &b_wet) < 1e-10);
+
+        // Verify freeze_steps = 0 disables Galerkin refresh completely.
+        let mut s_off = AmgSpdSolver::with_options(AmgOptions {
+            tol: 1e-11,
+            freeze_steps: 0,
+            ..AmgOptions::default()
+        });
+        s_off.analyze(&base.pattern).unwrap();
+        s_off.factor_solve(&base, &b0, &mut x).unwrap();
+        let m1 = perturb_off_diagonals(&base, 1, false);
+        let b1 = sym_upper_mul(&m1, &x_true);
+        s_off.factor_solve(&m1, &b1, &mut x).unwrap();
+        assert_eq!(s_off.full_rebuilds(), 2);
+        assert_eq!(s_off.galerkin_refreshes(), 0);
+    }
+
+    #[cfg(feature = "faer")]
+    #[test]
+    fn frozen_p_galerkin_refresh_matches_faer_to_1e_8() {
+        let (base, _, _) = high_contrast_dw(48, 48, 77);
+        let n = base.pattern.n;
+        let x_ref: Vec<f64> = (0..n).map(|i| 0.2 * ((i as f64) * 0.011).cos()).collect();
+
+        let mut faer = crate::faer_spd::FaerSpdSolver::default();
+        faer.analyze(&base.pattern).unwrap();
+        let mut amg = AmgSpdSolver::with_options(AmgOptions {
+            tol: 1e-12,
+            max_iters: 100,
+            threads: 1,
+            freeze_steps: 20,
+            ..AmgOptions::default()
+        });
+        amg.analyze(&base.pattern).unwrap();
+
+        let mut x_faer = vec![0.0; n];
+        let mut x_amg = vec![0.0; n];
+        for step in 0..6 {
+            let m = if step == 0 {
+                base.clone()
+            } else {
+                perturb_off_diagonals(&base, step, step == 4)
+            };
+            let b = sym_upper_mul(&m, &x_ref);
+            faer.factor_solve(&m, &b, &mut x_faer).unwrap();
+            amg.factor_solve(&m, &b, &mut x_amg).unwrap();
+            let r = rel_residual(&m, &x_amg, &b);
+            let max_diff = x_amg
+                .iter()
+                .zip(&x_faer)
+                .map(|(u, v)| (u - v).abs())
+                .fold(0.0, f64::max);
+            assert!(r < 1e-10, "step {step}: rel_res={r:.3e}");
+            assert!(
+                max_diff < 1e-8,
+                "step {step}: max|x_amg - x_faer|={max_diff:.3e} >= 1e-8"
+            );
+        }
+        assert!(
+            amg.galerkin_refreshes() >= 3,
+            "expected Galerkin refreshes, got {}",
+            amg.galerkin_refreshes()
+        );
     }
 }

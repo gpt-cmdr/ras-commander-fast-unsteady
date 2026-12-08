@@ -205,6 +205,7 @@ static FuGpuAgmgConfig default_cfg(double tol, int32_t max_iters) {
     cfg.use_cuda_graph = 1;
     cfg.coarsest_max = 64;
     cfg.fuse_threshold = 512;
+    cfg.freeze_steps = 20;
     cfg.beta = 0.25;
     cfg.mu_max = 4.0;
     return cfg;
@@ -220,6 +221,114 @@ static void compute_errors(const std::vector<double>& x, const std::vector<doubl
         sq += e * e;
     }
     l2_err = std::sqrt(sq / static_cast<double>(x.size()));
+}
+
+static std::vector<double> perturb_off_diags_upper(const UpperSystem& s, int step) {
+    const int32_t n = s.n;
+    std::vector<double> mass(n, 0.0);
+    for (int32_t i = 0; i < n; ++i) {
+        int32_t st = s.row_ptr[i], en = s.row_ptr[i + 1];
+        mass[i] += s.val[st];
+        for (int32_t k = st + 1; k < en; ++k) {
+            int32_t j = s.col_idx[k];
+            double v = s.val[k];
+            mass[i] += v;
+            mass[j] += v;
+        }
+    }
+    std::vector<double> out = s.val;
+    std::vector<double> new_diag = mass;
+    double drift = 0.04 * static_cast<double>(step);
+    for (int32_t i = 0; i < n; ++i) {
+        int32_t st = s.row_ptr[i], en = s.row_ptr[i + 1];
+        for (int32_t k = st + 1; k < en; ++k) {
+            int32_t j = s.col_idx[k];
+            double frac = static_cast<double>((i ^ j) & 15) / 15.0;
+            double mult = 1.0 + drift * (0.4 + 0.6 * frac);
+            double v = s.val[k] * mult;
+            out[k] = v;
+            new_diag[i] -= v;
+            new_diag[j] -= v;
+        }
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        out[s.row_ptr[i]] = new_diag[i];
+    }
+    return out;
+}
+
+static int run_galerkin_10step_test(const char* label, const UpperSystem& sys, double tol,
+                                    double max_err_gate, int32_t cycle_mode) {
+    FuGpuAgmgConfig cfg = default_cfg(tol, 120);
+    cfg.cycle_mode = cycle_mode;
+    cfg.freeze_steps = 20;
+    FuGpuAgmgHandle* h = nullptr;
+    int32_t rc = fu_gpu_agmg_create(&cfg, &h);
+    if (rc != FU_GPU_AGMG_OK) {
+        std::fprintf(stderr, "[FAIL] %s: create rc=%d: %s\n", label, rc, fu_gpu_agmg_last_error(nullptr));
+        return 1;
+    }
+    rc = fu_gpu_agmg_analyze(h, sys.n, sys.row_ptr.data(), sys.col_idx.data());
+    if (rc != FU_GPU_AGMG_OK) {
+        std::fprintf(stderr, "[FAIL] %s: analyze rc=%d: %s\n", label, rc, fu_gpu_agmg_last_error(h));
+        fu_gpu_agmg_destroy(h);
+        return 1;
+    }
+
+    std::vector<double> sol(sys.n, 0.0);
+    FuGpuAgmgSolveInfo cold_info{};
+    rc = fu_gpu_agmg_factor_solve(h, sys.val.data(), sys.rhs.data(), sol.data(), &cold_info);
+    if (rc != FU_GPU_AGMG_OK || !cold_info.converged) {
+        std::fprintf(stderr, "[FAIL] %s cold: rc=%d err=%s\n", label, rc, fu_gpu_agmg_last_error(h));
+        fu_gpu_agmg_destroy(h);
+        return 1;
+    }
+
+    std::vector<double> ref_ms_list, solve_ms_list;
+    double worst_err = 0.0, worst_res = 0.0;
+    int total_iters = 0;
+    int gal_count = 0;
+    for (int step = 1; step <= 10; ++step) {
+        std::vector<double> v_step = perturb_off_diags_upper(sys, step);
+        std::vector<double> rhs_step = upper_spmv(sys, v_step, sys.x_true);
+        FuGpuAgmgSolveInfo info{};
+        rc = fu_gpu_agmg_factor_solve(h, v_step.data(), rhs_step.data(), sol.data(), &info);
+        if (rc != FU_GPU_AGMG_OK || !info.converged) {
+            std::fprintf(stderr, "[FAIL] %s step %d: rc=%d res=%.2e err=%s\n",
+                         label, step, rc, info.rel_residual, fu_gpu_agmg_last_error(h));
+            fu_gpu_agmg_destroy(h);
+            return 1;
+        }
+        double me = 0.0, le = 0.0;
+        compute_errors(sol, sys.x_true, me, le);
+        worst_err = std::max(worst_err, me);
+        worst_res = std::max(worst_res, info.rel_residual);
+        total_iters += info.iters;
+        if (info.used_diag_refresh == 3) gal_count++;
+        ref_ms_list.push_back(info.setup_ms);
+        solve_ms_list.push_back(info.solve_ms);
+    }
+
+    std::sort(ref_ms_list.begin(), ref_ms_list.end());
+    std::sort(solve_ms_list.begin(), solve_ms_list.end());
+    double med_ref = ref_ms_list[ref_ms_list.size() / 2];
+    double med_sol = solve_ms_list[solve_ms_list.size() / 2];
+
+    std::printf("  %-26s | cold=%6.1f+%5.2fms (it=%2d) | 10-step GPU-Galerkin (%2d/10): med H2D+refresh=%5.3fms solve=%5.2fms total=%5.2fms avg_it=%4.1f max_res=%.2e max|dx|=%.2e\n",
+                label, cold_info.setup_ms, cold_info.solve_ms, cold_info.iters,
+                gal_count, med_ref, med_sol, med_ref + med_sol,
+                static_cast<double>(total_iters) / 10.0, worst_res, worst_err);
+
+    fu_gpu_agmg_destroy(h);
+    if (gal_count != 10) {
+        std::fprintf(stderr, "[FAIL] %s: expected 10/10 GPU Galerkin refreshes, got %d\n", label, gal_count);
+        return 1;
+    }
+    if (worst_err > max_err_gate) {
+        std::fprintf(stderr, "[FAIL] %s: worst max|dx-dx*| %.3e > gate %.3e\n", label, worst_err, max_err_gate);
+        return 1;
+    }
+    return 0;
 }
 
 static int run_system_test(const char* label, const UpperSystem& sys, double tol,
@@ -318,6 +427,10 @@ int main(int argc, char** argv) {
     failures += run_system_test("std_dw_500k (tol=1e-6)", dw500k, 1e-6, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
     failures += run_system_test("std_dw_500k (tol=1e-9)", dw500k, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
 
+    std::printf("\n--- Step A2: 10-Step Perturbed Off-Diagonal GPU Galerkin Refresh (std_dw_500k) ---\n");
+    failures += run_galerkin_10step_test("std_dw_500k (tol=1e-6)", dw500k, 1e-6, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
+    failures += run_galerkin_10step_test("std_dw_500k (tol=1e-9)", dw500k, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
+
     // Test 2: MemoryBudget enforcement on 500k matrix with tiny 16 MiB cap
     std::printf("\n--- MemoryBudget Enforcement ---\n");
     {
@@ -376,6 +489,10 @@ int main(int argc, char** argv) {
         failures += run_system_test("dw_500k.bin (adapt 1e-8)", kt0b, 1e-8, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
         failures += run_system_test("dw_500k.bin (adapt 1e-9)", kt0b, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
         failures += run_system_test("dw_500k.bin (K-top2 1e-9)", kt0b, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_KTOP2_FCG1);
+
+        std::printf("\n--- Step A2: 10-Step Perturbed Off-Diagonal GPU Galerkin Refresh (dw_500k.bin) ---\n");
+        failures += run_galerkin_10step_test("dw_500k.bin (adapt 1e-8)", kt0b, 1e-8, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
+        failures += run_galerkin_10step_test("dw_500k.bin (K-top2 1e-9)", kt0b, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_KTOP2_FCG1);
     } else {
         std::printf("\n(Skipped dw_500k.bin: file not found at %s)\n", kt0b_path);
     }

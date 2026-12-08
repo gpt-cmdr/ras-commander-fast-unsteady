@@ -217,7 +217,7 @@ fn bench_amg(
     let last_diag = if reps % 2 == 1 { a_diag } else { a1 };
     let res_diag = rel_residual(last_diag, &x, b);
 
-    // Full refactor (off-diagonals changed) + solve.
+    // Cross-step off-diagonal change (frozen-P Galerkin value refresh) + solve.
     let mut full_times = Vec::with_capacity(reps);
     for r in 0..reps {
         let m = if r % 2 == 0 { a_full } else { a1 };
@@ -229,7 +229,7 @@ fn bench_amg(
     let res_full = rel_residual(last_full, &x, b);
 
     println!(
-        "  {label:<10} | analyze={analyze_ms:>8.2} ms | first={first_ms:>8.2} ms | full_rebuild+solve={:>8.2} ms | diag_refresh+solve={:>8.2} ms | lvls={lvls} C_op={c_op:.3} iters={first_iters}/{diag_iters} | res={res_diag:.2e}/{res_full:.2e}",
+        "  {label:<10} | analyze={analyze_ms:>8.2} ms | first={first_ms:>8.2} ms | galerkin_ref+solve={:>8.2} ms | diag_refresh+solve={:>8.2} ms | lvls={lvls} C_op={c_op:.3} iters={first_iters}/{diag_iters} | res={res_diag:.2e}/{res_full:.2e}",
         median(full_times),
         median(diag_times)
     );
@@ -484,6 +484,96 @@ fn run_kt0b_bench(
     );
 }
 
+/// Perturb off-diagonals smoothly across timesteps (simulating changing face conductances
+/// between outer DW timesteps) while preserving exact M-matrix mass balance.
+fn perturb_off_diagonals(base: &CsrMatrix, step: usize) -> CsrMatrix {
+    let p = &base.pattern;
+    let n = p.n;
+    let mut mat = base.clone();
+    let mut mass = vec![0.0; n];
+    for i in 0..n {
+        let s = p.row_ptr[i];
+        let e = p.row_ptr[i + 1];
+        mass[i] += base.values[s];
+        for k in (s + 1)..e {
+            let j = p.col_idx[k];
+            let v = base.values[k];
+            mass[i] += v;
+            mass[j] += v;
+        }
+    }
+    let mut new_diag = mass;
+    let drift = 0.05 * (step as f64);
+    for i in 0..n {
+        let s = p.row_ptr[i];
+        let e = p.row_ptr[i + 1];
+        for k in (s + 1)..e {
+            let j = p.col_idx[k];
+            let mult = 1.0 + drift * (0.4 + 0.6 * (((i ^ j) & 15) as f64 / 15.0));
+            let v = base.values[k] * mult;
+            mat.values[k] = v;
+            new_diag[i] -= v;
+            new_diag[j] -= v;
+        }
+    }
+    for (&row_start, &d) in p.row_ptr[..n].iter().zip(&new_diag) {
+        mat.values[row_start] = d;
+    }
+    mat
+}
+
+fn bench_frozen_p_10steps(label: &str, threads: usize, freeze_steps: usize, base: &CsrMatrix, b: &[f64]) {
+    let n = base.pattern.n;
+    let mut x = vec![0.0; n];
+    let mut solver = AmgSpdSolver::with_options(AmgOptions {
+        tol: 1e-10,
+        max_iters: 100,
+        threads,
+        freeze_steps,
+        ..AmgOptions::default()
+    });
+    solver.analyze(&base.pattern).unwrap();
+
+    // Step 0 (cold)
+    let t0 = Instant::now();
+    solver.factor(base).unwrap();
+    let cold_setup_ms = 1e3 * t0.elapsed().as_secs_f64();
+    let ts0 = Instant::now();
+    solver.solve(b, &mut x).unwrap();
+    let cold_solve_ms = 1e3 * ts0.elapsed().as_secs_f64();
+    let base_iters = solver.last_iterations();
+
+    let mut step_setup_ms = Vec::with_capacity(10);
+    let mut step_solve_ms = Vec::with_capacity(10);
+    let mut total_iters = 0usize;
+    let mut max_res = 0.0f64;
+
+    for step in 1..=10 {
+        let m = perturb_off_diagonals(base, step);
+        let tf = Instant::now();
+        solver.factor(&m).unwrap();
+        step_setup_ms.push(1e3 * tf.elapsed().as_secs_f64());
+
+        let ts = Instant::now();
+        solver.solve(b, &mut x).unwrap();
+        step_solve_ms.push(1e3 * ts.elapsed().as_secs_f64());
+
+        total_iters += solver.last_iterations();
+        max_res = max_res.max(rel_residual(&m, &x, b));
+    }
+
+    let med_setup = median(step_setup_ms.clone());
+    let med_solve = median(step_solve_ms.clone());
+    let sum_10 = step_setup_ms.iter().sum::<f64>() + step_solve_ms.iter().sum::<f64>();
+    println!(
+        "  {label:<18} | cold={cold_setup_ms:>6.1}+{cold_solve_ms:>5.1}ms (it={base_iters:>2}) | 10-step med: setup={med_setup:>6.2}ms solve={med_solve:>5.2}ms total={:>6.2}ms | 10-step sum={sum_10:>7.1}ms | rebuilds={} gal_ref={} avg_it={:.1} max_res={max_res:.2e}",
+        med_setup + med_solve,
+        solver.full_rebuilds(),
+        solver.galerkin_refreshes(),
+        total_iters as f64 / 10.0,
+    );
+}
+
 fn main() {
     let args: Vec<usize> = std::env::args()
         .skip(1)
@@ -507,6 +597,20 @@ fn main() {
         bench_faer("faer-nd", Ordering::NestedDissection, &a1, &a_full, &b, reps);
         bench_amg("amg-1t", 1, &a1, &a_diag, &a_full, &b, reps);
         bench_amg("amg-8t", 8, &a1, &a_diag, &a_full, &b, reps);
+    }
+
+    println!("\n=== Step A1: 10-Step Changing Off-Diagonals (Frozen-P Galerkin Refresh vs Full Rebuild) ===");
+    for &cells in &[100_000usize, 500_000] {
+        let (base, b) = dw_grid_system(cells, 1);
+        println!(
+            "\n--- 10-Step Perturbed Off-Diagonals: N = {} cells (upper nnz = {}) ---",
+            base.pattern.n,
+            base.pattern.nnz()
+        );
+        bench_frozen_p_10steps("amg-1t full-reb", 1, 0, &base, &b);
+        bench_frozen_p_10steps("amg-1t frozen-P", 1, 20, &base, &b);
+        bench_frozen_p_10steps("amg-8t full-reb", 8, 0, &base, &b);
+        bench_frozen_p_10steps("amg-8t frozen-P", 8, 20, &base, &b);
     }
 
     println!();

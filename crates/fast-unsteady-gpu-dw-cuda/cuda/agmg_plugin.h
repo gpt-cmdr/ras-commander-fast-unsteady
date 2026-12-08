@@ -79,7 +79,7 @@ typedef struct FuGpuAgmgConfig {
     int32_t use_cuda_graph;         /* 1 = capture CUDA graphs for preconditioner cycles */
     int32_t coarsest_max;           /* Direct dense Cholesky cutoff dimension (default 64) */
     int32_t fuse_threshold;         /* Single-block coarse sub-cycle cutoff (default 512) */
-    int32_t _pad0;
+    int32_t freeze_steps;           /* Timesteps to reuse frozen P via GPU Galerkin refresh (0 = disable, <0 = default 20) */
     double beta;                    /* Notay strong negative coupling threshold (default 0.25) */
     double mu_max;                  /* Napov-Notay 2x2 quality bound (default 4.0) */
 } FuGpuAgmgConfig;
@@ -88,9 +88,9 @@ typedef struct FuGpuAgmgSolveInfo {
     int32_t converged;              /* 1 if converged to tol, 0 otherwise */
     int32_t iters;                  /* Total Krylov iterations executed */
     int32_t num_levels;             /* Multi-level AGMG hierarchy depth */
-    int32_t used_diag_refresh;      /* 0 = full rebuild, 1 = O(N) GPU diag refresh, 2 = bitwise skip */
+    int32_t used_diag_refresh;      /* 0 = full rebuild, 1 = O(N) GPU diag refresh, 2 = bitwise skip, 3 = O(N) GPU Galerkin refresh */
     int32_t used_k_cycle;           /* 0 = V-cycle PCG, 1 = K-top2 + cheb4k3 FCG(1) */
-    int32_t _pad0;
+    int32_t galerkin_refreshes;     /* Cumulative O(N) in-VRAM GPU Galerkin refreshes on this handle */
     uint64_t vram_used_bytes;       /* GPU VRAM allocated by this handle */
     double rel_residual;            /* True ||b - A x||_2 / ||b||_2 */
     double setup_ms;                /* Host setup+upload or GPU diag-refresh wall time (ms) */

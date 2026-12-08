@@ -7,6 +7,7 @@ use crate::geometry::FlowArea;
 use crate::htab::{FaceHydraulics, face_section};
 use crate::structure_velocity::connection_velocity;
 use rayon::ThreadPool;
+use rayon::prelude::*;
 use std::sync::Arc;
 
 // Convert each roughness table knot from SI to the engine's English hydraulic units.
@@ -14,9 +15,8 @@ pub(crate) const MANNING_ENGLISH_SCALE: f64 = 0.6729843849755062; // 0.3048^(1/3
 const GRADIENT_ROOT_FLOOR: f64 = 1e-6;
 const MINIMUM_FACE_RADIUS_FT: f64 = 1e-6;
 const MINIMUM_NORMAL_SLOPE: f64 = 1e-10;
-const FACE_GRAIN: usize = 96;
-
-type FacePartition<'a> = (usize, ((&'a mut [FaceTerm], &'a mut [f64]), &'a mut [f64]));
+const FACE_PAR_THRESHOLD: usize = 4096;
+const FACE_GRAIN: usize = 2048;
 
 pub struct FaceForcing<'a> {
     area: &'a FlowArea,
@@ -85,7 +85,7 @@ impl<'a> FaceForcing<'a> {
         section_two_thirds(self.area, face, stage)
     }
 
-    pub(crate) fn set_workers(&mut self, workers: Option<Arc<ThreadPool>>) {
+    pub fn set_workers(&mut self, workers: Option<Arc<ThreadPool>>) {
         self.workers = workers;
     }
 
@@ -165,32 +165,24 @@ impl<'a> FaceForcing<'a> {
             &mut self.flow_area,
             &mut self.normal_gradient,
         );
-        if let Some(pool) = &self.workers {
-            let grain = terms
-                .len()
-                .div_ceil(pool.current_num_threads() + 1)
-                .max(FACE_GRAIN);
-            let mut partitions = terms
-                .chunks_mut(grain)
-                .zip(wetted.chunks_mut(grain))
-                .zip(normals.chunks_mut(grain))
-                .enumerate();
-            let initialize_partition =
-                |(partition, ((terms, wetted), normals)): FacePartition<'_>| {
-                    for (offset, ((term, area), normal)) in
-                        terms.iter_mut().zip(wetted).zip(normals).enumerate()
-                    {
-                        initialize_face(partition * grain + offset, term, area, normal);
-                    }
-                };
-            pool.in_place_scope(|scope| {
-                let first = partitions.next();
-                for partition in partitions {
-                    scope.spawn(move |_| initialize_partition(partition));
-                }
-                if let Some(first) = first {
-                    initialize_partition(first);
-                }
+        let par_faces = self.workers.as_deref().filter(|_| {
+            terms.len() >= FACE_PAR_THRESHOLD || crate::par::is_forced_parallel()
+        });
+        if let Some(pool) = par_faces {
+            pool.install(|| {
+                terms
+                    .par_chunks_mut(FACE_GRAIN)
+                    .zip(wetted.par_chunks_mut(FACE_GRAIN))
+                    .zip(normals.par_chunks_mut(FACE_GRAIN))
+                    .enumerate()
+                    .for_each(|(chunk_idx, ((t_chunk, w_chunk), n_chunk))| {
+                        let base = chunk_idx * FACE_GRAIN;
+                        for (offset, ((term, area), normal)) in
+                            t_chunk.iter_mut().zip(w_chunk).zip(n_chunk).enumerate()
+                        {
+                            initialize_face(base + offset, term, area, normal);
+                        }
+                    });
             });
         } else {
             for (face, ((term, area), normal)) in
@@ -306,28 +298,81 @@ impl<'a> FaceForcing<'a> {
                 self.corrected_stage_weights[face] = (r23 * h.area) / h.manning_n;
             }
         }
-        for (face, term) in self.terms.iter_mut().enumerate() {
-            self.pressure[face].factor = 0.0;
-            match term {
-                FaceTerm::Interior { conductance } | FaceTerm::Stage { conductance, .. }
-                    if *conductance > 0.0 =>
-                {
-                    let geometry = &self.gradients[face];
-                    let root = geometry
-                        .gradient_root(&self.normal_gradient, face)
-                        .max(GRADIENT_ROOT_FLOOR);
-                    let gradient_factor = 1.0 / root;
-                    self.implicit_face_weights[face] = (*conductance * implicit_seconds)
-                        * gradient_factor
-                        * geometry.inverse_distance;
-                    self.corrected_stage_weights[face] = (self.corrected_stage_weights[face]
-                        * implicit_seconds)
-                        * gradient_factor
-                        * geometry.inverse_distance;
-                    self.pressure[face].factor = *conductance * gradient_factor;
-                    *conductance = self.pressure[face].factor * geometry.inverse_distance;
+        let gradients = &self.gradients;
+        let normal_gradient = &self.normal_gradient;
+        let terms = &mut self.terms;
+        let implicit_weights = &mut self.implicit_face_weights;
+        let corrected_weights = &mut self.corrected_stage_weights;
+        let pressure = &mut self.pressure;
+        let par_faces = self.workers.as_deref().filter(|_| {
+            terms.len() >= FACE_PAR_THRESHOLD || crate::par::is_forced_parallel()
+        });
+        if let Some(pool) = par_faces {
+            pool.install(|| {
+                terms
+                    .par_chunks_mut(FACE_GRAIN)
+                    .zip(implicit_weights.par_chunks_mut(FACE_GRAIN))
+                    .zip(corrected_weights.par_chunks_mut(FACE_GRAIN))
+                    .zip(pressure.par_chunks_mut(FACE_GRAIN))
+                    .enumerate()
+                    .for_each(|(chunk_idx, (((t_ch, iw_ch), cw_ch), p_ch))| {
+                        let base = chunk_idx * FACE_GRAIN;
+                        for (off, (((term, iw), cw), pr)) in t_ch
+                            .iter_mut()
+                            .zip(iw_ch)
+                            .zip(cw_ch)
+                            .zip(p_ch)
+                            .enumerate()
+                        {
+                            let face = base + off;
+                            pr.factor = 0.0;
+                            match term {
+                                FaceTerm::Interior { conductance }
+                                | FaceTerm::Stage { conductance, .. }
+                                    if *conductance > 0.0 =>
+                                {
+                                    let geometry = &gradients[face];
+                                    let root = geometry
+                                        .gradient_root(normal_gradient, face)
+                                        .max(GRADIENT_ROOT_FLOOR);
+                                    let gradient_factor = 1.0 / root;
+                                    *iw = (*conductance * implicit_seconds)
+                                        * gradient_factor
+                                        * geometry.inverse_distance;
+                                    *cw = (*cw * implicit_seconds)
+                                        * gradient_factor
+                                        * geometry.inverse_distance;
+                                    pr.factor = *conductance * gradient_factor;
+                                    *conductance = pr.factor * geometry.inverse_distance;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+            });
+        } else {
+            for (face, term) in terms.iter_mut().enumerate() {
+                pressure[face].factor = 0.0;
+                match term {
+                    FaceTerm::Interior { conductance } | FaceTerm::Stage { conductance, .. }
+                        if *conductance > 0.0 =>
+                    {
+                        let geometry = &gradients[face];
+                        let root = geometry
+                            .gradient_root(normal_gradient, face)
+                            .max(GRADIENT_ROOT_FLOOR);
+                        let gradient_factor = 1.0 / root;
+                        implicit_weights[face] = (*conductance * implicit_seconds)
+                            * gradient_factor
+                            * geometry.inverse_distance;
+                        corrected_weights[face] = (corrected_weights[face] * implicit_seconds)
+                            * gradient_factor
+                            * geometry.inverse_distance;
+                        pressure[face].factor = *conductance * gradient_factor;
+                        *conductance = pressure[face].factor * geometry.inverse_distance;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         Ok(&self.terms)

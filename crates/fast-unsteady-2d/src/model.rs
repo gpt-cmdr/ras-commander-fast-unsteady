@@ -1083,6 +1083,7 @@ impl Model {
             0
         };
         let steps = area_steps + connection_steps;
+        run.engine.set_workers(workers.clone());
         run.forcing.set_workers(workers);
         run.forcing.update(&run.state.stage, 0.0, 1.0)?;
         if steps == 0
@@ -1637,14 +1638,13 @@ impl AreaControlReader<'_> {
     }
 }
 
-/// The DW face workers for `threads` threads: the caller plus `threads - 1` pool threads
-/// (`FaceForcing` runs one partition on the calling thread), or `None` for one thread.
+/// The DW worker pool for `threads` threads, or `None` for single-threaded sequential mode.
 pub(crate) fn worker_pool(threads: usize) -> Result<Option<Arc<rayon::ThreadPool>>, String> {
     match threads {
         0 => Err("DW worker count must be positive".into()),
         1 => Ok(None),
         n => rayon::ThreadPoolBuilder::new()
-            .num_threads(n - 1)
+            .num_threads(n)
             .build()
             .map(|pool| Some(Arc::new(pool)))
             .map_err(|e| format!("DW worker pool: {e}")),

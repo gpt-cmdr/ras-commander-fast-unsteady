@@ -82,6 +82,10 @@ struct HostLevel {
     std::vector<int32_t> agg;
     std::vector<int32_t> agg_ptr;
     std::vector<int32_t> agg_members;
+    // Gather CSR mapping fine (level l-1) full-CSR entries that sum into each coarse entry of A.
+    // Empty on level 0; on level l >= 1, src_ptr has length A.nnz + 1.
+    std::vector<int32_t> coarse_src_ptr;
+    std::vector<int32_t> coarse_src_idx;
     int32_t n_coarse = 0;
 };
 
@@ -112,12 +116,18 @@ static void populate_csr_diags(HostCsr& M) {
 
 // Expand 0-based upper-triangle CSR (diagonal first per row) into full symmetric CSR,
 // omitting exact-zero off-diagonal entries so isolated dry cells have empty neighbor lists.
+// Also builds `full_from_upper` (length `out.nnz`) and `upper_in_full` (length `u_row_ptr[n]`)
+// for O(nnz) atomic-free GPU level-0 value refresh across timesteps.
 static int32_t expand_upper_to_full_csr(int32_t n,
                                         const std::vector<int32_t>& u_row_ptr,
                                         const std::vector<int32_t>& u_col_idx,
                                         const double* u_val,
                                         HostCsr& out,
+                                        std::vector<int32_t>& full_from_upper,
+                                        std::vector<uint8_t>& upper_in_full,
                                         std::string* err) {
+    int32_t u_nnz = u_row_ptr[n];
+    upper_in_full.assign(static_cast<size_t>(u_nnz), 0);
     std::vector<int32_t> deg(n, 1); // Always include diagonal
     for (int32_t i = 0; i < n; ++i) {
         int32_t start = u_row_ptr[i];
@@ -129,6 +139,7 @@ static int32_t expand_upper_to_full_csr(int32_t n,
             set_error(err, buf);
             return FU_GPU_AGMG_ERR_ZERO_PIVOT;
         }
+        upper_in_full[start] = 1;
         for (int32_t k = start + 1; k < end; ++k) {
             double v = u_val[k];
             if (!std::isfinite(v)) {
@@ -137,11 +148,12 @@ static int32_t expand_upper_to_full_csr(int32_t n,
                 set_error(err, buf);
                 return FU_GPU_AGMG_ERR_INVALID_ARG;
             }
-            if (v != 0.0) {
-                int32_t j = u_col_idx[k];
-                deg[i]++;
-                deg[j]++;
-            }
+            // Keep all fixed-pattern off-diagonals (even if initially 0.0 on dry faces) so
+            // in-VRAM frozen-P Galerkin refresh handles advancing wetting fronts without rebuilds.
+            int32_t j = u_col_idx[k];
+            deg[i]++;
+            deg[j]++;
+            upper_in_full[k] = 1;
         }
     }
 
@@ -160,6 +172,7 @@ static int32_t expand_upper_to_full_csr(int32_t n,
     out.nnz = static_cast<int32_t>(acc);
     out.col_idx.resize(static_cast<size_t>(out.nnz));
     out.val.resize(static_cast<size_t>(out.nnz));
+    full_from_upper.resize(static_cast<size_t>(out.nnz));
 
     std::vector<int32_t> cursor(out.row_ptr.begin(), out.row_ptr.begin() + n);
     // Ascending row sweep: lower entries (j < i) arrive in strictly ascending order in row j,
@@ -171,17 +184,18 @@ static int32_t expand_upper_to_full_csr(int32_t n,
         int32_t pos_d = cursor[i]++;
         out.col_idx[pos_d] = i;
         out.val[pos_d] = u_val[start];
+        full_from_upper[pos_d] = start;
         for (int32_t k = start + 1; k < end; ++k) {
             double v = u_val[k];
-            if (v != 0.0) {
-                int32_t j = u_col_idx[k];
-                int32_t pos_i = cursor[i]++;
-                out.col_idx[pos_i] = j;
-                out.val[pos_i] = v;
-                int32_t pos_j = cursor[j]++;
-                out.col_idx[pos_j] = i;
-                out.val[pos_j] = v;
-            }
+            int32_t j = u_col_idx[k];
+            int32_t pos_i = cursor[i]++;
+            out.col_idx[pos_i] = j;
+            out.val[pos_i] = v;
+            full_from_upper[pos_i] = k;
+            int32_t pos_j = cursor[j]++;
+            out.col_idx[pos_j] = i;
+            out.val[pos_j] = v;
+            full_from_upper[pos_j] = k;
         }
     }
     populate_csr_diags(out);
@@ -192,7 +206,9 @@ static HostCsr build_galerkin_boolean(const HostCsr& A,
                                       const std::vector<int32_t>& agg,
                                       int32_t n_c,
                                       std::vector<int32_t>& agg_ptr,
-                                      std::vector<int32_t>& agg_members) {
+                                      std::vector<int32_t>& agg_members,
+                                      std::vector<int32_t>* out_src_ptr = nullptr,
+                                      std::vector<int32_t>* out_src_idx = nullptr) {
     agg_ptr.assign(static_cast<size_t>(n_c) + 1, 0);
     for (int32_t i = 0; i < A.n; ++i) {
         if (agg[i] >= 0) agg_ptr[agg[i] + 1]++;
@@ -211,13 +227,27 @@ static HostCsr build_galerkin_boolean(const HostCsr& A,
     Ac.col_idx.reserve(static_cast<size_t>(n_c) * 8);
     Ac.val.reserve(static_cast<size_t>(n_c) * 8);
 
+    const bool build_map = (out_src_ptr != nullptr && out_src_idx != nullptr);
+    if (build_map) {
+        out_src_ptr->clear();
+        out_src_ptr->reserve(static_cast<size_t>(n_c) * 8 + 1);
+        out_src_ptr->push_back(0);
+        out_src_idx->clear();
+        out_src_idx->reserve(static_cast<size_t>(A.nnz));
+    }
+
     std::vector<int32_t> marker(n_c, -1);
     std::vector<double> acc(n_c, 0.0);
+    std::vector<int32_t> cnt(build_map ? static_cast<size_t>(n_c) : 0, 0);
+    std::vector<int32_t> src_cursor(build_map ? static_cast<size_t>(n_c) : 0, 0);
     std::vector<int32_t> row_cols;
     row_cols.reserve(64);
+    std::vector<std::pair<int32_t, int32_t>> row_pairs;
+    if (build_map) row_pairs.reserve(128);
 
     for (int32_t I = 0; I < n_c; ++I) {
         row_cols.clear();
+        if (build_map) row_pairs.clear();
         for (int32_t p = agg_ptr[I]; p < agg_ptr[I + 1]; ++p) {
             int32_t i = agg_members[p];
             for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
@@ -226,18 +256,33 @@ static HostCsr build_galerkin_boolean(const HostCsr& A,
                 if (marker[J] != I) {
                     marker[J] = I;
                     acc[J] = A.val[k];
+                    if (build_map) cnt[J] = 1;
                     row_cols.push_back(J);
                 } else {
                     acc[J] += A.val[k];
+                    if (build_map) cnt[J]++;
                 }
+                if (build_map) row_pairs.push_back({J, k});
             }
         }
         std::sort(row_cols.begin(), row_cols.end());
+        int32_t total_src = build_map ? out_src_ptr->back() : 0;
         for (int32_t J : row_cols) {
             double v = acc[J];
-            if (J == I || v != 0.0) {
+            if (build_map || J == I || v != 0.0) {
                 Ac.col_idx.push_back(J);
                 Ac.val.push_back(v);
+                if (build_map) {
+                    src_cursor[J] = total_src;
+                    total_src += cnt[J];
+                    out_src_ptr->push_back(total_src);
+                }
+            }
+        }
+        if (build_map) {
+            out_src_idx->resize(static_cast<size_t>(total_src));
+            for (const auto& pr : row_pairs) {
+                (*out_src_idx)[static_cast<size_t>(src_cursor[pr.first]++)] = pr.second;
             }
         }
         Ac.row_ptr[I + 1] = static_cast<int32_t>(Ac.col_idx.size());
@@ -418,8 +463,9 @@ static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
             agg_final = std::move(agg1);
         }
 
-        std::vector<int32_t> agg_ptr, agg_members;
-        HostCsr Ac = build_galerkin_boolean(Af, agg_final, n_coarse, agg_ptr, agg_members);
+        std::vector<int32_t> agg_ptr, agg_members, coarse_src_ptr, coarse_src_idx;
+        HostCsr Ac = build_galerkin_boolean(Af, agg_final, n_coarse, agg_ptr, agg_members,
+                                            &coarse_src_ptr, &coarse_src_idx);
 
         levels[l].agg = std::move(agg_final);
         levels[l].agg_ptr = std::move(agg_ptr);
@@ -428,6 +474,8 @@ static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
 
         HostLevel next_lvl;
         next_lvl.A = std::move(Ac);
+        next_lvl.coarse_src_ptr = std::move(coarse_src_ptr);
+        next_lvl.coarse_src_idx = std::move(coarse_src_idx);
         levels.push_back(std::move(next_lvl));
     }
     return levels;
@@ -774,8 +822,91 @@ __global__ void prolong_add_f64_to_f32_kernel(int n, double omega_c,
 }
 
 // ============================================================================
-// Fast O(N) GPU Coarse-Diagonal Refresh & 1-Block Coarsest Cholesky
+// Fast O(N) GPU Coarse-Diagonal Refresh, Atomic-Free GPU Galerkin Refresh & 1-Block Coarsest Cholesky
 // ============================================================================
+
+__global__ void refresh_lvl0_from_upper_kernel(int n,
+                                               const int32_t* __restrict__ row_ptr,
+                                               const int32_t* __restrict__ col_idx,
+                                               const int32_t* __restrict__ full_from_upper,
+                                               const double* __restrict__ upper_val,
+                                               double* __restrict__ val,
+                                               double* __restrict__ diag,
+                                               double* __restrict__ jac_inv_d,
+                                               double* __restrict__ l1_inv_d,
+                                               float* __restrict__ val_norm_f32) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    double d = 0.0;
+    double off_abs = 0.0;
+    for (int k = start; k < end; ++k) {
+        double v = __ldg(&upper_val[full_from_upper[k]]);
+        val[k] = v;
+        if (col_idx[k] == i) {
+            d = v;
+        } else {
+            off_abs += fabs(v);
+        }
+    }
+    diag[i] = d;
+    double jac_inv = (d > 1e-300) ? (1.0 / d) : 0.0;
+    double d_l1 = d + off_abs;
+    double l1_inv = (d_l1 > 1e-300) ? (1.0 / d_l1) : 0.0;
+    jac_inv_d[i] = jac_inv;
+    l1_inv_d[i] = l1_inv;
+    if (val_norm_f32) {
+        for (int k = start; k < end; ++k) {
+            val_norm_f32[k] = static_cast<float>(val[k] * jac_inv);
+        }
+    }
+}
+
+__global__ void refresh_coarse_galerkin_kernel(int n_c,
+                                               const int32_t* __restrict__ c_row_ptr,
+                                               const int32_t* __restrict__ c_col_idx,
+                                               const int32_t* __restrict__ src_ptr,
+                                               const int32_t* __restrict__ src_idx,
+                                               const double* __restrict__ fine_val,
+                                               double* __restrict__ c_val,
+                                               double* __restrict__ c_diag,
+                                               double* __restrict__ c_jac_inv_d,
+                                               double* __restrict__ c_l1_inv_d,
+                                               float* __restrict__ c_val_norm_f32,
+                                               int32_t* __restrict__ bad_diag_flag) {
+    int I = blockIdx.x * blockDim.x + threadIdx.x;
+    if (I >= n_c) return;
+    int start = c_row_ptr[I], end = c_row_ptr[I + 1];
+    double d = 0.0;
+    double off_abs = 0.0;
+    for (int k = start; k < end; ++k) {
+        int ps = src_ptr[k], pe = src_ptr[k + 1];
+        double sum = 0.0;
+        for (int p = ps; p < pe; ++p) {
+            sum += __ldg(&fine_val[src_idx[p]]);
+        }
+        c_val[k] = sum;
+        if (c_col_idx[k] == I) {
+            d = sum;
+        } else {
+            off_abs += fabs(sum);
+        }
+    }
+    if (!(d > 0.0) || !isfinite(d)) {
+        *bad_diag_flag = 1;
+    }
+    c_diag[I] = d;
+    double jac_inv = (d > 1e-300) ? (1.0 / d) : 0.0;
+    double d_l1 = d + off_abs;
+    double l1_inv = (d_l1 > 1e-300) ? (1.0 / d_l1) : 0.0;
+    c_jac_inv_d[I] = jac_inv;
+    c_l1_inv_d[I] = l1_inv;
+    if (c_val_norm_f32) {
+        for (int k = start; k < end; ++k) {
+            c_val_norm_f32[k] = static_cast<float>(c_val[k] * jac_inv);
+        }
+    }
+}
 
 __global__ void refresh_diag_lvl0_kernel(int n,
                                          const double* __restrict__ new_diag,
@@ -1223,6 +1354,9 @@ struct DevLevel {
     int32_t* d_agg = nullptr;
     int32_t* d_agg_ptr = nullptr;
     int32_t* d_agg_members = nullptr;
+    int32_t* d_src_ptr = nullptr;
+    int32_t* d_src_idx = nullptr;
+    int32_t src_idx_len = 0;
 
     float* d_val_norm_f32 = nullptr;
     float* d_x_f32 = nullptr;
@@ -1292,6 +1426,14 @@ struct FuGpuAgmgHandle {
     bool uploaded = false;
     std::vector<double> last_upper_values;
     std::vector<double> diag_scratch;
+    std::vector<uint8_t> upper_in_full;
+
+    // Adaptive frozen-P Galerkin refresh state
+    int32_t steps_since_rebuild = 0;
+    int32_t base_iters = 0;
+    int32_t last_iters = 0;
+    bool has_base_iters = false;
+    int32_t galerkin_refreshes = 0;
 
     // Device state
     std::vector<DevLevel> levels;
@@ -1318,9 +1460,14 @@ struct FuGpuAgmgHandle {
     double* d_rr = nullptr;
     double* d_gamma_prev = nullptr;
     double* d_new_diag = nullptr;
+    double* d_upper_val = nullptr;
+    int32_t* d_full_from_upper = nullptr;
+    int32_t* d_bad_diag = nullptr;
     double* h_scalars_pinned = nullptr;
     double* h_diag_pinned = nullptr;
     double* h_io_pinned = nullptr;
+    double* h_upper_pinned = nullptr;
+    int32_t* h_bad_diag_pinned = nullptr;
 
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_start = nullptr;
@@ -1363,6 +1510,8 @@ struct FuGpuAgmgHandle {
             if (dl.d_agg) cudaFree(dl.d_agg);
             if (dl.d_agg_ptr) cudaFree(dl.d_agg_ptr);
             if (dl.d_agg_members) cudaFree(dl.d_agg_members);
+            if (dl.d_src_ptr) cudaFree(dl.d_src_ptr);
+            if (dl.d_src_idx) cudaFree(dl.d_src_idx);
             if (dl.d_val_norm_f32) cudaFree(dl.d_val_norm_f32);
             if (dl.d_x_f32) cudaFree(dl.d_x_f32);
             if (dl.d_tmp_f32) cudaFree(dl.d_tmp_f32);
@@ -1398,14 +1547,23 @@ struct FuGpuAgmgHandle {
         if (d_rr) { cudaFree(d_rr); d_rr = nullptr; }
         if (d_gamma_prev) { cudaFree(d_gamma_prev); d_gamma_prev = nullptr; }
         if (d_new_diag) { cudaFree(d_new_diag); d_new_diag = nullptr; }
+        if (d_upper_val) { cudaFree(d_upper_val); d_upper_val = nullptr; }
+        if (d_full_from_upper) { cudaFree(d_full_from_upper); d_full_from_upper = nullptr; }
+        if (d_bad_diag) { cudaFree(d_bad_diag); d_bad_diag = nullptr; }
         if (h_scalars_pinned) { cudaFreeHost(h_scalars_pinned); h_scalars_pinned = nullptr; }
         if (h_diag_pinned) { cudaFreeHost(h_diag_pinned); h_diag_pinned = nullptr; }
         if (h_io_pinned) { cudaFreeHost(h_io_pinned); h_io_pinned = nullptr; }
+        if (h_upper_pinned) { cudaFreeHost(h_upper_pinned); h_upper_pinned = nullptr; }
+        if (h_bad_diag_pinned) { cudaFreeHost(h_bad_diag_pinned); h_bad_diag_pinned = nullptr; }
         if (ev_start) { cudaEventDestroy(ev_start); ev_start = nullptr; }
         if (ev_stop) { cudaEventDestroy(ev_stop); ev_stop = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         uploaded = false;
         sticky_k_cycle = false;
+        steps_since_rebuild = 0;
+        has_base_iters = false;
+        base_iters = 0;
+        last_iters = 0;
         vram_used_bytes = 0;
     }
 
@@ -1425,6 +1583,11 @@ struct FuGpuAgmgHandle {
                 uint64_t nm = static_cast<uint64_t>(host_levels[l].agg_members.size());
                 bytes += n * 4 + (nc + 1) * 4 + nm * 4;
             }
+            if (l > 0) {
+                uint64_t sp = static_cast<uint64_t>(host_levels[l].coarse_src_ptr.size());
+                uint64_t si = static_cast<uint64_t>(host_levels[l].coarse_src_idx.size());
+                bytes += sp * 4 + si * 4;
+            }
             // d_x, d_tmp, d_b, d_r, d_delta_d
             bytes += n * 8 * 5;
             if (cfg.cycle_mode != FU_GPU_AGMG_CYCLE_V_PCG && (l == 1 || l == 2) && (l < nl - 1)) {
@@ -1439,12 +1602,15 @@ struct FuGpuAgmgHandle {
             bytes += nc * nc * 8 * 2 + nc * 8;
         }
         uint64_t n0 = static_cast<uint64_t>(host_levels[0].A.n);
-        // d_x, d_b, d_r, d_w, d_new_diag, 2*d_D_hist, 2*d_Q_hist + scalars
-        bytes += n0 * 8 * 9 + 64;
+        uint64_t nnz0 = static_cast<uint64_t>(host_levels[0].A.nnz);
+        uint64_t u_nnz = static_cast<uint64_t>(upper_nnz);
+        // d_x, d_b, d_r, d_w, d_new_diag, 2*d_D_hist, 2*d_Q_hist + d_upper_val + d_full_from_upper + scalars
+        bytes += n0 * 8 * 9 + u_nnz * 8 + nnz0 * 4 + 68;
         return bytes;
     }
 
-    int32_t upload_hierarchy(const std::vector<HostLevel>& host_levels) {
+    int32_t upload_hierarchy(const std::vector<HostLevel>& host_levels,
+                             const std::vector<int32_t>& full_from_upper) {
         free_gpu();
         CUDA_TRY(&last_error, cudaSetDevice(cfg.device_id));
 
@@ -1539,6 +1705,19 @@ struct FuGpuAgmgHandle {
                     CUDA_TRY(&last_error, cudaMemcpy(dl.d_agg_members, hl.agg_members.data(), hl.agg_members.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
                 }
             }
+            if (l > 0) {
+                dl.src_idx_len = static_cast<int32_t>(hl.coarse_src_idx.size());
+                size_t sp_count = std::max<size_t>(hl.coarse_src_ptr.size(), 1);
+                size_t si_count = std::max<size_t>(hl.coarse_src_idx.size(), 1);
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_src_ptr, sp_count * sizeof(int32_t)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_src_idx, si_count * sizeof(int32_t)));
+                if (!hl.coarse_src_ptr.empty()) {
+                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_src_ptr, hl.coarse_src_ptr.data(), hl.coarse_src_ptr.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                }
+                if (!hl.coarse_src_idx.empty()) {
+                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_src_idx, hl.coarse_src_idx.data(), hl.coarse_src_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                }
+            }
 
             CUDA_TRY(&last_error, cudaMalloc(&dl.d_x, dl.n * sizeof(double)));
             CUDA_TRY(&last_error, cudaMalloc(&dl.d_tmp, dl.n * sizeof(double)));
@@ -1610,11 +1789,17 @@ struct FuGpuAgmgHandle {
         fill_sb_desc(k_sb_desc, 0x6u, make_cheb4k3());
 
         int n0 = levels[0].n;
+        int nnz0 = levels[0].nnz;
         CUDA_TRY(&last_error, cudaMalloc(&d_x, n0 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMalloc(&d_b, n0 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMalloc(&d_r, n0 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMalloc(&d_w, n0 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMalloc(&d_new_diag, n0 * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_upper_val, static_cast<size_t>(upper_nnz) * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_full_from_upper, static_cast<size_t>(nnz0) * sizeof(int32_t)));
+        CUDA_TRY(&last_error, cudaMemcpy(d_full_from_upper, full_from_upper.data(),
+                                         static_cast<size_t>(nnz0) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_TRY(&last_error, cudaMalloc(&d_bad_diag, sizeof(int32_t)));
         for (int j = 0; j < 2; ++j) {
             CUDA_TRY(&last_error, cudaMalloc(&d_D_hist[j], n0 * sizeof(double)));
             CUDA_TRY(&last_error, cudaMalloc(&d_Q_hist[j], n0 * sizeof(double)));
@@ -1626,6 +1811,8 @@ struct FuGpuAgmgHandle {
         CUDA_TRY(&last_error, cudaMallocHost(&h_scalars_pinned, 4 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMallocHost(&h_diag_pinned, n0 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMallocHost(&h_io_pinned, n0 * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMallocHost(&h_upper_pinned, static_cast<size_t>(upper_nnz) * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMallocHost(&h_bad_diag_pinned, sizeof(int32_t)));
         CUDA_TRY(&last_error, cudaEventCreate(&ev_start));
         CUDA_TRY(&last_error, cudaEventCreate(&ev_stop));
 
@@ -1676,6 +1863,42 @@ struct FuGpuAgmgHandle {
         float ms = 0.0f;
         CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
         gpu_refresh_ms = static_cast<double>(ms);
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t refresh_galerkin(const double* upper_values_host,
+                             double& gpu_refresh_ms,
+                             bool& bad_diag_out) {
+        int n0 = levels[0].n;
+        int blk = 256;
+        std::memcpy(h_upper_pinned, upper_values_host, static_cast<size_t>(upper_nnz) * sizeof(double));
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        CUDA_TRY(&last_error, cudaMemcpyAsync(d_upper_val, h_upper_pinned,
+                                              static_cast<size_t>(upper_nnz) * sizeof(double),
+                                              cudaMemcpyHostToDevice, stream));
+        CUDA_TRY(&last_error, cudaMemsetAsync(d_bad_diag, 0, sizeof(int32_t), stream));
+        refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
+            n0, levels[0].d_row_ptr, levels[0].d_col_idx, d_full_from_upper, d_upper_val,
+            levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
+            levels[0].d_val_norm_f32);
+        for (int l = 0; l + 1 < num_levels; ++l) {
+            const DevLevel& fine = levels[l];
+            DevLevel& coarse = levels[l + 1];
+            int nc = coarse.n;
+            refresh_coarse_galerkin_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
+                nc, coarse.d_row_ptr, coarse.d_col_idx, coarse.d_src_ptr, coarse.d_src_idx,
+                fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
+                coarse.d_val_norm_f32, d_bad_diag);
+        }
+        factor_coarsest();
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, stream));
+        CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
+        CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        gpu_refresh_ms = static_cast<double>(ms);
+        bad_diag_out = (*h_bad_diag_pinned != 0);
         return FU_GPU_AGMG_OK;
     }
 
@@ -2023,6 +2246,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmg
     if (h->cfg.adaptive_switch_iters <= 0) h->cfg.adaptive_switch_iters = 16;
     if (h->cfg.coarsest_max <= 0) h->cfg.coarsest_max = 64;
     if (h->cfg.fuse_threshold <= 0) h->cfg.fuse_threshold = 512;
+    if (h->cfg.freeze_steps < 0) h->cfg.freeze_steps = 20;
     if (!std::isfinite(h->cfg.beta) || h->cfg.beta <= 0.0 || h->cfg.beta >= 1.0) h->cfg.beta = 0.25;
     if (!std::isfinite(h->cfg.mu_max) || h->cfg.mu_max <= 1.0) h->cfg.mu_max = 4.0;
     *out = h;
@@ -2070,7 +2294,9 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_analyze(FuGpuAgmgHandle* h,
     h->upper_row_ptr.assign(row_ptr, row_ptr + n + 1);
     h->upper_col_idx.assign(col_idx, col_idx + nnz);
     h->last_upper_values.clear();
+    h->upper_in_full.clear();
     h->diag_scratch.resize(n);
+    h->galerkin_refreshes = 0;
     h->analyzed = true;
     h->uploaded = false;
     return FU_GPU_AGMG_OK;
@@ -2096,10 +2322,37 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
     const int32_t nnz = h->upper_nnz;
     auto t_setup0 = std::chrono::steady_clock::now();
 
-    int32_t refresh_kind = 0; // 0 = full rebuild, 1 = GPU diag refresh, 2 = exact bitwise skip
-    bool can_refresh = h->uploaded && static_cast<int32_t>(h->last_upper_values.size()) == nnz;
+    auto do_full_rebuild = [&](double& out_setup_ms) -> int32_t {
+        auto t0 = std::chrono::steady_clock::now();
+        HostCsr full_a;
+        std::vector<int32_t> full_from_upper;
+        std::vector<uint8_t> upper_in_full;
+        int32_t rc = expand_upper_to_full_csr(n, h->upper_row_ptr, h->upper_col_idx,
+                                              upper_values, full_a, full_from_upper,
+                                              upper_in_full, &h->last_error);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        std::vector<HostLevel> host_levels = build_agmg_hierarchy(
+            std::move(full_a), h->cfg.beta, h->cfg.mu_max, h->cfg.coarsest_max, MAX_LEVELS);
+        rc = h->upload_hierarchy(host_levels, full_from_upper);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        h->upper_in_full = std::move(upper_in_full);
+        h->last_upper_values.assign(upper_values, upper_values + nnz);
+        h->steps_since_rebuild = 0;
+        h->has_base_iters = false;
+        h->base_iters = 0;
+        h->last_iters = 0;
+        auto t1 = std::chrono::steady_clock::now();
+        out_setup_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return FU_GPU_AGMG_OK;
+    };
+
+    int32_t refresh_kind = 0; // 0 = full rebuild, 1 = GPU diag refresh, 2 = bitwise skip, 3 = GPU Galerkin refresh
+    bool has_cached = h->uploaded && static_cast<int32_t>(h->last_upper_values.size()) == nnz &&
+                      static_cast<int32_t>(h->upper_in_full.size()) == nnz;
     bool all_diag_eq = true;
-    if (can_refresh) {
+    bool all_off_eq = true;
+    bool newly_nonzero = false;
+    if (has_cached) {
         for (int32_t i = 0; i < n; ++i) {
             int32_t s = h->upper_row_ptr[i];
             int32_t e = h->upper_row_ptr[i + 1];
@@ -2114,21 +2367,35 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
                 all_diag_eq = false;
             }
             for (int32_t k = s + 1; k < e; ++k) {
-                if (f64_bits(upper_values[k]) != f64_bits(h->last_upper_values[k])) {
-                    can_refresh = false;
-                    break;
+                double v = upper_values[k];
+                if (!std::isfinite(v)) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf), "non-finite off-diagonal entry at row %d", i);
+                    set_error(&h->last_error, buf);
+                    return FU_GPU_AGMG_ERR_INVALID_ARG;
+                }
+                if (f64_bits(v) != f64_bits(h->last_upper_values[k])) {
+                    all_off_eq = false;
+                }
+                if (!h->upper_in_full[k] && v != 0.0) {
+                    newly_nonzero = true;
                 }
             }
-            if (!can_refresh) break;
         }
     }
 
     double setup_ms = 0.0;
-    if (can_refresh && all_diag_eq) {
+    bool iter_degraded = h->has_base_iters && (h->last_iters > std::max(25, 2 * h->base_iters));
+    bool can_galerkin = has_cached && !newly_nonzero &&
+                        (h->cfg.freeze_steps > 0) &&
+                        (h->steps_since_rebuild < h->cfg.freeze_steps) &&
+                        !iter_degraded;
+
+    if (has_cached && all_off_eq && all_diag_eq) {
         refresh_kind = 2;
         auto t_setup1 = std::chrono::steady_clock::now();
         setup_ms = std::chrono::duration<double, std::milli>(t_setup1 - t_setup0).count();
-    } else if (can_refresh) {
+    } else if (has_cached && all_off_eq) {
         refresh_kind = 1;
         for (int32_t i = 0; i < n; ++i) {
             int32_t s = h->upper_row_ptr[i];
@@ -2137,19 +2404,24 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
         }
         int32_t rc = h->refresh_diagonals(h->diag_scratch.data(), setup_ms);
         if (rc != FU_GPU_AGMG_OK) return rc;
+    } else if (can_galerkin) {
+        bool bad_diag = false;
+        int32_t rc = h->refresh_galerkin(upper_values, setup_ms, bad_diag);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        if (!bad_diag) {
+            refresh_kind = 3;
+            h->last_upper_values.assign(upper_values, upper_values + nnz);
+            h->steps_since_rebuild++;
+            h->galerkin_refreshes++;
+        } else {
+            refresh_kind = 0;
+            rc = do_full_rebuild(setup_ms);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        }
     } else {
         refresh_kind = 0;
-        HostCsr full_a;
-        int32_t rc = expand_upper_to_full_csr(n, h->upper_row_ptr, h->upper_col_idx,
-                                              upper_values, full_a, &h->last_error);
+        int32_t rc = do_full_rebuild(setup_ms);
         if (rc != FU_GPU_AGMG_OK) return rc;
-        std::vector<HostLevel> host_levels = build_agmg_hierarchy(
-            std::move(full_a), h->cfg.beta, h->cfg.mu_max, h->cfg.coarsest_max, MAX_LEVELS);
-        rc = h->upload_hierarchy(host_levels);
-        if (rc != FU_GPU_AGMG_OK) return rc;
-        h->last_upper_values.assign(upper_values, upper_values + nnz);
-        auto t_setup1 = std::chrono::steady_clock::now();
-        setup_ms = std::chrono::duration<double, std::milli>(t_setup1 - t_setup0).count();
     }
 
     // Solve phase (pinned H2D/D2H for full PCIe DMA throughput)
@@ -2178,6 +2450,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
             info->num_levels = h->num_levels;
             info->used_diag_refresh = refresh_kind;
             info->used_k_cycle = 0;
+            info->galerkin_refreshes = h->galerkin_refreshes;
             info->vram_used_bytes = h->vram_used_bytes;
             info->rel_residual = 0.0;
             info->setup_ms = setup_ms;
@@ -2187,93 +2460,124 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
         return FU_GPU_AGMG_OK;
     }
 
-    CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, n * sizeof(double), h->stream));
-    CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_r, h->d_b, n * sizeof(double),
-                                             cudaMemcpyDeviceToDevice, h->stream));
-    CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_start, h->stream));
-
     double target2 = h->cfg.tol * h->cfg.tol * b_norm2;
     int total_iters = 0;
     bool converged = false;
     bool used_k = false;
-    double rr = b_norm2;
+    double true_rr = b_norm2;
+    double solve_ms = 0.0;
 
-    bool start_with_k = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_KTOP2_FCG1) ||
-                        (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && h->sticky_k_cycle);
+    auto run_krylov_solve = [&]() -> int32_t {
+        total_iters = 0;
+        converged = false;
+        used_k = false;
+        double rr = b_norm2;
 
-    if (start_with_k && !h->use_diag_precond_only) {
-        used_k = true;
-        int it_k = 0;
-        int32_t rc = h->run_fcg1_phase(n, h->cfg.max_iters, target2, it_k, converged, rr);
-        if (rc != FU_GPU_AGMG_OK) return rc;
-        total_iters += it_k;
-    } else {
-        int probe_limit = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !h->use_diag_precond_only)
-                              ? std::min(h->cfg.adaptive_switch_iters, h->cfg.max_iters)
-                              : h->cfg.max_iters;
-        int it_v = 0;
-        int32_t rc = h->run_pcg_phase(n, probe_limit, target2, it_v, converged, rr);
-        if (rc != FU_GPU_AGMG_OK) return rc;
-        total_iters += it_v;
+        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, n * sizeof(double), h->stream));
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_r, h->d_b, n * sizeof(double),
+                                                 cudaMemcpyDeviceToDevice, h->stream));
+        CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_start, h->stream));
 
-        if (!converged && h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
-            !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
-            // Well-conditioned 2D DW reduces ||r||/||b|| below ~3e-6 within 16 V-cycle iters
-            // (stay on fast V-cycle PCG); stiff 10^10x sliver matrices stall above that and
-            // escalate cleanly to K-top2 (0x6) + cheb4k3 + FCG(1) on the same hierarchy.
-            bool fast_v_progress = std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
-            if (fast_v_progress) {
-                int it_v2 = 0;
-                rc = h->run_pcg_phase(n, h->cfg.max_iters - total_iters, target2, it_v2, converged, rr);
-                if (rc != FU_GPU_AGMG_OK) return rc;
-                total_iters += it_v2;
+        bool start_with_k = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_KTOP2_FCG1) ||
+                            (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && h->sticky_k_cycle);
+
+        if (start_with_k && !h->use_diag_precond_only) {
+            used_k = true;
+            int it_k = 0;
+            int32_t rc = h->run_fcg1_phase(n, h->cfg.max_iters, target2, it_k, converged, rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            total_iters += it_k;
+        } else {
+            int probe_limit = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !h->use_diag_precond_only)
+                                  ? std::min(h->cfg.adaptive_switch_iters, h->cfg.max_iters)
+                                  : h->cfg.max_iters;
+            int it_v = 0;
+            int32_t rc = h->run_pcg_phase(n, probe_limit, target2, it_v, converged, rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            total_iters += it_v;
+
+            if (!converged && h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
+                !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
+                bool fast_v_progress = std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
+                if (fast_v_progress) {
+                    int it_v2 = 0;
+                    rc = h->run_pcg_phase(n, h->cfg.max_iters - total_iters, target2, it_v2, converged, rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_v2;
+                }
+                if (!converged && total_iters < h->cfg.max_iters) {
+                    used_k = true;
+                    h->sticky_k_cycle = true;
+                    double cur_true_rr = b_norm2;
+                    rc = h->compute_true_residual_norm2(n, cur_true_rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    if (!std::isfinite(cur_true_rr) || cur_true_rr > b_norm2) {
+                        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, n * sizeof(double), h->stream));
+                        CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_r, h->d_b, n * sizeof(double),
+                                                                 cudaMemcpyDeviceToDevice, h->stream));
+                    }
+                    int it_k = 0;
+                    rc = h->run_fcg1_phase(n, h->cfg.max_iters - total_iters, target2, it_k, converged, rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_k;
+                }
             }
-            if (!converged && total_iters < h->cfg.max_iters) {
-                used_k = true;
-                h->sticky_k_cycle = true;
-                double true_rr = b_norm2;
+        }
+
+        // Verify true residual on GPU; if recursive residual drifted slightly above tol, polish!
+        true_rr = rr;
+        {
+            int32_t rc = h->compute_true_residual_norm2(n, true_rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            if (converged && true_rr > target2 && total_iters < h->cfg.max_iters) {
+                int polish_max = std::min(4, h->cfg.max_iters - total_iters);
+                int it_p = 0;
+                bool p_conv = false;
+                if (used_k && !h->use_diag_precond_only) {
+                    rc = h->run_fcg1_phase(n, polish_max, target2, it_p, p_conv, true_rr);
+                } else {
+                    rc = h->run_pcg_phase(n, polish_max, target2, it_p, p_conv, true_rr);
+                }
+                if (rc != FU_GPU_AGMG_OK) return rc;
+                total_iters += it_p;
                 rc = h->compute_true_residual_norm2(n, true_rr);
                 if (rc != FU_GPU_AGMG_OK) return rc;
-                if (!std::isfinite(true_rr) || true_rr > b_norm2) {
-                    CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, n * sizeof(double), h->stream));
-                    CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_r, h->d_b, n * sizeof(double),
-                                                             cudaMemcpyDeviceToDevice, h->stream));
-                }
-                int it_k = 0;
-                rc = h->run_fcg1_phase(n, h->cfg.max_iters - total_iters, target2, it_k, converged, rr);
-                if (rc != FU_GPU_AGMG_OK) return rc;
-                total_iters += it_k;
             }
+            converged = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
         }
-    }
 
-    // Verify true residual on GPU; if recursive residual drifted slightly above tol, polish!
-    double true_rr = rr;
-    {
-        int32_t rc = h->compute_true_residual_norm2(n, true_rr);
+        CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_stop, h->stream));
+        CUDA_TRY(&h->last_error, cudaEventSynchronize(h->ev_stop));
+        float gpu_solve_ms_f = 0.0f;
+        CUDA_TRY(&h->last_error, cudaEventElapsedTime(&gpu_solve_ms_f, h->ev_start, h->ev_stop));
+        solve_ms = static_cast<double>(gpu_solve_ms_f);
+        return FU_GPU_AGMG_OK;
+    };
+
+    int32_t solve_rc = run_krylov_solve();
+    if (solve_rc != FU_GPU_AGMG_OK) return solve_rc;
+
+    // Adaptive fallback: if frozen-P Galerkin refresh failed to converge (e.g., sudden wetting-front
+    // conductance shock), immediately rebuild the aggregation hierarchy and re-solve once.
+    if (refresh_kind == 3 && !converged) {
+        double rebuild_ms = 0.0;
+        int32_t rc = do_full_rebuild(rebuild_ms);
         if (rc != FU_GPU_AGMG_OK) return rc;
-        if (converged && true_rr > target2 && total_iters < h->cfg.max_iters) {
-            int polish_max = std::min(4, h->cfg.max_iters - total_iters);
-            int it_p = 0;
-            bool p_conv = false;
-            if (used_k && !h->use_diag_precond_only) {
-                rc = h->run_fcg1_phase(n, polish_max, target2, it_p, p_conv, true_rr);
-            } else {
-                rc = h->run_pcg_phase(n, polish_max, target2, it_p, p_conv, true_rr);
-            }
-            if (rc != FU_GPU_AGMG_OK) return rc;
-            total_iters += it_p;
-            rc = h->compute_true_residual_norm2(n, true_rr);
-            if (rc != FU_GPU_AGMG_OK) return rc;
-        }
-        converged = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+        setup_ms += rebuild_ms;
+        refresh_kind = 0;
+        // Re-upload RHS into freshly allocated d_b after full rebuild.
+        std::memcpy(h->h_io_pinned, rhs, static_cast<size_t>(n) * sizeof(double));
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_b, h->h_io_pinned, n * sizeof(double),
+                                                 cudaMemcpyHostToDevice, h->stream));
+        solve_rc = run_krylov_solve();
+        if (solve_rc != FU_GPU_AGMG_OK) return solve_rc;
     }
 
-    CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_stop, h->stream));
-    CUDA_TRY(&h->last_error, cudaEventSynchronize(h->ev_stop));
-    float gpu_solve_ms_f = 0.0f;
-    CUDA_TRY(&h->last_error, cudaEventElapsedTime(&gpu_solve_ms_f, h->ev_start, h->ev_stop));
-    double solve_ms = static_cast<double>(gpu_solve_ms_f);
+    h->last_iters = total_iters;
+    if (!h->has_base_iters) {
+        h->base_iters = total_iters;
+        h->has_base_iters = true;
+    }
 
     CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_io_pinned, h->d_x, n * sizeof(double),
                                              cudaMemcpyDeviceToHost, h->stream));
@@ -2288,6 +2592,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
         info->num_levels = h->num_levels;
         info->used_diag_refresh = refresh_kind;
         info->used_k_cycle = used_k ? 1 : 0;
+        info->galerkin_refreshes = h->galerkin_refreshes;
         info->vram_used_bytes = h->vram_used_bytes;
         info->rel_residual = rel_res;
         info->setup_ms = setup_ms;

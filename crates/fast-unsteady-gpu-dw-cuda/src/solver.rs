@@ -11,6 +11,7 @@
 //! | `FAST_UNSTEADY_GPU_AMG_DEVICE` | `0` | CUDA device ordinal. |
 //! | `FAST_UNSTEADY_GPU_AMG_CYCLE` | `adaptive` | `adaptive` (`V-PCG` -> `K-top2 FCG(1)`), `v`, or `ktop2`. |
 //! | `FAST_UNSTEADY_GPU_AMG_FP64` | `0` | `1` forces pure-FP64 smoothers instead of `MP-SafeF32-All`. |
+//! | `FAST_UNSTEADY_GPU_AMG_FREEZE_STEPS` | `20` | Timesteps to reuse frozen aggregation $\mathbf{P}$ via in-VRAM GPU Galerkin refresh (`0` = disable). |
 //! | `FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB` | *(auto)* | Optional VRAM cap in MiB (intersected with `MemoryBudget`). |
 //! | `FAST_UNSTEADY_GPU_AMG_LIB` | *(auto)* | Explicit path to `libfast_unsteady_gpu_agmg.{so,dll}`. |
 
@@ -40,6 +41,9 @@ pub struct GpuAmgOptions {
     pub cycle_mode: i32,
     /// When true, uses pure FP64 smoothers instead of `MP-SafeF32-All`.
     pub use_fp64_smoothers: bool,
+    /// Number of off-diagonal timesteps to reuse frozen aggregation $\mathbf{P}$ via atomic-free
+    /// in-VRAM GPU Galerkin value refresh (`0` disables cross-step $\mathbf{P}$ reuse).
+    pub freeze_steps: usize,
     /// Optional explicit VRAM cap in MiB (intersected with `MemoryBudget`).
     pub max_vram_mb: Option<usize>,
 }
@@ -53,6 +57,7 @@ impl Default for GpuAmgOptions {
             device_id: 0,
             cycle_mode: CYCLE_ADAPTIVE,
             use_fp64_smoothers: false,
+            freeze_steps: 20,
             max_vram_mb: None,
         }
     }
@@ -95,6 +100,10 @@ impl GpuAmgOptions {
                 let s = v.trim();
                 !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
             });
+        let freeze_steps = std::env::var("FAST_UNSTEADY_GPU_AMG_FREEZE_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(d.freeze_steps);
         let max_vram_mb = std::env::var("FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -106,6 +115,7 @@ impl GpuAmgOptions {
             device_id,
             cycle_mode,
             use_fp64_smoothers,
+            freeze_steps,
             max_vram_mb,
         }
     }
@@ -130,6 +140,7 @@ pub struct GpuAmgStats {
     pub vram_bytes: u64,
     pub solves: u64,
     pub diag_refreshes: u64,
+    pub galerkin_refreshes: u64,
     pub cpu_fallbacks: u64,
     pub total_iters: u64,
     pub gpu_solve_s: f64,
@@ -138,6 +149,7 @@ pub struct GpuAmgStats {
 static DEVICE_META: Mutex<Option<(String, u64)>> = Mutex::new(None);
 static STAT_SOLVES: AtomicU64 = AtomicU64::new(0);
 static STAT_DIAG_REFRESHES: AtomicU64 = AtomicU64::new(0);
+static STAT_GALERKIN_REFRESHES: AtomicU64 = AtomicU64::new(0);
 static STAT_CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static STAT_TOTAL_ITERS: AtomicU64 = AtomicU64::new(0);
 static STAT_GPU_SOLVE_NS: AtomicU64 = AtomicU64::new(0);
@@ -151,6 +163,8 @@ fn record_gpu_solve(info: &CudaSolveInfo) {
     STAT_SOLVES.fetch_add(1, Ordering::Relaxed);
     if info.used_diag_refresh == 1 {
         STAT_DIAG_REFRESHES.fetch_add(1, Ordering::Relaxed);
+    } else if info.used_diag_refresh == 3 {
+        STAT_GALERKIN_REFRESHES.fetch_add(1, Ordering::Relaxed);
     }
     if info.iters > 0 {
         STAT_TOTAL_ITERS.fetch_add(info.iters as u64, Ordering::Relaxed);
@@ -179,6 +193,7 @@ pub fn stats() -> GpuAmgStats {
         vram_bytes,
         solves: STAT_SOLVES.load(Ordering::Relaxed),
         diag_refreshes: STAT_DIAG_REFRESHES.load(Ordering::Relaxed),
+        galerkin_refreshes: STAT_GALERKIN_REFRESHES.load(Ordering::Relaxed),
         cpu_fallbacks: STAT_CPU_FALLBACKS.load(Ordering::Relaxed),
         total_iters: STAT_TOTAL_ITERS.load(Ordering::Relaxed),
         gpu_solve_s: STAT_GPU_SOLVE_NS.load(Ordering::Relaxed) as f64 * 1e-9,
@@ -270,6 +285,7 @@ impl GpuAmgSpdSolver {
             0 => spd_reuse::count("gpu_amg.full_rebuild"),
             1 => spd_reuse::count("gpu_amg.diag_refresh"),
             2 => spd_reuse::count("gpu_amg.skip_equal"),
+            3 => spd_reuse::count("gpu_amg.galerkin_refresh"),
             _ => {}
         }
         if info.used_k_cycle != 0 {
@@ -376,6 +392,7 @@ impl LinearSolver for GpuAmgSpdSolver {
                     } else {
                         PREC_MP_SAFE_F32_ALL
                     },
+                    freeze_steps: self.opts.freeze_steps.min(i32::MAX as usize) as i32,
                     ..CudaSolveConfig::default()
                 };
                 lib.create(&cfg)

@@ -38,6 +38,11 @@ pub fn force_parallel(on: bool) {
     FORCE_PARALLEL.store(on, Ordering::Relaxed);
 }
 
+#[inline]
+pub(crate) fn is_forced_parallel() -> bool {
+    FORCE_PARALLEL.load(Ordering::Relaxed)
+}
+
 /// The pool to use for `len` items of this cost, or `None` to run serially.
 #[inline]
 pub(crate) fn pool_for(
