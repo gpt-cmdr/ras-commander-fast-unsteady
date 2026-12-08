@@ -482,6 +482,89 @@ int main(int argc, char** argv) {
         fu_gpu_agmg_destroy(h);
     }
 
+    // Test 3b: Multi-warp coarsest Cholesky & racecheck regression (nc >= 34 and nc > 256)
+    std::printf("\n--- Multi-Warp Coarsest Cholesky & Racecheck Regression (nc>=34, nc>256) ---\n");
+    {
+        // Pass 0 & 1: 33x33 = 1089 cells with coarsest_max=128 (hits nc ~ 60-128, guaranteed >= 34
+        // so Warp 1 executes coarsest_cholesky_factor_kernel across both MP-SafeF32 and FP64).
+        // Pass 2: 20x20 = 400 cells with coarsest_max=512 (num_levels == 1, guaranteed nc = 400 > 256
+        // exercising sb_coarsest_solve's global-memory y[j] fallback path directly).
+        UpperSystem dw_small = gen_std_dw_upper(33, 33, 777);
+        UpperSystem dw_400 = gen_std_dw_upper(20, 20, 778);
+        for (int pass = 0; pass < 3; ++pass) {
+            const UpperSystem& sys_cur = (pass == 2) ? dw_400 : dw_small;
+            FuGpuAgmgConfig cfg = default_cfg(1e-9, 100);
+            cfg.cycle_mode = (pass == 0) ? FU_GPU_AGMG_CYCLE_ADAPTIVE : FU_GPU_AGMG_CYCLE_KTOP2_FCG1;
+            cfg.precision_mode = (pass == 1) ? FU_GPU_AGMG_PREC_FP64 : FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
+            cfg.coarsest_max = (pass == 2) ? 512 : 128;
+            cfg.freeze_steps = 0; // force fresh hierarchy & VRAM reallocation across steps
+            FuGpuAgmgHandle* h = nullptr;
+            rc = fu_gpu_agmg_create(&cfg, &h);
+            if (rc != FU_GPU_AGMG_OK) {
+                std::fprintf(stderr, "  [FAIL] multi-warp pass=%d create rc=%d err=%s\n",
+                             pass, rc, fu_gpu_agmg_last_error(nullptr));
+                failures++;
+                continue;
+            }
+            rc = fu_gpu_agmg_analyze(h, sys_cur.n, sys_cur.row_ptr.data(), sys_cur.col_idx.data());
+            if (rc != FU_GPU_AGMG_OK) {
+                std::fprintf(stderr, "  [FAIL] multi-warp pass=%d analyze rc=%d err=%s\n",
+                             pass, rc, fu_gpu_agmg_last_error(h));
+                fu_gpu_agmg_destroy(h);
+                failures++;
+                continue;
+            }
+            std::vector<double> sol(sys_cur.n, 0.0);
+            bool ok = true;
+            double worst_e = 0.0;
+            int max_it = 0;
+            int last_lvls = 0;
+            for (int step = 0; step < 5 && ok; ++step) {
+                std::vector<double> vals = (step == 0) ? sys_cur.val : perturb_off_diags_upper(sys_cur, step);
+                std::vector<double> rhs = upper_spmv(sys_cur, vals, sys_cur.x_true);
+                FuGpuAgmgSolveInfo info{};
+                rc = fu_gpu_agmg_factor_solve(h, vals.data(), rhs.data(), sol.data(), &info);
+                if (rc != FU_GPU_AGMG_OK || !info.converged) {
+                    std::fprintf(stderr, "  [FAIL] multi-warp pass=%d step=%d rc=%d err=%s\n",
+                                 pass, step, rc, fu_gpu_agmg_last_error(h));
+                    ok = false;
+                    break;
+                }
+                if (pass == 2 && info.num_levels != 1) {
+                    std::fprintf(stderr, "  [FAIL] multi-warp pass=2 expected num_levels=1 (nc=400>256), got %d\n",
+                                 info.num_levels);
+                    ok = false;
+                    break;
+                }
+                int iter_cap = (pass == 2) ? 2 : 35;
+                if (info.iters > iter_cap) {
+                    std::fprintf(stderr, "  [FAIL] multi-warp pass=%d step=%d iters=%d > cap=%d\n",
+                                 pass, step, info.iters, iter_cap);
+                    ok = false;
+                    break;
+                }
+                double me = 0.0, le = 0.0;
+                compute_errors(sol, sys_cur.x_true, me, le);
+                if (!std::isfinite(me) || me > 1e-4) {
+                    std::fprintf(stderr, "  [FAIL] multi-warp pass=%d step=%d max_err=%.3e\n", pass, step, me);
+                    ok = false;
+                    break;
+                }
+                worst_e = std::max(worst_e, me);
+                max_it = std::max(max_it, info.iters);
+                last_lvls = info.num_levels;
+            }
+            if (ok) {
+                std::printf("  [PASS] multi-warp coarsest pass=%d (prec=%s, N=%d, lvls=%d, coarsest_max=%d): 5/5 rebuilds converged, max_it=%d, worst_err=%.2e\n",
+                            pass, cfg.precision_mode == FU_GPU_AGMG_PREC_FP64 ? "FP64" : "MP-SafeF32",
+                            sys_cur.n, last_lvls, cfg.coarsest_max, max_it, worst_e);
+            } else {
+                failures++;
+            }
+            fu_gpu_agmg_destroy(h);
+        }
+    }
+
     // Test 4: KT-0B dw_500k.bin torture matrix (kappa >= 4.89e10)
     UpperSystem kt0b;
     if (load_kt0b_as_upper(kt0b_path, kt0b)) {

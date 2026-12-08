@@ -502,6 +502,9 @@ __device__ __forceinline__ double block_reduce_sum(double val) {
     __syncthreads();
     int nwarps = (blockDim.x + 31) >> 5;
     val = (threadIdx.x < nwarps) ? smem[lane] : 0.0;
+    // Prevent warps > 0 from re-entering a back-to-back block_reduce_sum and
+    // overwriting smem[wid] before warp 0 has finished reading smem[lane].
+    __syncthreads();
     if (wid == 0) val = warp_reduce_sum(val);
     return val;
 }
@@ -604,8 +607,9 @@ __global__ void fcg1_ortho_kernel(int n, const double* __restrict__ w,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double g = *gamma_prev_ptr;
-    double coeff = (g > 1e-300) ? ((*wq_ptr) / g) : 0.0;
-    d_cur[i] = w[i] - coeff * d_prev[i];
+    double wq = *wq_ptr;
+    double coeff = (isfinite(g) && g > 1e-300 && isfinite(wq)) ? (wq / g) : 0.0;
+    d_cur[i] = (isfinite(coeff) && coeff != 0.0) ? (w[i] - coeff * d_prev[i]) : w[i];
 }
 
 // PCG direction update: p = w + (rz_new / rz_old) * p
@@ -615,8 +619,9 @@ __global__ void pcg_p_update_kernel(int n, const double* __restrict__ w,
                                     double* __restrict__ p) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    double beta = (rz_old > 1e-300) ? ((*rz_new_ptr) / rz_old) : 0.0;
-    p[i] = w[i] + beta * p[i];
+    double rz_new = *rz_new_ptr;
+    double beta = (isfinite(rz_old) && rz_old > 1e-300 && isfinite(rz_new)) ? (rz_new / rz_old) : 0.0;
+    p[i] = (isfinite(beta) && beta != 0.0) ? (w[i] + beta * p[i]) : w[i];
 }
 
 // Fused x += alpha * d; r -= alpha * q; out_rr += r_new^2
@@ -630,12 +635,16 @@ __global__ void fcg_update_xr_norm_kernel(int n,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     double gamma = dots[0];
     double delta = dots[1];
-    double alpha = (gamma > 1e-300) ? (delta / gamma) : 0.0;
+    double alpha = (isfinite(gamma) && gamma > 1e-300 && isfinite(delta)) ? (delta / gamma) : 0.0;
+    bool apply = isfinite(alpha) && alpha != 0.0;
     double r2 = 0.0;
     if (i < n) {
-        x[i] += alpha * d[i];
-        double rn = r[i] - alpha * q[i];
-        r[i] = rn;
+        double rn = r[i];
+        if (apply) {
+            x[i] += alpha * d[i];
+            rn -= alpha * q[i];
+            r[i] = rn;
+        }
         r2 = rn * rn;
     }
     double br2 = block_reduce_sum(r2);
@@ -649,8 +658,8 @@ __global__ void kcycle_step1_res_kernel(int n, const double* __restrict__ dots1,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double rho1 = dots1[0], alpha1 = dots1[1];
-    double s = (rho1 > 1e-300) ? (alpha1 / rho1) : 0.0;
-    t[i] = b[i] - s * v1[i];
+    double s = (isfinite(rho1) && rho1 > 1e-300 && isfinite(alpha1)) ? (alpha1 / rho1) : 0.0;
+    t[i] = (isfinite(s) && s != 0.0) ? (b[i] - s * v1[i]) : b[i];
 }
 
 __global__ void kcycle_combine_kernel(int n, const double* __restrict__ dots1,
@@ -663,12 +672,19 @@ __global__ void kcycle_combine_kernel(int n, const double* __restrict__ dots1,
     double rho1 = dots1[0], alpha1 = dots1[1];
     double gamma = dots2[0], beta = dots2[1], alpha2 = dots2[2];
     double eta2 = 0.0, eta1 = 0.0;
-    if (rho1 > 1e-300) {
-        double rho2_tilde = beta - (gamma * gamma) / rho1;
-        if (rho2_tilde > 1e-24 * beta && beta > 1e-300) eta2 = alpha2 / rho2_tilde;
-        eta1 = (alpha1 - eta2 * gamma) / rho1;
+    if (isfinite(rho1) && rho1 > 1e-300 && isfinite(alpha1)) {
+        double rho2_tilde = (isfinite(beta) && isfinite(gamma)) ? (beta - (gamma / rho1) * gamma) : 0.0;
+        if (isfinite(rho2_tilde) && isfinite(alpha2) && beta > 1e-300 && rho2_tilde > 1e-24 * beta) {
+            double e2 = alpha2 / rho2_tilde;
+            if (isfinite(e2)) eta2 = e2;
+        }
+        double e1 = (eta2 != 0.0) ? ((alpha1 - eta2 * gamma) / rho1) : (alpha1 / rho1);
+        if (isfinite(e1)) eta1 = e1;
     }
-    e_out[i] = eta1 * c1[i] + eta2 * c2[i];
+    double out = 0.0;
+    if (eta1 != 0.0) out += eta1 * c1[i];
+    if (eta2 != 0.0) out += eta2 * c2[i];
+    e_out[i] = out;
 }
 
 // Smoothers
@@ -1022,16 +1038,20 @@ __global__ void coarsest_cholesky_factor_kernel(int n,
                                                 const int32_t* __restrict__ row_ptr,
                                                 const int32_t* __restrict__ col_idx,
                                                 const double* __restrict__ val,
-                                                double* __restrict__ L_row,
-                                                double* __restrict__ L_col,
-                                                double* __restrict__ inv_diag) {
+                                                const double* __restrict__ orig_diag,
+                                                double* L_row,
+                                                double* L_col,
+                                                double* inv_diag) {
+    __shared__ double s_inv_k;
     int total = n * n;
     for (int idx = threadIdx.x; idx < total; idx += blockDim.x) L_row[idx] = 0.0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
             int j = col_idx[k];
-            if (j <= i) L_row[i * n + j] = val[k];
+            if (j <= i) {
+                L_row[i * n + j] = val[k];
+            }
         }
     }
     __syncthreads();
@@ -1039,12 +1059,22 @@ __global__ void coarsest_cholesky_factor_kernel(int n,
     for (int k = 0; k < n; ++k) {
         if (threadIdx.x == 0) {
             double d = L_row[k * n + k];
-            double s = (d > 1e-300) ? sqrt(d) : 1e-15;
+            double orig_d = fabs(orig_diag[k]);
+            if (!isfinite(d) || d <= 0.0) {
+                // Match CPU `DenseCholesky::factorize` proportional pivot shift on ultra-high-contrast
+                // coarse levels, avoiding catastrophic 1e+15 Schur-complement blow-up.
+                d = fmax(1e-15 * orig_d, 1e-30);
+            }
+            double s = sqrt(d);
             L_row[k * n + k] = s;
-            inv_diag[k] = 1.0 / s;
+            double inv_v = 1.0 / s;
+            inv_diag[k] = inv_v;
+            // Broadcast via __shared__ (and omit __restrict__ on cross-thread outputs) so
+            // nvcc/cicc cannot PRE-hoist global loads ahead of __syncthreads().
+            s_inv_k = inv_v;
         }
         __syncthreads();
-        double inv_k = inv_diag[k];
+        double inv_k = s_inv_k;
         for (int i = k + 1 + threadIdx.x; i < n; i += blockDim.x) {
             L_row[i * n + k] *= inv_k;
         }
@@ -1202,16 +1232,24 @@ __device__ void sb_coarsest_solve(const CoarseSubcycleDesc& desc, const double* 
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = b_in[i];
     __syncthreads();
     for (int j = 0; j < n; ++j) {
-        if (threadIdx.x == 0) y[j] *= desc.L_inv_diag[j];
+        if (threadIdx.x == 0) {
+            double v = y[j] * desc.L_inv_diag[j];
+            y[j] = v;
+            s_vec[0] = v;
+        }
         __syncthreads();
-        double yj = y[j];
+        double yj = s_vec[0];
         for (int i = j + 1 + threadIdx.x; i < n; i += blockDim.x) y[i] -= desc.L_col[j * n + i] * yj;
         __syncthreads();
     }
     for (int j = n - 1; j >= 0; --j) {
-        if (threadIdx.x == 0) y[j] *= desc.L_inv_diag[j];
+        if (threadIdx.x == 0) {
+            double v = y[j] * desc.L_inv_diag[j];
+            y[j] = v;
+            s_vec[0] = v;
+        }
         __syncthreads();
-        double xj = y[j];
+        double xj = s_vec[0];
         for (int i = threadIdx.x; i < j; i += blockDim.x) y[i] -= desc.L_row[j * n + i] * xj;
         __syncthreads();
     }
@@ -1303,13 +1341,16 @@ __global__ void coarse_subcycle_single_block_kernel(CoarseSubcycleDesc desc,
                 if (threadIdx.x == 0) {
                     s_rho1[l + 1] = rho1;
                     s_alpha1[l + 1] = alpha1;
-                    s_scalars[0] = (rho1 > 1e-300) ? (alpha1 / rho1) : 0.0;
+                    double s1_raw = (isfinite(rho1) && rho1 > 1e-300 && isfinite(alpha1))
+                                        ? (alpha1 / rho1)
+                                        : 0.0;
+                    s_scalars[0] = isfinite(s1_raw) ? s1_raw : 0.0;
                 }
                 __syncthreads();
                 double s1 = s_scalars[0];
                 double t2 = 0.0;
                 for (int i = threadIdx.x; i < Lc.n; i += blockDim.x) {
-                    double tv = Lc.b[i] - s1 * Lc.v1[i];
+                    double tv = (s1 != 0.0) ? (Lc.b[i] - s1 * Lc.v1[i]) : Lc.b[i];
                     Lc.t[i] = tv;
                     t2 += tv * tv;
                 }
@@ -1317,10 +1358,13 @@ __global__ void coarse_subcycle_single_block_kernel(CoarseSubcycleDesc desc,
                 if (threadIdx.x == 0) s_scalars[1] = tot_t2;
                 __syncthreads();
 
-                if (s_scalars[1] <= 0.0625 * s_bnorm2[l + 1] || s_rho1[l + 1] <= 1e-300) {
-                    for (int i = threadIdx.x; i < L.n; i += blockDim.x) {
-                        int I = L.agg[i];
-                        if (I >= 0) frame_x[sp][i] += s1 * Lc.c1[I];
+                if (!isfinite(s_scalars[1]) || s_scalars[1] <= 0.0625 * s_bnorm2[l + 1] ||
+                    !(s_rho1[l + 1] > 1e-300)) {
+                    if (s1 != 0.0) {
+                        for (int i = threadIdx.x; i < L.n; i += blockDim.x) {
+                            int I = L.agg[i];
+                            if (I >= 0) frame_x[sp][i] += s1 * Lc.c1[I];
+                        }
                     }
                     __syncthreads();
                     sb_smooth_post(L, desc.num_post, desc.post_omegas, frame_b[sp], frame_x[sp]);
@@ -1352,10 +1396,14 @@ __global__ void coarse_subcycle_single_block_kernel(CoarseSubcycleDesc desc,
             if (threadIdx.x == 0) {
                 double rho1 = s_rho1[l + 1], alpha1 = s_alpha1[l + 1];
                 double eta2 = 0.0, eta1 = 0.0;
-                if (rho1 > 1e-300) {
-                    double rho2_t = bet - (gam * gam) / rho1;
-                    if (rho2_t > 1e-24 * bet && bet > 1e-300) eta2 = a2 / rho2_t;
-                    eta1 = (alpha1 - eta2 * gam) / rho1;
+                if (isfinite(rho1) && rho1 > 1e-300 && isfinite(alpha1)) {
+                    double rho2_t = (isfinite(bet) && isfinite(gam)) ? (bet - (gam / rho1) * gam) : 0.0;
+                    if (isfinite(rho2_t) && isfinite(a2) && bet > 1e-300 && rho2_t > 1e-24 * bet) {
+                        double e2 = a2 / rho2_t;
+                        if (isfinite(e2)) eta2 = e2;
+                    }
+                    double e1 = (eta2 != 0.0) ? ((alpha1 - eta2 * gam) / rho1) : (alpha1 / rho1);
+                    if (isfinite(e1)) eta1 = e1;
                 }
                 s_scalars[0] = eta1;
                 s_scalars[1] = eta2;
@@ -1364,7 +1412,12 @@ __global__ void coarse_subcycle_single_block_kernel(CoarseSubcycleDesc desc,
             double eta1 = s_scalars[0], eta2 = s_scalars[1];
             for (int i = threadIdx.x; i < L.n; i += blockDim.x) {
                 int I = L.agg[i];
-                if (I >= 0) frame_x[sp][i] += eta1 * Lc.c1[I] + eta2 * Lc.c2[I];
+                if (I >= 0) {
+                    double corr = 0.0;
+                    if (eta1 != 0.0) corr += eta1 * Lc.c1[I];
+                    if (eta2 != 0.0) corr += eta2 * Lc.c2[I];
+                    frame_x[sp][i] += corr;
+                }
             }
             __syncthreads();
             sb_smooth_post(L, desc.num_post, desc.post_omegas, frame_b[sp], frame_x[sp]);
@@ -1801,6 +1854,7 @@ struct FuGpuAgmgHandle {
             CUDA_TRY(&last_error, cudaMalloc(&d_L_row, static_cast<size_t>(nc) * nc * sizeof(double)));
             CUDA_TRY(&last_error, cudaMalloc(&d_L_col, static_cast<size_t>(nc) * nc * sizeof(double)));
             CUDA_TRY(&last_error, cudaMalloc(&d_L_inv_diag, nc * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMemset(d_L_inv_diag, 0, nc * sizeof(double)));
             factor_coarsest();
         }
 
@@ -1879,7 +1933,7 @@ struct FuGpuAgmgHandle {
         if (coarsest_mode != 0) return;
         const DevLevel& L = levels[num_levels - 1];
         coarsest_cholesky_factor_kernel<<<1, 256, 0, stream>>>(
-            L.n, L.d_row_ptr, L.d_col_idx, L.d_val, d_L_row, d_L_col, d_L_inv_diag);
+            L.n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag, d_L_row, d_L_col, d_L_inv_diag);
     }
 
     int32_t refresh_diagonals(const double* new_diag_host, double& gpu_refresh_ms) {
@@ -2202,7 +2256,8 @@ struct FuGpuAgmgHandle {
             iters_done = it;
             rr_out = h_scalars_pinned[2];
             rz_old = h_scalars_pinned[3];
-            if (!std::isfinite(rr_out) || h_scalars_pinned[0] <= 0.0) break;
+            if (!std::isfinite(rr_out) || !std::isfinite(h_scalars_pinned[0]) ||
+                h_scalars_pinned[0] <= 0.0 || !std::isfinite(rz_old)) break;
             if (rr_out <= target2) {
                 converged = true;
                 break;
@@ -2246,7 +2301,8 @@ struct FuGpuAgmgHandle {
             CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
             iters_done = it;
             rr_out = h_scalars_pinned[2];
-            if (!std::isfinite(rr_out) || h_scalars_pinned[0] <= 0.0) break;
+            if (!std::isfinite(rr_out) || !std::isfinite(h_scalars_pinned[0]) ||
+                h_scalars_pinned[0] <= 0.0) break;
             if (rr_out <= target2) {
                 converged = true;
                 break;
@@ -2496,6 +2552,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
     double setup_ms = 0.0;
     bool iter_degraded = h->has_base_iters && (h->last_iters > std::max(25, 2 * h->base_iters));
     bool can_galerkin = has_cached && !newly_nonzero &&
+                        !h->use_diag_precond_only &&
                         (h->cfg.freeze_steps > 0) &&
                         (h->steps_since_rebuild < h->cfg.freeze_steps) &&
                         !iter_degraded;
@@ -2666,9 +2723,9 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
     int32_t solve_rc = run_krylov_solve();
     if (solve_rc != FU_GPU_AGMG_OK) return solve_rc;
 
-    // Adaptive fallback: if frozen-P Galerkin refresh failed to converge (e.g., sudden wetting-front
-    // conductance shock), immediately rebuild the aggregation hierarchy and re-solve once.
-    if (refresh_kind == 3 && !converged) {
+    // Adaptive fallback: if frozen-P Galerkin refresh or diagonal-only refresh failed to converge
+    // (e.g., sudden wetting-front conductance shock), immediately rebuild the hierarchy once.
+    if ((refresh_kind == 3 || refresh_kind == 1) && !converged) {
         double rebuild_ms = 0.0;
         int32_t rc = do_full_rebuild(rebuild_ms);
         if (rc != FU_GPU_AGMG_OK) return rc;
@@ -3000,8 +3057,8 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     int32_t rc = run_krylov_device();
     if (rc != FU_GPU_AGMG_OK) return rc;
 
-    // Adaptive fallback if frozen-P Galerkin refresh failed to converge (e.g. wetting shock)
-    if (refresh_kind_io == 3 && !converged) {
+    // Adaptive fallback if frozen-P Galerkin or diagonal-only refresh failed to converge
+    if ((refresh_kind_io == 3 || refresh_kind_io == 1) && !converged) {
         rc = rebuild_from_device_upper(h, d_upper_values, extra_rebuild_ms_out);
         if (rc != FU_GPU_AGMG_OK) return rc;
         refresh_kind_io = 0;
