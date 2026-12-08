@@ -32,7 +32,7 @@ USAGE:
   fast-unsteady inspect <PLAN_HDF> [--x XNN]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--x XNN]
+  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--solver mkl|faer|amg]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N]
@@ -327,7 +327,12 @@ fn run(argv: &[String]) -> ExitCode {
                 Ok(b) => b,
                 Err(e) => return bundle_error(e),
             };
-            let (caps, _) = match dispatch::assess(&b) {
+            let requested_solver = if cmd == "capabilities" {
+                args.backend.as_deref()
+            } else {
+                None
+            };
+            let (caps, _) = match dispatch::assess_for_solver(&b, requested_solver) {
                 Ok(c) => c,
                 Err(e) => return fail(1, e),
             };
@@ -707,6 +712,14 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_accepts_amg_solver_for_capabilities() {
+        let argv = s(&["capabilities", "plan.p01.hdf", "--solver", "amg"]);
+        let args = parse(&argv[1..]).unwrap();
+        assert_eq!(args.positional, ["plan.p01.hdf"]);
+        assert_eq!(args.backend.as_deref(), Some("amg"));
     }
 
     #[test]

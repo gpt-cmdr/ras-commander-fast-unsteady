@@ -321,7 +321,9 @@
     "status_date": "2026-12-08",
     "2d_swe_elm": {
       "qualified": false,
-      "note": "Not qualified on the 2D SWE-ELM route. The 2026-12-08 sweep, still in progress, has 1 fail (Chippewa p02 SWE-ELM, sediment off: max |dWSE| 0.371216 ft, max relative Q 0.442538 %) and 1 pass (BaldEagle p19 SWE-ELM, no breach, L2). The default solver matches HEC-RAS 7.0.2 at L1 on the failing plan. Use the default solver for SWE-ELM plans."
+      "refused": true,
+      "refusal_key": "solver.amg_route_unqualified",
+      "note": "Not qualified on the 2D SWE-ELM route. The 2026-12-08 sweep recorded 1 fail (Chippewa p02 SWE-ELM, sediment off: max |dWSE| 0.371216 ft, max relative Q 0.442538 %) and 1 pass (BaldEagle p19 SWE-ELM, no breach, L2). The default solver matches HEC-RAS 7.0.2 at L1 on the failing plan. The engine refuses --solver amg on this route with solver.amg_route_unqualified before writing results. Use the default solver for SWE-ELM plans."
     },
     "2d_diffusion_wave": {
       "qualified": true,

@@ -22,6 +22,10 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ### Scope guard
 
+- Refuse CPU AMG (`--solver amg`) on the 2D SWE-ELM route with
+  `solver.amg_route_unqualified` and exit code 3 before writing results. Use the default
+  solver for SWE-ELM plans. Diffusion-wave routes still accept AMG.
+
 - Plans with land-cover calibration regions (`LCMann Region` in the geometry) are refused with
   `geometry.calibration_region_output` on the 2D-only diffusion-wave and SWE-ELM paths, which do
   not write the `Calibration Regions` group of unsteady time series HEC-RAS writes for them
