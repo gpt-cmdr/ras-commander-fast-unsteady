@@ -199,5 +199,14 @@
       "colored_parallel_path_exercised": true,
       "note": "Three fresh eight-worker solves at each size; each met the true relative residual tolerance."
     }
+  ],
+  "open_items": [
+    {
+      "item": "colored parallel smoother hydraulic parity",
+      "status": "open",
+      "detail": "The parallel colored smoother runs only for pressure systems of at least 65,536 rows. It has been shown bitwise deterministic only on synthetic systems; L2 parity on a hydraulic model is unproven.",
+      "required_before": "any default-on or large-model claim",
+      "closure_evidence": "One qualified hydraulic plan with more than 65,536 pressure rows and a retained HEC-RAS 7.0.2 reference, run at 8 AMG threads with repeats, reaching L2 or better."
+    }
   ]
 }
