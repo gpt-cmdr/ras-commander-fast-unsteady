@@ -1575,7 +1575,11 @@ impl Hierarchy {
         if self.levels.len() == 1
             && let Some(chol) = &self.coarsest
         {
-            debug_assert!(self.fine_inv_perm.is_none());
+            if self.fine_inv_perm.is_some() {
+                return Err(SolverError::Backend(
+                    "AMG fine-level dense solve cannot use a permutation".into(),
+                ));
+            }
             chol.solve(rhs, &mut self.fcg.x_perm);
             if let Some(row) = self.fcg.x_perm.iter().position(|value| !value.is_finite()) {
                 return Err(SolverError::Backend(format!(
@@ -2383,6 +2387,20 @@ mod tests {
         }
         assert_eq!(solver.full_builds(), 2);
         assert_eq!(solver.diag_refreshes(), 66);
+    }
+
+    #[test]
+    fn round3_dense_solve_refuses_a_permuted_fine_level() {
+        let a = disconnected_two_row_blocks(1, 5.0);
+        let mut hierarchy = Hierarchy::build(&a, AmgOptions::default()).unwrap();
+        assert!(hierarchy.coarsest.is_some());
+        hierarchy.fine_inv_perm = Some(vec![1, 0]);
+        let mut x = [7.0, 9.0];
+        let error = hierarchy
+            .solve_fcg(&[1.0, 0.0], &mut x, 1e-10, 100)
+            .unwrap_err();
+        assert!(error.to_string().contains("permutation"), "{error}");
+        assert_eq!(x, [7.0, 9.0]);
     }
 
     #[test]
