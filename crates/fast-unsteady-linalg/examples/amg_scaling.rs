@@ -1,12 +1,11 @@
-//! Live scaling & R02 kill-test benchmark for `AmgSpdSolver` vs `FaerSpdSolver` (AMD & ND).
+//! Scaling and high-contrast benchmark for `AmgSpdSolver` vs `FaerSpdSolver` (AMD & ND).
 //!
 //! 1. Benchmarks `AmgSpdSolver` (1t & 8t: full setup+solve AND O(N) inner-sweep diagonal-only
 //!    refresh+solve) against `FaerSpdSolver` (AMD & Nested Dissection) at
 //!    `N = 10k, 50k, 100k, 250k, 500k` cells on the `spd_scaling` 2D DW pressure system.
 //! 2. Benchmarks `AmgSpdSolver` (1t & 8t) directly on the 500k (800 x 625) $\kappa \approx 10^{11}$
 //!    eBFE stress matrix ($10^{10}\times$ conductance contrast + 1000:1 breakline slivers +
-//!    10% isolated dry cells + Casulli inner-sweep diagonal refresh, matching
-//!    `working/kill-tests/kt0b-amgx-dw/gen_dw_matrix.py`).
+//!    10% isolated dry cells + Casulli inner-sweep diagonal refresh).
 //!
 //! Usage:
 //!   cargo run --release -p ras-commander-fast-unsteady-linalg --features faer --example amg_scaling
@@ -235,9 +234,8 @@ fn bench_amg(
     );
 }
 
-/// Synthetic 500k (800 x 625) $\kappa \approx 10^{11}$ eBFE DW SPD matrix matching
-/// `working/kill-tests/kt0b-amgx-dw/gen_dw_matrix.py`.
-fn generate_kt0b_500k(nx: usize, ny: usize, seed: u64) -> (CsrMatrix, CsrMatrix, Vec<f64>, Vec<f64>, Vec<f64>) {
+/// Synthetic 500k (800 x 625) $\kappa \approx 10^{11}$ eBFE-style DW SPD matrix.
+fn generate_high_contrast_500k(nx: usize, ny: usize, seed: u64) -> (CsrMatrix, CsrMatrix, Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = nx * ny;
     let mut rng = Rng(seed);
     let mut is_channel = vec![false; n];
@@ -404,7 +402,7 @@ fn generate_kt0b_500k(nx: usize, ny: usize, seed: u64) -> (CsrMatrix, CsrMatrix,
 
     let d_min = diag.iter().copied().fold(f64::INFINITY, f64::min);
     let d_max = diag.iter().copied().fold(0.0, f64::max);
-    println!("=== R02 / KT-0B 500k High-Contrast Kill-Test Matrix ({nx} x {ny} = {n} cells) ===");
+    println!("=== 500k High-Contrast Matrix ({nx} x {ny} = {n} cells) ===");
     println!(
         "  upper_nnz={} | dry_cells={} ({:.1}%) | w=[{w_min:.2e}, {w_max:.2e}] (contrast={:.2e}x) | diag=[{d_min:.2e}, {d_max:.2e}]",
         mat1.pattern.nnz(),
@@ -415,7 +413,7 @@ fn generate_kt0b_500k(nx: usize, ny: usize, seed: u64) -> (CsrMatrix, CsrMatrix,
     (mat1, mat2, rhs1, rhs2, x_true)
 }
 
-fn run_kt0b_bench(
+fn bench_high_contrast(
     label: &str,
     threads: usize,
     mat1: &CsrMatrix,
@@ -495,7 +493,7 @@ fn main() {
         args
     };
 
-    println!("=== CLB08 SPD Scaling: AmgSpdSolver (1t & 8t) vs FaerSpdSolver (AMD & ND) ===");
+    println!("=== SPD Scaling: AmgSpdSolver (1t & 8t) vs FaerSpdSolver (AMD & ND) ===");
     for &cells in &sizes {
         let (a1, b) = dw_grid_system(cells, 1);
         let a_diag = perturb_diagonals(&a1, 42);
@@ -510,7 +508,7 @@ fn main() {
     }
 
     println!();
-    let (mat1, mat2, rhs1, rhs2, x_true) = generate_kt0b_500k(800, 625, 42);
-    run_kt0b_bench("amg-1t", 1, &mat1, &mat2, &rhs1, &rhs2, &x_true);
-    run_kt0b_bench("amg-8t", 8, &mat1, &mat2, &rhs1, &rhs2, &x_true);
+    let (mat1, mat2, rhs1, rhs2, x_true) = generate_high_contrast_500k(800, 625, 42);
+    bench_high_contrast("amg-1t", 1, &mat1, &mat2, &rhs1, &rhs2, &x_true);
+    bench_high_contrast("amg-8t", 8, &mat1, &mat2, &rhs1, &rhs2, &x_true);
 }

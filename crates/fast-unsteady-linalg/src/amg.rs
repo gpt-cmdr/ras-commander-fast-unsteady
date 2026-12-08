@@ -1955,7 +1955,7 @@ mod tests {
     }
 
     /// Synthetic high-contrast 2D DW matrix with 10^10x conductance contrast, 1000:1 sliver
-    /// anisotropy, and 10% isolated dry cells (matching `kt0b-amgx-dw/gen_dw_matrix.py`).
+    /// anisotropy, and 10% isolated dry cells.
     fn high_contrast_dw(nx: usize, ny: usize, seed: u64) -> (CsrMatrix, Vec<f64>, Vec<f64>) {
         let n = nx * ny;
         let mut rng = TestRng(seed);
