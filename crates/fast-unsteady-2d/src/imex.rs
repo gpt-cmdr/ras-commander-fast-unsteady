@@ -128,7 +128,10 @@ impl std::fmt::Debug for ImexConfig {
                 &self.workers.as_ref().map(|p| p.current_num_threads()),
             )
             .field("partition_mode", &self.partition_mode)
-            .field("pinned_implicit_cells_len", &self.pinned_implicit_cells.len())
+            .field(
+                "pinned_implicit_cells_len",
+                &self.pinned_implicit_cells.len(),
+            )
             .finish()
     }
 }
@@ -357,11 +360,7 @@ impl SpatialImexSolver {
     /// Construct a `SpatialImexSolver` from a [`FlowArea`] using `faer` SPD Cholesky on $\Omega_I$
     /// (automatically selecting Nested Dissection for larger $\Omega_I$ and AMD for small pockets).
     #[cfg(feature = "faer")]
-    pub fn new(
-        area: &FlowArea,
-        initial_stage: &[f64],
-        config: ImexConfig,
-    ) -> Result<Self, String> {
+    pub fn new(area: &FlowArea, initial_stage: &[f64], config: ImexConfig) -> Result<Self, String> {
         let soa = FlowAreaSoa::from_flow_area(area)?;
         Self::from_soa(soa, initial_stage, config)
     }
@@ -424,9 +423,9 @@ impl SpatialImexSolver {
             }
             stage[i] = z;
             let sa = f64::from(mesh.cell_surface_area[i]);
-            let (vol, _) =
-                soa.tables
-                    .cell_storage_with_hint(i, sa, z, &mut cell_hints[i]);
+            let (vol, _) = soa
+                .tables
+                .cell_storage_with_hint(i, sa, z, &mut cell_hints[i]);
             volume[i] = vol;
         }
 
@@ -815,9 +814,7 @@ impl SpatialImexSolver {
                     let z_c = self.stage[bc.cell];
                     let z_min_f = f64::from(mesh.face_min_elev[f]);
                     let z_min_c = f64::from(mesh.cell_min_elev[bc.cell]);
-                    let q = if energy_slope > MINIMUM_NORMAL_SLOPE
-                        && z_c > z_min_c
-                        && z_c > z_min_f
+                    let q = if energy_slope > MINIMUM_NORMAL_SLOPE && z_c > z_min_c && z_c > z_min_f
                     {
                         let (sec, radius) = tables.face_section_with_hint(
                             f,
@@ -971,66 +968,69 @@ impl SpatialImexSolver {
         let face_u = &mut self.face_u;
         let face_hints = &mut self.face_hints;
 
-        let eval_chunk =
-            |start: usize, q_chunk: &mut [f64], u_chunk: &mut [f64], hint_chunk: &mut [u8]| -> f64 {
-                let mut local_max_r_inv_dx2 = 0.0_f64;
-                for offset in 0..q_chunk.len() {
-                    let f = start + offset;
-                    if face_kind[f] != FACE_KIND_EE {
-                        continue;
-                    }
-                    let a = mesh.face_cell_a[f] as usize;
-                    let b = mesh.face_cell_b[f] as usize;
-                    let za = stage[a];
-                    let zb = stage[b];
-                    let z_min_f = f64::from(mesh.face_min_elev[f]);
-                    if za <= z_min_f && zb <= z_min_f {
-                        q_chunk[offset] = 0.0;
-                        u_chunk[offset] = 0.0;
-                        continue;
-                    }
-                    let z_min_a = f64::from(mesh.cell_min_elev[a]);
-                    let z_min_b = f64::from(mesh.cell_min_elev[b]);
-                    if !wet_interior_face(za, zb, z_min_a, z_min_b, z_min_f) {
-                        q_chunk[offset] = 0.0;
-                        u_chunk[offset] = 0.0;
-                        continue;
-                    }
-                    let face_stage = interior_face_stage([za, zb], [z_min_a, z_min_b], z_min_f);
-                    let (sec, radius) = tables.face_section_with_hint(
-                        f,
-                        f64::from(mesh.face_length[f]),
-                        face_stage,
-                        MANNING_ENGLISH_SCALE,
-                        &mut hint_chunk[offset],
-                    );
-                    let n_eng = manning_override_eng.unwrap_or(sec.manning_n);
-                    if sec.area <= 0.0 || radius <= MINIMUM_FACE_RADIUS_FT || n_eng <= 0.0 {
-                        q_chunk[offset] = 0.0;
-                        u_chunk[offset] = 0.0;
-                        continue;
-                    }
-                    let inv_dx = face_inv_dx[f];
-                    let za_eff = za.max(z_min_f);
-                    let zb_eff = zb.max(z_min_f);
-                    let u_old = u_chunk[offset];
-                    let u_star = u_old + g_dt * inv_dx * (za_eff - zb_eff);
-                    let u_new = if u_star == 0.0 {
-                        0.0
-                    } else {
-                        let gamma = unified_manning_gamma(radius, n_eng, u_star.abs(), g_dt);
-                        gamma * u_star
-                    };
-                    u_chunk[offset] = u_new;
-                    q_chunk[offset] = sec.area * u_new;
-
-                    let r_inv_dx2 = radius * inv_dx * inv_dx;
-                    if r_inv_dx2 > local_max_r_inv_dx2 {
-                        local_max_r_inv_dx2 = r_inv_dx2;
-                    }
+        let eval_chunk = |start: usize,
+                          q_chunk: &mut [f64],
+                          u_chunk: &mut [f64],
+                          hint_chunk: &mut [u8]|
+         -> f64 {
+            let mut local_max_r_inv_dx2 = 0.0_f64;
+            for offset in 0..q_chunk.len() {
+                let f = start + offset;
+                if face_kind[f] != FACE_KIND_EE {
+                    continue;
                 }
-                local_max_r_inv_dx2
-            };
+                let a = mesh.face_cell_a[f] as usize;
+                let b = mesh.face_cell_b[f] as usize;
+                let za = stage[a];
+                let zb = stage[b];
+                let z_min_f = f64::from(mesh.face_min_elev[f]);
+                if za <= z_min_f && zb <= z_min_f {
+                    q_chunk[offset] = 0.0;
+                    u_chunk[offset] = 0.0;
+                    continue;
+                }
+                let z_min_a = f64::from(mesh.cell_min_elev[a]);
+                let z_min_b = f64::from(mesh.cell_min_elev[b]);
+                if !wet_interior_face(za, zb, z_min_a, z_min_b, z_min_f) {
+                    q_chunk[offset] = 0.0;
+                    u_chunk[offset] = 0.0;
+                    continue;
+                }
+                let face_stage = interior_face_stage([za, zb], [z_min_a, z_min_b], z_min_f);
+                let (sec, radius) = tables.face_section_with_hint(
+                    f,
+                    f64::from(mesh.face_length[f]),
+                    face_stage,
+                    MANNING_ENGLISH_SCALE,
+                    &mut hint_chunk[offset],
+                );
+                let n_eng = manning_override_eng.unwrap_or(sec.manning_n);
+                if sec.area <= 0.0 || radius <= MINIMUM_FACE_RADIUS_FT || n_eng <= 0.0 {
+                    q_chunk[offset] = 0.0;
+                    u_chunk[offset] = 0.0;
+                    continue;
+                }
+                let inv_dx = face_inv_dx[f];
+                let za_eff = za.max(z_min_f);
+                let zb_eff = zb.max(z_min_f);
+                let u_old = u_chunk[offset];
+                let u_star = u_old + g_dt * inv_dx * (za_eff - zb_eff);
+                let u_new = if u_star == 0.0 {
+                    0.0
+                } else {
+                    let gamma = unified_manning_gamma(radius, n_eng, u_star.abs(), g_dt);
+                    gamma * u_star
+                };
+                u_chunk[offset] = u_new;
+                q_chunk[offset] = sec.area * u_new;
+
+                let r_inv_dx2 = radius * inv_dx * inv_dx;
+                if r_inv_dx2 > local_max_r_inv_dx2 {
+                    local_max_r_inv_dx2 = r_inv_dx2;
+                }
+            }
+            local_max_r_inv_dx2
+        };
 
         let max_r_inv_dx2 = if let Some(pool) = self
             .config
@@ -1192,8 +1192,7 @@ impl SpatialImexSolver {
             };
 
             sys.diag_weight[ei.local_imp] += vol_w;
-            sys.target[ei.local_imp] +=
-                vol_w * z_exp_eff - dt * f64::from(ei.imp_orient) * q_known;
+            sys.target[ei.local_imp] += vol_w * z_exp_eff - dt * f64::from(ei.imp_orient) * q_known;
         }
 
         // 3. Assemble implicit Stage boundary faces.
@@ -1218,12 +1217,8 @@ impl SpatialImexSolver {
             for r in 0..n_imp {
                 let c = sys.imp_cells[r];
                 let sa = f64::from(mesh.cell_surface_area[c]);
-                let (vol, surf) = tables.cell_storage_with_hint(
-                    c,
-                    sa,
-                    sys.z_imp[r],
-                    &mut self.cell_hints[c],
-                );
+                let (vol, surf) =
+                    tables.cell_storage_with_hint(c, sa, sys.z_imp[r], &mut self.cell_hints[c]);
                 sys.rhs[r] = sys.target[r] - vol;
                 let diag_val = surf + sys.diag_weight[r];
                 let diag_slot = sys.matrix.pattern.row_ptr[r];
@@ -1234,12 +1229,7 @@ impl SpatialImexSolver {
                 };
             }
 
-            sym_pressure_product(
-                &sys.matrix,
-                &sys.diag_weight,
-                &sys.z_imp,
-                &mut sys.pressure,
-            );
+            sym_pressure_product(&sys.matrix, &sys.diag_weight, &sys.z_imp, &mut sys.pressure);
 
             max_depth_res = 0.0;
             for r in 0..n_imp {
@@ -1637,12 +1627,7 @@ fn unified_manning_gamma(radius: f64, manning_n_eng: f64, u_star_abs: f64, g_dt:
 /// Symmetric matrix-vector product `out = P * x` where `P` has diagonal `diag_weight` and
 /// off-diagonals stored in the strict upper triangle of `matrix`.
 #[inline]
-fn sym_pressure_product(
-    matrix: &CsrMatrix,
-    diag_weight: &[f64],
-    x: &[f64],
-    out: &mut [f64],
-) {
+fn sym_pressure_product(matrix: &CsrMatrix, diag_weight: &[f64], x: &[f64], out: &mut [f64]) {
     let pattern = &matrix.pattern;
     for r in 0..pattern.n {
         out[r] = diag_weight[r] * x[r];
@@ -1746,11 +1731,7 @@ fn compute_face_distances(mesh: &MeshSoa) -> Result<(Vec<f64>, Vec<f64>), String
     Ok((face_dx, face_inv_dx))
 }
 
-fn classify_implicit_cells(
-    mesh: &MeshSoa,
-    cell_min_dx: &[f64],
-    config: &ImexConfig,
-) -> Vec<bool> {
+fn classify_implicit_cells(mesh: &MeshSoa, cell_min_dx: &[f64], config: &ImexConfig) -> Vec<bool> {
     let n = mesh.physical_cell_count;
     match config.partition_mode {
         PartitionMode::AllExplicit => return vec![false; n],
@@ -2030,34 +2011,30 @@ mod tests {
         let mut ghost_centers = Vec::new();
         let mut ghost_z = Vec::new();
         let mut ghost_face_lists: Vec<Vec<OrientedFace>> = Vec::new();
-        let mut add_boundary_face = |phys: usize,
-                                     pts: [usize; 2],
-                                     normal: [f32; 2],
-                                     len: f32,
-                                     mid: [f64; 2]|
-         -> usize {
-            let ghost = n_phys + ghost_centers.len();
-            let f = faces.len();
-            let f_min = cell_z_min[phys];
-            faces.push(Face {
-                cells: [phys, ghost],
-                points: pts,
-                unit_normal: normal,
-                length: len,
-                minimum_elevation: f_min,
-            });
-            cell_face_lists[phys].push(OrientedFace {
-                face: f,
-                orientation: 1,
-            });
-            ghost_centers.push(mid);
-            ghost_z.push(f_min);
-            ghost_face_lists.push(vec![OrientedFace {
-                face: f,
-                orientation: -1,
-            }]);
-            f
-        };
+        let mut add_boundary_face =
+            |phys: usize, pts: [usize; 2], normal: [f32; 2], len: f32, mid: [f64; 2]| -> usize {
+                let ghost = n_phys + ghost_centers.len();
+                let f = faces.len();
+                let f_min = cell_z_min[phys];
+                faces.push(Face {
+                    cells: [phys, ghost],
+                    points: pts,
+                    unit_normal: normal,
+                    length: len,
+                    minimum_elevation: f_min,
+                });
+                cell_face_lists[phys].push(OrientedFace {
+                    face: f,
+                    orientation: 1,
+                });
+                ghost_centers.push(mid);
+                ghost_z.push(f_min);
+                ghost_face_lists.push(vec![OrientedFace {
+                    face: f,
+                    orientation: -1,
+                }]);
+                f
+            };
 
         // Left boundary (x = 0, normal -x).
         for j in 0..ny {
@@ -2205,8 +2182,7 @@ mod tests {
         let mut widths = vec![100.0; 16];
         widths[7] = 2.5;
         widths[8] = 2.5;
-        let (area, _, _) =
-            build_synthetic_corridor_area(&widths, 100.0, 8, 0.001, 0.035, 16, true);
+        let (area, _, _) = build_synthetic_corridor_area(&widths, 100.0, 8, 0.001, 0.035, 16, true);
         let n = area.mesh.physical_cell_count;
 
         let lake_z = 103.5_f64;
@@ -2416,7 +2392,9 @@ mod tests {
         for step in 0..total_steps {
             let t = step as f64 * dt;
             // Smooth rising-and-falling flood wave (peak +400 cfs per upstream cell).
-            let wave = (std::f64::consts::PI * (t / (total_steps as f64 * dt))).sin().powi(2);
+            let wave = (std::f64::consts::PI * (t / (total_steps as f64 * dt)))
+                .sin()
+                .powi(2);
             let q_in = 150.0 + 350.0 * wave;
             sources.fill(0.0);
             for j in 0..5 {
