@@ -317,6 +317,17 @@
   ],
   "solver_diagnostics": "The dense-solve and refresh counts are from a separate correctness-only binary with diagnostic markers.",
   "parity_scope": "Parity counts only plans where AMG actually solved a pressure system. The two no-pressure-solve Muncie plans are controls. Their recorded HDF checks do not qualify AMG.",
+  "route_qualification": {
+    "status_date": "2026-12-08",
+    "2d_swe_elm": {
+      "qualified": false,
+      "note": "Not qualified on the 2D SWE-ELM route. The 2026-12-08 sweep, still in progress, has 1 fail (Chippewa p02 SWE-ELM, sediment off: max |dWSE| 0.371216 ft, max relative Q 0.442538 %) and 1 pass (BaldEagle p19 SWE-ELM, no breach, L2). The default solver matches HEC-RAS 7.0.2 at L1 on the failing plan. Use the default solver for SWE-ELM plans."
+    },
+    "2d_diffusion_wave": {
+      "qualified": true,
+      "note": "Every diffusion-wave plan that exercised AMG is L2 against HEC-RAS 7.0.2 so far. The sweep is in progress."
+    }
+  },
   "equivalence_sweeps": [
     {
       "date": "2026-12-08",
@@ -334,7 +345,8 @@
       "scope": {
         "completed": 6,
         "capability_refusals": 4,
-        "stop_at_first_failure": true
+        "stop_at_first_failure": true,
+        "note": "This batch stopped at its first failure. The remaining rows run without stopping on numerical failures and will be appended."
       },
       "solve_count_note": "The exact-head profiler reports total AMG backend calls. It does not split iterative, dense/coarse-direct or CPU fallback applications.",
       "rows": [
