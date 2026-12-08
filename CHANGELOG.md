@@ -5,6 +5,12 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Documentation
+
+- The engine's short name is now **fun** (Fast UNsteady), introduced in the README. Only the prose
+  name changes: the repository, crates, the `fast-unsteady` binary, CLI options, JSON field names
+  and recorded benchmark data keep their existing names.
+
 ### Opt-in CPU AMG qualification
 
 - CPU AMG (`--solver amg`) is marked not qualified on the 2D SWE-ELM route. The 2026-12-08
