@@ -100,8 +100,9 @@ setting is one thread.
 ### Opt-in CPU AMG
 
 Select CPU AMG with `--solver amg` for symmetric 2D pressure systems. The shipped default
-is oneMKL. CPU AMG reached L2 or better against both HEC-RAS 7.0.2 and faer on all nine
-qualified plans.
+is oneMKL. The [CPU AMG records](equivalence/cpu-amg.json) show the nine plans that
+reached L2 or better against HEC-RAS 7.0.2 and faer in the initial qualification.
+A rerun is required after the convergence fixes.
 
 In the one-thread synthetic benchmark, AMG's full refresh plus solve was 2.5x and 5.3x
 faster than faer AMD at 100k and 500k rows, respectively. It was 1.7x and 3.0x faster
