@@ -23,7 +23,13 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "byte-identical",
-      "dense_path_solves": 1
+      "dense_path_solves": 1,
+      "role": "qualified",
+      "linear_solves": {
+        "cpu_amg_fcg": 24971,
+        "dense": 1,
+        "total": 24972
+      }
     },
     {
       "project": "BaldEagle",
@@ -44,7 +50,13 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "byte-identical",
-      "dense_path_solves": 590
+      "dense_path_solves": 590,
+      "role": "qualified",
+      "linear_solves": {
+        "cpu_amg_fcg": 21486,
+        "dense": 590,
+        "total": 22076
+      }
     },
     {
       "project": "Muncie",
@@ -65,7 +77,14 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "bitwise except engine wall-clock text",
-      "dense_path_solves": 0
+      "dense_path_solves": 0,
+      "control_vs_default": "bitwise with engine wall-clock line masked",
+      "role": "control: no pressure solves",
+      "linear_solves": {
+        "cpu_amg_fcg": 0,
+        "dense": 0,
+        "total": 0
+      }
     },
     {
       "project": "Muncie",
@@ -86,7 +105,14 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "bitwise except engine wall-clock text",
-      "dense_path_solves": 0
+      "dense_path_solves": 0,
+      "control_vs_default": "bitwise with engine wall-clock line masked",
+      "role": "control: no pressure solves",
+      "linear_solves": {
+        "cpu_amg_fcg": 0,
+        "dense": 0,
+        "total": 0
+      }
     },
     {
       "project": "Muncie",
@@ -107,7 +133,13 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "bitwise except engine wall-clock text",
-      "dense_path_solves": 29
+      "dense_path_solves": 29,
+      "role": "qualified",
+      "linear_solves": {
+        "cpu_amg_fcg": 6000,
+        "dense": 29,
+        "total": 6029
+      }
     },
     {
       "project": "Muncie",
@@ -128,7 +160,13 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "bitwise except engine wall-clock text",
-      "dense_path_solves": 30
+      "dense_path_solves": 30,
+      "role": "qualified",
+      "linear_solves": {
+        "cpu_amg_fcg": 6000,
+        "dense": 30,
+        "total": 6030
+      }
     },
     {
       "project": "Muncie",
@@ -149,7 +187,13 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "bitwise except engine wall-clock text",
-      "dense_path_solves": 120
+      "dense_path_solves": 120,
+      "role": "qualified",
+      "linear_solves": {
+        "cpu_amg_fcg": 23595,
+        "dense": 120,
+        "total": 23715
+      }
     },
     {
       "project": "BaldEagle",
@@ -170,7 +214,13 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "byte-identical",
-      "dense_path_solves": 694
+      "dense_path_solves": 694,
+      "role": "qualified",
+      "linear_solves": {
+        "cpu_amg_fcg": 38667,
+        "dense": 694,
+        "total": 39361
+      }
     },
     {
       "project": "BaldEagle",
@@ -191,7 +241,13 @@
       "diagonal_refresh_rebuilds": 0,
       "diagonal_refresh_cancellation_detections": 0,
       "hdf_vs_previous_solver_revision": "byte-identical",
-      "dense_path_solves": 39791
+      "dense_path_solves": 39791,
+      "role": "qualified",
+      "linear_solves": {
+        "cpu_amg_fcg": 25356,
+        "dense": 39791,
+        "total": 65147
+      }
     }
   ],
   "cpu_amg_timing_revision": "bdc187ccc4d2c039049cce38dad89c98d427051d",
@@ -259,5 +315,6 @@
       "published_equivalent_solver_revision": "5f26b6d52fe0f032211e8a6daf0ee71c64eb364f"
     }
   ],
-  "solver_diagnostics": "The dense-solve and refresh counts are from a separate correctness-only binary with diagnostic markers."
+  "solver_diagnostics": "The dense-solve and refresh counts are from a separate correctness-only binary with diagnostic markers.",
+  "parity_scope": "Parity counts only plans where AMG actually solved a pressure system. The two no-pressure-solve Muncie plans are controls. Their recorded HDF checks do not qualify AMG."
 }

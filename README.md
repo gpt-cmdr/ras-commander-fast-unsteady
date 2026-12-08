@@ -100,15 +100,15 @@ setting is one thread.
 ### Opt-in CPU AMG
 
 Select CPU AMG with `--solver amg` for symmetric 2D pressure systems. The shipped default
-is oneMKL. The [CPU AMG records](equivalence/cpu-amg.json) verify L2 or better against
-HEC-RAS 7.0.2 and faer on all nine plans after the convergence fixes.
+is oneMKL. 7 of 9 qualified plans exercise AMG, all at L2; 2 Muncie plans make no pressure solves and serve as controls.
+The [CPU AMG records](equivalence/cpu-amg.json) report results against HEC-RAS 7.0.2 and faer.
 For the no-breach BaldEagle p19 SWE-ELM case, the maximum WSE difference against faer
 rose from 0.00384521484375 ft to 0.0048828125 ft. The case remains L2.
 
 Multithreaded AMG (`FAST_UNSTEADY_AMG_THREADS`) uses the parallel colored smoother only for
 pressure systems of at least 65,536 rows. That path has been shown bitwise deterministic
-only on synthetic systems. Its L2 parity on a hydraulic model is unproven: all nine
-qualified plans are below that size, so they ran the sequential smoother.
+only on synthetic systems. Its L2 parity on a hydraulic model is unproven. All seven plans
+that exercise AMG are below that size and use the sequential smoother.
 
 In the one-thread synthetic benchmark, AMG's full refresh plus solve was 2.5x and 5.3x
 faster than faer AMD at 100k and 500k rows, respectively. It was 1.7x and 3.0x faster
