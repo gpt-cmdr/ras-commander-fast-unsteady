@@ -101,7 +101,7 @@ impl BandwidthTier {
 pub enum AccuracyTier {
     /// Bit-for-bit identical to strict reference CPU execution.
     L1Bitwise,
-    /// Semi-implicit parity within <= 0.01 ft WSE against HEC-RAS 7.0.2.
+    /// Semi-implicit accuracy tier, evaluated against a retained HEC-RAS reference for each backend and plan.
     L2Parity,
     /// Explicit / fast-mode parity within <= 0.10 ft WSE on smooth floodplains.
     FastExplicit,
@@ -571,24 +571,45 @@ mod tests {
         let list: [&dyn UnsteadyAccelBackend; 2] = [&cpu, &cuda];
 
         // L1 strict always stays on CPU.
-        let (picked, _) =
-            select_backend(&list, AcceleratorKind::Auto, AccuracyTier::L1Bitwise, 1 << 30).unwrap();
+        let (picked, _) = select_backend(
+            &list,
+            AcceleratorKind::Auto,
+            AccuracyTier::L1Bitwise,
+            1 << 30,
+        )
+        .unwrap();
         assert_eq!(picked.descriptor().kind, AcceleratorKind::Cpu);
 
         // L2 auto picks CUDA when problem fits in P2200 VRAM.
-        let (picked, dev) =
-            select_backend(&list, AcceleratorKind::Auto, AccuracyTier::L2Parity, 1 << 30).unwrap();
+        let (picked, dev) = select_backend(
+            &list,
+            AcceleratorKind::Auto,
+            AccuracyTier::L2Parity,
+            1 << 30,
+        )
+        .unwrap();
         assert_eq!(picked.descriptor().kind, AcceleratorKind::Cuda);
         assert_eq!(dev.name, "Quadro P2200");
 
         // L2 auto falls back to CPU when problem exceeds P2200 4 GiB usable VRAM.
-        let (picked, _) =
-            select_backend(&list, AcceleratorKind::Auto, AccuracyTier::L2Parity, 6 << 30).unwrap();
+        let (picked, _) = select_backend(
+            &list,
+            AcceleratorKind::Auto,
+            AccuracyTier::L2Parity,
+            6 << 30,
+        )
+        .unwrap();
         assert_eq!(picked.descriptor().kind, AcceleratorKind::Cpu);
 
         // Explicit CUDA request fails cleanly when budget is exceeded.
         assert!(
-            select_backend(&list, AcceleratorKind::Cuda, AccuracyTier::L2Parity, 6 << 30).is_err()
+            select_backend(
+                &list,
+                AcceleratorKind::Cuda,
+                AccuracyTier::L2Parity,
+                6 << 30
+            )
+            .is_err()
         );
     }
 }
