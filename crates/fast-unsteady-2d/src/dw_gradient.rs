@@ -73,6 +73,11 @@ impl FaceGradient {
         (stage_b - stage_a) * self.inverse_distance
     }
 
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn tangent(&self) -> &[(usize, f64)] {
+        &self.tangent
+    }
+
     pub(crate) fn gradient_root(&self, normal: &[f64], face: usize) -> f64 {
         let mut parallel = 0.0;
         let (entries, tail) = self.tangent.as_chunks::<4>();

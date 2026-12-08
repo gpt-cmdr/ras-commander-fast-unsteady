@@ -1205,7 +1205,7 @@ pub(crate) fn iteration_record(
 
 /// DW iteration record. Native stops the outer loop on an exactly zero correction
 /// and reports status 7 for it, whichever solve produced the accepted stage.
-fn dw_iteration_record(
+pub(crate) fn dw_iteration_record(
     solves: usize,
     outer: usize,
     residual: (f64, i32),
@@ -2010,5 +2010,218 @@ mod tests {
         let f_8t = eval_forcing(pool8);
         assert_eq!(f_4t, f_none, "FaceForcing 4t must be bitwise identical to 1t");
         assert_eq!(f_8t, f_none, "FaceForcing 8t must be bitwise identical to 1t");
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn dw_vram_session_matches_cpu_702_dw_when_plugin_available() {
+        let (nx, ny) = (16, 16);
+        let dx = 50.0;
+        let phys = nx * ny;
+        let total_cells = phys + 2 * ny + 2 * nx;
+        let area_cell = (dx * dx) as f32;
+        let flen = dx as f32;
+
+        let mut face_points = Vec::with_capacity((nx + 1) * (ny + 1));
+        for y in 0..=ny {
+            for x in 0..=nx {
+                face_points.push([x as f64 * dx, y as f64 * dx]);
+            }
+        }
+        let pt = |x: usize, y: usize| y * (nx + 1) + x;
+        let mut min_elev = vec![0.0f32; total_cells];
+        for y in 0..ny {
+            let cy = (y as f64 + 0.5) / ny as f64;
+            for x in 0..nx {
+                let cx = (x as f64 + 0.5) / nx as f64;
+                let bank = if (cy - 0.5).abs() < 0.2 { 0.0 } else { 3.0 };
+                min_elev[y * nx + x] = (104.0 - 4.0 * cx + bank) as f32;
+            }
+        }
+        let ghost_w = |y: usize| phys + y;
+        let ghost_e = |y: usize| phys + ny + y;
+        let ghost_s = |x: usize| phys + 2 * ny + x;
+        let ghost_n = |x: usize| phys + 2 * ny + nx + x;
+        for y in 0..ny {
+            min_elev[ghost_w(y)] = min_elev[y * nx];
+            min_elev[ghost_e(y)] = min_elev[y * nx + (nx - 1)];
+        }
+        for x in 0..nx {
+            min_elev[ghost_s(x)] = min_elev[x];
+            min_elev[ghost_n(x)] = min_elev[(ny - 1) * nx + x];
+        }
+        let mut faces = Vec::new();
+        let mut cell_face_lists: Vec<Vec<OrientedFace>> = vec![Vec::new(); total_cells];
+        let mut push_f = |c0: usize, c1: usize, p0: usize, p1: usize, normal: [f32; 2]| {
+            let idx = faces.len();
+            let z = min_elev[c0].max(min_elev[c1]);
+            faces.push(Face {
+                cells: [c0, c1],
+                points: [p0, p1],
+                unit_normal: normal,
+                length: flen,
+                minimum_elevation: z,
+            });
+            cell_face_lists[c0].push(OrientedFace { face: idx, orientation: 1 });
+            cell_face_lists[c1].push(OrientedFace { face: idx, orientation: -1 });
+            idx
+        };
+        let mut h_face = vec![0usize; (ny + 1) * nx];
+        let mut v_face = vec![0usize; ny * (nx + 1)];
+        for y in 0..=ny {
+            for x in 0..nx {
+                h_face[y * nx + x] = if y == 0 {
+                    push_f(x, ghost_s(x), pt(x, 0), pt(x + 1, 0), [0.0, -1.0])
+                } else if y == ny {
+                    push_f((ny - 1) * nx + x, ghost_n(x), pt(x + 1, ny), pt(x, ny), [0.0, 1.0])
+                } else {
+                    push_f((y - 1) * nx + x, y * nx + x, pt(x + 1, y), pt(x, y), [0.0, 1.0])
+                };
+            }
+        }
+        for y in 0..ny {
+            for x in 0..=nx {
+                v_face[y * (nx + 1) + x] = if x == 0 {
+                    push_f(y * nx, ghost_w(y), pt(0, y + 1), pt(0, y), [-1.0, 0.0])
+                } else if x == nx {
+                    push_f(y * nx + (nx - 1), ghost_e(y), pt(nx, y), pt(nx, y + 1), [1.0, 0.0])
+                } else {
+                    push_f(y * nx + (x - 1), y * nx + x, pt(x, y), pt(x, y + 1), [1.0, 0.0])
+                };
+            }
+        }
+        for y in 0..ny {
+            for x in 0..nx {
+                let c = y * nx + x;
+                cell_face_lists[c] = vec![
+                    OrientedFace { face: h_face[y * nx + x], orientation: if y == 0 { 1 } else { -1 } },
+                    OrientedFace { face: v_face[y * (nx + 1) + (x + 1)], orientation: 1 },
+                    OrientedFace { face: h_face[(y + 1) * nx + x], orientation: 1 },
+                    OrientedFace { face: v_face[y * (nx + 1) + x], orientation: if x == 0 { 1 } else { -1 } },
+                ];
+            }
+        }
+        let mut flat_cell_faces = Vec::new();
+        let mut cells = Vec::with_capacity(total_cells);
+        for (i, list) in cell_face_lists.into_iter().enumerate() {
+            let start = flat_cell_faces.len();
+            flat_cell_faces.extend(list);
+            let end = flat_cell_faces.len();
+            let center = if i < phys {
+                [((i % nx) as f64 + 0.5) * dx, ((i / nx) as f64 + 0.5) * dx]
+            } else {
+                [0.0, 0.0]
+            };
+            cells.push(Cell::new(center, min_elev[i], area_cell, start..end));
+        }
+
+        let mut vol_ranges = Vec::with_capacity(total_cells);
+        let mut vol_values = Vec::with_capacity(phys * 4);
+        for (i, &z0) in min_elev.iter().enumerate() {
+            let start = vol_values.len();
+            if i < phys {
+                vol_values.push([z0, 0.0]);
+                vol_values.push([z0 + 0.5, 0.15 * area_cell * 0.5]);
+                vol_values.push([z0 + 2.0, 0.15 * area_cell * 0.5 + 0.55 * area_cell * 1.5]);
+                vol_values.push([z0 + 10.0, 0.15 * area_cell * 0.5 + 0.55 * area_cell * 1.5 + area_cell * 8.0]);
+            }
+            vol_ranges.push(start..vol_values.len());
+        }
+        let nf = faces.len();
+        let mut fa_ranges = Vec::with_capacity(nf);
+        let mut fa_values = Vec::with_capacity(nf * 4);
+        for f in &faces {
+            let start = fa_values.len();
+            let z0 = f.minimum_elevation;
+            fa_values.push([z0, 0.0, 0.0, 0.035]);
+            fa_values.push([z0 + 1.0, flen * 0.7, flen + 2.0, 0.035]);
+            fa_values.push([z0 + 4.0, flen * 3.7, flen + 8.0, 0.04]);
+            fa_values.push([z0 + 12.0, flen * 11.7, flen + 24.0, 0.045]);
+            fa_ranges.push(start..fa_values.len());
+        }
+        let mesh = Mesh::with_edge_vectors(cells, faces, face_points, phys, flat_cell_faces);
+        let tables = HydraulicTables::from_parts(
+            Tables::from_parts(vol_ranges, vol_values),
+            Tables::from_parts(fa_ranges, fa_values),
+        );
+        let area = FlowArea {
+            name: "VramDwTest".into(),
+            mesh,
+            tables,
+        };
+
+        let mut stage_cpu: Vec<f64> = (0..phys)
+            .map(|i| f64::from(area.mesh.cells[i].minimum_elevation))
+            .collect();
+        for y in 6..10 {
+            stage_cpu[y * nx] += 2.5;
+        }
+
+        let opts = fast_unsteady_gpu_dw_cuda::GpuAmgOptions {
+            min_n: 0,
+            tol: 1e-11,
+            ..fast_unsteady_gpu_dw_cuda::GpuAmgOptions::default()
+        };
+        let mut session = match crate::model::vram_dw::build_vram_session(&area, &stage_cpu, opts) {
+            Ok(s) => s,
+            Err(msg) => {
+                assert!(
+                    msg.contains("fast_unsteady_gpu_agmg")
+                        || msg.contains("CUDA")
+                        || msg.contains("fu_gpu_dw"),
+                    "unexpected VRAM DW init error on CPU-only host: {msg}"
+                );
+                return;
+            }
+        };
+
+        let mut forcing = crate::forcing::FaceForcing::new(&area, &[]).unwrap();
+        let mut dw_cpu = DiffusionWave::new(&area, faer_solver()).unwrap();
+        let controls = StepControls {
+            seconds: 15.0,
+            theta: 1.0,
+            stage_tolerance: 0.005,
+            volume_tolerance: 0.005,
+            max_iterations: 20,
+        };
+        let zero_sources = vec![0.0; phys];
+        let mut stage_gpu = vec![0.0; phys];
+        let mut q_gpu = vec![0.0; nf];
+        let mut max_wse_diff = 0.0f64;
+
+        for _step in 0..6 {
+            forcing
+                .update_with_ramp(&stage_cpu, 0.0, 1.0, None, controls.theta * controls.seconds)
+                .unwrap();
+            let (terms, prep) = forcing.prepared_terms();
+            let res_cpu = dw_cpu
+                .step_weighted(&stage_cpu, terms, &zero_sources, controls, Some(prep))
+                .unwrap();
+            stage_cpu = res_cpu.stage;
+
+            let vram_in = fast_unsteady_gpu_dw_cuda::DwVramStepInput {
+                dt: controls.seconds,
+                theta: controls.theta,
+                stage_tolerance: controls.stage_tolerance,
+                volume_tolerance: controls.volume_tolerance,
+                max_iterations: controls.max_iterations,
+                stage_faces: &[],
+                flux_faces: &[],
+                normal_depth_faces: &[],
+                source_rates: None,
+            };
+            session.step(&vram_in).unwrap();
+            session
+                .read_state(Some(&mut stage_gpu), Some(&mut q_gpu))
+                .unwrap();
+
+            for (&zc, &zg) in stage_cpu.iter().zip(&stage_gpu) {
+                max_wse_diff = max_wse_diff.max((zc - zg).abs());
+            }
+        }
+        assert!(
+            max_wse_diff < 1e-5,
+            "Rust->CUDA VRAM DW WSE diff {max_wse_diff:.3e} ft >= 1e-5 ft"
+        );
     }
 }

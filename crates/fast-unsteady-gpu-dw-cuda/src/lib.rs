@@ -15,12 +15,19 @@
 //!   with $N < \text{FAST\_UNSTEADY\_GPU\_AMG\_MIN\_N}$ (default `4096`).
 
 pub mod backend;
+pub mod dw_vram;
 pub mod loader;
 pub mod solver;
 
 pub use backend::{CudaAgmgBackend, PLUGIN_DESCRIPTOR, estimate_vram_bytes};
+pub use dw_vram::{
+    DwVramMeshInput, DwVramStepInput, GpuVramDwSession, GpuVramDwStats, vram_dw_available,
+    vram_dw_env_enabled, vram_dw_env_forced, vram_dw_stats,
+};
 pub use loader::{
-    AgmgLibrary, CudaDeviceInfo, CudaSolveConfig, CudaSolveInfo, FfiStatus, LIBRARY_STEM,
+    AgmgLibrary, CudaDeviceInfo, CudaDwConfig, CudaDwFluxBc, CudaDwMeshDesc, CudaDwNormalDepthBc,
+    CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, CudaSolveConfig, CudaSolveInfo, FfiStatus,
+    LIBRARY_STEM,
 };
 pub use solver::{GpuAmgOptions, GpuAmgSpdSolver, GpuAmgStats, configure, options, stats};
 

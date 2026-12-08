@@ -21,6 +21,157 @@ pub const CYCLE_KTOP2_FCG1: i32 = 2;
 pub const PREC_MP_SAFE_F32_ALL: i32 = 0;
 pub const PREC_FP64: i32 = 1;
 
+/// C ABI version for the full VRAM-resident 2D DW engine (`fu_gpu_dw_*`).
+pub const DW_ABI_VERSION: u32 = 1;
+
+/// Opaque C handle type (`FuGpuDwHandle`).
+#[repr(C)]
+pub struct FuGpuDwHandle {
+    _private: [u8; 0],
+}
+
+/// Stage boundary face descriptor matching `FuGpuDwStageBc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CudaDwStageBc {
+    pub face: i32,
+    pub _pad0: i32,
+    pub elevation: f64,
+    pub override_conductance: f64,
+}
+
+/// Flux boundary face descriptor matching `FuGpuDwFluxBc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CudaDwFluxBc {
+    pub face: i32,
+    pub _pad0: i32,
+    pub discharge: f64,
+    pub face_stage: f64,
+}
+
+/// Normal-depth boundary face descriptor matching `FuGpuDwNormalDepthBc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CudaDwNormalDepthBc {
+    pub face: i32,
+    pub _pad0: i32,
+    pub energy_slope: f64,
+}
+
+/// Static mesh, CSR, gradient stencil, and subgrid HTAB descriptor matching `FuGpuDwMeshDesc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CudaDwMeshDesc {
+    pub abi_version: u32,
+    pub num_cells: i32,
+    pub num_faces: i32,
+    pub upper_nnz: i32,
+
+    pub cell_min_elev: *const f32,
+    pub cell_surface_area: *const f32,
+    pub initial_stage: *const f64,
+
+    pub upper_row_ptr: *const i32,
+    pub upper_col_idx: *const i32,
+
+    pub face_cell_a: *const i32,
+    pub face_cell_b: *const i32,
+    pub face_length: *const f32,
+    pub face_min_elev: *const f32,
+    pub face_inv_dist: *const f64,
+    pub face_upper_slot: *const i32,
+    pub face_is_boundary: *const u8,
+    pub face_boundary_sign: *const i8,
+    pub face_type: *const u8,
+
+    pub cell_face_offsets: *const u32,
+    pub cell_face_entries: *const u32,
+
+    pub grad_row_ptr: *const i32,
+    pub grad_nbr_face: *const i32,
+    pub grad_weight: *const f64,
+
+    pub cell_htab_offsets: *const u32,
+    pub cell_htab_elev: *const f32,
+    pub cell_htab_vol: *const f32,
+
+    pub face_htab_offsets: *const u32,
+    pub face_htab_elev: *const f32,
+    pub face_htab_area: *const f32,
+    pub face_htab_perim: *const f32,
+    pub face_htab_manning_n: *const f32,
+}
+
+/// VRAM DW engine configuration matching `FuGpuDwConfig`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CudaDwConfig {
+    pub abi_version: u32,
+    pub _pad0: i32,
+    pub agmg: CudaSolveConfig,
+    pub manning_scale: f64,
+    pub gradient_root_floor: f64,
+    pub min_face_radius_ft: f64,
+    pub residual_area_fraction: f64,
+}
+
+impl Default for CudaDwConfig {
+    fn default() -> Self {
+        Self {
+            abi_version: DW_ABI_VERSION,
+            _pad0: 0,
+            agmg: CudaSolveConfig::default(),
+            manning_scale: 0.672_984_384_975_506_2,
+            gradient_root_floor: 1e-6,
+            min_face_radius_ft: 1e-6,
+            residual_area_fraction: 0.1,
+        }
+    }
+}
+
+/// Per-step boundary forcing & controls matching `FuGpuDwStepInput`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CudaDwStepInput {
+    pub dt: f64,
+    pub theta: f64,
+    pub stage_tolerance: f64,
+    pub volume_tolerance: f64,
+    pub max_iterations: i32,
+    pub num_stage_faces: i32,
+    pub num_flux_faces: i32,
+    pub num_normal_depth_faces: i32,
+    pub stage_faces: *const CudaDwStageBc,
+    pub flux_faces: *const CudaDwFluxBc,
+    pub normal_depth_faces: *const CudaDwNormalDepthBc,
+    pub source_rates: *const f64,
+}
+
+/// Per-step diagnostics & timing breakdown matching `FuGpuDwStepOutput`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CudaDwStepOutput {
+    pub converged: i32,
+    pub iterations: i32,
+    pub outer_iterations: i32,
+    pub inner_iterations: i32,
+    pub max_res_cell: i32,
+    pub max_corr_cell: i32,
+    pub total_krylov_iters: i32,
+    pub refresh_kind: i32,
+    pub vram_used_bytes: u64,
+    pub max_vol_res: f64,
+    pub max_res_depth: f64,
+    pub max_correction: f64,
+    pub forcing_ms: f64,
+    pub assemble_ms: f64,
+    pub refresh_ms: f64,
+    pub rows_spmv_ms: f64,
+    pub solve_ms: f64,
+    pub finish_ms: f64,
+}
+
 /// Status codes returned by the C ABI (`cuda/agmg_plugin.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -185,6 +336,23 @@ type FactorSolveFn = unsafe extern "C" fn(
 type DestroyFn = unsafe extern "C" fn(*mut FuGpuAgmgHandle);
 type LastErrorFn = unsafe extern "C" fn(*const FuGpuAgmgHandle) -> *const c_char;
 
+type DwCreateFn =
+    unsafe extern "C" fn(*const CudaDwMeshDesc, *const CudaDwConfig, *mut *mut FuGpuDwHandle) -> i32;
+type DwStepFn =
+    unsafe extern "C" fn(*mut FuGpuDwHandle, *const CudaDwStepInput, *mut CudaDwStepOutput) -> i32;
+type DwReadStateFn = unsafe extern "C" fn(*mut FuGpuDwHandle, *mut f64, *mut f64) -> i32;
+type DwDestroyFn = unsafe extern "C" fn(*mut FuGpuDwHandle);
+type DwLastErrorFn = unsafe extern "C" fn(*const FuGpuDwHandle) -> *const c_char;
+
+#[derive(Clone, Copy)]
+struct DwSymbols {
+    fn_create: DwCreateFn,
+    fn_step: DwStepFn,
+    fn_read_state: DwReadStateFn,
+    fn_destroy: DwDestroyFn,
+    fn_last_error: DwLastErrorFn,
+}
+
 /// Platform dynamic library handle.
 struct RawLib {
     handle: *mut c_void,
@@ -216,6 +384,7 @@ pub struct AgmgLibrary {
     fn_factor_solve: FactorSolveFn,
     fn_destroy: DestroyFn,
     fn_last_error: LastErrorFn,
+    dw_syms: Option<DwSymbols>,
 }
 
 // SAFETY: All function pointers reside in `_lib` which lives as long as `AgmgLibrary`.
@@ -324,6 +493,14 @@ impl AgmgLibrary {
             Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
         }
 
+        unsafe fn load_sym_opt<T: Copy>(handle: *mut c_void, name: &str) -> Option<T> {
+            let cname = CString::new(name).ok()?;
+            // SAFETY: `handle` is valid and `cname` is NUL-terminated.
+            let ptr = unsafe { platform::symbol(handle, cname.as_ptr()) }?;
+            // SAFETY: caller ensures `T` matches the exported C function signature in `agmg_plugin.h`.
+            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
+        }
+
         // SAFETY: `lib.handle` is a valid loaded library; signatures match `cuda/agmg_plugin.h`.
         let (fn_probe, fn_create, fn_analyze, fn_factor_solve, fn_destroy, fn_last_error) = unsafe {
             (
@@ -336,6 +513,33 @@ impl AgmgLibrary {
             )
         };
 
+        // Optional VRAM-resident 2D DW engine symbols (backward-compatible with AGMG-only plugins).
+        // SAFETY: signatures match `fu_gpu_dw_*` in `cuda/agmg_plugin.h`.
+        let dw_syms = unsafe {
+            match (
+                load_sym_opt::<DwCreateFn>(lib.handle, "fu_gpu_dw_create"),
+                load_sym_opt::<DwStepFn>(lib.handle, "fu_gpu_dw_step"),
+                load_sym_opt::<DwReadStateFn>(lib.handle, "fu_gpu_dw_read_state"),
+                load_sym_opt::<DwDestroyFn>(lib.handle, "fu_gpu_dw_destroy"),
+                load_sym_opt::<DwLastErrorFn>(lib.handle, "fu_gpu_dw_last_error"),
+            ) {
+                (
+                    Some(fn_create),
+                    Some(fn_step),
+                    Some(fn_read_state),
+                    Some(fn_destroy),
+                    Some(fn_last_error),
+                ) => Some(DwSymbols {
+                    fn_create,
+                    fn_step,
+                    fn_read_state,
+                    fn_destroy,
+                    fn_last_error,
+                }),
+                _ => None,
+            }
+        };
+
         Ok(Self {
             _lib: lib,
             loaded_path,
@@ -345,6 +549,7 @@ impl AgmgLibrary {
             fn_factor_solve,
             fn_destroy,
             fn_last_error,
+            dw_syms,
         })
     }
 
@@ -402,6 +607,118 @@ impl AgmgLibrary {
             Ok(GpuHandle { lib: self, raw })
         } else {
             Err((status, self.last_error(std::ptr::null())))
+        }
+    }
+
+    /// Whether the loaded shared library exports the VRAM-resident 2D DW engine (`fu_gpu_dw_*`).
+    pub fn has_vram_dw(&self) -> bool {
+        self.dw_syms.is_some()
+    }
+
+    pub(crate) fn dw_last_error(&self, handle: *const FuGpuDwHandle) -> String {
+        let Some(syms) = self.dw_syms else {
+            return "loaded CUDA plugin does not export fu_gpu_dw_*".into();
+        };
+        // SAFETY: `fn_last_error` accepts NULL or a valid DW handle and returns a NUL-terminated string.
+        let ptr = unsafe { (syms.fn_last_error)(handle) };
+        if ptr.is_null() {
+            return String::new();
+        }
+        // SAFETY: plugin guarantees a valid NUL-terminated string until the next call on this thread.
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Create a VRAM-resident 2D DW engine handle.
+    ///
+    /// # Safety
+    /// All pointers inside `mesh` must be valid for the duration of `fu_gpu_dw_create` and match
+    /// the declared array lengths.
+    pub unsafe fn create_dw(
+        &'static self,
+        mesh: &CudaDwMeshDesc,
+        cfg: &CudaDwConfig,
+    ) -> Result<GpuDwHandle, (FfiStatus, String)> {
+        let Some(syms) = self.dw_syms else {
+            return Err((
+                FfiStatus::NoDevice,
+                "loaded CUDA plugin does not export fu_gpu_dw_*".into(),
+            ));
+        };
+        let mut raw: *mut FuGpuDwHandle = std::ptr::null_mut();
+        // SAFETY: caller guarantees `mesh` pointers are valid for the duration of this FFI call.
+        let rc = unsafe { (syms.fn_create)(mesh, cfg, &mut raw) };
+        let status = FfiStatus::from_code(rc);
+        if status == FfiStatus::Ok && !raw.is_null() {
+            Ok(GpuDwHandle {
+                lib: self,
+                syms,
+                raw,
+            })
+        } else {
+            Err((status, self.dw_last_error(std::ptr::null())))
+        }
+    }
+}
+
+/// RAII wrapper around an opaque `FuGpuDwHandle*`.
+pub struct GpuDwHandle {
+    lib: &'static AgmgLibrary,
+    syms: DwSymbols,
+    raw: *mut FuGpuDwHandle,
+}
+
+// SAFETY: A `FuGpuDwHandle` owns exclusive GPU resources and is only accessed via `&mut self`.
+unsafe impl Send for GpuDwHandle {}
+
+impl GpuDwHandle {
+    /// Execute one full 7.0.2 semi-implicit 2D DW step in VRAM.
+    ///
+    /// # Safety
+    /// All non-null pointers inside `input` must remain valid for the duration of this call.
+    pub unsafe fn step(
+        &mut self,
+        input: &CudaDwStepInput,
+    ) -> Result<CudaDwStepOutput, (FfiStatus, String)> {
+        let mut out = CudaDwStepOutput::default();
+        // SAFETY: caller guarantees `input` pointers are valid for the duration of this call.
+        let rc = unsafe { (self.syms.fn_step)(self.raw, input, &mut out) };
+        let status = FfiStatus::from_code(rc);
+        if status == FfiStatus::Ok {
+            Ok(out)
+        } else {
+            Err((status, self.lib.dw_last_error(self.raw)))
+        }
+    }
+
+    /// Read back current stage and/or discharge arrays from VRAM into host slices.
+    pub fn read_state(
+        &mut self,
+        out_stage: Option<&mut [f64]>,
+        out_discharge: Option<&mut [f64]>,
+    ) -> Result<(), (FfiStatus, String)> {
+        let stage_ptr = out_stage.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
+        let q_ptr = out_discharge.map_or(std::ptr::null_mut(), |q| q.as_mut_ptr());
+        // SAFETY: `stage_ptr` / `q_ptr` are NULL or point to valid writable buffers of expected lengths.
+        let rc = unsafe { (self.syms.fn_read_state)(self.raw, stage_ptr, q_ptr) };
+        let status = FfiStatus::from_code(rc);
+        if status == FfiStatus::Ok {
+            Ok(())
+        } else {
+            Err((status, self.lib.dw_last_error(self.raw)))
+        }
+    }
+}
+
+impl Drop for GpuDwHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` was allocated by `fu_gpu_dw_create` and is destroyed once here.
+            unsafe {
+                (self.syms.fn_destroy)(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
         }
     }
 }
@@ -569,6 +886,13 @@ mod tests {
         assert_eq!(std::mem::size_of::<CudaDeviceInfo>(), 312);
         assert_eq!(std::mem::size_of::<CudaSolveConfig>(), 72);
         assert_eq!(std::mem::size_of::<CudaSolveInfo>(), 64);
+        assert_eq!(std::mem::size_of::<CudaDwStageBc>(), 24);
+        assert_eq!(std::mem::size_of::<CudaDwFluxBc>(), 24);
+        assert_eq!(std::mem::size_of::<CudaDwNormalDepthBc>(), 16);
+        assert_eq!(std::mem::size_of::<CudaDwMeshDesc>(), 232);
+        assert_eq!(std::mem::size_of::<CudaDwConfig>(), 112);
+        assert_eq!(std::mem::size_of::<CudaDwStepInput>(), 80);
+        assert_eq!(std::mem::size_of::<CudaDwStepOutput>(), 112);
 
         let cfg = CudaSolveConfig::default();
         assert_eq!(cfg.abi_version, ABI_VERSION);

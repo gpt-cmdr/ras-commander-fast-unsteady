@@ -18,6 +18,7 @@
 
 #define FU_GPU_AGMG_EXPORTS
 #include "agmg_plugin.h"
+#include "agmg_internal.h"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -943,6 +944,42 @@ __global__ void refresh_diag_lvl0_kernel(int n,
     }
 }
 
+__global__ void refresh_diag_lvl0_from_upper_kernel(int n,
+                                                    const double* __restrict__ upper_val,
+                                                    const int32_t* __restrict__ upper_row_ptr,
+                                                    const int32_t* __restrict__ diag_pos,
+                                                    const int32_t* __restrict__ row_ptr,
+                                                    double* __restrict__ val,
+                                                    double* __restrict__ diag,
+                                                    double* __restrict__ jac_inv_d,
+                                                    double* __restrict__ l1_inv_d,
+                                                    double* __restrict__ delta_d,
+                                                    float* __restrict__ val_norm_f32) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double old_d = diag[i];
+    double nd = __ldg(&upper_val[upper_row_ptr[i]]);
+    double dd = nd - old_d;
+    delta_d[i] = dd;
+    if (dd != 0.0) {
+        diag[i] = nd;
+        val[diag_pos[i]] = nd;
+        double old_l1_inv = l1_inv_d[i];
+        double old_l1 = (old_l1_inv > 0.0) ? (1.0 / old_l1_inv) : old_d;
+        double new_l1 = old_l1 + dd;
+        double new_jac_inv = (nd > 1e-300) ? (1.0 / nd) : 0.0;
+        double new_l1_inv = (new_l1 > 1e-300) ? (1.0 / new_l1) : 0.0;
+        jac_inv_d[i] = new_jac_inv;
+        l1_inv_d[i] = new_l1_inv;
+        if (val_norm_f32) {
+            int start = row_ptr[i], end = row_ptr[i + 1];
+            for (int k = start; k < end; ++k) {
+                val_norm_f32[k] = static_cast<float>(val[k] * new_jac_inv);
+            }
+        }
+    }
+}
+
 __global__ void refresh_diag_coarse_kernel(int n_c,
                                            const int32_t* __restrict__ agg_ptr,
                                            const int32_t* __restrict__ agg_members,
@@ -1433,6 +1470,7 @@ struct FuGpuAgmgHandle {
     int32_t base_iters = 0;
     int32_t last_iters = 0;
     bool has_base_iters = false;
+    bool force_rebuild_next = false;
     int32_t galerkin_refreshes = 0;
 
     // Device state
@@ -1470,6 +1508,7 @@ struct FuGpuAgmgHandle {
     int32_t* h_bad_diag_pinned = nullptr;
 
     cudaStream_t stream = nullptr;
+    cudaStream_t external_stream = nullptr;
     cudaEvent_t ev_start = nullptr;
     cudaEvent_t ev_stop = nullptr;
     cudaGraph_t v_graph = nullptr;
@@ -1557,11 +1596,13 @@ struct FuGpuAgmgHandle {
         if (h_bad_diag_pinned) { cudaFreeHost(h_bad_diag_pinned); h_bad_diag_pinned = nullptr; }
         if (ev_start) { cudaEventDestroy(ev_start); ev_start = nullptr; }
         if (ev_stop) { cudaEventDestroy(ev_stop); ev_stop = nullptr; }
-        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        if (stream && stream != external_stream) { cudaStreamDestroy(stream); }
+        stream = external_stream;
         uploaded = false;
         sticky_k_cycle = false;
         steps_since_rebuild = 0;
         has_base_iters = false;
+        force_rebuild_next = false;
         base_iters = 0;
         last_iters = 0;
         vram_used_bytes = 0;
@@ -1668,7 +1709,11 @@ struct FuGpuAgmgHandle {
                                   ? (total_nnz / static_cast<double>(host_levels[0].A.nnz))
                                   : 1.0;
 
-        CUDA_TRY(&last_error, cudaStreamCreate(&stream));
+        if (external_stream) {
+            stream = external_stream;
+        } else {
+            CUDA_TRY(&last_error, cudaStreamCreate(&stream));
+        }
         levels.resize(num_levels);
 
         for (int l = 0; l < num_levels; ++l) {
@@ -1846,6 +1891,66 @@ struct FuGpuAgmgHandle {
         CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
         refresh_diag_lvl0_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
             n0, d_new_diag, levels[0].d_diag_pos, levels[0].d_row_ptr,
+            levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
+            levels[0].d_delta_d, levels[0].d_val_norm_f32);
+        for (int l = 0; l + 1 < num_levels; ++l) {
+            int nc = levels[l + 1].n;
+            refresh_diag_coarse_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
+                nc, levels[l].d_agg_ptr, levels[l].d_agg_members, levels[l].d_delta_d,
+                levels[l + 1].d_diag_pos, levels[l + 1].d_row_ptr,
+                levels[l + 1].d_val, levels[l + 1].d_diag,
+                levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
+                levels[l + 1].d_val_norm_f32);
+        }
+        factor_coarsest();
+        CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
+        CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        gpu_refresh_ms = static_cast<double>(ms);
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t refresh_galerkin_device_only(const double* d_upper_src,
+                                         double& gpu_refresh_ms,
+                                         bool& bad_diag_out) {
+        int n0 = levels[0].n;
+        int blk = 256;
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        CUDA_TRY(&last_error, cudaMemsetAsync(d_bad_diag, 0, sizeof(int32_t), stream));
+        refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
+            n0, levels[0].d_row_ptr, levels[0].d_col_idx, d_full_from_upper, d_upper_src,
+            levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
+            levels[0].d_val_norm_f32);
+        for (int l = 0; l + 1 < num_levels; ++l) {
+            const DevLevel& fine = levels[l];
+            DevLevel& coarse = levels[l + 1];
+            int nc = coarse.n;
+            refresh_coarse_galerkin_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
+                nc, coarse.d_row_ptr, coarse.d_col_idx, coarse.d_src_ptr, coarse.d_src_idx,
+                fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
+                coarse.d_val_norm_f32, d_bad_diag);
+        }
+        factor_coarsest();
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, stream));
+        CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
+        CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        gpu_refresh_ms = static_cast<double>(ms);
+        bad_diag_out = (*h_bad_diag_pinned != 0);
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t refresh_diagonals_from_upper_device(const double* d_upper_src,
+                                                const int32_t* d_upper_row_ptr,
+                                                double& gpu_refresh_ms) {
+        int n0 = levels[0].n;
+        int blk = 256;
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        refresh_diag_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
+            n0, d_upper_src, d_upper_row_ptr, levels[0].d_diag_pos, levels[0].d_row_ptr,
             levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
             levels[0].d_delta_d, levels[0].d_val_norm_f32);
         for (int l = 0; l + 1 < num_levels; ++l) {
@@ -2150,16 +2255,20 @@ struct FuGpuAgmgHandle {
         return FU_GPU_AGMG_OK;
     }
 
-    int32_t compute_true_residual_norm2(int n, double& true_rr_out) {
+    int32_t compute_true_residual_norm2_with_b(int n, const double* d_b_in, double& true_rr_out) {
         int blk = 256, grd = (n + blk - 1) / blk;
         CUDA_TRY(&last_error, cudaMemsetAsync(d_rr, 0, sizeof(double), stream));
         residual_and_norm2_kernel<<<grd, blk, 0, stream>>>(
-            n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val, d_b, d_x, d_r, d_rr);
+            n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val, d_b_in, d_x, d_r, d_rr);
         CUDA_TRY(&last_error, cudaMemcpyAsync(&h_scalars_pinned[2], d_rr, sizeof(double),
                                               cudaMemcpyDeviceToHost, stream));
         CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
         true_rr_out = h_scalars_pinned[2];
         return FU_GPU_AGMG_OK;
+    }
+
+    int32_t compute_true_residual_norm2(int n, double& true_rr_out) {
+        return compute_true_residual_norm2_with_b(n, d_b, true_rr_out);
     }
 };
 
@@ -2623,3 +2732,310 @@ FU_GPU_AGMG_API const char* fu_gpu_agmg_last_error(const FuGpuAgmgHandle* h) {
 }
 
 } // extern "C"
+
+// ============================================================================
+// Internal Device-Resident Bridge for `dw_vram_engine.cu`
+// ============================================================================
+
+namespace fu_agmg_internal {
+
+void bind_external_stream(FuGpuAgmgHandle* h, cudaStream_t stream) {
+    if (!h) return;
+    h->external_stream = stream;
+    if (!h->stream) {
+        h->stream = stream;
+    }
+}
+
+uint64_t vram_used_bytes(const FuGpuAgmgHandle* h) {
+    return h ? h->vram_used_bytes : 0ULL;
+}
+
+uint64_t estimate_vram_bytes(int32_t n, int32_t upper_nnz) {
+    uint64_t nu = (n > 0) ? static_cast<uint64_t>(n) : 0ULL;
+    uint64_t full_nnz = (upper_nnz > 0) ? (static_cast<uint64_t>(upper_nnz) * 2ULL) : 0ULL;
+    return nu * 360ULL + full_nnz * 48ULL + (4ULL << 20);
+}
+
+const double* get_solution_device_ptr(const FuGpuAgmgHandle* h) {
+    return h ? h->d_x : nullptr;
+}
+
+static int32_t rebuild_from_device_upper(FuGpuAgmgHandle* h,
+                                         const double* d_upper_values,
+                                         double& out_ms) {
+    auto t0 = std::chrono::steady_clock::now();
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const int32_t n = h->upper_n;
+    const int32_t nnz = h->upper_nnz;
+    std::vector<double> host_upper(static_cast<size_t>(nnz));
+    if (h->stream) {
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(host_upper.data(), d_upper_values,
+                                                 static_cast<size_t>(nnz) * sizeof(double),
+                                                 cudaMemcpyDeviceToHost, h->stream));
+        CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    } else {
+        CUDA_TRY(&h->last_error, cudaMemcpy(host_upper.data(), d_upper_values,
+                                            static_cast<size_t>(nnz) * sizeof(double),
+                                            cudaMemcpyDeviceToHost));
+    }
+    HostCsr full_a;
+    std::vector<int32_t> full_from_upper;
+    std::vector<uint8_t> upper_in_full;
+    int32_t rc = expand_upper_to_full_csr(n, h->upper_row_ptr, h->upper_col_idx,
+                                          host_upper.data(), full_a, full_from_upper,
+                                          upper_in_full, &h->last_error);
+    if (rc != FU_GPU_AGMG_OK) return rc;
+    std::vector<HostLevel> host_levels = build_agmg_hierarchy(
+        std::move(full_a), h->cfg.beta, h->cfg.mu_max, h->cfg.coarsest_max, MAX_LEVELS);
+    rc = h->upload_hierarchy(host_levels, full_from_upper);
+    if (rc != FU_GPU_AGMG_OK) return rc;
+    h->upper_in_full = std::move(upper_in_full);
+    h->steps_since_rebuild = 0;
+    h->has_base_iters = false;
+    h->force_rebuild_next = false;
+    h->base_iters = 0;
+    h->last_iters = 0;
+    auto t1 = std::chrono::steady_clock::now();
+    out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return FU_GPU_AGMG_OK;
+}
+
+int32_t refresh_galerkin_device(FuGpuAgmgHandle* h,
+                                const double* d_upper_values,
+                                bool force_rebuild,
+                                int32_t& refresh_kind_out,
+                                double& refresh_ms_out) {
+    if (!h || !d_upper_values) {
+        set_error(h ? &h->last_error : nullptr, "refresh_galerkin_device: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->analyzed) {
+        set_error(&h->last_error, "refresh_galerkin_device called before analyze");
+        return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    }
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+
+    bool iter_degraded = h->has_base_iters && (h->last_iters > std::max(25, 2 * h->base_iters));
+    bool can_galerkin = h->uploaded &&
+                        !force_rebuild &&
+                        !h->force_rebuild_next &&
+                        !h->use_diag_precond_only &&
+                        (h->cfg.freeze_steps > 0) &&
+                        (h->steps_since_rebuild < h->cfg.freeze_steps) &&
+                        !iter_degraded;
+
+    if (can_galerkin) {
+        bool bad_diag = false;
+        int32_t rc = h->refresh_galerkin_device_only(d_upper_values, refresh_ms_out, bad_diag);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        if (!bad_diag) {
+            refresh_kind_out = 3;
+            h->steps_since_rebuild++;
+            h->galerkin_refreshes++;
+            return FU_GPU_AGMG_OK;
+        }
+    }
+
+    refresh_kind_out = 0;
+    return rebuild_from_device_upper(h, d_upper_values, refresh_ms_out);
+}
+
+int32_t refresh_diag_from_upper_device(FuGpuAgmgHandle* h,
+                                       const double* d_upper_values,
+                                       const int32_t* d_upper_row_ptr,
+                                       double& refresh_ms_out) {
+    if (!h || !d_upper_values || !d_upper_row_ptr) {
+        set_error(h ? &h->last_error : nullptr, "refresh_diag_from_upper_device: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->uploaded) {
+        set_error(&h->last_error, "refresh_diag_from_upper_device called before hierarchy upload");
+        return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    }
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    return h->refresh_diagonals_from_upper_device(d_upper_values, d_upper_row_ptr, refresh_ms_out);
+}
+
+int32_t solve_device(FuGpuAgmgHandle* h,
+                     const double* d_rhs,
+                     const double* d_upper_values,
+                     double* d_sol_out,
+                     int32_t& refresh_kind_io,
+                     int32_t& iters_out,
+                     int32_t& used_k_out,
+                     bool& converged_out,
+                     double& solve_ms_out,
+                     double& extra_rebuild_ms_out) {
+    if (!h || !d_rhs || !d_upper_values) {
+        set_error(h ? &h->last_error : nullptr, "solve_device: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->uploaded) {
+        set_error(&h->last_error, "solve_device called before hierarchy upload");
+        return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    }
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+
+    const int32_t n = h->upper_n;
+    const int blk = 256, grd = (n + blk - 1) / blk;
+    extra_rebuild_ms_out = 0.0;
+    solve_ms_out = 0.0;
+    iters_out = 0;
+    used_k_out = 0;
+    converged_out = false;
+
+    CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_rr, 0, sizeof(double), h->stream));
+    dot_kernel<<<grd, blk, 0, h->stream>>>(n, d_rhs, d_rhs, h->d_rr);
+    CUDA_TRY(&h->last_error, cudaMemcpyAsync(&h->h_scalars_pinned[2], h->d_rr, sizeof(double),
+                                             cudaMemcpyDeviceToHost, h->stream));
+    CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    double b_norm2 = h->h_scalars_pinned[2];
+
+    if (!std::isfinite(b_norm2)) {
+        set_error(&h->last_error, "device rhs contains non-finite values");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (b_norm2 == 0.0) {
+        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, static_cast<size_t>(n) * sizeof(double), h->stream));
+        if (d_sol_out && d_sol_out != h->d_x) {
+            CUDA_TRY(&h->last_error, cudaMemsetAsync(d_sol_out, 0, static_cast<size_t>(n) * sizeof(double), h->stream));
+        }
+        converged_out = true;
+        return FU_GPU_AGMG_OK;
+    }
+
+    double target2 = h->cfg.tol * h->cfg.tol * b_norm2;
+    int total_iters = 0;
+    bool converged = false;
+    bool used_k = false;
+    double true_rr = b_norm2;
+
+    auto run_krylov_device = [&]() -> int32_t {
+        total_iters = 0;
+        converged = false;
+        used_k = false;
+        double rr = b_norm2;
+
+        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, static_cast<size_t>(n) * sizeof(double), h->stream));
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_r, d_rhs, static_cast<size_t>(n) * sizeof(double),
+                                                 cudaMemcpyDeviceToDevice, h->stream));
+        CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_start, h->stream));
+
+        bool start_with_k = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_KTOP2_FCG1) ||
+                            (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && h->sticky_k_cycle);
+
+        if (start_with_k && !h->use_diag_precond_only) {
+            used_k = true;
+            int it_k = 0;
+            int32_t rc = h->run_fcg1_phase(n, h->cfg.max_iters, target2, it_k, converged, rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            total_iters += it_k;
+        } else {
+            int probe_limit = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !h->use_diag_precond_only)
+                                  ? std::min(h->cfg.adaptive_switch_iters, h->cfg.max_iters)
+                                  : h->cfg.max_iters;
+            int it_v = 0;
+            int32_t rc = h->run_pcg_phase(n, probe_limit, target2, it_v, converged, rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            total_iters += it_v;
+
+            if (!converged && h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
+                !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
+                bool fast_v_progress = std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
+                if (fast_v_progress) {
+                    int it_v2 = 0;
+                    rc = h->run_pcg_phase(n, h->cfg.max_iters - total_iters, target2, it_v2, converged, rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_v2;
+                }
+                if (!converged && total_iters < h->cfg.max_iters) {
+                    used_k = true;
+                    h->sticky_k_cycle = true;
+                    double cur_true_rr = b_norm2;
+                    rc = h->compute_true_residual_norm2_with_b(n, d_rhs, cur_true_rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    if (!std::isfinite(cur_true_rr) || cur_true_rr > b_norm2) {
+                        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, static_cast<size_t>(n) * sizeof(double), h->stream));
+                        CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_r, d_rhs, static_cast<size_t>(n) * sizeof(double),
+                                                                 cudaMemcpyDeviceToDevice, h->stream));
+                    }
+                    int it_k = 0;
+                    rc = h->run_fcg1_phase(n, h->cfg.max_iters - total_iters, target2, it_k, converged, rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_k;
+                }
+            }
+        }
+
+        true_rr = rr;
+        {
+            int32_t rc = h->compute_true_residual_norm2_with_b(n, d_rhs, true_rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            if (converged && true_rr > target2 && total_iters < h->cfg.max_iters) {
+                int polish_max = std::min(4, h->cfg.max_iters - total_iters);
+                int it_p = 0;
+                bool p_conv = false;
+                if (used_k && !h->use_diag_precond_only) {
+                    rc = h->run_fcg1_phase(n, polish_max, target2, it_p, p_conv, true_rr);
+                } else {
+                    rc = h->run_pcg_phase(n, polish_max, target2, it_p, p_conv, true_rr);
+                }
+                if (rc != FU_GPU_AGMG_OK) return rc;
+                total_iters += it_p;
+                rc = h->compute_true_residual_norm2_with_b(n, d_rhs, true_rr);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+            }
+            converged = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+        }
+
+        CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_stop, h->stream));
+        CUDA_TRY(&h->last_error, cudaEventSynchronize(h->ev_stop));
+        float ms_f = 0.0f;
+        CUDA_TRY(&h->last_error, cudaEventElapsedTime(&ms_f, h->ev_start, h->ev_stop));
+        solve_ms_out += static_cast<double>(ms_f);
+        return FU_GPU_AGMG_OK;
+    };
+
+    int32_t rc = run_krylov_device();
+    if (rc != FU_GPU_AGMG_OK) return rc;
+
+    // Adaptive fallback if frozen-P Galerkin refresh failed to converge (e.g. wetting shock)
+    if (refresh_kind_io == 3 && !converged) {
+        rc = rebuild_from_device_upper(h, d_upper_values, extra_rebuild_ms_out);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        refresh_kind_io = 0;
+        rc = run_krylov_device();
+        if (rc != FU_GPU_AGMG_OK) return rc;
+    }
+
+    h->last_iters = total_iters;
+    if (!h->has_base_iters) {
+        h->base_iters = total_iters;
+        h->has_base_iters = true;
+    } else if (refresh_kind_io == 3 && total_iters > std::max(30, 3 * std::max(h->base_iters, 5))) {
+        h->force_rebuild_next = true;
+    }
+
+    if (d_sol_out && d_sol_out != h->d_x) {
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(d_sol_out, h->d_x, static_cast<size_t>(n) * sizeof(double),
+                                                 cudaMemcpyDeviceToDevice, h->stream));
+    }
+
+    iters_out = total_iters;
+    used_k_out = used_k ? 1 : 0;
+    converged_out = converged;
+
+    if (!converged) {
+        double rel_res = std::sqrt(std::max(true_rr, 0.0)) / std::sqrt(b_norm2);
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "GPU AGMG (VRAM-DW) did not converge in %d iterations (rel_res=%.3e > tol=%.3e)",
+                      total_iters, rel_res, h->cfg.tol);
+        set_error(&h->last_error, buf);
+        return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+    }
+    return FU_GPU_AGMG_OK;
+}
+
+} // namespace fu_agmg_internal

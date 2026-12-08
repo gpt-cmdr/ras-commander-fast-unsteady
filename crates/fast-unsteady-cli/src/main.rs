@@ -206,6 +206,15 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
             "cpu_fallbacks": s.cpu_fallbacks,
             "total_iters": s.total_iters,
             "gpu_solve_s": s.gpu_solve_s,
+            "vram_dw": {
+                "vram_dw_steps": s.vram_dw.vram_dw_steps,
+                "gpu_forcing_s": s.vram_dw.gpu_forcing_s,
+                "gpu_assemble_s": s.vram_dw.gpu_assemble_s,
+                "gpu_refresh_s": s.vram_dw.gpu_refresh_s,
+                "gpu_rows_spmv_s": s.vram_dw.gpu_rows_spmv_s,
+                "gpu_solve_s": s.vram_dw.gpu_solve_s,
+                "readbacks": s.vram_dw.readbacks,
+            },
         })
     }
     #[cfg(not(feature = "gpu-cuda"))]

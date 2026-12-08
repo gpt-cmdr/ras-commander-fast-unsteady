@@ -48,7 +48,7 @@ fi
 
 nvcc -O3 -std=c++17 -arch="${SM_ARCH}" "${NVCC_EXTRA[@]}" \
     -Xcompiler -fPIC -shared \
-    agmg_plugin.cu -o libfast_unsteady_gpu_agmg.so
+    agmg_plugin.cu dw_vram_engine.cu -o libfast_unsteady_gpu_agmg.so
 
 echo "Built: ${SCRIPT_DIR}/libfast_unsteady_gpu_agmg.so"
 
@@ -58,4 +58,12 @@ if command -v g++ >/dev/null 2>&1 && [ -f test_c_abi.cpp ]; then
         -Wl,-rpath,'$ORIGIN' \
         -o test_c_abi
     echo "Built: ${SCRIPT_DIR}/test_c_abi"
+fi
+
+if command -v g++ >/dev/null 2>&1 && [ -f test_dw_vram.cpp ]; then
+    g++ -O3 -std=c++17 test_dw_vram.cpp \
+        -L"${SCRIPT_DIR}" -lfast_unsteady_gpu_agmg \
+        -Wl,-rpath,'$ORIGIN' \
+        -o test_dw_vram
+    echo "Built: ${SCRIPT_DIR}/test_dw_vram"
 fi

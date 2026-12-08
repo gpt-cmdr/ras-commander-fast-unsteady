@@ -546,14 +546,31 @@ pub fn solve(
             let (make, name) = dw_solver(backend)?;
             let model = Model::read(bundle)?;
             let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
-            let output =
-                model.run_fixed_step_outputs_with_threads(make, dss.hydrograph_seconds, threads)?;
+            #[cfg(feature = "gpu-cuda")]
+            let vram_output = if backend == Backend::GpuAmg {
+                model.try_run_fixed_step_vram(dss.hydrograph_seconds)?
+            } else {
+                None
+            };
+            #[cfg(not(feature = "gpu-cuda"))]
+            let vram_output: Option<crate::model::Output> = None;
+            let (output, solver_label) = match vram_output {
+                Some(out) => (out, "gpu-amg-dw-vram"),
+                None => (
+                    model.run_fixed_step_outputs_with_threads(
+                        make,
+                        dss.hydrograph_seconds,
+                        threads,
+                    )?,
+                    name,
+                ),
+            };
             let run_s = start.elapsed().as_secs_f64();
             let tree = model.fixed_step_result_tree(bundle, &output)?;
             Ok(Solved {
                 tree,
                 run_s,
-                linear_solver: name,
+                linear_solver: solver_label,
             })
         }
         Engine::SweElm => {

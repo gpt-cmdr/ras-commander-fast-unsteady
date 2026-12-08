@@ -127,6 +127,163 @@ FU_GPU_AGMG_API void fu_gpu_agmg_destroy(FuGpuAgmgHandle *h);
 /* Return a NUL-terminated error message for the last failed operation on `h` (or global if NULL). */
 FU_GPU_AGMG_API const char *fu_gpu_agmg_last_error(const FuGpuAgmgHandle *h);
 
+/* ============================================================================
+ * Full VRAM-Resident 2D Diffusion Wave Engine C ABI (`fu_gpu_dw_*`)
+ * ============================================================================ */
+
+#define FU_GPU_DW_ABI_VERSION 1u
+
+/* Face step term kinds */
+#define FU_GPU_DW_FACE_CLOSED   0u
+#define FU_GPU_DW_FACE_INTERIOR 1u
+#define FU_GPU_DW_FACE_STAGE    2u
+#define FU_GPU_DW_FACE_FLUX     3u
+
+typedef struct FuGpuDwHandle FuGpuDwHandle;
+
+typedef struct FuGpuDwStageBc {
+    int32_t face;
+    int32_t _pad0;
+    double elevation;
+    /* < 0.0: compute conductance from face HTAB + dw_gradient (exact 7.0.2).
+     * >= 0.0: use prescribed conductance directly (unit/synthetic tests). */
+    double override_conductance;
+} FuGpuDwStageBc;
+
+typedef struct FuGpuDwFluxBc {
+    int32_t face;
+    int32_t _pad0;
+    double discharge;
+    /* Flow-line distributed stage (for normal_gradient ghost cell when > face_invert).
+     * Pass NaN or <= -1e300 when absent. */
+    double face_stage;
+} FuGpuDwFluxBc;
+
+typedef struct FuGpuDwNormalDepthBc {
+    int32_t face;
+    int32_t _pad0;
+    double energy_slope;
+} FuGpuDwNormalDepthBc;
+
+typedef struct FuGpuDwMeshDesc {
+    uint32_t abi_version;
+    int32_t num_cells;              /* Physical cell count N */
+    int32_t num_faces;              /* Total face count F */
+    int32_t upper_nnz;              /* Upper-triangle CSR nnz (diagonal first per row) */
+
+    /* Cell geometry (length num_cells) */
+    const float *cell_min_elev;
+    const float *cell_surface_area;
+    const double *initial_stage;
+
+    /* Upper-triangle SPD CSR pattern (length num_cells+1, upper_nnz) */
+    const int32_t *upper_row_ptr;
+    const int32_t *upper_col_idx;
+
+    /* Face geometry (length num_faces) */
+    const int32_t *face_cell_a;      /* [0..num_cells) or ghost >= num_cells */
+    const int32_t *face_cell_b;
+    const float *face_length;
+    const float *face_min_elev;
+    const double *face_inv_dist;
+    const int32_t *face_upper_slot;  /* Upper CSR slot for interior faces, -1 for boundary */
+    const uint8_t *face_is_boundary; /* 0 = interior, 1 = boundary */
+    const int8_t *face_boundary_sign;/* +1 if cell_a is physical, -1 if cell_b is physical, 0 if interior */
+    const uint8_t *face_type;        /* Static face classification (0 = interior, 1 = boundary) */
+
+    /* Cell-face CSR adjacency (length num_cells+1, cell_face_offsets[num_cells]) */
+    const uint32_t *cell_face_offsets;
+    /* Packed u32: low 31 bits = face index, bit 31 = 1 if orientation == -1 else 0 */
+    const uint32_t *cell_face_entries;
+
+    /* Flat CSR dw_gradient tangential stencil per face (length num_faces+1, grad_row_ptr[num_faces]) */
+    const int32_t *grad_row_ptr;
+    const int32_t *grad_nbr_face;
+    const double *grad_weight;
+
+    /* Cell volume HTAB CSR (length num_cells+1, cell_htab_offsets[num_cells])
+     * Converted internally into warp-coalesced AoSoA-32 in VRAM. */
+    const uint32_t *cell_htab_offsets;
+    const float *cell_htab_elev;
+    const float *cell_htab_vol;
+
+    /* Face hydraulics HTAB CSR (length num_faces+1, face_htab_offsets[num_faces])
+     * Converted internally into warp-coalesced AoSoA-32 in VRAM. */
+    const uint32_t *face_htab_offsets;
+    const float *face_htab_elev;
+    const float *face_htab_area;
+    const float *face_htab_perim;
+    const float *face_htab_manning_n;
+} FuGpuDwMeshDesc;
+
+typedef struct FuGpuDwConfig {
+    uint32_t abi_version;
+    int32_t _pad0;
+    FuGpuAgmgConfig agmg;           /* Embedded AGMG config + MemoryBudget VRAM cap */
+    double manning_scale;           /* Default 0.6729843849755062 (0.3048^(1/3)); <=0 uses default */
+    double gradient_root_floor;     /* Default 1e-6; <=0 uses default */
+    double min_face_radius_ft;      /* Default 1e-6; <=0 uses default */
+    double residual_area_fraction;  /* Default 0.1; <=0 uses default */
+} FuGpuDwConfig;
+
+typedef struct FuGpuDwStepInput {
+    double dt;                      /* Time step in seconds (> 0) */
+    double theta;                   /* Implicit weighting in [0.5, 1.0] */
+    double stage_tolerance;         /* Outer stage correction tolerance (ft) */
+    double volume_tolerance;        /* Inner volume residual depth tolerance (ft) */
+    int32_t max_iterations;         /* Max inner/outer iterations */
+    int32_t num_stage_faces;
+    int32_t num_flux_faces;
+    int32_t num_normal_depth_faces;
+    const FuGpuDwStageBc *stage_faces;              /* NULL if num_stage_faces == 0 */
+    const FuGpuDwFluxBc *flux_faces;                /* NULL if num_flux_faces == 0 */
+    const FuGpuDwNormalDepthBc *normal_depth_faces; /* NULL if num_normal_depth_faces == 0 */
+    const double *source_rates;     /* Optional per-cell volumetric source rate (ft^3/s), NULL = zero */
+} FuGpuDwStepInput;
+
+typedef struct FuGpuDwStepOutput {
+    int32_t converged;              /* 1 if stage_tol reached, 0 if stopped at max_iterations */
+    int32_t iterations;             /* Total linear solves executed in this step */
+    int32_t outer_iterations;       /* Outer iterations completed (1-based) */
+    int32_t inner_iterations;       /* Inner iterations in last outer loop */
+    int32_t max_res_cell;           /* Cell index of max_res_depth (-1 if all dry) */
+    int32_t max_corr_cell;          /* Cell index of max_correction (-1 if all dry) */
+    int32_t total_krylov_iters;     /* Total AGMG Krylov iterations across all Newton solves */
+    int32_t refresh_kind;           /* 0=full rebuild, 1=diag refresh, 3=in-VRAM Galerkin refresh */
+    uint64_t vram_used_bytes;       /* Total VRAM used by DW engine + embedded AGMG */
+    double max_vol_res;             /* Max |rhs[i]| (ft^3) */
+    double max_res_depth;           /* Max residual depth (ft), reported for diagnostics */
+    double max_correction;          /* Max outer stage correction (ft) */
+    double forcing_ms;              /* GPU face forcing kernels (ms) */
+    double assemble_ms;             /* GPU matrix + target assembly kernel (ms) */
+    double refresh_ms;              /* GPU Galerkin + inner diag refresh (ms) */
+    double rows_spmv_ms;            /* GPU rows + SpMV + residual reduction (ms) */
+    double solve_ms;                /* GPU AGMG Krylov solves (ms) */
+    double finish_ms;               /* GPU discharge + stage clamp (ms) */
+} FuGpuDwStepOutput;
+
+/* Create a VRAM-resident 2D DW engine handle, uploading static mesh & AoSoA-32 HTABs once. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc *mesh,
+                                         const FuGpuDwConfig *cfg,
+                                         FuGpuDwHandle **out);
+
+/* Execute one full 7.0.2 semi-implicit 2D DW timestep 100% in VRAM in FP64. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle *h,
+                                       const FuGpuDwStepInput *in,
+                                       FuGpuDwStepOutput *out);
+
+/* Read back current cell stages (length num_cells) and/or face discharges (length num_faces).
+ * Either output pointer may be NULL to skip that D2H copy. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_state(FuGpuDwHandle *h,
+                                             double *out_stage,
+                                             double *out_discharge);
+
+/* Release all GPU and host resources held by the DW engine handle. Safe to call with NULL. */
+FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle *h);
+
+/* Return a NUL-terminated error message for the last failed DW engine operation. */
+FU_GPU_AGMG_API const char *fu_gpu_dw_last_error(const FuGpuDwHandle *h);
+
 #ifdef __cplusplus
 }
 #endif

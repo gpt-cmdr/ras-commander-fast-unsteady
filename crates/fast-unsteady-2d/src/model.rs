@@ -1,6 +1,8 @@
 //! Standalone DW prototype. The production capability gate still refuses 2D solves.
 
 mod lateral;
+#[cfg(feature = "gpu-cuda")]
+pub(crate) mod vram_dw;
 pub use lateral::{LateralCoupledModel, LateralCoupledOutput};
 
 use crate::adaptive::{NativeCourantControls, NativeStepController};

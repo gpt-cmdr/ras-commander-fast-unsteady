@@ -43,7 +43,7 @@ try {
     Write-Host "arch: $Arch"
 
     & $nvcc.Source -O3 -std=c++17 "-arch=$Arch" -DFU_GPU_AGMG_EXPORTS --shared `
-        agmg_plugin.cu -o fast_unsteady_gpu_agmg.dll
+        agmg_plugin.cu dw_vram_engine.cu -o fast_unsteady_gpu_agmg.dll
     if ($LASTEXITCODE -ne 0) { throw "nvcc build failed with exit code $LASTEXITCODE" }
 
     Write-Host "Built: $(Join-Path $ScriptDir 'fast_unsteady_gpu_agmg.dll')"
@@ -53,6 +53,12 @@ try {
         & $cl.Source /O2 /EHsc /std:c++17 test_c_abi.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_c_abi.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_c_abi.exe')"
+        }
+    }
+    if ($cl -and (Test-Path "test_dw_vram.cpp") -and (Test-Path "fast_unsteady_gpu_agmg.lib")) {
+        & $cl.Source /O2 /EHsc /std:c++17 test_dw_vram.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_dw_vram.exe
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "Built: $(Join-Path $ScriptDir 'test_dw_vram.exe')"
         }
     }
 }

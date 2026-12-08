@@ -16,6 +16,7 @@
 //! | `FAST_UNSTEADY_GPU_AMG_LIB` | *(auto)* | Explicit path to `libfast_unsteady_gpu_agmg.{so,dll}`. |
 
 use crate::backend::{CudaAgmgBackend, estimate_vram_bytes};
+use crate::dw_vram::{GpuVramDwStats, vram_dw_stats};
 use crate::loader::{
     AgmgLibrary, CYCLE_ADAPTIVE, CYCLE_KTOP2_FCG1, CYCLE_V_PCG, CudaSolveConfig, CudaSolveInfo,
     FfiStatus, GpuHandle, PREC_FP64, PREC_MP_SAFE_F32_ALL,
@@ -144,6 +145,7 @@ pub struct GpuAmgStats {
     pub cpu_fallbacks: u64,
     pub total_iters: u64,
     pub gpu_solve_s: f64,
+    pub vram_dw: GpuVramDwStats,
 }
 
 static DEVICE_META: Mutex<Option<(String, u64)>> = Mutex::new(None);
@@ -154,9 +156,13 @@ static STAT_CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static STAT_TOTAL_ITERS: AtomicU64 = AtomicU64::new(0);
 static STAT_GPU_SOLVE_NS: AtomicU64 = AtomicU64::new(0);
 
-fn record_device(dev: &DeviceCapabilities) {
+pub(crate) fn record_device_meta(dev: &DeviceCapabilities) {
     let mut guard = DEVICE_META.lock().unwrap();
     *guard = Some((dev.name.clone(), dev.vram_bytes));
+}
+
+fn record_device(dev: &DeviceCapabilities) {
+    record_device_meta(dev);
 }
 
 fn record_gpu_solve(info: &CudaSolveInfo) {
@@ -197,6 +203,7 @@ pub fn stats() -> GpuAmgStats {
         cpu_fallbacks: STAT_CPU_FALLBACKS.load(Ordering::Relaxed),
         total_iters: STAT_TOTAL_ITERS.load(Ordering::Relaxed),
         gpu_solve_s: STAT_GPU_SOLVE_NS.load(Ordering::Relaxed) as f64 * 1e-9,
+        vram_dw: vram_dw_stats(),
     }
 }
 

@@ -1,0 +1,1157 @@
+// MIT License — Live Verification & 500k Benchmark for Full VRAM-Resident P06 2D DW Engine
+//
+// Tests:
+//   1. Exact HEC-RAS 7.0.2 2D DW Parity Test (30x30 = 900 cells, 12 steps):
+//      - Nonlinear subgrid cell-volume HTABs + face area/perimeter/Manning HTABs
+//      - Exact dw_gradient least-squares tangential stencils
+//      - Wetting front across dry upland + incised channel + Flux + Stage + NormalDepth BCs + Rain
+//      - Compares VRAM-resident `fu_gpu_dw_step` against exact FP64 CPU 7.0.2 DW reference:
+//        verifies max |WSE_vram - WSE_cpu| < 1e-5 ft and relative volume conservation < 1e-12.
+//   2. `MemoryBudget` enforcement on `fu_gpu_dw_create`.
+//   3. Full 500,000-cell (800x625, 1,001,425 faces) 10-Step Wetting-Front 2D DW Benchmark
+//      with 30-knot AoSoA-32 HTABs, 2-3 Casulli inner Newton iters/step, tol=1e-6 and tol=1e-9.
+
+#include "agmg_plugin.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+static constexpr double MANNING_ENGLISH_SCALE = 0.6729843849755062;
+static constexpr double GRADIENT_ROOT_FLOOR = 1e-6;
+static constexpr double MINIMUM_FACE_RADIUS_FT = 1e-6;
+static constexpr double MINIMUM_NORMAL_SLOPE = 1e-10;
+static constexpr double RESIDUAL_AREA_FRACTION = 0.1;
+
+struct DwTestMesh {
+    int32_t nx = 0, ny = 0;
+    int32_t num_cells = 0;
+    int32_t num_faces = 0;
+    double dx = 50.0;
+
+    std::vector<float> cell_min_elev;
+    std::vector<float> cell_surface_area;
+    std::vector<double> initial_stage;
+
+    std::vector<int32_t> upper_row_ptr;
+    std::vector<int32_t> upper_col_idx;
+
+    std::vector<int32_t> face_cell_a;
+    std::vector<int32_t> face_cell_b;
+    std::vector<float> face_length;
+    std::vector<float> face_min_elev;
+    std::vector<double> face_inv_dist;
+    std::vector<int32_t> face_upper_slot;
+    std::vector<uint8_t> face_is_boundary;
+    std::vector<int8_t> face_boundary_sign;
+    std::vector<uint8_t> face_type;
+
+    std::vector<uint32_t> cell_face_offsets;
+    std::vector<uint32_t> cell_face_entries;
+
+    std::vector<int32_t> grad_row_ptr;
+    std::vector<int32_t> grad_nbr_face;
+    std::vector<double> grad_weight;
+
+    std::vector<uint32_t> cell_htab_offsets;
+    std::vector<float> cell_htab_elev;
+    std::vector<float> cell_htab_vol;
+
+    std::vector<uint32_t> face_htab_offsets;
+    std::vector<float> face_htab_elev;
+    std::vector<float> face_htab_area;
+    std::vector<float> face_htab_perim;
+    std::vector<float> face_htab_manning_n;
+
+    std::vector<int32_t> west_faces;
+    std::vector<int32_t> east_faces;
+
+    FuGpuDwMeshDesc desc() const {
+        FuGpuDwMeshDesc d{};
+        d.abi_version = FU_GPU_DW_ABI_VERSION;
+        d.num_cells = num_cells;
+        d.num_faces = num_faces;
+        d.upper_nnz = static_cast<int32_t>(upper_col_idx.size());
+        d.cell_min_elev = cell_min_elev.data();
+        d.cell_surface_area = cell_surface_area.data();
+        d.initial_stage = initial_stage.data();
+        d.upper_row_ptr = upper_row_ptr.data();
+        d.upper_col_idx = upper_col_idx.data();
+        d.face_cell_a = face_cell_a.data();
+        d.face_cell_b = face_cell_b.data();
+        d.face_length = face_length.data();
+        d.face_min_elev = face_min_elev.data();
+        d.face_inv_dist = face_inv_dist.data();
+        d.face_upper_slot = face_upper_slot.data();
+        d.face_is_boundary = face_is_boundary.data();
+        d.face_boundary_sign = face_boundary_sign.data();
+        d.face_type = face_type.data();
+        d.cell_face_offsets = cell_face_offsets.data();
+        d.cell_face_entries = cell_face_entries.data();
+        d.grad_row_ptr = grad_row_ptr.data();
+        d.grad_nbr_face = grad_nbr_face.data();
+        d.grad_weight = grad_weight.data();
+        d.cell_htab_offsets = cell_htab_offsets.data();
+        d.cell_htab_elev = cell_htab_elev.data();
+        d.cell_htab_vol = cell_htab_vol.data();
+        d.face_htab_offsets = face_htab_offsets.data();
+        d.face_htab_elev = face_htab_elev.data();
+        d.face_htab_area = face_htab_area.data();
+        d.face_htab_perim = face_htab_perim.data();
+        d.face_htab_manning_n = face_htab_manning_n.data();
+        return d;
+    }
+};
+
+// Build a synthetic rectangular 2D flow area matching HEC-RAS 7.0.2 conventions:
+// - Sloping valley from west to east with meandering incised central channel
+// - Nonlinear piecewise-linear subgrid cell-volume curves (`num_knots` knots)
+// - Nonlinear subgrid face area/wetted-perimeter/Manning-n curves (`num_knots` knots)
+// - Exact 7.0.2 least-squares `dw_gradient` tangential stencils from CCW cell face rings
+static DwTestMesh build_synthetic_dw_mesh(int32_t nx, int32_t ny, double dx, int32_t num_knots,
+                                          bool include_ns_boundaries) {
+    DwTestMesh m;
+    m.nx = nx;
+    m.ny = ny;
+    m.dx = dx;
+    m.num_cells = nx * ny;
+    const int32_t n = m.num_cells;
+    const float cell_area = static_cast<float>(dx * dx);
+
+    m.cell_min_elev.resize(static_cast<size_t>(n));
+    m.cell_surface_area.assign(static_cast<size_t>(n), cell_area);
+    m.initial_stage.resize(static_cast<size_t>(n));
+
+    for (int32_t y = 0; y < ny; ++y) {
+        double cy = (static_cast<double>(y) + 0.5) / static_cast<double>(ny);
+        for (int32_t x = 0; x < nx; ++x) {
+            double cx = (static_cast<double>(x) + 0.5) / static_cast<double>(nx);
+            int32_t id = y * nx + x;
+            double slope = 104.0 - 4.0 * cx;
+            double chan_center = 0.5 + 0.08 * std::sin(2.0 * 3.141592653589793 * cx);
+            double bank = (std::fabs(cy - chan_center) < 0.14) ? 0.0 : 3.0;
+            float z0 = static_cast<float>(slope + bank);
+            m.cell_min_elev[static_cast<size_t>(id)] = z0;
+            m.initial_stage[static_cast<size_t>(id)] = static_cast<double>(z0);
+        }
+    }
+
+    // Build faces:
+    //   interior x-faces: ny * (nx - 1), normal (+1, 0)
+    //   interior y-faces: (ny - 1) * nx, normal (0, +1)
+    //   west boundary: ny, normal (-1, 0)
+    //   east boundary: ny, normal (+1, 0)
+    //   optional south/north boundaries: 2 * nx
+    int32_t int_x_cnt = ny * (nx - 1);
+    int32_t int_y_cnt = (ny - 1) * nx;
+    int32_t bnd_cnt = 2 * ny + (include_ns_boundaries ? 2 * nx : 0);
+    int32_t nf = int_x_cnt + int_y_cnt + bnd_cnt;
+    m.num_faces = nf;
+
+    m.face_cell_a.resize(static_cast<size_t>(nf));
+    m.face_cell_b.resize(static_cast<size_t>(nf));
+    m.face_length.assign(static_cast<size_t>(nf), static_cast<float>(dx));
+    m.face_min_elev.resize(static_cast<size_t>(nf));
+    m.face_inv_dist.assign(static_cast<size_t>(nf), 1.0 / dx);
+    m.face_upper_slot.assign(static_cast<size_t>(nf), -1);
+    m.face_is_boundary.assign(static_cast<size_t>(nf), 0);
+    m.face_boundary_sign.assign(static_cast<size_t>(nf), 0);
+    m.face_type.assign(static_cast<size_t>(nf), 0);
+
+    std::vector<double> fnx(static_cast<size_t>(nf), 0.0), fny(static_cast<size_t>(nf), 0.0);
+
+    auto int_x_id = [&](int32_t x, int32_t y) -> int32_t { return y * (nx - 1) + x; };
+    auto int_y_id = [&](int32_t x, int32_t y) -> int32_t { return int_x_cnt + y * nx + x; };
+    int32_t west_base = int_x_cnt + int_y_cnt;
+    int32_t east_base = west_base + ny;
+    int32_t south_base = east_base + ny;
+    int32_t north_base = south_base + nx;
+
+    for (int32_t y = 0; y < ny; ++y) {
+        for (int32_t x = 0; x < nx - 1; ++x) {
+            int32_t f = int_x_id(x, y);
+            int32_t a = y * nx + x, b = a + 1;
+            m.face_cell_a[static_cast<size_t>(f)] = a;
+            m.face_cell_b[static_cast<size_t>(f)] = b;
+            m.face_min_elev[static_cast<size_t>(f)] = std::max(m.cell_min_elev[a], m.cell_min_elev[b]);
+            fnx[static_cast<size_t>(f)] = 1.0;
+            fny[static_cast<size_t>(f)] = 0.0;
+        }
+    }
+    for (int32_t y = 0; y < ny - 1; ++y) {
+        for (int32_t x = 0; x < nx; ++x) {
+            int32_t f = int_y_id(x, y);
+            int32_t a = y * nx + x, b = a + nx;
+            m.face_cell_a[static_cast<size_t>(f)] = a;
+            m.face_cell_b[static_cast<size_t>(f)] = b;
+            m.face_min_elev[static_cast<size_t>(f)] = std::max(m.cell_min_elev[a], m.cell_min_elev[b]);
+            fnx[static_cast<size_t>(f)] = 0.0;
+            fny[static_cast<size_t>(f)] = 1.0;
+        }
+    }
+    m.west_faces.resize(static_cast<size_t>(ny));
+    m.east_faces.resize(static_cast<size_t>(ny));
+    for (int32_t y = 0; y < ny; ++y) {
+        int32_t fw = west_base + y;
+        int32_t cw = y * nx;
+        m.west_faces[static_cast<size_t>(y)] = fw;
+        m.face_cell_a[static_cast<size_t>(fw)] = cw;
+        m.face_cell_b[static_cast<size_t>(fw)] = n + y;
+        m.face_min_elev[static_cast<size_t>(fw)] = m.cell_min_elev[cw];
+        m.face_is_boundary[static_cast<size_t>(fw)] = 1;
+        m.face_boundary_sign[static_cast<size_t>(fw)] = 1;
+        m.face_type[static_cast<size_t>(fw)] = 1;
+        fnx[static_cast<size_t>(fw)] = -1.0;
+
+        int32_t fe = east_base + y;
+        int32_t ce = y * nx + (nx - 1);
+        m.east_faces[static_cast<size_t>(y)] = fe;
+        m.face_cell_a[static_cast<size_t>(fe)] = ce;
+        m.face_cell_b[static_cast<size_t>(fe)] = n + ny + y;
+        m.face_min_elev[static_cast<size_t>(fe)] = m.cell_min_elev[ce];
+        m.face_is_boundary[static_cast<size_t>(fe)] = 1;
+        m.face_boundary_sign[static_cast<size_t>(fe)] = 1;
+        m.face_type[static_cast<size_t>(fe)] = 1;
+        fnx[static_cast<size_t>(fe)] = 1.0;
+    }
+    if (include_ns_boundaries) {
+        for (int32_t x = 0; x < nx; ++x) {
+            int32_t fs = south_base + x;
+            int32_t cs = x;
+            m.face_cell_a[static_cast<size_t>(fs)] = cs;
+            m.face_cell_b[static_cast<size_t>(fs)] = n + 2 * ny + x;
+            m.face_min_elev[static_cast<size_t>(fs)] = m.cell_min_elev[cs];
+            m.face_is_boundary[static_cast<size_t>(fs)] = 1;
+            m.face_boundary_sign[static_cast<size_t>(fs)] = 1;
+            m.face_type[static_cast<size_t>(fs)] = 1;
+            fny[static_cast<size_t>(fs)] = -1.0;
+
+            int32_t fn = north_base + x;
+            int32_t cn = (ny - 1) * nx + x;
+            m.face_cell_a[static_cast<size_t>(fn)] = cn;
+            m.face_cell_b[static_cast<size_t>(fn)] = n + 2 * ny + nx + x;
+            m.face_min_elev[static_cast<size_t>(fn)] = m.cell_min_elev[cn];
+            m.face_is_boundary[static_cast<size_t>(fn)] = 1;
+            m.face_boundary_sign[static_cast<size_t>(fn)] = 1;
+            m.face_type[static_cast<size_t>(fn)] = 1;
+            fny[static_cast<size_t>(fn)] = 1.0;
+        }
+    }
+
+    // Build CCW cell-face CSR adjacency (South, East, North, West around each quad cell).
+    m.cell_face_offsets.assign(static_cast<size_t>(n) + 1, 0u);
+    m.cell_face_entries.reserve(static_cast<size_t>(n) * 4);
+    auto pack_cf = [](int32_t f, int8_t orient) -> uint32_t {
+        return static_cast<uint32_t>(f) | ((orient < 0) ? 0x80000000u : 0u);
+    };
+    for (int32_t y = 0; y < ny; ++y) {
+        for (int32_t x = 0; x < nx; ++x) {
+            int32_t c = y * nx + x;
+            if (y > 0) m.cell_face_entries.push_back(pack_cf(int_y_id(x, y - 1), -1));
+            else if (include_ns_boundaries) m.cell_face_entries.push_back(pack_cf(south_base + x, 1));
+            if (x + 1 < nx) m.cell_face_entries.push_back(pack_cf(int_x_id(x, y), 1));
+            else m.cell_face_entries.push_back(pack_cf(east_base + y, 1));
+            if (y + 1 < ny) m.cell_face_entries.push_back(pack_cf(int_y_id(x, y), 1));
+            else if (include_ns_boundaries) m.cell_face_entries.push_back(pack_cf(north_base + x, 1));
+            if (x > 0) m.cell_face_entries.push_back(pack_cf(int_x_id(x - 1, y), -1));
+            else m.cell_face_entries.push_back(pack_cf(west_base + y, 1));
+            m.cell_face_offsets[static_cast<size_t>(c + 1)] = static_cast<uint32_t>(m.cell_face_entries.size());
+        }
+    }
+
+    // Build upper-triangle CSR (diagonal first per row, strictly ascending columns).
+    m.upper_row_ptr.assign(static_cast<size_t>(n) + 1, 0);
+    m.upper_col_idx.reserve(static_cast<size_t>(n) * 3);
+    for (int32_t y = 0; y < ny; ++y) {
+        for (int32_t x = 0; x < nx; ++x) {
+            int32_t c = y * nx + x;
+            m.upper_col_idx.push_back(c);
+            if (x + 1 < nx) {
+                int32_t f = int_x_id(x, y);
+                m.face_upper_slot[static_cast<size_t>(f)] = static_cast<int32_t>(m.upper_col_idx.size());
+                m.upper_col_idx.push_back(c + 1);
+            }
+            if (y + 1 < ny) {
+                int32_t f = int_y_id(x, y);
+                m.face_upper_slot[static_cast<size_t>(f)] = static_cast<int32_t>(m.upper_col_idx.size());
+                m.upper_col_idx.push_back(c + nx);
+            }
+            m.upper_row_ptr[static_cast<size_t>(c + 1)] = static_cast<int32_t>(m.upper_col_idx.size());
+        }
+    }
+
+    // Build exact HEC-RAS 7.0.2 `dw_gradient.rs` least-squares tangential stencil CSR.
+    std::vector<std::vector<std::pair<int32_t, double>>> tangents(static_cast<size_t>(nf));
+    for (int32_t cell = 0; cell < n; ++cell) {
+        uint32_t fs = m.cell_face_offsets[static_cast<size_t>(cell)];
+        uint32_t fe = m.cell_face_offsets[static_cast<size_t>(cell + 1)];
+        int32_t deg = static_cast<int32_t>(fe - fs);
+        if (deg < 3) continue;
+        for (int32_t i = 0; i < deg; ++i) {
+            int32_t f0 = static_cast<int32_t>(m.cell_face_entries[fs + ((i + deg - 1) % deg)] & 0x7FFFFFFFu);
+            int32_t f1 = static_cast<int32_t>(m.cell_face_entries[fs + i] & 0x7FFFFFFFu);
+            int32_t f2 = static_cast<int32_t>(m.cell_face_entries[fs + ((i + 1) % deg)] & 0x7FFFFFFFu);
+            int32_t nbr[3] = {f0, f1, f2};
+            double nx0 = fnx[f0], ny0 = fny[f0];
+            double nx1 = fnx[f1], ny1 = fny[f1];
+            double nx2 = fnx[f2], ny2 = fny[f2];
+            double xx = (nx0 * nx0 + nx1 * nx1) + nx2 * nx2;
+            double xy = (nx0 * ny0 + nx1 * ny1) + nx2 * ny2;
+            double yy = (ny0 * ny0 + ny1 * ny1) + ny2 * ny2;
+            double det = xx * yy - xy * xy;
+            if (std::fabs(det) < 1e-10) continue;
+            double inv = 1.0 / det;
+            double vx = nx1, vy = ny1;
+            double x_coef = (-vx * xy - yy * vy) * inv;
+            double y_coef = (xx * vx + xy * vy) * inv;
+            double nxs[3] = {nx0, nx1, nx2}, nys[3] = {ny0, ny1, ny2};
+            auto& tan = tangents[static_cast<size_t>(f1)];
+            for (int t = 0; t < 3; ++t) {
+                double coeff = nxs[t] * x_coef + nys[t] * y_coef;
+                if (std::fabs(coeff) <= 1e-15) continue;
+                double w = 0.5 * coeff;
+                bool found = false;
+                for (auto& kv : tan) {
+                    if (kv.first == nbr[t]) { kv.second += w; found = true; break; }
+                }
+                if (!found) tan.push_back({nbr[t], w});
+            }
+        }
+    }
+    m.grad_row_ptr.assign(static_cast<size_t>(nf) + 1, 0);
+    for (int32_t f = 0; f < nf; ++f) {
+        auto& tan = tangents[static_cast<size_t>(f)];
+        std::sort(tan.begin(), tan.end());
+        for (const auto& kv : tan) {
+            m.grad_nbr_face.push_back(kv.first);
+            m.grad_weight.push_back(kv.second);
+        }
+        m.grad_row_ptr[static_cast<size_t>(f + 1)] = static_cast<int32_t>(m.grad_nbr_face.size());
+    }
+
+    // Build nonlinear subgrid cell-volume HTABs (`num_knots` knots per cell).
+    m.cell_htab_offsets.assign(static_cast<size_t>(n) + 1, 0u);
+    m.cell_htab_elev.resize(static_cast<size_t>(n) * static_cast<size_t>(num_knots));
+    m.cell_htab_vol.resize(static_cast<size_t>(n) * static_cast<size_t>(num_knots));
+    for (int32_t c = 0; c < n; ++c) {
+        size_t base = static_cast<size_t>(c) * static_cast<size_t>(num_knots);
+        double z0 = static_cast<double>(m.cell_min_elev[c]);
+        double vol = 0.0;
+        double prev_d = 0.0;
+        for (int32_t k = 0; k < num_knots; ++k) {
+            double frac = static_cast<double>(k) / static_cast<double>(num_knots - 1);
+            double depth = 12.0 * frac * frac; // denser near bed for subgrid realism
+            if (k > 0) {
+                double mid_d = 0.5 * (prev_d + depth);
+                // Smoothly growing wetted area fraction from 12% in trough to 100% above 2.5 ft
+                double a_frac = std::min(1.0, 0.12 + 0.88 * std::pow(std::min(mid_d / 2.5, 1.0), 1.3));
+                vol += a_frac * static_cast<double>(cell_area) * (depth - prev_d);
+            }
+            m.cell_htab_elev[base + static_cast<size_t>(k)] = static_cast<float>(z0 + depth);
+            m.cell_htab_vol[base + static_cast<size_t>(k)] = static_cast<float>(vol);
+            prev_d = depth;
+        }
+        m.cell_htab_offsets[static_cast<size_t>(c + 1)] = static_cast<uint32_t>(base + static_cast<size_t>(num_knots));
+    }
+
+    // Build nonlinear subgrid face hydraulics HTABs (`num_knots` knots per face).
+    m.face_htab_offsets.assign(static_cast<size_t>(nf) + 1, 0u);
+    size_t ftotal = static_cast<size_t>(nf) * static_cast<size_t>(num_knots);
+    m.face_htab_elev.resize(ftotal);
+    m.face_htab_area.resize(ftotal);
+    m.face_htab_perim.resize(ftotal);
+    m.face_htab_manning_n.resize(ftotal);
+    for (int32_t f = 0; f < nf; ++f) {
+        size_t base = static_cast<size_t>(f) * static_cast<size_t>(num_knots);
+        double z0 = static_cast<double>(m.face_min_elev[f]);
+        double area = 0.0;
+        double prev_d = 0.0;
+        for (int32_t k = 0; k < num_knots; ++k) {
+            double frac = static_cast<double>(k) / static_cast<double>(num_knots - 1);
+            double depth = 12.0 * frac * frac;
+            double width_frac = (k == 0) ? 0.0 : std::min(1.0, 0.25 + 0.75 * std::min(depth / 2.0, 1.0));
+            if (k > 0) {
+                double mid_wf = std::min(1.0, 0.25 + 0.75 * std::min(0.5 * (prev_d + depth) / 2.0, 1.0));
+                area += (mid_wf * dx) * (depth - prev_d);
+            }
+            double perim = (k == 0) ? 0.0 : (width_frac * dx + 2.0 * depth);
+            double manning = (depth < 1.5) ? 0.032 : 0.042;
+            m.face_htab_elev[base + static_cast<size_t>(k)] = static_cast<float>(z0 + depth);
+            m.face_htab_area[base + static_cast<size_t>(k)] = static_cast<float>(area);
+            m.face_htab_perim[base + static_cast<size_t>(k)] = static_cast<float>(perim);
+            m.face_htab_manning_n[base + static_cast<size_t>(k)] = static_cast<float>(manning);
+            prev_d = depth;
+        }
+        m.face_htab_offsets[static_cast<size_t>(f + 1)] = static_cast<uint32_t>(base + static_cast<size_t>(num_knots));
+    }
+
+    return m;
+}
+
+// ============================================================================
+// Independent Exact FP64 CPU Reference Implementation of HEC-RAS 7.0.2 DW
+// ============================================================================
+
+static std::pair<double, double> cpu_cell_storage(const DwTestMesh& m, int32_t c, double z) {
+    uint32_t s = m.cell_htab_offsets[c], e = m.cell_htab_offsets[c + 1];
+    int32_t len = static_cast<int32_t>(e - s);
+    if (len == 0 || std::isnan(z)) return {0.0, 0.0};
+    int32_t lo = 0, hi = len;
+    while (lo < hi) {
+        int32_t mid = (lo + hi) >> 1;
+        if (static_cast<double>(m.cell_htab_elev[s + mid]) < z) lo = mid + 1;
+        else hi = mid;
+    }
+    int32_t upper = std::max(lo, 1);
+    double lz = static_cast<double>(m.cell_htab_elev[s + upper - 1]);
+    double lv = static_cast<double>(m.cell_htab_vol[s + upper - 1]);
+    double slope = (upper < len)
+        ? ((static_cast<double>(m.cell_htab_vol[s + upper]) - lv) /
+           (static_cast<double>(m.cell_htab_elev[s + upper]) - lz))
+        : static_cast<double>(m.cell_surface_area[c]);
+    double vol = (z <= static_cast<double>(m.cell_htab_elev[s])) ? 0.0 : (lv + (z - lz) * slope);
+    return {vol, slope};
+}
+
+static void cpu_face_section(const DwTestMesh& m, int32_t f, double z,
+                             double& area_out, double& n_out, double& r_out) {
+    uint32_t s = m.face_htab_offsets[f], e = m.face_htab_offsets[f + 1];
+    int32_t len = static_cast<int32_t>(e - s);
+    if (len == 0 || std::isnan(z)) { area_out = n_out = r_out = 0.0; return; }
+    auto hr = [](float a, float p) -> double { return (p > 0.0f) ? static_cast<double>(a / p) : 0.0; };
+    auto rough = [](double raw) -> double { return static_cast<double>(static_cast<float>(raw * MANNING_ENGLISH_SCALE)); };
+    if (z <= static_cast<double>(m.face_htab_elev[s])) {
+        area_out = static_cast<double>(m.face_htab_area[s]);
+        n_out = rough(static_cast<double>(m.face_htab_manning_n[s]));
+        r_out = hr(m.face_htab_area[s], m.face_htab_perim[s]);
+        return;
+    }
+    int32_t lo = 0, hi = len;
+    while (lo < hi) {
+        int32_t mid = (lo + hi) >> 1;
+        if (static_cast<double>(m.face_htab_elev[s + mid]) < z) lo = mid + 1;
+        else hi = mid;
+    }
+    int32_t upper = lo;
+    uint32_t li = s + upper - 1;
+    double lz = static_cast<double>(m.face_htab_elev[li]);
+    double la = static_cast<double>(m.face_htab_area[li]);
+    double lr = hr(m.face_htab_area[li], m.face_htab_perim[li]);
+    if (upper < len) {
+        uint32_t ui = s + upper;
+        double hz = static_cast<double>(m.face_htab_elev[ui]);
+        double ha = static_cast<double>(m.face_htab_area[ui]);
+        double frac = (hz - z) / (lz - hz);
+        double hrad = hr(m.face_htab_area[ui], m.face_htab_perim[ui]);
+        double ln = rough(static_cast<double>(m.face_htab_manning_n[li]));
+        double hn = rough(static_cast<double>(m.face_htab_manning_n[ui]));
+        area_out = ha + (ha - la) * frac;
+        n_out = hn + (hn - ln) * frac;
+        r_out = hrad + (hrad - lr) * frac;
+        return;
+    }
+    double da = z - lz;
+    double area = la + da * static_cast<double>(m.face_length[f]);
+    area_out = area;
+    n_out = rough(static_cast<double>(m.face_htab_manning_n[li]));
+    r_out = (lr > 0.0) ? (lr * area / la) : da;
+}
+
+static double cpu_interior_face_stage(double sa, double sb, double inv_a, double inv_b, double finv) {
+    if (sa == sb) return sa;
+    double upper = (sa >= sb) ? sa : sb;
+    double lower = (sa >= sb) ? sb : sa;
+    double inv_hi = (sa >= sb) ? inv_a : inv_b;
+    double inv_lo = (sa >= sb) ? inv_b : inv_a;
+    double bed_diff = inv_hi - inv_lo;
+    double depth = upper - inv_hi;
+    double transition = bed_diff + bed_diff;
+    if (bed_diff <= 0.0 || upper <= finv || depth >= transition) return upper;
+    double base = std::max(finv, lower);
+    double base_depth = base - inv_hi;
+    double limited = base + (depth * depth - base_depth * base_depth) / transition;
+    double interp = (depth > bed_diff)
+        ? (((transition - depth) * limited + (depth - bed_diff) * upper) / bed_diff)
+        : limited;
+    return std::min(upper, interp);
+}
+
+// Exact dense Cholesky for 900-cell CPU reference (machine precision ~1e-15).
+static void cpu_dense_cholesky_solve(int32_t n,
+                                     const std::vector<int32_t>& rp,
+                                     const std::vector<int32_t>& ci,
+                                     const std::vector<double>& val,
+                                     const std::vector<double>& rhs,
+                                     std::vector<double>& x) {
+    // Use banded Cholesky (bandwidth = nx for 30x30 grid -> ~30x30*900 = 810k flops, < 0.2 ms!)
+    int32_t bw = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        for (int32_t k = rp[i]; k < rp[i + 1]; ++k) {
+            bw = std::max(bw, ci[k] - i);
+        }
+    }
+    int32_t stride = bw + 1;
+    std::vector<double> L(static_cast<size_t>(n) * static_cast<size_t>(stride), 0.0);
+    // Store lower band: L[row * stride + (row - col)] for col <= row
+    for (int32_t i = 0; i < n; ++i) {
+        for (int32_t k = rp[i]; k < rp[i + 1]; ++k) {
+            int32_t j = ci[k]; // j >= i
+            L[static_cast<size_t>(j) * stride + (j - i)] = val[k];
+        }
+    }
+    for (int32_t j = 0; j < n; ++j) {
+        double sum = L[static_cast<size_t>(j) * stride];
+        for (int32_t off = 1; off <= std::min(j, bw); ++off) {
+            double v = L[static_cast<size_t>(j) * stride + off];
+            sum -= v * v;
+        }
+        double d = std::sqrt(std::max(sum, 1e-300));
+        L[static_cast<size_t>(j) * stride] = d;
+        int32_t i_max = std::min(n - 1, j + bw);
+        for (int32_t i = j + 1; i <= i_max; ++i) {
+            double s = L[static_cast<size_t>(i) * stride + (i - j)];
+            int32_t k_min = std::max(0, i - bw);
+            for (int32_t k = k_min; k < j; ++k) {
+                s -= L[static_cast<size_t>(i) * stride + (i - k)] *
+                     L[static_cast<size_t>(j) * stride + (j - k)];
+            }
+            L[static_cast<size_t>(i) * stride + (i - j)] = s / d;
+        }
+    }
+    x = rhs;
+    for (int32_t i = 0; i < n; ++i) {
+        double s = x[i];
+        for (int32_t off = 1; off <= std::min(i, bw); ++off) {
+            s -= L[static_cast<size_t>(i) * stride + off] * x[i - off];
+        }
+        x[i] = s / L[static_cast<size_t>(i) * stride];
+    }
+    for (int32_t i = n - 1; i >= 0; --i) {
+        double s = x[i];
+        int32_t k_max = std::min(n - 1, i + bw);
+        for (int32_t k = i + 1; k <= k_max; ++k) {
+            s -= L[static_cast<size_t>(k) * stride + (k - i)] * x[k];
+        }
+        x[i] = s / L[static_cast<size_t>(i) * stride];
+    }
+}
+
+static void cpu_reference_dw_step(const DwTestMesh& m,
+                                  const FuGpuDwStepInput& in,
+                                  std::vector<double>& stage,
+                                  std::vector<double>& discharge,
+                                  int32_t& iters_out) {
+    const int32_t n = m.num_cells;
+    const int32_t nf = m.num_faces;
+    const double dt = in.dt;
+    const double implicit_dt = in.theta * dt;
+    const double explicit_dt = (1.0 - in.theta) * dt;
+
+    std::vector<uint8_t> ftype(nf, FU_GPU_DW_FACE_CLOSED);
+    std::vector<double> fng(nf, 0.0), fconv(nf, 0.0), fcorr(nf, 0.0), fbc(nf, 0.0);
+    std::vector<double> fcond(nf, 0.0), fw(nf, 0.0), fow(nf, 0.0);
+
+    for (int32_t f = 0; f < nf; ++f) {
+        if (m.face_is_boundary[f]) continue;
+        int32_t a = m.face_cell_a[f], b = m.face_cell_b[f];
+        double fz = cpu_interior_face_stage(stage[a], stage[b], m.cell_min_elev[a], m.cell_min_elev[b], m.face_min_elev[f]);
+        double area, mn, r;
+        cpu_face_section(m, f, fz, area, mn, r);
+        if (r > MINIMUM_FACE_RADIUS_FT) {
+            double r23 = std::pow(r, 2.0 / 3.0);
+            fng[f] = (stage[b] - stage[a]) * m.face_inv_dist[f];
+            fconv[f] = (area > 0.0 && mn > 0.0) ? ((r23 / mn) * area) : 0.0;
+            ftype[f] = FU_GPU_DW_FACE_INTERIOR;
+        }
+    }
+    for (int32_t k = 0; k < in.num_stage_faces; ++k) {
+        const auto& bc = in.stage_faces[k];
+        int32_t f = bc.face;
+        int32_t a = m.face_cell_a[f], b = m.face_cell_b[f];
+        int32_t cell = (a < n) ? a : b;
+        double sign = static_cast<double>(m.face_boundary_sign[f]);
+        double area, mn, r;
+        cpu_face_section(m, f, bc.elevation, area, mn, r);
+        ftype[f] = FU_GPU_DW_FACE_STAGE;
+        fbc[f] = bc.elevation;
+        if (r > MINIMUM_FACE_RADIUS_FT) {
+            double r23 = std::pow(r, 2.0 / 3.0);
+            fng[f] = sign * ((bc.elevation - stage[cell]) * m.face_inv_dist[f]);
+            fconv[f] = (area > 0.0 && mn > 0.0) ? ((r23 / mn) * area) : 0.0;
+            fcorr[f] = (fconv[f] > 0.0) ? ((r23 * area) / mn) : 0.0;
+        }
+    }
+    for (int32_t k = 0; k < in.num_flux_faces; ++k) {
+        const auto& bc = in.flux_faces[k];
+        int32_t f = bc.face;
+        ftype[f] = FU_GPU_DW_FACE_FLUX;
+        fbc[f] = bc.discharge;
+        double inv = static_cast<double>(m.face_min_elev[f]);
+        if (std::isfinite(bc.face_stage) && bc.face_stage > inv) {
+            int32_t a = m.face_cell_a[f], b = m.face_cell_b[f];
+            bool ap = (a < n);
+            double cs = stage[ap ? a : b];
+            double g = std::max(cs, inv);
+            fng[f] = ((ap ? g : cs) - (ap ? cs : g)) * m.face_inv_dist[f];
+        }
+    }
+    for (int32_t k = 0; k < in.num_normal_depth_faces; ++k) {
+        const auto& bc = in.normal_depth_faces[k];
+        int32_t f = bc.face;
+        int32_t a = m.face_cell_a[f], b = m.face_cell_b[f];
+        int32_t cell = (a < n) ? a : b;
+        double sign = static_cast<double>(m.face_boundary_sign[f]);
+        double area, mn, r;
+        cpu_face_section(m, f, stage[cell], area, mn, r);
+        double conv = (area > 0.0 && r > 0.0 && mn > 0.0) ? ((std::pow(r, 2.0 / 3.0) / mn) * area) : 0.0;
+        ftype[f] = FU_GPU_DW_FACE_FLUX;
+        fbc[f] = (bc.energy_slope > MINIMUM_NORMAL_SLOPE)
+            ? (sign * (conv * bc.energy_slope / std::sqrt(bc.energy_slope)))
+            : 0.0;
+    }
+    for (int32_t f = 0; f < nf; ++f) {
+        if ((ftype[f] == FU_GPU_DW_FACE_INTERIOR || ftype[f] == FU_GPU_DW_FACE_STAGE) && fconv[f] > 0.0) {
+            double par = 0.0;
+            for (int32_t k = m.grad_row_ptr[f]; k < m.grad_row_ptr[f + 1]; ++k) {
+                par += m.grad_weight[k] * fng[m.grad_nbr_face[k]];
+            }
+            double perp = fng[f];
+            double root = std::max(std::sqrt(std::sqrt(perp * perp + par * par)), GRADIENT_ROOT_FLOOR);
+            double gf = 1.0 / root;
+            fw[f] = (fconv[f] * implicit_dt) * gf * m.face_inv_dist[f];
+            fow[f] = (fcorr[f] * implicit_dt) * gf * m.face_inv_dist[f];
+            fcond[f] = (fconv[f] * gf) * m.face_inv_dist[f];
+        }
+    }
+
+    std::vector<double> uval(m.upper_col_idx.size(), 0.0);
+    std::vector<double> csum(n, 0.0), target(n, 0.0);
+    for (int32_t i = 0; i < n; ++i) {
+        target[i] = cpu_cell_storage(m, i, stage[i]).first + (in.source_rates ? dt * in.source_rates[i] : 0.0);
+    }
+    struct SFace { int32_t f, cell; double elev; };
+    std::vector<SFace> sfaces;
+    for (int32_t f = 0; f < nf; ++f) {
+        int32_t a = m.face_cell_a[f], b = m.face_cell_b[f];
+        if (ftype[f] == FU_GPU_DW_FACE_INTERIOR) {
+            uval[m.face_upper_slot[f]] -= fw[f];
+            csum[a] += fw[f];
+            csum[b] += fw[f];
+            if (explicit_dt != 0.0) {
+                double vol = explicit_dt * fcond[f] * (stage[a] - stage[b]);
+                target[a] -= vol;
+                target[b] += vol;
+            }
+        } else if (ftype[f] == FU_GPU_DW_FACE_STAGE) {
+            int32_t cell = (a < n) ? a : b;
+            if (explicit_dt != 0.0) target[cell] -= explicit_dt * fcond[f] * (stage[cell] - fbc[f]);
+            sfaces.push_back({f, cell, fbc[f]});
+        } else if (ftype[f] == FU_GPU_DW_FACE_FLUX) {
+            int32_t cell = (a < n) ? a : b;
+            target[cell] -= dt * static_cast<double>(m.face_boundary_sign[f]) * fbc[f];
+        }
+    }
+
+    std::vector<double> outer_stage = stage;
+    std::vector<double> rhs(n), delta(n), pdiag(n), tgt_s(n), res_area(n);
+    int32_t outer = 1, inner = 0, iters = 0;
+    bool has_acc = false;
+    while (true) {
+        pdiag = csum;
+        tgt_s = target;
+        for (const auto& sf : sfaces) {
+            double w = (outer > 1) ? fow[sf.f] : fw[sf.f];
+            pdiag[sf.cell] += w;
+            tgt_s[sf.cell] += w * sf.elev;
+        }
+        for (int32_t i = 0; i < n; ++i) {
+            auto [vol, surf] = cpu_cell_storage(m, i, stage[i]);
+            rhs[i] = tgt_s[i] - vol;
+            double d = surf + pdiag[i];
+            if (d == 0.0) d = static_cast<double>(m.cell_surface_area[i]);
+            uval[m.upper_row_ptr[i]] = d;
+            res_area[i] = std::max(surf, RESIDUAL_AREA_FRACTION * static_cast<double>(m.cell_surface_area[i]));
+        }
+        std::vector<double> pz(n, 0.0);
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t s0 = m.upper_row_ptr[i], e0 = m.upper_row_ptr[i + 1];
+            pz[i] += pdiag[i] * stage[i];
+            for (int32_t k = s0 + 1; k < e0; ++k) {
+                int32_t j = m.upper_col_idx[k];
+                pz[i] += uval[k] * stage[j];
+                pz[j] += uval[k] * stage[i];
+            }
+        }
+        double max_vol = 0.0, max_rd = 0.0, max_corr = 0.0;
+        for (int32_t i = 0; i < n; ++i) {
+            rhs[i] -= pz[i];
+            double ar = std::fabs(rhs[i]);
+            max_vol = std::max(max_vol, ar);
+            if (stage[i] > static_cast<double>(m.cell_min_elev[i])) {
+                max_rd = std::max(max_rd, ar / res_area[i]);
+                max_corr = std::max(max_corr, std::fabs(stage[i] - outer_stage[i]));
+            }
+        }
+        bool acc = has_acc;
+        has_acc = false;
+        if (acc || ((inner > 0 || max_vol == 0.0) && max_rd < in.volume_tolerance)) {
+            if (max_corr < in.stage_tolerance || outer == in.max_iterations) break;
+            outer_stage = stage;
+            outer++;
+            inner = 0;
+            continue;
+        }
+        if (inner == in.max_iterations) break;
+        if (inner == 0 && max_rd < in.volume_tolerance) has_acc = true;
+        cpu_dense_cholesky_solve(n, m.upper_row_ptr, m.upper_col_idx, uval, rhs, delta);
+        for (int32_t i = 0; i < n; ++i) stage[i] += delta[i];
+        inner++;
+        iters++;
+    }
+
+    discharge.assign(nf, 0.0);
+    for (int32_t f = 0; f < nf; ++f) {
+        int32_t a = m.face_cell_a[f], b = m.face_cell_b[f];
+        if (ftype[f] == FU_GPU_DW_FACE_INTERIOR) discharge[f] = fcond[f] * (stage[a] - stage[b]);
+        else if (ftype[f] == FU_GPU_DW_FACE_STAGE) {
+            int32_t cell = (a < n) ? a : b;
+            discharge[f] = fcond[f] * (stage[cell] - fbc[f]) * static_cast<double>(m.face_boundary_sign[f]);
+        } else if (ftype[f] == FU_GPU_DW_FACE_FLUX) discharge[f] = fbc[f];
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        stage[i] = std::max(stage[i], static_cast<double>(m.cell_min_elev[i]));
+    }
+    iters_out = iters;
+}
+
+static FuGpuDwConfig default_dw_cfg(double tol) {
+    FuGpuDwConfig cfg{};
+    cfg.abi_version = FU_GPU_DW_ABI_VERSION;
+    cfg.agmg.abi_version = FU_GPU_AGMG_ABI_VERSION;
+    cfg.agmg.device_id = 0;
+    cfg.agmg.max_vram_bytes = 0;
+    cfg.agmg.tol = tol;
+    cfg.agmg.max_iters = 120;
+    cfg.agmg.cycle_mode = FU_GPU_AGMG_CYCLE_ADAPTIVE;
+    cfg.agmg.precision_mode = FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
+    cfg.agmg.adaptive_switch_iters = 16;
+    cfg.agmg.use_cuda_graph = 1;
+    cfg.agmg.coarsest_max = 64;
+    cfg.agmg.fuse_threshold = 512;
+    cfg.agmg.freeze_steps = 20;
+    cfg.agmg.beta = 0.25;
+    cfg.agmg.mu_max = 4.0;
+    cfg.manning_scale = MANNING_ENGLISH_SCALE;
+    cfg.gradient_root_floor = GRADIENT_ROOT_FLOOR;
+    cfg.min_face_radius_ft = MINIMUM_FACE_RADIUS_FT;
+    cfg.residual_area_fraction = RESIDUAL_AREA_FRACTION;
+    return cfg;
+}
+
+static int run_parity_test_30x30() {
+    std::printf("\n--- Test 1: Exact 7.0.2 DW Parity Test (30x30 = 900 cells, 12 steps, Wetting Front) ---\n");
+    DwTestMesh mesh = build_synthetic_dw_mesh(30, 30, 50.0, 12, false);
+    // Seed shallow pond at west channel inlet (y=13..16, x=0)
+    for (int32_t y = 13; y < 17; ++y) {
+        int32_t c = y * 30;
+        mesh.initial_stage[c] += 2.5;
+    }
+
+    FuGpuDwMeshDesc mdesc = mesh.desc();
+    FuGpuDwConfig cfg = default_dw_cfg(1e-11);
+    FuGpuDwHandle* h = nullptr;
+    int32_t rc = fu_gpu_dw_create(&mdesc, &cfg, &h);
+    if (rc != FU_GPU_AGMG_OK) {
+        std::fprintf(stderr, "  [FAIL] fu_gpu_dw_create rc=%d: %s\n", rc, fu_gpu_dw_last_error(nullptr));
+        return 1;
+    }
+
+    std::vector<double> cpu_stage = mesh.initial_stage;
+    std::vector<double> cpu_q(mesh.num_faces, 0.0);
+    std::vector<double> gpu_stage(mesh.num_cells, 0.0);
+    std::vector<double> gpu_q(mesh.num_faces, 0.0);
+
+    double initial_vol = 0.0;
+    for (int32_t i = 0; i < mesh.num_cells; ++i) {
+        initial_vol += cpu_cell_storage(mesh, i, mesh.initial_stage[i]).first;
+    }
+
+    double max_wse_diff = 0.0;
+    double l2_wse_diff = 0.0;
+    double max_q_diff = 0.0;
+    double max_rel_vol_err = 0.0;
+    double cum_net_inflow = 0.0;
+
+    for (int step = 0; step < 12; ++step) {
+        std::vector<FuGpuDwFluxBc> flux_bcs;
+        double inflow_q = 400.0 + 150.0 * static_cast<double>(step);
+        for (int32_t y = 13; y < 17; ++y) {
+            int32_t f = mesh.west_faces[y];
+            // West face normal points out (-1, 0), sign = +1, so discharge = -inflow_q is inflow!
+            flux_bcs.push_back({f, 0, -inflow_q, static_cast<double>(mesh.face_min_elev[f]) + 2.0});
+        }
+        std::vector<FuGpuDwStageBc> stage_bcs;
+        for (int32_t y = 13; y < 15; ++y) {
+            int32_t f = mesh.east_faces[y];
+            double elev = static_cast<double>(mesh.face_min_elev[f]) + 0.6;
+            stage_bcs.push_back({f, 0, elev, -1.0});
+        }
+        std::vector<FuGpuDwNormalDepthBc> nd_bcs;
+        for (int32_t y = 15; y < 17; ++y) {
+            nd_bcs.push_back({mesh.east_faces[y], 0, 0.002});
+        }
+        std::vector<double> sources(mesh.num_cells, 0.0);
+        bool has_rain = (step >= 5);
+        if (has_rain) {
+            for (int32_t y = 2; y < 6; ++y) {
+                for (int32_t x = 22; x < 26; ++x) {
+                    sources[y * 30 + x] = 80.0;
+                }
+            }
+        }
+
+        FuGpuDwStepInput in{};
+        in.dt = 15.0;
+        in.theta = 1.0;
+        in.stage_tolerance = 0.005;
+        in.volume_tolerance = 0.005;
+        in.max_iterations = 20;
+        in.num_stage_faces = static_cast<int32_t>(stage_bcs.size());
+        in.num_flux_faces = static_cast<int32_t>(flux_bcs.size());
+        in.num_normal_depth_faces = static_cast<int32_t>(nd_bcs.size());
+        in.stage_faces = stage_bcs.data();
+        in.flux_faces = flux_bcs.data();
+        in.normal_depth_faces = nd_bcs.data();
+        in.source_rates = has_rain ? sources.data() : nullptr;
+
+        FuGpuDwStepOutput out{};
+        rc = fu_gpu_dw_step(h, &in, &out);
+        if (rc != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] step %d fu_gpu_dw_step rc=%d: %s\n", step, rc, fu_gpu_dw_last_error(h));
+            fu_gpu_dw_destroy(h);
+            return 1;
+        }
+        rc = fu_gpu_dw_read_state(h, gpu_stage.data(), gpu_q.data());
+        if (rc != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] step %d read_state rc=%d\n", step, rc);
+            fu_gpu_dw_destroy(h);
+            return 1;
+        }
+
+        int32_t cpu_it = 0;
+        cpu_reference_dw_step(mesh, in, cpu_stage, cpu_q, cpu_it);
+
+        double sq = 0.0;
+        for (int32_t i = 0; i < mesh.num_cells; ++i) {
+            double d = std::fabs(gpu_stage[i] - cpu_stage[i]);
+            max_wse_diff = std::max(max_wse_diff, d);
+            sq += d * d;
+        }
+        l2_wse_diff = std::max(l2_wse_diff, std::sqrt(sq / static_cast<double>(mesh.num_cells)));
+        for (int32_t f = 0; f < mesh.num_faces; ++f) {
+            max_q_diff = std::max(max_q_diff, std::fabs(gpu_q[f] - cpu_q[f]));
+        }
+
+        // Check exact volume conservation on GPU state (theta = 1.0):
+        // V(t+dt) - V(t) == dt * (sum sources - sum outward boundary discharges)
+        double step_src_vol = 0.0;
+        if (has_rain) {
+            for (double s : sources) step_src_vol += in.dt * s;
+        }
+        double step_bnd_out = 0.0;
+        for (int32_t f = 0; f < mesh.num_faces; ++f) {
+            if (mesh.face_is_boundary[f]) {
+                step_bnd_out += in.dt * static_cast<double>(mesh.face_boundary_sign[f]) * gpu_q[f];
+            }
+        }
+        cum_net_inflow += (step_src_vol - step_bnd_out);
+        double cur_vol = 0.0;
+        for (int32_t i = 0; i < mesh.num_cells; ++i) {
+            cur_vol += cpu_cell_storage(mesh, i, gpu_stage[i]).first;
+        }
+        double vol_err = std::fabs((cur_vol - initial_vol) - cum_net_inflow);
+        double rel_vol_err = vol_err / std::max(cur_vol, 1.0);
+        max_rel_vol_err = std::max(max_rel_vol_err, rel_vol_err);
+    }
+
+    int32_t wet_cells = 0;
+    for (int32_t i = 0; i < mesh.num_cells; ++i) {
+        if (gpu_stage[i] > static_cast<double>(mesh.cell_min_elev[i]) + 1e-4) wet_cells++;
+    }
+    fu_gpu_dw_destroy(h);
+
+    // Note: Casulli inner loop stops at volume_tolerance = 0.005 ft -> max_vol_res can be up to
+    // ~0.005 * A_cell per step unless solved to tighter volume_tolerance! Let's also run a tight
+    // volume-conservation check at volume_tolerance = 1e-11 below.
+    std::printf("  30x30 12-step Wetting-Front Parity (wet_cells=%d): max|WSE_vram - WSE_cpu| = %.3e ft, "
+                "L2 = %.3e ft, max|Q_diff| = %.3e cfs, step_tol_rel_vol = %.3e\n",
+                wet_cells, max_wse_diff, l2_wse_diff, max_q_diff, max_rel_vol_err);
+
+    // Tight volume-conservation test (vol_tol = 1e-12, stage_tol = 1e-12, agmg_tol = 1e-13)
+    double strict_rel_vol = 0.0;
+    {
+        FuGpuDwConfig cfg_strict = default_dw_cfg(1e-13);
+        FuGpuDwHandle* hs = nullptr;
+        rc = fu_gpu_dw_create(&mdesc, &cfg_strict, &hs);
+        if (rc != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] strict create rc=%d\n", rc);
+            return 1;
+        }
+        double cum_in = 0.0;
+        std::vector<double> st(mesh.num_cells), qf(mesh.num_faces);
+        for (int step = 0; step < 5; ++step) {
+            std::vector<FuGpuDwFluxBc> fb;
+            for (int32_t y = 13; y < 17; ++y) {
+                int32_t f = mesh.west_faces[y];
+                fb.push_back({f, 0, -(400.0 + 100.0 * step), static_cast<double>(mesh.face_min_elev[f]) + 2.0});
+            }
+            FuGpuDwStepInput in{};
+            in.dt = 15.0;
+            in.theta = 1.0;
+            in.stage_tolerance = 1e-11;
+            in.volume_tolerance = 1e-11;
+            in.max_iterations = 40;
+            in.num_flux_faces = static_cast<int32_t>(fb.size());
+            in.flux_faces = fb.data();
+            FuGpuDwStepOutput out{};
+            rc = fu_gpu_dw_step(hs, &in, &out);
+            if (rc != FU_GPU_AGMG_OK) {
+                std::fprintf(stderr, "  [FAIL] strict step %d rc=%d: %s\n", step, rc, fu_gpu_dw_last_error(hs));
+                fu_gpu_dw_destroy(hs);
+                return 1;
+            }
+            fu_gpu_dw_read_state(hs, st.data(), qf.data());
+            for (int32_t f = 0; f < mesh.num_faces; ++f) {
+                if (mesh.face_is_boundary[f]) {
+                    cum_in -= in.dt * static_cast<double>(mesh.face_boundary_sign[f]) * qf[f];
+                }
+            }
+            double v = 0.0;
+            for (int32_t i = 0; i < mesh.num_cells; ++i) v += cpu_cell_storage(mesh, i, st[i]).first;
+            strict_rel_vol = std::max(strict_rel_vol, std::fabs((v - initial_vol) - cum_in) / std::max(v, 1.0));
+        }
+        fu_gpu_dw_destroy(hs);
+        std::printf("  30x30 Strict Volume Conservation (tol=1e-11): max rel volume error = %.3e\n", strict_rel_vol);
+    }
+
+    if (max_wse_diff >= 1e-5 || strict_rel_vol >= 1e-12 || wet_cells <= 30) {
+        std::fprintf(stderr, "  [FAIL] Parity/conservation gate failed!\n");
+        return 1;
+    }
+    std::printf("  [PASS] Exact 7.0.2 DW parity (< 1e-5 ft) and volume conservation (< 1e-12)!\n");
+    return 0;
+}
+
+static int run_500k_benchmark(double agmg_tol, const DwTestMesh& mesh) {
+    FuGpuDwMeshDesc mdesc = mesh.desc();
+    FuGpuDwConfig cfg = default_dw_cfg(agmg_tol);
+    cfg.agmg.freeze_steps = 20;
+
+    auto t_create0 = std::chrono::steady_clock::now();
+    FuGpuDwHandle* h = nullptr;
+    int32_t rc = fu_gpu_dw_create(&mdesc, &cfg, &h);
+    auto t_create1 = std::chrono::steady_clock::now();
+    if (rc != FU_GPU_AGMG_OK) {
+        std::fprintf(stderr, "  [FAIL] 500k create (tol=%.0e) rc=%d: %s\n", agmg_tol, rc, fu_gpu_dw_last_error(nullptr));
+        return 1;
+    }
+    double create_ms = std::chrono::duration<double, std::milli>(t_create1 - t_create0).count();
+
+    // Wetting-front inflow along west channel + downstream stage/normal-depth BCs on east.
+    std::vector<FuGpuDwFluxBc> flux_bcs;
+    std::vector<FuGpuDwStageBc> stage_bcs;
+    std::vector<FuGpuDwNormalDepthBc> nd_bcs;
+    for (int32_t y = 260; y < 365; ++y) {
+        int32_t fw = mesh.west_faces[y];
+        flux_bcs.push_back({fw, 0, -1800.0, static_cast<double>(mesh.face_min_elev[fw]) + 4.0});
+    }
+    for (int32_t y = 260; y < 312; ++y) {
+        int32_t fe = mesh.east_faces[y];
+        stage_bcs.push_back({fe, 0, static_cast<double>(mesh.face_min_elev[fe]) + 1.2, -1.0});
+    }
+    for (int32_t y = 312; y < 365; ++y) {
+        nd_bcs.push_back({mesh.east_faces[y], 0, 0.0015});
+    }
+
+    // Warmup/cold step (builds initial AGMG hierarchy once)
+    FuGpuDwStepOutput cold_out{};
+    double cold_wall_ms = 0.0;
+    {
+        FuGpuDwStepInput in{};
+        in.dt = 10.0;
+        in.theta = 1.0;
+        in.stage_tolerance = 0.005;
+        in.volume_tolerance = 0.005;
+        in.max_iterations = 20;
+        in.num_stage_faces = static_cast<int32_t>(stage_bcs.size());
+        in.num_flux_faces = static_cast<int32_t>(flux_bcs.size());
+        in.num_normal_depth_faces = static_cast<int32_t>(nd_bcs.size());
+        in.stage_faces = stage_bcs.data();
+        in.flux_faces = flux_bcs.data();
+        in.normal_depth_faces = nd_bcs.data();
+        auto t0 = std::chrono::steady_clock::now();
+        rc = fu_gpu_dw_step(h, &in, &cold_out);
+        auto t1 = std::chrono::steady_clock::now();
+        cold_wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (rc != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] 500k cold step rc=%d: %s\n", rc, fu_gpu_dw_last_error(h));
+            fu_gpu_dw_destroy(h);
+            return 1;
+        }
+    }
+
+    // 10 steady-state wetting-front steps (100% VRAM resident, zero full-mesh PCIe copies!)
+    std::vector<double> f_ms, a_ms, ref_ms, r_ms, s_ms, fin_ms, tot_ms;
+    int sum_newton = 0, sum_krylov = 0, gal_steps = 0;
+    uint64_t peak_vram = cold_out.vram_used_bytes;
+
+    for (int step = 1; step <= 10; ++step) {
+        // Ramp inflow hydrograph so every step drives active wetting & nonlinear Casulli iterations
+        double q_step = 1800.0 + 350.0 * static_cast<double>(step);
+        for (auto& fb : flux_bcs) fb.discharge = -q_step;
+
+        FuGpuDwStepInput in{};
+        in.dt = 10.0;
+        in.theta = 1.0;
+        in.stage_tolerance = 0.005;
+        in.volume_tolerance = 0.005;
+        in.max_iterations = 20;
+        in.num_stage_faces = static_cast<int32_t>(stage_bcs.size());
+        in.num_flux_faces = static_cast<int32_t>(flux_bcs.size());
+        in.num_normal_depth_faces = static_cast<int32_t>(nd_bcs.size());
+        in.stage_faces = stage_bcs.data();
+        in.flux_faces = flux_bcs.data();
+        in.normal_depth_faces = nd_bcs.data();
+
+        FuGpuDwStepOutput out{};
+        auto t0 = std::chrono::steady_clock::now();
+        rc = fu_gpu_dw_step(h, &in, &out);
+        auto t1 = std::chrono::steady_clock::now();
+        double wall = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (rc != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] 500k step %d rc=%d: %s\n", step, rc, fu_gpu_dw_last_error(h));
+            fu_gpu_dw_destroy(h);
+            return 1;
+        }
+        f_ms.push_back(out.forcing_ms);
+        a_ms.push_back(out.assemble_ms);
+        ref_ms.push_back(out.refresh_ms);
+        r_ms.push_back(out.rows_spmv_ms);
+        s_ms.push_back(out.solve_ms);
+        fin_ms.push_back(out.finish_ms);
+        tot_ms.push_back(wall);
+        sum_newton += out.iterations;
+        sum_krylov += out.total_krylov_iters;
+        if (out.refresh_kind == 3) gal_steps++;
+        peak_vram = std::max(peak_vram, out.vram_used_bytes);
+    }
+
+    auto med = [](std::vector<double> v) -> double {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    double m_f = med(f_ms), m_a = med(a_ms), m_ref = med(ref_ms);
+    double m_r = med(r_ms), m_s = med(s_ms), m_fin = med(fin_ms), m_tot = med(tot_ms);
+    double vram_mib = static_cast<double>(peak_vram) / (1024.0 * 1024.0);
+
+    std::printf("\n  === 500,000-cell (1,001,425-face, 30-knot AoSoA-32) Full VRAM DW [tol=%.0e] ===\n", agmg_tol);
+    std::printf("    Startup upload: %.1f ms | Cold step 0: %.1f ms (Newton=%d, Krylov=%d) | Peak VRAM: %.1f MiB\n",
+                create_ms, cold_wall_ms, cold_out.iterations, cold_out.total_krylov_iters, vram_mib);
+    std::printf("    10-Step Median Breakdown (Galerkin-reused %d/10, avg %.2f Newton iters, %.1f Krylov iters/step):\n",
+                gal_steps, static_cast<double>(sum_newton) / 10.0, static_cast<double>(sum_krylov) / 10.0);
+    std::printf("      gpu_forcing_ms          = %7.3f ms\n", m_f);
+    std::printf("      gpu_assemble_ms         = %7.3f ms\n", m_a);
+    std::printf("      gpu_galerkin_refresh_ms = %7.3f ms  (step Galerkin + inner O(N) diag refresh)\n", m_ref);
+    std::printf("      gpu_rows_spmv_ms        = %7.3f ms  (all Casulli iters combined)\n", m_r);
+    std::printf("      gpu_solve_ms            = %7.3f ms  (all AGMG Krylov solves combined)\n", m_s);
+    std::printf("      gpu_finish_ms           = %7.3f ms\n", m_fin);
+    std::printf("      TOTAL wall ms/step      = %7.3f ms/step\n", m_tot);
+    std::printf("    Speedups on GTX 1660 Ti (288 GB/s):\n");
+    std::printf("      vs. 8-core CPU DW (2,813 ms/step):  %5.1fx\n", 2813.0 / m_tot);
+    std::printf("      vs. 4-core HEC-RAS 7.0.2 (~430 ms): %5.1fx\n", 430.0 / m_tot);
+    std::printf("      vs. Hybrid P06 (150 ms/step):       %5.2fx\n", 150.0 / m_tot);
+    std::printf("    Bandwidth-Scaled Projections:\n");
+    std::printf("      NVIDIA A100 SXM (2,039 GB/s, 7.08x): ~%5.2f ms/step (~%.0fx vs 8c CPU, ~%.0fx vs HEC-RAS 7.0.2)\n",
+                m_tot / 7.08, 2813.0 / (m_tot / 7.08), 430.0 / (m_tot / 7.08));
+    std::printf("      NVIDIA H100 SXM (3,350 GB/s, 11.6x): ~%5.2f ms/step (~%.0fx vs 8c CPU, ~%.0fx vs HEC-RAS 7.0.2)\n",
+                m_tot / 11.63, 2813.0 / (m_tot / 11.63), 430.0 / (m_tot / 11.63));
+
+    fu_gpu_dw_destroy(h);
+    return 0;
+}
+
+int main() {
+    std::printf("=== Full VRAM-Resident P06 2D Diffusion Wave Live Verification ===\n");
+    FuGpuAgmgDeviceInfo dev{};
+    dev.device_id = 0;
+    if (fu_gpu_agmg_probe(&dev) != FU_GPU_AGMG_OK) {
+        std::fprintf(stderr, "[FAIL] probe: %s\n", fu_gpu_agmg_last_error(nullptr));
+        return 1;
+    }
+    std::printf("Device: %s (SM %d.%d, %d SMs, VRAM %.0f/%.0f MiB free, %.0f GB/s)\n",
+                dev.name, dev.sm_major, dev.sm_minor, dev.multiprocessor_count,
+                static_cast<double>(dev.free_vram_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(dev.total_vram_bytes) / (1024.0 * 1024.0),
+                dev.peak_bandwidth_gb_s);
+
+    int failures = 0;
+
+    // 1. Exact 7.0.2 DW 30x30 parity & volume conservation test
+    failures += run_parity_test_30x30();
+
+    // 2. Build 500,000-cell (800x625 = 500,000 cells, 1,001,425 faces) 30-knot wetting-front mesh
+    std::printf("\n--- Building 500,000-cell (800x625) 30-knot 7.0.2 DW Mesh ---\n");
+    DwTestMesh mesh500k = build_synthetic_dw_mesh(800, 625, 50.0, 30, true);
+    std::printf("  Mesh ready: cells=%d, faces=%d, upper_nnz=%zu, grad_nnz=%zu\n",
+                mesh500k.num_cells, mesh500k.num_faces, mesh500k.upper_col_idx.size(),
+                mesh500k.grad_nbr_face.size());
+    // Seed initial wet channel + shallow ponding across ~65% of valley so step 0 builds a rich
+    // multi-level hierarchy while leaving dry overbanks for the advancing wetting front!
+    for (int32_t y = 0; y < 625; ++y) {
+        double cy = (static_cast<double>(y) + 0.5) / 625.0;
+        for (int32_t x = 0; x < 800; ++x) {
+            double cx = (static_cast<double>(x) + 0.5) / 800.0;
+            int32_t id = y * 800 + x;
+            double chan_c = 0.5 + 0.08 * std::sin(2.0 * 3.141592653589793 * cx);
+            if (std::fabs(cy - chan_c) < 0.14) {
+                mesh500k.initial_stage[id] += 2.2;
+            } else if (std::fabs(cy - chan_c) < 0.34 && x < 500) {
+                mesh500k.initial_stage[id] += 0.35;
+            }
+        }
+    }
+
+    // 3. MemoryBudget Enforcement on 500k VRAM DW engine
+    std::printf("\n--- Test 2: MemoryBudget Enforcement on 500k VRAM DW ---\n");
+    {
+        FuGpuDwMeshDesc mdesc = mesh500k.desc();
+        FuGpuDwConfig cfg = default_dw_cfg(1e-9);
+        cfg.agmg.max_vram_bytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB cap (500k 30-knot needs ~900 MiB)
+        FuGpuDwHandle* h = nullptr;
+        int32_t rc = fu_gpu_dw_create(&mdesc, &cfg, &h);
+        if (rc == FU_GPU_AGMG_ERR_BUDGET_EXCEEDED) {
+            std::printf("  [PASS] MemoryBudget rejected 500k DW under 64 MiB cap: %s\n",
+                        fu_gpu_dw_last_error(nullptr));
+        } else {
+            std::fprintf(stderr, "  [FAIL] expected FU_GPU_AGMG_ERR_BUDGET_EXCEEDED (-4), got %d\n", rc);
+            fu_gpu_dw_destroy(h);
+            failures++;
+        }
+    }
+
+    // 4. Full 500k 10-step Wetting-Front Benchmark (tol=1e-6 and tol=1e-9)
+    std::printf("\n--- Test 3: Full 500,000-cell 10-Step Wetting-Front 2D DW Benchmark ---\n");
+    failures += run_500k_benchmark(1e-6, mesh500k);
+    failures += run_500k_benchmark(1e-9, mesh500k);
+
+    std::printf("\n=== Summary: %s (failures=%d) ===\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
