@@ -47,7 +47,10 @@ impl AreaRain {
         let mut weights = Vec::with_capacity(raw_weights.len());
         offsets.push(0u32);
         for span in stencil_ranges {
-            for (&idx, &w) in raw_indexes[span.clone()].iter().zip(&raw_weights[span.clone()]) {
+            for (&idx, &w) in raw_indexes[span.clone()]
+                .iter()
+                .zip(&raw_weights[span.clone()])
+            {
                 indexes.push(u32::try_from(idx).map_err(|_| "rainfall grid index exceeds u32")?);
                 weights.push(w);
             }
@@ -176,10 +179,7 @@ impl GriddedRain {
         }
         depth.fill(0.0);
         let first = self.times.partition_point(|&time| time <= start_seconds);
-        let mut cache = area
-            .cached_frame
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = area.cached_frame.lock().unwrap_or_else(|e| e.into_inner());
         for (i, &end) in self.times.iter().enumerate().skip(first) {
             let start = self.times[i - 1];
             let overlap = end.min(end_seconds) - start.max(start_seconds);
@@ -288,17 +288,19 @@ mod tests {
             times: times.clone(),
             width,
             values,
-            areas: vec![AreaRain::from_stencil(count, &stencil, &raw_indexes, &raw_weights).unwrap()],
+            areas: vec![
+                AreaRain::from_stencil(count, &stencil, &raw_indexes, &raw_weights).unwrap(),
+            ],
         };
 
         let mut actual = vec![0.0; count];
         let mut expected = vec![0.0; count];
         for (start_s, end_s) in [
             (0.0, 60.0),
-            (60.0, 120.0),   // cache hit on frame 1
-            (250.0, 350.0),  // spans frame 1 -> frame 2
-            (350.0, 500.0),  // cache hit on frame 2
-            (150.0, 850.0),  // spans frames 1, 2, 3
+            (60.0, 120.0),  // cache hit on frame 1
+            (250.0, 350.0), // spans frame 1 -> frame 2
+            (350.0, 500.0), // cache hit on frame 2
+            (150.0, 850.0), // spans frames 1, 2, 3
         ] {
             rain.step_depth_ft(0, start_s, end_s, &mut actual).unwrap();
             expected.fill(0.0);

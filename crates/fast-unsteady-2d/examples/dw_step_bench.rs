@@ -397,7 +397,9 @@ fn run_bench(
 
     for step in 0..steps {
         let t_f = Instant::now();
-        let terms = forcing.update(&stage, (step as f64) * controls.seconds, 1.0).unwrap();
+        let terms = forcing
+            .update(&stage, (step as f64) * controls.seconds, 1.0)
+            .unwrap();
         let f_ms = 1e3 * t_f.elapsed().as_secs_f64();
 
         telemetry.reset_step();
@@ -449,10 +451,12 @@ fn main() {
     );
 
     let steps = 11; // step 0 cold + 10 consecutive warm timesteps
-    let (s_1t_no_fp, ns_1t, _, tot_1t_no_fp) = run_bench("dw-1t + amg-1t freeze=0", &area, 1, 1, 0, steps);
+    let (s_1t_no_fp, ns_1t, _, tot_1t_no_fp) =
+        run_bench("dw-1t + amg-1t freeze=0", &area, 1, 1, 0, steps);
     let (s_1t_fp, _, _, tot_1t_fp) = run_bench("dw-1t + amg-1t freeze=20", &area, 1, 1, 20, steps);
     let (_, _, _, tot_8t_no_fp) = run_bench("dw-8t + amg-8t freeze=0", &area, 8, 8, 0, steps);
-    let (s_8t_fp, ns_8t, _, tot_8t_fp) = run_bench("dw-8t + amg-8t freeze=20", &area, 8, 8, 20, steps);
+    let (s_8t_fp, ns_8t, _, tot_8t_fp) =
+        run_bench("dw-8t + amg-8t freeze=20", &area, 8, 8, 20, steps);
 
     let diff_1t_fp = s_1t_fp
         .iter()
@@ -482,5 +486,7 @@ fn main() {
         "  Combined speedup  (1t f=0 -> 8t f=20): {tot_1t_no_fp:.2} ms -> {tot_8t_fp:.2} ms ({:.2}x)",
         tot_1t_no_fp / tot_8t_fp
     );
-    println!("  WSE parity: max|1t_f20 - 1t_f0|={diff_1t_fp:.2e} ft | max|8t_f20 - 1t_f0|={diff_8t_1t:.2e} ft");
+    println!(
+        "  WSE parity: max|1t_f20 - 1t_f0|={diff_1t_fp:.2e} ft | max|8t_f20 - 1t_f0|={diff_8t_1t:.2e} ft"
+    );
 }

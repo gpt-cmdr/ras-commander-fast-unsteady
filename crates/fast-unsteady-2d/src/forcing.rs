@@ -165,9 +165,10 @@ impl<'a> FaceForcing<'a> {
             &mut self.flow_area,
             &mut self.normal_gradient,
         );
-        let par_faces = self.workers.as_deref().filter(|_| {
-            terms.len() >= FACE_PAR_THRESHOLD || crate::par::is_forced_parallel()
-        });
+        let par_faces = self
+            .workers
+            .as_deref()
+            .filter(|_| terms.len() >= FACE_PAR_THRESHOLD || crate::par::is_forced_parallel());
         if let Some(pool) = par_faces {
             pool.install(|| {
                 terms
@@ -304,9 +305,10 @@ impl<'a> FaceForcing<'a> {
         let implicit_weights = &mut self.implicit_face_weights;
         let corrected_weights = &mut self.corrected_stage_weights;
         let pressure = &mut self.pressure;
-        let par_faces = self.workers.as_deref().filter(|_| {
-            terms.len() >= FACE_PAR_THRESHOLD || crate::par::is_forced_parallel()
-        });
+        let par_faces = self
+            .workers
+            .as_deref()
+            .filter(|_| terms.len() >= FACE_PAR_THRESHOLD || crate::par::is_forced_parallel());
         if let Some(pool) = par_faces {
             pool.install(|| {
                 terms
@@ -317,12 +319,8 @@ impl<'a> FaceForcing<'a> {
                     .enumerate()
                     .for_each(|(chunk_idx, (((t_ch, iw_ch), cw_ch), p_ch))| {
                         let base = chunk_idx * FACE_GRAIN;
-                        for (off, (((term, iw), cw), pr)) in t_ch
-                            .iter_mut()
-                            .zip(iw_ch)
-                            .zip(cw_ch)
-                            .zip(p_ch)
-                            .enumerate()
+                        for (off, (((term, iw), cw), pr)) in
+                            t_ch.iter_mut().zip(iw_ch).zip(cw_ch).zip(p_ch).enumerate()
                         {
                             let face = base + off;
                             pr.factor = 0.0;
