@@ -679,7 +679,8 @@ pub fn faer_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::default())
 }
 
-/// Opt-in double-pairwise aggregation AMG-FCG backend (`--solver amg`), qualified at L2.
+/// Opt-in double-pairwise aggregation AMG-FCG backend (`--solver amg`).
+/// See `equivalence/cpu-amg.json` for the post-fix per-plan parity records.
 pub fn amg_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::amg::AmgSpdSolver::default())
 }

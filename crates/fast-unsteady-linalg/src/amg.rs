@@ -5,7 +5,7 @@
 //! following Notay (2010) double-pairwise aggregation with K-cycle (Notay & Vassilevski 2008)
 //! and outer Flexible Conjugate Gradient (`FCG`, Notay 2000) in full FP64 precision.
 //!
-//! The opt-in CPU AMG path reached L2 or better on the nine qualified hydraulic plans.
+//! The post-fix parity records in `equivalence/cpu-amg.json` document L2 or better on all nine plans.
 //! The synthetic high-contrast tests check algebraic accuracy.
 //!
 //! Key design safeguards:

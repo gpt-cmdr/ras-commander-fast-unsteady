@@ -100,15 +100,16 @@ setting is one thread.
 ### Opt-in CPU AMG
 
 Select CPU AMG with `--solver amg` for symmetric 2D pressure systems. The shipped default
-is oneMKL. The [CPU AMG records](equivalence/cpu-amg.json) show the nine plans that
-reached L2 or better against HEC-RAS 7.0.2 and faer in the initial qualification.
-A rerun is required after the convergence fixes.
+is oneMKL. The [CPU AMG records](equivalence/cpu-amg.json) verify L2 or better against
+HEC-RAS 7.0.2 and faer on all nine plans after the convergence fixes.
+For the no-breach BaldEagle p19 SWE-ELM case, the maximum WSE difference against faer
+rose from 0.00384521484375 ft to 0.0048828125 ft. The case remains L2.
 
 In the one-thread synthetic benchmark, AMG's full refresh plus solve was 2.5x and 5.3x
 faster than faer AMD at 100k and 500k rows, respectively. It was 1.7x and 3.0x faster
 than faer nested dissection at those sizes. Across the nine hydraulic plans, AMG
 end-to-end elapsed time was 1.0–3.8x the default oneMKL time, with lower peak working
-set on every plan.
+set on every plan. The recorded timings predate the convergence fixes.
 
 ### Performance options
 

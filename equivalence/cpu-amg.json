@@ -1,9 +1,8 @@
 {
-  "status": "historical evidence pending rerun after convergence fixes",
-  "cpu_amg_revision": "bdc187ccc4d2c039049cce38dad89c98d427051d",
+  "status": "verified after the fail-closed AMG corrections",
   "reference": "Retained native HEC-RAS results",
   "metrics": "L1/L2 from harness/compare.py; absolute WSE differences in feet",
-  "times": "Native Summary Computation Time Total and median of three measured AMG engine runs",
+  "times": "Retained native Summary Computation Time Total and median of three AMG engine runs on the timing revision",
   "rows": [
     {
       "project": "Chippewa",
@@ -16,10 +15,11 @@
       "max_abs_wse_vs_hec_ras_ft": 0.0,
       "max_abs_wse_vs_faer_ft": 0.0,
       "max_rel_flow_vs_hec_ras": 5.895874609368828e-08,
-      "bitwise_datasets_vs_hec_ras": 60,
+      "bitwise_datasets_vs_hec_ras": 61,
       "hec_ras_datasets": 84,
       "hec_ras_computation_time_total_s": 23.0,
-      "cpu_amg_median_engine_time_s": 37.953
+      "cpu_amg_median_engine_time_s": 37.953,
+      "surfaced_fcg_termination_errors": 0
     },
     {
       "project": "BaldEagle",
@@ -31,11 +31,12 @@
       "parity_vs_faer": "L2",
       "max_abs_wse_vs_hec_ras_ft": 6.103515625e-05,
       "max_abs_wse_vs_faer_ft": 6.103515625e-05,
-      "max_rel_flow_vs_hec_ras": 1.1117361538820714e-07,
-      "bitwise_datasets_vs_hec_ras": 107,
+      "max_rel_flow_vs_hec_ras": 9.206016447799282e-13,
+      "bitwise_datasets_vs_hec_ras": 110,
       "hec_ras_datasets": 136,
       "hec_ras_computation_time_total_s": 82.0,
-      "cpu_amg_median_engine_time_s": 132.408
+      "cpu_amg_median_engine_time_s": 132.408,
+      "surfaced_fcg_termination_errors": 0
     },
     {
       "project": "Muncie",
@@ -51,7 +52,8 @@
       "bitwise_datasets_vs_hec_ras": 172,
       "hec_ras_datasets": 172,
       "hec_ras_computation_time_total_s": 2.0,
-      "cpu_amg_median_engine_time_s": 3.848
+      "cpu_amg_median_engine_time_s": 3.848,
+      "surfaced_fcg_termination_errors": 0
     },
     {
       "project": "Muncie",
@@ -67,7 +69,8 @@
       "bitwise_datasets_vs_hec_ras": 192,
       "hec_ras_datasets": 192,
       "hec_ras_computation_time_total_s": 1.0,
-      "cpu_amg_median_engine_time_s": 3.837
+      "cpu_amg_median_engine_time_s": 3.837,
+      "surfaced_fcg_termination_errors": 0
     },
     {
       "project": "Muncie",
@@ -80,10 +83,11 @@
       "max_abs_wse_vs_hec_ras_ft": 6.103515625e-05,
       "max_abs_wse_vs_faer_ft": 6.103515625e-05,
       "max_rel_flow_vs_hec_ras": 0.0,
-      "bitwise_datasets_vs_hec_ras": 150,
+      "bitwise_datasets_vs_hec_ras": 149,
       "hec_ras_datasets": 172,
       "hec_ras_computation_time_total_s": 38.0,
-      "cpu_amg_median_engine_time_s": 32.242
+      "cpu_amg_median_engine_time_s": 32.242,
+      "surfaced_fcg_termination_errors": 0
     },
     {
       "project": "Muncie",
@@ -96,10 +100,11 @@
       "max_abs_wse_vs_hec_ras_ft": 6.103515625e-05,
       "max_abs_wse_vs_faer_ft": 6.103515625e-05,
       "max_rel_flow_vs_hec_ras": 0.0,
-      "bitwise_datasets_vs_hec_ras": 150,
+      "bitwise_datasets_vs_hec_ras": 151,
       "hec_ras_datasets": 172,
       "hec_ras_computation_time_total_s": 33.0,
-      "cpu_amg_median_engine_time_s": 32.221
+      "cpu_amg_median_engine_time_s": 32.221,
+      "surfaced_fcg_termination_errors": 0
     },
     {
       "project": "Muncie",
@@ -115,7 +120,8 @@
       "bitwise_datasets_vs_hec_ras": 150,
       "hec_ras_datasets": 172,
       "hec_ras_computation_time_total_s": 132.0,
-      "cpu_amg_median_engine_time_s": 98.224
+      "cpu_amg_median_engine_time_s": 98.224,
+      "surfaced_fcg_termination_errors": 0
     },
     {
       "project": "BaldEagle",
@@ -128,10 +134,11 @@
       "max_abs_wse_vs_hec_ras_ft": 6.103515625e-05,
       "max_abs_wse_vs_faer_ft": 6.103515625e-05,
       "max_rel_flow_vs_hec_ras": 9.100632979359157e-07,
-      "bitwise_datasets_vs_hec_ras": 126,
+      "bitwise_datasets_vs_hec_ras": 127,
       "hec_ras_datasets": 202,
       "hec_ras_computation_time_total_s": 105.0,
-      "cpu_amg_median_engine_time_s": 213.335
+      "cpu_amg_median_engine_time_s": 213.335,
+      "surfaced_fcg_termination_errors": 0
     },
     {
       "project": "BaldEagle",
@@ -142,12 +149,43 @@
       "parity_vs_hec_ras": "L2",
       "parity_vs_faer": "L2",
       "max_abs_wse_vs_hec_ras_ft": 0.006591796875,
-      "max_abs_wse_vs_faer_ft": 0.00384521484375,
-      "max_rel_flow_vs_hec_ras": 1.192980384121789e-07,
-      "bitwise_datasets_vs_hec_ras": 103,
+      "max_abs_wse_vs_faer_ft": 0.0048828125,
+      "max_rel_flow_vs_hec_ras": 4.175431344426261e-07,
+      "bitwise_datasets_vs_hec_ras": 100,
       "hec_ras_datasets": 136,
       "hec_ras_computation_time_total_s": 165.0,
-      "cpu_amg_median_engine_time_s": 118.623
+      "cpu_amg_median_engine_time_s": 118.623,
+      "surfaced_fcg_termination_errors": 0
+    }
+  ],
+  "cpu_amg_timing_revision": "bdc187ccc4d2c039049cce38dad89c98d427051d",
+  "cpu_amg_correctness_revision": "67ab8c37b0c52cd76b0643c6b6a5c9dc8e5aff5b",
+  "cpu_amg_correctness_tree": "164bdf302d72bba439b701254748b747ab6e068d",
+  "termination": "The rerun retained outcome status. Per-solve iteration counts were unavailable.",
+  "changes_from_initial_qualification": [
+    {
+      "case": "swe-be19",
+      "metric": "maximum absolute WSE difference against faer, ft",
+      "before": 0.00384521484375,
+      "after": 0.0048828125,
+      "parity_vs_faer": "L2",
+      "max_abs_wse_vs_hec_ras_before_ft": 0.006591796875,
+      "max_abs_wse_vs_hec_ras_after_ft": 0.006591796875,
+      "note": "The coordinator accepted the measured change. Parity stayed L2 against both references."
+    }
+  ],
+  "determinism": [
+    {
+      "case": "dw-be19",
+      "requested_amg_threads": 8,
+      "repeats": 3,
+      "agreement": "byte-identical"
+    },
+    {
+      "case": "swe-be19",
+      "requested_amg_threads": 8,
+      "repeats": 3,
+      "agreement": "byte-identical"
     }
   ]
 }
