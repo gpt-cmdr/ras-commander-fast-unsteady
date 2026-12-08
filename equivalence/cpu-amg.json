@@ -316,5 +316,226 @@
     }
   ],
   "solver_diagnostics": "The dense-solve and refresh counts are from a separate correctness-only binary with diagnostic markers.",
-  "parity_scope": "Parity counts only plans where AMG actually solved a pressure system. The two no-pressure-solve Muncie plans are controls. Their recorded HDF checks do not qualify AMG."
+  "parity_scope": "Parity counts only plans where AMG actually solved a pressure system. The two no-pressure-solve Muncie plans are controls. Their recorded HDF checks do not qualify AMG.",
+  "equivalence_sweeps": [
+    {
+      "date": "2026-12-08",
+      "engine_commit": "c860c215bc6d0e227c7d1d934c139fcb4098ae15",
+      "toolchain": "Rust 1.99.1 x86_64-pc-windows-msvc",
+      "features": [
+        "release",
+        "phase-profile"
+      ],
+      "threads": 1,
+      "default_backend": "oneMKL PARDISO",
+      "hec_ras_version": "7.0.2",
+      "results_are_aggregates": true,
+      "wall_clock": "informational only",
+      "scope": {
+        "completed": 6,
+        "capability_refusals": 4,
+        "stop_at_first_failure": true
+      },
+      "solve_count_note": "The exact-head profiler reports total AMG backend calls. It does not split iterative, dense/coarse-direct or CPU fallback applications.",
+      "rows": [
+        {
+          "project": "BaldEagle",
+          "plan": "p18 diffusion wave, no breach",
+          "hec_ras_cores": 1,
+          "status": "equivalent",
+          "solver_requested": "amg",
+          "linear_solver": "amg-spd",
+          "amg_solve_calls": 39361,
+          "fail_closed_counters": {
+            "amg.dense_pivot_rejected": 0,
+            "amg.refresh_pivot_rebuild": 0,
+            "amg.kcycle_breakdown": 0,
+            "amg.kcycle_finite_first_fallback": 0,
+            "amg.kcycle_finite_second_fallback": 0
+          },
+          "amg_engine_wall_s": 235.5199538,
+          "default_engine_wall_s": 89.8981115,
+          "comparison": {
+            "native": {
+              "level": "L2",
+              "max_abs_wse_ft": 6.103515625e-05,
+              "max_relative_q": 9.100632979359157e-07
+            },
+            "default": {
+              "level": "L2",
+              "max_abs_wse_ft": 6.103515625e-05,
+              "max_relative_q": 9.100632979359157e-07
+            },
+            "default_vs_native": "L1"
+          },
+          "receipt_sha256": "35af1b75470cada27948d68c722a58574fe5e7c9d0550c5eb5bb3e4b46aa5c4a"
+        },
+        {
+          "project": "BaldEagle",
+          "plan": "p19 diffusion wave, no breach",
+          "hec_ras_cores": 1,
+          "status": "equivalent",
+          "solver_requested": "amg",
+          "linear_solver": "amg-spd",
+          "amg_solve_calls": 22076,
+          "fail_closed_counters": {
+            "amg.dense_pivot_rejected": 0,
+            "amg.refresh_pivot_rebuild": 0,
+            "amg.kcycle_breakdown": 0,
+            "amg.kcycle_finite_first_fallback": 0,
+            "amg.kcycle_finite_second_fallback": 0
+          },
+          "amg_engine_wall_s": 145.2327001,
+          "default_engine_wall_s": 71.0591605,
+          "comparison": {
+            "native": {
+              "level": "L2",
+              "max_abs_wse_ft": 6.103515625e-05,
+              "max_relative_q": 9.206016447799282e-13
+            },
+            "default": {
+              "level": "L2",
+              "max_abs_wse_ft": 6.103515625e-05,
+              "max_relative_q": 9.206016447799282e-13
+            },
+            "default_vs_native": "L1"
+          },
+          "receipt_sha256": "a0ea2ef2d35ebff41145cf682976f69679b82980bc7dbdcac513ed1232f4e2ee"
+        },
+        {
+          "project": "BaldEagle",
+          "plan": "p19 SWE-ELM, no breach",
+          "hec_ras_cores": 1,
+          "status": "equivalent",
+          "solver_requested": "amg",
+          "linear_solver": "amg-spd",
+          "amg_solve_calls": 65147,
+          "fail_closed_counters": {
+            "amg.dense_pivot_rejected": 0,
+            "amg.refresh_pivot_rebuild": 0,
+            "amg.kcycle_breakdown": 0,
+            "amg.kcycle_finite_first_fallback": 0,
+            "amg.kcycle_finite_second_fallback": 0
+          },
+          "amg_engine_wall_s": 150.8324638,
+          "default_engine_wall_s": 143.8177323,
+          "comparison": {
+            "native": {
+              "level": "L2",
+              "max_abs_wse_ft": 0.006591796875,
+              "max_relative_q": 4.175431344426261e-07
+            },
+            "default": {
+              "level": "L2",
+              "max_abs_wse_ft": 0.006591796875,
+              "max_relative_q": 4.175431344426261e-07
+            },
+            "default_vs_native": "L1"
+          },
+          "receipt_sha256": "c232f499b557b62dda05e06b1ff4315c478c91e6791ff2b854daa162eaec4b48"
+        },
+        {
+          "project": "Chippewa",
+          "plan": "p02 diffusion wave, sediment off",
+          "hec_ras_cores": 1,
+          "status": "equivalent",
+          "solver_requested": "amg",
+          "linear_solver": "amg-spd",
+          "amg_solve_calls": 24972,
+          "fail_closed_counters": {
+            "amg.dense_pivot_rejected": 0,
+            "amg.refresh_pivot_rebuild": 0,
+            "amg.kcycle_breakdown": 0,
+            "amg.kcycle_finite_first_fallback": 0,
+            "amg.kcycle_finite_second_fallback": 0
+          },
+          "amg_engine_wall_s": 40.1597629,
+          "default_engine_wall_s": 10.3551941,
+          "comparison": {
+            "native": {
+              "level": "L2",
+              "max_abs_wse_ft": 0,
+              "max_relative_q": 5.895874609368828e-08
+            },
+            "default": {
+              "level": "L2",
+              "max_abs_wse_ft": 0,
+              "max_relative_q": 5.895874609368828e-08
+            },
+            "default_vs_native": "L1"
+          },
+          "receipt_sha256": "00374c5bc7cd815e132aa2df601b94d0d819ba8cc7eb36ee15eb7c0f9e9db3fb"
+        },
+        {
+          "project": "Chippewa",
+          "plan": "p02 diffusion wave, sediment off, four-hour no-rain case",
+          "hec_ras_cores": 1,
+          "status": "equivalent",
+          "solver_requested": "amg",
+          "linear_solver": "amg-spd",
+          "amg_solve_calls": 292,
+          "fail_closed_counters": {
+            "amg.dense_pivot_rejected": 0,
+            "amg.refresh_pivot_rebuild": 0,
+            "amg.kcycle_breakdown": 0,
+            "amg.kcycle_finite_first_fallback": 0,
+            "amg.kcycle_finite_second_fallback": 0
+          },
+          "amg_engine_wall_s": 0.1960689,
+          "default_engine_wall_s": 0.20848,
+          "comparison": {
+            "native": {
+              "level": "L2",
+              "max_abs_wse_ft": 0,
+              "max_relative_q": 0
+            },
+            "default": {
+              "level": "L2",
+              "max_abs_wse_ft": 0,
+              "max_relative_q": 0
+            },
+            "default_vs_native": "L1"
+          },
+          "receipt_sha256": "50523a4b81e8d0ca676683bcb0285ee825bccde34c81090fb9cde399cd42a43f"
+        },
+        {
+          "project": "Chippewa",
+          "plan": "p02 SWE-ELM, sediment off",
+          "hec_ras_cores": 1,
+          "status": "fail",
+          "solver_requested": "amg",
+          "linear_solver": "amg-spd",
+          "amg_solve_calls": 120141,
+          "fail_closed_counters": {
+            "amg.dense_pivot_rejected": 0,
+            "amg.refresh_pivot_rebuild": 0,
+            "amg.kcycle_breakdown": 0,
+            "amg.kcycle_finite_first_fallback": 0,
+            "amg.kcycle_finite_second_fallback": 0
+          },
+          "amg_engine_wall_s": 60.9260848,
+          "default_engine_wall_s": 15.4533455,
+          "comparison": {
+            "native": {
+              "level": "fail",
+              "max_abs_wse_ft": 0.3712158203125,
+              "max_relative_q": 0.004425379673496353
+            },
+            "default": {
+              "level": "fail",
+              "max_abs_wse_ft": 0.3712158203125,
+              "max_relative_q": 0.004425379673496353
+            },
+            "default_vs_native": "L1"
+          },
+          "failure": {
+            "unexplained_wet_dry_disagreements": 195,
+            "native_volume_error_acre_ft": 0.284021,
+            "amg_volume_error_acre_ft": 0.832745
+          },
+          "receipt_sha256": "0d071ba5cf7fcca3a5b94ad1fefa443c99a2d3b4a631ade01d2decf725ff3b78"
+        }
+      ]
+    }
+  ]
 }
