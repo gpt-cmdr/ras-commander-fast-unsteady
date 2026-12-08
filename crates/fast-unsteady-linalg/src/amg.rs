@@ -1091,8 +1091,9 @@ struct AmgLevel {
     t_tilde: Vec<f64>,
     c2: Vec<f64>,
     v2: Vec<f64>,
-    // Scratch vector for O(N) diagonal refresh.
+    // Scratch for O(N) diagonal refresh and its cancellation check.
     diag_delta: Vec<f64>,
+    diag_delta_magnitude: Vec<f64>,
 }
 
 impl AmgLevel {
@@ -1112,6 +1113,7 @@ impl AmgLevel {
             c2: vec![0.0; n],
             v2: vec![0.0; n],
             diag_delta: vec![0.0; n],
+            diag_delta_magnitude: vec![0.0; n],
         }
     }
 }
@@ -1315,6 +1317,7 @@ impl Hierarchy {
                     }
                     let delta = new_d - lvl0.a.diag[new_i];
                     lvl0.diag_delta[new_i] = delta;
+                    lvl0.diag_delta_magnitude[new_i] = delta.abs();
                     lvl0.a.diag[new_i] = new_d;
                     lvl0.a.inv_diag[new_i] = 1.0 / new_d;
                 }
@@ -1326,6 +1329,7 @@ impl Hierarchy {
                     }
                     let delta = new_d - lvl0.a.diag[i];
                     lvl0.diag_delta[i] = delta;
+                    lvl0.diag_delta_magnitude[i] = delta.abs();
                     lvl0.a.diag[i] = new_d;
                     lvl0.a.inv_diag[i] = 1.0 / new_d;
                 }
@@ -1338,16 +1342,35 @@ impl Hierarchy {
             let fine = &left[l];
             let coarse = &mut right[0];
             coarse.diag_delta.fill(0.0);
-            for (&id, &dd) in fine.agg.iter().zip(&fine.diag_delta) {
+            coarse.diag_delta_magnitude.fill(0.0);
+            for ((&id, &delta), &magnitude) in fine
+                .agg
+                .iter()
+                .zip(&fine.diag_delta)
+                .zip(&fine.diag_delta_magnitude)
+            {
                 if id != UNAGGREGATED {
-                    coarse.diag_delta[id as usize] += dd;
+                    coarse.diag_delta[id as usize] += delta;
+                    coarse.diag_delta_magnitude[id as usize] += magnitude;
                 }
             }
             for i in 0..coarse.a.n {
-                let new_d = coarse.a.diag[i] + coarse.diag_delta[i];
+                let old_d = coarse.a.diag[i];
+                let new_d = old_d + coarse.diag_delta[i];
                 if !new_d.is_finite() || new_d <= 0.0 {
                     return Err(SolverError::Backend(format!(
                         "non-positive coarse diagonal {new_d} at level {} row {i}",
+                        l + 1
+                    )));
+                }
+                // Rebuild if cancellation can amplify roundoff by more than
+                // about 1/sqrt(epsilon). Use absolute fine contributions so
+                // opposing deltas cannot hide their scale in the signed sum.
+                let scale = old_d.abs() + coarse.diag_delta_magnitude[i];
+                if new_d <= scale * f64::EPSILON.sqrt() {
+                    spd_reuse::count("amg.diag_refresh_cancellation");
+                    return Err(SolverError::Backend(format!(
+                        "AMG diagonal refresh cancelled at level {} row {i}",
                         l + 1
                     )));
                 }
@@ -2144,6 +2167,45 @@ mod tests {
         let residual = rel_residual(&a, &x, &rhs);
         assert!(residual > 0.0);
         assert_eq!(solver.last_relative_residual(), residual);
+    }
+
+    #[test]
+    fn positive_coarse_diagonal_cancellation_rebuilds() {
+        let mut a = disconnected_two_row_blocks(1, (1u64 << 56) as f64);
+        let options = AmgOptions {
+            coarsest_size: 1,
+            ..AmgOptions::default()
+        };
+        let mut solver = AmgSpdSolver::with_options(options);
+        solver.analyze(&a.pattern).unwrap();
+        solver.factor(&a).unwrap();
+        assert!(solver.num_levels() > 1);
+        a.values[0] = 5.0;
+        a.values[2] = 5.0;
+        let rhs = [1.0, 0.0];
+        let mut x = [0.0; 2];
+        solver.factor_solve(&a, &rhs, &mut x).unwrap();
+        assert_eq!(solver.full_builds(), 2);
+        assert_eq!(solver.diag_refreshes(), 0);
+
+        let mut fresh = AmgSpdSolver::with_options(options);
+        fresh.analyze(&a.pattern).unwrap();
+        let mut expected = [0.0; 2];
+        fresh.factor_solve(&a, &rhs, &mut expected).unwrap();
+        assert_eq!(x.map(f64::to_bits), expected.map(f64::to_bits));
+        assert_eq!(solver.last_iterations(), fresh.last_iterations());
+
+        let mut ordinary = AmgSpdSolver::with_options(options);
+        a.values[0] = 4.0;
+        a.values[2] = 4.0;
+        ordinary.analyze(&a.pattern).unwrap();
+        ordinary.factor(&a).unwrap();
+        a.values[0] = 5.0;
+        a.values[2] = 5.0;
+        ordinary.factor_solve(&a, &rhs, &mut x).unwrap();
+        assert_eq!(ordinary.full_builds(), 1);
+        assert_eq!(ordinary.diag_refreshes(), 1);
+        assert_eq!(x.map(f64::to_bits), expected.map(f64::to_bits));
     }
 
     #[test]
