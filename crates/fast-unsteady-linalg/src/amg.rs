@@ -1094,6 +1094,8 @@ struct AmgLevel {
     // Scratch for O(N) diagonal refresh and its cancellation check.
     diag_delta: Vec<f64>,
     diag_delta_magnitude: Vec<f64>,
+    // Absolute diagonal changes since the last hierarchy build.
+    diag_refresh_magnitude: Vec<f64>,
 }
 
 impl AmgLevel {
@@ -1114,6 +1116,7 @@ impl AmgLevel {
             v2: vec![0.0; n],
             diag_delta: vec![0.0; n],
             diag_delta_magnitude: vec![0.0; n],
+            diag_refresh_magnitude: vec![0.0; n],
         }
     }
 }
@@ -1364,9 +1367,11 @@ impl Hierarchy {
                     )));
                 }
                 // Rebuild if cancellation can amplify roundoff by more than
-                // about 1/sqrt(epsilon). Use absolute fine contributions so
-                // opposing deltas cannot hide their scale in the signed sum.
-                let scale = old_d.abs() + coarse.diag_delta_magnitude[i];
+                // about 1/sqrt(epsilon). Sum absolute fine changes across
+                // refreshes so a later small diagonal cannot hide earlier
+                // cancellation. A full rebuild starts a new history.
+                let history = coarse.diag_refresh_magnitude[i] + coarse.diag_delta_magnitude[i];
+                let scale = old_d.abs() + history;
                 if new_d <= scale * f64::EPSILON.sqrt() {
                     spd_reuse::count("amg.diag_refresh_cancellation");
                     return Err(SolverError::Backend(format!(
@@ -1374,6 +1379,7 @@ impl Hierarchy {
                         l + 1
                     )));
                 }
+                coarse.diag_refresh_magnitude[i] = history;
                 coarse.a.diag[i] = new_d;
                 coarse.a.inv_diag[i] = 1.0 / new_d;
             }
@@ -2338,6 +2344,45 @@ mod tests {
                 assert!(!solver.factored);
             }
         }
+    }
+
+    #[test]
+    fn round3_coarse_cancellation_remembers_earlier_refreshes() {
+        let mut a = disconnected_two_row_blocks(1, (1u64 << 56) as f64);
+        let options = AmgOptions {
+            coarsest_size: 1,
+            ..AmgOptions::default()
+        };
+        let mut solver = AmgSpdSolver::with_options(options);
+        solver.analyze(&a.pattern).unwrap();
+        solver.factor(&a).unwrap();
+        assert!(solver.num_levels() > 1);
+        for diagonal in [2.2e9, 80.0, 3.0] {
+            a.values[0] = diagonal;
+            a.values[2] = diagonal;
+            solver.factor(&a).unwrap();
+        }
+        assert_eq!(solver.full_builds(), 2);
+        assert_eq!(solver.diag_refreshes(), 2);
+
+        let rhs = [1.0, 0.0];
+        let mut x = [0.0; 2];
+        solver.solve(&rhs, &mut x).unwrap();
+        let mut fresh = AmgSpdSolver::with_options(options);
+        fresh.analyze(&a.pattern).unwrap();
+        let mut expected = [0.0; 2];
+        fresh.factor_solve(&a, &rhs, &mut expected).unwrap();
+        assert_eq!(x.map(f64::to_bits), expected.map(f64::to_bits));
+        assert_eq!(solver.last_iterations(), fresh.last_iterations());
+
+        // Repeated small diagonal changes should reuse the same hierarchy.
+        for diagonal in [4.0, 5.0].into_iter().cycle().take(64) {
+            a.values[0] = diagonal;
+            a.values[2] = diagonal;
+            solver.factor(&a).unwrap();
+        }
+        assert_eq!(solver.full_builds(), 2);
+        assert_eq!(solver.diag_refreshes(), 66);
     }
 
     #[test]
