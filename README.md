@@ -4,9 +4,16 @@
 ![version: 0.1.1-exp](https://img.shields.io/badge/version-0.1.1--exp-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
-An experimental Rust unsteady-flow engine for RAS Commander. It reads a HEC-RAS 7.0.2 pre-solve plan
-bundle and writes a `Results/Unsteady` tree in the HEC-RAS plan HDF layout, so RAS Commander's
-`Hdf*` readers open its output like a native run.
+An experimental Rust unsteady-flow engine for RAS Commander, called **fun** (Fast UNsteady) for
+short. It reads a HEC-RAS 7.0.2 pre-solve plan bundle and writes a `Results/Unsteady` tree in the
+HEC-RAS plan HDF layout, so RAS Commander's `Hdf*` readers open its output like a native run.
+
+> *Why "fun"?* By our naming pattern (fp = fast-preprocess, fpc = fast-precompute), this engine
+> would have been "fu". A hydraulic solver shouldn't sound annoyed with its users, so we added an
+> "n". Unsteady-flow modelling has rarely been described as fun. Now it is.
+
+The repository, crates, binary (`fast-unsteady`), CLI options and JSON field names keep their
+existing names; "fun" is only the short name in prose.
 
 > **Not for regulatory use.** This engine is not HEC-RAS. It is not produced, reviewed or endorsed by
 > the U.S. Army Corps of Engineers Hydrologic Engineering Center. It is not recognized for
