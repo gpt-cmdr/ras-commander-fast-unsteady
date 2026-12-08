@@ -34,15 +34,17 @@ USAGE:
       validate it, identify the .b## and .x## sidecars and print a JSON report.
   fast-unsteady capabilities <PLAN_HDF> [--x XNN]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused.
-  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg] [--threads N] [--x XNN]
+  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg|gpu-amg] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N]
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
       FD 1D plans that select the PARDISO solver: mkl (the default; oneMKL PARDISO, the L1
       proof solver), faer (opt-in; not bitwise on SWE-ELM and some FV plans, see the README),
-      or amg (opt-in pure-Rust O(N) double-pairwise aggregation AMG-FCG for symmetric SPD 2D
-      DW, 2D SWE-ELM, and 1D-2D coupled plans; refused for unsymmetric 1D FV / FD 1D plans).
+      amg (opt-in pure-Rust O(N) double-pairwise aggregation AMG-FCG for symmetric SPD 2D
+      DW, 2D SWE-ELM, and 1D-2D coupled plans; refused for unsymmetric 1D FV / FD 1D plans),
+      or gpu-amg (opt-in MIT CUDA multi-level AGMG-FCG plugin for symmetric SPD 2D plans;
+      requires --features gpu-cuda and libfast_unsteady_gpu_agmg.{so,dll}).
       A build without linked oneMKL falls back to faer and says so. --backend and
       --fv-backend are deprecated aliases of --solver. engine_report.solver records the
       solver that ran and engine_report.solver_choice why. --rust-mode strict is the default
@@ -114,8 +116,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.ic_oracle = Some(it.next().ok_or("--ic-oracle needs a value")?.into())
             }
             flag @ ("--solver" | "--backend" | "--fv-backend") => {
-                let backend = it.next().ok_or(format!("{flag} needs mkl, faer, or amg"))?;
-                if !matches!(backend.as_str(), "faer" | "mkl" | "amg") {
+                let backend = it
+                    .next()
+                    .ok_or(format!("{flag} needs mkl, faer, amg, or gpu-amg"))?;
+                if !matches!(backend.as_str(), "faer" | "mkl" | "amg" | "gpu-amg") {
                     return Err(format!("unsupported solver {backend}"));
                 }
                 if a.backend.is_some() {
@@ -185,16 +189,43 @@ fn faer_report() -> serde_json::Value {
     serde_json::Value::Null
 }
 
+/// GPU AMG plugin telemetry (`gpu-cuda` builds when `--solver gpu-amg` ran).
+fn gpu_amg_report(backend: Backend) -> serde_json::Value {
+    #[cfg(feature = "gpu-cuda")]
+    {
+        if backend != Backend::GpuAmg {
+            return serde_json::Value::Null;
+        }
+        let s = fast_unsteady_gpu_dw_cuda::stats();
+        json!({
+            "device_name": s.device_name,
+            "vram_bytes": s.vram_bytes,
+            "solves": s.solves,
+            "diag_refreshes": s.diag_refreshes,
+            "cpu_fallbacks": s.cpu_fallbacks,
+            "total_iters": s.total_iters,
+            "gpu_solve_s": s.gpu_solve_s,
+        })
+    }
+    #[cfg(not(feature = "gpu-cuda"))]
+    {
+        let _ = backend;
+        serde_json::Value::Null
+    }
+}
+
 fn print(v: &serde_json::Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());
 }
 
-/// The user-facing solver name (`mkl`, `faer`, or `amg`) for a backend label.
+/// The user-facing solver name (`mkl`, `faer`, `amg`, or `gpu-amg`) for a backend label.
 fn solver_of(backend: &str) -> &'static str {
     if backend.starts_with("mkl") || backend.starts_with("oneMKL") {
         "mkl"
     } else if backend.starts_with("faer") {
         "faer"
+    } else if backend.starts_with("gpu-amg") {
+        "gpu-amg"
     } else if backend.starts_with("amg") {
         "amg"
     } else {
@@ -209,10 +240,9 @@ fn select_fd_solver(requested: Option<&str>) -> Result<(), String> {
         None => Ok(()),
         Some("mkl") => set_sparse_backend(SparseBackend::Mkl),
         Some("faer") => set_sparse_backend(SparseBackend::Faer),
-        Some("amg") => Err(
-            "solver amg is for symmetric SPD 2D systems only; FD 1D requires LU/skyline (use --solver mkl or --solver faer)"
-                .into(),
-        ),
+        Some(name @ ("amg" | "gpu-amg")) => Err(format!(
+            "solver {name} is for symmetric SPD 2D systems only; FD 1D requires LU/skyline (use --solver mkl or --solver faer)"
+        )),
         Some(other) => Err(format!("unsupported solver {other}")),
     }
 }
@@ -242,10 +272,9 @@ fn solve_fv(
         "mkl" => {
             solve(b, &mut fast_unsteady_fv1d::native_parity_solver()).map(|r| (r, "mkl-pardiso"))
         }
-        "amg" => Err(
-            "solver amg is for symmetric SPD 2D systems only; FV 1D requires LU (use --solver mkl or --solver faer)"
-                .into(),
-        ),
+        name @ ("amg" | "gpu-amg") => Err(format!(
+            "solver {name} is for symmetric SPD 2D systems only; FV 1D requires LU (use --solver mkl or --solver faer)"
+        )),
         name => Err(format!("FV backend {name} is unavailable in this build")),
     }
 }
@@ -462,6 +491,7 @@ fn run(argv: &[String]) -> ExitCode {
                             "peak_bytes": stats.peak_bytes,
                         },
                         "faer": faer_report(),
+                        "gpu_amg": gpu_amg_report(backend),
                         "linear_solver": solved.linear_solver,
                         "mkl_threads": (backend == Backend::Mkl)
                             .then_some(fast_unsteady_2d::route::MKL_THREADS),
@@ -711,8 +741,21 @@ mod tests {
         assert_eq!(amg.backend.as_deref(), Some("amg"));
         assert_eq!(solver_of("amg-spd"), "amg");
 
+        let gpu = parse(&s(&[
+            "plan.p01.hdf",
+            "--out",
+            "out.hdf",
+            "--solver",
+            "gpu-amg",
+        ]))
+        .unwrap();
+        assert_eq!(gpu.backend.as_deref(), Some("gpu-amg"));
+        assert_eq!(solver_of("gpu-amg-spd"), "gpu-amg");
+
         let fd_err = select_fd_solver(Some("amg")).unwrap_err();
         assert!(fd_err.contains("symmetric SPD 2D"), "{fd_err}");
+        let fd_gpu_err = select_fd_solver(Some("gpu-amg")).unwrap_err();
+        assert!(fd_gpu_err.contains("symmetric SPD 2D"), "{fd_gpu_err}");
 
         assert!(parse(&s(&["plan.p01.hdf", "--solver", "bogus"])).is_err());
     }

@@ -1,0 +1,37 @@
+//! Zero-dependency MIT CUDA Multi-Level AGMG-FCG `LinearSolver` plugin for `fast-unsteady`.
+//!
+//! Keeps the base solver 100% pure MIT Rust with zero CUDA SDK linkage at build time. At run time,
+//! [`loader::AgmgLibrary`] dynamically loads the companion MIT CUDA shared library
+//! (`libfast_unsteady_gpu_agmg.so` on Linux, `fast_unsteady_gpu_agmg.dll` on Windows) using
+//! platform `dlopen`/`LoadLibraryW` FFI with zero external Cargo dependencies.
+//!
+//! Key guarantees for strict regulatory-grade L2 ($\le 0.01\text{ ft}$) parity:
+//! - Full FP64 unscaled Notay double-pairwise aggregation, residuals, Krylov, and coarsest Cholesky.
+//! - `MP-SafeF32-All` row-normalized FP32 smoothers (immune to FP32 diagonal absorption at $10^{16}\times$ contrast).
+//! - Automatic $O(N)$ in-VRAM coarse-diagonal refresh when off-diagonals are bitwise unchanged.
+//! - Adaptive cycle switching (`V-cycle PCG` default $\to$ `K-top2 + cheb4k3 FCG(1)` on stiff meshes).
+//! - Strict [`fast_unsteady_accel_abi::MemoryBudget`] VRAM cap enforcement.
+//! - Automatic CPU [`fast_unsteady_linalg::amg::AmgSpdSolver`] delegation for tiny partial subgrids
+//!   with $N < \text{FAST\_UNSTEADY\_GPU\_AMG\_MIN\_N}$ (default `4096`).
+
+pub mod backend;
+pub mod loader;
+pub mod solver;
+
+pub use backend::{CudaAgmgBackend, PLUGIN_DESCRIPTOR, estimate_vram_bytes};
+pub use loader::{
+    AgmgLibrary, CudaDeviceInfo, CudaSolveConfig, CudaSolveInfo, FfiStatus, LIBRARY_STEM,
+};
+pub use solver::{GpuAmgOptions, GpuAmgSpdSolver, GpuAmgStats, configure, options, stats};
+
+use fast_unsteady_accel_abi::{AccelError, DeviceCapabilities, UnsteadyAccelBackend};
+
+/// Probe the primary CUDA device via the dynamically loaded AGMG plugin.
+pub fn probe_device() -> Result<DeviceCapabilities, AccelError> {
+    let backend = CudaAgmgBackend::new();
+    let devices = backend.probe_devices()?;
+    devices
+        .into_iter()
+        .next()
+        .ok_or_else(|| AccelError::Unavailable("no CUDA device reported by GPU AGMG plugin".into()))
+}

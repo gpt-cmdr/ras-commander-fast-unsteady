@@ -248,11 +248,12 @@ fn two_d(
         None => route::Backend::default_available().is_some(),
     };
     if !solver_available {
-        pre.push(refuse(
-            "route.backend_unavailable",
-            "this build has no 2D linear-solver backend (build with faer or mkl-link, or pass --solver amg)",
-            "build",
-        ));
+        let detail = if requested_solver == Some("gpu-amg") {
+            "solver gpu-amg requires building with --features gpu-cuda (and the companion libfast_unsteady_gpu_agmg.{so,dll} plugin)"
+        } else {
+            "this build has no 2D linear-solver backend (build with faer or mkl-link, or pass --solver amg)"
+        };
+        pre.push(refuse("route.backend_unavailable", detail, "build"));
     }
     // Build the model only when nothing else refuses the plan.
     let blocking = features.iter().any(|f| {
@@ -360,6 +361,10 @@ mod tests {
         assert_eq!(route::Backend::parse("mkl"), Some(route::Backend::Mkl));
         assert_eq!(route::Backend::parse("faer"), Some(route::Backend::Faer));
         assert_eq!(route::Backend::parse("amg"), Some(route::Backend::Amg));
+        assert_eq!(
+            route::Backend::parse("gpu-amg"),
+            Some(route::Backend::GpuAmg)
+        );
         assert_eq!(route::Backend::parse("skyline"), None);
     }
 

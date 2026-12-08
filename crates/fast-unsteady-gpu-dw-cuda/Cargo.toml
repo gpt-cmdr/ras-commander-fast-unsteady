@@ -1,0 +1,29 @@
+[package]
+name = "ras-commander-fast-unsteady-gpu-dw-cuda"
+description = "Opt-in zero-dependency MIT CUDA multi-level AGMG-FCG linear solver plugin for 2D semi-implicit diffusion wave and SWE-ELM"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_gpu_dw_cuda"
+
+[features]
+default = []
+# Enables faer comparison in the scaling benchmark example.
+faer = ["fast-unsteady-linalg/faer"]
+
+[dependencies]
+fast-unsteady-accel-abi.workspace = true
+fast-unsteady-linalg.workspace = true
+
+[[example]]
+name = "gpu_amg_scaling"
+required-features = ["faer"]

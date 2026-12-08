@@ -22,6 +22,9 @@ default = []
 release = ["faer", "mkl-link"]
 faer = ["fast-unsteady-fd1d/faer", "fast-unsteady-fv1d/faer", "fast-unsteady-2d/faer"]
 faer-rayon = ["faer", "fast-unsteady-linalg/faer-rayon", "fast-unsteady-2d/faer-rayon"]
+# Opt-in zero-dependency MIT CUDA multi-level AGMG-FCG plugin (`--solver gpu-amg`).
+# Strictly excluded from `default` and `release` features.
+gpu-cuda = ["fast-unsteady-2d/gpu-cuda", "dep:fast-unsteady-gpu-dw-cuda"]
 # Development phase and solver counters on stderr after a 2D solve.
 phase-profile = ["fast-unsteady-2d/phase-profile"]
 mkl-link = [
@@ -36,6 +39,7 @@ fast-unsteady-bundle.workspace = true
 fast-unsteady-results.workspace = true
 fast-unsteady-fd1d.workspace = true
 fast-unsteady-fv1d.workspace = true
+fast-unsteady-gpu-dw-cuda = { workspace = true, optional = true }
 fast-unsteady-linalg.workspace = true
 # No default features: the CLI features choose the 2D backends, so a default build keeps the
 # FD 1D configuration unchanged (2D plans are then refused with route.backend_unavailable).

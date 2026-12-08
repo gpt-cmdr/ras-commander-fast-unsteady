@@ -21,12 +21,15 @@ faer = ["fast-unsteady-linalg/faer", "fast-unsteady-fd1d/faer"]
 faer-rayon = ["faer", "fast-unsteady-linalg/faer-rayon"]
 mkl = ["fast-unsteady-linalg/mkl"]
 mkl-link = ["mkl", "fast-unsteady-linalg/mkl-link", "fast-unsteady-fd1d/mkl-link"]
+# Opt-in zero-dependency MIT CUDA multi-level AGMG-FCG linear solver plugin (`--solver gpu-amg`).
+gpu-cuda = ["dep:fast-unsteady-gpu-dw-cuda"]
 # Development wall-time counters per engine phase (`prof::report`).
 phase-profile = ["fast-unsteady-linalg/solver-stats"]
 
 [dependencies]
 fast-unsteady-bundle.workspace = true
 fast-unsteady-fd1d.workspace = true
+fast-unsteady-gpu-dw-cuda = { workspace = true, optional = true }
 fast-unsteady-h5.workspace = true
 fast-unsteady-linalg.workspace = true
 fast-unsteady-results.workspace = true

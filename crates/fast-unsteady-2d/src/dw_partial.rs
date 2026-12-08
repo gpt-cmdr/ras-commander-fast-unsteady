@@ -444,6 +444,8 @@ pub(crate) fn variable_pattern_solver(backend: &str) -> Option<Box<dyn LinearSol
         #[cfg(feature = "faer")]
         "faer-sparse-cholesky" => Some(crate::dw::faer_solver()),
         "amg-spd" => Some(crate::dw::amg_solver()),
+        #[cfg(feature = "gpu-cuda")]
+        "gpu-amg-spd" => Some(crate::dw::gpu_amg_solver()),
         _ => None,
     }
 }

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v module >/dev/null 2>&1; then
+    module load cuda 2>/dev/null || true
+fi
+for d in "${CUDA_HOME:-}/bin" /usr/local/cuda/bin; do
+    if [ -n "$d" ] && [ -x "$d/nvcc" ] && ! command -v nvcc >/dev/null 2>&1; then
+        export PATH="$d:$PATH"
+    fi
+done
+if ! command -v nvcc >/dev/null 2>&1; then
+    echo "ERROR: nvcc not found. Install CUDA 12.x toolkit or set CUDA_HOME." >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${SCRIPT_DIR}"
+
+if [ -n "${CUDA_ARCH:-}" ]; then
+    SM_ARCH="${CUDA_ARCH}"
+else
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+        echo "ERROR: nvidia-smi not found and CUDA_ARCH is not set (e.g. CUDA_ARCH=sm_75)." >&2
+        exit 1
+    fi
+    SM_ARCH="sm_$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '. \r\n')"
+fi
+
+echo "=== Building libfast_unsteady_gpu_agmg.so ==="
+echo "nvcc: $(nvcc --version | tail -n 1)"
+echo "arch: ${SM_ARCH}"
+
+# Debian 13 glibc >= 2.41 C23 cospi/sinpi noexcept compatibility shim for CUDA 12.x
+NVCC_EXTRA=()
+GLIBC_VER="$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)"
+if [ -n "${GLIBC_VER}" ]; then
+    GLIBC_MAJ="${GLIBC_VER%%.*}"
+    GLIBC_MIN="${GLIBC_VER#*.}"
+    if [ "${GLIBC_MAJ}" -gt 2 ] || { [ "${GLIBC_MAJ}" -eq 2 ] && [ "${GLIBC_MIN}" -ge 41 ]; }; then
+        FIX_HDR="$(mktemp /tmp/cuda_glibc241_fix_XXXXXX.h)"
+        trap 'rm -f "${FIX_HDR}"' EXIT
+        printf '#ifdef __CUDACC__\n#include <math.h>\n#endif\n' > "${FIX_HDR}"
+        NVCC_EXTRA=(-diag-suppress 541 -Xcompiler -include -Xcompiler "${FIX_HDR}")
+        echo "Applied glibc ${GLIBC_VER} CUDA 12.x header compatibility shim"
+    fi
+fi
+
+nvcc -O3 -std=c++17 -arch="${SM_ARCH}" "${NVCC_EXTRA[@]}" \
+    -Xcompiler -fPIC -shared \
+    agmg_plugin.cu -o libfast_unsteady_gpu_agmg.so
+
+echo "Built: ${SCRIPT_DIR}/libfast_unsteady_gpu_agmg.so"
+
+if command -v g++ >/dev/null 2>&1 && [ -f test_c_abi.cpp ]; then
+    g++ -O3 -std=c++17 test_c_abi.cpp \
+        -L"${SCRIPT_DIR}" -lfast_unsteady_gpu_agmg \
+        -Wl,-rpath,'$ORIGIN' \
+        -o test_c_abi
+    echo "Built: ${SCRIPT_DIR}/test_c_abi"
+fi

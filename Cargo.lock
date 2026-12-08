@@ -1041,6 +1041,7 @@ version = "0.1.1-exp"
 dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-fd1d",
+ "ras-commander-fast-unsteady-gpu-dw-cuda",
  "ras-commander-fast-unsteady-h5",
  "ras-commander-fast-unsteady-linalg",
  "ras-commander-fast-unsteady-results",
@@ -1069,6 +1070,7 @@ dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-fd1d",
  "ras-commander-fast-unsteady-fv1d",
+ "ras-commander-fast-unsteady-gpu-dw-cuda",
  "ras-commander-fast-unsteady-h5",
  "ras-commander-fast-unsteady-linalg",
  "ras-commander-fast-unsteady-results",
@@ -1099,6 +1101,14 @@ dependencies = [
  "ras-commander-fast-unsteady-results",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ras-commander-fast-unsteady-gpu-dw-cuda"
+version = "0.1.1-exp"
+dependencies = [
+ "ras-commander-fast-unsteady-accel-abi",
+ "ras-commander-fast-unsteady-linalg",
 ]
 
 [[package]]

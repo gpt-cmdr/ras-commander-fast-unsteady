@@ -684,6 +684,12 @@ pub fn amg_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::amg::AmgSpdSolver::default())
 }
 
+/// Zero-dependency MIT CUDA multi-level AGMG-FCG backend (`--solver gpu-amg`).
+#[cfg(feature = "gpu-cuda")]
+pub fn gpu_amg_solver() -> Box<dyn LinearSolver> {
+    Box::new(fast_unsteady_gpu_dw_cuda::GpuAmgSpdSolver::default())
+}
+
 /// The native-style one-core MKL backend with a fixed symbolic pattern.
 #[cfg(feature = "mkl")]
 pub fn mkl_solver() -> Box<dyn LinearSolver> {
@@ -1003,6 +1009,154 @@ mod tests {
         assert!(
             max_wse_diff < 1e-5,
             "2D DW WSE parity diff {max_wse_diff:.3e} ft >= 1e-5 ft (L2 gate 0.01 ft)"
+        );
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn dw_gpu_amg_matches_faer_end_to_end() {
+        let (nx, ny) = (30, 30);
+        let dx = 50.0;
+        let (area, west_faces, east_faces) = synthetic_flow_area(nx, ny, dx);
+        let n = area.mesh.physical_cell_count;
+        let face_count = area.mesh.faces.len();
+
+        let gpu_live = fast_unsteady_gpu_dw_cuda::probe_device().is_ok();
+        let gpu_solver: Box<dyn LinearSolver> = if gpu_live {
+            // Force live GPU execution even on the 900-cell test grid when a CUDA plugin is present.
+            Box::new(fast_unsteady_gpu_dw_cuda::GpuAmgSpdSolver::with_options(
+                fast_unsteady_gpu_dw_cuda::GpuAmgOptions {
+                    min_n: 0,
+                    tol: 1e-9,
+                    ..fast_unsteady_gpu_dw_cuda::GpuAmgOptions::default()
+                },
+            ))
+        } else {
+            // On CPU-only hosts, exercises GpuAmgSpdSolver's automatic small-grid CPU delegation.
+            gpu_amg_solver()
+        };
+
+        let mut dw_faer = DiffusionWave::new(&area, faer_solver()).unwrap();
+        let mut dw_gpu = DiffusionWave::new(&area, gpu_solver).unwrap();
+        let boundary_cells: Vec<usize> = (13..17).map(|y| y * nx).collect();
+        dw_faer.set_active_boundary_cells(boundary_cells.clone());
+        dw_gpu.set_active_boundary_cells(boundary_cells);
+
+        let mut stage_faer: Vec<f64> = (0..n)
+            .map(|i| f64::from(area.mesh.cells[i].minimum_elevation))
+            .collect();
+        for y in 13..17 {
+            stage_faer[y * nx] += 2.5;
+        }
+        let mut stage_gpu = stage_faer.clone();
+
+        let controls = StepControls {
+            seconds: 15.0,
+            theta: 1.0,
+            stage_tolerance: 0.005,
+            volume_tolerance: 0.005,
+            max_iterations: 20,
+        };
+        let mut max_wse_diff = 0.0f64;
+
+        for step_idx in 0..8 {
+            let build_terms = |stage: &[f64]| {
+                let mut terms = vec![FaceTerm::Closed; face_count];
+                let mut weights = vec![0.0; face_count];
+                let mut outer_stage_weights = vec![0.0; face_count];
+                let mut pressure = vec![
+                    FacePressure {
+                        factor: 0.0,
+                        inverse_distance: 1.0 / dx,
+                    };
+                    face_count
+                ];
+                for (fi, face) in area.mesh.faces.iter().enumerate() {
+                    let [a, b] = face.cells;
+                    if a < n && b < n {
+                        let depth_a = (stage[a] - f64::from(face.minimum_elevation)).max(0.0);
+                        let depth_b = (stage[b] - f64::from(face.minimum_elevation)).max(0.0);
+                        let h = 0.5 * (depth_a + depth_b);
+                        if h > 1e-4 {
+                            let k = 80.0 * h.powf(5.0 / 3.0) + 1e-3;
+                            terms[fi] = FaceTerm::Interior { conductance: k };
+                            weights[fi] = controls.theta * controls.seconds * k;
+                            pressure[fi].factor = k * dx;
+                        }
+                    }
+                }
+                let inflow_q = 400.0 + 150.0 * (step_idx as f64);
+                for &fi in &west_faces[13..17] {
+                    terms[fi] = FaceTerm::Flux {
+                        discharge: -inflow_q,
+                    };
+                }
+                for &fi in &east_faces[13..17] {
+                    let cell = area.mesh.faces[fi].cells[0];
+                    let elev = f64::from(area.mesh.cells[cell].minimum_elevation) + 0.5;
+                    let k = 250.0;
+                    terms[fi] = FaceTerm::Stage {
+                        conductance: k,
+                        elevation: elev,
+                    };
+                    weights[fi] = controls.theta * controls.seconds * k;
+                    outer_stage_weights[fi] = weights[fi];
+                }
+                (terms, weights, outer_stage_weights, pressure)
+            };
+
+            let mut sources = vec![0.0; n];
+            if step_idx >= 4 {
+                for y in 2..6 {
+                    for x in 22..26 {
+                        sources[y * nx + x] = 80.0;
+                    }
+                }
+            }
+
+            let (terms_f, w_f, ow_f, p_f) = build_terms(&stage_faer);
+            let res_f = dw_faer
+                .step_weighted(
+                    &stage_faer,
+                    &terms_f,
+                    &sources,
+                    controls,
+                    Some(PreparedFaces {
+                        weights: &w_f,
+                        outer_stage_weights: &ow_f,
+                        pressure: &p_f,
+                    }),
+                )
+                .unwrap();
+
+            let (terms_g, w_g, ow_g, p_g) = build_terms(&stage_gpu);
+            let res_g = dw_gpu
+                .step_weighted(
+                    &stage_gpu,
+                    &terms_g,
+                    &sources,
+                    controls,
+                    Some(PreparedFaces {
+                        weights: &w_g,
+                        outer_stage_weights: &ow_g,
+                        pressure: &p_g,
+                    }),
+                )
+                .unwrap();
+
+            for (&zf, &zg) in res_f.stage.iter().zip(&res_g.stage) {
+                max_wse_diff = max_wse_diff.max((zf - zg).abs());
+            }
+            stage_faer = res_f.stage;
+            stage_gpu = res_g.stage;
+        }
+
+        eprintln!(
+            "2D DW gpu-amg (live_gpu={gpu_live}) vs faer: max |WSE_gpu - WSE_faer| = {max_wse_diff:.3e} ft"
+        );
+        assert!(
+            max_wse_diff < 1e-5,
+            "2D DW GPU-AMG WSE parity diff {max_wse_diff:.3e} ft >= 1e-5 ft"
         );
     }
 }

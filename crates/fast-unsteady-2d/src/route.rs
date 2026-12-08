@@ -57,6 +57,7 @@ pub enum Backend {
     Faer,
     Mkl,
     Amg,
+    GpuAmg,
 }
 
 impl Backend {
@@ -65,6 +66,7 @@ impl Backend {
             Self::Faer => "faer",
             Self::Mkl => "mkl",
             Self::Amg => "amg",
+            Self::GpuAmg => "gpu-amg",
         }
     }
 
@@ -73,6 +75,7 @@ impl Backend {
             "faer" => Some(Self::Faer),
             "mkl" => Some(Self::Mkl),
             "amg" => Some(Self::Amg),
+            "gpu-amg" => Some(Self::GpuAmg),
             _ => None,
         }
     }
@@ -83,6 +86,7 @@ impl Backend {
             Self::Faer => cfg!(feature = "faer"),
             Self::Mkl => cfg!(feature = "mkl-link"),
             Self::Amg => true,
+            Self::GpuAmg => cfg!(feature = "gpu-cuda"),
         }
     }
 
@@ -484,11 +488,36 @@ fn dw_solver(backend: Backend) -> Result<(MakeSolver, &'static str), String> {
         #[cfg(feature = "faer")]
         Backend::Faer => Ok((crate::dw::faer_solver, "faer-sparse-cholesky")),
         Backend::Amg => Ok((crate::dw::amg_solver, "amg-spd")),
+        #[cfg(feature = "gpu-cuda")]
+        Backend::GpuAmg => Ok((crate::dw::gpu_amg_solver, "gpu-amg-spd")),
+        #[cfg(not(feature = "gpu-cuda"))]
+        Backend::GpuAmg => Err(
+            "2D backend gpu-amg requires building with --features gpu-cuda (and the companion libfast_unsteady_gpu_agmg.{so,dll} plugin)"
+                .into(),
+        ),
         #[allow(unreachable_patterns)]
         other => Err(format!(
             "2D backend {} is unavailable in this build",
             other.name()
         )),
+    }
+}
+
+fn ensure_gpu_amg_ready(backend: Backend) -> Result<(), String> {
+    if backend != Backend::GpuAmg {
+        return Ok(());
+    }
+    #[cfg(feature = "gpu-cuda")]
+    {
+        fast_unsteady_gpu_dw_cuda::probe_device().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(feature = "gpu-cuda"))]
+    {
+        Err(
+            "2D backend gpu-amg requires building with --features gpu-cuda (and the companion libfast_unsteady_gpu_agmg.{so,dll} plugin)"
+                .into(),
+        )
     }
 }
 
@@ -509,6 +538,7 @@ pub fn solve(
             engine.name()
         ));
     }
+    ensure_gpu_amg_ready(backend)?;
     #[cfg(feature = "mkl-link")]
     let _mkl_threads = (backend == Backend::Mkl).then(OneMklThread::new);
     let start = std::time::Instant::now();
@@ -542,6 +572,8 @@ pub fn solve(
                     #[cfg(feature = "faer")]
                     Backend::Faer => crate::dw::faer_solver(),
                     Backend::Amg => crate::dw::amg_solver(),
+                    #[cfg(feature = "gpu-cuda")]
+                    Backend::GpuAmg => crate::dw::gpu_amg_solver(),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!("backend availability is checked above"),
                 }
@@ -555,6 +587,7 @@ pub fn solve(
                     Backend::Mkl => "mkl-pardiso-native-spd",
                     Backend::Faer => "faer-sparse-cholesky",
                     Backend::Amg => "amg-spd",
+                    Backend::GpuAmg => "gpu-amg-spd",
                 },
             })
         }
