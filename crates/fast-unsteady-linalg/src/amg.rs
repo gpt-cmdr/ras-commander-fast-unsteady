@@ -16,15 +16,15 @@
 //!   bitwise unchanged from the prior factorization (the Casulli inner volume-balance loop) and
 //!   updates all coarse diagonals via $D_c[I] \mathrel{+}= \sum_{i \in I} \Delta D_i$ plus
 //!   coarsest-level dense Cholesky refactorization, skipping aggregation and Galerkin assembly.
-//! - **Coarsening-rate K-cycle safeguard**: runs a 3rd pairwise pass if double-pairwise coarsening
-//!   drops below $2.6\times$, and automatically drops to a V-cycle on any level with coarsening
-//!   ratio $< 2.4$ so total cycle work remains strictly $O(N)$.
+//! - **Coarsening-rate K-cycle safeguard**: performs at most two pairwise passes. The hierarchy
+//!   enables a K-cycle at a coarsening ratio of at least 2.0, and uses a V-cycle below that ratio.
 //! - **Deterministic by default (`threads = 1`)**: lexicographic forward/backward Gauss-Seidel
 //!   exploiting the exact $(D+L)x = b \implies r = -Ux$ split. Opt-in multi-threading via
 //!   `FAST_UNSTEADY_AMG_THREADS` uses `std::thread::scope` + deterministic graph coloring (zero
 //!   external crate dependencies).
 //!
-//! Environment variables (read once on first default solver construction):
+//! Environment variables (read by the first call to [`options`], which may occur during
+//! a default solver's factor or solve):
 //!
 //! | Variable | Default | Effect |
 //! |---|---|---|
@@ -61,7 +61,7 @@ pub struct AmgOptions {
     pub threads: usize,
     /// Strong negative coupling threshold $\beta \in (0, 1)$ for Notay pairwise aggregation.
     pub beta: f64,
-    /// Truncation window $m_{\max}$ for outer Flexible CG (`FCG(m_max)`).
+    /// Truncation window $m_{\max}$ for outer Flexible CG (`FCG(m_max)`), at least one.
     pub fcg_window: usize,
     /// Direct dense Cholesky cutoff dimension for the coarsest level.
     pub coarsest_size: usize,
@@ -118,12 +118,13 @@ impl AmgOptions {
 
 static OPTIONS: OnceLock<AmgOptions> = OnceLock::new();
 
-/// Set process-wide default AMG options before the first default solver is constructed.
+/// Set process-wide default AMG options before the first call to [`options`], which may occur
+/// during a default solver's factor or solve.
 pub fn configure(options: AmgOptions) -> Result<(), AmgOptions> {
     OPTIONS.set(options).map_err(|_| *self::options())
 }
 
-/// Process-wide default AMG options.
+/// Process-wide default AMG options, initialized and frozen by the first call.
 pub fn options() -> &'static AmgOptions {
     OPTIONS.get_or_init(AmgOptions::from_env)
 }
@@ -653,7 +654,7 @@ impl SyncMutPtr {
 unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}
 
-/// Insertion sort for small CSR row slices (typical degree 4ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“12).
+/// Insertion sort for small CSR row slices (typical degree 4ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ12).
 #[inline]
 fn sort_row_slice(cols: &mut [u32], vals: &mut [f64]) {
     let len = cols.len();
@@ -1125,6 +1126,7 @@ struct FcgWorkspace {
     d_hist: Vec<Vec<f64>>,
     q_hist: Vec<Vec<f64>>,
     delta_hist: Vec<f64>,
+    coeffs: Vec<f64>,
 }
 
 impl FcgWorkspace {
@@ -1138,6 +1140,7 @@ impl FcgWorkspace {
             d_hist: (0..m).map(|_| vec![0.0; n]).collect(),
             q_hist: (0..m).map(|_| vec![0.0; n]).collect(),
             delta_hist: vec![0.0; m],
+            coeffs: vec![0.0; m],
         }
     }
 }
@@ -1335,7 +1338,7 @@ impl Hierarchy {
         Ok(())
     }
 
-    /// Recursive NotayÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
+    /// Recursive NotayÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œVassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
     /// `levels[lvl].b`.
     fn kcycle(&mut self, lvl: usize) {
         let last = self.levels.len() - 1;
@@ -1393,7 +1396,7 @@ impl Hierarchy {
         }
 
         // 4. Coarse-grid correction: direct solve at coarsest level, V-cycle if coarsening ratio
-        //    is low, or 2-step NotayÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“Vassilevski K-cycle otherwise.
+        //    is low, or 2-step NotayÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œVassilevski K-cycle otherwise.
         if lvl + 1 == last || !use_kcycle {
             self.kcycle(lvl + 1);
         } else {
@@ -1522,11 +1525,24 @@ impl Hierarchy {
                     self.fcg.b_perm[p] = rhs[oi as usize];
                 }
                 chol.solve(&self.fcg.b_perm, &mut self.fcg.x_perm);
+            } else {
+                chol.solve(rhs, &mut self.fcg.x_perm);
+            }
+            if let Some(row) = self.fcg.x_perm.iter().position(|value| !value.is_finite()) {
+                let original = self
+                    .fine_inv_perm
+                    .as_ref()
+                    .map_or(row, |perm| perm[row] as usize);
+                return Err(SolverError::Backend(format!(
+                    "AMG direct solve produced a non-finite solution at row {original}"
+                )));
+            }
+            if let Some(inv_perm) = &self.fine_inv_perm {
                 for (p, &oi) in inv_perm.iter().enumerate() {
                     x_out[oi as usize] = self.fcg.x_perm[p];
                 }
             } else {
-                chol.solve(rhs, x_out);
+                x_out.copy_from_slice(&self.fcg.x_perm);
             }
             return Ok((0, 0.0));
         }
@@ -1581,20 +1597,21 @@ impl Hierarchy {
             let slot = k % window;
             let num_prev = hist_count.min(window);
             // First compute projections against existing slots before overwriting `slot`.
-            let mut coeffs = [0.0f64; 8];
-            let effective_prev = num_prev.min(coeffs.len());
-            for (j, coeff) in coeffs.iter_mut().enumerate().take(effective_prev) {
+            let coeffs = &mut self.fcg.coeffs[..num_prev];
+            for (j, coeff) in coeffs.iter_mut().enumerate() {
                 let prev_slot = (k + window - 1 - j) % window;
                 let denom = self.fcg.delta_hist[prev_slot];
-                if denom > 0.0 {
-                    *coeff = dot(&self.fcg.w, &self.fcg.q_hist[prev_slot]) / denom;
-                }
+                *coeff = if denom > 0.0 {
+                    dot(&self.fcg.w, &self.fcg.q_hist[prev_slot]) / denom
+                } else {
+                    0.0
+                };
             }
 
             // Copy w into d_new (stored in `d_hist[slot]`, after computing coeffs against other slots).
             // Note: when `num_prev == window`, `prev_slot` for `j == window - 1` equals `slot`,
             // so we accumulate into `w` first and then swap/copy into `d_hist[slot]`!
-            for (j, &c) in coeffs.iter().enumerate().take(effective_prev) {
+            for (j, &c) in coeffs.iter().enumerate() {
                 if c != 0.0 {
                     let prev_slot = (k + window - 1 - j) % window;
                     let d_prev = &self.fcg.d_hist[prev_slot];
@@ -2092,6 +2109,34 @@ mod tests {
             solver.solve(&[1.0, 0.0], &mut [0.0; 2]),
             Err(SolverError::OutOfOrder(_))
         ));
+    }
+
+    #[test]
+    fn direct_solve_refuses_non_finite_result_without_a_correction() {
+        let a = CsrMatrix {
+            pattern: CsrPattern {
+                n: 1,
+                row_ptr: vec![0, 1],
+                col_idx: vec![0],
+            },
+            values: vec![0.25],
+        };
+        let mut solver = AmgSpdSolver::default();
+        let mut x = [7.0];
+        solver.analyze(&a.pattern).unwrap();
+        let error = solver
+            .factor_solve(&a, &[1e308], &mut x)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("non-finite solution"), "{error}");
+        assert_eq!(x, [7.0]);
+    }
+
+    #[test]
+    fn fcg_workspace_uses_the_full_configured_window() {
+        let workspace = FcgWorkspace::new(2, 16);
+        assert_eq!(workspace.d_hist.len(), 16);
+        assert_eq!(workspace.coeffs.len(), workspace.d_hist.len());
     }
 
     struct TestRng(u64);
