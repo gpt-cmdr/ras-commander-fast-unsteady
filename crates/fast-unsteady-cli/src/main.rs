@@ -555,8 +555,16 @@ fn run(argv: &[String]) -> ExitCode {
                                 "total_substeps": gpu.total_substeps,
                                 "max_relative_mass_error": gpu.max_relative_mass_error,
                                 "gpu_compute_s": gpu.gpu_compute_s,
+                                "clamp_firings": gpu.clamp_firings,
+                                "clamp_created_ft3": gpu.clamp_created_ft3,
                             }),
                         );
+                        if gpu.clamp_firings > 0 {
+                            eprintln!(
+                                "warning: GPU negative-volume clamp fired {} times and created {} ft^3 of water",
+                                gpu.clamp_firings, gpu.clamp_created_ft3
+                            );
+                        }
                     }
                     engine_report = report;
                     solved.tree

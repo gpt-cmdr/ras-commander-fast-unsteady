@@ -243,12 +243,12 @@ fn run_case(label: &str, nx: usize, ny: usize, enable_limiter: bool, partial_wet
     };
 
     // Logical DRAM bytes moved per step:
-    // Face pass: face_meta(32) + 2*cell_z(16) + 2*face_htab_vec4(32) + face_qu(16) + face_hint(2) = 98 B/face
-    // Cell pass: cell_meta(32) + cell_faces(16) + 4*face_qu(32) + cell_vol_u64(16) + cell_z(8) + 2*cell_htab(16) + cell_source(4) + cell_hint(2) = 126 B/cell
-    // Optional limiter passes add: cell_meta(32)+cell_faces(16)+4*face_qu(32)+cell_vol(8)+src(4)+alpha(4)=96 B/cell + face_meta(32)+face_qu(8)+alpha(4)=44 B/face
-    let base_bytes = (mesh.face_count as f64) * 98.0 + (mesh.physical_cell_count as f64) * 126.0;
+    // Face pass: face_meta(32) + 2*cell_z(16) + 2*face_htab_vec4(32) + face_qu(16) + face_hint(2) + face_dv(8) + face_carry(8) = 114 B/face
+    // Cell pass: cell_meta(32) + cell_faces(16) + 4*face_dv(32) + cell_vol_u64(16) + cell_z(8) + 2*cell_htab(16) + cell_hint(2) = 122 B/cell
+    // Optional limiter passes add: cell_meta(32)+cell_faces(16)+4*face_dv(32)+cell_vol(8)+src(4)+budget(16)+budget read(8)=116 B/cell + face_dv(8)+face_meta(32)+budget(16)=56 B/face
+    let base_bytes = (mesh.face_count as f64) * 114.0 + (mesh.physical_cell_count as f64) * 122.0;
     let lim_bytes = if enable_limiter {
-        (mesh.physical_cell_count as f64) * 96.0 + (mesh.face_count as f64) * 44.0
+        (mesh.physical_cell_count as f64) * 116.0 + (mesh.face_count as f64) * 56.0
     } else {
         0.0
     };

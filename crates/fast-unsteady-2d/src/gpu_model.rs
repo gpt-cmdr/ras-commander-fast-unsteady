@@ -14,6 +14,9 @@ pub struct GpuRunStats {
     pub total_substeps: usize,
     pub max_relative_mass_error: f64,
     pub gpu_compute_s: f64,
+    /// Negative-volume clamp firings over warmup and run. Anything but zero created water.
+    pub clamp_firings: u64,
+    pub clamp_created_ft3: f64,
 }
 
 #[cfg(feature = "gpu-wgpu")]
@@ -640,6 +643,8 @@ mod inner {
                 total_substeps,
                 max_relative_mass_error: tally.max_relative_mass_error,
                 gpu_compute_s,
+                clamp_firings: solver.clamp_firings(),
+                clamp_created_ft3: solver.clamp_created_volume(),
             };
 
             let output = Output {

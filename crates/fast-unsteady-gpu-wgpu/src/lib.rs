@@ -4,10 +4,12 @@
 //! - **Zero default dependency leak**: `wgpu` is strictly opt-in behind `--features gpu-wgpu`.
 //! - **Hilbert spatial renumbering** at upload time with exact `orig_to_gpu` / `gpu_to_orig` maps.
 //! - **Warp-coalesced `AoSoA-32` subgrid HTABs** packed per 32-lane warp with `u8` segment hints.
-//! - **`Fixed64` (`vec2<u32>`, `2^-16 ft^3` quantum + local-datum `f32` stage)** achieving exact
-//!   (`0.00e+00`) pairwise mass conservation with zero `SHADER_F64` hardware requirement.
-//! - **Conservative GPU positivity-preserving outflow flux limiter** guaranteeing `V >= 0` with
-//!   exact global volume conservation during aggressive wetting and drying.
+//! - **`Fixed64` (`vec2<u32>`, `2^-16 ft^3` quantum + local-datum `f32` stage)** volumes with no
+//!   `SHADER_F64` hardware requirement. Each face moves one signed integer per substep, with the
+//!   sub-quantum remainder carried forward.
+//! - **Integer donor-cell outflow limiter** keeping `V >= 0`, so the volume ledger closes to the
+//!   quantum. The negative-volume clamp behind it is counted ([`WgpuExplicitSolver::clamp_firings`]).
+//!   Fluxes themselves are `f32`: conservation is exact, flux accuracy is not.
 
 pub mod backend;
 pub mod layout;

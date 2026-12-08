@@ -1,8 +1,16 @@
 //! Pure-WGSL compute shaders for the `AoSoA-32` `Fixed64` explicit subgrid Local-Inertial engine.
 //!
-//! Zero `SHADER_F64` requirement: runs identically on Vulkan, DX12, Apple Metal, AMD, Intel, and
-//! NVIDIA adapters with exact (`0.00e+00`) pairwise mass conservation via 64-bit fixed-point
-//! (`vec2<u32>`, `2^-16 ft^3` quantum) volume accumulation and local-datum `f32` stage elevations.
+//! No `SHADER_F64` requirement. Volumes are 64-bit fixed point (`vec2<u32>`, `2^-16 ft^3`
+//! quantum) with local-datum `f32` stage elevations.
+//!
+//! Water moves only as integers. Pass 1 turns each face discharge into one signed transfer
+//! (`face_dv`, positive from `cell_a` to `cell_b`), carrying the sub-quantum remainder to the next
+//! substep. The limiter scales that integer, and both cells and the boundary ledger read it, so
+//! the exchange is antisymmetric to the quantum and no discharge is quantized twice. Cell sources
+//! are quantized the same way in pass 2a.
+//!
+//! Range: a cell volume must stay below `2^62` quanta. A single transfer is capped at `2^54`
+//! quanta, which keeps the outflow sum of a cell with up to 256 faces below that bound.
 
 /// Pass 1: Atomic-free interior + external-boundary Local-Inertial face discharge & velocity kernel.
 pub const WGSL_FACE_FLUX: &str = r#"
@@ -59,8 +67,49 @@ const BC_NORMAL_DEPTH: u32 = 3u;
 @group(0) @binding(5) var<storage, read_write> face_qu: array<vec2<f32>>;
 @group(0) @binding(6) var<storage, read_write> face_hint: array<u32>;
 @group(0) @binding(7) var<storage, read> cell_vel: array<vec2<f32>>;
+@group(0) @binding(8) var<storage, read_write> face_dv: array<vec2<u32>>;
+@group(0) @binding(9) var<storage, read_write> face_carry: array<f32>;
 
 var<workgroup> sh_hints: array<u32, 256>;
+
+fn u64_sub(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let borrow = select(0u, 1u, a.x < b.x);
+    let lo = a.x - b.x;
+    let hi = a.y - b.y - borrow;
+    return vec2<u32>(lo, hi);
+}
+
+fn f32_mag_to_u64(mag_in: f32) -> vec2<u32> {
+    let mag = clamp(mag_in, 0.0, 1.8e19);
+    let hi_f = floor(mag * 2.3283064365386963e-10);
+    let hi = u32(hi_f);
+    let rem = mag - hi_f * 4294967296.0;
+    let lo = u32(max(rem, 0.0));
+    return vec2<u32>(lo, hi);
+}
+
+struct Quantized {
+    q: vec2<u32>,
+    carry: f32,
+}
+
+const MAX_TRANSFER_QUANTA: f32 = 1.8014398509481984e16; // 2^54
+
+// Signed whole quanta (two's complement) of `rate * scale + carry`, rounded toward zero, and the
+// remainder in (-1, 1) owed to the next substep.
+fn quantize(rate: f32, scale: f32, carry: f32) -> Quantized {
+    var x = rate * scale + carry;
+    if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
+        return Quantized(vec2<u32>(0u, 0u), 0.0);
+    }
+    x = clamp(x, -MAX_TRANSFER_QUANTA, MAX_TRANSFER_QUANTA);
+    let whole = trunc(x);
+    var q = f32_mag_to_u64(abs(whole));
+    if (whole < 0.0) {
+        q = u64_sub(vec2<u32>(0u, 0u), q);
+    }
+    return Quantized(q, x - whole);
+}
 
 fn wet_interior_face(za: f32, zb: f32, z_min_a: f32, z_min_b: f32, z_min_f: f32) -> bool {
     let a_wet = (za > z_min_a) && (za > z_min_f);
@@ -291,6 +340,10 @@ fn main(
                 }
             }
         }
+
+        let transfer = quantize(face_qu[f].x, params.dt * 65536.0, face_carry[f]);
+        face_dv[f] = transfer.q;
+        face_carry[f] = transfer.carry;
     }
 
     sh_hints[lid] = min(h_out, 255u);
@@ -308,7 +361,9 @@ fn main(
 }
 "#;
 
-/// Pass 2a: Per-cell conservative positivity-preserving outflow limiter factor `alpha_i in [0, 1]`.
+/// Pass 2a: per-cell water budget in whole quanta. `avail` is the volume after this substep's
+/// source (a sink takes no more than the cell holds) and `out` is the outflow the faces ask for.
+/// The realised source is tallied for the host ledger.
 pub const WGSL_CELL_LIMIT: &str = r#"
 struct Params {
     n_cells: u32,
@@ -332,13 +387,20 @@ struct CellMeta {
     _pad1: u32,
 }
 
+struct CellBudget {
+    avail: vec2<u32>,
+    out: vec2<u32>,
+}
+
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> cell_meta: array<CellMeta>;
 @group(0) @binding(2) var<storage, read> cell_faces: array<u32>;
-@group(0) @binding(3) var<storage, read> face_qu: array<vec2<f32>>;
+@group(0) @binding(3) var<storage, read> face_dv: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> cell_vol_u64: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read> cell_source: array<f32>;
-@group(0) @binding(6) var<storage, read_write> cell_alpha: array<f32>;
+@group(0) @binding(6) var<storage, read_write> cell_source_carry: array<f32>;
+@group(0) @binding(7) var<storage, read_write> cell_budget: array<CellBudget>;
+@group(0) @binding(8) var<storage, read_write> cell_source_total: array<vec2<u32>>;
 
 fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     let lo = a.x + b.x;
@@ -367,6 +429,29 @@ fn f32_mag_to_u64(mag_in: f32) -> vec2<u32> {
     return vec2<u32>(lo, hi);
 }
 
+struct Quantized {
+    q: vec2<u32>,
+    carry: f32,
+}
+
+const MAX_TRANSFER_QUANTA: f32 = 1.8014398509481984e16; // 2^54
+
+// Signed whole quanta (two's complement) of `rate * scale + carry`, rounded toward zero, and the
+// remainder in (-1, 1) owed to the next substep.
+fn quantize(rate: f32, scale: f32, carry: f32) -> Quantized {
+    var x = rate * scale + carry;
+    if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
+        return Quantized(vec2<u32>(0u, 0u), 0.0);
+    }
+    x = clamp(x, -MAX_TRANSFER_QUANTA, MAX_TRANSFER_QUANTA);
+    let whole = trunc(x);
+    var q = f32_mag_to_u64(abs(whole));
+    if (whole < 0.0) {
+        q = u64_sub(vec2<u32>(0u, 0u), q);
+    }
+    return Quantized(q, x - whole);
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -375,49 +460,51 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let m = cell_meta[i];
-    let scale = params.dt * 65536.0;
-    var avail = cell_vol_u64[i];
+    let volume = cell_vol_u64[i];
+    var avail = volume;
 
     let src = cell_source[i];
     if (src != 0.0) {
-        let src_u64 = f32_mag_to_u64(floor(abs(src) * scale));
-        if (src > 0.0) {
-            avail = u64_add(avail, src_u64);
-        } else if (u64_gt(avail, src_u64)) {
-            avail = u64_sub(avail, src_u64);
-        } else {
-            avail = vec2<u32>(0u, 0u);
+        let transfer = quantize(src, params.dt * 65536.0, cell_source_carry[i]);
+        cell_source_carry[i] = transfer.carry;
+        var realised = transfer.q;
+        if ((realised.y & 0x80000000u) != 0u) {
+            let asked = u64_sub(vec2<u32>(0u, 0u), realised);
+            if (u64_gt(asked, volume)) {
+                realised = u64_sub(vec2<u32>(0u, 0u), volume);
+            }
         }
+        avail = u64_add(volume, realised);
+        cell_source_total[i] = u64_add(cell_source_total[i], realised);
     }
 
-    var out_u64 = vec2<u32>(0u, 0u);
+    var outflow = vec2<u32>(0u, 0u);
     let f_end = m.face_offset + m.face_count;
     for (var k: u32 = m.face_offset; k < f_end; k = k + 1u) {
         let packed = cell_faces[k];
-        let f_idx = packed >> 2u;
-        let sign_bit = packed & 1u;
-        let q_f = face_qu[f_idx].x;
-        // sign_bit == 0 -> cell_a (outflow when q_f > 0); sign_bit == 1 -> cell_b (outflow when q_f < 0).
-        let is_outflow = select(q_f > 0.0, q_f < 0.0, sign_bit != 0u);
-        if (is_outflow) {
-            let q_u64 = f32_mag_to_u64(floor(abs(q_f) * scale));
-            out_u64 = u64_add(out_u64, q_u64);
+        let dv = face_dv[packed >> 2u];
+        if (dv.x == 0u && dv.y == 0u) {
+            continue;
+        }
+        // sign_bit == 0 -> cell_a (outflow when dv > 0); 1 -> cell_b (outflow when dv < 0).
+        let negative = (dv.y & 0x80000000u) != 0u;
+        if (negative == ((packed & 1u) != 0u)) {
+            var mag = dv;
+            if (negative) {
+                mag = u64_sub(vec2<u32>(0u, 0u), dv);
+            }
+            outflow = u64_add(outflow, mag);
         }
     }
 
-    if (!u64_gt(out_u64, avail)) {
-        cell_alpha[i] = 1.0;
-    } else if (avail.x == 0u && avail.y == 0u) {
-        cell_alpha[i] = 0.0;
-    } else {
-        let avail_f = f32(avail.y) * 4294967296.0 + f32(avail.x);
-        let out_f = f32(out_u64.y) * 4294967296.0 + f32(out_u64.x);
-        cell_alpha[i] = clamp((avail_f / out_f) * 0.999999, 0.0, 1.0);
-    }
+    cell_budget[i] = CellBudget(avail, outflow);
 }
 "#;
 
-/// Pass 2b: Apply donor-cell outflow limiter to `face_qu` and tally exact `Fixed64` boundary flux.
+/// Pass 2b: donor-cell outflow limiter on the integer transfers, and the exact boundary ledger.
+///
+/// A donor asked for more than it has scales every outflow to `floor(m * avail / out)`, so the
+/// sum of its outflows cannot exceed `avail`, whatever the order of arithmetic on the adapter.
 pub const WGSL_FACE_LIMIT: &str = r#"
 struct Params {
     n_cells: u32,
@@ -441,6 +528,11 @@ struct FaceMeta {
     bc_index: u32,
 }
 
+struct CellBudget {
+    avail: vec2<u32>,
+    out: vec2<u32>,
+}
+
 const GHOST_CELL: u32 = 0xFFFFFFFFu;
 const PARAM_FLAG_ENABLE_LIMITER: u32 = 1u << 1u;
 const PARAM_FLAG_RECORD_BC_ACCUM: u32 = 1u << 2u;
@@ -449,9 +541,10 @@ const FACE_FLAG_ORIENT_NEG: u32 = 1u << 18u;
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> face_meta: array<FaceMeta>;
-@group(0) @binding(2) var<storage, read> cell_alpha: array<f32>;
+@group(0) @binding(2) var<storage, read> cell_budget: array<CellBudget>;
 @group(0) @binding(3) var<storage, read_write> face_qu: array<vec2<f32>>;
 @group(0) @binding(4) var<storage, read_write> bc_accum: array<vec4<u32>>;
+@group(0) @binding(5) var<storage, read_write> face_dv: array<vec2<u32>>;
 
 fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     let lo = a.x + b.x;
@@ -460,13 +553,44 @@ fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     return vec2<u32>(lo, hi);
 }
 
-fn f32_mag_to_u64(mag_in: f32) -> vec2<u32> {
-    let mag = clamp(mag_in, 0.0, 1.8e19);
-    let hi_f = floor(mag * 2.3283064365386963e-10);
-    let hi = u32(hi_f);
-    let rem = mag - hi_f * 4294967296.0;
-    let lo = u32(max(rem, 0.0));
+fn u64_sub(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let borrow = select(0u, 1u, a.x < b.x);
+    let lo = a.x - b.x;
+    let hi = a.y - b.y - borrow;
     return vec2<u32>(lo, hi);
+}
+
+fn u64_gt(a: vec2<u32>, b: vec2<u32>) -> bool {
+    return (a.y > b.y) || ((a.y == b.y) && (a.x > b.x));
+}
+
+// floor(m * a / o) for 0 < m, a < o < 2^62, by binary long multiplication and division, so no
+// intermediate needs more than 64 bits: the remainder stays below `o`, and 2 * rem + a < 3 * o.
+fn mul_div_floor(m: vec2<u32>, a: vec2<u32>, o: vec2<u32>) -> vec2<u32> {
+    var quot = vec2<u32>(0u, 0u);
+    var rem = vec2<u32>(0u, 0u);
+    // Fixed trip count: the DX12 shader compiler crashes on a data-dependent bound here.
+    for (var n: u32 = 0u; n < 64u; n = n + 1u) {
+        let k = 63u - n;
+        quot = u64_add(quot, quot);
+        rem = u64_add(rem, rem);
+        var word = m.x;
+        if (k >= 32u) {
+            word = m.y;
+        }
+        if (((word >> (k & 31u)) & 1u) != 0u) {
+            rem = u64_add(rem, a);
+        }
+        if (!u64_gt(o, rem)) {
+            rem = u64_sub(rem, o);
+            quot = u64_add(quot, vec2<u32>(1u, 0u));
+        }
+        if (!u64_gt(o, rem)) {
+            rem = u64_sub(rem, o);
+            quot = u64_add(quot, vec2<u32>(1u, 0u));
+        }
+    }
+    return quot;
 }
 
 @compute @workgroup_size(256)
@@ -476,37 +600,49 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    let dv = face_dv[f];
+    if (dv.x == 0u && dv.y == 0u) {
+        return;
+    }
     let m = face_meta[f];
-    var qu = face_qu[f];
+    let negative = (dv.y & 0x80000000u) != 0u;
+    var mag = dv;
+    if (negative) {
+        mag = u64_sub(vec2<u32>(0u, 0u), dv);
+    }
 
     if ((params.flags & PARAM_FLAG_ENABLE_LIMITER) != 0u) {
-        if (qu.x > 0.0 && m.cell_a != GHOST_CELL) {
-            let alpha = cell_alpha[m.cell_a];
-            if (alpha < 1.0) {
-                qu = qu * alpha;
-                face_qu[f] = qu;
-            }
-        } else if (qu.x < 0.0 && m.cell_b != GHOST_CELL) {
-            let alpha = cell_alpha[m.cell_b];
-            if (alpha < 1.0) {
-                qu = qu * alpha;
-                face_qu[f] = qu;
+        let donor = select(m.cell_a, m.cell_b, negative);
+        if (donor != GHOST_CELL) {
+            let budget = cell_budget[donor];
+            if (u64_gt(budget.out, budget.avail)) {
+                if (budget.avail.x == 0u && budget.avail.y == 0u) {
+                    mag = vec2<u32>(0u, 0u);
+                } else {
+                    mag = mul_div_floor(mag, budget.avail, budget.out);
+                }
+                if (negative) {
+                    face_dv[f] = u64_sub(vec2<u32>(0u, 0u), mag);
+                } else {
+                    face_dv[f] = mag;
+                }
+                // Discharge and velocity are momentum state and output, not the water ledger.
+                let avail_f = f32(budget.avail.y) * 4294967296.0 + f32(budget.avail.x);
+                let out_f = f32(budget.out.y) * 4294967296.0 + f32(budget.out.x);
+                face_qu[f] = face_qu[f] * clamp(avail_f / out_f, 0.0, 1.0);
             }
         }
     }
 
     if ((params.flags & PARAM_FLAG_RECORD_BC_ACCUM) != 0u && (m.table_len_flags & FACE_FLAG_IS_BOUNDARY) != 0u) {
-        let scale = params.dt * 65536.0;
-        let q_u64 = f32_mag_to_u64(floor(abs(qu.x) * scale));
         let orient_neg = (m.table_len_flags & FACE_FLAG_ORIENT_NEG) != 0u;
-        let is_outward = select(qu.x >= 0.0, qu.x <= 0.0, orient_neg);
         var acc = bc_accum[m.bc_index];
-        if (is_outward) {
-            let out_new = u64_add(vec2<u32>(acc.z, acc.w), q_u64);
+        if (negative == orient_neg) {
+            let out_new = u64_add(vec2<u32>(acc.z, acc.w), mag);
             acc.z = out_new.x;
             acc.w = out_new.y;
         } else {
-            let in_new = u64_add(vec2<u32>(acc.x, acc.y), q_u64);
+            let in_new = u64_add(vec2<u32>(acc.x, acc.y), mag);
             acc.x = in_new.x;
             acc.y = in_new.y;
         }
@@ -539,18 +675,28 @@ struct CellMeta {
     _pad1: u32,
 }
 
+struct CellBudget {
+    avail: vec2<u32>,
+    out: vec2<u32>,
+}
+
 const PARAM_FLAG_USE_VEL: u32 = 1u;
+const PARAM_FLAG_CELL_BUDGET: u32 = 1u << 3u;
+const DIAG_CLAMP_COUNT: u32 = 0u;
+const DIAG_CLAMP_CREATED: u32 = 2u;
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> cell_meta: array<CellMeta>;
 @group(0) @binding(2) var<storage, read> cell_faces: array<u32>;
 @group(0) @binding(3) var<storage, read> face_qu: array<vec2<f32>>;
 @group(0) @binding(4) var<storage, read> cell_htab: array<vec2<f32>>;
-@group(0) @binding(5) var<storage, read> cell_source: array<f32>;
+@group(0) @binding(5) var<storage, read> cell_budget: array<CellBudget>;
 @group(0) @binding(6) var<storage, read_write> cell_vol_u64: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> cell_z: array<vec2<f32>>;
 @group(0) @binding(8) var<storage, read_write> cell_hint: array<u32>;
 @group(0) @binding(9) var<storage, read_write> cell_vel: array<vec2<f32>>;
+@group(0) @binding(10) var<storage, read> face_dv: array<vec2<u32>>;
+@group(0) @binding(11) var<storage, read_write> diag: array<atomic<u32>, 4>;
 
 var<workgroup> sh_hints: array<u32, 256>;
 
@@ -568,13 +714,11 @@ fn u64_sub(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     return vec2<u32>(lo, hi);
 }
 
-fn f32_mag_to_u64(mag_in: f32) -> vec2<u32> {
-    let mag = clamp(mag_in, 0.0, 1.8e19);
-    let hi_f = floor(mag * 2.3283064365386963e-10);
-    let hi = u32(hi_f);
-    let rem = mag - hi_f * 4294967296.0;
-    let lo = u32(max(rem, 0.0));
-    return vec2<u32>(lo, hi);
+// Exact 64-bit atomic accumulation: whichever add overflows the low word carries it.
+fn diag_add(slot: u32, x: vec2<u32>) {
+    let old = atomicAdd(&diag[slot], x.x);
+    let carry = select(0u, 1u, old + x.x < old);
+    atomicAdd(&diag[slot + 1u], x.y + carry);
 }
 
 @compute @workgroup_size(256)
@@ -588,22 +732,17 @@ fn main(
 
     if (i < params.n_cells) {
         let m = cell_meta[i];
-        var v_u64 = cell_vol_u64[i];
+        // When pass 2a ran, its budget already holds this substep's realised source.
+        var v_u64: vec2<u32>;
+        if ((params.flags & PARAM_FLAG_CELL_BUDGET) != 0u) {
+            v_u64 = cell_budget[i].avail;
+        } else {
+            v_u64 = cell_vol_u64[i];
+        }
         var ux_sum: f32 = 0.0;
         var uy_sum: f32 = 0.0;
         var nx_cnt: f32 = 0.0;
         var ny_cnt: f32 = 0.0;
-        let scale = params.dt * 65536.0;
-
-        let src = cell_source[i];
-        if (src != 0.0) {
-            let src_u64 = f32_mag_to_u64(floor(abs(src) * scale));
-            if (src >= 0.0) {
-                v_u64 = u64_add(v_u64, src_u64);
-            } else {
-                v_u64 = u64_sub(v_u64, src_u64);
-            }
-        }
 
         let f_end = m.face_offset + m.face_count;
         for (var k: u32 = m.face_offset; k < f_end; k = k + 1u) {
@@ -611,20 +750,16 @@ fn main(
             let f_idx = packed >> 2u;
             let sign_bit = packed & 1u;
             let axis_bit = (packed >> 1u) & 1u;
-            let qu = face_qu[f_idx];
-            let q_f = qu.x;
-
-            let dv_mag = floor(abs(q_f) * scale);
-            let q_u64 = f32_mag_to_u64(dv_mag);
-            // sign_bit == 0 -> cell_a (-dt * q_f); sign_bit == 1 -> cell_b (+dt * q_f)
-            let is_add = (sign_bit != 0u) == (q_f >= 0.0);
-            if (is_add) {
-                v_u64 = u64_add(v_u64, q_u64);
+            // sign_bit == 0 -> cell_a (loses dv); sign_bit == 1 -> cell_b (gains dv). Two's
+            // complement, so wrapping arithmetic handles either direction.
+            if (sign_bit == 0u) {
+                v_u64 = u64_sub(v_u64, face_dv[f_idx]);
             } else {
-                v_u64 = u64_sub(v_u64, q_u64);
+                v_u64 = u64_add(v_u64, face_dv[f_idx]);
             }
 
             if ((params.flags & PARAM_FLAG_USE_VEL) != 0u) {
+                let qu = face_qu[f_idx];
                 if (axis_bit == 0u) {
                     ux_sum = ux_sum + qu.y;
                     nx_cnt = nx_cnt + 1.0;
@@ -635,8 +770,11 @@ fn main(
             }
         }
 
-        // Defensive two's-complement negative clamp (never triggered when limiter is active).
+        // The limiter makes this unreachable. A firing creates water, so it is counted and the
+        // created volume reported; it is never part of the net inflow.
         if ((v_u64.y & 0x80000000u) != 0u) {
+            diag_add(DIAG_CLAMP_COUNT, vec2<u32>(1u, 0u));
+            diag_add(DIAG_CLAMP_CREATED, u64_sub(vec2<u32>(0u, 0u), v_u64));
             v_u64 = vec2<u32>(0u, 0u);
         }
         cell_vol_u64[i] = v_u64;
