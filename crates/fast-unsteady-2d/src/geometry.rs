@@ -192,7 +192,7 @@ impl FlowArea {
             return Err("face area curve has fewer than two rows".into());
         }
 
-        Ok(Self {
+        let area = Self {
             name: name.to_owned(),
             mesh: Mesh::with_edge_vectors(
                 cells,
@@ -206,7 +206,9 @@ impl FlowArea {
                 face_memo: crate::htab::FaceMemo::new(face_area.ranges.len()),
                 face_area,
             },
-        })
+        };
+        crate::htab::audit_or_enforce_from_env(&area)?;
+        Ok(area)
     }
 }
 

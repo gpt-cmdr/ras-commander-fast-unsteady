@@ -1,5 +1,12 @@
 //! Preprocessed hydraulic property tables, retained in their native float32 precision.
 
+pub mod certify;
+pub use certify::{
+    CellCurveStatus, CellTableClass, HtabCertificationReport, HtabViolation, apply_base_clamp,
+    audit_or_enforce, audit_or_enforce_from_env, certify_cell_curve, certify_geometry_htab_tables,
+    certify_htab_tables, classify_cell_table,
+};
+
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
