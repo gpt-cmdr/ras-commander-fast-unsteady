@@ -100,3 +100,19 @@
 1. **Merge Open PRs `#19`–`#29`** onto `feat/p06-gpu-dw-amg` (and fix `vram_dw.rs:499` in a follow-up PR for real-plan full-VRAM DW qualification).
 2. **Migrate `domains/hecras` Lean 4 Corpus to Public `gpt-cmdr/floodlean` + Zenodo DOI:** Publish the 207 frozen Lean 4 theorems (`4b08f665` / tree `5c15571d`) and archive the 50 SHA-256-hashed logs under a permanent Zenodo DOI.
 3. **Optional Future Work:** Direct hardware Nsight Compute (`ncu`) profiling of `dw_vram_engine.cu`/`agmg_plugin.cu`, 10k–10M unstructured sliver-mesh multi-GPU scaling with Jacobi-PCG control, and third-party GPU AMG comparisons (`AmgX`, `BoomerAMG`, `AMGCL`, `Ginkgo`, `GPU AGMG`).
+
+---
+
+## 6. Round-3 (`09d`) Final Diff Closure (All 9 Required Fixes Closed)
+
+| `09d` Fix | Resolution Applied |
+| :--- | :--- |
+| **1. Cross-tolerance `27.7×`** | Removed `27.7×` from Abstract, §5.2, Table 7 footnote, and §6.2 Conclusions; leads strictly with matched-tolerance ($10^{-10}$) `10.1×` (`167.99` vs `1,701.4 ms`). |
+| **2. Cross-tolerance `20.0×`** | Abstract, §1.2 contribution 4, §5.2, and §6.2 Conclusions now lead with matched-tolerance ($10^{-10}$) `18.1×` (`91.521` vs `1,658.26 ms/step`), quoting `20.0×` only parenthetically as each solver at its default tolerance. |
+| **3. PR `#24` Chippewa overhead** | Abstract now reports `+1.5%` (Bald Eagle p18) / `+2.5%` (Chippewa p02); §6.2 Conclusions range updated to `+0.67% to +2.5%`. |
+| **4. Table 9 Panel A PR `#27` medians** | Replaced best-of-3 (`57.656` / `82.900 ms`) with exact Run-3 / Run-2 medians (`57.678 ms` `-0.02%` / `82.923 ms` `+0.07%`) and matching phase breakdowns from `04_test_dw_vram_pr27_d6af9706.log`; §5.5 text updated to `within 0.07%`. |
+| **5. Table 4 Bald Eagle p19 DW `Max Rel. Q`** | Updated cell from base-only `1.09e-10` to `<= 1.11e-7` (noting `base 1.09e-10`). |
+| **6. Worst active error & case count** | Abstract states `max |ΔWSE| <= 4.94e-3 ft` across all 7 active cases and specifies `9/9 retained HEC-RAS 7.0.2 cases over 5 plan files`; §5.2 notes the `18x`/`81x` Muncie i3/i3-tight GPU-vs-CPU gap explicitly. |
+| **7. SWE-ELM refusal branch scope** | Abstract, §1.1, §5.2 caveat 1, and §6.2 explicitly state PR `#18` is on `main` only (`6fff80f` predates it and carries no SWE-ELM refusal; rebasing onto `main` and extending refusal to `gpu-amg` is a pre-release requirement). |
+| **8. `T10` root cause & unhashed `0.00278 ft`** | Replaced asserted causal mechanism with `"root cause not yet diagnosed"` and dropped unhashed `0.00278 ft`. |
+| **9. Six transcription items** | Updated `<= 5.82e-12` (`5.812e-12` logged), PR `#23` head `4d936258...` + added PR `#30` `ddf9e289...` in Table 11, cited campaign summary for `dw_500k.bin` SHA-256 `2e8aa6b5...`, fixed Table 5 caption to cite `08_cpu_amg_scaling.log`, distinguished `dw_500k.bin` vs `amg_scaling` matrices in §5.2, and quoted max `<= 3.126e-13 ft` for PR `#26` BF16 ON 900-cell parity. |
