@@ -19,6 +19,8 @@ pub const GHOST_CELL: u32 = u32::MAX;
 pub const PARAM_FLAG_USE_VEL: u32 = 1 << 0;
 pub const PARAM_FLAG_ENABLE_LIMITER: u32 = 1 << 1;
 pub const PARAM_FLAG_RECORD_BC_ACCUM: u32 = 1 << 2;
+/// Pass 2a ran this substep, so pass 3 starts from its per-cell budget.
+pub const PARAM_FLAG_CELL_BUDGET: u32 = 1 << 3;
 
 /// Bit flags packed into `FaceMeta::table_len_flags` (upper 16 bits; lower 16 bits = `n_knots`).
 pub const FACE_FLAG_AXIS_Y: u32 = 1 << 16;
@@ -116,7 +118,9 @@ impl GpuMeshInput {
             return Err("GpuMeshInput: per-cell array length mismatch".into());
         }
         if self.cell_htab_offsets.len() != n + 1 {
-            return Err("GpuMeshInput: cell_htab_offsets length must be physical_cell_count + 1".into());
+            return Err(
+                "GpuMeshInput: cell_htab_offsets length must be physical_cell_count + 1".into(),
+            );
         }
         if self.cell_htab_elev.len() != self.cell_htab_volume.len() {
             return Err("GpuMeshInput: cell_htab_elev/volume length mismatch".into());
@@ -410,22 +414,6 @@ pub fn fixed64_to_volume_ft3(v: [u32; 2]) -> f64 {
     fixed64_to_u64(v) as f64 * VOLUME_QUANTUM_INV
 }
 
-/// Quantize a single-substep flux or source magnitude using the exact same `floor(mag * dt * 2^16)`
-/// rule used by the WGSL `Fixed64` kernels, returning exact `u64` quanta.
-#[inline]
-pub fn rate_to_substep_quanta_u64(rate_cfs: f32, dt: f32) -> u64 {
-    let scale = dt * (VOLUME_QUANTUM_SCALE as f32);
-    let mag = (rate_cfs.abs() * scale).floor();
-    if !mag.is_finite() || mag <= 0.0 {
-        return 0;
-    }
-    let hi_f = (mag * 2.328_306_4e-10_f32).floor();
-    let hi = hi_f as u32;
-    let rem = (mag - hi_f * 4_294_967_296.0_f32).max(0.0);
-    let lo = rem as u32;
-    (lo as u64) | ((hi as u64) << 32)
-}
-
 /// Pack 1-byte `u8` segment hints (4 per `u32` word) for GPU upload.
 pub fn pack_u8_hints(hints: &[u8]) -> Vec<u32> {
     let words = hints.len().div_ceil(4).max(1);
@@ -503,10 +491,15 @@ pub struct GpuBatchReport {
     pub bc_inflow_volume_ft3: f64,
     /// Exact total boundary outflow volume over the batch in ft³ (`Fixed64` quanta).
     pub bc_outflow_volume_ft3: f64,
-    /// Exact total cell-source volume added over the batch in ft³ (`Fixed64` quanta).
+    /// Net cell-source volume the GPU actually applied over the batch in ft³ (`Fixed64` quanta);
+    /// a sink counts only what the cell could supply.
     pub source_volume_ft3: f64,
     /// Exact net inflow (source + bc_in - bc_out) in `Fixed64` quanta (signed).
     pub net_inflow_quanta: i128,
+    /// Times the negative-volume clamp fired in the batch. Expected to be zero.
+    pub clamp_firings: u64,
+    /// Water the clamp created in the batch in ft³; not part of [`Self::net_inflow_quanta`].
+    pub clamp_created_volume_ft3: f64,
 }
 
 /// Summary of the selected GPU adapter and allocated VRAM.
@@ -590,7 +583,12 @@ mod tests {
             assert_eq!(perm.gpu_to_orig_face[gpu], orig);
         }
         // Verify ordering actually differs from trivial identity.
-        assert!(perm.gpu_to_orig_cell.iter().enumerate().any(|(i, &o)| i != o));
+        assert!(
+            perm.gpu_to_orig_cell
+                .iter()
+                .enumerate()
+                .any(|(i, &o)| i != o)
+        );
     }
 
     #[test]
@@ -637,10 +635,6 @@ mod tests {
         let big_pair = volume_ft3_to_fixed64(big);
         assert!(big_pair[1] > 0);
         assert!((fixed64_to_volume_ft3(big_pair) - big).abs() < VOLUME_QUANTUM_INV);
-
-        // Exact rate quantization matches u64 floor.
-        let q = rate_to_substep_quanta_u64(125.5_f32, 0.25_f32);
-        assert_eq!(q, (125.5_f64 * 0.25_f64 * 65536.0_f64).floor() as u64);
     }
 
     #[test]

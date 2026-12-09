@@ -13,16 +13,21 @@ mod inner {
     use crate::layout::{
         BC_KIND_CLOSED, BC_KIND_FLUX, BC_KIND_NORMAL_DEPTH, BC_KIND_STAGE, BcTermGpu, CellMetaGpu,
         FACE_FLAG_AXIS_Y, FACE_FLAG_IS_BOUNDARY, FACE_FLAG_ORIENT_NEG, FaceMetaGpu, GHOST_CELL,
-        MANNING_ENGLISH_SCALE, PARAM_FLAG_ENABLE_LIMITER, PARAM_FLAG_RECORD_BC_ACCUM,
-        PARAM_FLAG_USE_VEL, ParamsGpu, VOLUME_QUANTUM_INV, WORKGROUP_SIZE, fixed64_to_u64,
-        pack_aosoa32_warps, pack_u8_hints, rate_to_substep_quanta_u64, volume_ft3_to_fixed64,
+        MANNING_ENGLISH_SCALE, PARAM_FLAG_CELL_BUDGET, PARAM_FLAG_ENABLE_LIMITER,
+        PARAM_FLAG_RECORD_BC_ACCUM, PARAM_FLAG_USE_VEL, ParamsGpu, VOLUME_QUANTUM_INV,
+        WORKGROUP_SIZE, fixed64_to_u64, pack_aosoa32_warps, pack_u8_hints, volume_ft3_to_fixed64,
     };
-    use crate::shaders::{
-        WGSL_CELL_LIMIT, WGSL_CELL_UPDATE, WGSL_FACE_FLUX, WGSL_FACE_LIMIT,
-    };
+    use crate::shaders::{WGSL_CELL_LIMIT, WGSL_CELL_UPDATE, WGSL_FACE_FLUX, WGSL_FACE_LIMIT};
     use fast_unsteady_accel_abi::MemoryBudget;
     use std::time::Instant;
     use wgpu::util::DeviceExt;
+
+    /// Words of the `diag` buffer: clamp firings and clamp-created quanta, each a 64-bit
+    /// `[lo, hi]` pair.
+    const DIAG_WORDS: usize = 4;
+    const DIAG_BYTES: u64 = (DIAG_WORDS * 4) as u64;
+    /// A cell's outflow sum stays below `2^62` quanta with transfers capped at `2^54`.
+    const MAX_FACES_PER_CELL: u32 = 256;
 
     struct TimestampResources {
         query_set: wgpu::QuerySet,
@@ -70,12 +75,16 @@ mod inner {
         face_qu_buf: wgpu::Buffer,
         cell_vol_u64_buf: wgpu::Buffer,
         cell_z_buf: wgpu::Buffer,
+        diag_buf: wgpu::Buffer,
+        cell_source_total_buf: wgpu::Buffer,
 
         // Persistent staging readback buffers (zero per-step allocations).
         vol_read_buf: wgpu::Buffer,
         z_read_buf: wgpu::Buffer,
         qu_read_buf: wgpu::Buffer,
         bc_accum_read_buf: wgpu::Buffer,
+        diag_read_buf: wgpu::Buffer,
+        source_total_read_buf: wgpu::Buffer,
         ts: Option<TimestampResources>,
 
         // Host copies of source rates (GPU order) and zeroed BC accum staging.
@@ -91,6 +100,8 @@ mod inner {
         velocity: Vec<f64>,
         initial_total_volume_u128: u128,
         total_volume_u128: u128,
+        clamp_firings: u64,
+        clamp_created_quanta: u128,
 
         // Static mesh data retained only for `initialize_manning_equilibrium_velocity`.
         cell_min_elev_gpu: Vec<f32>,
@@ -201,8 +212,8 @@ mod inner {
                     }
                 }
                 if curve.is_empty() {
-                    let n_eng = manning_override_eng
-                        .unwrap_or((0.035 * MANNING_ENGLISH_SCALE) as f32);
+                    let n_eng =
+                        manning_override_eng.unwrap_or((0.035 * MANNING_ENGLISH_SCALE) as f32);
                     curve.push([0.0, 0.0, 0.0, n_eng]);
                     curve.push([1.0, len as f32, 1.0, n_eng]);
                 } else if curve.len() == 1 {
@@ -291,6 +302,14 @@ mod inner {
                     table_len_flags: len_flags,
                     bc_index,
                 });
+            }
+
+            if let Some(&count) = cell_face_counts.iter().max()
+                && count > MAX_FACES_PER_CELL
+            {
+                return Err(AccelError::Backend(format!(
+                    "a cell has {count} faces; the Fixed64 kernels support {MAX_FACES_PER_CELL}"
+                )));
             }
 
             let mut cell_face_offsets = vec![0u32; n_cells];
@@ -400,19 +419,25 @@ mod inner {
             // 7. Compute exact VRAM footprint and enforce MemoryBudget admission BEFORE allocation!
             let params_bytes = std::mem::size_of::<ParamsGpu>() as u64;
             let face_meta_bytes = (face_meta_gpu.len() * std::mem::size_of::<FaceMetaGpu>()) as u64;
-            let face_htab_bytes = (face_htab_packed.data.len() * std::mem::size_of::<[f32; 4]>()) as u64;
+            let face_htab_bytes =
+                (face_htab_packed.data.len() * std::mem::size_of::<[f32; 4]>()) as u64;
             let bc_terms_bytes = (n_bc_slots * std::mem::size_of::<BcTermGpu>()) as u64;
             let bc_accum_bytes = (n_bc_slots * std::mem::size_of::<[u32; 4]>()) as u64;
             let face_qu_bytes = (n_faces * std::mem::size_of::<[f32; 2]>()) as u64;
             let face_hint_bytes = (face_hint_words.len() * 4) as u64;
             let cell_meta_bytes = (cell_meta_gpu.len() * std::mem::size_of::<CellMetaGpu>()) as u64;
             let cell_faces_bytes = (cell_faces.len() * 4) as u64;
-            let cell_htab_bytes = (cell_htab_packed.data.len() * std::mem::size_of::<[f32; 2]>()) as u64;
+            let cell_htab_bytes =
+                (cell_htab_packed.data.len() * std::mem::size_of::<[f32; 2]>()) as u64;
             let cell_source_bytes = (n_cells * 4) as u64;
             let cell_vol_bytes = (n_cells * std::mem::size_of::<[u32; 2]>()) as u64;
             let cell_z_bytes = (n_cells * std::mem::size_of::<[f32; 2]>()) as u64;
             let cell_hint_bytes = (cell_hint_words.len() * 4) as u64;
-            let cell_alpha_bytes = (n_cells * 4) as u64;
+            let cell_budget_bytes = (n_cells * std::mem::size_of::<[u32; 4]>()) as u64;
+            let cell_source_carry_bytes = (n_cells * 4) as u64;
+            let cell_source_total_bytes = (n_cells * std::mem::size_of::<[u32; 2]>()) as u64;
+            let face_dv_bytes = (n_faces * std::mem::size_of::<[u32; 2]>()) as u64;
+            let face_carry_bytes = (n_faces * 4) as u64;
             let cell_vel_bytes = (n_cells * std::mem::size_of::<[f32; 2]>()) as u64;
 
             let resident_vram_bytes = params_bytes
@@ -429,9 +454,19 @@ mod inner {
                 + cell_vol_bytes
                 + cell_z_bytes
                 + cell_hint_bytes
-                + cell_alpha_bytes
+                + cell_budget_bytes
+                + cell_source_carry_bytes
+                + cell_source_total_bytes
+                + face_dv_bytes
+                + face_carry_bytes
+                + DIAG_BYTES
                 + cell_vel_bytes;
-            let staging_bytes = cell_vol_bytes + cell_z_bytes + face_qu_bytes + bc_accum_bytes;
+            let staging_bytes = cell_vol_bytes
+                + cell_z_bytes
+                + face_qu_bytes
+                + bc_accum_bytes
+                + cell_source_total_bytes
+                + DIAG_BYTES;
             let total_required_bytes = resident_vram_bytes + staging_bytes;
 
             let budget = config
@@ -444,7 +479,8 @@ mod inner {
                 .max(cell_htab_bytes)
                 .max(face_meta_bytes)
                 .max(cell_meta_bytes)
-                .max(face_qu_bytes);
+                .max(face_qu_bytes)
+                .max(cell_budget_bytes);
             if largest_storage_buf > adapter_info.max_storage_binding_size {
                 return Err(AccelError::Backend(format!(
                     "largest storage buffer ({} MiB) exceeds adapter max_storage_buffer_binding_size ({} MiB)",
@@ -476,7 +512,7 @@ mod inner {
                 max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
                 max_storage_buffers_per_shader_stage: adapter_limits
                     .max_storage_buffers_per_shader_stage
-                    .clamp(10, 16),
+                    .clamp(11, 16),
                 ..wgpu::Limits::default()
             };
 
@@ -590,11 +626,41 @@ mod inner {
                 contents: bytemuck::cast_slice(&cell_hint_words),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-            let cell_alpha_init = vec![1.0f32; n_cells];
-            let cell_alpha_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cell_alpha"),
-                contents: bytemuck::cast_slice(&cell_alpha_init),
-                usage: wgpu::BufferUsages::STORAGE,
+            // Zero-initialised by wgpu, which is the required starting remainder.
+            let zeroed_storage = |label: &str, size: u64| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            };
+            let cell_budget_buf = zeroed_storage("cell_budget", cell_budget_bytes);
+            let cell_source_carry_buf =
+                zeroed_storage("cell_source_carry", cell_source_carry_bytes);
+            let face_dv_buf = zeroed_storage("face_dv", face_dv_bytes);
+            let face_carry_buf = zeroed_storage("face_carry", face_carry_bytes);
+            let cell_source_total_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cell_source_total"),
+                size: cell_source_total_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let source_total_read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("source_total_read"),
+                size: cell_source_total_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let diag_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("diag"),
+                size: DIAG_BYTES,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
             });
             let cell_vel_init = vec![[0.0f32; 2]; n_cells];
             let cell_vel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -625,6 +691,13 @@ mod inner {
             let bc_accum_read_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("bc_accum_read"),
                 size: bc_accum_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            let diag_read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("diag_read"),
+                size: DIAG_BYTES,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -694,54 +767,172 @@ mod inner {
                 label: Some("face_flux_bg"),
                 layout: &face_flux_pipeline.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: face_meta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: cell_z_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: face_htab_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: bc_terms_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: face_qu_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: face_hint_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: cell_vel_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: face_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cell_z_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: face_htab_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: bc_terms_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: face_qu_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: face_hint_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: cell_vel_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: face_dv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: face_carry_buf.as_entire_binding(),
+                    },
                 ],
             });
             let cell_limit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("cell_limit_bg"),
                 layout: &cell_limit_pipeline.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: cell_meta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: cell_faces_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: face_qu_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: cell_vol_u64_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: cell_source_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: cell_alpha_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cell_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cell_faces_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: face_dv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: cell_vol_u64_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: cell_source_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: cell_source_carry_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: cell_budget_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: cell_source_total_buf.as_entire_binding(),
+                    },
                 ],
             });
             let face_limit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("face_limit_bg"),
                 layout: &face_limit_pipeline.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: face_meta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: cell_alpha_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: face_qu_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: bc_accum_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: face_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cell_budget_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: face_qu_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: bc_accum_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: face_dv_buf.as_entire_binding(),
+                    },
                 ],
             });
             let cell_update_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("cell_update_bg"),
                 layout: &cell_update_pipeline.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: cell_meta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: cell_faces_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: face_qu_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: cell_htab_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: cell_source_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: cell_vol_u64_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: cell_z_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: cell_hint_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: cell_vel_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cell_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cell_faces_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: face_qu_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: cell_htab_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: cell_budget_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: cell_vol_u64_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: cell_z_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: cell_hint_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: cell_vel_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: face_dv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: diag_buf.as_entire_binding(),
+                    },
                 ],
             });
 
@@ -787,10 +978,14 @@ mod inner {
                 face_qu_buf,
                 cell_vol_u64_buf,
                 cell_z_buf,
+                diag_buf,
+                cell_source_total_buf,
                 vol_read_buf,
                 z_read_buf,
                 qu_read_buf,
                 bc_accum_read_buf,
+                diag_read_buf,
+                source_total_read_buf,
                 ts,
                 source_gpu_f32,
                 has_nonzero_source: false,
@@ -802,6 +997,8 @@ mod inner {
                 velocity: vec![0.0; n_faces],
                 initial_total_volume_u128: init_vol_u128,
                 total_volume_u128: init_vol_u128,
+                clamp_firings: 0,
+                clamp_created_quanta: 0,
                 cell_min_elev_gpu,
                 face_meta_gpu,
                 face_htab_packed,
@@ -842,6 +1039,17 @@ mod inner {
 
         pub fn total_volume(&self) -> f64 {
             self.total_volume_u128 as f64 * VOLUME_QUANTUM_INV
+        }
+
+        /// Negative-volume clamp firings since construction. The positivity limiter should keep
+        /// this at zero; any other value means water was created.
+        pub fn clamp_firings(&self) -> u64 {
+            self.clamp_firings
+        }
+
+        /// Water created by the negative-volume clamp since construction, in ft³.
+        pub fn clamp_created_volume(&self) -> f64 {
+            self.clamp_created_quanta as f64 * VOLUME_QUANTUM_INV
         }
 
         /// Initialize interior face velocities to local Manning equilibrium for sloping initial
@@ -920,9 +1128,7 @@ mod inner {
                         "non-finite cell source rate passed to GPU solver".into(),
                     ));
                 }
-                if v != 0.0 {
-                    any_nz = true;
-                }
+                any_nz |= v != 0.0;
                 *dst = v;
             }
             self.has_nonzero_source = any_nz;
@@ -935,7 +1141,10 @@ mod inner {
         }
 
         /// Upload external boundary conditions (native HEC-RAS face order, or `&[]` for all closed).
-        pub fn set_boundaries(&mut self, bc_terms_orig: &[GpuBoundaryTerm]) -> Result<(), AccelError> {
+        pub fn set_boundaries(
+            &mut self,
+            bc_terms_orig: &[GpuBoundaryTerm],
+        ) -> Result<(), AccelError> {
             if !bc_terms_orig.is_empty() && bc_terms_orig.len() != self.n_faces {
                 return Err(AccelError::Backend(format!(
                     "boundary_terms length {} disagrees with face_count {}",
@@ -981,7 +1190,11 @@ mod inner {
         /// Execute `n_steps` explicit substeps of size `dt` in a SINGLE batched GPU command encoder.
         ///
         /// Does not read back full cell/face arrays (call [`Self::readback_state`] when output is due).
-        pub fn step_batch(&mut self, dt: f64, n_steps: usize) -> Result<GpuBatchReport, AccelError> {
+        pub fn step_batch(
+            &mut self,
+            dt: f64,
+            n_steps: usize,
+        ) -> Result<GpuBatchReport, AccelError> {
             if !(dt.is_finite() && dt > 0.0) {
                 return Err(AccelError::Backend(format!("invalid GPU dt={dt}")));
             }
@@ -993,6 +1206,8 @@ mod inner {
             let use_vel = self.config.theta_stab < 0.999;
             let has_bc = !self.boundary_faces.is_empty();
             let enable_limiter = self.config.enable_positivity_limiter;
+            // Pass 2a builds the per-cell budget: sources and the limiter's inputs.
+            let run_cell_limit = enable_limiter || self.has_nonzero_source;
             let run_face_limit = enable_limiter || has_bc;
 
             let mut flags = 0u32;
@@ -1004,6 +1219,9 @@ mod inner {
             }
             if has_bc {
                 flags |= PARAM_FLAG_RECORD_BC_ACCUM;
+            }
+            if run_cell_limit {
+                flags |= PARAM_FLAG_CELL_BUDGET;
             }
 
             let params = ParamsGpu {
@@ -1026,12 +1244,20 @@ mod inner {
                 );
             }
 
+            self.queue
+                .write_buffer(&self.diag_buf, 0, bytemuck::cast_slice(&[0u32; DIAG_WORDS]));
+            let source_total_bytes = (self.n_cells * std::mem::size_of::<[u32; 2]>()) as u64;
+
             let t0 = Instant::now();
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("wgpu_lia_batch"),
                 });
+
+            if self.has_nonzero_source {
+                encoder.clear_buffer(&self.cell_source_total_buf, 0, None);
+            }
 
             for step_idx in 0..n_steps {
                 let first_pass_ts = if step_idx == 0 {
@@ -1053,7 +1279,7 @@ mod inner {
                     pass.dispatch_workgroups(self.face_wg, 1, 1);
                 }
 
-                if enable_limiter {
+                if run_cell_limit {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("cell_limit"),
                         timestamp_writes: None,
@@ -1104,6 +1330,16 @@ mod inner {
                     copy_bytes,
                 );
             }
+            encoder.copy_buffer_to_buffer(&self.diag_buf, 0, &self.diag_read_buf, 0, DIAG_BYTES);
+            if self.has_nonzero_source {
+                encoder.copy_buffer_to_buffer(
+                    &self.cell_source_total_buf,
+                    0,
+                    &self.source_total_read_buf,
+                    0,
+                    source_total_bytes,
+                );
+            }
             if let Some(ts) = &self.ts {
                 encoder.resolve_query_set(&ts.query_set, 0..2, &ts.resolve_buf, 0);
                 encoder.copy_buffer_to_buffer(&ts.resolve_buf, 0, &ts.read_buf, 0, 16);
@@ -1138,20 +1374,26 @@ mod inner {
                 }
             }
 
-            let mut source_quanta_per_step: i128 = 0;
+            let raw = map_read_bytes(&self.device, &self.diag_read_buf, DIAG_BYTES)?;
+            let diag: &[[u32; 2]] = bytemuck::cast_slice(&raw);
+            let clamp_firings = fixed64_to_u64(diag[0]);
+            let clamp_created_quanta = fixed64_to_u64(diag[1]);
+            self.clamp_firings += clamp_firings;
+            self.clamp_created_quanta += u128::from(clamp_created_quanta);
+            let mut source_quanta_total: i128 = 0;
             if self.has_nonzero_source {
-                for &src in &self.source_gpu_f32 {
-                    if src != 0.0 {
-                        let q = i128::from(rate_to_substep_quanta_u64(src, dt_f32));
-                        if src >= 0.0 {
-                            source_quanta_per_step += q;
-                        } else {
-                            source_quanta_per_step -= q;
-                        }
-                    }
-                }
+                let raw = map_read_bytes(
+                    &self.device,
+                    &self.source_total_read_buf,
+                    source_total_bytes,
+                )?;
+                let totals: &[[u32; 2]] = bytemuck::cast_slice(&raw);
+                // Two's complement: a net sink is negative.
+                source_quanta_total = totals
+                    .iter()
+                    .map(|&t| i128::from(fixed64_to_u64(t) as i64))
+                    .sum();
             }
-            let source_quanta_total = source_quanta_per_step * (n_steps as i128);
             let net_inflow_quanta =
                 source_quanta_total + (bc_in_quanta as i128) - (bc_out_quanta as i128);
 
@@ -1164,6 +1406,8 @@ mod inner {
                 bc_outflow_volume_ft3: bc_out_quanta as f64 * VOLUME_QUANTUM_INV,
                 source_volume_ft3: source_quanta_total as f64 * VOLUME_QUANTUM_INV,
                 net_inflow_quanta,
+                clamp_firings,
+                clamp_created_volume_ft3: clamp_created_quanta as f64 * VOLUME_QUANTUM_INV,
             })
         }
 
@@ -1179,7 +1423,13 @@ mod inner {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("readback_state"),
                 });
-            encoder.copy_buffer_to_buffer(&self.cell_vol_u64_buf, 0, &self.vol_read_buf, 0, vol_bytes);
+            encoder.copy_buffer_to_buffer(
+                &self.cell_vol_u64_buf,
+                0,
+                &self.vol_read_buf,
+                0,
+                vol_bytes,
+            );
             encoder.copy_buffer_to_buffer(&self.cell_z_buf, 0, &self.z_read_buf, 0, z_bytes);
             encoder.copy_buffer_to_buffer(&self.face_qu_buf, 0, &self.qu_read_buf, 0, qu_bytes);
             self.queue.submit(Some(encoder.finish()));
@@ -1347,6 +1597,14 @@ impl WgpuExplicitSolver {
     }
 
     pub fn total_volume(&self) -> f64 {
+        0.0
+    }
+
+    pub fn clamp_firings(&self) -> u64 {
+        0
+    }
+
+    pub fn clamp_created_volume(&self) -> f64 {
         0.0
     }
 
@@ -1563,6 +1821,170 @@ mod gpu_tests {
         probe_wgpu_adapters().is_ok_and(|v| !v.is_empty())
     }
 
+    const QUANTUM_FT3: f64 = 1.0 / 65_536.0;
+
+    /// One flat 1 ft² cell with its invert at elevation 0, walled by `n_faces` boundary faces.
+    /// Volume in ft³ equals depth in ft, so initial volumes can be set to exact quanta.
+    fn single_cell_mesh(n_faces: usize, a_surf: f64) -> GpuMeshInput {
+        let f = n_faces;
+        GpuMeshInput {
+            physical_cell_count: 1,
+            face_count: f,
+            cell_center_x: vec![0.5],
+            cell_center_y: vec![0.5],
+            cell_min_elev: vec![0.0],
+            cell_surface_area: vec![a_surf as f32],
+            cell_htab_offsets: vec![0, 2],
+            cell_htab_elev: vec![0.0, 10.0],
+            cell_htab_volume: vec![0.0, (10.0 * a_surf) as f32],
+            face_cell_a: vec![0; f],
+            face_cell_b: (0..f).map(|i| 1 + i as u32).collect(),
+            face_length: vec![1.0; f],
+            face_min_elev: vec![0.0; f],
+            face_dx: vec![1.0; f],
+            face_normal_x: vec![1.0; f],
+            face_normal_y: vec![0.0; f],
+            face_htab_offsets: (0..=f).map(|i| 2 * i as u32).collect(),
+            face_htab_elev: [0.0, 10.0].repeat(f),
+            face_htab_area: [0.0, 10.0].repeat(f),
+            face_htab_perimeter: [0.0, 1.0].repeat(f),
+            face_htab_manning_n: vec![0.035; 2 * f],
+        }
+    }
+
+    /// Final volume must equal initial volume plus the reported net inflow, to the quantum.
+    fn assert_ledger_closes(solver: &WgpuExplicitSolver, initial: u128, net_inflow: i128) {
+        assert_eq!(
+            solver.total_volume_u128() as i128,
+            initial as i128 + net_inflow,
+            "water was created or destroyed (quanta)"
+        );
+    }
+
+    /// A cell holding 10 quanta asked to give 6.9 + 5.9 quanta in one step: scaling the `f32`
+    /// discharges and flooring again drains 11, and the negative-volume clamp then makes water.
+    #[test]
+    fn gpu_limited_cell_never_drains_more_than_it_holds() {
+        if !has_gpu_adapter() {
+            eprintln!("skipping GPU test: no hardware wgpu adapter available");
+            return;
+        }
+        let mesh = single_cell_mesh(2, 1.0);
+        let mut solver =
+            WgpuExplicitSolver::new(&mesh, &[10.0 * QUANTUM_FT3], GpuSolverConfig::default())
+                .unwrap();
+        let initial = solver.initial_total_volume_u128();
+        assert_eq!(initial, 10);
+        solver
+            .set_boundaries(&[
+                GpuBoundaryTerm::Flux {
+                    discharge: 6.9 * QUANTUM_FT3,
+                },
+                GpuBoundaryTerm::Flux {
+                    discharge: 5.9 * QUANTUM_FT3,
+                },
+            ])
+            .unwrap();
+        let report = solver.step_batch(1.0, 1).unwrap();
+        solver.readback_state().unwrap();
+
+        let drained = (report.bc_outflow_volume_ft3 / QUANTUM_FT3).round() as u64;
+        assert!(drained <= 10, "drained {drained} quanta out of 10");
+        assert_ledger_closes(&solver, initial, report.net_inflow_quanta);
+        assert_eq!(report.clamp_firings, 0);
+    }
+
+    /// A sink larger than the stored volume may only take what is there.
+    #[test]
+    fn gpu_sink_takes_no_more_than_the_cell_holds() {
+        if !has_gpu_adapter() {
+            eprintln!("skipping GPU test: no hardware wgpu adapter available");
+            return;
+        }
+        let mesh = single_cell_mesh(1, 1.0);
+        let mut solver =
+            WgpuExplicitSolver::new(&mesh, &[1.0], GpuSolverConfig::default()).unwrap();
+        let initial = solver.initial_total_volume_u128();
+        solver.set_sources(&[-5.0]).unwrap();
+        let report = solver.step_batch(1.0, 3).unwrap();
+        solver.readback_state().unwrap();
+
+        assert_eq!(solver.total_volume_u128(), 0);
+        assert_ledger_closes(&solver, initial, report.net_inflow_quanta);
+        assert_eq!(report.clamp_firings, 0);
+    }
+
+    /// 1e-4 cfs for an hour is 0.36 ft³ however the hour is cut up. At dt = 0.1 s one substep is
+    /// 0.66 quanta, which flooring each substep on its own turns into no flow at all.
+    #[test]
+    fn gpu_small_face_flux_is_not_lost_at_small_dt() {
+        if !has_gpu_adapter() {
+            eprintln!("skipping GPU test: no hardware wgpu adapter available");
+            return;
+        }
+        let rate = 1.0e-4_f32;
+        for (dt, steps) in [(1.0_f32, 3_600_usize), (0.25, 14_400), (0.1, 36_000)] {
+            let mesh = single_cell_mesh(1, 100.0);
+            let mut solver =
+                WgpuExplicitSolver::new(&mesh, &[1.0], GpuSolverConfig::default()).unwrap();
+            let initial = solver.initial_total_volume_u128();
+            solver
+                .set_boundaries(&[GpuBoundaryTerm::Flux {
+                    discharge: f64::from(rate),
+                }])
+                .unwrap();
+            let mut net = 0_i128;
+            for _ in 0..4 {
+                net += solver
+                    .step_batch(f64::from(dt), steps / 4)
+                    .unwrap()
+                    .net_inflow_quanta;
+            }
+            solver.readback_state().unwrap();
+
+            let exact = f64::from(rate) * f64::from(dt) * steps as f64 / QUANTUM_FT3;
+            let moved = (-net) as f64;
+            assert!(
+                (moved - exact).abs() <= 2.0,
+                "dt={dt}: moved {moved} quanta, exact {exact:.2}"
+            );
+            assert_ledger_closes(&solver, initial, net);
+        }
+    }
+
+    /// The same deadband applies to a light cell source such as drizzle.
+    #[test]
+    fn gpu_small_cell_source_is_not_lost_at_small_dt() {
+        if !has_gpu_adapter() {
+            eprintln!("skipping GPU test: no hardware wgpu adapter available");
+            return;
+        }
+        let rate = 1.0e-4_f32;
+        let dt = 0.1_f32;
+        let steps = 36_000_usize;
+        let mesh = single_cell_mesh(1, 100.0);
+        let mut solver =
+            WgpuExplicitSolver::new(&mesh, &[1.0], GpuSolverConfig::default()).unwrap();
+        let initial = solver.initial_total_volume_u128();
+        solver.set_sources(&[f64::from(rate)]).unwrap();
+        let mut net = 0_i128;
+        for _ in 0..4 {
+            net += solver
+                .step_batch(f64::from(dt), steps / 4)
+                .unwrap()
+                .net_inflow_quanta;
+        }
+        solver.readback_state().unwrap();
+
+        let exact = f64::from(rate) * f64::from(dt) * steps as f64 / QUANTUM_FT3;
+        let added = net as f64;
+        assert!(
+            (added - exact).abs() <= 2.0,
+            "added {added} quanta, exact {exact:.2}"
+        );
+        assert_ledger_closes(&solver, initial, net);
+    }
+
     #[test]
     fn gpu_adapter_probe_and_memory_budget_enforcement() {
         let adapters = probe_wgpu_adapters().expect("probe_wgpu_adapters should succeed");
@@ -1585,7 +2007,11 @@ mod gpu_tests {
         );
 
         let (mesh, _, _) = build_synthetic_mesh(16, 16, 50.0, 20, 5280.0, false);
-        let init_stage: Vec<f64> = mesh.cell_min_elev.iter().map(|&z| f64::from(z) + 1.0).collect();
+        let init_stage: Vec<f64> = mesh
+            .cell_min_elev
+            .iter()
+            .map(|&z| f64::from(z) + 1.0)
+            .collect();
 
         // Enforce MemoryBudget rejection BEFORE VRAM allocation!
         let tiny_budget = MemoryBudget {
@@ -1605,6 +2031,161 @@ mod gpu_tests {
             matches!(err, AccelError::BudgetExceeded(_)),
             "expected BudgetExceeded, got {err:?}"
         );
+    }
+
+    /// The shader's 64-bit `floor(m * avail / out)` against `u128` arithmetic, from a few quanta
+    /// to volumes whose product needs far more than 64 bits.
+    #[test]
+    fn gpu_limited_transfers_are_exact_integer_shares() {
+        if !has_gpu_adapter() {
+            eprintln!("skipping GPU test: no hardware wgpu adapter available");
+            return;
+        }
+        for (volume_ft3, area) in [
+            (10.0 * QUANTUM_FT3, 1.0),
+            (12_345.0 * QUANTUM_FT3, 1.0),
+            (17.000_3, 4.0),
+            (131_072.7, 65_536.0),
+            (16_777_217.3, 1_048_576.0),
+        ] {
+            let mesh = single_cell_mesh(3, area);
+            let mut solver =
+                WgpuExplicitSolver::new(&mesh, &[volume_ft3 / area], GpuSolverConfig::default())
+                    .unwrap();
+            let held = solver.initial_total_volume_u128();
+            assert!(held > 0);
+            // Three uneven outflows asking for roughly 2.2 times what the cell holds.
+            let rates = [1.3, 0.77, 0.131].map(|share| (share * held as f64 * QUANTUM_FT3) as f32);
+            solver
+                .set_boundaries(&rates.map(|q| GpuBoundaryTerm::Flux {
+                    discharge: f64::from(q),
+                }))
+                .unwrap();
+            let report = solver.step_batch(1.0, 1).unwrap();
+            solver.readback_state().unwrap();
+
+            let asked = rates.map(|q| (q * 65_536.0_f32) as u128);
+            let total: u128 = asked.iter().sum();
+            assert!(total > held);
+            let expected: u128 = asked.iter().map(|&m| m * held / total).sum();
+            assert_eq!(
+                solver.total_volume_u128(),
+                held - expected,
+                "held {held} quanta, asked {asked:?}"
+            );
+            assert_ledger_closes(&solver, held, report.net_inflow_quanta);
+            assert_eq!(report.clamp_firings, 0);
+        }
+    }
+
+    /// The remainder is signed, so reversing a trickle neither loses nor invents water.
+    #[test]
+    fn gpu_flux_remainder_survives_flow_reversal() {
+        if !has_gpu_adapter() {
+            eprintln!("skipping GPU test: no hardware wgpu adapter available");
+            return;
+        }
+        let mesh = single_cell_mesh(1, 100.0);
+        let mut solver =
+            WgpuExplicitSolver::new(&mesh, &[1.0], GpuSolverConfig::default()).unwrap();
+        let initial = solver.initial_total_volume_u128();
+        let (rate, dt) = (1.0e-4_f32, 0.1_f32);
+        let mut net = 0_i128;
+        let mut exact_in = 0.0_f64;
+        for (batch, steps) in [701_usize, 1_303, 97, 2_001, 5].into_iter().enumerate() {
+            let sign = if batch % 2 == 0 { -1.0 } else { 1.0 };
+            solver
+                .set_boundaries(&[GpuBoundaryTerm::Flux {
+                    discharge: sign * f64::from(rate),
+                }])
+                .unwrap();
+            net += solver
+                .step_batch(f64::from(dt), steps)
+                .unwrap()
+                .net_inflow_quanta;
+            exact_in -= sign * f64::from(rate) * f64::from(dt) * steps as f64 / QUANTUM_FT3;
+            assert!(
+                (net as f64 - exact_in).abs() <= 1.1,
+                "batch {batch}: net {net} quanta, exact {exact_in:.3}"
+            );
+        }
+        solver.readback_state().unwrap();
+        assert_ledger_closes(&solver, initial, net);
+    }
+
+    /// With the limiter off the same over-drain reaches the clamp, which must say so.
+    #[test]
+    fn gpu_clamp_firing_is_counted_and_never_silent() {
+        if !has_gpu_adapter() {
+            eprintln!("skipping GPU test: no hardware wgpu adapter available");
+            return;
+        }
+        let mesh = single_cell_mesh(1, 1.0);
+        let config = GpuSolverConfig {
+            enable_positivity_limiter: false,
+            ..Default::default()
+        };
+        let mut solver = WgpuExplicitSolver::new(&mesh, &[10.0 * QUANTUM_FT3], config).unwrap();
+        let initial = solver.initial_total_volume_u128();
+        solver
+            .set_boundaries(&[GpuBoundaryTerm::Flux {
+                discharge: 25.0 * QUANTUM_FT3,
+            }])
+            .unwrap();
+        let report = solver.step_batch(1.0, 1).unwrap();
+        solver.readback_state().unwrap();
+
+        assert_eq!(report.clamp_firings, 1);
+        assert_eq!(report.clamp_created_volume_ft3, 15.0 * QUANTUM_FT3);
+        assert_eq!(solver.clamp_firings(), 1);
+        assert_eq!(solver.clamp_created_volume(), 15.0 * QUANTUM_FT3);
+        assert_ledger_closes(&solver, initial, report.net_inflow_quanta + 15);
+    }
+
+    /// Thin water on rough terrain with rain, sinks, open boundaries and steps far past stability:
+    /// the ledger closes to the quantum and the clamp never fires.
+    #[test]
+    fn gpu_limiter_holds_under_unstable_steps_with_sources_and_sinks() {
+        if !has_gpu_adapter() {
+            eprintln!("skipping GPU test: no hardware wgpu adapter available");
+            return;
+        }
+        let (mesh, left, right) = build_synthetic_mesh(41, 37, 50.0, 24, 100.0, true);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let init_stage: Vec<f64> = mesh
+            .cell_min_elev
+            .iter()
+            .map(|&z| f64::from(z) + if unit() < 0.5 { 0.0 } else { 2.0 * unit() })
+            .collect();
+        let mut solver =
+            WgpuExplicitSolver::new(&mesh, &init_stage, GpuSolverConfig::default()).unwrap();
+        let initial = solver.initial_total_volume_u128();
+        let mut net = 0_i128;
+        for _ in 0..12 {
+            let mut bcs = vec![GpuBoundaryTerm::Closed; mesh.face_count];
+            for &f in left.iter().chain(&right) {
+                bcs[f] = GpuBoundaryTerm::Flux {
+                    discharge: 400.0 * (unit() - 0.5),
+                };
+            }
+            solver.set_boundaries(&bcs).unwrap();
+            let sources: Vec<f64> = (0..mesh.physical_cell_count)
+                .map(|_| 20.0 * (unit() - 0.5))
+                .collect();
+            solver.set_sources(&sources).unwrap();
+            let report = solver.step_batch(5.0 + 40.0 * unit(), 8).unwrap();
+            net += report.net_inflow_quanta;
+            solver.readback_state().unwrap();
+            assert_eq!(report.clamp_firings, 0);
+            assert_ledger_closes(&solver, initial, net);
+        }
+        assert!(solver.discharge().iter().any(|&q| q != 0.0));
     }
 
     #[test]
@@ -1642,7 +2223,10 @@ mod gpu_tests {
             .discharge()
             .iter()
             .fold(0.0_f64, |m, &q| m.max(q.abs()));
-        assert_eq!(max_q, 0.0, "lake-at-rest produced nonzero discharge {max_q}");
+        assert_eq!(
+            max_q, 0.0,
+            "lake-at-rest produced nonzero discharge {max_q}"
+        );
         for (i, &expected_z) in init_stage.iter().enumerate() {
             let z_err = (solver.stage()[i] - expected_z).abs();
             assert!(
@@ -1679,7 +2263,11 @@ mod gpu_tests {
                 let dx_c = i as f64 - 10.0;
                 let dy_c = j as f64 - 20.0;
                 let r2 = dx_c * dx_c + dy_c * dy_c;
-                let h = if r2 < 36.0 { 8.0 * (1.0 - r2 / 36.0) } else { 0.0 };
+                let h = if r2 < 36.0 {
+                    8.0 * (1.0 - r2 / 36.0)
+                } else {
+                    0.0
+                };
                 init_stage.push(z_min + h);
             }
         }
@@ -1701,7 +2289,10 @@ mod gpu_tests {
             .discharge()
             .iter()
             .fold(0.0_f64, |m, &q| m.max(q.abs()));
-        assert!(max_q > 10.0, "wave should actively propagate, max_q={max_q}");
+        assert!(
+            max_q > 10.0,
+            "wave should actively propagate, max_q={max_q}"
+        );
         assert!(
             rel_err < 1e-12,
             "wetting/drying Fixed64 mass conservation violated: rel_err={rel_err:.3e}, diff_quanta={}",
@@ -1719,7 +2310,11 @@ mod gpu_tests {
         let nx = 20;
         let ny = 6;
         let (mesh, left_faces, right_faces) = build_synthetic_mesh(nx, ny, 50.0, 20, datum, false);
-        let init_stage: Vec<f64> = mesh.cell_min_elev.iter().map(|&z| f64::from(z) + 1.5).collect();
+        let init_stage: Vec<f64> = mesh
+            .cell_min_elev
+            .iter()
+            .map(|&z| f64::from(z) + 1.5)
+            .collect();
 
         let mut solver =
             WgpuExplicitSolver::new(&mesh, &init_stage, GpuSolverConfig::default()).unwrap();
