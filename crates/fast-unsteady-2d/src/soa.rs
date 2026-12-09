@@ -345,6 +345,49 @@ impl HtabSoa {
         eval_cell_storage(elevs, vols, surface_area, elevation, upper)
     }
 
+    /// Evaluate cell storage and exact left-derivative local wetted area (bitwise identical to
+    /// [`crate::htab::cell_storage_zero_subinvert`]). Returns `(0.0, 0.0)` at or below the cell
+    /// invert for opt-in `FAST_UNSTEADY_STRICT_VOLUME=1` (outside HEC-RAS 7.0.2 parity).
+    #[inline]
+    pub fn cell_storage_zero_subinvert(
+        &self,
+        cell: usize,
+        surface_area: f64,
+        elevation: f64,
+    ) -> (f64, f64) {
+        let range = self.cell_range(cell);
+        let elevs = &self.cell_elev[range.clone()];
+        let vols = &self.cell_volume[range];
+        if elevs.is_empty() || elevation.is_nan() || elevation <= f64::from(elevs[0]) {
+            return (0.0, 0.0);
+        }
+        let upper = elevs.partition_point(|&z| f64::from(z) < elevation).max(1);
+        eval_cell_storage(elevs, vols, surface_area, elevation, upper)
+    }
+
+    /// Hint-accelerated cell storage lookup with zero sub-invert Newton tangent (bitwise identical
+    /// to [`crate::htab::cell_storage_hinted_zero_subinvert`]).
+    #[inline]
+    pub fn cell_storage_hinted_zero_subinvert(
+        &mut self,
+        cell: usize,
+        surface_area: f64,
+        elevation: f64,
+    ) -> (f64, f64) {
+        let range = self.cell_range(cell);
+        let elevs = &self.cell_elev[range.clone()];
+        let vols = &self.cell_volume[range];
+        if elevs.is_empty() || elevation.is_nan() {
+            return (0.0, 0.0);
+        }
+        if elevation <= f64::from(elevs[0]) {
+            self.cell_seg_hints[cell] = 0;
+            return (0.0, 0.0);
+        }
+        let upper = elev_lookup_hinted(elevs, elevation, &mut self.cell_seg_hints[cell]).max(1);
+        eval_cell_storage(elevs, vols, surface_area, elevation, upper)
+    }
+
     /// Evaluate face hydraulics and hydraulic radius (bitwise identical to [`crate::htab::face_section`]).
     #[inline]
     pub fn face_section(

@@ -350,6 +350,61 @@ pub fn cell_storage(curve: &[[f32; 2]], surface_area: f64, elevation: f64) -> (f
     (volume, slope)
 }
 
+/// Evaluate cell storage and exact left-derivative local wetted area using a cached segment
+/// `hint`. Identical to [`cell_storage_hinted`] for `elevation > curve[0][0]`, but returns
+/// `(0.0, 0.0)` at or below `curve[0][0]` (zero sub-invert Newton tangent for opt-in
+/// `FAST_UNSTEADY_STRICT_VOLUME=1`, outside HEC-RAS 7.0.2 parity).
+#[inline]
+pub fn cell_storage_hinted_zero_subinvert(
+    curve: &[[f32; 2]],
+    surface_area: f64,
+    elevation: f64,
+    hint: &mut u8,
+) -> (f64, f64) {
+    crate::prof::memo_probe("cell_storage", curve.as_ptr() as usize, elevation.to_bits());
+    if curve.is_empty() || elevation.is_nan() {
+        return (0.0, 0.0);
+    }
+    if elevation <= f64::from(curve[0][0]) {
+        *hint = 0;
+        return (0.0, 0.0);
+    }
+    let upper = curve_lookup_hinted(curve, elevation, hint).max(1);
+    let low = curve[upper - 1];
+    let slope = curve.get(upper).map_or(surface_area, |high| {
+        (f64::from(high[1]) - f64::from(low[1])) / (f64::from(high[0]) - f64::from(low[0]))
+    });
+    let volume = f64::from(low[1]) + (elevation - f64::from(low[0])) * slope;
+    (volume, slope)
+}
+
+/// Evaluate cell storage and exact left-derivative local wetted area.
+/// Identical to [`cell_storage`] for `elevation > curve[0][0]`, but returns `(0.0, 0.0)`
+/// at or below `curve[0][0]` (zero sub-invert Newton tangent for opt-in
+/// `FAST_UNSTEADY_STRICT_VOLUME=1`, outside HEC-RAS 7.0.2 parity).
+pub fn cell_storage_zero_subinvert(
+    curve: &[[f32; 2]],
+    surface_area: f64,
+    elevation: f64,
+) -> (f64, f64) {
+    crate::prof::memo_probe("cell_storage", curve.as_ptr() as usize, elevation.to_bits());
+    if curve.is_empty() || elevation.is_nan() {
+        return (0.0, 0.0);
+    }
+    if elevation <= f64::from(curve[0][0]) {
+        return (0.0, 0.0);
+    }
+    let upper = curve
+        .partition_point(|row| f64::from(row[0]) < elevation)
+        .max(1);
+    let low = curve[upper - 1];
+    let slope = curve.get(upper).map_or(surface_area, |high| {
+        (f64::from(high[1]) - f64::from(low[1])) / (f64::from(high[0]) - f64::from(low[0]))
+    });
+    let volume = f64::from(low[1]) + (elevation - f64::from(low[0])) * slope;
+    (volume, slope)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FaceHydraulics {
     pub area: f64,
