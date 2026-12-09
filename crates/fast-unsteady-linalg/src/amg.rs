@@ -1209,7 +1209,7 @@ impl AmgLevel {
     }
 }
 
-/// Outcome of attempting an $O(\text{nnz})$ frozen-$\mathbf{P}$ Galerkin value refresh.
+/// Outcome of attempting an in-place AMG hierarchy refresh (Tier-1 Galerkin or Tier-2 diagonal-only).
 enum RefreshOutcome {
     Refreshed,
     NeedsRebuild,
@@ -1519,7 +1519,11 @@ impl Hierarchy {
     ///
     /// Propagates $\Delta D_c[I] = \sum_{i \in I} \Delta D_f[i]$ up the hierarchy and
     /// re-factorizes only the small coarsest dense Cholesky factor.
-    fn refresh_diagonals(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError> {
+    ///
+    /// Returns [`RefreshOutcome::NeedsRebuild`] if any coarse diagonal becomes non-positive
+    /// (`<= 0.0`) or non-finite (e.g., due to catastrophic cancellation from incremental deltas),
+    /// matching Tier-1 [`Self::refresh_galerkin`].
+    fn refresh_diagonals(&mut self, matrix: &CsrMatrix) -> Result<RefreshOutcome, SolverError> {
         let p = &matrix.pattern;
         let n0 = self.levels[0].a.n;
         // Step 1: Compute level-0 diagonal delta and update level-0 diag / inv_diag.
@@ -1565,10 +1569,7 @@ impl Hierarchy {
             for i in 0..coarse.a.n {
                 let new_d = coarse.a.diag[i] + coarse.diag_delta[i];
                 if !new_d.is_finite() || new_d <= 0.0 {
-                    return Err(SolverError::Backend(format!(
-                        "non-positive coarse diagonal {new_d} at level {} row {i}",
-                        l + 1
-                    )));
+                    return Ok(RefreshOutcome::NeedsRebuild);
                 }
                 coarse.a.diag[i] = new_d;
                 coarse.a.inv_diag[i] = 1.0 / new_d;
@@ -1579,7 +1580,7 @@ impl Hierarchy {
             let last_delta = &self.levels[num_levels - 1].diag_delta;
             chol.update_diag_and_factorize(last_delta)?;
         }
-        Ok(())
+        Ok(RefreshOutcome::Refreshed)
     }
 
     /// Recursive Notay–Vassilevski (2008) K-cycle preconditioner: computes `levels[lvl].x` from
@@ -2096,6 +2097,7 @@ impl LinearSolver for AmgSpdSolver {
         }
 
         // Fast O(N) diagonal-only refresh when off-diagonals are bitwise unchanged (Casulli inner loop).
+        let mut diag_needs_rebuild = false;
         if self.factored
             && off_diagonals_bitwise_equal(pattern, &self.last_values, &matrix.values)
             && let Some(h) = self.hierarchy.as_mut()
@@ -2103,7 +2105,7 @@ impl LinearSolver for AmgSpdSolver {
             let _timer = spd_reuse::timer("amg.diag_refresh");
             spd_reuse::count("amg.diag_refresh");
             match h.refresh_diagonals(matrix) {
-                Ok(()) => {
+                Ok(RefreshOutcome::Refreshed) => {
                     for i in 0..pattern.n {
                         let d_idx = pattern.row_ptr[i];
                         self.last_values[d_idx] = matrix.values[d_idx];
@@ -2111,6 +2113,10 @@ impl LinearSolver for AmgSpdSolver {
                     self.last_factor_was_galerkin = false;
                     self.diag_refreshes += 1;
                     return Ok(());
+                }
+                Ok(RefreshOutcome::NeedsRebuild) => {
+                    spd_reuse::count("amg.diag_rebuild_trigger");
+                    diag_needs_rebuild = true;
                 }
                 Err(e) => {
                     self.factored = false;
@@ -2125,6 +2131,7 @@ impl LinearSolver for AmgSpdSolver {
             .base_iters
             .is_some_and(|base| self.last_iterations > 12usize.max(2 * base));
         if self.factored
+            && !diag_needs_rebuild
             && opts.freeze_steps > 0
             && self.steps_since_rebuild < opts.freeze_steps
             && !iter_degraded
@@ -2843,6 +2850,87 @@ mod tests {
             amg.galerkin_refreshes() >= 3,
             "expected Galerkin refreshes, got {}",
             amg.galerkin_refreshes()
+        );
+    }
+
+    #[test]
+    fn diag_refresh_bad_coarse_diag_triggers_full_rebuild_and_rejects_bad_fine_diag() {
+        let base = poisson_2d(48, 0.2);
+        let n = base.pattern.n;
+        let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.019).sin()).collect();
+        let b_base = sym_upper_mul(&base, &x_true);
+        let mut x = vec![0.0; n];
+
+        let mut solver = AmgSpdSolver::with_options(AmgOptions {
+            tol: 1e-11,
+            max_iters: 100,
+            threads: 1,
+            freeze_steps: 20,
+            ..AmgOptions::default()
+        });
+        solver.analyze(&base.pattern).unwrap();
+
+        // Step 0: initial full build on a valid multi-level SPD matrix.
+        solver.factor_solve(&base, &b_base, &mut x).unwrap();
+        assert_eq!(solver.full_builds(), 1);
+        assert_eq!(solver.diag_refreshes(), 0);
+        assert!(solver.num_levels() >= 3);
+        assert!(rel_residual(&base, &x, &b_base) < 1e-10);
+
+        // Step 1: large diagonal-only boost (off-diagonals bitwise identical) succeeds via Tier-2
+        // and absorbs the O(1) coarse mass into f64 rounding.
+        let mut boosted = base.clone();
+        for i in 0..n {
+            let d_slot = boosted.pattern.row_ptr[i];
+            boosted.values[d_slot] += 1e18;
+        }
+        let b_boosted = sym_upper_mul(&boosted, &x_true);
+        solver.factor_solve(&boosted, &b_boosted, &mut x).unwrap();
+        assert_eq!(solver.full_builds(), 1);
+        assert_eq!(solver.diag_refreshes(), 1);
+
+        // Step 2: restoring diagonals back to `base` (off-diagonals still bitwise identical)
+        // makes incremental coarse `diag + diag_delta` cancel to 0.0 on level 1.
+        // The Tier-2 bad_diag guard must trigger a clean full rebuild instead of failing or
+        // propagating degenerate coarse diagonals.
+        solver.factor_solve(&base, &b_base, &mut x).unwrap();
+        assert_eq!(
+            solver.full_builds(),
+            2,
+            "Tier-2 bad_diag guard must trigger full rebuild on non-positive coarse diagonal"
+        );
+        assert_eq!(solver.diag_refreshes(), 1);
+        assert_eq!(solver.galerkin_refreshes(), 0);
+        let r_recovered = rel_residual(&base, &x, &b_base);
+        assert!(
+            r_recovered < 1e-10,
+            "post-guard rebuild relative residual {r_recovered:.3e}"
+        );
+        let max_err = x
+            .iter()
+            .zip(&x_true)
+            .map(|(xi, ti)| (xi - ti).abs())
+            .fold(0.0, f64::max);
+        assert!(max_err < 1e-8, "post-guard rebuild max error {max_err:.3e}");
+
+        // Step 3: a normal Tier-2 diagonal-only update works cleanly after recovery.
+        let mut nudged = base.clone();
+        for i in 0..n {
+            let d_slot = nudged.pattern.row_ptr[i];
+            nudged.values[d_slot] += 0.5;
+        }
+        let b_nudged = sym_upper_mul(&nudged, &x_true);
+        solver.factor_solve(&nudged, &b_nudged, &mut x).unwrap();
+        assert_eq!(solver.full_builds(), 2);
+        assert_eq!(solver.diag_refreshes(), 2);
+        assert!(rel_residual(&nudged, &x, &b_nudged) < 1e-10);
+
+        // Step 4: a non-positive fine diagonal on Tier-2 must still fail with ZeroPivot.
+        let mut bad_fine = nudged.clone();
+        bad_fine.values[bad_fine.pattern.row_ptr[5]] = 0.0;
+        assert_eq!(
+            solver.factor(&bad_fine),
+            Err(SolverError::ZeroPivot { row: 5 })
         );
     }
 }

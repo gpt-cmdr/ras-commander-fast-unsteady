@@ -842,6 +842,8 @@ __global__ void prolong_add_f64_to_f32_kernel(int n, double omega_c,
 // Fast O(N) GPU Coarse-Diagonal Refresh, Atomic-Free GPU Galerkin Refresh & 1-Block Coarsest Cholesky
 // ============================================================================
 
+static_assert(sizeof(int32_t) == sizeof(int), "int32_t must match int for CUDA atomicExch");
+
 __global__ void refresh_lvl0_from_upper_kernel(int n,
                                                const int32_t* __restrict__ row_ptr,
                                                const int32_t* __restrict__ col_idx,
@@ -851,7 +853,8 @@ __global__ void refresh_lvl0_from_upper_kernel(int n,
                                                double* __restrict__ diag,
                                                double* __restrict__ jac_inv_d,
                                                double* __restrict__ l1_inv_d,
-                                               float* __restrict__ val_norm_f32) {
+                                               float* __restrict__ val_norm_f32,
+                                               int32_t* bad_diag_flag) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     int start = row_ptr[i], end = row_ptr[i + 1];
@@ -865,6 +868,9 @@ __global__ void refresh_lvl0_from_upper_kernel(int n,
         } else {
             off_abs += fabs(v);
         }
+    }
+    if (!(d > 0.0) || !isfinite(d)) {
+        atomicExch(reinterpret_cast<int*>(bad_diag_flag), 1);
     }
     diag[i] = d;
     double jac_inv = (d > 1e-300) ? (1.0 / d) : 0.0;
@@ -890,7 +896,7 @@ __global__ void refresh_coarse_galerkin_kernel(int n_c,
                                                double* __restrict__ c_jac_inv_d,
                                                double* __restrict__ c_l1_inv_d,
                                                float* __restrict__ c_val_norm_f32,
-                                               int32_t* __restrict__ bad_diag_flag) {
+                                               int32_t* bad_diag_flag) {
     int I = blockIdx.x * blockDim.x + threadIdx.x;
     if (I >= n_c) return;
     int start = c_row_ptr[I], end = c_row_ptr[I + 1];
@@ -910,7 +916,7 @@ __global__ void refresh_coarse_galerkin_kernel(int n_c,
         }
     }
     if (!(d > 0.0) || !isfinite(d)) {
-        *bad_diag_flag = 1;
+        atomicExch(reinterpret_cast<int*>(bad_diag_flag), 1);
     }
     c_diag[I] = d;
     double jac_inv = (d > 1e-300) ? (1.0 / d) : 0.0;
@@ -934,11 +940,15 @@ __global__ void refresh_diag_lvl0_kernel(int n,
                                          double* __restrict__ jac_inv_d,
                                          double* __restrict__ l1_inv_d,
                                          double* __restrict__ delta_d,
-                                         float* __restrict__ val_norm_f32) {
+                                         float* __restrict__ val_norm_f32,
+                                         int32_t* bad_diag_flag) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double old_d = diag[i];
     double nd = new_diag[i];
+    if (!(nd > 0.0) || !isfinite(nd)) {
+        atomicExch(reinterpret_cast<int*>(bad_diag_flag), 1);
+    }
     double dd = nd - old_d;
     delta_d[i] = dd;
     if (dd != 0.0) {
@@ -970,11 +980,15 @@ __global__ void refresh_diag_lvl0_from_upper_kernel(int n,
                                                     double* __restrict__ jac_inv_d,
                                                     double* __restrict__ l1_inv_d,
                                                     double* __restrict__ delta_d,
-                                                    float* __restrict__ val_norm_f32) {
+                                                    float* __restrict__ val_norm_f32,
+                                                    int32_t* bad_diag_flag) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double old_d = diag[i];
     double nd = __ldg(&upper_val[upper_row_ptr[i]]);
+    if (!(nd > 0.0) || !isfinite(nd)) {
+        atomicExch(reinterpret_cast<int*>(bad_diag_flag), 1);
+    }
     double dd = nd - old_d;
     delta_d[i] = dd;
     if (dd != 0.0) {
@@ -1007,7 +1021,8 @@ __global__ void refresh_diag_coarse_kernel(int n_c,
                                            double* __restrict__ jac_inv_d,
                                            double* __restrict__ l1_inv_d,
                                            double* __restrict__ delta_coarse,
-                                           float* __restrict__ val_norm_f32) {
+                                           float* __restrict__ val_norm_f32,
+                                           int32_t* bad_diag_flag) {
     int I = blockIdx.x * blockDim.x + threadIdx.x;
     if (I >= n_c) return;
     double dd = 0.0;
@@ -1016,6 +1031,9 @@ __global__ void refresh_diag_coarse_kernel(int n_c,
     if (dd != 0.0) {
         double old_d = diag[I];
         double nd = old_d + dd;
+        if (!(nd > 0.0) || !isfinite(nd)) {
+            atomicExch(reinterpret_cast<int*>(bad_diag_flag), 1);
+        }
         diag[I] = nd;
         val[diag_pos[I]] = nd;
         double old_l1_inv = l1_inv_d[I];
@@ -1936,17 +1954,20 @@ struct FuGpuAgmgHandle {
             L.n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag, d_L_row, d_L_col, d_L_inv_diag);
     }
 
-    int32_t refresh_diagonals(const double* new_diag_host, double& gpu_refresh_ms) {
+    int32_t refresh_diagonals(const double* new_diag_host,
+                              double& gpu_refresh_ms,
+                              bool& bad_diag_out) {
         int n0 = levels[0].n;
         int blk = 256;
         std::memcpy(h_diag_pinned, new_diag_host, static_cast<size_t>(n0) * sizeof(double));
         CUDA_TRY(&last_error, cudaMemcpyAsync(d_new_diag, h_diag_pinned, n0 * sizeof(double),
                                               cudaMemcpyHostToDevice, stream));
         CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        CUDA_TRY(&last_error, cudaMemsetAsync(d_bad_diag, 0, sizeof(int32_t), stream));
         refresh_diag_lvl0_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
             n0, d_new_diag, levels[0].d_diag_pos, levels[0].d_row_ptr,
             levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
-            levels[0].d_delta_d, levels[0].d_val_norm_f32);
+            levels[0].d_delta_d, levels[0].d_val_norm_f32, d_bad_diag);
         for (int l = 0; l + 1 < num_levels; ++l) {
             int nc = levels[l + 1].n;
             refresh_diag_coarse_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
@@ -1954,14 +1975,17 @@ struct FuGpuAgmgHandle {
                 levels[l + 1].d_diag_pos, levels[l + 1].d_row_ptr,
                 levels[l + 1].d_val, levels[l + 1].d_diag,
                 levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
-                levels[l + 1].d_val_norm_f32);
+                levels[l + 1].d_val_norm_f32, d_bad_diag);
         }
         factor_coarsest();
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, stream));
         CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
         CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
         float ms = 0.0f;
         CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
         gpu_refresh_ms = static_cast<double>(ms);
+        bad_diag_out = (*h_bad_diag_pinned != 0);
         return FU_GPU_AGMG_OK;
     }
 
@@ -1975,7 +1999,7 @@ struct FuGpuAgmgHandle {
         refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
             n0, levels[0].d_row_ptr, levels[0].d_col_idx, d_full_from_upper, d_upper_src,
             levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
-            levels[0].d_val_norm_f32);
+            levels[0].d_val_norm_f32, d_bad_diag);
         for (int l = 0; l + 1 < num_levels; ++l) {
             const DevLevel& fine = levels[l];
             DevLevel& coarse = levels[l + 1];
@@ -1999,14 +2023,16 @@ struct FuGpuAgmgHandle {
 
     int32_t refresh_diagonals_from_upper_device(const double* d_upper_src,
                                                 const int32_t* d_upper_row_ptr,
-                                                double& gpu_refresh_ms) {
+                                                double& gpu_refresh_ms,
+                                                bool& bad_diag_out) {
         int n0 = levels[0].n;
         int blk = 256;
         CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        CUDA_TRY(&last_error, cudaMemsetAsync(d_bad_diag, 0, sizeof(int32_t), stream));
         refresh_diag_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
             n0, d_upper_src, d_upper_row_ptr, levels[0].d_diag_pos, levels[0].d_row_ptr,
             levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
-            levels[0].d_delta_d, levels[0].d_val_norm_f32);
+            levels[0].d_delta_d, levels[0].d_val_norm_f32, d_bad_diag);
         for (int l = 0; l + 1 < num_levels; ++l) {
             int nc = levels[l + 1].n;
             refresh_diag_coarse_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
@@ -2014,14 +2040,17 @@ struct FuGpuAgmgHandle {
                 levels[l + 1].d_diag_pos, levels[l + 1].d_row_ptr,
                 levels[l + 1].d_val, levels[l + 1].d_diag,
                 levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
-                levels[l + 1].d_val_norm_f32);
+                levels[l + 1].d_val_norm_f32, d_bad_diag);
         }
         factor_coarsest();
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, stream));
         CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
         CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
         float ms = 0.0f;
         CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
         gpu_refresh_ms = static_cast<double>(ms);
+        bad_diag_out = (*h_bad_diag_pinned != 0);
         return FU_GPU_AGMG_OK;
     }
 
@@ -2039,7 +2068,7 @@ struct FuGpuAgmgHandle {
         refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
             n0, levels[0].d_row_ptr, levels[0].d_col_idx, d_full_from_upper, d_upper_val,
             levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
-            levels[0].d_val_norm_f32);
+            levels[0].d_val_norm_f32, d_bad_diag);
         for (int l = 0; l + 1 < num_levels; ++l) {
             const DevLevel& fine = levels[l];
             DevLevel& coarse = levels[l + 1];
@@ -2562,14 +2591,26 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
         auto t_setup1 = std::chrono::steady_clock::now();
         setup_ms = std::chrono::duration<double, std::milli>(t_setup1 - t_setup0).count();
     } else if (has_cached && all_off_eq) {
-        refresh_kind = 1;
         for (int32_t i = 0; i < n; ++i) {
             int32_t s = h->upper_row_ptr[i];
             h->diag_scratch[i] = upper_values[s];
-            h->last_upper_values[s] = upper_values[s];
         }
-        int32_t rc = h->refresh_diagonals(h->diag_scratch.data(), setup_ms);
+        bool bad_diag = false;
+        int32_t rc = h->refresh_diagonals(h->diag_scratch.data(), setup_ms, bad_diag);
         if (rc != FU_GPU_AGMG_OK) return rc;
+        if (!bad_diag) {
+            refresh_kind = 1;
+            for (int32_t i = 0; i < n; ++i) {
+                int32_t s = h->upper_row_ptr[i];
+                h->last_upper_values[s] = upper_values[s];
+            }
+        } else {
+            refresh_kind = 0;
+            double rebuild_ms = 0.0;
+            rc = do_full_rebuild(rebuild_ms);
+            setup_ms += rebuild_ms;
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        }
     } else if (can_galerkin) {
         bool bad_diag = false;
         int32_t rc = h->refresh_galerkin(upper_values, setup_ms, bad_diag);
@@ -2901,6 +2942,7 @@ int32_t refresh_galerkin_device(FuGpuAgmgHandle* h,
 int32_t refresh_diag_from_upper_device(FuGpuAgmgHandle* h,
                                        const double* d_upper_values,
                                        const int32_t* d_upper_row_ptr,
+                                       int32_t& refresh_kind_out,
                                        double& refresh_ms_out) {
     if (!h || !d_upper_values || !d_upper_row_ptr) {
         set_error(h ? &h->last_error : nullptr, "refresh_diag_from_upper_device: null argument");
@@ -2911,7 +2953,19 @@ int32_t refresh_diag_from_upper_device(FuGpuAgmgHandle* h,
         return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
     }
     CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
-    return h->refresh_diagonals_from_upper_device(d_upper_values, d_upper_row_ptr, refresh_ms_out);
+    bool bad_diag = false;
+    int32_t rc = h->refresh_diagonals_from_upper_device(
+        d_upper_values, d_upper_row_ptr, refresh_ms_out, bad_diag);
+    if (rc != FU_GPU_AGMG_OK) return rc;
+    if (!bad_diag) {
+        refresh_kind_out = 1;
+        return FU_GPU_AGMG_OK;
+    }
+    double rebuild_ms = 0.0;
+    rc = rebuild_from_device_upper(h, d_upper_values, rebuild_ms);
+    refresh_ms_out += rebuild_ms;
+    refresh_kind_out = 0;
+    return rc;
 }
 
 int32_t solve_device(FuGpuAgmgHandle* h,

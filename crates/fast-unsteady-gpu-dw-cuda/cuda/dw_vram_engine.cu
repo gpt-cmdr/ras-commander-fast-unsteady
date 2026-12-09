@@ -1837,12 +1837,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
             step_matrix_refreshed = true;
         } else {
             int32_t rc = fu_agmg_internal::refresh_diag_from_upper_device(
-                h->agmg, h->d_upper_values, h->d_upper_row_ptr, this_ref_ms);
+                h->agmg, h->d_upper_values, h->d_upper_row_ptr, iter_ref_kind, this_ref_ms);
             if (rc != FU_GPU_AGMG_OK) {
                 set_dw_error(&h->last_error, fu_gpu_agmg_last_error(h->agmg));
                 return rc;
             }
-            iter_ref_kind = 1;
+            if (iter_ref_kind == 0) {
+                step_refresh_kind = 0;
+            }
         }
         refresh_ms += this_ref_ms;
 
