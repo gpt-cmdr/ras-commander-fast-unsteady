@@ -1,13 +1,13 @@
 # Paper 1 Rebuttal & Claim-Binding Ledger (`paper-p06-gpu-semi-implicit`)
 
-- **Manuscript:** `docs/paper/fast_unsteady_gpu_semi_implicit.tex` (939 lines, with `docs/paper/references.bib`, 63 verified entries)
-- **Remediation Branch:** `docs/paper1-blocker-remediation` (branched from `gpt-cmdr/ras-commander-fast-unsteady` branch `feat/p06-gpu-dw-amg` @ `6fff80f`)
+- **Manuscript:** `docs/paper/fast_unsteady_gpu_semi_implicit.tex` (with `docs/paper/references.bib`, 68 verified entries: 59 Crossref/arXiv verified + 9 manuals/ETNA without DOI, 0 mismatches, 0 orphans)
+- **Remediation Branch:** `docs/paper1-blocker-remediation` (branched from `gpt-cmdr/ras-commander-fast-unsteady` branch `feat/p06-gpu-dw-amg` @ `6fff80f74930978d448269e799720bb038f036b4`)
 - **Reviews Addressed:**
-  - **Round 1:** `reviews/02_paper_adversarial_review.md` & `reviews/paper-p06-gpu-semi-implicit/round-1/ledger.json` (Claude Fable 5.2, 2026-12-08)
+  - **Round 1:** `reviews/02_paper_adversarial_review.md` & `reviews/paper-p06-gpu-semi-implicit/round-1/ledger.json` (Claude Fable 5.2, 2026-12-08; synced 2026-12-09)
   - **Round 2 (Math & Area Chair):** `reviews/09a_paper1_round2_referee_math_fable52.md` (Claude Fable 5.2, 2026-12-08)
   - **Round 2 (Repro & Citation Audit):** `reviews/09b_paper1_round2_referee_repro_sonnet.md` (Claude Sonnet 5.5, 2026-12-08)
   - **Literature Scout Positioning:** `research/deep_dives/05_gpu_subgrid_amg_and_formal_methods/POSITIONING_AND_GAPS.md` (Claude Sonnet 5.5, 2026-12-08)
-  - **Round-2 Closure Check:** `reviews/09c_paper1_round2_closure_fable52.md` (Claude Fable 5.2, 2026-12-08) — `C-1`, `C-2`, and all 3 text minors closed below.
+  - **Round-2 Closure Check:** `reviews/09c_paper1_round2_closure_fable52.md` (Claude Fable 5.2, 2026-12-08) — `C-1`, `C-2`, all text minors, Table 11 full 40-char SHAs, PRs #26/#27/#28, Scout 2 citations, required venue sections, and Round-1 ledger sync closed.
 - **Lean 4 Certification Anchor:** `ras-commander-lean-private` (private companion repository, publication pending owner decisions) commit `4b08f66` (clean archive of tree `5c15571`, `FORMAL_TREE_SHA256=787da540c3e60d5c81ddf28cb785e8bd32fc00eae7f5531325091ac01bc4db9c`, Lean `v4.36.0` / Mathlib `v4.36.0`, 207 frozen theorems checked under native `bubblewrap` 0.9.0 `--paranoid`, all 6 kernel checks passing, `oom_kill=0`; exact-arithmetic models only, not solver binary or regulatory certification).
 - **Evidence & Zero-Fabrication Policy:** No benchmark number or DOI is fabricated or extrapolated. Where quantitative entries trace to committed public files (`equivalence/cpu-amg.json`, `2026-12-04-thread-scaling.md`), open/draft PR descriptions (PR #19, PR #21, draft PR #24), gitignored summaries (`working/kill-tests/`), or initial draft `cabc602` without committed raw stdout logs, the exact provenance and raw-log status are explicitly disclosed in §5 and §7. Deferred runs use distinct markers separating `[PENDING: clean idle GPU timing]` from non-timing gates (`[PENDING: GPU real-plan qualification]`, `[PENDING: PR #24 compute-sanitizer]`, `[PENDING: BF16 correctness & clean idle GPU timing]`, `[PENDING: artifact publication]`).
 
@@ -88,13 +88,13 @@
 
 ### A. Non-Timing Qualification, Sanitizer, and Publication Gates
 1. **`[PENDING: GPU real-plan qualification]`:** Host-assembled `--solver gpu-amg` and full VRAM `dw_vram_engine.cu` L2 parity qualification on Chippewa p02 DW, Bald Eagle p19 DW, and Muncie p03 DW (Table 4, §5.2, §6.2; outcome may narrow abstract claims).
-2. **`[PENDING: PR #24 compute-sanitizer]`:** Run all four NVIDIA Compute Sanitizer tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`) on unmerged draft PR #24 (`c76b8c6d`) (§4, Table 4, Table 9, §6.2).
-3. **`[PENDING: BF16 correctness & clean idle GPU timing]`:** Opt-in `T6` edge-weight + explicit-mass BF16 smoother (`PR-D`) correctness, sanitizer, and timing evaluation (§3.2.3, Table 9, §6.2).
+2. **`[PENDING: PR #24 compute-sanitizer]`:** Run all four NVIDIA Compute Sanitizer tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`) on unmerged PR #24 (`c76b8c6d8fe02c164b80b53bf2781e0e05cce3f1`) (§4, Table 4, Table 9, §6.2).
+3. **Open PRs #26/#27/#28 Merge & Log Archival:** PR #26 (`836ec03dd8c9dc033f2fc8c936702f539fbb63e3`, opt-in `T6` BF16 smoother, reported break-even and sanitizer-clean, hashed logs pending), PR #27 (`d6af9706796e769533e960acc66a2485d0d4da16`, CPU/CUDA Tier-2 `bad_diag` guard + removal of retracted `test_dw_vram.cpp:1078–1085` console prints, closing `09b R2-M1` upon merge), and PR #28 (`96ccaec630c3a4df995decc230dc123d39b4c4ab`, opt-in CPU `T3+T7` strict volume conservation mode).
 4. **`[PENDING: artifact publication]` (pre-camera-ready gate):**
-   - Publish `gen_dw_matrix.py` (+ hash-pinned `dw_500k.bin`), `kt0b_cusparse_pcg.cu`, and `kt0b_cuda_agmg.cu` (with its companion shell runner) out of gitignored `/working/` (or drop Tables 7–8 if withheld);
-   - Publish an archival snapshot of `ras-commander-lean-private` tree `5c15571` / certificate `4b08f66` (pending owner publication decisions);
-   - Remove legacy retracted printf lines `test_dw_vram.cpp:1078–1085` and the hardcoded local path at `test_c_abi.cpp:403` on the release branch;
-   - Sync `reviews/paper-p06-gpu-semi-implicit/round-1/ledger.json` in `ras-commander-lean-private`.
+   - Publish `gen_dw_matrix.py` (+ SHA-256 verification of deterministic `dw_500k.bin`), `kt0b_cusparse_pcg.cu`, and `kt0b_cuda_agmg.cu` (with a sanitized companion runner) out of gitignored `/working/` into a public `benchmarks/` PR (or drop Tables 7–8 if withheld);
+   - Public Tier A SLSA-attested verification harness launched at `https://github.com/gpt-cmdr/floodlean` (`64532e66055a0ee1a0a70dd8da89dad00c6499fc`); migrate `domains/hecras` from private `ras-commander-lean-private` (tree `5c15571d22438e7e417e9ec60e14e63f7f041758` / certificate `4b08f6658346fd7ac1de8a2e9e780646f1952dd9`) pending owner publication decisions;
+   - Merge PR #27 (removes retracted printf lines `test_dw_vram.cpp:1078–1085`) and remove hardcoded local path at `test_c_abi.cpp:403` on the release branch;
+   - `reviews/paper-p06-gpu-semi-implicit/round-1/ledger.json` synced in `ras-commander-lean-private` (2026-12-09).
 
 ### B. Clean Idle GPU Timing & Hashed Raw-Log Archival (`[PENDING: clean idle GPU timing]`)
 5. **Post-`6fff80f` / PR #24 re-measurement & hashed log archival** of `6fff80f` `compute-sanitizer`/PTX/Bald Eagle p18 GPU parity, Tables 7, 8, and Table 9 (both provisional PR #24 wall timings under logged idle load and post-fix per-phase breakdown) with committed SHA-256-hashed raw stdout logs.
