@@ -1539,6 +1539,7 @@ name = "ras-commander-fast-unsteady-gpu-wgpu"
 version = "0.1.1-exp"
 dependencies = [
  "bytemuck",
+ "naga",
  "pollster",
  "ras-commander-fast-unsteady-accel-abi",
  "wgpu",

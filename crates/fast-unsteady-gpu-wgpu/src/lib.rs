@@ -13,7 +13,8 @@
 
 pub mod backend;
 pub mod layout;
-#[cfg(feature = "gpu-wgpu")]
+#[cfg(test)]
+mod limiter_ci_tests;
 pub mod shaders;
 pub mod solver;
 
