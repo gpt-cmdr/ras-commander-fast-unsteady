@@ -14,7 +14,10 @@ fn cli_help_documents_fast_imex_and_rejects_invalid_rust_modes() {
     );
     assert!(stdout.contains("FAST_UNSTEADY_IMEX_SLIVER_FT"), "{stdout}");
     assert!(stdout.contains("FAST_UNSTEADY_IMEX_CFL"), "{stdout}");
-    assert!(stdout.contains("FAST_UNSTEADY_IMEX_MAX_IMP_FRAC"), "{stdout}");
+    assert!(
+        stdout.contains("FAST_UNSTEADY_IMEX_MAX_IMP_FRAC"),
+        "{stdout}"
+    );
     assert!(stdout.contains("FAST_UNSTEADY_GPU_CFL"), "{stdout}");
 
     #[cfg(not(feature = "gpu-wgpu"))]

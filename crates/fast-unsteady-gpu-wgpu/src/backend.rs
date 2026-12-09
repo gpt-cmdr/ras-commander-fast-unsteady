@@ -57,17 +57,14 @@ pub(crate) fn wgpu_init_lock() -> &'static Mutex<()> {
 #[cfg(feature = "gpu-wgpu")]
 fn shared_instance() -> &'static wgpu::Instance {
     static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
-    INSTANCE.get_or_init(|| {
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
-    })
+    INSTANCE
+        .get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()))
 }
 
 /// Probe all hardware `wgpu` compute adapters (sorted best-first: Vulkan/Metal > DX12, Discrete > Integrated).
 #[cfg(feature = "gpu-wgpu")]
 pub fn probe_wgpu_adapters() -> Result<Vec<WgpuAdapterInfo>, AccelError> {
-    let _guard = wgpu_init_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = wgpu_init_lock().lock().unwrap_or_else(|e| e.into_inner());
     let instance = shared_instance();
     let mut ranked: Vec<(u8, WgpuAdapterInfo)> = Vec::new();
 
@@ -94,9 +91,7 @@ pub fn probe_wgpu_adapters() -> Result<Vec<WgpuAdapterInfo>, AccelError> {
 
 #[cfg(feature = "gpu-wgpu")]
 pub(crate) fn select_best_adapter() -> Result<(wgpu::Adapter, WgpuAdapterInfo), AccelError> {
-    let _guard = wgpu_init_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = wgpu_init_lock().lock().unwrap_or_else(|e| e.into_inner());
     let instance = shared_instance();
     let mut best: Option<(u8, wgpu::Adapter, WgpuAdapterInfo)> = None;
 
@@ -107,7 +102,10 @@ pub(crate) fn select_best_adapter() -> Result<(wgpu::Adapter, WgpuAdapterInfo), 
         }
         let rank = adapter_priority(&info);
         let parsed = build_adapter_info(&adapter, &info);
-        if best.as_ref().is_none_or(|(best_rank, _, _)| rank < *best_rank) {
+        if best
+            .as_ref()
+            .is_none_or(|(best_rank, _, _)| rank < *best_rank)
+        {
             best = Some((rank, adapter, parsed));
         }
     }

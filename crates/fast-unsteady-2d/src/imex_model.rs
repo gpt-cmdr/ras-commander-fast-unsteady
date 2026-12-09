@@ -306,8 +306,8 @@ impl ImexVolumeTally {
     }
 
     fn finish(&self, end_volume: f64) -> VolumeAccounting {
-        let error =
-            (end_volume - self.initial_storage) - ((self.flux_in + self.source_volume) - self.flux_out);
+        let error = (end_volume - self.initial_storage)
+            - ((self.flux_in + self.source_volume) - self.flux_out);
         let denominator = self.initial_storage + self.flux_in + self.source_volume;
         VolumeAccounting {
             error: (error / FT3_PER_ACRE_FOOT) as f32,
@@ -617,9 +617,7 @@ pub(crate) fn record_output_row_from_slices(
     }
 
     if base {
-        output
-            .water_surface
-            .extend(stage.iter().map(|&z| z as f32));
+        output.water_surface.extend(stage.iter().map(|&z| z as f32));
         output.water_surface.resize(start + mesh.cells.len(), 0.0);
         if let Some(loss_state) = loss {
             output
@@ -767,8 +765,12 @@ impl Model {
         }
 
         let soa = FlowAreaSoa::from_flow_area(area)?;
-        let mut solver =
-            SpatialImexSolver::from_soa_with_solver_factory(soa, &init_stage, config.clone(), make_solver)?;
+        let mut solver = SpatialImexSolver::from_soa_with_solver_factory(
+            soa,
+            &init_stage,
+            config.clone(),
+            make_solver,
+        )?;
         solver.initialize_manning_equilibrium_velocity();
 
         let mut bc_driver = ImexBoundaryDriver::new(area, bc);
@@ -1157,34 +1159,30 @@ mod tests {
         let mut ghost_centers = Vec::new();
         let mut ghost_z = Vec::new();
         let mut ghost_face_lists: Vec<Vec<OrientedFace>> = Vec::new();
-        let mut add_boundary_face = |phys: usize,
-                                     pts: [usize; 2],
-                                     normal: [f32; 2],
-                                     len: f32,
-                                     mid: [f64; 2]|
-         -> usize {
-            let ghost = n_phys + ghost_centers.len();
-            let f = faces.len();
-            let f_min = cell_z_min[phys];
-            faces.push(Face {
-                cells: [phys, ghost],
-                points: pts,
-                unit_normal: normal,
-                length: len,
-                minimum_elevation: f_min,
-            });
-            cell_face_lists[phys].push(OrientedFace {
-                face: f,
-                orientation: 1,
-            });
-            ghost_centers.push(mid);
-            ghost_z.push(f_min);
-            ghost_face_lists.push(vec![OrientedFace {
-                face: f,
-                orientation: -1,
-            }]);
-            f
-        };
+        let mut add_boundary_face =
+            |phys: usize, pts: [usize; 2], normal: [f32; 2], len: f32, mid: [f64; 2]| -> usize {
+                let ghost = n_phys + ghost_centers.len();
+                let f = faces.len();
+                let f_min = cell_z_min[phys];
+                faces.push(Face {
+                    cells: [phys, ghost],
+                    points: pts,
+                    unit_normal: normal,
+                    length: len,
+                    minimum_elevation: f_min,
+                });
+                cell_face_lists[phys].push(OrientedFace {
+                    face: f,
+                    orientation: 1,
+                });
+                ghost_centers.push(mid);
+                ghost_z.push(f_min);
+                ghost_face_lists.push(vec![OrientedFace {
+                    face: f,
+                    orientation: -1,
+                }]);
+                f
+            };
 
         for j in 0..ny {
             let c = cell_id(0, j);
@@ -1342,8 +1340,9 @@ mod tests {
 
         assert!(imex_config_from_lookup(0, |_| None).is_err());
         assert!(
-            imex_config_from_lookup(1, |k| (k == "FAST_UNSTEADY_IMEX_CFL").then_some("1.5".into()))
-                .is_err()
+            imex_config_from_lookup(1, |k| (k == "FAST_UNSTEADY_IMEX_CFL")
+                .then_some("1.5".into()))
+            .is_err()
         );
         assert!(
             imex_config_from_lookup(1, |k| {
@@ -1518,8 +1517,14 @@ mod tests {
 
         // Verify boundary hydrograph series were populated for both US_Flow and DS_NormalDepth.
         assert_eq!(imex_out.areas[0].boundaries.len(), 2);
-        assert_eq!(imex_out.areas[0].boundaries[0].base.total.len(), imex_out.times.len());
-        assert_eq!(imex_out.areas[0].boundaries[1].base.total.len(), imex_out.times.len());
+        assert_eq!(
+            imex_out.areas[0].boundaries[0].base.total.len(),
+            imex_out.times.len()
+        );
+        assert_eq!(
+            imex_out.areas[0].boundaries[1].base.total.len(),
+            imex_out.times.len()
+        );
         assert!(imex_out.areas[0].boundaries[0].base.total.last().unwrap()[1] > 500.0);
         assert!(imex_out.areas[0].boundaries[1].base.total.last().unwrap()[1] > 0.0);
     }
@@ -1535,7 +1540,8 @@ mod tests {
         let n_cells = area.mesh.cells.len();
 
         // 2 inches/hr storm over 10 minutes (0.333 in per 600 s period), CN = 85.
-        let rain = GriddedRain::uniform_for_test(vec![0.0, 300.0, 600.0], vec![0.0, 0.6, 0.4], n_phys);
+        let rain =
+            GriddedRain::uniform_for_test(vec![0.0, 300.0, 600.0], vec![0.0, 0.6, 0.4], n_phys);
         let loss = CurveNumberLoss::uniform_for_test(n_phys, 85.0, 0.2, 0.05, 10.0, 24.0);
         let bcs = vec![BoundaryLine {
             name: "Outlet".into(),
@@ -1577,7 +1583,10 @@ mod tests {
         let a = &out.areas[0];
         assert!(a.volume_accounting.volume_end > 0.0);
         assert!(a.volume_accounting.error.abs() < 1e-5);
-        assert_eq!(a.cumulative_infiltration_inches.len(), out.times.len() * n_cells);
+        assert_eq!(
+            a.cumulative_infiltration_inches.len(),
+            out.times.len() * n_cells
+        );
         // Cumulative infiltration should be strictly positive after 0.6 in of rain on CN 85.
         let final_inf = a.cumulative_infiltration_inches[(out.times.len() - 1) * n_cells];
         assert!(final_inf > 0.0 && final_inf < 0.6, "final_inf={final_inf}");

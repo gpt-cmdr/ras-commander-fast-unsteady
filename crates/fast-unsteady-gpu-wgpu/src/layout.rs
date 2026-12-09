@@ -116,7 +116,9 @@ impl GpuMeshInput {
             return Err("GpuMeshInput: per-cell array length mismatch".into());
         }
         if self.cell_htab_offsets.len() != n + 1 {
-            return Err("GpuMeshInput: cell_htab_offsets length must be physical_cell_count + 1".into());
+            return Err(
+                "GpuMeshInput: cell_htab_offsets length must be physical_cell_count + 1".into(),
+            );
         }
         if self.cell_htab_elev.len() != self.cell_htab_volume.len() {
             return Err("GpuMeshInput: cell_htab_elev/volume length mismatch".into());
@@ -590,7 +592,12 @@ mod tests {
             assert_eq!(perm.gpu_to_orig_face[gpu], orig);
         }
         // Verify ordering actually differs from trivial identity.
-        assert!(perm.gpu_to_orig_cell.iter().enumerate().any(|(i, &o)| i != o));
+        assert!(
+            perm.gpu_to_orig_cell
+                .iter()
+                .enumerate()
+                .any(|(i, &o)| i != o)
+        );
     }
 
     #[test]

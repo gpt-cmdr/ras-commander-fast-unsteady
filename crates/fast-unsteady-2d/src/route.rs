@@ -366,7 +366,9 @@ pub fn build_with_mode(bundle: &Bundle, mode: RustMode) -> Result<Result<Route, 
         if !two_d_only {
             return rejected(
                 Engine::CoupledDiffusionWave,
-                format!("{label} supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"),
+                format!(
+                    "{label} supports single-area standalone 2D plans only (coupled 1D+2D is unsupported)"
+                ),
             );
         }
         let engine = if swe {
@@ -378,7 +380,9 @@ pub fn build_with_mode(bundle: &Bundle, mode: RustMode) -> Result<Result<Route, 
         if areas != 1 {
             return rejected(
                 engine,
-                format!("{label} supports single-area standalone 2D plans only (found {areas} 2D flow areas)"),
+                format!(
+                    "{label} supports single-area standalone 2D plans only (found {areas} 2D flow areas)"
+                ),
             );
         }
         if structures > 0 {
@@ -425,7 +429,9 @@ pub fn build_with_mode(bundle: &Bundle, mode: RustMode) -> Result<Result<Route, 
             accounts_infiltration: has_infil,
             detail: match (has_precip, has_infil) {
                 (true, true) => {
-                    format!("one 2D flow area ({label} with gridded precipitation and infiltration)")
+                    format!(
+                        "one 2D flow area ({label} with gridded precipitation and infiltration)"
+                    )
                 }
                 (true, false) => format!("one 2D flow area ({label} with gridded precipitation)"),
                 _ => format!("one 2D flow area ({label})"),
