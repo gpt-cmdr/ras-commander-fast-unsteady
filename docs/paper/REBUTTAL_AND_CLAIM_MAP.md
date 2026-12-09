@@ -97,7 +97,7 @@
 5. **Benchmark Driver Publication & `test_c_abi.cpp:403` Fix (PR `#29` `02f211aa`):** Closes `B5` upon merge.
 
 ### B. Remaining Camera-Ready & Optional Future Items
-1. **Merge Open PRs `#19`–`#29`** onto `feat/p06-gpu-dw-amg` (and fix `vram_dw.rs:499` in a follow-up PR for real-plan full-VRAM DW qualification).
+1. **Merge Open PRs `#19`–`#30`** onto `feat/p06-gpu-dw-amg` (and fix `vram_dw.rs:499` in a follow-up PR for real-plan full-VRAM DW qualification).
 2. **Migrate `domains/hecras` Lean 4 Corpus to Public `gpt-cmdr/floodlean` + Zenodo DOI:** Publish the 207 frozen Lean 4 theorems (`4b08f665` / tree `5c15571d`) and archive the 50 SHA-256-hashed logs under a permanent Zenodo DOI.
 3. **Optional Future Work:** Direct hardware Nsight Compute (`ncu`) profiling of `dw_vram_engine.cu`/`agmg_plugin.cu`, 10k–10M unstructured sliver-mesh multi-GPU scaling with Jacobi-PCG control, and third-party GPU AMG comparisons (`AmgX`, `BoomerAMG`, `AMGCL`, `Ginkgo`, `GPU AGMG`).
 
