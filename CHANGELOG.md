@@ -17,6 +17,13 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   `fast_unsteady_2d::route::solve` applies the same rule to callers that skip the capability
   report. No previously qualified plan is refused.
 
+### GPU linear solver (experimental)
+
+- Opt-in `FAST_UNSTEADY_GPU_AMG_BF16=1`: the outer smoothers of the CUDA AGMG preconditioner
+  store non-negative BF16 edge weights and row masses and rebuild the diagonal on the fly. Off by
+  default; the default and FP64 smoother paths are unchanged, and residuals and Krylov vectors
+  stay FP64.
+
 ## 0.1.1-exp (2026-12-04)
 
 Performance release. Not for regulatory use (see the README). Every change below keeps the results

@@ -192,6 +192,21 @@ static UpperSystem gen_std_dw_upper(int32_t nx, int32_t ny, uint64_t seed = 123)
     return s;
 }
 
+// Precision mode used by `default_cfg`; the T6 section switches it.
+static int32_t g_precision = FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
+
+static void set_bf16_env(const char* value) {
+#ifdef _WIN32
+    _putenv_s("FAST_UNSTEADY_GPU_AMG_BF16", value ? value : "");
+#else
+    if (value) {
+        setenv("FAST_UNSTEADY_GPU_AMG_BF16", value, 1);
+    } else {
+        unsetenv("FAST_UNSTEADY_GPU_AMG_BF16");
+    }
+#endif
+}
+
 static FuGpuAgmgConfig default_cfg(double tol, int32_t max_iters) {
     FuGpuAgmgConfig cfg{};
     cfg.abi_version = FU_GPU_AGMG_ABI_VERSION;
@@ -200,7 +215,7 @@ static FuGpuAgmgConfig default_cfg(double tol, int32_t max_iters) {
     cfg.tol = tol;
     cfg.max_iters = max_iters;
     cfg.cycle_mode = FU_GPU_AGMG_CYCLE_ADAPTIVE;
-    cfg.precision_mode = FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
+    cfg.precision_mode = g_precision;
     cfg.adaptive_switch_iters = 16;
     cfg.use_cuda_graph = 1;
     cfg.coarsest_max = 64;
@@ -255,6 +270,78 @@ static std::vector<double> perturb_off_diags_upper(const UpperSystem& s, int ste
         out[s.row_ptr[i]] = new_diag[i];
     }
     return out;
+}
+
+// Solve once on a fresh handle and report the VRAM the plugin allocated, which differs
+// between the row-normalized FP32 and the T6 BF16 smoother storage.
+static uint64_t solve_vram_bytes(const UpperSystem& sys, int32_t precision_mode, int32_t* rc_out) {
+    FuGpuAgmgConfig cfg = default_cfg(1e-9, 120);
+    cfg.precision_mode = precision_mode;
+    FuGpuAgmgHandle* h = nullptr;
+    int32_t rc = fu_gpu_agmg_create(&cfg, &h);
+    if (rc == FU_GPU_AGMG_OK) rc = fu_gpu_agmg_analyze(h, sys.n, sys.row_ptr.data(), sys.col_idx.data());
+    std::vector<double> sol(sys.n, 0.0);
+    FuGpuAgmgSolveInfo info{};
+    if (rc == FU_GPU_AGMG_OK) rc = fu_gpu_agmg_factor_solve(h, sys.val.data(), sys.rhs.data(), sol.data(), &info);
+    fu_gpu_agmg_destroy(h);
+    *rc_out = rc;
+    return info.vram_used_bytes;
+}
+
+// FAST_UNSTEADY_GPU_AMG_BF16 must be off unless it is exactly "1", and must leave FP64 alone.
+static int run_bf16_opt_in_test(const UpperSystem& sys) {
+    const char* prior = std::getenv("FAST_UNSTEADY_GPU_AMG_BF16");
+    const std::string saved = prior ? prior : "";
+    int32_t rc[6];
+    set_bf16_env(nullptr);
+    uint64_t f32 = solve_vram_bytes(sys, FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL, &rc[0]);
+    uint64_t t6 = solve_vram_bytes(sys, FU_GPU_AGMG_PREC_MP_T6_BF16, &rc[1]);
+    uint64_t f64 = solve_vram_bytes(sys, FU_GPU_AGMG_PREC_FP64, &rc[2]);
+    set_bf16_env("0");
+    uint64_t env0 = solve_vram_bytes(sys, FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL, &rc[3]);
+    set_bf16_env("1");
+    uint64_t env1 = solve_vram_bytes(sys, FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL, &rc[4]);
+    uint64_t env1_f64 = solve_vram_bytes(sys, FU_GPU_AGMG_PREC_FP64, &rc[5]);
+    set_bf16_env(prior ? saved.c_str() : nullptr);
+    bool all_ok = true;
+    for (int32_t r : rc) all_ok = all_ok && (r == FU_GPU_AGMG_OK);
+    if (!all_ok || t6 >= f32 || env0 != f32 || env1 != t6 || env1_f64 != f64) {
+        std::fprintf(stderr, "  [FAIL] BF16 opt-in: ok=%d VRAM f32=%llu t6=%llu f64=%llu env0=%llu env1=%llu env1_f64=%llu\n",
+                     all_ok ? 1 : 0, static_cast<unsigned long long>(f32), static_cast<unsigned long long>(t6),
+                     static_cast<unsigned long long>(f64), static_cast<unsigned long long>(env0),
+                     static_cast<unsigned long long>(env1), static_cast<unsigned long long>(env1_f64));
+        return 1;
+    }
+    std::printf("  [PASS] BF16 opt-in: VRAM FP32 %.2f MiB, BF16 %.2f MiB; env unset/0 = FP32, 1 = BF16, FP64 unaffected\n",
+                static_cast<double>(f32) / 1048576.0, static_cast<double>(t6) / 1048576.0);
+    return 0;
+}
+
+// Decoupled two-cell systems with conductance 2^30 and unit mass. Row-normalized FP32 rounds
+// the off-diagonal W/(W+1) to 1, a singular stored block; T6 stores W and the mass.
+static UpperSystem gen_stiff_pairs(int32_t pairs) {
+    UpperSystem s;
+    s.n = 2 * pairs;
+    const double w = 1073741824.0;
+    s.row_ptr.push_back(0);
+    for (int32_t p = 0; p < pairs; ++p) {
+        int32_t a = 2 * p;
+        s.col_idx.push_back(a);
+        s.val.push_back(w + 1.0);
+        s.col_idx.push_back(a + 1);
+        s.val.push_back(-w);
+        s.row_ptr.push_back(static_cast<int32_t>(s.col_idx.size()));
+        s.col_idx.push_back(a + 1);
+        s.val.push_back(w + 1.0);
+        s.row_ptr.push_back(static_cast<int32_t>(s.col_idx.size()));
+    }
+    s.x_true.resize(s.n);
+    for (int32_t i = 0; i < s.n; ++i) s.x_true[i] = 0.01 * static_cast<double>(i % 37) - 0.1;
+    s.val_diag_next = s.val;
+    for (int32_t i = 0; i < s.n; ++i) s.val_diag_next[s.row_ptr[i]] += 0.5;
+    s.rhs = upper_spmv(s, s.val, s.x_true);
+    s.rhs_next = upper_spmv(s, s.val_diag_next, s.x_true);
+    return s;
 }
 
 static int run_galerkin_10step_test(const char* label, const UpperSystem& sys, double tol,
@@ -430,6 +517,16 @@ int main(int argc, char** argv) {
     std::printf("\n--- Step A2: 10-Step Perturbed Off-Diagonal GPU Galerkin Refresh (std_dw_500k) ---\n");
     failures += run_galerkin_10step_test("std_dw_500k (tol=1e-6)", dw500k, 1e-6, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
     failures += run_galerkin_10step_test("std_dw_500k (tol=1e-9)", dw500k, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
+
+    // T6 BF16 smoother: opt-in gating, then the standard gates with the mode selected explicitly
+    std::printf("\n--- T6 BF16 Edge-Weight Smoother (opt-in) ---\n");
+    failures += run_bf16_opt_in_test(dw100k);
+    g_precision = FU_GPU_AGMG_PREC_MP_T6_BF16;
+    failures += run_system_test("T6 std_dw_100k (adapt 1e-9)", dw100k, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
+    failures += run_system_test("T6 std_dw_100k (K 1e-9)", dw100k, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_KTOP2_FCG1);
+    failures += run_galerkin_10step_test("T6 std_dw_100k (1e-9)", dw100k, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
+    failures += run_system_test("T6 stiff pairs W=2^30", gen_stiff_pairs(1000), 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
+    g_precision = FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
 
     // Test 2: MemoryBudget enforcement on 500k matrix with tiny 16 MiB cap
     std::printf("\n--- MemoryBudget Enforcement ---\n");

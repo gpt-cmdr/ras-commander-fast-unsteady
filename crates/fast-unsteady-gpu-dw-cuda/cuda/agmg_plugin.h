@@ -49,6 +49,10 @@ extern "C" {
 /* Precision modes */
 #define FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL 0 /* Row-normalized FP32 smoothers, FP64 residuals/Krylov */
 #define FU_GPU_AGMG_PREC_FP64            1 /* Pure FP64 everywhere */
+/* Opt-in: BF16 edge weights and row masses in the outer smoothers, FP32 smoother vectors,
+ * FP64 residuals/Krylov. Also selected when a handle is created with
+ * FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL and the environment has FAST_UNSTEADY_GPU_AMG_BF16=1. */
+#define FU_GPU_AGMG_PREC_MP_T6_BF16      2
 
 typedef struct FuGpuAgmgHandle FuGpuAgmgHandle;
 
