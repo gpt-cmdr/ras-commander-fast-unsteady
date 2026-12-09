@@ -471,9 +471,7 @@ fn main() {
         args
     };
 
-    println!(
-        "=== Stage 2 Workstream 2B (P05-A): CPU Spatial IMEX vs. Stage 1 DiffusionWave ==="
-    );
+    println!("=== Stage 2 Workstream 2B (P05-A): CPU Spatial IMEX vs. Stage 1 DiffusionWave ===");
     println!(
         "Mesh: 100 ft floodplain + 2% breakline sliver corridor (2.5 ft), 30-knot HTABs, dt = {DT_SECONDS:.1} s, S0 = {SLOPE_X}, n = {MANNING_N}"
     );

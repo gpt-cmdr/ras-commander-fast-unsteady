@@ -291,8 +291,32 @@ fn main() {
     );
     println!("{}", "-".repeat(120));
 
-    run_case("100k (400x250) 2-pass Bates (100% wet)", 400, 250, false, false);
-    run_case("100k (400x250) Positivity-Limited (65% wet)", 400, 250, true, true);
-    run_case("500k (800x625) 2-pass Bates (100% wet)", 800, 625, false, false);
-    run_case("500k (800x625) Positivity-Limited (65% wet)", 800, 625, true, true);
+    run_case(
+        "100k (400x250) 2-pass Bates (100% wet)",
+        400,
+        250,
+        false,
+        false,
+    );
+    run_case(
+        "100k (400x250) Positivity-Limited (65% wet)",
+        400,
+        250,
+        true,
+        true,
+    );
+    run_case(
+        "500k (800x625) 2-pass Bates (100% wet)",
+        800,
+        625,
+        false,
+        false,
+    );
+    run_case(
+        "500k (800x625) Positivity-Limited (65% wet)",
+        800,
+        625,
+        true,
+        true,
+    );
 }

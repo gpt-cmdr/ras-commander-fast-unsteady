@@ -273,8 +273,8 @@ mod inner {
 
         fn finish(&self, end_volume_ft3: f64) -> VolumeAccounting {
             let init_ft3 = self.initial_quanta as f64 * VOLUME_QUANTUM_INV;
-            let error =
-                (end_volume_ft3 - init_ft3) - ((self.flux_in_ft3 + self.source_ft3) - self.flux_out_ft3);
+            let error = (end_volume_ft3 - init_ft3)
+                - ((self.flux_in_ft3 + self.source_ft3) - self.flux_out_ft3);
             let denominator = init_ft3 + self.flux_in_ft3 + self.source_ft3;
             VolumeAccounting {
                 error: (error / FT3_PER_ACRE_FOOT) as f32,
@@ -353,8 +353,9 @@ mod inner {
             let gpu_input = flow_area_soa_to_gpu_input(&soa)?;
             let cell_min_dx = compute_cell_min_dx(&soa.mesh, &gpu_input.face_dx);
 
-            let mut solver = WgpuExplicitSolver::new(&gpu_input, &init_stage, config.solver.clone())
-                .map_err(|e| format!("fast-gpu initialization failed: {e}"))?;
+            let mut solver =
+                WgpuExplicitSolver::new(&gpu_input, &init_stage, config.solver.clone())
+                    .map_err(|e| format!("fast-gpu initialization failed: {e}"))?;
             solver.initialize_manning_equilibrium_velocity();
 
             let mut bc_driver = ImexBoundaryDriver::new(area, bc);
@@ -531,8 +532,7 @@ mod inner {
 
                     let mut max_dz = (0.0_f64, -1i32);
                     let mut wet_cells = 0usize;
-                    for (c, (&z_new, &z_old)) in
-                        solver.stage().iter().zip(&prev_stage).enumerate()
+                    for (c, (&z_new, &z_old)) in solver.stage().iter().zip(&prev_stage).enumerate()
                     {
                         if z_new > f64::from(mesh.cells[c].minimum_elevation) {
                             wet_cells += 1;
@@ -1038,7 +1038,8 @@ mod tests {
             return;
         }
         let slope = 0.001_f64;
-        let (area, up_faces, dn_faces) = build_test_area("RainBasin", 12, 6, 100.0, slope, 0.035, 20);
+        let (area, up_faces, dn_faces) =
+            build_test_area("RainBasin", 12, 6, 100.0, slope, 0.035, 20);
         let n_phys = area.mesh.physical_cell_count;
         let n_cells = area.mesh.cells.len();
         let n_faces = area.mesh.faces.len();
@@ -1073,7 +1074,8 @@ mod tests {
         };
 
         // Gridded rain + SCS Curve Number infiltration (CN=85, 5% impervious).
-        let rain = GriddedRain::uniform_for_test(vec![0.0, 180.0, 360.0], vec![0.0, 0.6, 0.4], n_phys);
+        let rain =
+            GriddedRain::uniform_for_test(vec![0.0, 180.0, 360.0], vec![0.0, 0.6, 0.4], n_phys);
         let infil = CurveNumberLoss::uniform_for_test(n_phys, 85.0, 0.2, 0.05, 10.0, 24.0);
 
         let start = parse_datetime("01JAN2020 00:00:00").unwrap();
@@ -1116,6 +1118,9 @@ mod tests {
         assert!(a.volume_accounting.error.abs() < 1e-4);
         // Verify infiltration occurred over the 3-minute storm.
         let last_infil = a.cumulative_infiltration_inches[3 * n_cells];
-        assert!(last_infil > 0.0, "expected positive CN infiltration, got {last_infil}");
+        assert!(
+            last_infil > 0.0,
+            "expected positive CN infiltration, got {last_infil}"
+        );
     }
 }
