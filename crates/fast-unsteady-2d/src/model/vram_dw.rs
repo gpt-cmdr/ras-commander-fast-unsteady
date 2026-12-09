@@ -253,6 +253,11 @@ impl Model {
             Err(_) if !vram_dw_env_forced() => return Ok(None),
             Err(e) => return Err(e),
         };
+        if crate::dw::strict_volume_env_enabled() {
+            eprintln!(
+                "warning: FAST_UNSTEADY_STRICT_VOLUME=1 applies to CPU full-grid and partial-grid DW solvers only (GPU VRAM-resident DW path follow-up); continuing with 7.0.2 parity on GPU"
+            );
+        }
 
         let times = axis(self.start, self.end, self.output_seconds)?;
         let hydrograph_due = |time: i64| time % hydrograph_seconds == 0;

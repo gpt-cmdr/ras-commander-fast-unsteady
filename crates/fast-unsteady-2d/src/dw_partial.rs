@@ -27,6 +27,8 @@ pub(crate) struct PartialStep<'a> {
     pub base_target: &'a [f64],
     pub face_terms: &'a [FaceTerm],
     pub controls: StepControls,
+    /// Opt-in strict volume conservation (`FAST_UNSTEADY_STRICT_VOLUME=1`, outside 7.0.2 parity).
+    pub strict_volume: bool,
 }
 
 pub(crate) struct PartialCorrection {
@@ -192,6 +194,11 @@ impl PartialGrid {
             values: Vec::new(),
         };
         let mut local_diagonal = Vec::with_capacity(len);
+        let mut local_interior_weights = if step.strict_volume {
+            Vec::with_capacity(len)
+        } else {
+            Vec::new()
+        };
         let mut target = Vec::with_capacity(len);
         let mut rhs = Vec::with_capacity(len);
         for (pos, &cell) in self.cells.iter().enumerate() {
@@ -222,6 +229,9 @@ impl PartialGrid {
                     balance -= (discharge * step.controls.seconds) * f64::from(entry.orientation);
                 }
             }
+            if step.strict_volume {
+                local_interior_weights.push(weights);
+            }
             while stage_cursor < active_stage_faces.len() && active_stage_faces[stage_cursor].0 == pos
             {
                 let boundary = active_stage_faces[stage_cursor].1;
@@ -237,7 +247,12 @@ impl PartialGrid {
             matrix.pattern.col_idx.push(pos);
             let diagonal = weights + area;
             matrix.values.push(if diagonal == 0.0 {
-                f64::from(mesh.cells[cell].surface_area)
+                let cell_area = f64::from(mesh.cells[cell].surface_area);
+                if step.strict_volume && cell_area == 0.0 {
+                    1.0
+                } else {
+                    cell_area
+                }
             } else {
                 diagonal
             });
@@ -256,6 +271,16 @@ impl PartialGrid {
             }
             matrix.pattern.row_ptr.push(matrix.values.len());
         }
+        if step.strict_volume {
+            self.guard_disconnected_dry_components(
+                mesh,
+                step.face_slots,
+                full,
+                &positions,
+                &local_interior_weights,
+                &mut matrix,
+            );
+        }
 
         let mut pressure = vec![0.0; len];
         local_pressure_product(
@@ -271,7 +296,7 @@ impl PartialGrid {
         let mut first_residual = (0.0, -1);
         for ((balance, &p), &cell) in rhs.iter_mut().zip(&pressure).zip(&self.cells) {
             *balance -= p;
-            if stage[cell] > f64::from(mesh.cells[cell].minimum_elevation) {
+            if step.strict_volume || stage[cell] > f64::from(mesh.cells[cell].minimum_elevation) {
                 let area = storage_at(cell, stage[cell])
                     .1
                     .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[cell].surface_area));
@@ -338,6 +363,12 @@ impl PartialGrid {
                     {
                         settled = false;
                     }
+                } else if step.strict_volume {
+                    let area = area.max(RESIDUAL_AREA_FRACTION * f64::from(geometry.surface_area));
+                    update_maximum(&mut maximum_depth, residual / area, cell);
+                    if residual / area >= step.controls.volume_tolerance {
+                        settled = false;
+                    }
                 }
             }
             if settled {
@@ -377,6 +408,85 @@ impl PartialGrid {
             },
             correction: maximum_correction,
         }))
+    }
+
+    /// Safeguard any completely dry disconnected component in the local partial-grid matrix
+    /// (zero storage slope and no stage-BC anchor on any cell in the component) so the local
+    /// SPD factorization stays nonsingular under `FAST_UNSTEADY_STRICT_VOLUME=1`.
+    fn guard_disconnected_dry_components(
+        &self,
+        mesh: &Mesh,
+        face_slots: &[Option<usize>],
+        full: &CsrMatrix,
+        positions: &[usize],
+        local_interior_weights: &[f64],
+        matrix: &mut CsrMatrix,
+    ) {
+        let len = self.cells.len();
+        let row_ptr = &matrix.pattern.row_ptr;
+        let Some(start_pos) = (0..len).find(|&p| {
+            local_interior_weights[p] > 0.0
+                && matrix.values[row_ptr[p]] <= local_interior_weights[p]
+        }) else {
+            return;
+        };
+        let mut state = vec![0u8; len];
+        let mut queue = VecDeque::new();
+        let mut component = Vec::new();
+        for seed in start_pos..len {
+            if state[seed] != 0
+                || local_interior_weights[seed] <= 0.0
+                || matrix.values[row_ptr[seed]] > local_interior_weights[seed]
+            {
+                continue;
+            }
+            queue.clear();
+            component.clear();
+            state[seed] = 1;
+            queue.push_back(seed);
+            component.push(seed);
+            let mut anchored = false;
+            'bfs: while let Some(pos) = queue.pop_front() {
+                let cell = self.cells[pos];
+                for entry in mesh.cell_faces(cell) {
+                    let Some(slot) = face_slots[entry.face] else {
+                        continue;
+                    };
+                    if full.values[slot] == 0.0 {
+                        continue;
+                    }
+                    let [a, b] = mesh.faces[entry.face].cells;
+                    if !self.keeps(a, b) {
+                        continue;
+                    }
+                    let other_cell = if a == cell { b } else { a };
+                    let other = positions[other_cell];
+                    if other == usize::MAX {
+                        continue;
+                    }
+                    if state[other] == 2
+                        || matrix.values[row_ptr[other]] > local_interior_weights[other]
+                    {
+                        anchored = true;
+                        break 'bfs;
+                    }
+                    if state[other] == 0 {
+                        state[other] = 1;
+                        queue.push_back(other);
+                        component.push(other);
+                    }
+                }
+            }
+            if !anchored {
+                for &p in &component {
+                    let area = f64::from(mesh.cells[self.cells[p]].surface_area);
+                    matrix.values[row_ptr[p]] += if area > 0.0 { area } else { 1.0 };
+                }
+            }
+            for &p in &component {
+                state[p] = 2;
+            }
+        }
     }
 }
 

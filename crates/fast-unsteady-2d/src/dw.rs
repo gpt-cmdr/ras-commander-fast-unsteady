@@ -6,16 +6,41 @@
 use crate::dw_active::{ActiveCache, ActiveDomain};
 use crate::dw_partial::{CurrentGrid, PartialGrid, PartialStep};
 use crate::geometry::FlowArea;
-use crate::htab::cell_storage_hinted;
+use crate::htab::{cell_storage_hinted, cell_storage_hinted_zero_subinvert};
+use crate::mesh::Mesh;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use fast_unsteady_results::twod::AreaIteration;
 use rayon::ThreadPool;
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::sync::Arc;
+
+#[cfg(test)]
+mod strict_volume_tests;
 
 pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
 const DW_PAR_THRESHOLD: usize = 4096;
 const DW_PAR_GRAIN: usize = 2048;
+
+/// Parse the `FAST_UNSTEADY_STRICT_VOLUME` environment variable value.
+/// Strictly enabled only when set to `"1"` (default OFF = bit-identical HEC-RAS 7.0.2 parity).
+#[inline]
+pub(crate) fn parse_strict_volume_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Returns `true` when `FAST_UNSTEADY_STRICT_VOLUME=1` is set in the environment.
+///
+/// Opt-in strict volume-conservation mode (`T3 + T7`), explicitly outside HEC-RAS 7.0.2 parity:
+/// - Dry cells (`stage <= minimum_elevation`) are included in the volume-residual convergence
+///   check so a draining cell with a nonzero balance cannot trigger early exit.
+/// - Sub-invert cell-storage Newton tangents use `slope = 0.0` (exact left derivative) with a
+///   positive diagonal safeguard only for isolated completely-dry disconnected components.
+/// - Applies to the CPU full-grid and partial-grid DW solvers; the GPU VRAM-resident path is
+///   tracked as a separate follow-up.
+pub fn strict_volume_env_enabled() -> bool {
+    parse_strict_volume_env(std::env::var("FAST_UNSTEADY_STRICT_VOLUME").ok().as_deref())
+}
 
 /// Face term in the outward direction of native connectivity column zero.
 #[derive(Debug, Clone, Copy, Default)]
@@ -84,25 +109,33 @@ fn memo_storage_entry(
     area: &FlowArea,
     cell: usize,
     stage: f64,
+    strict_volume: bool,
 ) -> (f64, f64) {
     let bits = stage.to_bits();
     if entry.0 == bits {
         return (entry.1, entry.2);
     }
     let mut hint = entry.3;
-    let (volume, surface) = cell_storage_hinted(
-        area.tables.cell_volume.curve(cell),
-        f64::from(area.mesh.cells[cell].surface_area),
-        stage,
-        &mut hint,
-    );
+    let curve = area.tables.cell_volume.curve(cell);
+    let surface_area = f64::from(area.mesh.cells[cell].surface_area);
+    let (volume, surface) = if strict_volume {
+        cell_storage_hinted_zero_subinvert(curve, surface_area, stage, &mut hint)
+    } else {
+        cell_storage_hinted(curve, surface_area, stage, &mut hint)
+    };
     *entry = (bits, volume, surface, hint);
     (volume, surface)
 }
 
 #[inline]
-fn memo_storage(memo: &mut [StorageMemo], area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
-    memo_storage_entry(&mut memo[cell], area, cell, stage)
+fn memo_storage(
+    memo: &mut [StorageMemo],
+    area: &FlowArea,
+    cell: usize,
+    stage: f64,
+    strict_volume: bool,
+) -> (f64, f64) {
+    memo_storage_entry(&mut memo[cell], area, cell, stage, strict_volume)
 }
 
 /// Precomputed strictly-lower symmetric off-diagonal CSR index built lazily when multi-threaded
@@ -195,6 +228,16 @@ fn merge_max_cell(a: (f64, i32), b: (f64, i32)) -> (f64, i32) {
     }
 }
 
+/// Reusable BFS scratch for safeguarding completely dry disconnected components under
+/// `FAST_UNSTEADY_STRICT_VOLUME=1`. Remains empty (zero allocation) in default 7.0.2 parity mode.
+#[derive(Default)]
+struct DryComponentGuard {
+    state: Vec<u8>,
+    touched: Vec<usize>,
+    queue: VecDeque<usize>,
+    component: Vec<usize>,
+}
+
 /// Persistent per-step scratch buffers reused across all steps of [`DiffusionWave`],
 /// eliminating ~120 MB/step heap allocation churn at $N = 1\text{M}$ cells.
 struct DwWorkspace {
@@ -213,6 +256,7 @@ struct DwWorkspace {
     outer_stage: Vec<f64>,
     prior_storage_memo: Vec<StorageMemo>,
     storage_memo: Vec<StorageMemo>,
+    dry_guard: DryComponentGuard,
 }
 
 impl DwWorkspace {
@@ -233,6 +277,7 @@ impl DwWorkspace {
             outer_stage: vec![0.0; cells],
             prior_storage_memo: vec![EMPTY_STORAGE_MEMO; cells],
             storage_memo: vec![EMPTY_STORAGE_MEMO; cells],
+            dry_guard: DryComponentGuard::default(),
         }
     }
 }
@@ -249,6 +294,7 @@ pub struct DiffusionWave<'a> {
     work: DwWorkspace,
     workers: Option<Arc<ThreadPool>>,
     lower_off_diag: Option<LowerOffDiagIndex>,
+    strict_volume: bool,
 }
 
 impl<'a> DiffusionWave<'a> {
@@ -302,7 +348,22 @@ impl<'a> DiffusionWave<'a> {
             work: DwWorkspace::new(n, mesh.faces.len()),
             workers: None,
             lower_off_diag: None,
+            strict_volume: strict_volume_env_enabled(),
         })
+    }
+
+    /// Enable or disable opt-in strict volume conservation (`T3 + T7`), explicitly outside
+    /// HEC-RAS 7.0.2 parity. Defaults to `FAST_UNSTEADY_STRICT_VOLUME=1` (OFF when unset).
+    pub fn set_strict_volume(&mut self, enabled: bool) {
+        if self.strict_volume != enabled {
+            self.strict_volume = enabled;
+            self.work.storage_memo.fill(EMPTY_STORAGE_MEMO);
+        }
+    }
+
+    /// Whether opt-in strict volume conservation (`T3 + T7`) is active on this solver.
+    pub fn strict_volume(&self) -> bool {
+        self.strict_volume
     }
 
     /// Attach or clear a Rayon worker pool for multi-threaded 2D DW assembly, symmetric pressure
@@ -445,7 +506,7 @@ impl<'a> DiffusionWave<'a> {
                         {
                             let i = base + off;
                             let val =
-                                memo_storage_entry(memo_entry, area, i, previous_stage[i]).0
+                                memo_storage_entry(memo_entry, area, i, previous_stage[i], false).0
                                     + dt * source_rates[i];
                             *t_slot = val;
                             *bt_slot = val;
@@ -607,8 +668,14 @@ impl<'a> DiffusionWave<'a> {
             }
         } else {
             for (i, slot) in work.target.iter_mut().enumerate() {
-                *slot = memo_storage(&mut work.prior_storage_memo, area, i, previous_stage[i]).0
-                    + dt * source_rates[i];
+                *slot = memo_storage(
+                    &mut work.prior_storage_memo,
+                    area,
+                    i,
+                    previous_stage[i],
+                    false,
+                )
+                .0 + dt * source_rates[i];
             }
             work.base_target.copy_from_slice(&work.target);
             work.face_weights.fill(0.0);
@@ -684,6 +751,7 @@ impl<'a> DiffusionWave<'a> {
         );
         drop(p_select);
         let lower_off_diag = self.lower_off_diag.as_ref();
+        let strict_volume = self.strict_volume;
         let mut accepted_before_correction = None;
         loop {
             let p_rows = crate::prof::phase("dw.rows");
@@ -723,13 +791,22 @@ impl<'a> DiffusionWave<'a> {
                         .zip(ra_chunks.into_par_iter())
                         .for_each(|((((row_start, row_end, base_slot, val_ch), m_ch), rhs_ch), ra_ch)| {
                             for (local, i) in (row_start..row_end).enumerate() {
-                                let (volume, surface) =
-                                    memo_storage_entry(&mut m_ch[local], area, i, stage_ref[i]);
+                                let (volume, surface) = memo_storage_entry(
+                                    &mut m_ch[local],
+                                    area,
+                                    i,
+                                    stage_ref[i],
+                                    strict_volume,
+                                );
                                 rhs_ch[local] = tgt_ref[i] - volume;
                                 let mut d = surface + pdiag_ref[i];
                                 let cell_area = f64::from(mesh.cells[i].surface_area);
                                 if d == 0.0 {
-                                    d = cell_area;
+                                    d = if strict_volume && cell_area == 0.0 {
+                                        1.0
+                                    } else {
+                                        cell_area
+                                    };
                                 }
                                 val_ch[row_ptr[i] - base_slot] = d;
                                 ra_ch[local] = surface.max(RESIDUAL_AREA_FRACTION * cell_area);
@@ -739,16 +816,30 @@ impl<'a> DiffusionWave<'a> {
             } else {
                 let diagonal = &self.matrix.pattern.row_ptr[..n];
                 for (i, &z) in work.stage.iter().enumerate() {
-                    let (volume, surface) = memo_storage(&mut work.storage_memo, area, i, z);
+                    let (volume, surface) =
+                        memo_storage(&mut work.storage_memo, area, i, z, strict_volume);
                     work.rhs[i] = work.target_with_stage[i] - volume;
                     self.matrix.values[diagonal[i]] = surface + work.pressure_diag[i];
-                    work.residual_area[i] =
-                        surface.max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
+                    let cell_area = f64::from(mesh.cells[i].surface_area);
+                    work.residual_area[i] = surface.max(RESIDUAL_AREA_FRACTION * cell_area);
                     // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
                     if self.matrix.values[diagonal[i]] == 0.0 {
-                        self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
+                        self.matrix.values[diagonal[i]] = if strict_volume && cell_area == 0.0 {
+                            1.0
+                        } else {
+                            cell_area
+                        };
                     }
                 }
+            }
+            if strict_volume {
+                guard_disconnected_dry_components(
+                    mesh,
+                    &mut self.matrix,
+                    &work.face_weights,
+                    &work.conductance_sum,
+                    &mut work.dry_guard,
+                );
             }
             drop(p_rows);
             let p_product = crate::prof::phase("dw.pressure_product");
@@ -799,6 +890,8 @@ impl<'a> DiffusionWave<'a> {
                                 if current > f64::from(mesh.cells[i].minimum_elevation) {
                                     update_maximum(&mut rd, abs_r / ra_ref[i], i);
                                     update_maximum(&mut co, (current - outer_ref[i]).abs(), i);
+                                } else if strict_volume {
+                                    update_maximum(&mut rd, abs_r / ra_ref[i], i);
                                 }
                             }
                             (mv, rd, co)
@@ -826,6 +919,8 @@ impl<'a> DiffusionWave<'a> {
                     if current > f64::from(mesh.cells[i].minimum_elevation) {
                         update_maximum(&mut rd, work.rhs[i].abs() / work.residual_area[i], i);
                         update_maximum(&mut correction, (current - outer).abs(), i);
+                    } else if strict_volume {
+                        update_maximum(&mut rd, work.rhs[i].abs() / work.residual_area[i], i);
                     }
                 }
                 residual_depth = rd;
@@ -838,7 +933,7 @@ impl<'a> DiffusionWave<'a> {
             let reported_residual = accepted_before.unwrap_or(residual_depth);
             // The first native correction is unconditional for a nonzero balance.
             // It can wet a dry cell even when the wet-cell residual is zero.
-            if accepted_before.is_some()
+            if (!strict_volume && accepted_before.is_some())
                 || ((inner_iterations > 0 || maximum_volume_residual == 0.0)
                     && residual_depth.0 < controls.volume_tolerance)
             {
@@ -892,9 +987,10 @@ impl<'a> DiffusionWave<'a> {
                             base_target: &work.base_target,
                             face_terms,
                             controls,
+                            strict_volume,
                         },
                         &work.stage,
-                        |i, z| memo_storage(&mut work.storage_memo, area, i, z),
+                        |i, z| memo_storage(&mut work.storage_memo, area, i, z, strict_volume),
                         self.solver.name(),
                     )?
                 {
@@ -926,7 +1022,10 @@ impl<'a> DiffusionWave<'a> {
             }
             // The unconditional first solve can start with a residual already in
             // tolerance. Native retains that accepted check in its diagnostics.
-            if inner_iterations == 0 && residual_depth.0 < controls.volume_tolerance {
+            if !strict_volume
+                && inner_iterations == 0
+                && residual_depth.0 < controls.volume_tolerance
+            {
                 accepted_before_correction = Some(residual_depth);
             }
             let p_solve = crate::prof::phase("dw.solve");
@@ -1072,6 +1171,83 @@ impl<'a> DiffusionWave<'a> {
             iterations,
             maximum_volume_residual,
         }
+    }
+}
+
+/// Ensure every connected component of positive-weight interior faces has at least one anchored
+/// cell (`surface > 0` or a positive stage-BC weight) so the SPD system stays nonsingular when
+/// `FAST_UNSTEADY_STRICT_VOLUME=1` uses zero sub-invert storage tangents (`slope = 0.0`).
+///
+/// Dry cells connected to any wet cell or stage boundary receive zero safeguard, preserving the
+/// exact `T7` monotone Newton tangent. Only completely dry disconnected components receive a
+/// positive diagonal safeguard (`surface_area`, or `1.0` if zero), yielding `dz = 0` when `rhs = 0`.
+fn guard_disconnected_dry_components(
+    mesh: &Mesh,
+    matrix: &mut CsrMatrix,
+    face_weights: &[f64],
+    conductance_sum: &[f64],
+    guard: &mut DryComponentGuard,
+) {
+    let n = mesh.physical_cell_count;
+    let row_ptr = &matrix.pattern.row_ptr;
+    let Some(start_cell) = (0..n)
+        .find(|&i| conductance_sum[i] > 0.0 && matrix.values[row_ptr[i]] <= conductance_sum[i])
+    else {
+        return;
+    };
+    if guard.state.len() < n {
+        guard.state.resize(n, 0);
+    }
+    // state: 0 = unvisited, 1 = in current BFS, 2 = resolved (anchored or already guarded).
+    for seed in start_cell..n {
+        if guard.state[seed] != 0
+            || conductance_sum[seed] <= 0.0
+            || matrix.values[row_ptr[seed]] > conductance_sum[seed]
+        {
+            continue;
+        }
+        guard.queue.clear();
+        guard.component.clear();
+        guard.state[seed] = 1;
+        guard.touched.push(seed);
+        guard.queue.push_back(seed);
+        guard.component.push(seed);
+        let mut anchored = false;
+        'bfs: while let Some(cell) = guard.queue.pop_front() {
+            for entry in mesh.cell_faces(cell) {
+                if face_weights[entry.face] <= 0.0 {
+                    continue;
+                }
+                let [a, b] = mesh.faces[entry.face].cells;
+                let other = if a == cell { b } else { a };
+                if other >= n {
+                    continue;
+                }
+                if guard.state[other] == 2 || matrix.values[row_ptr[other]] > conductance_sum[other]
+                {
+                    anchored = true;
+                    break 'bfs;
+                }
+                if guard.state[other] == 0 {
+                    guard.state[other] = 1;
+                    guard.touched.push(other);
+                    guard.queue.push_back(other);
+                    guard.component.push(other);
+                }
+            }
+        }
+        if !anchored {
+            for &c in &guard.component {
+                let area = f64::from(mesh.cells[c].surface_area);
+                matrix.values[row_ptr[c]] += if area > 0.0 { area } else { 1.0 };
+            }
+        }
+        for &c in &guard.component {
+            guard.state[c] = 2;
+        }
+    }
+    for c in guard.touched.drain(..) {
+        guard.state[c] = 0;
     }
 }
 
