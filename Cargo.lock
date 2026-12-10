@@ -1084,6 +1084,7 @@ version = "0.1.1-exp"
 dependencies = [
  "criterion",
  "ras-commander-fast-unsteady-bundle",
+ "ras-commander-fast-unsteady-h5",
  "ras-commander-fast-unsteady-linalg",
  "ras-commander-fast-unsteady-results",
  "serde",

@@ -101,17 +101,13 @@ fn fixed_values(lines: &[&str], at: &mut usize, n: usize) -> Result<Vec<f32>, Re
     Ok(v)
 }
 
-/// Refuses the plan when the switch line after `Flow and Seasonal Roughness Flag (plan)` enables
-/// flow or seasonal roughness factors, or cannot be read. The steady profile (and the unsteady
-/// solve after it) uses the unscaled Manning's n, so an enabled factor would silently be taken as
-/// `1.0`.
-pub fn refuse_roughness_factors(b_text: &str) -> Result<(), Refusal> {
-    use fast_unsteady_bundle::sidecar::{
-        ROUGHNESS_FACTORS_PHASE, ROUGHNESS_FLAGS_UNREADABLE_KEY, roughness_flags,
-    };
-    let flags = roughness_flags(b_text)
-        .map_err(|detail| Refusal::unsupported(ROUGHNESS_FLAGS_UNREADABLE_KEY, detail, "unknown"))?
-        .ok_or_else(|| Refusal::invalid("boundary sidecar: no roughness switch block"))?;
+fn refuse_parsed_roughness_flags(
+    flags: Result<fast_unsteady_bundle::sidecar::RoughnessFlags, String>,
+) -> Result<(), Refusal> {
+    use fast_unsteady_bundle::sidecar::{ROUGHNESS_FACTORS_PHASE, ROUGHNESS_FLAGS_UNREADABLE_KEY};
+    let flags = flags.map_err(|detail| {
+        Refusal::unsupported(ROUGHNESS_FLAGS_UNREADABLE_KEY, detail, "unknown")
+    })?;
     match flags.active().as_slice() {
         [] => Ok(()),
         [(key, _), ..] => Err(Refusal::unsupported(
@@ -122,18 +118,36 @@ pub fn refuse_roughness_factors(b_text: &str) -> Result<(), Refusal> {
     }
 }
 
+/// Refuses the plan when the `Flow and Seasonal Roughness Flag (plan)` block is absent,
+/// duplicated, unreadable, or enables flow or seasonal roughness factors. The steady profile (and
+/// the unsteady solve after it) uses the unscaled Manning's n, so an enabled factor would silently
+/// be taken as `1.0`.
+pub fn refuse_roughness_factors(b_text: &str) -> Result<(), Refusal> {
+    refuse_parsed_roughness_flags(fast_unsteady_bundle::sidecar::require_roughness_flags(
+        b_text,
+    ))
+}
+
+/// Byte-safe counterpart of [`refuse_roughness_factors`] reading directly from the boundary sidecar
+/// path.
+pub fn refuse_roughness_factors_from_path(b_path: &std::path::Path) -> Result<(), Refusal> {
+    refuse_parsed_roughness_flags(
+        fast_unsteady_bundle::sidecar::read_required_roughness_flags(b_path),
+    )
+}
+
 /// Reads the steady boundary cards of the `.b##` sidecar. A rating curve (type 4) is followed
 /// by its point count and the flow and stage rows.
 pub fn read_ic_boundaries(
     b_text: &str,
     reaches: usize,
 ) -> Result<(Vec<IcBoundary>, Vec<IcRating>), Refusal> {
+    refuse_roughness_factors(b_text)?;
     let lines: Vec<&str> = b_text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let at = lines
         .iter()
-        .position(|l| l.trim() == "Flow and Seasonal Roughness Flag (plan)")
+        .position(|l| l.trim() == fast_unsteady_bundle::sidecar::ROUGHNESS_FLAG_TITLE)
         .ok_or_else(|| Refusal::invalid("boundary sidecar: no steady boundary block"))?;
-    refuse_roughness_factors(b_text)?;
     let mut out = Vec::with_capacity(reaches);
     let mut ratings = Vec::new();
     let mut cur = at + 2;
@@ -750,10 +764,18 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_roughness_switches_are_refused() {
+    fn unreadable_duplicate_and_absent_roughness_switches_are_refused() {
+        use fast_unsteady_bundle::sidecar::{ROUGHNESS_FLAG_TITLE, ROUGHNESS_FLAGS_UNREADABLE_KEY};
         let block = BLOCK.replacen("       F       F", "       F", 1);
         let refusal = read_ic_boundaries(&block, 3).unwrap_err();
-        assert_eq!(refusal.feature, "plan.roughness_flags_unreadable");
+        assert_eq!(refusal.feature, ROUGHNESS_FLAGS_UNREADABLE_KEY);
+
+        let duplicate = format!("{BLOCK}{ROUGHNESS_FLAG_TITLE}\n       T       T\n");
+        let refusal = read_ic_boundaries(&duplicate, 3).unwrap_err();
+        assert_eq!(refusal.feature, ROUGHNESS_FLAGS_UNREADABLE_KEY);
+
+        let refusal = read_ic_boundaries("HEC-RAS 7.0.2 October 2026\n", 3).unwrap_err();
+        assert_eq!(refusal.feature, ROUGHNESS_FLAGS_UNREADABLE_KEY);
     }
 
     #[test]

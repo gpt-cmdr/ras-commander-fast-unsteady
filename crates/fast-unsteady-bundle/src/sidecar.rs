@@ -131,32 +131,68 @@ fn roughness_flag(field: &str) -> Result<bool, String> {
 }
 
 /// Reads the two switches on the line after [`ROUGHNESS_FLAG_TITLE`]. `Ok(None)` when the block
-/// is absent; `Err` when the switch line is missing or is not exactly two `T`/`F` fields (fail
-/// closed: an unreadable switch is never taken as off).
+/// is absent; `Err` when the heading appears more than once or when the switch line is missing or
+/// is not exactly two `T`/`F` fields (fail closed: an unreadable or duplicated switch block is
+/// never taken as off).
 pub fn roughness_flags(text: &str) -> Result<Option<RoughnessFlags>, String> {
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
-    if !lines.by_ref().any(|l| l.trim() == ROUGHNESS_FLAG_TITLE) {
-        return Ok(None);
+    let mut found = None;
+    while let Some(line) = lines.next() {
+        if line.trim() != ROUGHNESS_FLAG_TITLE {
+            continue;
+        }
+        if found.is_some() {
+            return Err(format!(
+                "'{ROUGHNESS_FLAG_TITLE}' appears more than once in boundary sidecar"
+            ));
+        }
+        let switches = lines
+            .next()
+            .ok_or_else(|| format!("'{ROUGHNESS_FLAG_TITLE}' has no switch line"))?;
+        let fields: Vec<&str> = switches.split_whitespace().collect();
+        let [flow, seasonal] = fields.as_slice() else {
+            return Err(format!(
+                "'{ROUGHNESS_FLAG_TITLE}' switch line {switches:?} does not hold two T/F fields"
+            ));
+        };
+        found = Some(RoughnessFlags {
+            flow_roughness_factors: roughness_flag(flow)?,
+            seasonal_roughness_factors: roughness_flag(seasonal)?,
+        });
     }
-    let line = lines
-        .next()
-        .ok_or_else(|| format!("'{ROUGHNESS_FLAG_TITLE}' has no switch line"))?;
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    let [flow, seasonal] = fields.as_slice() else {
-        return Err(format!(
-            "'{ROUGHNESS_FLAG_TITLE}' switch line {line:?} does not hold two T/F fields"
-        ));
-    };
-    Ok(Some(RoughnessFlags {
-        flow_roughness_factors: roughness_flag(flow)?,
-        seasonal_roughness_factors: roughness_flag(seasonal)?,
-    }))
+    Ok(found)
 }
 
-/// [`roughness_flags`] of the sidecar at `path`.
+/// [`roughness_flags`] on raw sidecar bytes using lossy UTF-8 decoding, so unrelated non-UTF-8
+/// bytes (for example in a project or plan title) do not spuriously reject a valid ASCII `F F`
+/// record while any non-ASCII byte inside the switch line still fails closed.
+pub fn roughness_flags_from_bytes(bytes: &[u8]) -> Result<Option<RoughnessFlags>, String> {
+    roughness_flags(&String::from_utf8_lossy(bytes))
+}
+
+/// [`roughness_flags_from_bytes`] of the sidecar at `path`.
 pub fn read_roughness_flags(path: &Path) -> Result<Option<RoughnessFlags>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    roughness_flags(&String::from_utf8_lossy(&bytes))
+    roughness_flags_from_bytes(&bytes)
+}
+
+/// Requires a single valid [`ROUGHNESS_FLAG_TITLE`] block in a HEC-RAS 7.0.x boundary sidecar.
+/// Every supported 7.0.x `.b##` layout emits this block; an absent, duplicated, or malformed
+/// block fails closed so capability assessment and every direct solver reader agree.
+pub fn require_roughness_flags(text: &str) -> Result<RoughnessFlags, String> {
+    roughness_flags(text)?
+        .ok_or_else(|| format!("boundary sidecar has no '{ROUGHNESS_FLAG_TITLE}' block"))
+}
+
+/// [`require_roughness_flags`] on raw sidecar bytes using lossy UTF-8 decoding.
+pub fn require_roughness_flags_from_bytes(bytes: &[u8]) -> Result<RoughnessFlags, String> {
+    require_roughness_flags(&String::from_utf8_lossy(bytes))
+}
+
+/// [`require_roughness_flags_from_bytes`] of the sidecar at `path`.
+pub fn read_required_roughness_flags(path: &Path) -> Result<RoughnessFlags, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    require_roughness_flags_from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Titled blocks observed in boundary sidecars (from our own native runs).
@@ -343,6 +379,57 @@ mod tests {
             roughness_flags("HEC-RAS 7.0.2 October 2026\n").unwrap(),
             None
         );
+        assert!(require_roughness_flags("HEC-RAS 7.0.2 October 2026\n").is_err());
+    }
+
+    #[test]
+    fn duplicate_roughness_flag_blocks_are_rejected() {
+        for second in [
+            format!("{ROUGHNESS_FLAG_TITLE}\r\n       T       T\r\n"),
+            format!("{ROUGHNESS_FLAG_TITLE}\r\n       F       F\r\n"),
+            format!("{ROUGHNESS_FLAG_TITLE}\r\n       X       F\r\n"),
+            ROUGHNESS_FLAG_TITLE.to_owned(),
+        ] {
+            let combined = format!("{}{second}", with_roughness("       F       F"));
+            let err = roughness_flags(&combined)
+                .expect_err("duplicate roughness flag block must fail closed");
+            assert!(err.contains("more than once"), "{err}");
+            assert!(require_roughness_flags(&combined).is_err());
+        }
+    }
+
+    #[test]
+    fn roughness_flags_byte_scanner_handles_non_utf8() {
+        let mut valid_with_unrelated_non_utf8 =
+            b"HEC-RAS 7.0.2 October 2026\r\nProject Title \xff\xfe\r\n".to_vec();
+        valid_with_unrelated_non_utf8.extend_from_slice(
+            format!("{ROUGHNESS_FLAG_TITLE}\r\n       F       F\r\n").as_bytes(),
+        );
+        assert_eq!(
+            roughness_flags_from_bytes(&valid_with_unrelated_non_utf8).unwrap(),
+            Some(RoughnessFlags::INACTIVE)
+        );
+        assert_eq!(
+            require_roughness_flags_from_bytes(&valid_with_unrelated_non_utf8).unwrap(),
+            RoughnessFlags::INACTIVE
+        );
+
+        let mut non_ascii_in_switch = b"HEC-RAS 7.0.2 October 2026\r\n".to_vec();
+        non_ascii_in_switch
+            .extend_from_slice(format!("{ROUGHNESS_FLAG_TITLE}\r\n       F       ").as_bytes());
+        non_ascii_in_switch.push(0xff);
+        non_ascii_in_switch.extend_from_slice(b"\r\n");
+        assert!(roughness_flags_from_bytes(&non_ascii_in_switch).is_err());
+        assert!(require_roughness_flags_from_bytes(&non_ascii_in_switch).is_err());
+
+        let p =
+            std::env::temp_dir().join(format!("fu-sidecar-{}-non-utf8.b06", std::process::id()));
+        std::fs::write(&p, &valid_with_unrelated_non_utf8).unwrap();
+        assert_eq!(
+            read_required_roughness_flags(&p).unwrap(),
+            RoughnessFlags::INACTIVE
+        );
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]

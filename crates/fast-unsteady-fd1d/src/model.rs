@@ -172,6 +172,9 @@ impl Model {
     fn read(b: &Bundle, ic_oracle: Option<&Path>, coupled: bool) -> Result<Self, Refusal> {
         let s = &b.summary;
         let h = &b.h5;
+        // Refuse enabled, absent, duplicated, or unreadable roughness switches before the
+        // restart / native-oracle / computed startup split so no FD1D entry path can bypass it.
+        crate::steady::ic::refuse_roughness_factors_from_path(&s.boundary_sidecar.path)?;
         let comp = time::parse_interval(&s.plan.computation_interval)?;
         let outi = time::parse_interval(&s.plan.output_interval)?;
         let mut params = Params::from_plan(&s.plan_parameters, comp, outi)?;

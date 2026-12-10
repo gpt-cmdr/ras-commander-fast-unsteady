@@ -63,8 +63,9 @@ fn sidecar_flows_indexed(
 }
 
 fn read_sidecar(b_path: &Path) -> Result<String, Refusal> {
-    std::fs::read_to_string(b_path)
-        .map_err(|e| Refusal::invalid(format!("{}: {e}", b_path.display())))
+    let bytes = std::fs::read(b_path)
+        .map_err(|e| Refusal::invalid(format!("{}: {e}", b_path.display())))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn flows_from_text(
@@ -169,6 +170,7 @@ impl InitialState {
         nodes: usize,
         use_oracle_flow: bool,
     ) -> Result<Self, Refusal> {
+        crate::steady::ic::refuse_roughness_factors_from_path(&b.summary.boundary_sidecar.path)?;
         startup_computed(b)?;
         let q_side = sidecar_flows_indexed(
             &b.summary.boundary_sidecar.path,

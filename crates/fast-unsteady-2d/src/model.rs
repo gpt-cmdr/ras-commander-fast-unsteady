@@ -16,7 +16,10 @@ use crate::infiltration::{CurveNumberLoss, LossState};
 use crate::mesh::Mesh;
 use crate::mesh_connection::{CrestPiece, MeshConnection, MeshExchange};
 use crate::precipitation::GriddedRain;
-use fast_unsteady_bundle::sidecar::{ROUGHNESS_FLAG_TITLE, roughness_flags};
+use fast_unsteady_bundle::sidecar::{
+    ROUGHNESS_FLAG_TITLE, read_required_roughness_flags, require_roughness_flags,
+    require_roughness_flags_from_bytes,
+};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::{Instant, axis, parse_datetime, parse_interval};
@@ -1155,42 +1158,44 @@ impl Model {
     }
 }
 
-/// Refuses a plan whose boundary sidecar enables flow or seasonal roughness factors. The 2D
-/// engines take Manning's n from the preprocessed cell and face tables and never scale it by
-/// `f(Q_out)` or a seasonal factor, so an enabled switch would silently be applied as `1.0`.
+/// Refuses a plan whose boundary sidecar enables flow or seasonal roughness factors, omits the
+/// switch block, duplicates it, or holds unreadable switches. The 2D engines take Manning's n
+/// from the preprocessed cell and face tables and never scale it by `f(Q_out)` or a seasonal
+/// factor, so an enabled switch would silently be applied as `1.0`.
 fn refuse_roughness_factors(bundle: &Bundle) -> Result<(), String> {
-    let text = std::fs::read_to_string(&bundle.summary.boundary_sidecar.path)
-        .map_err(|e| e.to_string())?;
-    roughness_switches_inactive(&text)
+    read_required_roughness_flags(&bundle.summary.boundary_sidecar.path)?.ensure_inactive()
 }
 
-/// `Err` when the `Flow and Seasonal Roughness Flag (plan)` switch line enables a factor or is
-/// unreadable; `Ok` when both switches are `F` or the block is absent.
+/// `Err` when the `Flow and Seasonal Roughness Flag (plan)` block is absent, duplicated,
+/// unreadable, or enables a factor; `Ok` only when a single block has both switches `F`.
 pub(crate) fn roughness_switches_inactive(text: &str) -> Result<(), String> {
-    match roughness_flags(text)? {
-        Some(flags) => flags.ensure_inactive(),
-        None => Ok(()),
-    }
+    require_roughness_flags(text)?.ensure_inactive()
 }
 
-/// Per-area initial water surfaces from the execution sidecar. After the steady boundary cards
+/// Byte-safe counterpart of [`roughness_switches_inactive`]: tolerates unrelated non-UTF-8 bytes
+/// elsewhere in the boundary sidecar while failing closed on any non-ASCII byte in the switch line.
+pub(crate) fn roughness_switches_inactive_bytes(bytes: &[u8]) -> Result<(), String> {
+    require_roughness_flags_from_bytes(bytes)?.ensure_inactive()
+}
+
+/// Per-area initial water surfaces from the boundary sidecar. After the steady boundary cards
 /// of the placeholder reach, native writes one value per storage or 2D area in geometry order;
 /// 3.1E+38 means unset.
 fn area_initial_elevations(bundle: &Bundle, areas: usize) -> Result<Vec<Option<f32>>, String> {
     if bundle.h5.exists("Geometry/Storage Areas/Attributes")? {
         return Ok(vec![None; areas]);
     }
-    let text = std::fs::read_to_string(&bundle.summary.boundary_sidecar.path)
-        .map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&bundle.summary.boundary_sidecar.path).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
+    roughness_switches_inactive(&text)?;
     let mut lines = text.lines().map(str::trim);
     if !lines.by_ref().any(|line| line == ROUGHNESS_FLAG_TITLE) {
-        return Err("execution sidecar has no steady boundary block".into());
+        return Err("boundary sidecar has no steady boundary block".into());
     }
-    // The switch line is read, not skipped: an enabled flow or seasonal roughness factor refuses.
-    let switches = lines
+    // Skip the validated `F F` switch line.
+    lines
         .next()
-        .ok_or("execution sidecar has no roughness switch line")?;
-    roughness_switches_inactive(&format!("{ROUGHNESS_FLAG_TITLE}\n{switches}"))?;
+        .ok_or("boundary sidecar has no roughness switch line")?;
     let values: Vec<f32> = lines
         .skip_while(|line| line.split_whitespace().count() != 1)
         .take_while(|line| line.split_whitespace().count() == 1)
@@ -1198,7 +1203,7 @@ fn area_initial_elevations(bundle: &Bundle, areas: usize) -> Result<Vec<Option<f
         .collect::<Result<_, _>>()?;
     if values.len() != areas {
         return Err(format!(
-            "execution sidecar has {} area initial elevations for {areas} 2D areas",
+            "boundary sidecar has {} area initial elevations for {areas} 2D areas",
             values.len()
         ));
     }
@@ -1676,7 +1681,7 @@ pub(crate) fn worker_pool(threads: usize) -> Result<Option<Arc<rayon::ThreadPool
 
 #[cfg(test)]
 mod roughness_switch_tests {
-    use super::roughness_switches_inactive;
+    use super::{roughness_switches_inactive, roughness_switches_inactive_bytes};
     use fast_unsteady_bundle::sidecar::{
         FLOW_ROUGHNESS_KEY, ROUGHNESS_FLAG_TITLE, SEASONAL_ROUGHNESS_KEY,
     };
@@ -1714,7 +1719,34 @@ mod roughness_switch_tests {
     }
 
     #[test]
-    fn unreadable_roughness_switches_are_refused() {
+    fn unreadable_duplicate_and_absent_roughness_switches_are_refused() {
         assert!(roughness_switches_inactive(&sidecar("       T       Y")).is_err());
+        let duplicate = format!(
+            "{}{ROUGHNESS_FLAG_TITLE}\n       T       T\n",
+            sidecar("       F       F")
+        );
+        assert!(roughness_switches_inactive(&duplicate).is_err());
+        assert!(
+            roughness_switches_inactive(
+                "HEC-RAS 7.0.2 October 2026\nInitial Conditions Flow Information\n 0\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn non_utf8_outside_switches_passes_while_non_ascii_inside_refuses() {
+        let mut ok_bytes = b"HEC-RAS 7.0.2 October 2026\nPlan Title \xff\n".to_vec();
+        ok_bytes.extend_from_slice(
+            format!("{ROUGHNESS_FLAG_TITLE}\n       F       F\n       3       0  0.001\n")
+                .as_bytes(),
+        );
+        assert_eq!(roughness_switches_inactive_bytes(&ok_bytes), Ok(()));
+
+        let mut bad_bytes = b"HEC-RAS 7.0.2 October 2026\n".to_vec();
+        bad_bytes.extend_from_slice(format!("{ROUGHNESS_FLAG_TITLE}\n       F       ").as_bytes());
+        bad_bytes.push(0xff);
+        bad_bytes.push(b'\n');
+        assert!(roughness_switches_inactive_bytes(&bad_bytes).is_err());
     }
 }

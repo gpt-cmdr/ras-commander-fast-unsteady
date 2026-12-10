@@ -29,6 +29,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+fast-unsteady-h5.workspace = true
 
 [[bench]]
 name = "fd1d"

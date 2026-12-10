@@ -33,9 +33,9 @@ pub(super) fn write_dry_regions(
     {
         return Err("coupled calibration output requires a dry mesh in every region".into());
     }
-    let sidecar = std::fs::read_to_string(&bundle.summary.boundary_sidecar.path)
-        .map_err(|e| e.to_string())?;
-    let factor = dry_region_roughness_factor(&sidecar)?;
+    let sidecar =
+        std::fs::read(&bundle.summary.boundary_sidecar.path).map_err(|e| e.to_string())?;
+    let factor = dry_region_roughness_factor_bytes(&sidecar)?;
     let membership = format!("{LAND_COVER}/Internal Cells");
     let regions = bundle.h5.compound_number(&membership, "Region ID")?;
     let cells = bundle.h5.compound_number(&membership, "Cell Index")?;
@@ -94,11 +94,16 @@ pub(super) fn write_dry_regions(
 /// only while the plan's flow and seasonal roughness switches are both off. With a flow-roughness
 /// table enabled, a dry region (`Q_out = 0`) takes `f(0)`, which need not be `1.0` (Full Momentum
 /// episode 45 uses `f(0) = 4.0`), and a seasonal factor scales it again; neither is modelled, so an
-/// enabled or unreadable switch fails the output instead of writing `1.0`.
-fn dry_region_roughness_factor(sidecar: &str) -> Result<f32, String> {
-    crate::model::roughness_switches_inactive(sidecar)
+/// enabled, absent, duplicated, or unreadable switch fails the output instead of writing `1.0`.
+fn dry_region_roughness_factor_bytes(sidecar: &[u8]) -> Result<f32, String> {
+    crate::model::roughness_switches_inactive_bytes(sidecar)
         .map_err(|e| format!("dry calibration region roughness factor: {e}"))?;
     Ok(1.0)
+}
+
+#[cfg(test)]
+fn dry_region_roughness_factor(sidecar: &str) -> Result<f32, String> {
+    dry_region_roughness_factor_bytes(sidecar.as_bytes())
 }
 
 fn index(value: f64, count: usize) -> Result<usize, String> {
@@ -113,7 +118,7 @@ fn index(value: f64, count: usize) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::dry_region_roughness_factor;
+    use super::{dry_region_roughness_factor, dry_region_roughness_factor_bytes};
     use fast_unsteady_bundle::sidecar::{
         FLOW_ROUGHNESS_KEY, ROUGHNESS_FLAG_TITLE, SEASONAL_ROUGHNESS_KEY,
     };
@@ -141,5 +146,27 @@ mod tests {
                 .expect_err(&format!("{switches:?} must not write 1.0"));
             assert!(err.contains(key), "{switches:?}: {err}");
         }
+    }
+
+    #[test]
+    fn dry_region_factor_refuses_duplicate_absent_and_non_ascii_switch_but_tolerates_unrelated_non_utf8()
+     {
+        let duplicate = format!(
+            "{}{ROUGHNESS_FLAG_TITLE}\n       T       T\n",
+            sidecar("       F       F")
+        );
+        assert!(dry_region_roughness_factor(&duplicate).is_err());
+        assert!(dry_region_roughness_factor("HEC-RAS 7.0.2 October 2026\n").is_err());
+
+        let mut ok_bytes = b"HEC-RAS 7.0.2 October 2026\nProject \xff\n".to_vec();
+        ok_bytes
+            .extend_from_slice(format!("{ROUGHNESS_FLAG_TITLE}\n       F       F\n").as_bytes());
+        assert_eq!(dry_region_roughness_factor_bytes(&ok_bytes), Ok(1.0));
+
+        let mut bad_bytes = b"HEC-RAS 7.0.2 October 2026\n".to_vec();
+        bad_bytes.extend_from_slice(format!("{ROUGHNESS_FLAG_TITLE}\n       F       ").as_bytes());
+        bad_bytes.push(0xff);
+        bad_bytes.push(b'\n');
+        assert!(dry_region_roughness_factor_bytes(&bad_bytes).is_err());
     }
 }
