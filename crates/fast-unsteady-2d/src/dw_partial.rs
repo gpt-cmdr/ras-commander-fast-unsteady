@@ -443,7 +443,7 @@ pub(crate) fn variable_pattern_solver(backend: &str) -> Option<Box<dyn LinearSol
             fast_unsteady_linalg::pardiso::PardisoSolver::native_spd(true),
         )),
         #[cfg(feature = "faer")]
-        "faer-sparse-cholesky" => Some(crate::dw::faer_solver()),
+        "faer-sparse-cholesky" => Some(crate::dw::faer_variable_pattern_solver()),
         "amg-spd" => Some(crate::dw::amg_solver()),
         _ => None,
     }

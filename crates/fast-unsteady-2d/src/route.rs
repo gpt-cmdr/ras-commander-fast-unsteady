@@ -554,6 +554,8 @@ pub fn solve(
                         fast_unsteady_linalg::pardiso::PardisoSolver::native_spd(_partial),
                     ),
                     #[cfg(feature = "faer")]
+                    Backend::Faer if _partial => crate::dw::faer_variable_pattern_solver(),
+                    #[cfg(feature = "faer")]
                     Backend::Faer => crate::dw::faer_solver(),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!("backend availability is checked above"),

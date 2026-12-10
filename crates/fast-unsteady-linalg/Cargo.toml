@@ -44,3 +44,7 @@ required-features = ["faer"]
 [[example]]
 name = "amg_scaling"
 required-features = ["faer"]
+
+[[example]]
+name = "faer_sprint1_bench"
+required-features = ["faer"]
