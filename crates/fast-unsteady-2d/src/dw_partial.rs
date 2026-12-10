@@ -222,7 +222,8 @@ impl PartialGrid {
                     balance -= (discharge * step.controls.seconds) * f64::from(entry.orientation);
                 }
             }
-            while stage_cursor < active_stage_faces.len() && active_stage_faces[stage_cursor].0 == pos
+            while stage_cursor < active_stage_faces.len()
+                && active_stage_faces[stage_cursor].0 == pos
             {
                 let boundary = active_stage_faces[stage_cursor].1;
                 let weight = step.prepared.outer_stage_weights[boundary.index];
@@ -552,7 +553,12 @@ mod tests {
 
         let stage: Vec<f64> = (0..n).map(|i| -5.0 + i as f64 * 0.73).collect();
         let mut expected_full = vec![0.0; n];
-        pressure_product(&full_pressure_matrix, &full_diag, &stage, &mut expected_full);
+        pressure_product(
+            &full_pressure_matrix,
+            &full_diag,
+            &stage,
+            &mut expected_full,
+        );
         let mut actual_local = vec![0.0; len];
         local_pressure_product(
             &full,

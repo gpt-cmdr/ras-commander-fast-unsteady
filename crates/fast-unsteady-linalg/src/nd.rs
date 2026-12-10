@@ -384,12 +384,7 @@ fn order_separator_bfs(graph: &AdjGraph, sep: &[u32], out: &mut [usize], ws: &mu
     debug_assert_eq!(pos, sep.len());
 }
 
-fn build_induced_subgraph(
-    graph: &AdjGraph,
-    verts: &[u32],
-    sub: u32,
-    local_id: &[u32],
-) -> AdjGraph {
+fn build_induced_subgraph(graph: &AdjGraph, verts: &[u32], sub: u32, local_id: &[u32]) -> AdjGraph {
     let m = verts.len();
     let mut offsets = Vec::with_capacity(m + 1);
     offsets.push(0u32);
@@ -480,7 +475,8 @@ fn coarsen_heavy_edge(graph: &AdjGraph) -> (AdjGraph, Vec<u32>) {
                 for (&v, &ew) in nbrs.iter().zip(wts) {
                     if map[v as usize] == u32::MAX {
                         // Favor heavy edges and lighter partner weights for balanced coarsening.
-                        let score = (u64::from(ew) << 16) / u64::from(graph.weight(v as usize)).max(1);
+                        let score =
+                            (u64::from(ew) << 16) / u64::from(graph.weight(v as usize)).max(1);
                         if score >= best_score {
                             best_score = score;
                             best_v = v;
@@ -1230,9 +1226,8 @@ fn fm_refine_weighted(graph: &AdjGraph, side: &mut [u8]) {
                     let gain = vw as i64 - pb as i64;
                     let new_imb = (weight_a + vw).abs_diff(weight_b - pb);
                     if gain >= -(vw as i64)
-                        && best.is_none_or(|(_, _, bg, bi)| {
-                            gain > bg || (gain == bg && new_imb < bi)
-                        })
+                        && best
+                            .is_none_or(|(_, _, bg, bi)| gain > bg || (gain == bg && new_imb < bi))
                     {
                         best = Some((v, SIDE_A, gain, new_imb));
                     }
@@ -1242,9 +1237,8 @@ fn fm_refine_weighted(graph: &AdjGraph, side: &mut [u8]) {
                     let gain = vw as i64 - pa as i64;
                     let new_imb = (weight_a - pa).abs_diff(weight_b + vw);
                     if gain >= -(vw as i64)
-                        && best.is_none_or(|(_, _, bg, bi)| {
-                            gain > bg || (gain == bg && new_imb < bi)
-                        })
+                        && best
+                            .is_none_or(|(_, _, bg, bi)| gain > bg || (gain == bg && new_imb < bi))
                     {
                         best = Some((v, SIDE_B, gain, new_imb));
                     }
@@ -1461,7 +1455,10 @@ mod tests {
         let nb = side.iter().filter(|&&s| s == SIDE_B).count();
         let ns = side.iter().filter(|&&s| s == SIDE_S).count();
         eprintln!("unscrambled 160x160: |A|={na}, |B|={nb}, |S|={ns} (ideal={side_len})");
-        assert!(ns <= side_len + side_len / 2, "|S|={ns} too large for {side_len}x{side_len}");
+        assert!(
+            ns <= side_len + side_len / 2,
+            "|S|={ns} too large for {side_len}x{side_len}"
+        );
 
         // Now test a scrambled 160x160 grid (like real hydraulic meshes / spd_scaling).
         let n = side_len * side_len;
@@ -1495,13 +1492,20 @@ mod tests {
             col_idx.extend(r);
             row_ptr.push(col_idx.len());
         }
-        let ps = CsrPattern { n, row_ptr, col_idx };
+        let ps = CsrPattern {
+            n,
+            row_ptr,
+            col_idx,
+        };
         let gs = AdjGraph::from_upper_csr(&ps);
         let side_s = bisect_induced(&gs);
         let nas = side_s.iter().filter(|&&x| x == SIDE_A).count();
         let nbs = side_s.iter().filter(|&&x| x == SIDE_B).count();
         let nss = side_s.iter().filter(|&&x| x == SIDE_S).count();
         eprintln!("scrambled   160x160: |A|={nas}, |B|={nbs}, |S|={nss} (ideal={side_len})");
-        assert!(nss <= side_len + side_len / 2, "scrambled |S|={nss} too large");
+        assert!(
+            nss <= side_len + side_len / 2,
+            "scrambled |S|={nss} too large"
+        );
     }
 }

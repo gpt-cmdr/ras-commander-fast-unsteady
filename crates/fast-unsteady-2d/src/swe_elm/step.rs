@@ -371,9 +371,7 @@ impl<'a> SweElm<'a> {
 
         let previous = &*state;
         work.iterate.stage.copy_from_slice(&previous.stage);
-        work.iterate
-            .normal_velocity
-            .copy_from_slice(carry_velocity);
+        work.iterate.normal_velocity.copy_from_slice(carry_velocity);
         work.iterate.terminal.copy_from(&previous.terminal);
         set_ghost_stages(flow_area, &mut work.iterate.stage, boundary, true);
         let mut grid = PartialGrid::from_previous_stage(
@@ -440,8 +438,7 @@ impl<'a> SweElm<'a> {
                 }
             }
             for (face, velocity) in work.trace_velocity.iter_mut().enumerate() {
-                *velocity =
-                    0.5 * carry_velocity[face] + 0.5 * work.iterate.normal_velocity[face];
+                *velocity = 0.5 * carry_velocity[face] + 0.5 * work.iterate.normal_velocity[face];
             }
             node_fit.refresh(
                 &work.trace_velocity,
@@ -553,17 +550,13 @@ impl<'a> SweElm<'a> {
                         )
                         .map_err(|e| format!("face {face}: characteristic trace {e:?}"))?
                         .map_or(0.0, |path| {
-                            terminal_fit.departure_components(
-                                mesh,
-                                &previous.terminal,
-                                face,
-                                path,
-                            )[0]
+                            terminal_fit.departure_components(mesh, &previous.terminal, face, path)
+                                [0]
                         })
                 };
                 let gamma = if !no_advection && radius > MINIMUM_RADIUS {
-                    let power = cached_r43
-                        .unwrap_or_else(|| crate::native_pow::pow(radius, 4.0 / 3.0));
+                    let power =
+                        cached_r43.unwrap_or_else(|| crate::native_pow::pow(radius, 4.0 / 3.0));
                     let speed = if sweep == 1 {
                         previous.terminal.initial_friction_speed(face)
                     } else {
@@ -610,7 +603,8 @@ impl<'a> SweElm<'a> {
             });
             work.targets.clear();
             work.targets.extend(cells.iter().map(|&cell| {
-                let prior = memo_storage(prior_storage_memo, flow_area, cell, previous.stage[cell]).0;
+                let prior =
+                    memo_storage(prior_storage_memo, flow_area, cell, previous.stage[cell]).0;
                 interior_continuity_target(mesh, cell, prior, &work.known, partial)
             }));
             work.stage_faces.clear();
@@ -715,9 +709,7 @@ impl<'a> SweElm<'a> {
             let p_velocity = crate::prof::phase("swe.velocity");
             set_ghost_stages(flow_area, &mut work.iterate.stage, boundary, false);
             for (&face, term) in faces.iter().zip(&work.pressure_faces) {
-                let stage = mesh.faces[face]
-                    .cells
-                    .map(|cell| work.iterate.stage[cell]);
+                let stage = mesh.faces[face].cells.map(|cell| work.iterate.stage[cell]);
                 let velocity = match work.prescribed[face].map(|face| face.prescription) {
                     Some(Prescription::Flow(q)) => {
                         if term.area > 0.0 {
@@ -854,9 +846,7 @@ impl<'a> SweElm<'a> {
             )? {
                 for (&i, term) in faces.iter().zip(&work.pressure_faces) {
                     if !subset.face_mask[i] {
-                        let stage = mesh.faces[i]
-                            .cells
-                            .map(|cell| work.iterate.stage[cell]);
+                        let stage = mesh.faces[i].cells.map(|cell| work.iterate.stage[cell]);
                         work.frozen_discharge[i] =
                             term.momentum.discharge(stage, gravity_step, term.area);
                     }

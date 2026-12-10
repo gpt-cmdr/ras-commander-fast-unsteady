@@ -93,7 +93,11 @@ fn dw_2d_system(cells: usize, seed: u64) -> (CsrMatrix, CsrMatrix, Vec<f64>, Vec
             let id = y * nx + x;
             let w_up = if y > 0 { wy[(y - 1) * nx + x] } else { 0.0 };
             let w_left = if x > 0 { wx[y * (nx - 1) + x - 1] } else { 0.0 };
-            let w_right = if x + 1 < nx { wx[y * (nx - 1) + x] } else { 0.0 };
+            let w_right = if x + 1 < nx {
+                wx[y * (nx - 1) + x]
+            } else {
+                0.0
+            };
             let w_down = if y + 1 < ny { wy[y * nx + x] } else { 0.0 };
             let diag = area[id] + w_up + w_left + w_right + w_down;
             let diag2 = if !is_dry[id] && rng.next_f64() < 0.05 {
@@ -273,7 +277,12 @@ fn main() {
             let wse_vs_true = max_diff(&x_gpu, &x_true);
             println!(
                 "  gpu-amg     | cold={gpu1_ms:>7.2} ms (setup={:.1}ms solve={:.2}ms it={:>2}) | diag_refresh+solve={gpu2_ms:>7.2} ms (ref={:.2}ms solve={:.2}ms it={:>2}) | max|gpu-cpu|={wse_vs_cpu:.2e} ft | max|dx-dx*|={wse_vs_true:.2e} ft",
-                info1.setup_ms, info1.solve_ms, info1.iters, info2.setup_ms, info2.solve_ms, info2.iters
+                info1.setup_ms,
+                info1.solve_ms,
+                info1.iters,
+                info2.setup_ms,
+                info2.solve_ms,
+                info2.iters
             );
             assert!(
                 wse_vs_cpu < 1e-4,
