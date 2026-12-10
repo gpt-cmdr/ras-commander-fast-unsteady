@@ -585,7 +585,9 @@ fn main() {
         args
     };
 
-    println!("=== CLB08 SPD Scaling: AmgSpdSolver (1t & 8t) vs FaerSpdSolver (AMD & ND) ===");
+    println!(
+        "=== Workstation CPU SPD Scaling: AmgSpdSolver (1t & 8t) vs FaerSpdSolver (AMD & ND) ==="
+    );
     for &cells in &sizes {
         let (a1, b) = dw_grid_system(cells, 1);
         let a_diag = perturb_diagonals(&a1, 42);
