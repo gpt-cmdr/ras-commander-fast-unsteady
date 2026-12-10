@@ -5,6 +5,7 @@
 //! opening reports the perimeter cell that holds its start on each side.
 
 use crate::geometry::{FlowArea, Geometry};
+use crate::regime::RegimeExit;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_results::twod::{MeshLinkGeometry, MeshLinkSample};
 
@@ -590,10 +591,14 @@ impl MeshConnection {
         let mut gate_flows = Vec::new();
         for group in &self.gates {
             if opening > group.height {
-                return Err(format!(
-                    "{}: gate opening exceeds the group height",
-                    self.name
-                ));
+                return Err(RegimeExit::new(
+                    &self.name,
+                    "gate opening",
+                    "gate opening exceeds the group height",
+                )
+                .head(opening)
+                .margin(group.height - opening)
+                .to_string());
             }
             for gate in &group.openings {
                 let head = headwater_stage[gate.headwater_cell] as f32 - group.invert;
@@ -602,7 +607,16 @@ impl MeshConnection {
                     result.gate_stages = [headwater_stage[gate.headwater_cell] as f32, tail];
                 }
                 if opening > 0.0 && (head <= 1.25 * opening || tail - group.invert >= 0.67 * head) {
-                    return Err(format!("{}: gate left the free sluice range", self.name));
+                    // Free flow needs head > 1.25 opening and tailwater depth < 0.67 head.
+                    let margin = (head - 1.25 * opening).min(0.67 * head - (tail - group.invert));
+                    return Err(RegimeExit::new(
+                        &self.name,
+                        "free sluice",
+                        "gate left the free sluice range",
+                    )
+                    .head(head)
+                    .margin(margin)
+                    .to_string());
                 }
                 let q = crate::native_pow::pow32(64.3481, 0.5)
                     * group.sluice_coefficient
@@ -642,10 +656,16 @@ impl MeshConnection {
             if at(tail, piece.start) > at(water, piece.start)
                 || at(tail, piece.end) > at(water, piece.end)
             {
-                return Err(format!(
-                    "{}: reverse crest flow is not qualified",
-                    self.name
-                ));
+                let margin = (at(water, piece.start) - at(tail, piece.start))
+                    .min(at(water, piece.end) - at(tail, piece.end));
+                return Err(RegimeExit::new(
+                    &self.name,
+                    "free ogee crest",
+                    "reverse crest flow is not qualified",
+                )
+                .head(at(water, piece.start) - crest)
+                .margin(margin)
+                .to_string());
             }
             let OgeeFlow {
                 discharge: q,
@@ -663,10 +683,16 @@ impl MeshConnection {
                 tail,
             )
             .ok_or_else(|| {
-                format!(
-                    "{}: unqualified water line on crest piece [{}, {}]",
-                    self.name, piece.start, piece.end
+                RegimeExit::new(
+                    &self.name,
+                    "free ogee crest",
+                    format!(
+                        "unqualified water line on crest piece [{}, {}]",
+                        piece.start, piece.end
+                    ),
                 )
+                .head(at(water, piece.start) - crest)
+                .to_string()
             })?;
             let hw = self.headwater.faces[piece.headwater];
             let tw = self.tailwater.faces[piece.tailwater];
@@ -1184,5 +1210,28 @@ mod tests {
                     .unwrap();
             assert_eq!(q.to_bits(), call[6], "{q} vs native {}", v[6]);
         }
+    }
+}
+
+#[cfg(test)]
+mod ogee_tests {
+    use super::ogee_ratio;
+
+    /// The mesh-connection table carries the correction past the design head (knots 1.35 and
+    /// 1.6) and holds its last value beyond; the storage-connection table in `coupling.rs`
+    /// stops at 1.0 and refuses above it. Both pass through (1.0, 1.0). Pinned, not endorsed:
+    /// whether native extends the curve for a storage connection awaits a native case.
+    #[test]
+    fn ratio_continues_smoothly_past_the_design_head() {
+        assert_eq!(ogee_ratio(1.0), 1.0);
+        let above = ogee_ratio(1.0001);
+        assert!(above > 1.0 && above < 1.0001, "{above}");
+        // Between the 1.0 and 1.35 knots the slope is (1.04 - 1.0) / 0.35.
+        assert!(
+            (above - (1.0 + 0.0001 * (0.04 / 0.35))).abs() < 1e-6,
+            "{above}"
+        );
+        assert_eq!(ogee_ratio(1.6), 1.07);
+        assert_eq!(ogee_ratio(5.0), 1.07, "held at the last knot");
     }
 }

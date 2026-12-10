@@ -134,6 +134,8 @@ pub struct SweElm<'a> {
     prior_storage_memo: Vec<StorageMemo>,
     iterate_storage_memo: Vec<StorageMemo>,
     work: SweWorkspace,
+    /// Observer only: steps taken and steps accepted at the sweep cap.
+    tally: crate::telemetry::SweepTally,
 }
 
 /// Stage bits, `storage` result, and cached `u8` HTAB segment hint. The initial key is a NaN
@@ -216,6 +218,7 @@ impl<'a> SweElm<'a> {
             prior_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
             iterate_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
             work,
+            tally: Default::default(),
         })
     }
 
@@ -226,6 +229,11 @@ impl<'a> SweElm<'a> {
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// Steps taken and steps accepted at the sweep cap so far (observer only).
+    pub fn tally(&self) -> crate::telemetry::SweepTally {
+        self.tally
     }
 
     pub(crate) fn output_velocity(&self) -> &[f64] {
@@ -290,7 +298,9 @@ impl<'a> SweElm<'a> {
         warmup_ramp: Option<f32>,
         controls: StepControls,
     ) -> Result<StepOutcome, String> {
-        self.advance(sample_seconds, warmup_ramp, controls, &[], None)
+        let outcome = self.advance(sample_seconds, warmup_ramp, controls, &[], None)?;
+        self.tally.observe(outcome.converged);
+        Ok(outcome)
     }
 
     pub(super) fn step_coupled(
@@ -301,13 +311,15 @@ impl<'a> SweElm<'a> {
         connection_flows: &[(usize, f64)],
         perimeter_faces: &[usize],
     ) -> Result<StepOutcome, String> {
-        self.advance(
+        let outcome = self.advance(
             sample_seconds,
             warmup_ramp,
             controls,
             connection_flows,
             Some(perimeter_faces),
-        )
+        )?;
+        self.tally.observe(outcome.converged);
+        Ok(outcome)
     }
 
     fn advance(
@@ -350,6 +362,7 @@ impl<'a> SweElm<'a> {
             prior_storage_memo,
             iterate_storage_memo,
             work,
+            tally: _,
         } = self;
         let mesh = &flow_area.mesh;
         let pool = workers.clone();

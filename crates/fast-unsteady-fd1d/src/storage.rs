@@ -657,6 +657,14 @@ impl<'a> PoolRun<'a> {
         (error, index)
     }
 
+    /// The first coupled pool whose accepted stage change is not finite.
+    pub(crate) fn first_nonfinite_delta(&self) -> Option<usize> {
+        self.coupled_rows
+            .iter()
+            .find(|&&(i, _)| !self.states[i].dz.is_finite())
+            .map(|&(i, _)| i)
+    }
+
     pub(crate) fn save(&mut self) {
         if !self.coupled_rows.is_empty() {
             self.best_states.copy_from_slice(&self.states);

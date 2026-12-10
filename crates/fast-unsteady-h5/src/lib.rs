@@ -60,7 +60,8 @@ pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
             path.display()
         )));
     }
-    let bytes = writer::encode(image);
+    // Refuses a file whose lengths the format would truncate, before anything is written.
+    let bytes = writer::try_encode(image)?;
     let name = path
         .file_name()
         .ok_or_else(|| Error::new("output path has no file name"))?

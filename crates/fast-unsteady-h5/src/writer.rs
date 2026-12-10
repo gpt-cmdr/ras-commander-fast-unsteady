@@ -23,6 +23,8 @@
 //!
 //! The format is described at <https://docs.hdfgroup.org/hdf5/develop/_f_m_t3.html>.
 
+use crate::{Error, Result};
+
 /// The undefined address.
 const UNDEF: u64 = u64::MAX;
 /// The B-tree "K" of chunk indexes in files without a superblock extension (HDF5's default).
@@ -137,7 +139,7 @@ impl Attr {
         Self {
             name: name.into(),
             dtype: H5Type::Str {
-                len: s.len() as u32,
+                len: narrow(s.len(), "string attribute length"),
             },
             shape: None,
             values: Values::Bytes(s.as_bytes().to_vec()),
@@ -197,6 +199,15 @@ pub struct File {
     /// Attributes of subgroups, by path (`group/sub`).
     pub group_attrs: Vec<(String, Vec<Attr>)>,
     pub hard_links: Vec<(String, String)>,
+}
+
+/// Narrows a length the file format stores in a smaller field. [`validate`] rejects every file
+/// that would not fit before it is encoded, so a panic here means the encoder was reached
+/// without it: a truncated field would write a corrupt file that still looks valid.
+fn narrow<T: TryFrom<usize>>(n: usize, what: &str) -> T {
+    T::try_from(n).unwrap_or_else(|_| {
+        panic!("{what} ({n}) does not fit its HDF5 field; call writer::validate before encode")
+    })
 }
 
 /// The groups of a file below the root, by path, parents before children, in the order their
@@ -263,10 +274,14 @@ impl Header {
         let mut attr_index = 0u16;
         for (kind, data) in &self.messages {
             body.push(*kind);
-            body.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            body.extend_from_slice(
+                &narrow::<u16>(data.len(), "object header message").to_le_bytes(),
+            );
             body.push(0);
             let order = if *kind == MSG_ATTRIBUTE {
-                attr_index += 1;
+                attr_index = attr_index
+                    .checked_add(1)
+                    .expect("more than 65535 attributes; call writer::validate before encode");
                 attr_index - 1
             } else {
                 0
@@ -281,7 +296,7 @@ impl Header {
         let n_attrs = attr_index.max(8);
         out.extend_from_slice(&n_attrs.to_le_bytes());
         out.extend_from_slice(&n_attrs.min(6).to_le_bytes());
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&narrow::<u32>(body.len(), "object header body").to_le_bytes());
         out.extend_from_slice(&body);
         let sum = hdf5_reader::checksum::jenkins_lookup3(&out);
         out.extend_from_slice(&sum.to_le_bytes());
@@ -297,7 +312,12 @@ fn dataspace_with_max(shape: Option<&[u64]>, maximum: Option<&[u64]>) -> Vec<u8>
     match shape {
         None => vec![2, 0, 0, 0],
         Some(dims) => {
-            let mut v = vec![2, dims.len() as u8, u8::from(maximum.is_some()), 1];
+            let mut v = vec![
+                2,
+                narrow(dims.len(), "dataspace rank"),
+                u8::from(maximum.is_some()),
+                1,
+            ];
             for d in dims {
                 v.extend_from_slice(&d.to_le_bytes());
             }
@@ -320,7 +340,7 @@ fn datatype(t: &H5Type) -> Vec<u8> {
 /// The Attribute Info message: creation order tracked, attributes stored in the header.
 fn attribute_info(n: usize) -> Vec<u8> {
     let mut v = vec![0, 0x01];
-    v.extend_from_slice(&(n as u16).to_le_bytes());
+    v.extend_from_slice(&narrow::<u16>(n, "attribute count").to_le_bytes());
     v.extend_from_slice(&UNDEF.to_le_bytes());
     v.extend_from_slice(&UNDEF.to_le_bytes());
     v
@@ -331,9 +351,9 @@ fn attribute(a: &Attr, addr: &Addresses, heap_ids: &[(usize, u32)]) -> Vec<u8> {
     let dt = datatype(&a.dtype);
     let ds = dataspace(a.shape.as_deref());
     let mut v = vec![3, 0];
-    v.extend_from_slice(&(a.name.len() as u16 + 1).to_le_bytes());
-    v.extend_from_slice(&(dt.len() as u16).to_le_bytes());
-    v.extend_from_slice(&(ds.len() as u16).to_le_bytes());
+    v.extend_from_slice(&narrow::<u16>(a.name.len() + 1, "attribute name").to_le_bytes());
+    v.extend_from_slice(&narrow::<u16>(dt.len(), "attribute datatype").to_le_bytes());
+    v.extend_from_slice(&narrow::<u16>(ds.len(), "attribute dataspace").to_le_bytes());
     v.push(0);
     v.extend_from_slice(a.name.as_bytes());
     v.push(0);
@@ -629,7 +649,7 @@ fn btree(chunks: &[(Vec<u64>, u32, u64)], chunk: &[u64], at: u64) -> (Vec<(u64, 
             let addr = next + i as u64 * node_size;
             let mut b = b"TREE".to_vec();
             b.extend_from_slice(&[1, level]);
-            b.extend_from_slice(&(g.len() as u16).to_le_bytes());
+            b.extend_from_slice(&narrow::<u16>(g.len(), "B-tree node entries").to_le_bytes());
             let left = if i == 0 { UNDEF } else { addr - node_size };
             let right = if i as u64 + 1 == n_nodes {
                 UNDEF
@@ -662,7 +682,158 @@ fn btree(chunks: &[(Vec<u64>, u32, u64)], chunk: &[u64], at: u64) -> (Vec<(u64, 
     }
 }
 
-/// Encodes a file.
+/// Header-level limits of the format that [`encode`] narrows lengths into. Returns the first
+/// object that does not fit, by name, so that a file is refused before anything is written
+/// instead of being truncated or aborting the encoder.
+///
+/// Only metadata is examined (attributes, names, ranks, chunk shapes), so it can run on an
+/// image read without its payload; a stored chunk's size is checked when its bytes are present.
+pub fn validate(f: &File) -> Result<()> {
+    let placeholder = Addresses {
+        groups: Vec::new(),
+        datasets: Vec::new(),
+        heap: 0,
+        data: Vec::new(),
+    };
+    let attrs = |owner: &str, attrs: &[Attr]| -> Result<()> {
+        if attrs.len() > usize::from(u16::MAX) {
+            return Err(Error::new(format!(
+                "{owner}: {} attributes exceed the 65535 an object header counts",
+                attrs.len()
+            )));
+        }
+        for a in attrs {
+            if a.shape
+                .as_ref()
+                .is_some_and(|s| s.len() > usize::from(u8::MAX))
+            {
+                return Err(Error::new(format!(
+                    "{owner}@{}: attribute rank exceeds 255",
+                    a.name
+                )));
+            }
+            // The name and datatype lengths are narrowed to 16 bits inside the message, so they
+            // are checked before the message is built (building it would panic).
+            let datatype_len = datatype(&a.dtype).len();
+            if a.name.len() >= usize::from(u16::MAX) || datatype_len > usize::from(u16::MAX) {
+                return Err(Error::new(format!(
+                    "{owner}@{}: attribute name ({} bytes) or datatype ({datatype_len} bytes) \
+                     exceeds the 65535 an attribute message field holds",
+                    a.name,
+                    a.name.len()
+                )));
+            }
+            // The message holds the name, datatype, dataspace and values; the whole is narrowed
+            // to 16 bits in the header, so its size bounds all of them.
+            let size = attribute(a, &placeholder, &[]).len();
+            if size > usize::from(u16::MAX) {
+                return Err(Error::new(format!(
+                    "{owner}@{}: attribute message of {size} bytes exceeds the 65535 an object \
+                     header message holds",
+                    a.name
+                )));
+            }
+        }
+        Ok(())
+    };
+    let link = |path: &str| -> Result<()> {
+        let name = split_path(path).1;
+        if name.len() > usize::from(u8::MAX) {
+            return Err(Error::new(format!(
+                "{path}: link name of {} bytes exceeds 255",
+                name.len()
+            )));
+        }
+        Ok(())
+    };
+    attrs("/", &f.attrs)?;
+    for (path, a) in &f.group_attrs {
+        link(path)?;
+        attrs(path, a)?;
+    }
+    let groups = group_paths(f);
+    for g in &groups {
+        link(g)?;
+    }
+    let mut heap_objects = 0usize;
+    for d in &f.datasets {
+        link(&d.name)?;
+        attrs(&d.name, &d.attrs)?;
+        for a in &d.attrs {
+            if let Values::DimensionList(list) = &a.values {
+                heap_objects += list.len();
+            }
+        }
+        if [d.shape.as_ref(), d.max_shape.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|s| s.len() > usize::from(u8::MAX))
+        {
+            return Err(Error::new(format!("{}: dataset rank exceeds 255", d.name)));
+        }
+        let message = datatype(&d.dtype).len();
+        // The encoder writes the fill bytes only for an explicit fill value (a file without
+        // one reads back as `width` zero bytes with `fill_is_explicit` unset), so only an
+        // explicit fill value counts against the message size.
+        let fill = if d.fill_is_explicit { d.fill.len() } else { 0 };
+        if message > usize::from(u16::MAX) || fill > usize::from(u16::MAX) - 16 {
+            return Err(Error::new(format!(
+                "{}: datatype ({message} bytes) or fill value ({fill} bytes) exceeds the 65535 an \
+                 object header message holds",
+                d.name
+            )));
+        }
+        if let Some(chunks) = &d.storage.chunks {
+            if chunks.len() >= usize::from(u8::MAX) {
+                return Err(Error::new(format!("{}: chunk rank exceeds 254", d.name)));
+            }
+            let elements = chunks.iter().try_fold(1u64, |n, &c| n.checked_mul(c));
+            let raw = elements.and_then(|n| n.checked_mul(u64::from(d.dtype.size())));
+            // A filtered chunk can grow slightly past its raw size.
+            let limit = u64::from(u32::MAX) - u64::from(u32::MAX) / 512 - 4096;
+            if chunks.iter().any(|&c| c > u64::from(u32::MAX)) || raw.is_none_or(|r| r > limit) {
+                return Err(Error::new(format!(
+                    "{}: chunk of {chunks:?} elements is too large for a 32-bit stored size",
+                    d.name
+                )));
+            }
+        }
+        if let Some(stored) = d
+            .raw_chunks
+            .as_ref()
+            .and_then(|c| c.iter().find(|c| u32::try_from(c.1.len()).is_err()))
+        {
+            return Err(Error::new(format!(
+                "{}: stored chunk of {} bytes exceeds 32 bits",
+                d.name,
+                stored.1.len()
+            )));
+        }
+    }
+    if heap_objects >= usize::from(u16::MAX) {
+        return Err(Error::new(format!(
+            "{heap_objects} dimension-list references exceed the 65534 one global heap holds"
+        )));
+    }
+    for (alias, target) in &f.hard_links {
+        link(alias)?;
+        if !groups.contains(target) && !f.datasets.iter().any(|d| &d.name == target) {
+            return Err(Error::new(format!(
+                "hard link {alias} points to {target}, which is not in the file"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// [`validate`] then [`encode`]: the bytes of a file, or why it cannot be written faithfully.
+pub fn try_encode(f: &File) -> Result<Vec<u8>> {
+    validate(f)?;
+    Ok(encode(f))
+}
+
+/// Encodes a file. Lengths the format stores in narrow fields are checked, not truncated; call
+/// [`validate`] first (or use [`try_encode`]) to get an error instead of a panic.
 pub fn encode(f: &File) -> Vec<u8> {
     // Global heap objects: one per DIMENSION_LIST element, holding a reference.
     let mut heap_objects: Vec<(usize, usize, usize)> = Vec::new(); // (dataset, attribute, element)
@@ -680,7 +851,7 @@ pub fn encode(f: &File) -> Vec<u8> {
             .iter()
             .enumerate()
             .filter(|(_, o)| o.0 == di && o.1 == ai)
-            .map(|(i, o)| (o.2, i as u32 + 1))
+            .map(|(i, o)| (o.2, narrow::<u32>(i + 1, "global heap object")))
             .collect()
     };
 
@@ -714,7 +885,7 @@ pub fn encode(f: &File) -> Vec<u8> {
             .count();
         if count != 0 {
             let mut message = vec![0];
-            message.extend_from_slice(&(count as u32 + 1).to_le_bytes());
+            message.extend_from_slice(&narrow::<u32>(count + 1, "hard link count").to_le_bytes());
             header.messages.push((22, message));
         }
     };
@@ -764,7 +935,7 @@ pub fn encode(f: &File) -> Vec<u8> {
         for (order, (name, target)) in links.iter().enumerate() {
             let mut l = vec![1, 0x04];
             l.extend_from_slice(&(order as u64).to_le_bytes());
-            l.push(name.len() as u8);
+            l.push(narrow(name.len(), "link name"));
             l.extend_from_slice(name.as_bytes());
             l.extend_from_slice(&target.to_le_bytes());
             h.messages.push((MSG_LINK, l));
@@ -804,7 +975,7 @@ pub fn encode(f: &File) -> Vec<u8> {
             let mut fv = vec![3, (if chunked { 3 } else { 2 }) | (2 << 2)];
             if d.fill_is_explicit {
                 fv[1] |= 0x20;
-                fv.extend_from_slice(&(d.fill.len() as u32).to_le_bytes());
+                fv.extend_from_slice(&narrow::<u32>(d.fill.len(), "fill value").to_le_bytes());
                 fv.extend_from_slice(&d.fill);
             }
             h.messages.push((MSG_FILL_VALUE, fv));
@@ -812,10 +983,12 @@ pub fn encode(f: &File) -> Vec<u8> {
             match (&d.storage.chunks, chunked) {
                 (Some(c), true) => {
                     layout.push(2);
-                    layout.push(c.len() as u8 + 1);
+                    layout.push(narrow::<u8>(c.len() + 1, "chunk rank"));
                     layout.extend_from_slice(&addr.data[i].to_le_bytes());
                     for x in c {
-                        layout.extend_from_slice(&(*x as u32).to_le_bytes());
+                        layout.extend_from_slice(
+                            &narrow::<u32>(*x as usize, "chunk dimension").to_le_bytes(),
+                        );
                     }
                     layout.extend_from_slice(&d.dtype.size().to_le_bytes());
                 }
@@ -889,7 +1062,11 @@ pub fn encode(f: &File) -> Vec<u8> {
             Some(chunks) => {
                 let mut index = Vec::with_capacity(chunks.len());
                 for (offsets, bytes) in chunks.iter() {
-                    index.push((offsets.clone(), bytes.len() as u32, at));
+                    index.push((
+                        offsets.clone(),
+                        narrow(bytes.len(), "stored chunk size"),
+                        at,
+                    ));
                     raw.push((at, std::borrow::Cow::Borrowed(bytes.as_slice())));
                     at += bytes.len() as u64;
                 }
@@ -942,7 +1119,7 @@ pub fn encode(f: &File) -> Vec<u8> {
                 Values::DimensionList(list) => list[*e],
                 _ => 0,
             };
-            out.extend_from_slice(&(i as u16 + 1).to_le_bytes());
+            out.extend_from_slice(&narrow::<u16>(i + 1, "global heap object").to_le_bytes());
             out.extend_from_slice(&1u16.to_le_bytes());
             out.extend_from_slice(&[0; 4]);
             out.extend_from_slice(&8u64.to_le_bytes());

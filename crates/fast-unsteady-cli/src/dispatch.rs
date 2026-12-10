@@ -18,6 +18,7 @@
 use fast_unsteady_2d::route;
 use fast_unsteady_bundle::capability::{CapabilityReport, Feature, Support};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
+use std::path::Path;
 
 /// The path a plan takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +142,43 @@ fn deny_unqualified(features: &mut Vec<Feature>, allowed: &[&str], path: &str) {
         })
         .collect();
     features.extend(extra);
+}
+
+/// The refusal for a plan HDF that the results copy cannot reproduce (references,
+/// variable-length types, external storage, null dataspaces, unsupported filters, or a header
+/// field too small for an attribute or name), `None` when the copy can be made. Only metadata is
+/// decoded; a failure decoding a dataset's values is still found after the solve. `solve` and
+/// `capabilities` both use it, so they agree.
+pub fn copy_refusal(hdf: &Path, route: Route) -> Option<Feature> {
+    fast_unsteady_h5::image::preflight_passthrough(hdf, &["Results"])
+        .err()
+        .map(|e| {
+            refuse(
+                "input.plan_hdf_not_copyable",
+                format!("{}: {e}", route.name()),
+                "unknown",
+            )
+        })
+}
+
+/// Adds [`copy_refusal`] to the capability report of a plan that is otherwise supported (an
+/// already refused plan is left as it is), and returns the report with its verdict and the route
+/// the plan can take.
+pub fn with_copy_check(
+    mut report: CapabilityReport,
+    route: Option<Route>,
+    hdf: &Path,
+) -> (CapabilityReport, Option<Route>) {
+    let Some(found) = route else {
+        return (report, route);
+    };
+    match copy_refusal(hdf, found) {
+        Some(refusal) => {
+            report.features.push(refusal);
+            (finish(report), None)
+        }
+        None => (report, route),
+    }
 }
 
 /// The capability report the CLI acts on, and the route when the plan is supported.

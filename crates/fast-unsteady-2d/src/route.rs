@@ -451,6 +451,8 @@ pub struct Solved {
     pub run_s: f64,
     /// The correction solver used, as the oracles name it.
     pub linear_solver: &'static str,
+    /// Observer-only counters of steps accepted without converging.
+    pub telemetry: crate::telemetry::SolveTelemetry,
 }
 
 type MakeSolver = fn() -> Box<dyn LinearSolver>;
@@ -538,6 +540,7 @@ pub fn solve(
                 tree,
                 run_s,
                 linear_solver: name,
+                telemetry: Default::default(),
             })
         }
         Engine::SweElm => {
@@ -559,8 +562,8 @@ pub fn solve(
                     _ => unreachable!("backend availability is checked above"),
                 }
             };
-            let tree =
-                crate::swe_elm::model::fixed_step_results_with_threads(bundle, make, threads)?;
+            let (tree, tally) =
+                crate::swe_elm::model::fixed_step_results_with_telemetry(bundle, make, threads)?;
             Ok(Solved {
                 tree,
                 run_s: start.elapsed().as_secs_f64(),
@@ -568,6 +571,10 @@ pub fn solve(
                     Backend::Mkl => "mkl-pardiso-native-spd",
                     Backend::Faer => "faer-sparse-cholesky",
                     Backend::Amg => unreachable!("AMG was refused before the solve"),
+                },
+                telemetry: crate::telemetry::SolveTelemetry {
+                    swe_elm: Some(tally),
+                    ..Default::default()
                 },
             })
         }
@@ -577,11 +584,17 @@ pub fn solve(
             let started = std::time::Instant::now();
             let output = model.run(make)?;
             let seconds = started.elapsed().as_secs_f64();
+            let telemetry = crate::telemetry::SolveTelemetry {
+                coupling: Some(output.coupling_tally),
+                coupled_river: Some((output.river.telemetry, output.river.nonconverged_steps)),
+                ..Default::default()
+            };
             let tree = model.fixed_step_result_tree(bundle, &output, seconds)?;
             Ok(Solved {
                 tree,
                 run_s: seconds,
                 linear_solver: name,
+                telemetry,
             })
         }
     }

@@ -15,7 +15,7 @@
 //!
 //! LPI scales the inertial terms. Contraction/expansion losses are outside this assembly.
 
-use crate::htab::XsProps;
+use crate::htab::{Extension, XsProps};
 use crate::libm::GeometricMeanPower;
 use crate::model::{ExternalBc, Model};
 use crate::network::EndKind;
@@ -37,12 +37,28 @@ pub struct Iterate<'a> {
 /// Result flags of one assembly.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AssemblyFlags {
-    /// A stage above the table was met (reported; does not block convergence natively).
+    /// The convergence veto for a stage above the table. **Never set**: native behaviour above
+    /// the table is undecided until a native 7.0.2 run settles it (this module's note says the
+    /// warning does not block convergence, the engine header says it does), so blocking here
+    /// would change results. [`Self::above_table_nodes`] observes the same event without effect.
     pub extension: bool,
+    /// Nodes whose stage was above their cross-section table in this assembly (observer only).
+    pub above_table_nodes: u32,
     /// First node whose stage was below its invert (the engine aborts).
     pub below_invert: Option<usize>,
     /// A structure went outside the supported flow regime.
     pub unsupported_structure_flow: bool,
+    /// Upstream node (zero-based) of the structure segment that went outside the regime.
+    pub structure_flow_node: Option<usize>,
+}
+
+impl AssemblyFlags {
+    /// Records one node's table evaluation. Only the observer counter moves.
+    pub(crate) fn observe(&mut self, props: &XsProps) {
+        if props.extension == Extension::AboveTop {
+            self.above_table_nodes += 1;
+        }
+    }
 }
 
 /// Scratch buffers reused across iterations (no allocation in the time loop), and the packed
@@ -210,6 +226,7 @@ impl Assembler {
                     } else {
                         NodeQ::default()
                     };
+                    flags.observe(&p);
                     let q = self.q[i];
                     let nq = NodeQ::new(&p, q, &prev, self.first[i]);
                     // Velocities: channel `(Q* f1)/A1` and total `Q/A`. The
@@ -288,6 +305,7 @@ impl Assembler {
                     };
                 if !supported {
                     flags.unsupported_structure_flow = true;
+                    flags.structure_flow_node = Some(i);
                     return flags;
                 }
             }
@@ -579,5 +597,89 @@ fn contraction_expansion(
             (twice * (v1 * v1)) / denominator,
             (twice * -(v2 * v2)) / denominator,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htab::{BIG, XsScalars, XsTable, col};
+
+    fn row(z: f32, ach: f32, kch: f32) -> [f32; col::N] {
+        let mut r = [0.0; col::N];
+        r[col::ELEV] = z;
+        r[col::AREA_CH] = ach;
+        r[col::CONV_CH] = kch;
+        r
+    }
+
+    /// JunctionHydraulics g03 XS 101, rows 0-7: the table tops out at 81.03 ft.
+    fn jh101() -> XsTable {
+        XsTable::new(
+            &[
+                row(74.53, 0.0, 0.0),
+                row(75.03, 3.824997, 64.059105),
+                row(76.03, 31.049984, 1267.4167),
+                row(77.03, 65.24997, 4039.6064),
+                row(78.03, 103.04997, 8065.014),
+                row(79.03, 144.44997, 13287.786),
+                row(80.03, 189.44998, 19703.795),
+                row(81.03, 238.04999, 27331.27),
+            ],
+            XsScalars {
+                zstrt: 75.03,
+                zinc: 1.0,
+                zmn: 74.54,
+                elv: 82.03,
+                z_ob_store: 82.53,
+                pilot_top: BIG,
+                slot_elev: BIG,
+            },
+            0,
+        )
+        .unwrap()
+    }
+
+    /// Stages above the table count; in-table and below-first-row stages do not, and the
+    /// convergence veto `extension` stays unset (observer only).
+    #[test]
+    fn above_table_stages_increment_the_extension_counter() {
+        let table = jh101();
+        let mut flags = AssemblyFlags::default();
+        for z in [79.576355, 74.78, 83.0, 90.0] {
+            flags.observe(&table.eval(z).expect("above the invert"));
+        }
+        assert_eq!(flags.above_table_nodes, 2);
+        assert!(!flags.extension, "the veto must stay unwired");
+    }
+
+    /// `Assembler::assemble` itself reports the stages above the table (deleting its
+    /// `flags.observe` call leaves the count at zero) and still leaves the veto unset.
+    #[test]
+    fn assemble_counts_stages_above_the_table_without_vetoing_convergence() {
+        use crate::test_support::trapezoid_model;
+        use fast_unsteady_linalg::hec_skyline::SkylineSystem;
+        let m = trapezoid_model(3, 1.0);
+        let top = 100.5 + 13.0; // the last table row
+        let assemble = |z: [f32; 2]| {
+            let mut asm = Assembler::new(m.net.nodes);
+            let mut sys = SkylineSystem::new(m.profile.clone());
+            let it = Iterate {
+                zold: &z,
+                qold: &[200.0, 200.0],
+                dzc: &[0.0, 0.0],
+                dqc: &[0.0, 0.0],
+                theta: 1.0,
+                dt: 60.0,
+                t_bc: 0.0,
+            };
+            asm.assemble(&m, &it, &mut sys)
+        };
+        let within = assemble([105.0, 104.9]);
+        assert_eq!(within.above_table_nodes, 0);
+        let above = assemble([top + 5.0, top + 4.0]);
+        assert_eq!(above.above_table_nodes, 2);
+        assert!(!above.extension, "the veto must stay unwired");
+        assert_eq!(assemble([top + 5.0, 104.9]).above_table_nodes, 1);
     }
 }

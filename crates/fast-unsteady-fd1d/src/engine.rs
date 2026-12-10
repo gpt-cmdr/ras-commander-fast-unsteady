@@ -145,6 +145,79 @@ pub struct Output {
     pub solves: usize,
     pub nonconverged_steps: usize,
     pub max_zerr: f32,
+    /// Observer-only counters; none of them feeds back into the solution.
+    pub telemetry: EngineTelemetry,
+}
+
+/// Observer-only record of events the engine accepts without a trace in the results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct EngineTelemetry {
+    /// Assemblies (one per iteration) in which at least one stage was above its cross-section
+    /// table, so the table was extended linearly. Native behaviour there is undecided, and the
+    /// convergence veto stays unwired (see [`crate::assemble::AssemblyFlags::extension`]).
+    pub above_table_assemblies: u64,
+    /// Node evaluations above the table, summed over those assemblies.
+    pub above_table_nodes: u64,
+    /// Unconverged steps whose saved best iterate replaced the last one (the native behaviour).
+    pub best_iterate_restores: u64,
+    /// Skyline rows whose back substitution met a zero diagonal against a nonzero numerator
+    /// (the specified arithmetic writes zero there). Not counted on the sparse solver path.
+    pub zero_pivot_rows: u64,
+}
+
+/// An accepted step must not carry a non-finite value. The convergence measures are maxima built
+/// with `>`, which a `NaN` never wins, so an all-`NaN` solve reads as zero change and converges;
+/// and a non-finite stage or flow change would be added to the stored state. `what` names the
+/// array, `iteration` is the last iteration of the step.
+fn nonfinite_values(
+    what: &str,
+    values: &[f32],
+    iteration: u32,
+    zero_pivot_rows: u64,
+) -> Option<Refusal> {
+    let row = fast_unsteady_linalg::hec_skyline::first_nonfinite(values)?;
+    Some(Refusal::unsupported(
+        "engine.nonfinite_solution",
+        format!(
+            "the accepted {what} is non-finite at row {row} of {} after iteration {iteration} \
+             ({zero_pivot_rows} zero-pivot row(s) so far); the step is refused instead of being \
+             accepted",
+            values.len()
+        ),
+        "P1",
+    ))
+}
+
+/// Where a structure left the implemented regime: nodes, time, iteration, and the flows and
+/// stages at both ends (a flow sign that differs across a bridge is the usual cause).
+fn structure_flow_detail(
+    asm: &Assembler,
+    node: Option<usize>,
+    t_bc: f32,
+    iteration: u32,
+) -> String {
+    let base = "structure flow is outside the implemented hydraulic regime";
+    let Some(i) = node.filter(|&i| i + 1 < asm.q.len()) else {
+        return base.to_owned();
+    };
+    format!(
+        "{base}: between nodes {} and {} at t = {t_bc} h, iteration {iteration} (flow {} / {} cfs, \
+         stage {} / {} ft)",
+        i + 1,
+        i + 2,
+        asm.q[i],
+        asm.q[i + 1],
+        asm.z[i],
+        asm.z[i + 1]
+    )
+}
+
+/// The restore after an unconverged step's last iteration: the saved iteration is strictly better
+/// than the last one, or an error is `NaN`.
+fn restores_best_iterate(last: &StepReport, best: f32, last_error: f32) -> bool {
+    !last.converged
+        && last.iterations > 0
+        && (best < last_error || last.zerr.is_nan() || last.qerr.is_nan())
 }
 
 /// Mutable state of a run; allocated once.
@@ -195,6 +268,10 @@ pub struct Engine<'m> {
     /// Solves of the current main step that a 1D-2D coupling retry discarded. Native counts
     /// every sweep in the `Last Iteration` summary.
     discarded_sweeps: Vec<StepReport>,
+    telemetry: EngineTelemetry,
+    /// Test hook: `(iteration, value)` overwrites the whole solution of that iteration.
+    #[cfg(test)]
+    fault: Option<(u32, f32)>,
 }
 
 struct LateralRun {
@@ -349,6 +426,9 @@ impl<'m> Engine<'m> {
             lateral_initial_ratio: 0.0,
             rule_flow_history: vec![Vec::new(); m.inline_overflows.len()],
             discarded_sweeps: Vec::new(),
+            telemetry: EngineTelemetry::default(),
+            #[cfg(test)]
+            fault: None,
             mesh_lateral: if m.mesh_laterals.is_empty() {
                 Vec::new()
             } else {
@@ -553,10 +633,14 @@ impl<'m> Engine<'m> {
                 },
                 &mut self.sys,
             );
+            if flags.above_table_nodes > 0 {
+                self.telemetry.above_table_assemblies += 1;
+                self.telemetry.above_table_nodes += u64::from(flags.above_table_nodes);
+            }
             if flags.unsupported_structure_flow {
                 return Err(Refusal::unsupported(
                     "engine.structure_flow",
-                    "structure flow is outside the implemented hydraulic regime",
+                    structure_flow_detail(&self.asm, flags.structure_flow_node, t_bc, k),
                     "P2",
                 ));
             }
@@ -656,6 +740,11 @@ impl<'m> Engine<'m> {
                 put_f32(&mut t.gauss_out, &self.x);
             }
             self.solves += 1;
+            #[cfg(test)]
+            if let Some((_, value)) = self.fault.filter(|&(at, _)| at == k) {
+                // Test hook: a non-finite solve (a zero leading pivot leaves every row so).
+                self.x.fill(value);
+            }
             // Measures on the raw increments, then the update.
             let (mut zerr, mut qerr, mut zn) = (0.0f32, 0.0f32, 0usize);
             for i in 0..n {
@@ -739,10 +828,8 @@ impl<'m> Engine<'m> {
         // unconverged step after at least one iteration): restore the saved iteration when it
         // was strictly better than the last or an error is NaN. The recorded errors and location
         // become the restored iteration's; the recorded count stays the last iteration's.
-        if !last.converged
-            && last.iterations > 0
-            && (best < last_error || last.zerr.is_nan() || last.qerr.is_nan())
-        {
+        if restores_best_iterate(&last, best, last_error) {
+            self.telemetry.best_iterate_restores += 1;
             self.dzc.copy_from_slice(&self.best_dzc);
             self.dqc.copy_from_slice(&self.best_dqc);
             self.pools.restore();
@@ -770,6 +857,33 @@ impl<'m> Engine<'m> {
                 ),
                 "P1",
             ));
+        }
+        // Acceptance: the step is accepted here (converged, or after the best-iterate rule above
+        // chose the state). A non-finite last iterate that the rule replaced with a finite saved
+        // iteration never reaches this point as state, so the native rescue is unchanged; what is
+        // refused is a step accepted as converged on a non-finite solve (an all-`NaN` solve
+        // measures as zero change), or accepted with a non-finite change.
+        let zero_pivot_rows = self.sys.zero_pivot_rows;
+        let it = last.iterations;
+        let refusal = (last.converged)
+            .then(|| nonfinite_values("linear-solve increment", &self.x, it, zero_pivot_rows))
+            .flatten()
+            .or_else(|| nonfinite_values("stage change", &self.dzc, it, zero_pivot_rows))
+            .or_else(|| nonfinite_values("flow change", &self.dqc, it, zero_pivot_rows))
+            .or_else(|| {
+                self.pools.first_nonfinite_delta().map(|pool| {
+                    Refusal::unsupported(
+                        "engine.nonfinite_solution",
+                        format!(
+                            "the accepted stage change of storage area {pool} is non-finite \
+                             after iteration {it}; the step is refused instead of being accepted"
+                        ),
+                        "P1",
+                    )
+                })
+            });
+        if let Some(refusal) = refusal {
+            return Err(refusal);
         }
         if let Some(exchange) = mesh.as_ref() {
             self.mesh_lateral.fill(0.0);
@@ -1182,6 +1296,10 @@ impl<'m> Engine<'m> {
         self.pools.finalize(&mut out.pools);
         out.steps = m.steps;
         out.solves = self.solves;
+        out.telemetry = EngineTelemetry {
+            zero_pivot_rows: self.sys.zero_pivot_rows,
+            ..self.telemetry
+        };
         debug_assert_eq!(out.wse.len(), out.output_rows * n);
         Ok(out)
     }
@@ -1444,5 +1562,215 @@ impl<'m> Engine<'m> {
                 out.min_q[i] = (q, z, step);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::trapezoid_model;
+    use fast_unsteady_linalg::hec_skyline::{SkylineProfile, SkylineSystem};
+
+    fn report(converged: bool, iterations: u32, zerr: f32) -> StepReport {
+        StepReport {
+            iterations,
+            zerr,
+            qerr: 0.0,
+            zerr_node: 0,
+            last_pool: None,
+            converged,
+        }
+    }
+
+    /// A solve with a zero leading pivot leaves non-finite increments, which the convergence
+    /// measures (maxima built with `>`) read as zero change, i.e. converged. The guard refuses
+    /// the step with `engine.nonfinite_solution` before they are measured.
+    #[test]
+    fn zero_leading_pivot_is_refused_not_converged() {
+        let profile = SkylineProfile::from_preprocessor(
+            2,
+            &[1, 3],
+            &[0, 1],
+            &[0, 1],
+            &[1, 0],
+            &[1, 1],
+            &[1, 1],
+            &[],
+        )
+        .unwrap();
+        let mut sys = SkylineSystem::new(profile);
+        sys.set(1, 1, 0.0);
+        sys.set(1, 2, 1.0);
+        sys.set(2, 1, 1.0);
+        sys.set(2, 2, 1.0);
+        sys.rhs.copy_from_slice(&[1.0, 2.0]);
+        let mut x = [0.0f32; 2];
+        sys.solve(&mut x);
+        // The legacy measure: a NaN increment never wins the `>` it is built from.
+        let nan_only = [f32::NAN; 2];
+        let mut legacy = 0.0f32;
+        for v in nan_only {
+            if v.abs() > legacy {
+                legacy = v.abs();
+            }
+        }
+        assert_eq!(legacy, 0.0, "a NaN-only solve would measure as converged");
+        let refusal = nonfinite_values("linear-solve increment", &x, 0, sys.zero_pivot_rows)
+            .expect("refused");
+        assert_eq!(refusal.feature, "engine.nonfinite_solution");
+        assert!(!refusal.invalid);
+        assert!(refusal.detail.contains("non-finite"), "{}", refusal.detail);
+        assert!(nonfinite_values("linear-solve increment", &nan_only, 3, 0).is_some());
+        assert!(nonfinite_values("linear-solve increment", &[0.0, 1.0, -2.0], 0, 0).is_none());
+    }
+
+    /// The headline guard, through `Engine::step` and `Engine::run`: an all-`NaN` solve (what a
+    /// zero leading pivot leaves) measures as zero change, so the step would be accepted as
+    /// converged; it is refused instead.
+    #[test]
+    fn engine_refuses_a_step_accepted_as_converged_on_a_nan_solution() {
+        let m = trapezoid_model(3, 1.0);
+        let mut clean = Engine::new(&m);
+        let ok = clean.step(60.0, 1.0, 0.0).expect("the clean step solves");
+        assert!(ok.zerr.is_finite() && clean.zold.iter().all(|z| z.is_finite()));
+
+        let mut engine = Engine::new(&m);
+        engine.fault = Some((0, f32::NAN));
+        let refusal = engine
+            .step(60.0, 1.0, 0.0)
+            .expect_err("a NaN solve is refused");
+        assert_eq!(refusal.feature, "engine.nonfinite_solution");
+        assert!(!refusal.invalid);
+        assert!(
+            refusal.detail.contains("linear-solve increment"),
+            "{}",
+            refusal.detail
+        );
+
+        let mut run = Engine::new(&m);
+        run.fault = Some((0, f32::NAN));
+        let refusal = run.run().expect_err("the run is refused");
+        assert_eq!(refusal.feature, "engine.nonfinite_solution");
+    }
+
+    /// An unconverged step whose last, all-`NaN` iteration is taken as the minimum-error one
+    /// (its measured error is zero) would add a `NaN` change to the stage and flow state; the
+    /// accepted change is refused.
+    #[test]
+    fn engine_refuses_a_non_finite_accepted_change() {
+        // `qtol` of zero keeps every iteration unconverged, so iteration 3 is the last.
+        let m = trapezoid_model(3, 0.0);
+        let mut engine = Engine::new(&m);
+        engine.fault = Some((3, f32::NAN));
+        let refusal = engine.step(60.0, 1.0, 0.0).expect_err("refused");
+        assert_eq!(refusal.feature, "engine.nonfinite_solution");
+        assert!(
+            refusal.detail.contains("stage change"),
+            "{}",
+            refusal.detail
+        );
+    }
+
+    /// The native best-iterate rule rescues a step whose last iteration is non-finite, so the
+    /// guard (which tests the accepted state, not every solve) leaves that run untouched: the
+    /// result is bit-identical to a step that stopped at the best iteration.
+    #[test]
+    fn a_non_finite_last_iterate_rescued_by_the_best_iterate_is_not_refused() {
+        // `qtol` of zero keeps every iteration unconverged, so iteration 3 is reached.
+        let m = trapezoid_model(3, 0.0);
+        let mut rescued = Engine::new(&m);
+        rescued.fault = Some((3, f32::INFINITY));
+        let report = rescued.step(60.0, 1.0, 0.0).expect("rescued, not refused");
+        assert!(
+            rescued.x.iter().any(|v| v.is_infinite()),
+            "the last iterate is non-finite"
+        );
+        assert!(!report.converged);
+        assert_eq!(report.iterations, 3);
+        assert_eq!(rescued.telemetry.best_iterate_restores, 1);
+        assert!(report.zerr.is_finite() && report.qerr.is_finite());
+        assert!(
+            rescued
+                .zold
+                .iter()
+                .chain(&rescued.qold)
+                .all(|v| v.is_finite())
+        );
+
+        // The same step stopped at iteration 2 (no fault) holds the identical accepted state.
+        let m2 = trapezoid_model(2, 0.0);
+        let mut stopped = Engine::new(&m2);
+        let reference = stopped.step(60.0, 1.0, 0.0).expect("clean");
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&rescued.zold), bits(&stopped.zold));
+        assert_eq!(bits(&rescued.qold), bits(&stopped.qold));
+        assert_eq!(report.zerr.to_bits(), reference.zerr.to_bits());
+
+        // And the run continues: the next step solves cleanly.
+        let next = rescued.step(60.0, 1.0, 0.0).expect("continues");
+        assert!(next.zerr.is_finite());
+    }
+
+    #[test]
+    fn best_iterate_restore_decision_matches_the_native_rule() {
+        // Unconverged, saved iteration strictly better: restore.
+        assert!(restores_best_iterate(&report(false, 4, 1.0), 0.5, 2.0));
+        // A tie keeps the last iteration.
+        assert!(!restores_best_iterate(&report(false, 4, 1.0), 2.0, 2.0));
+        // Converged steps and first-iteration steps never restore.
+        assert!(!restores_best_iterate(&report(true, 4, 1.0), 0.5, 2.0));
+        assert!(!restores_best_iterate(&report(false, 0, 1.0), 0.5, 2.0));
+        // A NaN error restores whatever the comparison says.
+        assert!(restores_best_iterate(&report(false, 2, f32::NAN), 3.0, 2.0));
+    }
+
+    #[test]
+    fn structure_flow_refusal_names_nodes_time_and_values() {
+        let mut asm = Assembler::new(3);
+        asm.q = vec![10.0, -2.5, 0.0];
+        asm.z = vec![101.5, 100.25, 99.0];
+        let detail = structure_flow_detail(&asm, Some(0), 1.5, 2);
+        assert!(detail.starts_with("structure flow is outside the implemented hydraulic regime"));
+        assert!(
+            detail.contains("between nodes 1 and 2 at t = 1.5 h, iteration 2"),
+            "{detail}"
+        );
+        assert!(detail.contains("flow 10 / -2.5 cfs"), "{detail}");
+        assert!(detail.contains("stage 101.5 / 100.25 ft"), "{detail}");
+        // Without a node, or past the array, the message is the bare regime text.
+        assert!(!structure_flow_detail(&asm, None, 1.5, 2).contains("between"));
+        assert!(!structure_flow_detail(&asm, Some(2), 1.5, 2).contains("between"));
+    }
+
+    /// The engine tallies the assemblies and nodes above the table (the call in `step_inner`)
+    /// and counts nothing for a step inside it.
+    #[test]
+    fn engine_tallies_stages_above_the_table() {
+        let mut high = trapezoid_model(3, 0.0);
+        high.ic.z = vec![120.0, 119.9];
+        let mut engine = Engine::new(&high);
+        engine.step(60.0, 1.0, 0.0).expect("steps above the table");
+        let t = engine.telemetry;
+        assert_eq!(t.above_table_assemblies, 4, "one per iteration, 0..=3");
+        assert!(t.above_table_nodes >= 4, "{t:?}");
+
+        let low = trapezoid_model(3, 0.0);
+        let mut engine = Engine::new(&low);
+        engine.step(60.0, 1.0, 0.0).expect("steps in the table");
+        assert_eq!(engine.telemetry.above_table_assemblies, 0);
+        assert_eq!(engine.telemetry.above_table_nodes, 0);
+    }
+
+    #[test]
+    fn telemetry_serializes_its_counters() {
+        let t = EngineTelemetry {
+            above_table_assemblies: 2,
+            above_table_nodes: 5,
+            best_iterate_restores: 7,
+            zero_pivot_rows: 1,
+        };
+        let v = serde_json::to_value(t).unwrap();
+        assert_eq!(v["above_table_nodes"], 5);
+        assert_eq!(v["best_iterate_restores"], 7);
     }
 }
