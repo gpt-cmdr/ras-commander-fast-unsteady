@@ -5,6 +5,19 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### faer solver (opt-in `--solver faer`)
+
+- `FAST_UNSTEADY_FAER_ORDERING` gains `auto` (now the default) and `auto:N`: AMD for patterns of
+  at most 30,000 rows, Nested Dissection above. Every pattern of 30,000 rows or fewer is
+  ordered and factored exactly as before, so every qualified plan (all at most 5,391 cells)
+  keeps its bits. Solvers that re-analyse per wet set or local grid (DW active domain, DW
+  partial grid, SWE-ELM partial pressure) keep AMD under `auto`, because Nested Dissection's
+  analysis costs 4-8x AMD's. `amd` restores the previous behaviour at every size.
+- `FaerSpdSolver::factor` skips its O(nnz) pattern comparison when the caller passes the same
+  pattern buffers that last passed it (debug builds still compare in full). Bitwise unchanged.
+- New benchmark `examples/faer_sprint1_bench.rs` (min / median / max over repeats, solution-bit
+  dumps for cross-build SHA-256 parity).
+
 ### Documentation
 
 - The engine's short name is now **fun** (Fast UNsteady), introduced in the README. Only the prose

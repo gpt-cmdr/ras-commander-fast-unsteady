@@ -679,6 +679,12 @@ pub fn faer_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::default())
 }
 
+/// The faer backend for patterns re-analysed per wet set or local grid (AMD under `auto`).
+#[cfg(feature = "faer")]
+pub fn faer_variable_pattern_solver() -> Box<dyn LinearSolver> {
+    Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::for_variable_patterns())
+}
+
 /// Opt-in double-pairwise aggregation AMG-FCG backend (`--solver amg`).
 /// See `equivalence/cpu-amg.json` for the post-fix per-plan parity records.
 pub fn amg_solver() -> Box<dyn LinearSolver> {

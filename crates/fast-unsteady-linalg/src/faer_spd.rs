@@ -8,7 +8,7 @@
 //! | `FAST_UNSTEADY_FAER_DIRECT` | on | u32 indices and the fork's pre-permuted numeric plan (`llt_numeric_plan`): each refactorization gathers the values into the permuted structure built once at analysis, instead of permuting the matrix again. Bitwise identical factors. `0` restores the usize path that permutes on every factorization. |
 //! | `FAST_UNSTEADY_FAER_SUPERNODAL` | `auto` | faer's simplicial/supernodal choice: `auto` (faer's flop-ratio threshold 1.0), `simplicial`, `supernodal`, a ratio multiplier such as `0.4`, or `rows:N` (supernodal from N rows). Changes the factorization, so it is a validated-level change, not a bitwise one. |
 //! | `FAST_UNSTEADY_FAER_SMALL_RHS` | off | the fork's scalar one-RHS solve path for small supernodes (supernodal factors only; last bits may differ). |
-//! | `FAST_UNSTEADY_FAER_ORDERING` | `amd` | symmetric fill-reducing ordering: `amd` (default, bitwise backward-compatible) or `nd` (pure-Rust Nested Dissection for $O(N \log N)$ fill-in on large 2D meshes). |
+//! | `FAST_UNSTEADY_FAER_ORDERING` | `auto` | symmetric fill-reducing ordering: `auto` (default: AMD up to [`AUTO_ND_ABOVE_ROWS`] = 30,000 rows, so every pattern of that size or smaller keeps the AMD bits; Nested Dissection above), `auto:N` (the same with the switch at N rows), `amd` (AMD at every size, the pre-`auto` default) or `nd` (pure-Rust Nested Dissection for $O(N \log N)$ fill-in on large 2D meshes). |
 //! | `FAST_UNSTEADY_FAER_THREADS` | `1` | faer parallelism (requires `--features faer-rayon`): `1` uses `Par::Seq` (default, deterministic); `0` uses all rayon threads; `N > 1` uses `Par::rayon(N)`. Without `faer-rayon`, always uses `Par::Seq`. |
 
 use crate::nd::{nested_dissection, nested_dissection_u32};
@@ -26,14 +26,34 @@ use faer::{Conj, MatMut, Par, Side};
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
+/// Rows above which [`Ordering::Auto`] switches from AMD to Nested Dissection by default.
+///
+/// Every pattern with at most this many rows is ordered by AMD exactly as before `Auto`
+/// existed, so its factors and solutions are bitwise unchanged. Measured on the synthetic
+/// randomly numbered 2D DW systems (`examples/faer_sprint1_bench.rs`), single thread.
+pub const AUTO_ND_ABOVE_ROWS: usize = 30_000;
+
 /// Fill-reducing ordering for sparse Cholesky.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ordering {
-    /// Approximate Minimum Degree (faer's default; strict small-mesh backward compatibility).
+    /// AMD for patterns of at most [`FaerOptions::auto_nd_above`] rows, Nested Dissection above.
     #[default]
+    Auto,
+    /// Approximate Minimum Degree (faer's default; strict small-mesh backward compatibility).
     Amd,
     /// Pure-Rust Nested Dissection (pseudo-peripheral BFS + FM vertex separators).
     NestedDissection,
+}
+
+impl Ordering {
+    /// The concrete ordering (`Amd` or `NestedDissection`) for a pattern of `rows` rows.
+    pub fn resolve(self, rows: usize, auto_nd_above: usize) -> Self {
+        match self {
+            Self::Auto if rows > auto_nd_above => Self::NestedDissection,
+            Self::Auto => Self::Amd,
+            other => other,
+        }
+    }
 }
 
 /// How faer chooses between the simplicial and supernodal factorizations.
@@ -56,6 +76,8 @@ pub struct FaerOptions {
     pub supernodal: Supernodal,
     pub small_rhs: bool,
     pub ordering: Ordering,
+    /// [`Ordering::Auto`] uses Nested Dissection above this many rows, AMD at or below it.
+    pub auto_nd_above: usize,
     /// Thread count for faer numeric factorization and solve (`1` = `Par::Seq`, `0` = all rayon threads).
     pub threads: usize,
 }
@@ -66,7 +88,8 @@ impl Default for FaerOptions {
             direct: true,
             supernodal: Supernodal::Auto,
             small_rhs: false,
-            ordering: Ordering::Amd,
+            ordering: Ordering::Auto,
+            auto_nd_above: AUTO_ND_ABOVE_ROWS,
             threads: 1,
         }
     }
@@ -92,14 +115,20 @@ impl FaerOptions {
                 },
             })
             .unwrap_or(d.supernodal);
+        let mut auto_nd_above = d.auto_nd_above;
         let ordering = std::env::var("FAST_UNSTEADY_FAER_ORDERING")
             .ok()
             .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some(Ordering::Auto),
                 "amd" => Some(Ordering::Amd),
                 "nd" | "nested_dissection" | "nested-dissection" => {
                     Some(Ordering::NestedDissection)
                 }
-                _ => None,
+                text => {
+                    let rows = text.strip_prefix("auto:")?.trim().parse().ok()?;
+                    auto_nd_above = rows;
+                    Some(Ordering::Auto)
+                }
             })
             .unwrap_or(d.ordering);
         let threads = std::env::var("FAST_UNSTEADY_FAER_THREADS")
@@ -111,6 +140,7 @@ impl FaerOptions {
             supernodal,
             small_rhs: on("FAST_UNSTEADY_FAER_SMALL_RHS", d.small_rhs),
             ordering,
+            auto_nd_above,
             threads,
         }
     }
@@ -180,6 +210,8 @@ pub fn kind_counts() -> (u64, u64) {
 pub struct FaerSpdSolver {
     analysis: Option<Analysis>,
     custom_options: Option<FaerOptions>,
+    /// See [`FaerSpdSolver::for_variable_patterns`].
+    variable_patterns: bool,
 }
 
 impl FaerSpdSolver {
@@ -189,6 +221,30 @@ impl FaerSpdSolver {
         Self {
             analysis: None,
             custom_options: Some(options),
+            variable_patterns: false,
+        }
+    }
+
+    /// A solver for patterns that change often (re-analysed for each new wet set or local grid).
+    ///
+    /// [`Ordering::Auto`] keeps AMD at every size here: Nested Dissection's analysis costs about
+    /// 4-7x AMD's on 2D meshes (`examples/faer_sprint1_bench.rs`), which a few factorizations
+    /// per pattern do not repay. Explicit `amd` / `nd` orderings apply unchanged.
+    pub fn for_variable_patterns() -> Self {
+        Self {
+            analysis: None,
+            custom_options: None,
+            variable_patterns: true,
+        }
+    }
+
+    /// The concrete ordering this solver uses for a pattern of `rows` rows.
+    pub fn ordering_for(&self, rows: usize) -> Ordering {
+        let options = self.active_options();
+        if self.variable_patterns && options.ordering == Ordering::Auto {
+            Ordering::Amd
+        } else {
+            options.ordering.resolve(rows, options.auto_nd_above)
         }
     }
 }
@@ -223,6 +279,8 @@ impl Symbolic {
 
 struct Analysis {
     pattern: CsrPattern,
+    /// The concrete ordering (`Amd` or `NestedDissection`) the symbolic analysis used.
+    ordering: Ordering,
     symbolic: Symbolic,
     values: Vec<f64>,
     scratch: MemBuffer,
@@ -230,6 +288,35 @@ struct Analysis {
     /// The matrix values of the current factor (kept for the factor skip).
     input: Vec<f64>,
     scratch_bytes: usize,
+    /// Buffer identity of the caller's pattern that last passed the full comparison with
+    /// `pattern` (see [`PatternIdentity`]). Cleared by every `analyze`.
+    verified: Option<PatternIdentity>,
+}
+
+/// Address and length of a caller pattern's `row_ptr` and `col_idx` buffers.
+///
+/// `factor` compares the caller's pattern with the analysed one in full (O(nnz)) only when
+/// these differ from the buffers that last passed that comparison. A different pattern held in
+/// any other allocation is therefore still always rejected. What the identity cannot see is the
+/// same buffers being rewritten in place, or freed and reallocated at the same address with
+/// new contents, between `factor` calls without a new `analyze`: that breaks the
+/// [`LinearSolver`] contract (a new pattern needs `analyze`). Debug builds keep the full
+/// comparison on every call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PatternIdentity {
+    n: usize,
+    row_ptr: (usize, usize),
+    col_idx: (usize, usize),
+}
+
+impl PatternIdentity {
+    fn of(pattern: &CsrPattern) -> Self {
+        Self {
+            n: pattern.n,
+            row_ptr: (pattern.row_ptr.as_ptr() as usize, pattern.row_ptr.len()),
+            col_idx: (pattern.col_idx.as_ptr() as usize, pattern.col_idx.len()),
+        }
+    }
 }
 
 impl Analysis {
@@ -319,13 +406,14 @@ impl FaerSpdSolver {
             ..Default::default()
         };
         let symbolic_error = |e| SolverError::Backend(format!("faer symbolic LLT: {e:?}"));
+        let ordering = faer_options.ordering;
         if faer_options.direct {
             let (col_ptr, row_idx) = (narrow(&pattern.row_ptr)?, narrow(&pattern.col_idx)?);
             let lower = SymbolicSparseColMatRef::new_checked(
                 pattern.n, pattern.n, &col_ptr, None, &row_idx,
             );
-            let symbolic = match faer_options.ordering {
-                Ordering::Amd => {
+            let symbolic = match ordering {
+                Ordering::Auto | Ordering::Amd => {
                     factorize_symbolic_cholesky(lower, Side::Lower, SymmetricOrdering::Amd, params)
                 }
                 Ordering::NestedDissection => {
@@ -348,8 +436,8 @@ impl FaerSpdSolver {
             Ok((Symbolic::Direct { symbolic, plan }, layout))
         } else {
             let lower = as_lower_csc(pattern);
-            let symbolic = match faer_options.ordering {
-                Ordering::Amd => {
+            let symbolic = match ordering {
+                Ordering::Auto | Ordering::Amd => {
                     factorize_symbolic_cholesky(lower, Side::Lower, SymmetricOrdering::Amd, params)
                 }
                 Ordering::NestedDissection => {
@@ -385,20 +473,28 @@ impl LinearSolver for FaerSpdSolver {
 
     fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError> {
         pattern.validate_spd_upper()?;
-        let faer_options = self.active_options();
+        let faer_options = FaerOptions {
+            ordering: self.ordering_for(pattern.n),
+            ..self.active_options()
+        };
         let use_cache = self.custom_options.is_none() && spd_reuse::options().pattern_cache;
         if spd_reuse::STATS || use_cache {
             let key = spd_reuse::csr_key(pattern);
             spd_reuse::pattern("faer", key);
             if use_cache {
                 self.park();
-                if let Some(found) =
-                    PARKED.with(|p| p.borrow_mut().take(key, |a| &a.pattern == pattern))
-                {
+                if let Some(found) = PARKED.with(|p| {
+                    p.borrow_mut().take(key, |a| {
+                        a.ordering == faer_options.ordering && &a.pattern == pattern
+                    })
+                }) {
                     spd_reuse::count("faer.cache_hit");
                     spd_reuse::note_hit(true);
                     LAST_LEN_VAL.with(|v| v.set(Some(found.symbolic.len_val())));
-                    self.analysis = Some(found);
+                    self.analysis = Some(Analysis {
+                        verified: None,
+                        ..found
+                    });
                     return Ok(());
                 }
                 spd_reuse::count("faer.cache_miss");
@@ -423,12 +519,14 @@ impl LinearSolver for FaerSpdSolver {
         let scratch = MemBuffer::new(layout);
         self.analysis = Some(Analysis {
             pattern: pattern.clone(),
+            ordering: faer_options.ordering,
             values: vec![0.0; len_val],
             symbolic,
             scratch,
             factored: false,
             input: Vec::new(),
             scratch_bytes,
+            verified: None,
         });
         Ok(())
     }
@@ -439,12 +537,16 @@ impl LinearSolver for FaerSpdSolver {
             .analysis
             .as_mut()
             .ok_or(SolverError::OutOfOrder("factor before analyze"))?;
-        if matrix.pattern != a.pattern || matrix.values.len() != a.pattern.nnz() {
+        let identity = PatternIdentity::of(&matrix.pattern);
+        let verified = a.verified == Some(identity) && !cfg!(debug_assertions);
+        if (!verified && matrix.pattern != a.pattern) || matrix.values.len() != a.pattern.nnz() {
             a.factored = false;
+            a.verified = None;
             return Err(SolverError::DimensionMismatch(
                 "values or pattern differ from analysis".into(),
             ));
         }
+        a.verified = Some(identity);
         let options = spd_reuse::options();
         let track = options.skip_equal || spd_reuse::STATS;
         if track && a.factored && spd_reuse::bitwise_equal(&a.input, &matrix.values) {
@@ -593,14 +695,17 @@ mod tests {
         let mut solver = FaerSpdSolver {
             analysis: Some(Analysis {
                 pattern: matrix.pattern.clone(),
+                ordering: Ordering::Amd,
                 values: vec![0.0; symbolic.len_val()],
                 symbolic,
                 scratch_bytes: 0,
                 scratch: MemBuffer::new(layout),
                 factored: false,
                 input: Vec::new(),
+                verified: None,
             }),
             custom_options: None,
+            variable_patterns: false,
         };
         let rhs: Vec<f64> = (0..matrix.pattern.n)
             .map(|i| (i % 7) as f64 - 3.0)
@@ -653,14 +758,17 @@ mod tests {
         let mut solver = FaerSpdSolver {
             analysis: Some(Analysis {
                 pattern: matrix.pattern.clone(),
+                ordering: Ordering::Amd,
                 values: vec![0.0; symbolic.len_val()],
                 symbolic,
                 scratch_bytes: 0,
                 scratch: MemBuffer::new(layout),
                 factored: false,
                 input: Vec::new(),
+                verified: None,
             }),
             custom_options: None,
+            variable_patterns: false,
         };
         let result = solver.factor(matrix);
         solver.analysis = None;
@@ -857,5 +965,95 @@ mod tests {
                 "expected ND fill ({nd_fill}) < AMD fill ({amd_fill}) on 160x160 grid"
             );
         }
+    }
+
+    fn solve_once(solver: &mut FaerSpdSolver, m: &CsrMatrix) -> Vec<f64> {
+        let rhs: Vec<f64> = (0..m.pattern.n)
+            .map(|i| ((i * 31) % 19) as f64 - 9.0)
+            .collect();
+        let mut x = vec![0.0; m.pattern.n];
+        solver.analyze(&m.pattern).unwrap();
+        solver.factor_solve(m, &rhs, &mut x).unwrap();
+        x
+    }
+
+    /// `Auto` resolves to AMD at or below the threshold and to ND above it, and gives exactly
+    /// the bits of the ordering it resolves to.
+    #[test]
+    fn auto_ordering_is_bitwise_amd_at_or_below_threshold_and_nd_above() {
+        assert_eq!(FaerOptions::default().ordering, Ordering::Auto);
+        assert_eq!(
+            Ordering::Auto.resolve(AUTO_ND_ABOVE_ROWS, AUTO_ND_ABOVE_ROWS),
+            Ordering::Amd
+        );
+        assert_eq!(
+            Ordering::Auto.resolve(AUTO_ND_ABOVE_ROWS + 1, AUTO_ND_ABOVE_ROWS),
+            Ordering::NestedDissection
+        );
+        assert_eq!(Ordering::Amd.resolve(usize::MAX, 0), Ordering::Amd);
+        let with = |ordering, auto_nd_above| {
+            FaerSpdSolver::with_options(FaerOptions {
+                ordering,
+                auto_nd_above,
+                ..FaerOptions::default()
+            })
+        };
+        let m = grid(60, 5);
+        let n = m.pattern.n;
+        let amd = solve_once(&mut with(Ordering::Amd, n), &m);
+        let nd = solve_once(&mut with(Ordering::NestedDissection, n), &m);
+        // At the threshold (n rows, switch above n): AMD bits.
+        assert!(spd_reuse::bitwise_equal(
+            &amd,
+            &solve_once(&mut with(Ordering::Auto, n), &m)
+        ));
+        // Above the threshold: ND bits.
+        assert!(spd_reuse::bitwise_equal(
+            &nd,
+            &solve_once(&mut with(Ordering::Auto, n - 1), &m)
+        ));
+        // A variable-pattern solver keeps AMD under `Auto` at any size,
+        // while preserving explicit `NestedDissection` overrides.
+        let mut variable = FaerSpdSolver::for_variable_patterns();
+        variable.custom_options = Some(FaerOptions {
+            ordering: Ordering::Auto,
+            ..FaerOptions::default()
+        });
+        assert_eq!(variable.ordering_for(usize::MAX), Ordering::Amd);
+        variable.custom_options = Some(FaerOptions {
+            ordering: Ordering::NestedDissection,
+            ..FaerOptions::default()
+        });
+        assert_eq!(
+            variable.ordering_for(usize::MAX),
+            Ordering::NestedDissection
+        );
+    }
+
+    /// The buffer-identity fast path never accepts a different pattern held in another
+    /// allocation, before or after the fast path has been taken.
+    #[test]
+    fn factor_rejects_a_different_pattern_after_identity_fast_path() {
+        let m = grid(20, 1);
+        let other = grid(20, 2);
+        assert_eq!(m.pattern.n, other.pattern.n);
+        assert_eq!(m.pattern.nnz(), other.pattern.nnz());
+        assert_ne!(m.pattern, other.pattern);
+        let mut solver = FaerSpdSolver::with_options(FaerOptions::default());
+        solver.analyze(&m.pattern).unwrap();
+        solver.factor(&m).unwrap();
+        solver.factor(&m).unwrap(); // identity fast path in release builds
+        let mismatch = CsrMatrix {
+            pattern: other.pattern.clone(),
+            values: m.values.clone(),
+        };
+        assert!(matches!(
+            solver.factor(&mismatch),
+            Err(SolverError::DimensionMismatch(_))
+        ));
+        // An equal pattern in a fresh allocation passes the full comparison.
+        let copy = m.clone();
+        solver.factor(&copy).unwrap();
+        solver.factor(&m).unwrap();
     }
 }
