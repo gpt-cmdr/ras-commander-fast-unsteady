@@ -1012,9 +1012,22 @@ mod tests {
             &nd,
             &solve_once(&mut with(Ordering::Auto, n - 1), &m)
         ));
-        // A variable-pattern solver keeps AMD under `Auto` at any size.
-        let variable = FaerSpdSolver::for_variable_patterns();
+        // A variable-pattern solver keeps AMD under `Auto` at any size,
+        // while preserving explicit `NestedDissection` overrides.
+        let mut variable = FaerSpdSolver::for_variable_patterns();
+        variable.custom_options = Some(FaerOptions {
+            ordering: Ordering::Auto,
+            ..FaerOptions::default()
+        });
         assert_eq!(variable.ordering_for(usize::MAX), Ordering::Amd);
+        variable.custom_options = Some(FaerOptions {
+            ordering: Ordering::NestedDissection,
+            ..FaerOptions::default()
+        });
+        assert_eq!(
+            variable.ordering_for(usize::MAX),
+            Ordering::NestedDissection
+        );
     }
 
     /// The buffer-identity fast path never accepts a different pattern held in another
