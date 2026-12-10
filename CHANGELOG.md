@@ -5,6 +5,16 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Diagnostics & verification
+
+- Opt-in Wave 2 `T9` HTAB certifier (`fast_unsteady_2d::htab::certify_htab_tables` and
+  `certify_cell_curve`) validating 2D cell volume-elevation tables in exact dyadic rational
+  arithmetic over stored `f32` values (`Htab.Valid` / `Htab.StrictValid`, empty perimeter ghost
+  vs active physical classification, sub-invert first-slope metrics, and native step-8 `BaseClamp`
+  alignment). Zero overhead and zero behavioral change when unset; `FAST_UNSTEADY_HTAB_AUDIT=1`
+  emits a structured load-time summary per 2D flow area to stderr, and
+  `FAST_UNSTEADY_HTAB_STRICT=1` fails fast on any strict certification violation.
+
 ### Scope guard
 
 - Plans with land-cover calibration regions (`LCMann Region` in the geometry) are refused with
