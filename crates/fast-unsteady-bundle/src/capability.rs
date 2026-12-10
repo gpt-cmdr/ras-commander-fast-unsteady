@@ -7,6 +7,7 @@
 
 use crate::Bundle;
 use crate::hdf::{H5, Result};
+use crate::sidecar::{ROUGHNESS_FACTORS_PHASE, ROUGHNESS_FLAGS_UNREADABLE_KEY, RoughnessFlags};
 use serde::Serialize;
 
 /// What the solver does with a detected feature.
@@ -145,6 +146,25 @@ fn calibration_region_refusal(regions: u64) -> Option<Feature> {
 }
 
 /// Constant high-water marks are observations associated with the geometry for display.
+/// Refusals for the `Flow and Seasonal Roughness Flag (plan)` switches of the boundary sidecar.
+/// No solver multiplies Manning's n by a flow or seasonal factor, so an enabled switch is refused
+/// (`plan.flow_roughness_factors`, `plan.seasonal_roughness_factors`) and an unreadable switch
+/// line is refused rather than taken as off. Nothing is reported when both are off (`F F`) or the
+/// block is absent (the solvers that need the block refuse its absence themselves).
+fn roughness_flag_refusals(
+    flags: std::result::Result<Option<RoughnessFlags>, String>,
+) -> Vec<Feature> {
+    match flags {
+        Ok(Some(flags)) => flags
+            .active()
+            .into_iter()
+            .map(|(key, detail)| refuse(key, detail, ROUGHNESS_FACTORS_PHASE))
+            .collect(),
+        Ok(None) => Vec::new(),
+        Err(detail) => vec![refuse(ROUGHNESS_FLAGS_UNREADABLE_KEY, detail, "unknown")],
+    }
+}
+
 fn is_high_water_mark_metadata(h: &H5) -> Result<bool> {
     const OBSERVED: &str = "Event Conditions/Observed Data";
     const HIGH_WATER_MARK: &str = "Event Conditions/Observed Data/High Water Mark";
@@ -490,6 +510,11 @@ pub fn assess(b: &Bundle) -> Result<CapabilityReport> {
         _ => {}
     }
 
+    // Flow and seasonal roughness factors (boundary sidecar switches).
+    f.extend(roughness_flag_refusals(
+        crate::sidecar::read_roughness_flags(&b.summary.boundary_sidecar.path),
+    ));
+
     // Event conditions.
     let (ev_groups, ev_sets) = h.members("Event Conditions")?;
     for g in ev_groups.iter().chain(&ev_sets) {
@@ -609,7 +634,64 @@ fn inline_and_river_crossings(h: &crate::hdf::H5, count: u64) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GEOMETRY_PLANNED, Support, calibration_region_refusal};
+    use super::{GEOMETRY_PLANNED, Support, calibration_region_refusal, roughness_flag_refusals};
+    use crate::sidecar::{
+        FLOW_ROUGHNESS_KEY, ROUGHNESS_FLAG_TITLE, ROUGHNESS_FLAGS_UNREADABLE_KEY,
+        SEASONAL_ROUGHNESS_KEY, roughness_flags,
+    };
+
+    fn sidecar(switches: &str) -> String {
+        format!(
+            "HEC-RAS 7.0.2 October 2026\nInitial Conditions Flow Information\n 3\n{ROUGHNESS_FLAG_TITLE}\n{switches}\n       3       0  0.001\n"
+        )
+    }
+
+    fn refused_keys(switches: &str) -> Vec<String> {
+        roughness_flag_refusals(roughness_flags(&sidecar(switches)))
+            .into_iter()
+            .map(|feature| {
+                assert!(
+                    matches!(feature.support, Support::Refused { .. }),
+                    "{switches:?}: {} must be refused",
+                    feature.key
+                );
+                feature.key
+            })
+            .collect()
+    }
+
+    #[test]
+    fn roughness_flags_off_add_no_feature() {
+        // `F F` must not add even a supported feature: the 2D dispatcher refuses unqualified keys.
+        assert!(refused_keys("       F       F").is_empty());
+        assert!(roughness_flag_refusals(Ok(None)).is_empty());
+    }
+
+    #[test]
+    fn enabled_roughness_flags_are_refused() {
+        assert_eq!(refused_keys("       T       F"), [FLOW_ROUGHNESS_KEY]);
+        assert_eq!(refused_keys("       F       T"), [SEASONAL_ROUGHNESS_KEY]);
+        assert_eq!(
+            refused_keys("       T       T"),
+            [FLOW_ROUGHNESS_KEY, SEASONAL_ROUGHNESS_KEY]
+        );
+        for feature in roughness_flag_refusals(roughness_flags(&sidecar("       T       T"))) {
+            assert_eq!(
+                feature.support,
+                Support::Refused {
+                    planned: "P3".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_roughness_flags_are_refused() {
+        assert_eq!(
+            refused_keys("       T       ?"),
+            [ROUGHNESS_FLAGS_UNREADABLE_KEY]
+        );
+    }
 
     #[test]
     fn calibration_regions_are_refused_until_their_output_is_written() {

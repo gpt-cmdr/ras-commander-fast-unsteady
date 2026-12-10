@@ -50,10 +50,119 @@ fn fnv1a64(b: &[u8]) -> String {
     format!("{h:016x}")
 }
 
+/// Title of the boundary-sidecar block whose first line holds the plan's two roughness-factor
+/// switches (`       F       F` when both are off).
+pub const ROUGHNESS_FLAG_TITLE: &str = "Flow and Seasonal Roughness Flag (plan)";
+
+/// Capability key refused when the plan enables flow roughness factors (`T` in the first field).
+pub const FLOW_ROUGHNESS_KEY: &str = "plan.flow_roughness_factors";
+
+/// Capability key refused when the plan enables seasonal roughness factors (`T` in the second
+/// field).
+pub const SEASONAL_ROUGHNESS_KEY: &str = "plan.seasonal_roughness_factors";
+
+/// Capability key refused when the switch line cannot be read as two `T`/`F` fields.
+pub const ROUGHNESS_FLAGS_UNREADABLE_KEY: &str = "plan.roughness_flags_unreadable";
+
+/// Phase planned to add flow and seasonal roughness factors.
+pub const ROUGHNESS_FACTORS_PHASE: &str = "P3";
+
+/// The two switches under [`ROUGHNESS_FLAG_TITLE`]: flow roughness factors (1D cross sections and
+/// 2D calibration regions, by discharge) and seasonal roughness factors (by date). No solver
+/// applies either factor, so an enabled switch must be refused rather than read as `1.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RoughnessFlags {
+    pub flow_roughness_factors: bool,
+    pub seasonal_roughness_factors: bool,
+}
+
+impl RoughnessFlags {
+    /// Neither factor is enabled.
+    pub const INACTIVE: Self = Self {
+        flow_roughness_factors: false,
+        seasonal_roughness_factors: false,
+    };
+
+    /// Whether either factor is enabled.
+    pub fn any(self) -> bool {
+        self.flow_roughness_factors || self.seasonal_roughness_factors
+    }
+
+    /// The refusal key and a description for each enabled factor, flow first.
+    pub fn active(self) -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::new();
+        if self.flow_roughness_factors {
+            out.push((
+                FLOW_ROUGHNESS_KEY,
+                "flow roughness factors are enabled (Flow and Seasonal Roughness Flag = T in the boundary sidecar); no solver applies them",
+            ));
+        }
+        if self.seasonal_roughness_factors {
+            out.push((
+                SEASONAL_ROUGHNESS_KEY,
+                "seasonal roughness factors are enabled (Flow and Seasonal Roughness Flag = T in the boundary sidecar); no solver applies them",
+            ));
+        }
+        out
+    }
+
+    /// `Err` naming every enabled factor, for callers that report refusals as strings.
+    pub fn ensure_inactive(self) -> Result<(), String> {
+        let active = self.active();
+        if active.is_empty() {
+            return Ok(());
+        }
+        Err(active
+            .iter()
+            .map(|(key, detail)| format!("{key}: {detail}"))
+            .collect::<Vec<_>>()
+            .join("; "))
+    }
+}
+
+fn roughness_flag(field: &str) -> Result<bool, String> {
+    match field {
+        "T" => Ok(true),
+        "F" => Ok(false),
+        other => Err(format!(
+            "'{ROUGHNESS_FLAG_TITLE}' field {other:?} is neither T nor F"
+        )),
+    }
+}
+
+/// Reads the two switches on the line after [`ROUGHNESS_FLAG_TITLE`]. `Ok(None)` when the block
+/// is absent; `Err` when the switch line is missing or is not exactly two `T`/`F` fields (fail
+/// closed: an unreadable switch is never taken as off).
+pub fn roughness_flags(text: &str) -> Result<Option<RoughnessFlags>, String> {
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    if !lines.by_ref().any(|l| l.trim() == ROUGHNESS_FLAG_TITLE) {
+        return Ok(None);
+    }
+    let line = lines
+        .next()
+        .ok_or_else(|| format!("'{ROUGHNESS_FLAG_TITLE}' has no switch line"))?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let [flow, seasonal] = fields.as_slice() else {
+        return Err(format!(
+            "'{ROUGHNESS_FLAG_TITLE}' switch line {line:?} does not hold two T/F fields"
+        ));
+    };
+    Ok(Some(RoughnessFlags {
+        flow_roughness_factors: roughness_flag(flow)?,
+        seasonal_roughness_factors: roughness_flag(seasonal)?,
+    }))
+}
+
+/// [`roughness_flags`] of the sidecar at `path`.
+pub fn read_roughness_flags(path: &Path) -> Result<Option<RoughnessFlags>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    roughness_flags(&String::from_utf8_lossy(&bytes))
+}
+
 /// Titled blocks observed in boundary sidecars (from our own native runs).
 const BOUNDARY_TITLES: &[&str] = &[
     "Initial Conditions Flow Information",
-    "Flow and Seasonal Roughness Flag (plan)",
+    ROUGHNESS_FLAG_TITLE,
     "Project Title, Plan Title and Plan ShortID",
     "Job Control Information",
 ];
@@ -164,6 +273,91 @@ mod tests {
         let s = identify(&p, SidecarKind::Boundary).unwrap();
         assert_eq!(s.short_id.as_deref(), Some("SHORT"));
         assert_eq!(s.line_endings, LineEndings::Lf);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    /// Boundary sidecar with the given roughness switch line (native layout: two right-aligned
+    /// fields of width 8).
+    fn with_roughness(switches: &str) -> String {
+        format!(
+            "HEC-RAS 7.0.2 October 2026\r\nInitial Conditions Flow Information\r\n 3\r\n{ROUGHNESS_FLAG_TITLE}\r\n{switches}\r\n       3       0  0.001\r\n"
+        )
+    }
+
+    #[test]
+    fn roughness_flags_off_pass() {
+        let flags = roughness_flags(&with_roughness("       F       F")).unwrap();
+        assert_eq!(flags, Some(RoughnessFlags::INACTIVE));
+        assert!(!flags.unwrap().any());
+        assert!(flags.unwrap().ensure_inactive().is_ok());
+    }
+
+    #[test]
+    fn roughness_flags_enabled_are_refused() {
+        for (switches, flow, seasonal, keys) in [
+            ("       T       F", true, false, vec![FLOW_ROUGHNESS_KEY]),
+            (
+                "       F       T",
+                false,
+                true,
+                vec![SEASONAL_ROUGHNESS_KEY],
+            ),
+            (
+                "       T       T",
+                true,
+                true,
+                vec![FLOW_ROUGHNESS_KEY, SEASONAL_ROUGHNESS_KEY],
+            ),
+        ] {
+            let flags = roughness_flags(&with_roughness(switches))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{switches:?}: block not found"));
+            assert_eq!(flags.flow_roughness_factors, flow, "{switches:?}");
+            assert_eq!(flags.seasonal_roughness_factors, seasonal, "{switches:?}");
+            assert!(flags.any(), "{switches:?}");
+            let active: Vec<_> = flags.active().into_iter().map(|(k, _)| k).collect();
+            assert_eq!(active, keys, "{switches:?}");
+            let err = flags.ensure_inactive().unwrap_err();
+            for key in keys {
+                assert!(err.contains(key), "{switches:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn roughness_flags_unreadable_fail_closed() {
+        for switches in [
+            "       X       F",
+            "       T",
+            "       F       F       F",
+            "",
+        ] {
+            assert!(
+                roughness_flags(&with_roughness(switches)).is_err(),
+                "{switches:?} must not read as off"
+            );
+        }
+        let truncated = format!("HEC-RAS 7.0.2 October 2026\n{ROUGHNESS_FLAG_TITLE}");
+        assert!(roughness_flags(&truncated).is_err());
+        assert_eq!(
+            roughness_flags("HEC-RAS 7.0.2 October 2026\n").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn identification_still_accepts_enabled_roughness_flags() {
+        // Identification only names the blocks; the capability report refuses the switches.
+        let p = tmp("b05", &with_roughness("       T       T"));
+        let s = identify(&p, SidecarKind::Boundary).unwrap();
+        assert!(s.sections.iter().any(|t| t == ROUGHNESS_FLAG_TITLE));
+        assert_eq!(
+            read_roughness_flags(&p).unwrap(),
+            Some(RoughnessFlags {
+                flow_roughness_factors: true,
+                seasonal_roughness_factors: true,
+            })
+        );
         std::fs::remove_file(p).unwrap();
     }
 

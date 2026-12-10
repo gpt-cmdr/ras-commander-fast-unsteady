@@ -33,6 +33,9 @@ pub(super) fn write_dry_regions(
     {
         return Err("coupled calibration output requires a dry mesh in every region".into());
     }
+    let sidecar = std::fs::read_to_string(&bundle.summary.boundary_sidecar.path)
+        .map_err(|e| e.to_string())?;
+    let factor = dry_region_roughness_factor(&sidecar)?;
     let membership = format!("{LAND_COVER}/Internal Cells");
     let regions = bundle.h5.compound_number(&membership, "Region ID")?;
     let cells = bundle.h5.compound_number(&membership, "Cell Index")?;
@@ -62,7 +65,7 @@ pub(super) fn write_dry_regions(
         let negative_zero = vec![-0.0_f32; rows * count];
         let mut internal = zero.clone();
         internal[..count].fill(-0.0);
-        let roughness = vec![1.0_f32; rows * count];
+        let roughness = vec![factor; rows * count];
         let stage = minimum.repeat(rows);
         for (name, units, values) in [
             ("Flow Roughness Factor", "-", &roughness),
@@ -87,6 +90,17 @@ pub(super) fn write_dry_regions(
     Ok(())
 }
 
+/// The `Flow Roughness Factor` written for every dry calibration region: `1.0`, which is exact
+/// only while the plan's flow and seasonal roughness switches are both off. With a flow-roughness
+/// table enabled, a dry region (`Q_out = 0`) takes `f(0)`, which need not be `1.0` (Full Momentum
+/// episode 45 uses `f(0) = 4.0`), and a seasonal factor scales it again; neither is modelled, so an
+/// enabled or unreadable switch fails the output instead of writing `1.0`.
+fn dry_region_roughness_factor(sidecar: &str) -> Result<f32, String> {
+    crate::model::roughness_switches_inactive(sidecar)
+        .map_err(|e| format!("dry calibration region roughness factor: {e}"))?;
+    Ok(1.0)
+}
+
 fn index(value: f64, count: usize) -> Result<usize, String> {
     if value >= 0.0 && value < count as f64 && value.fract() == 0.0 {
         Ok(value as usize)
@@ -94,5 +108,38 @@ fn index(value: f64, count: usize) -> Result<usize, String> {
         Err(format!(
             "calibration membership index {value} is out of range"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dry_region_roughness_factor;
+    use fast_unsteady_bundle::sidecar::{
+        FLOW_ROUGHNESS_KEY, ROUGHNESS_FLAG_TITLE, SEASONAL_ROUGHNESS_KEY,
+    };
+
+    fn sidecar(switches: &str) -> String {
+        format!("HEC-RAS 7.0.2 October 2026\n{ROUGHNESS_FLAG_TITLE}\n{switches}\n")
+    }
+
+    #[test]
+    fn dry_region_factor_is_one_only_with_switches_off() {
+        assert_eq!(
+            dry_region_roughness_factor(&sidecar("       F       F")),
+            Ok(1.0)
+        );
+    }
+
+    #[test]
+    fn dry_region_factor_refuses_enabled_switches() {
+        for (switches, key) in [
+            ("       T       F", FLOW_ROUGHNESS_KEY),
+            ("       F       T", SEASONAL_ROUGHNESS_KEY),
+            ("       T       T", FLOW_ROUGHNESS_KEY),
+        ] {
+            let err = dry_region_roughness_factor(&sidecar(switches))
+                .expect_err(&format!("{switches:?} must not write 1.0"));
+            assert!(err.contains(key), "{switches:?}: {err}");
+        }
     }
 }

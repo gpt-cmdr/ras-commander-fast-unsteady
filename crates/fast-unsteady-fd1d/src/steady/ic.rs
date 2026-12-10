@@ -101,6 +101,27 @@ fn fixed_values(lines: &[&str], at: &mut usize, n: usize) -> Result<Vec<f32>, Re
     Ok(v)
 }
 
+/// Refuses the plan when the switch line after `Flow and Seasonal Roughness Flag (plan)` enables
+/// flow or seasonal roughness factors, or cannot be read. The steady profile (and the unsteady
+/// solve after it) uses the unscaled Manning's n, so an enabled factor would silently be taken as
+/// `1.0`.
+pub fn refuse_roughness_factors(b_text: &str) -> Result<(), Refusal> {
+    use fast_unsteady_bundle::sidecar::{
+        ROUGHNESS_FACTORS_PHASE, ROUGHNESS_FLAGS_UNREADABLE_KEY, roughness_flags,
+    };
+    let flags = roughness_flags(b_text)
+        .map_err(|detail| Refusal::unsupported(ROUGHNESS_FLAGS_UNREADABLE_KEY, detail, "unknown"))?
+        .ok_or_else(|| Refusal::invalid("boundary sidecar: no roughness switch block"))?;
+    match flags.active().as_slice() {
+        [] => Ok(()),
+        [(key, _), ..] => Err(Refusal::unsupported(
+            key,
+            flags.ensure_inactive().unwrap_err(),
+            ROUGHNESS_FACTORS_PHASE,
+        )),
+    }
+}
+
 /// Reads the steady boundary cards of the `.b##` sidecar. A rating curve (type 4) is followed
 /// by its point count and the flow and stage rows.
 pub fn read_ic_boundaries(
@@ -112,6 +133,7 @@ pub fn read_ic_boundaries(
         .iter()
         .position(|l| l.trim() == "Flow and Seasonal Roughness Flag (plan)")
         .ok_or_else(|| Refusal::invalid("boundary sidecar: no steady boundary block"))?;
+    refuse_roughness_factors(b_text)?;
     let mut out = Vec::with_capacity(reaches);
     let mut ratings = Vec::new();
     let mut cur = at + 2;
@@ -702,6 +724,42 @@ mod tests {
         assert_eq!(b[2], IcBoundary::KnownWs { ws: 73.11 });
         assert_eq!(r[0].q.len(), 10);
         assert_eq!(r[0].ws[9], 88.1);
+    }
+
+    #[test]
+    fn enabled_roughness_factors_are_refused() {
+        use fast_unsteady_bundle::sidecar::{FLOW_ROUGHNESS_KEY, SEASONAL_ROUGHNESS_KEY};
+        for (switches, key) in [
+            ("       T       F", FLOW_ROUGHNESS_KEY),
+            ("       F       T", SEASONAL_ROUGHNESS_KEY),
+            ("       T       T", FLOW_ROUGHNESS_KEY),
+        ] {
+            let block = BLOCK.replacen("       F       F", switches, 1);
+            let refusal =
+                read_ic_boundaries(&block, 3).expect_err(&format!("{switches:?} must be refused"));
+            assert_eq!(refusal.feature, key, "{switches:?}");
+            assert!(!refusal.invalid, "{switches:?}: {refusal}");
+            assert_eq!(refusal.planned_phase, "P3");
+        }
+        let both = BLOCK.replacen("       F       F", "       T       T", 1);
+        let detail = read_ic_boundaries(&both, 3).unwrap_err().detail;
+        assert!(
+            detail.contains(FLOW_ROUGHNESS_KEY) && detail.contains(SEASONAL_ROUGHNESS_KEY),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn unreadable_roughness_switches_are_refused() {
+        let block = BLOCK.replacen("       F       F", "       F", 1);
+        let refusal = read_ic_boundaries(&block, 3).unwrap_err();
+        assert_eq!(refusal.feature, "plan.roughness_flags_unreadable");
+    }
+
+    #[test]
+    fn disabled_roughness_factors_still_read() {
+        assert!(refuse_roughness_factors(BLOCK).is_ok());
+        assert_eq!(read_ic_boundaries(BLOCK, 3).unwrap().0.len(), 3);
     }
 
     #[test]

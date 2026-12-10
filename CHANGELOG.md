@@ -16,6 +16,14 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   diffusion-wave path, which writes the group for a dry mesh, still accepts them.
   `fast_unsteady_2d::route::solve` applies the same rule to callers that skip the capability
   report. No previously qualified plan is refused.
+- The two switches under `Flow and Seasonal Roughness Flag (plan)` in the boundary sidecar are now
+  read instead of skipped. A plan that enables flow roughness factors (`T` in the first field) is
+  refused with `plan.flow_roughness_factors`, one that enables seasonal roughness factors (`T` in
+  the second field) with `plan.seasonal_roughness_factors`, and a switch line that is not two
+  `T`/`F` fields with `plan.roughness_flags_unreadable`. No solver scales Manning's n by either
+  factor, so such plans were solved with the unscaled n. The capability report, the 1D steady
+  initial profile, the 2D model reader and the coupled dry-mesh `Calibration Regions` writer
+  (which wrote `Flow Roughness Factor = 1.0`) all refuse them. Plans with `F F` are unchanged.
 
 ## 0.1.1-exp (2026-12-04)
 
