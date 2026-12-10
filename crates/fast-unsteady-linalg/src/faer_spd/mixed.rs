@@ -56,7 +56,7 @@ impl MixedFactor {
         par: Par,
     ) -> bool {
         // S = diag(A)^(-1/2). Store the unit diagonal of SAS exactly before rounding
-        // the off-diagonals to f32. See SymmetricEquilibration (EQ.1-EQ.6).
+        // the off-diagonals to f32.
         for (&slot, s) in pattern.row_ptr.iter().zip(&mut self.scale) {
             let diagonal = input[slot];
             if !diagonal.is_normal() || diagonal <= 0.0 {

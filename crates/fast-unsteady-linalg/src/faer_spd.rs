@@ -10,7 +10,7 @@
 //! | `FAST_UNSTEADY_FAER_SUPERNODAL` | `auto` | faer's simplicial/supernodal choice: `auto` (faer's flop-ratio threshold 1.0), `simplicial`, `supernodal`, a ratio multiplier such as `0.4`, or `rows:N` (supernodal from N rows). Changes the factorization, so it is a validated-level change, not a bitwise one. |
 //! | `FAST_UNSTEADY_FAER_SMALL_RHS` | off | the fork's scalar one-RHS solve path for small supernodes (supernodal factors only; last bits may differ). |
 //! | `FAST_UNSTEADY_FAER_ORDERING` | `auto` | symmetric fill-reducing ordering: `auto` (default: AMD up to [`AUTO_ND_ABOVE_ROWS`] = 30,000 rows, so every pattern of that size or smaller keeps the AMD bits; Nested Dissection above), `auto:N` (the same with the switch at N rows), `amd` (AMD at every size, the pre-`auto` default) or `nd` (pure-Rust Nested Dissection for $O(N \log N)$ fill-in on large 2D meshes). |
-//! | `FAST_UNSTEADY_FAER_PRECISION` | `auto` | `f64` uses direct f64 Cholesky at every size. `auto` uses equilibrated f32 Cholesky with f64 PCG at 400,000 rows and above. `auto:N` changes that cutoff. `f32-pcg` removes the cutoff. Mixed precision requires the fixed-pattern u32 direct path and falls back to f64 on failure. |
+//! | `FAST_UNSTEADY_FAER_PRECISION` | `auto` | `f64` uses direct f64 Cholesky at every size. `auto` keeps the f64 bits below 400,000 rows and tries equilibrated f32 Cholesky with f64 PCG on fixed-pattern u32 direct solves at or above that cutoff. Mixed solutions agreed with f64 to about 1e-13 in large-grid benchmarks. Acceptance requires a recomputed relative residual of at most 1e-12 in both the original and equilibrated norms within six PCG iterations. Failures fall back to f64, and two consecutive failures keep f64 active until the next analysis. `auto:N` changes the cutoff and `f32-pcg` removes it. Unrecognized settings select `f64`. |
 //! | `FAST_UNSTEADY_FAER_THREADS` | `1` | faer parallelism (requires `--features faer-rayon`): `1` uses `Par::Seq` (default, deterministic); `0` uses all rayon threads; `N > 1` uses `Par::rayon(N)`. Without `faer-rayon`, always uses `Par::Seq`. |
 
 mod mixed;
@@ -42,6 +42,8 @@ pub const AUTO_ND_ABOVE_ROWS: usize = 30_000;
 
 /// Minimum row count for mixed precision in fixed-pattern solvers by default.
 pub const AUTO_MIXED_MIN_ROWS: usize = 400_000;
+
+const MIXED_FAILURE_LIMIT: u8 = 2;
 
 /// Numeric precision for sparse Cholesky.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +78,16 @@ impl PrecisionMode {
 
     fn from_env() -> Self {
         static PRECISION: OnceLock<PrecisionMode> = OnceLock::new();
-        *PRECISION.get_or_init(|| {
-            std::env::var("FAST_UNSTEADY_FAER_PRECISION")
-                .ok()
-                .and_then(|value| Self::parse(&value))
-                .unwrap_or_default()
-        })
+        *PRECISION
+            .get_or_init(|| Self::from_env_value(std::env::var("FAST_UNSTEADY_FAER_PRECISION")))
+    }
+
+    fn from_env_value(value: Result<String, std::env::VarError>) -> Self {
+        match value {
+            Ok(value) => Self::parse(&value).unwrap_or(Self::F64),
+            Err(std::env::VarError::NotPresent) => Self::default(),
+            Err(std::env::VarError::NotUnicode(_)) => Self::F64,
+        }
     }
 }
 
@@ -375,6 +381,7 @@ struct Analysis {
     f64_layout: StackReq,
     f64_factor: Option<F64Factor>,
     mixed: Option<MixedFactor>,
+    consecutive_mixed_failures: u8,
     active_factor: Option<FactorKind>,
     /// Original matrix values for mixed PCG, f64 fallback, and the factor skip.
     input: Vec<f64>,
@@ -430,6 +437,12 @@ impl PatternIdentity {
 }
 
 impl Analysis {
+    fn note_mixed_fallback(&mut self, stats: &mut MixedStats) {
+        self.consecutive_mixed_failures += 1;
+        stats.mixed_fallbacks += 1;
+        spd_reuse::count("faer.mixed_fallback");
+    }
+
     /// Estimated heap bytes held, for the pattern cache's byte budget.
     fn bytes(&self) -> usize {
         let words = self.pattern.row_ptr.len()
@@ -659,7 +672,7 @@ impl LinearSolver for FaerSpdSolver {
             spd_reuse::pattern("faer", key);
             if use_cache {
                 self.park();
-                if let Some(found) = PARKED.with(|p| {
+                if let Some(mut found) = PARKED.with(|p| {
                     p.borrow_mut().take(key, |a| {
                         a.ordering == faer_options.ordering
                             && a.mixed.is_some() == use_mixed
@@ -669,10 +682,13 @@ impl LinearSolver for FaerSpdSolver {
                     spd_reuse::count("faer.cache_hit");
                     spd_reuse::note_hit(true);
                     LAST_LEN_VAL.with(|v| v.set(Some(found.symbolic.len_val())));
-                    self.analysis = Some(Analysis {
-                        verified: None,
-                        ..found
-                    });
+                    if found.consecutive_mixed_failures > 0 {
+                        // Retry mixed precision even if the next matrix has identical values.
+                        found.active_factor = None;
+                    }
+                    found.consecutive_mixed_failures = 0;
+                    found.verified = None;
+                    self.analysis = Some(found);
                     return Ok(());
                 }
                 spd_reuse::count("faer.cache_miss");
@@ -707,6 +723,7 @@ impl LinearSolver for FaerSpdSolver {
             f64_layout: layout,
             f64_factor: mixed.is_none().then(|| F64Factor::new(len_val, layout)),
             mixed,
+            consecutive_mixed_failures: 0,
             symbolic,
             active_factor: None,
             input: Vec::new(),
@@ -743,11 +760,13 @@ impl LinearSolver for FaerSpdSolver {
         }
         a.active_factor = None;
         let _timer = spd_reuse::timer("faer.numeric");
-        if let (Some(mixed), Symbolic::Direct { symbolic, plan }) = (&mut a.mixed, &a.symbolic) {
+        if a.consecutive_mixed_failures < MIXED_FAILURE_LIMIT
+            && let (Some(mixed), Symbolic::Direct { symbolic, plan }) = (&mut a.mixed, &a.symbolic)
+        {
             if mixed.factor(symbolic, plan, &a.pattern, &matrix.values, par) {
                 a.active_factor = Some(FactorKind::Mixed);
             } else {
-                self.mixed_stats.mixed_fallbacks += 1;
+                a.note_mixed_fallback(&mut self.mixed_stats);
             }
         }
         if a.active_factor.is_none() {
@@ -773,6 +792,9 @@ impl LinearSolver for FaerSpdSolver {
         }
         let _timer = spd_reuse::timer("faer.solve");
         if a.active_factor == Some(FactorKind::Mixed) {
+            if rhs.iter().any(|v| !v.is_finite()) {
+                return Err(SolverError::Backend("non-finite right-hand side".into()));
+            }
             let (Some(mixed), Symbolic::Direct { symbolic, .. }) = (&mut a.mixed, &a.symbolic)
             else {
                 unreachable!("mixed factor requires the u32 numeric plan");
@@ -785,10 +807,13 @@ impl LinearSolver for FaerSpdSolver {
                 x,
                 &mut self.mixed_stats.mixed_total_pcg_iters,
             ) {
+                // A successful f32 factor alone does not clear a preceding PCG failure.
+                a.consecutive_mixed_failures = 0;
                 self.mixed_stats.mixed_solves += 1;
+                spd_reuse::count("faer.mixed_solve");
                 return Ok(());
             }
-            self.mixed_stats.mixed_fallbacks += 1;
+            a.note_mixed_fallback(&mut self.mixed_stats);
             // Keep the f64 factor for later right-hand sides of this same matrix.
             a.factor_f64(par, None)?;
         }
@@ -873,6 +898,7 @@ mod tests {
                 f64_factor: Some(F64Factor::new(symbolic.len_val(), layout)),
                 symbolic,
                 mixed: None,
+                consecutive_mixed_failures: 0,
                 active_factor: None,
                 input: Vec::new(),
                 verified: None,
@@ -935,6 +961,7 @@ mod tests {
                 f64_factor: Some(F64Factor::new(symbolic.len_val(), layout)),
                 symbolic,
                 mixed: None,
+                consecutive_mixed_failures: 0,
                 active_factor: None,
                 input: Vec::new(),
                 verified: None,

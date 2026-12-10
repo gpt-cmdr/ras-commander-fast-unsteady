@@ -116,6 +116,20 @@ fn precision_setting_and_eligibility() {
 }
 
 #[test]
+fn invalid_precision_env_values_fail_safe_to_f64() {
+    for value in ["f64-direct", "auto:1e6", "auto:-1", ""] {
+        assert_eq!(
+            PrecisionMode::from_env_value(Ok(value.into())),
+            PrecisionMode::F64
+        );
+    }
+    assert_eq!(
+        PrecisionMode::from_env_value(Err(std::env::VarError::NotPresent)),
+        PrecisionMode::default()
+    );
+}
+
+#[test]
 fn auto_below_cutoff_and_variable_patterns_keep_f64_bits() {
     let _guard = tests::FAST_PATH.lock().unwrap();
     let a = grid(173, 5); // 29,929 rows, Ordering::Auto still uses AMD.
@@ -263,8 +277,7 @@ fn c8_refactors_and_solves_after_abrupt_startup_changes() {
     assert_eq!(mixed.mixed_stats().mixed_fallbacks, 0);
 }
 
-#[test]
-fn six_iteration_limit_uses_exact_f64_fallback() {
+fn six_iteration_system() -> (CsrMatrix, Vec<f64>) {
     // Eight independent weakly grounded pairs. All edges round to the same value in f32,
     // so the mixed preconditioner leaves eight distinct eigenvalues in the weak modes.
     let gaps = [0.57, 0.70, 0.90, 1.10, 1.30, 1.40, 1.45, 1.49];
@@ -287,10 +300,53 @@ fn six_iteration_limit_uses_exact_f64_fallback() {
         },
         values,
     };
+    (a, rhs)
+}
+
+#[test]
+fn six_iteration_limit_uses_exact_f64_fallback() {
+    let (a, rhs) = six_iteration_system();
     let (x, direct, stats) = checked_solve(&a, &rhs, PrecisionMode::MixedF32Pcg);
     assert!(bitwise_equal(&x, &direct));
     assert_eq!(stats.mixed_fallbacks, 1);
     assert_eq!(stats.mixed_total_pcg_iters, 6);
+}
+
+#[test]
+fn mixed_circuit_breaker_latches_after_two_failures_and_resets_on_analyze() {
+    let (mut a, rhs) = six_iteration_system();
+    let zero = vec![0.0; rhs.len()];
+    let mut x = vec![0.0; rhs.len()];
+    let mut mixed = FaerSpdSolver::default().with_precision_mode(PrecisionMode::MixedF32Pcg);
+    mixed.analyze(&a.pattern).unwrap();
+
+    for (rhs, mixed_solves, mixed_fallbacks) in [
+        (&rhs, 0, 1),
+        (&zero, 1, 1),
+        (&rhs, 1, 2),
+        (&rhs, 1, 3),
+        (&rhs, 1, 3),
+    ] {
+        // Force a numeric refactor without changing the equilibrated matrix.
+        for value in &mut a.values {
+            *value *= 4.0;
+        }
+        mixed.factor_solve(&a, rhs, &mut x).unwrap();
+        assert_eq!(
+            mixed.mixed_stats(),
+            MixedStats {
+                mixed_solves,
+                mixed_fallbacks,
+                mixed_total_pcg_iters: 6 * mixed_fallbacks,
+            }
+        );
+    }
+
+    // Reanalysis must retry even when the pattern cache has an exact f64 factor.
+    mixed.analyze(&a.pattern).unwrap();
+    mixed.factor_solve(&a, &rhs, &mut x).unwrap();
+    assert_eq!(mixed.mixed_stats().mixed_fallbacks, 4);
+    assert_eq!(mixed.mixed_stats().mixed_total_pcg_iters, 24);
 }
 
 #[test]
@@ -339,8 +395,8 @@ fn solve_fallback_reuses_f64_until_values_change() {
 fn invalid_matrix_cannot_leave_a_stale_factor_active() {
     let mut a = spectral_pair(0.25);
     let mut mixed = solver(PrecisionMode::MixedF32Pcg);
-    mixed.analyze(&a.pattern).unwrap();
     for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        mixed.analyze(&a.pattern).unwrap();
         a.values[0] = 1.0;
         mixed.factor(&a).unwrap();
         a.values[0] = invalid;
@@ -351,9 +407,27 @@ fn invalid_matrix_cannot_leave_a_stale_factor_active() {
         ));
     }
     assert_eq!(mixed.mixed_stats().mixed_fallbacks, 4);
-    a.values[0] = 1.0;
+}
+
+#[test]
+fn non_finite_rhs_preserves_the_mixed_factor_without_fallback() {
+    let a = spectral_pair(0.25);
+    let mut mixed = solver(PrecisionMode::MixedF32Pcg);
+    mixed.analyze(&a.pattern).unwrap();
     mixed.factor(&a).unwrap();
-    assert!(mixed.solve(&[1.0, f64::NAN], &mut [0.0; 2]).is_err());
-    assert_eq!(mixed.mixed_stats().mixed_fallbacks, 5);
-    assert!(mixed.solve(&[1.0, 2.0], &mut [0.0; 2]).is_ok());
+    let mut x = [3.0; 2];
+    for invalid in [f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            mixed.solve(&[1.0, invalid], &mut x),
+            Err(SolverError::Backend(message)) if message == "non-finite right-hand side"
+        ));
+        assert_eq!(x, [3.0; 2]);
+        assert_eq!(mixed.mixed_stats(), MixedStats::default());
+        assert!(mixed.analysis.as_ref().unwrap().f64_factor.is_none());
+    }
+
+    let rhs = [1.0, 2.0];
+    mixed.solve(&rhs, &mut x).unwrap();
+    assert_eq!(mixed.mixed_stats().mixed_solves, 1);
+    assert_eq!(mixed.mixed_stats().mixed_fallbacks, 0);
 }

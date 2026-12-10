@@ -1067,6 +1067,7 @@ mod tests {
              {stats:?}"
         );
         assert!(stats.mixed_solves > 0 && stats.mixed_total_pcg_iters > 0);
+        assert_eq!(stats.mixed_fallbacks, 0);
         assert_eq!(wet_dry_differences, 0);
         assert!(
             max_wse_diff <= 1e-8,
