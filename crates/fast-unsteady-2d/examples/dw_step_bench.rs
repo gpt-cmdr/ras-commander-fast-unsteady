@@ -442,7 +442,7 @@ fn main() {
     let t_build = Instant::now();
     let area = build_synthetic_area(nx, ny, 50.0);
     println!(
-        "=== CLB08 500k-Cell 2D DW Step Benchmark ({nx}x{ny} = {} cells, {} faces, built in {:.2}s) ===",
+        "=== Workstation CPU 500k-Cell 2D DW Step Benchmark ({nx}x{ny} = {} cells, {} faces, built in {:.2}s) ===",
         area.mesh.physical_cell_count,
         area.mesh.faces.len(),
         t_build.elapsed().as_secs_f64()

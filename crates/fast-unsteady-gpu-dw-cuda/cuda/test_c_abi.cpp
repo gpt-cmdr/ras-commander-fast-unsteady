@@ -400,7 +400,9 @@ static int run_system_test(const char* label, const UpperSystem& sys, double tol
 }
 
 int main(int argc, char** argv) {
-    const char* kt0b_path = (argc > 1) ? argv[1] : "/root/fast-unsteady-kill-tests/kt0b-amgx-dw/dw_500k.bin";
+    const char* kt0b_path =
+        argc > 1 ? argv[1]
+                 : (std::getenv("FAST_UNSTEADY_DW_500K_BIN") ? std::getenv("FAST_UNSTEADY_DW_500K_BIN") : "dw_500k.bin");
 
     std::printf("=== P06 C ABI Live Verification ===\n");
     FuGpuAgmgDeviceInfo dev{};
@@ -577,7 +579,7 @@ int main(int argc, char** argv) {
         failures += run_galerkin_10step_test("dw_500k.bin (adapt 1e-8)", kt0b, 1e-8, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
         failures += run_galerkin_10step_test("dw_500k.bin (K-top2 1e-9)", kt0b, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_KTOP2_FCG1);
     } else {
-        std::printf("\n(Skipped dw_500k.bin: file not found at %s)\n", kt0b_path);
+        std::printf("\n(Skipped dw_500k.bin: file not found at %s; generate via benchmarks/gpu-dw-agmg/gen_dw_matrix.py or set FAST_UNSTEADY_DW_500K_BIN)\n", kt0b_path);
     }
 
     std::printf("\n=== Summary: %s (failures=%d) ===\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
