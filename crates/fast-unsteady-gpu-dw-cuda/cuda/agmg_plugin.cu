@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -775,6 +776,155 @@ __global__ void smooth_pre_cheb2_mp_safe_f32_kernel(int n, float w_sum, float w_
     x_out[i] = w_sum * b_scaled_f32[i] - w_prod * ab;
 }
 
+// ----------------------------------------------------------------------------
+// Opt-in T6 smoother operator (FU_GPU_AGMG_PREC_MP_T6_BF16)
+//
+//   w_ij = bf16(max(-A_ij, 0))            one value per symmetric pair
+//   m_i  = bf16(max(sum_j A_ij, 0))       row sum including the diagonal
+//   (A~ x)_i = m_i x_i + sum_j w_ij (x_i - x_j),    D~_i = m_i + sum_j w_ij
+//
+// Stored weights and masses are non-negative and symmetric, so the operator they define is
+// symmetric positive semi-definite whatever their contrast, and rho(D~^-1 A~) <= 2. The
+// diagonal is never stored: each kernel sums D~_i from the stored values. These statements
+// concern the stored numbers, not the FP32 rounding of a sweep. The outer residual and the
+// Krylov method still use the FP64 matrix.
+// ----------------------------------------------------------------------------
+
+// FP32 to BF16, round to nearest with ties to even. Negative values and NaN give zero.
+__device__ __forceinline__ uint16_t bf16_from_f32_nonneg(float f) {
+    if (!(f > 0.0f)) return 0;
+    uint32_t u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t v) {
+    return __uint_as_float(static_cast<uint32_t>(v) << 16);
+}
+
+__device__ __forceinline__ float t6_divide(float num, float diag) {
+    return (diag > 0.0f) ? (num / diag) : 0.0f;
+}
+
+__device__ __forceinline__ float t6_diagonal(int i, const int32_t* row_ptr,
+                                             const uint16_t* w_bf16, const uint16_t* m_bf16) {
+    float d = bf16_to_f32(m_bf16[i]);
+    for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) d += bf16_to_f32(w_bf16[k]);
+    return d;
+}
+
+// (A~ x)_i; `diag` receives D~_i, summed in the same order as `t6_diagonal`.
+__device__ __forceinline__ float t6_row_apply(int i, const int32_t* row_ptr, const int32_t* col_idx,
+                                              const uint16_t* w_bf16, const uint16_t* m_bf16,
+                                              const float* x, float& diag) {
+    float xi = __ldg(&x[i]);
+    float mi = bf16_to_f32(m_bf16[i]);
+    float d = mi;
+    float ax = mi * xi;
+    for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
+        float w = bf16_to_f32(__ldg(&w_bf16[k]));
+        d += w;
+        ax += w * (xi - __ldg(&x[col_idx[k]]));
+    }
+    diag = d;
+    return ax;
+}
+
+// Rebuild the stored weights and masses of one level from its FP64 values. Both halves of a
+// pair take the value in the lower-numbered row, so they get identical bits even where two
+// Galerkin sums differ in the last place. The diagonal slot holds weight zero.
+__global__ void t6_pack_level_kernel(int n,
+                                     const int32_t* __restrict__ row_ptr,
+                                     const int32_t* __restrict__ col_idx,
+                                     const double* __restrict__ val,
+                                     uint16_t* __restrict__ w_bf16,
+                                     uint16_t* __restrict__ m_bf16) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double row_sum = 0.0;
+    for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
+        int j = col_idx[k];
+        double a = val[k];
+        if (j == i) {
+            row_sum += a;
+            w_bf16[k] = 0;
+            continue;
+        }
+        if (j < i) {
+            for (int q = row_ptr[j]; q < row_ptr[j + 1]; ++q) {
+                if (col_idx[q] == i) {
+                    a = val[q];
+                    break;
+                }
+            }
+        }
+        row_sum += a;
+        w_bf16[k] = bf16_from_f32_nonneg(static_cast<float>(-a));
+    }
+    m_bf16[i] = bf16_from_f32_nonneg(static_cast<float>(row_sum));
+}
+
+// b_f32 = fl32(b); x = omega0 * D~^-1 b (the first sweep from a zero guess).
+__global__ void t6_first_sweep_kernel(int n, float omega0,
+                                      const int32_t* __restrict__ row_ptr,
+                                      const uint16_t* __restrict__ w_bf16,
+                                      const uint16_t* __restrict__ m_bf16,
+                                      const double* __restrict__ b,
+                                      float* __restrict__ b_f32,
+                                      float* __restrict__ x_out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float bf = static_cast<float>(b[i]);
+    b_f32[i] = bf;
+    x_out[i] = omega0 * t6_divide(bf, t6_diagonal(i, row_ptr, w_bf16, m_bf16));
+}
+
+// Fused two-step Chebyshev pre-smoother from a zero guess, with y = D~^-1 b:
+//   x = (omega1 + omega2) y - omega1 omega2 D~^-1 A~ y
+__global__ void t6_smooth_pre_cheb2_kernel(int n, float w_sum, float w_prod,
+                                           const int32_t* __restrict__ row_ptr,
+                                           const int32_t* __restrict__ col_idx,
+                                           const uint16_t* __restrict__ w_bf16,
+                                           const uint16_t* __restrict__ m_bf16,
+                                           const float* __restrict__ y,
+                                           float* __restrict__ x_out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float diag = 0.0f;
+    float ay = t6_row_apply(i, row_ptr, col_idx, w_bf16, m_bf16, y, diag);
+    x_out[i] = w_sum * y[i] - w_prod * t6_divide(ay, diag);
+}
+
+__global__ void t6_smooth_step_kernel(int n, float omega,
+                                      const int32_t* __restrict__ row_ptr,
+                                      const int32_t* __restrict__ col_idx,
+                                      const uint16_t* __restrict__ w_bf16,
+                                      const uint16_t* __restrict__ m_bf16,
+                                      const float* __restrict__ b_f32,
+                                      const float* __restrict__ x_in,
+                                      float* __restrict__ x_out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float diag = 0.0f;
+    float ax = t6_row_apply(i, row_ptr, col_idx, w_bf16, m_bf16, x_in, diag);
+    x_out[i] = x_in[i] + omega * t6_divide(b_f32[i] - ax, diag);
+}
+
+__global__ void t6_smooth_step_to_f64_kernel(int n, float omega,
+                                             const int32_t* __restrict__ row_ptr,
+                                             const int32_t* __restrict__ col_idx,
+                                             const uint16_t* __restrict__ w_bf16,
+                                             const uint16_t* __restrict__ m_bf16,
+                                             const float* __restrict__ b_f32,
+                                             const float* __restrict__ x_in,
+                                             double* __restrict__ x_out_f64) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float diag = 0.0f;
+    float ax = t6_row_apply(i, row_ptr, col_idx, w_bf16, m_bf16, x_in, diag);
+    x_out_f64[i] = static_cast<double>(x_in[i] + omega * t6_divide(b_f32[i] - ax, diag));
+}
+
 __global__ void residual_f64_kernel(int n,
                                     const int32_t* __restrict__ row_ptr,
                                     const int32_t* __restrict__ col_idx,
@@ -1449,6 +1599,8 @@ struct DevLevel {
     int32_t src_idx_len = 0;
 
     float* d_val_norm_f32 = nullptr;
+    uint16_t* d_w_bf16 = nullptr; // T6 edge weights (outer levels, opt-in)
+    uint16_t* d_m_bf16 = nullptr; // T6 row masses
     float* d_x_f32 = nullptr;
     float* d_tmp_f32 = nullptr;
     float* d_b_f32 = nullptr;
@@ -1572,8 +1724,14 @@ struct FuGpuAgmgHandle {
     CoarseSubcycleDesc v_sb_desc{};
     CoarseSubcycleDesc k_sb_desc{};
 
+    // FP32 smoother vectors on the levels above the fused coarse sub-cycle.
     bool use_safe_f32() const {
-        return cfg.precision_mode == FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
+        return cfg.precision_mode == FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL || use_t6();
+    }
+
+    // Those smoothers apply the BF16 edge-weight operator instead of the row-normalized one.
+    bool use_t6() const {
+        return cfg.precision_mode == FU_GPU_AGMG_PREC_MP_T6_BF16;
     }
 
     bool level_uses_f32(int l) const {
@@ -1605,6 +1763,8 @@ struct FuGpuAgmgHandle {
             if (dl.d_src_ptr) cudaFree(dl.d_src_ptr);
             if (dl.d_src_idx) cudaFree(dl.d_src_idx);
             if (dl.d_val_norm_f32) cudaFree(dl.d_val_norm_f32);
+            if (dl.d_w_bf16) cudaFree(dl.d_w_bf16);
+            if (dl.d_m_bf16) cudaFree(dl.d_m_bf16);
             if (dl.d_x_f32) cudaFree(dl.d_x_f32);
             if (dl.d_tmp_f32) cudaFree(dl.d_tmp_f32);
             if (dl.d_b_f32) cudaFree(dl.d_b_f32);
@@ -1688,7 +1848,7 @@ struct FuGpuAgmgHandle {
                 bytes += n * 8 * 5 + 5 * 8;
             }
             if (use_safe_f32() && l < f_start) {
-                bytes += nnz * 4 + n * 4 * 3;
+                bytes += (use_t6() ? nnz * 2 + n * 2 : nnz * 4) + n * 4 * 3;
             }
         }
         if (c_mode == 0) {
@@ -1837,17 +1997,23 @@ struct FuGpuAgmgHandle {
                 CUDA_TRY(&last_error, cudaMalloc(&dl.d_x_f32, dl.n * sizeof(float)));
                 CUDA_TRY(&last_error, cudaMalloc(&dl.d_tmp_f32, dl.n * sizeof(float)));
                 CUDA_TRY(&last_error, cudaMalloc(&dl.d_b_f32, dl.n * sizeof(float)));
-                std::vector<float> vn(dl.nnz);
-                for (int32_t i = 0; i < dl.n; ++i) {
-                    double inv = hl.A.jac_inv_diag[i];
-                    for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
-                        vn[k] = static_cast<float>(hl.A.val[k] * inv);
+                if (use_t6()) {
+                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_w_bf16, dl.nnz * sizeof(uint16_t)));
+                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_m_bf16, dl.n * sizeof(uint16_t)));
+                } else {
+                    std::vector<float> vn(dl.nnz);
+                    for (int32_t i = 0; i < dl.n; ++i) {
+                        double inv = hl.A.jac_inv_diag[i];
+                        for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
+                            vn[k] = static_cast<float>(hl.A.val[k] * inv);
+                        }
                     }
+                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_norm_f32, dl.nnz * sizeof(float)));
+                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_norm_f32, vn.data(), dl.nnz * sizeof(float), cudaMemcpyHostToDevice));
                 }
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_norm_f32, dl.nnz * sizeof(float)));
-                CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_norm_f32, vn.data(), dl.nnz * sizeof(float), cudaMemcpyHostToDevice));
             }
         }
+        pack_t6_levels();
 
         if (coarsest_mode == 0) {
             int nc = levels[num_levels - 1].n;
@@ -1956,6 +2122,7 @@ struct FuGpuAgmgHandle {
                 levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
                 levels[l + 1].d_val_norm_f32);
         }
+        pack_t6_levels();
         factor_coarsest();
         CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
         CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
@@ -1985,6 +2152,7 @@ struct FuGpuAgmgHandle {
                 fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
                 coarse.d_val_norm_f32, d_bad_diag);
         }
+        pack_t6_levels();
         factor_coarsest();
         CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, stream));
@@ -2016,6 +2184,7 @@ struct FuGpuAgmgHandle {
                 levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
                 levels[l + 1].d_val_norm_f32);
         }
+        pack_t6_levels();
         factor_coarsest();
         CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
         CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
@@ -2049,6 +2218,7 @@ struct FuGpuAgmgHandle {
                 fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
                 coarse.d_val_norm_f32, d_bad_diag);
         }
+        pack_t6_levels();
         factor_coarsest();
         CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, stream));
@@ -2061,10 +2231,68 @@ struct FuGpuAgmgHandle {
         return FU_GPU_AGMG_OK;
     }
 
+    // No-op unless T6 is selected. Called after every change to the FP64 level values.
+    void pack_t6_levels() {
+        if (!use_t6()) return;
+        for (int l = 0; l < fuse_start_level; ++l) {
+            const DevLevel& L = levels[l];
+            int blk = 256, grd = (L.n + blk - 1) / blk;
+            t6_pack_level_kernel<<<grd, blk, 0, stream>>>(
+                L.n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_w_bf16, L.d_m_bf16);
+        }
+    }
+
+    // T6 pre-smoother: leaves its result in d_x_f32 and fl32(b) in d_b_f32.
+    void launch_t6_smooth_pre(int l, const SmootherParams& sp, const double* b_in) {
+        const DevLevel& L = levels[l];
+        int blk = 256, grd = (L.n + blk - 1) / blk;
+        if (sp.num_pre == 2) {
+            t6_first_sweep_kernel<<<grd, blk, 0, stream>>>(
+                L.n, 1.0f, L.d_row_ptr, L.d_w_bf16, L.d_m_bf16, b_in, L.d_b_f32, L.d_tmp_f32);
+            float w_sum = static_cast<float>(sp.pre_omegas[0] + sp.pre_omegas[1]);
+            float w_prod = static_cast<float>(sp.pre_omegas[0] * sp.pre_omegas[1]);
+            t6_smooth_pre_cheb2_kernel<<<grd, blk, 0, stream>>>(
+                L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_w_bf16, L.d_m_bf16,
+                L.d_tmp_f32, L.d_x_f32);
+            return;
+        }
+        float* cur = (sp.num_pre % 2 == 1) ? L.d_x_f32 : L.d_tmp_f32;
+        float* nxt = (cur == L.d_x_f32) ? L.d_tmp_f32 : L.d_x_f32;
+        t6_first_sweep_kernel<<<grd, blk, 0, stream>>>(
+            L.n, static_cast<float>(sp.pre_omegas[0]), L.d_row_ptr, L.d_w_bf16, L.d_m_bf16,
+            b_in, L.d_b_f32, cur);
+        for (int s = 1; s < sp.num_pre; ++s) {
+            t6_smooth_step_kernel<<<grd, blk, 0, stream>>>(
+                L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                L.d_w_bf16, L.d_m_bf16, L.d_b_f32, cur, nxt);
+            std::swap(cur, nxt);
+        }
+    }
+
+    void launch_t6_smooth_post(int l, const SmootherParams& sp, double* x_io) {
+        const DevLevel& L = levels[l];
+        int blk = 256, grd = (L.n + blk - 1) / blk;
+        float* cur = L.d_x_f32;
+        float* nxt = L.d_tmp_f32;
+        for (int s = 0; s < sp.num_post - 1; ++s) {
+            t6_smooth_step_kernel<<<grd, blk, 0, stream>>>(
+                L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                L.d_w_bf16, L.d_m_bf16, L.d_b_f32, cur, nxt);
+            std::swap(cur, nxt);
+        }
+        t6_smooth_step_to_f64_kernel<<<grd, blk, 0, stream>>>(
+            L.n, static_cast<float>(sp.post_omegas[sp.num_post - 1]), L.d_row_ptr, L.d_col_idx,
+            L.d_w_bf16, L.d_m_bf16, L.d_b_f32, cur, x_io);
+    }
+
     void launch_smooth_pre(int l, const SmootherParams& sp, const double* b_in, double* x_out) {
         const DevLevel& L = levels[l];
         int blk = 256, grd = (L.n + blk - 1) / blk;
         if (level_uses_f32(l)) {
+            if (use_t6()) {
+                launch_t6_smooth_pre(l, sp, b_in);
+                return;
+            }
             if (sp.num_pre == 2) {
                 scale_b_only_f32_kernel<<<grd, blk, 0, stream>>>(L.n, L.d_jac_inv_d, b_in, L.d_b_f32);
                 float w_sum = static_cast<float>(sp.pre_omegas[0] + sp.pre_omegas[1]);
@@ -2101,6 +2329,10 @@ struct FuGpuAgmgHandle {
         const DevLevel& L = levels[l];
         int blk = 256, grd = (L.n + blk - 1) / blk;
         if (level_uses_f32(l)) {
+            if (use_t6()) {
+                launch_t6_smooth_post(l, sp, x_io);
+                return FU_GPU_AGMG_OK;
+            }
             float* cur = L.d_x_f32;
             float* nxt = L.d_tmp_f32;
             for (int s = 0; s < sp.num_post - 1; ++s) {
@@ -2406,6 +2638,10 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmg
 
     FuGpuAgmgHandle* h = new FuGpuAgmgHandle();
     h->cfg = *cfg;
+    if (h->cfg.precision_mode == FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL) {
+        const char* bf16 = std::getenv("FAST_UNSTEADY_GPU_AMG_BF16");
+        if (bf16 && std::strcmp(bf16, "1") == 0) h->cfg.precision_mode = FU_GPU_AGMG_PREC_MP_T6_BF16;
+    }
     if (!std::isfinite(h->cfg.tol) || h->cfg.tol <= 0.0) h->cfg.tol = 1e-9;
     if (h->cfg.max_iters <= 0) h->cfg.max_iters = 100;
     if (h->cfg.adaptive_switch_iters <= 0) h->cfg.adaptive_switch_iters = 16;

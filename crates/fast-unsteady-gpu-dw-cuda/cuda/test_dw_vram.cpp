@@ -741,7 +741,11 @@ static FuGpuDwConfig default_dw_cfg(double tol) {
     cfg.agmg.tol = tol;
     cfg.agmg.max_iters = 120;
     cfg.agmg.cycle_mode = FU_GPU_AGMG_CYCLE_ADAPTIVE;
-    cfg.agmg.precision_mode = FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
+    // FAST_UNSTEADY_GPU_AMG_FP64=1 selects FP64 smoothers, as in the Rust solver. The plugin
+    // itself reads FAST_UNSTEADY_GPU_AMG_BF16.
+    const char* fp64 = std::getenv("FAST_UNSTEADY_GPU_AMG_FP64");
+    cfg.agmg.precision_mode = (fp64 && std::string(fp64) == "1") ? FU_GPU_AGMG_PREC_FP64
+                                                                 : FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
     cfg.agmg.adaptive_switch_iters = 16;
     cfg.agmg.use_cuda_graph = 1;
     cfg.agmg.coarsest_max = 64;
@@ -1052,6 +1056,22 @@ static int run_500k_benchmark(double agmg_tol, const DwTestMesh& mesh) {
         sum_krylov += out.total_krylov_iters;
         if (out.refresh_kind == 3) gal_steps++;
         peak_vram = std::max(peak_vram, out.vram_used_bytes);
+    }
+
+    // FU_DW_TEST_STATE_DIR=<dir> writes the final stages, to compare builds or precision modes.
+    if (const char* dir = std::getenv("FU_DW_TEST_STATE_DIR")) {
+        std::vector<double> stage(mesh.num_cells), q(mesh.num_faces);
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s/stage_500k_tol%.0e.f64", dir, agmg_tol);
+        std::FILE* f = std::fopen(path, "wb");
+        if (!f || fu_gpu_dw_read_state(h, stage.data(), q.data()) != FU_GPU_AGMG_OK ||
+            std::fwrite(stage.data(), sizeof(double), stage.size(), f) != stage.size()) {
+            std::fprintf(stderr, "  [FAIL] cannot write %s\n", path);
+            if (f) std::fclose(f);
+            fu_gpu_dw_destroy(h);
+            return 1;
+        }
+        std::fclose(f);
     }
 
     auto med = [](std::vector<double> v) -> double {

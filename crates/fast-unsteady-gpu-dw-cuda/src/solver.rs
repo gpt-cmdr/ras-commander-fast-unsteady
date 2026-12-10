@@ -11,6 +11,7 @@
 //! | `FAST_UNSTEADY_GPU_AMG_DEVICE` | `0` | CUDA device ordinal. |
 //! | `FAST_UNSTEADY_GPU_AMG_CYCLE` | `adaptive` | `adaptive` (`V-PCG` -> `K-top2 FCG(1)`), `v`, or `ktop2`. |
 //! | `FAST_UNSTEADY_GPU_AMG_FP64` | `0` | `1` forces pure-FP64 smoothers instead of `MP-SafeF32-All`. |
+//! | `FAST_UNSTEADY_GPU_AMG_BF16` | `0` | `1` stores the outer smoothers as BF16 edge weights and row masses. Read by the plugin when it creates a handle; ignored with `..._FP64`. |
 //! | `FAST_UNSTEADY_GPU_AMG_FREEZE_STEPS` | `20` | Timesteps to reuse frozen aggregation $\mathbf{P}$ via in-VRAM GPU Galerkin refresh (`0` = disable). |
 //! | `FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB` | *(auto)* | Optional VRAM cap in MiB (intersected with `MemoryBudget`). |
 //! | `FAST_UNSTEADY_GPU_AMG_LIB` | *(auto)* | Explicit path to `libfast_unsteady_gpu_agmg.{so,dll}`. |
