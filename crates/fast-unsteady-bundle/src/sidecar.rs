@@ -149,7 +149,12 @@ pub fn roughness_flags(text: &str) -> Result<Option<RoughnessFlags>, String> {
         let switches = lines
             .next()
             .ok_or_else(|| format!("'{ROUGHNESS_FLAG_TITLE}' has no switch line"))?;
-        let fields: Vec<&str> = switches.split_whitespace().collect();
+        if !switches.is_ascii() {
+            return Err(format!(
+                "'{ROUGHNESS_FLAG_TITLE}' switch line {switches:?} contains non-ASCII characters"
+            ));
+        }
+        let fields: Vec<&str> = switches.split_ascii_whitespace().collect();
         let [flow, seasonal] = fields.as_slice() else {
             return Err(format!(
                 "'{ROUGHNESS_FLAG_TITLE}' switch line {switches:?} does not hold two T/F fields"
@@ -421,6 +426,12 @@ mod tests {
         non_ascii_in_switch.extend_from_slice(b"\r\n");
         assert!(roughness_flags_from_bytes(&non_ascii_in_switch).is_err());
         assert!(require_roughness_flags_from_bytes(&non_ascii_in_switch).is_err());
+
+        let nbsp_between_switches =
+            format!("HEC-RAS 7.0.2 October 2026\r\n{ROUGHNESS_FLAG_TITLE}\r\nF\u{00A0}F\r\n");
+        assert!(roughness_flags(&nbsp_between_switches).is_err());
+        assert!(roughness_flags_from_bytes(nbsp_between_switches.as_bytes()).is_err());
+        assert!(require_roughness_flags_from_bytes(nbsp_between_switches.as_bytes()).is_err());
 
         let p =
             std::env::temp_dir().join(format!("fu-sidecar-{}-non-utf8.b06", std::process::id()));
