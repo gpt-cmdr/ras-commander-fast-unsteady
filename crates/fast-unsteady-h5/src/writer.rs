@@ -1182,8 +1182,14 @@ pub fn validate(f: &File) -> Result<()> {
             let raw = limits::shape_byte_len(d.dtype.size(), Some(chunks));
             // A filtered chunk can grow slightly past its raw size.
             let limit = u64::from(u32::MAX) - u64::from(u32::MAX) / 512 - 4096;
+            let deflate_fits = d.storage.deflate.is_none()
+                || raw
+                    .and_then(|r| r.checked_add(r / 1000)?.checked_add(64))
+                    .and_then(limits::allocatable_len)
+                    .is_some();
             if chunks.iter().any(|&c| c > u64::from(u32::MAX))
                 || raw.is_none_or(|r| r > limit || limits::allocatable_len(r).is_none())
+                || !deflate_fits
                 || elements.is_none_or(|e| limits::allocatable_len(e).is_none())
             {
                 return Err(Error::new(format!(
@@ -1201,6 +1207,12 @@ pub fn validate(f: &File) -> Result<()> {
             }
 
             if let Some(raw_chunks) = &d.raw_chunks {
+                if d.shape.as_deref().is_some_and(|s| s.contains(&0)) && !raw_chunks.is_empty() {
+                    return Err(Error::new(format!(
+                        "{}: zero-extent dataset cannot store copied chunks",
+                        d.name
+                    )));
+                }
                 for (offsets, bytes) in raw_chunks {
                     if offsets.len() != chunks.len() {
                         return Err(Error::new(format!(
@@ -2134,6 +2146,18 @@ mod limit_tests {
         };
         let e = validate(&f).expect_err("the object header body exceeds u32::MAX");
         assert!(e.to_string().contains("object header body"), "{e}");
+    }
+
+    #[test]
+    fn zero_extent_dataset_with_copied_chunk_is_refused() {
+        let mut zero_copied = dataset("zero_copied", U8, Some(vec![0, 4]), Some(vec![1, 4]));
+        zero_copied.raw_chunks = Some(vec![(vec![0, 0], vec![0u8; 4])]);
+        let e = validate(&File {
+            datasets: vec![zero_copied],
+            ..Default::default()
+        })
+        .expect_err("zero-extent dataset cannot store copied chunks");
+        assert!(e.to_string().contains("zero-extent"), "{e}");
     }
 
     fn placeholder_addresses() -> Addresses {
