@@ -5,6 +5,7 @@
 
 use crate::dw_active::{ActiveCache, ActiveDomain};
 use crate::dw_partial::{CurrentGrid, PartialGrid, PartialStep};
+use crate::dw_safeguard::{self, NewtonSystem, Safeguard};
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage_hinted;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
@@ -75,7 +76,7 @@ pub struct Step {
 
 /// Exact bit-keyed per-cell memo of `cell_storage` plus cached HTAB segment hint (`u8`).
 /// The initial key `u64::MAX` is a NaN payload for which `cell_storage` returns `(0.0, 0.0)`.
-type StorageMemo = (u64, f64, f64, u8);
+pub(crate) type StorageMemo = (u64, f64, f64, u8);
 const EMPTY_STORAGE_MEMO: StorageMemo = (u64::MAX, 0.0, 0.0, 0);
 
 #[inline]
@@ -249,6 +250,11 @@ pub struct DiffusionWave<'a> {
     work: DwWorkspace,
     workers: Option<Arc<ThreadPool>>,
     lower_off_diag: Option<LowerOffDiagIndex>,
+    /// Present only when `FAST_UNSTEADY_NEWTON_SAFEGUARD=1`.
+    pub(crate) safeguard: Option<Box<Safeguard>>,
+    /// Inner solve count, stage and volume residual at every residual scan of the full-mesh loop.
+    #[cfg(test)]
+    pub(crate) trace: Vec<(usize, Vec<f64>, Vec<f64>)>,
 }
 
 impl<'a> DiffusionWave<'a> {
@@ -302,6 +308,9 @@ impl<'a> DiffusionWave<'a> {
             work: DwWorkspace::new(n, mesh.faces.len()),
             workers: None,
             lower_off_diag: None,
+            safeguard: Safeguard::from_env(&area.name, n),
+            #[cfg(test)]
+            trace: Vec::new(),
         })
     }
 
@@ -322,6 +331,11 @@ impl<'a> DiffusionWave<'a> {
         } else {
             None
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn solver_name(&self) -> &'static str {
+        self.solver.name()
     }
 
     /// The full-mesh symbolic pattern, including rows of inactive cells.
@@ -668,7 +682,16 @@ impl<'a> DiffusionWave<'a> {
         }
         drop(p_assemble);
         work.stage.copy_from_slice(previous_stage);
-        work.outer_stage.copy_from_slice(previous_stage);
+        let curve_start = |cell| {
+            let curve = area.tables.cell_volume.curve(cell);
+            curve
+                .first()
+                .map_or(f64::NEG_INFINITY, |row| f64::from(row[0]))
+        };
+        if self.safeguard.is_some() {
+            dw_safeguard::raise_to_inverts(mesh, curve_start, &mut work.stage);
+        }
+        work.outer_stage.copy_from_slice(&work.stage);
         let mut outer_iterations = 1;
         let mut inner_iterations = 0;
         let mut iterations = 0;
@@ -836,6 +859,9 @@ impl<'a> DiffusionWave<'a> {
             // unconditional first solve of an outer iteration starts within tolerance,
             // the inner loop ends after that solve without a new residual test.
             drop(p_scan);
+            #[cfg(test)]
+            self.trace
+                .push((inner_iterations, work.stage.clone(), work.rhs.clone()));
             let accepted_before = accepted_before_correction.take();
             let reported_residual = accepted_before.unwrap_or(residual_depth);
             // The first native correction is unconditional for a nonzero balance.
@@ -910,6 +936,9 @@ impl<'a> DiffusionWave<'a> {
                         grid.active_percent(),
                     );
                     self.active_cache.park(active.take());
+                    if let Some(safeguard) = self.safeguard.as_mut() {
+                        safeguard.stats.partial_grid_steps += 1;
+                    }
                     return Ok(self.finish_step(
                         partial.stage,
                         face_terms,
@@ -918,6 +947,9 @@ impl<'a> DiffusionWave<'a> {
                     ));
                 }
                 drop(p_partial);
+                if self.safeguard.is_some() {
+                    dw_safeguard::raise_to_inverts(mesh, curve_start, &mut work.stage);
+                }
                 work.outer_stage.copy_from_slice(&work.stage);
                 outer_iterations += 1;
                 inner_iterations = 0;
@@ -944,6 +976,27 @@ impl<'a> DiffusionWave<'a> {
                     .map_err(|e| e.to_string())?;
             }
             drop(p_solve);
+            if let Some(safeguard) = self.safeguard.as_mut() {
+                let _p = crate::prof::phase("dw.safeguard");
+                let lift = safeguard.apply(
+                    &NewtonSystem {
+                        matrix: &self.matrix,
+                        rhs: &work.rhs,
+                        storage: &work.storage_memo,
+                        pressure_diag: &work.pressure_diag,
+                        conductance_sum: &work.conductance_sum,
+                        residual_area: &work.residual_area,
+                        tolerance: controls.volume_tolerance,
+                    },
+                    &mut work.delta,
+                    inner_iterations == 0,
+                    active.as_ref().map(ActiveDomain::cells),
+                );
+                // A lifted state is not covered by the check made before the solve.
+                if Safeguard::needs_retest(lift, controls.volume_tolerance) {
+                    accepted_before_correction = None;
+                }
+            }
             if let Some(pool) = par_pool {
                 let bad = pool.install(|| {
                     work.stage
@@ -1261,7 +1314,7 @@ pub fn mkl_solver() -> Box<dyn LinearSolver> {
 }
 
 #[cfg(all(test, feature = "faer"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::htab::{FaceMemo, HydraulicTables, Tables};
     use crate::mesh::{Cell, Face, Mesh, OrientedFace};
@@ -1269,7 +1322,11 @@ mod tests {
     /// Build a synthetic `nx x ny` rectangular 2D flow area with sloping terrain, an incised
     /// central channel, nonlinear subgrid cell-volume curves (narrow bottom + wide overbank),
     /// and ghost cells on the west (inflow) and east (outflow) boundaries.
-    fn synthetic_flow_area(nx: usize, ny: usize, dx: f64) -> (FlowArea, Vec<usize>, Vec<usize>) {
+    pub(crate) fn synthetic_flow_area(
+        nx: usize,
+        ny: usize,
+        dx: f64,
+    ) -> (FlowArea, Vec<usize>, Vec<usize>) {
         let phys = nx * ny;
         // Ghost cells: `ny` on the west boundary (indices phys..phys+ny), `ny` on east.
         let total_cells = phys + 2 * ny;

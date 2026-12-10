@@ -547,7 +547,9 @@ pub fn solve(
             let model = Model::read(bundle)?;
             let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
             #[cfg(feature = "gpu-cuda")]
-            let vram_output = if backend == Backend::GpuAmg {
+            // The VRAM-resident engine has no Newton safeguard; a run that asks for it takes the
+            // CPU Newton loop with the GPU linear solver.
+            let vram_output = if backend == Backend::GpuAmg && !crate::dw_safeguard::requested() {
                 model.try_run_fixed_step_vram(dss.hydrograph_seconds)?
             } else {
                 None
