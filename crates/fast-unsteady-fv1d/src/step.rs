@@ -462,13 +462,8 @@ impl WetStep<'_> {
                 )
                 .map_err(|e| e.to_string())?;
             result.stage_change_ft =
-                max_abs_stage_change(&result.state.cell_stage_ft, &inner.stage_ft).ok_or_else(
-                    || {
-                        "Q1D stage solve returned a non-finite stage; refusing to accept the \
-                         step as converged"
-                            .to_string()
-                    },
-                )?;
+                max_abs_stage_change(&result.state.cell_stage_ft, &inner.stage_ft)
+                    .map_err(|e| e.to_string())?;
             result.state.cell_stage_ft = inner.stage_ft;
             result.solves += inner.solves;
             result.passes += 1;
@@ -601,50 +596,83 @@ fn total_area(zones: FrictionZones) -> f64 {
     (channel + left) + right
 }
 
+/// Failure modes when computing the outer iteration's stage change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageChangeError {
+    /// Before/after stage slices do not have the same cell count.
+    LengthMismatch { before: usize, after: usize },
+    /// A cell stage change is `NaN` or infinite (non-finite stage or finite difference overflow).
+    NonFiniteChange { cell: usize },
+}
+
+impl std::fmt::Display for StageChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::LengthMismatch { before, after } => write!(
+                f,
+                "Q1D stage solve returned {after} cell stages for {before} cells; refusing to \
+                 accept the step as converged"
+            ),
+            Self::NonFiniteChange { cell } => write!(
+                f,
+                "Q1D stage solve produced a non-finite stage change at cell {cell} (non-finite \
+                 stage or difference overflow); refusing to accept the step as converged"
+            ),
+        }
+    }
+}
+
 /// The largest `|after - before|` over the cells: the outer iteration's stage change.
 ///
-/// Fails closed: `None` if the slices differ in length or any change is not finite (`NaN`, or
-/// an infinity from a non-finite stage or overflow). `f64::max` returns its non-`NaN` operand,
-/// so folding `f64::max` over the changes would turn an all-`NaN` solve into `0.0`, which the
-/// caller reads as "converged exactly".
-pub(crate) fn max_abs_stage_change(before: &[f64], after: &[f64]) -> Option<f64> {
+/// Fails closed: `Err(StageChangeError::LengthMismatch)` if the slices differ in length, or
+/// `Err(StageChangeError::NonFiniteChange)` if any change is not finite (`NaN`, or an infinity
+/// from a non-finite stage or overflow of a difference between two finite stages). `f64::max`
+/// returns its non-`NaN` operand, so folding `f64::max` over the changes would turn an all-`NaN`
+/// solve into `0.0`, which the caller reads as "converged exactly".
+pub(crate) fn max_abs_stage_change(before: &[f64], after: &[f64]) -> Result<f64, StageChangeError> {
     if before.len() != after.len() {
-        return None;
+        return Err(StageChangeError::LengthMismatch {
+            before: before.len(),
+            after: after.len(),
+        });
     }
     let mut largest = 0.0_f64;
     let mut i = 0;
     while i < before.len() {
         let change = (after[i] - before[i]).abs();
         if !change.is_finite() {
-            return None;
+            return Err(StageChangeError::NonFiniteChange { cell: i });
         }
         if change > largest {
             largest = change;
         }
         i += 1;
     }
-    Some(largest)
+    Ok(largest)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::max_abs_stage_change;
+    use super::{StageChangeError, max_abs_stage_change};
 
     #[test]
     fn largest_absolute_change_wins() {
         assert_eq!(
             max_abs_stage_change(&[1.0, 5.0, 3.0], &[1.5, 4.0, 3.0]),
-            Some(1.0)
+            Ok(1.0)
         );
-        assert_eq!(max_abs_stage_change(&[2.0, 2.0], &[2.0, 2.0]), Some(0.0));
-        assert_eq!(max_abs_stage_change(&[], &[]), Some(0.0));
+        assert_eq!(max_abs_stage_change(&[2.0, 2.0], &[2.0, 2.0]), Ok(0.0));
+        assert_eq!(max_abs_stage_change(&[], &[]), Ok(0.0));
     }
 
     #[test]
     fn all_nan_solve_is_refused_not_converged() {
         // The live bug: f64::max(0.0, NaN) == 0.0, so the fold reported stage_change == 0.0.
         let nan = f64::NAN;
-        assert_eq!(max_abs_stage_change(&[1.0, 2.0], &[nan, nan]), None);
+        let err = max_abs_stage_change(&[1.0, 2.0], &[nan, nan]).unwrap_err();
+        assert_eq!(err, StageChangeError::NonFiniteChange { cell: 0 });
+        assert!(err.to_string().contains("stage change"), "{err}");
+        assert!(err.to_string().contains("overflow"), "{err}");
     }
 
     #[test]
@@ -652,27 +680,60 @@ mod tests {
         // A single NaN must not be absorbed by the finite changes on either side of it.
         assert_eq!(
             max_abs_stage_change(&[0.0, 0.0, 0.0], &[3.0, f64::NAN, 7.0]),
-            None
+            Err(StageChangeError::NonFiniteChange { cell: 1 })
         );
-        assert_eq!(max_abs_stage_change(&[0.0, f64::NAN], &[1.0, 1.0]), None);
+        assert_eq!(
+            max_abs_stage_change(&[0.0, f64::NAN], &[1.0, 1.0]),
+            Err(StageChangeError::NonFiniteChange { cell: 1 })
+        );
     }
 
     #[test]
     fn infinite_change_is_refused() {
-        assert_eq!(max_abs_stage_change(&[0.0], &[f64::INFINITY]), None);
-        assert_eq!(max_abs_stage_change(&[f64::NEG_INFINITY], &[1.0]), None);
-        // inf - inf is NaN.
+        assert_eq!(
+            max_abs_stage_change(&[0.0], &[f64::INFINITY]),
+            Err(StageChangeError::NonFiniteChange { cell: 0 })
+        );
+        assert_eq!(
+            max_abs_stage_change(&[f64::NEG_INFINITY], &[1.0]),
+            Err(StageChangeError::NonFiniteChange { cell: 0 })
+        );
+        // Same-sign infinities (`inf - inf` and `(-inf) - (-inf)`) are NaN.
         assert_eq!(
             max_abs_stage_change(&[f64::INFINITY], &[f64::INFINITY]),
-            None
+            Err(StageChangeError::NonFiniteChange { cell: 0 })
+        );
+        assert_eq!(
+            max_abs_stage_change(&[f64::NEG_INFINITY], &[f64::NEG_INFINITY]),
+            Err(StageChangeError::NonFiniteChange { cell: 0 })
         );
         // The finite difference of two finite stages can itself overflow to infinity.
-        assert_eq!(max_abs_stage_change(&[-f64::MAX], &[f64::MAX]), None);
+        assert_eq!(
+            max_abs_stage_change(&[-f64::MAX], &[f64::MAX]),
+            Err(StageChangeError::NonFiniteChange { cell: 0 })
+        );
     }
 
     #[test]
     fn length_mismatch_is_refused_not_truncated() {
-        assert_eq!(max_abs_stage_change(&[1.0, 2.0], &[1.0]), None);
-        assert_eq!(max_abs_stage_change(&[], &[1.0]), None);
+        let err = max_abs_stage_change(&[1.0, 2.0], &[1.0]).unwrap_err();
+        assert_eq!(
+            err,
+            StageChangeError::LengthMismatch {
+                before: 2,
+                after: 1
+            }
+        );
+        assert!(
+            err.to_string().contains("1 cell stages for 2 cells"),
+            "{err}"
+        );
+        assert_eq!(
+            max_abs_stage_change(&[], &[1.0]),
+            Err(StageChangeError::LengthMismatch {
+                before: 0,
+                after: 1
+            })
+        );
     }
 }
