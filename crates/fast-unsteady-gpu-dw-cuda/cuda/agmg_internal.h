@@ -43,11 +43,14 @@ int32_t refresh_galerkin_device(FuGpuAgmgHandle* h,
 
 /*
  * O(N) in-VRAM diagonal-only refresh for Casulli inner Newton iterations (zero H2D copy).
- * Reads new fine diagonals directly from `d_upper_values[d_upper_row_ptr[i]]`.
+ * Reads new fine diagonals directly from `d_upper_values[d_upper_row_ptr[i]]` (`refresh_kind_out = 1`),
+ * automatically falling back to full rebuild (`refresh_kind_out = 0`) if any fine or coarse
+ * diagonal becomes non-positive or non-finite.
  */
 int32_t refresh_diag_from_upper_device(FuGpuAgmgHandle* h,
                                        const double* d_upper_values,
                                        const int32_t* d_upper_row_ptr,
+                                       int32_t& refresh_kind_out,
                                        double& refresh_ms_out);
 
 /*

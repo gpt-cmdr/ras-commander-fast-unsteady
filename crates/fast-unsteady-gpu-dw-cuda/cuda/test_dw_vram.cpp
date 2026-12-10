@@ -1074,15 +1074,6 @@ static int run_500k_benchmark(double agmg_tol, const DwTestMesh& mesh) {
     std::printf("      gpu_solve_ms            = %7.3f ms  (all AGMG Krylov solves combined)\n", m_s);
     std::printf("      gpu_finish_ms           = %7.3f ms\n", m_fin);
     std::printf("      TOTAL wall ms/step      = %7.3f ms/step\n", m_tot);
-    std::printf("    Speedups on GTX 1660 Ti (288 GB/s):\n");
-    std::printf("      vs. 8-core CPU DW (2,813 ms/step):  %5.1fx\n", 2813.0 / m_tot);
-    std::printf("      vs. 4-core HEC-RAS 7.0.2 (~430 ms): %5.1fx\n", 430.0 / m_tot);
-    std::printf("      vs. Hybrid P06 (150 ms/step):       %5.2fx\n", 150.0 / m_tot);
-    std::printf("    Bandwidth-Scaled Projections:\n");
-    std::printf("      NVIDIA A100 SXM (2,039 GB/s, 7.08x): ~%5.2f ms/step (~%.0fx vs 8c CPU, ~%.0fx vs HEC-RAS 7.0.2)\n",
-                m_tot / 7.08, 2813.0 / (m_tot / 7.08), 430.0 / (m_tot / 7.08));
-    std::printf("      NVIDIA H100 SXM (3,350 GB/s, 11.6x): ~%5.2f ms/step (~%.0fx vs 8c CPU, ~%.0fx vs HEC-RAS 7.0.2)\n",
-                m_tot / 11.63, 2813.0 / (m_tot / 11.63), 430.0 / (m_tot / 11.63));
 
     fu_gpu_dw_destroy(h);
     return 0;
