@@ -23,6 +23,7 @@
 //!
 //! The format is described at <https://docs.hdfgroup.org/hdf5/develop/_f_m_t3.html>.
 
+use crate::limits;
 use crate::{Error, Result};
 
 /// The undefined address.
@@ -362,16 +363,12 @@ fn attribute(a: &Attr, addr: &Addresses, heap_ids: &[(usize, u32)]) -> Vec<u8> {
     match &a.values {
         Values::Bytes(b) => {
             let mut b = b.clone();
-            // Strings are padded with NULs to their length (at least one byte).
-            b.resize(
-                b.len().max(
-                    a.dtype.size() as usize
-                        * a.shape
-                            .as_ref()
-                            .map_or(1, |s| s.iter().product::<u64>() as usize),
-                ),
-                0,
-            );
+            // Strings are padded with NULs to their length (at least one byte). The length is
+            // computed with checked arithmetic: `validate` refuses a shape whose byte size
+            // overflows, or is beyond one header message, before this runs.
+            let padded = limits::attr_value_len(a.dtype.size(), a.shape.as_deref())
+                .expect("attribute values overflow; call writer::validate before encode");
+            b.resize(b.len().max(padded), 0);
             v.extend_from_slice(&b);
         }
         Values::DimensionList(datasets) => {
@@ -695,7 +692,9 @@ pub fn validate(f: &File) -> Result<()> {
         heap: 0,
         data: Vec::new(),
     };
-    let attrs = |owner: &str, attrs: &[Attr]| -> Result<()> {
+    // `reserve` is the share of the owner's object header body taken by its other messages.
+    let attrs = |owner: &str, attrs: &[Attr], reserve: u64| -> Result<()> {
+        let mut body = reserve;
         if attrs.len() > usize::from(u16::MAX) {
             return Err(Error::new(format!(
                 "{owner}: {} attributes exceed the 65535 an object header counts",
@@ -723,6 +722,19 @@ pub fn validate(f: &File) -> Result<()> {
                     a.name.len()
                 )));
             }
+            // The values are padded to `element size * element count` bytes when the message is
+            // built. That product is checked here, before anything is allocated: an overflowing
+            // or enormous shape would otherwise panic or exhaust memory in `attribute`.
+            let values = limits::attr_value_len(a.dtype.size(), a.shape.as_deref());
+            if values.is_none_or(|n| n as u64 > limits::MAX_MESSAGE_LEN) {
+                return Err(Error::new(format!(
+                    "{owner}@{}: attribute shape {:?} of {}-byte elements overflows or exceeds \
+                     the 65535 bytes an object header message holds",
+                    a.name,
+                    a.shape,
+                    a.dtype.size()
+                )));
+            }
             // The message holds the name, datatype, dataspace and values; the whole is narrowed
             // to 16 bits in the header, so its size bounds all of them.
             let size = attribute(a, &placeholder, &[]).len();
@@ -733,6 +745,15 @@ pub fn validate(f: &File) -> Result<()> {
                     a.name
                 )));
             }
+            // Every message is also narrowed into the header body's 32-bit size.
+            body = limits::header_body_add(body, size as u64).ok_or_else(|| {
+                Error::new(format!(
+                    "{owner}: object header body exceeds the {} bytes its 32-bit size field \
+                     holds (reached at attribute {})",
+                    limits::MAX_HEADER_BODY_LEN,
+                    a.name
+                ))
+            })?;
         }
         Ok(())
     };
@@ -746,10 +767,17 @@ pub fn validate(f: &File) -> Result<()> {
         }
         Ok(())
     };
-    attrs("/", &f.attrs)?;
+    // Every link of the file bounds the links of any one group.
+    let links = f.datasets.len() + f.hard_links.len() + group_paths(f).len();
+    let group_reserve = limits::group_reserve(links).ok_or_else(|| {
+        Error::new(format!(
+            "{links} links overflow the object header size bound"
+        ))
+    })?;
+    attrs("/", &f.attrs, group_reserve)?;
     for (path, a) in &f.group_attrs {
         link(path)?;
-        attrs(path, a)?;
+        attrs(path, a, group_reserve)?;
     }
     let groups = group_paths(f);
     for g in &groups {
@@ -758,11 +786,23 @@ pub fn validate(f: &File) -> Result<()> {
     let mut heap_objects = 0usize;
     for d in &f.datasets {
         link(&d.name)?;
-        attrs(&d.name, &d.attrs)?;
+        attrs(&d.name, &d.attrs, limits::DATASET_NON_ATTRIBUTE_RESERVE)?;
         for a in &d.attrs {
             if let Values::DimensionList(list) = &a.values {
-                heap_objects += list.len();
+                heap_objects = limits::heap_objects_add(heap_objects, list.len());
             }
+        }
+        // The contiguous layout message records `element count * element size` as a u64.
+        if d.shape
+            .as_deref()
+            .is_some_and(|s| limits::shape_byte_len(d.dtype.size(), Some(s)).is_none())
+        {
+            return Err(Error::new(format!(
+                "{}: dataset shape {:?} of {}-byte elements overflows the 64-bit byte size",
+                d.name,
+                d.shape,
+                d.dtype.size()
+            )));
         }
         if [d.shape.as_ref(), d.max_shape.as_ref()]
             .into_iter()
@@ -810,7 +850,7 @@ pub fn validate(f: &File) -> Result<()> {
             )));
         }
     }
-    if heap_objects >= usize::from(u16::MAX) {
+    if limits::heap_objects_exceed(heap_objects) {
         return Err(Error::new(format!(
             "{heap_objects} dimension-list references exceed the 65534 one global heap holds"
         )));
@@ -1142,4 +1182,113 @@ pub fn encode(f: &File) -> Vec<u8> {
     }
     out.resize(eof as usize, 0);
     out
+}
+
+#[cfg(test)]
+mod limit_tests {
+    //! `validate` must refuse, with an error, every file whose metadata would make `encode`
+    //! overflow, exhaust memory or panic. Each test builds only metadata (no payload).
+    use super::*;
+
+    fn probe(name: &str, dtype: H5Type, shape: Option<Vec<u64>>) -> Attr {
+        Attr {
+            name: name.into(),
+            dtype,
+            shape,
+            values: Values::Bytes(Vec::new()),
+        }
+    }
+
+    fn file_with_attr(a: Attr) -> File {
+        File {
+            attrs: vec![a],
+            ..Default::default()
+        }
+    }
+
+    const U8: H5Type = H5Type::Int {
+        size: 1,
+        signed: false,
+    };
+    const U64: H5Type = H5Type::Int {
+        size: 8,
+        signed: false,
+    };
+
+    #[test]
+    fn attribute_shape_product_overflow_is_refused() {
+        // u64::MAX * 2 overflows the element count itself.
+        let f = file_with_attr(probe("a", U64, Some(vec![u64::MAX, 2])));
+        let e = validate(&f).expect_err("overflowing shape must be refused, not panic");
+        assert!(e.to_string().contains("shape"), "{e}");
+    }
+
+    #[test]
+    fn attribute_shape_times_element_size_overflow_is_refused() {
+        // The element count fits in u64, but times the 8-byte element size it does not.
+        let f = file_with_attr(probe("a", U64, Some(vec![u64::MAX / 4 + 1])));
+        validate(&f).expect_err("count * size overflow must be refused, not panic");
+    }
+
+    #[test]
+    fn attribute_shape_too_large_to_allocate_is_refused_before_resize() {
+        // 2^40 one-byte elements: no overflow, but `resize` would try to allocate 1 TiB.
+        let f = file_with_attr(probe("a", U8, Some(vec![1 << 40])));
+        let e = validate(&f).expect_err("an unallocatable attribute must be refused");
+        assert!(e.to_string().contains("65535"), "{e}");
+    }
+
+    #[test]
+    fn dataset_shape_overflow_is_refused() {
+        let f = File {
+            datasets: vec![Dataset {
+                name: "d".into(),
+                dtype: U64,
+                shape: Some(vec![u64::MAX, 2]),
+                max_shape: None,
+                data: Vec::new(),
+                raw_chunks: None,
+                fill: Vec::new(),
+                fill_is_explicit: false,
+                storage: Storage::default(),
+                attrs: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        validate(&f).expect_err("a dataset whose byte size overflows u64 must be refused");
+    }
+
+    /// 65535 attributes, each as large as one object header message may be: every attribute
+    /// passes its own 65535-byte check and the count passes `<= 65535`, yet the header body is
+    /// 65535 * (65535 + 6) = 4_295_229_435 bytes, which does not fit `Header::encode`'s u32.
+    #[test]
+    fn header_body_beyond_u32_is_refused() {
+        let name = |i: usize| format!("a{i:05}");
+        let sized = |n: u64| probe(&name(0), U8, Some(vec![n]));
+        let message = |n: u64| attribute(&sized(n), &placeholder_addresses(), &[]).len();
+        let n = 65_535 - (message(0) as u64);
+        assert_eq!(
+            message(n),
+            65_535,
+            "the probe attribute is exactly one maximal message"
+        );
+        let attrs = (0..65_535)
+            .map(|i| probe(&name(i), U8, Some(vec![n])))
+            .collect();
+        let f = File {
+            attrs,
+            ..Default::default()
+        };
+        let e = validate(&f).expect_err("the object header body exceeds u32::MAX");
+        assert!(e.to_string().contains("object header body"), "{e}");
+    }
+
+    fn placeholder_addresses() -> Addresses {
+        Addresses {
+            groups: Vec::new(),
+            datasets: Vec::new(),
+            heap: 0,
+            data: Vec::new(),
+        }
+    }
 }

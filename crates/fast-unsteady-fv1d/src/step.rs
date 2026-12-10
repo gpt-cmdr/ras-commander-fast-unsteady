@@ -461,13 +461,14 @@ impl WetStep<'_> {
                     self.iteration,
                 )
                 .map_err(|e| e.to_string())?;
-            result.stage_change_ft = result
-                .state
-                .cell_stage_ft
-                .iter()
-                .zip(&inner.stage_ft)
-                .map(|(&before, &after)| (after - before).abs())
-                .fold(0.0, f64::max);
+            result.stage_change_ft =
+                max_abs_stage_change(&result.state.cell_stage_ft, &inner.stage_ft).ok_or_else(
+                    || {
+                        "Q1D stage solve returned a non-finite stage; refusing to accept the \
+                         step as converged"
+                            .to_string()
+                    },
+                )?;
             result.state.cell_stage_ft = inner.stage_ft;
             result.solves += inner.solves;
             result.passes += 1;
@@ -598,4 +599,80 @@ impl WetStep<'_> {
 fn total_area(zones: FrictionZones) -> f64 {
     let [channel, left, right] = zones.area_ft2;
     (channel + left) + right
+}
+
+/// The largest `|after - before|` over the cells: the outer iteration's stage change.
+///
+/// Fails closed: `None` if the slices differ in length or any change is not finite (`NaN`, or
+/// an infinity from a non-finite stage or overflow). `f64::max` returns its non-`NaN` operand,
+/// so folding `f64::max` over the changes would turn an all-`NaN` solve into `0.0`, which the
+/// caller reads as "converged exactly".
+pub(crate) fn max_abs_stage_change(before: &[f64], after: &[f64]) -> Option<f64> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut largest = 0.0_f64;
+    let mut i = 0;
+    while i < before.len() {
+        let change = (after[i] - before[i]).abs();
+        if !change.is_finite() {
+            return None;
+        }
+        if change > largest {
+            largest = change;
+        }
+        i += 1;
+    }
+    Some(largest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::max_abs_stage_change;
+
+    #[test]
+    fn largest_absolute_change_wins() {
+        assert_eq!(
+            max_abs_stage_change(&[1.0, 5.0, 3.0], &[1.5, 4.0, 3.0]),
+            Some(1.0)
+        );
+        assert_eq!(max_abs_stage_change(&[2.0, 2.0], &[2.0, 2.0]), Some(0.0));
+        assert_eq!(max_abs_stage_change(&[], &[]), Some(0.0));
+    }
+
+    #[test]
+    fn all_nan_solve_is_refused_not_converged() {
+        // The live bug: f64::max(0.0, NaN) == 0.0, so the fold reported stage_change == 0.0.
+        let nan = f64::NAN;
+        assert_eq!(max_abs_stage_change(&[1.0, 2.0], &[nan, nan]), None);
+    }
+
+    #[test]
+    fn one_nan_cell_among_finite_ones_is_refused() {
+        // A single NaN must not be absorbed by the finite changes on either side of it.
+        assert_eq!(
+            max_abs_stage_change(&[0.0, 0.0, 0.0], &[3.0, f64::NAN, 7.0]),
+            None
+        );
+        assert_eq!(max_abs_stage_change(&[0.0, f64::NAN], &[1.0, 1.0]), None);
+    }
+
+    #[test]
+    fn infinite_change_is_refused() {
+        assert_eq!(max_abs_stage_change(&[0.0], &[f64::INFINITY]), None);
+        assert_eq!(max_abs_stage_change(&[f64::NEG_INFINITY], &[1.0]), None);
+        // inf - inf is NaN.
+        assert_eq!(
+            max_abs_stage_change(&[f64::INFINITY], &[f64::INFINITY]),
+            None
+        );
+        // The finite difference of two finite stages can itself overflow to infinity.
+        assert_eq!(max_abs_stage_change(&[-f64::MAX], &[f64::MAX]), None);
+    }
+
+    #[test]
+    fn length_mismatch_is_refused_not_truncated() {
+        assert_eq!(max_abs_stage_change(&[1.0, 2.0], &[1.0]), None);
+        assert_eq!(max_abs_stage_change(&[], &[1.0]), None);
+    }
 }
