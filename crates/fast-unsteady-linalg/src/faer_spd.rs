@@ -325,16 +325,12 @@ impl FaerSpdSolver {
                 pattern.n, pattern.n, &col_ptr, None, &row_idx,
             );
             let symbolic = match faer_options.ordering {
-                Ordering::Amd => factorize_symbolic_cholesky(
-                    lower,
-                    Side::Lower,
-                    SymmetricOrdering::Amd,
-                    params,
-                ),
+                Ordering::Amd => {
+                    factorize_symbolic_cholesky(lower, Side::Lower, SymmetricOrdering::Amd, params)
+                }
                 Ordering::NestedDissection => {
-                    let (fwd, inv) = nested_dissection_u32(pattern).ok_or_else(|| {
-                        SolverError::Pattern("ND index exceeds i32::MAX".into())
-                    })?;
+                    let (fwd, inv) = nested_dissection_u32(pattern)
+                        .ok_or_else(|| SolverError::Pattern("ND index exceeds i32::MAX".into()))?;
                     let perm = PermRef::new_checked(&fwd, &inv, pattern.n);
                     factorize_symbolic_cholesky(
                         lower,
@@ -353,12 +349,9 @@ impl FaerSpdSolver {
         } else {
             let lower = as_lower_csc(pattern);
             let symbolic = match faer_options.ordering {
-                Ordering::Amd => factorize_symbolic_cholesky(
-                    lower,
-                    Side::Lower,
-                    SymmetricOrdering::Amd,
-                    params,
-                ),
+                Ordering::Amd => {
+                    factorize_symbolic_cholesky(lower, Side::Lower, SymmetricOrdering::Amd, params)
+                }
                 Ordering::NestedDissection => {
                     let (fwd, inv) = nested_dissection(pattern);
                     let perm = PermRef::new_checked(&fwd, &inv, pattern.n);
@@ -523,14 +516,12 @@ impl LinearSolver for FaerSpdSolver {
         let x = MatMut::from_column_major_slice_mut(x, n, 1);
         let stack = MemStack::new(&mut a.scratch);
         match &a.symbolic {
-            Symbolic::Wide(symbolic) => LltRef::new(symbolic, &a.values).solve_in_place_with_conj(
-                Conj::No,
-                x,
-                par,
-                stack,
-            ),
-            Symbolic::Direct { symbolic, .. } => LltRef::new(symbolic, &a.values)
-                .solve_in_place_with_conj(Conj::No, x, par, stack),
+            Symbolic::Wide(symbolic) => {
+                LltRef::new(symbolic, &a.values).solve_in_place_with_conj(Conj::No, x, par, stack)
+            }
+            Symbolic::Direct { symbolic, .. } => {
+                LltRef::new(symbolic, &a.values).solve_in_place_with_conj(Conj::No, x, par, stack)
+            }
         }
         Ok(())
     }

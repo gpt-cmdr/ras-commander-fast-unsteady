@@ -750,8 +750,7 @@ fn greedy_color(a: &SymCsr) -> (Vec<u32>, Vec<u32>, Vec<usize>) {
             let e = a.row_ptr[i + 1] as usize;
             for k in s..e {
                 debug_assert_ne!(
-                    color[i],
-                    color[a.col_idx[k] as usize],
+                    color[i], color[a.col_idx[k] as usize],
                     "adjacent nodes share a color"
                 );
             }
@@ -970,7 +969,10 @@ fn galerkin_coarsen(a: &SymCsr, agg: &[u32], n_c: usize) -> Result<SymCsr, Solve
         // Keep all touched coarse off-diagonal slots (no zero compaction) so frozen-P Galerkin
         // value refresh across timesteps always has a guaranteed slot for every fine edge.
         let write = col_idx.len();
-        sort_row_slice(&mut col_idx[row_start..write], &mut off_val[row_start..write]);
+        sort_row_slice(
+            &mut col_idx[row_start..write],
+            &mut off_val[row_start..write],
+        );
         let split_rel = col_idx[row_start..write].partition_point(|&c| (c as usize) < big_i);
         diag_split.push((row_start + split_rel) as u32);
         let ptr = u32::try_from(write)
@@ -1873,8 +1875,13 @@ impl Hierarchy {
                             true_sq += ri * ri;
                         }
                     } else {
-                        for ((r_slot, &bi), &wi) in
-                            self.fcg.r.iter_mut().zip(rhs.iter()).zip(&self.fcg.w).take(n)
+                        for ((r_slot, &bi), &wi) in self
+                            .fcg
+                            .r
+                            .iter_mut()
+                            .zip(rhs.iter())
+                            .zip(&self.fcg.w)
+                            .take(n)
                         {
                             let ri = bi - wi;
                             *r_slot = ri;
@@ -2181,7 +2188,9 @@ impl LinearSolver for AmgSpdSolver {
         }
         let _timer = spd_reuse::timer("amg.solve");
         let iter_cap = if self.last_factor_was_galerkin {
-            let guard = self.base_iters.map_or(opts.max_iters, |b| 24usize.max(3 * b));
+            let guard = self
+                .base_iters
+                .map_or(opts.max_iters, |b| 24usize.max(3 * b));
             opts.max_iters.min(guard)
         } else {
             opts.max_iters
@@ -2487,7 +2496,11 @@ mod tests {
         solver.factor_solve(&a, &b2, &mut x).unwrap();
         let r2 = rel_residual(&a, &x, &b2);
         assert!(r2 < 1e-10, "diag-refresh relative residual {r2:.3e}");
-        assert_eq!(solver.full_builds(), 1, "must reuse hierarchy on diag-only change");
+        assert_eq!(
+            solver.full_builds(),
+            1,
+            "must reuse hierarchy on diag-only change"
+        );
         assert_eq!(solver.diag_refreshes(), 1, "must record O(N) diag refresh");
         let max_err = x
             .iter()
@@ -2581,7 +2594,10 @@ mod tests {
         assert_eq!(solver.full_rebuilds(), 1);
         assert_eq!(solver.galerkin_refreshes(), 1);
         let r_next = rel_residual(&a_next, &x, &b_next);
-        assert!(r_next < 1e-10, "parallel Galerkin refresh rel_res={r_next:.3e}");
+        assert!(
+            r_next < 1e-10,
+            "parallel Galerkin refresh rel_res={r_next:.3e}"
+        );
         let max_err_next = x
             .iter()
             .zip(&x_true)
@@ -2675,11 +2691,7 @@ mod tests {
                 let v0 = base.values[k];
                 let mult = if scale_jump {
                     // Sudden strong orthogonal anisotropy jump (simulates wetting-front / breakline shock)
-                    if j == i + 1 {
-                        1e4
-                    } else {
-                        1e-2
-                    }
+                    if j == i + 1 { 1e4 } else { 1e-2 }
                 } else {
                     1.0 + 0.08 * (step as f64) * (((i + j) % 7) as f64 / 6.0 + 0.25)
                 };
@@ -2699,7 +2711,9 @@ mod tests {
     fn frozen_p_galerkin_refresh_multistep_and_adaptive_reaggregation() {
         let base = poisson_2d(48, 0.2);
         let n = base.pattern.n;
-        let x_true: Vec<f64> = (0..n).map(|i| 0.3 * ((i as f64) * 0.017).sin() + 0.1).collect();
+        let x_true: Vec<f64> = (0..n)
+            .map(|i| 0.3 * ((i as f64) * 0.017).sin() + 0.1)
+            .collect();
         let mut x = vec![0.0; n];
 
         let mut solver = AmgSpdSolver::with_options(AmgOptions {

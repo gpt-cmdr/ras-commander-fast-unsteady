@@ -111,7 +111,10 @@ mod tests {
 
         // 500k 2D DW (~1.5M upper nnz) fits comfortably inside a 6 GiB GTX 1660 Ti budget.
         let est_500k = estimate_vram_bytes(500_000, 1_500_000);
-        assert!(est_500k > 150 << 20 && est_500k < 450 << 20, "est={est_500k}");
+        assert!(
+            est_500k > 150 << 20 && est_500k < 450 << 20,
+            "est={est_500k}"
+        );
 
         let gtx1660ti = DeviceCapabilities {
             kind: AcceleratorKind::Cuda,

@@ -171,7 +171,8 @@ pub(crate) fn collect_step_bcs(
                 series,
                 use_initial_stage,
             } => {
-                let elevation = sampled_stage(series, time_seconds, *use_initial_stage, warmup_ramp);
+                let elevation =
+                    sampled_stage(series, time_seconds, *use_initial_stage, warmup_ramp);
                 for face in &bc.faces {
                     stage_out.push(CudaDwStageBc {
                         face: face.index as i32,
@@ -565,7 +566,12 @@ fn record_summary_snapshot(
         let velocities = &mut summary.starting_velocity[starting];
         velocities.reserve(mesh.faces.len());
         for (face, geom) in mesh.faces.iter().enumerate() {
-            velocities.push(forcing.output_velocity(face, state.discharge[face], &state.stage, initial));
+            velocities.push(forcing.output_velocity(
+                face,
+                state.discharge[face],
+                &state.stage,
+                initial,
+            ));
             if let Some((cell, _)) = mesh.boundary_cell(face) {
                 let [a, b] = geom.cells;
                 let ghost = if a == cell { b } else { a };
@@ -630,7 +636,8 @@ fn record_output_row(
     let start = output.water_surface.len();
     let initial = start == 0;
     for (index, line) in output.boundaries.iter_mut().enumerate() {
-        let (stage, samples) = forcing.boundary_output(index, &state.stage, &state.discharge, initial);
+        let (stage, samples) =
+            forcing.boundary_output(index, &state.stage, &state.discharge, initial);
         let flow = samples.iter().map(|row| row[1]).sum::<f32>();
         for block in [
             base.then_some(&mut line.base),
@@ -698,12 +705,7 @@ fn record_output_row(
         }
     }
     if maximum.1 < 0 {
-        let lowest = state
-            .stage
-            .iter()
-            .copied()
-            .reduce(f64::min)
-            .unwrap_or(0.0);
+        let lowest = state.stage.iter().copied().reduce(f64::min).unwrap_or(0.0);
         maximum.0 = lowest;
         minimum.0 = lowest;
     }

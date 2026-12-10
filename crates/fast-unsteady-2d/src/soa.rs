@@ -263,8 +263,8 @@ impl HtabSoa {
                 cell_elev.push(z);
                 cell_volume.push(v);
             }
-            let end = u32::try_from(cell_elev.len())
-                .map_err(|_| "cell HTAB knot count exceeds u32")?;
+            let end =
+                u32::try_from(cell_elev.len()).map_err(|_| "cell HTAB knot count exceeds u32")?;
             cell_offsets.push(end);
         }
 
@@ -283,8 +283,8 @@ impl HtabSoa {
                 face_perimeter.push(p);
                 face_manning_n.push(n);
             }
-            let end = u32::try_from(face_elev.len())
-                .map_err(|_| "face HTAB knot count exceeds u32")?;
+            let end =
+                u32::try_from(face_elev.len()).map_err(|_| "face HTAB knot count exceeds u32")?;
             face_offsets.push(end);
         }
 
@@ -321,9 +321,7 @@ impl HtabSoa {
         if elevs.is_empty() || elevation.is_nan() {
             return (0.0, 0.0);
         }
-        let upper = elevs
-            .partition_point(|&z| f64::from(z) < elevation)
-            .max(1);
+        let upper = elevs.partition_point(|&z| f64::from(z) < elevation).max(1);
         eval_cell_storage(elevs, vols, surface_area, elevation, upper)
     }
 
@@ -624,8 +622,14 @@ mod tests {
         assert!(soa.estimated_bytes() > 0);
 
         for (c, cell) in area.mesh.cells.iter().enumerate() {
-            assert_eq!(soa.mesh.cell_center_x[c].to_bits(), cell.center[0].to_bits());
-            assert_eq!(soa.mesh.cell_center_y[c].to_bits(), cell.center[1].to_bits());
+            assert_eq!(
+                soa.mesh.cell_center_x[c].to_bits(),
+                cell.center[0].to_bits()
+            );
+            assert_eq!(
+                soa.mesh.cell_center_y[c].to_bits(),
+                cell.center[1].to_bits()
+            );
             assert_eq!(
                 soa.mesh.cell_min_elev[c].to_bits(),
                 cell.minimum_elevation.to_bits()
@@ -641,13 +645,20 @@ mod tests {
             let packed = soa.mesh.cell_faces_packed(c);
             let range = soa.mesh.cell_face_range(c);
             assert_eq!(packed.len(), ring.len());
-            for (k, (&p, (orig, &[dx, dy]))) in packed.iter().zip(ring.iter().zip(edges)).enumerate()
+            for (k, (&p, (orig, &[dx, dy]))) in
+                packed.iter().zip(ring.iter().zip(edges)).enumerate()
             {
                 let (face, orientation) = unpack_oriented_face(p);
                 assert_eq!(face, orig.face);
                 assert_eq!(orientation, orig.orientation);
-                assert_eq!(soa.mesh.cell_edge_dx[range.start + k].to_bits(), dx.to_bits());
-                assert_eq!(soa.mesh.cell_edge_dy[range.start + k].to_bits(), dy.to_bits());
+                assert_eq!(
+                    soa.mesh.cell_edge_dx[range.start + k].to_bits(),
+                    dx.to_bits()
+                );
+                assert_eq!(
+                    soa.mesh.cell_edge_dy[range.start + k].to_bits(),
+                    dy.to_bits()
+                );
             }
         }
 
@@ -719,7 +730,9 @@ mod tests {
             for &z in &stages {
                 let (eh, er) = face_section(curve, len, z, MANNING_ENGLISH_SCALE);
                 let (uh, ur) = soa.tables.face_section(f, len, z, MANNING_ENGLISH_SCALE);
-                let (hh, hr) = soa.tables.face_section_hinted(f, len, z, MANNING_ENGLISH_SCALE);
+                let (hh, hr) = soa
+                    .tables
+                    .face_section_hinted(f, len, z, MANNING_ENGLISH_SCALE);
                 for (h, r) in [(uh, ur), (hh, hr)] {
                     assert_eq!(h.area.to_bits(), eh.area.to_bits());
                     assert_eq!(h.perimeter.to_bits(), eh.perimeter.to_bits());

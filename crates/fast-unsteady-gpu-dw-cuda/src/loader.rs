@@ -324,8 +324,7 @@ pub struct CudaSolveInfo {
 
 type ProbeFn = unsafe extern "C" fn(*mut CudaDeviceInfo) -> i32;
 type CreateFn = unsafe extern "C" fn(*const CudaSolveConfig, *mut *mut FuGpuAgmgHandle) -> i32;
-type AnalyzeFn =
-    unsafe extern "C" fn(*mut FuGpuAgmgHandle, i32, *const i32, *const i32) -> i32;
+type AnalyzeFn = unsafe extern "C" fn(*mut FuGpuAgmgHandle, i32, *const i32, *const i32) -> i32;
 type FactorSolveFn = unsafe extern "C" fn(
     *mut FuGpuAgmgHandle,
     *const f64,
@@ -336,8 +335,11 @@ type FactorSolveFn = unsafe extern "C" fn(
 type DestroyFn = unsafe extern "C" fn(*mut FuGpuAgmgHandle);
 type LastErrorFn = unsafe extern "C" fn(*const FuGpuAgmgHandle) -> *const c_char;
 
-type DwCreateFn =
-    unsafe extern "C" fn(*const CudaDwMeshDesc, *const CudaDwConfig, *mut *mut FuGpuDwHandle) -> i32;
+type DwCreateFn = unsafe extern "C" fn(
+    *const CudaDwMeshDesc,
+    *const CudaDwConfig,
+    *mut *mut FuGpuDwHandle,
+) -> i32;
 type DwStepFn =
     unsafe extern "C" fn(*mut FuGpuDwHandle, *const CudaDwStepInput, *mut CudaDwStepOutput) -> i32;
 type DwReadStateFn = unsafe extern "C" fn(*mut FuGpuDwHandle, *mut f64, *mut f64) -> i32;
@@ -429,9 +431,7 @@ impl AgmgLibrary {
         let display = path.display().to_string();
         // SAFETY: OS dynamic loader call with valid path.
         let handle = unsafe { platform::open(path) }.map_err(|e| {
-            AccelError::Unavailable(format!(
-                "failed to load CUDA AGMG plugin '{display}': {e}"
-            ))
+            AccelError::Unavailable(format!("failed to load CUDA AGMG plugin '{display}': {e}"))
         })?;
         Self::bind_symbols(RawLib { handle }, display)
     }
@@ -854,7 +854,9 @@ mod platform {
             let msg = if err.is_null() {
                 "unknown dlopen failure".to_string()
             } else {
-                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+                unsafe { CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned()
             };
             Err(msg)
         } else {
@@ -902,9 +904,11 @@ mod tests {
 
     #[test]
     fn missing_plugin_returns_clear_unavailable_error() {
-        let err = AgmgLibrary::load_from_path(Path::new("/nonexistent/libfast_unsteady_gpu_agmg_test.so"))
-            .err()
-            .expect("loading nonexistent path must fail");
+        let err = AgmgLibrary::load_from_path(Path::new(
+            "/nonexistent/libfast_unsteady_gpu_agmg_test.so",
+        ))
+        .err()
+        .expect("loading nonexistent path must fail");
         assert!(matches!(err, AccelError::Unavailable(_)), "{err:?}");
     }
 }

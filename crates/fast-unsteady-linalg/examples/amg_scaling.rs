@@ -237,7 +237,11 @@ fn bench_amg(
 
 /// Synthetic 500k (800 x 625) $\kappa \approx 10^{11}$ eBFE DW SPD matrix matching
 /// `working/kill-tests/kt0b-amgx-dw/gen_dw_matrix.py`.
-fn generate_kt0b_500k(nx: usize, ny: usize, seed: u64) -> (CsrMatrix, CsrMatrix, Vec<f64>, Vec<f64>, Vec<f64>) {
+fn generate_kt0b_500k(
+    nx: usize,
+    ny: usize,
+    seed: u64,
+) -> (CsrMatrix, CsrMatrix, Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = nx * ny;
     let mut rng = Rng(seed);
     let mut is_channel = vec![false; n];
@@ -522,7 +526,13 @@ fn perturb_off_diagonals(base: &CsrMatrix, step: usize) -> CsrMatrix {
     mat
 }
 
-fn bench_frozen_p_10steps(label: &str, threads: usize, freeze_steps: usize, base: &CsrMatrix, b: &[f64]) {
+fn bench_frozen_p_10steps(
+    label: &str,
+    threads: usize,
+    freeze_steps: usize,
+    base: &CsrMatrix,
+    b: &[f64],
+) {
     let n = base.pattern.n;
     let mut x = vec![0.0; n];
     let mut solver = AmgSpdSolver::with_options(AmgOptions {
@@ -596,12 +606,21 @@ fn main() {
         let reps = if n >= 250_000 { 3 } else { 5 };
         println!("\n--- N = {n} cells (upper nnz = {}) ---", a1.pattern.nnz());
         bench_faer("faer-amd", Ordering::Amd, &a1, &a_full, &b, reps);
-        bench_faer("faer-nd", Ordering::NestedDissection, &a1, &a_full, &b, reps);
+        bench_faer(
+            "faer-nd",
+            Ordering::NestedDissection,
+            &a1,
+            &a_full,
+            &b,
+            reps,
+        );
         bench_amg("amg-1t", 1, &a1, &a_diag, &a_full, &b, reps);
         bench_amg("amg-8t", 8, &a1, &a_diag, &a_full, &b, reps);
     }
 
-    println!("\n=== Step A1: 10-Step Changing Off-Diagonals (Frozen-P Galerkin Refresh vs Full Rebuild) ===");
+    println!(
+        "\n=== Step A1: 10-Step Changing Off-Diagonals (Frozen-P Galerkin Refresh vs Full Rebuild) ==="
+    );
     for &cells in &[100_000usize, 500_000] {
         let (base, b) = dw_grid_system(cells, 1);
         println!(

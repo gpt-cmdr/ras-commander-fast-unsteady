@@ -381,9 +381,10 @@ impl<'a> DiffusionWave<'a> {
         {
             return Err("invalid DW time-step or convergence controls".into());
         }
-        let par_pool = self.workers.as_deref().filter(|_| {
-            n >= DW_PAR_THRESHOLD || crate::par::is_forced_parallel()
-        });
+        let par_pool = self
+            .workers
+            .as_deref()
+            .filter(|_| n >= DW_PAR_THRESHOLD || crate::par::is_forced_parallel());
         if let Some(pool) = par_pool {
             let bad = pool.install(|| {
                 previous_stage
@@ -444,9 +445,8 @@ impl<'a> DiffusionWave<'a> {
                             t_ch.iter_mut().zip(bt_ch).zip(m_ch).enumerate()
                         {
                             let i = base + off;
-                            let val =
-                                memo_storage_entry(memo_entry, area, i, previous_stage[i]).0
-                                    + dt * source_rates[i];
+                            let val = memo_storage_entry(memo_entry, area, i, previous_stage[i]).0
+                                + dt * source_rates[i];
                             *t_slot = val;
                             *bt_slot = val;
                         }
@@ -458,85 +458,81 @@ impl<'a> DiffusionWave<'a> {
             work.stage_faces.clear();
             let face_slots = &self.face_slots;
             type FaceChunkResult = Result<(Vec<StageFace>, Vec<(usize, f64)>), (usize, String)>;
-            let face_chunks: Vec<FaceChunkResult> =
-                pool.install(|| {
-                    work.face_weights
-                        .par_chunks_mut(DW_PAR_GRAIN)
-                        .enumerate()
-                        .map(|(chunk_idx, fw_ch)| {
-                            let base = chunk_idx * DW_PAR_GRAIN;
-                            let mut local_stages = Vec::new();
-                            let mut local_deltas = Vec::new();
-                            for (off, fw_slot) in fw_ch.iter_mut().enumerate() {
-                                let index = base + off;
-                                match face_terms[index] {
-                                    FaceTerm::Closed => *fw_slot = 0.0,
-                                    FaceTerm::Interior { conductance }
-                                        if valid_conductance(conductance)
-                                            && face_slots[index].is_some() =>
-                                    {
-                                        *fw_slot = prepared.map_or_else(
-                                            || implicit * conductance,
-                                            |p| p.weights[index],
-                                        );
-                                    }
-                                    FaceTerm::Stage {
-                                        conductance,
-                                        elevation,
-                                    } if valid_conductance(conductance) && elevation.is_finite() => {
-                                        let Some((cell, _)) = mesh.boundary_cell(index) else {
-                                            return Err((
-                                                index,
-                                                format!(
-                                                    "face {index}: stage requires an external face"
-                                                ),
-                                            ));
-                                        };
-                                        *fw_slot = prepared.map_or_else(
-                                            || implicit * conductance,
-                                            |p| p.weights[index],
-                                        );
-                                        if explicit != 0.0 {
-                                            local_deltas.push((
-                                                cell,
-                                                -(explicit
-                                                    * conductance
-                                                    * (previous_stage[cell] - elevation)),
-                                            ));
-                                        }
-                                        local_stages.push(StageFace {
-                                            index,
-                                            cell,
-                                            elevation,
-                                        });
-                                    }
-                                    FaceTerm::Flux { discharge } if discharge.is_finite() => {
-                                        let Some((cell, sign)) = mesh.boundary_cell(index) else {
-                                            return Err((
-                                                index,
-                                                format!(
-                                                    "face {index}: discharge requires an external face"
-                                                ),
-                                            ));
-                                        };
-                                        *fw_slot = 0.0;
-                                        local_deltas.push((
-                                            cell,
-                                            -(dt * f64::from(sign) * discharge),
-                                        ));
-                                    }
-                                    _ => {
+            let face_chunks: Vec<FaceChunkResult> = pool.install(|| {
+                work.face_weights
+                    .par_chunks_mut(DW_PAR_GRAIN)
+                    .enumerate()
+                    .map(|(chunk_idx, fw_ch)| {
+                        let base = chunk_idx * DW_PAR_GRAIN;
+                        let mut local_stages = Vec::new();
+                        let mut local_deltas = Vec::new();
+                        for (off, fw_slot) in fw_ch.iter_mut().enumerate() {
+                            let index = base + off;
+                            match face_terms[index] {
+                                FaceTerm::Closed => *fw_slot = 0.0,
+                                FaceTerm::Interior { conductance }
+                                    if valid_conductance(conductance)
+                                        && face_slots[index].is_some() =>
+                                {
+                                    *fw_slot = prepared.map_or_else(
+                                        || implicit * conductance,
+                                        |p| p.weights[index],
+                                    );
+                                }
+                                FaceTerm::Stage {
+                                    conductance,
+                                    elevation,
+                                } if valid_conductance(conductance) && elevation.is_finite() => {
+                                    let Some((cell, _)) = mesh.boundary_cell(index) else {
                                         return Err((
                                             index,
-                                            format!("face {index}: invalid DW face term"),
+                                            format!(
+                                                "face {index}: stage requires an external face"
+                                            ),
+                                        ));
+                                    };
+                                    *fw_slot = prepared.map_or_else(
+                                        || implicit * conductance,
+                                        |p| p.weights[index],
+                                    );
+                                    if explicit != 0.0 {
+                                        local_deltas.push((
+                                            cell,
+                                            -(explicit
+                                                * conductance
+                                                * (previous_stage[cell] - elevation)),
                                         ));
                                     }
+                                    local_stages.push(StageFace {
+                                        index,
+                                        cell,
+                                        elevation,
+                                    });
+                                }
+                                FaceTerm::Flux { discharge } if discharge.is_finite() => {
+                                    let Some((cell, sign)) = mesh.boundary_cell(index) else {
+                                        return Err((
+                                            index,
+                                            format!(
+                                                "face {index}: discharge requires an external face"
+                                            ),
+                                        ));
+                                    };
+                                    *fw_slot = 0.0;
+                                    local_deltas.push((cell, -(dt * f64::from(sign) * discharge)));
+                                }
+                                _ => {
+                                    return Err((
+                                        index,
+                                        format!("face {index}: invalid DW face term"),
+                                    ));
                                 }
                             }
-                            Ok((local_stages, local_deltas))
-                        })
-                        .collect()
-                });
+                        }
+                        Ok((local_stages, local_deltas))
+                    })
+                    .collect()
+            });
             let mut first_err: Option<(usize, String)> = None;
             for res in &face_chunks {
                 if let Err((idx, msg)) = res
@@ -568,39 +564,43 @@ impl<'a> DiffusionWave<'a> {
                     .into_par_iter()
                     .zip(cond_chunks.into_par_iter())
                     .zip(target_chunks.into_par_iter())
-                    .for_each(|(((row_start, row_end, base_slot, val_ch), cond_ch), tgt_ch)| {
-                        val_ch.fill(0.0);
-                        for (local, cell) in (row_start..row_end).enumerate() {
-                            let mut csum = 0.0;
-                            let mut tgt = tgt_ch[local];
-                            for entry in mesh.cell_faces(cell) {
-                                if let FaceTerm::Interior { conductance } = face_terms[entry.face] {
-                                    let fw = face_weights[entry.face];
-                                    csum += fw;
-                                    let [a, b] = mesh.faces[entry.face].cells;
-                                    let other = if a == cell { b } else { a };
-                                    if other > cell && other < n {
-                                        let slot = face_slots[entry.face].unwrap();
-                                        val_ch[slot - base_slot] -= fw;
-                                    }
-                                    if explicit != 0.0 {
-                                        let vol = explicit
-                                            * conductance
-                                            * (previous_stage[a] - previous_stage[b]);
-                                        if a == cell {
-                                            tgt -= vol;
-                                        } else {
-                                            tgt += vol;
+                    .for_each(
+                        |(((row_start, row_end, base_slot, val_ch), cond_ch), tgt_ch)| {
+                            val_ch.fill(0.0);
+                            for (local, cell) in (row_start..row_end).enumerate() {
+                                let mut csum = 0.0;
+                                let mut tgt = tgt_ch[local];
+                                for entry in mesh.cell_faces(cell) {
+                                    if let FaceTerm::Interior { conductance } =
+                                        face_terms[entry.face]
+                                    {
+                                        let fw = face_weights[entry.face];
+                                        csum += fw;
+                                        let [a, b] = mesh.faces[entry.face].cells;
+                                        let other = if a == cell { b } else { a };
+                                        if other > cell && other < n {
+                                            let slot = face_slots[entry.face].unwrap();
+                                            val_ch[slot - base_slot] -= fw;
+                                        }
+                                        if explicit != 0.0 {
+                                            let vol = explicit
+                                                * conductance
+                                                * (previous_stage[a] - previous_stage[b]);
+                                            if a == cell {
+                                                tgt -= vol;
+                                            } else {
+                                                tgt += vol;
+                                            }
                                         }
                                     }
                                 }
+                                cond_ch[local] = csum;
+                                if explicit != 0.0 {
+                                    tgt_ch[local] = tgt;
+                                }
                             }
-                            cond_ch[local] = csum;
-                            if explicit != 0.0 {
-                                tgt_ch[local] = tgt;
-                            }
-                        }
-                    });
+                        },
+                    );
             });
             for (cell, delta) in bc_deltas {
                 work.target[cell] += delta;
@@ -721,20 +721,22 @@ impl<'a> DiffusionWave<'a> {
                         .zip(memo_chunks.into_par_iter())
                         .zip(rhs_chunks.into_par_iter())
                         .zip(ra_chunks.into_par_iter())
-                        .for_each(|((((row_start, row_end, base_slot, val_ch), m_ch), rhs_ch), ra_ch)| {
-                            for (local, i) in (row_start..row_end).enumerate() {
-                                let (volume, surface) =
-                                    memo_storage_entry(&mut m_ch[local], area, i, stage_ref[i]);
-                                rhs_ch[local] = tgt_ref[i] - volume;
-                                let mut d = surface + pdiag_ref[i];
-                                let cell_area = f64::from(mesh.cells[i].surface_area);
-                                if d == 0.0 {
-                                    d = cell_area;
+                        .for_each(
+                            |((((row_start, row_end, base_slot, val_ch), m_ch), rhs_ch), ra_ch)| {
+                                for (local, i) in (row_start..row_end).enumerate() {
+                                    let (volume, surface) =
+                                        memo_storage_entry(&mut m_ch[local], area, i, stage_ref[i]);
+                                    rhs_ch[local] = tgt_ref[i] - volume;
+                                    let mut d = surface + pdiag_ref[i];
+                                    let cell_area = f64::from(mesh.cells[i].surface_area);
+                                    if d == 0.0 {
+                                        d = cell_area;
+                                    }
+                                    val_ch[row_ptr[i] - base_slot] = d;
+                                    ra_ch[local] = surface.max(RESIDUAL_AREA_FRACTION * cell_area);
                                 }
-                                val_ch[row_ptr[i] - base_slot] = d;
-                                ra_ch[local] = surface.max(RESIDUAL_AREA_FRACTION * cell_area);
-                            }
-                        });
+                            },
+                        );
                 });
             } else {
                 let diagonal = &self.matrix.pattern.row_ptr[..n];
@@ -1013,7 +1015,9 @@ impl<'a> DiffusionWave<'a> {
                         let [a, b] = mesh.faces[face].cells;
                         match *term {
                             FaceTerm::Closed => 0.0,
-                            FaceTerm::Interior { conductance } => conductance * (stage[a] - stage[b]),
+                            FaceTerm::Interior { conductance } => {
+                                conductance * (stage[a] - stage[b])
+                            }
                             FaceTerm::Stage {
                                 conductance,
                                 elevation,
@@ -1559,8 +1563,14 @@ mod tests {
             wet_cells > 30,
             "expected wetting front expansion, got {wet_cells} wet cells"
         );
-        assert!(saw_partial, "expected partial/active subgrid solve to be exercised");
-        assert!(saw_full, "expected full-mesh multi-level AMG solve to be exercised");
+        assert!(
+            saw_partial,
+            "expected partial/active subgrid solve to be exercised"
+        );
+        assert!(
+            saw_full,
+            "expected full-mesh multi-level AMG solve to be exercised"
+        );
         eprintln!(
             "2D DW AMG vs faer (30x30, 12 steps, {wet_cells} wet cells): max |WSE_amg - WSE_faer| = {max_wse_diff:.3e} ft"
         );
@@ -1735,7 +1745,9 @@ mod tests {
                     let y = i / nx;
                     let base = f64::from(area.mesh.cells[i].minimum_elevation);
                     if x < 45 {
-                        base + 1.8 + 0.3 * ((x as f64) * 0.11).sin() + 0.2 * ((y as f64) * 0.09).cos()
+                        base + 1.8
+                            + 0.3 * ((x as f64) * 0.11).sin()
+                            + 0.2 * ((y as f64) * 0.09).cos()
                     } else {
                         base
                     }
@@ -1912,8 +1924,14 @@ mod tests {
                     length: face_len,
                     minimum_elevation: z,
                 });
-                cell_face_lists[c0].push(OrientedFace { face: idx, orientation: 1 });
-                cell_face_lists[c1].push(OrientedFace { face: idx, orientation: -1 });
+                cell_face_lists[c0].push(OrientedFace {
+                    face: idx,
+                    orientation: 1,
+                });
+                cell_face_lists[c1].push(OrientedFace {
+                    face: idx,
+                    orientation: -1,
+                });
                 idx
             };
             // Store per-cell CCW faces [south, east, north, west] by creating all h/v faces first.
@@ -1924,9 +1942,21 @@ mod tests {
                     let idx = if y == 0 {
                         push_f(x, ghost_s(x), pt(x, 0), pt(x + 1, 0), [0.0, -1.0])
                     } else if y == ny {
-                        push_f((ny - 1) * nx + x, ghost_n(x), pt(x + 1, ny), pt(x, ny), [0.0, 1.0])
+                        push_f(
+                            (ny - 1) * nx + x,
+                            ghost_n(x),
+                            pt(x + 1, ny),
+                            pt(x, ny),
+                            [0.0, 1.0],
+                        )
                     } else {
-                        push_f((y - 1) * nx + x, y * nx + x, pt(x + 1, y), pt(x, y), [0.0, 1.0])
+                        push_f(
+                            (y - 1) * nx + x,
+                            y * nx + x,
+                            pt(x + 1, y),
+                            pt(x, y),
+                            [0.0, 1.0],
+                        )
                     };
                     h_face[y * nx + x] = idx;
                 }
@@ -1936,9 +1966,21 @@ mod tests {
                     let idx = if x == 0 {
                         push_f(y * nx, ghost_w(y), pt(0, y + 1), pt(0, y), [-1.0, 0.0])
                     } else if x == nx {
-                        push_f(y * nx + (nx - 1), ghost_e(y), pt(nx, y), pt(nx, y + 1), [1.0, 0.0])
+                        push_f(
+                            y * nx + (nx - 1),
+                            ghost_e(y),
+                            pt(nx, y),
+                            pt(nx, y + 1),
+                            [1.0, 0.0],
+                        )
                     } else {
-                        push_f(y * nx + (x - 1), y * nx + x, pt(x, y), pt(x, y + 1), [1.0, 0.0])
+                        push_f(
+                            y * nx + (x - 1),
+                            y * nx + x,
+                            pt(x, y),
+                            pt(x, y + 1),
+                            [1.0, 0.0],
+                        )
                     };
                     v_face[y * (nx + 1) + x] = idx;
                 }
@@ -1952,10 +1994,22 @@ mod tests {
                     let n_f = h_face[(y + 1) * nx + x];
                     let w_f = v_face[y * (nx + 1) + x];
                     cell_face_lists[c] = vec![
-                        OrientedFace { face: s_f, orientation: if y == 0 { 1 } else { -1 } },
-                        OrientedFace { face: e_f, orientation: 1 },
-                        OrientedFace { face: n_f, orientation: 1 },
-                        OrientedFace { face: w_f, orientation: if x == 0 { 1 } else { -1 } },
+                        OrientedFace {
+                            face: s_f,
+                            orientation: if y == 0 { 1 } else { -1 },
+                        },
+                        OrientedFace {
+                            face: e_f,
+                            orientation: 1,
+                        },
+                        OrientedFace {
+                            face: n_f,
+                            orientation: 1,
+                        },
+                        OrientedFace {
+                            face: w_f,
+                            orientation: if x == 0 { 1 } else { -1 },
+                        },
                     ];
                 }
             }
@@ -1988,7 +2042,11 @@ mod tests {
                 Tables::from_parts(vec![0..0; total_cells], Vec::new()),
                 Tables::from_parts(fa_ranges, fa_values),
             );
-            FlowArea { name: "ForcingTest".into(), mesh, tables }
+            FlowArea {
+                name: "ForcingTest".into(),
+                mesh,
+                tables,
+            }
         };
         let stage0 = make_initial_stage();
         let eval_forcing = |workers: Option<Arc<ThreadPool>>| -> Vec<u64> {
@@ -2008,8 +2066,14 @@ mod tests {
         let f_none = eval_forcing(None);
         let f_4t = eval_forcing(pool4);
         let f_8t = eval_forcing(pool8);
-        assert_eq!(f_4t, f_none, "FaceForcing 4t must be bitwise identical to 1t");
-        assert_eq!(f_8t, f_none, "FaceForcing 8t must be bitwise identical to 1t");
+        assert_eq!(
+            f_4t, f_none,
+            "FaceForcing 4t must be bitwise identical to 1t"
+        );
+        assert_eq!(
+            f_8t, f_none,
+            "FaceForcing 8t must be bitwise identical to 1t"
+        );
     }
 
     #[cfg(feature = "gpu-cuda")]
@@ -2062,8 +2126,14 @@ mod tests {
                 length: flen,
                 minimum_elevation: z,
             });
-            cell_face_lists[c0].push(OrientedFace { face: idx, orientation: 1 });
-            cell_face_lists[c1].push(OrientedFace { face: idx, orientation: -1 });
+            cell_face_lists[c0].push(OrientedFace {
+                face: idx,
+                orientation: 1,
+            });
+            cell_face_lists[c1].push(OrientedFace {
+                face: idx,
+                orientation: -1,
+            });
             idx
         };
         let mut h_face = vec![0usize; (ny + 1) * nx];
@@ -2073,9 +2143,21 @@ mod tests {
                 h_face[y * nx + x] = if y == 0 {
                     push_f(x, ghost_s(x), pt(x, 0), pt(x + 1, 0), [0.0, -1.0])
                 } else if y == ny {
-                    push_f((ny - 1) * nx + x, ghost_n(x), pt(x + 1, ny), pt(x, ny), [0.0, 1.0])
+                    push_f(
+                        (ny - 1) * nx + x,
+                        ghost_n(x),
+                        pt(x + 1, ny),
+                        pt(x, ny),
+                        [0.0, 1.0],
+                    )
                 } else {
-                    push_f((y - 1) * nx + x, y * nx + x, pt(x + 1, y), pt(x, y), [0.0, 1.0])
+                    push_f(
+                        (y - 1) * nx + x,
+                        y * nx + x,
+                        pt(x + 1, y),
+                        pt(x, y),
+                        [0.0, 1.0],
+                    )
                 };
             }
         }
@@ -2084,9 +2166,21 @@ mod tests {
                 v_face[y * (nx + 1) + x] = if x == 0 {
                     push_f(y * nx, ghost_w(y), pt(0, y + 1), pt(0, y), [-1.0, 0.0])
                 } else if x == nx {
-                    push_f(y * nx + (nx - 1), ghost_e(y), pt(nx, y), pt(nx, y + 1), [1.0, 0.0])
+                    push_f(
+                        y * nx + (nx - 1),
+                        ghost_e(y),
+                        pt(nx, y),
+                        pt(nx, y + 1),
+                        [1.0, 0.0],
+                    )
                 } else {
-                    push_f(y * nx + (x - 1), y * nx + x, pt(x, y), pt(x, y + 1), [1.0, 0.0])
+                    push_f(
+                        y * nx + (x - 1),
+                        y * nx + x,
+                        pt(x, y),
+                        pt(x, y + 1),
+                        [1.0, 0.0],
+                    )
                 };
             }
         }
@@ -2094,10 +2188,22 @@ mod tests {
             for x in 0..nx {
                 let c = y * nx + x;
                 cell_face_lists[c] = vec![
-                    OrientedFace { face: h_face[y * nx + x], orientation: if y == 0 { 1 } else { -1 } },
-                    OrientedFace { face: v_face[y * (nx + 1) + (x + 1)], orientation: 1 },
-                    OrientedFace { face: h_face[(y + 1) * nx + x], orientation: 1 },
-                    OrientedFace { face: v_face[y * (nx + 1) + x], orientation: if x == 0 { 1 } else { -1 } },
+                    OrientedFace {
+                        face: h_face[y * nx + x],
+                        orientation: if y == 0 { 1 } else { -1 },
+                    },
+                    OrientedFace {
+                        face: v_face[y * (nx + 1) + (x + 1)],
+                        orientation: 1,
+                    },
+                    OrientedFace {
+                        face: h_face[(y + 1) * nx + x],
+                        orientation: 1,
+                    },
+                    OrientedFace {
+                        face: v_face[y * (nx + 1) + x],
+                        orientation: if x == 0 { 1 } else { -1 },
+                    },
                 ];
             }
         }
@@ -2123,7 +2229,10 @@ mod tests {
                 vol_values.push([z0, 0.0]);
                 vol_values.push([z0 + 0.5, 0.15 * area_cell * 0.5]);
                 vol_values.push([z0 + 2.0, 0.15 * area_cell * 0.5 + 0.55 * area_cell * 1.5]);
-                vol_values.push([z0 + 10.0, 0.15 * area_cell * 0.5 + 0.55 * area_cell * 1.5 + area_cell * 8.0]);
+                vol_values.push([
+                    z0 + 10.0,
+                    0.15 * area_cell * 0.5 + 0.55 * area_cell * 1.5 + area_cell * 8.0,
+                ]);
             }
             vol_ranges.push(start..vol_values.len());
         }
@@ -2191,7 +2300,13 @@ mod tests {
 
         for _step in 0..6 {
             forcing
-                .update_with_ramp(&stage_cpu, 0.0, 1.0, None, controls.theta * controls.seconds)
+                .update_with_ramp(
+                    &stage_cpu,
+                    0.0,
+                    1.0,
+                    None,
+                    controls.theta * controls.seconds,
+                )
                 .unwrap();
             let (terms, prep) = forcing.prepared_terms();
             let res_cpu = dw_cpu
