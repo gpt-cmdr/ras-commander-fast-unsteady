@@ -399,6 +399,71 @@ static int run_system_test(const char* label, const UpperSystem& sys, double tol
     return 0;
 }
 
+// Solve the same cold system and three perturbed Galerkin refreshes on fresh handles and
+// require every solution, iteration count and residual to match the first run bit for bit.
+// The system spans many 256-thread blocks, so it exercises the two-pass block reductions.
+static int run_repeatability_test(const char* label, const UpperSystem& sys, int32_t cycle_mode,
+                                  int32_t precision_mode) {
+    const int runs = 4, steps = 4;
+    std::vector<double> ref_sol;
+    std::vector<double> ref_res;
+    std::vector<int32_t> ref_it;
+    for (int run = 0; run < runs; ++run) {
+        FuGpuAgmgConfig cfg = default_cfg(1e-9, 120);
+        cfg.cycle_mode = cycle_mode;
+        cfg.precision_mode = precision_mode;
+        FuGpuAgmgHandle* h = nullptr;
+        int32_t rc = fu_gpu_agmg_create(&cfg, &h);
+        if (rc == FU_GPU_AGMG_OK) rc = fu_gpu_agmg_analyze(h, sys.n, sys.row_ptr.data(), sys.col_idx.data());
+        if (rc != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] %s run %d: create/analyze rc=%d: %s\n", label, run, rc,
+                         fu_gpu_agmg_last_error(h));
+            fu_gpu_agmg_destroy(h);
+            return 1;
+        }
+        std::vector<double> all_sol, all_res;
+        std::vector<int32_t> all_it;
+        std::vector<double> sol(sys.n, 0.0);
+        for (int step = 0; step < steps; ++step) {
+            std::vector<double> vals = (step == 0) ? sys.val : perturb_off_diags_upper(sys, step);
+            std::vector<double> rhs = upper_spmv(sys, vals, sys.x_true);
+            FuGpuAgmgSolveInfo info{};
+            rc = fu_gpu_agmg_factor_solve(h, vals.data(), rhs.data(), sol.data(), &info);
+            if (rc != FU_GPU_AGMG_OK || !info.converged) {
+                std::fprintf(stderr, "  [FAIL] %s run %d step %d: rc=%d: %s\n", label, run, step, rc,
+                             fu_gpu_agmg_last_error(h));
+                fu_gpu_agmg_destroy(h);
+                return 1;
+            }
+            all_sol.insert(all_sol.end(), sol.begin(), sol.end());
+            all_res.push_back(info.rel_residual);
+            all_it.push_back(info.iters);
+        }
+        fu_gpu_agmg_destroy(h);
+        if (run == 0) {
+            ref_sol = all_sol;
+            ref_res = all_res;
+            ref_it = all_it;
+            continue;
+        }
+        size_t diff = 0;
+        for (size_t i = 0; i < all_sol.size(); ++i) {
+            if (std::memcmp(&all_sol[i], &ref_sol[i], sizeof(double)) != 0) diff++;
+        }
+        bool res_eq = std::memcmp(all_res.data(), ref_res.data(), all_res.size() * sizeof(double)) == 0;
+        if (diff != 0 || !res_eq || all_it != ref_it) {
+            std::fprintf(stderr, "  [FAIL] %s run %d differs from run 0: %zu of %zu solution values, "
+                                 "residuals %s, iterations %s\n",
+                         label, run, diff, all_sol.size(), res_eq ? "equal" : "differ",
+                         all_it == ref_it ? "equal" : "differ");
+            return 1;
+        }
+    }
+    std::printf("  [PASS] %s: %d runs x %d solves bit-identical (N=%d, iterations %d/%d/%d/%d)\n",
+                label, runs, steps, sys.n, ref_it[0], ref_it[1], ref_it[2], ref_it[3]);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const char* kt0b_path =
         argc > 1 ? argv[1]
@@ -566,6 +631,15 @@ int main(int argc, char** argv) {
             fu_gpu_agmg_destroy(h);
         }
     }
+
+    // Test 3c: repeated solves must be bit-identical (no order-dependent block reductions)
+    std::printf("\n--- Bitwise Repeatability (fresh handles) ---\n");
+    failures += run_repeatability_test("adaptive MP-SafeF32", dw100k, FU_GPU_AGMG_CYCLE_ADAPTIVE,
+                                       FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL);
+    failures += run_repeatability_test("K-top2 MP-SafeF32", dw100k, FU_GPU_AGMG_CYCLE_KTOP2_FCG1,
+                                       FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL);
+    failures += run_repeatability_test("K-top2 FP64", dw100k, FU_GPU_AGMG_CYCLE_KTOP2_FCG1,
+                                       FU_GPU_AGMG_PREC_FP64);
 
     // Test 4: KT-0B dw_500k.bin torture matrix (kappa >= 4.89e10)
     UpperSystem kt0b;

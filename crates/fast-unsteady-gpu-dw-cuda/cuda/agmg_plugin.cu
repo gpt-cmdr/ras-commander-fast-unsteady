@@ -509,7 +509,29 @@ __device__ __forceinline__ double block_reduce_sum(double val) {
     return val;
 }
 
-// Fused SpMV + 2 dot products: q = A * d; out[0] += d^T q; out[1] += d^T r
+// ----------------------------------------------------------------------------
+// Deterministic two-pass dot / norm reductions
+//
+// Pass 1 (the kernels below): each block writes its partial sum for value `v`
+// to partial[v * gridDim.x + blockIdx.x]. No cross-block atomics, so no value
+// depends on the order in which blocks finish.
+// Pass 2 (`sum_block_partials_kernel`): one block adds the partials in an order
+// fixed by the block count alone.
+// A one-block launch has nothing to add, so the caller passes the final output
+// as `partial` (the layout then coincides) and skips pass 2.
+// ----------------------------------------------------------------------------
+__global__ void sum_block_partials_kernel(int num_blocks, int num_values,
+                                          const double* partial, double* out) {
+    for (int v = 0; v < num_values; ++v) {
+        const double* p = partial + static_cast<size_t>(v) * num_blocks;
+        double s = 0.0;
+        for (int b = threadIdx.x; b < num_blocks; b += blockDim.x) s += p[b];
+        double total = block_reduce_sum(s);
+        if (threadIdx.x == 0) out[v] = total;
+    }
+}
+
+// Fused SpMV + 2 dot products: q = A * d; out[0] = d^T q; out[1] = d^T r
 __global__ void spmv_and_2dots_kernel(int n,
                                       const int32_t* __restrict__ row_ptr,
                                       const int32_t* __restrict__ col_idx,
@@ -517,7 +539,7 @@ __global__ void spmv_and_2dots_kernel(int n,
                                       const double* __restrict__ d,
                                       const double* __restrict__ r,
                                       double* __restrict__ q,
-                                      double* __restrict__ out_dots) {
+                                      double* __restrict__ partial) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     double dq = 0.0, dr = 0.0;
     if (i < n) {
@@ -532,8 +554,8 @@ __global__ void spmv_and_2dots_kernel(int n,
     double bdq = block_reduce_sum(dq);
     double bdr = block_reduce_sum(dr);
     if (threadIdx.x == 0) {
-        atomicAdd(&out_dots[0], bdq);
-        atomicAdd(&out_dots[1], bdr);
+        partial[blockIdx.x] = bdq;
+        partial[gridDim.x + blockIdx.x] = bdr;
     }
 }
 
@@ -545,7 +567,7 @@ __global__ void spmv_and_3dots_kernel(int n,
                                       const double* __restrict__ v1,
                                       const double* __restrict__ t,
                                       double* __restrict__ v2,
-                                      double* __restrict__ out_dots) {
+                                      double* __restrict__ partial) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     double g = 0.0, b = 0.0, a2 = 0.0;
     if (i < n) {
@@ -562,18 +584,18 @@ __global__ void spmv_and_3dots_kernel(int n,
     double bb = block_reduce_sum(b);
     double ba = block_reduce_sum(a2);
     if (threadIdx.x == 0) {
-        atomicAdd(&out_dots[0], bg);
-        atomicAdd(&out_dots[1], bb);
-        atomicAdd(&out_dots[2], ba);
+        partial[blockIdx.x] = bg;
+        partial[gridDim.x + blockIdx.x] = bb;
+        partial[2 * gridDim.x + blockIdx.x] = ba;
     }
 }
 
 __global__ void dot_kernel(int n, const double* __restrict__ a, const double* __restrict__ b,
-                           double* __restrict__ out_scalar) {
+                           double* __restrict__ partial) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     double v = (i < n) ? (a[i] * b[i]) : 0.0;
     double s = block_reduce_sum(v);
-    if (threadIdx.x == 0) atomicAdd(out_scalar, s);
+    if (threadIdx.x == 0) partial[blockIdx.x] = s;
 }
 
 __global__ void residual_and_norm2_kernel(int n,
@@ -583,7 +605,7 @@ __global__ void residual_and_norm2_kernel(int n,
                                           const double* __restrict__ b,
                                           const double* __restrict__ x,
                                           double* __restrict__ r,
-                                          double* __restrict__ out_rr) {
+                                          double* __restrict__ partial) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     double r2 = 0.0;
     if (i < n) {
@@ -595,7 +617,7 @@ __global__ void residual_and_norm2_kernel(int n,
         r2 = ri * ri;
     }
     double br2 = block_reduce_sum(r2);
-    if (threadIdx.x == 0) atomicAdd(out_rr, br2);
+    if (threadIdx.x == 0) partial[blockIdx.x] = br2;
 }
 
 // Ping-pong FCG(1) orthogonalization: d_cur = w - (wq / gamma_prev) * d_prev
@@ -624,14 +646,14 @@ __global__ void pcg_p_update_kernel(int n, const double* __restrict__ w,
     p[i] = (isfinite(beta) && beta != 0.0) ? (w[i] + beta * p[i]) : w[i];
 }
 
-// Fused x += alpha * d; r -= alpha * q; out_rr += r_new^2
+// Fused x += alpha * d; r -= alpha * q; rr = sum r_new^2
 __global__ void fcg_update_xr_norm_kernel(int n,
                                           const double* __restrict__ dots,
                                           const double* __restrict__ d,
                                           const double* __restrict__ q,
                                           double* __restrict__ x,
                                           double* __restrict__ r,
-                                          double* __restrict__ out_rr) {
+                                          double* __restrict__ partial) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     double gamma = dots[0];
     double delta = dots[1];
@@ -648,7 +670,7 @@ __global__ void fcg_update_xr_norm_kernel(int n,
         r2 = rn * rn;
     }
     double br2 = block_reduce_sum(r2);
-    if (threadIdx.x == 0) atomicAdd(out_rr, br2);
+    if (threadIdx.x == 0) partial[blockIdx.x] = br2;
 }
 
 __global__ void kcycle_step1_res_kernel(int n, const double* __restrict__ dots1,
@@ -1550,6 +1572,7 @@ struct FuGpuAgmgHandle {
     double* d_dots = nullptr;
     double* d_rr = nullptr;
     double* d_gamma_prev = nullptr;
+    double* d_partials = nullptr; // 3 * ceil(n0 / 256) block partial sums
     double* d_new_diag = nullptr;
     double* d_upper_val = nullptr;
     int32_t* d_full_from_upper = nullptr;
@@ -1638,6 +1661,7 @@ struct FuGpuAgmgHandle {
         if (d_dots) { cudaFree(d_dots); d_dots = nullptr; }
         if (d_rr) { cudaFree(d_rr); d_rr = nullptr; }
         if (d_gamma_prev) { cudaFree(d_gamma_prev); d_gamma_prev = nullptr; }
+        if (d_partials) { cudaFree(d_partials); d_partials = nullptr; }
         if (d_new_diag) { cudaFree(d_new_diag); d_new_diag = nullptr; }
         if (d_upper_val) { cudaFree(d_upper_val); d_upper_val = nullptr; }
         if (d_full_from_upper) { cudaFree(d_full_from_upper); d_full_from_upper = nullptr; }
@@ -1700,6 +1724,7 @@ struct FuGpuAgmgHandle {
         uint64_t u_nnz = static_cast<uint64_t>(upper_nnz);
         // d_x, d_b, d_r, d_w, d_new_diag, 2*d_D_hist, 2*d_Q_hist + d_upper_val + d_full_from_upper + scalars
         bytes += n0 * 8 * 9 + u_nnz * 8 + nnz0 * 4 + 68;
+        bytes += ((n0 + 255) / 256) * 3 * 8; // d_partials
         return bytes;
     }
 
@@ -1907,6 +1932,8 @@ struct FuGpuAgmgHandle {
         CUDA_TRY(&last_error, cudaMalloc(&d_dots, 2 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMalloc(&d_rr, sizeof(double)));
         CUDA_TRY(&last_error, cudaMalloc(&d_gamma_prev, sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_partials,
+                                         3 * static_cast<size_t>((n0 + 255) / 256) * sizeof(double)));
         CUDA_TRY(&last_error, cudaMallocHost(&h_scalars_pinned, 4 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMallocHost(&h_diag_pinned, n0 * sizeof(double)));
         CUDA_TRY(&last_error, cudaMallocHost(&h_io_pinned, n0 * sizeof(double)));
@@ -1927,6 +1954,26 @@ struct FuGpuAgmgHandle {
         }
         uploaded = true;
         return FU_GPU_AGMG_OK;
+    }
+
+    // Pass-1 destination and pass-2 launch of a deterministic reduction over
+    // `grd` blocks. Every level has at most as many blocks as level 0, and each
+    // pass-2 launch directly follows its pass 1 on the same stream, so one
+    // shared `d_partials` buffer is enough.
+    double* partial_dest(int grd, double* out) const {
+        return (grd > 1) ? d_partials : out;
+    }
+
+    void sum_partials(int grd, int num_values, double* out) {
+        if (grd > 1) {
+            sum_block_partials_kernel<<<1, 256, 0, stream>>>(grd, num_values, d_partials, out);
+        }
+    }
+
+    void launch_dot(int n, const double* a, const double* b, double* out) {
+        int blk = 256, grd = (n + blk - 1) / blk;
+        dot_kernel<<<grd, blk, 0, stream>>>(n, a, b, partial_dest(grd, out));
+        sum_partials(grd, 1, out);
     }
 
     void factor_coarsest() {
@@ -2167,17 +2214,19 @@ struct FuGpuAgmgHandle {
         } else {
             int32_t rc = launch_cycle(l + 1, k_mode, Lc.d_b, Lc.d_c1);
             if (rc != FU_GPU_AGMG_OK) return rc;
-            CUDA_TRY(&last_error, cudaMemsetAsync(Lc.d_dots1, 0, 2 * sizeof(double), stream));
             spmv_and_2dots_kernel<<<grd_c, blk, 0, stream>>>(
-                Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_c1, Lc.d_b, Lc.d_v1, Lc.d_dots1);
+                Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_c1, Lc.d_b, Lc.d_v1,
+                partial_dest(grd_c, Lc.d_dots1));
+            sum_partials(grd_c, 2, Lc.d_dots1);
             kcycle_step1_res_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, Lc.d_dots1, Lc.d_b, Lc.d_v1, Lc.d_t);
 
             rc = launch_cycle(l + 1, k_mode, Lc.d_t, Lc.d_c2);
             if (rc != FU_GPU_AGMG_OK) return rc;
-            CUDA_TRY(&last_error, cudaMemsetAsync(Lc.d_dots2, 0, 3 * sizeof(double), stream));
             spmv_and_3dots_kernel<<<grd_c, blk, 0, stream>>>(
-                Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_c2, Lc.d_v1, Lc.d_t, Lc.d_v2, Lc.d_dots2);
+                Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_c2, Lc.d_v1, Lc.d_t, Lc.d_v2,
+                partial_dest(grd_c, Lc.d_dots2));
+            sum_partials(grd_c, 3, Lc.d_dots2);
             kcycle_combine_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, Lc.d_dots1, Lc.d_dots2, Lc.d_c1, Lc.d_c2, Lc.d_x);
         }
@@ -2230,21 +2279,20 @@ struct FuGpuAgmgHandle {
         for (int it = 1; it <= max_it; ++it) {
             int32_t rc = apply_preconditioner(false);
             if (rc != FU_GPU_AGMG_OK) return rc;
-            CUDA_TRY(&last_error, cudaMemsetAsync(d_wq, 0, sizeof(double), stream));
-            dot_kernel<<<grd, blk, 0, stream>>>(n, d_r, d_w, d_wq);
+            launch_dot(n, d_r, d_w, d_wq);
             if (it == 1) {
                 CUDA_TRY(&last_error, cudaMemcpyAsync(d_D_hist[0], d_w, n * sizeof(double),
                                                       cudaMemcpyDeviceToDevice, stream));
             } else {
                 pcg_p_update_kernel<<<grd, blk, 0, stream>>>(n, d_w, d_wq, rz_old, d_D_hist[0]);
             }
-            CUDA_TRY(&last_error, cudaMemsetAsync(d_dots, 0, 2 * sizeof(double), stream));
             spmv_and_2dots_kernel<<<grd, blk, 0, stream>>>(
                 n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
-                d_D_hist[0], d_r, d_Q_hist[0], d_dots);
-            CUDA_TRY(&last_error, cudaMemsetAsync(d_rr, 0, sizeof(double), stream));
+                d_D_hist[0], d_r, d_Q_hist[0], partial_dest(grd, d_dots));
+            sum_partials(grd, 2, d_dots);
             fcg_update_xr_norm_kernel<<<grd, blk, 0, stream>>>(
-                n, d_dots, d_D_hist[0], d_Q_hist[0], d_x, d_r, d_rr);
+                n, d_dots, d_D_hist[0], d_Q_hist[0], d_x, d_r, partial_dest(grd, d_rr));
+            sum_partials(grd, 1, d_rr);
 
             CUDA_TRY(&last_error, cudaMemcpyAsync(&h_scalars_pinned[0], d_dots, 2 * sizeof(double),
                                                   cudaMemcpyDeviceToHost, stream));
@@ -2281,18 +2329,18 @@ struct FuGpuAgmgHandle {
                 CUDA_TRY(&last_error, cudaMemcpyAsync(d_cur, d_w, n * sizeof(double),
                                                       cudaMemcpyDeviceToDevice, stream));
             } else {
-                CUDA_TRY(&last_error, cudaMemsetAsync(d_wq, 0, sizeof(double), stream));
-                dot_kernel<<<grd, blk, 0, stream>>>(n, d_w, d_Q_hist[prv], d_wq);
+                launch_dot(n, d_w, d_Q_hist[prv], d_wq);
                 fcg1_ortho_kernel<<<grd, blk, 0, stream>>>(n, d_w, d_D_hist[prv], d_wq, d_gamma_prev, d_cur);
             }
-            CUDA_TRY(&last_error, cudaMemsetAsync(d_dots, 0, 2 * sizeof(double), stream));
             spmv_and_2dots_kernel<<<grd, blk, 0, stream>>>(
                 n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
-                d_cur, d_r, q_cur, d_dots);
+                d_cur, d_r, q_cur, partial_dest(grd, d_dots));
+            sum_partials(grd, 2, d_dots);
             CUDA_TRY(&last_error, cudaMemcpyAsync(d_gamma_prev, &d_dots[0], sizeof(double),
                                                   cudaMemcpyDeviceToDevice, stream));
-            CUDA_TRY(&last_error, cudaMemsetAsync(d_rr, 0, sizeof(double), stream));
-            fcg_update_xr_norm_kernel<<<grd, blk, 0, stream>>>(n, d_dots, d_cur, q_cur, d_x, d_r, d_rr);
+            fcg_update_xr_norm_kernel<<<grd, blk, 0, stream>>>(
+                n, d_dots, d_cur, q_cur, d_x, d_r, partial_dest(grd, d_rr));
+            sum_partials(grd, 1, d_rr);
 
             CUDA_TRY(&last_error, cudaMemcpyAsync(&h_scalars_pinned[0], d_dots, sizeof(double),
                                                   cudaMemcpyDeviceToHost, stream));
@@ -2313,9 +2361,10 @@ struct FuGpuAgmgHandle {
 
     int32_t compute_true_residual_norm2_with_b(int n, const double* d_b_in, double& true_rr_out) {
         int blk = 256, grd = (n + blk - 1) / blk;
-        CUDA_TRY(&last_error, cudaMemsetAsync(d_rr, 0, sizeof(double), stream));
         residual_and_norm2_kernel<<<grd, blk, 0, stream>>>(
-            n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val, d_b_in, d_x, d_r, d_rr);
+            n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val, d_b_in, d_x, d_r,
+            partial_dest(grd, d_rr));
+        sum_partials(grd, 1, d_rr);
         CUDA_TRY(&last_error, cudaMemcpyAsync(&h_scalars_pinned[2], d_rr, sizeof(double),
                                               cudaMemcpyDeviceToHost, stream));
         CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
@@ -2591,12 +2640,10 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
     }
 
     // Solve phase (pinned H2D/D2H for full PCIe DMA throughput)
-    int blk = 256, grd = (n + blk - 1) / blk;
     std::memcpy(h->h_io_pinned, rhs, static_cast<size_t>(n) * sizeof(double));
     CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_b, h->h_io_pinned, n * sizeof(double),
                                              cudaMemcpyHostToDevice, h->stream));
-    CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_rr, 0, sizeof(double), h->stream));
-    dot_kernel<<<grd, blk, 0, h->stream>>>(n, h->d_b, h->d_b, h->d_rr);
+    h->launch_dot(n, h->d_b, h->d_b, h->d_rr);
     CUDA_TRY(&h->last_error, cudaMemcpyAsync(&h->h_scalars_pinned[2], h->d_rr, sizeof(double),
                                              cudaMemcpyDeviceToHost, h->stream));
     CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
@@ -2935,15 +2982,13 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
 
     const int32_t n = h->upper_n;
-    const int blk = 256, grd = (n + blk - 1) / blk;
     extra_rebuild_ms_out = 0.0;
     solve_ms_out = 0.0;
     iters_out = 0;
     used_k_out = 0;
     converged_out = false;
 
-    CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_rr, 0, sizeof(double), h->stream));
-    dot_kernel<<<grd, blk, 0, h->stream>>>(n, d_rhs, d_rhs, h->d_rr);
+    h->launch_dot(n, d_rhs, d_rhs, h->d_rr);
     CUDA_TRY(&h->last_error, cudaMemcpyAsync(&h->h_scalars_pinned[2], h->d_rr, sizeof(double),
                                              cudaMemcpyDeviceToHost, h->stream));
     CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
