@@ -74,20 +74,27 @@ pub const GROUP_FIXED_RESERVE: u64 = 4 * (MAX_MESSAGE_LEN + MESSAGE_PREFIX_LEN);
 /// The empty shape (a scalar) has one element. Any zero extent yields `Some(0)` regardless of
 /// its position in `shape`.
 pub fn element_count(shape: &[u64]) -> Option<u64> {
+    let mut has_zero = false;
     let mut i = 0;
     while i < shape.len() {
         if shape[i] == 0 {
-            return Some(0);
+            has_zero = true;
         }
         i += 1;
     }
-    let mut n: u64 = 1;
+    if has_zero {
+        return Some(0);
+    }
+    let mut n: Option<u64> = Some(1);
     let mut j = 0;
     while j < shape.len() {
-        n = n.checked_mul(shape[j])?;
+        n = match n {
+            Some(a) => a.checked_mul(shape[j]),
+            None => None,
+        };
         j += 1;
     }
-    Some(n)
+    n
 }
 
 /// The exact byte size of `element_size`-byte elements laid out over `shape` (one element for a
@@ -240,28 +247,39 @@ pub fn chunk_grid_count(shape: &[u64], chunk: &[u64]) -> Option<u64> {
     if shape.is_empty() || shape.len() != chunk.len() {
         return None;
     }
+    let mut chunk_has_zero = false;
     let mut i = 0;
     while i < chunk.len() {
         if chunk[i] == 0 {
-            return None;
+            chunk_has_zero = true;
         }
         i += 1;
     }
+    if chunk_has_zero {
+        return None;
+    }
+    let mut shape_has_zero = false;
     let mut z = 0;
     while z < shape.len() {
         if shape[z] == 0 {
-            return Some(0);
+            shape_has_zero = true;
         }
         z += 1;
     }
-    let mut total: u64 = 1;
+    if shape_has_zero {
+        return Some(0);
+    }
+    let mut total: Option<u64> = Some(1);
     let mut j = 0;
     while j < shape.len() {
         let axis = (shape[j] - 1) / chunk[j] + 1;
-        total = total.checked_mul(axis)?;
+        total = match total {
+            Some(a) => a.checked_mul(axis),
+            None => None,
+        };
         j += 1;
     }
-    Some(total)
+    total
 }
 
 /// Whether the right-key end offset `ceil(shape[i] / chunk[i]) * chunk[i]` of every axis fits
