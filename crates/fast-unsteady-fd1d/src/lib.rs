@@ -48,6 +48,8 @@ mod structure_radial;
 pub mod structure_rating;
 mod structure_rules;
 mod structure_user_gate;
+#[cfg(test)]
+mod test_support;
 mod time_slice;
 mod weir_submergence;
 

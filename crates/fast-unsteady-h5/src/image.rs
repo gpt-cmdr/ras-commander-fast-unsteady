@@ -24,6 +24,9 @@ struct Reader<'a> {
     file: &'a Hdf5File,
     /// Copy chunks as stored instead of decoding them into `Dataset::data`.
     passthrough: bool,
+    /// Read dataset payloads. Without it only metadata is read (a preflight): every object is
+    /// still checked as for a copy, but its values and chunks are left in the file.
+    payload: bool,
     image: File,
     addresses: HashMap<u64, String>,
     exclude: Vec<String>,
@@ -231,17 +234,18 @@ impl Reader<'_> {
         // Chunks indexed by a version 1 B-tree, all with every filter applied, are copied as
         // stored; anything else is decoded and re-encoded by the writer.
         let raw_chunks = match (&chunks, v1_chunks) {
-            (Some(c), Some((address, dims))) if self.passthrough => self.raw_chunks(
-                name,
-                address,
-                &dims,
-                c.len(),
-                sb.offset_size,
-                sb.length_size,
-            ),
+            (Some(c), Some((address, dims))) if self.passthrough && self.payload => self
+                .raw_chunks(
+                    name,
+                    address,
+                    &dims,
+                    c.len(),
+                    sb.offset_size,
+                    sb.length_size,
+                ),
             _ => None,
         };
-        let data = if raw_chunks.is_some() {
+        let data = if raw_chunks.is_some() || !self.payload {
             Vec::new()
         } else if let Some(data) = crate::chunked::read_v1_deflate(self.file, &dataset) {
             data
@@ -334,7 +338,7 @@ pub fn read_image(path: &Path) -> Result<File> {
 /// As [`read_image`], skipping the subtrees at the given top-level paths (e.g. `Results`).
 /// Every dataset's values are decoded into `Dataset::data`.
 pub fn read_image_excluding(path: &Path, exclude: &[&str]) -> Result<File> {
-    read(path, exclude, false)
+    read(path, exclude, false, true)
 }
 
 /// As [`read_image_excluding`], for copying a file: chunked datasets indexed by a version 1
@@ -343,10 +347,24 @@ pub fn read_image_excluding(path: &Path, exclude: &[&str]) -> Result<File> {
 /// read-decompress-recompress of the plan image out of the solve (about 9 ms of 40 on
 /// JunctionHydraulics p04, the reference host).
 pub fn read_image_passthrough(path: &Path, exclude: &[&str]) -> Result<File> {
-    read(path, exclude, true)
+    read(path, exclude, true, true)
 }
 
-fn read(path: &Path, exclude: &[&str], passthrough: bool) -> Result<File> {
+/// Checks that [`read_image_passthrough`] would accept `path` and that the writer could encode
+/// what it reads, without reading any dataset payload: every group, attribute, datatype, filter
+/// pipeline, dataspace and storage message is examined, and the metadata is validated against
+/// the writer's field limits ([`crate::writer::validate`]).
+///
+/// It lets a solve refuse a plan HDF the copy cannot reproduce (references, variable-length
+/// types, null dataspaces, external storage, filters other than shuffle and deflate, or an
+/// attribute or name too large for its header field) before the engine runs rather than after.
+/// A failure while decoding a dataset's values is not found here.
+pub fn preflight_passthrough(path: &Path, exclude: &[&str]) -> Result<()> {
+    let image = read(path, exclude, true, false)?;
+    crate::writer::validate(&image)
+}
+
+fn read(path: &Path, exclude: &[&str], passthrough: bool, payload: bool) -> Result<File> {
     // Parse from memory (one read instead of many small positioned reads).
     let bytes = std::fs::read(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
     // `from_vec` keeps the buffer (`from_bytes` copied it); stored chunks are read through
@@ -355,6 +373,7 @@ fn read(path: &Path, exclude: &[&str], passthrough: bool) -> Result<File> {
     let mut reader = Reader {
         file: &file,
         passthrough,
+        payload,
         image: File::default(),
         addresses: HashMap::new(),
         exclude: exclude

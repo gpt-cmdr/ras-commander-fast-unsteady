@@ -5,6 +5,47 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Correctness guards and observer-only telemetry
+
+Intended to be parity-neutral; no numerical path changes on any finite or best-iterate-rescued
+solve. The full 31-plan HEC-RAS parity sweep has not yet been re-run on this branch.
+
+- fd1d refuses a step that is accepted with a non-finite solution, with
+  `engine.nonfinite_solution` (exit 3), instead of accepting it. The convergence maxima are built
+  with `>`, which a `NaN` never wins, so a zero leading pivot could pass the convergence test with
+  every increment `NaN`. The check runs at acceptance, after the native best-iterate rule has
+  chosen the step's state: a non-finite last iteration that an earlier finite iteration replaces
+  is unchanged. A step is refused when it is accepted as converged with any non-finite
+  increment, or when the accepted stage change, flow change or storage-area change is non-finite.
+  A zero diagonal met in back substitution (the specified arithmetic writes zero) is counted, not
+  refused.
+- The unwired fd1d table-extension veto (`AssemblyFlags.extension`) is unchanged and still never
+  set; stages above a cross-section table are now counted (`telemetry.above_table_assemblies`,
+  `above_table_nodes` in the fd1d `engine_report.summary`). Whether native blocks convergence
+  there awaits a native 7.0.2 case.
+- New observer-only counters for steps accepted without converging, in `engine_report`: fd1d
+  best-iterate restores (`telemetry.best_iterate_restores`); for coupled 1D/2D runs
+  `nonconvergence.coupling_sweeps` (discarded sweeps, steps at the retry cap, and steps whose
+  flow error was still above tolerance there) and `nonconvergence.coupled_river`; for SWE-ELM
+  `nonconvergence.swe_elm_sweeps.sweep_cap_hits`. The counters tally solver sweeps, including
+  discarded coupling sweeps and warm-up.
+- `solve` and `capabilities` check that the plan HDF can be copied into the results file (no
+  references, variable-length types, external storage, null dataspaces, unsupported filters, or a
+  header field too small for an attribute or name) before the engine runs, and refuse with
+  `input.plan_hdf_not_copyable` and exit 3. This reads the plan HDF and decodes metadata only
+  (without decoding dataset payloads), so each `solve` and `capabilities` now reads the plan HDF
+  one more time; a failure decoding a dataset's values is still found after the solve. In
+  `solve` the time is reported as `phases_s.preflight` and is recorded outside `total_s`, so
+  process wall time rises by that amount while `total_s` does not. The HDF writer now refuses,
+  instead of truncating, an attribute message over 65535 bytes (or an attribute name or datatype
+  that does not fit its field), a link name over 255 bytes, and the other narrow header fields
+  (`writer::validate`); a dataset with a wide element and no explicit fill value is not refused.
+- Structure regime exits name the structure, regime, simulation time, head and margin to the
+  qualified range: storage connections (`coupling.rs`), mesh connections
+  (`mesh_connection.rs`), and fd1d `engine.structure_flow`. The exits themselves are unchanged.
+  The two `ogee_ratio` tables are pinned by tests: storage connections still refuse above the
+  design head, mesh connections continue to 1.6.
+
 ### Documentation
 
 - The README gains "How the rules were found": some rules were identified by inspecting HEC-RAS

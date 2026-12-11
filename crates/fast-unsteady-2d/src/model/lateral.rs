@@ -33,6 +33,8 @@ pub struct LateralCoupledOutput {
     pub transfers: Vec<Vec<Vec<f32>>>,
     /// Additional coupling sweeps performed at each main computation step.
     pub coupling_retries: Vec<u32>,
+    /// Observer only: sweeps the retry loops discarded and steps they exhausted.
+    pub coupling_tally: crate::telemetry::CouplingTally,
     lateral_series: Vec<LateralSeries>,
     internal_inflow_ft3: f64,
     /// Starting and ending area storage and external boundary fluxes, in cubic feet.
@@ -151,6 +153,7 @@ impl LateralCoupledModel {
         let mut computation_times = Vec::with_capacity(self.river.steps + 1);
         let mut transfers = Vec::with_capacity(times.len());
         let mut coupling_retries = Vec::with_capacity(self.river.steps);
+        let mut coupling_tally = crate::telemetry::CouplingTally::default();
         let mut lateral_series: Vec<LateralSeries> = self
             .lateral_maps
             .iter()
@@ -230,6 +233,7 @@ impl LateralCoupledModel {
                     (river.zold.clone(), river.zd.clone(), river.qold.clone())
                 });
                 let mut retries = 0;
+                let mut unconverged_at_cap = None;
                 relaxed.fill(false);
                 let (iteration, state) = loop {
                     let iteration =
@@ -260,6 +264,17 @@ impl LateralCoupledModel {
                         break (iteration, state);
                     };
                     if retries == maximum {
+                        // Observer only: the loop ends here before the flow error is looked
+                        // at, so look at it to tell a spent cap from a converged last sweep.
+                        // `updated_tailwater` and `checked_flows` are scratch that every use
+                        // overwrites first; `check_transfers` reads the river and writes only
+                        // them, so this changes no state the run reads.
+                        self.sample_tailwater(&area, &state.stage, &mut updated_tailwater);
+                        self.check_transfers(river, &updated_tailwater, &mut checked_flows);
+                        unconverged_at_cap = Some(
+                            self.iterations
+                                .any_flow_error(&flow_by_piece, &checked_flows),
+                        );
                         break (iteration, state);
                     }
                     self.sample_tailwater(&area, &state.stage, &mut updated_tailwater);
@@ -368,6 +383,7 @@ impl LateralCoupledModel {
                 area.forcing.accept_flow_stages();
                 if clock.main_step.is_some() {
                     coupling_retries.push(retries);
+                    coupling_tally.record(retries, maximum, unconverged_at_cap);
                     area.output.iterations.push(area.engine.diagnostics());
                     area.record_summary(elapsed);
                     computation_times.push(model.start + elapsed);
@@ -405,6 +421,7 @@ impl LateralCoupledModel {
             mesh,
             transfers,
             coupling_retries,
+            coupling_tally,
             lateral_series,
             internal_inflow_ft3,
             area_volumes,

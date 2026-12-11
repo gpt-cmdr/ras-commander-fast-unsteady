@@ -190,6 +190,30 @@ fn faer_report() -> serde_json::Value {
     serde_json::Value::Null
 }
 
+/// The observer-only non-convergence counters of a 2D solve; a path the route does not have is
+/// `null`. They never feed back into a result.
+fn telemetry_report(t: &fast_unsteady_2d::telemetry::SolveTelemetry) -> serde_json::Value {
+    json!({
+        "coupling_sweeps": t.coupling.map(|c| json!({
+            "steps": c.steps,
+            "discarded_sweeps": c.discarded_sweeps,
+            "steps_at_retry_cap": c.steps_at_retry_cap,
+            "steps_unconverged_at_retry_cap": c.steps_unconverged_at_cap,
+        })),
+        "coupled_river": t.coupled_river.map(|(engine, nonconverged)| json!({
+            "nonconverged_steps": nonconverged,
+            "best_iterate_restores": engine.best_iterate_restores,
+            "above_table_assemblies": engine.above_table_assemblies,
+            "above_table_nodes": engine.above_table_nodes,
+            "zero_pivot_rows": engine.zero_pivot_rows,
+        })),
+        "swe_elm_sweeps": t.swe_elm.map(|s| json!({
+            "steps": s.steps,
+            "sweep_cap_hits": s.sweep_cap_hits,
+        })),
+    })
+}
+
 fn print(v: &serde_json::Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());
 }
@@ -272,6 +296,29 @@ fn refused_at_solve(libm: &Option<serde_json::Value>, route: Route, detail: Stri
     ExitCode::from(3)
 }
 
+/// The report of a plan HDF the results copy cannot reproduce, found before the engine ran:
+/// nothing was computed or written, as the capability refusals above it.
+fn refused_before_solve_report(
+    libm: &Option<serde_json::Value>,
+    refusal: &fast_unsteady_bundle::capability::Feature,
+) -> serde_json::Value {
+    json!({
+        "schema": "fast-unsteady-solve/v1",
+        "verdict": "refused",
+        "output_written": false,
+        "libm": libm,
+        "refusals": [refusal],
+    })
+}
+
+fn refused_before_solve(
+    libm: &Option<serde_json::Value>,
+    refusal: &fast_unsteady_bundle::capability::Feature,
+) -> ExitCode {
+    print(&refused_before_solve_report(libm, refusal));
+    ExitCode::from(3)
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     // Profiling aid: FAST_UNSTEADY_PROFILE_REPEAT=N repeats a `solve` N times in one process
@@ -333,10 +380,13 @@ fn run(argv: &[String]) -> ExitCode {
             } else {
                 None
             };
-            let (caps, _) = match dispatch::assess_for_solver(&b, requested_solver) {
+            let (caps, route) = match dispatch::assess_for_solver(&b, requested_solver) {
                 Ok(c) => c,
                 Err(e) => return fail(1, e),
             };
+            // A plan `solve` would refuse before the engine runs (its HDF cannot be copied into
+            // the results file) is refused here too, with the same key.
+            let (caps, _) = dispatch::with_copy_check(caps, route, Path::new(hdf));
             if cmd == "inspect" {
                 print(
                     &json!({"schema": "fast-unsteady-inspect/v1", "bundle": b.summary, "capabilities": caps}),
@@ -404,8 +454,18 @@ fn run(argv: &[String]) -> ExitCode {
             {
                 return fail(1, e);
             }
-            let t0 = Instant::now();
             let libm = powf_source.as_ref().map(libm_report);
+            // The results file is the plan HDF plus the `Results` groups. Check that the plan HDF
+            // can be copied (no references, variable-length types, external storage, null
+            // dataspaces or unsupported filters; every header field fits) before the engine
+            // runs, so a plan the copy refuses fails here and not after the solve. The plan HDF
+            // is read once more and its metadata decoded, not its dataset values.
+            let t_pre = Instant::now();
+            if let Some(refusal) = dispatch::copy_refusal(Path::new(hdf), route) {
+                return refused_before_solve(&libm, &refusal);
+            }
+            let preflight_s = t_pre.elapsed().as_secs_f64();
+            let t0 = Instant::now();
             let mut engine_report = serde_json::Value::Null;
             let mut xs_count = b.summary.cross_sections as usize;
             let tree = match route {
@@ -480,6 +540,7 @@ fn run(argv: &[String]) -> ExitCode {
                         "run_s": solved.run_s,
                         "threads": if engine == Engine2d::SweElm { args.threads } else { 1 },
                         "placeholder_reach": engine != Engine2d::CoupledDiffusionWave,
+                        "nonconvergence": telemetry_report(&solved.telemetry),
                     });
                     solved.tree
                 }
@@ -556,7 +617,8 @@ fn run(argv: &[String]) -> ExitCode {
                 "libm": libm,
                 "engine_report": engine_report,
                 "total_s": t0.elapsed().as_secs_f64(),
-                "phases_s": {"bundle_open": open_s, "model_engine_tree": t_engine_end,
+                "phases_s": {"bundle_open": open_s, "preflight": preflight_s,
+                    "model_engine_tree": t_engine_end,
                     "read_image": image_s, "encode_write": write_s},
                 "input": hdf,
                 "input_kind": b.summary.input_kind,
@@ -721,6 +783,128 @@ mod tests {
         let args = parse(&argv[1..]).unwrap();
         assert_eq!(args.positional, ["plan.p01.hdf"]);
         assert_eq!(args.backend.as_deref(), Some("amg"));
+    }
+
+    #[test]
+    fn telemetry_report_names_every_counter_and_nulls_absent_paths() {
+        use fast_unsteady_2d::telemetry::{CouplingTally, SolveTelemetry, SweepTally};
+        let report = telemetry_report(&SolveTelemetry {
+            coupling: Some(CouplingTally {
+                steps: 10,
+                discarded_sweeps: 7,
+                steps_at_retry_cap: 3,
+                steps_unconverged_at_cap: 2,
+            }),
+            coupled_river: Some((Default::default(), 4)),
+            swe_elm: None,
+        });
+        assert_eq!(
+            report["coupling_sweeps"]["steps_unconverged_at_retry_cap"],
+            2
+        );
+        assert_eq!(report["coupling_sweeps"]["discarded_sweeps"], 7);
+        assert_eq!(report["coupled_river"]["nonconverged_steps"], 4);
+        assert_eq!(report["coupled_river"]["best_iterate_restores"], 0);
+        assert!(report["swe_elm_sweeps"].is_null());
+        let swe = telemetry_report(&SolveTelemetry {
+            swe_elm: Some(SweepTally {
+                steps: 5,
+                sweep_cap_hits: 1,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(swe["swe_elm_sweeps"]["sweep_cap_hits"], 1);
+        assert!(swe["coupling_sweeps"].is_null());
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("fu-cli-pre-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// A plan HDF with, optionally, a `DIMENSION_LIST` (a variable-length reference sequence)
+    /// that the results copy cannot reproduce.
+    fn plan_hdf(name: &str, copyable: bool) -> PathBuf {
+        use fast_unsteady_h5::build::{attr_str, f32_dataset};
+        use fast_unsteady_h5::{Attr, File, H5Type, Values};
+        let mut image = File {
+            attrs: vec![attr_str("File Type", "HEC-RAS Plan")],
+            ..Default::default()
+        };
+        image.datasets.push(f32_dataset(
+            "Geometry/Elevation",
+            &[2],
+            &[1.0, 2.0],
+            Vec::new(),
+        ));
+        if !copyable {
+            image.datasets[0].attrs.push(Attr {
+                name: "DIMENSION_LIST".into(),
+                dtype: H5Type::RefVlen,
+                shape: Some(vec![1]),
+                values: Values::DimensionList(vec![0]),
+            });
+        }
+        let path = scratch(name);
+        fast_unsteady_h5::write_new(&image, &path).unwrap();
+        path
+    }
+
+    fn supported_report() -> fast_unsteady_bundle::capability::CapabilityReport {
+        fast_unsteady_bundle::capability::CapabilityReport {
+            schema: "fast-unsteady-capabilities/v1",
+            verdict: "supported",
+            features: Vec::new(),
+        }
+    }
+
+    /// `capabilities` and `solve` agree: a supported plan whose HDF cannot be copied is refused
+    /// by both with `input.plan_hdf_not_copyable`, and a copyable plan is untouched.
+    #[test]
+    fn a_plan_hdf_the_copy_cannot_reproduce_is_refused_by_capabilities_and_solve() {
+        let route = Route::Fd1d;
+        let bad = plan_hdf("vlen.hdf", false);
+        let (report, routed) = dispatch::with_copy_check(supported_report(), Some(route), &bad);
+        assert_eq!(report.verdict, "refused");
+        assert!(routed.is_none(), "a refused plan has no route");
+        let refusals: Vec<_> = report.refusals().collect();
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].key, "input.plan_hdf_not_copyable");
+        assert!(
+            refusals[0].detail.starts_with("fd1d: "),
+            "{}",
+            refusals[0].detail
+        );
+        assert!(
+            refusals[0].detail.contains("variable-length"),
+            "{}",
+            refusals[0].detail
+        );
+
+        // `solve` reports the same refusal before the engine runs.
+        let refusal = dispatch::copy_refusal(&bad, route).expect("refused");
+        assert_eq!(refusal.key, refusals[0].key);
+        assert_eq!(refusal.detail, refusals[0].detail);
+        let solve = refused_before_solve_report(&None, &refusal);
+        assert_eq!(solve["schema"], "fast-unsteady-solve/v1");
+        assert_eq!(solve["verdict"], "refused");
+        assert_eq!(solve["output_written"], false);
+        assert_eq!(solve["refusals"][0]["key"], "input.plan_hdf_not_copyable");
+        assert_eq!(solve["refusals"][0]["support"], "refused");
+        assert_eq!(solve["refusals"][0]["planned"], "unknown");
+        let _ = std::fs::remove_file(&bad);
+
+        let good = plan_hdf("ok.hdf", true);
+        assert!(dispatch::copy_refusal(&good, route).is_none());
+        let (report, routed) = dispatch::with_copy_check(supported_report(), Some(route), &good);
+        assert_eq!(report.verdict, "supported");
+        assert_eq!(routed, Some(route));
+        // An unrouted (already refused) plan is not read at all.
+        let missing = scratch("missing.hdf");
+        let (report, routed) = dispatch::with_copy_check(supported_report(), None, &missing);
+        assert!(report.is_supported() && routed.is_none());
+        let _ = std::fs::remove_file(&good);
     }
 
     #[test]

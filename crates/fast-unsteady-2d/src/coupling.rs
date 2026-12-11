@@ -8,6 +8,7 @@ pub(crate) use self::series::Series;
 use crate::boundary::BoundaryLine;
 use crate::geometry::{Geometry, rows};
 use crate::native_pow::pow32;
+use crate::regime::RegimeExit;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_results::twod::{PoolGeometry, PoolSample};
 
@@ -20,6 +21,8 @@ const FT2_PER_ACRE: f64 = 43_560.0;
 
 #[derive(Debug)]
 pub(crate) struct PoolConnection {
+    /// The connection's name (`Connection` column of the structure attributes), for errors.
+    name: String,
     pub(crate) area: usize,
     pub(crate) output_geometry: PoolGeometry,
     tailwater_inverts: Vec<f32>,
@@ -347,6 +350,7 @@ impl PoolConnection {
                 .collect(),
         };
         Ok(Some(Self {
+            name: item[7].clone(),
             area,
             output_geometry,
             tailwater_inverts,
@@ -423,7 +427,8 @@ impl PoolConnection {
         stage: f32,
         opening: f32,
         tailwater: &[f64],
-    ) -> Result<(ConnectionStep, f32), String> {
+    ) -> Result<(ConnectionStep, f32), RegimeExit> {
+        let exit = |regime, detail: &str| RegimeExit::new(&self.name, regime, detail);
         let mut face_flows =
             Vec::with_capacity(self.gate.face_cells.len() + self.crest.spans.len());
         let mut gate_cfs = 0.0;
@@ -432,7 +437,11 @@ impl PoolConnection {
         let gate_head = stage - self.gate.invert;
         let gate_area = ((self.gate.invert + opening) - self.gate.invert) * self.gate.width;
         if opening > self.gate.maximum_opening {
-            return Err("gate opening exceeds the group height".into());
+            return Err(
+                exit("gate opening", "gate opening exceeds the group height")
+                    .head(opening)
+                    .margin(self.gate.maximum_opening - opening),
+            );
         }
         let mut wetted_gates = Vec::<(usize, f32)>::new();
         for &(face, cell) in &self.gate.face_cells {
@@ -440,7 +449,15 @@ impl PoolConnection {
             if opening > 0.0
                 && (gate_head <= 1.25 * opening || tw - self.gate.invert >= 0.67 * gate_head)
             {
-                return Err("storage connection left the free sluice range".into());
+                // Free flow needs head > 1.25 opening and tailwater depth < 0.67 head.
+                let margin =
+                    (gate_head - 1.25 * opening).min(0.67 * gate_head - (tw - self.gate.invert));
+                return Err(exit(
+                    "free sluice",
+                    "storage connection left the free sluice range",
+                )
+                .head(gate_head)
+                .margin(margin));
             }
             let gravity_root = pow32(64.3481, 0.5);
             let discharge = gravity_root
@@ -478,12 +495,22 @@ impl PoolConnection {
                 continue;
             }
             if tailwater[span.cell] >= f64::from(span.elevation) {
-                return Err(format!(
-                    "storage connection left the free ogee range at cell {}: tailwater {} ft, crest {} ft",
-                    span.cell, tailwater[span.cell], span.elevation
-                ));
+                return Err(exit(
+                    "free ogee crest",
+                    &format!(
+                        "storage connection left the free ogee range at cell {}: tailwater {} ft, crest {} ft",
+                        span.cell, tailwater[span.cell], span.elevation
+                    ),
+                )
+                .head(head)
+                .margin((f64::from(span.elevation) - tailwater[span.cell]) as f32));
             }
-            let ratio = ogee_ratio(head / self.crest.design_head)?;
+            let ratio = ogee_ratio(head / self.crest.design_head).map_err(|detail| {
+                // The qualified table ends at head = design head.
+                exit("free ogee crest", &detail)
+                    .head(head)
+                    .margin(self.crest.design_head - head)
+            })?;
             let free_flow = (self.crest.coefficient * span.length) * pow32(head, 1.5);
             let discharge = free_flow * ratio;
             // Weight the reported coefficient before grouping the flows by mesh face.
@@ -687,7 +714,8 @@ impl PoolRun<'_> {
         let opening = self.model.schedule.at(0.0);
         let (mut step, _) = self
             .model
-            .flows(self.model.pool_initial, opening, tailwater)?;
+            .flows(self.model.pool_initial, opening, tailwater)
+            .map_err(|exit| exit.at_seconds(0.0))?;
         step.sample.inflow_cfs = self.model.inflows.iter().map(|s| s.at(0.0)).sum();
         Ok(step)
     }
@@ -703,7 +731,10 @@ impl PoolRun<'_> {
         let opening = self.model.schedule.at(hour);
         let inflow = self.model.inflows.iter().map(|s| s.at(hour)).sum::<f32>();
         let stage = self.accepted.level_ft as f32;
-        let (mut result, outflow_slope) = self.model.flows(stage, opening, tailwater)?;
+        let (mut result, outflow_slope) = self
+            .model
+            .flows(stage, opening, tailwater)
+            .map_err(|exit| exit.at_seconds(elapsed))?;
         if outflow_fraction != 1.0 {
             for (_, discharge) in &mut result.face_flows {
                 *discharge = f64::from(*discharge as f32 * outflow_fraction);
@@ -758,4 +789,43 @@ fn ogee_ratio(head_ratio: f32) -> Result<f32, String> {
     };
     let [low, a] = KNOTS[i - 1];
     Ok((b - a) * (high - head_ratio) / (low - high) + b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The storage-connection table ends at head = design head and refuses above it, where the
+    /// mesh-connection table (`mesh_connection.rs`) continues to 1.6. Pinned, not endorsed:
+    /// hydraulics are unchanged until a native above-design-head case settles the knots.
+    #[test]
+    fn ogee_ratio_stops_at_the_design_head() {
+        assert_eq!(ogee_ratio(0.0), Ok(0.785));
+        assert_eq!(ogee_ratio(1.0), Ok(1.0));
+        assert_eq!(
+            ogee_ratio(1.0001),
+            Err("storage crest head exceeds the qualified ogee curve".to_string())
+        );
+        assert!(ogee_ratio(1.6).is_err());
+    }
+
+    #[test]
+    fn a_regime_exit_names_the_structure_time_head_and_margin() {
+        // The ogee refusal as `flows` builds it: head above design head, negative margin.
+        let detail = ogee_ratio(1.2).unwrap_err();
+        let exit = RegimeExit::new("Spillway", "free ogee crest", &detail)
+            .head(4.5)
+            .margin(-0.5);
+        let message = exit.at_seconds(36_000.0);
+        assert!(
+            message.starts_with("Spillway: left the free ogee crest regime"),
+            "{message}"
+        );
+        assert!(message.contains("head 4.5 ft, margin -0.5 ft"), "{message}");
+        assert!(
+            message.contains("exceeds the qualified ogee curve"),
+            "{message}"
+        );
+        assert!(message.ends_with("at t = 36000 s"), "{message}");
+    }
 }

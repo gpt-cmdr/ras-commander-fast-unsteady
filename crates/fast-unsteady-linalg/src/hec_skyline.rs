@@ -305,6 +305,18 @@ pub struct SkylineSystem {
     pub a: Vec<f32>,
     /// Right-hand side (overwritten by the forward elimination).
     pub rhs: Vec<f32>,
+    /// Observer only: rows, summed over all solves so far, whose back substitution met a zero
+    /// diagonal against a nonzero numerator. The specified arithmetic writes `x = 0` there (it
+    /// is unchanged by this counter), which no convergence test can tell from a true zero
+    /// increment; the counter lets a caller report the breakdown.
+    pub zero_pivot_rows: u64,
+}
+
+/// Row (one-based) of the first non-finite entry of a solution, or `None`. A `NaN` increment
+/// never wins the `>` comparisons a convergence measure is built from, so a caller must test
+/// finiteness before it measures.
+pub fn first_nonfinite(x: &[f32]) -> Option<usize> {
+    x.iter().position(|v| !v.is_finite()).map(|i| i + 1)
 }
 
 impl SkylineSystem {
@@ -316,6 +328,7 @@ impl SkylineSystem {
             plan,
             a: vec![0.0; len],
             rhs: vec![0.0; n],
+            zero_pivot_rows: 0,
         }
     }
 
@@ -389,7 +402,12 @@ impl SkylineSystem {
                 s -= prod;
             }
             let d = a[dia as usize];
-            x[i] = if s == 0.0 || d == 0.0 { 0.0 } else { s / d };
+            x[i] = if s == 0.0 || d == 0.0 {
+                self.zero_pivot_rows += u64::from(d == 0.0 && s != 0.0);
+                0.0
+            } else {
+                s / d
+            };
         }
     }
 }
@@ -516,5 +534,60 @@ mod tests {
         let mut x = [9.0f32];
         s.solve(&mut x);
         assert_eq!(x[0], 0.0);
+    }
+
+    /// A zero leading pivot with a nonzero coupling: the forward elimination divides by zero,
+    /// and the solution it leaves is not finite, so `first_nonfinite` finds it (a measure built
+    /// from `>` comparisons would read the same increments as zero).
+    #[test]
+    fn zero_leading_pivot_gives_a_non_finite_solution() {
+        // Two rows, dense lower triangle: [[0, 1], [1, 1]] x = [1, 2].
+        let p = SkylineProfile::from_preprocessor(
+            2,
+            &[1, 3],
+            &[0, 1],
+            &[0, 1],
+            &[1, 0],
+            &[1, 1],
+            &[1, 1],
+            &[],
+        )
+        .unwrap();
+        let mut s = SkylineSystem::new(p);
+        s.set(1, 1, 0.0);
+        s.set(1, 2, 1.0);
+        s.set(2, 1, 1.0);
+        s.set(2, 2, 1.0);
+        s.rhs.copy_from_slice(&[1.0, 2.0]);
+        let mut x = [0.0f32; 2];
+        s.solve(&mut x);
+        assert!(first_nonfinite(&x).is_some(), "{x:?}");
+        // The legacy measure, the largest |x| by `>`, reads a NaN-only increment as zero.
+        let nan = [f32::NAN, f32::NAN];
+        let legacy = nan
+            .iter()
+            .fold(0.0f32, |m, v| if v.abs() > m { v.abs() } else { m });
+        assert_eq!(legacy, 0.0);
+        assert_eq!(first_nonfinite(&nan), Some(1));
+    }
+
+    #[test]
+    fn finite_solutions_pass_and_a_zero_diagonal_is_counted() {
+        assert_eq!(first_nonfinite(&[0.0, -1.5, 3.0]), None);
+        assert_eq!(first_nonfinite(&[0.0, f32::INFINITY]), Some(2));
+        let p = SkylineProfile::from_preprocessor(1, &[1], &[0], &[0], &[0], &[1], &[1, 1], &[])
+            .unwrap();
+        let mut s = SkylineSystem::new(p);
+        s.set(1, 1, 0.0);
+        s.rhs[0] = 3.0;
+        let mut x = [9.0f32];
+        s.solve(&mut x);
+        // Numerics are unchanged (x = 0); the breakdown is only counted.
+        assert_eq!(x[0], 0.0);
+        assert_eq!(s.zero_pivot_rows, 1);
+        // A zero numerator is a true zero increment, not a breakdown.
+        s.rhs[0] = 0.0;
+        s.solve(&mut x);
+        assert_eq!(s.zero_pivot_rows, 1);
     }
 }

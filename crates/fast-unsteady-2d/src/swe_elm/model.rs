@@ -7,6 +7,7 @@ use crate::coupling::{PoolConnection, warmup_outflow_fraction};
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage;
 use crate::model::{AreaOutput, Model, Output};
+use crate::telemetry::SweepTally;
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::axis;
@@ -33,6 +34,15 @@ pub fn fixed_step_results_with_threads(
     make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
     threads: usize,
 ) -> Result<ResultsTree, String> {
+    fixed_step_results_with_telemetry(bundle, make_solver, threads).map(|(tree, _)| tree)
+}
+
+/// `fixed_step_results_with_threads` with the observer-only sweep counters of the run.
+pub fn fixed_step_results_with_telemetry(
+    bundle: &Bundle,
+    make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
+    threads: usize,
+) -> Result<(ResultsTree, SweepTally), String> {
     let workers = match threads {
         0 => return Err("SWE-ELM worker count must be positive".into()),
         1 => None,
@@ -62,8 +72,8 @@ pub fn fixed_step_results_with_threads(
         return Err("SWE-ELM connection momentum transfer is unsupported".into());
     }
     let intervals = DssIntervals::read(bundle, model.base_step_seconds)?;
-    let output = run_fixed_step(bundle, &model, &intervals, make_solver, workers)?;
-    model.fixed_step_result_tree(bundle, &output)
+    let (output, tally) = run_fixed_step(bundle, &model, &intervals, make_solver, workers)?;
+    Ok((model.fixed_step_result_tree(bundle, &output)?, tally))
 }
 
 fn run_fixed_step(
@@ -72,7 +82,7 @@ fn run_fixed_step(
     intervals: &DssIntervals,
     make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
     workers: Option<std::sync::Arc<rayon::ThreadPool>>,
-) -> Result<Output, String> {
+) -> Result<(Output, SweepTally), String> {
     let parameters = &bundle.summary.plan_parameters;
     if model.geometry.areas.len() != 1
         || model.precipitation.is_some()
@@ -281,17 +291,20 @@ fn run_fixed_step(
         result.volume.mesh_end = end_storage;
     }
     output.volume_accounting = volume.finish(end_storage);
-    Ok(Output {
-        step_seconds: vec![dt as f32; times.len()],
-        computation_times: (0..=end / dt).map(|k| model.start + k * dt).collect(),
-        times,
-        storage_connection,
-        // SWE-ELM does not route two-mesh links.
-        mesh_links: Vec::new(),
-        mesh_link_steps: Vec::new(),
-        pool_results,
-        areas: vec![output],
-    })
+    Ok((
+        Output {
+            step_seconds: vec![dt as f32; times.len()],
+            computation_times: (0..=end / dt).map(|k| model.start + k * dt).collect(),
+            times,
+            storage_connection,
+            // SWE-ELM does not route two-mesh links.
+            mesh_links: Vec::new(),
+            mesh_link_steps: Vec::new(),
+            pool_results,
+            areas: vec![output],
+        },
+        engine.tally(),
+    ))
 }
 
 fn record(

@@ -53,6 +53,15 @@ impl CouplingIterations {
             .then_some(residual)
     }
 
+    /// Whether any receiving piece's flow error is above tolerance: the verdict the retry loop
+    /// reaches for a sweep, which a step that spent its retries never gets to take.
+    pub(super) fn any_flow_error(&self, prior: &[Vec<f32>], checked: &[Vec<f32>]) -> bool {
+        prior
+            .iter()
+            .zip(checked)
+            .any(|(prior, checked)| self.flow_error(prior, checked).is_some())
+    }
+
     pub(super) fn weights(retries: u32, residual: f32, previous: f32) -> [f32; 3] {
         if retries == 0 {
             return [0.3, 0.7, 0.0];
@@ -104,6 +113,23 @@ mod tests {
         assert_eq!(tight.relative_flow_tolerance.to_bits(), 0x3089_705f);
         assert!(tight.flow_error(&[425.31955], &[425.31958]).is_some());
         assert!(tight.flow_error(&[0.0], &[2.1122494e-5]).is_none());
+    }
+
+    /// The cap observer: a sweep whose flow error is above tolerance on any piece is
+    /// unconverged, one within tolerance on every piece is not.
+    #[test]
+    fn any_flow_error_flags_a_sweep_still_above_tolerance() {
+        let iterations = CouplingIterations {
+            maximum: 3,
+            relative_flow_tolerance: 0.01,
+            minimum_flow_tolerance: 1.0,
+        };
+        let settled = vec![vec![100.0, 50.0], vec![40.0]];
+        let nudged = vec![vec![100.0, 50.4], vec![40.0]];
+        assert!(!iterations.any_flow_error(&settled, &nudged));
+        let moving = vec![vec![100.0, 50.0], vec![48.0]];
+        assert!(iterations.any_flow_error(&settled, &moving));
+        assert!(!iterations.any_flow_error(&[], &[]));
     }
 
     #[test]

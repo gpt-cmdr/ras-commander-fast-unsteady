@@ -178,7 +178,9 @@ fn link_flows(
     let mut flows = vec![Vec::new(); runs.len()];
     let mut exchanges = Vec::with_capacity(links.len());
     for link in links {
-        let exchange = link.exchange(runs, previous, hour)?;
+        let exchange = link
+            .exchange(runs, previous, hour)
+            .map_err(|e| format!("{e} at t = {hour} h"))?;
         let scale = |&(face, q): &(usize, f64)| {
             if fraction == 1.0 {
                 (face, q)

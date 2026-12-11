@@ -18,10 +18,12 @@ mod native_pow;
 pub mod par;
 pub mod precipitation;
 pub mod prof;
+mod regime;
 pub mod route;
 pub mod soa;
 mod structure_velocity;
 pub mod swe_elm;
+pub mod telemetry;
 pub mod tuning;
 
 pub use tuning::FloatingPointMode;
