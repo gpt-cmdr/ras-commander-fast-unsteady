@@ -132,11 +132,11 @@ pub struct Output {
     pub volume_end: f64,
     pub flux_in: f64,
     pub flux_out: f64,
-    /// The boundary-volume accumulators the volume error is built from (native
-    /// and the native routine, acre-ft): per main step and external boundary node the float32 volume
-    /// `((dQ theta + (Q - dQ)) dt) / 43560`, added in double. At the call (the native routine,
-    /// after the step-end update) the change array `dQ` is zero, so the term is exactly
-    /// `(Q dt) / 43560` of the step-end flow. A single time-zero solve is counted.
+    /// The boundary-volume accumulators the volume error is built from (acre-ft): per main step
+    /// and external boundary node the float32 volume `((dQ theta + (Q - dQ)) dt) / 43560`,
+    /// added in double. The accumulation runs after the step-end update, where the change array
+    /// `dQ` is zero, so the term is exactly `(Q dt) / 43560` of the step-end flow. A single
+    /// time-zero solve is counted.
     pub bc_in_af: f64,
     pub bc_out_af: f64,
     /// Totals for reports.
@@ -735,10 +735,10 @@ impl<'m> Engine<'m> {
                 break;
             }
         }
-        // After the loop (native, which the native routine calls only for an
-        // unconverged step after at least one iteration): restore the saved iteration when it
-        // was strictly better than the last or an error is NaN. The recorded errors and location
-        // become the restored iteration's; the recorded count stays the last iteration's.
+        // After the loop, for an unconverged step after at least one iteration only: restore the
+        // saved iteration when it was strictly better than the last or an error is NaN. The
+        // recorded errors and location become the restored iteration's; the recorded count stays
+        // the last iteration's.
         if !last.converged
             && last.iterations > 0
             && (best < last_error || last.zerr.is_nan() || last.qerr.is_nan())
@@ -1397,8 +1397,8 @@ impl<'m> Engine<'m> {
                 let velocity = if self.m.params.warmup_steps > 0 || self.m.restart.is_some() {
                     Some(self.asm.vch[i])
                 } else {
-                    // the native routine seeds both envelopes with Q divided by the channel area
-                    // returned by CVAR. The time-series velocity still starts at zero.
+                    // Seed both envelopes with Q divided by the channel area from the section
+                    // table. The time-series velocity still starts at zero.
                     self.m.tables[i]
                         .eval(z)
                         .filter(|p| p.a1 > 0.0)

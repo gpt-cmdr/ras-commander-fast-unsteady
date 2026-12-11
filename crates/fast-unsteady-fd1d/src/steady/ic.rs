@@ -1,5 +1,4 @@
-//! Computed initial conditions: the steady backwater profile of the initial flows (native
-//! the native routines).
+//! Computed initial conditions: the steady backwater profile of the initial flows.
 //!
 //! Order of computation (inferred from the native critical-depth chain, which is bitwise only in
 //! this order): reaches in decreasing reach number. A reach whose downstream end is external
@@ -50,7 +49,7 @@ pub struct IcRating {
 }
 
 impl IcRating {
-    /// Native: linear interpolation of the water surface at flow `q` through the native routine,
+    /// Linear interpolation of the water surface at flow `q`,
     /// between the bracketing rows. Below the first flow the left
     /// point is `(0, max(zmin01, ws_1))`; above the last flow the last two rows extrapolate.
     pub fn water_surface(&self, q: f32, zmin01: f32) -> f32 {
@@ -279,7 +278,7 @@ pub fn junction_length(geom: &XGeometry, j: usize, up_idx: usize, dn_idx: usize)
     }
 }
 
-/// the native routine chooses the outgoing reach with the largest subcritical specific force.
+/// Chooses the outgoing reach with the largest subcritical specific force.
 fn governing_outlet(
     junction: &super::xgeom::XJunction,
     net: &Network,
@@ -372,7 +371,7 @@ pub(crate) fn compute_with_regime(
     if !lateral {
         return Ok(first);
     }
-    // the native routine repeats the initial pass for lateral structures even when the exchange is zero.
+    // The initial pass is repeated for lateral structures even when the exchange is zero.
     // Keep the preceding friction and critical-depth state for the next standard step.
     compute_pass(
         ctx,
@@ -430,7 +429,7 @@ pub(crate) fn compute_pass(
                 hyd[b] = Some(h);
             }
             (EndKind::External, IcBoundary::KnownWs { ws }) => {
-                // the native routine sets the steady downstream control to critical depth when the
+                // The steady downstream control is set to critical depth when the
                 // first prescribed stage falls below it. The transient keeps its hydrograph.
                 let (crit, critical_hyd, _) = ctx.critical(&mut st, &xs[b], q[b])?;
                 let h = if ws <= xs[b].zmin01 || ws <= crit {
@@ -662,8 +661,8 @@ pub(crate) fn compute_pass(
                     critical,
                     Some(junction_ratio(q[from], q[down])),
                 )?;
-                // the native routine carries the supercritical solution across the junction.
-                // the native routine can recover the subcritical profile within the outgoing reach.
+                // The supercritical solution is carried across the junction. The subcritical
+                // profile can be recovered within the outgoing reach.
                 arrivals[down_reach - 1] = Some(res.hyd);
                 z[down] = res.hyd.ws;
                 its[down] = res.iterations;

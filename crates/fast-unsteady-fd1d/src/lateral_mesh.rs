@@ -32,8 +32,8 @@ pub struct LateralMesh {
     pub tailwater_stations: Vec<f32>,
     pub pieces: Vec<LateralPiece>,
     /// Evaluate each crest piece whole instead of splitting it at its tailwater midpoint.
-    /// Native uses the native routine (whole pieces) when 1D-2D sweeps are configured and
-    /// the native routine (midpoint halves) otherwise.
+    /// Pieces are evaluated whole when 1D-2D sweeps are configured and as midpoint halves
+    /// otherwise.
     pub whole_pieces: bool,
 }
 
@@ -44,7 +44,7 @@ pub struct LateralPiece {
     pub crest: [f32; 2],
     /// Native crest-table chord `[slope, intercept]` for the table interval holding this piece.
     pub line: [f32; 2],
-    /// Native crest-table elevations at the piece ends, as passed to the native routine.
+    /// Native crest-table elevations at the piece ends, as passed to each weir call.
     pub crest_ends: [f32; 2],
     pub headwater_ends: [usize; 2],
     /// Downstream interpolation fraction at each piece endpoint.
@@ -203,7 +203,7 @@ impl LateralMesh {
     ///
     /// Native first compares each half's larger headwater or tailwater stage at
     /// each end with the piece-end crest elevations, not the half's chord. A half that passes
-    /// this pre-check updates the reported stations even when the native routine then finds it dry.
+    /// this pre-check updates the reported stations even when the call then finds it dry.
     pub fn weir_calls(
         &self,
         piece: &LateralPiece,

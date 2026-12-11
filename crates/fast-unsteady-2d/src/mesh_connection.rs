@@ -620,10 +620,10 @@ impl MeshConnection {
             }
         }
         let _ = result.flush(gate_flows);
-        // Native evaluates the crest by connection segment: it sums the discharge
-        // of the segment's pieces in float32, keeps one running float32 total of the crest flow
-        // area, and gives each segment the change of that total. the native routine then adds the
-        // segments to their perimeter faces in segment order (BaldEagle p18 face 58 at 28.83 h).
+        // The crest is evaluated by connection segment: each segment's discharge is the float32
+        // sum over its pieces, one running float32 total of the crest flow area is kept, and each
+        // segment gets the change of that total. The segments are then added to their perimeter
+        // faces in segment order (BaldEagle p18 face 58 at 28.83 h).
         let mut crest_flows: Vec<(usize, usize, f32, f32)> = Vec::new();
         // Segment index and the running area total where each segment starts.
         let mut crest_segments: Vec<(usize, f32)> = Vec::new();

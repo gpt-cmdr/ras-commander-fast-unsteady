@@ -785,8 +785,8 @@ impl InlineOverflow {
             result.downstream_slope = (down_hi - down_lo) / (head_step + head_step);
         }
         if let Some(flow) = state.rules.fixed_structure_flow() {
-            // The fixed-flow action replaces the direct discharge. the native routine retains
-            // the derivative and subtotals from the gate and weir hydraulics.
+            // The fixed-flow action replaces the direct discharge. The derivative and subtotals
+            // from the gate and weir hydraulics are retained.
             result.total.discharge = flow;
         }
         state.flow = Some(result);
@@ -803,8 +803,8 @@ impl InlineOverflow {
         !self.user_curves.is_empty() && self.user_curves.len() == self.gates.len()
     }
 
-    /// Native with the downstream energy at or above the upstream energy swaps the two
-    /// sides before the native routine: the structure is evaluated from downstream, the discharge is
+    /// With the downstream energy at or above the upstream energy the two sides are swapped
+    /// before evaluation: the structure is evaluated from downstream, the discharge is
     /// negated and the unit coefficient moves to the downstream flow (Rio Toro Negro Upper
     /// p05, native 7.0.2 solves 0 and 2). The swapped headwater is the downstream energy, the
     /// tailwater is the upstream stage with the upstream energy. Central differences shift
@@ -1054,8 +1054,8 @@ impl InlineOverflow {
             if flow <= 0.0 || down.eg >= gate_sill {
                 return None;
             }
-            // the native routine divides the requested flow equally among the groups
-            // and takes the highest initial free gate head as its floor.
+            // The requested flow is divided equally among the groups, and the highest initial
+            // free gate head is taken as the floor.
             let flow_per_group = flow / self.gates.len() as f32;
             let root_gravity = powf(context.g + context.g, 0.5);
             let mut lower = f32::NEG_INFINITY;
@@ -1076,8 +1076,8 @@ impl InlineOverflow {
             let upper = (self.crest_floor + 0.01) - (critical.eg - critical.ws);
             Some(InitialBracket::Radial([lower, upper]))
         } else if crest_trial && gate_sill < self.crest_floor {
-            // the native routine tries the embankment energy threshold using the upstream
-            // critical-section velocity head before bracketing the combined flow.
+            // The embankment energy threshold is tried first, using the upstream
+            // critical-section velocity head, before the combined flow is bracketed.
             let (_, critical, _) = context.critical(state, xs, flow).ok()?;
             Some(InitialBracket::CrestTrial(
                 (self.crest_floor + 0.01) - (critical.eg - critical.ws),
@@ -1243,8 +1243,8 @@ impl InlineOverflow {
                 if z <= headwater {
                     x
                 } else if self.ogee.is_some() || (self.user_curve_only() && left_dry) {
-                    // the native routine form, anchored at x1. On the all-user-curve form native anchors
-                    // the wet edge at the segment's wet end: x1 for a dry left end, x0 for a
+                    // Interpolation anchored at x1. On the all-user-curve form the wet edge is
+                    // anchored at the segment's wet end: x1 for a dry left end, x0 for a
                     // dry right end (TU05; the other anchor is one ulp off, 18.306221
                     // against 18.306223).
                     interpolate(z0, z1, headwater, x0, x1)

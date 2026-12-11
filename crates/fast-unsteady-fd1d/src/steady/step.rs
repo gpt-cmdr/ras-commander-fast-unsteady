@@ -1,7 +1,7 @@
 //! One steady standard step, critical depth and normal depth.
 //!
-//! See the module docs of [`super`] for the evidence. Every quantity is float32 in the native operation order. The
-//! native routines keep a few values in module storage between calls (the previous step's
+//! See the module docs of [`super`] for the evidence. Every quantity is float32 in the native operation order.
+//! A few values persist between calls (the previous step's
 //! friction slope seeds the next first trial; the previous critical depth seeds the next critical
 //! search; the secant keeps the previous error). [`SteadyState`] carries them, and the caller must
 //! thread one instance through the calls in the native call order.
@@ -10,12 +10,12 @@ use super::section_hydraulics::{Hyd, XsSteady, powf};
 use crate::Refusal;
 
 const E38: f32 = 1e38;
-/// Iteration limit passed to the native routine in the native unsteady startup.
+/// Iteration limit of the critical-depth search in the unsteady startup.
 const CRIT_MAX_ITER: i32 = 40;
 const NBIG: f32 = -3.4e38;
 const BIG: f32 = 3.4e38;
 
-/// Module-level state of the native steady routines.
+/// State kept between calls of the steady-state functions.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SteadyState {
     /// Average friction slope of the last step.
@@ -309,7 +309,9 @@ impl SteadyCtx {
             f13: false,
             critical_ratio: 1.0,
         };
-        // the native routine.
+        // First trial stage: the known stage when given; otherwise the previous section's stage
+        // plus the signed friction change over the reach length, raised to the section minimum
+        // plus the previous section's depth unless the section has a pilot channel.
         let mut f2 = match opts.known_ws {
             Some(w) => w,
             None => {
@@ -401,7 +403,7 @@ impl SteadyCtx {
                 st.conv_checks = 0;
             }
             let mut conv = self.z_error(st, xs, dn, &mut t, &mut it, q)?;
-            // the native routine, subcritical.
+            // Trial update by flow regime: supercritical when `subcritical` is false.
             let fr = h.froude;
             if !subcritical {
                 if !conv {
@@ -723,7 +725,7 @@ impl SteadyCtx {
         Ok((h.ws, h, h.ws - xs.zmin_ch))
     }
 
-    /// the native routine can seed a repeat search from the same section's previous critical stage.
+    /// Critical-depth search that can be seeded from the same section's previous critical stage.
     pub(super) fn critical_with_prior(
         &self,
         st: &mut SteadyState,

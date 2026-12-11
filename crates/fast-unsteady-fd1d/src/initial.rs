@@ -552,8 +552,8 @@ fn compute_lateral_profile(
         if raw > 0.0 && raw >= 0.01 * base[source_reach.first] {
             break;
         }
-        // the native routine uses half the raw spill as its tolerance in the small-exchange
-        // regime. the native routine keeps the profile using the last applied exchange.
+        // In the small-exchange regime the tolerance is half the raw spill, and the profile built
+        // with the last applied exchange is kept.
         if trial > 0 && (raw - applied).abs() <= 0.5 * raw.abs() {
             return Ok((profile, applied));
         }
@@ -572,7 +572,7 @@ fn compute_lateral_profile(
             for (i, flow) in spill {
                 let spill = flow * fraction;
                 applied += spill;
-                // the native routine applies each transfer along the remaining cross sections.
+                // Each transfer is applied along the remaining cross sections.
                 for discharge in &mut q[i + 1..end] {
                     *discharge -= spill;
                 }

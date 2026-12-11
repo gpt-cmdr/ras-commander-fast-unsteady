@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn closed_open_air_gate_can_pass_overflow() {
-        // Win 7.0.2 first unsteady the native routine evaluation on the stock Overflow p01 plan.
+        // First unsteady evaluation of the stock Overflow p01 plan in HEC-RAS 7.0.2 on Windows.
         let gate = OpenAirOverflow {
             width: 6.0,
             height: 6.0,

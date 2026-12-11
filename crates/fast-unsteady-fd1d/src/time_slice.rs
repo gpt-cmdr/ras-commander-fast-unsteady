@@ -1,6 +1,6 @@
 //! Critical-boundary time slicing.
 //!
-//! Native asks the native routine for a slice count after the
+//! The slice count is determined after the
 //! boundary values have been updated to the end of the base step. Each flow hydrograph with a
 //! `Critical Flow` threshold compares its end value with the node's current flow; each
 //! prescribed lateral hydrograph compares the two ordinates of the interval that holds the end

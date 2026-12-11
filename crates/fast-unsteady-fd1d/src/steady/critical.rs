@@ -4,7 +4,7 @@ use super::section_hydraulics::{Hyd, XsSteady};
 use super::step::{SteadyCtx, elevation_step_for_flow};
 
 pub(super) fn incremental(ctx: &SteadyCtx, xs: &XsSteady, q: f32, breaks: &[f32]) -> Option<Hyd> {
-    // the native routine starts at native lowest effective ground plus the wet increment.
+    // The incremental search starts at the lowest effective ground plus the wet increment.
     let bottom = xs.lowest_effective_stage();
     let bank = xs
         .ground_at_station(xs.bank_left)
