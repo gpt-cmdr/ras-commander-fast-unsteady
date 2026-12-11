@@ -32,7 +32,8 @@ fn native_gate_schedules_and_bridge_families() {
         ("OV07", "Overflow.p07.tmp.hdf"),
     ] {
         let b = bundle(&root, case, file);
-        let text = std::fs::read_to_string(b.summary.boundary_sidecar.path).unwrap();
+        let bytes = std::fs::read(b.summary.boundary_sidecar.path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
         let schedules = read_gate_schedules(&text).unwrap();
         let schedule = &schedules[&9]["Gate #1"];
         assert_eq!(

@@ -383,8 +383,7 @@ impl Model {
             if !weir.supports_fixed_outlet() || params.warmup_steps != 1 || !pool_rows.is_empty() {
                 return Err(unqualified());
             }
-            let text = std::fs::read_to_string(&s.boundary_sidecar.path)
-                .map_err(|err| Refusal::invalid(format!("boundary sidecar: {err}")))?;
+            let text = crate::initial::read_sidecar(&s.boundary_sidecar.path)?;
             let rules = crate::structure_rules::InlineRules::read_lateral(&text, node, &node_map)?
                 .ok_or_else(unqualified)?;
             if inline_rules

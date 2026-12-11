@@ -231,8 +231,7 @@ pub(crate) fn read(
     if group_ids.len() != offsets.len() || group_ids.len() != structure_ids.len() {
         return Err(invalid("inconsistent opening attributes"));
     }
-    let sidecar = std::fs::read_to_string(&bundle.summary.boundary_sidecar.path)
-        .map_err(|error| Refusal::invalid(error.to_string()))?;
+    let sidecar = crate::initial::read_sidecar(&bundle.summary.boundary_sidecar.path)?;
     let mut schedules = crate::structure_gate::read_gate_schedules(&sidecar)?;
     let schematic = h.compound_number(root, "SNN ID")?[structure_id] as usize;
     let mut schedules = schedules
