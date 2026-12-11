@@ -48,6 +48,12 @@ Everything else is **refused before any output is written**, with a named reason
 
 The per-plan record is [equivalence/evidence.json](equivalence/evidence.json).
 
+## How the rules were found
+
+Some rules were identified by inspecting HEC-RAS program files and its behavior while running, then checked against HEC-RAS results.
+
+Which plans were compared with HEC-RAS results, and what each comparison showed, is recorded in the [equivalence/](equivalence/) folder. [evidence.json](equivalence/evidence.json) is the main record; other files there, such as [cpu-amg.json](equivalence/cpu-amg.json), hold further comparisons.
+
 ## Install
 
 Download the archive for your platform from the GitHub Release. Each archive holds the

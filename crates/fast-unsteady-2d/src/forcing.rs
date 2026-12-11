@@ -582,6 +582,7 @@ impl<'a> FaceForcing<'a> {
                         .sum::<f64>();
                     (weighted / flow) as f32
                 } else {
+                    // Assumption: this negligible-flow branch is not yet checked against a HEC-RAS result.
                     samples.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min)
                 }
             }

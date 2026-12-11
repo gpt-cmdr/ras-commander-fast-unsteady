@@ -1,7 +1,7 @@
 //! Pure-Rust sparse LU through `faer` (feature `faer`).
 //!
 //! The candidate default backend once it meets the accuracy and speed bars on matrices recorded
-//! from native runs. Thread determinism is
+//! while HEC-RAS was running. Thread determinism is
 //! not documented upstream, so parity runs keep it single-threaded until measured.
 
 mod fd32;

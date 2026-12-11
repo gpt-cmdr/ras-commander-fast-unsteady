@@ -13,7 +13,7 @@
 //! - zone 2 (overbank) is active only above `ELV` (the bank elevation); its area is then
 //!   `interp + 0.001`, otherwise exactly 0.001 with zero width and conveyance;
 //! - the ineffective-flow storage term is active above `ELV`, and also in the band between
-//!   `Z_OB_Store` and `ELV` (confirmed on the 3ReachUnsteady p02 reference matrix recorded from a native run: storage
+//!   `Z_OB_Store` and `ELV` (confirmed on the 3ReachUnsteady p02 reference matrix recorded while HEC-RAS was running: storage
 //!   width counts at nodes above both thresholds and not at nodes below both);
 //! - between `ZMN` and `ZSTRT` the first regular row is scaled by `(z - ZMN)/(ZSTRT - ZMN)`,
 //!   with 0.001 added to areas and width and slopes taken as value / (z - ZMN).
@@ -86,7 +86,7 @@ pub struct XsScalars {
 
 /// Fraction of the pilot band between the pilot-channel top and `ZSTRT` at stage `z`. Native
 /// measures it down from `ZSTRT` and takes the complement; the direct ratio from the pilot top
-/// rounds differently (Canal p01, Green reach 1 station 605250, reference solve 4 recorded from a native run).
+/// rounds differently (Canal p01, Green reach 1 station 605250, reference solve 4 recorded while HEC-RAS was running).
 fn pilot_fraction(z: f32, top: f32, zstrt: f32) -> f32 {
     1.0 - (zstrt - z) / (zstrt - top)
 }

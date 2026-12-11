@@ -406,6 +406,7 @@ fn normal_depth_line_stage(samples: &[[f32; 2]]) -> f32 {
     if flow > f64::from(1e-5_f32) {
         (weighted_stage / flow) as f32
     } else {
+        // Assumption: this negligible-flow branch is not yet checked against a HEC-RAS result.
         samples
             .iter()
             .map(|row| row[0])

@@ -11,7 +11,7 @@
 //! `Starting Differences` row 1.
 //!
 //! Confirmed by the native computational log of JH p04 (iteration traces per step) and the
-//! reference linear systems recorded from native runs: the 0.7 relaxation, the replace-then-accumulate update, and the
+//! reference linear systems recorded while HEC-RAS was running: the 0.7 relaxation, the replace-then-accumulate update, and the
 //! warm-up holding the t = 0 inflow.
 
 use crate::Refusal;

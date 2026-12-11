@@ -5,6 +5,11 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Documentation
+
+- The README gains "How the rules were found": some rules were identified by inspecting HEC-RAS
+  program files and its behavior while running, then checked against HEC-RAS results.
+
 ### faer solver (opt-in `--solver faer`)
 
 - `FAST_UNSTEADY_FAER_ORDERING` gains `auto` (now the default) and `auto:N`: AMD for patterns of
