@@ -138,8 +138,7 @@ pub fn dataspace_message_len(rank: Option<usize>, has_max: bool) -> Option<u64> 
     }
 }
 
-/// Exact byte length of a `Values::Bytes` attribute payload: `max(bytes_len, shape_byte_len)`,
-/// or `None` if the padded byte size overflows `u64`.
+/// Padded length of a byte attribute, or `None` if its shape overflows or its payload is too long.
 pub fn attr_bytes_values_len(
     bytes_len: usize,
     element_size: u32,
@@ -147,11 +146,7 @@ pub fn attr_bytes_values_len(
 ) -> Option<u64> {
     let padded = shape_byte_len(element_size, shape)?;
     let raw = u64::try_from(bytes_len).ok()?;
-    if raw >= padded {
-        Some(raw)
-    } else {
-        Some(padded)
-    }
+    if raw <= padded { Some(padded) } else { None }
 }
 
 /// Exact byte length of `count` fixed-size records of `record_bytes` bytes each, or `None` on
@@ -321,6 +316,23 @@ pub fn btree_total_bytes(chunk_count: u64, rank: usize) -> Option<u64> {
     total_nodes.checked_mul(node_size)
 }
 
+/// Upper bound for the stored bytes of generated chunks, including edge padding and filter
+/// expansion. This uses the same conservative expansion allowance as the per-chunk size check.
+pub fn materialized_chunk_payload_len(
+    chunk_count: u64,
+    raw_chunk_len: u64,
+    deflated: bool,
+) -> Option<u64> {
+    let stored_len = if deflated {
+        raw_chunk_len
+            .checked_add(raw_chunk_len / 512)?
+            .checked_add(4096)?
+    } else {
+        raw_chunk_len
+    };
+    chunk_count.checked_mul(stored_len)
+}
+
 /// Checked addition of a file offset and a length.
 pub fn file_offset_add(offset: u64, len: u64) -> Option<u64> {
     offset.checked_add(len)
@@ -340,6 +352,16 @@ pub fn heap_objects_exceed(total: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_chunk_payload_guards_capacity_and_integer_overflow() {
+        assert_eq!(materialized_chunk_payload_len(3, 100, false), Some(300));
+        assert_eq!(materialized_chunk_payload_len(3, 100, true), Some(12_588));
+        let over_capacity = materialized_chunk_payload_len(2, MAX_ALLOC_LEN as u64, false).unwrap();
+        assert_eq!(allocatable_len(over_capacity), None);
+        assert_eq!(materialized_chunk_payload_len(3, u64::MAX / 2, false), None);
+        assert_eq!(materialized_chunk_payload_len(1, u64::MAX, true), None);
+    }
 
     #[test]
     fn element_count_is_order_independent_product_or_none() {
@@ -395,8 +417,8 @@ mod tests {
         assert_eq!(dataspace_message_len(Some(255), true), Some(4 + 255 * 16));
         assert_eq!(dataspace_message_len(Some(256), false), None);
 
-        // Values::Bytes longer than padded shape uses the larger length.
-        assert_eq!(attr_bytes_values_len(70_000, 1, None), Some(70_000));
+        // Values::Bytes cannot exceed the dataspace-derived length.
+        assert_eq!(attr_bytes_values_len(70_000, 1, None), None);
         assert_eq!(attr_bytes_values_len(4, 8, Some(&[10])), Some(80));
         assert_eq!(attr_bytes_values_len(0, 8, Some(&[u64::MAX, 2])), None);
 

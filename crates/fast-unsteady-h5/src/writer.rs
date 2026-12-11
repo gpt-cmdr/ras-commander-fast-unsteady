@@ -790,6 +790,25 @@ fn group_non_attribute_body(
     Ok(body)
 }
 
+fn validate_reference_attr(owner: &str, attr: &Attr, dtype: H5Type, count: usize) -> Result<()> {
+    if attr.dtype != dtype
+        && !matches!(&attr.dtype, H5Type::Encoded { message, width }
+            if *width == dtype.size() && *message == datatype(&dtype))
+    {
+        return Err(Error::new(format!(
+            "{owner}@{}: structured reference values require datatype {dtype:?}",
+            attr.name
+        )));
+    }
+    if limits::element_count(attr.shape.as_deref().unwrap_or_default()) != Some(count as u64) {
+        return Err(Error::new(format!(
+            "{owner}@{}: {count} structured reference values do not match attribute shape {:?}",
+            attr.name, attr.shape
+        )));
+    }
+    Ok(())
+}
+
 /// Validates an owner's attribute list without allocating candidate messages and accumulates
 /// each exact message size onto `starting_body`, returning the final header body length.
 fn validate_owner_attrs(
@@ -797,7 +816,7 @@ fn validate_owner_attrs(
     attrs: &[Attr],
     starting_body: u64,
     allow_dimension_list: bool,
-    n_datasets: usize,
+    datasets: &[Dataset],
     heap_objects: &mut usize,
 ) -> Result<u64> {
     if attrs.len() > usize::from(u16::MAX) {
@@ -806,6 +825,7 @@ fn validate_owner_attrs(
             attrs.len()
         )));
     }
+    let n_datasets = datasets.len();
     let mut body = starting_body;
     for a in attrs {
         let ds_len = limits::dataspace_message_len(a.shape.as_deref().map(<[u64]>::len), false)
@@ -832,22 +852,23 @@ fn validate_owner_attrs(
                         a.dtype.size()
                     )));
                 }
-                let len =
-                    limits::attr_bytes_values_len(b.len(), a.dtype.size(), a.shape.as_deref())
-                        .ok_or_else(|| {
-                            Error::new(format!(
-                                "{owner}@{}: attribute values overflow 64 bits",
-                                a.name
-                            ))
-                        })?;
-                if len > limits::MAX_MESSAGE_LEN {
+                if b.len() as u64 > limits::MAX_MESSAGE_LEN {
                     return Err(Error::new(format!(
-                        "{owner}@{}: attribute values of {len} bytes exceed the 65535 an object \
+                        "{owner}@{}: attribute values of {} bytes exceed the 65535 an object \
                          header message holds",
-                        a.name
+                        a.name,
+                        b.len()
                     )));
                 }
-                len
+                limits::attr_bytes_values_len(b.len(), a.dtype.size(), a.shape.as_deref())
+                    .ok_or_else(|| {
+                        Error::new(format!(
+                            "{owner}@{}: {} attribute value bytes exceed the dataspace size of {} bytes",
+                            a.name,
+                            b.len(),
+                            padded.expect("validated attribute shape")
+                        ))
+                    })?
             }
             Values::DimensionList(targets) => {
                 if !allow_dimension_list {
@@ -856,6 +877,7 @@ fn validate_owner_attrs(
                         a.name
                     )));
                 }
+                validate_reference_attr(owner, a, H5Type::RefVlen, targets.len())?;
                 for &target in targets {
                     if target >= n_datasets {
                         return Err(Error::new(format!(
@@ -889,12 +911,21 @@ fn validate_owner_attrs(
                 len
             }
             Values::ReferenceList(refs) => {
-                for &(ds, _) in refs {
-                    if ds >= n_datasets {
+                validate_reference_attr(owner, a, H5Type::RefList, refs.len())?;
+                for &(ds, dim) in refs {
+                    let Some(target) = datasets.get(ds) else {
                         return Err(Error::new(format!(
                             "{owner}@{}: reference-list target index {ds} is out of bounds for \
                              {n_datasets} datasets",
                             a.name
+                        )));
+                    };
+                    let rank = target.shape.as_deref().map_or(0, <[u64]>::len);
+                    if u64::from(dim) >= rank as u64 {
+                        return Err(Error::new(format!(
+                            "{owner}@{}: reference-list dimension {dim} is out of bounds for \
+                             dataset {} of rank {rank}",
+                            a.name, target.name
                         )));
                     }
                 }
@@ -954,7 +985,18 @@ fn validate_owner_attrs(
 /// shapes, reference targets, header bodies, cumulative offsets), so it can run on an image read
 /// without its payload; materialized payloads and copied chunks are validated when present.
 pub fn validate(f: &File) -> Result<()> {
-    use std::collections::HashMap;
+    let eof = validated_file_size(f)?;
+    if limits::allocatable_len(eof).is_none() {
+        return Err(Error::new(format!(
+            "file size of {eof} bytes exceeds allocatable byte vector capacity"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates the structure and returns the file size bound, including worst-case filter expansion.
+fn validated_file_size(f: &File) -> Result<u64> {
+    use std::collections::{HashMap, HashSet};
 
     let link = |path: &str| -> Result<()> {
         let name = split_path(path).1;
@@ -971,17 +1013,32 @@ pub fn validate(f: &File) -> Result<()> {
     for (path, _) in &f.group_attrs {
         link(path)?;
     }
-    for g in &groups {
-        link(g)?;
+    let mut group_links: HashMap<&str, HashSet<&str>> = HashMap::with_capacity(groups.len() + 1);
+    group_links.insert("", HashSet::new());
+    for group in &groups {
+        group_links.insert(group, HashSet::new());
     }
-    for d in &f.datasets {
-        link(&d.name)?;
+    for path in groups
+        .iter()
+        .map(String::as_str)
+        .chain(f.datasets.iter().map(|d| d.name.as_str()))
+        .chain(f.hard_links.iter().map(|(alias, _)| alias.as_str()))
+    {
+        link(path)?;
+        let (parent, name) = split_path(path);
+        let names = group_links.get_mut(parent).ok_or_else(|| {
+            Error::new(format!("{path}: parent group {parent} is not in the file"))
+        })?;
+        if !names.insert(name) {
+            return Err(Error::new(format!(
+                "{path}: duplicate link name {name:?} in group {parent:?}"
+            )));
+        }
     }
 
-    // Validate hard-link names, targets, and per-target reference counts.
+    // Validate hard-link targets and per-target reference counts.
     let mut ref_counts: HashMap<&str, usize> = HashMap::new();
     for (alias, target) in &f.hard_links {
-        link(alias)?;
         if !groups.contains(target) && !f.datasets.iter().any(|d| &d.name == target) {
             return Err(Error::new(format!(
                 "hard link {alias} points to {target}, which is not in the file"
@@ -1002,32 +1059,6 @@ pub fn validate(f: &File) -> Result<()> {
         }
     }
 
-    // Collect direct link name lengths per group owner (root "" and every subgroup).
-    let mut group_links: HashMap<&str, Vec<usize>> = HashMap::with_capacity(groups.len() + 1);
-    group_links.insert("", Vec::new());
-    for g in &groups {
-        group_links.insert(g.as_str(), Vec::new());
-    }
-    for g in &groups {
-        let (parent, name) = split_path(g);
-        if let Some(v) = group_links.get_mut(parent) {
-            v.push(name.len());
-        }
-    }
-    for d in &f.datasets {
-        let (parent, name) = split_path(&d.name);
-        if let Some(v) = group_links.get_mut(parent) {
-            v.push(name.len());
-        }
-    }
-    for (alias, _) in &f.hard_links {
-        let (parent, name) = split_path(alias);
-        if let Some(v) = group_links.get_mut(parent) {
-            v.push(name.len());
-        }
-    }
-
-    let n_datasets = f.datasets.len();
     let mut heap_objects = 0usize;
     let mut eof = SUPERBLOCK_LEN;
 
@@ -1035,14 +1066,18 @@ pub fn validate(f: &File) -> Result<()> {
     let root_base = group_non_attribute_body(
         "/",
         ref_counts.contains_key(""),
-        group_links.remove("").unwrap_or_default(),
+        group_links
+            .remove("")
+            .unwrap_or_default()
+            .into_iter()
+            .map(str::len),
     )?;
     let root_body = validate_owner_attrs(
         "/",
         &f.attrs,
         root_base,
         false,
-        n_datasets,
+        &f.datasets,
         &mut heap_objects,
     )?;
     let root_total = limits::header_total_len(root_body).expect("validated header body");
@@ -1060,14 +1095,18 @@ pub fn validate(f: &File) -> Result<()> {
         let base = group_non_attribute_body(
             g,
             ref_counts.contains_key(g.as_str()),
-            group_links.remove(g.as_str()).unwrap_or_default(),
+            group_links
+                .remove(g.as_str())
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::len),
         )?;
         let body = validate_owner_attrs(
             g,
             group_attrs_for(g),
             base,
             false,
-            n_datasets,
+            &f.datasets,
             &mut heap_objects,
         )?;
         let total = limits::header_total_len(body).expect("validated header body");
@@ -1083,7 +1122,7 @@ pub fn validate(f: &File) -> Result<()> {
             .iter()
             .position(|(p, _)| p.trim_matches('/') == trimmed);
         if trimmed.is_empty() || first != Some(idx) {
-            let _ = validate_owner_attrs(path, attrs, 0, false, n_datasets, &mut heap_objects)?;
+            let _ = validate_owner_attrs(path, attrs, 0, false, &f.datasets, &mut heap_objects)?;
         }
     }
 
@@ -1096,15 +1135,23 @@ pub fn validate(f: &File) -> Result<()> {
         {
             return Err(Error::new(format!("{}: dataset rank exceeds 255", d.name)));
         }
-        if let (Some(shape), Some(max_shape)) = (&d.shape, &d.max_shape)
-            && shape.len() != max_shape.len()
-        {
-            return Err(Error::new(format!(
-                "{}: max_shape rank ({}) does not match dataset rank ({})",
-                d.name,
-                max_shape.len(),
-                shape.len()
-            )));
+        if let (Some(shape), Some(max_shape)) = (&d.shape, &d.max_shape) {
+            if shape.len() != max_shape.len() {
+                return Err(Error::new(format!(
+                    "{}: max_shape rank ({}) does not match dataset rank ({})",
+                    d.name,
+                    max_shape.len(),
+                    shape.len()
+                )));
+            }
+            for (axis, (&extent, &max)) in shape.iter().zip(max_shape).enumerate() {
+                if extent > max {
+                    return Err(Error::new(format!(
+                        "{}: dataset extent {extent} on axis {axis} exceeds max_shape extent {max}",
+                        d.name
+                    )));
+                }
+            }
         }
         let datatype_len = d.dtype.encoded_len();
         // The encoder writes the fill bytes only for an explicit fill value (a file without
@@ -1207,6 +1254,12 @@ pub fn validate(f: &File) -> Result<()> {
             }
 
             if let Some(raw_chunks) = &d.raw_chunks {
+                if !d.data.is_empty() {
+                    return Err(Error::new(format!(
+                        "{}: chunked dataset provides both copied chunks and materialized data",
+                        d.name
+                    )));
+                }
                 if d.shape.as_deref().is_some_and(|s| s.contains(&0)) && !raw_chunks.is_empty() {
                     return Err(Error::new(format!(
                         "{}: zero-extent dataset cannot store copied chunks",
@@ -1222,10 +1275,19 @@ pub fn validate(f: &File) -> Result<()> {
                             chunks.len()
                         )));
                     }
-                    for (&o, &c) in offsets.iter().zip(chunks) {
+                    for (axis, ((&o, &c), &extent)) in
+                        offsets.iter().zip(chunks).zip(shape).enumerate()
+                    {
                         if o.checked_add(c).is_none() {
                             return Err(Error::new(format!(
                                 "{}: stored chunk offset {o} + chunk dimension {c} overflows u64",
+                                d.name
+                            )));
+                        }
+                        if !o.is_multiple_of(c) || o >= extent {
+                            return Err(Error::new(format!(
+                                "{}: stored chunk offset {o} on axis {axis} must be aligned to \
+                                 chunk dimension {c} and within dataset extent {extent}",
                                 d.name
                             )));
                         }
@@ -1287,6 +1349,19 @@ pub fn validate(f: &File) -> Result<()> {
                         d.name
                     )));
                 }
+                let payload_bytes = limits::materialized_chunk_payload_len(
+                    n_chunks,
+                    raw.expect("validated chunk byte size"),
+                    d.storage.deflate.is_some(),
+                )
+                .ok_or_else(|| {
+                    Error::new(format!(
+                        "{}: generated chunk payload size overflows 64 bits",
+                        d.name
+                    ))
+                })?;
+                eof = limits::file_offset_add(eof, payload_bytes)
+                    .ok_or_else(|| Error::new("file size overflows 64 bits"))?;
                 let btree_bytes =
                     limits::btree_total_bytes(n_chunks, chunks.len()).ok_or_else(|| {
                         Error::new(format!("{}: chunk B-tree size overflows 64 bits", d.name))
@@ -1338,7 +1413,7 @@ pub fn validate(f: &File) -> Result<()> {
             &d.attrs,
             ds_body,
             true,
-            n_datasets,
+            &f.datasets,
             &mut heap_objects,
         )?;
         let ds_total = limits::header_total_len(ds_body).expect("validated header body");
@@ -1351,12 +1426,7 @@ pub fn validate(f: &File) -> Result<()> {
         eof = limits::file_offset_add(eof, heap_bytes)
             .ok_or_else(|| Error::new("file size overflows 64 bits"))?;
     }
-    if limits::allocatable_len(eof).is_none() {
-        return Err(Error::new(format!(
-            "file size of {eof} bytes exceeds allocatable byte vector capacity"
-        )));
-    }
-    Ok(())
+    Ok(eof)
 }
 
 /// [`validate`] then [`encode_checked`]: the bytes of a file, or why it cannot be written
@@ -1804,6 +1874,220 @@ mod limit_tests {
         };
         validate(&f)
             .expect_err("a contiguous dataset whose byte size overflows u64 must be refused");
+    }
+
+    #[test]
+    fn preflight_counts_generated_chunk_bytes_with_edge_padding() {
+        let mut d = dataset("edge", U8, Some(vec![3, 3]), Some(vec![2, 2]));
+        d.data = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut f = File {
+            datasets: vec![d],
+            ..Default::default()
+        };
+        let eof = validated_file_size(&f).unwrap();
+        assert_eq!(eof, try_encode(&f).unwrap().len() as u64);
+        f.datasets[0].data.clear();
+        let empty_eof = validated_file_size(&f).unwrap();
+        assert_eq!(
+            eof - empty_eof,
+            4 * 4 + limits::btree_total_bytes(4, 2).unwrap()
+        );
+
+        f.datasets[0].data = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+        f.datasets[0].storage.deflate = Some(1);
+        assert!(validated_file_size(&f).unwrap() >= try_encode(&f).unwrap().len() as u64);
+    }
+
+    #[test]
+    fn copied_chunks_and_materialized_data_are_mutually_exclusive() {
+        let mut d = dataset("both", U8, Some(vec![2]), Some(vec![2]));
+        d.data = vec![1, 2];
+        d.raw_chunks = Some(Vec::new());
+        let f = File {
+            datasets: vec![d],
+            ..Default::default()
+        };
+        let err = try_encode(&f).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("both copied chunks and materialized data"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn copied_chunk_origins_must_be_aligned_and_inside_each_extent() {
+        let d = dataset("copied", U8, Some(vec![3, 5]), Some(vec![2, 2]));
+        let mut f = File {
+            datasets: vec![d],
+            ..Default::default()
+        };
+        for (offsets, axis) in [(vec![1, 2], 0), (vec![2, 6], 1)] {
+            f.datasets[0].raw_chunks = Some(vec![(offsets, vec![0; 4])]);
+            let err = try_encode(&f).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("on axis {axis} must be aligned")),
+                "{err}"
+            );
+        }
+        f.datasets[0].raw_chunks = Some(vec![(vec![2, 4], vec![0; 4])]);
+        assert!(try_encode(&f).is_ok());
+    }
+
+    #[test]
+    fn dataset_extents_must_fit_maximum_shape() {
+        let mut d = dataset("extent", U8, Some(vec![2, 4]), None);
+        d.max_shape = Some(vec![u64::MAX, 3]);
+        let mut f = File {
+            datasets: vec![d],
+            ..Default::default()
+        };
+        let err = try_encode(&f).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("extent 4 on axis 1 exceeds max_shape extent 3"),
+            "{err}"
+        );
+        f.datasets[0].max_shape = Some(vec![u64::MAX, 4]);
+        assert!(try_encode(&f).is_ok());
+    }
+
+    #[test]
+    fn link_basenames_are_unique_within_their_parent_group() {
+        let mut f = File {
+            datasets: vec![
+                dataset("a/item", U8, None, None),
+                dataset("b/item", U8, None, None),
+            ],
+            ..Default::default()
+        };
+        assert!(try_encode(&f).is_ok());
+
+        f.datasets.push(dataset("a/item", U8, None, None));
+        let err = try_encode(&f).unwrap_err();
+        assert!(
+            err.to_string().contains("a/item: duplicate link name"),
+            "{err}"
+        );
+        f.datasets.pop();
+
+        f.hard_links.push(("a/item".into(), "b/item".into()));
+        let err = try_encode(&f).unwrap_err();
+        assert!(
+            err.to_string().contains("a/item: duplicate link name"),
+            "{err}"
+        );
+        f.hard_links.clear();
+
+        f.hard_links.push(("a".into(), "b/item".into()));
+        let err = try_encode(&f).unwrap_err();
+        assert!(err.to_string().contains("a: duplicate link name"), "{err}");
+    }
+
+    #[test]
+    fn a_hard_link_alias_requires_an_existing_parent() {
+        let mut f = File {
+            datasets: vec![dataset("target", U8, None, None)],
+            hard_links: vec![("missing/alias".into(), "target".into())],
+            ..Default::default()
+        };
+        let err = try_encode(&f).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("parent group missing is not in the file"),
+            "{err}"
+        );
+        f.group_attrs.push(("missing".into(), Vec::new()));
+        assert!(try_encode(&f).is_ok());
+    }
+
+    #[test]
+    fn structured_reference_attributes_require_matching_types_and_element_counts() {
+        let mut f = File {
+            datasets: vec![dataset("d", U8, Some(vec![2]), None)],
+            ..Default::default()
+        };
+        for (dtype, values) in [
+            (H5Type::RefVlen, Values::DimensionList(vec![0])),
+            (H5Type::RefList, Values::ReferenceList(vec![(0, 0)])),
+        ] {
+            f.datasets[0].attrs = vec![Attr {
+                name: "refs".into(),
+                dtype: H5Type::Str { len: dtype.size() },
+                shape: Some(vec![1]),
+                values,
+            }];
+            let err = try_encode(&f).unwrap_err();
+            assert!(err.to_string().contains("require datatype"), "{err}");
+
+            f.datasets[0].attrs[0].dtype = H5Type::Encoded {
+                width: dtype.size(),
+                message: datatype(&dtype),
+            };
+            assert!(try_encode(&f).is_ok());
+
+            f.datasets[0].attrs[0].dtype = dtype;
+            f.datasets[0].attrs[0].shape = Some(vec![2]);
+            let err = try_encode(&f).unwrap_err();
+            assert!(
+                err.to_string().contains("do not match attribute shape"),
+                "{err}"
+            );
+
+            f.datasets[0].attrs[0].shape = Some(vec![1, 1]);
+            assert!(try_encode(&f).is_ok());
+        }
+    }
+
+    #[test]
+    fn reference_list_dimension_is_checked_against_the_referenced_dataset() {
+        let mut f = File {
+            datasets: vec![
+                dataset("scale", U8, Some(vec![2, 2]), None),
+                dataset("data", U8, Some(vec![2]), None),
+            ],
+            ..Default::default()
+        };
+        f.datasets[0].attrs.push(Attr {
+            name: "REFERENCE_LIST".into(),
+            dtype: H5Type::RefList,
+            shape: Some(vec![1]),
+            values: Values::ReferenceList(vec![(1, 1)]),
+        });
+        let err = try_encode(&f).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("dimension 1 is out of bounds for dataset data of rank 1"),
+            "{err}"
+        );
+        f.datasets[0].attrs[0].values = Values::ReferenceList(vec![(1, 0)]);
+        assert!(try_encode(&f).is_ok());
+        f.datasets[1].shape = None;
+        let err = try_encode(&f).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("dimension 0 is out of bounds for dataset data of rank 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn attribute_bytes_cannot_exceed_the_dataspace_size() {
+        let mut f = file_with_attr(Attr {
+            name: "bytes".into(),
+            dtype: U8,
+            shape: Some(vec![2]),
+            values: Values::Bytes(vec![1, 2, 3]),
+        });
+        let err = try_encode(&f).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("3 attribute value bytes exceed the dataspace size of 2 bytes"),
+            "{err}"
+        );
+        f.attrs[0].values = Values::Bytes(vec![1]);
+        assert!(try_encode(&f).is_ok());
     }
 
     /// R1-B1: A chunked fill-only dataset (valid non-empty shape, empty `data`, `raw_chunks: None`)
