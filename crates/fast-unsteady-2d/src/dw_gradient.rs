@@ -3,18 +3,38 @@
 use crate::mesh::Mesh;
 use crate::tuning::FloatingPointMode;
 
+/// Error-free product `a * b = p + err` via Dekker/Veltkamp splitting.
+///
+/// Uses only standard IEEE-754 `+`, `-`, `*` (zero hardware FMA instructions),
+/// keeping the release binary compliant with the zero-FMA portability check
+/// while delivering 106-bit intermediate product accuracy.
+#[inline]
+fn two_prod_no_fma(a: f64, b: f64) -> (f64, f64) {
+    const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+    let p = a * b;
+    let ca = SPLIT * a;
+    let ah = ca - (ca - a);
+    let al = a - ah;
+    let cb = SPLIT * b;
+    let bh = cb - (cb - b);
+    let bl = b - bh;
+    let err = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    (p, err)
+}
+
 /// 2x2 symmetric normal-equation determinant `xx * yy - xy * xy`.
 ///
-/// In [`FloatingPointMode::WellBalanced`], uses Kahan's 2-FMA algorithm
-/// (`xx.mul_add(yy, -w) + (-xy).mul_add(xy, w)` with `w = xy * xy`) so
-/// nearly collinear face normals do not suffer catastrophic cancellation.
+/// In [`FloatingPointMode::WellBalanced`], uses Dekker/Veltkamp error-free
+/// splitting (`two_prod_no_fma`) so nearly collinear face normals do not suffer
+/// catastrophic cancellation and no hardware FMA instructions are emitted.
 #[inline]
 pub(crate) fn determinant_2x2(xx: f64, xy: f64, yy: f64, mode: FloatingPointMode) -> f64 {
     match mode {
         FloatingPointMode::LegacyParity => xx * yy - xy * xy,
         FloatingPointMode::WellBalanced => {
-            let w = xy * xy;
-            xx.mul_add(yy, -w) + (-xy).mul_add(xy, w)
+            let (ab_hi, ab_lo) = two_prod_no_fma(xx, yy);
+            let (cd_hi, cd_lo) = two_prod_no_fma(xy, xy);
+            (ab_hi - cd_hi) + (ab_lo - cd_lo)
         }
     }
 }
