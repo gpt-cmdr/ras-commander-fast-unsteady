@@ -6,6 +6,7 @@
 //! single precision on the 1D finite-difference option) was observed in native runs; this
 //! backend exposes the knobs needed to
 //! reproduce it. Matrix replay qualifies it.
+//! Assumption: the call order (phase 13 then 23, analysis reused, release) is not yet checked against a HEC-RAS result.
 //!
 //! Without `mkl-link`, every call returns [`SolverError::Unavailable`], so the crate builds and
 //! tests on hosts without MKL.
@@ -60,6 +61,7 @@ pub mod iparm {
     /// iparm(35): 1 = zero-based indexing.
     pub const ZERO_BASED: usize = 34;
     /// iparm(34): conditional numerical reproducibility / thread control on the engine-direct path.
+    /// Assumption: this setting and the thread setting are not yet checked against a HEC-RAS result.
     pub const CNR: usize = 33;
 }
 

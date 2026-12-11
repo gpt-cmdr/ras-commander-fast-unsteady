@@ -50,6 +50,7 @@ impl PrescribedFace {
 
     fn set_normal_depth_discharge(&mut self, energy_slope: f64) {
         let section = self.section;
+        // Assumption: the 1e-10 slope guard is not yet checked against a HEC-RAS result.
         let discharge = if section.area > 0.0
             && section.manning_n > 0.0
             && self.radius > 0.0
