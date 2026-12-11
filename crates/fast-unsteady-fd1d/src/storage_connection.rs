@@ -469,8 +469,7 @@ fn read_prescribed_gate(b: &Bundle, index: usize) -> Result<PrescribedGate, Refu
     {
         return Err(invalid());
     }
-    let text = std::fs::read_to_string(&b.summary.boundary_sidecar.path)
-        .map_err(|error| Refusal::invalid(format!("boundary sidecar: {error}")))?;
+    let text = crate::initial::read_sidecar(&b.summary.boundary_sidecar.path)?;
     let schedule = crate::structure_gate::read_prescribed_group(&text, *node as usize, &name)?;
     Ok(PrescribedGate {
         name,

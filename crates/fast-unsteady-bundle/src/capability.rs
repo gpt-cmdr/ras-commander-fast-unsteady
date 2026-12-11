@@ -7,6 +7,7 @@
 
 use crate::Bundle;
 use crate::hdf::{H5, Result};
+use crate::sidecar::{ROUGHNESS_FACTORS_PHASE, ROUGHNESS_FLAGS_UNREADABLE_KEY, RoughnessFlags};
 use serde::Serialize;
 
 /// What the solver does with a detected feature.
@@ -142,6 +143,22 @@ fn calibration_region_refusal(regions: u64) -> Option<Feature> {
             "P4",
         )
     })
+}
+
+/// Refusals for the `Flow and Seasonal Roughness Flag (plan)` switches of the boundary sidecar.
+/// No solver multiplies Manning's n by a flow or seasonal factor, so an enabled switch is refused
+/// (`plan.flow_roughness_factors`, `plan.seasonal_roughness_factors`) and a missing, duplicated,
+/// or unreadable switch block is refused (`plan.roughness_flags_unreadable`) rather than taken as
+/// off. Nothing is reported when both are off (`F F`).
+fn roughness_flag_refusals(flags: std::result::Result<RoughnessFlags, String>) -> Vec<Feature> {
+    match flags {
+        Ok(flags) => flags
+            .active()
+            .into_iter()
+            .map(|(key, detail)| refuse(key, detail, ROUGHNESS_FACTORS_PHASE))
+            .collect(),
+        Err(detail) => vec![refuse(ROUGHNESS_FLAGS_UNREADABLE_KEY, detail, "unknown")],
+    }
 }
 
 /// Constant high-water marks are observations associated with the geometry for display.
@@ -490,6 +507,11 @@ pub fn assess(b: &Bundle) -> Result<CapabilityReport> {
         _ => {}
     }
 
+    // Flow and seasonal roughness factors (boundary sidecar switches).
+    f.extend(roughness_flag_refusals(
+        crate::sidecar::read_required_roughness_flags(&b.summary.boundary_sidecar.path),
+    ));
+
     // Event conditions.
     let (ev_groups, ev_sets) = h.members("Event Conditions")?;
     for g in ev_groups.iter().chain(&ev_sets) {
@@ -609,7 +631,101 @@ fn inline_and_river_crossings(h: &crate::hdf::H5, count: u64) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GEOMETRY_PLANNED, Support, calibration_region_refusal};
+    use super::{GEOMETRY_PLANNED, Support, calibration_region_refusal, roughness_flag_refusals};
+    use crate::sidecar::{
+        FLOW_ROUGHNESS_KEY, ROUGHNESS_FLAG_TITLE, ROUGHNESS_FLAGS_UNREADABLE_KEY,
+        SEASONAL_ROUGHNESS_KEY, require_roughness_flags, require_roughness_flags_from_bytes,
+    };
+
+    fn sidecar(switches: &str) -> String {
+        format!(
+            "HEC-RAS 7.0.2 October 2026\nInitial Conditions Flow Information\n 3\n{ROUGHNESS_FLAG_TITLE}\n{switches}\n       3       0  0.001\n"
+        )
+    }
+
+    fn refused_keys(switches: &str) -> Vec<String> {
+        refused_keys_for_text(&sidecar(switches))
+    }
+
+    fn refused_keys_for_text(text: &str) -> Vec<String> {
+        roughness_flag_refusals(require_roughness_flags(text))
+            .into_iter()
+            .map(|feature| {
+                assert!(
+                    matches!(feature.support, Support::Refused { .. }),
+                    "{} must be refused",
+                    feature.key
+                );
+                feature.key
+            })
+            .collect()
+    }
+
+    #[test]
+    fn roughness_flags_off_add_no_feature() {
+        // `F F` must not add even a supported feature: the 2D dispatcher refuses unqualified keys.
+        assert!(refused_keys("       F       F").is_empty());
+    }
+
+    #[test]
+    fn enabled_roughness_flags_are_refused() {
+        assert_eq!(refused_keys("       T       F"), [FLOW_ROUGHNESS_KEY]);
+        assert_eq!(refused_keys("       F       T"), [SEASONAL_ROUGHNESS_KEY]);
+        assert_eq!(
+            refused_keys("       T       T"),
+            [FLOW_ROUGHNESS_KEY, SEASONAL_ROUGHNESS_KEY]
+        );
+        for feature in
+            roughness_flag_refusals(require_roughness_flags(&sidecar("       T       T")))
+        {
+            assert_eq!(
+                feature.support,
+                Support::Refused {
+                    planned: "P3".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_duplicate_and_absent_roughness_flags_are_refused() {
+        assert_eq!(
+            refused_keys("       T       ?"),
+            [ROUGHNESS_FLAGS_UNREADABLE_KEY]
+        );
+        let duplicate = format!(
+            "{}{ROUGHNESS_FLAG_TITLE}\n       T       T\n",
+            sidecar("       F       F")
+        );
+        assert_eq!(
+            refused_keys_for_text(&duplicate),
+            [ROUGHNESS_FLAGS_UNREADABLE_KEY]
+        );
+        assert_eq!(
+            refused_keys_for_text(
+                "HEC-RAS 7.0.2 October 2026\nInitial Conditions Flow Information\n 3\n"
+            ),
+            [ROUGHNESS_FLAGS_UNREADABLE_KEY]
+        );
+    }
+
+    #[test]
+    fn non_utf8_outside_roughness_block_is_tolerated_but_inside_is_refused() {
+        let mut ok_bytes = b"HEC-RAS 7.0.2 October 2026\nProject \xff Title\n".to_vec();
+        ok_bytes
+            .extend_from_slice(format!("{ROUGHNESS_FLAG_TITLE}\n       F       F\n").as_bytes());
+        assert!(roughness_flag_refusals(require_roughness_flags_from_bytes(&ok_bytes)).is_empty());
+
+        let mut bad_bytes = b"HEC-RAS 7.0.2 October 2026\n".to_vec();
+        bad_bytes.extend_from_slice(format!("{ROUGHNESS_FLAG_TITLE}\n       F       ").as_bytes());
+        bad_bytes.push(0xff);
+        bad_bytes.push(b'\n');
+        let keys: Vec<_> = roughness_flag_refusals(require_roughness_flags_from_bytes(&bad_bytes))
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(keys, [ROUGHNESS_FLAGS_UNREADABLE_KEY]);
+    }
 
     #[test]
     fn calibration_regions_are_refused_until_their_output_is_written() {

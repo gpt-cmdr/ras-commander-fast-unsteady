@@ -341,7 +341,23 @@ impl LateralCoupledModel {
         let blocks = ["Base Output", "DSS Hydrograph Output", "DSS Profile Output"]
             .map(|block| format!("{UNSTEADY}/Output/Output Blocks/{block}/Unsteady Time Series"));
         debug_assert_eq!(blocks[0], BASE_TS);
-        super::calibration::write_dry_regions(self, bundle, output, &blocks[..2], &mut tree)?;
+        let hydrograph_stride = (self.hydrograph_seconds / self.mesh.base_step_seconds) as usize;
+        super::calibration::write_dry_regions(
+            &bundle.h5,
+            &bundle.summary.boundary_sidecar.path,
+            &self.mesh.geometry.areas[0],
+            mesh_volume,
+            [
+                output.mesh.times.len(),
+                output
+                    .mesh
+                    .computation_times
+                    .len()
+                    .div_ceil(hydrograph_stride),
+            ],
+            &blocks[..2],
+            &mut tree,
+        )?;
         for ((weir, map), series) in self
             .river
             .mesh_laterals

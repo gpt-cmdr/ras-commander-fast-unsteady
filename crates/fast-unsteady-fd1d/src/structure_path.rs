@@ -185,8 +185,7 @@ impl InlineOverflow {
         if !weir_coefficient.is_finite() || weir_coefficient <= 0.0 {
             return Err(Refusal::invalid("invalid embankment weir coefficient"));
         }
-        let t = std::fs::read_to_string(&bundle.summary.boundary_sidecar.path)
-            .map_err(|err| Refusal::invalid(format!("boundary sidecar: {err}")))?;
+        let t = crate::initial::read_sidecar(&bundle.summary.boundary_sidecar.path)?;
         let observed = ObservedInline::read(&t, node)?;
         let mut navigation = Navigation::read(&t, node, sections)?;
         let controls = read_elevation_controls(&t, node)?;

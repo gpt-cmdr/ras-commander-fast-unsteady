@@ -169,9 +169,7 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
     {
         return Ok(None);
     }
-    let path = &s.boundary_sidecar.path;
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Refusal::invalid(format!("{}: {e}", path.display())))?;
+    let text = crate::initial::read_sidecar(&s.boundary_sidecar.path)?;
     if crate::lpi::Lpi::from_text(&text)?.is_some() {
         return Ok(None);
     }

@@ -62,9 +62,10 @@ fn sidecar_flows_indexed(
     flows_from_text(&text, reaches, nodes, sections)
 }
 
-fn read_sidecar(b_path: &Path) -> Result<String, Refusal> {
-    std::fs::read_to_string(b_path)
-        .map_err(|e| Refusal::invalid(format!("{}: {e}", b_path.display())))
+pub(crate) fn read_sidecar(b_path: &Path) -> Result<String, Refusal> {
+    let bytes = std::fs::read(b_path)
+        .map_err(|e| Refusal::invalid(format!("{}: {e}", b_path.display())))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn flows_from_text(
@@ -169,6 +170,7 @@ impl InitialState {
         nodes: usize,
         use_oracle_flow: bool,
     ) -> Result<Self, Refusal> {
+        crate::steady::ic::refuse_roughness_factors_from_path(&b.summary.boundary_sidecar.path)?;
         startup_computed(b)?;
         let q_side = sidecar_flows_indexed(
             &b.summary.boundary_sidecar.path,
@@ -591,4 +593,26 @@ fn compute_lateral_profile(
         "active lateral weir exceeds the qualified steady startup range",
         "P2",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sidecar_flows;
+    use fast_unsteady_bundle::sidecar::ROUGHNESS_FLAG_TITLE;
+
+    #[test]
+    fn initial_flows_accept_non_utf8_in_the_project_title() {
+        let path = std::env::temp_dir().join(format!("fu-fd1d-initial-{}.b01", std::process::id()));
+        let mut bytes = b"HEC-RAS 7.0.2 October 2026\r\nProject Title, Plan Title and Plan ShortID\r\nProject \xff\r\nPlan\r\nSHORT\r\n".to_vec();
+        bytes.extend_from_slice(
+            format!("{ROUGHNESS_FLAG_TITLE}\r\n       F       F\r\nInitial Conditions Flow Information\r\n1\r\n25 1\r\n").as_bytes(),
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let switches = crate::steady::ic::refuse_roughness_factors_from_path(&path);
+        let flows = sidecar_flows(&path, &[(0, 1)], 2);
+        std::fs::remove_file(&path).unwrap();
+
+        switches.unwrap();
+        assert_eq!(flows.unwrap(), vec![25.0, 25.0]);
+    }
 }
