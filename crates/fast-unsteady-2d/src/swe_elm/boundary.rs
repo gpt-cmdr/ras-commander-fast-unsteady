@@ -2,9 +2,12 @@
 
 use super::FaceContinuityFlux;
 use crate::boundary::{BoundaryKind, BoundaryLine};
-use crate::forcing::{distribute_flow, sampled_flow, sampled_stage, table_section};
+use crate::forcing::{
+    distribute_flow_with_mode, sampled_flow, sampled_stage, table_section_with_mode,
+};
 use crate::geometry::FlowArea;
 use crate::htab::FaceHydraulics;
+use crate::tuning::FloatingPointMode;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -31,15 +34,17 @@ pub struct PrescribedFace {
 }
 
 impl PrescribedFace {
-    pub(super) fn update_normal_depth(
+    pub(super) fn update_normal_depth_with_mode(
         &mut self,
         area: &FlowArea,
         elevation: f64,
         energy_slope: f64,
+        mode: FloatingPointMode,
     ) {
         self.output_elevation = elevation as f32;
         self.elevation = elevation.max(f64::from(area.mesh.faces[self.index].minimum_elevation));
-        (self.section, self.radius) = table_section(area, self.index, self.elevation);
+        (self.section, self.radius) =
+            table_section_with_mode(area, self.index, self.elevation, mode);
         self.set_normal_depth_discharge(energy_slope);
     }
 
@@ -63,14 +68,28 @@ impl PrescribedFace {
     /// For a stage face, apply the known outward transport before adding
     /// pressure weight times the supplied ghost stage.
     pub fn add_to_target(self, target: f64, seconds: f64, pressure: FaceContinuityFlux) -> f64 {
+        self.add_to_target_with_mode(target, seconds, pressure, FloatingPointMode::LegacyParity)
+    }
+
+    pub(super) fn add_to_target_with_mode(
+        self,
+        target: f64,
+        seconds: f64,
+        pressure: FaceContinuityFlux,
+        mode: FloatingPointMode,
+    ) -> f64 {
         let sign = f64::from(self.outward_sign);
         match self.prescription {
             Prescription::Flow(discharge)
             | Prescription::NormalDepth(discharge)
             | Prescription::Connection(discharge) => target - (sign * discharge) * seconds,
-            Prescription::Stage => {
-                (target - sign * pressure.known_volume) + pressure.pressure_weight * self.elevation
-            }
+            Prescription::Stage => match mode {
+                FloatingPointMode::LegacyParity => {
+                    (target - sign * pressure.known_volume)
+                        + pressure.pressure_weight * self.elevation
+                }
+                FloatingPointMode::WellBalanced => target - sign * pressure.known_volume,
+            },
         }
     }
 }
@@ -84,6 +103,7 @@ pub struct PrescribedBoundaries<'a> {
     flow_stage: Vec<Option<f32>>,
     flow_face_stages: Vec<f32>,
     faces: Vec<PrescribedFace>,
+    fp_mode: FloatingPointMode,
 }
 
 impl<'a> PrescribedBoundaries<'a> {
@@ -117,6 +137,15 @@ impl<'a> PrescribedBoundaries<'a> {
         lines: &'a [BoundaryLine],
         stage: &[f64],
     ) -> Result<Self, String> {
+        Self::new_with_state_and_mode(area, lines, stage, FloatingPointMode::from_env())
+    }
+
+    pub(super) fn new_with_state_and_mode(
+        area: &'a FlowArea,
+        lines: &'a [BoundaryLine],
+        stage: &[f64],
+        fp_mode: FloatingPointMode,
+    ) -> Result<Self, String> {
         let mut state = Self {
             area,
             lines,
@@ -129,10 +158,15 @@ impl<'a> PrescribedBoundaries<'a> {
                 .map(|f| f.minimum_elevation)
                 .collect(),
             faces: Vec::with_capacity(lines.iter().map(|line| line.faces.len()).sum()),
+            fp_mode,
         };
         state.update_with_state(0.0, None, stage, &[])?;
         state.initial_flow_stage.copy_from_slice(&state.flow_stage);
         Ok(state)
+    }
+
+    pub(super) fn set_fp_mode(&mut self, fp_mode: FloatingPointMode) {
+        self.fp_mode = fp_mode;
     }
 
     /// Sample the event hydrographs. During warmup use the simulation-start
@@ -164,6 +198,7 @@ impl<'a> PrescribedBoundaries<'a> {
         let mesh = &area.mesh;
         self.faces.clear();
         let flow_face_stages = &mut self.flow_face_stages;
+        let fp_mode = self.fp_mode;
         let mut push = |index, elevation: f64, prescription, normal_depth_slope| {
             let (cell, outward_sign) = mesh.boundary_cell(index).unwrap();
             let output_elevation = match prescription {
@@ -178,7 +213,7 @@ impl<'a> PrescribedBoundaries<'a> {
                 | Prescription::Connection(_) => elevation as f32,
             };
             let elevation = elevation.max(f64::from(mesh.faces[index].minimum_elevation));
-            let (section, radius) = table_section(area, index, elevation);
+            let (section, radius) = table_section_with_mode(area, index, elevation, fp_mode);
             let mut face = PrescribedFace {
                 index,
                 cell,
@@ -202,12 +237,13 @@ impl<'a> PrescribedBoundaries<'a> {
                     energy_slope,
                 } => {
                     let flow = sampled_flow(series, seconds, 1.0, warmup_ramp);
-                    self.flow_stage[i] = distribute_flow(
+                    self.flow_stage[i] = distribute_flow_with_mode(
                         area,
                         line,
                         flow,
                         *energy_slope,
                         self.flow_stage[i],
+                        fp_mode,
                         |face, discharge, _, mut elevation| {
                             if discharge == 0.0
                                 && warmup_ramp.is_some()

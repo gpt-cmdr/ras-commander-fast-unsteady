@@ -6,18 +6,20 @@ use super::boundary::{PrescribedBoundaries, PrescribedFace, Prescription};
 use super::partial::PartialGrid;
 use super::pressure::{
     ActivePressure, FixedContinuityRow, FrozenFaceMomentum, PartialTransport, apply_correction,
-    interior_continuity_target, interior_face_hydraulics, interior_face_hydraulics_r43,
-    manning_gamma, projected_inverse_distances,
+    interior_continuity_target, interior_face_hydraulics_r43_with_mode,
+    interior_face_hydraulics_with_mode, manning_gamma, projected_inverse_distances,
+    radius_four_thirds,
 };
 use super::terminal::{ActiveTerminalStencils, TerminalVelocities, TerminalVelocityFit};
 use super::velocity::NodeVelocityFit;
 use crate::boundary::{BoundaryLine, initial_stage};
 use crate::coupling::ConnectionStep;
 use crate::dw::{iteration_record, update_maximum};
-use crate::forcing::{table_section, table_section_r43};
+use crate::forcing::{table_section_r43_with_mode, table_section_with_mode};
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage_hinted;
 use crate::native_pow::pow32;
+use crate::tuning::FloatingPointMode;
 use fast_unsteady_bundle::hdf::{H5, Value};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::twod::AreaIteration;
@@ -72,6 +74,7 @@ struct SweWorkspace {
     known: Vec<f64>,
     weights: Vec<f64>,
     stage_faces: Vec<usize>,
+    stage_face_elevations: Vec<(usize, f64)>,
     all_faces: Vec<usize>,
     pressure_faces: Vec<SweepFace>,
     structure_face: Vec<bool>,
@@ -101,6 +104,7 @@ impl SweWorkspace {
             known: vec![0.0; faces],
             weights: vec![0.0; faces],
             stage_faces: Vec::new(),
+            stage_face_elevations: Vec::new(),
             all_faces: (0..faces).collect(),
             pressure_faces: Vec::with_capacity(faces),
             structure_face: vec![false; faces],
@@ -129,6 +133,7 @@ pub struct SweElm<'a> {
     full_pressure: ActivePressure,
     full_solver: Box<dyn LinearSolver>,
     partial_solver: Box<dyn LinearSolver>,
+    fp_mode: FloatingPointMode,
     workers: Option<Arc<ThreadPool>>,
     /// Exact per-cell memo of `storage`: the last stage bits, result, and `u8` HTAB segment hint.
     prior_storage_memo: Vec<StorageMemo>,
@@ -171,9 +176,12 @@ impl<'a> SweElm<'a> {
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value > 0.0)
             .ok_or("SWE-ELM requires positive plan gravity")?;
+        let fp_mode = FloatingPointMode::from_env();
         let mesh = &area.mesh;
         let full_rows: Vec<_> = (0..mesh.physical_cell_count).collect();
-        let full_pressure = ActivePressure::new(mesh, &full_rows).map_err(|e| e.to_string())?;
+        let full_pressure = ActivePressure::new(mesh, &full_rows)
+            .map_err(|e| e.to_string())?
+            .with_fp_mode(fp_mode);
         full_solver
             .analyze(full_pressure.pattern())
             .map_err(|e| e.to_string())?;
@@ -181,7 +189,8 @@ impl<'a> SweElm<'a> {
         let terminal_fit = TerminalVelocityFit::read(h5, area)?;
         let mut stage = initial_stage(mesh, lines);
         stage.resize(mesh.cells.len(), 0.0);
-        let mut boundaries = PrescribedBoundaries::new_with_state(area, lines, &stage)?;
+        let mut boundaries =
+            PrescribedBoundaries::new_with_state_and_mode(area, lines, &stage, fp_mode)?;
         let initial = boundaries.update_with_state(0.0, None, &stage, &[])?;
         set_ghost_stages(area, &mut stage, initial, true);
         let state = State {
@@ -212,11 +221,30 @@ impl<'a> SweElm<'a> {
             full_pressure,
             full_solver,
             partial_solver,
+            fp_mode,
             workers: None,
             prior_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
             iterate_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
             work,
         })
+    }
+
+    /// Override the floating-point evaluation mode for this SWE-ELM engine.
+    pub fn with_fp_mode(mut self, mode: FloatingPointMode) -> Self {
+        self.set_fp_mode(mode);
+        self
+    }
+
+    /// Update the floating-point evaluation mode for subsequent steps.
+    pub fn set_fp_mode(&mut self, mode: FloatingPointMode) {
+        self.fp_mode = mode;
+        self.full_pressure.set_fp_mode(mode);
+        self.boundaries.set_fp_mode(mode);
+    }
+
+    /// Active floating-point evaluation mode.
+    pub fn fp_mode(&self) -> FloatingPointMode {
+        self.fp_mode
     }
 
     /// Worker pool for the face, node and cell loops. Results do not depend on it.
@@ -346,11 +374,13 @@ impl<'a> SweElm<'a> {
             full_pressure,
             full_solver,
             partial_solver,
+            fp_mode,
             workers,
             prior_storage_memo,
             iterate_storage_memo,
             work,
         } = self;
+        let fp_mode = *fp_mode;
         let mesh = &flow_area.mesh;
         let pool = workers.clone();
         let workers = pool.as_deref();
@@ -387,7 +417,7 @@ impl<'a> SweElm<'a> {
         }
         let mut partial_pressure = grid
             .as_ref()
-            .map(|grid| ActivePressure::new(mesh, &grid.cells))
+            .map(|grid| ActivePressure::new(mesh, &grid.cells).map(|p| p.with_fp_mode(fp_mode)))
             .transpose()
             .map_err(|e| e.to_string())?;
         if let Some(pressure) = &partial_pressure {
@@ -433,7 +463,7 @@ impl<'a> SweElm<'a> {
                     } else {
                         0.5 * old_ghost + 0.5 * work.iterate.stage[face.cell]
                     };
-                    face.update_normal_depth(flow_area, stage, slope);
+                    face.update_normal_depth_with_mode(flow_area, stage, slope, fp_mode);
                     work.prescribed[face.index] = Some(*face);
                 }
             }
@@ -463,17 +493,17 @@ impl<'a> SweElm<'a> {
                     let [left, right] = geom
                         .cells
                         .map(|cell| 0.5 * previous.stage[cell] + 0.5 * iterate_ref.stage[cell]);
-                    table_section(flow_area, face, left.max(right))
+                    table_section_with_mode(flow_area, face, left.max(right), fp_mode)
                 } else if let Some(face) = prescribed[face] {
                     (face.section, face.radius)
                 } else if let Some((cell, _)) = mesh.boundary_cell(face) {
                     let stage = 0.5 * previous.stage[cell] + 0.5 * iterate_ref.stage[cell];
-                    table_section(flow_area, face, stage)
+                    table_section_with_mode(flow_area, face, stage, fp_mode)
                 } else {
                     let old = geom.cells.map(|c| previous.stage[c]);
                     let new = geom.cells.map(|c| iterate_ref.stage[c]);
                     let (_, section, radius) =
-                        interior_face_hydraulics(flow_area, face, old, new, 0.5);
+                        interior_face_hydraulics_with_mode(flow_area, face, old, new, 0.5, fp_mode);
                     (section, radius)
                 }
             };
@@ -486,19 +516,22 @@ impl<'a> SweElm<'a> {
                     let [left, right] = geom
                         .cells
                         .map(|cell| 0.5 * previous.stage[cell] + 0.5 * iterate_ref.stage[cell]);
-                    let (sec, rad, r43) = table_section_r43(flow_area, face, left.max(right));
+                    let (sec, rad, r43) =
+                        table_section_r43_with_mode(flow_area, face, left.max(right), fp_mode);
                     (sec, rad, Some(r43))
                 } else if let Some(face) = prescribed[face] {
                     (face.section, face.radius, None)
                 } else if let Some((cell, _)) = mesh.boundary_cell(face) {
                     let stage = 0.5 * previous.stage[cell] + 0.5 * iterate_ref.stage[cell];
-                    let (sec, rad, r43) = table_section_r43(flow_area, face, stage);
+                    let (sec, rad, r43) =
+                        table_section_r43_with_mode(flow_area, face, stage, fp_mode);
                     (sec, rad, Some(r43))
                 } else {
                     let old = geom.cells.map(|c| previous.stage[c]);
                     let new = geom.cells.map(|c| iterate_ref.stage[c]);
-                    let (_, sec, rad, r43) =
-                        interior_face_hydraulics_r43(flow_area, face, old, new, 0.5);
+                    let (_, sec, rad, r43) = interior_face_hydraulics_r43_with_mode(
+                        flow_area, face, old, new, 0.5, fp_mode,
+                    );
                     (sec, rad, Some(r43))
                 }
             };
@@ -555,8 +588,7 @@ impl<'a> SweElm<'a> {
                         })
                 };
                 let gamma = if !no_advection && radius > MINIMUM_RADIUS {
-                    let power =
-                        cached_r43.unwrap_or_else(|| crate::native_pow::pow(radius, 4.0 / 3.0));
+                    let power = cached_r43.unwrap_or_else(|| radius_four_thirds(radius, fp_mode));
                     let speed = if sweep == 1 {
                         previous.terminal.initial_friction_speed(face)
                     } else {
@@ -608,6 +640,7 @@ impl<'a> SweElm<'a> {
                 interior_continuity_target(mesh, cell, prior, &work.known, partial)
             }));
             work.stage_faces.clear();
+            work.stage_face_elevations.clear();
             for &face in boundary.iter() {
                 if requested.is_some_and(|grid| !grid.face_mask[face.index]) {
                     continue;
@@ -617,12 +650,15 @@ impl<'a> SweElm<'a> {
                     .map_err(|_| "SWE boundary has no active row")?;
                 if matches!(face.prescription, Prescription::Stage) {
                     work.stage_faces.push(face.index);
+                    work.stage_face_elevations
+                        .push((face.index, face.elevation));
                 }
                 let pressure = FaceContinuityFlux {
                     known_volume: work.known[face.index],
                     pressure_weight: work.weights[face.index],
                 };
-                work.targets[row] = face.add_to_target(work.targets[row], seconds, pressure);
+                work.targets[row] =
+                    face.add_to_target_with_mode(work.targets[row], seconds, pressure, fp_mode);
             }
             work.rows.clear();
             work.rows
@@ -650,14 +686,25 @@ impl<'a> SweElm<'a> {
             } else {
                 (&mut *full_pressure, &mut *full_solver)
             };
-            pressure
-                .prepare_native(
-                    mesh,
-                    &work.weights,
-                    &work.stage_faces,
-                    requested.map(|grid| grid.face_mask.as_slice()),
-                )
-                .map_err(|e| e.to_string())?;
+            match fp_mode {
+                FloatingPointMode::LegacyParity => pressure
+                    .prepare_native(
+                        mesh,
+                        &work.weights,
+                        &work.stage_faces,
+                        requested.map(|grid| grid.face_mask.as_slice()),
+                    )
+                    .map_err(|e| e.to_string())?,
+                FloatingPointMode::WellBalanced => pressure
+                    .prepare_native_with_stage_elevations(
+                        mesh,
+                        &work.weights,
+                        &work.stage_faces,
+                        &work.stage_face_elevations,
+                        requested.map(|grid| grid.face_mask.as_slice()),
+                    )
+                    .map_err(|e| e.to_string())?,
+            }
 
             drop(p_prepare);
             work.before.copy_from_slice(&work.iterate.stage);
@@ -851,8 +898,9 @@ impl<'a> SweElm<'a> {
                             term.momentum.discharge(stage, gravity_step, term.area);
                     }
                 }
-                let pressure =
-                    ActivePressure::new(mesh, &subset.cells).map_err(|e| e.to_string())?;
+                let pressure = ActivePressure::new(mesh, &subset.cells)
+                    .map_err(|e| e.to_string())?
+                    .with_fp_mode(fp_mode);
                 partial_solver
                     .analyze(pressure.pattern())
                     .map_err(|e| e.to_string())?;

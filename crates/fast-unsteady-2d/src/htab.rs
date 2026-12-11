@@ -347,12 +347,47 @@ pub fn face_hydraulics(curve: &[[f32; 4]], length: f64, elevation: f64) -> FaceH
     face_section(curve, length, elevation, 1.0).0
 }
 
+/// Evaluate the tabulated face section using the specified [`crate::FloatingPointMode`].
+///
+/// In [`crate::FloatingPointMode::WellBalanced`], uses forward relative-depth interpolation
+/// `t = (elevation - low[0]) / (high[0] - low[0])` to eliminate cancellation near the bed
+/// invert on non-dyadic knot spacing.
+pub fn face_hydraulics_with_mode(
+    curve: &[[f32; 4]],
+    length: f64,
+    elevation: f64,
+    mode: crate::FloatingPointMode,
+) -> FaceHydraulics {
+    face_section_with_mode(curve, length, elevation, 1.0, mode).0
+}
+
 /// The solver interpolates hydraulic radius independently of area and wetted perimeter.
 pub(crate) fn face_section(
     curve: &[[f32; 4]],
     length: f64,
     elevation: f64,
     manning_scale: f64,
+) -> (FaceHydraulics, f64) {
+    face_section_with_mode(
+        curve,
+        length,
+        elevation,
+        manning_scale,
+        crate::FloatingPointMode::LegacyParity,
+    )
+}
+
+/// Mode-aware face section interpolation.
+///
+/// In [`crate::FloatingPointMode::LegacyParity`], reproduces the exact legacy upper-knot
+/// backward interpolation order. In [`crate::FloatingPointMode::WellBalanced`], uses
+/// forward relative-depth interpolation matching [`cell_storage`].
+pub(crate) fn face_section_with_mode(
+    curve: &[[f32; 4]],
+    length: f64,
+    elevation: f64,
+    manning_scale: f64,
+    mode: crate::FloatingPointMode,
 ) -> (FaceHydraulics, f64) {
     crate::prof::memo_probe("face_section", curve.as_ptr() as usize, elevation.to_bits());
     let Some(first) = curve.first() else {
@@ -377,16 +412,29 @@ pub(crate) fn face_section(
     let low_radius = hydraulic_radius(low_knot);
     if let Some(&high_knot) = curve.get(upper) {
         let high = high_knot.map(f64::from);
-        let fraction = (high[0] - elevation) / (low[0] - high[0]);
         let high_radius = hydraulic_radius(high_knot);
         let lower_n = roughness(low[3]);
         let upper_n = roughness(high[3]);
-        let section = FaceHydraulics {
-            area: high[1] + (high[1] - low[1]) * fraction,
-            perimeter: high[2] + (high[2] - low[2]) * fraction,
-            manning_n: upper_n + (upper_n - lower_n) * fraction,
+        return match mode {
+            crate::FloatingPointMode::LegacyParity => {
+                let fraction = (high[0] - elevation) / (low[0] - high[0]);
+                let section = FaceHydraulics {
+                    area: high[1] + (high[1] - low[1]) * fraction,
+                    perimeter: high[2] + (high[2] - low[2]) * fraction,
+                    manning_n: upper_n + (upper_n - lower_n) * fraction,
+                };
+                (section, high_radius + (high_radius - low_radius) * fraction)
+            }
+            crate::FloatingPointMode::WellBalanced => {
+                let t = (elevation - low[0]) / (high[0] - low[0]);
+                let section = FaceHydraulics {
+                    area: low[1] + (high[1] - low[1]) * t,
+                    perimeter: low[2] + (high[2] - low[2]) * t,
+                    manning_n: lower_n + (upper_n - lower_n) * t,
+                };
+                (section, low_radius + (high_radius - low_radius) * t)
+            }
         };
-        return (section, high_radius + (high_radius - low_radius) * fraction);
     }
     let depth_above_table = elevation - low[0];
     let area = low[1] + depth_above_table * length;

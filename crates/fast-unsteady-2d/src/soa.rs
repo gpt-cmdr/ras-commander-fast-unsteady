@@ -352,13 +352,32 @@ impl HtabSoa {
         elevation: f64,
         manning_scale: f64,
     ) -> (FaceHydraulics, f64) {
+        self.face_section_with_mode(
+            face,
+            length,
+            elevation,
+            manning_scale,
+            crate::FloatingPointMode::LegacyParity,
+        )
+    }
+
+    /// Mode-aware face section evaluation (bitwise identical to [`crate::htab::face_section_with_mode`]).
+    #[inline]
+    pub fn face_section_with_mode(
+        &self,
+        face: usize,
+        length: f64,
+        elevation: f64,
+        manning_scale: f64,
+        mode: crate::FloatingPointMode,
+    ) -> (FaceHydraulics, f64) {
         let range = self.face_range(face);
         let elevs = &self.face_elev[range.clone()];
         if elevs.is_empty() || elevation.is_nan() {
             return (FaceHydraulics::default(), 0.0);
         }
         let upper = elevs.partition_point(|&z| f64::from(z) < elevation);
-        self.eval_face_section(range, length, elevation, manning_scale, upper)
+        self.eval_face_section(range, length, elevation, manning_scale, upper, mode)
     }
 
     /// Hint-accelerated face section lookup (bitwise identical to [`crate::htab::face_section`]).
@@ -370,13 +389,32 @@ impl HtabSoa {
         elevation: f64,
         manning_scale: f64,
     ) -> (FaceHydraulics, f64) {
+        self.face_section_hinted_with_mode(
+            face,
+            length,
+            elevation,
+            manning_scale,
+            crate::FloatingPointMode::LegacyParity,
+        )
+    }
+
+    /// Mode-aware hint-accelerated face section lookup.
+    #[inline]
+    pub fn face_section_hinted_with_mode(
+        &mut self,
+        face: usize,
+        length: f64,
+        elevation: f64,
+        manning_scale: f64,
+        mode: crate::FloatingPointMode,
+    ) -> (FaceHydraulics, f64) {
         let range = self.face_range(face);
         let elevs = &self.face_elev[range.clone()];
         if elevs.is_empty() || elevation.is_nan() {
             return (FaceHydraulics::default(), 0.0);
         }
         let upper = elev_lookup_hinted(elevs, elevation, &mut self.face_seg_hints[face]);
-        self.eval_face_section(range, length, elevation, manning_scale, upper)
+        self.eval_face_section(range, length, elevation, manning_scale, upper, mode)
     }
 
     #[inline]
@@ -387,6 +425,7 @@ impl HtabSoa {
         elevation: f64,
         manning_scale: f64,
         upper: usize,
+        mode: crate::FloatingPointMode,
     ) -> (FaceHydraulics, f64) {
         let elevs = &self.face_elev[range.clone()];
         let areas = &self.face_area[range.clone()];
@@ -411,16 +450,29 @@ impl HtabSoa {
         if upper < elevs.len() {
             let high_knot = knot(upper);
             let high = high_knot.map(f64::from);
-            let fraction = (high[0] - elevation) / (low[0] - high[0]);
             let high_radius = hydraulic_radius(high_knot);
             let lower_n = roughness(low[3]);
             let upper_n = roughness(high[3]);
-            let section = FaceHydraulics {
-                area: high[1] + (high[1] - low[1]) * fraction,
-                perimeter: high[2] + (high[2] - low[2]) * fraction,
-                manning_n: upper_n + (upper_n - lower_n) * fraction,
+            return match mode {
+                crate::FloatingPointMode::LegacyParity => {
+                    let fraction = (high[0] - elevation) / (low[0] - high[0]);
+                    let section = FaceHydraulics {
+                        area: high[1] + (high[1] - low[1]) * fraction,
+                        perimeter: high[2] + (high[2] - low[2]) * fraction,
+                        manning_n: upper_n + (upper_n - lower_n) * fraction,
+                    };
+                    (section, high_radius + (high_radius - low_radius) * fraction)
+                }
+                crate::FloatingPointMode::WellBalanced => {
+                    let t = (elevation - low[0]) / (high[0] - low[0]);
+                    let section = FaceHydraulics {
+                        area: low[1] + (high[1] - low[1]) * t,
+                        perimeter: low[2] + (high[2] - low[2]) * t,
+                        manning_n: lower_n + (upper_n - lower_n) * t,
+                    };
+                    (section, low_radius + (high_radius - low_radius) * t)
+                }
             };
-            return (section, high_radius + (high_radius - low_radius) * fraction);
         }
         let depth_above_table = elevation - low[0];
         let area = low[1] + depth_above_table * length;

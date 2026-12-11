@@ -7,6 +7,7 @@ use crate::dw_active::{ActiveCache, ActiveDomain};
 use crate::dw_partial::{CurrentGrid, PartialGrid, PartialStep};
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage_hinted;
+use crate::tuning::{FloatingPointMode, neumaier_add};
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use fast_unsteady_results::twod::AreaIteration;
 
@@ -34,6 +35,20 @@ pub(crate) struct FacePressure {
 impl FacePressure {
     pub(crate) fn cut_discharge(self, stage_a: f64, stage_b: f64) -> f64 {
         self.factor * (stage_a * self.inverse_distance - stage_b * self.inverse_distance)
+    }
+
+    pub(crate) fn cut_discharge_with_mode(
+        self,
+        stage_a: f64,
+        stage_b: f64,
+        mode: FloatingPointMode,
+    ) -> f64 {
+        match mode {
+            FloatingPointMode::LegacyParity => self.cut_discharge(stage_a, stage_b),
+            FloatingPointMode::WellBalanced => {
+                self.factor * ((stage_a - stage_b) * self.inverse_distance)
+            }
+        }
     }
 }
 
@@ -105,6 +120,8 @@ struct DwWorkspace {
     rhs: Vec<f64>,
     delta: Vec<f64>,
     pressure: Vec<f64>,
+    pressure_comp: Vec<f64>,
+    stage_terms: Vec<(usize, f64, f64)>,
     residual_area: Vec<f64>,
     outer_stage: Vec<f64>,
     prior_storage_memo: Vec<StorageMemo>,
@@ -125,6 +142,8 @@ impl DwWorkspace {
             rhs: vec![0.0; cells],
             delta: vec![0.0; cells],
             pressure: vec![0.0; cells],
+            pressure_comp: vec![0.0; cells],
+            stage_terms: Vec::new(),
             residual_area: vec![0.0; cells],
             outer_stage: vec![0.0; cells],
             prior_storage_memo: vec![EMPTY_STORAGE_MEMO; cells],
@@ -142,6 +161,7 @@ pub struct DiffusionWave<'a> {
     outer_reference: Vec<f64>,
     active_boundaries: Vec<usize>,
     active_cache: ActiveCache,
+    fp_mode: FloatingPointMode,
     work: DwWorkspace,
 }
 
@@ -193,8 +213,25 @@ impl<'a> DiffusionWave<'a> {
             outer_reference: vec![0.0; n],
             active_boundaries: Vec::new(),
             active_cache: ActiveCache::default(),
+            fp_mode: FloatingPointMode::from_env(),
             work: DwWorkspace::new(n, mesh.faces.len()),
         })
+    }
+
+    /// Override the floating-point evaluation mode for this solver instance.
+    pub fn with_fp_mode(mut self, mode: FloatingPointMode) -> Self {
+        self.fp_mode = mode;
+        self
+    }
+
+    /// Update the floating-point evaluation mode for subsequent steps.
+    pub fn set_fp_mode(&mut self, mode: FloatingPointMode) {
+        self.fp_mode = mode;
+    }
+
+    /// Active floating-point evaluation mode.
+    pub fn fp_mode(&self) -> FloatingPointMode {
+        self.fp_mode
     }
 
     /// The full-mesh symbolic pattern, including rows of inactive cells.
@@ -348,44 +385,91 @@ impl<'a> DiffusionWave<'a> {
         loop {
             let p_rows = crate::prof::phase("dw.rows");
             work.pressure_diag.copy_from_slice(&work.conductance_sum);
-            work.target_with_stage.copy_from_slice(&work.target);
-            for &StageFace {
-                index,
-                cell,
-                elevation,
-            } in &work.stage_faces
-            {
-                let weight = if outer_iterations > 1 {
-                    prepared.map_or(work.face_weights[index], |p| p.outer_stage_weights[index])
-                } else {
-                    work.face_weights[index]
-                };
-                work.pressure_diag[cell] += weight;
-                work.target_with_stage[cell] += weight * elevation;
-            }
-            for (i, &z) in work.stage.iter().enumerate() {
-                let (volume, surface) = memo_storage(&mut work.storage_memo, area, i, z);
-                work.rhs[i] = work.target_with_stage[i] - volume;
-                self.matrix.values[diagonal[i]] = surface + work.pressure_diag[i];
-                work.residual_area[i] =
-                    surface.max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
-                // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
-                if self.matrix.values[diagonal[i]] == 0.0 {
-                    self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
+            match self.fp_mode {
+                FloatingPointMode::LegacyParity => {
+                    work.target_with_stage.copy_from_slice(&work.target);
+                    for &StageFace {
+                        index,
+                        cell,
+                        elevation,
+                    } in &work.stage_faces
+                    {
+                        let weight = if outer_iterations > 1 {
+                            prepared
+                                .map_or(work.face_weights[index], |p| p.outer_stage_weights[index])
+                        } else {
+                            work.face_weights[index]
+                        };
+                        work.pressure_diag[cell] += weight;
+                        work.target_with_stage[cell] += weight * elevation;
+                    }
+                    for (i, &z) in work.stage.iter().enumerate() {
+                        let (volume, surface) = memo_storage(&mut work.storage_memo, area, i, z);
+                        work.rhs[i] = work.target_with_stage[i] - volume;
+                        self.matrix.values[diagonal[i]] = surface + work.pressure_diag[i];
+                        work.residual_area[i] = surface
+                            .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
+                        // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
+                        if self.matrix.values[diagonal[i]] == 0.0 {
+                            self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
+                        }
+                    }
+                    drop(p_rows);
+                    let p_product = crate::prof::phase("dw.pressure_product");
+                    pressure_product(
+                        &self.matrix,
+                        &work.pressure_diag,
+                        &work.stage,
+                        &mut work.pressure,
+                    );
+                    for (b, p) in work.rhs.iter_mut().zip(&work.pressure) {
+                        *b -= p;
+                    }
+                    drop(p_product);
+                }
+                FloatingPointMode::WellBalanced => {
+                    work.stage_terms.clear();
+                    for &StageFace {
+                        index,
+                        cell,
+                        elevation,
+                    } in &work.stage_faces
+                    {
+                        let weight = if outer_iterations > 1 {
+                            prepared
+                                .map_or(work.face_weights[index], |p| p.outer_stage_weights[index])
+                        } else {
+                            work.face_weights[index]
+                        };
+                        work.pressure_diag[cell] += weight;
+                        work.stage_terms.push((cell, weight, elevation));
+                    }
+                    for (i, &z) in work.stage.iter().enumerate() {
+                        let (volume, surface) = memo_storage(&mut work.storage_memo, area, i, z);
+                        work.rhs[i] = work.target[i] - volume;
+                        self.matrix.values[diagonal[i]] = surface + work.pressure_diag[i];
+                        work.residual_area[i] = surface
+                            .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
+                        // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
+                        if self.matrix.values[diagonal[i]] == 0.0 {
+                            self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
+                        }
+                    }
+                    drop(p_rows);
+                    let p_product = crate::prof::phase("dw.pressure_product");
+                    pressure_product_well_balanced(
+                        &self.matrix,
+                        &work.stage,
+                        &work.stage_terms,
+                        &mut work.pressure,
+                        &mut work.pressure_comp,
+                    );
+                    for (b, p) in work.rhs.iter_mut().zip(&work.pressure) {
+                        *b -= p;
+                    }
+                    drop(p_product);
                 }
             }
-            drop(p_rows);
-            let p_product = crate::prof::phase("dw.pressure_product");
-            pressure_product(
-                &self.matrix,
-                &work.pressure_diag,
-                &work.stage,
-                &mut work.pressure,
-            );
-            for (b, p) in work.rhs.iter_mut().zip(&work.pressure) {
-                *b -= p;
-            }
-            drop(p_product);
             let p_scan = crate::prof::phase("dw.residual_scan");
             let maximum_volume_residual = work.rhs.iter().map(|x| x.abs()).fold(0.0, f64::max);
             let mut residual_depth = (0.0, -1);
@@ -462,6 +546,7 @@ impl<'a> DiffusionWave<'a> {
                             base_target: &work.base_target,
                             face_terms,
                             controls,
+                            fp_mode: self.fp_mode,
                         },
                         &work.stage,
                         |i, z| memo_storage(&mut work.storage_memo, area, i, z),
@@ -610,6 +695,66 @@ pub(crate) fn pressure_product(
         for index in pattern.row_ptr[row] + 1..pattern.row_ptr[row + 1] {
             out[pattern.col_idx[index]] += matrix.values[index] * z;
         }
+    }
+}
+
+/// Evaluate the symmetric Laplacian pressure product in the specified [`FloatingPointMode`].
+///
+/// In [`FloatingPointMode::LegacyParity`], computes the legacy row-summed absolute-stage
+/// product `diagonal[i] * stage[i] + sum_{j != i} A_ij * stage[j]`.
+/// In [`FloatingPointMode::WellBalanced`], evaluates edge differences
+/// `sum_{j != i} (-A_ij) * (stage[i] - stage[j])` with Neumaier compensated summation,
+/// preserving exact `0.0` at lake-at-rest.
+pub fn pressure_product_with_mode(
+    matrix: &CsrMatrix,
+    diagonal: &[f64],
+    stage: &[f64],
+    out: &mut [f64],
+    mode: FloatingPointMode,
+) {
+    match mode {
+        FloatingPointMode::LegacyParity => pressure_product(matrix, diagonal, stage, out),
+        FloatingPointMode::WellBalanced => {
+            let mut comp = vec![0.0; out.len()];
+            pressure_product_well_balanced(matrix, stage, &[], out, &mut comp);
+        }
+    }
+}
+
+/// Well-balanced symmetric Laplacian pressure product using edge differences
+/// `sum_j w_ij (z_i - z_j) + sum_b w_b (z_i - z_b)` with Neumaier compensated summation.
+pub(crate) fn pressure_product_well_balanced(
+    matrix: &CsrMatrix,
+    stage: &[f64],
+    stage_terms: &[(usize, f64, f64)],
+    out: &mut [f64],
+    comp: &mut [f64],
+) {
+    out.fill(0.0);
+    comp.fill(0.0);
+    let pattern = &matrix.pattern;
+    for row in 0..pattern.n {
+        let start = pattern.row_ptr[row];
+        let end = pattern.row_ptr[row + 1];
+        let z_row = stage[row];
+        for index in start + 1..end {
+            let col = pattern.col_idx[index];
+            let weight = -matrix.values[index];
+            if weight != 0.0 {
+                let flux = weight * (z_row - stage[col]);
+                neumaier_add(&mut out[row], &mut comp[row], flux);
+                neumaier_add(&mut out[col], &mut comp[col], -flux);
+            }
+        }
+    }
+    for &(cell, weight, elevation) in stage_terms {
+        if weight != 0.0 {
+            let flux = weight * (stage[cell] - elevation);
+            neumaier_add(&mut out[cell], &mut comp[cell], flux);
+        }
+    }
+    for (sum, c) in out.iter_mut().zip(comp.iter()) {
+        *sum += *c;
     }
 }
 pub(crate) fn update_maximum(maximum: &mut (f64, i32), value: f64, cell: usize) {

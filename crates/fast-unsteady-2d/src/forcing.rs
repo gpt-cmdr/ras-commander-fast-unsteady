@@ -4,8 +4,9 @@ use crate::boundary::{BoundaryKind, BoundaryLine, Hydrograph};
 use crate::dw::{FacePressure, FaceTerm, PreparedFaces, Step};
 use crate::dw_gradient::FaceGradient;
 use crate::geometry::FlowArea;
-use crate::htab::{FaceHydraulics, face_section};
+use crate::htab::{FaceHydraulics, face_section, face_section_with_mode};
 use crate::structure_velocity::connection_velocity;
+use crate::tuning::FloatingPointMode;
 use rayon::ThreadPool;
 use std::sync::Arc;
 
@@ -40,6 +41,7 @@ pub struct FaceForcing<'a> {
     connection_slot: Vec<u32>,
     /// Per face, the position of its first entry in `normal_depth_flows`.
     normal_depth_slot: Vec<u32>,
+    fp_mode: FloatingPointMode,
     workers: Option<Arc<ThreadPool>>,
 }
 
@@ -47,9 +49,17 @@ const NO_SLOT: u32 = u32::MAX;
 
 impl<'a> FaceForcing<'a> {
     pub fn new(area: &'a FlowArea, boundaries: &'a [BoundaryLine]) -> Result<Self, String> {
+        Self::new_with_fp_mode(area, boundaries, FloatingPointMode::from_env())
+    }
+
+    pub fn new_with_fp_mode(
+        area: &'a FlowArea,
+        boundaries: &'a [BoundaryLine],
+        fp_mode: FloatingPointMode,
+    ) -> Result<Self, String> {
         let mesh = &area.mesh;
         let n = mesh.faces.len();
-        let gradients = FaceGradient::build(mesh)?;
+        let gradients = FaceGradient::build_with_mode(mesh, fp_mode)?;
         let pressure = gradients
             .iter()
             .map(|g| FacePressure {
@@ -77,12 +87,18 @@ impl<'a> FaceForcing<'a> {
             normal_depth_flows: Vec::new(),
             connection_slot: vec![NO_SLOT; n],
             normal_depth_slot: vec![NO_SLOT; n],
+            fp_mode,
             workers: None,
         })
     }
 
+    /// Active floating-point evaluation mode.
+    pub fn fp_mode(&self) -> FloatingPointMode {
+        self.fp_mode
+    }
+
     fn section(&self, face: usize, stage: f64) -> (f64, f64, f64) {
-        section_two_thirds(self.area, face, stage)
+        section_two_thirds_with_mode(self.area, face, stage, self.fp_mode)
     }
 
     pub(crate) fn set_workers(&mut self, workers: Option<Arc<ThreadPool>>) {
@@ -134,6 +150,7 @@ impl<'a> FaceForcing<'a> {
         self.normal_depth_flows.clear();
         let area = self.area;
         let gradients = &self.gradients;
+        let fp_mode = self.fp_mode;
         let initialize_face =
             |i: usize, term: &mut FaceTerm, wetted: &mut f64, normal: &mut f64| {
                 let face = &mesh.faces[i];
@@ -143,14 +160,15 @@ impl<'a> FaceForcing<'a> {
                     *term = FaceTerm::Closed;
                     *wetted = 0.0;
                 } else {
-                    let face_stage = interior_face_stage(
+                    let face_stage = interior_face_stage_with_mode(
                         [stage[a], stage[b]],
                         face.cells
                             .map(|cell| f64::from(mesh.cells[cell].minimum_elevation)),
                         f64::from(face.minimum_elevation),
+                        fp_mode,
                     );
                     let (section_area, conductance, radius) =
-                        section_two_thirds(area, i, face_stage);
+                        section_two_thirds_with_mode(area, i, face_stage, fp_mode);
                     *wetted = section_area;
                     if radius > MINIMUM_FACE_RADIUS_FT {
                         *normal = gradients[i].normal(stage[a], stage[b]);
@@ -209,12 +227,13 @@ impl<'a> FaceForcing<'a> {
                     energy_slope,
                 } => {
                     let scaled = sampled_flow(series, time_seconds, flow_multiplier, warmup_ramp);
-                    self.next_flow_stages[line_index] = distribute_flow(
+                    self.next_flow_stages[line_index] = distribute_flow_with_mode(
                         self.area,
                         bc,
                         scaled,
                         *energy_slope,
                         self.flow_stages[line_index],
+                        self.fp_mode,
                         |face, discharge, area, elevation| {
                             self.terms[face] = FaceTerm::Flux { discharge };
                             self.flow_area[face] = area;
@@ -301,7 +320,8 @@ impl<'a> FaceForcing<'a> {
             } = *term
                 && conductance > 0.0
             {
-                let (h, _, r23) = table_section_r23(self.area, face, elevation);
+                let (h, _, r23) =
+                    table_section_r23_with_mode(self.area, face, elevation, self.fp_mode);
                 // The later outer iterations multiply by area before dividing by roughness.
                 self.corrected_stage_weights[face] = (r23 * h.area) / h.manning_n;
             }
@@ -636,60 +656,142 @@ pub(crate) fn sampled_stage(
 }
 
 pub(crate) fn table_section(area: &FlowArea, face: usize, stage: f64) -> (FaceHydraulics, f64) {
+    table_section_with_mode(area, face, stage, FloatingPointMode::LegacyParity)
+}
+
+pub(crate) fn table_section_with_mode(
+    area: &FlowArea,
+    face: usize,
+    stage: f64,
+    mode: FloatingPointMode,
+) -> (FaceHydraulics, f64) {
     let geom = &area.mesh.faces[face];
     let curve = area.tables.face_area.curve(face);
-    let compute = || face_section(curve, f64::from(geom.length), stage, MANNING_ENGLISH_SCALE);
-    if crate::tuning::switches().face_memo && !stage.is_nan() {
-        area.tables.face_memo.get_or(face, stage, compute)
-    } else {
-        compute()
+    match mode {
+        FloatingPointMode::LegacyParity => {
+            let compute =
+                || face_section(curve, f64::from(geom.length), stage, MANNING_ENGLISH_SCALE);
+            if crate::tuning::switches().face_memo && !stage.is_nan() {
+                area.tables.face_memo.get_or(face, stage, compute)
+            } else {
+                compute()
+            }
+        }
+        FloatingPointMode::WellBalanced => face_section_with_mode(
+            curve,
+            f64::from(geom.length),
+            stage,
+            MANNING_ENGLISH_SCALE,
+            mode,
+        ),
     }
 }
 
 /// Like [`table_section`], also caching `native_pow::pow(radius, 2.0 / 3.0)` inside `FaceMemo`.
+#[allow(dead_code)]
 pub(crate) fn table_section_r23(
     area: &FlowArea,
     face: usize,
     stage: f64,
 ) -> (FaceHydraulics, f64, f64) {
+    table_section_r23_with_mode(area, face, stage, FloatingPointMode::LegacyParity)
+}
+
+pub(crate) fn table_section_r23_with_mode(
+    area: &FlowArea,
+    face: usize,
+    stage: f64,
+    mode: FloatingPointMode,
+) -> (FaceHydraulics, f64, f64) {
     let geom = &area.mesh.faces[face];
     let curve = area.tables.face_area.curve(face);
-    let compute = || face_section(curve, f64::from(geom.length), stage, MANNING_ENGLISH_SCALE);
     let pow23 = |r: f64| crate::native_pow::pow(r, 2.0 / 3.0);
-    if crate::tuning::switches().face_memo && !stage.is_nan() {
-        area.tables
-            .face_memo
-            .get_or_with_pow::<4>(face, stage, compute, pow23)
-    } else {
-        let (h, r) = compute();
-        let p = if r > 0.0 { pow23(r) } else { 0.0 };
-        (h, r, p)
+    match mode {
+        FloatingPointMode::LegacyParity => {
+            let compute =
+                || face_section(curve, f64::from(geom.length), stage, MANNING_ENGLISH_SCALE);
+            if crate::tuning::switches().face_memo && !stage.is_nan() {
+                area.tables
+                    .face_memo
+                    .get_or_with_pow::<4>(face, stage, compute, pow23)
+            } else {
+                let (h, r) = compute();
+                let p = if r > 0.0 { pow23(r) } else { 0.0 };
+                (h, r, p)
+            }
+        }
+        FloatingPointMode::WellBalanced => {
+            let (h, r) = face_section_with_mode(
+                curve,
+                f64::from(geom.length),
+                stage,
+                MANNING_ENGLISH_SCALE,
+                mode,
+            );
+            let p = if r > 0.0 { pow23(r) } else { 0.0 };
+            (h, r, p)
+        }
     }
 }
 
 /// Like [`table_section`], also caching `native_pow::pow(radius, 4.0 / 3.0)` inside `FaceMemo`.
+#[allow(dead_code)]
 pub(crate) fn table_section_r43(
     area: &FlowArea,
     face: usize,
     stage: f64,
 ) -> (FaceHydraulics, f64, f64) {
+    table_section_r43_with_mode(area, face, stage, FloatingPointMode::LegacyParity)
+}
+
+pub(crate) fn table_section_r43_with_mode(
+    area: &FlowArea,
+    face: usize,
+    stage: f64,
+    mode: FloatingPointMode,
+) -> (FaceHydraulics, f64, f64) {
     let geom = &area.mesh.faces[face];
     let curve = area.tables.face_area.curve(face);
-    let compute = || face_section(curve, f64::from(geom.length), stage, MANNING_ENGLISH_SCALE);
-    let pow43 = |r: f64| crate::native_pow::pow(r, 4.0 / 3.0);
-    if crate::tuning::switches().face_memo && !stage.is_nan() {
-        area.tables
-            .face_memo
-            .get_or_with_pow::<5>(face, stage, compute, pow43)
-    } else {
-        let (h, r) = compute();
-        let p = if r > 0.0 { pow43(r) } else { 0.0 };
-        (h, r, p)
+    match mode {
+        FloatingPointMode::LegacyParity => {
+            let compute =
+                || face_section(curve, f64::from(geom.length), stage, MANNING_ENGLISH_SCALE);
+            let pow43 = |r: f64| crate::native_pow::pow(r, 4.0 / 3.0);
+            if crate::tuning::switches().face_memo && !stage.is_nan() {
+                area.tables
+                    .face_memo
+                    .get_or_with_pow::<5>(face, stage, compute, pow43)
+            } else {
+                let (h, r) = compute();
+                let p = if r > 0.0 { pow43(r) } else { 0.0 };
+                (h, r, p)
+            }
+        }
+        FloatingPointMode::WellBalanced => {
+            let (h, r) = face_section_with_mode(
+                curve,
+                f64::from(geom.length),
+                stage,
+                MANNING_ENGLISH_SCALE,
+                mode,
+            );
+            let p = if r > 0.0 {
+                r * crate::tuning::cbrt_no_fma(r)
+            } else {
+                0.0
+            };
+            (h, r, p)
+        }
     }
 }
 
-fn section_two_thirds(area: &FlowArea, face: usize, stage: f64) -> (f64, f64, f64) {
-    let (h, radius, r23) = table_section_r23(area, face, stage);
+fn section_two_thirds_with_mode(
+    area: &FlowArea,
+    face: usize,
+    stage: f64,
+    mode: FloatingPointMode,
+) -> (f64, f64, f64) {
+    let (h, radius, r23) = table_section_r23_with_mode(area, face, stage, mode);
     let conveyance = if h.area <= 0.0 || radius <= 0.0 || h.manning_n <= 0.0 {
         0.0
     } else {
@@ -703,8 +805,9 @@ fn section_with_exponent(
     face: usize,
     stage: f64,
     exponent: f64,
+    mode: FloatingPointMode,
 ) -> (f64, f64, f64) {
-    let (h, radius) = table_section(area, face, stage);
+    let (h, radius) = table_section_with_mode(area, face, stage, mode);
     let conveyance = if h.area <= 0.0 || radius <= 0.0 || h.manning_n <= 0.0 {
         0.0
     } else {
@@ -715,12 +818,33 @@ fn section_with_exponent(
 
 /// Split a signed line hydrograph over its hydraulic sections. The stage is
 /// retained as the initial guess for the next boundary evaluation.
+#[allow(dead_code)]
 pub(crate) fn distribute_flow(
     area: &FlowArea,
     line: &BoundaryLine,
     flow: f64,
     slope: f64,
     previous: Option<f32>,
+    set_face: impl FnMut(usize, f64, f64, f64),
+) -> Result<Option<f32>, String> {
+    distribute_flow_with_mode(
+        area,
+        line,
+        flow,
+        slope,
+        previous,
+        FloatingPointMode::LegacyParity,
+        set_face,
+    )
+}
+
+pub(crate) fn distribute_flow_with_mode(
+    area: &FlowArea,
+    line: &BoundaryLine,
+    flow: f64,
+    slope: f64,
+    previous: Option<f32>,
+    mode: FloatingPointMode,
     mut set_face: impl FnMut(usize, f64, f64, f64),
 ) -> Result<Option<f32>, String> {
     let mesh = &area.mesh;
@@ -730,8 +854,11 @@ pub(crate) fn distribute_flow(
         .map(|f| f64::from(mesh.faces[f.index].minimum_elevation))
         .fold(f64::INFINITY, f64::min);
     let target = f64::from(flow.abs() as f32 / (slope as f32).sqrt());
-    let section =
-        |face, stage| section_with_exponent(area, face, stage, f64::from(2.0_f32 / 3.0_f32));
+    let exponent = match mode {
+        FloatingPointMode::LegacyParity => f64::from(2.0_f32 / 3.0_f32),
+        FloatingPointMode::WellBalanced => 2.0_f64 / 3.0_f64,
+    };
+    let section = |face, stage| section_with_exponent(area, face, stage, exponent, mode);
     let capacity = |z| {
         line.faces
             .iter()
@@ -863,19 +990,42 @@ fn flow_stage(
 /// Diffusion-wave face water surface. Equal stages give the stage itself: native then takes
 /// the lower-invert cell as the upper one, which leaves no bed step (BaldEagle p18 flat pool).
 pub(crate) fn interior_face_stage(stage: [f64; 2], invert: [f64; 2], face_invert: f64) -> f64 {
+    interior_face_stage_with_mode(stage, invert, face_invert, FloatingPointMode::LegacyParity)
+}
+
+pub(crate) fn interior_face_stage_with_mode(
+    stage: [f64; 2],
+    invert: [f64; 2],
+    face_invert: f64,
+    mode: FloatingPointMode,
+) -> f64 {
     if stage[0] == stage[1] {
         return stage[0];
     }
-    bed_limited_face_stage(stage, invert, face_invert)
+    bed_limited_face_stage_with_mode(stage, invert, face_invert, mode)
 }
 
 /// SWE-ELM face water surface: equal stages take the first cell as the upper one (the rule
 /// SWE Chippewa p02 and BaldEagle p19 were qualified with).
 pub(crate) fn swe_interior_face_stage(stage: [f64; 2], invert: [f64; 2], face_invert: f64) -> f64 {
-    bed_limited_face_stage(stage, invert, face_invert)
+    bed_limited_face_stage_with_mode(stage, invert, face_invert, FloatingPointMode::LegacyParity)
 }
 
-fn bed_limited_face_stage(stage: [f64; 2], invert: [f64; 2], face_invert: f64) -> f64 {
+pub(crate) fn swe_interior_face_stage_with_mode(
+    stage: [f64; 2],
+    invert: [f64; 2],
+    face_invert: f64,
+    mode: FloatingPointMode,
+) -> f64 {
+    bed_limited_face_stage_with_mode(stage, invert, face_invert, mode)
+}
+
+pub(crate) fn bed_limited_face_stage_with_mode(
+    stage: [f64; 2],
+    invert: [f64; 2],
+    face_invert: f64,
+    mode: FloatingPointMode,
+) -> f64 {
     let [high, low] = if stage[0] >= stage[1] { [0, 1] } else { [1, 0] };
     let upper = stage[high];
     let bed_difference = invert[high] - invert[low];
@@ -886,7 +1036,14 @@ fn bed_limited_face_stage(stage: [f64; 2], invert: [f64; 2], face_invert: f64) -
     }
     let base = face_invert.max(stage[low]);
     let base_depth = base - invert[high];
-    let limited = base + (depth * depth - base_depth * base_depth) / transition;
+    let limited = match mode {
+        FloatingPointMode::LegacyParity => {
+            base + (depth * depth - base_depth * base_depth) / transition
+        }
+        FloatingPointMode::WellBalanced => {
+            base + ((depth - base_depth) * (depth + base_depth)) / transition
+        }
+    };
     let interpolated = if depth > bed_difference {
         ((transition - depth) * limited + (depth - bed_difference) * upper) / bed_difference
     } else {
