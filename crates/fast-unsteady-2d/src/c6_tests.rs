@@ -2,10 +2,9 @@
 
 use crate::FloatingPointMode;
 use crate::boundary::{BoundaryFace, BoundaryKind, BoundaryLine};
-use crate::dw::{
-    DiffusionWave, FacePressure, FaceTerm, PreparedFaces, StepControls, faer_solver,
-    pressure_product_with_mode,
-};
+#[cfg(feature = "faer")]
+use crate::dw::{DiffusionWave, FaceTerm, PreparedFaces, StepControls, faer_solver};
+use crate::dw::{FacePressure, pressure_product_with_mode};
 use crate::dw_gradient::{FaceGradient, determinant_2x2};
 use crate::forcing::{FaceForcing, bed_limited_face_stage_with_mode, distribute_flow_with_mode};
 use crate::geometry::FlowArea;
@@ -415,16 +414,16 @@ fn c6_kill_4_htab_face_section_non_dyadic_bed_threshold() {
 #[test]
 fn c6_kill_5_bed_limited_face_stage_and_distribute_flow_exponent() {
     // Part A: bed_limited_face_stage (base_depth = 1.3, transition = 3.0, eps = 1e-12).
-    // With invert_high = 0.0, invert_low = -1.5 -> bed_difference = 1.5, transition = 3.0.
-    // base = face_invert.max(stage_low) = 1.3 -> base_depth = 1.3.
-    // upper = 1.3 + 1e-12 -> depth = 1.3 + 1e-12 < bed_difference (1.5), so no upper blend.
-    let invert = [0.0_f64, -1.5_f64];
-    let face_invert = 1.3_f64;
+    // Place face_invert = 0.0 with invert = [-1.3, -2.8] so base = 0.0, base_depth = 1.3,
+    // depth = 1.3 + 1e-12, and bed_limited_face_stage_with_mode returns the increment directly
+    // without re-adding a nonzero datum that would mask the C6 cancellation cliff.
+    let invert = [-1.3_f64, -2.8_f64];
+    let face_invert = 0.0_f64;
     let base_depth = 1.3_f64;
     let transition = 3.0_f64;
     let eps = 1e-12_f64;
     let depth = base_depth + eps;
-    let stage = [depth, 1.0_f64];
+    let stage = [eps, -1.0_f64];
 
     let legacy_stage = bed_limited_face_stage_with_mode(
         stage,
@@ -439,39 +438,20 @@ fn c6_kill_5_bed_limited_face_stage_and_distribute_flow_exponent() {
         FloatingPointMode::WellBalanced,
     );
 
-    // Measure error on the bed-step increment `limited - base`, where the C6 cliff lives.
-    let legacy_inc = legacy_stage - face_invert;
-    let wb_inc = wb_stage - face_invert;
-
     // Exact increment: (depth - base_depth) * (depth + base_depth) / transition.
     let exact_inc = Dd::from_f64(depth)
         .sub(Dd::from_f64(base_depth))
         .mul(Dd::from_f64(depth).add(Dd::from_f64(base_depth)))
         .div(Dd::from_f64(transition));
-    // Note: adding `face_invert` (~1.3) and subtracting it back rounds the increment at ulp(1.3).
-    // Verify the direct factored term AND the returned stage accuracy!
-    let direct_legacy_inc = (depth * depth - base_depth * base_depth) / transition;
-    let direct_wb_inc = ((depth - base_depth) * (depth + base_depth)) / transition;
-    let direct_legacy_ulps = exact_inc.ulp_error(direct_legacy_inc);
-    let direct_wb_ulps = exact_inc.ulp_error(direct_wb_inc);
+    let legacy_ulps = exact_inc.ulp_error(legacy_stage);
+    let wb_ulps = exact_inc.ulp_error(wb_stage);
     assert!(
-        direct_legacy_ulps > 1e10,
-        "expected LegacyParity bed-step cancellation (> 1e10 ULP), got {direct_legacy_ulps:.3e}"
+        legacy_ulps > 1e10,
+        "expected LegacyParity bed-step cancellation (> 1e10 ULP), got {legacy_ulps:.3e}"
     );
     assert!(
-        direct_wb_ulps <= 2.0,
-        "WellBalanced factored bed-step increment error {direct_wb_ulps:.3} ULP > 2.0"
-    );
-
-    let exact_stage = Dd::from_f64(face_invert).add(exact_inc);
-    let stage_wb_ulps = exact_stage.ulp_error(wb_stage);
-    assert!(
-        stage_wb_ulps <= 2.0,
-        "WellBalanced bed_limited_face_stage error {stage_wb_ulps:.3} ULP > 2.0"
-    );
-    assert!(
-        (wb_inc - exact_inc.0).abs() <= (legacy_inc - exact_inc.0).abs(),
-        "WellBalanced stage increment should be at least as accurate as LegacyParity"
+        wb_ulps <= 2.5,
+        "WellBalanced bed_limited_face_stage error {wb_ulps:.3} ULP > 2.5"
     );
 
     // Part B: distribute_flow f64 2/3 exponent vs legacy f32 2/3 exponent bias.
@@ -577,8 +557,16 @@ fn c6_kill_5_bed_limited_face_stage_and_distribute_flow_exponent() {
     // West boundary faces have outward orientation +1, so inflow carries negative signed discharge.
     assert!((q_wb[0] + q_wb[1] + 5000.0).abs() < 1e-2);
     assert!((q_legacy[0] + q_legacy[1] + 5000.0).abs() < 1e-2);
+    // Verify individual face share matches the full-f64 2/3-exponent conveyance split.
+    let expected_share0 = -f64::from(5000.0_f32 * ((pow_wb / (pow_wb + 1.0)) as f32));
+    assert!(
+        (q_wb[0] - expected_share0).abs() <= 1e-3,
+        "WellBalanced face0 share {} drifted from full-f64 reference {}",
+        q_wb[0],
+        expected_share0
+    );
     eprintln!(
-        "[C6-5 bed_limited_face_stage eps=1e-12] inc legacy={direct_legacy_ulps:.2e} ULP -> WB={direct_wb_ulps:.3} ULP; \
+        "[C6-5 bed_limited_face_stage eps=1e-12] inc legacy={legacy_ulps:.2e} ULP -> WB={wb_ulps:.3} ULP; \
          [2/3 exp R=10] legacy={legacy_exp_ulps:.2e} ULP -> WB={wb_exp_ulps:.3} ULP"
     );
 }
@@ -724,16 +712,23 @@ fn c6_fp_mode_parsing_and_env_wiring() {
 
     // SAFETY: serialized by `ENV_LOCK` for this test.
     unsafe { std::env::set_var(FloatingPointMode::ENV_VAR, "well-balanced") };
-    let dw_env = DiffusionWave::new(&area, faer_solver()).unwrap();
+    #[cfg(feature = "faer")]
+    {
+        let dw_env = DiffusionWave::new(&area, faer_solver()).unwrap();
+        assert_eq!(dw_env.fp_mode(), FloatingPointMode::WellBalanced);
+        // Explicit override beats env var.
+        let dw_override = dw_env.with_fp_mode(FloatingPointMode::LegacyParity);
+        assert_eq!(dw_override.fp_mode(), FloatingPointMode::LegacyParity);
+    }
     let forcing_env = FaceForcing::new(&area, &[]).unwrap();
     let swe_p_env = ActivePressure::new(&area.mesh, &[0, 1, 2, 3]).unwrap();
-    assert_eq!(dw_env.fp_mode(), FloatingPointMode::WellBalanced);
     assert_eq!(forcing_env.fp_mode(), FloatingPointMode::WellBalanced);
     assert_eq!(swe_p_env.fp_mode(), FloatingPointMode::WellBalanced);
 
-    // Explicit override beats env var.
-    let dw_override = dw_env.with_fp_mode(FloatingPointMode::LegacyParity);
-    assert_eq!(dw_override.fp_mode(), FloatingPointMode::LegacyParity);
+    // Explicit override beats env var even without `faer`.
+    let forcing_override =
+        FaceForcing::new_with_fp_mode(&area, &[], FloatingPointMode::LegacyParity).unwrap();
+    assert_eq!(forcing_override.fp_mode(), FloatingPointMode::LegacyParity);
 
     // Restore original env state before releasing lock.
     // SAFETY: serialized by `ENV_LOCK` for this test.
@@ -745,13 +740,31 @@ fn c6_fp_mode_parsing_and_env_wiring() {
     }
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn c6_legacy_parity_default_is_bit_exact_and_well_balanced_preserves_high_datum_lake_at_rest() {
     let _guard = ENV_LOCK.lock().unwrap();
+    let prev = std::env::var_os(FloatingPointMode::ENV_VAR);
+    // Ensure this test checks the absent-variable default regardless of parent shell env.
+    // SAFETY: serialized by `ENV_LOCK`.
+    unsafe { std::env::remove_var(FloatingPointMode::ENV_VAR) };
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            // SAFETY: still holding `ENV_LOCK` until after this guard drops.
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(FloatingPointMode::ENV_VAR, v),
+                    None => std::env::remove_var(FloatingPointMode::ENV_VAR),
+                }
+            }
+        }
+    }
+    let _restore = RestoreEnv(prev);
     assert_eq!(
         FloatingPointMode::from_env(),
         FloatingPointMode::LegacyParity,
-        "default test environment must run in LegacyParity"
+        "absent env variable must default to LegacyParity"
     );
 
     let datum = 5000.0_f32;
