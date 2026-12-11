@@ -116,6 +116,27 @@ fn precision_setting_and_eligibility() {
 }
 
 #[test]
+fn reports_the_selected_and_active_factor_precision() {
+    let _guard = tests::FAST_PATH.lock().unwrap();
+    let a = spectral_pair(1e-12);
+    let mut mixed = solver(PrecisionMode::MixedF32Pcg);
+    assert_eq!(mixed.precision(), Precision::Double);
+    mixed.analyze(&a.pattern).unwrap();
+    assert_eq!(mixed.precision(), Precision::Single);
+    mixed.factor(&a).unwrap(); // The small eigenvalue rounds to zero in f32.
+    assert_eq!(mixed.precision(), Precision::Double);
+
+    let a = grid(4, 3);
+    mixed.analyze(&a.pattern).unwrap();
+    mixed.factor(&a).unwrap();
+    assert_eq!(mixed.precision(), Precision::Single);
+
+    let mut auto = solver(PrecisionMode::AutoMixed { min_rows: 100 });
+    auto.analyze(&a.pattern).unwrap();
+    assert_eq!(auto.precision(), Precision::Double);
+}
+
+#[test]
 fn invalid_precision_env_values_fail_safe_to_f64() {
     for value in ["f64-direct", "auto:1e6", "auto:-1", ""] {
         assert_eq!(
@@ -254,6 +275,7 @@ fn c6_f32_rounding_cliff_recovers_original_factor() {
 
 #[test]
 fn c8_refactors_and_solves_after_abrupt_startup_changes() {
+    let _guard = tests::FAST_PATH.lock().unwrap();
     let base = grid(24, 3);
     let mut a = base.clone();
     let mut direct = solver(PrecisionMode::F64);

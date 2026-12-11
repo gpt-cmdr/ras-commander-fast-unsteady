@@ -68,8 +68,8 @@ pub fn mkl_sequential_layer() -> Option<i32> {
     }
 }
 
-/// Arithmetic precision a backend factors in. The native 1D finite-difference PARDISO option is
-/// single precision; everything else is double.
+/// Arithmetic precision a backend factors in. A mixed-precision backend may use a different
+/// precision for solving or refinement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precision {
     Single,

@@ -20,7 +20,7 @@ mod mixed_tests;
 use self::mixed::MixedFactor;
 use crate::nd::{nested_dissection, nested_dissection_u32};
 use crate::spd_reuse::{self, Lru};
-use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
+use crate::{CsrMatrix, CsrPattern, LinearSolver, Precision, SolverError};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::perm::PermRef;
 use faer::sparse::linalg::SupernodalThreshold;
@@ -657,6 +657,21 @@ impl Drop for FaerSpdSolver {
 impl LinearSolver for FaerSpdSolver {
     fn name(&self) -> &'static str {
         "faer-sparse-cholesky"
+    }
+
+    /// Reports the factor precision selected by analysis or used by the active factor.
+    /// The mixed path factors in f32 and applies PCG in f64.
+    fn precision(&self) -> Precision {
+        if let Some(a) = &self.analysis {
+            match a.active_factor {
+                Some(FactorKind::Mixed) => return Precision::Single,
+                None if a.mixed.is_some() && a.consecutive_mixed_failures < MIXED_FAILURE_LIMIT => {
+                    return Precision::Single;
+                }
+                _ => {}
+            }
+        }
+        Precision::Double
     }
 
     fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError> {
