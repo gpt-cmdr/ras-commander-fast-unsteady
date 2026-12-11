@@ -11,6 +11,7 @@
 pub mod build;
 pub mod chunked;
 pub mod image;
+pub mod limits;
 pub mod writer;
 
 pub use writer::{Attr, Dataset, File, H5Type, Storage, Values};
