@@ -2,7 +2,7 @@
 //!
 //! Supported (P1, JunctionHydraulics p04 and 3ReachUnsteady p02):
 //! - **Flow hydrograph** at a reach's upstream end. Row: `1 * dQ_1 = Q_bc(t) - Q_1*` (pinned
-//!   against the reference matrix recorded from a native run of JH p04, row 1; coefficient is +1, not the
+//!   against the reference matrix recorded while HEC-RAS was running JH p04, row 1; coefficient is +1, not the
 //!   `-theta` of the static reading).
 //! - **Normal depth** at a reach's downstream end. Row: `dQ_N - sqrt(S) K' dZ_N =
 //!   sqrt(S) K - Q_N*` (pinned on JH p04 rows 16 and 24).
@@ -19,7 +19,7 @@
 //! step in hours, rounded to float32; the bracketing ordinates are the first one at or after
 //! that time and its predecessor, and the value is formed from the right ordinate in float32
 //! (see [`FlowHydrograph::at_hours`]). Verified bitwise against native boundary rows on
-//! 3ReachUnsteady p02 (600 reference solves recorded from a native run). During warm-up the value at the simulation start
+//! 3ReachUnsteady p02 (600 reference solves recorded while HEC-RAS was running). During warm-up the value at the simulation start
 //! is held.
 
 use crate::Refusal;

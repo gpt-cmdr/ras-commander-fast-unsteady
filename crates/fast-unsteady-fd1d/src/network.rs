@@ -9,7 +9,7 @@
 //!   increment is the row before it.
 //!
 //! End-type codes, as observed on our own JunctionHydraulics g03 and 3ReachUnsteady g02 data and
-//! cross-checked numerically against the reference matrix recorded from a native run of JH p04 (rows 8, 9, 17):
+//! cross-checked numerically against the reference matrix recorded while HEC-RAS was running JH p04 (rows 8, 9, 17):
 //! | code | end | row on the end node | meaning |
 //! |---|---|---|---|
 //! | 0 | either | external boundary condition | from `Event Conditions` |
@@ -18,8 +18,8 @@
 //! | 6 | downstream | stage row of the last node | stage equality with the `NDCON` node |
 //! | 2 | upstream | flow row of the first node | flow continuity: `sum QSIGNU * dQ` over `NUCON` |
 //! | 7 | downstream | stage row of the last node | stage equality with the storage area in `NDCON` |
-//! Codes 2 and 6 are inferred from 3ReachUnsteady's confluence by symmetry with 3 and 5 and are
-//! not yet confirmed against a reference matrix recorded from a native run.
+//! Assumption: codes 2 and 6 are inferred from 3ReachUnsteady's confluence by symmetry with 3 and 5
+//! and are not yet confirmed against a reference matrix recorded while HEC-RAS was running.
 
 use crate::Refusal;
 use fast_unsteady_bundle::hdf::H5;
