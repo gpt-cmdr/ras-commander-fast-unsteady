@@ -336,6 +336,7 @@ fn six_iteration_limit_uses_exact_f64_fallback() {
 
 #[test]
 fn mixed_circuit_breaker_latches_after_two_failures_and_resets_on_analyze() {
+    let _guard = tests::FAST_PATH.lock().unwrap();
     let (mut a, rhs) = six_iteration_system();
     let zero = vec![0.0; rhs.len()];
     let mut x = vec![0.0; rhs.len()];
