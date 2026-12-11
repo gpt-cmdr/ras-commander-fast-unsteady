@@ -17,6 +17,16 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   pattern buffers that last passed it (debug builds still compare in full). Bitwise unchanged.
 - New benchmark `examples/faer_sprint1_bench.rs` (min / median / max over repeats, solution-bit
   dumps for cross-build SHA-256 parity).
+- `FAST_UNSTEADY_FAER_PRECISION` defaults to `auto` (`PrecisionMode::AutoMixed`). Fixed-pattern
+  u32 direct solves with at least 400,000 rows try diagonally equilibrated f32 Cholesky with up
+  to six f64 PCG iterations. A mixed solution is accepted when its recomputed relative residual
+  is at most `1e-12` in both the original and equilibrated norms. Failures fall back to f64
+  Cholesky. After two consecutive failures, the pattern uses f64 until the next analysis.
+  Below 400,000 rows and on variable patterns, `auto` keeps the f64 results bit for bit.
+  `auto:N` sets a custom cutoff, `f32-pcg` removes the cutoff, and `f64` or an unrecognized setting
+  selects direct f64 at every size. The public API includes `PrecisionMode`,
+  `FaerSpdSolver::with_precision_mode`, `AUTO_MIXED_MIN_ROWS`, and `MixedStats`. Solver stats
+  reports include `faer.mixed_solve` and `faer.mixed_fallback`.
 
 ### Documentation
 

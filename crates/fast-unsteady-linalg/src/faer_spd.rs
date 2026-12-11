@@ -1,7 +1,8 @@
 //! Sparse Cholesky for SPD systems stored as upper-triangular CSR (Q1D and 2D engines).
 //!
 //! faer comes from `faer-fast` 0.24.401 on crates.io, a fork of faer 0.24.4 that adds the
-//! pre-permuted numeric plan. Options, read once from the environment ([`FaerOptions`]):
+//! pre-permuted numeric plan. The backend reads its process settings once from the environment.
+//! Set precision per solver with [`FaerSpdSolver::with_precision_mode`].
 //!
 //! | Variable | Default | Effect |
 //! |---|---|---|
@@ -9,11 +10,17 @@
 //! | `FAST_UNSTEADY_FAER_SUPERNODAL` | `auto` | faer's simplicial/supernodal choice: `auto` (faer's flop-ratio threshold 1.0), `simplicial`, `supernodal`, a ratio multiplier such as `0.4`, or `rows:N` (supernodal from N rows). Changes the factorization, so it is a validated-level change, not a bitwise one. |
 //! | `FAST_UNSTEADY_FAER_SMALL_RHS` | off | the fork's scalar one-RHS solve path for small supernodes (supernodal factors only; last bits may differ). |
 //! | `FAST_UNSTEADY_FAER_ORDERING` | `auto` | symmetric fill-reducing ordering: `auto` (default: AMD up to [`AUTO_ND_ABOVE_ROWS`] = 30,000 rows, so every pattern of that size or smaller keeps the AMD bits; Nested Dissection above), `auto:N` (the same with the switch at N rows), `amd` (AMD at every size, the pre-`auto` default) or `nd` (pure-Rust Nested Dissection for $O(N \log N)$ fill-in on large 2D meshes). |
+//! | `FAST_UNSTEADY_FAER_PRECISION` | `auto` | `f64` uses direct f64 Cholesky at every size. `auto` keeps the f64 bits below 400,000 rows and tries equilibrated f32 Cholesky with f64 PCG on fixed-pattern u32 direct solves at or above that cutoff. Mixed solutions agreed with f64 to about 1e-13 in large-grid benchmarks. Acceptance requires a recomputed relative residual of at most 1e-12 in both the original and equilibrated norms within six PCG iterations. Failures fall back to f64, and two consecutive failures keep f64 active until the next analysis. `auto:N` changes the cutoff and `f32-pcg` removes it. Unrecognized settings select `f64`. |
 //! | `FAST_UNSTEADY_FAER_THREADS` | `1` | faer parallelism (requires `--features faer-rayon`): `1` uses `Par::Seq` (default, deterministic); `0` uses all rayon threads; `N > 1` uses `Par::rayon(N)`. Without `faer-rayon`, always uses `Par::Seq`. |
 
+mod mixed;
+#[cfg(test)]
+mod mixed_tests;
+
+use self::mixed::MixedFactor;
 use crate::nd::{nested_dissection, nested_dissection_u32};
 use crate::spd_reuse::{self, Lru};
-use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
+use crate::{CsrMatrix, CsrPattern, LinearSolver, Precision, SolverError};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::perm::PermRef;
 use faer::sparse::linalg::SupernodalThreshold;
@@ -32,6 +39,68 @@ use std::sync::OnceLock;
 /// existed, so its factors and solutions are bitwise unchanged. Measured on the synthetic
 /// randomly numbered 2D DW systems (`examples/faer_sprint1_bench.rs`), single thread.
 pub const AUTO_ND_ABOVE_ROWS: usize = 30_000;
+
+/// Minimum row count for mixed precision in fixed-pattern solvers by default.
+pub const AUTO_MIXED_MIN_ROWS: usize = 400_000;
+
+const MIXED_FAILURE_LIMIT: u8 = 2;
+
+/// Numeric precision for sparse Cholesky.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrecisionMode {
+    /// Factor and solve in f64 at every size.
+    F64,
+    /// Try mixed precision on fixed patterns at or above this cutoff.
+    AutoMixed { min_rows: usize },
+    /// Try mixed precision on fixed patterns at every size.
+    MixedF32Pcg,
+}
+
+impl Default for PrecisionMode {
+    fn default() -> Self {
+        Self::AutoMixed {
+            min_rows: AUTO_MIXED_MIN_ROWS,
+        }
+    }
+}
+
+impl PrecisionMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "f64" => Some(Self::F64),
+            "auto" => Some(Self::default()),
+            "f32-pcg" => Some(Self::MixedF32Pcg),
+            text => Some(Self::AutoMixed {
+                min_rows: text.strip_prefix("auto:")?.trim().parse().ok()?,
+            }),
+        }
+    }
+
+    fn from_env() -> Self {
+        static PRECISION: OnceLock<PrecisionMode> = OnceLock::new();
+        *PRECISION
+            .get_or_init(|| Self::from_env_value(std::env::var("FAST_UNSTEADY_FAER_PRECISION")))
+    }
+
+    fn from_env_value(value: Result<String, std::env::VarError>) -> Self {
+        match value {
+            Ok(value) => Self::parse(&value).unwrap_or(Self::F64),
+            Err(std::env::VarError::NotPresent) => Self::default(),
+            Err(std::env::VarError::NotUnicode(_)) => Self::F64,
+        }
+    }
+}
+
+/// Cumulative mixed-precision activity for one solver.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MixedStats {
+    /// Solutions accepted in mixed precision, including zero right-hand sides.
+    pub mixed_solves: u64,
+    /// Failures that sent a numeric factorization or solve to the f64 path.
+    pub mixed_fallbacks: u64,
+    /// Completed PCG iterations, including those on attempts that fell back to f64.
+    pub mixed_total_pcg_iters: u64,
+}
 
 /// Fill-reducing ordering for sparse Cholesky.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -210,6 +279,8 @@ pub fn kind_counts() -> (u64, u64) {
 pub struct FaerSpdSolver {
     analysis: Option<Analysis>,
     custom_options: Option<FaerOptions>,
+    precision_mode: Option<PrecisionMode>,
+    mixed_stats: MixedStats,
     /// See [`FaerSpdSolver::for_variable_patterns`].
     variable_patterns: bool,
 }
@@ -221,7 +292,7 @@ impl FaerSpdSolver {
         Self {
             analysis: None,
             custom_options: Some(options),
-            variable_patterns: false,
+            ..Self::default()
         }
     }
 
@@ -230,11 +301,36 @@ impl FaerSpdSolver {
     /// [`Ordering::Auto`] keeps AMD at every size here: Nested Dissection's analysis costs about
     /// 4-7x AMD's on 2D meshes (`examples/faer_sprint1_bench.rs`), which a few factorizations
     /// per pattern do not repay. Explicit `amd` / `nd` orderings apply unchanged.
+    /// These short-lived patterns always use f64.
     pub fn for_variable_patterns() -> Self {
         Self {
             analysis: None,
-            custom_options: None,
             variable_patterns: true,
+            ..Self::default()
+        }
+    }
+
+    /// Override the process precision setting for this solver before analysis.
+    /// Changing the setting discards any current analysis.
+    pub fn with_precision_mode(mut self, mode: PrecisionMode) -> Self {
+        self.analysis = None;
+        self.precision_mode = Some(mode);
+        self
+    }
+
+    /// Return cumulative mixed-precision counters for this solver.
+    pub fn mixed_stats(&self) -> MixedStats {
+        self.mixed_stats
+    }
+
+    fn uses_mixed_precision(&self, rows: usize, direct: bool) -> bool {
+        if self.variable_patterns || !direct || rows == 0 {
+            return false;
+        }
+        match self.precision_mode.unwrap_or_else(PrecisionMode::from_env) {
+            PrecisionMode::F64 => false,
+            PrecisionMode::AutoMixed { min_rows } => rows >= min_rows,
+            PrecisionMode::MixedF32Pcg => true,
         }
     }
 
@@ -282,15 +378,36 @@ struct Analysis {
     /// The concrete ordering (`Amd` or `NestedDissection`) the symbolic analysis used.
     ordering: Ordering,
     symbolic: Symbolic,
-    values: Vec<f64>,
-    scratch: MemBuffer,
-    factored: bool,
-    /// The matrix values of the current factor (kept for the factor skip).
+    f64_layout: StackReq,
+    f64_factor: Option<F64Factor>,
+    mixed: Option<MixedFactor>,
+    consecutive_mixed_failures: u8,
+    active_factor: Option<FactorKind>,
+    /// Original matrix values for mixed PCG, f64 fallback, and the factor skip.
     input: Vec<f64>,
-    scratch_bytes: usize,
     /// Buffer identity of the caller's pattern that last passed the full comparison with
     /// `pattern` (see [`PatternIdentity`]). Cleared by every `analyze`.
     verified: Option<PatternIdentity>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FactorKind {
+    F64,
+    Mixed,
+}
+
+struct F64Factor {
+    values: Vec<f64>,
+    scratch: MemBuffer,
+}
+
+impl F64Factor {
+    fn new(len_val: usize, layout: StackReq) -> Self {
+        Self {
+            values: vec![0.0; len_val],
+            scratch: MemBuffer::new(layout),
+        }
+    }
 }
 
 /// Address and length of a caller pattern's `row_ptr` and `col_idx` buffers.
@@ -320,18 +437,89 @@ impl PatternIdentity {
 }
 
 impl Analysis {
+    fn note_mixed_fallback(&mut self, stats: &mut MixedStats) {
+        self.consecutive_mixed_failures += 1;
+        stats.mixed_fallbacks += 1;
+        spd_reuse::count("faer.mixed_fallback");
+    }
+
     /// Estimated heap bytes held, for the pattern cache's byte budget.
     fn bytes(&self) -> usize {
         let words = self.pattern.row_ptr.len()
             + self.pattern.col_idx.len()
-            + 2 * self.values.len()
+            + self.symbolic.len_val()
             + self.input.capacity()
             + 4 * self.pattern.n;
         let plan = match &self.symbolic {
             Symbolic::Wide(_) => 0,
             Symbolic::Direct { .. } => 4 * (self.pattern.n + 3 * self.pattern.col_idx.len()),
         };
-        8 * words + plan + self.scratch_bytes
+        let f64_bytes = self
+            .f64_factor
+            .as_ref()
+            .map_or(0, |f| 8 * f.values.len() + self.f64_layout.size_bytes());
+        let mixed_bytes = self.mixed.as_ref().map_or(0, MixedFactor::bytes);
+        8 * words + plan + f64_bytes + mixed_bytes
+    }
+
+    fn factor_f64(&mut self, par: Par, input: Option<&[f64]>) -> Result<(), SolverError> {
+        self.active_factor = None;
+        // A solve-time fallback uses the original values saved by factor().
+        let values = input.unwrap_or(&self.input);
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(SolverError::Backend(
+                "SPD matrix contains a non-finite value".into(),
+            ));
+        }
+        let factor = self
+            .f64_factor
+            .get_or_insert_with(|| F64Factor::new(self.symbolic.len_val(), self.f64_layout));
+        let supernodal = self.symbolic.supernodal();
+        let numeric_error = |e| non_positive_pivot(supernodal, e);
+        match &self.symbolic {
+            Symbolic::Wide(symbolic) => {
+                let mat = SparseColMatRef::new(as_lower_csc(&self.pattern), values);
+                symbolic
+                    .factorize_numeric_llt(
+                        &mut factor.values,
+                        mat,
+                        Side::Lower,
+                        Default::default(),
+                        par,
+                        MemStack::new(&mut factor.scratch),
+                        Default::default(),
+                    )
+                    .map_err(numeric_error)?;
+            }
+            Symbolic::Direct { symbolic, plan } => {
+                symbolic
+                    .factorize_numeric_llt_with_plan(
+                        &mut factor.values,
+                        values,
+                        plan,
+                        Default::default(),
+                        par,
+                        MemStack::new(&mut factor.scratch),
+                        Default::default(),
+                    )
+                    .map_err(numeric_error)?;
+            }
+        }
+        self.active_factor = Some(FactorKind::F64);
+        Ok(())
+    }
+
+    fn solve_f64(&mut self, par: Par, rhs: &[f64], x: &mut [f64]) {
+        let factor = self.f64_factor.as_mut().expect("active f64 factor");
+        x.copy_from_slice(rhs);
+        let x = MatMut::from_column_major_slice_mut(x, self.pattern.n, 1);
+        let stack = MemStack::new(&mut factor.scratch);
+        match &self.symbolic {
+            Symbolic::Wide(symbolic) => LltRef::new(symbolic, &factor.values)
+                .solve_in_place_with_conj(Conj::No, x, par, stack),
+            Symbolic::Direct { symbolic, .. } => LltRef::new(symbolic, &factor.values)
+                .solve_in_place_with_conj(Conj::No, x, par, stack),
+        }
     }
 }
 
@@ -471,30 +659,51 @@ impl LinearSolver for FaerSpdSolver {
         "faer-sparse-cholesky"
     }
 
+    /// Reports the factor precision selected by analysis or used by the active factor.
+    /// The mixed path factors in f32 and applies PCG in f64.
+    fn precision(&self) -> Precision {
+        if let Some(a) = &self.analysis {
+            match a.active_factor {
+                Some(FactorKind::Mixed) => return Precision::Single,
+                None if a.mixed.is_some() && a.consecutive_mixed_failures < MIXED_FAILURE_LIMIT => {
+                    return Precision::Single;
+                }
+                _ => {}
+            }
+        }
+        Precision::Double
+    }
+
     fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError> {
         pattern.validate_spd_upper()?;
         let faer_options = FaerOptions {
             ordering: self.ordering_for(pattern.n),
             ..self.active_options()
         };
+        let use_mixed = self.uses_mixed_precision(pattern.n, faer_options.direct);
         let use_cache = self.custom_options.is_none() && spd_reuse::options().pattern_cache;
         if spd_reuse::STATS || use_cache {
             let key = spd_reuse::csr_key(pattern);
             spd_reuse::pattern("faer", key);
             if use_cache {
                 self.park();
-                if let Some(found) = PARKED.with(|p| {
+                if let Some(mut found) = PARKED.with(|p| {
                     p.borrow_mut().take(key, |a| {
-                        a.ordering == faer_options.ordering && &a.pattern == pattern
+                        a.ordering == faer_options.ordering
+                            && a.mixed.is_some() == use_mixed
+                            && &a.pattern == pattern
                     })
                 }) {
                     spd_reuse::count("faer.cache_hit");
                     spd_reuse::note_hit(true);
                     LAST_LEN_VAL.with(|v| v.set(Some(found.symbolic.len_val())));
-                    self.analysis = Some(Analysis {
-                        verified: None,
-                        ..found
-                    });
+                    if found.consecutive_mixed_failures > 0 {
+                        // Retry mixed precision even if the next matrix has identical values.
+                        found.active_factor = None;
+                    }
+                    found.consecutive_mixed_failures = 0;
+                    found.verified = None;
+                    self.analysis = Some(found);
                     return Ok(());
                 }
                 spd_reuse::count("faer.cache_miss");
@@ -515,17 +724,24 @@ impl LinearSolver for FaerSpdSolver {
             }))
         });
         LAST_LEN_VAL.with(|v| v.set(Some(len_val)));
-        let scratch_bytes = layout.size_bytes();
-        let scratch = MemBuffer::new(layout);
+        let mixed = match &symbolic {
+            Symbolic::Direct { symbolic, .. } if use_mixed => Some(MixedFactor::new(
+                symbolic,
+                pattern.nnz(),
+                faer_options.par(),
+            )),
+            _ => None,
+        };
         self.analysis = Some(Analysis {
             pattern: pattern.clone(),
             ordering: faer_options.ordering,
-            values: vec![0.0; len_val],
+            f64_layout: layout,
+            f64_factor: mixed.is_none().then(|| F64Factor::new(len_val, layout)),
+            mixed,
+            consecutive_mixed_failures: 0,
             symbolic,
-            scratch,
-            factored: false,
+            active_factor: None,
             input: Vec::new(),
-            scratch_bytes,
             verified: None,
         });
         Ok(())
@@ -540,7 +756,7 @@ impl LinearSolver for FaerSpdSolver {
         let identity = PatternIdentity::of(&matrix.pattern);
         let verified = a.verified == Some(identity) && !cfg!(debug_assertions);
         if (!verified && matrix.pattern != a.pattern) || matrix.values.len() != a.pattern.nnz() {
-            a.factored = false;
+            a.active_factor = None;
             a.verified = None;
             return Err(SolverError::DimensionMismatch(
                 "values or pattern differ from analysis".into(),
@@ -549,56 +765,32 @@ impl LinearSolver for FaerSpdSolver {
         a.verified = Some(identity);
         let options = spd_reuse::options();
         let track = options.skip_equal || spd_reuse::STATS;
-        if track && a.factored && spd_reuse::bitwise_equal(&a.input, &matrix.values) {
+        if track && a.active_factor.is_some() && spd_reuse::bitwise_equal(&a.input, &matrix.values)
+        {
             spd_reuse::count("faer.values_equal_last_factor");
             if options.skip_equal {
                 spd_reuse::note_skipped_factorization();
                 return Ok(());
             }
         }
-        a.factored = false;
-        if matrix.values.iter().any(|v| !v.is_finite()) {
-            return Err(SolverError::Backend(
-                "SPD matrix contains a non-finite value".into(),
-            ));
-        }
+        a.active_factor = None;
         let _timer = spd_reuse::timer("faer.numeric");
-        let supernodal = a.symbolic.supernodal();
-        let numeric_error = |e| non_positive_pivot(supernodal, e);
-        match &a.symbolic {
-            Symbolic::Wide(symbolic) => {
-                let mat = SparseColMatRef::new(as_lower_csc(&a.pattern), &matrix.values);
-                symbolic
-                    .factorize_numeric_llt(
-                        &mut a.values,
-                        mat,
-                        Side::Lower,
-                        Default::default(),
-                        par,
-                        MemStack::new(&mut a.scratch),
-                        Default::default(),
-                    )
-                    .map_err(numeric_error)?;
-            }
-            Symbolic::Direct { symbolic, plan } => {
-                symbolic
-                    .factorize_numeric_llt_with_plan(
-                        &mut a.values,
-                        &matrix.values,
-                        plan,
-                        Default::default(),
-                        par,
-                        MemStack::new(&mut a.scratch),
-                        Default::default(),
-                    )
-                    .map_err(numeric_error)?;
+        if a.consecutive_mixed_failures < MIXED_FAILURE_LIMIT
+            && let (Some(mixed), Symbolic::Direct { symbolic, plan }) = (&mut a.mixed, &a.symbolic)
+        {
+            if mixed.factor(symbolic, plan, &a.pattern, &matrix.values, par) {
+                a.active_factor = Some(FactorKind::Mixed);
+            } else {
+                a.note_mixed_fallback(&mut self.mixed_stats);
             }
         }
-        if track {
+        if a.active_factor.is_none() {
+            a.factor_f64(par, Some(&matrix.values))?;
+        }
+        if track || a.active_factor == Some(FactorKind::Mixed) {
             a.input.clear();
             a.input.extend_from_slice(&matrix.values);
         }
-        a.factored = true;
         Ok(())
     }
 
@@ -607,23 +799,44 @@ impl LinearSolver for FaerSpdSolver {
         let a = self
             .analysis
             .as_mut()
-            .filter(|a| a.factored)
+            .filter(|a| a.active_factor.is_some())
             .ok_or(SolverError::OutOfOrder("solve before factor"))?;
         let n = a.pattern.n;
         if rhs.len() != n || x.len() != n {
             return Err(SolverError::DimensionMismatch("vector length".into()));
         }
         let _timer = spd_reuse::timer("faer.solve");
-        x.copy_from_slice(rhs);
-        let x = MatMut::from_column_major_slice_mut(x, n, 1);
-        let stack = MemStack::new(&mut a.scratch);
-        match &a.symbolic {
-            Symbolic::Wide(symbolic) => {
-                LltRef::new(symbolic, &a.values).solve_in_place_with_conj(Conj::No, x, par, stack)
+        if a.active_factor == Some(FactorKind::Mixed) {
+            if rhs.iter().any(|v| !v.is_finite()) {
+                return Err(SolverError::Backend("non-finite right-hand side".into()));
             }
-            Symbolic::Direct { symbolic, .. } => {
-                LltRef::new(symbolic, &a.values).solve_in_place_with_conj(Conj::No, x, par, stack)
+            let (Some(mixed), Symbolic::Direct { symbolic, .. }) = (&mut a.mixed, &a.symbolic)
+            else {
+                unreachable!("mixed factor requires the u32 numeric plan");
+            };
+            if mixed.solve(
+                symbolic,
+                par,
+                (&a.pattern, &a.input),
+                rhs,
+                x,
+                &mut self.mixed_stats.mixed_total_pcg_iters,
+            ) {
+                // A successful f32 factor alone does not clear a preceding PCG failure.
+                a.consecutive_mixed_failures = 0;
+                self.mixed_stats.mixed_solves += 1;
+                spd_reuse::count("faer.mixed_solve");
+                return Ok(());
             }
+            a.note_mixed_fallback(&mut self.mixed_stats);
+            // Keep the f64 factor for later right-hand sides of this same matrix.
+            a.factor_f64(par, None)?;
+        }
+        a.solve_f64(par, rhs, x);
+        if a.mixed.is_some() && x.iter().any(|v| !v.is_finite()) {
+            return Err(SolverError::Backend(
+                "f64 fallback produced a non-finite solution".into(),
+            ));
         }
         Ok(())
     }
@@ -696,16 +909,16 @@ mod tests {
             analysis: Some(Analysis {
                 pattern: matrix.pattern.clone(),
                 ordering: Ordering::Amd,
-                values: vec![0.0; symbolic.len_val()],
+                f64_layout: layout,
+                f64_factor: Some(F64Factor::new(symbolic.len_val(), layout)),
                 symbolic,
-                scratch_bytes: 0,
-                scratch: MemBuffer::new(layout),
-                factored: false,
+                mixed: None,
+                consecutive_mixed_failures: 0,
+                active_factor: None,
                 input: Vec::new(),
                 verified: None,
             }),
-            custom_options: None,
-            variable_patterns: false,
+            ..FaerSpdSolver::default()
         };
         let rhs: Vec<f64> = (0..matrix.pattern.n)
             .map(|i| (i % 7) as f64 - 3.0)
@@ -759,16 +972,16 @@ mod tests {
             analysis: Some(Analysis {
                 pattern: matrix.pattern.clone(),
                 ordering: Ordering::Amd,
-                values: vec![0.0; symbolic.len_val()],
+                f64_layout: layout,
+                f64_factor: Some(F64Factor::new(symbolic.len_val(), layout)),
                 symbolic,
-                scratch_bytes: 0,
-                scratch: MemBuffer::new(layout),
-                factored: false,
+                mixed: None,
+                consecutive_mixed_failures: 0,
+                active_factor: None,
                 input: Vec::new(),
                 verified: None,
             }),
-            custom_options: None,
-            variable_patterns: false,
+            ..FaerSpdSolver::default()
         };
         let result = solver.factor(matrix);
         solver.analysis = None;
@@ -826,7 +1039,7 @@ mod tests {
     }
 
     /// Tests that read or set faer's process-wide small-RHS switch hold this lock.
-    static FAST_PATH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static FAST_PATH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// The pre-permuted u32 path is bitwise the faer 0.24 usize path, simplicial and supernodal.
     #[test]

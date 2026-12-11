@@ -865,33 +865,34 @@ mod tests {
         )
     }
 
-    #[test]
-    fn dw_amg_matches_faer_across_wetting_drying_and_partial_grids() {
-        // 30x30 = 900 physical cells (> 256 coarsest cutoff => exercises multi-level AMG-FCG),
-        // wetting front across initially dry upland + incised channel + stage/flux BCs +
-        // ActiveDomain + PartialGrid (< 30% active subgrid).
+    fn compare_wetting_front(
+        reference: Box<dyn LinearSolver>,
+        candidate: Box<dyn LinearSolver>,
+    ) -> (f64, usize, usize) {
+        // The front crosses initially dry upland and an incised channel with stage/flux BCs.
+        // Active-domain and partial-grid solves precede later full-mesh solves.
         let (nx, ny) = (30, 30);
         let dx = 50.0;
         let (area, west_faces, east_faces) = synthetic_flow_area(nx, ny, dx);
         let n = area.mesh.physical_cell_count;
         let face_count = area.mesh.faces.len();
 
-        let mut dw_faer = DiffusionWave::new(&area, faer_solver()).unwrap();
-        let mut dw_amg = DiffusionWave::new(&area, amg_solver()).unwrap();
+        let mut dw_reference = DiffusionWave::new(&area, reference).unwrap();
+        let mut dw_candidate = DiffusionWave::new(&area, candidate).unwrap();
         // Register west channel inlet boundary cells so the 5-hop ActiveDomain stays < 30%.
         let boundary_cells: Vec<usize> = (13..17).map(|y| y * nx).collect();
-        dw_faer.set_active_boundary_cells(boundary_cells.clone());
-        dw_amg.set_active_boundary_cells(boundary_cells);
+        dw_reference.set_active_boundary_cells(boundary_cells.clone());
+        dw_candidate.set_active_boundary_cells(boundary_cells);
 
         // Start completely dry except a shallow pond at the west channel inlet.
-        let mut stage_faer: Vec<f64> = (0..n)
+        let mut stage_reference: Vec<f64> = (0..n)
             .map(|i| f64::from(area.mesh.cells[i].minimum_elevation))
             .collect();
         for y in 13..17 {
             let c = y * nx;
-            stage_faer[c] += 2.5;
+            stage_reference[c] += 2.5;
         }
-        let mut stage_amg = stage_faer.clone();
+        let mut stage_candidate = stage_reference.clone();
 
         let controls = StepControls {
             seconds: 15.0,
@@ -901,6 +902,7 @@ mod tests {
             max_iterations: 20,
         };
         let mut max_wse_diff = 0.0f64;
+        let mut wet_dry_differences = 0;
         let mut saw_partial = false;
         let mut saw_full = false;
 
@@ -951,8 +953,7 @@ mod tests {
             };
 
             let mut sources = vec![0.0; n];
-            // Later steps add a remote rainfall patch to force full-mesh multi-level AMG solves
-            // as well as partial-grid outer corrections!
+            // A remote rainfall patch forces full-mesh solves later in the transient.
             if step_idx >= 5 {
                 for y in 2..6 {
                     for x in 22..26 {
@@ -961,39 +962,35 @@ mod tests {
                 }
             }
 
-            let (terms_f, w_f, ow_f, p_f) = build_terms(&stage_faer);
-            let prep_f = PreparedFaces {
-                weights: &w_f,
-                outer_stage_weights: &ow_f,
-                pressure: &p_f,
+            let advance = |dw: &mut DiffusionWave<'_>, stage: &[f64]| {
+                let (terms, weights, outer_stage_weights, pressure) = build_terms(stage);
+                let prepared = PreparedFaces {
+                    weights: &weights,
+                    outer_stage_weights: &outer_stage_weights,
+                    pressure: &pressure,
+                };
+                dw.step_weighted(stage, &terms, &sources, controls, Some(prepared))
+                    .unwrap()
             };
-            let res_f = dw_faer
-                .step_weighted(&stage_faer, &terms_f, &sources, controls, Some(prep_f))
-                .unwrap();
+            let res_ref = advance(&mut dw_reference, &stage_reference);
+            let res_candidate = advance(&mut dw_candidate, &stage_candidate);
 
-            let (terms_a, w_a, ow_a, p_a) = build_terms(&stage_amg);
-            let prep_a = PreparedFaces {
-                weights: &w_a,
-                outer_stage_weights: &ow_a,
-                pressure: &p_a,
-            };
-            let res_a = dw_amg
-                .step_weighted(&stage_amg, &terms_a, &sources, controls, Some(prep_a))
-                .unwrap();
-
-            if dw_amg.diagnostics().percent_active < 99.9 {
+            if dw_candidate.diagnostics().percent_active < 99.9 {
                 saw_partial = true;
             } else {
                 saw_full = true;
             }
-            for (&zf, &za) in res_f.stage.iter().zip(&res_a.stage) {
-                max_wse_diff = max_wse_diff.max((zf - za).abs());
+            for (i, (&zr, &zc)) in res_ref.stage.iter().zip(&res_candidate.stage).enumerate() {
+                assert!(zr.is_finite() && zc.is_finite());
+                max_wse_diff = max_wse_diff.max((zr - zc).abs());
+                let wet_stage = f64::from(area.mesh.cells[i].minimum_elevation) + 1e-4;
+                wet_dry_differences += usize::from((zr > wet_stage) != (zc > wet_stage));
             }
-            stage_faer = res_f.stage;
-            stage_amg = res_a.stage;
+            stage_reference = res_ref.stage;
+            stage_candidate = res_candidate.stage;
         }
 
-        let wet_cells = stage_amg
+        let wet_cells = stage_candidate
             .iter()
             .enumerate()
             .filter(|&(i, &z)| z > f64::from(area.mesh.cells[i].minimum_elevation) + 1e-4)
@@ -1006,16 +1003,75 @@ mod tests {
             saw_partial,
             "expected partial/active subgrid solve to be exercised"
         );
-        assert!(
-            saw_full,
-            "expected full-mesh multi-level AMG solve to be exercised"
-        );
+        assert!(saw_full, "expected full-mesh solve to be exercised");
+        (max_wse_diff, wet_cells, wet_dry_differences)
+    }
+
+    #[test]
+    fn dw_amg_matches_faer_across_wetting_drying_and_partial_grids() {
+        // 900 cells exceed the AMG coarsest cutoff (256) on the full-mesh steps.
+        let (max_wse_diff, wet_cells, _) = compare_wetting_front(faer_solver(), amg_solver());
         eprintln!(
             "2D DW AMG vs faer (30x30, 12 steps, {wet_cells} wet cells): max |WSE_amg - WSE_faer| = {max_wse_diff:.3e} ft"
         );
         assert!(
             max_wse_diff < 1e-5,
             "2D DW WSE parity diff {max_wse_diff:.3e} ft >= 1e-5 ft (L2 gate 0.01 ft)"
+        );
+    }
+
+    #[test]
+    fn dw_mixed_faer_matches_f64_wetting_front_trajectory() {
+        use fast_unsteady_linalg::SolverError;
+        use fast_unsteady_linalg::faer_spd::{FaerSpdSolver, MixedStats, PrecisionMode};
+        use std::cell::Cell as Counter;
+        use std::rc::Rc;
+
+        struct ObservedFaer {
+            inner: FaerSpdSolver,
+            stats: Rc<Counter<MixedStats>>,
+        }
+
+        impl LinearSolver for ObservedFaer {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+
+            fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError> {
+                self.inner.analyze(pattern)
+            }
+
+            fn factor(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError> {
+                self.inner.factor(matrix)
+            }
+
+            fn solve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolverError> {
+                let result = self.inner.solve(rhs, x);
+                self.stats.set(self.inner.mixed_stats());
+                result
+            }
+        }
+
+        let stats = Rc::new(Counter::new(MixedStats::default()));
+        let reference = FaerSpdSolver::default().with_precision_mode(PrecisionMode::F64);
+        let candidate = ObservedFaer {
+            inner: FaerSpdSolver::default().with_precision_mode(PrecisionMode::MixedF32Pcg),
+            stats: Rc::clone(&stats),
+        };
+        let (max_wse_diff, wet_cells, wet_dry_differences) =
+            compare_wetting_front(Box::new(reference), Box::new(candidate));
+        let stats = stats.get();
+        eprintln!(
+            "2D DW mixed faer vs f64 (30x30, 12 steps, {wet_cells} wet cells): \
+             max |stage delta| = {max_wse_diff:.3e} ft, {wet_dry_differences} wet/dry differences, \
+             {stats:?}"
+        );
+        assert!(stats.mixed_solves > 0 && stats.mixed_total_pcg_iters > 0);
+        assert_eq!(stats.mixed_fallbacks, 0);
+        assert_eq!(wet_dry_differences, 0);
+        assert!(
+            max_wse_diff <= 1e-8,
+            "peak stage delta = {max_wse_diff:.3e} ft"
         );
     }
 }
