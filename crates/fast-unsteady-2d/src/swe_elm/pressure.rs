@@ -153,13 +153,14 @@ pub(super) fn interior_face_hydraulics_r43_with_mode(
 /// Hydraulic radius raised to the four-thirds power in the requested [`FloatingPointMode`].
 ///
 /// In [`FloatingPointMode::LegacyParity`], evaluates `native_pow::pow(radius, 4.0 / 3.0)`.
-/// In [`FloatingPointMode::WellBalanced`], evaluates `radius * radius.cbrt()`, avoiding
-/// binary64 representation error in the non-dyadic exponent `4.0 / 3.0`.
+/// In [`FloatingPointMode::WellBalanced`], evaluates `radius * cbrt_no_fma(radius)`,
+/// avoiding binary64 representation error in the non-dyadic exponent `4.0 / 3.0`
+/// without pulling `libm::cbrt` FMA instructions into the Linux release binary.
 #[inline]
 pub fn radius_four_thirds(radius: f64, mode: FloatingPointMode) -> f64 {
     match mode {
         FloatingPointMode::LegacyParity => crate::native_pow::pow(radius, 4.0 / 3.0),
-        FloatingPointMode::WellBalanced => radius * radius.cbrt(),
+        FloatingPointMode::WellBalanced => radius * crate::tuning::cbrt_no_fma(radius),
     }
 }
 

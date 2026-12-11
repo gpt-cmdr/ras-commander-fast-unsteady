@@ -1,26 +1,7 @@
 //! Normal and tangential water-surface gradients for diffusion-wave conductance.
 
 use crate::mesh::Mesh;
-use crate::tuning::FloatingPointMode;
-
-/// Error-free product `a * b = p + err` via Dekker/Veltkamp splitting.
-///
-/// Uses only standard IEEE-754 `+`, `-`, `*` (zero hardware FMA instructions),
-/// keeping the release binary compliant with the zero-FMA portability check
-/// while delivering 106-bit intermediate product accuracy.
-#[inline]
-fn two_prod_no_fma(a: f64, b: f64) -> (f64, f64) {
-    const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
-    let p = a * b;
-    let ca = SPLIT * a;
-    let ah = ca - (ca - a);
-    let al = a - ah;
-    let cb = SPLIT * b;
-    let bh = cb - (cb - b);
-    let bl = b - bh;
-    let err = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
-    (p, err)
-}
+use crate::tuning::{FloatingPointMode, two_prod_no_fma};
 
 /// 2x2 symmetric normal-equation determinant `xx * yy - xy * xy`.
 ///

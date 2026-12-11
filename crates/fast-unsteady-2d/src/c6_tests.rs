@@ -609,7 +609,7 @@ fn c6_kill_6_face_gradient_kahan_fma_determinant() {
         );
         assert!(
             wb_ulps <= 2.0,
-            "WellBalanced Kahan 2-FMA determinant error {wb_ulps:.3} ULP > 2.0 at theta={theta:.0e}"
+            "WellBalanced Dekker determinant error {wb_ulps:.3} ULP > 2.0 at theta={theta:.0e}"
         );
         eprintln!(
             "[C6-6 FaceGradient det theta={theta:.0e}] legacy={legacy_ulps:.2e} ULP -> WB={wb_ulps:.3} ULP"
@@ -634,7 +634,7 @@ fn c6_kill_7_manning_r43_and_friction_loss_complement() {
     let wb_ulps = exact_r43.ulp_error(r43_wb);
     assert!(
         wb_ulps <= 2.5,
-        "WellBalanced r * r.cbrt() error {wb_ulps:.3} ULP > 2.5"
+        "WellBalanced r * cbrt_no_fma(r) error {wb_ulps:.3} ULP > 2.5"
     );
 
     // 2. Complementary friction loss in deep, slow flow: R = 50 ft, v = 1e-8 ft/s, dt = 1 s.
@@ -1144,4 +1144,58 @@ fn closed_single_cell_mesh(dx: f64, datum: f32) -> Mesh {
         },
     ];
     Mesh::with_edge_vectors(cells, faces, face_points, 1, flat_cell_faces)
+}
+
+#[test]
+fn c6_cbrt_no_fma_accuracy_and_edge_cases() {
+    use crate::tuning::cbrt_no_fma;
+
+    assert_eq!(cbrt_no_fma(0.0).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(cbrt_no_fma(-0.0).to_bits(), (-0.0_f64).to_bits());
+    assert!(cbrt_no_fma(f64::NAN).is_nan());
+    assert_eq!(cbrt_no_fma(f64::INFINITY), f64::INFINITY);
+    assert_eq!(cbrt_no_fma(f64::NEG_INFINITY), f64::NEG_INFINITY);
+
+    // Exact integer and power-of-two cubes.
+    for &root in &[
+        1.0_f64, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0, 0.25, 0.5, 16.0, 1000.0, -3.0, -8.0,
+    ] {
+        let cube = root * root * root;
+        assert_eq!(cbrt_no_fma(cube), root, "exact cube failed for root={root}");
+    }
+
+    // Subnormal, extreme, and wide hydraulic range checks against std::f64::cbrt (<= 1 ULP).
+    let samples = [
+        f64::from_bits(1),
+        f64::MIN_POSITIVE * 0.5,
+        f64::MIN_POSITIVE,
+        1e-300,
+        1e-100,
+        1e-12,
+        1e-6,
+        1e-4,
+        0.123456789,
+        1.0,
+        2.0,
+        std::f64::consts::PI,
+        7.999999999999999,
+        8.0,
+        50.0,
+        1e4,
+        1e12,
+        1e100,
+        1e300,
+        f64::MAX,
+    ];
+    for &x in &samples {
+        for &val in &[x, -x] {
+            let got = cbrt_no_fma(val);
+            let reference = val.cbrt();
+            let ulp_diff = got.to_bits().abs_diff(reference.to_bits());
+            assert!(
+                ulp_diff <= 1,
+                "cbrt_no_fma({val:e})={got:e} differs from f64::cbrt={reference:e} by {ulp_diff} ULP"
+            );
+        }
+    }
 }

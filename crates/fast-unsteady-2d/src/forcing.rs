@@ -775,7 +775,11 @@ pub(crate) fn table_section_r43_with_mode(
                 MANNING_ENGLISH_SCALE,
                 mode,
             );
-            let p = if r > 0.0 { r * r.cbrt() } else { 0.0 };
+            let p = if r > 0.0 {
+                r * crate::tuning::cbrt_no_fma(r)
+            } else {
+                0.0
+            };
             (h, r, p)
         }
     }
