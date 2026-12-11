@@ -1,10 +1,11 @@
 //! Pressure corrections on an ordered subset of physical 2D cells.
 
 use super::FaceContinuityFlux;
-use crate::forcing::swe_interior_face_stage;
+use crate::forcing::{swe_interior_face_stage, swe_interior_face_stage_with_mode};
 use crate::geometry::FlowArea;
 use crate::htab::FaceHydraulics;
 use crate::mesh::Mesh;
+use crate::tuning::{FloatingPointMode, neumaier_add};
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, SolverError};
 
 /// Interior normal momentum coefficients frozen for one pressure solve.
@@ -81,7 +82,32 @@ pub fn interior_face_hydraulics(
     (stage, section, radius)
 }
 
+pub(super) fn interior_face_hydraulics_with_mode(
+    area: &FlowArea,
+    face: usize,
+    previous: [f64; 2],
+    iterate: [f64; 2],
+    iterate_weight: f64,
+    mode: FloatingPointMode,
+) -> (f64, FaceHydraulics, f64) {
+    let geometry = &area.mesh.faces[face];
+    let old_weight = 1.0 - iterate_weight;
+    let stage = [0, 1].map(|i| old_weight * previous[i] + iterate_weight * iterate[i]);
+    let invert = geometry
+        .cells
+        .map(|cell| f64::from(area.mesh.cells[cell].minimum_elevation));
+    let stage = swe_interior_face_stage_with_mode(
+        stage,
+        invert,
+        f64::from(geometry.minimum_elevation),
+        mode,
+    );
+    let (section, radius) = crate::forcing::table_section_with_mode(area, face, stage, mode);
+    (stage, section, radius)
+}
+
 /// Like [`interior_face_hydraulics`], also returning cached `pow(radius, 4/3)` from `FaceMemo`.
+#[allow(dead_code)]
 pub(super) fn interior_face_hydraulics_r43(
     area: &FlowArea,
     face: usize,
@@ -89,15 +115,52 @@ pub(super) fn interior_face_hydraulics_r43(
     iterate: [f64; 2],
     iterate_weight: f64,
 ) -> (f64, FaceHydraulics, f64, f64) {
+    interior_face_hydraulics_r43_with_mode(
+        area,
+        face,
+        previous,
+        iterate,
+        iterate_weight,
+        FloatingPointMode::LegacyParity,
+    )
+}
+
+pub(super) fn interior_face_hydraulics_r43_with_mode(
+    area: &FlowArea,
+    face: usize,
+    previous: [f64; 2],
+    iterate: [f64; 2],
+    iterate_weight: f64,
+    mode: FloatingPointMode,
+) -> (f64, FaceHydraulics, f64, f64) {
     let geometry = &area.mesh.faces[face];
     let old_weight = 1.0 - iterate_weight;
     let stage = [0, 1].map(|i| old_weight * previous[i] + iterate_weight * iterate[i]);
     let invert = geometry
         .cells
         .map(|cell| f64::from(area.mesh.cells[cell].minimum_elevation));
-    let stage = swe_interior_face_stage(stage, invert, f64::from(geometry.minimum_elevation));
-    let (section, radius, r43) = crate::forcing::table_section_r43(area, face, stage);
+    let stage = swe_interior_face_stage_with_mode(
+        stage,
+        invert,
+        f64::from(geometry.minimum_elevation),
+        mode,
+    );
+    let (section, radius, r43) =
+        crate::forcing::table_section_r43_with_mode(area, face, stage, mode);
     (stage, section, radius, r43)
+}
+
+/// Hydraulic radius raised to the four-thirds power in the requested [`FloatingPointMode`].
+///
+/// In [`FloatingPointMode::LegacyParity`], evaluates `native_pow::pow(radius, 4.0 / 3.0)`.
+/// In [`FloatingPointMode::WellBalanced`], evaluates `radius * radius.cbrt()`, avoiding
+/// binary64 representation error in the non-dyadic exponent `4.0 / 3.0`.
+#[inline]
+pub fn radius_four_thirds(radius: f64, mode: FloatingPointMode) -> f64 {
+    match mode {
+        FloatingPointMode::LegacyParity => crate::native_pow::pow(radius, 4.0 / 3.0),
+        FloatingPointMode::WellBalanced => radius * radius.cbrt(),
+    }
 }
 
 /// Manning friction multiplier from evaluated wetted face properties and the
@@ -108,6 +171,21 @@ pub(super) fn interior_face_hydraulics_r43(
 pub fn manning_gamma(radius_power: f64, roughness: f64, speed: f64, gravity_step: f64) -> f64 {
     let drag = ((roughness * roughness) * gravity_step) * speed;
     radius_power / (drag + radius_power)
+}
+
+/// Complementary Manning friction loss `1 - gamma = drag / (drag + radius_power)`.
+///
+/// Computes the ratio directly without subtracting `gamma` from `1.0`, avoiding
+/// catastrophic cancellation in deep, slow flow (`drag << radius_power`).
+#[inline]
+pub fn manning_friction_loss(
+    radius_power: f64,
+    roughness: f64,
+    speed: f64,
+    gravity_step: f64,
+) -> f64 {
+    let drag = ((roughness * roughness) * gravity_step) * speed;
+    drag / (drag + radius_power)
 }
 
 /// Apply one pressure correction to the mapped stages in solve order. Apply
@@ -205,6 +283,10 @@ pub struct ActivePressure {
     product_rows: Option<Vec<Vec<Option<usize>>>>,
     cells: Vec<usize>,
     face_count: usize,
+    fp_mode: FloatingPointMode,
+    stage_diag: Vec<f64>,
+    stage_terms: Vec<(usize, f64, f64)>,
+    product_comp: Vec<f64>,
 }
 
 impl ActivePressure {
@@ -275,7 +357,27 @@ impl ActivePressure {
             product_rows,
             cells: active.to_vec(),
             face_count: mesh.faces.len(),
+            fp_mode: FloatingPointMode::from_env(),
+            stage_diag: vec![0.0; n],
+            stage_terms: Vec::new(),
+            product_comp: vec![0.0; n],
         })
+    }
+
+    /// Override the floating-point evaluation mode for this pressure system.
+    pub fn with_fp_mode(mut self, mode: FloatingPointMode) -> Self {
+        self.fp_mode = mode;
+        self
+    }
+
+    /// Update the floating-point evaluation mode for subsequent assemblies.
+    pub fn set_fp_mode(&mut self, mode: FloatingPointMode) {
+        self.fp_mode = mode;
+    }
+
+    /// Active floating-point evaluation mode.
+    pub fn fp_mode(&self) -> FloatingPointMode {
+        self.fp_mode
     }
 
     pub fn pattern(&self) -> &CsrPattern {
@@ -324,6 +426,36 @@ impl ActivePressure {
         stage_faces: &[usize],
         active_faces: Option<&[bool]>,
     ) -> Result<(), SolverError> {
+        self.prepare_native_inner(mesh, weights, stage_faces, None, active_faces)
+    }
+
+    /// Freeze the hydraulic coefficient matrix for one outer sweep, supplying explicit
+    /// boundary stage elevations `(face, elevation)` for well-balanced stage differences.
+    pub(super) fn prepare_native_with_stage_elevations(
+        &mut self,
+        mesh: &Mesh,
+        weights: &[f64],
+        stage_faces: &[usize],
+        stage_elevations: &[(usize, f64)],
+        active_faces: Option<&[bool]>,
+    ) -> Result<(), SolverError> {
+        self.prepare_native_inner(
+            mesh,
+            weights,
+            stage_faces,
+            Some(stage_elevations),
+            active_faces,
+        )
+    }
+
+    fn prepare_native_inner(
+        &mut self,
+        mesh: &Mesh,
+        weights: &[f64],
+        stage_faces: &[usize],
+        stage_elevations: Option<&[(usize, f64)]>,
+        active_faces: Option<&[bool]>,
+    ) -> Result<(), SolverError> {
         if weights.len() != self.face_count
             || mesh.faces.len() != self.face_count
             || active_faces.is_some_and(|mask| mask.len() != self.face_count)
@@ -344,6 +476,8 @@ impl ActivePressure {
         let values = &mut self.hydraulic;
         let ptr = &self.matrix.pattern.row_ptr;
         values.fill(0.0);
+        self.stage_diag.fill(0.0);
+        self.stage_terms.clear();
         for (&cell, &diagonal) in self.cells.iter().zip(ptr) {
             for entry in mesh.cell_faces(cell) {
                 if selected(entry.face) && mesh.boundary_cell(entry.face).is_none() {
@@ -351,17 +485,35 @@ impl ActivePressure {
                 }
             }
         }
-        for &face in stage_faces {
-            let Some((cell, _)) = mesh.faces.get(face).and_then(|_| mesh.boundary_cell(face))
-            else {
-                return Err(SolverError::Pattern(format!(
-                    "invalid prescribed-stage face {face}"
-                )));
-            };
-            if selected(face)
-                && let Ok(row) = self.cells.binary_search(&cell)
-            {
-                values[ptr[row]] += weights[face];
+        if let Some(elevations) = stage_elevations {
+            for &(face, elevation) in elevations {
+                let Some((cell, _)) = mesh.faces.get(face).and_then(|_| mesh.boundary_cell(face))
+                else {
+                    return Err(SolverError::Pattern(format!(
+                        "invalid prescribed-stage face {face}"
+                    )));
+                };
+                if selected(face)
+                    && let Ok(row) = self.cells.binary_search(&cell)
+                {
+                    values[ptr[row]] += weights[face];
+                    self.stage_terms.push((row, weights[face], elevation));
+                }
+            }
+        } else {
+            for &face in stage_faces {
+                let Some((cell, _)) = mesh.faces.get(face).and_then(|_| mesh.boundary_cell(face))
+                else {
+                    return Err(SolverError::Pattern(format!(
+                        "invalid prescribed-stage face {face}"
+                    )));
+                };
+                if selected(face)
+                    && let Ok(row) = self.cells.binary_search(&cell)
+                {
+                    values[ptr[row]] += weights[face];
+                    self.stage_diag[row] += weights[face];
+                }
             }
         }
         for link in &self.links {
@@ -383,13 +535,24 @@ impl ActivePressure {
             ));
         }
         let pattern = &self.matrix.pattern;
-        native_pressure_product(
-            pattern,
-            &self.hydraulic,
-            rows,
-            &mut self.rhs,
-            self.product_rows.as_deref(),
-        );
+        match self.fp_mode {
+            FloatingPointMode::LegacyParity => native_pressure_product(
+                pattern,
+                &self.hydraulic,
+                rows,
+                &mut self.rhs,
+                self.product_rows.as_deref(),
+            ),
+            FloatingPointMode::WellBalanced => native_pressure_product_well_balanced(
+                pattern,
+                &self.hydraulic,
+                rows,
+                &self.stage_terms,
+                &self.stage_diag,
+                &mut self.rhs,
+                &mut self.product_comp,
+            ),
+        }
         let values = &mut self.matrix.values;
         values.copy_from_slice(&self.hydraulic);
         for ((&diagonal, row), rhs) in pattern.row_ptr.iter().zip(rows).zip(&mut self.rhs) {
@@ -527,5 +690,74 @@ fn native_pressure_product(
         for entry in bounds[0] + 1..bounds[1] {
             product[col[entry]] += values[entry] * rows[i].stage;
         }
+    }
+}
+
+/// Evaluate the SWE-ELM symmetric Laplacian pressure product in the specified [`FloatingPointMode`].
+pub fn native_pressure_product_with_mode(
+    pattern: &CsrPattern,
+    values: &[f64],
+    rows: &[FixedContinuityRow],
+    product: &mut [f64],
+    mode: FloatingPointMode,
+) {
+    match mode {
+        FloatingPointMode::LegacyParity => {
+            native_pressure_product(pattern, values, rows, product, None)
+        }
+        FloatingPointMode::WellBalanced => {
+            let mut comp = vec![0.0; product.len()];
+            native_pressure_product_well_balanced(
+                pattern,
+                values,
+                rows,
+                &[],
+                &[],
+                product,
+                &mut comp,
+            );
+        }
+    }
+}
+
+/// Well-balanced edge-difference SWE-ELM pressure product with Neumaier compensated summation.
+fn native_pressure_product_well_balanced(
+    pattern: &CsrPattern,
+    values: &[f64],
+    rows: &[FixedContinuityRow],
+    stage_terms: &[(usize, f64, f64)],
+    stage_diag: &[f64],
+    product: &mut [f64],
+    comp: &mut [f64],
+) {
+    product.fill(0.0);
+    comp.fill(0.0);
+    let ptr = &pattern.row_ptr;
+    let col = &pattern.col_idx;
+    for (row, bounds) in ptr.windows(2).enumerate() {
+        let z_row = rows[row].stage;
+        for entry in bounds[0] + 1..bounds[1] {
+            let other = col[entry];
+            let weight = -values[entry];
+            if weight != 0.0 {
+                let flux = weight * (z_row - rows[other].stage);
+                neumaier_add(&mut product[row], &mut comp[row], flux);
+                neumaier_add(&mut product[other], &mut comp[other], -flux);
+            }
+        }
+    }
+    for &(row, weight, elevation) in stage_terms {
+        if weight != 0.0 {
+            let flux = weight * (rows[row].stage - elevation);
+            neumaier_add(&mut product[row], &mut comp[row], flux);
+        }
+    }
+    for (row, &weight) in stage_diag.iter().enumerate() {
+        if weight != 0.0 {
+            neumaier_add(&mut product[row], &mut comp[row], weight * rows[row].stage);
+        }
+    }
+    for (sum, c) in product.iter_mut().zip(comp.iter()) {
+        *sum += *c;
     }
 }

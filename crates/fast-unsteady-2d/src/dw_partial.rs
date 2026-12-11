@@ -4,6 +4,7 @@ use crate::dw::{
     FaceTerm, PreparedFaces, RESIDUAL_AREA_FRACTION, StageFace, StepControls, update_maximum,
 };
 use crate::mesh::Mesh;
+use crate::tuning::{FloatingPointMode, neumaier_add};
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use std::collections::VecDeque;
 
@@ -27,6 +28,7 @@ pub(crate) struct PartialStep<'a> {
     pub base_target: &'a [f64],
     pub face_terms: &'a [FaceTerm],
     pub controls: StepControls,
+    pub fp_mode: FloatingPointMode,
 }
 
 pub(crate) struct PartialCorrection {
@@ -192,6 +194,7 @@ impl PartialGrid {
             values: Vec::new(),
         };
         let mut local_diagonal = Vec::with_capacity(len);
+        let mut local_stage_terms: Vec<(usize, f64, f64)> = Vec::new();
         let mut target = Vec::with_capacity(len);
         let mut rhs = Vec::with_capacity(len);
         for (pos, &cell) in self.cells.iter().enumerate() {
@@ -218,7 +221,11 @@ impl PartialGrid {
                 if self.keeps(a, b) {
                     weights -= full.values[slot];
                 } else if full.values[slot] != 0.0 {
-                    let discharge = step.prepared.pressure[face].cut_discharge(stage[a], stage[b]);
+                    let discharge = step.prepared.pressure[face].cut_discharge_with_mode(
+                        stage[a],
+                        stage[b],
+                        step.fp_mode,
+                    );
                     balance -= (discharge * step.controls.seconds) * f64::from(entry.orientation);
                 }
             }
@@ -228,7 +235,14 @@ impl PartialGrid {
                 let boundary = active_stage_faces[stage_cursor].1;
                 let weight = step.prepared.outer_stage_weights[boundary.index];
                 weights += weight;
-                balance += weight * boundary.elevation;
+                match step.fp_mode {
+                    FloatingPointMode::LegacyParity => {
+                        balance += weight * boundary.elevation;
+                    }
+                    FloatingPointMode::WellBalanced => {
+                        local_stage_terms.push((pos, weight, boundary.elevation));
+                    }
+                }
                 stage_cursor += 1;
             }
 
@@ -259,16 +273,27 @@ impl PartialGrid {
         }
 
         let mut pressure = vec![0.0; len];
-        local_pressure_product(
-            full,
-            &matrix,
-            &local_diagonal,
-            &self.cells,
-            &positions,
-            &self.levels,
-            stage,
-            &mut pressure,
-        );
+        let mut pressure_comp = vec![0.0; len];
+        match step.fp_mode {
+            FloatingPointMode::LegacyParity => local_pressure_product(
+                full,
+                &matrix,
+                &local_diagonal,
+                &self.cells,
+                &positions,
+                &self.levels,
+                stage,
+                &mut pressure,
+            ),
+            FloatingPointMode::WellBalanced => local_pressure_product_well_balanced(
+                &matrix,
+                &self.cells,
+                stage,
+                &local_stage_terms,
+                &mut pressure,
+                &mut pressure_comp,
+            ),
+        }
         let mut first_residual = (0.0, -1);
         for ((balance, &p), &cell) in rhs.iter_mut().zip(&pressure).zip(&self.cells) {
             *balance -= p;
@@ -306,16 +331,26 @@ impl PartialGrid {
                 before_local[pos] = corrected[cell];
                 corrected[cell] += correction;
             }
-            local_pressure_product(
-                full,
-                &matrix,
-                &local_diagonal,
-                &self.cells,
-                &positions,
-                &self.levels,
-                &corrected,
-                &mut pressure,
-            );
+            match step.fp_mode {
+                FloatingPointMode::LegacyParity => local_pressure_product(
+                    full,
+                    &matrix,
+                    &local_diagonal,
+                    &self.cells,
+                    &positions,
+                    &self.levels,
+                    &corrected,
+                    &mut pressure,
+                ),
+                FloatingPointMode::WellBalanced => local_pressure_product_well_balanced(
+                    &matrix,
+                    &self.cells,
+                    &corrected,
+                    &local_stage_terms,
+                    &mut pressure,
+                    &mut pressure_comp,
+                ),
+            }
             let mut maximum_volume_residual: f64 = 0.0;
             let mut maximum_depth = (0.0, -1);
             let mut maximum_correction = (0.0, -1);
@@ -433,6 +468,41 @@ fn local_pressure_product(
         for index in local_pattern.row_ptr[pos] + 1..local_pattern.row_ptr[pos + 1] {
             out[local_pattern.col_idx[index]] += local_matrix.values[index] * z;
         }
+    }
+}
+
+/// Well-balanced edge-difference local pressure product with Neumaier compensated summation.
+fn local_pressure_product_well_balanced(
+    local_matrix: &CsrMatrix,
+    cells: &[usize],
+    stage: &[f64],
+    local_stage_terms: &[(usize, f64, f64)],
+    out: &mut [f64],
+    comp: &mut [f64],
+) {
+    out.fill(0.0);
+    comp.fill(0.0);
+    let local_pattern = &local_matrix.pattern;
+    for (pos, &cell) in cells.iter().enumerate() {
+        let z_row = stage[cell];
+        for index in local_pattern.row_ptr[pos] + 1..local_pattern.row_ptr[pos + 1] {
+            let col = local_pattern.col_idx[index];
+            let weight = -local_matrix.values[index];
+            if weight != 0.0 {
+                let flux = weight * (z_row - stage[cells[col]]);
+                neumaier_add(&mut out[pos], &mut comp[pos], flux);
+                neumaier_add(&mut out[col], &mut comp[col], -flux);
+            }
+        }
+    }
+    for &(pos, weight, elevation) in local_stage_terms {
+        if weight != 0.0 {
+            let flux = weight * (stage[cells[pos]] - elevation);
+            neumaier_add(&mut out[pos], &mut comp[pos], flux);
+        }
+    }
+    for (sum, c) in out.iter_mut().zip(comp.iter()) {
+        *sum += *c;
     }
 }
 

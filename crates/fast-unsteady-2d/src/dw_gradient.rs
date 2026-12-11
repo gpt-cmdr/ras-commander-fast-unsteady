@@ -1,6 +1,23 @@
 //! Normal and tangential water-surface gradients for diffusion-wave conductance.
 
 use crate::mesh::Mesh;
+use crate::tuning::FloatingPointMode;
+
+/// 2x2 symmetric normal-equation determinant `xx * yy - xy * xy`.
+///
+/// In [`FloatingPointMode::WellBalanced`], uses Kahan's 2-FMA algorithm
+/// (`xx.mul_add(yy, -w) + (-xy).mul_add(xy, w)` with `w = xy * xy`) so
+/// nearly collinear face normals do not suffer catastrophic cancellation.
+#[inline]
+pub(crate) fn determinant_2x2(xx: f64, xy: f64, yy: f64, mode: FloatingPointMode) -> f64 {
+    match mode {
+        FloatingPointMode::LegacyParity => xx * yy - xy * xy,
+        FloatingPointMode::WellBalanced => {
+            let w = xy * xy;
+            xx.mul_add(yy, -w) + (-xy).mul_add(xy, w)
+        }
+    }
+}
 
 pub(crate) struct FaceGradient {
     pub(crate) inverse_distance: f64,
@@ -9,7 +26,15 @@ pub(crate) struct FaceGradient {
 }
 
 impl FaceGradient {
+    #[allow(dead_code)]
     pub(crate) fn build(mesh: &Mesh) -> Result<Vec<Self>, String> {
+        Self::build_with_mode(mesh, FloatingPointMode::LegacyParity)
+    }
+
+    pub(crate) fn build_with_mode(
+        mesh: &Mesh,
+        mode: FloatingPointMode,
+    ) -> Result<Vec<Self>, String> {
         let normals = &mesh.face_solver_normals;
         let centers = mesh.hydraulic_cell_centers()?;
 
@@ -40,7 +65,7 @@ impl FaceGradient {
                 let xx = (n[0][0] * n[0][0] + n[1][0] * n[1][0]) + n[2][0] * n[2][0];
                 let xy = (n[0][0] * n[0][1] + n[1][0] * n[1][1]) + n[2][0] * n[2][1];
                 let yy = (n[0][1] * n[0][1] + n[1][1] * n[1][1]) + n[2][1] * n[2][1];
-                let determinant = xx * yy - xy * xy;
+                let determinant = determinant_2x2(xx, xy, yy, mode);
                 if determinant.abs() < 1e-10 {
                     continue;
                 }

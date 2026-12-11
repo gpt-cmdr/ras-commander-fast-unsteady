@@ -23,3 +23,8 @@ pub mod soa;
 mod structure_velocity;
 pub mod swe_elm;
 pub mod tuning;
+
+pub use tuning::FloatingPointMode;
+
+#[cfg(test)]
+mod c6_tests;
