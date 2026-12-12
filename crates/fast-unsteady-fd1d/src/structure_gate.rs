@@ -22,8 +22,9 @@ impl GateSchedule {
         }
     }
 
-    /// Evaluate a gate opening at the solver's float32 hour clock. Within an interval use
-    /// the right-anchored the native routine operation order. The endpoints are held outside the series.
+    /// Evaluate a gate opening at the solver's float32 hour clock. Within an interval the
+    /// interpolation is right-anchored, in that operation order. The endpoints are held outside
+    /// the series.
     pub fn opening_at(&self, hour: f32) -> f32 {
         let right = self.time_hours.partition_point(|&t| t < hour);
         if right == 0 {
@@ -52,7 +53,7 @@ pub(crate) struct ElevationControl {
 }
 
 impl ElevationControl {
-    /// the native routine uses the accepted headwater and rates in feet per minute.
+    /// Advances the opening from the accepted headwater; the rates are in feet per minute.
     pub(crate) fn advance(self, opening: f32, stage: f32, dt_hours: f32) -> f32 {
         if stage >= self.open_stage {
             (opening + (self.open_rate * dt_hours) * 60.0).min(self.maximum)

@@ -21,7 +21,7 @@ pub(crate) fn headwater(
     if flow <= 0.0 {
         return None;
     }
-    // the native routine passes a relative flow tolerance of 0.0001 to the native routine.
+    // Relative flow tolerance for accepting a trial stage.
     let flow_tolerance = 0.0001;
     // The embankment flow starts above its minimum crest plus the 0.01 ft cutoff.
     // A gate that can pass water independently supplies its own lower stage.

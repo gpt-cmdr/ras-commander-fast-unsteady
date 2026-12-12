@@ -116,8 +116,8 @@ pub fn read_crossings(bundle: &Bundle, grid: &Grid) -> Result<Vec<Crossing>, Ref
 }
 
 impl Crossing {
-    /// Cross-section node values that native's per-pass crossing routine leaves
-    /// behind: the single-precision headwater and tailwater cell stages and the
+    /// Cross-section node values left behind by each pass of the crossing: the
+    /// single-precision headwater and tailwater cell stages and the
     /// upstream face discharge entering the pass.
     ///
     /// Native writes them only when either stage cell is above its bed, so dry

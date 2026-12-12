@@ -49,7 +49,7 @@ impl Hager {
         (shape * 0.6 * self.root_gravity * acceleration * correction).max(0.0)
     }
 
-    // the native routine applies the shape-specific reduction before the ogee design-head factor.
+    // The shape-specific reduction is applied before the ogee design-head factor.
     fn submerged_factor(&self, ratio: f32, direct_drop: f32) -> f32 {
         match self.crest {
             HagerCrest::Broad { .. } => crate::weir_submergence::broad_crest_factor(ratio),
@@ -724,7 +724,8 @@ impl LateralWeir {
             .flat_map(|(i, seg)| {
                 let [up, down] = [z[seg.node], z[seg.node + 1]];
                 self.stations[i..=i + 1].iter().map(move |&station| {
-                    // the native routine gets crest-station stages from the native routine before taking the maximum.
+                    // Crest-station stages come from the segment end-node stages, interpolated at
+                    // interior stations, before the maximum is taken.
                     if station == seg.start {
                         up
                     } else if station == seg.end {
@@ -864,8 +865,9 @@ impl LateralWeir {
                     hager_headwater(seg, 0.0).as_ref(),
                 ));
             }
-            // the native routine selects numerical derivatives from the discharge-weighted mean
-            // submergence of the entire weir. the native routine bounds the stage perturbation.
+            // For plain weirs (no gates or culvert), numerical derivatives are selected from the
+            // discharge-weighted mean submergence of the entire weir. The stage perturbation is
+            // bounded.
             let numerical = if self.gates.is_empty() && self.culvert.is_none() {
                 submergence.magnitude > 0.0
                     && submergence.weighted_ratio / submergence.magnitude > 0.75
@@ -1590,8 +1592,8 @@ pub(crate) fn read_at(
     let stations: Vec<_> = points.iter().map(|p| p.1.clamp(first, last)).collect();
     let gates = crate::lateral_gate::read(b, &stations, structure_id)?;
     let culvert = crate::lateral_culvert::read(b, &stations, gravity, structure_id)?;
-    // the native routine applies the warm-up blend to plain pool weirs in the
-    // multi-lateral path as well as to gated and culverted structures.
+    // The warm-up blend applies to plain pool weirs in the multi-lateral path as well as to
+    // gated and culverted structures.
     let blend_initial_flow = culvert.is_some()
         || !gates.is_empty()
         || (name.len() > 1

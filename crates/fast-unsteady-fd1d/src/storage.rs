@@ -323,7 +323,7 @@ impl Pool {
     fn accounting_volume_at(&self, stage: f32) -> f32 {
         match (&self.shape, self.row) {
             (Shape::Constant(area), Some(_)) => {
-                // the native routine forms the summary volume in cubic feet before conversion.
+                // The summary volume is formed in cubic feet before conversion.
                 let volume_ft3 = (stage - self.minimum) * (area * 43560.0);
                 volume_ft3 / 43560.0
             }

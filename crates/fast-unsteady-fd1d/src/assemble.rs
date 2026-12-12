@@ -439,11 +439,12 @@ impl Assembler {
         };
         let dzw = zj - zi;
 
-        // Momentum Jacobian. The native code hoists g*Abar and (0.5*g)*B as common
-        // subexpressions; the groupings below are the ones that make every entry bitwise on the
-        // JH p04 reference systems recorded while HEC-RAS was running (54 of 54 segment-solves per entry type).
+        // Momentum Jacobian. g*Abar and theta*(0.5*g) are computed once and reused as common
+        // subexpressions; the groupings below are the ones that make every entry bitwise equal on
+        // the JH p04 reference systems recorded while HEC-RAS was running (54 of 54
+        // segment-solves per entry type).
         let gab = g * abar;
-        // theta*g*Abar and theta*(0.5*g) are hoisted too (pinned on the theta = 0.8 reference systems).
+        // theta*g*Abar is hoisted too (pinned on the theta = 0.8 reference systems).
         let tgab = (theta * g) * abar;
         let th_half_g = theta * (0.5 * g);
         let loc_i = (ni.omf * lob + ni.f1 * lch) * half_w_dt;
@@ -514,8 +515,8 @@ pub struct NodeQ {
 }
 
 impl NodeQ {
-    /// `prev` carries the values the native code keeps when a quantity is undefined (zero
-    /// conveyance or channel area).
+    /// `prev` supplies the values kept when a quantity is undefined (zero conveyance or channel
+    /// area).
     #[inline]
     pub fn new(p: &XsProps, q: f32, prev: &NodeQ, first: bool) -> Self {
         let k = p.k2 + p.k1;

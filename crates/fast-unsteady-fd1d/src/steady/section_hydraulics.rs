@@ -150,8 +150,7 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
 }
 
-/// Splits the interval list at `b` when `b` lies strictly inside one of its intervals (native
-/// the native routines).
+/// Splits the interval list at `b` when `b` lies strictly inside one of its intervals.
 fn split_at(list: &mut Vec<[f32; 2]>, b: f32) {
     let mut k = list.len() + 1;
     let mut eq = false;
@@ -370,7 +369,7 @@ impl XsSteady {
         self.levees.trim_wet_intervals(ws, out);
     }
 
-    /// Native (overbank n breaks) then the native routine (channel as one section).
+    /// Builds the sections: the overbank n breaks first, then the channel as one section.
     fn nsections(&self, wet: &[[f32; 2]], s: &mut Vec<[f32; 2]>, copy: &mut Vec<[f32; 2]>) {
         s.clear();
         s.extend_from_slice(wet);
@@ -771,7 +770,8 @@ impl XsSteady {
     }
 }
 
-/// the native routine over the right ends of an interval list.
+/// First interval whose right end is at or above `x`: its 1-based index (`len + 1` when none)
+/// and whether that end equals `x`.
 #[inline]
 fn first_at_or_above_right(list: &[[f32; 2]], x: f32) -> (usize, bool) {
     for (k, s) in list.iter().enumerate() {

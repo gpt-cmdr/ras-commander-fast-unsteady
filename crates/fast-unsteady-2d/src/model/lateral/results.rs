@@ -165,8 +165,9 @@ impl LateralSeries {
             let (_, _, ratio) = weir.hydraulics(piece, section_stage, tail);
             submergence = submergence.max(ratio);
             if transfer > 0.0 {
-                // Native accumulates the reported variables in the native routine, one call per wetted
-                // midpoint half, using the passed stage minus the chord crest at each call end.
+                // The reported variables are accumulated one call per wetted piece (whole when
+                // coupling sweeps are configured, otherwise per midpoint half), using the passed
+                // stage minus the chord crest at each call end.
                 let native = weir.weir_calls(piece, section_stage, tail);
                 for call in native.calls {
                     let span = call.end - call.start;

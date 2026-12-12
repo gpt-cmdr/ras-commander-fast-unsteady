@@ -49,10 +49,10 @@ impl RatingFamily {
         self.submerged_from_bracket(flow, tailwater, left, right)
     }
 
-    /// Native with the native routine. Above the highest tailwater curve the outer two
-    /// curves are extrapolated; when that headwater exceeds the free-flow headwater, the native routine
-    /// replaces it with the tailwater and zero slopes (no head loss). `free` is the free-flow
-    /// headwater at the same section.
+    /// Submerged headwater from the tailwater rating curves. Above the highest tailwater curve
+    /// the outer two curves are extrapolated; when that headwater exceeds the free-flow
+    /// headwater, it is replaced with the tailwater and zero slopes (no head loss). `free` is
+    /// the free-flow headwater at the same section.
     pub(crate) fn crossing_submerged_headwater(
         &self,
         flow: f32,
@@ -144,7 +144,7 @@ impl RatingFamily {
     }
 
     /// The preprocessor's free-flow headwater and its slope with respect to discharge.
-    /// the native routine anchors at the lower ordinate and uses the end segment outside the range.
+    /// The line is anchored at the lower ordinate and uses the end segment outside the range.
     pub fn free_headwater(&self, flow: f32) -> (f32, f32) {
         let curve = &self.free_flow;
         let r = curve
@@ -156,7 +156,8 @@ impl RatingFamily {
     }
 }
 
-/// the native routine returns exact-knot elevations with the adjacent slopes averaged.
+/// Returns exact-knot elevations with the adjacent slopes averaged; `None` when the flow matches
+/// a repeated knot.
 fn curve_headwater(curve: &[RatingPoint], flow: f32) -> Option<(f32, f32)> {
     if curve.len() == 1 {
         return Some((curve[0].headwater, 0.0));

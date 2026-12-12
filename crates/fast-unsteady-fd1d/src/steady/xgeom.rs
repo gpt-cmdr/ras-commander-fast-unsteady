@@ -418,9 +418,9 @@ impl XGeometry {
             }
             super::obstruction::apply(&mut x, &mut y, [left, right, top]);
         }
-        // Several n values in the main channel select the composite channel n (native
-        // the native routine). That is qualified only where a channel bank is steeper than the default
-        // 5H:1V composite slope; the flatter case is refused.
+        // Several n values in the main channel select the composite channel n. That is
+        // qualified only where a channel bank is steeper than the default 5H:1V composite
+        // slope; the flatter case is refused.
         let channel_regions = (0..nn)
             .filter(|&k| {
                 n_sta.get(k + 1).copied().unwrap_or(f32::INFINITY) > bank_left

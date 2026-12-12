@@ -36,8 +36,8 @@ impl FlapCulvert {
         } else {
             0.0
         };
-        // the native routine reorders the perturbed stages by head but clears the reversal
-        // flag for the culvert flap check while evaluating the Jacobian.
+        // The perturbed stages are reordered by head, but the reversal flag is cleared for the
+        // culvert flap check while the Jacobian is evaluated.
         let (barrel, mut slopes) = if (reverse && !probe) == self.reverse_only {
             self.barrel.live_transfer(stage)
         } else {
