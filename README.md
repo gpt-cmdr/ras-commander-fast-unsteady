@@ -146,7 +146,7 @@ These options do not change results; each is checked bitwise against the default
 
 | Option | Default | Effect |
 |---|---|---|
-| `--spd-cache-mb N` | 256 | Per-thread byte budget of the symmetric-solver pattern cache, which reuses the analysis of a repeated sparsity pattern and skips a refactorization when the matrix values are unchanged. `0` turns the cache off. |
+| `--spd-cache-mb N` | 1024 | Per-thread byte budget of the symmetric-solver pattern cache, which reuses the analysis of a repeated sparsity pattern and skips a refactorization when the matrix values are unchanged. `0` turns the cache off. |
 | `--threads N` | 1 | Worker threads for the SWE-ELM face loops. Other engines run one worker. Keep the default: on the qualified SWE-ELM plans every thread count above 1 was slower ([benchmark](docs/benchmarks/2026-12-04-thread-scaling.md)). |
 | `--rust-mode strict` | strict | The only mode in this release. |
 
