@@ -439,12 +439,12 @@ impl Assembler {
         };
         let dzw = zj - zi;
 
-        // Momentum Jacobian. g*Abar and (0.5*g)*B are computed once and reused as common
+        // Momentum Jacobian. g*Abar and theta*(0.5*g) are computed once and reused as common
         // subexpressions; the groupings below are the ones that make every entry bitwise equal on
         // the JH p04 reference systems recorded while HEC-RAS was running (54 of 54
         // segment-solves per entry type).
         let gab = g * abar;
-        // theta*g*Abar and theta*(0.5*g) are hoisted too (pinned on the theta = 0.8 reference systems).
+        // theta*g*Abar is hoisted too (pinned on the theta = 0.8 reference systems).
         let tgab = (theta * g) * abar;
         let th_half_g = theta * (0.5 * g);
         let loc_i = (ni.omf * lob + ni.f1 * lch) * half_w_dt;

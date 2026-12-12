@@ -156,7 +156,8 @@ impl RatingFamily {
     }
 }
 
-/// Returns exact-knot elevations with the adjacent slopes averaged.
+/// Returns exact-knot elevations with the adjacent slopes averaged; `None` when the flow matches
+/// a repeated knot.
 fn curve_headwater(curve: &[RatingPoint], flow: f32) -> Option<(f32, f32)> {
     if curve.len() == 1 {
         return Some((curve[0].headwater, 0.0));

@@ -311,7 +311,10 @@ impl SteadyCtx {
         };
         // First trial stage: the known stage when given; otherwise the previous section's stage
         // plus the signed friction change over the reach length, raised to the section minimum
-        // plus the previous section's depth unless the section has a pilot channel.
+        // plus the previous section's depth unless the section has a pilot channel. Either way
+        // the stage is a provisional seed: before the first evaluation it is held within a
+        // flow-dependent range above the section's lowest point, so a known stage can be raised
+        // (or lowered).
         let mut f2 = match opts.known_ws {
             Some(w) => w,
             None => {

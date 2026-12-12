@@ -133,10 +133,9 @@ pub struct Output {
     pub flux_in: f64,
     pub flux_out: f64,
     /// The boundary-volume accumulators the volume error is built from (acre-ft): per main step
-    /// and external boundary node the float32 volume `((dQ theta + (Q - dQ)) dt) / 43560`,
-    /// added in double. The accumulation runs after the step-end update, where the change array
-    /// `dQ` is zero, so the term is exactly `(Q dt) / 43560` of the step-end flow. A single
-    /// time-zero solve is counted.
+    /// and external boundary node the float32 volume `(Q dt) / 43560` of the step-end flow `Q`
+    /// (`qold`, after the step-end update), added in double. A single time-zero solve is
+    /// counted.
     pub bc_in_af: f64,
     pub bc_out_af: f64,
     /// Totals for reports.
@@ -1354,9 +1353,8 @@ impl<'m> Engine<'m> {
         }
     }
 
-    /// Native term of one boundary node for the step just taken,
-    /// float32 acre-ft: `(Q dt) / 43560` (the general form's change term is zero here; see
-    /// [`Output::bc_in_af`]).
+    /// Term of one boundary node for the step just taken, float32 acre-ft: `(Q dt) / 43560` of
+    /// the step-end flow `qold` (see [`Output::bc_in_af`]).
     fn bc_step_volume(&self, i: usize, dt: f32) -> f32 {
         (self.qold[i] * dt) / 43560.0
     }

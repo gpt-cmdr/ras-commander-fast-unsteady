@@ -865,8 +865,9 @@ impl LateralWeir {
                     hager_headwater(seg, 0.0).as_ref(),
                 ));
             }
-            // Numerical derivatives are selected from the discharge-weighted mean submergence of
-            // the entire weir. The stage perturbation is bounded.
+            // For plain weirs (no gates or culvert), numerical derivatives are selected from the
+            // discharge-weighted mean submergence of the entire weir. The stage perturbation is
+            // bounded.
             let numerical = if self.gates.is_empty() && self.culvert.is_none() {
                 submergence.magnitude > 0.0
                     && submergence.weighted_ratio / submergence.magnitude > 0.75

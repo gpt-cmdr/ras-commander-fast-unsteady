@@ -803,8 +803,9 @@ impl InlineOverflow {
         !self.user_curves.is_empty() && self.user_curves.len() == self.gates.len()
     }
 
-    /// With the downstream energy at or above the upstream energy the two sides are swapped
-    /// before evaluation: the structure is evaluated from downstream, the discharge is
+    /// When every gate group is a user curve and the downstream stage is at or above the
+    /// upstream stage, the two sides are swapped before evaluation: the structure is
+    /// evaluated from downstream, the discharge is
     /// negated and the unit coefficient moves to the downstream flow (Rio Toro Negro Upper
     /// p05, native 7.0.2 solves 0 and 2). The swapped headwater is the downstream energy, the
     /// tailwater is the upstream stage with the upstream energy. Central differences shift
@@ -1076,8 +1077,9 @@ impl InlineOverflow {
             let upper = (self.crest_floor + 0.01) - (critical.eg - critical.ws);
             Some(InitialBracket::Radial([lower, upper]))
         } else if crest_trial && gate_sill < self.crest_floor {
-            // The embankment energy threshold is tried first, using the upstream
-            // critical-section velocity head, before the combined flow is bracketed.
+            // The crest trial is the embankment energy threshold, from the upstream
+            // critical-section velocity head. The search evaluates it only when it lies strictly
+            // inside the bracket, and it narrows the bracket before the combined flow is bisected.
             let (_, critical, _) = context.critical(state, xs, flow).ok()?;
             Some(InitialBracket::CrestTrial(
                 (self.crest_floor + 0.01) - (critical.eg - critical.ws),

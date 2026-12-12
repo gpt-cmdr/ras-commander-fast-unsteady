@@ -44,7 +44,8 @@ pub struct LateralPiece {
     pub crest: [f32; 2],
     /// Native crest-table chord `[slope, intercept]` for the table interval holding this piece.
     pub line: [f32; 2],
-    /// Native crest-table elevations at the piece ends, as passed to each weir call.
+    /// Elevations of the two crest-table rows that bracket this piece. The pre-check in
+    /// `weir_calls` compares stages with these; the weir call itself uses `line`.
     pub crest_ends: [f32; 2],
     pub headwater_ends: [usize; 2],
     /// Downstream interpolation fraction at each piece endpoint.

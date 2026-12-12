@@ -267,7 +267,7 @@ pub fn volume_accounting_with_storage(
     }
 }
 
-/// Volumes of the 2D flow areas coupled to this river, in acre-ft (float64), summed over the
+/// Volumes of the 2D flow areas coupled to this river, in cubic feet (float64), summed over the
 /// areas: starting and ending storage and the external boundary inflow and outflow. Internal
 /// 1D–2D exchange is not a system flux.
 #[derive(Clone, Copy, Debug, Default)]
