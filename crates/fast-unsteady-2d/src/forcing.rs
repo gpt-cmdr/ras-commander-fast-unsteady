@@ -260,10 +260,10 @@ impl<'a> FaceForcing<'a> {
                 }
                 BoundaryKind::Stage {
                     series,
-                    use_initial_stage,
+                    boundary_item_1,
                 } => {
                     let elevation =
-                        sampled_stage(series, time_seconds, *use_initial_stage, warmup_ramp);
+                        sampled_stage(series, time_seconds, *boundary_item_1, warmup_ramp);
                     for face in &bc.faces {
                         let (cell, sign) = mesh.boundary_cell(face.index).unwrap();
                         let (area, conveyance, radius) = self.section(face.index, elevation);
@@ -644,11 +644,11 @@ pub(crate) fn sampled_flow(
 pub(crate) fn sampled_stage(
     series: &Hydrograph,
     seconds: f64,
-    use_initial_stage: bool,
+    boundary_item_1: bool,
     warmup_ramp: Option<f32>,
 ) -> f64 {
     let elevation = series.at(seconds);
-    if let (Some(weight), true) = (warmup_ramp, use_initial_stage) {
+    if let (Some(weight), true) = (warmup_ramp, boundary_item_1) {
         let initial = series.at(0.0) as f32;
         f64::from((1.0 - weight) * initial + weight * elevation as f32)
     } else {

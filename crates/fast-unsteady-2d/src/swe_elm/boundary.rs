@@ -269,9 +269,9 @@ impl<'a> PrescribedBoundaries<'a> {
                 }
                 BoundaryKind::Stage {
                     series,
-                    use_initial_stage,
+                    boundary_item_1,
                 } => {
-                    let elevation = sampled_stage(series, seconds, *use_initial_stage, warmup_ramp);
+                    let elevation = sampled_stage(series, seconds, *boundary_item_1, warmup_ramp);
                     for face in &line.faces {
                         push(face.index, elevation, Prescription::Stage, None);
                     }

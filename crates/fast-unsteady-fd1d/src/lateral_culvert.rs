@@ -344,7 +344,7 @@ pub(crate) fn read(
         .ok_or_else(|| Refusal::invalid("missing lateral culvert group"))?;
     if matching.next().is_some() {
         return Err(Refusal::unsupported(
-            "structure.lateral_culvert_groups",
+            "structure.lateral_culvert_item_1",
             "requires one lateral culvert group",
             "P2",
         ));

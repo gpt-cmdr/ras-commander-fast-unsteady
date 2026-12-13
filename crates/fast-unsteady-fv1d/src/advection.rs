@@ -90,12 +90,12 @@ pub fn reach_departure_velocity(
     cells: &[AdvectingCell],
     face: usize,
     dt_s: f64,
-    upstream_is_external: bool,
+    advection_item_1: bool,
 ) -> Option<f64> {
     match track_reach(faces, cells, face, dt_s, false)? {
         ReachDeparture::Velocity(velocity) => Some(velocity),
         ReachDeparture::Upstream { .. } => {
-            upstream_is_external.then_some(faces[0].previous_velocity_ft_s)
+            advection_item_1.then_some(faces[0].previous_velocity_ft_s)
         }
     }
 }

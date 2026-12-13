@@ -43,7 +43,7 @@ pub enum BoundaryKind {
     },
     Stage {
         series: Hydrograph,
-        use_initial_stage: bool,
+        boundary_item_1: bool,
     },
     NormalDepth {
         energy_slope: f64,
@@ -74,7 +74,7 @@ pub fn initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
     for boundary in boundaries {
         let BoundaryKind::Stage {
             series,
-            use_initial_stage: true,
+            boundary_item_1: true,
         } = &boundary.kind
         else {
             continue;
@@ -196,7 +196,7 @@ pub(crate) fn read_with_reach(
                 },
                 "Stage Hydrographs" => BoundaryKind::Stage {
                     series: read_hydrograph(bundle, &path, &attrs, start)?,
-                    use_initial_stage: text_attr(&attrs, "Use Initial Stage") == Some("True"),
+                    boundary_item_1: text_attr(&attrs, "Use Initial Stage") == Some("True"),
                 },
                 "Normal Depths" => {
                     let (shape, values) = bundle.h5.f32_array(&path)?;

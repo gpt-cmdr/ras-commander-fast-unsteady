@@ -45,7 +45,7 @@ pub fn powf(a: f32, b: f32) -> f32 {
     (a as f64).powf(b as f64) as f32
 }
 
-/// The native integer power `x^3` (`__powr4i8`): the cube in double precision, rounded once.
+/// Our assumption; checked against HEC-RAS results.
 #[inline]
 pub fn cube(x: f32) -> f32 {
     let d = x as f64;

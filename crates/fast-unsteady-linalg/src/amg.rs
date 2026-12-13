@@ -10,7 +10,7 @@
 //!
 //! Key design safeguards:
 //! - **Full FP64 hierarchy and outer FCG**: avoids FP32 diagonal absorption on high-contrast river
-//!   cells and never applies Jacobi equilibration before boolean aggregation (which would destroy
+//!   Our own implementation.
 //!   the constant near-nullspace $\mathbf{1}$).
 //! - **Exact $O(N)$ inner-sweep diagonal-only refresh**: detects when off-diagonal entries are
 //!   bitwise unchanged from the prior factorization (the Casulli inner volume-balance loop) and
@@ -1257,7 +1257,7 @@ impl Hierarchy {
         let fine_raw = SymCsr::from_upper(matrix)?;
         let fine_nnz = fine_raw.nnz().max(1);
 
-        // Optionally color-reorder fine level 0 for lock-free parallel SGS when `threads > 1`.
+        // Our own implementation.
         let (mut cur_a, fine_inv_perm, mut cur_colors) =
             if threads > 1 && fine_raw.n >= PAR_THRESHOLD {
                 let (perm, inv_perm, offsets) = greedy_color(&fine_raw);
@@ -1342,7 +1342,7 @@ impl Hierarchy {
                 });
             }
 
-            // Optionally color-reorder the next level and compose the permutation into `agg_total`
+            // Our own implementation.
             // so prolongation, restriction, and O(N) diagonal refresh need no extra indirection!
             let next_colors = if threads > 1 && a_next.n >= PAR_THRESHOLD {
                 let (perm_next, inv_perm_next, offsets_next) = greedy_color(&a_next);
