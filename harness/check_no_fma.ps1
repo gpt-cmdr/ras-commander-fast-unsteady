@@ -1,6 +1,6 @@
 param([string]$Exe = 'target\release\fast-unsteady.exe')
-# Lists the instructions of our own release binary and fails if any fused multiply-add (or other FMA-family)
-# instruction is present. The parity contract needs
+# Disassembles the release binary and fails if any fused multiply-add (or other FMA-family)
+# instruction is present. The parity contract (specs P1-03/P1-05: HEC code has no FMA) needs
 # every a - b*c to be a rounded multiply then a rounded subtract. Rust/LLVM never contract
 # a*b+c without fast-math flags and the default x86-64 target has no FMA, so this guards against
 # someone adding -C target-cpu=native / target-feature=+fma or a mul_add call.

@@ -7,7 +7,7 @@
   "geom": "g03",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC (Rust and Intel libm). PARDISO variant: L1 on oneMKL, L2 on faer (26/48, max WSE 1.53e-5 ft). P1 variant JH_fs3 is L2 only with Rust libm (7.6e-6 ft). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 48/48, 24/24 attrs. PARDISO variant: L1 48/48 with --solver mkl; L2 with --solver faer (max |dWSE| 1.53e-5 ft).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC (Rust and Intel libm). PARDISO variant: L1 on oneMKL, L2 on faer (26/48, max WSE 1.53e-5 ft). P1 variant JH_fs3 is L2 only with Rust libm (7.6e-6 ft). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 48/48, 24/24 attrs. PARDISO variant: L1 48/48 with --solver mkl; L2 with --solver faer (max |dWSE| 1.53e-5 ft).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -20,7 +20,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC. PARDISO variant: L1 on oneMKL, L2 on faer (27/48, max WSE 1.53e-5 ft). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 48/48, 24/24 attrs. PARDISO variant: L1 48/48 with --solver mkl; L2 with --solver faer (max |dWSE| 1.53e-5 ft).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC. PARDISO variant: L1 on oneMKL, L2 on faer (27/48, max WSE 1.53e-5 ft). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 48/48, 24/24 attrs. PARDISO variant: L1 48/48 with --solver mkl; L2 with --solver faer (max |dWSE| 1.53e-5 ft).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -33,7 +33,7 @@
   "geom": "g04",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC (Rust and Intel libm). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 48/48, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC (Rust and Intel libm). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 48/48, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -46,7 +46,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 57/57 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 57/57, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 57/57 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 57/57, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -59,7 +59,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 88/88 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 88/88, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 88/88 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 88/88, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -72,7 +72,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 51/51 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 51/51, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 51/51 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 51/51, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -85,7 +85,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 60/60 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 60/60, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 60/60 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 60/60, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -98,7 +98,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 60/60 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 60/60, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 60/60 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 60/60, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -111,7 +111,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 57/57 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 57/57, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 57/57 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 57/57, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -124,7 +124,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 57/57 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 57/57, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 57/57 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 57/57, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -137,7 +137,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 88/88 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 88/88, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 88/88 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 88/88, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -150,7 +150,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -163,7 +163,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -176,7 +176,7 @@
   "geom": "g04",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -189,7 +189,7 @@
   "geom": "g05",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -202,7 +202,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 100/100 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC; derived SCrev, SCflapForward/Reverse and R3SACMixed also L1 in both modes. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 100/100, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 100/100 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC; derived SCrev, SCflapForward/Reverse and R3SACMixed also L1 in both modes. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 100/100, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -215,7 +215,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 91/91 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 91/91, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 91/91 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 91/91, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -228,7 +228,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 51/51 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 51/51, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 51/51 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 51/51, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -241,7 +241,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 51/51 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Computed-start sweep only. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 51/51, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 51/51 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Computed-start sweep only. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 51/51, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -254,7 +254,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 69/69 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC; derived dry and R2 Hager fixtures also L1. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 69/69, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 69/69 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC; derived dry and R2 Hager fixtures also L1. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 69/69, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -267,7 +267,7 @@
   "geom": "g04",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 69/69 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 69/69, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 69/69 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 69/69, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -280,7 +280,7 @@
   "geom": "g05",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 69/69 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 69/69, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 69/69 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 69/69, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -293,7 +293,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Computed-start sweep; point and uniform lateral inflows. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 48/48, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Computed-start sweep; point and uniform lateral inflows. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 48/48, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -306,7 +306,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 85/85 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 85/85, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 85/85 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 85/85, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -319,7 +319,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 145/145 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC; all 77 initial XS stages and flows match. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 145/145, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 145/145 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC; all 77 initial XS stages and flows match. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 145/145, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -332,7 +332,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -345,7 +345,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC; derived MixedBlock, MixedJunction, MixedConfluence4h L1. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 48/48, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC; derived MixedBlock, MixedJunction, MixedConfluence4h L1. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 48/48, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -358,7 +358,7 @@
   "geom": "g03",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC; derived ModPulsPermanent* variants L1. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 48/48, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 48/48 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native IC; derived ModPulsPermanent* variants L1. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 48/48, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -371,7 +371,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC (elevation-controlled gates; 1-min derivative also L1). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC (elevation-controlled gates; 1-min derivative also L1). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -384,7 +384,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC (navigation-dam hinge-point control; 1-min derivative also L1). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 54/54 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC (navigation-dam hinge-point control; 1-min derivative also L1). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 54/54, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -397,7 +397,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD (Skyline, Intel libm): whole-file L1 91/91 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC (variable-head pump station). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 91/91, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD (Skyline, Intel libm): whole-file L1 91/91 datasets, 24/24 nonvolatile Summary attrs, Rust-computed IC with every initial stage bitwise. Also L1 with native-start IC (variable-head pump station). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 91/91, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -410,7 +410,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 56/56 datasets, 24/24 Summary attrs with Rust-computed and native IC; dedicated fixture outside the frozen 31-plan sweep. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 56/56, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD: whole-file L1 56/56 datasets, 24/24 Summary attrs with Rust-computed and native IC; dedicated fixture outside the frozen 31-plan sweep. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 56/56, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -423,7 +423,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 84/84 datasets, 24/24 Summary attrs with Rust-computed and native IC; dedicated fixture outside the frozen 31-plan sweep. Derived RuleTSArea also L1. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 84/84, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD: whole-file L1 84/84 datasets, 24/24 Summary attrs with Rust-computed and native IC; dedicated fixture outside the frozen 31-plan sweep. Derived RuleTSArea also L1. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 84/84, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -436,7 +436,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 82/82 datasets, 24/24 Summary attrs with Rust-computed and native IC; dedicated fixture outside the frozen 31-plan sweep. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 82/82, 24/24 attrs (frozen stock sweep through the CLI).",
+  "detail": "1D FD: whole-file L1 82/82 datasets, 24/24 Summary attrs with Rust-computed and native IC; dedicated fixture outside the frozen 31-plan sweep. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 82/82, 24/24 attrs (frozen stock sweep through the CLI).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -449,7 +449,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD with four structures and compound geometry: whole-file L1 98/98 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2 through the CLI. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 98/98. Earlier integration builds left this plan open.",
+  "detail": "1D FD with four structures and compound geometry: whole-file L1 98/98 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2 through the CLI. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 98/98. Earlier integration builds left this plan open.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -462,7 +462,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FV: whole-file L1 on both oneMKL 2026.1 and faer 0.24.4. FV derivative of the stock plan (UNET 1D Methodology = FV), Rust-computed startup. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 51/51 with --solver mkl and --solver faer.",
+  "detail": "1D FV: whole-file L1 on both oneMKL 2026.1 and faer 0.24.4. FV derivative of the stock plan (UNET 1D Methodology = FV), Rust-computed startup. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 51/51 with --solver mkl and --solver faer.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -475,7 +475,7 @@
   "geom": "g03",
   "stage": "unsteady",
   "status": "near",
-  "detail": "1D FV: L2 on both backends; hydraulic arrays and volume accounting bitwise, one float32 1D Iteration Error value differs per backend (MKL about 4.5e-13 ft, faer about 5.7e-14 ft); recorded exception. FV derivative of the stock plan (UNET 1D Methodology = FV), Rust-computed startup. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L2 50/51 with mkl and faer (only the 1D Iteration Error diagnostic differs; WSE bitwise).",
+  "detail": "1D FV: L2 on both backends; hydraulic arrays and volume accounting bitwise, one float32 1D Iteration Error value differs per backend (MKL about 4.5e-13 ft, faer about 5.7e-14 ft); recorded exception. FV derivative of the stock plan (UNET 1D Methodology = FV), Rust-computed startup. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L2 50/51 with mkl and faer (only the 1D Iteration Error diagnostic differs; WSE bitwise).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -488,7 +488,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FV: whole-file L1, 51/51 datasets, linked oneMKL 2026.1 (faer not qualified here). FV derivative of the stock plan (UNET 1D Methodology = FV), Rust-computed startup. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 51/51 with mkl.",
+  "detail": "1D FV: whole-file L1, 51/51 datasets, linked oneMKL 2026.1 (faer not qualified here). FV derivative of the stock plan (UNET 1D Methodology = FV), Rust-computed startup. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 51/51 with mkl.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -501,7 +501,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FV: whole-file L1, 88/88 datasets, faer and oneMKL (river and level pool coupled). FV derivative of the stock plan (UNET 1D Methodology = FV), Rust-computed startup (from R2HagerBroad). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 88/88 with mkl and faer.",
+  "detail": "1D FV: whole-file L1, 88/88 datasets, faer and oneMKL (river and level pool coupled). FV derivative of the stock plan (UNET 1D Methodology = FV), Rust-computed startup (from R2HagerBroad). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 88/88 with mkl and faer.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -514,7 +514,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FV with rated river crossings: whole-file L1 60/60 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2 with --solver mkl, through the CLI and the oracle writer. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 60/60. Earlier integration builds reached L2.",
+  "detail": "1D FV with rated river crossings: whole-file L1 60/60 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2 with --solver mkl, through the CLI and the oracle writer. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 60/60. Earlier integration builds reached L2.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -527,7 +527,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FV with rated river crossings: whole-file L1 60/60 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2 with --solver mkl, through the CLI and the oracle writer. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 60/60. Earlier integration builds reached L2.",
+  "detail": "1D FV with rated river crossings: whole-file L1 60/60 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2 with --solver mkl, through the CLI and the oracle writer. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 60/60. Earlier integration builds reached L2.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -540,7 +540,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FV with rated river crossings: whole-file L1 60/60 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2 with --solver mkl, through the CLI and the oracle writer. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 60/60. Earlier integration builds reached L2.",
+  "detail": "1D FV with rated river crossings: whole-file L1 60/60 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2 with --solver mkl, through the CLI and the oracle writer. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 60/60. Earlier integration builds reached L2.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -553,10 +553,114 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "2D DW: whole-file L1, 84/84 datasets and all Summary attrs, one-core oneMKL (identical bytes at 1/4/8 face workers). faer 62/84 with all WSE bitwise, max 4.77e-7 ft/s velocity and 0.00391 cfs line flow. IC source not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 84/84, 32/32 attrs; also L1 with the thread variables unset.",
+  "detail": "2D DW: whole-file L1, 84/84 datasets and all Summary attrs, one-core oneMKL (identical bytes at 1/4/8 face workers). faer 62/84 with all WSE bitwise, max 4.77e-7 ft/s velocity and 0.00391 cfs line flow. IC source not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 84/84, 32/32 attrs; also L1 with the thread variables unset.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, 4-h window)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "exact",
+  "detail": "2D DW, fixed 2-minute step, 02APR2019 0000-0400, meteorology disabled with RasUnsteady.disable_meteorology: whole-file L1 84/84 with the parity environment (Intel libm, one thread). The reference for the rain and Courant-stepping entries. Without Intel libm the same run is L2 (68/84; residual and face-velocity bits). The native result is `rain-refs/sweep/fixed_norain/Chippewa_2D.p02.hdf`, sha256 d858a5454f8d182d451e989410943147df93b54b02cd551bad90d210b2f88098 (mtime 2026-12-04 22:41:49 -0500).",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-rain-adaptive.md",
+  "as_of": "2026-12-05"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, uniform gridded rain)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D DW with gridded rain, infiltration off, fixed step; admitted with --allow-unqualified-feature event.2d_rainfall (stage a1 of docs/2d-rain-adaptive.md). Storm: one-minute amount frames, 30 dry minutes then 1 inch over 30 minutes, uniform; 4-h run, rain record ends at 1 h. L2: all 5 WSE and 2 flow series bitwise, no wet/dry disagreement; Precip Excess 29.123281 acre-ft / 1.0000004 in bitwise at area and plan level. L1 66/85 with the parity environment (Intel libm, one thread): the per-cell rain depth arithmetic differs from native in the last bits (Cell Cumulative Precipitation Depth one float32 ulp in 201 of 354 cells; inner residual and correction diagnostics from the first rain step). The same plan without rain is L1 84/84. Integration build with oneMKL (Windows, worker01, 2026-12-05), one core: 0.3-0.6 s against native 53 s. The native result is `rain-refs/chippewa3/7.0.2/fixed_rain/native/Chippewa_2D.p02.hdf`, sha256 17cf55f8ec777454bfea259ba02c935c6ad75fbded8cf6bd2dcd19b8cdf609b3 (mtime 2026-12-04 16:57:43 -0500). The quoted count 66/85 is not supported by a retained report.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-rain-adaptive.md",
+  "as_of": "2026-12-05"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, gridded rain, SCS curve-number infiltration)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D DW, fixed 2-minute step and 2-minute mapping, two 1-inch bursts (minutes 31-60 and 121-150) of uniform gridded rain, an SCS curve-number layer authored from the project land cover with RASMapperLib and processed by RasMap.recompute_property_tables; rain admitted with --allow-unqualified-feature event.2d_rainfall, infiltration admitted by the qualified-form guard (docs/2d-infiltration.md). Parity environment (Intel libm, one thread, oneMKL). Variants: 24 h reset 68/87, 0.5 h reset 70/87, curve-number clamp and minimum-rate floor (1 h reset) 86/87. L2 in all three: every water-surface and flow series, Cell Cumulative Infiltration Depth, Cell Cumulative Precipitation Depth and Precip Excess bitwise; Cell Cumulative Excess Depth differs in 14, 14 and 246 of 42,834 values by at most two roundings of the rain rate times the step (1.95e-17 in), only where native excess is zero. The other differing datasets are the rain-only gap of the gridded-rain entry (the no-infiltration control on the same storm is 68/85). Integration build (Windows, worker01, 2026-12-06). Native results (Chippewa_2D.p02.hdf of each fixture; mtimes are those of the retained copies): `cn_reset24_m2` sha256 75d914dadb7e5dbac0943f6fffcda0f3bab4f71ea886a11889503402d878d59c (2026-12-05 23:56:12 -0500), `cn_reset05_m2` sha256 06fc3b0fb431da56c4a119001fc61496ff3be2cdd94ec2ac1a40b12687c4531c (2026-12-05 23:56:15 -0500), `cn_clamp_m2` sha256 b3f0eedfe169a61e81d2ccf97c8ab047d0d2dec19026e5f2cbd46c0f15f30352 (2026-12-06 00:11:54 -0500) and its recapture sha256 5e070456f978bdf30475729bcfd303f5c27f03f2f4ffa55ed2543795276838d7 (2026-12-06 23:19:38 -0500). An earlier clamp baseline, sha256 411d489b404984e74352222916e152ca2d1db2d05cce018ddb53df9433a41efa, is not retained and is not credited. The result files behind the quoted 24 h-reset (68/87), 0.5 h-reset (70/87) and clamp (86/87) figures are not retained, so those figures cannot be regraded; they must be re-run on the release build before they are credited again.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-infiltration.md",
+  "as_of": "2026-12-06"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, gridded rain, SCS curve number with percent impervious)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "The 24 h-reset curve-number fixture plus per-class Percent Impervious on the project land-cover layer (set with RASMapperLib), the geometry's % Impervious association pointed at that layer, processed by RasMap.recompute_property_tables. Variants pi_a (mesh classes 0/100/40 percent: 126 cells pervious, 4 impervious, 224 partial) and pi_b (20/55/100 percent: 9 impervious, 345 partial). Against the curve-number base the layer changes native infiltration in 23,940 and 37,170 of 52,393 values (up to 1.2 in) and the water surface by up to 1.6 ft. Parity environment (Intel libm, one thread, oneMKL), HEC-RAS 7.0.2 one-core references on worker154: L2, 68/87 and 69/87; every water-surface and flow series, Cell Cumulative Infiltration Depth and Cell Cumulative Precipitation Depth bitwise; Cell Cumulative Excess Depth bitwise (pi_b) or 3 values within 9.76e-18 in (pi_a). The other differing datasets are the rain-only gap. Build 53c027b (worker154, 2026-12-06). Native results (Chippewa_2D.p02.hdf; mtimes are those of the retained copies): `fx_pi_a_m2` sha256 920d6394ed0f1239f133417b4aa082540edfac93fe3326a4a0a1105c9d719532 and `fx_pi_b_m2` sha256 ebd0988fe6997f704287f1ce3919329bc0b6eee0dcb40d0be29b22931fbbab11 (both 2026-12-06 14:54:44 -0500).",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-infiltration.md",
+  "as_of": "2026-12-06"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, uniform gridded rain, Courant stepping)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D DW with native Courant stepping (minimum 0.45, maximum 1.5, five low steps to double, two doublings, two halvings; 2-minute base, 30-minute mapping), admitted with --allow-unqualified-feature plan.2d_adaptive_time_step (stage a2 of docs/2d-rain-adaptive.md), with the parity environment (Intel libm, one thread). Without rain: 122/123 datasets bitwise, including the 765-row clock, every water-surface, flow, velocity, Courant and diagnostic series and the volume accounting; the summary Maximum Face Courant envelope is not written. With rain (event.2d_rainfall also admitted): L2 with WSE and flow bitwise and the volume error as native, L1 96/124 (the rain-depth arithmetic gap of the fixed-step rain entry). Variants of the rain source: constant 75 s steps 96/124, 60 s base (32.14 s steps between hydrograph instants) 89/124, 20 s base (10.23 s doubling to 20.45 s) 85/124; WSE bitwise in all. Integration build with oneMKL (Windows, worker01, 2026-12-05), one core: 0.3-1.2 s against native 39 s. Native results (Chippewa_2D.p02.hdf): `rain-refs/sweep/b2m_norain` sha256 1addf0e0fe23ecd292c407876580ae0920dac097b0e62714e5cd8f2333d850b1 (mtime 2026-12-04 22:40:05 -0500), `rain-refs/sweep/b2m_c4` sha256 5ed0bd5a110c8a3b2cfe7c55370c7ae399d81f821fbf3f4ddf913842de9805e0 (2026-12-04 20:17:20 -0500), `rain-refs/sweep/b20s` sha256 894b7a8a3a5fbcc02ac2b7cad791ca282de13ecb496d1f9c5f89d3e25b945a0f (2026-12-04 20:22:42 -0500), `rain-refs/sweep/b1m_o10` sha256 ba8818cdc5fb4d576bad9447f598f8ed45fb4930713810894f05de07f3cc27ed (2026-12-04 20:14:47 -0500), `rain-refs/chippewa3/7.0.2/adapt_rain/native` sha256 3d2cd222d63e9fcc07d937fb6ba7b19016e35ae44d4c83c82ba453ca21c1ae0b (2026-12-04 16:59:05 -0500) and fixture `b20s_o1m` sha256 45eea7e89f85b0bc82f5d415deac9e548820222fccdcb1958f441a4e7a781d61 (2026-12-05 22:47:16 -0500, retained copy). The quoted counts 96/124, 89/124 and 85/124 are not supported by a retained report.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-rain-adaptive.md",
+  "as_of": "2026-12-05"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative; 6.6 rule set)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 6.6 bundles solved under the hecras_6_6 rule set (--allow-unqualified-ruleset) with the 6.6 Intel math library, one thread. Fixed step without rain 61/84, Courant stepping without rain 85/123 (step clock bitwise after the 6.6 Courant rule), fixed-step rain 56/85, Courant stepping with rain 83/124. L2 in all four: water surface within 6.1e-5 ft, flows within 1.1e-7 relative, volume error as native. Native 6.6 and native 7.0.2 differ from each other on the same datasets (noise-level solver arithmetic). Integration build with oneMKL (Windows, worker01, 2026-12-05). Native 6.6 results (`rain-refs/chippewa3/6.6/<variant>/native/Chippewa_2D.p02.hdf`): fixed_norain sha256 aafec6129fc9759df452ca5adfd0e90149f2b5c77a9c60fd007132f08974207a (mtime 2026-12-04 23:29:43 -0500), adapt_norain sha256 0f290459c9ff8a904f72d2402da5816d0779b1e422cb0c9b026298b798f4c269 (23:30:33), fixed_rain sha256 549e42a6c601383719315d2ed41f406396a0874b38aeca0bc4e3a856d00a6027 (23:31:33), adapt_rain sha256 3046274e98d5bf2735e54452d5419a8f69cd9d010a31e69c2f6932e171142730 (23:32:21). The quoted counts 56/85 (fixed-step rain) and 83/124 (Courant stepping with rain) are not supported by a retained report.",
+  "hec_version": "6.6",
+  "evidence": "docs/rulesets.md",
+  "as_of": "2026-12-05"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (breach-disabled, 6.6 one-core bundle and native)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p18",
+  "geom": "g11",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "The breach-disabled HEC-RAS 6.6 bundle is from `rain-refs/refs66/6.6/be18_dw_nobreach/bundle` ([1,1] cores per mesh). The one-core HEC-RAS 6.6 native result is from `rain-refs/refs66/6.6/be18_dw_nobreach/native`. Native `BaldEagleDamBrk.p18.hdf` sha256 53189fc62590dc24bb491ca1f25ab03401dc1cc4f4f66d975650fc55ba4a66ad (mtime 2026-12-05 08:39:55 -0500); bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 2f2b236599c5857677b243573857b1740def7a615a7f4df3b6223c661fc42e6c (mtime 2026-12-05 08:38:12 -0500). The candidate quoted here is the `dwqual` run in the same folder, output sha256 9000ad8fc9a14b48c4a6cecd4e4afe1dbc35973f2f96e445aa1550a1d555f834 (Windows, admitted as qualified diffusion wave without the unqualified opt-in). The two 2D diffusion-wave areas are joined by the SA/2D Dam connection. The hecras_6_6 rule set admits this form by default. With the 6.6 Intel math library (`libmmd.dll` of the HEC-RAS 6.6 install, Windows), one worker and oneMKL, the result is L2 with 117/202 bitwise datasets, water surface within 6.1e-5 ft (one float32 ulp), flows within 9.1e-7 relative and volume error as native. The 9.1e-7 flow figure holds only for Windows with the 6.6 Intel library: on Linux, the engine at commit 14331642 with the Rust powf gives L2 with 120/202 bitwise, water surface within 6.1e-5 ft and flows within 2.0e-6 relative (a Linux design check, not a credit). This form uses the 6.6 reader rules for connection connectivity, the gate schedule header and Tailwater Cells. The paired 7.0.2 breach-disabled bundle and native result are from `rain-refs/refs66/7.0.2/be18_dw_nobreach/bundle` ([1,1] cores per mesh) and `rain-refs/refs66/7.0.2/be18_dw_nobreach/native` (one core): bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 bf4a76d112f64643a08ddbec669da552c877dc0814976af3ecb52dc137849f0c (mtime 2026-12-05 08:40:09 -0500), native `BaldEagleDamBrk.p18.hdf` sha256 0f4d9be6bde4a0602827619ce99d09e8c85e1312d4e1ecdf2946d48bb4f3fcec (mtime 2026-12-05 08:42:47 -0500). That pair gives L1, 202/202, under the 7.0 rule set.",
+  "hec_version": "6.6",
+  "evidence": "docs/rulesets.md",
+  "as_of": "2026-12-05"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p19",
+  "geom": "g12",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D DW with the SA/2D Dam connection to a storage area, HEC-RAS 6.6 bundle under hecras_6_6 (admitted as qualified diffusion wave, no opt-in): L2, 106/136 datasets bitwise, every connection and storage-area dataset bitwise, water surface within 6.1e-5 ft (one float32 ulp), volume error as native. SWE-ELM on 6.6 bundles is not at parity yet: the 6.6 SWE-ELM step arithmetic differs from 7.0.2 from the first step. Bundle `rain-refs/refs66/6.6/be19_dw/bundle/BaldEagleDamBrk.p19.tmp.hdf` sha256 5152e8bd06178cf4c5252f5696446917b06c6f3c7009eeaf0afad72b50cc6417 (mtime 2026-12-05 08:20:11 -0500); native `rain-refs/refs66/6.6/be19_dw/native/BaldEagleDamBrk.p19.hdf` sha256 62a2a54fcf91b63344b8ba3aa830c86d622b8a8c0456558ca14d6438c3407642 (mtime 2026-12-05 08:21:30 -0500).",
+  "hec_version": "6.6",
+  "evidence": "docs/rulesets.md",
+  "as_of": "2026-12-05"
  },
  {
   "source": "HEC",
@@ -566,7 +670,7 @@
   "geom": "g12",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "2D DW, 72-h no-breach: whole-file L1, 136/136 datasets incl. all Summary and volume attrs, oneMKL; all 1,489,087 physical WSE samples bitwise. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 136/136, 32/32 attrs.",
+  "detail": "2D DW, 72-h no-breach: whole-file L1, 136/136 datasets incl. all Summary and volume attrs, oneMKL; all 1,489,087 physical WSE samples bitwise. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 136/136, 32/32 attrs.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -579,7 +683,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD reach coupled to 2D DW via lateral weirs, breach disabled (dry mesh): whole-file L1, 172/172 datasets. Active-mesh variant (peak 23,625 cfs) is L2, 145/172, WSE bitwise through Base row 263. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 172/172 (dry), active variant L1 172/172, 3-sweep L1, tight 3-sweep L1 vs Windows.",
+  "detail": "1D FD reach coupled to 2D DW via lateral weirs, breach disabled (dry mesh): whole-file L1, 172/172 datasets. Active-mesh variant (peak 23,625 cfs) is L2, 145/172, WSE bitwise through Base row 263. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 172/172 (dry), active variant L1 172/172, 3-sweep L1, tight 3-sweep L1 vs Windows.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -592,10 +696,10 @@
   "geom": "g04",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD reach coupled to 2D DW, breach disabled (dry mesh): whole-file L1, 192/192 datasets incl. calibration-region layout. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 192/192.",
+  "detail": "1D FD reach coupled to 2D DW, breach disabled (dry mesh): whole-file L1, 192/192 datasets incl. calibration-region layout. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 192/192. The shared calibration-region writer requalified at L1 on worker154 with oneMKL and Intel libm (192/192 datasets, 32/32 nonvolatile Summary attributes).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
-  "as_of": "2026-12-02"
+  "as_of": "2026-12-06"
  },
  {
   "source": "HEC",
@@ -651,16 +755,42 @@
  },
  {
   "source": "HEC",
-  "project": "BaldEagleCrkMulti2D",
+  "project": "BaldEagleCrkMulti2D (breach-disabled, historical 7.0.2 one-core bundle and native)",
   "prj": "BaldEagleDamBrk",
   "plan": "p18",
   "geom": "g11",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "2D DW, two 2D flow areas joined by the qualified SA/2D Dam connection: whole-file L1 through `fast-unsteady solve` with oneMKL, 202/202 datasets bitwise and nonvolatile Summary attributes; Rust 99.6 s under load vs native 132.5 s (one core). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 202/202, 39/39 attrs.",
+  "detail": "The historical breach-disabled HEC-RAS 7.0.2 bundle is from `oracles/p4a/runs/r6/BE18/pre` ([1,1] cores per mesh). The one-core HEC-RAS 7.0.2 native result is from `oracles/p4a/runs/r6/BE18/c1`. The two 2D diffusion-wave areas are joined by the qualified SA/2D Dam connection. Release build 0.1.0-exp with oneMKL 2026.1 sequential on worker01 (2026-12-02) gave whole-file L1, 202/202 bitwise datasets and 39/39 nonvolatile Summary attributes. The recorded solve times were 99.6 s for fast-unsteady and 132.5 s for native. Bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 7c30795b769395e5b8fdf7086e099536575030a215d9c114610a263a73cda086 (mtime 2026-12-01 06:14:45 -0500); native `BaldEagleDamBrk.p18.hdf` sha256 960e620a3f11f7d90fd289a9733555fd4d9bcc98db887e979fc02f8f619b1886 (mtime 2026-12-01 06:14:32 -0500).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (stock, paired 7.0.2 one-core bundle and native)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p18",
+  "geom": "g11",
+  "stage": "unsteady",
+  "status": "exact",
+  "detail": "The stock HEC-RAS 7.0.2 bundle is from `rain-refs/refs66/7.0.2/be18_dw/bundle` ([1,1] cores per mesh). The paired one-core HEC-RAS 7.0.2 stock native result is from `rain-refs/refs66/7.0.2/be18_dw/native`. The two 2D diffusion-wave areas are joined by the Dam connection. Fast-unsteady on VM162 used required Intel libm, oneMKL PARDISO and one worker and matched at whole-file L1, 202/202 bitwise datasets and 39/39 nonvolatile Summary attributes. Both results record one core. The capability and solve reports identify the UnknownType breach record as phantom. The recorded solve times were 849.3 s for fast-unsteady and 109 s for native. Bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 febdcab37b6db99c49627ba098f4dd1543ab7751696364839673636a21851306 (mtime 2026-12-05 08:25:36 -0500); native `BaldEagleDamBrk.p18.hdf` sha256 419d73ec42b12d83b132289cfbd01d9c54b3f3aa57d97b334b03dffc05f22bcc (mtime 2026-12-05 08:27:35 -0500). The result file behind the quoted figure is not retained, so the figure cannot be regraded; it must be re-run on the release build before it is credited again.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/breach-admission.md",
+  "as_of": "2026-12-06"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (stock, 7.0.2 eight-core fallback bundle versus one-core native)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p18",
+  "geom": "g11",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "The fallback stock HEC-RAS 7.0.2 pre-solve bundle is from `chain-precompute/inputs/bald-p18-stock/native` ([8,8] cores per mesh). The comparison used the one-core HEC-RAS 7.0.2 stock native result from `rain-refs/refs66/7.0.2/be18_dw/native`. Fast-unsteady ran with required Intel libm, oneMKL PARDISO and one worker. The result was L2 with 202/202 bitwise datasets and 38/39 nonvolatile Summary attributes. Maximum number of cores was the sole difference (8 in the fallback candidate and 1 in native). The recorded solve times were 1510.3 s for fast-unsteady and 109 s for native. Bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 667fd6af4a2f7e5f8c0e4db1b0c4b270b0a7059a01f27255544374c1c87691bf (mtime 2026-12-01 07:20:00 -0500); the native is the row-60 file, sha256 419d73ec42b12d83b132289cfbd01d9c54b3f3aa57d97b334b03dffc05f22bcc. The result file behind the quoted figure is not retained, so the figure cannot be regraded; it must be re-run on the release build before it is credited again.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/breach-admission.md",
+  "as_of": "2026-12-06"
  },
  {
   "source": "HEC",
@@ -683,10 +813,10 @@
   "geom": "g09",
   "stage": "unsteady",
   "status": "refused",
-  "detail": "Stock 2D plan refused: needs stock internal dam and breach routing; only component checks (infiltration within 5.53e-9 in).",
+  "detail": "Stock 2D plan refused; the only HEC example with 2D infiltration (curve number plus percent impervious). With the breach off it is still refused for the same-mesh Sayers Dam connection, the land-cover calibration-region output, and Courant stepping with infiltration; its percent-impervious layer has the admitted form. Component checks only (infiltration within 5.53e-9 in). A breach-off, fixed-step derivation is the planned curve-number and percent-impervious qualification case once those are admitted.",
   "hec_version": "7.0.2",
-  "evidence": "equivalence/README.md",
-  "as_of": "2026-12-01"
+  "evidence": "docs/2d-infiltration.md",
+  "as_of": "2026-12-06"
  },
  {
   "source": "HEC",
@@ -696,10 +826,10 @@
   "geom": "g06",
   "stage": "unsteady",
   "status": "refused",
-  "detail": "Stock 2D plan refused: requires coupled storage rows.",
+  "detail": "Stock p13/g06 is guarded by geometry.coupled_2d_multiple_areas and plan.breach. The retained one-core Windows 7.0.2 capture completes with all three meshes and both stock breaches. The breach-disabled BE13b2 capture isolates the mixed FD and 2D-to-storage exchange. No fast-unsteady hydraulic parity level is assigned.",
   "hec_version": "7.0.2",
-  "evidence": "equivalence/README.md",
-  "as_of": "2026-12-01"
+  "evidence": "docs/2d-coupled-multiple-areas.md",
+  "as_of": "2026-12-06"
  },
  {
   "source": "HEC",
@@ -735,10 +865,23 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "2D SWE-ELM: whole-file L1, 84/84 datasets incl. 707,089 WSE and 1,329,262 face velocities, one-core oneMKL; 354 initial cell stages bitwise from the bundle. faer below L2 (0.144775 ft WSE); passes the approved L3 cross-core gate. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 84/84, 32/32 attrs; also L1 with the thread variables unset.",
+  "detail": "2D SWE-ELM: whole-file L1, 84/84 datasets incl. 707,089 WSE and 1,329,262 face velocities, one-core oneMKL; 354 initial cell stages bitwise from the bundle. faer below L2 (0.144775 ft WSE); passes the approved L3 cross-core gate. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 84/84, 32/32 attrs; also L1 with the thread variables unset.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (p03 derivative, breach and calibration region cleared)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p03",
+  "geom": "g09",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "Opt-in same-mesh diffusion-wave routing for Sayers Dam. Compared against its own one-core HEC-RAS 7.0.2 reference with Intel libm and both oneMKL and faer. Each candidate has 58/144 bitwise datasets and matches the connection geometry. Both miss standard L2. The maximum water-surface difference is 0.0423584 ft with oneMKL and 0.0426025 ft with faer (limit 0.01 ft). The second Upstream Inflow column at row 0 is 1,000 cfs in native and 0 cfs in both candidates (1.457% of peak versus a 0.1% limit); later rows match bitwise. The first water-surface difference is 0.0084 ft at row 0, cell 13372, during gate coupling.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/same-mesh-connections.md",
+  "as_of": "2026-12-06"
  },
  {
   "source": "HEC",
@@ -748,7 +891,7 @@
   "geom": "g12",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "2D SWE-ELM, 72 h, no breach: whole-file L1, 136/136 datasets and 32/32 nonvolatile Summary attrs incl. Maximum WSEL Error (placeholder-reach solve ported), one-core oneMKL. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 136/136, 32/32 attrs.",
+  "detail": "2D SWE-ELM, 72 h, no breach: whole-file L1, 136/136 datasets and 32/32 nonvolatile Summary attrs incl. Maximum WSEL Error (placeholder-reach solve ported), one-core oneMKL. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 136/136, 32/32 attrs.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -761,7 +904,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 48/48 datasets vs one-core 7.0.2 (Hotstart plan); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 48/48, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 48/48 datasets vs one-core 7.0.2 (Hotstart plan); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 48/48, 24/24 attrs.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -774,7 +917,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 46/46 datasets vs one-core 7.0.2 (critical-flow and lateral step slicing); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 46/46, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 46/46 datasets vs one-core 7.0.2 (critical-flow and lateral step slicing); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 46/46, 24/24 attrs.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -787,7 +930,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 46/46 datasets vs one-core 7.0.2 (critical-flow and lateral step slicing); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 46/46, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 46/46 datasets vs one-core 7.0.2 (critical-flow and lateral step slicing); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 46/46, 24/24 attrs.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -800,7 +943,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 46/46 datasets vs one-core 7.0.2 (critical-flow and lateral step slicing); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 46/46, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 46/46 datasets vs one-core 7.0.2 (critical-flow and lateral step slicing); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 46/46, 24/24 attrs.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -813,7 +956,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 46/46 datasets vs one-core 7.0.2 (critical-flow and lateral step slicing); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 46/46, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 46/46 datasets vs one-core 7.0.2 (critical-flow and lateral step slicing); IC mode not stated. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 46/46, 24/24 attrs.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -826,7 +969,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 66/66 datasets vs one-core 7.0.2 with Rust-computed starts (composite channel n, commit 03aa739). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 66/66, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 66/66 datasets vs one-core 7.0.2 with Rust-computed starts (composite channel n, commit 03aa739). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 66/66, 24/24 attrs. Linux main, max-difference labels (Slurm job 101176, compare f9801a9b, 2026-12-13): 1D L1; max WSE diff 3.05e-5 ft, max flow relative diff 1.42e-5, volume gap 4.4e-5% of inflow, bitwise datasets 31/66.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -839,7 +982,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 66/66 datasets vs one-core 7.0.2 with Rust-computed starts (composite channel n, commit 03aa739). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 66/66, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 66/66 datasets vs one-core 7.0.2 with Rust-computed starts (composite channel n, commit 03aa739). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 66/66, 24/24 attrs. Linux main, max-difference labels (Slurm job 101176, compare f9801a9b, 2026-12-13): 1D L1; max WSE diff 6.87e-5 ft, max flow relative diff 1.84e-5, volume gap 1.6e-4% of inflow, bitwise datasets 31/66.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -852,7 +995,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 64/64 datasets vs one-core 7.0.2; restart run (native restart state loaded, not Rust-computed). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 64/64, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 64/64 datasets vs one-core 7.0.2; restart run (native restart state loaded, not Rust-computed). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 64/64, 24/24 attrs. Linux main, max-difference labels (Slurm job 101176, compare f9801a9b, 2026-12-13): 1D L1; max WSE diff 0.0045 ft, max flow relative diff 1.19e-4, volume gap 1.9e-4% of inflow, bitwise datasets 24/64.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -865,7 +1008,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 64/64 datasets vs one-core 7.0.2; restart run (native restart state loaded, not Rust-computed). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 64/64, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 64/64 datasets vs one-core 7.0.2; restart run (native restart state loaded, not Rust-computed). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 64/64, 24/24 attrs. Linux main, max-difference labels (Slurm job 101176, compare f9801a9b, 2026-12-13): 1D L1; max WSE diff 0.00061 ft, max flow relative diff 2.89e-5, volume gap 2.3e-6% of inflow, bitwise datasets 24/64.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -878,7 +1021,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 64/64 datasets vs one-core 7.0.2; restart run (native restart state loaded, not Rust-computed). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 64/64, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 64/64 datasets vs one-core 7.0.2; restart run (native restart state loaded, not Rust-computed). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 64/64, 24/24 attrs. Linux main, max-difference labels (Slurm job 101176, compare f9801a9b, 2026-12-13): 1D L2; max WSE diff 0.0102 ft, max flow relative diff 7.37e-4, volume gap 2.1e-4% of inflow, bitwise datasets 25/64.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -891,7 +1034,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 64/64 after min-error-iteration bridge reporting (commit d67a229); the 17:28 build was L2 at 52/64 (one DSS bridge row). Restart start. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 64/64, 24/24 attrs.",
+  "detail": "1D FD: whole-file L1 64/64 after min-error-iteration bridge reporting (commit d67a229); the 17:28 build was L2 at 52/64 (one DSS bridge row). Restart start. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 64/64, 24/24 attrs. Linux main, max-difference labels (Slurm job 101176, compare f9801a9b, 2026-12-13): 1D L2; max WSE diff 0.0133 ft, max flow relative diff 7.41e-5, volume gap 2.5e-5% of inflow, bitwise datasets 24/64.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -904,7 +1047,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "refused",
-  "detail": "Refused: dam/levee breach (Plan Data/Breach Data) is out of scope; also 1 structure. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): refused before writing (as recorded).",
+  "detail": "Refused: dam/levee breach (Plan Data/Breach Data) is out of scope; also 1 structure. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): refused before writing (as recorded).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -917,7 +1060,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "refused",
-  "detail": "Refused: dam/levee breach (Plan Data/Breach Data) is out of scope; also 1 structure. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): refused before writing (as recorded).",
+  "detail": "Refused: dam/levee breach (Plan Data/Breach Data) is out of scope; also 1 structure. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): refused before writing (as recorded).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -930,7 +1073,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "refused",
-  "detail": "Refused: dam/levee breach (Plan Data/Breach Data) is out of scope; also 1 structure. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): refused before writing (as recorded).",
+  "detail": "Refused: dam/levee breach (Plan Data/Breach Data) is out of scope; also 1 structure. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): refused before writing (as recorded).",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -943,7 +1086,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD with the inline structure's overflow gate mode: whole-file L1 54/54 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, a workstation, 2026-12-02): L1 54/54. Earlier integration builds refused this plan.",
+  "detail": "1D FD with the inline structure's overflow gate mode: whole-file L1 54/54 datasets and 24/24 nonvolatile Summary attributes against one-core Windows HEC-RAS 7.0.2. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, worker01, 2026-12-02): L1 54/54. Earlier integration builds refused this plan.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"

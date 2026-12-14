@@ -19,6 +19,7 @@ fn bald_eagle_p18_two_mesh_run() {
         eprintln!("skipping p18 run: set FAST_UNSTEADY_BE_MESH_LINK_CASES");
         return;
     };
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     let bundle = Bundle::open(&cases.join("BE18/pre/BaldEagleDamBrk.p18.tmp.hdf"), None).unwrap();
     let native = H5::open(&cases.join("BE18/c1/BaldEagleDamBrk.p18.hdf")).unwrap();
     let mut model = Model::read(&bundle).unwrap();

@@ -1,6 +1,6 @@
-//! Time loop, Newton iteration, relaxation and convergence.
+//! Time loop, Newton iteration, relaxation and convergence (spec P1-01).
 //!
-//! Per step: for `k = 0..=MxIter`: zero and assemble, solve, update, measure,
+//! Per step (P1-01 section 2.2): for `k = 0..=MxIter`: zero and assemble, solve, update, measure,
 //! test. Iteration 0 replaces the change arrays with the solution; later iterations add
 //! `0.7 x` (single-precision constant 0x3F333333). The convergence measures are the raw
 //! increments `max|x_Z|`, `max|x_Q|`; convergence is `ZErr < ZTol && QErr < QTol` (strict) with
@@ -11,17 +11,18 @@
 //! `Starting Differences` row 1.
 //!
 //! Confirmed by the native computational log of JH p04 (iteration traces per step) and the
-//! reference linear systems recorded while HEC-RAS was running: the 0.7 relaxation, the replace-then-accumulate update, and the
+//! PARDISO-captured systems: the 0.7 relaxation, the replace-then-accumulate update, and the
 //! warm-up holding the t = 0 inflow.
 
 use crate::Refusal;
 use crate::assemble::{Assembler, Iterate};
 use crate::model::Model;
 use crate::network::EndKind;
+use crate::structure_pump::Source;
 use fast_unsteady_linalg::hec_skyline::SkylineSystem;
 use serde::Serialize;
 
-/// Relaxation factor for iterations >= 1.
+/// Relaxation factor for iterations >= 1 (P1-01 section 2.3).
 pub const RELAX: f32 = 0.7;
 
 /// Everything the results writer needs.
@@ -32,6 +33,8 @@ pub struct Output {
     pub(crate) lateral_rule_samples: Vec<f32>,
     #[serde(skip)]
     pub(crate) pump: [Vec<[f32; 5]>; 3],
+    #[serde(skip)]
+    pub(crate) pump_rule_samples: Vec<f32>,
     /// Output rows (one per output interval, starting at the simulation start), node-major
     /// within a row.
     #[serde(skip)]
@@ -132,10 +135,11 @@ pub struct Output {
     pub volume_end: f64,
     pub flux_in: f64,
     pub flux_out: f64,
-    /// The boundary-volume accumulators the volume error is built from (acre-ft): per main step
-    /// and external boundary node the float32 volume `(Q dt) / 43560` of the step-end flow `Q`
-    /// (`qold`, after the step-end update), added in double. A single time-zero solve is
-    /// counted.
+    /// The boundary-volume accumulators the volume error is built from (native `ADD_UB_FLOW`
+    /// and `SUB_DB_FLOW`, acre-ft): per main step and external boundary node the float32 volume
+    /// `((dQ theta + (Q - dQ)) dt) / 43560`, added in double. At the call (`INFLOW_ACCOUNTING`,
+    /// after the step-end update) the change array `dQ` is zero, so the term is exactly
+    /// `(Q dt) / 43560` of the step-end flow. A single time-zero solve is counted.
     pub bc_in_af: f64,
     pub bc_out_af: f64,
     /// Totals for reports.
@@ -144,6 +148,20 @@ pub struct Output {
     pub solves: usize,
     pub nonconverged_steps: usize,
     pub max_zerr: f32,
+    /// Accepted state at each requested restart write ([`crate::restart_write`]).
+    #[serde(skip)]
+    pub(crate) restart_checkpoints: Vec<crate::restart_write::Checkpoint>,
+    /// First main step solved as several slices, and the requested restart steps it withheld.
+    #[serde(skip)]
+    pub(crate) restart_lateral_af: f64,
+    /// Set once a step's lateral volume depends on the order of the float32 operations.
+    #[serde(skip)]
+    pub(crate) restart_lateral_indeterminate: bool,
+    #[serde(skip)]
+    pub(crate) restart_sliced: Option<usize>,
+    /// Requested restart steps that were not captured, with the refusal key of the reason.
+    #[serde(skip)]
+    pub(crate) restart_withheld: Vec<(usize, &'static str)>,
 }
 
 /// Mutable state of a run; allocated once.
@@ -167,7 +185,7 @@ pub struct Engine<'m> {
     out_vtot: Vec<f32>,
     crossing_stages: Vec<[f32; 2]>,
     /// Bridge flow and stage pair of the step's minimum-error iteration, which native's best
-    /// buffer holds when the outputs are written. It differs from the step-end
+    /// buffer (`IBC_DSS_BEST`) holds when the outputs are written. It differs from the step-end
     /// state when a converged step's earlier iteration had the smaller stage error.
     crossing_best: Vec<[f32; 3]>,
     pub(crate) inline_stages: Vec<[f32; 2]>,
@@ -185,6 +203,10 @@ pub struct Engine<'m> {
     pools: crate::storage::PoolRun<'m>,
     pump_state: Option<crate::structure_pump::State>,
     pump_flow: Option<crate::structure_pump::Flow>,
+    /// The pump station's rule state.
+    pump_rule_state: crate::structure_rules::RuleState,
+    /// The inlet pool stage accepted one step before the last one, which pump rules read.
+    pump_pool_stage: f32,
     laterals: Vec<LateralRun>,
     lateral_initial_ratio: f32,
     rule_flow_history: Vec<Vec<(f64, f32)>>,
@@ -241,6 +263,39 @@ fn put_f32(w: &mut impl std::io::Write, v: &[f32]) {
     }
 }
 
+/// The detail of a run-time stop with the step and simulation hour the run reached it at.
+pub(crate) fn at_step(detail: &str, step: usize, steps: usize, hour: f64) -> String {
+    format!("{detail} (step {step} of {steps}, simulation hour {hour:.4})")
+}
+
+/// The refusal for a structure assembly that left the implemented regime. A recorded stop is a
+/// broad-crested sluice state that failed a free-flow test (see `SluiceBroad`): it ends the
+/// solve under `structure.gate_regime_unqualified` and its detail names the structure, the gate
+/// and the failed test. Any other structure that cannot be assembled keeps
+/// `engine.structure_flow`.
+pub(crate) fn structure_flow_refusal(stop: Option<String>) -> Refusal {
+    match stop {
+        Some(detail) => Refusal::unsupported("structure.gate_regime_unqualified", detail, "P2"),
+        None => Refusal::unsupported(
+            "engine.structure_flow",
+            "structure flow is outside the implemented hydraulic regime",
+            "P2",
+        ),
+    }
+}
+
+/// A run-time stop dated with the step and simulation hour the run reached it at. An abort and
+/// the two structure stops are run-time stops; any other refusal passes through unchanged.
+pub(crate) fn date_stop(mut refusal: Refusal, step: usize, steps: usize, hour: f64) -> Refusal {
+    if refusal.feature == "engine.abort"
+        || refusal.feature == "engine.structure_flow"
+        || refusal.feature == "structure.gate_regime_unqualified"
+    {
+        refusal.detail = at_step(&refusal.detail, step, steps, hour);
+    }
+    refusal
+}
+
 /// Time-weighted discharge before this time step, with the first accepted
 /// discharge retained for the portion of the window before simulation start.
 fn average_rule_flow(samples: &[(f64, f32)], hours: f32) -> f32 {
@@ -288,6 +343,26 @@ pub struct CoupledStep {
     pub boundary_hour: f32,
 }
 
+/// Accepted finite-difference state at the start of a coupled step.
+///
+/// Nonlinear iteration buffers are recomputed on each trial. Iteration counts include discarded
+/// trials, so the linear solve count and the retry diagnostics are outside this checkpoint.
+pub struct CoupledStepCheckpoint<'m> {
+    model: &'m Model,
+    stage: Vec<f32>,
+    precise_stage: Vec<f64>,
+    discharge: Vec<f32>,
+    steady: crate::steady::SteadyState,
+    pools: crate::storage::PoolRun<'m>,
+    crossing_stages: Vec<[f32; 2]>,
+    crossing_best: Vec<[f32; 3]>,
+    lateral_flows: Vec<Vec<f32>>,
+    lateral_spills: Vec<crate::lateral_weir::Spill>,
+    mesh_lateral: Vec<f32>,
+    channel_velocity: Vec<f32>,
+    total_velocity: Vec<f32>,
+}
+
 struct MeshExchange<'a> {
     tailwater: &'a [Vec<Option<f32>>],
     transfers: &'a mut [Vec<f32>],
@@ -330,13 +405,24 @@ impl<'m> Engine<'m> {
             x: vec![0.0; m.net.nrow],
             sys: m.system.clone(),
             sparse: None,
-            asm: Assembler::new(n),
+            asm: Assembler::for_model(m),
             solves: 0,
             trace: Trace::open(m),
             steady: m.steady_state,
             pools: crate::storage::PoolRun::new_with_network(&m.storage, &m.storage_weirs, &m.net),
             pump_state: m.pump.as_ref().map(|pump| pump.station.state()),
             pump_flow: None,
+            pump_rule_state: {
+                let mut state = crate::structure_rules::RuleState::default();
+                if let Some(rules) = &m.pump_rules {
+                    rules.reset(&mut state);
+                }
+                state
+            },
+            pump_pool_stage: match m.pump.as_ref().map(|pump| pump.source) {
+                Some(Source::Pool { pool, .. }) => m.storage[pool].initial,
+                _ => 0.0,
+            },
             laterals: m
                 .lateral_weirs()
                 .map(|weir| LateralRun {
@@ -356,8 +442,57 @@ impl<'m> Engine<'m> {
         }
     }
 
+    /// Once per step, before the iterations: run the pump rules on the accepted state, then,
+    /// when the pumps are switched once per step, choose them from the accepted headwater.
+    fn prepare_pump(&mut self, pump: &crate::structure_pump::Connection, dt: f32, hour: f32) {
+        use crate::structure_rules::ConnectionSource::{
+            GateOpening, GateTarget, PoolInflow, PoolStage,
+        };
+        let m = self.m;
+        let headwater = match pump.source {
+            Source::Pool { pool, .. } => self.pools.accepted_stage(pool),
+            Source::Section(s) => self.zold[s],
+        };
+        if let Some(rules) = &m.pump_rules {
+            // Rules read the pool one step further back than the sections.
+            let pool_stage = self.pump_pool_stage;
+            let inline = &self.asm.inline;
+            let connection_sample = |node: usize, source| match source {
+                PoolStage => pool_stage,
+                GateTarget => m
+                    .inline_overflows
+                    .iter()
+                    .position(|s| s.schematic_node + 1 == node)
+                    .and_then(|i| inline[i].rules.gate_target())
+                    .expect("rule source validated in model"),
+                GateOpening | PoolInflow => unreachable!("refused in model"),
+            };
+            rules.advance(
+                &mut self.pump_rule_state,
+                &mut [],
+                crate::structure_rules::RuleStep {
+                    start: m.sim_start,
+                    hour,
+                    dt,
+                    stages: &self.zold,
+                    flows: &self.qold,
+                    connection_sample: &connection_sample,
+                    structure_discharge: &|_, _| unreachable!("refused in model"),
+                    desired_opening: &|_, _, _, _| unreachable!("pump rules drive no gate"),
+                },
+            );
+            self.pump_pool_stage = headwater;
+        }
+        if m.pump_switch_once {
+            let state = self.pump_state.as_mut().expect("initialized pump state");
+            pump.station
+                .switch(state, &self.pump_rule_state.pumps, headwater);
+            pump.station.ramp(state, dt / 60.0);
+        }
+    }
+
     /// Energy-option junction offsets for the coming assembly (one standard step per junction and
-    /// solve).
+    /// solve; P1-02 section 7).
     fn energy_offsets(&mut self, theta: f32) -> Result<(), Refusal> {
         let Some(st) = self.m.steady.as_ref() else {
             return Ok(());
@@ -406,10 +541,31 @@ impl<'m> Engine<'m> {
 
     /// Advances one time step of size `dt` with boundary values at the float32 hour clock `t_bc`.
     pub fn step(&mut self, dt: f32, theta: f32, t_bc: f32) -> Result<StepReport, Refusal> {
+        if self.m.net.upstream_mesh {
+            return Err(Refusal::invalid("direct mesh inflow is required"));
+        }
         if !self.m.mesh_laterals.is_empty() {
             return Err(Refusal::invalid("coupled mesh tailwaters are required"));
         }
-        self.step_inner(dt, theta, t_bc, None)
+        self.step_inner(dt, theta, t_bc, None, None)
+    }
+
+    /// Advance a 1D trial with the discharge supplied by the upstream mesh, in cfs.
+    pub fn step_with_direct_mesh_inflow(
+        &mut self,
+        clock: CoupledStep,
+        discharge: f32,
+    ) -> Result<StepReport, Refusal> {
+        if !self.m.net.upstream_mesh || !discharge.is_finite() {
+            return Err(Refusal::invalid("invalid direct mesh inflow or model"));
+        }
+        self.step_inner(
+            clock.seconds,
+            clock.theta,
+            clock.boundary_hour,
+            None,
+            Some(discharge),
+        )
     }
 
     /// Advance with one held receiving-cell stage per lateral crest piece. Dry cells use `None`.
@@ -444,6 +600,7 @@ impl<'m> Engine<'m> {
                 tailwater,
                 transfers,
             }),
+            None,
         )
     }
 
@@ -453,14 +610,44 @@ impl<'m> Engine<'m> {
         theta: f32,
         t_bc: f32,
         mut mesh: Option<MeshExchange<'_>>,
+        direct_inflow: Option<f32>,
     ) -> Result<StepReport, Refusal> {
         let m = self.m;
         let p = &m.params;
         let n = m.net.nodes;
         self.dzc.iter_mut().for_each(|v| *v = 0.0);
         self.dqc.iter_mut().for_each(|v| *v = 0.0);
+        if let Some(region) = &m.routing {
+            let Some(crate::model::ExternalBc::Flow(k)) = m.bc_up[0] else {
+                return Err(Refusal::invalid(
+                    "routing region without an upstream flow boundary",
+                ));
+            };
+            let inflow = m.bc.flow[k].at_hours(t_bc);
+            region
+                .advance(
+                    &m.tables,
+                    &m.len_ch,
+                    &m.len_ob,
+                    &self.qold,
+                    inflow,
+                    dt,
+                    &mut self.asm.routed,
+                )
+                .map_err(|node| {
+                    Refusal::unsupported(
+                        "engine.stage_below_invert",
+                        format!("routed section {} has no property values", node + 1),
+                        "P1",
+                    )
+                })?;
+        }
         if self.asm.inline.len() != m.inline_overflows.len() {
             self.asm.prepare(m, &self.sys);
+        }
+        // Before the inline rules move on, so a gate target is the previous step's.
+        if let Some(pump) = &m.pump {
+            self.prepare_pump(pump, dt, t_bc);
         }
         for (index, inline) in m.inline_overflows.iter().enumerate() {
             let Some(rules) = &inline.rules else {
@@ -469,7 +656,9 @@ impl<'m> Engine<'m> {
             let start_hour =
                 ((f64::from(t_bc) * 3600.0).round() as i64 - p.dt_whole_s).max(0) as f32 / 3600.0;
             let connection_sample = |node: usize, source| {
-                use crate::structure_rules::ConnectionSource::{GateOpening, PoolInflow};
+                use crate::structure_rules::ConnectionSource::{
+                    GateOpening, GateTarget, PoolInflow, PoolStage,
+                };
                 match source {
                     GateOpening => m
                         .storage_weirs
@@ -480,6 +669,7 @@ impl<'m> Engine<'m> {
                         .schedule
                         .opening_at(start_hour),
                     PoolInflow => m.storage[node].inflow_at(start_hour),
+                    PoolStage | GateTarget => unreachable!("sources of pump rules only"),
                 }
             };
             let structure_discharge = |node, lookback: Option<f32>| {
@@ -530,7 +720,7 @@ impl<'m> Engine<'m> {
             last_pool: None,
             converged: false,
         };
-        // Minimum-error bookkeeping: e = ZErr / ZTol (no storage areas; QErr
+        // Minimum-error bookkeeping (P1-01 section 2.6): e = ZErr / ZTol (no storage areas; QErr
         // is not part of the measure); saved when k == 0 or best >= e (a tie takes the later
         // iteration); restored after the loop when best < e_last.
         let mut best = f32::INFINITY;
@@ -539,7 +729,7 @@ impl<'m> Engine<'m> {
         let mut best_transfer = mesh.as_ref().map(|exchange| exchange.transfers.to_vec());
         for k in 0..=p.max_iter {
             self.energy_offsets(theta)?;
-            let flags = self.asm.assemble(
+            let flags = self.asm.assemble_with_direct_inflow(
                 m,
                 &Iterate {
                     zold: &self.zold,
@@ -551,13 +741,10 @@ impl<'m> Engine<'m> {
                     t_bc,
                 },
                 &mut self.sys,
+                direct_inflow,
             );
             if flags.unsupported_structure_flow {
-                return Err(Refusal::unsupported(
-                    "engine.structure_flow",
-                    "structure flow is outside the implemented hydraulic regime",
-                    "P2",
-                ));
+                return Err(structure_flow_refusal(self.asm.structure_stop.take()));
             }
             if let Some(node) = flags.below_invert {
                 return Err(Refusal::unsupported(
@@ -595,13 +782,28 @@ impl<'m> Engine<'m> {
                 .assemble_reach_attachments(&m.net, &self.asm.q, &mut self.sys, theta)?;
             if let Some(pump) = &m.pump {
                 let outlet = pump.station.outlet_connection;
-                let headwater = self.pools.assembly_stage(pump.pool);
+                let headwater = match pump.source {
+                    Source::Pool { pool, .. } => self.pools.assembly_stage(pool),
+                    Source::Section(s) => self.asm.z[s],
+                };
                 let state = self.pump_state.as_mut().expect("initialized pump state");
-                let flow = pump.station.evaluate(state, headwater, self.asm.z[outlet]);
-                self.sys.rhs[pump.pool_row - 1] -= flow.discharge;
+                if !m.pump_switch_once {
+                    pump.station
+                        .switch(state, &self.pump_rule_state.pumps, headwater);
+                }
+                let flow = pump.station.flow(state, headwater, self.asm.z[outlet]);
+                match pump.source {
+                    Source::Pool { pool, row } => {
+                        self.sys.rhs[row - 1] -= flow.discharge;
+                        self.pools.add_pump_outflow(pool, flow.discharge);
+                    }
+                    Source::Section(s) => {
+                        let dx = self.asm.segment_length(m, s);
+                        self.sys.rhs[m.net.col_z(s) - 1] -= flow.discharge / dx;
+                    }
+                }
                 let dx = self.asm.segment_length(m, outlet);
                 self.sys.rhs[m.net.col_z(outlet) - 1] += flow.discharge / dx;
-                self.pools.add_pump_outflow(pump.pool, flow.discharge);
                 self.pump_flow = Some(flow);
             }
             for (weir, run) in m.lateral_weirs().zip(&mut self.laterals) {
@@ -627,6 +829,20 @@ impl<'m> Engine<'m> {
                     exchange.tailwater,
                     exchange.transfers,
                 );
+            }
+            // A reach that takes its inflow from a 2D area: HEC-RAS adds every nonzero
+            // coefficient of the first node's stage row, and that row's right-hand side, into the
+            // node's flow row in binary32, once per matrix build and before the solve.
+            // Identified by static inspection and checked against HEC-RAS 7.0.2 results. Only
+            // the direct 1D/2D interface route (Gate::DirectInterface) builds such a network.
+            if m.net.upstream_mesh {
+                let first = m.net.reaches[0].first;
+                let (flow_row, stage_row) = (m.net.col_q(first), m.net.col_z(first));
+                if let Err((row, column)) = self.sys.add_row(flow_row, stage_row) {
+                    return Err(Refusal::invalid(format!(
+                        "direct interface row add has no slot at ({row}, {column})"
+                    )));
+                }
             }
             if self
                 .trace
@@ -734,10 +950,10 @@ impl<'m> Engine<'m> {
                 break;
             }
         }
-        // After the loop, for an unconverged step after at least one iteration only: restore the
-        // saved iteration when it was strictly better than the last or an error is NaN. The
-        // recorded errors and location become the restored iteration's; the recorded count stays
-        // the last iteration's.
+        // After the loop (native USE_CHANGE_AT_MIN_ERR, which US_FLOW_RESULTS calls only for an
+        // unconverged step after at least one iteration): restore the saved iteration when it
+        // was strictly better than the last or an error is NaN. The recorded errors and location
+        // become the restored iteration's; the recorded count stays the last iteration's.
         if !last.converged
             && last.iterations > 0
             && (best < last_error || last.zerr.is_nan() || last.qerr.is_nan())
@@ -778,7 +994,7 @@ impl<'m> Engine<'m> {
                 }
             }
         }
-        // Step end: stages accumulate in double and are rounded once to
+        // Step end (native UPDATE_UNKNOWNS): stages accumulate in double and are rounded once to
         // float; a stage at or below ZMN + 1.1 ZTol is held there. Flows add in float.
         let floor_add = p.ztol * 1.1;
         // The structure series writes the float32 sum before the section stage is updated in f64.
@@ -788,6 +1004,14 @@ impl<'m> Engine<'m> {
         for (bridge, stages) in m.bridges.values().zip(&mut self.crossing_stages) {
             *stages = [bridge.upstream, bridge.downstream].map(|i| self.zold[i] + self.dzc[i]);
         }
+        // An accepted crossing state in the gap of its rating table ends the solve; the native
+        // headwater there is not reproduced (BaldEagle p01 RS 23828, 1.1 ft).
+        crate::structure_bridge::check_accepted_crossings(
+            &m.bridges,
+            &self.crossing_stages,
+            |i| self.qold[i] + self.dqc[i],
+            Some(t_bc),
+        )?;
         for i in 0..n {
             let zd = f64::from(self.dzc[i]) + self.zd[i];
             let mut z = zd as f32;
@@ -848,7 +1072,84 @@ impl<'m> Engine<'m> {
 
     /// Runs the warm-up and the whole simulation window.
     pub fn run(&mut self) -> Result<Output, Refusal> {
+        if self.m.net.upstream_mesh {
+            return Err(Refusal::invalid("direct mesh inflow is required"));
+        }
         self.run_using(|engine, clock| engine.step(clock.seconds, clock.theta, clock.boundary_hour))
+    }
+
+    /// Drive the native FD output clock while a caller supplies the upstream 2D discharge.
+    pub fn run_with_direct_mesh(
+        &mut self,
+        advance: impl FnMut(&mut Self, CoupledStep) -> Result<StepReport, Refusal>,
+    ) -> Result<Output, Refusal> {
+        if !self.m.net.upstream_mesh {
+            return Err(Refusal::invalid("no direct upstream mesh connection"));
+        }
+        self.run_using(advance)
+    }
+
+    /// Save the accepted state before a driver tries the coupled step.
+    ///
+    /// Covers finite-difference cross sections, rated river crossings, storage areas, and
+    /// lateral structures. Inline controls and pumps require their own retry qualification.
+    pub fn checkpoint_coupled_step(&self) -> Result<CoupledStepCheckpoint<'m>, Refusal> {
+        if !self.m.inline_overflows.is_empty() || self.m.pump.is_some() {
+            return Err(Refusal::unsupported(
+                "network.coupled_retry_state",
+                "inline structures or pumps in a coupled retry",
+                "P4C",
+            ));
+        }
+        Ok(CoupledStepCheckpoint {
+            model: self.m,
+            stage: self.zold.clone(),
+            precise_stage: self.zd.clone(),
+            discharge: self.qold.clone(),
+            steady: self.steady,
+            pools: self.pools.clone(),
+            crossing_stages: self.crossing_stages.clone(),
+            crossing_best: self.crossing_best.clone(),
+            lateral_flows: self.laterals.iter().map(|run| run.flow.clone()).collect(),
+            lateral_spills: self.laterals.iter().map(|run| run.spill).collect(),
+            mesh_lateral: self.mesh_lateral.clone(),
+            channel_velocity: self.out_vch.clone(),
+            total_velocity: self.out_vtot.clone(),
+        })
+    }
+
+    /// Restore the pre-step state and retain the discarded trial in the iteration diagnostics.
+    pub fn retry_coupled_step(
+        &mut self,
+        checkpoint: &CoupledStepCheckpoint<'m>,
+        report: StepReport,
+    ) -> Result<(), Refusal> {
+        if !std::ptr::eq(checkpoint.model, self.m) {
+            return Err(Refusal::invalid(
+                "coupling checkpoint belongs to a different model",
+            ));
+        }
+        self.zold.copy_from_slice(&checkpoint.stage);
+        self.zd.copy_from_slice(&checkpoint.precise_stage);
+        self.qold.copy_from_slice(&checkpoint.discharge);
+        self.steady = checkpoint.steady;
+        self.pools.clone_from(&checkpoint.pools);
+        self.crossing_stages.clone_from(&checkpoint.crossing_stages);
+        self.crossing_best.clone_from(&checkpoint.crossing_best);
+        for ((run, flow), &spill) in self
+            .laterals
+            .iter_mut()
+            .zip(&checkpoint.lateral_flows)
+            .zip(&checkpoint.lateral_spills)
+        {
+            run.flow.copy_from_slice(flow);
+            run.spill = spill;
+        }
+        self.mesh_lateral.copy_from_slice(&checkpoint.mesh_lateral);
+        self.out_vch.copy_from_slice(&checkpoint.channel_velocity);
+        self.out_vtot.copy_from_slice(&checkpoint.total_velocity);
+        self.discard_sweep(report);
+        Ok(())
     }
 
     /// Record a main-step solve that a 1D-2D coupling retry is about to discard.
@@ -896,6 +1197,14 @@ impl<'m> Engine<'m> {
             ..Default::default()
         };
         self.asm.prepare(m, &self.sys);
+        // The initial condition is checked like an accepted step: a crossing that starts in the
+        // gap of its rating table has no qualified headwater.
+        crate::structure_bridge::check_accepted_crossings(
+            &m.bridges,
+            &self.crossing_stages,
+            |i| self.qold[i],
+            None,
+        )?;
         let os = &m.outputs;
         let ns = os.slices;
         out.last_iteration = vec![0; n];
@@ -949,7 +1258,8 @@ impl<'m> Engine<'m> {
                 self.lateral_initial_ratio =
                     crate::lateral_gate::warmup_initial_ratio(p.warmup_steps, warmup);
             }
-            // Warm-up: computation interval and the plan theta.
+            // Warm-up: computation interval and the plan theta (P1-01 section 5.2, C:
+            // "Theta Warmup" and DtIC do not act on a 1D-only plan).
             let r = advance(
                 self,
                 CoupledStep {
@@ -975,23 +1285,30 @@ impl<'m> Engine<'m> {
             }
             row0 = Some(r);
             if account_time_zero {
-                self.account_step(&mut out, (dt_h, p.dt_s), &inflow, &outflow);
+                self.account_step(&mut out, (dt_h, p.dt_s), 0.0, &inflow, &outflow);
             }
         }
         self.lateral_initial_ratio = 0.0;
         // Computation-block row 0: the last warm-up step (none: zero iterations, location -1).
         self.record_iter(&mut out, row0);
         self.record_output(&mut out, 0);
-        for ((weir, run), samples) in m
+        for (index, ((weir, run), samples)) in m
             .lateral_weirs()
             .zip(&mut self.laterals)
             .zip(&mut out.lateral_weirs)
+            .enumerate()
         {
             if p.warmup_steps == 0 {
                 run.spill =
                     weir.initial_spill(m, &self.zold, &self.qold, &mut run.flow, &self.pools)?;
                 if let Some(pool) = weir.pool_index() {
-                    self.pools.add_lateral_flow(pool, m.initial_pool_spill);
+                    // The computed start works out the pool spill of the first weir only.
+                    let spill = if index == 0 {
+                        m.initial_pool_spill
+                    } else {
+                        0.0
+                    };
+                    self.pools.add_lateral_flow(pool, spill);
                 }
             }
             let (report_z, report_q) = if p.warmup_steps == 0 {
@@ -1035,7 +1352,11 @@ impl<'m> Engine<'m> {
         out.base_rows.push(0);
         out.row_step_s.push(p.dt_whole_s as f32);
         let slicing = crate::time_slice::enabled(m);
+        let restart = m.restart_write.as_ref().and_then(|w| w.active());
+        let mut clock = restart.map_or(0.0, |(_, start)| start);
         for s in 1..=m.steps {
+            let capture = restart.is_some_and(|(steps, _)| steps.binary_search(&s).is_ok());
+            let before = capture.then(|| (self.zold.clone(), self.qold.clone()));
             // Native skips the slice request on the first call, which has no warm-up before it.
             let slices = if slicing && (s > 1 || p.warmup_steps > 0) {
                 crate::time_slice::count(m, &self.qold, (t_h + dt_h) as f32).max(1)
@@ -1044,6 +1365,7 @@ impl<'m> Engine<'m> {
             };
             let (step_h, step_s) = if slices > 1 {
                 crate::time_slice::check_supported(m)?;
+                out.restart_sliced.get_or_insert(s);
                 let h = dt_h / f64::from(slices);
                 (h, (h as f32) * 3600.0)
             } else {
@@ -1052,6 +1374,9 @@ impl<'m> Engine<'m> {
             let step64 = 3600.0 * step_h;
             for slice in 1..=slices {
                 t_h += step_h;
+                if restart.is_some() {
+                    clock = crate::restart_write::advance_clock(clock, step_h);
+                }
                 let t_bc = t_h as f32;
                 let r = advance(
                     self,
@@ -1061,12 +1386,13 @@ impl<'m> Engine<'m> {
                         theta: p.theta,
                         boundary_hour: t_bc,
                     },
-                )?;
+                )
+                .map_err(|refusal| date_stop(refusal, s, m.steps, t_h))?;
                 out.sa_hydro_ft3 += step64 * self.pools.step(t_bc, step64, Some(s));
                 for (v, &q) in vol.iter_mut().zip(&self.qold) {
                     *v += f64::from(q) * step64;
                 }
-                self.account_step(&mut out, (step_h, step_s), &inflow, &outflow);
+                self.account_step(&mut out, (step_h, step_s), t_bc, &inflow, &outflow);
                 if !first_done {
                     out.start_wse[1] = self.zold.clone();
                     out.start_q[1] = self.qold.clone();
@@ -1102,6 +1428,37 @@ impl<'m> Engine<'m> {
                 let row = out.row_hours.len() - 1;
                 if slice < slices {
                     self.envelopes(&mut out, row, &mut env_init);
+                }
+            }
+            if let Some((previous_z, previous_q)) = before {
+                let blocked = if out.restart_sliced.is_some() {
+                    Some("restart.write_time_slicing")
+                } else if out.restart_lateral_indeterminate {
+                    Some("restart.write_lateral_volume")
+                } else {
+                    None
+                };
+                if let Some(key) = blocked {
+                    out.restart_withheld.push((s, key));
+                } else {
+                    let checkpoint = crate::restart_write::Checkpoint {
+                        step: s,
+                        elapsed_hours: t_h,
+                        following_hours: t_h + dt_h,
+                        clock_hours: clock,
+                        stage: self.zd.clone(),
+                        flow: self.qold.clone(),
+                        stage_aux: previous_z,
+                        flow_aux: previous_q,
+                        volumes: [
+                            0.0,
+                            out.bc_in_af,
+                            out.restart_lateral_af,
+                            0.0,
+                            out.bc_out_af,
+                        ],
+                    };
+                    out.restart_checkpoints.push(checkpoint);
                 }
             }
             let t_bc = t_h as f32;
@@ -1166,7 +1523,9 @@ impl<'m> Engine<'m> {
         out.volume_end = self.total_volume();
         out.sa_end = self.pools.total_volume();
         out.sa_released_volume = self.pools.released_volume();
+        // With the switch every model reports the step volumes (static-confirmed, ungraded).
         if m.storage.is_empty()
+            || m.params.step_boundary_volumes
             || m.lateral_weir.is_some()
             || !m.bridges.is_empty()
             || !m.inline_overflows.is_empty()
@@ -1189,10 +1548,28 @@ impl<'m> Engine<'m> {
         &self,
         out: &mut Output,
         (dt_h, dt_s): (f64, f32),
+        hour: f32,
         inflow: &[usize],
         outflow: &[usize],
     ) {
         out.lateral_report_ft3 += (3600.0 * dt_h) * self.asm.lateral_total;
+        if self
+            .m
+            .restart_write
+            .as_ref()
+            .is_some_and(|w| w.active().is_some())
+        {
+            let flows = crate::lateral_inflow::flows(&self.m.lateral_inflow, hour);
+            let (volume, determinate) = crate::restart_write::lateral_step_volume(
+                &flows,
+                self.asm.lateral_total,
+                &self.asm.lateral,
+                dt_s,
+                dt_h,
+            );
+            out.restart_lateral_af += f64::from(volume);
+            out.restart_lateral_indeterminate |= !determinate;
+        }
         for (weir, run) in self.m.lateral_weirs().zip(&self.laterals) {
             if weir.is_outlet() {
                 out.diversion_af += f64::from((run.spill.total * dt_s) / 43560.0);
@@ -1256,8 +1633,24 @@ impl<'m> Engine<'m> {
             out.lateral_rule_samples
                 .extend(self.asm.lateral_rule_state.trace.iter().flatten().copied());
         }
-        if let Some((pump, flow)) = self.m.pump.as_ref().zip(self.pump_flow) {
-            out.flow_lateral[lateral_start + pump.station.outlet_connection] += flow.discharge;
+        if let Some(pump) = &self.m.pump {
+            if let Source::Section(inlet) = pump.source {
+                // The pump may be the plan's only lateral exchange.
+                if out.flow_lateral.len() == lateral_start {
+                    out.flow_lateral
+                        .resize(lateral_start + self.m.net.nodes, 0.0);
+                }
+                if let Some(flow) = self.pump_flow {
+                    out.flow_lateral[lateral_start + inlet] -= flow.discharge;
+                }
+            }
+            if let Some(flow) = self.pump_flow {
+                out.flow_lateral[lateral_start + pump.station.outlet_connection] += flow.discharge;
+            }
+        }
+        if self.m.pump_rules.is_some() {
+            out.pump_rule_samples
+                .extend(self.pump_rule_state.trace.iter().flatten().copied());
         }
         out.vch.extend_from_slice(&self.out_vch);
         out.vtot.extend_from_slice(&self.out_vtot);
@@ -1271,9 +1664,13 @@ impl<'m> Engine<'m> {
         };
         let variables = self.pump_flow.map_or_else(
             || {
+                let headwater = match pump.source {
+                    Source::Pool { pool, .. } => self.m.storage[pool].initial,
+                    Source::Section(s) => self.zold[s],
+                };
                 [
                     0.0,
-                    self.m.storage[pump.pool].initial,
+                    headwater,
                     self.zold[pump.station.outlet_connection],
                     0.0,
                     0.0,
@@ -1321,7 +1718,7 @@ impl<'m> Engine<'m> {
             let q = self.qold[bridge.upstream];
             series[block].extend([q, hw, tw]);
         }
-        // Every block reads native's best buffer, which holds the minimum-error
+        // Every block reads native's best buffer (`IBC_DSS_BEST`), which holds the minimum-error
         // iteration of the last step. Time zero keeps the initial pair.
         if !self.crossing_best.is_empty() {
             for (best, series) in self.crossing_best.iter().zip(&mut out.crossings) {
@@ -1353,8 +1750,9 @@ impl<'m> Engine<'m> {
         }
     }
 
-    /// Term of one boundary node for the step just taken, float32 acre-ft: `(Q dt) / 43560` of
-    /// the step-end flow `qold` (see [`Output::bc_in_af`]).
+    /// Native `ADD_UB_FLOW` / `SUB_DB_FLOW` term of one boundary node for the step just taken,
+    /// float32 acre-ft: `(Q dt) / 43560` (the general form's change term is zero here; see
+    /// [`Output::bc_in_af`]).
     fn bc_step_volume(&self, i: usize, dt: f32) -> f32 {
         (self.qold[i] * dt) / 43560.0
     }
@@ -1395,8 +1793,8 @@ impl<'m> Engine<'m> {
                 let velocity = if self.m.params.warmup_steps > 0 || self.m.restart.is_some() {
                     Some(self.asm.vch[i])
                 } else {
-                    // Seed both envelopes with Q divided by the channel area from the section
-                    // table. The time-series velocity still starts at zero.
+                    // ICOND_SNET seeds both envelopes with Q divided by the channel area
+                    // returned by CVAR. The time-series velocity still starts at zero.
                     self.m.tables[i]
                         .eval(z)
                         .filter(|p| p.a1 > 0.0)
@@ -1442,5 +1840,71 @@ impl<'m> Engine<'m> {
                 out.min_q[i] = (q, z, step);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the retained Diamond p01 bundle (FAST_UNSTEADY_DIAMOND_BUNDLE)"]
+    fn retry_restores_river_and_pool_output_with_active_storage() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("FAST_UNSTEADY_DIAMOND_BUNDLE").expect("Diamond p01 bundle path"),
+        );
+        let bundle = fast_unsteady_bundle::Bundle::open(&path, None).unwrap();
+        let model = Model::from_bundle(&bundle, None).unwrap();
+        assert!(!model.bridges.is_empty());
+        assert!(model.lateral_weirs().count() > 1);
+        assert!(
+            model
+                .storage
+                .iter()
+                .filter(|pool| pool.row.is_some())
+                .count()
+                > 1
+        );
+
+        let baseline = Engine::new(&model).run().unwrap();
+        let mut trials = 0;
+        let mut saw_storage_change = false;
+        let repeated = Engine::new(&model)
+            .run_using(|river, clock| {
+                let advance = |river: &mut Engine<'_>| {
+                    river.step(clock.seconds, clock.theta, clock.boundary_hour)
+                };
+                if clock.main_step.is_none() || saw_storage_change {
+                    return advance(river);
+                }
+                let checkpoint = river.checkpoint_coupled_step()?;
+                let trial = advance(river)?;
+                saw_storage_change = river.pools.total_volume().to_bits()
+                    != checkpoint.pools.total_volume().to_bits();
+                river.retry_coupled_step(&checkpoint, trial)?;
+                trials += 1;
+                advance(river)
+            })
+            .unwrap();
+        assert!(
+            saw_storage_change,
+            "the discarded trial must change storage"
+        );
+        assert!(trials > 0);
+        assert_eq!(baseline.wse, repeated.wse);
+        assert_eq!(baseline.flow, repeated.flow);
+        assert_eq!(baseline.vch, repeated.vch);
+        assert_eq!(baseline.vtot, repeated.vtot);
+        for (base, replay) in baseline.pools.iter().zip(&repeated.pools) {
+            assert_eq!(base.end_stage, replay.end_stage);
+            assert_eq!(base.lateral_flow, replay.lateral_flow);
+        }
+        assert_eq!(
+            repeated.last_iteration.iter().sum::<i32>()
+                + repeated.pool_last_iteration.iter().sum::<i32>(),
+            baseline.last_iteration.iter().sum::<i32>()
+                + baseline.pool_last_iteration.iter().sum::<i32>()
+                + trials,
+        );
     }
 }

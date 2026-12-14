@@ -1,10 +1,13 @@
 //! HEC-RAS 7.0.2 steady standard step on exact cross-section geometry, shared by the computed
 //! initial conditions ([`ic`]) and the energy-option junction rows ([`junction`]).
 //!
-//! The operation order of every float32 expression reproduces HEC-RAS 7.0.2's steady
-//! standard-step results.
+//! Our own code (ASSESSMENT section 4, loosened rule), written from the 2026-11-30 reading of
+//! the native steady routines (`ICOND` -> `NETWORK` -> `BCKWTR` -> `STDSTP` -> `STD_BREK` ->
+//! `STD_REAL`, `HYDPAR` and its geometry family, `CRITWS`/`CRIT_PAR`, `SLPCON`, `J_ENERGY`/
+//! `J_MULT`/`J_BCKWTR`, `UN_J_BCKWTR_SPLIT`). No decompiled text is reproduced; the operation
+//! order of every float32 expression is the native one.
 //!
-//! Evidence: from the pre-solve bundle alone,
+//! Evidence (handoff `2026-11-30-p1-std-step-ic.md`): from the pre-solve bundle alone,
 //! - every cross section's area, wetted perimeter, conveyance, alpha, velocity head, energy and
 //!   top width at the native initial stage equal the native steady output (`<project>.ic.o##`)
 //!   bit for bit on JunctionHydraulics p04 and 3ReachUnsteady p02;
@@ -20,15 +23,15 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 mod critical;
+pub mod hydpar;
 pub mod ic;
 pub mod junction;
 mod levee;
 mod obstruction;
-pub mod section_hydraulics;
 pub mod step;
 pub mod xgeom;
 
-pub use section_hydraulics::{Hyd, XsSteady};
+pub use hydpar::{Hyd, XsSteady};
 pub use step::{SteadyCtx, SteadyState, StepOpts};
 pub use xgeom::XGeometry;
 
@@ -61,6 +64,23 @@ impl SteadyModel {
     ) -> Result<Self, Refusal> {
         Self::from_geometry(
             XGeometry::read(x_path)?,
+            net,
+            stations,
+            p.gravity,
+            p.friction,
+            false,
+        )
+    }
+
+    pub(crate) fn build_placeholder(
+        x_path: &std::path::Path,
+        net: &Network,
+        stations: &[String],
+        p: &Params,
+        allow_zero_pilot: bool,
+    ) -> Result<Self, Refusal> {
+        Self::from_geometry(
+            XGeometry::read_placeholder(x_path, allow_zero_pilot)?,
             net,
             stations,
             p.gravity,

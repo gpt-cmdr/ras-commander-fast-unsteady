@@ -1,5 +1,5 @@
-//! Energy-option junction in the unsteady matrix,
-//! Energy-option junction rows.
+//! Energy-option junction in the unsteady matrix (native `UPBND` -> `UN_J_BCKWTR_SPLIT`),
+//! P1-02 section 7.
 //!
 //! For a split junction with the geometry flag `Unsteady Energy`, the stage-tie rows of the
 //! outgoing reaches carry an offset: `rhs = Z*_u - (Z*_a + off)`. Once per junction and solve:
@@ -12,7 +12,7 @@
 //!   step-start stage difference (`0.95` above five tolerances, half-way above two);
 //! - `off = WS - Z*_d`, and `0` when either flow is negative.
 
-use super::section_hydraulics::{Hyd, XsSteady};
+use super::hydpar::{Hyd, XsSteady};
 use super::step::{SteadyCtx, SteadyState, StepOpts};
 use super::xgeom::XJunction;
 use crate::Refusal;

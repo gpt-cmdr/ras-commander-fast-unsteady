@@ -20,6 +20,7 @@ fn bald_eagle_p19_no_breach() {
         eprintln!("skipping p19 routing oracle: set both FAST_UNSTEADY_BE19_STORAGE_* paths");
         return;
     };
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     let bundle = Bundle::open(Path::new(&bundle), None).unwrap();
     let native = H5::open(Path::new(&native)).unwrap();
     let mut model = Model::read(&bundle).unwrap();

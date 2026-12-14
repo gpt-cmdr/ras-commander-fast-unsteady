@@ -1,6 +1,6 @@
 //! Effective steady-flow limits for levees specified on a cross section.
 
-use super::section_hydraulics::EffectiveFlow;
+use super::hydpar::EffectiveFlow;
 use crate::Refusal;
 
 #[derive(Debug, Clone, Copy, PartialEq)]

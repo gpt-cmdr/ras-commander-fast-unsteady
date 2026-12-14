@@ -31,7 +31,7 @@ impl SharpCrestCoefficient {
         match self {
             Self::Specified => specified,
             Self::Rehbock { design_height } => 0.428 * (head / design_height) + 3.27,
-            // The preprocessor's method 8 corresponds to native ninth contraction option.
+            // The preprocessor's method 8 corresponds to W_C_SUB's ninth contraction option.
             Self::KindsvaterCarter { design_height } => {
                 (0.589 - 0.0018 * (head / design_height)) * 5.35
             }
@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn closed_open_air_gate_can_pass_overflow() {
-        // First unsteady evaluation of the stock Overflow p01 plan in HEC-RAS 7.0.2 on Windows.
+        // Win 7.0.2 first unsteady WI_GATE2 evaluation on the stock Overflow p01 plan.
         let gate = OpenAirOverflow {
             width: 6.0,
             height: 6.0,

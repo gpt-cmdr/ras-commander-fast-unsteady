@@ -1,0 +1,744 @@
+//! Driver for a diffusion-wave area supplying a finite-difference reach head.
+
+use super::super::{AreaRun, Model, Output, VolumeTally, axis, worker_pool};
+use super::read_faces;
+use crate::dw::Step;
+use crate::forcing::MappedStage;
+use fast_unsteady_bundle::{Bundle, hdf::Value};
+use fast_unsteady_fd1d::{
+    Refusal,
+    engine::{CoupledStep, Engine, Output as RiverOutput, StepReport},
+    model::Model as River,
+    report::CoupledAreaVolumes,
+};
+use fast_unsteady_h5::build::{
+    attr_f32, attr_str, attr_str_array, f32_dataset, f64_dataset, string_dataset,
+};
+use fast_unsteady_linalg::LinearSolver;
+use fast_unsteady_results::time::stamp;
+use fast_unsteady_results::twod::{DssIntervals, add_area_volume_attributes};
+use fast_unsteady_results::{ResultsTree, UNSTEADY, Values1d, computed_1d};
+use std::fmt::Write;
+
+/// Experimental fixed-step DW/FD exchange. The regular solve route remains guarded.
+#[derive(Debug)]
+pub struct DirectUpstreamModel {
+    mesh: Model,
+    river: River,
+    faces: Vec<usize>,
+    iterations: Iterations,
+    dss: DssIntervals,
+    native_handover: bool,
+}
+
+#[derive(Debug)]
+pub struct DirectUpstreamOutput {
+    pub river: RiverOutput,
+    pub mesh: Output,
+    pub areas: CoupledAreaVolumes,
+    pub retries: Vec<u32>,
+    /// Integrals of accepted river inflow and mesh outflow, both oriented toward the river.
+    pub exchange_ft3: [f64; 2],
+    exchange_steps: Vec<ExchangeStep>,
+}
+
+#[derive(Debug)]
+struct ExchangeStep {
+    time: i64,
+    river_flow: f32,
+    mesh_flow: f64,
+    iteration_limit: bool,
+}
+
+impl DirectUpstreamOutput {
+    /// Add compute-step exchange measurements for qualification. Native does not store
+    /// these series, so the standard result tree omits this group.
+    pub fn add_exchange_diagnostics(&self, tree: &mut ResultsTree) {
+        let group = format!("{UNSTEADY}/Fast Unsteady Direct Interface Diagnostics");
+        let shape = [self.exchange_steps.len() as u64];
+        let timestamps: Vec<_> = self
+            .exchange_steps
+            .iter()
+            .map(|step| stamp(step.time))
+            .collect();
+        tree.datasets.push(string_dataset(
+            &format!("{group}/Time Date Stamp"),
+            18,
+            &timestamps,
+            false,
+        ));
+        for (name, get) in [
+            (
+                "Accepted FD Inflow",
+                (|step: &ExchangeStep| f64::from(step.river_flow)) as fn(&ExchangeStep) -> f64,
+            ),
+            ("Mapped DW Outflow", |step: &ExchangeStep| step.mesh_flow),
+            ("FD Inflow Minus DW Outflow", |step: &ExchangeStep| {
+                f64::from(step.river_flow) - step.mesh_flow
+            }),
+        ] {
+            let values: Vec<_> = self.exchange_steps.iter().map(get).collect();
+            tree.datasets.push(f64_dataset(
+                &format!("{group}/{name}"),
+                &shape,
+                &values,
+                vec![attr_str("Units", "cfs")],
+            ));
+        }
+    }
+}
+
+/// DW step duration for the direct exchange. Native forms the DW interval from the
+/// binary64 nominal interval. The FD binary32 clock (one ULP above 60 s on a
+/// one-minute plan) applies to the FD solve and its own ledger only.
+fn dw_step_seconds(base_step_seconds: i64) -> f64 {
+    base_step_seconds as f64
+}
+
+/// Opt-in, off by default (static-confirmed, ungraded): hand the mesh the binary32 sum
+/// `f32(theta * dz) + z_start` at the reach end, not the rounded binary64 accumulator. A 1D
+/// theta other than 1 also needs it.
+pub const DIRECT_NATIVE_HANDOVER_ENV: &str = "FAST_UNSTEADY_DIRECT_NATIVE_HANDOVER";
+
+/// Whether [`DIRECT_NATIVE_HANDOVER_ENV`] turns the handover form on.
+pub fn direct_native_handover_from_env() -> Result<bool, String> {
+    crate::env_switch(DIRECT_NATIVE_HANDOVER_ENV)
+}
+
+/// The stage handed to the mesh at the reach end: with the switch on, the step-start stage plus
+/// theta times the step's change, each in binary32; otherwise the accumulated new stage.
+fn handover_stage(native: bool, theta: f32, change: f32, start: f32, accumulated: f32) -> f32 {
+    if native {
+        theta * change + start
+    } else {
+        accumulated
+    }
+}
+
+/// The exchange admits a 1D theta other than 1 only with the handover that uses it.
+fn check_theta(native_handover: bool, theta: f32) -> Result<(), String> {
+    if !native_handover && theta != 1.0 {
+        return Err(format!(
+            "direct DW/FD exchange with 1D theta other than 1 needs {DIRECT_NATIVE_HANDOVER_ENV}=1"
+        ));
+    }
+    Ok(())
+}
+
+/// What a direct upstream model represents, for the route's structure and storage accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectShape {
+    /// Lateral weirs on the reach (into storage-area pools or out of the reach).
+    pub laterals: u64,
+    /// Bridges on the reach.
+    pub bridges: u64,
+    /// Storage-area pools.
+    pub pools: u64,
+    /// Perimeter faces of the 2D flow area that the reach end drives.
+    pub faces: u64,
+}
+
+impl DirectUpstreamModel {
+    /// The structures, pools and interface faces this model represents.
+    pub fn shape(&self) -> DirectShape {
+        let (laterals, bridges, pools) = self.river.direct_shape();
+        DirectShape {
+            laterals,
+            bridges,
+            pools,
+            faces: self.faces.len() as u64,
+        }
+    }
+
+    /// Whether the binary32 stage handover switch is on for this model.
+    pub fn native_handover(&self) -> bool {
+        self.native_handover
+    }
+
+    /// Apply the opted-in diffusion-wave rules to the 2D area (see [`Model::set_dw_opt_ins`]).
+    pub(crate) fn set_dw_opt_ins(&mut self, opt_ins: crate::dw::DwOptIns) {
+        self.mesh.set_dw_opt_ins(opt_ins);
+    }
+
+    /// Read a fixed-step, breach-disabled, single-reach bundle with an upstream DW area.
+    pub fn read(bundle: &Bundle) -> Result<Self, String> {
+        let river = River::from_direct_upstream_mesh_bundle(bundle).map_err(|e| e.to_string())?;
+        let mesh = Model::read_with_reach_options(bundle, true, "Diffusion Wave", true)?;
+        if mesh.native_courant.is_some() || mesh.precipitation.is_some() {
+            return Err("direct DW/FD exchange requires fixed steps without rain".into());
+        }
+        let [area] = mesh.geometry.areas.as_slice() else {
+            return Err("direct DW/FD exchange requires a single area".into());
+        };
+        let faces = read_faces(&bundle.h5, 0, "upstream", &river.xs[0][..2], &area.name)?;
+        let dss = DssIntervals::read(bundle, mesh.base_step_seconds)?;
+        let iterations = Iterations::read(bundle)?;
+        let native_handover = direct_native_handover_from_env()?;
+        check_theta(native_handover, river.params.theta)?;
+        Ok(Self {
+            mesh,
+            river,
+            faces,
+            iterations,
+            dss,
+            native_handover,
+        })
+    }
+
+    /// Run the coupled model using the requested sparse solver and DW worker count.
+    pub fn run(
+        &self,
+        make_solver: fn() -> Box<dyn LinearSolver>,
+        threads: usize,
+    ) -> Result<DirectUpstreamOutput, String> {
+        let mesh = &self.mesh;
+        let times = axis(mesh.start, mesh.end, mesh.output_seconds)?;
+        let mut river = Engine::new(&self.river);
+        let mut area = mesh.start_area_with_initial_fd_stage(
+            0,
+            times.len(),
+            make_solver(),
+            true,
+            worker_pool(threads)?,
+            None,
+            mesh.areas[0].warm_step_seconds,
+            Some(self.stage(river.zold[0])),
+        )?;
+        area.record(true, true)?;
+        let mut computation_times = Vec::with_capacity(self.river.steps + 1);
+        computation_times.push(mesh.start);
+        let mut retries = Vec::with_capacity(self.river.steps);
+        let mut exchange_ft3 = [0.0; 2];
+        let mut exchange_steps = Vec::with_capacity(self.river.steps);
+        let mut next_inflow = self.mapped_flow(&area, &area.state) as f32;
+        let river = river
+            .run_with_direct_mesh(|river, clock| {
+                let step = clock.main_step.ok_or_else(|| {
+                    Refusal::invalid("direct upstream exchange has no combined warmup")
+                })?;
+                let elapsed = step as i64 * mesh.base_step_seconds;
+                // The DW step record and direct outlet tally use the nominal
+                // interval. The widened FD clock stays inside the FD solve.
+                let seconds = dw_step_seconds(mesh.base_step_seconds);
+                let trial = self.sweep(river, &mut area, clock, elapsed, next_inflow)?;
+                let volume = trial.mesh_flow * seconds;
+                area.volume.internal_outflow += volume.max(0.0);
+                area.volume.internal_inflow += (-volume).max(0.0);
+                exchange_ft3[0] += f64::from(trial.river_flow) * seconds;
+                exchange_ft3[1] += volume;
+                exchange_steps.push(ExchangeStep {
+                    time: mesh.start + elapsed,
+                    river_flow: trial.river_flow,
+                    mesh_flow: trial.mesh_flow,
+                    iteration_limit: trial.iteration_limit,
+                });
+                area.volume.accept(
+                    &area.forcing,
+                    &area.state,
+                    &trial.state,
+                    &area.sources,
+                    elapsed as f64,
+                    area.controls,
+                );
+                area.state = trial.state;
+                area.last_step_seconds = seconds;
+                area.forcing.accept_flow_stages();
+                next_inflow = trial.mesh_flow as f32;
+                retries.push(trial.retries);
+                computation_times.push(mesh.start + elapsed);
+                area.output.iterations.push(area.engine.diagnostics());
+                area.record_summary(elapsed);
+                area.record(
+                    elapsed % mesh.output_seconds == 0,
+                    elapsed % self.dss.hydrograph_seconds == 0,
+                )?;
+                Ok(trial.report)
+            })
+            .map_err(|e| e.to_string())?;
+        let end = area.storage();
+        let areas = CoupledAreaVolumes {
+            start: area.volume.initial_storage,
+            end,
+            boundary_in: area.volume.flux_in,
+            boundary_out: area.volume.flux_out,
+        };
+        area.output.volume_accounting = area.volume.finish(end);
+        area.output.split_volume = [
+            area.volume.flux_in,
+            area.volume.flux_out,
+            area.volume.internal_inflow,
+            area.volume.internal_outflow,
+        ]
+        .map(|volume| (volume / VolumeTally::FT3_PER_ACRE_FOOT) as f32);
+        let mesh = Output {
+            step_seconds: vec![mesh.base_step_seconds as f32; times.len()],
+            times,
+            computation_times,
+            storage_connection: Vec::new(),
+            mesh_links: Vec::new(),
+            mesh_link_steps: Vec::new(),
+            same_mesh_steps: Vec::new(),
+            pool_results: None,
+            areas: vec![area.output],
+            calibration_regions: None,
+        };
+        Ok(DirectUpstreamOutput {
+            river,
+            mesh,
+            areas,
+            retries,
+            exchange_ft3,
+            exchange_steps,
+        })
+    }
+
+    /// Combine regular river and DW result groups with direct-link volume accounting.
+    pub fn result_tree(
+        &self,
+        bundle: &Bundle,
+        out: &DirectUpstreamOutput,
+        wall_seconds: f64,
+    ) -> Result<ResultsTree, String> {
+        let mut river = fast_unsteady_fd1d::report::values(&self.river, &out.river, wall_seconds);
+        let mut capped = out
+            .exchange_steps
+            .iter()
+            .filter(|step| step.iteration_limit)
+            .peekable();
+        if capped.peek().is_some() {
+            let [river_name, reach, station, _] = &self.river.xs[0];
+            river.messages.push_str("\r\nMaximum 1D/2D iterations\r\n");
+            for step in capped {
+                let residual = (step.river_flow - step.mesh_flow as f32).abs();
+                let _ = writeln!(
+                    river.messages,
+                    "{}    1D/2D Flow error\t{residual:9.0}.  \t  {river_name}   {reach}   {station}\r",
+                    stamp(step.time),
+                );
+            }
+        }
+        let mut tree = computed_1d(&bundle.summary, &self.river.xs, &river)?;
+        write_pool_laterals(bundle, &river, &mut tree)?;
+        let mesh = self.mesh.fixed_step_result_tree(bundle, &out.mesh)?;
+        let mesh_path = |name: &str| {
+            [
+                "/2D Flow Areas",
+                "/2D Global",
+                "/Geometry Info/2D Area(s)",
+                "/Volume Accounting 2D",
+            ]
+            .into_iter()
+            .any(|part| name.contains(part))
+        };
+        tree.groups
+            .extend(mesh.groups.into_iter().filter(|(name, _)| mesh_path(name)));
+        let area = &self.mesh.geometry.areas[0].name;
+        let area_result = &out.mesh.areas[0];
+        add_area_volume_attributes(
+            &mut tree,
+            area,
+            &area_result.volume_accounting,
+            area_result.split_volume,
+        );
+        let boundary_path = format!("/2D Flow Areas/{area}/Boundary Conditions/");
+        for dataset in mesh
+            .datasets
+            .into_iter()
+            .filter(|dataset| mesh_path(&dataset.name))
+        {
+            if let Some((root, name)) = dataset.name.split_once(&boundary_path) {
+                let group = format!("{root}/Boundary Conditions");
+                if tree.groups.iter().all(|(path, _)| path != &group) {
+                    tree.groups.push((group.clone(), Vec::new()));
+                }
+                tree.hard_links
+                    .push((format!("{group}/{name}"), dataset.name.clone()));
+            }
+            tree.datasets.push(dataset);
+        }
+        let nodes = schematic_nodes(bundle)?;
+        let node_path = format!("{UNSTEADY}/Geometry Info/Node Info");
+        tree.datasets.retain(|dataset| dataset.name != node_path);
+        tree.datasets
+            .push(string_dataset(&node_path, 132, &nodes, false));
+
+        let (error, percent) =
+            fast_unsteady_fd1d::report::coupled_volume_error(&out.river, out.areas);
+        let area_volume = out.mesh.areas[0].volume_accounting;
+        let inflow =
+            river.volume.flux_in + (out.areas.boundary_in / VolumeTally::FT3_PER_ACRE_FOOT) as f32;
+        let outflow = river.volume.flux_out
+            + (out.areas.boundary_out / VolumeTally::FT3_PER_ACRE_FOOT) as f32;
+        let summary = format!("{UNSTEADY}/Summary/Volume Accounting");
+        tree.groups.retain(|(name, _)| name != &summary);
+        tree.groups.push((
+            summary,
+            vec![
+                attr_f32("Error", error),
+                attr_f32("Error Percent", percent),
+                attr_f32("Total Boundary Flux of Water In", inflow),
+                attr_f32("Total Boundary Flux of Water Out", outflow),
+                attr_f32(
+                    "Volume Starting",
+                    river.volume.volume_start + area_volume.volume_start,
+                ),
+                attr_f32(
+                    "Volume Ending",
+                    river.volume.volume_end + area_volume.volume_end,
+                ),
+                attr_str("Vol Accounting in", "Acre Feet"),
+            ],
+        ));
+        Ok(tree)
+    }
+
+    fn stage(&self, elevation_ft: f32) -> MappedStage<'_> {
+        MappedStage {
+            faces: &self.faces,
+            elevation_ft,
+        }
+    }
+
+    fn mapped_flow(&self, area: &AreaRun<'_>, step: &Step) -> f64 {
+        let mesh = &area.geometry.mesh;
+        self.faces
+            .iter()
+            .map(|&face| {
+                let (_, sign) = mesh.boundary_cell(face).expect("validated perimeter face");
+                step.discharge[face] * f64::from(sign)
+            })
+            .sum()
+    }
+
+    fn sweep<'a>(
+        &'a self,
+        river: &mut Engine<'_>,
+        area: &mut AreaRun<'a>,
+        clock: CoupledStep,
+        elapsed: i64,
+        starting_flow: f32,
+    ) -> Result<Trial, Refusal> {
+        // The first FD step consumes the completed area-ramp flux.
+        let maximum = if clock.main_step == Some(1) {
+            0
+        } else {
+            self.iterations.maximum
+        };
+        let saved = (maximum > 0)
+            .then(|| river.checkpoint_coupled_step())
+            .transpose()?;
+        let mut river_flow = starting_flow;
+        let mut lower = f32::NEG_INFINITY;
+        let mut upper = f32::INFINITY;
+        for retries in 0..=maximum {
+            // A retry restores the checkpoint, so this is the step-start stage in every sweep.
+            let start = river.zold[0];
+            let report = river.step_with_direct_mesh_inflow(clock, river_flow)?;
+            let handover = handover_stage(
+                self.native_handover,
+                clock.theta,
+                river.dzc[0],
+                start,
+                river.zold[0],
+            );
+            area.forcing
+                .set_mapped_stage(Some(self.stage(handover)))
+                .map_err(Refusal::invalid)?;
+            let state = area
+                .advance(
+                    elapsed as f64,
+                    dw_step_seconds(self.mesh.base_step_seconds),
+                    None,
+                    &[],
+                )
+                .map_err(Refusal::invalid)?;
+            let mesh_flow = self.mapped_flow(area, &state);
+            // The mesh totals its face discharges in double precision. The FD interface
+            // and iteration bounds use only the rounded total.
+            let returned_flow = mesh_flow as f32;
+            let converged = self.iterations.accepts(river_flow, returned_flow);
+            if retries == maximum || converged {
+                return Ok(Trial {
+                    river_flow,
+                    mesh_flow,
+                    retries,
+                    iteration_limit: maximum > 0 && !converged,
+                    report,
+                    state,
+                });
+            }
+            river.retry_coupled_step(saved.as_ref().expect("retry checkpoint"), report)?;
+            area.count_discarded_solve();
+            // Native keeps the larger of the lower discharges and the smaller of the
+            // upper discharges from all sweeps at this boundary.
+            lower = lower.max(river_flow.min(returned_flow));
+            upper = upper.min(river_flow.max(returned_flow));
+            river_flow = 0.5 * lower + 0.5 * upper;
+        }
+        unreachable!("bounded coupling iterations")
+    }
+}
+
+struct Trial {
+    river_flow: f32,
+    mesh_flow: f64,
+    retries: u32,
+    iteration_limit: bool,
+    report: StepReport,
+    state: Step,
+}
+
+#[derive(Debug)]
+struct Iterations {
+    maximum: u32,
+    relative: f32,
+    minimum: f32,
+}
+
+impl Iterations {
+    fn read(bundle: &Bundle) -> Result<Self, String> {
+        let parameters = &bundle.summary.plan_parameters;
+        let maximum = parameters
+            .get("1D-2D Maximum Iterations")
+            .and_then(Value::as_i64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("invalid 1D-2D Maximum Iterations")?;
+        let get = |name| {
+            parameters
+                .get(name)
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+        };
+        let relative = if maximum == 0 {
+            0.0
+        } else {
+            get("1D-2D Flow Tolerance")
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or("invalid 1D-2D Flow Tolerance")?
+                / 100.0
+        };
+        let minimum = match get("1D-2D Minimum Flow Tolerance") {
+            None => 0.0,
+            Some(v) if v.is_nan() || v > 1e38 => 0.0,
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            _ => return Err("invalid 1D-2D Minimum Flow Tolerance".into()),
+        };
+        Ok(Self {
+            maximum,
+            relative,
+            minimum,
+        })
+    }
+
+    fn accepts(&self, before: f32, after: f32) -> bool {
+        let residual = (after - before).abs();
+        residual <= self.minimum || residual / before.abs().max(after.abs()) <= self.relative
+    }
+}
+
+pub(super) fn schematic_nodes(bundle: &Bundle) -> Result<Vec<String>, String> {
+    bundle
+        .h5
+        .compound_strings(
+            "Geometry/GeomPreprocess/Node Info/Node Attributes",
+            &["River", "Reach", "Station", "Name", "Type"],
+        )?
+        .iter()
+        .map(|row| {
+            let [river, reach, station, name, kind] = row.as_slice() else {
+                return Err("malformed compiled node attributes".into());
+            };
+            let label = match kind.as_str() {
+                "Storage Area" => format!("{name} SA"),
+                "2D Area" => format!("{name} 2D"),
+                "Cross Section" => format!("{river} {reach} {station} XS"),
+                "Bridge" => format!("{river} {reach} {station}{name} BR"),
+                "Lateral Struct" => format!("{river} {reach} {station} LS"),
+                _ => return Err(format!("unsupported direct DW/FD schematic node {kind}")),
+            };
+            Ok(label)
+        })
+        .collect()
+}
+
+fn write_pool_laterals(
+    bundle: &Bundle,
+    river: &Values1d<'_>,
+    tree: &mut ResultsTree,
+) -> Result<(), String> {
+    if river.lateral_weir.is_none() && river.additional_lateral_weirs.is_empty() {
+        return Ok(());
+    }
+    let geometry = bundle.h5.compound_strings(
+        "Geometry/Structures/Attributes",
+        &["River", "Reach", "RS", "Type", "DS Type", "DS SA/2D"],
+    )?;
+    let values = river
+        .lateral_weir
+        .iter()
+        .chain(&river.additional_lateral_weirs);
+    let mut by_pool = std::collections::BTreeMap::<&str, Vec<_>>::new();
+    for weir in values {
+        let target = geometry
+            .iter()
+            .find(|row| row[3] == "Lateral" && row[4] == "SA" && row[..3].join(" ") == weir.name)
+            .ok_or_else(|| format!("missing storage receiver for {}", weir.name))?;
+        by_pool.entry(&target[5]).or_default().push(weir);
+    }
+    for (pool, mut weirs) in by_pool {
+        if weirs.len() < 2 {
+            continue;
+        }
+        weirs.sort_by_key(|weir| weir.schematic_node);
+        let names: Vec<_> = std::iter::once("Precip".to_owned())
+            .chain(weirs.iter().map(|weir| format!(" LS {}", weir.name)))
+            .collect();
+        let labels: Vec<_> = names.iter().map(String::as_str).collect();
+        for (index, block) in ["Base Output", "DSS Hydrograph Output", "DSS Profile Output"]
+            .into_iter()
+            .enumerate()
+        {
+            let path = format!(
+                "{UNSTEADY}/Output/Output Blocks/{block}/Unsteady Time Series/Storage Areas/{pool}/Connections to Storage Area"
+            );
+            let existing = tree
+                .datasets
+                .iter_mut()
+                .find(|dataset| dataset.name == path)
+                .ok_or_else(|| format!("missing storage output at {path}"))?;
+            let rows = weirs[0].cadences[index].structure.len();
+            if weirs
+                .iter()
+                .any(|w| w.cadences[index].structure.len() != rows)
+            {
+                return Err(format!("inconsistent lateral sample count at {path}"));
+            }
+            let columns = labels.len();
+            let mut result = vec![0.0; rows * columns];
+            for (column, weir) in (1..).zip(&weirs) {
+                for (row, sample) in result
+                    .chunks_exact_mut(columns)
+                    .zip(&weir.cadences[index].structure)
+                {
+                    row[column] = sample[0];
+                }
+            }
+            *existing = f32_dataset(
+                &path,
+                &[rows as u64, columns as u64],
+                &result,
+                vec![attr_str_array(
+                    "Connections",
+                    64,
+                    &[columns as u64],
+                    &labels,
+                )],
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mkl-link"))]
+mod replay {
+    use super::*;
+    use fast_unsteady_bundle::hdf::H5;
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires the retained BE17b bundle and one-minute stages"]
+    fn bald_eagle_p17_dw_replay_native_head_stages() {
+        let root = PathBuf::from(std::env::var_os("FAST_UNSTEADY_BE17B").expect("BE17b directory"));
+        let bundle = Bundle::open(&root.join("BaldEagleDamBrk.p17.tmp.hdf"), None).unwrap();
+        let native = H5::open(&root.join("BaldEagleDamBrk.p17.hdf")).unwrap();
+        let model = DirectUpstreamModel::read(&bundle).unwrap();
+        let dss = "Results/Unsteady/Output/Output Blocks/DSS Hydrograph Output/Unsteady Time Series/Cross Sections";
+        let (shape, head_stage) = native.f32_array(&format!("{dss}/Water Surface")).unwrap();
+        let (_, head_flow) = native.f32_array(&format!("{dss}/Flow")).unwrap();
+        let n = usize::try_from(shape[1]).unwrap();
+        let mut area = model
+            .mesh
+            .start_area_with_initial_fd_stage(
+                0,
+                1,
+                crate::dw::mkl_solver(),
+                false,
+                None,
+                None,
+                model.mesh.areas[0].warm_step_seconds,
+                Some(model.stage(head_stage[0])),
+            )
+            .unwrap();
+        let geometry = area.geometry;
+        let flux = |state: &Step| -> f64 {
+            model
+                .faces
+                .iter()
+                .map(|&face| {
+                    let (_, sign) = geometry.mesh.boundary_cell(face).unwrap();
+                    state.discharge[face] * f64::from(sign)
+                })
+                .sum()
+        };
+        let mut previous = flux(&area.state);
+        for step in 1..=12 {
+            let stage = head_stage[step * n];
+            area.forcing
+                .set_mapped_stage(Some(model.stage(stage)))
+                .unwrap();
+            let dt = dw_step_seconds(model.mesh.base_step_seconds);
+            let elapsed = step as f64 * dt;
+            let state = area.advance(elapsed, dt, None, &[]).unwrap();
+            let current = flux(&state);
+            let returned = head_flow[step * n];
+            eprintln!(
+                "minute {step} FD {returned} cfs at {stage} ft, DW previous {previous:.6} cfs current {current:.6} cfs"
+            );
+            assert!(current.is_finite());
+            area.state = state;
+            area.forcing.accept_flow_stages();
+            previous = current;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_theta, dw_step_seconds, handover_stage};
+
+    #[test]
+    fn the_handover_form_adds_the_weighted_change_to_the_step_start_stage() {
+        let (theta, change, start) = (0.6_f32, 0.1_f32, 566.0_f32);
+        // Off: the accumulated stage, whatever the change was.
+        assert_eq!(handover_stage(false, theta, change, start, 570.0), 570.0);
+        // On: binary32 product, then binary32 sum.
+        let product: f32 = theta * change;
+        assert_eq!(
+            handover_stage(true, theta, change, start, 570.0),
+            product + start
+        );
+    }
+
+    #[test]
+    fn a_theta_other_than_one_needs_the_handover_switch() {
+        assert!(check_theta(false, 1.0).is_ok());
+        assert!(check_theta(true, 1.0).is_ok());
+        assert!(check_theta(true, 0.6).is_ok());
+        let error = check_theta(false, 0.6).expect_err("theta below 1 needs the switch");
+        assert!(
+            error.contains("FAST_UNSTEADY_DIRECT_NATIVE_HANDOVER=1"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn dw_step_uses_the_nominal_interval_not_the_fd_clock() {
+        // The FD clock narrows the interval in hours to binary32 before scaling,
+        // which lands one ULP above 60 s on a one-minute plan. The DW step must
+        // not inherit that value.
+        let fd_clock = f64::from(((60.0_f64 / 3600.0) as f32) * 3600.0);
+        assert_ne!(fd_clock, 60.0);
+        assert_eq!(dw_step_seconds(60), 60.0);
+        assert_eq!(dw_step_seconds(20), 20.0);
+    }
+}

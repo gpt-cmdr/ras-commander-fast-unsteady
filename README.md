@@ -4,16 +4,9 @@
 ![version: 0.1.1-exp](https://img.shields.io/badge/version-0.1.1--exp-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
-An experimental Rust unsteady-flow engine for RAS Commander, called **fun** (Fast UNsteady) for
-short. It reads a HEC-RAS 7.0.2 pre-solve plan bundle and writes a `Results/Unsteady` tree in the
-HEC-RAS plan HDF layout, so RAS Commander's `Hdf*` readers open its output like a native run.
-
-> *Why "fun"?* By our naming pattern (fp = fast-preprocess, fpc = fast-precompute), this engine
-> would have been "fu". A hydraulic solver shouldn't sound annoyed with its users, so we added an
-> "n". Unsteady-flow modelling has rarely been described as fun. Now it is.
-
-The repository, crates, binary (`fast-unsteady`), CLI options and JSON field names keep their
-existing names; "fun" is only the short name in prose.
+An experimental Rust unsteady-flow engine for RAS Commander. It reads a HEC-RAS 7.0.2 pre-solve plan
+bundle and writes a `Results/Unsteady` tree in the HEC-RAS plan HDF layout, so RAS Commander's
+`Hdf*` readers open its output like a native run.
 
 > **Not for regulatory use.** This engine is not HEC-RAS. It is not produced, reviewed or endorsed by
 > the U.S. Army Corps of Engineers Hydrologic Engineering Center. It is not recognized for
@@ -43,16 +36,10 @@ Everything else is **refused before any output is written**, with a named reason
 | Level | Meaning |
 |---|---|
 | L1 (exact) | Every compared result dataset and nonvolatile summary attribute is bitwise identical to HEC-RAS 7.0.2 at one core. |
-| L2 (within 0.01 ft) | Maximum water-surface difference ≤ 0.01 ft, plus flow and volume checks. |
+| L2 (within 0.01 ft) | Maximum water-surface difference ≤ 0.01 ft, plus flow and volume checks. A 2D `Min`/`Max Water Surface` row whose selected cell changes only because a cell sits at its wet threshold is graded by membership ([argmin-threshold rule](docs/argmin-threshold-rule.md)). |
 | L3 (statistical) | The distribution of differences is within the documented statistical bounds. |
 
 The per-plan record is [equivalence/evidence.json](equivalence/evidence.json).
-
-## How the rules were found
-
-Some rules were identified by inspecting HEC-RAS program files and its behavior while running, then checked against HEC-RAS results.
-
-Which plans were compared with HEC-RAS results, and what each comparison showed, is recorded in the [equivalence/](equivalence/) folder. [evidence.json](equivalence/evidence.json) is the main record; other files there, such as [cpu-amg.json](equivalence/cpu-amg.json), hold further comparisons.
 
 ## Install
 
@@ -62,10 +49,21 @@ the Intel license texts. Keep the files together in one folder.
 
 Release archives are large (several hundred MB unpacked) because they include the oneMKL runtime.
 
+Each platform has two archives:
+
+- `fast-unsteady-<version>-<target>`: the standard build, with oneMKL 2026.1. Use it for HEC-RAS 7.0
+  plans and for 6.6 diffusion-wave plans.
+- `fast-unsteady-<version>-hecras66-<target>`: the HEC-RAS 6.6 build, with the oneMKL 2021.3 runtime
+  HEC-RAS 6.6 ships. 6.6 SWE-ELM parity depends on that PARDISO build, so 6.6 SWE-ELM plans are
+  qualified only here. It refuses 7.0 SWE-ELM plans unless `--allow-unqualified-ruleset` is given.
+  See [docs/rulesets.md](docs/rulesets.md).
+
+The solve report records the loaded runtime in `mkl_runtime`.
+
 ## Use
 
 ```powershell
-fast-unsteady capabilities path\Project.p04.tmp.hdf            # exit 3 if any feature is refused
+fast-unsteady capabilities path\Project.p04.tmp.hdf            # exit 3 if any feature is refused, 4 if outputs would be omitted
 fast-unsteady solve path\Project.p04.tmp.hdf --out out\Project.p04.hdf
 fast-unsteady solve path\Project.p04.tmp.hdf --out out\Project.p04.hdf --solver faer
 ```
@@ -98,6 +96,10 @@ faer levels against Windows HEC-RAS 7.0.2 at one core, from the qualification ma
 | MixedFlow p02 | 1D FV | L1 | refused (downstream stage hydrographs need oneMKL) |
 | 3ReachUnsteady p01, JunctionHydraulics p01 and p02 (river crossings) | 1D FV | L1 | **not qualified** (beyond 0.01 ft) |
 
+The table is a Windows result. A Linux build gives L2 on the same Chippewa p02 diffusion-wave plan
+(one thread, oneMKL, Rust math library; the no-rain fixed-step control has 69 of 84 datasets
+bitwise). Linux builds are experimental; see [known gaps](docs/known-gaps.md#solvers-and-platforms).
+
 Validate a plan before relying on faer. The per-plan record is
 [equivalence/evidence.json](equivalence/evidence.json).
 
@@ -109,36 +111,6 @@ unsteady computation time HEC-RAS records, at its default and at its best measur
 plans solve 2–15× faster; 2D plans run at 0.6–3.4× HEC-RAS speed with the default oneMKL solver and
 1.3–11.6× with faer. Peak memory is below the HEC-RAS process tree's on every case. The recommended
 setting is one thread.
-
-### Opt-in CPU AMG
-
-Select CPU AMG with `--solver amg` for diffusion-wave pressure systems. The shipped default
-is oneMKL.
-
-> **Not qualified on the 2D SWE-ELM route.** In the 2026-12-08 equivalence sweep,
-> AMG failed L2 on Chippewa p02 SWE-ELM (sediment off). The maximum WSE difference was
-> 0.371 ft and the maximum relative flow difference was 0.44 %. The default solver matches
-> HEC-RAS 7.0.2 bitwise on that plan. AMG passed on one SWE-ELM plan (BaldEagle p19, no breach).
-> `--solver amg` on SWE-ELM exits with code 3 and `solver.amg_route_unqualified` before writing
-> results. Use the default solver for SWE-ELM plans. See [`route_qualification`](equivalence/cpu-amg.json).
-
-In the earlier qualification, 7 of 9 plans exercised AMG, all at L2; 2 Muncie plans make no
-pressure solves and serve as controls.
-The [CPU AMG records](equivalence/cpu-amg.json) report results against HEC-RAS 7.0.2 and faer.
-For the no-breach BaldEagle p19 SWE-ELM case, the maximum WSE difference against faer
-rose from 0.00384521484375 ft to 0.0048828125 ft. The case remains L2.
-
-Multithreaded AMG (`FAST_UNSTEADY_AMG_THREADS`) uses the parallel colored smoother only for
-pressure systems of at least 65,536 rows. That path has been shown bitwise deterministic
-only on synthetic systems. Its L2 parity on a hydraulic model is unproven. All seven plans
-that exercise AMG are below that size and use the sequential smoother.
-
-In the one-thread synthetic benchmark, AMG's full refresh plus solve was 2.5x and 5.3x
-faster than faer AMD at 100k and 500k rows, respectively. It was 1.7x and 3.0x faster
-than faer nested dissection at those sizes. Across the seven plans that exercise AMG,
-end-to-end elapsed time was 1.1–3.8x the default oneMKL time, with lower peak working
-set on every plan. The two Muncie control plans make no pressure solves, so AMG doesn't
-affect their run time. The recorded timings predate the convergence fixes.
 
 ### Performance options
 
@@ -155,9 +127,10 @@ These options do not change results; each is checked bitwise against the default
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Usage or I/O error |
-| 2 | Invalid bundle |
+| 1 | I/O or runtime error, for example an output that already exists (nothing is overwritten), a file that cannot be read or written, or an Intel libm that cannot be loaded |
+| 2 | Invalid input: a command-line usage error, a value an environment switch does not accept, or an invalid or incomplete bundle |
 | 3 | Refused; nothing was written |
+| 4 | Completed with omitted outputs: the results HDF is written, but the plan requested outputs the engine does not produce (a restart or initial-conditions file, a DSS output file, Write Detailed, Computation Level Output, additional HDF output variables). The record is `<RESULT_HDF>.omitted_outputs.json`; see [omitted outputs](docs/omitted-outputs.md). `capabilities` also exits 4 for a supported plan with omissions. |
 
 ## Build from source
 
@@ -175,6 +148,10 @@ python -I scripts/fetch-onemkl.py build/onemkl
 # Windows: set LIB to build\onemkl\lib;  Linux: set RUSTFLAGS to -L build/onemkl/lib
 cargo build --release -p ras-commander-fast-unsteady-cli --features release
 ```
+
+For the HEC-RAS 6.6 build, stage oneMKL 2021.3.0 instead
+(`python -I scripts/fetch-onemkl.py build/onemkl-2021 --version 2021.3.0`), link against it, and
+build into a separate target directory.
 
 At run time the oneMKL files in `build/onemkl/runtime` must sit next to the executable or on the
 library search path.

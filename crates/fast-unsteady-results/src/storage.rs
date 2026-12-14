@@ -56,8 +56,36 @@ pub struct StorageConnectionValues<'a> {
 pub struct PumpStationValues<'a> {
     pub name: &'a str,
     pub group: &'a str,
+    /// Empty for a pump that draws from a cross section.
     pub inlet_pool: &'a str,
     pub samples: [&'a [[f32; 5]]; 3],
+    /// The station's operation-rule trace, when rules drive it.
+    pub rules: Option<crate::RuleSeries<'a>>,
+}
+
+fn write_station(tree: &mut ResultsTree, group: &str, pump: &PumpStationValues<'_>, index: usize) {
+    let samples = pump.samples[index];
+    tree.datasets.push(f32_dataset(
+        &format!("{group}/Pumping Stations/{}/Structure Variables", pump.name),
+        &[samples.len() as u64, 5],
+        samples.as_flattened(),
+        vec![variable_unit(&[
+            ("Flow", "cfs"),
+            ("Stage HW", "ft"),
+            ("Stage TW", "ft"),
+            (pump.group, "cfs"),
+            (pump.group, "Pumps on"),
+        ])],
+    ));
+}
+
+fn output_blocks() -> [String; 3] {
+    let blocks = format!("{UNSTEADY}/Output/Output Blocks");
+    [
+        BASE_TS.to_owned(),
+        format!("{blocks}/DSS Hydrograph Output/Unsteady Time Series"),
+        format!("{blocks}/DSS Profile Output/Unsteady Time Series"),
+    ]
 }
 
 pub(super) fn write(
@@ -67,6 +95,12 @@ pub(super) fn write(
     pump: Option<&PumpStationValues<'_>>,
 ) {
     if pools.is_empty() {
+        // A pump between cross sections has a station block without any storage area.
+        if let Some(pump) = pump.filter(|pump| pump.inlet_pool.is_empty()) {
+            for (index, group) in output_blocks().iter().enumerate() {
+                write_station(tree, group, pump, index);
+            }
+        }
         return;
     }
     let n = pools.len() as u64;
@@ -110,30 +144,10 @@ pub(super) fn write(
             vec![attr_str("Storage Area", desc)],
         ));
     }
-    let blocks = format!("{UNSTEADY}/Output/Output Blocks");
-    for (index, group) in [
-        BASE_TS.to_owned(),
-        format!("{blocks}/DSS Hydrograph Output/Unsteady Time Series"),
-        format!("{blocks}/DSS Profile Output/Unsteady Time Series"),
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (index, group) in output_blocks().iter().enumerate() {
         write_series(tree, group, pools, pump, index);
         if let Some(pump) = pump {
-            let samples = pump.samples[index];
-            tree.datasets.push(f32_dataset(
-                &format!("{group}/Pumping Stations/{}/Structure Variables", pump.name),
-                &[samples.len() as u64, 5],
-                samples.as_flattened(),
-                vec![variable_unit(&[
-                    ("Flow", "cfs"),
-                    ("Stage HW", "ft"),
-                    ("Stage TW", "ft"),
-                    (pump.group, "cfs"),
-                    (pump.group, "Pumps on"),
-                ])],
-            ));
+            write_station(tree, group, pump, index);
         }
         for c in connections {
             let data = c.samples[index];

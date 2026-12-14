@@ -261,11 +261,7 @@ impl HagerWeir {
             .map(|&face| {
                 let node = geometry.nodes.get(face)?;
                 let (&stage, &flow) = stage_ft.get(face).zip(discharge_cfs.get(face))?;
-                Some(
-                    XsSteady::new(node)
-                        .hydraulics_at(stage, flow, self.gravity)
-                        .eg,
-                )
+                Some(XsSteady::new(node).hydpar(stage, flow, self.gravity).eg)
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("Q1D Hager startup profile dimensions differ from the geometry")?;
@@ -352,7 +348,7 @@ impl HagerWeir {
                     exchange.d_flow_d_river_stage = (flow(headwater.map(|z| z + dz), pool_stage)
                         - flow(headwater.map(|z| z - dz), pool_stage))
                         / (dz + dz);
-                    // The perturbation is added in the pool's stored precision.
+                    // WL_UN_GET_WSEL2 adds the perturbation in the pool's stored precision.
                     let pool_plus = (pool_stage_ft + f64::from(dz)) as f32;
                     let pool_minus = (pool_stage_ft - f64::from(dz)) as f32;
                     exchange.d_flow_d_pool_stage =

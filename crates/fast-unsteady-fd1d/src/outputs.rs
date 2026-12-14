@@ -1,7 +1,9 @@
 //! Output quantities beyond stage and flow: the `.b##` output controls, velocity flow
 //! distribution, reach volumes for the volume accounting, and the DSS output blocks.
 //!
-//! Checked dataset by dataset against native HEC-RAS 7.0.2 runs.
+//! Our own code, written from the 2026-11-30 archaeology of HEC-RAS 7.0.2 (`UPDATE_UNKNOWNS`,
+//! `UPDATE_UNKNOWNS_Q_VEL`, `INTRPT`, `RCHVOL`, `STARTING_VOLUME`, `ENDING_VOLUME`; ASSESSMENT
+//! section 4 step 3) and checked dataset by dataset against native runs (see the handoff).
 //!
 //! - **Velocities** (`Velocity Channel`, `Velocity Total`, the channel-velocity envelopes) are
 //!   the per-node values of the last assembly of a step (see `Assembler::vch`), not values at
@@ -10,9 +12,9 @@
 //!   table row bracketing the step-end stage, times the step-end flow, interpolated between the
 //!   two rows; envelopes over the steps from the simulation start.
 //! - **Cumulative flow volume**: `vol += Q_end * (3600 * dt_hours)` in double, per step.
-//! - **Reach volume**: per segment `(A1_i + A1_j) Lch + (A2_i + A2_j + S_i + S_j) Lob`
+//! - **Reach volume** (`RCHVOL`): per segment `(A1_i + A1_j) Lch + (A2_i + A2_j + S_i + S_j) Lob`
 //!   in float32, summed, then `* 0.5 / 43560` (acre-ft).
-//! - **Volume error**: built from separate boundary accumulators,
+//! - **Volume error**: built from separate boundary accumulators (`ADD_UB_FLOW`, `SUB_DB_FLOW`),
 //!   a float32 `(Q dt) / 43560` per main step and boundary node added in double; the reported
 //!   fluxes are different double accumulators. See [`crate::report::volume_accounting`].
 
@@ -54,8 +56,8 @@ pub struct FlowDist {
 }
 
 impl FlowDist {
-    /// Slice velocities at stage `z` and flow `q` into `out` (linear interpolation between
-    /// the bracketing rows, float32 order kept).
+    /// Slice velocities at stage `z` and flow `q` into `out` (native `UPDATE_UNKNOWNS_Q_VEL` with
+    /// `INTRPT(x1, x2, z, 1, 0)`, float32 order kept).
     pub fn velocities(&self, z: f32, q: f32, out: &mut [f32], lo_buf: &mut [f32]) {
         let ns = out.len();
         let x = &self.ws;
@@ -73,7 +75,7 @@ impl FlowDist {
                 }
                 k
             };
-            r = interp_linear(x[k - 1], x[k - 2], z);
+            r = intrpt(x[k - 1], x[k - 2], z);
             let (hi, lo) = (
                 &self.fac[(k - 1) * ns..k * ns],
                 &self.fac[(k - 2) * ns..(k - 1) * ns],
@@ -87,7 +89,7 @@ impl FlowDist {
                 out[j] = self.fac[j] * q;
                 lo_buf[j] = 0.0;
             }
-            r = interp_linear(x[0], self.zmn, z);
+            r = intrpt(x[0], self.zmn, z);
         }
         let w = 1.0 - r;
         for j in 0..ns {
@@ -96,9 +98,9 @@ impl FlowDist {
     }
 }
 
-/// Linear-interpolation weight of the `x1` row.
+/// `INTRPT(x1, x2, x, 1, 0)`: the weight of the `x1` row.
 #[inline]
-fn interp_linear(x1: f32, x2: f32, x: f32) -> f32 {
+fn intrpt(x1: f32, x2: f32, x: f32) -> f32 {
     if x2 != x1 {
         ((0.0f32 - 1.0) * (x2 - x)) / (x1 - x2) + 0.0
     } else {
@@ -241,7 +243,7 @@ impl OutputSpec {
     }
 }
 
-/// Volume of one reach in acre-ft at stages `z`.
+/// Volume of one reach in acre-ft at stages `z` (native `RCHVOL`, float32).
 pub fn reach_volume(
     tables: &[XsTable],
     len_ch: &[f32],

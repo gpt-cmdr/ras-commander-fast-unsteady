@@ -22,3 +22,6 @@ pardiso = []
 hdf5-reader.workspace = true
 fast-unsteady-h5.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

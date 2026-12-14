@@ -1,6 +1,7 @@
 # Native `Results` layout (1D finite difference, HEC-RAS 7.0.2)
 
 **Source:** our own native run of JunctionHydraulics p04, at 1 core:
+- path on worker04: `C:\RAS_Agent_Scratch\fast-unsteady\baselines\JH_p04\c1a\JunctionHydraulics.p04.hdf`;
 - 12 cross sections, 3 reaches;
 - a 72 h window;
 - a 5 min computation interval and a 1 h output interval.
@@ -46,9 +47,9 @@ The native elapsed-day values equal a running sum of the computation step in hou
 
 ## Finite-volume cell stages
 
-The Windows 7.0.2 one-core variants of JunctionHydraulics p04 and 3ReachUnsteady p02 each add a float32 `Cross Sections/Cells` dataset to the Base Output, DSS Hydrograph Output and DSS Profile Output time-series groups. The last dimension is 13 and 21 respectively. Rows contain real cell stages followed by external ghost cell stages in feet. The datasets have an unlimited first dimension, a single gzip level 1 chunk and no attributes. `computed_fv1d` samples a supplied computation-step stage history for each output block. P3 output evidence
+The Windows 7.0.2 one-core variants of JunctionHydraulics p04 and 3ReachUnsteady p02 each add a float32 `Cross Sections/Cells` dataset to the Base Output, DSS Hydrograph Output and DSS Profile Output time-series groups. The last dimension is 13 and 21 respectively. Rows contain real cell stages followed by external ghost cell stages in feet. The datasets have an unlimited first dimension, a single gzip level 1 chunk and no attributes. `computed_fv1d` samples a supplied computation-step stage history for each output block. [P3 output evidence](../specs/P3-03-face-momentum-and-output.md)
 
-Both native files hard-link `Computation Block/Global/Cross Section Only` to the geometry dataset and `DSS Hydrograph Output/Summary Output` to the base summary group. The FV writer emits the same links. The round-trip gate checks all 64 paths to the 51 unique datasets, including the three cell series. P3 output gate
+Both native files hard-link `Computation Block/Global/Cross Section Only` to the geometry dataset and `DSS Hydrograph Output/Summary Output` to the base summary group. The FV writer emits the same links. The round-trip gate checks all 64 paths to the 51 unique datasets, including the three cell series. [P3 output gate](../specs/P3-03-face-momentum-and-output.md)
 
 ## Not yet inventoried
 

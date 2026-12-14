@@ -18,16 +18,20 @@ name = "fast_unsteady_2d"
 [features]
 default = ["faer"]
 faer = ["fast-unsteady-linalg/faer", "fast-unsteady-fd1d/faer"]
-faer-rayon = ["faer", "fast-unsteady-linalg/faer-rayon"]
+faer-parallel = ["faer", "fast-unsteady-linalg/faer-parallel"]
 mkl = ["fast-unsteady-linalg/mkl"]
 mkl-link = ["mkl", "fast-unsteady-linalg/mkl-link", "fast-unsteady-fd1d/mkl-link"]
 # Development wall-time counters per engine phase (`prof::report`).
 phase-profile = ["fast-unsteady-linalg/solver-stats"]
+# Opt-in CUDA AGMG hybrid solver (`--solver gpu-amg`). The plugin is loaded at run time, so the
+# build needs no CUDA toolkit.
+gpu-amg = ["dep:fast-unsteady-gpu-dw-cuda"]
 
 [dependencies]
 fast-unsteady-bundle.workspace = true
 fast-unsteady-fd1d.workspace = true
 fast-unsteady-h5.workspace = true
+fast-unsteady-gpu-dw-cuda = { workspace = true, optional = true }
 fast-unsteady-linalg.workspace = true
 fast-unsteady-results.workspace = true
 rayon = "1.12"

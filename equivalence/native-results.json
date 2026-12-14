@@ -1,0 +1,1279 @@
+{
+ "schema": 1,
+ "about": "For each row of evidence.json, by position, the sha256 of the HEC-RAS result file the row was graded against. A hash is listed only where that file is held and a retained comparison names the same sha256, or where a search of the retained results found the file and the row's figure reproduces against it (tie). The state says what is missing: recorded, partial (some baselines held, the rest named), not_recorded (files held, tie to the credited report not shown), not_credited, or nothing_compared (the engine writes no result). The fixture a hash belongs to is described in the row's detail in evidence.json.",
+ "rows": [
+  {
+   "row": 1,
+   "project": "JunctionHydraulics",
+   "plan": "p04",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "1e472f2c08668735a1f45506ee6dc4693e61ba5d590694fcea34185680bc283e",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 2,
+   "project": "3ReachUnsteady",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "6cc9fe81eb08b55ad42902098149100f641b9ef259d314d1b61ac91de2c87234",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 3,
+   "project": "JunctionHydraulics",
+   "plan": "p03",
+   "geom": "g04",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "33ad523416dbe3c4ca5982bcaa1a1af3d773c2a96a9d8c3344caf5cf7ceef8dc",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 4,
+   "project": "3ReachUnsteady",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "c73a2f4700f8f5a144bc0767faff26002a3a0b0e8a52c4ced9b8d0d74eb7ce8d",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 5,
+   "project": "Culverts with Flap Gates",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d1f2a009255908788f5fb2334a5c585c41a8881238d1d80675804fb138745b65",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 6,
+   "project": "Culvert Hydraulics",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5aaf36af54849d725085288d7aee6f6eb5dd7e273b633d15627e1776a5da15c2",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 7,
+   "project": "Internal Stage and Flow Boundary",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f6a2bc2a0220aa821e007a01ce3663db16fed0ac8d9d21beca1304379dffcc44",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 8,
+   "project": "Inline Structure with Gated Spillways",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9178731c764ef6757180df4cd1482b08720814c3ccc8ac6c8899430c5a315658",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 9,
+   "project": "JunctionHydraulics",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "7206ae3b271b863c61716f8d72475b3d6c2316fe1c149574ae668db6fadbc92f",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 10,
+   "project": "JunctionHydraulics",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "1770d1c7343cd929d7d9bc70d8b74427f0612dcfceb3eb2aba09692f6bc4a1dd",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 11,
+   "project": "Lateral Structure with Culverts",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4fb809710ab703b2efd1ba514becfa91065ec1c384934956cebc12f8519202cb",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 12,
+   "project": "Overflow Gates (App Guide Ex 21)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "71b4ca9ffad78d491d584d7ff09063117fa4e301e8ed82ed1c9facf64fb31f94",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 13,
+   "project": "Overflow Gates (App Guide Ex 21)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "bbe582dc6b42487b75c14b2588cd4257b7d0837deaf6936b0120e7e389b8d938",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 14,
+   "project": "Overflow Gates (App Guide Ex 21)",
+   "plan": "p06",
+   "geom": "g04",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9c03a27a9013be3248a9eebff04914875fc3efdb18fe5f7ba395a59b47a423f7",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 15,
+   "project": "Overflow Gates (App Guide Ex 21)",
+   "plan": "p07",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "503de1cf908bbbffd3634adadfe87e32c9a6d0e7b6c804f227fb0eb5c79f15f0",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 16,
+   "project": "Storage Area Hydraulic Connection",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8003742d57a306f8ec09397d6dd8e7c2400e5403df0f79a6622e1d41f83d4078",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 17,
+   "project": "Lateral Structure with Gates",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5a23fff63dbec58baea38bc89baca75f42a5369cadcdbbb69d8f3fbb164d317e",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 18,
+   "project": "Unsteady Flow Encroachment",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "b1ddcd641ddd64b68c3a01d9f5996699ecbac4c1bbf455c87f7fa9bbcdafa9d4",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 19,
+   "project": "Bridge Hydraulics",
+   "plan": "p03",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "33daffa44b7c5b7e28e4e6b5bce18c1c7655c65e4629b38bfcb56606f9782163",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 20,
+   "project": "HagerLatWeir (App Guide Ex 20)",
+   "plan": "p06",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "95ebc69e0600a0ee683b0803019848be1ff9d9120b44927a1e16eb6c97c93783",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 21,
+   "project": "HagerLatWeir (App Guide Ex 20)",
+   "plan": "p07",
+   "geom": "g04",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "b9070a779d1c8200da24657f4e6b859098514b92f320a543424e600b22bfbdaf",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 22,
+   "project": "HagerLatWeir (App Guide Ex 20)",
+   "plan": "p08",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "ebfb5e56442fcc1c0e57edaefda310da8e0c05fd4f5350c27685188209fe10bb",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 23,
+   "project": "UngagedAreaInflows",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9e762e612600ebadcd483f0e2c45929acfd0f1ff3b8225021c89ff7701a074d8",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 24,
+   "project": "Lateral Structure Overflow Weir",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "db52a04cec304a60031707924426e53b05d87e57f2c0fc215697cfc96ed697b0",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 25,
+   "project": "Diamond (App Guide Ex 17)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "23542f5277c5bea45c46df15c4b49c36a2fd5e1a9997ce2b1ebc51856d032e2d",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 26,
+   "project": "Elevation Controlled Gates",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f0351b77a103c3fd394f739b02f37293cd3396a6ef8bab84718f4e498e6c7984",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 27,
+   "project": "Mixed Flow Regime",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "69261cdc355497670d98298a07e9fa8cba529a16450f925a657dda9a1974023a",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 28,
+   "project": "Hydrologic Routing (App Guide Ex 19)",
+   "plan": "p06",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "eb6b3a94aae241b4612bffdb4da35d43777576c611bf86e8300a315418a41f07",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 29,
+   "project": "Overflow Gates (App Guide Ex 21)",
+   "plan": "p03",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "096be806456864835096f4096f16d8d3bc1ecf5d71b9f13c329a36b1b1214ba3",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 30,
+   "project": "Overflow Gates (App Guide Ex 21)",
+   "plan": "p04",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9a4efb8d68ed008b25fc100e7d57014c4e6ec71b692ec267e60f4b5a504a0766",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 31,
+   "project": "Pumping Station",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f2c8332a20352cb9a96ef90ee78f796f30c660e1c7346776d1bf7c58d48fadb3",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 32,
+   "project": "Rule Operations",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d9ea92eabb6a62f8873a3f653ca230544a78a10bdbe746abcda03502b9499952",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 33,
+   "project": "Rule Operations",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d6aecd6c64d6aa2beda8077cd353606c36bdca0101fccd7a9fd19957b4c021ef",
+     "label": "fd-rule-timeseries",
+     "tie": "final_sweep_report"
+    },
+    {
+     "sha256": "851d0eee9e5b5641f1d1a312152e47a66ed8151fb97ba49ab060d72c62b7ca51",
+     "label": "fd-rule-tsarea",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 34,
+   "project": "Rule Operations",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "7ab7cc884aa0e035e42f31e8adc13719d9efa84e5b5d049a84a5d31b1f23066c",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 35,
+   "project": "Rule Operations",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "cdac5881952122be08379ae1fcedc1d6df10aaf79cb774470842fab9e6e1b355",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 36,
+   "project": "3ReachUnsteady (FV derivative)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "c16d581f61752ba600931552349cf3f4d649b8ca06220bb7531a1a763cb1249d",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 37,
+   "project": "JunctionHydraulics (FV derivative)",
+   "plan": "p04",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "7a51711aa4c143064c3d81261e6134d0bcc76d4dbb014de34c4a3f021905471f",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 38,
+   "project": "Mixed Flow Regime (FV derivative)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "0cad1127a2458dfa5c1d62de4a58cd0958240dc7eff4d4a021cf935865877306",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 39,
+   "project": "HagerLatWeir (App Guide Ex 20) (FV derivative)",
+   "plan": "p06",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "69cae7da70dc01a2645bdad65019ba866bb9352c54b6c67a53b1742d7231477c",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 40,
+   "project": "3ReachUnsteady (FV derivative)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a40770e740fb45ad6c9d79bceabb8a5890340651e817dce414ec13bcf4b9b3b2",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 41,
+   "project": "JunctionHydraulics (FV derivative)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "6e9eff7f415c0a3c731a625ec7700f3c1e7757cb006a3f2e8c6824eba55ba623",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 42,
+   "project": "JunctionHydraulics (FV derivative)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "7a6fdb0f7def24d2227a6408e355832b37f1d06e24130ff721c9a9ccc5e952d9",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 43,
+   "project": "Chippewa_2D (sediment-off derivative)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4c7bf5f13c01708d44eeb6c24a56808b99036d1d08045c72862456a1c8df0d52",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 44,
+   "project": "Chippewa_2D (sediment-off derivative, 4-h window)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d858a5454f8d182d451e989410943147df93b54b02cd551bad90d210b2f88098",
+     "tie": "baseline_search"
+    }
+   ],
+   "note": "The baseline file is held; 15 of 15 retained reports regrade to the row's L1 84/84."
+  },
+  {
+   "row": 45,
+   "project": "Chippewa_2D (sediment-off derivative, uniform gridded rain)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "17cf55f8ec777454bfea259ba02c935c6ad75fbded8cf6bd2dcd19b8cdf609b3",
+     "tie": "baseline_search"
+    }
+   ],
+   "note": "The baseline file is held and 21 retained reports name it; the one with the row's 66/85 has a candidate that is not retained, so 66/85 is not regraded, and the other 20 regrade to L2 69/85."
+  },
+  {
+   "row": 46,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, SCS curve-number infiltration)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "partial",
+   "native": [
+    {
+     "sha256": "75d914dadb7e5dbac0943f6fffcda0f3bab4f71ea886a11889503402d878d59c",
+     "tie": "baseline_search"
+    },
+    {
+     "sha256": "06fc3b0fb431da56c4a119001fc61496ff3be2cdd94ec2ac1a40b12687c4531c",
+     "tie": "baseline_search"
+    },
+    {
+     "sha256": "b3f0eedfe169a61e81d2ccf97c8ab047d0d2dec19026e5f2cbd46c0f15f30352",
+     "tie": "baseline_search"
+    },
+    {
+     "sha256": "5e070456f978bdf30475729bcfd303f5c27f03f2f4ffa55ed2543795276838d7",
+     "tie": "baseline_search"
+    }
+   ],
+   "not_held_sha256": [
+    "411d489b404984e74352222916e152ca2d1db2d05cce018ddb53df9433a41efa"
+   ],
+   "note": "Four of the five baselines are held (a 24 h reset run, a 0.5 h reset run and two clamp runs). Missing: the fifth, the earlier clamp run, whose recorded sha256 matches no file held; the candidates behind the row's 68/87, 70/87 and 86/87 results are not retained, so only one clamp pair (L1 87/87) is regraded."
+  },
+  {
+   "row": 47,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, SCS curve number with percent impervious)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "not_recorded",
+   "native": [
+    {
+     "sha256": "920d6394ed0f1239f133417b4aa082540edfac93fe3326a4a0a1105c9d719532",
+     "label": "pi_a",
+     "tie": "not_shown"
+    },
+    {
+     "sha256": "ebd0988fe6997f704287f1ce3919329bc0b6eee0dcb40d0be29b22931fbbab11",
+     "label": "pi_b",
+     "tie": "not_shown"
+    }
+   ],
+   "note": "Two result files are held and six retained reports use them, but the report that credited this row is not among the retained ones: the tie to the credited report is not shown."
+  },
+  {
+   "row": 48,
+   "project": "Chippewa_2D (sediment-off derivative, uniform gridded rain, Courant stepping)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "partial",
+   "native": [
+    {
+     "sha256": "1addf0e0fe23ecd292c407876580ae0920dac097b0e62714e5cd8f2333d850b1",
+     "label": "no rain",
+     "tie": "baseline_search"
+    },
+    {
+     "sha256": "5ed0bd5a110c8a3b2cfe7c55370c7ae399d81f821fbf3f4ddf913842de9805e0",
+     "label": "b2m_c4",
+     "tie": "not_shown"
+    },
+    {
+     "sha256": "894b7a8a3a5fbcc02ac2b7cad791ca282de13ecb496d1f9c5f89d3e25b945a0f",
+     "label": "b20s",
+     "tie": "not_shown"
+    },
+    {
+     "sha256": "ba8818cdc5fb4d576bad9447f598f8ed45fb4930713810894f05de07f3cc27ed",
+     "label": "b1m_o10",
+     "tie": "not_shown"
+    },
+    {
+     "sha256": "3d2cd222d63e9fcc07d937fb6ba7b19016e35ae44d4c83c82ba453ca21c1ae0b",
+     "label": "adapt_rain",
+     "tie": "not_shown"
+    },
+    {
+     "sha256": "45eea7e89f85b0bc82f5d415deac9e548820222fccdcb1958f441a4e7a781d61",
+     "label": "b20s_o1m",
+     "tie": "not_shown"
+    }
+   ],
+   "note": "The no-rain baseline is held and the row's L2 122/123 reproduces against it. The five rain variants are held, but no retained report carries the row's rain counts, so their tie to the row's figure is not shown."
+  },
+  {
+   "row": 49,
+   "project": "Chippewa_2D (sediment-off derivative; 6.6 rule set)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "partial",
+   "native": [
+    {
+     "sha256": "aafec6129fc9759df452ca5adfd0e90149f2b5c77a9c60fd007132f08974207a",
+     "label": "fixed_norain",
+     "tie": "baseline_search"
+    },
+    {
+     "sha256": "0f290459c9ff8a904f72d2402da5816d0779b1e422cb0c9b026298b798f4c269",
+     "label": "adapt_norain",
+     "tie": "baseline_search"
+    },
+    {
+     "sha256": "549e42a6c601383719315d2ed41f406396a0874b38aeca0bc4e3a856d00a6027",
+     "label": "fixed_rain",
+     "tie": "not_shown"
+    },
+    {
+     "sha256": "3046274e98d5bf2735e54452d5419a8f69cd9d010a31e69c2f6932e171142730",
+     "label": "adapt_rain",
+     "tie": "not_shown"
+    }
+   ],
+   "note": "The two no-rain baselines are held and the row's 61/84 and 85/123 reproduce against them. The two rain baselines are held, but the retained reports differ from the row's rain counts by one dataset, so their tie is not shown."
+  },
+  {
+   "row": 50,
+   "project": "BaldEagleCrkMulti2D (breach-disabled, 6.6 one-core bundle and native)",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "53189fc62590dc24bb491ca1f25ab03401dc1cc4f4f66d975650fc55ba4a66ad",
+     "label": "HEC-RAS 6.6",
+     "tie": "baseline_search"
+    },
+    {
+     "sha256": "0f4d9be6bde4a0602827619ce99d09e8c85e1312d4e1ecdf2946d48bb4f3fcec",
+     "label": "HEC-RAS 7.0.2, breach disabled",
+     "tie": "baseline_search"
+    }
+   ],
+   "note": "Both baselines are held: the 6.6 native (the credited L2 117/202 reproduces) and the 7.0.2 breach-disabled native (regraded L1 202/202). Result of a run derived from the HEC example (breach disabled)."
+  },
+  {
+   "row": 51,
+   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
+   "plan": "p19",
+   "geom": "g12",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "62a2a54fcf91b63344b8ba3aa830c86d622b8a8c0456558ca14d6438c3407642",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The baseline file is held (a backup copy) and the credited report is retained; the row's L2 106/136 reproduces."
+  },
+  {
+   "row": 52,
+   "project": "BaldEagleCrkMulti2D (breach-disabled derivative)",
+   "plan": "p19",
+   "geom": "g12",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "fcec44d7e2499588821be57a32310d8898ef677f16b2906de2eb572fa885e10a",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Result of a run derived from the HEC example (breach disabled)."
+  },
+  {
+   "row": 53,
+   "project": "Muncie (breach-disabled derivative)",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f34f49bdd0b96628849992e846de5f1822855ea4950fd2b1c65345d651e5fb6a",
+     "label": "dw-mu03",
+     "tie": "final_sweep_report"
+    },
+    {
+     "sha256": "c60b6d53e036c0fb3d95a24a5e9353172ecb82d0c773b4885a45bd1a373f4128",
+     "label": "dw-mu03active",
+     "tie": "final_sweep_report"
+    },
+    {
+     "sha256": "e6ed30c2ab583cbcbd90201fba00088963d51664822abb70c432e47069205045",
+     "label": "dw-mu03i3",
+     "tie": "final_sweep_report"
+    },
+    {
+     "sha256": "dff255ce38c684eb1748a895e4b42fae013e994477e52867e28f02c0bab6b86a",
+     "label": "dw-mu03i3tight",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Result of a run derived from the HEC example (breach disabled)."
+  },
+  {
+   "row": 54,
+   "project": "Muncie (breach-disabled derivative)",
+   "plan": "p04",
+   "geom": "g04",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "16a9b8a574219e155024657df394632c6483cb184fec1f018e6efbb3b36bfd61",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The retained 2026-12-03 final-sweep report names the same baseline sha256. Result of a run derived from the HEC example (breach disabled)."
+  },
+  {
+   "row": 55,
+   "project": "Muncie",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 56,
+   "project": "Muncie",
+   "plan": "p04",
+   "geom": "g04",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 57,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p03",
+   "geom": "g09",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 58,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p04",
+   "geom": "g13",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 59,
+   "project": "BaldEagleCrkMulti2D (breach-disabled, historical 7.0.2 one-core bundle and native)",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "960e620a3f11f7d90fd289a9733555fd4d9bcc98db887e979fc02f8f619b1886",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Result of a run derived from the HEC example (breach disabled)."
+  },
+  {
+   "row": 60,
+   "project": "BaldEagleCrkMulti2D (stock, paired 7.0.2 one-core bundle and native)",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "419d73ec42b12d83b132289cfbd01d9c54b3f3aa57d97b334b03dffc05f22bcc",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The baseline file is held and the credited report names this sha256; the candidate is not retained, so the grade itself cannot be re-run."
+  },
+  {
+   "row": 61,
+   "project": "BaldEagleCrkMulti2D (stock, 7.0.2 eight-core fallback bundle versus one-core native)",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "419d73ec42b12d83b132289cfbd01d9c54b3f3aa57d97b334b03dffc05f22bcc",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Same file as row 60; the credited report names this sha256; the candidate is not retained."
+  },
+  {
+   "row": 62,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p17",
+   "geom": "g10",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 63,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p06",
+   "geom": "g09",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 64,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p13",
+   "geom": "g06",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 65,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 66,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 67,
+   "project": "Chippewa_2D (sediment-off SWE-ELM derivative)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "956a7093ea6dd99cba568f2134919f9d78f54682b10eae5d28df1d6d0c970da7",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 68,
+   "project": "BaldEagleCrkMulti2D (p03 derivative, breach and calibration region cleared)",
+   "plan": "p03",
+   "geom": "g09",
+   "hec_version": "7.0.2",
+   "state": "not_credited",
+   "note": "Partial row, not credited at L1 or L2: no baseline is recorded."
+  },
+  {
+   "row": 69,
+   "project": "BaldEagleCrkMulti2D (breach-disabled SWE-ELM derivative)",
+   "plan": "p19",
+   "geom": "g12",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "bd57ae8e18a6295d09f933dec462cad783e62b6956ad62996cc65a429fa51166",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Result of a run derived from the HEC example (breach disabled)."
+  },
+  {
+   "row": 70,
+   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "089a1e837e5bcb476e05eacee24fc5b760f2e48e179b77b0acdafda4ad53297e",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 71,
+   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p03",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "53818bc911d1e6496ba61f5cd6352e99282195329a747b972e5c8cb0751d0b72",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 72,
+   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p06",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f336eddaad307e9a73d2dfada32c1100ddfa3e218d70d72313fe313a9b9adbe5",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 73,
+   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p07",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8bcfde6137d580ccc9465db4057f351856c4841d72da17caa000dd7b46f1b360",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 74,
+   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p08",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5a1b75ec1de3dfdafc3db93f81af77fc849167ee2ca6eab397daa21c97625c12",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 75,
+   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "c0eed3877690a6c4b452f850f60567780cc6d4b0ed71e3b02ee51d7c7a0a2ffe",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+  },
+  {
+   "row": 76,
+   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "1739bbb9fe13562bd0386f480e7fc80a228ee80d5acff800e71ab8450107e48b",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+  },
+  {
+   "row": 77,
+   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a6ff33b3e4d932df434caf9b3e603fa02cc36367f6e4bf18b5f539a6dca24d2d",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+  },
+  {
+   "row": 78,
+   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p06",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "963aa772db77749641de99900d7c476ecbd1f422deb36375b23115f9345ac059",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+  },
+  {
+   "row": 79,
+   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p09",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "cb5b540154d9cddaed05118950d05bbca99b0993f53828e733fef06af731faa1",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+  },
+  {
+   "row": 80,
+   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p07",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8d85ab1b94307507fd6d7f14cbd75c4df9f0f20f43062c495ceda26934ad46da",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+  },
+  {
+   "row": 81,
+   "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 82,
+   "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p03",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 83,
+   "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p04",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Nothing compared: the engine writes no result for this row."
+  },
+  {
+   "row": 84,
+   "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
+   "plan": "p05",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a7bd196ad501b5dd80211416cf7b879cfab4c61ca56b545ed143e9bb7ba3df52",
+     "tie": "final_sweep_report"
+    }
+   ],
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  }
+ ]
+}

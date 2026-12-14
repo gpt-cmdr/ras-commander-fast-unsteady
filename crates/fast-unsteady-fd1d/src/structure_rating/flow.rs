@@ -137,6 +137,50 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn beaver_pool_rating_reproduces_coupling_terms() {
+        let Some(root) = std::env::var_os("FAST_UNSTEADY_STRUCTURE_FIXTURES").map(PathBuf::from)
+        else {
+            return;
+        };
+        let path = root.join("capture/SC01/r2barrel/rating-transfer.tsv");
+        let Ok(samples) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let bundle = Bundle::open(
+            &root.join("bundles/SC01/n1/Beaver_LS_SAConn.p01.tmp.hdf"),
+            None,
+        )
+        .unwrap();
+        let curves = super::super::read_families(&bundle).unwrap();
+        let mut mismatches = [0; 3];
+        let mut count = 0;
+        for row in samples.lines() {
+            let words: Vec<_> = row
+                .split_ascii_whitespace()
+                .map(|word| word.parse::<u32>().unwrap())
+                .collect();
+            let [hw, tw, q_ref, dh_ref, dt_ref] = words[..] else {
+                panic!("invalid rating transfer row");
+            };
+            let (q, [dh, dt]) = curves[&1]
+                .pool_discharge(f32::from_bits(hw), f32::from_bits(tw))
+                .unwrap();
+            count += 1;
+            for (i, (actual, expected)) in [q, dh, dt]
+                .into_iter()
+                .zip([q_ref, dh_ref, dt_ref])
+                .enumerate()
+            {
+                if actual.to_bits() != expected {
+                    mismatches[i] += 1;
+                }
+            }
+        }
+        assert!(count > 0);
+        assert_eq!(mismatches, [0, 0, 0], "mismatches out of {count}");
+    }
+
+    #[test]
     fn beaver_pool_rating_reproduces_published_discharge() {
         let Some(root) = std::env::var_os("FAST_UNSTEADY_STRUCTURE_FIXTURES").map(PathBuf::from)
         else {

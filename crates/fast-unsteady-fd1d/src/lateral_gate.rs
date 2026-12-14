@@ -166,7 +166,7 @@ impl Group {
     }
 }
 
-/// Weight of the initial flow during native warm-up.
+/// Weight of the initial flow during native US_FLOW_GET_TIME_DELTA warm-up.
 pub(crate) fn warmup_initial_ratio(steps: u32, elapsed: u32) -> f32 {
     if steps < 10 {
         return 0.0;

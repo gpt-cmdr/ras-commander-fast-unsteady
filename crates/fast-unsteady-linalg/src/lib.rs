@@ -3,24 +3,23 @@
 //! Every engine assembles a sparse, square system each iteration and hands it to a
 //! [`LinearSolver`]. The trait follows the analyse / factor / solve split of direct sparse
 //! solvers, so that a backend can reuse its symbolic analysis while the sparsity pattern is
-//! unchanged (the native solver reuses PARDISO's symbolic analysis the same way).
+//! unchanged (the native solver reuses PARDISO's symbolic analysis the same way; ASSESSMENT §7a).
 //!
 //! Backends:
 //!
 //! | Backend | Feature | Status |
 //! |---|---|---|
-//! | [`hec_skyline::SkylineSystem`] | always | Single-precision skyline elimination in the order specified for the HEC-RAS 7.0.2 1D finite-difference solver; the parity path. Profile read from the geometry preprocessor. |
+//! | [`hec_skyline::SkylineSystem`] | always | Single-precision skyline elimination in the order specified for the HEC-RAS 7.0.2 1D finite-difference solver (P1-03); the parity path. Profile read from the geometry preprocessor. |
 //! | [`skyline::SkylineSolver`] | always | Textbook profile (skyline) LU without pivoting. Reference only: its operation order is **not** parity-qualified against the native in-house skyline elimination; that comes from P1 prose specs. |
 //! | `pardiso::PardisoSolver` | `mkl` | Typed MKL PARDISO bindings. Returns [`SolverError::Unavailable`] unless `mkl-link` is enabled. The intended parity backend. |
-//! | `faer_backend::FaerSolver` | `faer` | Pure-Rust sparse LU, candidate default after the reference-matrix replay benchmark. |
+//! | `faer_backend::FaerSolver` | `faer` | Pure-Rust sparse LU, candidate default after the capture-and-replay benchmark. |
 //! | `faer_spd::FaerSpdSolver` | `faer` | Pure-Rust sparse Cholesky for upper-triangular SPD systems. Default for Q1D; also used by the 2D engines. |
-//! | [`amg::AmgSpdSolver`] | always | Pure-Rust $O(N)$ double-pairwise aggregation AMG-FCG (Notay 2010, full FP64) for upper-triangular SPD systems (`--solver amg`). |
+//! | [`amg::AmgSpdSolver`] | always | Opt-in, experimental pure-Rust $O(N)$ double-pairwise aggregation AMG-FCG (Notay 2010, full FP64) for upper-triangular SPD systems (`--solver amg`). Never the default; capped at L2; refused on the 2D SWE-ELM route. |
 //!
 //! The interchange format is zero-based CSR ([`CsrPattern`], [`CsrMatrix`]).
 
 pub mod amg;
 pub mod hec_skyline;
-pub mod nd;
 pub mod skyline;
 pub mod spd_reuse;
 
@@ -31,6 +30,8 @@ pub mod pardiso;
 pub mod faer_backend;
 #[cfg(feature = "faer")]
 pub mod faer_spd;
+#[cfg(feature = "faer")]
+mod nd_order;
 
 use std::fmt;
 
@@ -68,8 +69,52 @@ pub fn mkl_sequential_layer() -> Option<i32> {
     }
 }
 
-/// Arithmetic precision a backend factors in. A mixed-precision backend may use a different
-/// precision for solving or refinement.
+/// The oneMKL runtime this process loaded, as (year, update) and its version string, for example
+/// `(2026, 1)` or `(2021, 3)`. `None` without `mkl-link`, or when the string has no version.
+///
+/// Bitwise parity with a HEC-RAS release can depend on the PARDISO build it shipped (HEC-RAS 6.6
+/// ships oneMKL 2021.3), so the rule-set qualification reads this.
+pub fn mkl_version() -> Option<((u32, u32), String)> {
+    #[cfg(feature = "mkl-link")]
+    {
+        use std::sync::OnceLock;
+        #[link(name = "mkl_rt")]
+        unsafe extern "C" {
+            fn MKL_Get_Version_String(buffer: *mut std::ffi::c_char, len: i32);
+        }
+        static VERSION: OnceLock<Option<((u32, u32), String)>> = OnceLock::new();
+        VERSION
+            .get_or_init(|| {
+                mkl_sequential_layer();
+                let mut buffer = [0 as std::ffi::c_char; 256];
+                // SAFETY: oneMKL writes at most `len` bytes, NUL-terminated, into the buffer.
+                unsafe { MKL_Get_Version_String(buffer.as_mut_ptr(), buffer.len() as i32) };
+                // SAFETY: the buffer is NUL-terminated by oneMKL and by its zero initialisation.
+                let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }
+                    .to_string_lossy()
+                    .trim()
+                    .to_owned();
+                parse_mkl_version(&text).map(|v| (v, text))
+            })
+            .clone()
+    }
+    #[cfg(not(feature = "mkl-link"))]
+    {
+        None
+    }
+}
+
+/// The `YYYY.U` release in a oneMKL version string.
+pub fn parse_mkl_version(text: &str) -> Option<(u32, u32)> {
+    let start = text.find("Version ")? + "Version ".len();
+    let mut parts = text[start..].split(|c: char| !c.is_ascii_digit());
+    let year = parts.next()?.parse().ok()?;
+    let update = parts.next()?.parse().ok()?;
+    Some((year, update))
+}
+
+/// Arithmetic precision a backend factors in. The native 1D finite-difference PARDISO option is
+/// single precision (ASSESSMENT §7a); everything else is double.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precision {
     Single,
@@ -254,6 +299,17 @@ pub trait LinearSolver {
         self.factor(matrix)?;
         self.solve(rhs, x)
     }
+
+    /// Factors and solves when the caller guarantees `matrix.pattern` is unchanged since the
+    /// last [`analyze`](Self::analyze) call, allowing backends to skip O(nnz) pattern comparison.
+    fn factor_solve_analyzed(
+        &mut self,
+        matrix: &CsrMatrix,
+        rhs: &[f64],
+        x: &mut [f64],
+    ) -> Result<(), SolverError> {
+        self.factor_solve(matrix, rhs, x)
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +349,31 @@ pub(crate) mod test_support {
             .zip(b)
             .map(|(ax, bi)| (ax - bi).abs())
             .fold(0.0, f64::max)
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::parse_mkl_version;
+
+    #[test]
+    fn mkl_version_strings_parse() {
+        assert_eq!(
+            parse_mkl_version(
+                "Intel(R) oneAPI Math Kernel Library Version 2021.3-Product Build 20210609 for                  Intel(R) 64 architecture applications"
+            ),
+            Some((2021, 3))
+        );
+        assert_eq!(
+            parse_mkl_version("Intel(R) oneAPI Math Kernel Library Version 2026.1-Product Build"),
+            Some((2026, 1))
+        );
+        assert_eq!(parse_mkl_version("no version here"), None);
+    }
+
+    #[cfg(feature = "mkl-link")]
+    #[test]
+    fn linked_runtime_reports_a_version() {
+        assert!(super::mkl_version().is_some());
     }
 }

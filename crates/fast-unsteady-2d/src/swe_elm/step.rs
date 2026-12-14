@@ -6,20 +6,18 @@ use super::boundary::{PrescribedBoundaries, PrescribedFace, Prescription};
 use super::partial::PartialGrid;
 use super::pressure::{
     ActivePressure, FixedContinuityRow, FrozenFaceMomentum, PartialTransport, apply_correction,
-    interior_continuity_target, interior_face_hydraulics_r43_with_mode,
-    interior_face_hydraulics_with_mode, manning_gamma, projected_inverse_distances,
-    radius_four_thirds,
+    interior_continuity_target, interior_face_hydraulics, manning_gamma,
+    projected_inverse_distances,
 };
 use super::terminal::{ActiveTerminalStencils, TerminalVelocities, TerminalVelocityFit};
 use super::velocity::NodeVelocityFit;
 use crate::boundary::{BoundaryLine, initial_stage};
 use crate::coupling::ConnectionStep;
 use crate::dw::{iteration_record, update_maximum};
-use crate::forcing::{table_section_r43_with_mode, table_section_with_mode};
+use crate::forcing::table_section;
 use crate::geometry::FlowArea;
-use crate::htab::cell_storage_hinted;
+use crate::htab::cell_storage;
 use crate::native_pow::pow32;
-use crate::tuning::FloatingPointMode;
 use fast_unsteady_bundle::hdf::{H5, Value};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::twod::AreaIteration;
@@ -61,62 +59,6 @@ struct SweepFace {
     momentum: FrozenFaceMomentum,
 }
 
-/// Persistent per-step scratch buffers reused across all timesteps of [`SweElm`], eliminating
-/// ~560 MB/step of heap allocation churn at $N = 1\text{M}$ cells.
-struct SweWorkspace {
-    iterate: State,
-    prescribed: Vec<Option<PrescribedFace>>,
-    prescribed_indices: Vec<usize>,
-    frozen_discharge: Vec<f64>,
-    area: Vec<f64>,
-    nodes: Vec<[f64; 2]>,
-    trace_velocity: Vec<f64>,
-    known: Vec<f64>,
-    weights: Vec<f64>,
-    stage_faces: Vec<usize>,
-    stage_face_elevations: Vec<(usize, f64)>,
-    all_faces: Vec<usize>,
-    pressure_faces: Vec<SweepFace>,
-    structure_face: Vec<bool>,
-    structure_indices: Vec<usize>,
-    targets: Vec<f64>,
-    rows: Vec<FixedContinuityRow>,
-    delta: Vec<f64>,
-    before: Vec<f64>,
-}
-
-impl SweWorkspace {
-    fn new(
-        total_cells: usize,
-        physical_cells: usize,
-        faces: usize,
-        face_points: usize,
-        template: &State,
-    ) -> Self {
-        Self {
-            iterate: template.clone(),
-            prescribed: vec![None; faces],
-            prescribed_indices: Vec::new(),
-            frozen_discharge: vec![0.0; faces],
-            area: vec![0.0; faces],
-            nodes: vec![[0.0; 2]; face_points],
-            trace_velocity: vec![0.0; faces],
-            known: vec![0.0; faces],
-            weights: vec![0.0; faces],
-            stage_faces: Vec::new(),
-            stage_face_elevations: Vec::new(),
-            all_faces: (0..faces).collect(),
-            pressure_faces: Vec::with_capacity(faces),
-            structure_face: vec![false; faces],
-            structure_indices: Vec::new(),
-            targets: Vec::with_capacity(physical_cells),
-            rows: Vec::with_capacity(physical_cells),
-            delta: Vec::with_capacity(physical_cells),
-            before: vec![0.0; total_cells],
-        }
-    }
-}
-
 pub struct SweElm<'a> {
     area: &'a FlowArea,
     boundaries: PrescribedBoundaries<'a>,
@@ -133,31 +75,26 @@ pub struct SweElm<'a> {
     full_pressure: ActivePressure,
     full_solver: Box<dyn LinearSolver>,
     partial_solver: Box<dyn LinearSolver>,
-    fp_mode: FloatingPointMode,
     workers: Option<Arc<ThreadPool>>,
-    /// Exact per-cell memo of `storage`: the last stage bits, result, and `u8` HTAB segment hint.
+    /// Exact per-cell memo of `storage` (perf/2d-analysis): the last stage bits and result,
+    /// one slot for prior-stage calls and one for iterate-stage calls.
     prior_storage_memo: Vec<StorageMemo>,
     iterate_storage_memo: Vec<StorageMemo>,
-    work: SweWorkspace,
 }
 
-/// Stage bits, `storage` result, and cached `u8` HTAB segment hint. The initial key is a NaN
-/// pattern, for which `storage` returns `(0, 0)` anyway.
-type StorageMemo = (u64, f64, f64, u8);
-const EMPTY_STORAGE_MEMO: StorageMemo = (u64::MAX, 0.0, 0.0, 0);
+/// Stage bits and the `storage` result for that stage. The initial key is a NaN pattern,
+/// for which `storage` returns the initial (0, 0) anyway.
+type StorageMemo = (u64, f64, f64);
+const EMPTY_STORAGE_MEMO: StorageMemo = (u64::MAX, 0.0, 0.0);
 
 #[inline]
 fn memo_storage(memo: &mut [StorageMemo], area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
     let entry = &mut memo[cell];
-    let bits = stage.to_bits();
-    if entry.0 == bits {
+    if entry.0 == stage.to_bits() {
         return (entry.1, entry.2);
     }
-    let mut hint = entry.3;
-    let curve = area.tables.cell_volume.curve(cell);
-    let surface = f64::from(area.mesh.cells[cell].surface_area);
-    let (volume, derivative) = cell_storage_hinted(curve, surface, stage, &mut hint);
-    *entry = (bits, volume, derivative, hint);
+    let (volume, derivative) = storage(area, cell, stage);
+    *entry = (stage.to_bits(), volume, derivative);
     (volume, derivative)
 }
 
@@ -176,12 +113,9 @@ impl<'a> SweElm<'a> {
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value > 0.0)
             .ok_or("SWE-ELM requires positive plan gravity")?;
-        let fp_mode = FloatingPointMode::from_env();
         let mesh = &area.mesh;
         let full_rows: Vec<_> = (0..mesh.physical_cell_count).collect();
-        let full_pressure = ActivePressure::new(mesh, &full_rows)
-            .map_err(|e| e.to_string())?
-            .with_fp_mode(fp_mode);
+        let full_pressure = ActivePressure::new(mesh, &full_rows).map_err(|e| e.to_string())?;
         full_solver
             .analyze(full_pressure.pattern())
             .map_err(|e| e.to_string())?;
@@ -189,8 +123,7 @@ impl<'a> SweElm<'a> {
         let terminal_fit = TerminalVelocityFit::read(h5, area)?;
         let mut stage = initial_stage(mesh, lines);
         stage.resize(mesh.cells.len(), 0.0);
-        let mut boundaries =
-            PrescribedBoundaries::new_with_state_and_mode(area, lines, &stage, fp_mode)?;
+        let mut boundaries = PrescribedBoundaries::new_with_state(area, lines, &stage)?;
         let initial = boundaries.update_with_state(0.0, None, &stage, &[])?;
         set_ghost_stages(area, &mut stage, initial, true);
         let state = State {
@@ -198,13 +131,6 @@ impl<'a> SweElm<'a> {
             normal_velocity: vec![0.0; mesh.faces.len()],
             terminal: terminal_fit.empty_fields(),
         };
-        let work = SweWorkspace::new(
-            mesh.cells.len(),
-            mesh.physical_cell_count,
-            mesh.faces.len(),
-            mesh.face_points.len(),
-            &state,
-        );
         Ok(Self {
             area,
             boundaries,
@@ -212,7 +138,7 @@ impl<'a> SweElm<'a> {
             carry_velocity: vec![0.0; mesh.faces.len()],
             reported_velocity: vec![0.0; mesh.faces.len()],
             output_discharge: vec![0.0; mesh.faces.len()],
-            outer_reference_stage: vec![0.0; mesh.cells.len()],
+            outer_reference_stage: Vec::new(),
             gravity: f64::from(gravity),
             inverse_distance: projected_inverse_distances(mesh)?,
             node_fit: NodeVelocityFit::read(h5, area)?,
@@ -221,30 +147,10 @@ impl<'a> SweElm<'a> {
             full_pressure,
             full_solver,
             partial_solver,
-            fp_mode,
             workers: None,
             prior_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
             iterate_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
-            work,
         })
-    }
-
-    /// Override the floating-point evaluation mode for this SWE-ELM engine.
-    pub fn with_fp_mode(mut self, mode: FloatingPointMode) -> Self {
-        self.set_fp_mode(mode);
-        self
-    }
-
-    /// Update the floating-point evaluation mode for subsequent steps.
-    pub fn set_fp_mode(&mut self, mode: FloatingPointMode) {
-        self.fp_mode = mode;
-        self.full_pressure.set_fp_mode(mode);
-        self.boundaries.set_fp_mode(mode);
-    }
-
-    /// Active floating-point evaluation mode.
-    pub fn fp_mode(&self) -> FloatingPointMode {
-        self.fp_mode
     }
 
     /// Worker pool for the face, node and cell loops. Results do not depend on it.
@@ -358,52 +264,25 @@ impl<'a> SweElm<'a> {
         }
         let _p = crate::prof::phase("swe.step");
         let p_setup = crate::prof::phase("swe.setup");
-        let Self {
-            area: flow_area,
-            boundaries,
-            state,
-            carry_velocity,
-            reported_velocity,
-            output_discharge,
-            outer_reference_stage,
-            gravity,
-            inverse_distance,
-            node_fit,
-            terminal_fit,
-            full_rows,
-            full_pressure,
-            full_solver,
-            partial_solver,
-            fp_mode,
-            workers,
-            prior_storage_memo,
-            iterate_storage_memo,
-            work,
-        } = self;
-        let fp_mode = *fp_mode;
-        let mesh = &flow_area.mesh;
-        let pool = workers.clone();
+        let mesh = &self.area.mesh;
+        let pool = self.workers.clone();
         let workers = pool.as_deref();
-        let mut pending_boundaries = boundaries.clone();
+        let mut pending_boundaries = self.boundaries.clone();
         let boundary = pending_boundaries.update_with_state(
             sample_seconds,
             warmup_ramp,
-            &state.stage,
+            &self.state.stage,
             connection_flows,
         )?;
-        for idx in work.prescribed_indices.drain(..) {
-            work.prescribed[idx] = None;
-        }
+        let mut prescribed = vec![None; mesh.faces.len()];
         for &face in boundary.iter() {
-            work.prescribed[face.index] = Some(face);
-            work.prescribed_indices.push(face.index);
+            prescribed[face.index] = Some(face);
         }
 
-        let previous = &*state;
-        work.iterate.stage.copy_from_slice(&previous.stage);
-        work.iterate.normal_velocity.copy_from_slice(carry_velocity);
-        work.iterate.terminal.copy_from(&previous.terminal);
-        set_ghost_stages(flow_area, &mut work.iterate.stage, boundary, true);
+        let previous = &self.state;
+        let mut iterate = self.state.clone();
+        iterate.normal_velocity.clone_from(&self.carry_velocity);
+        set_ghost_stages(self.area, &mut iterate.stage, boundary, true);
         let mut grid = PartialGrid::from_previous_stage(
             mesh,
             &previous.stage,
@@ -417,42 +296,40 @@ impl<'a> SweElm<'a> {
         }
         let mut partial_pressure = grid
             .as_ref()
-            .map(|grid| ActivePressure::new(mesh, &grid.cells).map(|p| p.with_fp_mode(fp_mode)))
+            .map(|grid| ActivePressure::new(mesh, &grid.cells))
             .transpose()
             .map_err(|e| e.to_string())?;
         if let Some(pressure) = &partial_pressure {
-            partial_solver
+            self.partial_solver
                 .analyze(pressure.pattern())
                 .map_err(|e| e.to_string())?;
         }
         // An opening selection covers the previous wet cells and their halo.
         // Omitted dry faces carry zero transport on the first sweep.
-        work.frozen_discharge.fill(0.0);
-        work.area.fill(0.0);
-        work.nodes.fill([0.0; 2]);
-        work.trace_velocity.fill(0.0);
-        work.known.fill(0.0);
-        work.weights.fill(0.0);
-        work.stage_faces.clear();
+        let mut frozen_discharge = vec![0.0; mesh.faces.len()];
+        let mut area = vec![0.0; mesh.faces.len()];
+        let mut nodes = vec![[0.0; 2]; mesh.face_points.len()];
+        let mut trace_velocity = vec![0.0; mesh.faces.len()];
+        let mut known = vec![0.0; mesh.faces.len()];
+        let mut weights = vec![0.0; mesh.faces.len()];
+        let mut stage_faces = Vec::new();
         let seconds = controls.seconds;
-        let gravity_step = *gravity * seconds;
-        let pressure_scale = *gravity * (seconds * seconds);
-        work.pressure_faces.clear();
+        let gravity_step = self.gravity * seconds;
+        let pressure_scale = self.gravity * (seconds * seconds);
+        let all_faces: Vec<_> = (0..mesh.faces.len()).collect();
+        let mut pressure_faces = Vec::with_capacity(mesh.faces.len());
         let mut pressure_solves = 0;
-        for idx in work.structure_indices.drain(..) {
-            work.structure_face[idx] = false;
-        }
+        let mut structure_face = vec![false; mesh.faces.len()];
         for &face in connection_faces.into_iter().flatten() {
-            work.structure_face[face] = true;
-            work.structure_indices.push(face);
+            structure_face[face] = true;
         }
 
         drop(p_setup);
         for sweep in 1..=controls.maximum_sweeps {
             let p_nodes = crate::prof::phase("swe.node_fit");
             let requested = grid.as_ref();
-            let faces = requested.map_or(work.all_faces.as_slice(), |grid| &grid.faces);
-            let cells = requested.map_or(full_rows.as_slice(), |grid| &grid.cells);
+            let faces = requested.map_or(all_faces.as_slice(), |grid| &grid.faces);
+            let cells = requested.map_or(self.full_rows.as_slice(), |grid| &grid.cells);
             // Normal-depth reporting refreshes the boundary section on every sweep.
             for face in boundary.iter_mut() {
                 if let Some(slope) = face.normal_depth_slope {
@@ -461,27 +338,23 @@ impl<'a> SweElm<'a> {
                     let stage = if sweep == 1 {
                         old_ghost
                     } else {
-                        0.5 * old_ghost + 0.5 * work.iterate.stage[face.cell]
+                        0.5 * old_ghost + 0.5 * iterate.stage[face.cell]
                     };
-                    face.update_normal_depth_with_mode(flow_area, stage, slope, fp_mode);
-                    work.prescribed[face.index] = Some(*face);
+                    face.update_normal_depth(self.area, stage, slope);
+                    prescribed[face.index] = Some(*face);
                 }
             }
-            for (face, velocity) in work.trace_velocity.iter_mut().enumerate() {
-                *velocity = 0.5 * carry_velocity[face] + 0.5 * work.iterate.normal_velocity[face];
+            for (face, velocity) in trace_velocity.iter_mut().enumerate() {
+                *velocity = 0.5 * self.carry_velocity[face] + 0.5 * iterate.normal_velocity[face];
             }
-            node_fit.refresh(
-                &work.trace_velocity,
-                &mut work.nodes,
+            self.node_fit.refresh(
+                &trace_velocity,
+                &mut nodes,
                 requested.map(|grid| grid.nodes.as_slice()),
             )?;
 
             drop(p_nodes);
             let p_faces = crate::prof::phase("swe.faces");
-            let prescribed = work.prescribed.as_slice();
-            let structure_face = work.structure_face.as_slice();
-            let nodes = work.nodes.as_slice();
-            let iterate_ref = &work.iterate;
             let face_section = |face: usize| {
                 let geom = &mesh.faces[face];
                 let has_connection = prescribed[face]
@@ -492,63 +365,30 @@ impl<'a> SweElm<'a> {
                 if has_connection || structure_wall {
                     let [left, right] = geom
                         .cells
-                        .map(|cell| 0.5 * previous.stage[cell] + 0.5 * iterate_ref.stage[cell]);
-                    table_section_with_mode(flow_area, face, left.max(right), fp_mode)
+                        .map(|cell| 0.5 * previous.stage[cell] + 0.5 * iterate.stage[cell]);
+                    table_section(self.area, face, left.max(right))
                 } else if let Some(face) = prescribed[face] {
                     (face.section, face.radius)
                 } else if let Some((cell, _)) = mesh.boundary_cell(face) {
-                    let stage = 0.5 * previous.stage[cell] + 0.5 * iterate_ref.stage[cell];
-                    table_section_with_mode(flow_area, face, stage, fp_mode)
+                    let stage = 0.5 * previous.stage[cell] + 0.5 * iterate.stage[cell];
+                    table_section(self.area, face, stage)
                 } else {
                     let old = geom.cells.map(|c| previous.stage[c]);
-                    let new = geom.cells.map(|c| iterate_ref.stage[c]);
+                    let new = geom.cells.map(|c| iterate.stage[c]);
                     let (_, section, radius) =
-                        interior_face_hydraulics_with_mode(flow_area, face, old, new, 0.5, fp_mode);
+                        interior_face_hydraulics(self.area, face, old, new, 0.5);
                     (section, radius)
-                }
-            };
-            let face_section_r43 = |face: usize| {
-                let geom = &mesh.faces[face];
-                let has_connection = prescribed[face]
-                    .is_some_and(|face| matches!(face.prescription, Prescription::Connection(_)));
-                let structure_wall = structure_face[face] && prescribed[face].is_none();
-                if has_connection || structure_wall {
-                    let [left, right] = geom
-                        .cells
-                        .map(|cell| 0.5 * previous.stage[cell] + 0.5 * iterate_ref.stage[cell]);
-                    let (sec, rad, r43) =
-                        table_section_r43_with_mode(flow_area, face, left.max(right), fp_mode);
-                    (sec, rad, Some(r43))
-                } else if let Some(face) = prescribed[face] {
-                    (face.section, face.radius, None)
-                } else if let Some((cell, _)) = mesh.boundary_cell(face) {
-                    let stage = 0.5 * previous.stage[cell] + 0.5 * iterate_ref.stage[cell];
-                    let (sec, rad, r43) =
-                        table_section_r43_with_mode(flow_area, face, stage, fp_mode);
-                    (sec, rad, Some(r43))
-                } else {
-                    let old = geom.cells.map(|c| previous.stage[c]);
-                    let new = geom.cells.map(|c| iterate_ref.stage[c]);
-                    let (_, sec, rad, r43) = interior_face_hydraulics_r43_with_mode(
-                        flow_area, face, old, new, 0.5, fp_mode,
-                    );
-                    (sec, rad, Some(r43))
                 }
             };
             // Native evaluates every face section on a partial sweep. Faces
             // outside the selection keep their frozen transport, but their
             // current area still decides the terminal tangent and node fits.
             if let Some(grid) = requested {
-                crate::par::each_mut(
-                    workers,
-                    crate::par::Cost::Heavy,
-                    &mut work.area,
-                    |face, area| {
-                        if !grid.face_mask[face] {
-                            *area = face_section(face).0.area;
-                        }
-                    },
-                );
+                crate::par::each_mut(workers, crate::par::Cost::Heavy, &mut area, |face, area| {
+                    if !grid.face_mask[face] {
+                        *area = face_section(face).0.area;
+                    }
+                });
             }
 
             // Each face's momentum depends only on the frozen sweep state. Faces are
@@ -559,19 +399,14 @@ impl<'a> SweElm<'a> {
                 let no_advection = mesh.boundary_cell(face).is_some()
                     && prescribed[face].is_none()
                     && !structure_face[face];
-                let (section, radius, cached_r43) = if no_advection {
-                    let (s, r) = face_section(face);
-                    (s, r, None)
-                } else {
-                    face_section_r43(face)
-                };
+                let (section, radius) = face_section(face);
                 // Native traces the perimeter faces of a structure connection
                 // and applies friction to them wherever they are wet, whether
                 // or not the structure is passing flow through the face.
                 let b = if no_advection {
                     0.0
                 } else {
-                    terminal_fit
+                    self.terminal_fit
                         .trace_departure(
                             mesh,
                             FacePoint {
@@ -579,30 +414,63 @@ impl<'a> SweElm<'a> {
                                 fraction: 0.5,
                             },
                             seconds,
-                            nodes,
+                            &nodes,
                         )
                         .map_err(|e| format!("face {face}: characteristic trace {e:?}"))?
                         .map_or(0.0, |path| {
-                            terminal_fit.departure_components(mesh, &previous.terminal, face, path)
-                                [0]
+                            self.terminal_fit.departure_components(
+                                mesh,
+                                &previous.terminal,
+                                face,
+                                path,
+                            )[0]
                         })
                 };
-                let gamma = if !no_advection && radius > MINIMUM_RADIUS {
-                    let power = cached_r43.unwrap_or_else(|| radius_four_thirds(radius, fp_mode));
+                let (friction_section, friction_radius) = if mesh.legacy_swe
+                    && let Some(prescription) = prescribed[face]
+                    && !matches!(prescription.prescription, Prescription::Connection(_))
+                {
+                    let cell = prescription.cell;
+                    let cell_stage = 0.5 * previous.stage[cell] + 0.5 * iterate.stage[cell];
+                    let stage = if matches!(prescription.prescription, Prescription::Stage) {
+                        let face_invert = f64::from(mesh.faces[face].minimum_elevation);
+                        let cell_invert = f64::from(mesh.cells[cell].minimum_elevation);
+                        let cell_top = self
+                            .area
+                            .tables
+                            .cell_volume
+                            .curve(cell)
+                            .last()
+                            .map_or(cell_invert, |row| f64::from(row[0]));
+                        legacy_boundary_face_stage(
+                            cell_stage,
+                            prescription.elevation,
+                            cell_invert,
+                            face_invert,
+                            cell_top,
+                            prescription.outward_sign > 0,
+                        )
+                    } else {
+                        cell_stage
+                    };
+                    table_section(self.area, face, stage)
+                } else {
+                    (section, radius)
+                };
+                let gamma = if !no_advection && friction_radius > MINIMUM_RADIUS {
+                    let power = crate::native_pow::pow(friction_radius, 4.0 / 3.0);
                     let speed = if sweep == 1 {
                         previous.terminal.initial_friction_speed(face)
                     } else {
-                        previous
-                            .terminal
-                            .friction_speed(&iterate_ref.terminal, face)
+                        previous.terminal.friction_speed(&iterate.terminal, face)
                     };
-                    manning_gamma(power, section.manning_n, speed, gravity_step)
+                    manning_gamma(power, friction_section.manning_n, speed, gravity_step)
                 } else {
                     0.0
                 };
                 let momentum = FrozenFaceMomentum {
                     b,
-                    inverse_distance: inverse_distance[face],
+                    inverse_distance: self.inverse_distance[face],
                     gamma,
                 };
                 Ok((
@@ -615,32 +483,38 @@ impl<'a> SweElm<'a> {
             };
             let evaluated =
                 crate::par::map_collect(workers, crate::par::Cost::Heavy, faces, evaluate);
-            work.pressure_faces.clear();
+            pressure_faces.clear();
             for (&face, result) in faces.iter().zip(evaluated) {
                 let (section_area, sweep_face) = result?;
-                work.area[face] = section_area;
-                work.known[face] = sweep_face.momentum.known_volume(section_area, seconds);
-                work.weights[face] = sweep_face
+                area[face] = section_area;
+                known[face] = sweep_face.momentum.known_volume(section_area, seconds);
+                weights[face] = sweep_face
                     .momentum
                     .pressure_weight(section_area, pressure_scale);
-                work.pressure_faces.push(sweep_face);
+                pressure_faces.push(sweep_face);
             }
 
             drop(p_faces);
             let p_targets = crate::prof::phase("swe.targets");
             let partial = requested.map(|grid| PartialTransport {
                 active_faces: &grid.face_mask,
-                frozen_discharge: &work.frozen_discharge,
+                frozen_discharge: &frozen_discharge,
                 seconds,
             });
-            work.targets.clear();
-            work.targets.extend(cells.iter().map(|&cell| {
-                let prior =
-                    memo_storage(prior_storage_memo, flow_area, cell, previous.stage[cell]).0;
-                interior_continuity_target(mesh, cell, prior, &work.known, partial)
-            }));
-            work.stage_faces.clear();
-            work.stage_face_elevations.clear();
+            let mut targets: Vec<_> = cells
+                .iter()
+                .map(|&cell| {
+                    let prior = memo_storage(
+                        &mut self.prior_storage_memo,
+                        self.area,
+                        cell,
+                        previous.stage[cell],
+                    )
+                    .0;
+                    interior_continuity_target(mesh, cell, prior, &known, partial)
+                })
+                .collect();
+            stage_faces.clear();
             for &face in boundary.iter() {
                 if requested.is_some_and(|grid| !grid.face_mask[face.index]) {
                     continue;
@@ -649,30 +523,29 @@ impl<'a> SweElm<'a> {
                     .binary_search(&face.cell)
                     .map_err(|_| "SWE boundary has no active row")?;
                 if matches!(face.prescription, Prescription::Stage) {
-                    work.stage_faces.push(face.index);
-                    work.stage_face_elevations
-                        .push((face.index, face.elevation));
+                    stage_faces.push(face.index);
                 }
                 let pressure = FaceContinuityFlux {
-                    known_volume: work.known[face.index],
-                    pressure_weight: work.weights[face.index],
+                    known_volume: known[face.index],
+                    pressure_weight: weights[face.index],
                 };
-                work.targets[row] =
-                    face.add_to_target_with_mode(work.targets[row], seconds, pressure, fp_mode);
+                targets[row] = face.add_to_target(targets[row], seconds, pressure);
             }
-            work.rows.clear();
-            work.rows
-                .extend(cells.iter().zip(&work.targets).map(|(&cell, &target)| {
-                    let stage = work.iterate.stage[cell];
+            let mut rows: Vec<_> = cells
+                .iter()
+                .zip(targets)
+                .map(|(&cell, target)| {
+                    let stage = iterate.stage[cell];
                     let (storage, storage_derivative) =
-                        memo_storage(iterate_storage_memo, flow_area, cell, stage);
+                        memo_storage(&mut self.iterate_storage_memo, self.area, cell, stage);
                     FixedContinuityRow {
                         stage,
                         storage,
                         storage_derivative,
                         target,
                     }
-                }));
+                })
+                .collect();
 
             drop(p_targets);
             let p_prepare = crate::prof::phase("swe.prepare");
@@ -681,45 +554,33 @@ impl<'a> SweElm<'a> {
                     partial_pressure
                         .as_mut()
                         .expect("selected grid has a pressure pattern"),
-                    &mut *partial_solver,
+                    &mut self.partial_solver,
                 )
             } else {
-                (&mut *full_pressure, &mut *full_solver)
+                (&mut self.full_pressure, &mut self.full_solver)
             };
-            match fp_mode {
-                FloatingPointMode::LegacyParity => pressure
-                    .prepare_native(
-                        mesh,
-                        &work.weights,
-                        &work.stage_faces,
-                        requested.map(|grid| grid.face_mask.as_slice()),
-                    )
-                    .map_err(|e| e.to_string())?,
-                FloatingPointMode::WellBalanced => pressure
-                    .prepare_native_with_stage_elevations(
-                        mesh,
-                        &work.weights,
-                        &work.stage_faces,
-                        &work.stage_face_elevations,
-                        requested.map(|grid| grid.face_mask.as_slice()),
-                    )
-                    .map_err(|e| e.to_string())?,
-            }
+            pressure
+                .prepare_native(
+                    mesh,
+                    &weights,
+                    &stage_faces,
+                    requested.map(|grid| grid.face_mask.as_slice()),
+                )
+                .map_err(|e| e.to_string())?;
 
             drop(p_prepare);
-            work.before.copy_from_slice(&work.iterate.stage);
-            work.delta.resize(cells.len(), 0.0);
-            work.delta.fill(0.0);
+            let before = iterate.stage.clone();
+            let mut delta = vec![0.0; cells.len()];
             let mut residual = (0.0, -1);
             for inner in 0..controls.maximum_sweeps {
                 let p_assemble = crate::prof::phase("swe.assemble");
                 let (matrix, rhs) = pressure
-                    .assemble_prepared(&work.rows)
+                    .assemble_prepared(&rows)
                     .map_err(|e| e.to_string())?;
                 drop(p_assemble);
                 let p_residual = crate::prof::phase("swe.residual");
                 residual = (0.0, -1);
-                for ((&cell, row), &rhs) in cells.iter().zip(&work.rows).zip(rhs) {
+                for ((&cell, row), &rhs) in cells.iter().zip(&rows).zip(rhs) {
                     let geometry = &mesh.cells[cell];
                     if row.stage > f64::from(geometry.minimum_elevation) {
                         let area_floor =
@@ -735,29 +596,28 @@ impl<'a> SweElm<'a> {
                 }
                 let p_solve = crate::prof::phase("swe.solve");
                 solver
-                    .factor_solve(matrix, rhs, &mut work.delta)
+                    .factor_solve(matrix, rhs, &mut delta)
                     .map_err(|e| e.to_string())?;
                 drop(p_solve);
                 pressure_solves += 1;
-                apply_correction(&mut work.iterate.stage, cells, &work.delta)
-                    .map_err(|e| e.to_string())?;
+                apply_correction(&mut iterate.stage, cells, &delta).map_err(|e| e.to_string())?;
                 // A sweep always takes its first correction. The residual used for
                 // that solve also controls whether to assemble the next correction.
                 if !residual_above_tolerance {
                     break;
                 }
                 let _p = crate::prof::phase("swe.rows");
-                for (&cell, row) in cells.iter().zip(&mut work.rows) {
-                    row.stage = work.iterate.stage[cell];
+                for (&cell, row) in cells.iter().zip(&mut rows) {
+                    row.stage = iterate.stage[cell];
                     (row.storage, row.storage_derivative) =
-                        memo_storage(iterate_storage_memo, flow_area, cell, row.stage);
+                        memo_storage(&mut self.iterate_storage_memo, self.area, cell, row.stage);
                 }
             }
             let p_velocity = crate::prof::phase("swe.velocity");
-            set_ghost_stages(flow_area, &mut work.iterate.stage, boundary, false);
-            for (&face, term) in faces.iter().zip(&work.pressure_faces) {
-                let stage = mesh.faces[face].cells.map(|cell| work.iterate.stage[cell]);
-                let velocity = match work.prescribed[face].map(|face| face.prescription) {
+            set_ghost_stages(self.area, &mut iterate.stage, boundary, false);
+            for (&face, term) in faces.iter().zip(&pressure_faces) {
+                let stage = mesh.faces[face].cells.map(|cell| iterate.stage[cell]);
+                let velocity = match prescribed[face].map(|face| face.prescription) {
                     Some(Prescription::Flow(q)) => {
                         if term.area > 0.0 {
                             f64::from((q / term.area) as f32)
@@ -781,15 +641,15 @@ impl<'a> SweElm<'a> {
                     }
                     _ => term.momentum.velocity(stage, gravity_step),
                 };
-                work.iterate.normal_velocity[face] = velocity;
+                iterate.normal_velocity[face] = velocity;
             }
             drop(p_velocity);
             let p_terminal = crate::prof::phase("swe.terminal_fit");
-            terminal_fit.refresh_with(
+            self.terminal_fit.refresh_with(
                 workers,
-                &work.iterate.normal_velocity,
-                &work.area,
-                &mut work.iterate.terminal,
+                &iterate.normal_velocity,
+                &area,
+                &mut iterate.terminal,
                 requested.map(|grid| ActiveTerminalStencils {
                     faces: &grid.faces,
                     nodes: &grid.nodes,
@@ -800,10 +660,10 @@ impl<'a> SweElm<'a> {
             let p_accept = crate::prof::phase("swe.correction_accept");
             let mut correction = (0.0, -1);
             for &cell in cells {
-                if work.iterate.stage[cell] > f64::from(mesh.cells[cell].minimum_elevation) {
+                if iterate.stage[cell] > f64::from(mesh.cells[cell].minimum_elevation) {
                     update_maximum(
                         &mut correction,
-                        (work.iterate.stage[cell] - work.before[cell]).abs(),
+                        (iterate.stage[cell] - before[cell]).abs(),
                         cell,
                     );
                 }
@@ -814,34 +674,34 @@ impl<'a> SweElm<'a> {
                 for (cell, stage) in mesh
                     .cells
                     .iter()
-                    .zip(&mut work.iterate.stage)
+                    .zip(&mut iterate.stage)
                     .take(mesh.physical_cell_count)
                 {
                     *stage = stage.max(f64::from(cell.minimum_elevation));
                 }
-                set_ghost_stages(flow_area, &mut work.iterate.stage, boundary, true);
-                for (face, velocity) in work.iterate.normal_velocity.iter_mut().enumerate() {
-                    let held = work.prescribed[face].is_none_or(|face| {
+                set_ghost_stages(self.area, &mut iterate.stage, boundary, true);
+                for (face, velocity) in iterate.normal_velocity.iter_mut().enumerate() {
+                    let held = prescribed[face].is_none_or(|face| {
                         matches!(face.prescription, Prescription::Connection(_))
                     });
                     if held && mesh.boundary_cell(face).is_some() {
                         *velocity = 0.0;
                     }
                 }
-                carry_velocity.copy_from_slice(&work.iterate.normal_velocity);
+                self.carry_velocity.clone_from(&iterate.normal_velocity);
                 for face in boundary.iter() {
                     let section = match face.prescription {
                         Prescription::NormalDepth(_) => face.section.area,
-                        _ => work.area[face.index],
+                        _ => area[face.index],
                     };
                     let discharge = match face.prescription {
                         Prescription::NormalDepth(_) if face.radius <= MINIMUM_RADIUS => 0.0,
                         Prescription::Flow(discharge)
                         | Prescription::NormalDepth(discharge)
                         | Prescription::Connection(discharge) => discharge,
-                        Prescription::Stage => work.iterate.normal_velocity[face.index] * section,
+                        Prescription::Stage => iterate.normal_velocity[face.index] * section,
                     };
-                    output_discharge[face.index] = discharge;
+                    self.output_discharge[face.index] = discharge;
                     if warmup_ramp.is_none()
                         && matches!(
                             face.prescription,
@@ -850,7 +710,7 @@ impl<'a> SweElm<'a> {
                         && section > 0.0
                     {
                         // Both carry and output divide narrowed discharge by narrowed area.
-                        carry_velocity[face.index] =
+                        self.carry_velocity[face.index] =
                             f64::from((discharge as f32) / (section as f32));
                     }
                 }
@@ -864,16 +724,14 @@ impl<'a> SweElm<'a> {
                 );
                 if let Ok(cell) = usize::try_from(correction.1) {
                     let invert = f64::from(mesh.cells[cell].minimum_elevation);
-                    diagnostic.trimmed_correction = Some(
-                        (work.iterate.stage[cell] - work.before[cell].max(invert)).abs() as f32,
-                    );
+                    diagnostic.trimmed_correction =
+                        Some((iterate.stage[cell] - before[cell].max(invert)).abs() as f32);
                 }
                 diagnostic.sampled_status = reached_limit.then_some(-1);
-                reported_velocity.copy_from_slice(carry_velocity);
-                outer_reference_stage.resize(work.before.len(), 0.0);
-                outer_reference_stage.copy_from_slice(&work.before);
-                std::mem::swap(state, &mut work.iterate);
-                *boundaries = pending_boundaries;
+                self.reported_velocity.clone_from(&self.carry_velocity);
+                self.outer_reference_stage = before;
+                self.state = iterate;
+                self.boundaries = pending_boundaries;
                 return Ok(StepOutcome {
                     sweeps: sweep,
                     pressure_solves,
@@ -886,22 +744,21 @@ impl<'a> SweElm<'a> {
             let _p_grid = crate::prof::phase("swe.partial_grid");
             if let Some(subset) = PartialGrid::after_sweep(
                 mesh,
-                &work.before,
-                &work.iterate.stage,
+                &before,
+                &iterate.stage,
                 controls.stage_tolerance,
                 requested,
             )? {
-                for (&i, term) in faces.iter().zip(&work.pressure_faces) {
+                for (&i, term) in faces.iter().zip(&pressure_faces) {
                     if !subset.face_mask[i] {
-                        let stage = mesh.faces[i].cells.map(|cell| work.iterate.stage[cell]);
-                        work.frozen_discharge[i] =
+                        let stage = mesh.faces[i].cells.map(|cell| iterate.stage[cell]);
+                        frozen_discharge[i] =
                             term.momentum.discharge(stage, gravity_step, term.area);
                     }
                 }
-                let pressure = ActivePressure::new(mesh, &subset.cells)
-                    .map_err(|e| e.to_string())?
-                    .with_fp_mode(fp_mode);
-                partial_solver
+                let pressure =
+                    ActivePressure::new(mesh, &subset.cells).map_err(|e| e.to_string())?;
+                self.partial_solver
                     .analyze(pressure.pattern())
                     .map_err(|e| e.to_string())?;
                 partial_pressure = Some(pressure);
@@ -956,6 +813,47 @@ fn connection_velocity(
         .copysign(discharge)
 }
 
+fn storage(area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+    let curve = area.tables.cell_volume.curve(cell);
+    let surface = f64::from(area.mesh.cells[cell].surface_area);
+    cell_storage(curve, surface, stage)
+}
+
+// 6.6 evaluates Manning friction before prescribing the boundary face section.
+fn legacy_boundary_face_stage(
+    cell_stage: f64,
+    ghost_stage: f64,
+    cell_invert: f64,
+    face_invert: f64,
+    cell_top: f64,
+    ghost_on_right: bool,
+) -> f64 {
+    let upper = cell_stage.max(ghost_stage);
+    let bed_difference = cell_top - face_invert;
+    if cell_stage <= ghost_stage || upper <= face_invert || bed_difference <= 0.0 {
+        return upper;
+    }
+    let depth = upper - cell_invert;
+    let transition = bed_difference + bed_difference;
+    if depth >= transition {
+        return upper;
+    }
+    let lower = if ghost_on_right {
+        ghost_stage - (cell_stage - ghost_stage)
+    } else {
+        ghost_stage
+    };
+    let base = face_invert.max(lower);
+    let base_depth = base - cell_invert;
+    let limited = base + (depth * depth - base_depth * base_depth) / transition;
+    if depth > bed_difference {
+        (((transition - depth) * limited + (depth - bed_difference) * upper) / bed_difference)
+            .min(upper)
+    } else {
+        limited.min(upper)
+    }
+}
+
 fn set_ghost_stages(
     area: &FlowArea,
     stage: &mut [f64],
@@ -986,5 +884,44 @@ fn set_ghost_stages(
             }
             Prescription::Stage => face.elevation,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_boundary_face_stage;
+
+    #[test]
+    fn legacy_boundary_stage_keeps_the_upper_stage_outside_the_limiter() {
+        // Cell at or below the ghost stage, or dry face: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(10.0, 11.0, 5.0, 6.0, 7.0, true),
+            11.0
+        );
+        assert_eq!(
+            legacy_boundary_face_stage(5.5, 5.2, 5.0, 6.0, 7.0, true),
+            5.5
+        );
+        // No bed difference: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(10.0, 9.0, 5.0, 7.0, 7.0, true),
+            10.0
+        );
+        // Deep flow beyond the transition depth: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(20.0, 19.0, 5.0, 6.0, 7.0, true),
+            20.0
+        );
+    }
+
+    #[test]
+    fn legacy_boundary_stage_limits_shallow_flow_toward_the_ghost() {
+        // Shallow flow above the face invert: limited below the upper stage.
+        let right = legacy_boundary_face_stage(6.2, 6.0, 5.0, 5.5, 7.0, true);
+        let left = legacy_boundary_face_stage(6.2, 6.0, 5.0, 5.5, 7.0, false);
+        assert!((right - (5.8 + 0.8 / 3.0)).abs() < 1e-12, "{right}");
+        assert!((left - (6.0 + 0.44 / 3.0)).abs() < 1e-12, "{left}");
+        // The right-hand ghost is reflected below the ghost stage before limiting.
+        assert!(right < left, "{right} {left}");
     }
 }

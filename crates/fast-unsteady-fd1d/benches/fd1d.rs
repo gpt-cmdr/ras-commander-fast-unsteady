@@ -2,7 +2,7 @@
 //!
 //! - `skyline_solve_jh`: one f32 skyline elimination + back substitution on the JunctionHydraulics
 //!   g03 profile (n = 24), the per-iteration linear-algebra cost.
-//! - `assemble_jh`, `iteration_jh`, `run_jh`, `run_3r`: need a pre-solve bundle and a
+//! - `assemble_jh`, `iteration_jh`, `run_jh`, `run_3r`: need a captured pre-solve bundle and a
 //!   native oracle; set `FAST_UNSTEADY_JH_BUNDLE` / `FAST_UNSTEADY_JH_ORACLE` (and `_3R_`) to
 //!   their paths. They are skipped when unset (CI).
 

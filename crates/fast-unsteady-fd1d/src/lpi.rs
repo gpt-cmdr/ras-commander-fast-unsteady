@@ -1,4 +1,4 @@
-//! Local partial inertia for the finite-difference momentum equation.
+//! Local partial inertia for the finite-difference momentum equation (P1-02 §4.3).
 
 use crate::Refusal;
 use std::path::Path;
@@ -60,7 +60,7 @@ impl Lpi {
     #[inline]
     pub(crate) fn froude(q: f32, area: f32, width: f32, gravity: f32) -> f32 {
         if area > 0.0 && area < 1.0e38 {
-            let cube = crate::steady::section_hydraulics::cube(area);
+            let cube = crate::steady::hydpar::cube(area);
             crate::libm::powf(((q * q) * width) / (cube * gravity), 0.5)
         } else {
             0.0

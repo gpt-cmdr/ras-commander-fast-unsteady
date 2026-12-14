@@ -1,5 +1,6 @@
 //! Lateral discharges from 1D cross sections to a free-flow outlet, level pool, or receiving reach.
 
+use crate::core_switches::CoreSwitches;
 use crate::lateral_culvert::Group as Culvert;
 use crate::lateral_gate::{Group, Transfer};
 use crate::storage::PoolRun;
@@ -8,9 +9,113 @@ use crate::{Refusal, assemble::Assembler, libm::powf, model::Model, network::Net
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_linalg::hec_skyline::{SkylineProfile, SkylineSystem};
 use fast_unsteady_results::{LateralWeirSeries, LateralWeirValues};
+use std::ffi::OsStr;
 
 const ATTR: &str = "Geometry/Structures/Attributes";
 const HW: &str = "Geometry/Structures/Default Weir Connectivity";
+
+/// Environment switch, off by default. `1` adds each weir segment's flow and downstream slope to
+/// the receiving storage area's balance as the segment is assembled. Off adds the structure
+/// subtotal once, after the last segment. Only float32 rounding differs between the two.
+/// Static-confirmed, ungraded.
+const PER_SEGMENT_POOL_BALANCE_ENV: &str = "FAST_UNSTEADY_PER_SEGMENT_POOL_BALANCE";
+
+/// Whether `FAST_UNSTEADY_PER_SEGMENT_POOL_BALANCE` turns the per-segment balance on. The solve
+/// receipt records the answer.
+pub fn per_segment_pool_balance_from_env() -> Result<bool, String> {
+    parse_per_segment_pool_balance(std::env::var_os(PER_SEGMENT_POOL_BALANCE_ENV).as_deref())
+}
+
+/// Unset, empty or `0` is off and `1` is on; anything else is an error.
+fn parse_per_segment_pool_balance(value: Option<&OsStr>) -> Result<bool, String> {
+    parse_switch(PER_SEGMENT_POOL_BALANCE_ENV, value)
+}
+
+/// Two rules for lateral structures, static-confirmed and ungraded: they were read by static
+/// inspection and no solve has yet been graded against HEC-RAS results with them. Each is off
+/// by default, so solved values change only when a switch is turned on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LateralWeirSwitches {
+    /// Each interior headwater station of a 1D lateral weir becomes a crest point before the
+    /// crest is cut into pieces; the original crest points keep their elevations.
+    pub headwater_crest_points: bool,
+    /// Connectivity stations are taken as the execution text holds them, in an eight-character
+    /// field. It applies to 1D lateral weirs and to laterals into a 2D area.
+    pub text_stations: bool,
+}
+
+impl LateralWeirSwitches {
+    pub const CREST_POINTS_ENV: &'static str = "FAST_UNSTEADY_LATERAL_HEADWATER_CREST_POINTS";
+    pub const TEXT_STATIONS_ENV: &'static str = "FAST_UNSTEADY_LATERAL_TEXT_STATIONS";
+
+    /// For each variable, unset, empty or `0` is off and `1` is on; anything else is an error.
+    pub fn from_env() -> Result<Self, String> {
+        let read = |name| parse_switch(name, std::env::var_os(name).as_deref());
+        Ok(Self {
+            headwater_crest_points: read(Self::CREST_POINTS_ENV)?,
+            text_stations: read(Self::TEXT_STATIONS_ENV)?,
+        })
+    }
+
+    /// The variable names of the switches that are on.
+    pub fn enabled(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.headwater_crest_points, Self::CREST_POINTS_ENV),
+            (self.text_stations, Self::TEXT_STATIONS_ENV),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+    }
+}
+
+fn parse_switch(name: &str, value: Option<&OsStr>) -> Result<bool, String> {
+    match value.map(OsStr::to_str) {
+        None | Some(Some("" | "0")) => Ok(false),
+        Some(Some("1")) => Ok(true),
+        Some(_) => Err(format!(
+            "{name} must be 0 or 1, not {:?}",
+            value.unwrap_or_default()
+        )),
+    }
+}
+
+/// Insert each of `stations` into the crest, in order, unless the crest already has a point
+/// there. The elevation comes from the two neighbours in the profile built so far, in binary32.
+/// Every station must lie strictly inside the crest.
+fn insert_crest_points(crest: &mut Vec<[f32; 2]>, stations: impl Iterator<Item = f32>) {
+    for x in stations {
+        let at = crest.partition_point(|row| row[0] < x);
+        if crest[at][0] != x {
+            let [[x_lo, z_lo], [x_hi, z_hi]] = [crest[at - 1], crest[at]];
+            let z = crate::steady::hydpar::intrpt(x_lo, x_hi, x, z_lo, z_hi);
+            crest.insert(at, [x, z]);
+        }
+    }
+}
+
+/// The crest between headwater stations `x0` and `x1`, as pairs of `[station, elevation]`
+/// ends. With `split` both stations are already crest points, so whole intervals are taken as
+/// they are; otherwise each interval is clipped to the segment and its line evaluated at the
+/// clipped ends.
+fn crest_spans(crest: &[[f32; 2]], x0: f32, x1: f32, split: bool) -> Vec<[[f32; 2]; 2]> {
+    crest
+        .windows(2)
+        .filter_map(|pair| {
+            let [[x_lo, z_lo], [x_hi, z_hi]] = [pair[0], pair[1]];
+            if split {
+                let inside = x_hi > x_lo && x_lo >= x0 && x_hi <= x1;
+                return inside.then_some([[x_lo, z_lo], [x_hi, z_hi]]);
+            }
+            let start = x0.max(x_lo);
+            let end = x1.min(x_hi);
+            (end > start).then(|| {
+                let g = (z_hi - z_lo) / (x_hi - x_lo);
+                let c = z_lo - g * x_lo;
+                [[start, g * start + c], [end, g * end + c]]
+            })
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy)]
 enum HagerCrest {
@@ -49,7 +154,7 @@ impl Hager {
         (shape * 0.6 * self.root_gravity * acceleration * correction).max(0.0)
     }
 
-    // The shape-specific reduction is applied before the ogee design-head factor.
+    // W_C_SUB applies the shape-specific reduction before the ogee design-head factor.
     fn submerged_factor(&self, ratio: f32, direct_drop: f32) -> f32 {
         match self.crest {
             HagerCrest::Broad { .. } => crate::weir_submergence::broad_crest_factor(ratio),
@@ -184,6 +289,7 @@ pub(crate) struct LateralWeir {
     hager: Option<Hager>,
     half_stability: f32,
     stability: f32,
+    submergence_exponent: f32,
     gravity: f32,
     gates: Vec<Group>,
     culvert: Option<Culvert>,
@@ -194,6 +300,10 @@ pub(crate) struct LateralWeir {
     river_stations: Vec<String>,
     minimum_crest: f32,
     receiver: Receiver,
+    /// See [`PER_SEGMENT_POOL_BALANCE_ENV`].
+    per_segment_pool_balance: bool,
+    /// `FAST_UNSTEADY_LATERAL_HEAD_ABOVE_TABLE`, see [`crate::htab::XsTable::energy_head`].
+    head_above_table: bool,
 }
 
 impl CrestPiece {
@@ -276,6 +386,7 @@ impl CrestPiece {
         intercept: f32,
         tailwater: f32,
         c: f32,
+        exponent: f32,
     ) -> (f32, f32, f32, f32) {
         let Some((reverse, ratio, _)) = self.submergence(slope, intercept, tailwater) else {
             return (0.0, 0.0, 0.0, 0.0);
@@ -286,7 +397,12 @@ impl CrestPiece {
             (slope, intercept)
         };
         let (mut q, derivative) = self.discharge(high_slope, high_intercept, c);
-        q *= crate::weir_submergence::broad_crest_factor(ratio);
+        let correction = crate::weir_submergence::broad_crest_factor(ratio);
+        q *= if exponent == 1.0 {
+            correction
+        } else {
+            powf(correction, exponent)
+        };
         let downstream = if ratio >= 0.75 {
             -((ratio - 0.75) * derivative) / 0.25
         } else {
@@ -398,7 +514,7 @@ pub(crate) fn mesh_discharge_split(
 
 /// Evaluate a crest piece on a stored native crest-table chord `[slope, intercept]`.
 ///
-/// Native evaluates the endpoint crest elevations from the chord, so they can differ
+/// Native `lw_weir3_` evaluates the endpoint crest elevations from the chord, so they can differ
 /// by one float32 step from the table elevations themselves.
 pub(crate) fn mesh_discharge_line(
     stations: [f32; 2],
@@ -435,7 +551,7 @@ fn mesh_discharge_crest(
             return (q, derivative, 0.0);
         };
         let (q, derivative, _, ratio) =
-            piece.submerged_discharge(water_slope, water_intercept, tailwater, coefficient);
+            piece.submerged_discharge(water_slope, water_intercept, tailwater, coefficient, 1.0);
         (q, derivative, ratio)
     };
     let piece = |start, end, elevations| CrestPiece {
@@ -625,6 +741,7 @@ impl LateralWeir {
                                 intercept,
                                 spill.tailwater,
                                 self.coefficient,
+                                self.submergence_exponent,
                             );
                             let pq = flow.abs();
                             sum_sub += ratio * pq;
@@ -724,8 +841,7 @@ impl LateralWeir {
             .flat_map(|(i, seg)| {
                 let [up, down] = [z[seg.node], z[seg.node + 1]];
                 self.stations[i..=i + 1].iter().map(move |&station| {
-                    // Crest-station stages come from the segment end-node stages, interpolated at
-                    // interior stations, before the maximum is taken.
+                    // WL_UN gets crest-station stages from INTRPT before taking the maximum.
                     if station == seg.start {
                         up
                     } else if station == seg.end {
@@ -831,7 +947,12 @@ impl LateralWeir {
                 let surface = [asm.z[i] + shift, asm.z[j] + shift];
                 let slope = (surface[0] - surface[1]) / (seg.start - seg.end);
                 let energy = [i, j].map(|i| {
-                    model.tables[i].energy_head(asm.z[i] + shift, asm.q[i], model.params.gravity)
+                    model.tables[i].energy_head(
+                        asm.z[i] + shift,
+                        asm.q[i],
+                        model.params.gravity,
+                        self.head_above_table,
+                    )
                 });
                 Headwater {
                     surface,
@@ -865,9 +986,8 @@ impl LateralWeir {
                     hager_headwater(seg, 0.0).as_ref(),
                 ));
             }
-            // For plain weirs (no gates or culvert), numerical derivatives are selected from the
-            // discharge-weighted mean submergence of the entire weir. The stage perturbation is
-            // bounded.
+            // WL_UN2 selects numerical derivatives from the discharge-weighted mean
+            // submergence of the entire weir. WL_UN bounds the stage perturbation.
             let numerical = if self.gates.is_empty() && self.culvert.is_none() {
                 submergence.magnitude > 0.0
                     && submergence.weighted_ratio / submergence.magnitude > 0.75
@@ -895,7 +1015,8 @@ impl LateralWeir {
         let hager = self.hager.as_ref();
         let energy_head = |i: usize| {
             hager.map_or(asm.z[i], |_| {
-                model.tables[i].energy_head(asm.z[i], asm.q[i], model.params.gravity)
+                let gravity = model.params.gravity;
+                model.tables[i].energy_head(asm.z[i], asm.q[i], gravity, self.head_above_table)
             })
         };
         let mut gate_terms = &[][..];
@@ -1111,12 +1232,26 @@ impl LateralWeir {
                                 *q = barrels.iter().fold(*q, |sum, flow| sum + flow);
                             }
                         }
+                        // The samples hold crest and culvert flow. A structure that also has
+                        // gates keeps their part: their shifted flows where the gates are
+                        // differenced numerically, their slopes where they are not.
+                        if let Some(terms) = numerical_gates {
+                            for (q, gates) in samples.iter_mut().zip(terms) {
+                                for gate in &gates[segment] {
+                                    *q += gate.discharge;
+                                }
+                            }
+                        }
                         let [up_plus, up_minus, down_plus, down_minus] = samples;
-                        (
-                            q,
-                            (up_plus - up_minus) / (shift + shift),
-                            (down_plus - down_minus) / (shift + shift),
-                        )
+                        let mut up = (up_plus - up_minus) / (shift + shift);
+                        let mut down = (down_plus - down_minus) / (shift + shift);
+                        if numerical_gates.is_none() {
+                            for gate in gate_terms.get(segment).into_iter().flatten() {
+                                up += gate.river_slope;
+                                down += gate.pool_slope;
+                            }
+                        }
+                        (q, up, down)
                     } else {
                         (q, derivative, downstream)
                     }
@@ -1149,6 +1284,14 @@ impl LateralWeir {
                     let down = (downstream * self.stability) * theta;
                     sys.a[slot] += down / dx;
                     total_down += down;
+                    if self.per_segment_pool_balance
+                        && let Receiver::Pool { row: pool_row, .. } = self.receiver
+                    {
+                        // Each segment rounds into the storage-area balance on its own.
+                        let diag = sys.at(pool_row, pool_row);
+                        sys.a[diag] -= down;
+                        sys.rhs[pool_row - 1] += q;
+                    }
                 }
                 if let Some(row) = reach_row {
                     if downstream != 0.0 {
@@ -1178,10 +1321,13 @@ impl LateralWeir {
         }
         match self.receiver {
             Receiver::Pool { index, row } => {
-                sys.rhs[row - 1] += total;
-                if total_down != 0.0 {
-                    let diag = sys.at(row, row);
-                    sys.a[diag] -= total_down;
+                // With the switch on, the segments have already entered the balance.
+                if !self.per_segment_pool_balance {
+                    sys.rhs[row - 1] += total;
+                    if total_down != 0.0 {
+                        let diag = sys.at(row, row);
+                        sys.a[diag] -= total_down;
+                    }
                 }
                 pools.add_lateral_flow(index, total);
             }
@@ -1431,7 +1577,13 @@ impl LateralWeir {
                     (q, d, tail_d, ratio)
                 }
             } else {
-                piece.submerged_discharge(slope, intercept, tailwater, self.coefficient)
+                piece.submerged_discharge(
+                    slope,
+                    intercept,
+                    tailwater,
+                    self.coefficient,
+                    self.submergence_exponent,
+                )
             };
             result.q += q;
             result.up += up;
@@ -1513,7 +1665,13 @@ pub(crate) fn read_at(
     }
     let schematic_node = schematic_id as usize - 1;
     let attachments = h.compound_strings(HW, &["HW/TW", "RS/FP"])?;
-    let station = h.compound_f32(HW, "Station")?;
+    let switches = LateralWeirSwitches::from_env().map_err(Refusal::invalid)?;
+    let mut station = h.compound_f32(HW, "Station")?;
+    if switches.text_stations {
+        station
+            .iter_mut()
+            .for_each(|x| *x = crate::lateral_mesh::execution_text_station(*x));
+    }
     let structure_ids = h.compound_number(HW, "SID")?;
     let mut points = Vec::new();
     for ((label, position), id) in attachments.into_iter().zip(station).zip(structure_ids) {
@@ -1592,8 +1750,8 @@ pub(crate) fn read_at(
     let stations: Vec<_> = points.iter().map(|p| p.1.clamp(first, last)).collect();
     let gates = crate::lateral_gate::read(b, &stations, structure_id)?;
     let culvert = crate::lateral_culvert::read(b, &stations, gravity, structure_id)?;
-    // The warm-up blend applies to plain pool weirs in the multi-lateral path as well as to
-    // gated and culverted structures.
+    // WL_UN_ALL3 applies the warm-up blend to plain pool weirs in the
+    // multi-lateral path as well as to gated and culverted structures.
     let blend_initial_flow = culvert.is_some()
         || !gates.is_empty()
         || (name.len() > 1
@@ -1604,21 +1762,16 @@ pub(crate) fn read_at(
                 .nth(1)
                 .is_some());
     let receiver_row = receiver.row(net);
+    let mut crest = rows.to_vec();
+    if switches.headwater_crest_points {
+        insert_crest_points(&mut crest, points[1..n - 1].iter().map(|p| p.1));
+    }
     let mut segments = Vec::new();
     for pair in points.windows(2) {
         let [(i, x0), (_, x1)] = [pair[0], pair[1]];
         let mut pieces = Vec::new();
-        for pair in rows.windows(2) {
-            let [[x_lo, z_lo], [x_hi, z_hi]] = [pair[0], pair[1]];
-            let start = x0.max(x_lo);
-            let end = x1.min(x_hi);
-            if end <= start {
-                continue;
-            }
-            let g = (z_hi - z_lo) / (x_hi - x_lo);
-            let c = z_lo - g * x_lo;
-            let z0 = g * start + c;
-            let z1 = g * end + c;
+        for [[start, z0], [end, z1]] in crest_spans(&crest, x0, x1, switches.headwater_crest_points)
+        {
             // Native divides the original crest at the headwater attachment station
             // and recomputes the crest grade using the rounded elevations there.
             let slope = (z0 - z1) / (start - end);
@@ -1665,6 +1818,19 @@ pub(crate) fn read_at(
         });
     }
     let coefficient = number("Weir Coef")?;
+    let submergence_exponent = if net.upstream_mesh {
+        b.summary
+            .plan_parameters
+            .get("1D-2D Weir Flow Submergence Decay Exponent")
+            .and_then(|value| value.as_f64())
+            .map(|value| value as f32)
+            .filter(|value| (1.0..=3.0).contains(value))
+            .ok_or_else(|| {
+                Refusal::invalid("invalid direct-coupled lateral submergence exponent")
+            })?
+    } else {
+        1.0
+    };
     let stability = b
         .summary
         .plan_parameters
@@ -1724,12 +1890,25 @@ pub(crate) fn read_at(
     } else {
         None
     };
+    let per_segment_pool_balance = per_segment_pool_balance_from_env().map_err(Refusal::invalid)?;
+    let head_above_table = CoreSwitches::from_env()
+        .map_err(Refusal::invalid)?
+        .lateral_head_above_table;
+    if per_segment_pool_balance && matches!(receiver, Receiver::Pool { .. }) {
+        // The run log shows the switch was on, so a grade cannot mistake the two.
+        eprintln!(
+            "Note: {PER_SEGMENT_POOL_BALANCE_ENV}=1 (static-confirmed, ungraded): lateral weir {} \
+             enters its storage-area balance segment by segment.",
+            reach.join(" ")
+        );
+    }
     Ok(LateralWeir {
         hager,
         segments,
         coefficient,
         half_stability: stability * 0.5,
         stability,
+        submergence_exponent,
         gravity,
         gates,
         culvert,
@@ -1740,6 +1919,8 @@ pub(crate) fn read_at(
         river_stations: points.iter().map(|&(i, _)| meta[i][2].clone()).collect(),
         minimum_crest: rows.iter().map(|row| row[1]).fold(f32::INFINITY, f32::min),
         receiver,
+        per_segment_pool_balance,
+        head_above_table,
     })
 }
 
@@ -1806,5 +1987,75 @@ fn read_receiver(
             kind,
             "P2",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_segment_pool_balance_is_off_unless_set_to_one() {
+        for off in [None, Some(""), Some("0")] {
+            let value = off.map(OsStr::new);
+            assert_eq!(parse_per_segment_pool_balance(value), Ok(false));
+        }
+        let on = Some(OsStr::new("1"));
+        assert_eq!(parse_per_segment_pool_balance(on), Ok(true));
+        assert!(parse_per_segment_pool_balance(Some(OsStr::new("yes"))).is_err());
+    }
+
+    #[test]
+    fn execution_text_station_takes_the_text_value() {
+        // The HDF holds 1950.10107; the text geometry reads 1950.101.
+        let stored = f32::from_bits(0x44f3_c33c);
+        let read = crate::lateral_mesh::execution_text_station;
+        assert_eq!(read(stored).to_bits(), 0x44f3_c33b);
+        assert_eq!(read(888.26), 888.26);
+    }
+
+    #[test]
+    fn crest_points_are_inserted_in_order_and_hits_change_nothing() {
+        let mut crest = vec![[0.0, 10.0], [100.0, 20.0]];
+        insert_crest_points(&mut crest, [25.0, 50.0, 75.0].into_iter());
+        assert_eq!(
+            crest,
+            [
+                [0.0, 10.0],
+                [25.0, 12.5],
+                [50.0, 15.0],
+                [75.0, 17.5],
+                [100.0, 20.0]
+            ]
+        );
+        let before = crest.clone();
+        insert_crest_points(&mut crest, [50.0].into_iter());
+        assert_eq!(crest, before);
+    }
+
+    #[test]
+    fn crest_spans_clip_or_take_whole_intervals() {
+        let rows = [[0.0, 10.0], [100.0, 20.0]];
+        assert_eq!(
+            crest_spans(&rows, -5.0, 25.0, false),
+            [[[0.0, 10.0], [25.0, 12.5]]]
+        );
+        let split = [[0.0, 10.0], [25.0, 12.5], [100.0, 20.0]];
+        assert_eq!(
+            crest_spans(&split, 25.0, 100.0, true),
+            [[[25.0, 12.5], [100.0, 20.0]]]
+        );
+    }
+
+    #[test]
+    fn switches_accept_only_zero_and_one() {
+        let parse = |value: &str| parse_switch("NAME", Some(OsStr::new(value)));
+        assert_eq!(parse_switch("NAME", None), Ok(false));
+        assert_eq!(
+            [parse(""), parse("0"), parse("1")],
+            [Ok(false), Ok(false), Ok(true)]
+        );
+        assert!(parse("true").unwrap_err().contains("NAME"));
+        assert_eq!(LateralWeirSwitches::default().enabled().count(), 0);
     }
 }

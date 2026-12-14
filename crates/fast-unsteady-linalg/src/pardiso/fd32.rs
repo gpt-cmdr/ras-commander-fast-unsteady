@@ -35,7 +35,7 @@ impl PardisoFd32 {
         solver.ja = with_origin(pattern.col_idx)?;
         solver.init();
         // The public defaults are for a general nonsymmetric matrix. Set the native FD1D
-        // overrides and keep one-based CSR, matching the phase-13 and phase-23 calls of native runs.
+        // overrides and keep one-based CSR, matching the captured phase-13 and phase-23 calls.
         solver.iparm[2] = cores;
         solver.iparm[23] = 1;
         solver.iparm[super::iparm::ZERO_BASED] = 0;

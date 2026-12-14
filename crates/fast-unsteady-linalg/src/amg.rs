@@ -34,6 +34,7 @@
 
 use crate::spd_reuse;
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Barrier, Condvar, Mutex, OnceLock};
 
 /// Sentinel aggregate ID for isolated (zero off-diagonal) rows solved directly by the fine smoother.
@@ -127,6 +128,131 @@ pub fn configure(options: AmgOptions) -> Result<(), AmgOptions> {
 /// Process-wide default AMG options, initialized and frozen by the first call.
 pub fn options() -> &'static AmgOptions {
     OPTIONS.get_or_init(AmgOptions::from_env)
+}
+
+/// Process-wide counters of everything the AMG solvers did in this process.
+///
+/// Always on, unlike the `solver-stats` counters of [`spd_reuse`], which are a development
+/// feature. The CLI reports a snapshot in `engine_report.amg`, so a run records how many systems
+/// the iterative solver solved, how many were small enough for the dense direct path, and
+/// whether any fail-closed guard fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AmgRunStats {
+    /// Completed linear solves (iterative and dense direct).
+    pub solves: u64,
+    /// Solves answered by the dense direct path (a single level at or below `coarsest_size`).
+    pub dense_direct_solves: u64,
+    /// Outer FCG iterations summed over all solves.
+    pub iterations: u64,
+    /// Most outer FCG iterations any one solve needed.
+    pub max_iterations: u64,
+    /// Complete hierarchy builds (aggregation, Galerkin products, coarsest factor).
+    pub full_setups: u64,
+    /// Diagonal-only refreshes that kept the hierarchy.
+    pub diag_refreshes: u64,
+    /// Factor calls skipped because the values were bitwise unchanged.
+    pub skipped_factors: u64,
+    /// `amg.dense_pivot_rejected`: a dense pivot was rejected.
+    pub dense_pivot_rejected: u64,
+    /// `amg.refresh_pivot_rebuild`: a refresh hit a rejected coarse pivot and the hierarchy was rebuilt.
+    pub refresh_pivot_rebuild: u64,
+    /// `amg.diag_refresh_rebuild`: a refresh failed and the hierarchy was rebuilt.
+    pub diag_refresh_rebuild: u64,
+    /// `amg.diag_refresh_cancellation`: a refresh saw diagonal cancellation and the hierarchy was rebuilt.
+    pub diag_refresh_cancellation: u64,
+    /// `amg.kcycle_breakdown`: a K-cycle step broke down.
+    pub kcycle_breakdown: u64,
+    /// `amg.kcycle_finite_first_fallback`.
+    pub kcycle_finite_first_fallback: u64,
+    /// `amg.kcycle_finite_second_fallback`.
+    pub kcycle_finite_second_fallback: u64,
+}
+
+impl AmgRunStats {
+    /// Events that mean a fail-closed guard fired (all of them are handled; none returns a wrong
+    /// result, but each is worth a line in the run record).
+    pub fn guard_events(&self) -> u64 {
+        self.dense_pivot_rejected
+            + self.refresh_pivot_rebuild
+            + self.diag_refresh_rebuild
+            + self.diag_refresh_cancellation
+            + self.kcycle_breakdown
+            + self.kcycle_finite_first_fallback
+            + self.kcycle_finite_second_fallback
+    }
+}
+
+struct RunCounters {
+    solves: AtomicU64,
+    dense_direct_solves: AtomicU64,
+    iterations: AtomicU64,
+    max_iterations: AtomicU64,
+    full_setups: AtomicU64,
+    diag_refreshes: AtomicU64,
+    skipped_factors: AtomicU64,
+    dense_pivot_rejected: AtomicU64,
+    refresh_pivot_rebuild: AtomicU64,
+    diag_refresh_rebuild: AtomicU64,
+    diag_refresh_cancellation: AtomicU64,
+    kcycle_breakdown: AtomicU64,
+    kcycle_finite_first_fallback: AtomicU64,
+    kcycle_finite_second_fallback: AtomicU64,
+}
+
+static RUN: RunCounters = RunCounters {
+    solves: AtomicU64::new(0),
+    dense_direct_solves: AtomicU64::new(0),
+    iterations: AtomicU64::new(0),
+    max_iterations: AtomicU64::new(0),
+    full_setups: AtomicU64::new(0),
+    diag_refreshes: AtomicU64::new(0),
+    skipped_factors: AtomicU64::new(0),
+    dense_pivot_rejected: AtomicU64::new(0),
+    refresh_pivot_rebuild: AtomicU64::new(0),
+    diag_refresh_rebuild: AtomicU64::new(0),
+    diag_refresh_cancellation: AtomicU64::new(0),
+    kcycle_breakdown: AtomicU64::new(0),
+    kcycle_finite_first_fallback: AtomicU64::new(0),
+    kcycle_finite_second_fallback: AtomicU64::new(0),
+};
+
+/// A snapshot of the process-wide AMG counters.
+pub fn run_stats() -> AmgRunStats {
+    let get = |counter: &AtomicU64| counter.load(AtomicOrdering::Relaxed);
+    AmgRunStats {
+        solves: get(&RUN.solves),
+        dense_direct_solves: get(&RUN.dense_direct_solves),
+        iterations: get(&RUN.iterations),
+        max_iterations: get(&RUN.max_iterations),
+        full_setups: get(&RUN.full_setups),
+        diag_refreshes: get(&RUN.diag_refreshes),
+        skipped_factors: get(&RUN.skipped_factors),
+        dense_pivot_rejected: get(&RUN.dense_pivot_rejected),
+        refresh_pivot_rebuild: get(&RUN.refresh_pivot_rebuild),
+        diag_refresh_rebuild: get(&RUN.diag_refresh_rebuild),
+        diag_refresh_cancellation: get(&RUN.diag_refresh_cancellation),
+        kcycle_breakdown: get(&RUN.kcycle_breakdown),
+        kcycle_finite_first_fallback: get(&RUN.kcycle_finite_first_fallback),
+        kcycle_finite_second_fallback: get(&RUN.kcycle_finite_second_fallback),
+    }
+}
+
+/// Records a named fail-closed event in the always-on counters and in the `solver-stats` counters.
+fn event(name: &'static str) {
+    let counter = match name {
+        "amg.dense_pivot_rejected" => Some(&RUN.dense_pivot_rejected),
+        "amg.refresh_pivot_rebuild" => Some(&RUN.refresh_pivot_rebuild),
+        "amg.diag_refresh_rebuild" => Some(&RUN.diag_refresh_rebuild),
+        "amg.diag_refresh_cancellation" => Some(&RUN.diag_refresh_cancellation),
+        "amg.kcycle_breakdown" => Some(&RUN.kcycle_breakdown),
+        "amg.kcycle_finite_first_fallback" => Some(&RUN.kcycle_finite_first_fallback),
+        "amg.kcycle_finite_second_fallback" => Some(&RUN.kcycle_finite_second_fallback),
+        _ => None,
+    };
+    if let Some(counter) = counter {
+        counter.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    spd_reuse::count(name);
 }
 
 /// Start a barrier-based sweep only after every worker has been created.
@@ -1025,7 +1151,7 @@ impl DenseCholesky {
                 s -= ljk * ljk;
             }
             if !s.is_finite() || s <= 0.0 {
-                spd_reuse::count("amg.dense_pivot_rejected");
+                event("amg.dense_pivot_rejected");
                 return Err(SolverError::ZeroPivot { row: j });
             }
             let ljj = s.sqrt();
@@ -1182,7 +1308,7 @@ fn kcycle_require_finite(
     if values.iter().all(|value| value.is_finite()) {
         Ok(())
     } else {
-        spd_reuse::count("amg.kcycle_breakdown");
+        event("amg.kcycle_breakdown");
         Err(SolverError::Backend(format!(
             "AMG K-cycle arithmetic breakdown at level {level}: non-finite {stage}"
         )))
@@ -1193,7 +1319,7 @@ fn kcycle_require_finite(
 fn kcycle_first_scale(level: usize, rho1: f64, alpha1: f64) -> Result<Option<f64>, SolverError> {
     kcycle_require_finite(level, "first direction dot product", &[rho1, alpha1])?;
     if rho1 <= 0.0 {
-        spd_reuse::count("amg.kcycle_finite_first_fallback");
+        event("amg.kcycle_finite_first_fallback");
         return Ok(None);
     }
     let scale = alpha1 / rho1;
@@ -1225,7 +1351,7 @@ fn kcycle_correction(
     } else {
         let scale = alpha1 / rho1;
         kcycle_require_finite(level, "first direction fallback scale", &[scale])?;
-        spd_reuse::count("amg.kcycle_finite_second_fallback");
+        event("amg.kcycle_finite_second_fallback");
         Ok(KCycleCorrection::FiniteFallback(scale))
     }
 }
@@ -1438,7 +1564,7 @@ impl Hierarchy {
                 let history = coarse.diag_refresh_magnitude[i] + coarse.diag_delta_magnitude[i];
                 let scale = old_d.abs() + history;
                 if new_d <= scale * f64::EPSILON.sqrt() {
-                    spd_reuse::count("amg.diag_refresh_cancellation");
+                    event("amg.diag_refresh_cancellation");
                     return Err(SolverError::Backend(format!(
                         "AMG diagonal refresh cancelled at level {} row {i}",
                         l + 1
@@ -1999,6 +2125,7 @@ impl LinearSolver for AmgSpdSolver {
             if reuse.skip_equal {
                 spd_reuse::note_skipped_factorization();
                 self.skipped_factors += 1;
+                RUN.skipped_factors.fetch_add(1, AtomicOrdering::Relaxed);
                 return Ok(());
             }
         }
@@ -2024,10 +2151,11 @@ impl LinearSolver for AmgSpdSolver {
                         self.last_values[d_idx] = matrix.values[d_idx];
                     }
                     self.diag_refreshes += 1;
+                    RUN.diag_refreshes.fetch_add(1, AtomicOrdering::Relaxed);
                     return Ok(());
                 }
                 Err(DiagRefreshError::CoarsePivot) => {
-                    spd_reuse::count("amg.refresh_pivot_rebuild");
+                    event("amg.refresh_pivot_rebuild");
                     #[cfg(test)]
                     {
                         self.refresh_pivot_rebuilds += 1;
@@ -2039,7 +2167,7 @@ impl LinearSolver for AmgSpdSolver {
                     self.last_values.clear();
                     return Err(err);
                 }
-                Err(_) => spd_reuse::count("amg.diag_refresh_rebuild"),
+                Err(_) => event("amg.diag_refresh_rebuild"),
             }
         }
 
@@ -2059,6 +2187,7 @@ impl LinearSolver for AmgSpdSolver {
         self.last_values.extend_from_slice(&matrix.values);
         self.factored = true;
         self.full_builds += 1;
+        RUN.full_setups.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(())
     }
 
@@ -2078,9 +2207,19 @@ impl LinearSolver for AmgSpdSolver {
             .hierarchy
             .as_mut()
             .ok_or(SolverError::OutOfOrder("solve before factor"))?;
+        let dense_direct = h.levels.len() == 1 && h.coarsest.is_some();
         let (iters, rel_res) = h.solve_fcg(rhs, x, opts.tol, opts.max_iters)?;
         self.last_iterations = iters;
         self.last_relative_residual = rel_res;
+        RUN.solves.fetch_add(1, AtomicOrdering::Relaxed);
+        if dense_direct {
+            RUN.dense_direct_solves
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        RUN.iterations
+            .fetch_add(iters as u64, AtomicOrdering::Relaxed);
+        RUN.max_iterations
+            .fetch_max(iters as u64, AtomicOrdering::Relaxed);
         Ok(())
     }
 }
@@ -2110,6 +2249,33 @@ mod tests {
             },
             values,
         }
+    }
+
+    #[test]
+    fn run_stats_count_the_solves_of_this_process() {
+        // The counters are process-wide and other tests solve too, so only growth is asserted.
+        let before = run_stats();
+        let a = disconnected_two_row_blocks(129, 2.0);
+        let mut rhs = vec![0.0; a.pattern.n];
+        rhs[0] = 1.0;
+        let mut x = vec![0.0; a.pattern.n];
+        let mut solver = AmgSpdSolver::default();
+        solver.analyze(&a.pattern).unwrap();
+        solver.factor_solve(&a, &rhs, &mut x).unwrap();
+        let after = run_stats();
+        assert!(after.solves > before.solves);
+        assert!(after.full_setups > before.full_setups);
+        assert!(after.iterations >= before.iterations);
+        assert!(after.max_iterations >= before.max_iterations);
+        assert_eq!(
+            AmgRunStats {
+                dense_pivot_rejected: 1,
+                kcycle_breakdown: 2,
+                ..AmgRunStats::default()
+            }
+            .guard_events(),
+            3
+        );
     }
 
     #[test]

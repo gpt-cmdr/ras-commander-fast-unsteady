@@ -3,10 +3,9 @@
 //! Bindings are written from Intel's public oneMKL Developer Reference (the C `pardiso` and
 //! `pardisoinit` prototypes, `iparm` and `phase` tables). The native solver's PARDISO usage
 //! pattern (phase 13 first, then 23, symbolic analysis reused, release with -1; mtype 11 or 2;
-//! single precision on the 1D finite-difference option) was observed in native runs; this
-//! backend exposes the knobs needed to
-//! reproduce it. Matrix replay qualifies it.
-//! Assumption: the call order (phase 13 then 23, analysis reused, release) is not yet checked against a HEC-RAS result.
+//! single precision on the 1D finite-difference option) is recorded in ASSESSMENT §7a and
+//! `evidence/2026-11-30-mkl-usage-and-engines.md`; this backend exposes the knobs needed to
+//! reproduce it. Matrix capture-and-replay (ASSESSMENT §10, item 4) qualifies it.
 //!
 //! Without `mkl-link`, every call returns [`SolverError::Unavailable`], so the crate builds and
 //! tests on hosts without MKL.
@@ -27,7 +26,7 @@ use std::ffi::c_void;
 /// MKL's default 32-bit integer interface (LP64).
 pub type MklInt = i32;
 
-/// PARDISO matrix types used by HEC-RAS 7.0.2.
+/// PARDISO matrix types used by HEC-RAS 7.0.2 (ASSESSMENT §7a).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum MatrixType {
@@ -61,7 +60,6 @@ pub mod iparm {
     /// iparm(35): 1 = zero-based indexing.
     pub const ZERO_BASED: usize = 34;
     /// iparm(34): conditional numerical reproducibility / thread control on the engine-direct path.
-    /// Assumption: this setting and the thread setting are not yet checked against a HEC-RAS result.
     pub const CNR: usize = 33;
 }
 
@@ -113,12 +111,15 @@ pub fn describe_error(code: MklInt) -> &'static str {
     }
 }
 
-/// Engine-direct SPD configurations observed in native 2D reference runs.
+/// Engine-direct SPD configurations observed in native 2D captures.
 #[derive(Clone, Copy)]
 enum NativeSpd {
-    /// Diffusion-wave and SWE-ELM direct solves.
-    Direct { variable_pattern: bool },
-    /// SWE-ELM SLS pressure solve.
+    /// Diffusion-wave and SWE-ELM direct solves (p4a).
+    Direct {
+        variable_pattern: bool,
+        legacy_cnr: bool,
+    },
+    /// SWE-ELM SLS pressure solve (p4b).
     Sls,
 }
 
@@ -247,10 +248,24 @@ impl PardisoSolver {
         match self.native_spd {
             Some(NativeSpd::Direct {
                 variable_pattern: false,
-            }) => 1,
+                legacy_cnr,
+            }) => {
+                if legacy_cnr {
+                    4
+                } else {
+                    1
+                }
+            }
             Some(NativeSpd::Direct {
                 variable_pattern: true,
-            }) => 2,
+                legacy_cnr,
+            }) => {
+                if legacy_cnr {
+                    5
+                } else {
+                    2
+                }
+            }
             Some(NativeSpd::Sls) => 3,
             None => 0,
         }
@@ -334,11 +349,19 @@ impl PardisoSolver {
         solver
     }
 
-    /// Use the 1-core engine-direct settings and phase sequence observed in native 2D reference runs.
+    /// Use the 1-core engine-direct settings and phase sequence observed in native 2D captures.
     /// Set `variable_pattern` for the active-cell solver instance.
     pub fn native_spd(variable_pattern: bool) -> Self {
+        Self::native_spd_with_legacy_cnr(variable_pattern, false)
+    }
+
+    /// Use the 6.6 direct solver's PARDISO defaults when requested.
+    pub fn native_spd_with_legacy_cnr(variable_pattern: bool, legacy_cnr: bool) -> Self {
         let mut solver = Self::new(MatrixType::RealSpd, Precision::Double);
-        solver.native_spd = Some(NativeSpd::Direct { variable_pattern });
+        solver.native_spd = Some(NativeSpd::Direct {
+            variable_pattern,
+            legacy_cnr,
+        });
         solver
     }
 
@@ -471,7 +494,7 @@ impl PardisoSolver {
         Ok(())
     }
 
-    /// The 2D engine-direct sequence: analysis, factor and solve on the first system,
+    /// The p4a 2D engine-direct sequence: analysis, factor and solve on the first system,
     /// then factor and solve, checking the system against the analysed one-based arrays.
     fn native_spd_factor_solve(
         &mut self,
@@ -514,7 +537,10 @@ impl PardisoSolver {
         if equal {
             spd_reuse::count("mkl.values_equal_last_factor");
         }
-        self.values_f64.copy_from_slice(&matrix.values);
+        // Bitwise-equal values need no copy.
+        if !equal {
+            self.values_f64.copy_from_slice(&matrix.values);
+        }
         self.rhs_f64.copy_from_slice(rhs);
         let b: *mut c_void = self.rhs_f64.as_mut_ptr().cast();
         let xp: *mut c_void = x.as_mut_ptr().cast();
@@ -566,10 +592,13 @@ impl PardisoSolver {
             self.iparm[2] = 1;
             self.iparm[iparm::ZERO_BASED] = 0;
             match mode {
-                NativeSpd::Direct { variable_pattern } => {
+                NativeSpd::Direct {
+                    variable_pattern,
+                    legacy_cnr,
+                } => {
                     self.iparm[iparm::ORDERING] = if variable_pattern { 3 } else { 2 };
                     self.iparm[7] = 0;
-                    self.iparm[iparm::CNR] = 1;
+                    self.iparm[iparm::CNR] = i32::from(!legacy_cnr);
                 }
                 NativeSpd::Sls => {
                     self.iparm[iparm::ORDERING] = 3;

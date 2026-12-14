@@ -27,6 +27,7 @@ type TangentTerms = [(usize, f64); 3];
 
 struct DoubleC {
     normal: [f64; 2],
+    legacy_swe: bool,
     side: [TangentTerms; 2],
     boundary_side: Option<usize>,
 }
@@ -38,15 +39,11 @@ pub struct TerminalVelocityFit {
     inverse_length: Vec<f64>,
     /// Start of each node's sector vectors in [`TerminalVelocities`]' flat array (+ end).
     node_offsets: std::sync::Arc<[usize]>,
-    /// Direct flat index into `TerminalVelocities::node_values` for `(face, side, endpoint)`,
-    /// replacing linear `fans[node].cells.iter().position(...)` scans during departure sampling.
-    /// `u32::MAX` indicates the cell is absent from that endpoint's fan.
-    face_node_slot: Vec<[[u32; 2]; 2]>,
 }
 
 /// A Cartesian vector on each side of every face and in each node sector.
 ///
-/// The node sectors are stored flat: node `i` owns
+/// The node sectors are stored flat (perf/2d-analysis): node `i` owns
 /// `node_values[node_offsets[i]..node_offsets[i + 1]]`, so a clone is two copies instead of
 /// one allocation per node. Values and their arithmetic are unchanged.
 #[derive(Clone)]
@@ -57,11 +54,6 @@ pub struct TerminalVelocities {
 }
 
 impl TerminalVelocities {
-    pub(super) fn copy_from(&mut self, other: &Self) {
-        self.face_midpoints.copy_from_slice(&other.face_midpoints);
-        self.node_values.copy_from_slice(&other.node_values);
-    }
-
     fn node(&self, node: usize) -> &[[f64; 2]] {
         &self.node_values[self.node_offsets[node]..self.node_offsets[node + 1]]
     }
@@ -104,19 +96,26 @@ pub struct ActiveTerminalStencils<'a> {
 impl TerminalVelocityFit {
     pub fn read(h5: &H5, area: &FlowArea) -> Result<Self, String> {
         let mesh = &area.mesh;
-        let normals = &mesh.face_solver_normals;
+        let normals: Vec<_> = mesh
+            .faces
+            .iter()
+            .map(|face| mesh.swe_normal(face))
+            .collect();
         let faces = mesh
             .faces
             .iter()
             .enumerate()
             .map(|(i, face)| {
                 let boundary_side = mesh.boundary_cell(i).map(|(_, sign)| usize::from(sign < 0));
-                let mut side = face.cells.map(|cell| tangent_terms(mesh, normals, i, cell));
+                let mut side = face
+                    .cells
+                    .map(|cell| tangent_terms(mesh, &normals, i, cell));
                 if let Some(physical) = boundary_side {
                     side[1 - physical] = side[physical];
                 }
                 DoubleC {
                     normal: normals[i],
+                    legacy_swe: mesh.legacy_swe,
                     side,
                     boundary_side,
                 }
@@ -133,30 +132,11 @@ impl TerminalVelocityFit {
         for fan in &fans {
             node_offsets.push(node_offsets.last().unwrap() + fan.cells.len());
         }
-        let face_node_slot = mesh
-            .faces
-            .iter()
-            .map(|face| {
-                [0, 1].map(|side| {
-                    let cell = face.cells[side];
-                    [0, 1].map(|end| {
-                        let node = face.points[end];
-                        fans[node]
-                            .cells
-                            .iter()
-                            .position(|&id| id == cell)
-                            .and_then(|pos| u32::try_from(node_offsets[node] + pos).ok())
-                            .unwrap_or(u32::MAX)
-                    })
-                })
-            })
-            .collect();
         Ok(Self {
             faces,
             fans,
             inverse_length,
             node_offsets: node_offsets.into(),
-            face_node_slot,
         })
     }
 
@@ -325,14 +305,12 @@ impl TerminalVelocityFit {
         let face = &mesh.faces[point.face];
         let side = usize::from(face.cells[0] != cell);
         let midpoint = fields.face_midpoints[point.face][side];
-        let end = usize::from(point.fraction > 0.5);
-        let node_velocity = if face.cells[side] == cell {
-            let slot = self.face_node_slot[point.face][side][end];
-            (slot != u32::MAX).then(|| fields.node_values[slot as usize])
-        } else {
-            self.node_sample(fields, face.points[end], cell)
-        };
-        terminal_face_velocity(point.fraction, midpoint, node_velocity)
+        let node = face.points[usize::from(point.fraction > 0.5)];
+        terminal_face_velocity(
+            point.fraction,
+            midpoint,
+            self.node_sample(fields, node, cell),
+        )
     }
 
     fn node_sample(
@@ -384,10 +362,12 @@ impl DoubleC {
         let [nx, ny] = self.normal;
         let vn = normal_velocity[face];
         let mut tangent = self.side.map(|row| {
-            ordered_row_product(0, row.len(), |i| {
-                let (face, coefficient) = row[i];
-                coefficient * normal_velocity[face]
-            })
+            let term = |(face, coefficient): (usize, f64)| coefficient * normal_velocity[face];
+            if self.legacy_swe {
+                row.into_iter().fold(0.0, |sum, entry| sum + term(entry))
+            } else {
+                ordered_row_product(0, row.len(), |i| term(row[i]))
+            }
         });
         if let Some(side) = self.boundary_side {
             tangent = [tangent[side]; 2];

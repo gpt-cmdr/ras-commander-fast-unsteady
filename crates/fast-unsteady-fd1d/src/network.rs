@@ -6,10 +6,10 @@
 //!   one-based), `IUSTYP`/`IDSTYP` (end types), `NUCON`/`NDCON` (connected nodes),
 //!   `NNUCON`/`NNDCON`, `QSIGNU`/`QSIGND` (flow signs).
 //! - `Geometry/GeomPreprocess/Skyline/IROWZ`: the row of each node's stage increment; the flow
-//!   increment is the row before it.
+//!   increment is the row before it (P1-02 section 1).
 //!
 //! End-type codes, as observed on our own JunctionHydraulics g03 and 3ReachUnsteady g02 data and
-//! cross-checked numerically against the reference matrix recorded while HEC-RAS was running JH p04 (rows 8, 9, 17):
+//! cross-checked numerically against the native PARDISO-captured matrix of JH p04 (rows 8, 9, 17):
 //! | code | end | row on the end node | meaning |
 //! |---|---|---|---|
 //! | 0 | either | external boundary condition | from `Event Conditions` |
@@ -18,8 +18,8 @@
 //! | 6 | downstream | stage row of the last node | stage equality with the `NDCON` node |
 //! | 2 | upstream | flow row of the first node | flow continuity: `sum QSIGNU * dQ` over `NUCON` |
 //! | 7 | downstream | stage row of the last node | stage equality with the storage area in `NDCON` |
-//! Assumption: codes 2 and 6 are inferred from 3ReachUnsteady's confluence by symmetry with 3 and 5
-//! and are not yet confirmed against a reference matrix recorded while HEC-RAS was running.
+//! Codes 2 and 6 are inferred from 3ReachUnsteady's confluence by symmetry with 3 and 5 and are
+//! not yet confirmed against a captured matrix.
 
 use crate::Refusal;
 use fast_unsteady_bundle::hdf::H5;
@@ -53,6 +53,9 @@ pub struct Network {
     /// One-based skyline row of each node's stage unknown (`IROWZ`); flow is `row_z - 1`.
     pub row_z: Vec<usize>,
     pub nrow: usize,
+    /// The first reach's upstream flow is supplied by the mesh at each trial.
+    #[serde(skip)]
+    pub(crate) upstream_mesh: bool,
     /// Zero-based reach-end nodes in native NSACON order for each geometry storage area.
     #[serde(skip)]
     pub(crate) storage_attachments: Vec<Vec<usize>>,
@@ -352,6 +355,7 @@ impl Network {
             reaches,
             row_z,
             nrow,
+            upstream_mesh: false,
             storage_attachments,
         })
     }

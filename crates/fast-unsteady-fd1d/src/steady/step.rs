@@ -1,32 +1,35 @@
-//! One steady standard step, critical depth and normal depth.
+//! One steady standard step (native `STD_BREK` -> `STD_REAL` with `ZFIRST`, `ENERGY`, `HEADLS`,
+//! `LENGWQ`, `FSLOPE`, `Z_ERROR` and `Z_CHECK`), critical depth (`CRITWS` -> `CRIT_PAR`) and
+//! normal depth (`SLPCON`).
 //!
-//! See the module docs of [`super`] for the evidence. Every quantity is float32 in the native operation order.
-//! A few values persist between calls (the previous step's
+//! Our own code, written from the 2026-11-30 decompile reading; see the module docs of
+//! [`super`] for the evidence. Every quantity is float32 in the native operation order. The
+//! native routines keep a few values in module storage between calls (the previous step's
 //! friction slope seeds the next first trial; the previous critical depth seeds the next critical
 //! search; the secant keeps the previous error). [`SteadyState`] carries them, and the caller must
 //! thread one instance through the calls in the native call order.
 
-use super::section_hydraulics::{Hyd, XsSteady, powf};
+use super::hydpar::{Hyd, XsSteady, powf};
 use crate::Refusal;
 
 const E38: f32 = 1e38;
-/// Iteration limit of the critical-depth search in the unsteady startup.
+/// Iteration limit passed to `CRIT_PAR` in the native unsteady startup.
 const CRIT_MAX_ITER: i32 = 40;
 const NBIG: f32 = -3.4e38;
 const BIG: f32 = 3.4e38;
 
-/// State kept between calls of the steady-state functions.
+/// Module-level state of the native steady routines.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SteadyState {
-    /// Average friction slope of the last step.
+    /// Average friction slope of the last step (`DAT_1481f3754`).
     pub prev_sf: f32,
-    /// Error of the previous trial.
+    /// Error of the previous trial (`DAT_1481f374c`).
     err_prev: f32,
-    /// Next trial.
+    /// Next trial (`DAT_1481f3750`).
     next: f32,
-    /// Critical depth of the last critical search.
+    /// Critical depth of the last critical search (`DAT_1481c7af0`).
     pub crit_depth: f32,
-    /// Counter of the critical checks after convergence.
+    /// Counter of the critical checks after convergence (`DAT_148204ba0`).
     conv_checks: i32,
 }
 
@@ -77,7 +80,7 @@ pub struct StepResult {
     pub critical: Option<(f32, f32)>,
 }
 
-/// Critical-depth record of one step.
+/// Critical-depth record of one step (native `CRITWS` output: stage, energy, depth).
 #[derive(Debug, Clone, Copy)]
 struct Crit {
     ws: f32,
@@ -93,8 +96,8 @@ fn unsupported(what: &str) -> Refusal {
     )
 }
 
-/// Native: raises `cur` to the flow-dependent elevation step.
-pub(super) fn elevation_step_for_flow(q: f32, cur: f32) -> f32 {
+/// Native `EL_DIF_Q`: raises `cur` to the flow-dependent elevation step.
+pub(super) fn el_dif_q(q: f32, cur: f32) -> f32 {
     const T: [(f32, f32); 8] = [
         (500_000.0, 200.0),
         (100_000.0, 50.0),
@@ -159,10 +162,10 @@ impl Direction {
 impl SteadyCtx {
     #[inline]
     pub fn hyd(&self, xs: &XsSteady, ws: f32, q: f32) -> Hyd {
-        xs.hydraulics_at(ws, q, self.g)
+        xs.hydpar(ws, q, self.g)
     }
 
-    /// Native: total head loss between `dn` and `up`.
+    /// Native `HEADLS` (with `LENGWQ` and `FSLOPE`): total head loss between `dn` and `up`.
     fn head_loss(
         &self,
         coef: f32,
@@ -309,12 +312,7 @@ impl SteadyCtx {
             f13: false,
             critical_ratio: 1.0,
         };
-        // First trial stage: the known stage when given; otherwise the previous section's stage
-        // plus the signed friction change over the reach length, raised to the section minimum
-        // plus the previous section's depth unless the section has a pilot channel. Either way
-        // the stage is a provisional seed: before the first evaluation it is held within a
-        // flow-dependent range above the section's lowest point, so a known stage can be raised
-        // (or lowered).
+        // ZFIRST.
         let mut f2 = match opts.known_ws {
             Some(w) => w,
             None => {
@@ -328,7 +326,7 @@ impl SteadyCtx {
             }
         };
         t.t0 = f2;
-        let mut lim = elevation_step_for_flow(q, 0.0);
+        let mut lim = el_dif_q(q, 0.0);
         let vh = dn.vh;
         if 0.1 <= vh {
             if vh < 1.0 {
@@ -340,7 +338,7 @@ impl SteadyCtx {
         if 10.0 * lim + xs.zmin01 < t.t0 {
             t.t0 = xs.zmin01 + lim * 10.0;
         }
-        let mut lim = elevation_step_for_flow(q, 0.0);
+        let mut lim = el_dif_q(q, 0.0);
         if 1.0 < vh {
             lim /= 3.0;
         }
@@ -406,7 +404,7 @@ impl SteadyCtx {
                 st.conv_checks = 0;
             }
             let mut conv = self.z_error(st, xs, dn, &mut t, &mut it, q)?;
-            // Trial update by flow regime: supercritical when `subcritical` is false.
+            // Z_CHECK, subcritical.
             let fr = h.froude;
             if !subcritical {
                 if !conv {
@@ -506,7 +504,7 @@ impl SteadyCtx {
         })
     }
 
-    /// Native. Returns `true` on convergence.
+    /// Native `Z_ERROR`. Returns `true` on convergence.
     fn z_error(
         &self,
         st: &mut SteadyState,
@@ -646,7 +644,7 @@ impl SteadyCtx {
             t.f12 = false;
             return Ok(false);
         }
-        // Subcritical bracket logic.
+        // Subcritical bracket logic (LAB_1400698d3).
         let (f20, f10) = (t.up, t.lo);
         if f10 <= -E38 || E38 <= f20 {
             if f11 <= f15b * 4.0 {
@@ -710,7 +708,7 @@ impl SteadyCtx {
         })
     }
 
-    /// Native: critical water surface, its hydraulics and critical depth.
+    /// Native `CRITWS`: critical water surface, its hydraulics and critical depth.
     pub fn critical(
         &self,
         st: &mut SteadyState,
@@ -728,7 +726,7 @@ impl SteadyCtx {
         Ok((h.ws, h, h.ws - xs.zmin_ch))
     }
 
-    /// Critical-depth search that can be seeded from the same section's previous critical stage.
+    /// CRIT_PAR can seed a repeat search from the same section's previous critical stage.
     pub(super) fn critical_with_prior(
         &self,
         st: &mut SteadyState,
@@ -755,11 +753,11 @@ impl SteadyCtx {
     ) -> Result<(f32, Hyd, f32), Refusal> {
         let b2c = xs.zmin01;
         let mut b28 = xs.zmax;
-        let yl = xs.ground_at_station(xs.bank_left).0;
+        let yl = xs.seintr(xs.bank_left).0;
         let yr = xs.right_elevation(xs.bank_right);
         let f10 = if yl < yr { yl } else { yr };
         let mut aec = (f10 - xs.zmin) * 2.0;
-        aec = elevation_step_for_flow(q, aec);
+        aec = el_dif_q(q, aec);
         aec /= 2.0;
         let mut af0 = st.crit_depth;
         if af0 < 0.2 * aec {
@@ -770,7 +768,7 @@ impl SteadyCtx {
         }
         if let Some(ws) = previous_ws {
             let prior = (ws.min(xs.zmax) - xs.zmin) * 2.0;
-            let scaled = elevation_step_for_flow(q, prior);
+            let scaled = el_dif_q(q, prior);
             af0 = scaled * 0.5 - 0.05 * scaled;
         }
         if b28 < b2c + aec {
@@ -876,7 +874,7 @@ impl SteadyCtx {
         Ok((crit, h, crit - xs.zmin_ch))
     }
 
-    /// Native, subcritical: normal depth for friction slope `slope`, bracketed between
+    /// Native `SLPCON`, subcritical: normal depth for friction slope `slope`, bracketed between
     /// the critical water surface and the top of the section.
     pub fn normal_depth(
         &self,

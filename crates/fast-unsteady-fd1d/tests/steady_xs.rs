@@ -5,7 +5,7 @@
 #![allow(clippy::excessive_precision)]
 
 use fast_unsteady_fd1d::steady::XGeometry;
-use fast_unsteady_fd1d::steady::section_hydraulics::XsSteady;
+use fast_unsteady_fd1d::steady::hydpar::XsSteady;
 use fast_unsteady_fd1d::steady::step::{SteadyCtx, SteadyState, StepOpts};
 
 const X: &str = r"HEC-RAS 7.0.2 October 2026
@@ -51,7 +51,7 @@ fn hydraulics_and_step_bitwise() {
     let xs: Vec<XsSteady> = g.nodes.iter().map(XsSteady::new).collect();
     let grav = 32.174_049f32;
     // Native initial stage at 101 and its steady output.
-    let h = xs[0].hydraulics_at(79.576_355, 505.0, grav);
+    let h = xs[0].hydpar(79.576_355, 505.0, grav);
     bits("area", h.a[0], 168.589_87);
     bits("wetted perimeter", h.p[0], 47.540_398);
     bits("conveyance", h.k[0], 16_644.523);
@@ -65,7 +65,7 @@ fn hydraulics_and_step_bitwise() {
         max_iter: 20,
         friction: 2,
     };
-    let dn = xs[1].hydraulics_at(78.930_64, 505.0, grav);
+    let dn = xs[1].hydpar(78.930_64, 505.0, grav);
     // Native seed: the average friction slope of the previous step (100 from 99).
     let mut st = SteadyState::with_prev_sf(f32::from_bits(994_828_995));
     let r = ctx

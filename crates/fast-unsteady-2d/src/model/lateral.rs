@@ -198,10 +198,11 @@ impl LateralCoupledModel {
                 if clock.main_step == Some(1) {
                     area.volume = VolumeTally {
                         initial_storage: area.storage(),
+                        book_withdrawals: area.volume.book_withdrawals,
                         ..VolumeTally::default()
                     };
                     area.output.iterations[0] = area.engine.diagnostics();
-                    area.record(true, true);
+                    area.record(true, true)?;
                     computation_times.push(model.start);
                     transfers.push(flow_by_piece.clone());
                     let sections = if self.river.params.warmup_steps == 0 {
@@ -343,7 +344,7 @@ impl LateralCoupledModel {
                     );
                 }
                 if clock.main_step.is_some() {
-                    // Native books each structure's float32 total
+                    // Native `q2d_solve_area_beg_lat_` books each structure's float32 total
                     // transfer times the step length, in double, by direction.
                     for (flows, weir) in flow_by_piece.iter().zip(&self.river.mesh_laterals) {
                         let total = structure_transfer(weir, flows);
@@ -372,7 +373,7 @@ impl LateralCoupledModel {
                     area.record_summary(elapsed);
                     computation_times.push(model.start + elapsed);
                     if base || hydrograph {
-                        area.record(base, hydrograph);
+                        area.record(base, hydrograph)?;
                     }
                     if base {
                         transfers.push(flow_by_piece.clone());
@@ -397,8 +398,10 @@ impl LateralCoupledModel {
             storage_connection: Vec::new(),
             mesh_links: Vec::new(),
             mesh_link_steps: Vec::new(),
+            same_mesh_steps: Vec::new(),
             pool_results: None,
             areas: vec![area.output],
+            calibration_regions: None,
         };
         Ok(LateralCoupledOutput {
             river: fd_output,
@@ -443,7 +446,7 @@ impl LateralCoupledModel {
 
 /// A lateral structure's total transfer into the mesh for volume accounting.
 ///
-/// Native keeps one float32 transfer per tailwater face-point
+/// Native `q2d_solve_area_beg_lat_` keeps one float32 transfer per tailwater face-point
 /// interval: consecutive crest pieces that share tailwater points are summed first. It then
 /// totals those intervals in station order in float32. The reported structure `Flow` sums the
 /// reporting segments instead and can differ from this total by one float32 step.

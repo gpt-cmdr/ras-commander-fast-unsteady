@@ -1,6 +1,6 @@
 //! Native-layout results for a single storage pool and its gated connection to a 2D area.
 
-use super::{DSS_HYDROGRAPH, DSS_PROFILE};
+use super::BlockRows;
 use crate::{BASE_SUMMARY, ResultsTree, UNSTEADY, variable_unit};
 use fast_unsteady_h5::build::{
     attr_f32, attr_i32, attr_str, attr_str_array, f32_dataset, i32_dataset, string_dataset,
@@ -13,6 +13,7 @@ pub struct PoolGeometry {
     pub gate_name: String,
     pub node_pointer: i32,
     pub reference_station: f32,
+    pub breach_station: Option<f32>,
     pub tailwater_face_points: Vec<i32>,
     pub tailwater_face_point_stations: Vec<f32>,
     pub segment_stations: Vec<f32>,
@@ -30,6 +31,8 @@ pub struct PoolSample {
     pub segment_flows: Vec<f32>,
     pub tailwater_cells: Vec<f32>,
     pub tailwater_points: Vec<f32>,
+    pub breach: Option<[f32; 10]>,
+    pub breach_started_at: Option<f64>,
 }
 
 /// Volumes in cubic feet. The connection transfer is internal to the model.
@@ -59,7 +62,8 @@ pub struct PoolResult {
 pub fn add_pool_connection(
     tree: &mut ResultsTree,
     result: &PoolResult,
-    strides: [usize; 3],
+    blocks: &BlockRows,
+    start: crate::time::Instant,
 ) -> Result<(), String> {
     let g = &result.geometry;
     let m = g.tailwater_cells.len();
@@ -68,26 +72,24 @@ pub fn add_pool_connection(
         || result.samples.is_empty()
         || g.segment_stations.len() != n
         || g.tailwater_face_points.len() != g.tailwater_face_point_stations.len()
-        || strides.contains(&0)
+        || !blocks.is_valid()
         || result.samples.iter().any(|s| {
             s.segment_flows.len() != n
                 || s.tailwater_cells.len() != m
                 || s.tailwater_points.len() != n
+                || s.breach.is_some() != g.breach_station.is_some()
         })
     {
         return Err("inconsistent storage connection result dimensions".into());
     }
-    for (block, stride) in ["Base Output", DSS_HYDROGRAPH, DSS_PROFILE]
-        .into_iter()
-        .zip(strides)
-    {
+    for (index, &block) in blocks.blocks().iter().enumerate() {
         let root = format!("{UNSTEADY}/Output/Output Blocks/{block}/Unsteady Time Series");
         let conn = format!("{root}/SA 2D Area Conn/{}", g.connection_name);
         let pool = format!("{root}/Storage Areas");
         let area = format!("{pool}/{}", g.pool_name);
         let info = format!("{conn}/Geometric Info");
         let segments = format!("{conn}/HW TW Segments");
-        let rows: Vec<_> = result.samples.iter().step_by(stride).collect();
+        let rows = blocks.select(index, &result.samples);
         tree.group(&conn, vec![attr_i32("Node Pointer", g.node_pointer)]);
         tree.group(
             &segments,
@@ -243,6 +245,39 @@ pub fn add_pool_connection(
                 ("Weir Submergence", ""),
             ])],
         );
+        if let Some(station) = g.breach_station {
+            let mut attrs = vec![
+                attr_f32("Centerline Breach", station),
+                variable_unit(&[
+                    ("Stage HW", "ft"),
+                    ("Stage TW", "ft"),
+                    ("Bottom-Width", "ft"),
+                    ("Bottom-Elevation", "ft"),
+                    ("Left Side Slope", "feet/feet"),
+                    ("Right Side Slope", "feet/feet"),
+                    ("Breach Flow", "cfs"),
+                    ("Breach Velocity", "ft/s"),
+                    ("Breach Flow Area", "ft^2"),
+                    ("Top-Elevation", "ft"),
+                ]),
+            ];
+            if let Some(seconds) = result.samples.last().and_then(|s| s.breach_started_at) {
+                attrs.push(attr_f32(
+                    "Breach at Time (Days)",
+                    (seconds / 86_400.0) as f32,
+                ));
+                attrs.push(attr_str(
+                    "Breach at",
+                    &crate::time::stamp(start + seconds as i64),
+                ));
+            }
+            add(
+                format!("{conn}/Breaching Variables"),
+                10,
+                rows.iter().flat_map(|s| s.breach.unwrap()).collect(),
+                attrs,
+            );
+        }
         add(
             format!("{conn}/HW TW Cells/Water Surface TW Cells"),
             m,

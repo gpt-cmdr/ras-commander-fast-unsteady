@@ -2,11 +2,11 @@
 //!
 //! | Option | Default | Effect |
 //! |---|---|---|
-//! | pattern cache | **on** (`FAST_UNSTEADY_SPD_PATTERN_CACHE=0` turns it off) | Keep the analysed handle (MKL `pt`, or faer's symbolic and numeric state) of each CSR pattern when the solver moves to another pattern or is dropped. A later analysis of the same pattern reuses it: MKL continues with phase 23 instead of release and 13; faer skips `factorize_symbolic_cholesky`. Bounded per thread by bytes (`FAST_UNSTEADY_SPD_CACHE_MB`, default 1024 MiB) and by entries (`FAST_UNSTEADY_SPD_CACHE_CAPACITY`, default 256), least recently used first. |
+//! | pattern cache | **on** (`FAST_UNSTEADY_SPD_PATTERN_CACHE=0` turns it off) | Keep the analysed handle (MKL `pt`, or faer's symbolic and numeric state) of each CSR pattern when the solver moves to another pattern or is dropped. A later analysis of the same pattern reuses it: MKL continues with phase 23 instead of release and 13; faer skips `factorize_symbolic_cholesky`. Bounded per thread by bytes (`FAST_UNSTEADY_SPD_CACHE_MB`, default 256 MiB) and by entries (`FAST_UNSTEADY_SPD_CACHE_CAPACITY`, default 4096), least recently used first. |
 //! | factor skip | **on** (`FAST_UNSTEADY_SPD_SKIP_EQUAL=0` turns it off) | When a factor call's values are bitwise equal to the values last factored on the same handle, skip the numeric factorization (MKL phase 33 instead of 23; faer solve only). |
 //! | split phases | off (`FAST_UNSTEADY_PARDISO_SPLIT=1`) | Diagnostic: issue MKL phases 11, 22 and 33 separately instead of 13 and 23. |
 //!
-//! The parity matrix confirmed both defaults whole-file bitwise against
+//! perf-3 (`perf/2d-analysis@75d4eab`) and perf-4 proved both defaults whole-file bitwise against
 //! the build without them on every qualified 2D case, with MKL and with faer: reusing a handle
 //! analysed at a pattern's first occurrence gives the same bits as native's fresh phase 13.
 //!
@@ -31,8 +31,8 @@ pub struct Options {
     pub budget_bytes: usize,
 }
 
-/// Per-thread default byte budget of the pattern cache (1 GiB).
-pub const DEFAULT_BUDGET_BYTES: usize = 1024 << 20;
+/// Per-thread default byte budget of the pattern cache.
+pub const DEFAULT_BUDGET_BYTES: usize = 256 << 20;
 
 impl Default for Options {
     fn default() -> Self {
@@ -40,14 +40,14 @@ impl Default for Options {
             pattern_cache: true,
             skip_equal: true,
             split_phases: false,
-            capacity: 256,
+            capacity: 4096,
             budget_bytes: DEFAULT_BUDGET_BYTES,
         }
     }
 }
 
 impl Options {
-    /// Everything off: the solver call sequence without reuse.
+    /// Everything off: the solver call sequence of the build before perf-3.
     pub fn off() -> Self {
         Self {
             pattern_cache: false,

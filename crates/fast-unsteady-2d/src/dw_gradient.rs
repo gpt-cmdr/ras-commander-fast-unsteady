@@ -1,24 +1,6 @@
 //! Normal and tangential water-surface gradients for diffusion-wave conductance.
 
-use crate::mesh::Mesh;
-use crate::tuning::{FloatingPointMode, two_prod_no_fma};
-
-/// 2x2 symmetric normal-equation determinant `xx * yy - xy * xy`.
-///
-/// In [`FloatingPointMode::WellBalanced`], uses Dekker/Veltkamp error-free
-/// splitting (`two_prod_no_fma`) so nearly collinear face normals do not suffer
-/// catastrophic cancellation and no hardware FMA instructions are emitted.
-#[inline]
-pub(crate) fn determinant_2x2(xx: f64, xy: f64, yy: f64, mode: FloatingPointMode) -> f64 {
-    match mode {
-        FloatingPointMode::LegacyParity => xx * yy - xy * xy,
-        FloatingPointMode::WellBalanced => {
-            let (ab_hi, ab_lo) = two_prod_no_fma(xx, yy);
-            let (cd_hi, cd_lo) = two_prod_no_fma(xy, xy);
-            (ab_hi - cd_hi) + (ab_lo - cd_lo)
-        }
-    }
-}
+use crate::mesh::{Face, Mesh};
 
 pub(crate) struct FaceGradient {
     pub(crate) inverse_distance: f64,
@@ -27,16 +9,8 @@ pub(crate) struct FaceGradient {
 }
 
 impl FaceGradient {
-    #[allow(dead_code)]
     pub(crate) fn build(mesh: &Mesh) -> Result<Vec<Self>, String> {
-        Self::build_with_mode(mesh, FloatingPointMode::LegacyParity)
-    }
-
-    pub(crate) fn build_with_mode(
-        mesh: &Mesh,
-        mode: FloatingPointMode,
-    ) -> Result<Vec<Self>, String> {
-        let normals = &mesh.face_solver_normals;
+        let normals: Vec<_> = mesh.faces.iter().map(Face::solver_normal).collect();
         let centers = mesh.hydraulic_cell_centers()?;
 
         let mut gradients = Vec::with_capacity(mesh.faces.len());
@@ -66,7 +40,7 @@ impl FaceGradient {
                 let xx = (n[0][0] * n[0][0] + n[1][0] * n[1][0]) + n[2][0] * n[2][0];
                 let xy = (n[0][0] * n[0][1] + n[1][0] * n[1][1]) + n[2][0] * n[2][1];
                 let yy = (n[0][1] * n[0][1] + n[1][1] * n[1][1]) + n[2][1] * n[2][1];
-                let determinant = determinant_2x2(xx, xy, yy, mode);
+                let determinant = xx * yy - xy * xy;
                 if determinant.abs() < 1e-10 {
                     continue;
                 }

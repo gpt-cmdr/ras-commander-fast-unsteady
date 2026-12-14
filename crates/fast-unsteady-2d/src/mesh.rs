@@ -8,12 +8,13 @@ pub struct Mesh {
     pub faces: Vec<Face>,
     pub face_points: Vec<[f64; 2]>,
     pub physical_cell_count: usize,
+    /// HEC-RAS 6.6 rules: set for a 6.6 geometry (see `docs/rulesets.md`). Covers the
+    /// SWE-ELM rules and the 6.6 volume report.
+    pub(crate) legacy_swe: bool,
     pub(crate) cell_faces: Vec<OrientedFace>,
     /// Oriented edge vector of each `cell_faces` entry: end minus start point of the face,
     /// negated when the orientation is negative (the SWE characteristic trace's subtraction).
     pub(crate) cell_edge_vectors: Vec<[f64; 2]>,
-    /// Precomputed [`Face::solver_normal`] for each face (eliminates `sqrt` + 2 divs per hop).
-    pub(crate) face_solver_normals: Vec<[f64; 2]>,
 }
 
 #[derive(Debug)]
@@ -58,7 +59,7 @@ pub struct OrientedFace {
 }
 
 impl Mesh {
-    /// Build a mesh and its precomputed oriented edge vectors and solver normals.
+    /// Build a mesh and its precomputed oriented edge vectors.
     pub(crate) fn with_edge_vectors(
         cells: Vec<Cell>,
         faces: Vec<Face>,
@@ -66,15 +67,14 @@ impl Mesh {
         physical_cell_count: usize,
         cell_faces: Vec<OrientedFace>,
     ) -> Self {
-        let face_solver_normals: Vec<[f64; 2]> = faces.iter().map(Face::solver_normal).collect();
         let mut mesh = Self {
             cells,
             faces,
             face_points,
             physical_cell_count,
+            legacy_swe: false,
             cell_faces,
             cell_edge_vectors: Vec::new(),
-            face_solver_normals,
         };
         mesh.cell_edge_vectors = mesh
             .cell_faces
@@ -84,9 +84,22 @@ impl Mesh {
         mesh
     }
 
-    #[inline]
-    pub(crate) fn face_solver_normal(&self, face: usize) -> [f64; 2] {
-        self.face_solver_normals[face]
+    /// The face normal the SWE-ELM solver uses. HEC-RAS 6.6 widens the stored float32 normal
+    /// as supplied; 6.7 and later snap near-axis components and renormalize in double
+    /// ([`Face::solver_normal`]).
+    pub(crate) fn swe_normal(&self, face: &Face) -> [f64; 2] {
+        if self.legacy_swe {
+            face.unit_normal.map(f64::from)
+        } else {
+            face.solver_normal()
+        }
+    }
+
+    /// The area volume reported in `Computations/Volume`, acre-feet, from the cubic-foot
+    /// total. Both releases round the total to float32 first. HEC-RAS 6.6 then multiplies by
+    /// the rounded factor 2.2957e-5 in double; 6.7 and later divide by 43,560 in float32.
+    pub(crate) fn reported_acre_feet(&self, volume_ft3: f64) -> f32 {
+        reported_acre_feet(volume_ft3, self.legacy_swe)
     }
 
     pub fn is_physical_cell(&self, cell: usize) -> bool {
@@ -193,4 +206,24 @@ fn cell_centroid(mesh: &Mesh, cell: usize) -> Option<[f64; 2]> {
     }
     let area_factor = 3.0 * double_area;
     Some([x + center[0] / area_factor, y + center[1] / area_factor])
+}
+
+/// See [`Mesh::reported_acre_feet`].
+fn reported_acre_feet(volume_ft3: f64, hecras66: bool) -> f32 {
+    if hecras66 {
+        (f64::from(volume_ft3 as f32) * 2.2957e-5) as f32
+    } else {
+        volume_ft3 as f32 / 43_560.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reported_acre_feet;
+
+    #[test]
+    fn volume_report_follows_the_release() {
+        assert_eq!(reported_acre_feet(43_560_000.0, false), 1_000.0);
+        assert_eq!(reported_acre_feet(43_560_000.0, true), 1_000.006_9);
+    }
 }

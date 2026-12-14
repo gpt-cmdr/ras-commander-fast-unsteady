@@ -3,7 +3,9 @@
 use crate::Refusal;
 use crate::assemble::Iterate;
 use crate::htab::XsProps;
+use crate::lateral_culvert::{InlineCulvert, InlineStages};
 use crate::libm::powf;
+use crate::model::InlineOptIns;
 use crate::model::Model;
 use crate::network::Network;
 use crate::structure_gate::{
@@ -15,11 +17,14 @@ use crate::structure_inline::{
 use crate::structure_input::SectionIndex;
 use crate::structure_navigation::{Navigation, NavigationStep};
 use crate::structure_observed::{ObservedInline, allocate_gate_flow};
-use crate::structure_radial::{Ogee, RadialExponents, RadialGate};
+use crate::structure_radial::{
+    CenterlineSluice, Ogee, RadialExponents, RadialGate, SluiceBroad, standard_gravity_root,
+};
 use crate::structure_rules::InlineRules;
 use crate::structure_user_gate::UserGateCurve;
-use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::{Bundle, capability::Forms};
 use fast_unsteady_linalg::hec_skyline::SkylineSystem;
+use std::cell::Cell;
 
 const IBC: &str = "Geometry/GeomPreprocess/IBC_CON";
 const STRUCTURES: &str = "Geometry/Structures/Attributes";
@@ -47,6 +52,11 @@ pub(crate) struct InlineOverflow {
     crest_floor: f32,
     ogee: Option<Ogee>,
     pub(crate) observed: Option<ObservedInline>,
+    /// Opt-in: the critical-stage and gates-only starting trials, with standard gravity in
+    /// the gate law.
+    gate_trials: bool,
+    #[serde(skip)]
+    culverts: Vec<InlineCulvert>,
 }
 
 #[derive(Default)]
@@ -57,6 +67,9 @@ pub(crate) struct InlineState {
     pub(crate) observed_flow: Option<f32>,
     pub(crate) rules: crate::structure_rules::RuleState,
     pub(crate) navigation: crate::structure_navigation::NavigationState,
+    /// Why the last assembly of this structure was refused: the structure, gate, failed
+    /// free-flow test and state of a broad-crested sluice outside its qualified regime.
+    pub(crate) stop: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -65,6 +78,8 @@ enum GateMode {
     OpenAirOgee(Ogee),
     ClosedTop { sluice: f32 },
     SluiceOgee(RadialGate),
+    SluiceBroad(SluiceBroad),
+    CenterlineSluice(CenterlineSluice),
     ClosedSluice,
     Radial(RadialGate),
     UserCurve(usize),
@@ -75,10 +90,16 @@ pub(crate) fn unsupported(detail: &str) -> Refusal {
 }
 
 impl InlineOverflow {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read(
         bundle: &Bundle,
         net: &Network,
         sections: &SectionIndex,
+        allow_centerline_sluice: bool,
+        forms: Forms,
+        pump_station: Option<&str>,
+        opt_ins: InlineOptIns,
+        gravity: f32,
     ) -> Result<Vec<Self>, Refusal> {
         let h = &bundle.h5;
         if !h.exists(&format!("{IBC}/IBCTYP"))? {
@@ -87,9 +108,12 @@ impl InlineOverflow {
         let types = h.i32_array(&format!("{IBC}/IBCTYP"))?.1;
         let with_lateral = types == [3, 2] && fast_unsteady_bundle::lateral_weir::supported(h)?;
         let compound = types.contains(&5) && types.iter().all(|&kind| matches!(kind, 2 | 5));
+        // A pump between cross sections beside one inline structure, when the caller opted in.
+        let with_pump = forms.reach_pump && types == [7, 2];
         if types.contains(&2)
             && types != [2]
             && !with_lateral
+            && !with_pump
             && !compound
             && !fast_unsteady_bundle::storage_connection::inline_with_gated_pair(h)?
         {
@@ -101,10 +125,25 @@ impl InlineOverflow {
             .iter()
             .enumerate()
             .filter(|(_, kind)| **kind == 2)
-            .map(|(ibc, _)| Self::read_at(bundle, net, sections, &types, ibc, with_lateral))
+            .map(|(ibc, _)| {
+                Self::read_at(
+                    bundle,
+                    net,
+                    sections,
+                    &types,
+                    ibc,
+                    with_lateral,
+                    with_pump,
+                    allow_centerline_sluice,
+                    pump_station,
+                    opt_ins,
+                    gravity,
+                )
+            })
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_at(
         bundle: &Bundle,
         net: &Network,
@@ -112,6 +151,11 @@ impl InlineOverflow {
         types: &[i32],
         ibc: usize,
         with_lateral: bool,
+        with_pump: bool,
+        allow_centerline_sluice: bool,
+        pump_station: Option<&str>,
+        opt_ins: InlineOptIns,
+        gravity: f32,
     ) -> Result<Self, Refusal> {
         let h = &bundle.h5;
         let xs = |field| -> Result<usize, Refusal> {
@@ -157,7 +201,8 @@ impl InlineOverflow {
             .iter()
             .enumerate()
             .find(|(id, row)| row[0] == "Inline" && schematic[*id] == node as f64)
-            .filter(|_| keys.len() == types.len())
+            // A pump station has a connection row but no structure row.
+            .filter(|_| keys.len() + usize::from(with_pump) == types.len())
         else {
             return Err(unsupported("missing inline spillway at the schematic node"));
         };
@@ -174,13 +219,19 @@ impl InlineOverflow {
             }
             _ => return Err(unsupported("unqualified inline spillway crest")),
         };
-        if h.compound_number(STRUCTURES, "Culvert Groups")?[structure_id] != 0.0
+        let culvert_groups = h.compound_number(STRUCTURES, "Culvert Groups")?[structure_id];
+        if (culvert_groups != 0.0 && !opt_ins.culverts)
             || h.compound_number(STRUCTURES, "Pilot Flow")?[structure_id] != 0.0
         {
             return Err(unsupported(
                 "spillway contains culvert groups or pilot flow",
             ));
         }
+        let culverts = if culvert_groups != 0.0 {
+            crate::lateral_culvert::read_inline(h, structure_id, gravity)?
+        } else {
+            Vec::new()
+        };
         let weir_coefficient = h.compound_f32(STRUCTURES, "Weir Coef")?[structure_id];
         if !weir_coefficient.is_finite() || weir_coefficient <= 0.0 {
             return Err(Refusal::invalid("invalid embankment weir coefficient"));
@@ -193,10 +244,35 @@ impl InlineOverflow {
         let mut rules = if navigation.is_some() {
             None
         } else {
-            InlineRules::read(&t, node, sections)?
+            InlineRules::read(&t, node, sections, pump_station)?
         };
-        let all_names = h.compound_strings(GATES, &["Name", "Spillway Shape"])?;
-        let owners = h.compound_number(GATES, "Structure ID")?;
+        let plain = types == [2]
+            && observed.is_none()
+            && navigation.is_none()
+            && controls.is_none()
+            && rules.is_none();
+        if !culverts.is_empty() && !plain {
+            return Err(unsupported(
+                "inline culverts are implemented for one inline structure without rules, \
+                 elevation controls, navigation or observed operation",
+            ));
+        }
+        // No gate groups: a plain weir, with or without culverts.
+        let bare = plain
+            && (opt_ins.weir_only || !culverts.is_empty())
+            && h.compound_number(STRUCTURES, "Gate Groups")?
+                .get(structure_id)
+                == Some(&0.0);
+        let all_names = if bare {
+            Vec::new()
+        } else {
+            h.compound_strings(GATES, &["Name", "Spillway Shape"])?
+        };
+        let owners = if bare {
+            Vec::new()
+        } else {
+            h.compound_number(GATES, "Structure ID")?
+        };
         let group_ids: Vec<_> = owners
             .iter()
             .enumerate()
@@ -204,10 +280,16 @@ impl InlineOverflow {
             .collect();
         let names: Vec<_> = group_ids.iter().map(|&i| &all_names[i]).collect();
         let numbers = |field: &str| -> Result<Vec<f64>, Refusal> {
+            if group_ids.is_empty() {
+                return Ok(Vec::new());
+            }
             let values = h.compound_number(GATES, field)?;
             Ok(group_ids.iter().map(|&i| values[i]).collect())
         };
         let floats = |field: &str| -> Result<Vec<f32>, Refusal> {
+            if group_ids.is_empty() {
+                return Ok(Vec::new());
+            }
             let values = h.compound_f32(GATES, field)?;
             Ok(group_ids.iter().map(|&i| values[i]).collect())
         };
@@ -249,9 +331,11 @@ impl InlineOverflow {
                 .collect()
         } else {
             let mut schedules = read_gate_schedules(&t)?;
-            let at_node = schedules
-                .remove(&node)
-                .ok_or_else(|| unsupported("inline structure has no gate opening schedule"))?;
+            let at_node = match schedules.remove(&node) {
+                Some(at_node) => at_node,
+                None if bare => Default::default(),
+                None => return Err(unsupported("inline structure has no gate opening schedule")),
+            };
             if !schedules.is_empty() {
                 return Err(unsupported("additional gate opening locations"));
             }
@@ -260,17 +344,21 @@ impl InlineOverflow {
 
         let gate_count = names.len();
         let count = h.compound_number(STRUCTURES, "Gate Groups")?;
-        if gate_count == 0 || count.get(structure_id) != Some(&(gate_count as f64)) {
+        if (gate_count == 0 && !bare) || count.get(structure_id) != Some(&(gate_count as f64)) {
             return Err(Refusal::invalid(
                 "wrong gate group count for inline structure",
             ));
         }
-        for (field, value) in [("Use Momentum", 0.0), ("Head Reference", 0.0)] {
-            if numbers(field)?.iter().any(|&v| v != value) {
-                return Err(unsupported(
-                    "gate method requires a different flow equation",
-                ));
-            }
+        let momentum = numbers("Use Momentum")?;
+        let head_references = numbers("Head Reference")?;
+        if momentum.iter().any(|&value| value != 0.0)
+            || head_references.iter().any(|&reference| {
+                reference != 0.0 && !(allow_centerline_sluice && reference == 1.0)
+            })
+        {
+            return Err(unsupported(
+                "gate method requires a different flow equation",
+            ));
         }
         let gate_methods = numbers("Method")?;
         let user_sets = if gate_methods.contains(&4.0) {
@@ -307,8 +395,16 @@ impl InlineOverflow {
         let inverts = floats("Invert")?;
         let coefficients = floats("Weir Coef")?;
         let counts = numbers("Openings")?;
-        let stations = h.compound_f32(OPENINGS, "Station")?;
-        let opening_groups = h.compound_number(OPENINGS, "Gate Group ID")?;
+        let stations = if bare {
+            Vec::new()
+        } else {
+            h.compound_f32(OPENINGS, "Station")?
+        };
+        let opening_groups = if bare {
+            Vec::new()
+        } else {
+            h.compound_number(OPENINGS, "Gate Group ID")?
+        };
         let mut gates = Vec::with_capacity(gate_count);
         let mut blocked = Vec::new();
         for (i, name) in names.iter().enumerate() {
@@ -360,6 +456,46 @@ impl InlineOverflow {
                 _ => return Err(unsupported("non-qualified sharp-crested gate coefficient")),
             };
             let mode = match gate_methods[i] {
+                0.0 if head_references[i] == 1.0
+                    && name[1] == "Broad Crested"
+                    && method == SharpCrestCoefficient::Specified
+                    && rules.is_none()
+                    && controls.is_none()
+                    && navigation.is_none()
+                    && observed.is_none() =>
+                {
+                    let orifice = floats("Orifice Coef")?[i];
+                    if [sluice[i], orifice]
+                        .iter()
+                        .any(|&value| !value.is_finite() || value <= 0.0)
+                    {
+                        return Err(Refusal::invalid("invalid centerline sluice coefficient"));
+                    }
+                    GateMode::CenterlineSluice(CenterlineSluice {
+                        free_coefficient: sluice[i],
+                        submerged_coefficient: orifice,
+                    })
+                }
+                _ if head_references[i] != 0.0 => {
+                    return Err(unsupported(
+                        "centerline head requires a prescribed broad-crested sluice",
+                    ));
+                }
+                0.0 if name[1] == "Broad Crested"
+                    && method == SharpCrestCoefficient::Specified
+                    && rules.is_none()
+                    && controls.is_none()
+                    && navigation.is_none()
+                    && observed.is_none() =>
+                {
+                    if !sluice[i].is_finite() || sluice[i] <= 0.0 {
+                        return Err(Refusal::invalid("invalid broad sluice coefficient"));
+                    }
+                    GateMode::SluiceBroad(SluiceBroad {
+                        free_coefficient: sluice[i],
+                        standard_gravity: false,
+                    })
+                }
                 0.0 if name[1] == "Ogee"
                     && rules
                         .as_ref()
@@ -553,7 +689,85 @@ impl InlineOverflow {
             crest_floor,
             ogee,
             observed,
+            gate_trials: false,
+            culverts,
         })
+    }
+
+    /// Use the gate starting trials and standard gravity for this structure.
+    pub(crate) fn use_gate_trials(&mut self) {
+        self.gate_trials = true;
+        for (_, _, mode) in &mut self.gates {
+            if let GateMode::SluiceBroad(sluice) = mode {
+                sluice.standard_gravity = true;
+            }
+        }
+    }
+
+    /// The stage at which the free gates alone pass `flow`, when every gate group is an
+    /// open broad-crested sluice on one invert.
+    fn direct_gate_stage(&self, flow: f32) -> Option<f32> {
+        let root = standard_gravity_root();
+        let mut invert = None;
+        let mut scale = 0.0_f32;
+        for (gate, schedule, mode) in &self.gates {
+            let GateMode::SluiceBroad(sluice) = mode else {
+                return None;
+            };
+            let opening = schedule.opening_at(0.0);
+            if opening.is_nan() || opening <= 0.0 || invert.is_some_and(|z| z != gate.invert) {
+                return None;
+            }
+            invert = Some(gate.invert);
+            scale += gate.count as f32 * (sluice.free_coefficient * gate.width * opening * root);
+        }
+        let root_head = flow / scale;
+        invert.map(|z| z + root_head * root_head)
+    }
+
+    pub(crate) fn has_culverts(&self) -> bool {
+        !self.culverts.is_empty()
+    }
+
+    /// An inline weir with neither gates nor culverts.
+    pub(crate) fn is_bare_weir(&self) -> bool {
+        self.gates.is_empty() && self.culverts.is_empty()
+    }
+
+    /// Adds the culvert groups to a weir and gate evaluation made with the same energies.
+    pub(crate) fn with_culverts(
+        &self,
+        mut flow: InlineFlow,
+        stages: InlineStages,
+        stop: &Cell<Option<String>>,
+    ) -> Option<InlineFlow> {
+        if self.culverts.is_empty() {
+            return Some(flow);
+        }
+        let mut total = [0.0_f32; 3];
+        for culvert in &self.culverts {
+            match culvert.evaluate(stages) {
+                Ok(group) => {
+                    for (sum, value) in total.iter_mut().zip(group) {
+                        *sum += value;
+                    }
+                }
+                Err(reason) => {
+                    stop.set(Some(format!(
+                        "inline structure {}: {reason} (upstream energy {} ft, downstream stage \
+                         {} ft); result not produced",
+                        self.label, stages.up_energy, stages.down_stage
+                    )));
+                    return None;
+                }
+            }
+        }
+        // The culvert groups are summed first and then added to the weir and gate total.
+        let [discharge, upstream_slope, downstream_slope] = total;
+        flow.total.discharge += discharge;
+        flow.total.upstream_slope += upstream_slope;
+        flow.downstream_slope += downstream_slope;
+        Some(flow)
     }
 
     pub(crate) fn writes_total_gate(&self) -> bool {
@@ -629,6 +843,8 @@ impl InlineOverflow {
         slots: [u32; 8],
         sys: &mut SkylineSystem,
     ) -> bool {
+        state.stop = None;
+        let stop = Cell::new(None::<String>);
         let i = self.upstream;
         let j = self.downstream;
         let theta = it.theta;
@@ -732,18 +948,31 @@ impl InlineOverflow {
             );
         }
         state.gates.clear();
-        let Some(mut result) = self.evaluate_openings(
-            state.openings.iter().copied(),
-            energy,
-            z[j],
-            tail_energy,
-            g,
-            |q, opening| state.gates.push([q, opening]),
-        ) else {
+        let stages = InlineStages {
+            up_energy: energy,
+            up_stage: z[i],
+            down_energy: tail_energy,
+            down_stage: z[j],
+        };
+        let Some(mut result) = self
+            .evaluate_openings_noting(
+                state.openings.iter().copied(),
+                energy,
+                z[j],
+                tail_energy,
+                g,
+                |q, opening| state.gates.push([q, opening]),
+                &stop,
+            )
+            .and_then(|flow| self.with_culverts(flow, stages, &stop))
+        else {
+            state.stop = stop.take();
             return false;
         };
-        // Native takes central differences for a rule-operated structure on every
-        // evaluation, even with every gate closed (Canal p01 Diversion Canal). Prescribed openings keep their analytic slopes (Overflow
+        // Native WI_UN_GET_Q sends a rule-operated structure through WI_UN_GET_Q_DESIRED on
+        // every evaluation, which clears IS_D_QZ_DS_VALID; WI_UN then takes central
+        // differences even with every gate closed (Canal p01 Diversion Canal, every solve of
+        // the native 7.0.2 trace). Prescribed openings keep their analytic slopes (Overflow
         // p02 through the weir and transition regimes).
         if result.needs_difference || self.rules.is_some() {
             let head_step = (result.gradient_head / 10.0).clamp(0.01, 0.25);
@@ -760,18 +989,22 @@ impl InlineOverflow {
                 } else {
                     tail_energy
                 };
-                Some(
-                    self.evaluate_openings(
-                        state.openings.iter().copied(),
-                        up_energy,
-                        down,
-                        down_energy,
-                        g,
-                        |_, _| {},
-                    )?
-                    .total
-                    .discharge,
-                )
+                let flow = self.evaluate_openings_noting(
+                    state.openings.iter().copied(),
+                    up_energy,
+                    down,
+                    down_energy,
+                    g,
+                    |_, _| {},
+                    &stop,
+                )?;
+                let stages = InlineStages {
+                    up_energy,
+                    up_stage: up,
+                    down_energy,
+                    down_stage: down,
+                };
+                Some(self.with_culverts(flow, stages, &stop)?.total.discharge)
             };
             let (Some(up_hi), Some(up_lo), Some(down_hi), Some(down_lo)) = (
                 sample(head_step, 0.0),
@@ -779,14 +1012,15 @@ impl InlineOverflow {
                 sample(0.0, head_step),
                 sample(0.0, -head_step),
             ) else {
+                state.stop = stop.take();
                 return false;
             };
             result.total.upstream_slope = (up_hi - up_lo) / (head_step + head_step);
             result.downstream_slope = (down_hi - down_lo) / (head_step + head_step);
         }
         if let Some(flow) = state.rules.fixed_structure_flow() {
-            // The fixed-flow action replaces the direct discharge. The derivative and subtotals
-            // from the gate and weir hydraulics are retained.
+            // The fixed-flow action replaces the direct discharge. WI_UN retains
+            // the derivative and subtotals from the gate and weir hydraulics.
             result.total.discharge = flow;
         }
         state.flow = Some(result);
@@ -803,14 +1037,14 @@ impl InlineOverflow {
         !self.user_curves.is_empty() && self.user_curves.len() == self.gates.len()
     }
 
-    /// When every gate group is a user curve and the downstream stage is at or above the
-    /// upstream stage, the two sides are swapped before evaluation: the structure is
-    /// evaluated from downstream, the discharge is
+    /// Native WI_UN with the downstream energy at or above the upstream energy swaps the two
+    /// sides before WI_UN_GET_Q: the structure is evaluated from downstream, the discharge is
     /// negated and the unit coefficient moves to the downstream flow (Rio Toro Negro Upper
     /// p05, native 7.0.2 solves 0 and 2). The swapped headwater is the downstream energy, the
     /// tailwater is the upstream stage with the upstream energy. Central differences shift
     /// each side's stage and recompute its energy there with that side's own flow, as on
-    /// the forward row.
+    /// the forward row (Windows WI_UN_GET_Q arguments 8-11 at TU05 solves 2, 6, 28, 86 and
+    /// 128).
     #[allow(clippy::too_many_arguments)]
     fn assemble_reversed(
         &self,
@@ -1034,11 +1268,20 @@ impl InlineOverflow {
                 let opening = schedule.opening_at(0.0);
                 (opening > 0.0 || matches!(mode, GateMode::OpenAir(_) | GateMode::OpenAirOgee(_)))
                     .then_some(match mode {
-                        GateMode::Radial(_) => gate.invert,
+                        GateMode::Radial(_)
+                        | GateMode::CenterlineSluice(_)
+                        | GateMode::SluiceBroad(_) => gate.invert,
                         _ => (gate.invert + gate.height) - opening,
                     })
             })
             .fold(f32::INFINITY, f32::min);
+        // The search starts no higher than the lowest culvert invert, and not below the
+        // downstream water surface.
+        let gate_sill = self
+            .culverts
+            .iter()
+            .map(|culvert| culvert.lowest_invert().max(down.ws))
+            .fold(gate_sill, f32::min);
         let highest_crest = self
             .embankment
             .iter()
@@ -1047,6 +1290,8 @@ impl InlineOverflow {
             .fold(f32::NEG_INFINITY, f32::max);
         use crate::structure_initial::InitialBracket;
         let radial = self.ogee.is_some()
+            && !self.gates.is_empty()
+            && self.culverts.is_empty()
             && self
                 .gates
                 .iter()
@@ -1055,8 +1300,8 @@ impl InlineOverflow {
             if flow <= 0.0 || down.eg >= gate_sill {
                 return None;
             }
-            // The requested flow is divided equally among the groups, and the highest initial
-            // free gate head is taken as the floor.
+            // WI_BEG divides the requested flow equally among the groups
+            // and takes the highest initial free gate head as its floor.
             let flow_per_group = flow / self.gates.len() as f32;
             let root_gravity = powf(context.g + context.g, 0.5);
             let mut lower = f32::NEG_INFINITY;
@@ -1076,10 +1321,20 @@ impl InlineOverflow {
             // The upper limit is below overtopping at the critical velocity head.
             let upper = (self.crest_floor + 0.01) - (critical.eg - critical.ws);
             Some(InitialBracket::Radial([lower, upper]))
+        } else if self.gate_trials
+            && let Some(direct) = self.direct_gate_stage(flow)
+            && direct < self.crest_floor
+        {
+            // The critical stage and the gates-only stage are tried first.
+            let (_, critical, _) = context.critical(state, xs, flow).ok()?;
+            Some(InitialBracket::GateTrials {
+                critical: critical.ws,
+                direct,
+                threshold: (self.crest_floor + 0.01) - (critical.eg - critical.ws),
+            })
         } else if crest_trial && gate_sill < self.crest_floor {
-            // The crest trial is the embankment energy threshold, from the upstream
-            // critical-section velocity head. The search evaluates it only when it lies strictly
-            // inside the bracket, and it narrows the bracket before the combined flow is bisected.
+            // WI_ITR1 tries the embankment energy threshold using the upstream
+            // critical-section velocity head before bracketing the combined flow.
             let (_, critical, _) = context.critical(state, xs, flow).ok()?;
             Some(InitialBracket::CrestTrial(
                 (self.crest_floor + 0.01) - (critical.eg - critical.ws),
@@ -1097,8 +1352,15 @@ impl InlineOverflow {
             bracket,
             |stage| {
                 let h = context.hyd(xs, stage, flow);
-                self.evaluate(0.0, h.eg, down.ws, down.eg, context.g, |_, _| {})
-                    .map(|response| (h, response))
+                let response = self.evaluate(0.0, h.eg, down.ws, down.eg, context.g, |_, _| {})?;
+                let stages = InlineStages {
+                    up_energy: h.eg,
+                    up_stage: h.ws,
+                    down_energy: down.eg,
+                    down_stage: down.ws,
+                };
+                let response = self.with_culverts(response, stages, &Cell::new(None))?;
+                Some((h, response))
             },
         )
     }
@@ -1211,6 +1473,28 @@ impl InlineOverflow {
         Some(flow)
     }
 
+    /// Whether any gate of the structure uses the free-flow broad-crested sluice equation.
+    pub(crate) fn has_broad_sluice(&self) -> bool {
+        self.gates
+            .iter()
+            .any(|(_, _, mode)| matches!(mode, GateMode::SluiceBroad(_)))
+    }
+
+    /// The `structure.gate_regime_unqualified` detail for a broad-crested sluice group whose
+    /// state (opening, headwater, tailwater) failed a free-flow test. The engine adds the step.
+    fn unqualified_detail(&self, group: usize, state: [f32; 3], reason: &str) -> String {
+        let [opening, headwater, tailwater] = state;
+        let gate = match self.gate_names.get(group) {
+            Some(name) => name.as_str(),
+            None => "(unnamed)",
+        };
+        format!(
+            "inline structure {}, gate {}: {} (opening {} ft, headwater {} ft, tailwater {} ft); \
+             the broad-crested sluice is qualified for free flow only; result not produced",
+            self.label, gate, reason, opening, headwater, tailwater
+        )
+    }
+
     fn evaluate_openings(
         &self,
         openings: impl Iterator<Item = f32>,
@@ -1218,7 +1502,31 @@ impl InlineOverflow {
         tailwater: f32,
         tail_energy: f32,
         gravity: f32,
+        gate_output: impl FnMut(f32, f32),
+    ) -> Option<InlineFlow> {
+        self.evaluate_openings_noting(
+            openings,
+            headwater,
+            tailwater,
+            tail_energy,
+            gravity,
+            gate_output,
+            &Cell::new(None),
+        )
+    }
+
+    /// [`Self::evaluate_openings`] that also leaves in `stop` the reason a broad-crested sluice
+    /// state fell outside the free-flow regime: the structure, gate, failed test and state.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_openings_noting(
+        &self,
+        openings: impl Iterator<Item = f32>,
+        headwater: f32,
+        tailwater: f32,
+        tail_energy: f32,
+        gravity: f32,
         mut gate_output: impl FnMut(f32, f32),
+        stop: &Cell<Option<String>>,
     ) -> Option<InlineFlow> {
         let user_curves = self.user_curve_only();
         if !user_curves
@@ -1245,10 +1553,10 @@ impl InlineOverflow {
                 if z <= headwater {
                     x
                 } else if self.ogee.is_some() || (self.user_curve_only() && left_dry) {
-                    // Interpolation anchored at x1. On the all-user-curve form the wet edge is
-                    // anchored at the segment's wet end: x1 for a dry left end, x0 for a
-                    // dry right end (TU05; the other anchor is one ulp off, 18.306221
-                    // against 18.306223).
+                    // INTRPT form, anchored at x1. On the all-user-curve form native anchors
+                    // the wet edge at the segment's wet end: x1 for a dry left end, x0 for a
+                    // dry right end (TU05 native calls 28 and 136; the other anchor is one
+                    // ulp off, 18.306221 against 18.306223 at solve 28).
                     interpolate(z0, z1, headwater, x0, x1)
                 } else {
                     (x1 - x0) * (headwater - z0) / (z1 - z0) + x0
@@ -1282,9 +1590,11 @@ impl InlineOverflow {
                 weighted_head += head.min(headwater - tailwater) * q;
                 q
             } else if user_curves {
-                // Native forms ((factor * C) * 1) * width * head^1.5 for every
+                // Native W_XS_I_Q forms ((factor * C) * 1) * width * head^1.5 for every
                 // broad-crested segment and accumulates the discharge-weighted submergence and
-                // head that the inline-structure solve uses for its differencing test and step.
+                // head that WI_UN uses for its differencing test and step (Linux 7.0.1
+                // w_xs_i_q_ and w_c_sub_; Windows 7.0.2 WI_UN_GET_Q argument 17 at TU05
+                // solve 2).
                 let crest = (zl + zr) * 0.5;
                 let submergence =
                     crate::weir_submergence::blended_ratio(crest, head, tailwater, tail_energy);
@@ -1301,7 +1611,7 @@ impl InlineOverflow {
         }
         let q_weir = (flows[0] + flows[1]) + flows[2];
         if user_curves && q_weir <= 0.001 {
-            // Native forms the weighted values only above 0.001 cfs; below it the
+            // Native W_XS_I_Q forms the weighted values only above 0.001 cfs; below it the
             // submergence is 1 and the head 0, so a trickle is differenced with the minimum
             // step (TU05 native solve 458: 0.00018 cfs, step 0.01).
             weighted_submergence = q_weir;
@@ -1321,7 +1631,7 @@ impl InlineOverflow {
         let mut upstream_slope = weir_slope;
         let mut downstream_slope = 0.0;
         let mut total_gate = 0.0;
-        for (&(gate, _, mode), opening) in self.gates.iter().zip(openings) {
+        for (group, (&(gate, _, mode), opening)) in self.gates.iter().zip(openings).enumerate() {
             if opening > gate.height {
                 return None;
             }
@@ -1345,6 +1655,33 @@ impl InlineOverflow {
                 needs_difference |= flow.needs_difference;
                 if flow.discharge > 0.0 {
                     needs_difference |= matches!(mode, GateMode::SluiceOgee(_));
+                    gradient_head = gradient_head.max(headwater - tailwater.max(gate.invert));
+                }
+                (flow.discharge, flow.upstream_slope)
+            } else if let GateMode::CenterlineSluice(sluice) = mode {
+                let flow =
+                    sluice.evaluate(gate, opening, headwater, tailwater, tail_energy, gravity);
+                downstream_slope += flow.downstream_slope;
+                needs_difference |= flow.needs_difference;
+                if flow.discharge > 0.0 {
+                    gradient_head = gradient_head.max(headwater - tailwater.max(gate.invert));
+                }
+                (flow.discharge, flow.upstream_slope)
+            } else if let GateMode::SluiceBroad(sluice) = mode {
+                // Only the free regime is qualified: a closed gate, a head below 1.25
+                // openings or a tailwater fraction of 0.67 or more fails the solve with the
+                // typed `structure.gate_regime_unqualified` refusal. The detail names the
+                // structure, the gate and the failed test; the engine adds the step.
+                if let Some(test) = sluice.failed_test(gate, opening, headwater, tailwater) {
+                    let state = [opening, headwater, tailwater];
+                    let reason = test.describe();
+                    stop.set(Some(self.unqualified_detail(group, state, reason)));
+                    return None;
+                }
+                let flow = sluice.evaluate(gate, opening, headwater, tailwater, gravity)?;
+                downstream_slope += flow.downstream_slope;
+                needs_difference |= flow.needs_difference;
+                if flow.discharge > 0.0 {
                     gradient_head = gradient_head.max(headwater - tailwater.max(gate.invert));
                 }
                 (flow.discharge, flow.upstream_slope)
@@ -1391,6 +1728,8 @@ impl InlineOverflow {
                     }
                     GateMode::Radial(_)
                     | GateMode::SluiceOgee(_)
+                    | GateMode::SluiceBroad(_)
+                    | GateMode::CenterlineSluice(_)
                     | GateMode::ClosedSluice
                     | GateMode::UserCurve(_) => {
                         unreachable!()
@@ -1582,4 +1921,237 @@ fn remove_gate_widths(
         return Err(unsupported("no exposed weir crest after placing the gates"));
     }
     Ok(sections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One two-bay broad-crested sluice group, invert 590 ft, labelled as the geometry does.
+    fn sluice_structure() -> InlineOverflow {
+        InlineOverflow {
+            upstream: 3,
+            downstream: 4,
+            schematic_node: 7,
+            label: "Bald Eagle Loc Hav 81500".to_owned(),
+            gate_names: vec!["Gate #1".to_owned()],
+            gates: vec![(
+                OpenAirOverflow {
+                    width: 7.0,
+                    height: 15.0,
+                    invert: 590.0,
+                    count: 2,
+                    coefficient: 3.0,
+                },
+                GateSchedule::constant(4.0),
+                GateMode::SluiceBroad(SluiceBroad {
+                    free_coefficient: 0.65,
+                    standard_gravity: false,
+                }),
+            )],
+            user_curves: Vec::new(),
+            elevation_controls: None,
+            rules: None,
+            rule_initial_stage: None,
+            navigation: None,
+            navigation_initial_stage: None,
+            embankment: Vec::new(),
+            banks: [0.0, 0.0],
+            weir_coefficient: 0.0,
+            crest_floor: 640.0,
+            ogee: None,
+            observed: None,
+            gate_trials: false,
+            culverts: Vec::new(),
+        }
+    }
+
+    /// The switch is off on a structure as read, and turning it on marks every sluice group.
+    #[test]
+    fn the_gate_trials_are_off_until_asked() {
+        let standard = |inline: &InlineOverflow| match inline.gates[0].2 {
+            GateMode::SluiceBroad(sluice) => sluice.standard_gravity,
+            _ => unreachable!("the helper builds a broad-crested sluice"),
+        };
+        let mut inline = sluice_structure();
+        assert!(!inline.gate_trials && !standard(&inline));
+        inline.use_gate_trials();
+        assert!(inline.gate_trials && standard(&inline));
+        // A closed gate has no stage at which the gates alone pass the flow.
+        inline.gates[0].1 = GateSchedule::constant(0.0);
+        assert_eq!(inline.direct_gate_stage(2000.0), None);
+    }
+
+    /// The order of the starting stages, on a structure that passes 100 cfs per foot above
+    /// 590 ft, so that 2,000 cfs passes at 610 ft.
+    #[test]
+    fn the_gate_trials_run_first_and_a_bounded_search_skips_the_top() {
+        use crate::steady::Hyd;
+        use crate::structure_initial::{InitialBracket, headwater};
+        use std::cell::RefCell;
+
+        let run = |bracket: Option<InitialBracket>| {
+            let stages = RefCell::new(Vec::new());
+            let found = headwater(2000.0, 640.0, 590.0, 693.0, 0.01, bracket, |stage| {
+                stages.borrow_mut().push(stage);
+                let discharge = (stage - 590.0) * 100.0;
+                let flow = InlineFlow {
+                    total: GateFlow {
+                        discharge,
+                        upstream_slope: 100.0,
+                    },
+                    downstream_slope: 0.0,
+                    needs_difference: false,
+                    gradient_head: 0.0,
+                    weir: 0.0,
+                    gate: discharge,
+                };
+                let hyd = Hyd {
+                    ws: stage,
+                    ..Hyd::default()
+                };
+                Some((hyd, flow))
+            });
+            (found.map(|hyd| hyd.ws), stages.into_inner())
+        };
+        let trials = |critical, direct| {
+            Some(InitialBracket::GateTrials {
+                critical,
+                direct,
+                threshold: 641.0,
+            })
+        };
+
+        // Without the trials the top of the range is evaluated first.
+        let (found, stages) = run(None);
+        assert_eq!(stages[0], 693.0);
+        assert!((found.unwrap() - 610.0).abs() < 0.01);
+
+        // Critical stage, then gates-only stage, then their midpoint. The gates-only stage
+        // passes more than the flow, so neither the top nor the threshold is evaluated.
+        let (found, stages) = run(trials(595.0, 610.5));
+        assert_eq!(&stages[..3], &[595.0, 610.5, 602.75]);
+        assert!(!stages.contains(&693.0) && !stages.contains(&641.0));
+        assert!((found.unwrap() - 610.0).abs() < 0.01);
+
+        // A critical stage that already passes the flow is the headwater.
+        let (found, stages) = run(trials(611.0, 612.0));
+        assert_eq!((found, stages), (Some(611.0), vec![611.0]));
+
+        // A gates-only stage below the flow leaves the top to be tried.
+        let (_, stages) = run(trials(595.0, 600.0));
+        assert_eq!(&stages[..3], &[595.0, 600.0, 693.0]);
+    }
+
+    /// The gates-only starting stage of the retained Bald Eagle inline structure.
+    #[test]
+    fn the_direct_gate_stage_is_where_the_gates_alone_pass_the_flow() {
+        let mut inline = sluice_structure();
+        inline.gates[0].1 = GateSchedule::constant(6.0);
+        inline.use_gate_trials();
+        assert_eq!(inline.direct_gate_stage(2000.0), Some(610.851_56));
+    }
+
+    /// An out-of-domain evaluation records the structure, the gate and the failed test, and
+    /// the engine adds the step: together they are the `structure.gate_regime_unqualified`
+    /// detail.
+    #[test]
+    fn a_sluice_outside_free_flow_names_structure_gate_test_and_step() {
+        let inline = sluice_structure();
+        let stop = Cell::new(None::<String>);
+        // A head of 3 ft over the invert with a 4 ft opening is below 1.25 openings.
+        let flow = inline.evaluate_openings_noting(
+            [4.0].into_iter(),
+            593.0,
+            589.0,
+            589.0,
+            32.174,
+            |_, _| {},
+            &stop,
+        );
+        assert!(flow.is_none());
+        let detail = stop.take().expect("the failed test is recorded");
+        let detail = crate::engine::at_step(&detail, 12, 480, 3.0);
+        for part in [
+            "Bald Eagle Loc Hav 81500",
+            "gate Gate #1",
+            "the head is below 1.25 gate openings",
+            "opening 4 ft",
+            "headwater 593 ft",
+            "tailwater 589 ft",
+            "result not produced",
+            "(step 12 of 480, simulation hour 3.0000)",
+        ] {
+            assert!(detail.contains(part), "{part}: {detail}");
+        }
+    }
+
+    /// The stop ends the solve under `structure.gate_regime_unqualified`; the dated detail is
+    /// exactly the structure, the gate, the failed test, the state and the step.
+    #[test]
+    fn the_unqualified_gate_regime_stop_is_typed_and_its_text_is_pinned() {
+        let inline = sluice_structure();
+        let stop = Cell::new(None::<String>);
+        let flow = inline.evaluate_openings_noting(
+            [4.0].into_iter(),
+            593.0,
+            589.0,
+            589.0,
+            32.174,
+            |_, _| {},
+            &stop,
+        );
+        assert!(flow.is_none());
+        let refusal = crate::engine::structure_flow_refusal(stop.take());
+        let refusal = crate::engine::date_stop(refusal, 12, 480, 3.0);
+        assert_eq!(refusal.feature, "structure.gate_regime_unqualified");
+        assert_eq!(refusal.planned_phase, "P2");
+        assert!(!refusal.invalid);
+        assert_eq!(
+            refusal.detail,
+            "inline structure Bald Eagle Loc Hav 81500, gate Gate #1: the head is below 1.25 \
+             gate openings (broad-crested sill regime) (opening 4 ft, headwater 593 ft, \
+             tailwater 589 ft); the broad-crested sluice is qualified for free flow only; \
+             result not produced (step 12 of 480, simulation hour 3.0000)"
+        );
+    }
+
+    /// A structure that cannot be assembled without a recorded gate stop keeps the generic key.
+    #[test]
+    fn a_structure_stop_without_a_gate_test_keeps_the_generic_key() {
+        let refusal = crate::engine::structure_flow_refusal(None);
+        let refusal = crate::engine::date_stop(refusal, 3, 10, 0.5);
+        assert_eq!(refusal.feature, "engine.structure_flow");
+        assert_eq!(
+            refusal.detail,
+            "structure flow is outside the implemented hydraulic regime \
+             (step 3 of 10, simulation hour 0.5000)"
+        );
+    }
+
+    #[test]
+    fn a_qualified_sluice_state_records_no_stop() {
+        let inline = sluice_structure();
+        let stop = Cell::new(None::<String>);
+        let flow = inline.evaluate_openings_noting(
+            [4.0].into_iter(),
+            610.0,
+            589.0,
+            589.0,
+            32.174,
+            |_, _| {},
+            &stop,
+        );
+        assert!(flow.is_some());
+        assert!(stop.take().is_none());
+    }
+
+    #[test]
+    fn a_structure_with_a_broad_sluice_gate_says_so() {
+        // Q-019: the capability report names the feature, and the CLI caps the tier at L2.
+        assert!(sluice_structure().has_broad_sluice());
+        let mut other = sluice_structure();
+        other.gates[0].2 = GateMode::ClosedSluice;
+        assert!(!other.has_broad_sluice());
+    }
 }

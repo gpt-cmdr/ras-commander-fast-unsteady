@@ -44,6 +44,20 @@ pub fn solve_crossings(
     solve_plan(bundle, solver, true)
 }
 
+/// The encroachment feature in `caps`, as a refusal message, whatever its support class.
+///
+/// `solve_plan` acts on the report's refusals only. The FV solver reads the property tables as
+/// they are and has no encroachment qualification, so it refuses the encroachment keys even if
+/// the bundle report later classifies a form of them as supported for the FD path.
+fn encroachment_refusal(
+    caps: &fast_unsteady_bundle::capability::CapabilityReport,
+) -> Option<String> {
+    caps.features
+        .iter()
+        .find(|f| fast_unsteady_bundle::capability::is_encroachment_key(&f.key))
+        .map(|f| format!("{}: {}", f.key, f.detail))
+}
+
 fn solve_plan(
     bundle: &Bundle,
     solver: &mut dyn LinearSolver,
@@ -55,6 +69,9 @@ fn solve_plan(
         .find(|f| !rated || f.key != "geometry.structures")
     {
         return Err(format!("{}: {}", refused.key, refused.detail));
+    }
+    if let Some(refused) = encroachment_refusal(&caps) {
+        return Err(refused);
     }
     let lateral = caps
         .features
@@ -614,5 +631,51 @@ fn record(
     if step.is_multiple_of(spec.profile_stride) {
         out.profile_wse.extend_from_slice(wse);
         out.profile_flow.extend_from_slice(flow);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encroachment_refusal;
+    use fast_unsteady_bundle::capability::{CapabilityReport, Feature, Support};
+
+    fn report(features: Vec<Feature>) -> CapabilityReport {
+        CapabilityReport {
+            schema: "fast-unsteady-capabilities/v1",
+            verdict: "supported",
+            ruleset: None,
+            unqualified_features_used: Vec::new(),
+            features,
+            omitted_outputs: fast_unsteady_bundle::omitted_outputs::OmittedOutputs::empty(),
+        }
+    }
+
+    fn feature(key: &str, support: Support) -> Feature {
+        Feature {
+            key: key.into(),
+            detail: "detail".into(),
+            support,
+        }
+    }
+
+    #[test]
+    fn fv_refuses_encroachment_even_when_the_report_calls_it_supported() {
+        let caps = report(vec![
+            feature("plan.1d_finite_volume", Support::Supported),
+            feature("plan.encroachments", Support::Supported),
+        ]);
+        let refused = encroachment_refusal(&caps).expect("encroachment must refuse");
+        assert!(refused.starts_with("plan.encroachments: "), "{refused}");
+        let caps = report(vec![feature(
+            "geometry.encroachment_tables",
+            Support::Supported,
+        )]);
+        assert!(encroachment_refusal(&caps).is_some());
+    }
+
+    #[test]
+    fn fv_ignores_reports_without_encroachment() {
+        let caps = report(vec![feature("plan.1d_finite_volume", Support::Supported)]);
+        assert!(encroachment_refusal(&caps).is_none());
     }
 }

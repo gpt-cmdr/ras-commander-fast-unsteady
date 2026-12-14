@@ -32,8 +32,8 @@ pub struct LateralMesh {
     pub tailwater_stations: Vec<f32>,
     pub pieces: Vec<LateralPiece>,
     /// Evaluate each crest piece whole instead of splitting it at its tailwater midpoint.
-    /// Pieces are evaluated whole when 1D-2D sweeps are configured and as midpoint halves
-    /// otherwise.
+    /// Native uses `lw_q_w4_lat63_` (whole pieces) when 1D-2D sweeps are configured and
+    /// `lw_q_w4_lat65_` (midpoint halves) otherwise.
     pub whole_pieces: bool,
 }
 
@@ -44,8 +44,7 @@ pub struct LateralPiece {
     pub crest: [f32; 2],
     /// Native crest-table chord `[slope, intercept]` for the table interval holding this piece.
     pub line: [f32; 2],
-    /// Elevations of the two crest-table rows that bracket this piece. The pre-check in
-    /// `weir_calls` compares stages with these; the weir call itself uses `line`.
+    /// Native crest-table elevations at the piece ends, as passed to `lw_weir_`.
     pub crest_ends: [f32; 2],
     pub headwater_ends: [usize; 2],
     /// Downstream interpolation fraction at each piece endpoint.
@@ -77,7 +76,7 @@ impl LateralPiece {
     }
 }
 
-/// One native call: the wetted part of a crest piece or of one of its halves.
+/// One native `lw_weir5a_` call: the wetted part of a crest piece or of one of its halves.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WeirCall {
     pub start: f32,
@@ -90,18 +89,18 @@ pub struct WeirCall {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeirCalls {
     pub calls: Vec<WeirCall>,
-    /// `[start, end]` of each half that passed the native pre-check, after any
+    /// `[start, end]` of each half that passed the native `lw_weir_` pre-check, after any
     /// wetted-end crossing. Native reports the first start as `Weir Sta US` and the last end
     /// as `Weir Sta DS`.
     pub reported: Vec<[f32; 2]>,
 }
 
-/// Native: intersect the water line and crest line through the same two stations.
+/// Native `line_int_`: intersect the water line and crest line through the same two stations.
 ///
 /// Native forms every difference in float32 relative to `(x0, hw0)` and evaluates the
 /// intersection in quad precision. The products are exact in float64, so float64 reproduces
 /// the float32 result. It returns `None` for parallel lines.
-fn water_crest_intersection(x: [f32; 2], water: [f32; 2], crest: [f32; 2]) -> Option<(f32, f32)> {
+fn line_int(x: [f32; 2], water: [f32; 2], crest: [f32; 2]) -> Option<(f32, f32)> {
     let run = f64::from(x[1] - x[0]);
     let rise = f64::from(water[1] - water[0]);
     let below = [crest[0] - water[0], crest[1] - water[0]].map(f64::from);
@@ -145,7 +144,7 @@ impl LateralMesh {
     /// Evaluate a crest piece using the headwater line of its source section pair.
     ///
     /// The piece is split at its tailwater midpoint. Each half is evaluated only when it passes
-    /// the native pre-check against the piece-end crest elevations.
+    /// the native `lw_weir_` pre-check against the piece-end crest elevations.
     pub fn hydraulics(
         &self,
         piece: &LateralPiece,
@@ -183,7 +182,7 @@ impl LateralMesh {
         }
     }
 
-    /// Native pre-check: the larger headwater or tailwater stage must exceed the
+    /// Native `lw_weir_` pre-check: the larger headwater or tailwater stage must exceed the
     /// piece-end crest elevation at one end of the half.
     fn passes(
         &self,
@@ -199,12 +198,12 @@ impl LateralMesh {
         x[1] > x[0] && (reach[0] > piece.crest_ends[0] || reach[1] > piece.crest_ends[1])
     }
 
-    /// Wetted free-flow calls for a crest piece, in station order, as native forms
+    /// Wetted free-flow calls for a crest piece, in station order, as native `lw_weir3_` forms
     /// them after the caller splits the piece at its tailwater midpoint.
     ///
-    /// Native first compares each half's larger headwater or tailwater stage at
+    /// Native `lw_weir_` first compares each half's larger headwater or tailwater stage at
     /// each end with the piece-end crest elevations, not the half's chord. A half that passes
-    /// this pre-check updates the reported stations even when the call then finds it dry.
+    /// this pre-check updates the reported stations even when `lw_weir3_` then finds it dry.
     pub fn weir_calls(
         &self,
         piece: &LateralPiece,
@@ -225,7 +224,7 @@ impl LateralMesh {
                 continue;
             }
             if (water[0] < crest[0] || water[1] < crest[1])
-                && let Some((station, stage)) = water_crest_intersection(x, water, crest)
+                && let Some((station, stage)) = line_int(x, water, crest)
             {
                 let end = usize::from(crest[0] <= water[0]);
                 x[end] = station;
@@ -285,6 +284,58 @@ fn unsupported(detail: impl Into<String>) -> Refusal {
     Refusal::unsupported("structure.lateral_to_2d", detail, "P4C")
 }
 
+fn coupled_bridges(detail: impl Into<String>) -> Refusal {
+    Refusal::unsupported("geometry.coupled_bridges", detail, "P4C")
+}
+
+/// Whether a `Geometry/Structures/Attributes` row (fields in the order read by [`read`], the
+/// type first) is a river bridge. The finite-difference reach rates bridges itself.
+fn is_bridge_row(fields: &[String]) -> bool {
+    fields.first().is_some_and(|kind| kind == "Bridge")
+}
+
+/// The lateral-weir checks that bridge rows cannot pass: a lateral exchanges flow with the mesh
+/// from the water surface (`Use WS for Weir Reference` = 1) with no Hager coefficient or
+/// pilot flow, while a bridge row carries 0 and no weir settings of that kind.
+fn plain_water_surface_weirs(
+    bridge: &[bool],
+    reference: &[f64],
+    hagers: &[f32],
+    pilot: &[f32],
+) -> bool {
+    bridge.iter().zip(reference).zip(hagers).zip(pilot).all(
+        |(((&bridge, &reference), hagers), pilot)| {
+            bridge || (reference == 1.0 && hagers.is_nan() && (pilot.is_nan() || *pilot == 0.0))
+        },
+    )
+}
+
+/// Schematic nodes (0-based) of the `Bridge` rows of the structure attribute table, in table
+/// order. [`read`] skips these rows; the model checks them against the crossings it rates.
+pub(crate) fn bridge_nodes(bundle: &Bundle) -> Result<Vec<usize>, Refusal> {
+    let h = &bundle.h5;
+    if h.shape(ATTRIBUTES)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let kinds = h.compound_strings(ATTRIBUTES, &["Type"])?;
+    let nodes = h.compound_number(ATTRIBUTES, "SNN ID")?;
+    if kinds.len() != nodes.len() {
+        return Err(Refusal::invalid(
+            "lateral metadata does not match the structure count",
+        ));
+    }
+    kinds
+        .iter()
+        .zip(nodes)
+        .filter(|(fields, _)| is_bridge_row(fields))
+        .map(|(_, node)| {
+            index(node, "SNN ID")?
+                .checked_sub(1)
+                .ok_or_else(|| Refusal::invalid("bridge SNN ID lies outside NODE2IBC"))
+        })
+        .collect()
+}
+
 fn index(value: f64, key: &str) -> Result<usize, Refusal> {
     if !value.is_finite() || value < 0.0 || value > i32::MAX as f64 || value.fract() != 0.0 {
         return Err(Refusal::invalid(format!("invalid {key} index: {value}")));
@@ -292,10 +343,22 @@ fn index(value: f64, key: &str) -> Result<usize, Refusal> {
     Ok(value as usize)
 }
 
-fn connectivity(h: &H5, path: &str, count: usize) -> Result<Vec<Connectivity>, Refusal> {
+/// The connectivity table at `path`, one entry per structure. With `text_stations` each station
+/// is taken as the execution text holds it.
+fn connectivity(
+    h: &H5,
+    path: &str,
+    count: usize,
+    text_stations: bool,
+) -> Result<Vec<Connectivity>, Refusal> {
     let side = h.compound_strings(path, &["HW/TW", "RS/FP"])?;
     let structure = h.compound_number(path, "SID")?;
-    let stations = h.compound_f32(path, "Station")?;
+    let mut stations = h.compound_f32(path, "Station")?;
+    if text_stations {
+        stations
+            .iter_mut()
+            .for_each(|x| *x = execution_text_station(*x));
+    }
     let mut result: Vec<_> = (0..count).map(|_| Connectivity::default()).collect();
     for ((fields, sid), station) in side.into_iter().zip(structure).zip(stations) {
         let row = result
@@ -341,15 +404,35 @@ fn insert_cuts(cuts: &mut Vec<f32>, stations: impl Iterator<Item = f32>, first: 
     cuts.dedup();
 }
 
-/// Native: elevation at `x` between `(x1, y1)` and `(x2, y2)`.
-fn interp_linear(x1: f32, x2: f32, x: f32, y1: f32, y2: f32) -> f32 {
+/// A connectivity station as HEC-RAS receives it. The execution text holds it in an
+/// eight-character field, with as many decimals as fit and no leading zero.
+pub(crate) fn execution_text_station(station: f32) -> f32 {
+    (0..8_usize)
+        .rev()
+        .map(|decimals| {
+            let text = format!("{:.*}", decimals, f64::from(station));
+            if let Some(rest) = text.strip_prefix("0.") {
+                format!(".{rest}")
+            } else if let Some(rest) = text.strip_prefix("-0.") {
+                format!("-.{rest}")
+            } else {
+                text
+            }
+        })
+        .find(|text| text.len() <= 8)
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(station)
+}
+
+/// Native `intrpt_`: elevation at `x` between `(x1, y1)` and `(x2, y2)`.
+fn intrpt(x1: f32, x2: f32, x: f32, y1: f32, y2: f32) -> f32 {
     if x2 == x1 {
         return (y1 + y2) * 0.5;
     }
     (((x2 - x) * (y2 - y1)) / (x1 - x2)) + y2
 }
 
-/// Build the crest table that native assembles before the run.
+/// Build the crest table that native `read_end_lw_` assembles before the run.
 ///
 /// Starting from the centerline profile, it inserts the interior default headwater stations
 /// and then the interior tailwater stations one at a time. Each new elevation is interpolated
@@ -370,12 +453,12 @@ fn native_crest_table(crest: &[[f32; 2]], headwater: &[f32], tailwater: &[f32]) 
             continue;
         }
         let [[x1, y1], [x2, y2]] = [table[k - 1], table[k]];
-        table.insert(k, [station, interp_linear(x1, x2, station, y1, y2)]);
+        table.insert(k, [station, intrpt(x1, x2, station, y1, y2)]);
     }
     table
 }
 
-/// Native chord through consecutive crest-table points, and those points'
+/// Native `jobinit_lw_q2d_` chord through consecutive crest-table points, and those points'
 /// elevations.
 fn table_line(table: &[[f32; 2]], station: f32) -> ([f32; 2], [f32; 2]) {
     let i = table
@@ -447,7 +530,7 @@ pub(crate) fn read(
     if count == 0 {
         return Ok(Vec::new());
     }
-    if h.exists("Plan Data/Breach Data")? {
+    if fast_unsteady_bundle::breach::requires_routing(bundle) {
         return Err(unsupported("active breach data in lateral-to-2D plan"));
     }
 
@@ -493,16 +576,21 @@ pub(crate) fn read(
             return Err(unsupported(format!("active lateral control {field}")));
         }
     }
-    if h.compound_number(ATTRIBUTES, "Use WS for Weir Reference")?
+    // River bridges that the finite-difference reach rates itself share the table with the
+    // laterals. They are not exchanged with the mesh, so the lateral-weir checks skip them.
+    let bridge_rows: Vec<bool> = names.iter().map(|fields| is_bridge_row(fields)).collect();
+    let reference = h.compound_number(ATTRIBUTES, "Use WS for Weir Reference")?;
+    let hagers = h.compound_f32(ATTRIBUTES, "Hagers Weir Coef")?;
+    let pilot = h.compound_f32(ATTRIBUTES, "Pilot Flow")?;
+    if [reference.len(), hagers.len(), pilot.len()]
         .iter()
-        .any(|&value| value != 1.0)
-        || h.compound_f32(ATTRIBUTES, "Hagers Weir Coef")?
-            .iter()
-            .any(|value| !value.is_nan())
-        || h.compound_f32(ATTRIBUTES, "Pilot Flow")?
-            .iter()
-            .any(|&value| !value.is_nan() && value != 0.0)
+        .any(|&len| len != count)
     {
+        return Err(Refusal::invalid(
+            "lateral metadata does not match the structure count",
+        ));
+    }
+    if !plain_water_surface_weirs(&bridge_rows, &reference, &hagers, &pilot) {
         return Err(unsupported(
             "lateral exchange requires a water-surface-referenced plain weir",
         ));
@@ -521,12 +609,15 @@ pub(crate) fn read(
             "invalid lateral connectivity override flag",
         ));
     }
-    let default = connectivity(h, DEFAULT, count)?;
+    let text_stations = crate::LateralWeirSwitches::from_env()
+        .map_err(Refusal::invalid)?
+        .text_stations;
+    let default = connectivity(h, DEFAULT, count, text_stations)?;
     let overrides = override_hw
         .iter()
         .chain(&override_tw)
         .any(|&value| value == 1.0)
-        .then(|| connectivity(h, OVERRIDE, count))
+        .then(|| connectivity(h, OVERRIDE, count, text_stations))
         .transpose()?;
     let start = h.compound_number(TABLES, "Centerline Profile (Index)")?;
     let length = h.compound_number(TABLES, "Centerline Profile (Count)")?;
@@ -551,6 +642,26 @@ pub(crate) fn read(
     let mut result = Vec::with_capacity(count);
     let mut recognized = vec![false; node2ibc.len()];
     for (id, fields) in names.iter().enumerate() {
+        if bridge_rows[id] {
+            // The reach solves the bridge from its rating family. Account for its schematic
+            // node so that the unrecognized-boundary check below still covers every other one.
+            // The structure table and the internal-boundary table need not share an order
+            // (the retained BE13b2 lists its 2D connection first in the latter), so the node only has
+            // to be an unclaimed internal boundary; the model matches it to the rated crossing.
+            let node = index(nodes[id], "SNN ID")?
+                .checked_sub(1)
+                .filter(|&node| node < node2ibc.len())
+                .ok_or_else(|| Refusal::invalid("bridge SNN ID lies outside NODE2IBC"))?;
+            if schematic_is_section(node) || recognized[node] || node2ibc[node] == 0 {
+                return Err(coupled_bridges(format!(
+                    "schematic node {} is not an internal boundary for bridge row {}",
+                    node + 1,
+                    id + 1
+                )));
+            }
+            recognized[node] = true;
+            continue;
+        }
         if fields[..5] != ["Lateral", "Weir/Gate/Culverts", "XS", "2D", "Broad Crested"]
             || fields[11] != area[0][0]
             || fields[5..7] != fields[8..10]
@@ -697,4 +808,86 @@ pub(crate) fn read(
         ));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod bridge_rows {
+    use super::{is_bridge_row, plain_water_surface_weirs};
+
+    fn row(kind: &str) -> Vec<String> {
+        [kind, "Weir/Gate/Culverts", "XS", "2D", "Broad Crested"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    #[test]
+    fn only_a_bridge_type_is_a_bridge_row() {
+        assert!(is_bridge_row(&row("Bridge")));
+        for other in ["Lateral", "Inline", "Connection", "Culvert", "bridge", ""] {
+            assert!(!is_bridge_row(&row(other)), "{other:?}");
+        }
+        assert!(!is_bridge_row(&[]));
+    }
+
+    #[test]
+    fn bridge_rows_are_exempt_from_the_lateral_weir_checks() {
+        let nan = f32::NAN;
+        // Table order of BE17b: Bridge, Lateral, Bridge. Bridges carry reference 0.
+        let bridge = [true, false, true];
+        let reference = [0.0, 1.0, 0.0];
+        let hagers = [nan, nan, nan];
+        let pilot = [nan, nan, nan];
+        assert!(plain_water_surface_weirs(
+            &bridge, &reference, &hagers, &pilot
+        ));
+        // Without the exemption the bridge rows would refuse the plan.
+        assert!(!plain_water_surface_weirs(
+            &[false; 3],
+            &reference,
+            &hagers,
+            &pilot
+        ));
+    }
+
+    #[test]
+    fn lateral_rows_keep_every_check() {
+        let nan = f32::NAN;
+        let bridge = [true, false];
+        let ok = |reference: [f64; 2], hagers: [f32; 2], pilot: [f32; 2]| {
+            plain_water_surface_weirs(&bridge, &reference, &hagers, &pilot)
+        };
+        assert!(ok([0.0, 1.0], [nan, nan], [nan, 0.0]));
+        assert!(
+            !ok([0.0, 0.0], [nan, nan], [nan, nan]),
+            "lateral without WS reference"
+        );
+        assert!(
+            !ok([0.0, 1.0], [nan, 2.0], [nan, nan]),
+            "lateral with Hager coefficient"
+        );
+        assert!(
+            !ok([0.0, 1.0], [nan, nan], [nan, 5.0]),
+            "lateral with pilot flow"
+        );
+        // Whatever a bridge row carries in those columns is not a lateral setting.
+        assert!(ok([0.0, 1.0], [3.0, nan], [7.0, nan]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn execution_text_station_fills_eight_characters() {
+        for (stored, text) in [
+            (12.345678_f32, 12.34568_f32),
+            (f32::from_bits(265.1234_f32.to_bits() + 1), 265.1234),
+            (1093.4568, 1093.457),
+            (-16.123456, -16.1235),
+            (0.12345678, 0.1234568),
+            (10000.456, 10000.46),
+            (6126.39, 6126.39),
+        ] {
+            assert_eq!(super::execution_text_station(stored), text);
+        }
+    }
 }

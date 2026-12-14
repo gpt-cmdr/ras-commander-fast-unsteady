@@ -1,7 +1,9 @@
 //! Per-iteration assembly of the linearised Saint-Venant system into the skyline matrix
-//!.
+//! (spec P1-02 sections 1-7; HEC-RAS Hydraulic Reference Manual, "Unsteady Flow Routing",
+//! four-point implicit scheme).
 //!
-//! Every entry is evaluated in single precision in the order that reproduces HEC-RAS 7.0.2, so that
+//! Every entry is evaluated in the native single-precision order of operations of HEC-RAS 7.0.2
+//! (our own code, written from the 2026-11-30 archaeology; ASSESSMENT section 4 step 3), so that
 //! the matrix and right-hand side are bitwise equal to native for the supported options:
 //! - continuity row: coefficients `-theta w`, `B*_i/(2 dt)`, `+theta w`, `B*_j/(2 dt)` with
 //!   `B* = (Bst L_ob + B_ch L_ch) w`; rhs `(Q_i - Q_j) w - ((B*_j dZc_j + B*_i dZc_i) 0.5)/dt`;
@@ -63,10 +65,16 @@ pub struct Assembler {
     /// dZi, dQj, dZj); empty for a reach's last node.
     slots: Vec<[u32; 8]>,
     froude: Vec<f32>,
-    /// Energy-option junction offset per node, set by the engine before each
+    /// Energy-option junction offset per node (P1-02 section 7), set by the engine before each
     /// assembly; empty when the model has no energy junction.
     pub junction_offset: Vec<f32>,
     pub(crate) inline: Vec<crate::structure_path::InlineState>,
+    /// Per node: the stored upper curve index of a rated crossing (one-based, 0 = unset), used
+    /// only with `bridge_curve_memory`.
+    pub(crate) curve_index: Vec<std::cell::Cell<u32>>,
+    /// The reason the last assembly was refused as `unsupported_structure_flow`, when the
+    /// structure that stopped it recorded one (the engine reads it into the refusal detail).
+    pub(crate) structure_stop: Option<String>,
     pub(crate) lateral_rule_state: crate::structure_rules::RuleState,
     pub(crate) junction_stage: Vec<Option<f32>>,
     /// Boundary-hydrograph values at the clock `bc_t` (bits; `u32::MAX` = none yet): the
@@ -77,6 +85,8 @@ pub struct Assembler {
     geometric_mean_power: GeometricMeanPower,
     pub(crate) lateral: Vec<f32>,
     pub(crate) lateral_total: f64,
+    /// Routed flows of this step (Modified Puls), set by the engine before the solve.
+    pub(crate) routed: Vec<f32>,
 }
 
 impl Assembler {
@@ -93,6 +103,8 @@ impl Assembler {
             froude: Vec::new(),
             junction_offset: Vec::new(),
             inline: Vec::new(),
+            curve_index: vec![Default::default(); nodes],
+            structure_stop: None,
             lateral_rule_state: Default::default(),
             junction_stage: Vec::new(),
             bc_t: u32::MAX,
@@ -101,7 +113,22 @@ impl Assembler {
             geometric_mean_power: GeometricMeanPower::default(),
             lateral: vec![0.0; nodes],
             lateral_total: 0.0,
+            routed: Vec::new(),
         }
+    }
+
+    /// [`Self::new`] for `m`. With `bridge_curve_memory`, each rated crossing's stored curve
+    /// index starts where the initial condition's tailwater puts it.
+    pub(crate) fn for_model(m: &Model) -> Self {
+        let assembler = Self::new(m.net.nodes);
+        if m.bridge_curve_memory {
+            for bridge in m.bridges.values() {
+                let stages = [m.ic.z[bridge.upstream], m.ic.z[bridge.downstream]];
+                assembler.curve_index[bridge.upstream]
+                    .set(bridge.seed_curve_index(m.ic.q[bridge.upstream], stages));
+            }
+        }
+        assembler
     }
 
     /// Precomputes the segment slots for `m` (called once per model; `assemble` does it lazily).
@@ -168,7 +195,21 @@ impl Assembler {
 
     /// Zeroes `sys` and assembles every row.
     pub fn assemble(&mut self, m: &Model, it: &Iterate, sys: &mut SkylineSystem) -> AssemblyFlags {
+        self.assemble_with_direct_inflow(m, it, sys, None)
+    }
+
+    pub(crate) fn assemble_with_direct_inflow(
+        &mut self,
+        m: &Model,
+        it: &Iterate,
+        sys: &mut SkylineSystem,
+        direct_inflow: Option<f32>,
+    ) -> AssemblyFlags {
         let mut flags = AssemblyFlags::default();
+        if m.net.upstream_mesh != direct_inflow.is_some() {
+            flags.unsupported_structure_flow = true;
+            return flags;
+        }
         let n = m.net.nodes;
         if self.slots.len() != n {
             self.prepare(m, sys);
@@ -212,7 +253,7 @@ impl Assembler {
                     };
                     let q = self.q[i];
                     let nq = NodeQ::new(&p, q, &prev, self.first[i]);
-                    // Velocities: channel `(Q* f1)/A1` and total `Q/A`. The
+                    // Velocities (native MATRIX_ORG): channel `(Q* f1)/A1` and total `Q/A`. The
                     // first node of a reach uses the raw Q* for both; later nodes keep the
                     // previous channel velocity when A1 = 0 and divide the substituted flow.
                     if self.first[i] {
@@ -242,6 +283,11 @@ impl Assembler {
             return flags;
         }
         sys.clear();
+        if let Some(region) = &m.routing {
+            // A routed section has no velocity in the stored results.
+            self.vch[..region.count].fill(0.0);
+            self.vtot[..region.count].fill(0.0);
+        }
         let theta = it.theta;
         let mut previous_froude = f32::NAN;
         let mut sigma = 1.0;
@@ -249,19 +295,32 @@ impl Assembler {
             // Upstream end: the flow row of the first node.
             let row = m.net.col_q(reach.first);
             match &reach.upstream {
-                EndKind::External => match m.bc_up[r] {
-                    Some(ExternalBc::Flow(k)) => {
-                        sys.set(row, m.net.col_q(reach.first), 1.0);
-                        // rhs uses the unweighted Q_old + dQc.
-                        sys.rhs[row - 1] =
-                            self.bc_flow[k] - (it.qold[reach.first] + it.dqc[reach.first]);
-                    }
-                    other => unreachable!("upstream external closure {other:?}"),
-                },
+                EndKind::External => {
+                    let flow = direct_inflow.unwrap_or_else(|| match m.bc_up[r] {
+                        Some(ExternalBc::Flow(k)) => self.bc_flow[k],
+                        other => unreachable!("upstream external closure {other:?}"),
+                    });
+                    sys.set(row, m.net.col_q(reach.first), 1.0);
+                    // rhs uses the unweighted Q_old + dQc (native UPBND).
+                    sys.rhs[row - 1] = flow - (it.qold[reach.first] + it.dqc[reach.first]);
+                }
                 end => self.junction_row(m, row, reach.first, end, theta, true, sys),
             }
             // Interior segments.
             for i in reach.first..reach.last {
+                if let Some(region) = m.routing.as_ref().filter(|r| i < r.count) {
+                    // Routed segment: row col_z(i) holds the stage of node i on its rating
+                    // curve, and the next row the flow of node i + 1, which the first dynamic
+                    // node takes from the last routed one.
+                    let j = i + 1;
+                    let (rz, rq) = (m.net.col_z(i), m.net.col_q(j));
+                    sys.set(rz, rz, 1.0);
+                    sys.rhs[rz - 1] = region.stage(i, self.routed[i]) - (it.zold[i] + it.dzc[i]);
+                    sys.set(rq, rq, 1.0);
+                    sys.rhs[rq - 1] =
+                        self.routed[j.min(region.count - 1)] - (it.qold[j] + it.dqc[j]);
+                    continue;
+                }
                 let supported =
                     if let Some(k) = m.inline_overflows.iter().position(|s| s.upstream == i) {
                         m.inline_overflows[k].assemble(
@@ -288,6 +347,11 @@ impl Assembler {
                     };
                 if !supported {
                     flags.unsupported_structure_flow = true;
+                    self.structure_stop = m
+                        .inline_overflows
+                        .iter()
+                        .position(|s| s.upstream == i)
+                        .and_then(|k| self.inline[k].stop.take());
                     return flags;
                 }
             }
@@ -300,19 +364,19 @@ impl Assembler {
                         let nq = &self.node[reach.last];
                         let s = nd.sqrt_slope;
                         sys.set(row, m.net.col_q(reach.last), theta);
-                        // Native: -(((dK_ob + dK_ch) * theta) * sqrt(S)).
+                        // Native DSBND: -(((dK_ob + dK_ch) * theta) * sqrt(S)).
                         sys.set(row, m.net.col_z(reach.last), -((nq.kp * theta) * s));
                         sys.rhs[row - 1] = s * nq.k - self.q[reach.last];
                     }
                     Some(ExternalBc::StageHydrograph(k)) => {
-                        // dZ coefficient 1.0 (not theta); rhs with the unweighted
+                        // P1-02 6.3: dZ coefficient 1.0 (not theta); rhs with the unweighted
                         // stage Z_old + dZc.
                         let b = reach.last;
                         sys.set(row, m.net.col_z(b), 1.0);
                         sys.rhs[row - 1] = self.bc_stage[k] - (it.zold[b] + it.dzc[b]);
                     }
                     Some(ExternalBc::RatingCurve(k)) => {
-                        // value and slope at the step-start stage; flow weighted.
+                        // P1-02 6.3: value and slope at the step-start stage; flow weighted.
                         let rc = &m.bc.rating[k];
                         let b = reach.last;
                         let (qrc, s) = rc.xint(it.zold[b]);
@@ -343,7 +407,14 @@ impl Assembler {
         match end {
             EndKind::StageEquality { partner } => {
                 if let Some(Some(stage)) = self.junction_stage.get(this) {
-                    sys.set(row, m.net.col_z(this), 1.0);
+                    // With the switch this end takes theta, as at every other junction
+                    // (static-confirmed, ungraded).
+                    let own = if m.params.energy_junction_theta {
+                        theta
+                    } else {
+                        1.0
+                    };
+                    sys.set(row, m.net.col_z(this), own);
                     sys.set(row, m.net.col_z(*partner), -theta);
                     sys.rhs[row - 1] = *stage - self.z[this];
                     return;
@@ -367,7 +438,7 @@ impl Assembler {
                 // (Q5 - Q4) + Q9.
                 let k = nodes.len();
                 if upstream {
-                    // Native: start from this reach's first node Q* (listed last) and
+                    // Native UPBND: start from this reach's first node Q* (listed last) and
                     // subtract each partner's sign * Q* in list order.
                     let mut s = self.q[nodes[k - 1]];
                     for idx in 0..k - 1 {
@@ -376,7 +447,7 @@ impl Assembler {
                     sys.rhs[row - 1] = s;
                     return;
                 }
-                // Native: start from minus this reach's last node Q* (listed last) and
+                // Native DSBND: start from minus this reach's last node Q* (listed last) and
                 // subtract each partner's Q* * sign in list order.
                 let mut s = -self.q[nodes[k - 1]];
                 for idx in 0..k - 1 {
@@ -436,20 +507,20 @@ impl Assembler {
                 self.geometric_mean_power.half_power((sfi * sfj).abs()) * sign
             }
             FrictionMethod::HarmonicMean => (sfi * 2.0 * sfj) / (sfi + sfj),
+            FrictionMethod::ProgramSelects => program_selects_slope(sfi, sfj),
         };
         let dzw = zj - zi;
 
-        // Momentum Jacobian. g*Abar and theta*(0.5*g) are computed once and reused as common
-        // subexpressions; the groupings below are the ones that make every entry bitwise equal on
-        // the JH p04 reference systems recorded while HEC-RAS was running (54 of 54
-        // segment-solves per entry type).
+        // Momentum Jacobian. The native code hoists g*Abar and (0.5*g)*B as common
+        // subexpressions; the groupings below are the ones that make every entry bitwise on the
+        // captured JH p04 systems (54 of 54 segment-solves per entry type).
         let gab = g * abar;
-        // theta*g*Abar is hoisted too (pinned on the theta = 0.8 reference systems).
+        // theta*g*Abar and theta*(0.5*g) are hoisted too (pinned on the theta = 0.8 captures).
         let tgab = (theta * g) * abar;
         let th_half_g = theta * (0.5 * g);
         let loc_i = (ni.omf * lob + ni.f1 * lch) * half_w_dt;
         let loc_j = (lob * nj.omf + lch * nj.f1) * half_w_dt;
-        // Native: the unsteady contraction/expansion loss of the node that ends
+        // Native MATRIX_SLOPE: the unsteady contraction/expansion loss of the node that ends
         // the segment is added to the friction slope, with its velocity derivatives.
         let (loss, dloss_i, dloss_j) = m.unsteady_losses.as_ref().map_or((0.0, 0.0, 0.0), |c| {
             contraction_expansion(c[j], ni.v, nj.v, g, dx)
@@ -496,7 +567,7 @@ impl Assembler {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NodeQ {
     /// Flow used in the equations (`Q*`, or a tiny positive value when `Q*` is exactly zero:
-    /// 1e-12 at the first node of a reach, 1e-10 elsewhere, as native).
+    /// 1e-12 at the first node of a reach, 1e-10 elsewhere, as native MATRIX_ORG).
     pub qeff: f32,
     /// Total conveyance `K2 + K1`, channel fraction `K1/K` and `1 - f1`.
     pub k: f32,
@@ -515,8 +586,8 @@ pub struct NodeQ {
 }
 
 impl NodeQ {
-    /// `prev` supplies the values kept when a quantity is undefined (zero conveyance or channel
-    /// area).
+    /// `prev` carries the values the native code keeps when a quantity is undefined (zero
+    /// conveyance or channel area).
     #[inline]
     pub fn new(p: &XsProps, q: f32, prev: &NodeQ, first: bool) -> Self {
         let k = p.k2 + p.k1;
@@ -555,7 +626,18 @@ impl NodeQ {
     }
 }
 
-/// Native loss slope over a segment of length `length`, and its derivatives
+/// Segment friction slope of the "program selects" option, from the upstream (`sfi`) and
+/// downstream (`sfj`) friction slopes: their average where the downstream slope is negative or
+/// above the upstream one, else (NaN included) their harmonic mean.
+fn program_selects_slope(sfi: f32, sfj: f32) -> f32 {
+    if sfj < 0.0 || sfj > sfi {
+        (sfi + sfj) / 2.0
+    } else {
+        (sfi * 2.0 * sfj) / (sfi + sfj)
+    }
+}
+
+/// Native MATRIX_SLOPE loss slope over a segment of length `length`, and its derivatives
 /// scaled by the upstream and downstream velocities (`v dS/dv`). Accelerating flow uses the
 /// contraction coefficient with only a downstream derivative of twice the slope.
 fn contraction_expansion(
@@ -580,5 +662,20 @@ fn contraction_expansion(
             (twice * (v1 * v1)) / denominator,
             (twice * -(v2 * v2)) / denominator,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::program_selects_slope;
+
+    #[test]
+    fn program_selects_takes_the_average_or_the_harmonic_mean() {
+        let harmonic = |a: f32, b: f32| (a * 2.0 * b) / (a + b);
+        assert_eq!(program_selects_slope(1.0, 3.0), 2.0);
+        assert_eq!(program_selects_slope(1.0, -0.5), 0.25);
+        assert_eq!(program_selects_slope(3.0, 1.0), harmonic(3.0, 1.0));
+        assert_eq!(program_selects_slope(2.0, 2.0), harmonic(2.0, 2.0));
+        assert!(program_selects_slope(f32::NAN, 1.0).is_nan());
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! Native HEC-RAS runs `RasUnsteady <project>.p##.tmp.hdf x##`: it reads the pre-solve plan HDF
 //! and the boundary (`.b##`, plan number) and execution (`.x##`, geometry number) sidecars beside
-//! it, and writes `Results` into the plan HDF.
+//! it, and writes `Results` into the plan HDF (ASSESSMENT §1; pre-compute SPECIFICATION §3).
 //!
 //! [`Bundle::open`] finds the three files, reads the HDF groups and attributes the solver needs,
 //! validates them ([`Bundle::validation`]) and identifies the sidecars. [`capability::assess`]
@@ -12,15 +12,23 @@
 //! groups are the same, and its `Results` are ignored. This is how P0 tests against native
 //! baselines that kept no `.tmp.hdf`. The input kind is reported.
 
+pub mod boundary_plan;
+pub mod breach;
 pub mod capability;
 pub mod hdf;
 pub mod lateral_inflow;
 pub mod lateral_weir;
+pub mod omitted_outputs;
+pub mod pump_rules;
 pub mod restart;
+pub mod restart_write;
+pub mod ruleset;
 pub mod sidecar;
 pub mod storage_connection;
+pub mod theta;
 
 use hdf::{H5, Value};
+use ruleset::RuleSet;
 use serde::Serialize;
 use sidecar::{SidecarInfo, SidecarKind};
 use std::collections::BTreeMap;
@@ -107,6 +115,8 @@ pub struct BundleSummary {
     pub geometry_number: String,
     pub file_type: String,
     pub file_version: String,
+    /// The HEC-RAS release whose solver rules apply ([`ruleset`]).
+    pub ruleset: Option<RuleSet>,
     pub units_system: String,
     pub root_groups: Vec<String>,
     pub plan: PlanInfo,
@@ -122,6 +132,8 @@ pub struct BundleSummary {
 pub struct Bundle {
     pub h5: H5,
     pub summary: BundleSummary,
+    /// Process-unique identity of this open (see [`Bundle::instance`]).
+    instance: u64,
 }
 
 /// Splits `<stem>.p##.tmp.hdf` or `<stem>.p##.hdf` into (stem, plan number, kind).
@@ -262,9 +274,10 @@ impl Bundle {
             file_type == "HEC-RAS Results",
             file_type.clone(),
         );
+        let ruleset = RuleSet::from_file_version(&file_version);
         check(
-            "root: File Version is HEC-RAS 7.0.x",
-            file_version.starts_with("HEC-RAS 7.0"),
+            "root: File Version has a rule set (HEC-RAS 7.0.x or 6.6)",
+            ruleset.is_some(),
             file_version.clone(),
         );
         let units_system = text(&root, "Units System");
@@ -346,6 +359,7 @@ impl Bundle {
             geometry_number,
             file_type,
             file_version,
+            ruleset,
             units_system,
             root_groups,
             plan,
@@ -359,7 +373,20 @@ impl Bundle {
         if summary.validation.iter().any(|c| !c.ok) {
             return Err(BundleError::Invalid(summary.validation));
         }
-        Ok(Self { h5, summary })
+        static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let instance = NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self {
+            h5,
+            summary,
+            instance,
+        })
+    }
+
+    /// A process-unique identity for this open bundle. Every [`Bundle::open`] gets a new value,
+    /// even for the same path, so state derived from one open (for example a model read while
+    /// routing) is never reused for another open whose files may have changed.
+    pub fn instance(&self) -> u64 {
+        self.instance
     }
 
     /// Cross-section identities (River, Reach, RS, Name) in geometry order.

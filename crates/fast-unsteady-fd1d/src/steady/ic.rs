@@ -1,8 +1,9 @@
-//! Computed initial conditions: the steady backwater profile of the initial flows.
+//! Computed initial conditions: the steady backwater profile of the initial flows (native
+//! `ICOND` -> `NETWORK`), P1-01 section 5.1.
 //!
 //! Order of computation (inferred from the native critical-depth chain, which is bitwise only in
 //! this order): reaches in decreasing reach number. A reach whose downstream end is external
-//! starts from normal depth; a reach whose downstream end
+//! starts from normal depth (critical depth first, then `SLPCON`); a reach whose downstream end
 //! is a junction starts with one junction step from the junction's downstream side:
 //! - split (one reach in, several out): from the first section of the outgoing reach with the
 //!   largest specific force (first listed on ties), over that reach's junction length;
@@ -12,7 +13,7 @@
 //! sections (native method 6). Each standard step is followed by the critical-depth search the
 //! native output stage performs, which only moves the critical-depth seed for later searches.
 
-use super::section_hydraulics::{Hyd, XsSteady, first_at_or_above, interp_linear};
+use super::hydpar::{Hyd, XsSteady, findct, intrpt};
 use super::step::{SteadyCtx, SteadyState, StepOpts};
 use super::xgeom::XGeometry;
 use crate::Refusal;
@@ -49,15 +50,15 @@ pub struct IcRating {
 }
 
 impl IcRating {
-    /// Linear interpolation of the water surface at flow `q`,
-    /// between the bracketing rows. Below the first flow the left
+    /// Native `RATCUR`: linear interpolation of the water surface at flow `q` through `INTRPT`,
+    /// between the bracketing rows (`FINDCT`, first flow `>= q`). Below the first flow the left
     /// point is `(0, max(zmin01, ws_1))`; above the last flow the last two rows extrapolate.
     pub fn water_surface(&self, q: f32, zmin01: f32) -> f32 {
         let n = self.q.len();
         let k = if self.q[n - 1] < q {
             n
         } else {
-            first_at_or_above(&self.q, q).0
+            findct(&self.q, q).0
         };
         let (q1, w1) = if k < 2 {
             (
@@ -71,7 +72,7 @@ impl IcRating {
         } else {
             (self.q[k - 2], self.ws[k - 2])
         };
-        interp_linear(q1, self.q[k - 1], q, w1, self.ws[k - 1])
+        intrpt(q1, self.q[k - 1], q, w1, self.ws[k - 1])
     }
 }
 
@@ -212,11 +213,14 @@ pub(crate) fn read_network_boundaries_with_pools(
         .flat_map(|reach| [&reach.upstream, &reach.downstream])
         .filter(|&end| *end == EndKind::External)
         .count();
-    let (cards, ratings) = read_ic_boundaries(text, count)?;
+    let (cards, ratings) = read_ic_boundaries(text, count - usize::from(net.upstream_mesh))?;
     let mut cards = cards.into_iter();
     let mut downstream = Vec::with_capacity(net.reaches.len());
     for (r, reach) in net.reaches.iter().enumerate() {
-        if reach.upstream == EndKind::External && cards.next() != Some(IcBoundary::Junction) {
+        if reach.upstream == EndKind::External
+            && !(r == 0 && net.upstream_mesh)
+            && cards.next() != Some(IcBoundary::Junction)
+        {
             return Err(Refusal::unsupported(
                 "ic.upstream_type",
                 format!(
@@ -278,7 +282,7 @@ pub fn junction_length(geom: &XGeometry, j: usize, up_idx: usize, dn_idx: usize)
     }
 }
 
-/// Chooses the outgoing reach with the largest subcritical specific force.
+/// `J_MULT` chooses the outgoing reach with the largest subcritical specific force.
 fn governing_outlet(
     junction: &super::xgeom::XJunction,
     net: &Network,
@@ -297,7 +301,7 @@ fn governing_outlet(
     outlet
 }
 
-/// Native loss ratio.
+/// Native `J_BCKWTR` loss ratio.
 fn junction_ratio(qd: f32, qu: f32) -> f32 {
     let mut lo = if qu <= qd { qu } else { qd };
     if lo <= 0.0 {
@@ -371,7 +375,7 @@ pub(crate) fn compute_with_regime(
     if !lateral {
         return Ok(first);
     }
-    // The initial pass is repeated for lateral structures even when the exchange is zero.
+    // NETWORK repeats the initial pass for lateral structures even when the exchange is zero.
     // Keep the preceding friction and critical-depth state for the next standard step.
     compute_pass(
         ctx,
@@ -429,7 +433,7 @@ pub(crate) fn compute_pass(
                 hyd[b] = Some(h);
             }
             (EndKind::External, IcBoundary::KnownWs { ws }) => {
-                // The steady downstream control is set to critical depth when the
+                // STRWSE sets the steady downstream control to critical depth when the
                 // first prescribed stage falls below it. The transient keeps its hydrograph.
                 let (crit, critical_hyd, _) = ctx.critical(&mut st, &xs[b], q[b])?;
                 let h = if ws <= xs[b].zmin01 || ws <= crit {
@@ -444,7 +448,7 @@ pub(crate) fn compute_pass(
                 }
             }
             (EndKind::External, IcBoundary::RatingCurve { idx }) => {
-                // Native, after the critical depth.
+                // Native STRWSE -> RATCUR, after the critical depth.
                 let (crit, _, _) = ctx.critical(&mut st, &xs[b], q[b])?;
                 let rc = ratings
                     .get(idx)
@@ -661,8 +665,8 @@ pub(crate) fn compute_pass(
                     critical,
                     Some(junction_ratio(q[from], q[down])),
                 )?;
-                // The supercritical solution is carried across the junction. The subcritical
-                // profile can be recovered within the outgoing reach.
+                // J_BCKWTR carries the supercritical solution across the junction.
+                // MIX_CHCK can recover the subcritical profile within the outgoing reach.
                 arrivals[down_reach - 1] = Some(res.hyd);
                 z[down] = res.hyd.ws;
                 its[down] = res.iterations;

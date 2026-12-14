@@ -192,15 +192,19 @@ impl FlowArea {
             return Err("face area curve has fewer than two rows".into());
         }
 
+        let mut mesh =
+            Mesh::with_edge_vectors(cells, faces, face_points, physical_cell_count, cell_faces);
+        // HEC-RAS 6.6 SWE-ELM rules (docs/rulesets.md): raw stored face normals, the 6.6
+        // boundary friction order and the 6.6 accumulation orders.
+        mesh.legacy_swe = h5
+            .attrs("/")?
+            .get("File Version")
+            .and_then(fast_unsteady_bundle::hdf::Value::as_text)
+            .and_then(fast_unsteady_bundle::ruleset::RuleSet::from_file_version)
+            == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66);
         Ok(Self {
             name: name.to_owned(),
-            mesh: Mesh::with_edge_vectors(
-                cells,
-                faces,
-                face_points,
-                physical_cell_count,
-                cell_faces,
-            ),
+            mesh,
             tables: HydraulicTables {
                 cell_volume,
                 face_memo: crate::htab::FaceMemo::new(face_area.ranges.len()),

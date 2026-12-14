@@ -1,0 +1,4 @@
+# Python packages the harness tests need in CI (h5py writes the HDF5 fixtures; compare.py and
+# tree_compare.py import both). Pinned so the gate is reproducible.
+numpy==2.2.6
+h5py==3.13.0

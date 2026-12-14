@@ -4,14 +4,100 @@
 //! The cell solve follows the documented volume balance and piecewise storage law.
 
 use crate::dw_active::{ActiveCache, ActiveDomain};
-use crate::dw_partial::{CurrentGrid, PartialGrid, PartialStep};
+use crate::dw_partial::{
+    CurrentGrid, PartialGrid, PartialStep, imposed_ghosts_do_not_seed_from_env,
+};
 use crate::geometry::FlowArea;
-use crate::htab::cell_storage_hinted;
-use crate::tuning::{FloatingPointMode, neumaier_add};
+use crate::htab::cell_storage;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use fast_unsteady_results::twod::AreaIteration;
 
 pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
+
+/// One interior-face transfer (a same-mesh gate opening) as evaluated at one stage.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Transfer {
+    pub face: usize,
+    /// The upstream cell at the evaluation stage.
+    pub cell: usize,
+    /// 1 when the flow out of the upstream cell goes from the face's first cell to its second,
+    /// else -1.
+    pub sign: f64,
+    /// 1 when the face's first cell is the headwater cell, else -1.
+    pub toward: f64,
+    /// The structure the opening belongs to: flows are relaxed per structure.
+    pub group: usize,
+    /// Discharge out of the upstream cell. Negative when relaxation still carries the flow of
+    /// an earlier evaluation the other way.
+    pub discharge: f64,
+    /// d discharge / d stage of the upstream cell; 0 or more.
+    pub slope: f64,
+}
+
+impl Transfer {
+    /// The flow from head water to tail water, negative when it runs the other way.
+    pub(crate) fn headwater_flow(&self) -> f32 {
+        (self.toward * self.sign * self.discharge) as f32
+    }
+
+    pub(crate) fn set_headwater_flow(&mut self, flow: f32) {
+        self.discharge = self.toward * self.sign * f64::from(flow);
+    }
+}
+
+/// The interior-face transfers of an area (same-mesh gates).
+pub(crate) trait InteriorFlux {
+    /// Every transfer at `stage`, in opening order.
+    fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String>;
+
+    /// Blend the evaluation that enters outer iteration `k` (0-based) with the transfers applied
+    /// before it. True when the flows are still moving too far for that iteration to end the
+    /// step.
+    fn relax(
+        &self,
+        _fresh: &mut [Transfer],
+        _applied: &[Transfer],
+        _k: usize,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// The transfers the step applies from here on; the last call is the step's final one.
+    fn applied(&self, _transfers: &[Transfer]) {}
+}
+
+/// Set each transfer face to the held evaluation taken to `stage`: the discharge at the
+/// evaluation stage `entry` plus the upstream cell's tangent. Both cells of a face see it, so
+/// no water is made or lost. Openings on one face add up in opening order.
+fn apply_transfers(
+    mesh: &crate::mesh::Mesh,
+    dt: f64,
+    held: &[Transfer],
+    entry: &[f64],
+    stage: &[f64],
+    terms: &mut std::borrow::Cow<'_, [FaceTerm]>,
+    target: &mut [f64],
+) -> Result<(), String> {
+    let mut faces: Vec<(usize, f64)> = Vec::with_capacity(held.len());
+    for t in held {
+        let discharge = t.sign * (t.discharge + t.slope * (stage[t.cell] - entry[t.cell]));
+        match faces.iter_mut().find(|(face, _)| *face == t.face) {
+            Some((_, total)) => *total += discharge,
+            None => faces.push((t.face, discharge)),
+        }
+    }
+    for (face, discharge) in faces {
+        let FaceTerm::Flux { discharge: old } = terms[face] else {
+            return Err(format!("face {face}: interior transfer without flux"));
+        };
+        let [a, b] = mesh.faces[face].cells;
+        let change = dt * (discharge - old);
+        target[a] -= change;
+        target[b] += change;
+        terms.to_mut()[face] = FaceTerm::Flux { discharge };
+    }
+    Ok(())
+}
 
 /// Face term in the outward direction of native connectivity column zero.
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,20 +122,6 @@ impl FacePressure {
     pub(crate) fn cut_discharge(self, stage_a: f64, stage_b: f64) -> f64 {
         self.factor * (stage_a * self.inverse_distance - stage_b * self.inverse_distance)
     }
-
-    pub(crate) fn cut_discharge_with_mode(
-        self,
-        stage_a: f64,
-        stage_b: f64,
-        mode: FloatingPointMode,
-    ) -> f64 {
-        match mode {
-            FloatingPointMode::LegacyParity => self.cut_discharge(stage_a, stage_b),
-            FloatingPointMode::WellBalanced => {
-                self.factor * ((stage_a - stage_b) * self.inverse_distance)
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +138,16 @@ pub(crate) struct StageFace {
     pub elevation: f64,
 }
 
+/// Switch for an assumption, off by default: each stage is floored at the cell minimum before
+/// the face discharges are formed, not only after. No solve has confirmed it against HEC-RAS
+/// results yet.
+pub const DISCHARGE_AFTER_FLOOR_ENV: &str = "FAST_UNSTEADY_DW_DISCHARGE_AFTER_FLOOR";
+
+/// Whether [`DISCHARGE_AFTER_FLOOR_ENV`] turns the assumption on.
+pub fn discharge_after_floor_from_env() -> Result<bool, String> {
+    crate::env_switch(DISCHARGE_AFTER_FLOOR_ENV)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StepControls {
     pub seconds: f64,
@@ -73,6 +155,27 @@ pub struct StepControls {
     pub stage_tolerance: f64,
     pub volume_tolerance: f64,
     pub max_iterations: usize,
+    /// Limit the step to `max_iterations + 1` linear solves in total, and accept the state
+    /// reached at that limit (opt-in `native_iteration_cap`; off by default).
+    ///
+    /// Static-confirmed, ungraded: the rule was identified by static inspection of HEC-RAS
+    /// 7.0.2 and no HEC-RAS result has been compared with it.
+    pub native_iteration_cap: bool,
+    /// Seed every later local re-solve grid with the internal-structure cells too, as well as
+    /// the cells whose correction exceeds the stage tolerance (opt-in
+    /// `dw.native_partial_structure_seeds`; off by default). Static-confirmed, ungraded.
+    pub native_partial_structure_seeds: bool,
+}
+
+/// The diffusion-wave rules a caller can opt in to, each off by default. Each was identified by
+/// static inspection of HEC-RAS 7.0.2 and no HEC-RAS result has been compared with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwOptIns {
+    /// `native_iteration_cap` (see [`StepControls::native_iteration_cap`]).
+    pub iteration_cap: bool,
+    /// `dw.native_partial_structure_seeds`
+    /// (see [`StepControls::native_partial_structure_seeds`]).
+    pub partial_structure_seeds: bool,
 }
 
 #[derive(Debug)]
@@ -83,75 +186,6 @@ pub struct Step {
     pub maximum_volume_residual: f64,
 }
 
-/// Exact bit-keyed per-cell memo of `cell_storage` plus cached HTAB segment hint (`u8`).
-/// The initial key `u64::MAX` is a NaN payload for which `cell_storage` returns `(0.0, 0.0)`.
-type StorageMemo = (u64, f64, f64, u8);
-const EMPTY_STORAGE_MEMO: StorageMemo = (u64::MAX, 0.0, 0.0, 0);
-
-#[inline]
-fn memo_storage(memo: &mut [StorageMemo], area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
-    let entry = &mut memo[cell];
-    let bits = stage.to_bits();
-    if entry.0 == bits {
-        return (entry.1, entry.2);
-    }
-    let mut hint = entry.3;
-    let (volume, surface) = cell_storage_hinted(
-        area.tables.cell_volume.curve(cell),
-        f64::from(area.mesh.cells[cell].surface_area),
-        stage,
-        &mut hint,
-    );
-    *entry = (bits, volume, surface, hint);
-    (volume, surface)
-}
-
-/// Persistent per-step scratch buffers reused across all steps of [`DiffusionWave`],
-/// eliminating ~120 MB/step heap allocation churn at $N = 1\text{M}$ cells.
-struct DwWorkspace {
-    target: Vec<f64>,
-    base_target: Vec<f64>,
-    conductance_sum: Vec<f64>,
-    face_weights: Vec<f64>,
-    stage_faces: Vec<StageFace>,
-    pressure_diag: Vec<f64>,
-    target_with_stage: Vec<f64>,
-    stage: Vec<f64>,
-    rhs: Vec<f64>,
-    delta: Vec<f64>,
-    pressure: Vec<f64>,
-    pressure_comp: Vec<f64>,
-    stage_terms: Vec<(usize, f64, f64)>,
-    residual_area: Vec<f64>,
-    outer_stage: Vec<f64>,
-    prior_storage_memo: Vec<StorageMemo>,
-    storage_memo: Vec<StorageMemo>,
-}
-
-impl DwWorkspace {
-    fn new(cells: usize, faces: usize) -> Self {
-        Self {
-            target: vec![0.0; cells],
-            base_target: vec![0.0; cells],
-            conductance_sum: vec![0.0; cells],
-            face_weights: vec![0.0; faces],
-            stage_faces: Vec::new(),
-            pressure_diag: vec![0.0; cells],
-            target_with_stage: vec![0.0; cells],
-            stage: vec![0.0; cells],
-            rhs: vec![0.0; cells],
-            delta: vec![0.0; cells],
-            pressure: vec![0.0; cells],
-            pressure_comp: vec![0.0; cells],
-            stage_terms: Vec::new(),
-            residual_area: vec![0.0; cells],
-            outer_stage: vec![0.0; cells],
-            prior_storage_memo: vec![EMPTY_STORAGE_MEMO; cells],
-            storage_memo: vec![EMPTY_STORAGE_MEMO; cells],
-        }
-    }
-}
-
 pub struct DiffusionWave<'a> {
     area: &'a FlowArea,
     solver: Box<dyn LinearSolver>,
@@ -160,9 +194,120 @@ pub struct DiffusionWave<'a> {
     diagnostics: AreaIteration,
     outer_reference: Vec<f64>,
     active_boundaries: Vec<usize>,
+    active_structures: Vec<usize>,
     active_cache: ActiveCache,
-    fp_mode: FloatingPointMode,
-    work: DwWorkspace,
+    /// Per-step work buffers, reused across steps (refilled to their initial contents).
+    scratch: DwScratch,
+    storage: StorageCache,
+    /// Stage of native's last cell-volume evaluation per physical cell, when tracked
+    /// (calibration-region storage). `None` when not tracked.
+    volume_stage: Option<Vec<f64>>,
+    /// Assumption switch, off by default (`FAST_UNSTEADY_IMPOSED_GHOSTS_DO_NOT_SEED`): a
+    /// ghost with an imposed stage does not seed the local re-solve grid.
+    imposed_ghosts_do_not_seed: bool,
+    /// Assumption switch, off by default ([`DISCHARGE_AFTER_FLOOR_ENV`]): the face discharges
+    /// see the stages floored at the cell minimum.
+    discharge_after_floor: bool,
+    /// [`crate::assumed_rules::RAIN_LAST_ENV`], off by default: a cell's source joins its
+    /// balance after every boundary term.
+    rain_last: bool,
+}
+
+#[derive(Default)]
+struct DwScratch {
+    target: Vec<f64>,
+    base_target: Vec<f64>,
+    conductance_sum: Vec<f64>,
+    face_weights: Vec<f64>,
+    stage_faces: Vec<StageFace>,
+    pressure_diag: Vec<f64>,
+    target_with_stage: Vec<f64>,
+    rhs: Vec<f64>,
+    delta: Vec<f64>,
+    pressure: Vec<f64>,
+    residual_area: Vec<f64>,
+    outer_stage: Vec<f64>,
+}
+
+/// A cell's balance with the source that has not joined it yet: the source volume of the
+/// step under [`crate::assumed_rules::RAIN_LAST_ENV`], and nothing otherwise.
+#[inline]
+pub(crate) fn add_late_source(
+    balance: f64,
+    late_sources: Option<&[f64]>,
+    cell: usize,
+    seconds: f64,
+) -> f64 {
+    match late_sources {
+        Some(rates) => balance + seconds * rates[cell],
+        None => balance,
+    }
+}
+
+/// Empty `buffer` and refill it with `len` zeros (the contents of a fresh `vec![0.0; len]`).
+fn zeroed(buffer: &mut Vec<f64>, len: usize) -> &mut Vec<f64> {
+    buffer.clear();
+    buffer.resize(len, 0.0);
+    buffer
+}
+
+/// Each physical cell's `cell_storage` at the last stage it was evaluated at, kept across
+/// iterations and steps (`tuning::storage_cache`). `cell_storage` is a pure function of the
+/// cell's fixed curve and surface area and the stage, so a cell whose stage bits are unchanged
+/// gets exactly the pair the call would return. Most cells keep their stage between iterations.
+struct StorageCache {
+    enabled: bool,
+    /// Stage bits of each entry. The NaN sentinel never equals a stage the step accepts.
+    bits: Vec<u64>,
+    values: Vec<(f64, f64)>,
+    /// `cell_storage` evaluations (phase-profile builds only).
+    evaluations: u64,
+}
+
+impl StorageCache {
+    const EMPTY: u64 = u64::MAX;
+
+    fn new(cells: usize) -> Self {
+        Self {
+            enabled: crate::tuning::switches().storage_cache,
+            bits: vec![Self::EMPTY; cells],
+            values: vec![(0.0, 0.0); cells],
+            evaluations: 0,
+        }
+    }
+
+    /// Make the entry of `cell` current for `stage` and return it.
+    #[inline]
+    fn refresh(&mut self, area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+        let bits = stage.to_bits();
+        if !self.enabled || self.bits[cell] != bits {
+            if cfg!(feature = "phase-profile") {
+                self.evaluations += 1;
+            }
+            self.values[cell] = storage(area, cell, stage);
+            self.bits[cell] = bits;
+        }
+        self.values[cell]
+    }
+
+    /// The entry of `cell` if it is current for `stage`, else a fresh evaluation.
+    #[inline]
+    fn get(&self, area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+        if self.enabled && self.bits[cell] == stage.to_bits() {
+            self.values[cell]
+        } else {
+            storage(area, cell, stage)
+        }
+    }
+}
+
+#[inline]
+fn storage(area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+    cell_storage(
+        area.tables.cell_volume.curve(cell),
+        f64::from(area.mesh.cells[cell].surface_area),
+        stage,
+    )
 }
 
 impl<'a> DiffusionWave<'a> {
@@ -209,29 +354,37 @@ impl<'a> DiffusionWave<'a> {
             solver,
             matrix,
             face_slots,
-            diagnostics: AreaIteration::default(),
+            // Native reports the initial condition as a step without a solve: no residual or
+            // correction cell, status 0, and the full domain active.
+            diagnostics: dw_iteration_record(0, 0, (0.0, -1), (0.0, -1), true, 100.0),
             outer_reference: vec![0.0; n],
             active_boundaries: Vec::new(),
+            active_structures: Vec::new(),
             active_cache: ActiveCache::default(),
-            fp_mode: FloatingPointMode::from_env(),
-            work: DwWorkspace::new(n, mesh.faces.len()),
+            scratch: DwScratch::default(),
+            storage: StorageCache::new(n),
+            volume_stage: None,
+            imposed_ghosts_do_not_seed: imposed_ghosts_do_not_seed_from_env()?,
+            discharge_after_floor: discharge_after_floor_from_env()?,
+            rain_last: false,
         })
     }
 
-    /// Override the floating-point evaluation mode for this solver instance.
-    pub fn with_fp_mode(mut self, mode: FloatingPointMode) -> Self {
-        self.fp_mode = mode;
-        self
+    /// Turn [`crate::assumed_rules::RAIN_LAST_ENV`] on or off.
+    pub(crate) fn set_rain_last(&mut self, on: bool) {
+        self.rain_last = on;
     }
 
-    /// Update the floating-point evaluation mode for subsequent steps.
-    pub fn set_fp_mode(&mut self, mode: FloatingPointMode) {
-        self.fp_mode = mode;
+    /// Track the stage of native's last cell-volume evaluation, starting from `stage`.
+    pub(crate) fn track_volume_stage(&mut self, stage: &[f64]) {
+        self.volume_stage = Some(stage[..self.area.mesh.physical_cell_count].to_vec());
     }
 
-    /// Active floating-point evaluation mode.
-    pub fn fp_mode(&self) -> FloatingPointMode {
-        self.fp_mode
+    /// The stage of native's last cell-volume evaluation, if tracked. Native evaluates cell
+    /// volumes with each residual; a step that ends on the unconditional correction after a
+    /// residual already in tolerance leaves them at the stage before that correction.
+    pub(crate) fn volume_stage(&self) -> Option<&[f64]> {
+        self.volume_stage.as_deref()
     }
 
     /// The full-mesh symbolic pattern, including rows of inactive cells.
@@ -241,6 +394,11 @@ impl<'a> DiffusionWave<'a> {
 
     pub(crate) fn set_active_boundary_cells(&mut self, cells: Vec<usize>) {
         self.active_boundaries = cells;
+    }
+
+    /// Headwater and tailwater cells of same-mesh connections: level-0 active-grid seeds.
+    pub(crate) fn set_active_structure_cells(&mut self, cells: Vec<usize>) {
+        self.active_structures = cells;
     }
 
     pub(crate) fn diagnostics(&self) -> AreaIteration {
@@ -260,7 +418,14 @@ impl<'a> DiffusionWave<'a> {
         source_rates: &[f64],
         controls: StepControls,
     ) -> Result<Step, String> {
-        self.step_weighted(previous_stage, face_terms, source_rates, controls, None)
+        self.step_weighted(
+            previous_stage,
+            face_terms,
+            source_rates,
+            controls,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn step_weighted(
@@ -270,6 +435,32 @@ impl<'a> DiffusionWave<'a> {
         source_rates: &[f64],
         controls: StepControls,
         prepared: Option<PreparedFaces<'_>>,
+        interior: Option<&dyn InteriorFlux>,
+    ) -> Result<Step, String> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let result = self.step_weighted_with(
+            &mut scratch,
+            previous_stage,
+            face_terms,
+            source_rates,
+            controls,
+            prepared,
+            interior,
+        );
+        self.scratch = scratch;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_weighted_with(
+        &mut self,
+        scratch: &mut DwScratch,
+        previous_stage: &[f64],
+        face_terms: &[FaceTerm],
+        source_rates: &[f64],
+        controls: StepControls,
+        prepared: Option<PreparedFaces<'_>>,
+        interior: Option<&dyn InteriorFlux>,
     ) -> Result<Step, String> {
         let _p = crate::prof::phase("dw.step");
         let mesh = &self.area.mesh;
@@ -299,21 +490,49 @@ impl<'a> DiffusionWave<'a> {
                 return Err(format!("cell {i}: invalid initial stage or source rate"));
             }
         }
+        let flow_area = self.area;
+        let evaluations_before = self.storage.evaluations;
         let p_assemble = crate::prof::phase("dw.assemble");
-        let area = self.area;
         let dt = controls.seconds;
         let implicit = controls.theta * dt;
         let explicit = (1.0 - controls.theta) * dt;
         let diagonal = &self.matrix.pattern.row_ptr[..n];
-        let work = &mut self.work;
-        for (i, slot) in work.target.iter_mut().enumerate() {
-            *slot = memo_storage(&mut work.prior_storage_memo, area, i, previous_stage[i]).0
-                + dt * source_rates[i];
-        }
-        work.base_target.copy_from_slice(&work.target);
-        work.face_weights.fill(0.0);
-        work.stage_faces.clear();
+        let DwScratch {
+            target,
+            base_target,
+            conductance_sum,
+            face_weights,
+            stage_faces,
+            pressure_diag,
+            target_with_stage,
+            rhs,
+            delta,
+            pressure,
+            residual_area,
+            outer_stage,
+        } = scratch;
+        target.clear();
+        // The storage entries now match `previous_stage`, the starting `stage`. Only the stage
+        // update below changes a cell's stage, and it refreshes the entry there.
+        // Cell sources that join at the residual, after every boundary term. Without the
+        // switch they are part of `target` from the start.
+        let late_sources = self.rain_last.then_some(source_rates);
+        target.extend((0..n).map(|i| {
+            let stored = self.storage.refresh(flow_area, i, previous_stage[i]).0;
+            if late_sources.is_some() {
+                stored
+            } else {
+                stored + dt * source_rates[i]
+            }
+        }));
+        base_target.clear();
+        base_target.extend_from_slice(target);
+        let conductance_sum = zeroed(conductance_sum, n);
+        let face_weights = zeroed(face_weights, mesh.faces.len());
+        stage_faces.clear();
         self.matrix.values.fill(0.0);
+        // Interior transfers re-evaluated at later outer iterations replace their flux terms.
+        let mut terms = std::borrow::Cow::Borrowed(face_terms);
         for (index, (&term, face)) in face_terms.iter().zip(&mesh.faces).enumerate() {
             let [a, b] = face.cells;
             match term {
@@ -324,10 +543,10 @@ impl<'a> DiffusionWave<'a> {
                     let coeff =
                         prepared.map_or_else(|| implicit * conductance, |p| p.weights[index]);
                     self.matrix.values[self.face_slots[index].unwrap()] -= coeff;
-                    work.face_weights[index] = coeff;
+                    face_weights[index] = coeff;
                     let volume = explicit * conductance * (previous_stage[a] - previous_stage[b]);
-                    work.target[a] -= volume;
-                    work.target[b] += volume;
+                    target[a] -= volume;
+                    target[b] += volume;
                 }
                 FaceTerm::Stage {
                     conductance,
@@ -336,37 +555,47 @@ impl<'a> DiffusionWave<'a> {
                     let (cell, _) = mesh
                         .boundary_cell(index)
                         .ok_or_else(|| format!("face {index}: stage requires an external face"))?;
-                    work.face_weights[index] =
+                    face_weights[index] =
                         prepared.map_or_else(|| implicit * conductance, |p| p.weights[index]);
-                    work.target[cell] -=
-                        explicit * conductance * (previous_stage[cell] - elevation);
-                    work.stage_faces.push(StageFace {
+                    target[cell] -= explicit * conductance * (previous_stage[cell] - elevation);
+                    stage_faces.push(StageFace {
                         index,
                         cell,
                         elevation,
                     });
                 }
                 FaceTerm::Flux { discharge } if discharge.is_finite() => {
-                    let (cell, sign) = mesh.boundary_cell(index).ok_or_else(|| {
-                        format!("face {index}: discharge requires an external face")
-                    })?;
-                    work.target[cell] -= dt * f64::from(sign) * discharge;
+                    match mesh.boundary_cell(index) {
+                        Some((cell, sign)) => target[cell] -= dt * f64::from(sign) * discharge,
+                        // An interior transfer (same-mesh gate) leaves the face's first cell.
+                        None => {
+                            target[a] -= dt * discharge;
+                            target[b] += dt * discharge;
+                        }
+                    }
                 }
                 _ => return Err(format!("face {index}: invalid DW face term")),
             }
         }
 
-        for (cell, sum) in work.conductance_sum.iter_mut().enumerate() {
+        for (cell, sum) in conductance_sum.iter_mut().enumerate() {
             *sum = mesh
                 .cell_faces(cell)
                 .iter()
-                .filter(|entry| matches!(face_terms[entry.face], FaceTerm::Interior { .. }))
-                .map(|entry| work.face_weights[entry.face])
+                .filter(|entry| matches!(terms[entry.face], FaceTerm::Interior { .. }))
+                .map(|entry| face_weights[entry.face])
                 .sum();
         }
         drop(p_assemble);
-        work.stage.copy_from_slice(previous_stage);
-        work.outer_stage.copy_from_slice(previous_stage);
+        let pressure_diag = zeroed(pressure_diag, n);
+        let target_with_stage = zeroed(target_with_stage, n);
+        let mut stage = previous_stage.to_vec();
+        let rhs = zeroed(rhs, n);
+        let delta = zeroed(delta, n);
+        let pressure = zeroed(pressure, n);
+        let residual_area = zeroed(residual_area, n);
+        outer_stage.clear();
+        outer_stage.extend_from_slice(previous_stage);
         let mut outer_iterations = 1;
         let mut inner_iterations = 0;
         let mut iterations = 0;
@@ -377,110 +606,78 @@ impl<'a> DiffusionWave<'a> {
             mesh,
             previous_stage,
             &self.active_boundaries,
+            &self.active_structures,
             &self.matrix.pattern,
             self.solver.name(),
         );
         drop(p_select);
         let mut accepted_before_correction = None;
+        // Same-mesh gates are evaluated once per outer iteration, at the stage entering it (the
+        // stage the step starts from on the first). Inside the iteration the transfer is the
+        // value there plus the upstream cell's tangent, whose slope joins that cell's diagonal.
+        // A stage the inner solves pass through never reaches the gate law.
+        let mut held = match interior {
+            Some(interior) => interior.evaluate(outer_stage)?,
+            None => Vec::new(),
+        };
+        if let Some(interior) = interior {
+            interior.applied(&held);
+        }
+        // Set when the flow test says the structures still move: this iteration cannot end.
+        let mut gates_moving = false;
         loop {
+            // Native evaluates cell volumes with each residual, except the one fast-unsteady
+            // repeats after an accepted unconditional correction.
+            if accepted_before_correction.is_none()
+                && let Some(tracked) = self.volume_stage.as_mut()
+            {
+                tracked.copy_from_slice(&stage);
+            }
+            apply_transfers(mesh, dt, &held, outer_stage, &stage, &mut terms, target)?;
             let p_rows = crate::prof::phase("dw.rows");
-            work.pressure_diag.copy_from_slice(&work.conductance_sum);
-            match self.fp_mode {
-                FloatingPointMode::LegacyParity => {
-                    work.target_with_stage.copy_from_slice(&work.target);
-                    for &StageFace {
-                        index,
-                        cell,
-                        elevation,
-                    } in &work.stage_faces
-                    {
-                        let weight = if outer_iterations > 1 {
-                            prepared
-                                .map_or(work.face_weights[index], |p| p.outer_stage_weights[index])
-                        } else {
-                            work.face_weights[index]
-                        };
-                        work.pressure_diag[cell] += weight;
-                        work.target_with_stage[cell] += weight * elevation;
-                    }
-                    for (i, &z) in work.stage.iter().enumerate() {
-                        let (volume, surface) = memo_storage(&mut work.storage_memo, area, i, z);
-                        work.rhs[i] = work.target_with_stage[i] - volume;
-                        self.matrix.values[diagonal[i]] = surface + work.pressure_diag[i];
-                        work.residual_area[i] = surface
-                            .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
-                        // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
-                        if self.matrix.values[diagonal[i]] == 0.0 {
-                            self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
-                        }
-                    }
-                    drop(p_rows);
-                    let p_product = crate::prof::phase("dw.pressure_product");
-                    pressure_product(
-                        &self.matrix,
-                        &work.pressure_diag,
-                        &work.stage,
-                        &mut work.pressure,
-                    );
-                    for (b, p) in work.rhs.iter_mut().zip(&work.pressure) {
-                        *b -= p;
-                    }
-                    drop(p_product);
-                }
-                FloatingPointMode::WellBalanced => {
-                    work.stage_terms.clear();
-                    for &StageFace {
-                        index,
-                        cell,
-                        elevation,
-                    } in &work.stage_faces
-                    {
-                        let weight = if outer_iterations > 1 {
-                            prepared
-                                .map_or(work.face_weights[index], |p| p.outer_stage_weights[index])
-                        } else {
-                            work.face_weights[index]
-                        };
-                        work.pressure_diag[cell] += weight;
-                        work.stage_terms.push((cell, weight, elevation));
-                    }
-                    for (i, &z) in work.stage.iter().enumerate() {
-                        let (volume, surface) = memo_storage(&mut work.storage_memo, area, i, z);
-                        work.rhs[i] = work.target[i] - volume;
-                        self.matrix.values[diagonal[i]] = surface + work.pressure_diag[i];
-                        work.residual_area[i] = surface
-                            .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
-                        // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
-                        if self.matrix.values[diagonal[i]] == 0.0 {
-                            self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
-                        }
-                    }
-                    drop(p_rows);
-                    let p_product = crate::prof::phase("dw.pressure_product");
-                    pressure_product_well_balanced(
-                        &self.matrix,
-                        &work.stage,
-                        &work.stage_terms,
-                        &mut work.pressure,
-                        &mut work.pressure_comp,
-                    );
-                    for (b, p) in work.rhs.iter_mut().zip(&work.pressure) {
-                        *b -= p;
-                    }
-                    drop(p_product);
+            pressure_diag.copy_from_slice(conductance_sum);
+            target_with_stage.copy_from_slice(target);
+            for &StageFace {
+                index,
+                cell,
+                elevation,
+            } in stage_faces.iter()
+            {
+                let weight = if outer_iterations > 1 {
+                    prepared.map_or(face_weights[index], |p| p.outer_stage_weights[index])
+                } else {
+                    face_weights[index]
+                };
+                pressure_diag[cell] += weight;
+                target_with_stage[cell] += weight * elevation;
+            }
+            for (i, &(volume, area)) in self.storage.values.iter().enumerate() {
+                rhs[i] = add_late_source(target_with_stage[i], late_sources, i, dt) - volume;
+                self.matrix.values[diagonal[i]] = area + pressure_diag[i];
+                residual_area[i] =
+                    area.max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
+                // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
+                if self.matrix.values[diagonal[i]] == 0.0 {
+                    self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
                 }
             }
+            for transfer in &held {
+                self.matrix.values[diagonal[transfer.cell]] += dt * transfer.slope;
+            }
+            drop(p_rows);
+            let p_product = crate::prof::phase("dw.pressure_product");
+            pressure_product(&self.matrix, pressure_diag, &stage, pressure);
+            for (b, p) in rhs.iter_mut().zip(pressure.iter()) {
+                *b -= p;
+            }
+            drop(p_product);
             let p_scan = crate::prof::phase("dw.residual_scan");
-            let maximum_volume_residual = work.rhs.iter().map(|x| x.abs()).fold(0.0, f64::max);
+            let maximum_volume_residual = rhs.iter().map(|x| x.abs()).fold(0.0, f64::max);
             let mut residual_depth = (0.0, -1);
             correction = (0.0, -1);
-            for (i, (&current, &outer)) in work.stage.iter().zip(&work.outer_stage).enumerate() {
+            for (i, (&current, &outer)) in stage.iter().zip(outer_stage.iter()).enumerate() {
                 if current > f64::from(mesh.cells[i].minimum_elevation) {
-                    update_maximum(
-                        &mut residual_depth,
-                        work.rhs[i].abs() / work.residual_area[i],
-                        i,
-                    );
+                    update_maximum(&mut residual_depth, rhs[i].abs() / residual_area[i], i);
                     update_maximum(&mut correction, (current - outer).abs(), i);
                 }
             }
@@ -490,50 +687,85 @@ impl<'a> DiffusionWave<'a> {
             drop(p_scan);
             let accepted_before = accepted_before_correction.take();
             let reported_residual = accepted_before.unwrap_or(residual_depth);
+            // Under `native_iteration_cap` an outer iteration also ends when its own solve
+            // count reaches the limit, and the step ends when the solves of all its outer
+            // iterations reach it. The total is tested only here, at the end of an outer
+            // iteration, so a step can use more solves than the limit.
+            let solve_limit = controls.max_iterations + 1;
+            let inner_at_limit = controls.native_iteration_cap && inner_iterations >= solve_limit;
+            let step_at_limit = controls.native_iteration_cap && iterations >= solve_limit;
             // The first native correction is unconditional for a nonzero balance.
             // It can wet a dry cell even when the wet-cell residual is zero.
             if accepted_before.is_some()
+                || inner_at_limit
                 || ((inner_iterations > 0 || maximum_volume_residual == 0.0)
                     && residual_depth.0 < controls.volume_tolerance)
             {
-                if correction.0 < controls.stage_tolerance
-                    || outer_iterations == controls.max_iterations
+                if (correction.0 < controls.stage_tolerance && !gates_moving)
+                    || step_at_limit
+                    || (!controls.native_iteration_cap
+                        && outer_iterations == controls.max_iterations)
                 {
-                    let final_stage = work.stage.clone();
-                    self.outer_reference.copy_from_slice(&work.outer_stage);
+                    self.outer_reference.copy_from_slice(outer_stage);
                     self.diagnostics = dw_iteration_record(
                         iterations,
                         outer_iterations - 1,
                         reported_residual,
                         correction,
-                        correction.0 < controls.stage_tolerance,
-                        // A step that needs no solve reports the full domain.
+                        // A zero correction is reported first, then the limit, then a
+                        // correction within tolerance.
+                        (correction.0 < controls.stage_tolerance && !step_at_limit)
+                            || correction.0 == 0.0,
+                        // A step that needs no solve reports the step-start grid while any
+                        // cell is wet (the correction scan found a cell), else the full domain.
                         active
                             .as_ref()
-                            .filter(|_| iterations > 0)
+                            .filter(|_| iterations > 0 || correction.1 >= 0)
                             .map_or(100.0, |grid| grid.percent(n)),
                     );
                     self.active_cache.park(active.take());
+                    self.report_storage(evaluations_before);
                     return Ok(self.finish_step(
-                        final_stage,
-                        face_terms,
+                        stage,
+                        &terms,
                         iterations,
                         maximum_volume_residual,
                     ));
                 }
+                // The next outer iteration enters at this stage: evaluate the gates there, so
+                // the local grid below takes the new value.
+                if let Some(interior) = interior {
+                    let mut fresh = interior.evaluate(&stage)?;
+                    gates_moving = interior.relax(&mut fresh, &held, outer_iterations)?;
+                    held = fresh;
+                    interior.applied(&held);
+                    apply_transfers(mesh, dt, &held, &stage, &stage, &mut terms, target)?;
+                }
                 // Native evaluates a local grid at the start of every later outer iteration.
+                // A local grid ends the step, so it waits while the flow test holds it open.
                 let p_partial = crate::prof::phase("dw.partial");
                 if controls.theta == 1.0
+                    && !gates_moving
                     && let Some(prepared) = prepared
                     && let Some(grid) = PartialGrid::select(
                         mesh,
-                        &work.stage,
-                        &work.outer_stage,
+                        &stage,
+                        outer_stage,
                         previous_stage,
                         outer_iterations == 1,
                         controls.stage_tolerance,
                         &CurrentGrid {
                             cells: active.as_ref().map(ActiveDomain::grid_cells),
+                        },
+                        if self.imposed_ghosts_do_not_seed {
+                            stage_faces.as_slice()
+                        } else {
+                            &[]
+                        },
+                        if controls.native_partial_structure_seeds {
+                            &self.active_structures
+                        } else {
+                            &[]
                         },
                     )
                     && let Some(partial) = grid.try_correction(
@@ -541,42 +773,49 @@ impl<'a> DiffusionWave<'a> {
                             mesh,
                             face_slots: &self.face_slots,
                             full: &self.matrix,
-                            stage_faces: &work.stage_faces,
+                            stage_faces,
                             prepared,
-                            base_target: &work.base_target,
-                            face_terms,
+                            base_target,
+                            late_sources,
+                            face_terms: &terms,
                             controls,
-                            fp_mode: self.fp_mode,
+                            solves_before: iterations,
                         },
-                        &work.stage,
-                        |i, z| memo_storage(&mut work.storage_memo, area, i, z),
+                        &stage,
+                        |i, z| self.storage.get(flow_area, i, z),
                         self.solver.name(),
                     )?
                 {
                     self.outer_reference.copy_from_slice(&partial.reference);
+                    // The last local solve starts from `reference` without a later residual.
+                    if let Some(tracked) = self.volume_stage.as_mut() {
+                        tracked.copy_from_slice(&partial.reference);
+                    }
                     self.diagnostics = dw_iteration_record(
                         iterations + partial.solves,
                         outer_iterations + partial.solves - 1,
                         partial.residual,
                         partial.correction,
-                        true,
+                        !partial.capped,
                         grid.active_percent(),
                     );
                     self.active_cache.park(active.take());
+                    self.report_storage(evaluations_before);
                     return Ok(self.finish_step(
                         partial.stage,
-                        face_terms,
+                        &terms,
                         iterations + 1,
                         partial.maximum_volume_residual,
                     ));
                 }
                 drop(p_partial);
-                work.outer_stage.copy_from_slice(&work.stage);
+                outer_stage.copy_from_slice(&stage);
                 outer_iterations += 1;
                 inner_iterations = 0;
                 continue;
             }
-            if inner_iterations == controls.max_iterations {
+            // Without the opt-in, an outer iteration that runs out of solves stops the run.
+            if !controls.native_iteration_cap && inner_iterations == controls.max_iterations {
                 break;
             }
             // The unconditional first solve can start with a residual already in
@@ -586,37 +825,44 @@ impl<'a> DiffusionWave<'a> {
             }
             let p_solve = crate::prof::phase("dw.solve");
             let solved_active = if let Some(grid) = active.as_mut() {
-                grid.solve(&self.matrix, &work.rhs, &mut work.delta)?
+                grid.solve(&self.matrix, rhs, delta)?
             } else {
                 false
             };
             if !solved_active {
                 self.active_cache.park(active.take());
                 self.solver
-                    .factor_solve(&self.matrix, &work.rhs, &mut work.delta)
+                    .factor_solve_analyzed(&self.matrix, rhs, delta)
                     .map_err(|e| e.to_string())?;
             }
             drop(p_solve);
-            for (i, (z, &dz)) in work.stage.iter_mut().zip(&work.delta).enumerate() {
+            for (i, (z, &dz)) in stage.iter_mut().zip(delta.iter()).enumerate() {
                 if !dz.is_finite() {
                     return Err(format!("cell {i}: non-finite DW stage correction"));
                 }
                 *z += dz;
+                self.storage.refresh(flow_area, i, *z);
             }
             inner_iterations += 1;
             iterations += 1;
         }
-        let (cell, &residual) = work
-            .rhs
+        let (cell, &residual) = rhs
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
             .unwrap();
         Err(format!(
             "DW volume balance did not converge: cell {cell}, residual {residual} ft^3, stage {} ft, invert {} ft, max correction {} ft",
-            work.stage[cell], mesh.cells[cell].minimum_elevation, correction.0,
+            stage[cell], mesh.cells[cell].minimum_elevation, correction.0,
         ))
     }
+    /// Phase-profile builds: the step's `cell_storage` evaluations.
+    fn report_storage(&self, before: u64) {
+        if cfg!(feature = "phase-profile") {
+            crate::prof::count("dw.storage_evaluations", self.storage.evaluations - before);
+        }
+    }
+
     fn finish_step(
         &self,
         mut stage: Vec<f64>,
@@ -626,6 +872,14 @@ impl<'a> DiffusionWave<'a> {
     ) -> Step {
         let _p = crate::prof::phase("dw.finish");
         let mesh = &self.area.mesh;
+        let floor = |stage: &mut [f64]| {
+            for (stage, cell) in stage.iter_mut().zip(&mesh.cells) {
+                *stage = stage.max(f64::from(cell.minimum_elevation));
+            }
+        };
+        if self.discharge_after_floor {
+            floor(&mut stage);
+        }
         // Every face reports its discharge at the accepted stage, including the faces a local
         // grid cut: native evaluates them again after the local correction (BaldEagle p18
         // BaldEagleCr at 34.83 h).
@@ -649,9 +903,7 @@ impl<'a> DiffusionWave<'a> {
                 }
             })
             .collect();
-        for (stage, cell) in stage.iter_mut().zip(&mesh.cells) {
-            *stage = stage.max(f64::from(cell.minimum_elevation));
-        }
+        floor(&mut stage);
         Step {
             stage,
             discharge,
@@ -669,7 +921,17 @@ pub(crate) fn pressure_product(
     stage: &[f64],
     out: &mut [f64],
 ) {
-    let pattern = &matrix.pattern;
+    pressure_product_with(&matrix.pattern, &matrix.values, diagonal, stage, out);
+}
+
+/// [`pressure_product`] with the stored values apart from their pattern.
+pub(crate) fn pressure_product_with(
+    pattern: &CsrPattern,
+    values: &[f64],
+    diagonal: &[f64],
+    stage: &[f64],
+    out: &mut [f64],
+) {
     for (row, value) in out.iter_mut().enumerate() {
         let start = pattern.row_ptr[row];
         let end = pattern.row_ptr[row + 1];
@@ -677,7 +939,7 @@ pub(crate) fn pressure_product(
             let coefficient = if index == start {
                 diagonal[row]
             } else {
-                matrix.values[index]
+                values[index]
             };
             coefficient * stage[pattern.col_idx[index]]
         };
@@ -693,68 +955,8 @@ pub(crate) fn pressure_product(
     }
     for (row, &z) in stage.iter().enumerate() {
         for index in pattern.row_ptr[row] + 1..pattern.row_ptr[row + 1] {
-            out[pattern.col_idx[index]] += matrix.values[index] * z;
+            out[pattern.col_idx[index]] += values[index] * z;
         }
-    }
-}
-
-/// Evaluate the symmetric Laplacian pressure product in the specified [`FloatingPointMode`].
-///
-/// In [`FloatingPointMode::LegacyParity`], computes the legacy row-summed absolute-stage
-/// product `diagonal[i] * stage[i] + sum_{j != i} A_ij * stage[j]`.
-/// In [`FloatingPointMode::WellBalanced`], evaluates edge differences
-/// `sum_{j != i} (-A_ij) * (stage[i] - stage[j])` with Neumaier compensated summation,
-/// preserving exact `0.0` at lake-at-rest.
-pub fn pressure_product_with_mode(
-    matrix: &CsrMatrix,
-    diagonal: &[f64],
-    stage: &[f64],
-    out: &mut [f64],
-    mode: FloatingPointMode,
-) {
-    match mode {
-        FloatingPointMode::LegacyParity => pressure_product(matrix, diagonal, stage, out),
-        FloatingPointMode::WellBalanced => {
-            let mut comp = vec![0.0; out.len()];
-            pressure_product_well_balanced(matrix, stage, &[], out, &mut comp);
-        }
-    }
-}
-
-/// Well-balanced symmetric Laplacian pressure product using edge differences
-/// `sum_j w_ij (z_i - z_j) + sum_b w_b (z_i - z_b)` with Neumaier compensated summation.
-pub(crate) fn pressure_product_well_balanced(
-    matrix: &CsrMatrix,
-    stage: &[f64],
-    stage_terms: &[(usize, f64, f64)],
-    out: &mut [f64],
-    comp: &mut [f64],
-) {
-    out.fill(0.0);
-    comp.fill(0.0);
-    let pattern = &matrix.pattern;
-    for row in 0..pattern.n {
-        let start = pattern.row_ptr[row];
-        let end = pattern.row_ptr[row + 1];
-        let z_row = stage[row];
-        for index in start + 1..end {
-            let col = pattern.col_idx[index];
-            let weight = -matrix.values[index];
-            if weight != 0.0 {
-                let flux = weight * (z_row - stage[col]);
-                neumaier_add(&mut out[row], &mut comp[row], flux);
-                neumaier_add(&mut out[col], &mut comp[col], -flux);
-            }
-        }
-    }
-    for &(cell, weight, elevation) in stage_terms {
-        if weight != 0.0 {
-            let flux = weight * (stage[cell] - elevation);
-            neumaier_add(&mut out[cell], &mut comp[cell], flux);
-        }
-    }
-    for (sum, c) in out.iter_mut().zip(comp.iter()) {
-        *sum += *c;
     }
 }
 pub(crate) fn update_maximum(maximum: &mut (f64, i32), value: f64, cell: usize) {
@@ -824,16 +1026,18 @@ pub fn faer_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::default())
 }
 
-/// The faer backend for patterns re-analysed per wet set or local grid (AMD under `auto`).
-#[cfg(feature = "faer")]
-pub fn faer_variable_pattern_solver() -> Box<dyn LinearSolver> {
-    Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::for_variable_patterns())
-}
-
-/// Opt-in double-pairwise aggregation AMG-FCG backend (`--solver amg`).
-/// See `equivalence/cpu-amg.json` for the post-fix per-plan parity records.
+/// Opt-in double-pairwise aggregation AMG-FCG backend (`--solver amg`). Experimental, capped at
+/// L2, and never the default. Nothing routes to it in this tree: the CLI option and the refusal of
+/// the SWE-ELM route (`solver.amg_route_unqualified`) arrive with the routing change.
 pub fn amg_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::amg::AmgSpdSolver::default())
+}
+
+/// The CUDA AGMG hybrid solver (`--solver gpu-amg`): systems of at least
+/// `FAST_UNSTEADY_GPU_AMG_MIN_N` unknowns solve on the GPU, smaller ones on the CPU AMG solver.
+#[cfg(feature = "gpu-amg")]
+pub fn gpu_amg_solver() -> Box<dyn LinearSolver> {
+    Box::new(fast_unsteady_gpu_dw_cuda::GpuAmgSpdSolver::default())
 }
 
 /// The native-style one-core MKL backend with a fixed symbolic pattern.
@@ -844,8 +1048,333 @@ pub fn mkl_solver() -> Box<dyn LinearSolver> {
     ))
 }
 
-#[cfg(all(test, feature = "faer"))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::forcing::tests::two_cell_area;
+    use fast_unsteady_linalg::skyline::SkylineSolver;
+
+    #[test]
+    fn the_floor_switch_changes_the_discharge_from_a_stage_below_the_bed() {
+        let area = two_cell_area();
+        let mut engine = DiffusionWave::new(&area, Box::new(SkylineSolver::new())).unwrap();
+        // Cell 1 (minimum 100.5 ft) ends the solve below its bed.
+        let terms = [
+            FaceTerm::Closed,
+            FaceTerm::Closed,
+            FaceTerm::Interior { conductance: 2.0 },
+        ];
+        let stage = vec![101.0, 100.0];
+        engine.discharge_after_floor = false;
+        let off = engine.finish_step(stage.clone(), &terms, 0, 0.0);
+        engine.discharge_after_floor = true;
+        let on = engine.finish_step(stage, &terms, 0, 0.0);
+        assert_eq!(off.discharge[2], 2.0);
+        assert_eq!(on.discharge[2], 1.0);
+        // The returned stage is floored either way.
+        assert_eq!(off.stage, [101.0, 100.5]);
+        assert_eq!(on.stage, [101.0, 100.5]);
+    }
+}
+
+#[cfg(test)]
+mod assumed_rules_tests {
+    use super::*;
+    use crate::forcing::tests::two_cell_area;
+    use fast_unsteady_linalg::skyline::SkylineSolver;
+
+    #[test]
+    fn a_late_source_joins_after_the_boundary_term() {
+        // 1000 ft3 stored, 512 ft3 leaving through a boundary face and a rain volume of half
+        // an ulp of 1000: the rain survives only when it joins last.
+        let rain = [2.0_f64.powi(-44)];
+        let early = (1000.0 + rain[0]) - 512.0;
+        let late = add_late_source(1000.0 - 512.0, Some(&rain), 0, 1.0);
+        assert_eq!(early, 488.0);
+        assert_eq!(late, 488.0 + rain[0]);
+        assert_ne!(early.to_bits(), late.to_bits());
+        assert_eq!(add_late_source(early, None, 0, 1.0), early);
+    }
+
+    #[test]
+    fn rain_last_solves_the_same_balance() {
+        let area = two_cell_area();
+        let controls = StepControls {
+            seconds: 30.0,
+            theta: 1.0,
+            stage_tolerance: 1e-10,
+            volume_tolerance: 1e-10,
+            max_iterations: 40,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let faces = [
+            FaceTerm::Flux { discharge: -1.0 },
+            FaceTerm::Closed,
+            FaceTerm::Interior { conductance: 5.0 },
+        ];
+        let stage = [101.0, 101.5];
+        let run = |rain_last: bool, rain: &[f64]| {
+            let mut engine = DiffusionWave::new(&area, Box::new(SkylineSolver::new())).unwrap();
+            engine.set_rain_last(rain_last);
+            engine.step(&stage, &faces, rain, controls).unwrap().stage
+        };
+        // Without rain the two orders are the same sums.
+        assert_eq!(run(false, &[0.0, 0.0]), run(true, &[0.0, 0.0]));
+        let (early, late) = (run(false, &[0.5, 0.25]), run(true, &[0.5, 0.25]));
+        for (a, b) in early.iter().zip(&late) {
+            assert!((a - b).abs() < 1e-9, "{early:?} {late:?}");
+        }
+        assert!(late[0] > run(true, &[0.0, 0.0])[0]);
+    }
+}
+
+#[cfg(test)]
+mod native_iteration_cap_tests {
+    use super::*;
+    use crate::forcing::tests::two_cell_area;
+    use crate::htab::Tables;
+    use fast_unsteady_linalg::skyline::SkylineSolver;
+
+    /// The two-cell mesh with cell 0's storage slope halving from 1024 ft² at each whole foot
+    /// above 100 ft. Each solve of a 1488 ft³ inflow from 100.5 ft then lands on an exact binary
+    /// fraction: 101.953125, 102.90625, 103.8125, 104.625, 105.25 and last 105.5 ft.
+    fn stepped_area() -> FlowArea {
+        let mut area = two_cell_area();
+        area.tables.cell_volume = Tables {
+            ranges: vec![0..7, 7..10, 10..10, 10..10],
+            values: vec![
+                [100.0, 0.0],
+                [101.0, 1024.0],
+                [102.0, 1536.0],
+                [103.0, 1792.0],
+                [104.0, 1920.0],
+                [105.0, 1984.0],
+                [106.0, 2016.0],
+                [100.5, 0.0],
+                [101.5, 100.0],
+                [102.5, 200.0],
+            ],
+        };
+        area
+    }
+
+    /// One 1 s step with every face closed and `inflow` ft³/s into cell 0.
+    fn step(
+        inflow: f64,
+        max_iterations: usize,
+        cap: bool,
+    ) -> Result<(Step, AreaIteration), String> {
+        let area = stepped_area();
+        let mut engine = DiffusionWave::new(&area, Box::new(SkylineSolver::new()))?;
+        let step = engine.step(
+            &[100.5, 100.5],
+            &[FaceTerm::Closed; 3],
+            &[inflow, 0.0],
+            StepControls {
+                seconds: 1.0,
+                theta: 1.0,
+                stage_tolerance: 1e-6,
+                volume_tolerance: 1e-6,
+                max_iterations,
+                native_iteration_cap: cap,
+                native_partial_structure_seeds: false,
+            },
+        )?;
+        Ok((step, engine.diagnostics()))
+    }
+
+    /// Solves, cell 0's stage and the reported status of the six-solve inflow.
+    fn run(max_iterations: usize, cap: bool) -> Result<(usize, f64, i32), String> {
+        let (step, record) = step(1488.0, max_iterations, cap)?;
+        Ok((step.iterations, step.stage[0], record.status))
+    }
+
+    #[test]
+    fn a_step_within_the_limit_is_unchanged_by_the_cap() {
+        for max_iterations in [6, 20] {
+            for cap in [false, true] {
+                assert_eq!(run(max_iterations, cap), Ok((6, 105.5, 7)), "{cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_the_cap_an_outer_iteration_out_of_solves_stops_the_run() {
+        for max_iterations in [3, 5] {
+            let error = run(max_iterations, false).unwrap_err();
+            assert!(error.contains("did not converge"), "{error}");
+        }
+    }
+
+    #[test]
+    fn with_the_cap_the_step_is_accepted_at_the_maximum_plus_one() {
+        // Four solves of the six, short of the balance.
+        assert_eq!(run(3, true), Ok((4, 104.625, -1)));
+        let (step, _) = step(1488.0, 3, true).unwrap();
+        assert_eq!(step.maximum_volume_residual, 40.0);
+        // The sixth solve closes the balance, and it is also the limit.
+        assert_eq!(run(5, true), Ok((6, 105.5, -1)));
+    }
+
+    #[test]
+    fn the_cap_counts_solves_where_the_default_counts_outer_iterations() {
+        // One linear solve of 256 ft³, corrected by 0.25 ft. The default accepts it at the last
+        // outer iteration; the cap allows one more, which finds nothing to correct.
+        for (cap, status) in [(false, -1), (true, 7)] {
+            let (step, record) = step(256.0, 1, cap).unwrap();
+            assert_eq!(
+                (step.iterations, step.stage[0], record.status),
+                (1, 100.75, status),
+                "{cap}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "faer"))]
+mod interior_flux_tests {
+    use super::*;
+    use crate::forcing::tests::two_cell_area;
+    use std::cell::RefCell;
+
+    /// A transfer out of cell 0 across face 2 of (stage - 100 ft) squared cfs.
+    struct Spill(RefCell<Vec<[f64; 2]>>);
+
+    impl InteriorFlux for Spill {
+        fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
+            self.0.borrow_mut().push([stage[0], stage[1]]);
+            let head = stage[0] - 100.0;
+            Ok(vec![Transfer {
+                face: 2,
+                cell: 0,
+                sign: 1.0,
+                toward: 1.0,
+                group: 0,
+                discharge: head * head,
+                slope: 2.0 * head,
+            }])
+        }
+    }
+
+    #[test]
+    fn a_transfer_is_evaluated_once_per_outer_iteration_and_held_with_its_tangent() {
+        let area = two_cell_area();
+        let spill = Spill(RefCell::default());
+        let mut engine = DiffusionWave::new(&area, faer_solver()).unwrap();
+        let controls = StepControls {
+            seconds: 10.0,
+            theta: 1.0,
+            stage_tolerance: 1e-4,
+            volume_tolerance: 1e-6,
+            max_iterations: 20,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let previous = [101.8, 100.6];
+        let terms = [
+            FaceTerm::Closed,
+            FaceTerm::Closed,
+            FaceTerm::Flux {
+                discharge: 1.8 * 1.8,
+            },
+        ];
+        let step = engine
+            .step_weighted(&previous, &terms, &[0.0; 2], controls, None, Some(&spill))
+            .unwrap();
+        let calls = spill.0.borrow();
+        let outer = engine.diagnostics().outer as usize + 1;
+        assert!(outer > 1);
+        assert_eq!(calls.len(), outer);
+        assert_eq!(calls[0], previous);
+        // The accepted discharge is the last evaluation's tangent, and both cells see it.
+        let head = calls[outer - 1][0] - 100.0;
+        let held = head * head + 2.0 * head * (step.stage[0] - calls[outer - 1][0]);
+        assert!((step.discharge[2] - held).abs() < 1e-12);
+        let out = 100.0 * (previous[0] - step.stage[0]);
+        let into = 100.0 * (step.stage[1] - previous[1]);
+        assert!((out - 10.0 * held).abs() < 1e-3, "{out} {held}");
+        assert!((into - 10.0 * held).abs() < 1e-3, "{into} {held}");
+    }
+
+    /// `Spill` with the gate relaxation, holding the step open below `hold_until`.
+    struct Relaxed {
+        spill: Spill,
+        applied: RefCell<Vec<f64>>,
+        hold_until: usize,
+    }
+
+    impl InteriorFlux for Relaxed {
+        fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
+            self.spill.evaluate(stage)
+        }
+
+        fn relax(
+            &self,
+            fresh: &mut [Transfer],
+            applied: &[Transfer],
+            k: usize,
+        ) -> Result<bool, String> {
+            let tolerance = crate::gate_coupling::FlowTolerance {
+                relative: 1.0,
+                minimum: 1e9,
+            };
+            crate::gate_coupling::relax(fresh, applied, k, tolerance)?;
+            Ok(k < self.hold_until)
+        }
+
+        fn applied(&self, transfers: &[Transfer]) {
+            self.applied.borrow_mut().push(transfers[0].discharge);
+        }
+    }
+
+    #[test]
+    fn relaxed_flows_are_applied_and_a_held_step_takes_more_iterations() {
+        let area = two_cell_area();
+        let gates = Relaxed {
+            spill: Spill(RefCell::default()),
+            applied: RefCell::default(),
+            hold_until: 4,
+        };
+        let mut engine = DiffusionWave::new(&area, faer_solver()).unwrap();
+        let controls = StepControls {
+            seconds: 10.0,
+            theta: 1.0,
+            stage_tolerance: 1e-4,
+            volume_tolerance: 1e-6,
+            max_iterations: 20,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let previous = [101.8, 100.6];
+        let terms = [
+            FaceTerm::Closed,
+            FaceTerm::Closed,
+            FaceTerm::Flux {
+                discharge: 1.8 * 1.8,
+            },
+        ];
+        let step = engine
+            .step_weighted(&previous, &terms, &[0.0; 2], controls, None, Some(&gates))
+            .unwrap();
+        let calls = gates.spill.0.borrow();
+        let applied = gates.applied.borrow();
+        // Iterations 1 to 3 were held open, so the step has five at least.
+        let outer = engine.diagnostics().outer as usize + 1;
+        assert!(outer >= 5, "{outer}");
+        assert_eq!(applied.len(), calls.len());
+        // Entering the second iteration: 0.9 of the new flow and 0.1 of the one before.
+        let law = |x: f64| (x - 100.0) * (x - 100.0);
+        let second = 0.9 * law(calls[1][0]) + 0.1 * law(calls[0][0]);
+        assert!((applied[1] - second).abs() < 1e-5, "{}", applied[1]);
+        let last = calls[calls.len() - 1][0];
+        let held = applied[applied.len() - 1] + 2.0 * (last - 100.0) * (step.stage[0] - last);
+        assert!((step.discharge[2] - held).abs() < 1e-6);
+    }
+}
+
+#[cfg(all(test, feature = "faer"))]
+mod amg_parity_tests {
     use super::*;
     use crate::htab::{FaceMemo, HydraulicTables, Tables};
     use crate::mesh::{Cell, Face, Mesh, OrientedFace};
@@ -1010,34 +1539,33 @@ mod tests {
         )
     }
 
-    fn compare_wetting_front(
-        reference: Box<dyn LinearSolver>,
-        candidate: Box<dyn LinearSolver>,
-    ) -> (f64, usize, usize) {
-        // The front crosses initially dry upland and an incised channel with stage/flux BCs.
-        // Active-domain and partial-grid solves precede later full-mesh solves.
+    #[test]
+    fn dw_amg_matches_faer_across_wetting_drying_and_partial_grids() {
+        // 30x30 = 900 physical cells (> 256 coarsest cutoff => exercises multi-level AMG-FCG),
+        // wetting front across initially dry upland + incised channel + stage/flux BCs +
+        // ActiveDomain + PartialGrid (< 30% active subgrid).
         let (nx, ny) = (30, 30);
         let dx = 50.0;
         let (area, west_faces, east_faces) = synthetic_flow_area(nx, ny, dx);
         let n = area.mesh.physical_cell_count;
         let face_count = area.mesh.faces.len();
 
-        let mut dw_reference = DiffusionWave::new(&area, reference).unwrap();
-        let mut dw_candidate = DiffusionWave::new(&area, candidate).unwrap();
+        let mut dw_faer = DiffusionWave::new(&area, faer_solver()).unwrap();
+        let mut dw_amg = DiffusionWave::new(&area, amg_solver()).unwrap();
         // Register west channel inlet boundary cells so the 5-hop ActiveDomain stays < 30%.
         let boundary_cells: Vec<usize> = (13..17).map(|y| y * nx).collect();
-        dw_reference.set_active_boundary_cells(boundary_cells.clone());
-        dw_candidate.set_active_boundary_cells(boundary_cells);
+        dw_faer.set_active_boundary_cells(boundary_cells.clone());
+        dw_amg.set_active_boundary_cells(boundary_cells);
 
         // Start completely dry except a shallow pond at the west channel inlet.
-        let mut stage_reference: Vec<f64> = (0..n)
+        let mut stage_faer: Vec<f64> = (0..n)
             .map(|i| f64::from(area.mesh.cells[i].minimum_elevation))
             .collect();
         for y in 13..17 {
             let c = y * nx;
-            stage_reference[c] += 2.5;
+            stage_faer[c] += 2.5;
         }
-        let mut stage_candidate = stage_reference.clone();
+        let mut stage_amg = stage_faer.clone();
 
         let controls = StepControls {
             seconds: 15.0,
@@ -1045,9 +1573,10 @@ mod tests {
             stage_tolerance: 0.005,
             volume_tolerance: 0.005,
             max_iterations: 20,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
         };
         let mut max_wse_diff = 0.0f64;
-        let mut wet_dry_differences = 0;
         let mut saw_partial = false;
         let mut saw_full = false;
 
@@ -1098,7 +1627,8 @@ mod tests {
             };
 
             let mut sources = vec![0.0; n];
-            // A remote rainfall patch forces full-mesh solves later in the transient.
+            // Later steps add a remote rainfall patch to force full-mesh multi-level AMG solves
+            // as well as partial-grid outer corrections!
             if step_idx >= 5 {
                 for y in 2..6 {
                     for x in 22..26 {
@@ -1107,35 +1637,46 @@ mod tests {
                 }
             }
 
-            let advance = |dw: &mut DiffusionWave<'_>, stage: &[f64]| {
-                let (terms, weights, outer_stage_weights, pressure) = build_terms(stage);
-                let prepared = PreparedFaces {
-                    weights: &weights,
-                    outer_stage_weights: &outer_stage_weights,
-                    pressure: &pressure,
-                };
-                dw.step_weighted(stage, &terms, &sources, controls, Some(prepared))
-                    .unwrap()
+            let (terms_f, w_f, ow_f, p_f) = build_terms(&stage_faer);
+            let prep_f = PreparedFaces {
+                weights: &w_f,
+                outer_stage_weights: &ow_f,
+                pressure: &p_f,
             };
-            let res_ref = advance(&mut dw_reference, &stage_reference);
-            let res_candidate = advance(&mut dw_candidate, &stage_candidate);
+            let res_f = dw_faer
+                .step_weighted(
+                    &stage_faer,
+                    &terms_f,
+                    &sources,
+                    controls,
+                    Some(prep_f),
+                    None,
+                )
+                .unwrap();
 
-            if dw_candidate.diagnostics().percent_active < 99.9 {
+            let (terms_a, w_a, ow_a, p_a) = build_terms(&stage_amg);
+            let prep_a = PreparedFaces {
+                weights: &w_a,
+                outer_stage_weights: &ow_a,
+                pressure: &p_a,
+            };
+            let res_a = dw_amg
+                .step_weighted(&stage_amg, &terms_a, &sources, controls, Some(prep_a), None)
+                .unwrap();
+
+            if dw_amg.diagnostics().percent_active < 99.9 {
                 saw_partial = true;
             } else {
                 saw_full = true;
             }
-            for (i, (&zr, &zc)) in res_ref.stage.iter().zip(&res_candidate.stage).enumerate() {
-                assert!(zr.is_finite() && zc.is_finite());
-                max_wse_diff = max_wse_diff.max((zr - zc).abs());
-                let wet_stage = f64::from(area.mesh.cells[i].minimum_elevation) + 1e-4;
-                wet_dry_differences += usize::from((zr > wet_stage) != (zc > wet_stage));
+            for (&zf, &za) in res_f.stage.iter().zip(&res_a.stage) {
+                max_wse_diff = max_wse_diff.max((zf - za).abs());
             }
-            stage_reference = res_ref.stage;
-            stage_candidate = res_candidate.stage;
+            stage_faer = res_f.stage;
+            stage_amg = res_a.stage;
         }
 
-        let wet_cells = stage_candidate
+        let wet_cells = stage_amg
             .iter()
             .enumerate()
             .filter(|&(i, &z)| z > f64::from(area.mesh.cells[i].minimum_elevation) + 1e-4)
@@ -1148,75 +1689,16 @@ mod tests {
             saw_partial,
             "expected partial/active subgrid solve to be exercised"
         );
-        assert!(saw_full, "expected full-mesh solve to be exercised");
-        (max_wse_diff, wet_cells, wet_dry_differences)
-    }
-
-    #[test]
-    fn dw_amg_matches_faer_across_wetting_drying_and_partial_grids() {
-        // 900 cells exceed the AMG coarsest cutoff (256) on the full-mesh steps.
-        let (max_wse_diff, wet_cells, _) = compare_wetting_front(faer_solver(), amg_solver());
+        assert!(
+            saw_full,
+            "expected full-mesh multi-level AMG solve to be exercised"
+        );
         eprintln!(
             "2D DW AMG vs faer (30x30, 12 steps, {wet_cells} wet cells): max |WSE_amg - WSE_faer| = {max_wse_diff:.3e} ft"
         );
         assert!(
             max_wse_diff < 1e-5,
             "2D DW WSE parity diff {max_wse_diff:.3e} ft >= 1e-5 ft (L2 gate 0.01 ft)"
-        );
-    }
-
-    #[test]
-    fn dw_mixed_faer_matches_f64_wetting_front_trajectory() {
-        use fast_unsteady_linalg::SolverError;
-        use fast_unsteady_linalg::faer_spd::{FaerSpdSolver, MixedStats, PrecisionMode};
-        use std::cell::Cell as Counter;
-        use std::rc::Rc;
-
-        struct ObservedFaer {
-            inner: FaerSpdSolver,
-            stats: Rc<Counter<MixedStats>>,
-        }
-
-        impl LinearSolver for ObservedFaer {
-            fn name(&self) -> &'static str {
-                self.inner.name()
-            }
-
-            fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError> {
-                self.inner.analyze(pattern)
-            }
-
-            fn factor(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError> {
-                self.inner.factor(matrix)
-            }
-
-            fn solve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolverError> {
-                let result = self.inner.solve(rhs, x);
-                self.stats.set(self.inner.mixed_stats());
-                result
-            }
-        }
-
-        let stats = Rc::new(Counter::new(MixedStats::default()));
-        let reference = FaerSpdSolver::default().with_precision_mode(PrecisionMode::F64);
-        let candidate = ObservedFaer {
-            inner: FaerSpdSolver::default().with_precision_mode(PrecisionMode::MixedF32Pcg),
-            stats: Rc::clone(&stats),
-        };
-        let (max_wse_diff, wet_cells, wet_dry_differences) =
-            compare_wetting_front(Box::new(reference), Box::new(candidate));
-        let stats = stats.get();
-        eprintln!(
-            "2D DW mixed faer vs f64 (30x30, 12 steps, {wet_cells} wet cells): \
-             max |stage delta| = {max_wse_diff:.3e} ft, {wet_dry_differences} wet/dry differences, \
-             {stats:?}"
-        );
-        assert!(stats.mixed_solves > 0 && stats.mixed_total_pcg_iters > 0);
-        assert_eq!(stats.mixed_fallbacks, 0);
-        assert_eq!(wet_dry_differences, 0);
-        assert!(
-            max_wse_diff <= 1e-8,
-            "peak stage delta = {max_wse_diff:.3e} ft"
         );
     }
 }

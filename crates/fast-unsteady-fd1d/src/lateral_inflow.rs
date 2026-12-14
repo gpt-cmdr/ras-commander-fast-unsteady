@@ -21,7 +21,7 @@ impl Inflow {
         self.critical.is_some()
     }
 
-    /// Slice request of native for a prescribed lateral
+    /// Slice request of native `us_time_window_hydro_crit_` for a prescribed lateral
     /// hydrograph: the ordinate change of the interval that holds the base-step end time `t`.
     pub(crate) fn slice_request(&self, t: f32) -> u32 {
         let Some(critical) = self.critical else {
@@ -131,6 +131,14 @@ pub(crate) fn add_initial_point_flows(
         flow[node] = flow[node - 1] + at_section[node - 1];
     }
     Ok(())
+}
+
+/// The float32 flow of each hydrograph at hour `t`.
+pub(crate) fn flows(inflows: &[Inflow], t: f32) -> Vec<f32> {
+    inflows
+        .iter()
+        .map(|inflow| at_hours(&inflow.ordinates, t))
+        .collect()
 }
 
 /// Updates the continuity source at each segment and returns the unpartitioned inflow sum.

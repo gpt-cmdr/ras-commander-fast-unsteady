@@ -9,18 +9,21 @@ binaries also contain or ship next to the third-party components below. Each kee
 |---|---|---|---|
 | Rust crates from crates.io | compiled into `fast-unsteady` | permissive (table below) | yes, in the binary |
 | HDF5 writer adapted from Terrio | `crates/fast-unsteady-h5` | MIT | yes, in the binary |
-| Intel oneMKL 2026.1.0 runtime | next to the executable in every release archive | Intel Simplified Software License | yes |
+| Intel oneMKL 2026.1.0 runtime (standard build) or 2021.3.0 runtime (HEC-RAS 6.6 build) | next to the executable in every release archive | Intel Simplified Software License | yes |
 | HEC-RAS `libmmd.dll` (Intel math library) | the user's own HEC-RAS 7.0.2 installation, only when `FAST_UNSTEADY_INTEL_LIBM` points at it | HEC-RAS terms | no |
 
 ## Intel oneMKL
 
-Release binaries link Intel oneMKL 2026.1.0 through its single dynamic library (`mkl_rt`) and use
+Standard release binaries link Intel oneMKL 2026.1.0, and the HEC-RAS 6.6 build links oneMKL
+2021.3.0 (the release HEC-RAS 6.6 ships), through its single dynamic library (`mkl_rt`) and use
 PARDISO and vector-math functions through the documented API. The binaries select oneMKL's
 **sequential** threading layer at start-up, so no OpenMP runtime is loaded or shipped. Each release
 archive ships the oneMKL runtime files the binary needs: `mkl_rt`, `mkl_core`, `mkl_sequential`, and
 the CPU-specific kernel and vector-math libraries (`mkl_def`, `mkl_mc3`, `mkl_avx2`, `mkl_avx512`,
-`mkl_avx10` and their `mkl_vml_*` counterparts). They are the unmodified files from the PyPI `mkl`
-2026.1.0 wheel, staged by `scripts/fetch-onemkl.py`, which checks each wheel's SHA-256 before
+`mkl_avx10` and their `mkl_vml_*` counterparts; for 2021.3.0, `mkl_def`, `mkl_mc`, `mkl_mc3`,
+`mkl_avx`, `mkl_avx2`, `mkl_avx512` and their `mkl_vml_*` counterparts). They are the unmodified
+files from the PyPI `mkl` wheel of that release (2021.3.0 is also under the Intel Simplified
+Software License), staged by `scripts/fetch-onemkl.py`, which checks each wheel's SHA-256 before
 extracting it. The archive also contains `LICENSE-oneMKL.txt` and `onemkl-manifest.json` with the
 file hashes.
 
