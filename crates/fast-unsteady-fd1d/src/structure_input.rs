@@ -21,7 +21,11 @@ impl SectionIndex {
         Self::from_mapping(count, &reverse, &forward)
     }
 
-    fn from_mapping(count: usize, reverse: &[i32], forward: &[i32]) -> Result<Self, Refusal> {
+    pub(crate) fn from_mapping(
+        count: usize,
+        reverse: &[i32],
+        forward: &[i32],
+    ) -> Result<Self, Refusal> {
         let invalid = || Refusal::invalid("NODE2ICS: inconsistent cross-section mapping");
         let entries = reverse.get(..count).ok_or_else(invalid)?;
         let mut by_node = vec![None; forward.len()];

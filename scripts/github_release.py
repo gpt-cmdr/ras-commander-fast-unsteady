@@ -78,11 +78,28 @@ def find_release(repo: str, tag: str):
     return None
 
 
+def unfolded_entries(root: Path = Path(".")) -> list:
+    """Files in ``changelog.d`` other than its README: entries CHANGELOG.md does not yet hold."""
+    folder = root / "changelog.d"
+    if not folder.is_dir():
+        return []
+    return sorted(p.name for p in folder.iterdir() if p.is_file() and p.name != "README.md")
+
+
 def main() -> None:
     if len(sys.argv) < 3:
         raise SystemExit(__doc__)
-    repo = os.environ["GITHUB_REPOSITORY"]
     action, tag = sys.argv[1], sys.argv[2]
+    if action == "create":
+        pending = unfolded_entries()
+        if pending:
+            # The release notes and the packaged CHANGELOG.md would leave these out without a word.
+            raise SystemExit(
+                f"changelog.d holds {len(pending)} entry file(s) that are not in CHANGELOG.md: "
+                f"{', '.join(pending)}\nMove them under the version heading in CHANGELOG.md, delete "
+                "the files and tag again (see changelog.d/README.md). No release was created."
+            )
+    repo = os.environ["GITHUB_REPOSITORY"]
     if action == "create":
         existing = find_release(repo, tag)
         if existing:

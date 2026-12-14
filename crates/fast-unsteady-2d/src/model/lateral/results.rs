@@ -3,12 +3,12 @@
 use super::{LateralCoupledModel, LateralCoupledOutput};
 use crate::model::AreaRun;
 use fast_unsteady_bundle::Bundle;
-use fast_unsteady_fd1d::{lateral_mesh::LateralMesh, report};
+use fast_unsteady_fd1d::{lateral_mesh::LateralMesh, model::CrossingNode, report};
 use fast_unsteady_h5::build::{
     attr_f32, attr_i32, attr_str, f32_dataset, i32_dataset, string_dataset,
 };
 use fast_unsteady_results::{
-    BASE_TS, LateralWeirSeries, LateralWeirValues, ResultsTree, UNSTEADY, computed_1d,
+    BASE_TS, CrossingKind, LateralWeirSeries, LateralWeirValues, ResultsTree, UNSTEADY, computed_1d,
 };
 use std::collections::BTreeMap;
 
@@ -165,9 +165,8 @@ impl LateralSeries {
             let (_, _, ratio) = weir.hydraulics(piece, section_stage, tail);
             submergence = submergence.max(ratio);
             if transfer > 0.0 {
-                // The reported variables are accumulated one call per wetted piece (whole when
-                // coupling sweeps are configured, otherwise per midpoint half), using the passed
-                // stage minus the chord crest at each call end.
+                // Native accumulates the reported variables in `lw_weir5a_`, one call per wetted
+                // midpoint half, using the passed stage minus the chord crest at each call end.
                 let native = weir.weir_calls(piece, section_stage, tail);
                 for call in native.calls {
                     let span = call.end - call.start;
@@ -466,6 +465,7 @@ impl LateralCoupledModel {
                 .ok_or("lateral structure overlaps the coupled schematic")?;
             *label = format!("{} LS", weir.name);
         }
+        label_crossings(&mut nodes, &self.river.crossing_nodes())?;
         let empty: Vec<_> = nodes.iter_mut().filter(|s| s.is_empty()).collect();
         if empty.len() != self.mesh.geometry.areas.len() {
             return Err("coupled schematic has unexpected unbound nodes".into());
@@ -478,5 +478,119 @@ impl LateralCoupledModel {
         tree.datasets
             .push(string_dataset(&path, 132, &nodes, false));
         Ok(())
+    }
+}
+
+/// Names the rated river crossings in the coupled node table, as the standalone writer does:
+/// `"{river} {reach} {station} BR"` (or `CV`) at the crossing's schematic node.
+fn label_crossings(nodes: &mut [String], crossings: &[CrossingNode]) -> Result<(), String> {
+    for crossing in crossings {
+        let suffix = match crossing.kind {
+            CrossingKind::Bridge => "BR",
+            CrossingKind::Culvert => "CV",
+        };
+        let label = nodes
+            .get_mut(crossing.node)
+            .filter(|value| value.is_empty())
+            .ok_or("river crossing overlaps the coupled schematic")?;
+        *label = format!("{} {suffix}", crossing.label);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod crossing_labels {
+    use super::{CrossingKind, CrossingNode, label_crossings};
+
+    fn bridge(node: usize, label: &str) -> CrossingNode {
+        CrossingNode {
+            node,
+            label: label.into(),
+            kind: CrossingKind::Bridge,
+        }
+    }
+
+    #[test]
+    fn a_bridge_is_named_at_its_schematic_node() {
+        let mut nodes = vec![String::new(); 6];
+        nodes[0] = "Bald Eagle Cr. Lock Haven 36800 XS".into();
+        let crossings = [
+            bridge(2, "Bald Eagle Cr. Lock Haven 36737"),
+            bridge(4, "Bald Eagle Cr. Lock Haven 23906"),
+        ];
+        label_crossings(&mut nodes, &crossings).unwrap();
+        assert_eq!(nodes[2], "Bald Eagle Cr. Lock Haven 36737 BR");
+        assert_eq!(nodes[4], "Bald Eagle Cr. Lock Haven 23906 BR");
+        // Nothing else is touched: the 2D area label is still to be written by the caller.
+        assert_eq!(
+            nodes.iter().filter(|label| label.is_empty()).count(),
+            3,
+            "{nodes:?}"
+        );
+    }
+
+    #[test]
+    fn a_culvert_takes_the_cv_suffix() {
+        let mut nodes = vec![String::new(); 2];
+        let culvert = CrossingNode {
+            node: 1,
+            label: "River Reach 12".into(),
+            kind: CrossingKind::Culvert,
+        };
+        label_crossings(&mut nodes, &[culvert]).unwrap();
+        assert_eq!(nodes[1], "River Reach 12 CV");
+    }
+
+    #[test]
+    fn a_crossing_may_not_overlap_a_named_node_or_leave_the_table() {
+        let mut nodes = vec![String::new(); 3];
+        nodes[1] = "X LS".into();
+        assert!(label_crossings(&mut nodes, &[bridge(1, "B")]).is_err());
+        assert!(label_crossings(&mut nodes, &[bridge(3, "B")]).is_err());
+        let mut twice = vec![String::new(); 3];
+        assert!(label_crossings(&mut twice, &[bridge(0, "A"), bridge(0, "B")]).is_err());
+    }
+
+    /// The coupled writer must name a bridge exactly as the standalone writer does.
+    #[test]
+    fn the_label_matches_the_standalone_writer() {
+        use fast_unsteady_results::{CrossingSeries, ResultsTree, write_crossings};
+        let block = [0.0f32; 3];
+        let series = [CrossingSeries {
+            schematic_node: 1,
+            label: "Bald Eagle Cr. Lock Haven 36737",
+            kind: CrossingKind::Bridge,
+            blocks: [&block, &block, &block],
+        }];
+        let mut tree = ResultsTree::default();
+        let nodes = vec!["Reach XS 1".to_owned(), "Reach XS 2".to_owned()];
+        write_crossings(&mut tree, nodes, &series).unwrap();
+        let mut coupled = vec![String::new(); 3];
+        coupled[0] = "Reach XS 1".into();
+        coupled[2] = "Reach XS 2".into();
+        label_crossings(
+            &mut coupled,
+            &[bridge(1, "Bald Eagle Cr. Lock Haven 36737")],
+        )
+        .unwrap();
+        assert_eq!(coupled[1], "Bald Eagle Cr. Lock Haven 36737 BR");
+        let path = format!(
+            "{}/Geometry Info/Node Info",
+            fast_unsteady_results::UNSTEADY
+        );
+        let table = tree.datasets.iter().find(|d| d.name == path).unwrap();
+        let rows: Vec<_> = table
+            .data
+            .chunks(132)
+            .map(|row| {
+                String::from_utf8_lossy(row)
+                    .trim_end_matches('\0')
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            rows[1], coupled[1],
+            "the standalone writer names the node differently"
+        );
     }
 }

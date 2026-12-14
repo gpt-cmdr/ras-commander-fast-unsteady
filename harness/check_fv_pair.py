@@ -1,4 +1,7 @@
-"""Solve and compare both one-core P3 reference plans on faer and MKL."""
+"""Solve and compare both one-core P3 reference plans on faer and MKL.
+
+Every solve runs with --require-intel-libm: set FAST_UNSTEADY_INTEL_LIBM (docs/libm.md).
+"""
 
 import argparse
 import json
@@ -81,14 +84,18 @@ def main():
             report_dir.mkdir()
             candidate = report_dir / "candidate.hdf"
             result = subprocess.run(
-                [executable.resolve(), "solve", bundle, "--out", candidate, "--fv-backend", backend],
+                [
+                    executable.resolve(), "solve", bundle, "--out", candidate,
+                    "--fv-backend", backend, "--require-intel-libm",
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             (report_dir / "solve-stdout.txt").write_text(result.stdout, encoding="utf-8")
             (report_dir / "solve-stderr.txt").write_text(result.stderr, encoding="utf-8")
-            if result.returncode:
+            # Exit 4 is "completed with omitted outputs" (docs/omitted-outputs.md): results exist.
+            if result.returncode not in (0, 4):
                 print(f"{label} solve failed with exit code {result.returncode}; see {report_dir}")
                 passed = False
                 continue

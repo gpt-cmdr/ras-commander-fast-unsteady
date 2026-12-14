@@ -2,15 +2,15 @@
 //!
 //! Supported (P1, JunctionHydraulics p04 and 3ReachUnsteady p02):
 //! - **Flow hydrograph** at a reach's upstream end. Row: `1 * dQ_1 = Q_bc(t) - Q_1*` (pinned
-//!   against the reference matrix recorded while HEC-RAS was running JH p04, row 1; coefficient is +1, not the
+//!   against the native PARDISO-captured matrix of JH p04, row 1; coefficient is +1, not the
 //!   `-theta` of the static reading).
-//! - **Normal depth** at a reach's downstream end. Row: `dQ_N - sqrt(S) K' dZ_N =
-//!   sqrt(S) K - Q_N*` (pinned on JH p04 rows 16 and 24).
+//! - **Normal depth** at a reach's downstream end. Row: `dQ_N - sqrt(S) K'(Z_N*) dZ_N =
+//!   sqrt(S) K(Z_N*) - Q_N*` (pinned on JH p04 rows 16 and 24).
 //!
-//! - **Stage hydrograph** at a reach's downstream end: one
+//! - **Stage hydrograph** at a reach's downstream end (P1-02 section 6.3, any theta): one
 //!   nonzero `dZ_N = 1.0`, rhs `Z_bc(t) - (Z_old + dZc)` with the unweighted stage. Same table
 //!   layout and time interpolation as the flow hydrograph.
-//! - **Rating curve** at a reach's downstream end: `(Q_rc, s) = rating(Z_old)`
+//! - **Rating curve** at a reach's downstream end (P1-02 section 6.3): `(Q_rc, s) = XINT(Z_old)`
 //!   at the step-start stage; `dQ_N = -theta`, `dZ_N = theta s`, rhs `Q* - Q_rc`.
 //!
 //! Every other boundary group is refused (lateral inflows, ...).
@@ -19,7 +19,7 @@
 //! step in hours, rounded to float32; the bracketing ordinates are the first one at or after
 //! that time and its predecessor, and the value is formed from the right ordinate in float32
 //! (see [`FlowHydrograph::at_hours`]). Verified bitwise against native boundary rows on
-//! 3ReachUnsteady p02 (600 reference solves recorded while HEC-RAS was running). During warm-up the value at the simulation start
+//! 3ReachUnsteady p02 (600 captured solves). During warm-up the value at the simulation start
 //! is held.
 
 use crate::Refusal;
@@ -65,7 +65,7 @@ impl FlowHydrograph {
         ((qr - ql) * (tr - t_h)) / (tl - tr) + qr
     }
 
-    /// Slice request of native: the change from the node's current
+    /// Slice request of native `us_time_window_hydro_crit_`: the change from the node's current
     /// flow to the hydrograph value at the base-step end, against the critical threshold.
     pub fn slice_request(&self, node_flow: f32, t_end: f32) -> u32 {
         let Some(critical) = self.critical else {
@@ -95,7 +95,7 @@ pub struct RatingCurve {
 }
 
 impl RatingCurve {
-    /// Native: the segment is the first pair strictly above `x` (a stage equal to a pair
+    /// Native `XINT`: the segment is the first pair strictly above `x` (a stage equal to a pair
     /// moves to the next segment; the last segment above the table, the first below it).
     /// Returns (flow, slope), float32 in the native order.
     pub fn xint(&self, x: f32) -> (f32, f32) {
@@ -118,7 +118,7 @@ pub struct NormalDepth {
     pub name: String,
     pub node: usize,
     pub slope: f32,
-    /// `sqrt(slope)` in float32 (as the recorded reference coefficients imply: 0.02 for 0.0004).
+    /// `sqrt(slope)` in float32 (as the captured coefficients imply: 0.02 for 0.0004).
     pub sqrt_slope: f32,
 }
 
@@ -135,6 +135,14 @@ const ROOT: &str = "Event Conditions/Unsteady/Boundary Conditions";
 
 impl Boundaries {
     pub fn read(b: &Bundle, nodes: usize) -> Result<Self, Refusal> {
+        Self::read_domain(b, nodes, false)
+    }
+
+    pub(crate) fn read_with_mesh(b: &Bundle, nodes: usize) -> Result<Self, Refusal> {
+        Self::read_domain(b, nodes, true)
+    }
+
+    fn read_domain(b: &Bundle, nodes: usize, mesh: bool) -> Result<Self, Refusal> {
         let h5 = &b.h5;
         let (groups, sets) = h5.members(ROOT).map_err(Refusal::invalid)?;
         if !sets.is_empty() {
@@ -180,6 +188,18 @@ impl Boundaries {
             }
             for name in items {
                 let p = format!("{gp}/{name}");
+                if mesh {
+                    let attributes = h5.attrs(&p)?;
+                    if ["2D Flow Area", "BC Line"].into_iter().all(|key| {
+                        attributes
+                            .get(key)
+                            .and_then(|value| value.as_text())
+                            .is_some()
+                    }) {
+                        // The mesh reader validates and consumes the area's boundary series.
+                        continue;
+                    }
+                }
                 match g.as_str() {
                     "Flow Hydrographs" | "Stage Hydrographs" => {
                         let a = h5.attrs(&p).map_err(Refusal::invalid)?;

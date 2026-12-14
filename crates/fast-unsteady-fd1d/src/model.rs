@@ -2,16 +2,22 @@
 
 use crate::Refusal;
 use crate::boundary::Boundaries;
+use crate::core_switches::CoreSwitches;
 use crate::htab::{XsScalars, XsTable, col};
 use crate::initial::InitialState;
 use crate::network::{EndKind, Network};
 use crate::params::Params;
 use crate::steady::{SteadyModel, SteadyState};
-use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::{Bundle, capability::Forms, ruleset::RuleSet};
 use fast_unsteady_linalg::hec_skyline::{SkylineProfile, SkylineSystem};
 use fast_unsteady_results::time;
 use serde::Serialize;
 use std::path::Path;
+
+mod accounts;
+mod direct;
+
+pub use accounts::CrossingNode;
 
 /// How an external reach end is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,6 +43,13 @@ pub struct Model {
     pub tables: Vec<XsTable>,
     pub(crate) inline_overflows: Vec<crate::structure_path::InlineOverflow>,
     pub(crate) bridges: std::collections::BTreeMap<usize, crate::structure_bridge::Bridge>,
+    /// Modified Puls routing region; attached only on opt-in (`attach_modified_puls`).
+    #[serde(skip)]
+    pub(crate) routing: Option<crate::routing::Region>,
+    /// `structure.bridge_curve_memory`, an opt-in assumption that is off by default: keep each
+    /// rated crossing's upper curve index across lookups.
+    #[serde(skip)]
+    pub bridge_curve_memory: bool,
     /// Per node: channel and overbank reach lengths to the next node downstream.
     pub len_ch: Vec<f32>,
     pub len_ob: Vec<f32>,
@@ -54,6 +67,12 @@ pub struct Model {
     pub(crate) storage_weirs: Vec<crate::storage_connection::Weir>,
     #[serde(skip)]
     pub(crate) pump: Option<crate::structure_pump::Connection>,
+    /// The pump station's rules, read only when the caller opted in.
+    #[serde(skip)]
+    pub(crate) pump_rules: Option<crate::structure_rules::InlineRules>,
+    /// Choose the pumps once per step from the accepted headwater, before the iterations.
+    #[serde(skip)]
+    pub(crate) pump_switch_once: bool,
     #[serde(skip)]
     pub(crate) lateral_weir: Option<crate::lateral_weir::LateralWeir>,
     #[serde(skip)]
@@ -78,6 +97,9 @@ pub struct Model {
     pub ic: InitialState,
     #[serde(skip)]
     pub(crate) restart: Option<RestartStages>,
+    /// The plan's restart-file request and what this run can write (`None`: no request).
+    #[serde(skip)]
+    pub restart_write: Option<crate::restart_write::RestartWrite>,
     /// Steady routines on exact geometry (computed initial conditions, energy junctions).
     /// `None` only when the initial stages come from an oracle and the sidecar is outside the
     /// steady scope.
@@ -103,13 +125,72 @@ const RC: &str = "Geometry/GeomPreprocess/Reach Connections";
 const SK: &str = "Geometry/GeomPreprocess/Skyline";
 const PT: &str = "Geometry/Cross Sections/Property Tables";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    River,
+    MeshLaterals,
+    DirectUpstreamMesh,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RestartStages {
     pub(crate) sections: Vec<f64>,
     pub(crate) crossings: Vec<[f32; 2]>,
 }
 
+/// Opt-ins for inline structure forms that have no HEC-RAS comparison yet.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InlineOptIns {
+    /// Culvert groups through an inline structure.
+    pub culverts: bool,
+    /// An inline weir with neither gate groups nor culverts.
+    pub weir_only: bool,
+    /// The critical-stage and gates-only starting trials, with standard gravity in the gate
+    /// law, for an inline structure whose only outlets are free broad-crested sluice gates.
+    pub gate_trials: bool,
+}
+
 impl Model {
+    /// Attaches the Modified Puls region of the execution sidecar, when it has one (opt-in,
+    /// unqualified). Routed sections start at their rating stage for the initial flow. A plan
+    /// outside the one form the rule covers is refused.
+    pub fn attach_modified_puls(&mut self, b: &Bundle) -> Result<(), Refusal> {
+        let path = &b.summary.execution_sidecar.path;
+        let bytes = std::fs::read(path)
+            .map_err(|e| Refusal::invalid(format!("{}: {e}", path.display())))?;
+        let Some(region) = crate::routing::Region::parse(&String::from_utf8_lossy(&bytes))? else {
+            return Ok(());
+        };
+        let covered = self.net.reaches.len() == 1
+            && matches!(self.bc_up.first(), Some(Some(ExternalBc::Flow(_))))
+            && region.count + 2 <= self.net.nodes
+            && self.lateral_inflow.is_empty()
+            && self.inline_overflows.is_empty()
+            && self.bridges.is_empty()
+            && self.storage.is_empty()
+            && self.pump.is_none()
+            && self.lateral_weir.is_none()
+            && self.additional_lateral_weirs.is_empty()
+            && self.mesh_laterals.is_empty()
+            && self.lpi.is_none()
+            && self.restart.is_none()
+            && !crate::time_slice::enabled(self);
+        if !covered {
+            return Err(Refusal::unsupported(
+                "geometry.routing_reach",
+                "Modified Puls: only one reach with a flow boundary and no structures, storage, \
+                 laterals, restart or time slicing",
+                "P2",
+            ));
+        }
+        crate::restart_write::refuse_routed(self.restart_write.as_ref())?;
+        for node in 0..region.count {
+            self.ic.z[node] = region.stage(node, self.ic.q[node]);
+        }
+        self.routing = Some(region);
+        Ok(())
+    }
+
     pub(crate) fn lateral_weirs(&self) -> impl Iterator<Item = &crate::lateral_weir::LateralWeir> {
         self.lateral_weir
             .iter()
@@ -119,6 +200,14 @@ impl Model {
     /// Whether retrying a coupled trial only requires restoring the reach stage and flow.
     pub fn supports_mesh_retries(&self) -> bool {
         self.inline_overflows.is_empty() && self.bridges.is_empty() && self.storage.is_empty()
+    }
+
+    /// Whether an inline gate uses the free-flow broad-crested sluice equation (Q-019). The form
+    /// is qualified against native HEC-RAS at L2, so a solve that uses it is capped at L2.
+    pub fn uses_broad_sluice(&self) -> bool {
+        self.inline_overflows
+            .iter()
+            .any(|overflow| overflow.has_broad_sluice())
     }
 
     /// Recomputes the initial profile with the model's parsed lateral structure.
@@ -161,23 +250,146 @@ impl Model {
     /// Reads and checks every input. `ic_oracle` is a native results HDF of the same plan whose
     /// initial backwater stages are used (spec gap 3; see [`crate::initial`]).
     pub fn from_bundle(b: &Bundle, ic_oracle: Option<&Path>) -> Result<Self, Refusal> {
-        Self::read(b, ic_oracle, false)
+        Self::from_bundle_with_forms(b, ic_oracle, Forms::default())
     }
 
-    /// Read a finite-difference reach whose only structures are lateral weirs to a mesh.
+    /// [`Model::from_bundle`], admitting the geometry layouts the caller opted in to. With every
+    /// field of `forms` off, the model is the same.
+    pub fn from_bundle_with_forms(
+        b: &Bundle,
+        ic_oracle: Option<&Path>,
+        forms: Forms,
+    ) -> Result<Self, Refusal> {
+        Self::from_bundle_with_inline_opt_ins(b, ic_oracle, forms, InlineOptIns::default())
+    }
+
+    /// [`Self::from_bundle_with_forms`] with the inline forms in `opt_ins` admitted.
+    pub fn from_bundle_with_inline_opt_ins(
+        b: &Bundle,
+        ic_oracle: Option<&Path>,
+        forms: Forms,
+        opt_ins: InlineOptIns,
+    ) -> Result<Self, Refusal> {
+        Self::read(b, ic_oracle, Layout::River, false, forms, opt_ins)
+    }
+
+    /// Whether any inline structure passes flow through culverts.
+    pub fn uses_inline_culvert(&self) -> bool {
+        self.inline_overflows.iter().any(|s| s.has_culverts())
+    }
+
+    /// Whether any inline structure is a weir with neither gates nor culverts.
+    pub fn uses_bare_inline_weir(&self) -> bool {
+        self.inline_overflows.iter().any(|s| s.is_bare_weir())
+    }
+
+    /// Read scheduled broad-crested inline sluices with opening-centerline head for qualification.
+    ///
+    /// The form is unqualified for complete plans. Gate-flow discrepancies remain open
+    /// for four BaldEagle cases:
+    ///
+    /// - Stock p15: 5.448 cfs.
+    /// - Breach-disabled p15b: 5.601 cfs.
+    /// - Stock p13: 8.104 cfs at time zero.
+    /// - BE13b2 derivative: 0.678 cfs.
+    ///
+    /// The CLI refuses the form with `geometry.inline_structure`.
+    pub fn from_bundle_with_centerline_sluice(
+        b: &Bundle,
+        ic_oracle: Option<&Path>,
+    ) -> Result<Self, Refusal> {
+        Self::read(
+            b,
+            ic_oracle,
+            Layout::River,
+            true,
+            Forms::default(),
+            InlineOptIns::default(),
+        )
+    }
+
+    /// Read a finite-difference reach whose structures are lateral weirs to a mesh and the
+    /// river bridges that the reach rates itself.
     pub fn from_coupled_bundle(b: &Bundle) -> Result<Self, Refusal> {
-        Self::read(b, None, true)
+        Self::read(
+            b,
+            None,
+            Layout::MeshLaterals,
+            false,
+            Forms::default(),
+            InlineOptIns::default(),
+        )
     }
 
-    fn read(b: &Bundle, ic_oracle: Option<&Path>, coupled: bool) -> Result<Self, Refusal> {
+    /// Read the FD side of an upstream direct 2D interface for qualification runs.
+    ///
+    /// The caller must pass each trial's mesh discharge to the FD engine. The normal capability
+    /// route continues to refuse direct 1D–2D interfaces.
+    pub fn from_direct_upstream_mesh_bundle(b: &Bundle) -> Result<Self, Refusal> {
+        Self::read(
+            b,
+            None,
+            Layout::DirectUpstreamMesh,
+            false,
+            Forms::default(),
+            InlineOptIns::default(),
+        )
+    }
+
+    fn read(
+        b: &Bundle,
+        ic_oracle: Option<&Path>,
+        layout: Layout,
+        allow_centerline_sluice: bool,
+        forms: Forms,
+        inline_opt_ins: InlineOptIns,
+    ) -> Result<Self, Refusal> {
+        let coupled = layout == Layout::MeshLaterals;
+        let direct_mesh_inflow = layout == Layout::DirectUpstreamMesh;
         let s = &b.summary;
+        // The 1D engine and the 1D + 2D coupling are qualified under the 7.0 rule set only. The
+        // CLI refuses other rule sets first; this keeps direct library callers from solving them.
+        if s.ruleset != Some(RuleSet::Hecras70) {
+            let key = match s.ruleset {
+                Some(RuleSet::Hecras66) => "ruleset.hecras_6_6",
+                _ => "ruleset.unsupported",
+            };
+            return Err(Refusal::unsupported(
+                key,
+                format!(
+                    "{}: the 1D engine is qualified under the HEC-RAS 7.0 rule set only",
+                    s.file_version
+                ),
+                "out of scope",
+            ));
+        }
         let h = &b.h5;
+        // The solver reads the preprocessed property tables as they are and never reads
+        // `Plan Data/Encroachments`. Refuse encroachment inputs here too, so a direct library
+        // caller cannot solve tables whose construction the engine does not know.
+        if let Some(feature) = fast_unsteady_bundle::capability::encroachment_features(h)?
+            .into_iter()
+            .next()
+        {
+            return Err(Refusal::unsupported(
+                &feature.key,
+                feature.detail,
+                "unsteady encroachment qualification",
+            ));
+        }
         let comp = time::parse_interval(&s.plan.computation_interval)?;
         let outi = time::parse_interval(&s.plan.output_interval)?;
         let mut params = Params::from_plan(&s.plan_parameters, comp, outi)?;
         let initial_attrs = h.attrs("Event Conditions/Unsteady/Initial Conditions")?;
         let restart_start =
             initial_attrs.get("Startup Mode").and_then(|v| v.as_text()) == Some("Restart File");
+        if direct_mesh_inflow && (restart_start || params.warmup_steps != 0) {
+            return Err(Refusal::unsupported(
+                "network.direct_upstream_mesh",
+                "expected a computed start and zero combined warmup steps",
+                "P4C",
+            ));
+        }
         if restart_start {
             if ic_oracle.is_some() {
                 return Err(Refusal::unsupported(
@@ -225,11 +437,26 @@ impl Model {
             .ok_or_else(|| Refusal::invalid("Skyline@NROW missing"))? as usize;
         let (ushape, nucon) = h.i32_array(&format!("{RC}/NUCON"))?;
         let width = *ushape.get(1).unwrap_or(&1) as usize;
-        let storage_rows = i32s(&format!("{SK}/IROWZSA"))?;
+        let native_storage_rows = i32s(&format!("{SK}/IROWZSA"))?;
+        let direct = direct_mesh_inflow
+            .then(|| direct::DirectUpstream::read(h, &native_storage_rows))
+            .transpose()?;
+        let storage_rows = direct
+            .as_ref()
+            .map_or(native_storage_rows.as_slice(), |direct| direct.pool_rows);
+        // The 1D schematic and steady profile still use an ordinary upstream endpoint. The
+        // transient equation at that endpoint takes its flow from the caller for every trial.
+        let upstream_type = if direct_mesh_inflow {
+            vec![0]
+        } else {
+            i32s(&format!("{RC}/IUSTYP"))?
+        };
         let compound =
             fast_unsteady_bundle::storage_connection::compound_river_storage_supported(h)?;
         let sa = "Geometry/GeomPreprocess/Storage Areas";
-        let nsac = if compound {
+        let nsac = if direct_mesh_inflow {
+            vec![0; storage_rows.len()]
+        } else if compound {
             i32s(&format!("{sa}/NSAC"))?
         } else {
             Vec::new()
@@ -239,13 +466,13 @@ impl Model {
         } else {
             Vec::new()
         };
-        let net = Network::new_with_storage(
+        let mut net = Network::new_with_storage(
             nodes,
             nrow,
             &i32s(&format!("{SK}/IROWZ"))?,
             &i32s(&format!("{RC}/ICSU"))?,
             &i32s(&format!("{RC}/ICSD"))?,
-            &i32s(&format!("{RC}/IUSTYP"))?,
+            &upstream_type,
             &i32s(&format!("{RC}/IDSTYP"))?,
             &nucon,
             &i32s(&format!("{RC}/NDCON"))?,
@@ -254,10 +481,15 @@ impl Model {
             &f32s(&format!("{RC}/QSIGNU"))?,
             &f32s(&format!("{RC}/QSIGND"))?,
             width,
-            if compound { &storage_rows } else { &[] },
+            if compound || direct_mesh_inflow {
+                storage_rows
+            } else {
+                &[]
+            },
             &nsac,
             &nsacon,
         )?;
+        net.upstream_mesh = direct_mesh_inflow;
         let profile = SkylineProfile::from_preprocessor(
             nrow,
             &i32s(&format!("{SK}/IDIA"))?,
@@ -272,8 +504,27 @@ impl Model {
         let gated_pool_pair = fast_unsteady_bundle::storage_connection::inline_with_gated_pair(h)?;
         let storage_weir_family =
             compound || gated_pool_pair || fast_unsteady_bundle::storage_connection::supported(h)?;
+        // Rated crossings beside several pool laterals, only when the caller opted in.
+        let pool_network = if forms.pool_network && layout == Layout::River && !storage_weir_family
+        {
+            fast_unsteady_bundle::lateral_weir::pool_network(h)?
+        } else {
+            None
+        };
+        // The direct mesh layout and the pool network both list their lateral rows.
+        let listed_laterals = direct
+            .as_ref()
+            .map(|direct| direct.laterals.as_slice())
+            .or(pool_network.as_deref());
         let mut additional_lateral_weirs = Vec::new();
-        let lateral_weir = if compound {
+        let lateral_weir = if let Some(ids) = listed_laterals {
+            let mut laterals = ids.iter().map(|&id| {
+                crate::lateral_weir::read_at(b, &net, &profile, storage_rows, params.gravity, id)
+            });
+            let first = laterals.next().transpose()?;
+            additional_lateral_weirs.extend(laterals.collect::<Result<Vec<_>, _>>()?);
+            first
+        } else if compound {
             for id in [1, 2] {
                 if !fast_unsteady_bundle::lateral_weir::supported_at(h, id)? {
                     return Err(Refusal::unsupported(
@@ -287,7 +538,7 @@ impl Model {
                 b,
                 &net,
                 &profile,
-                &storage_rows,
+                storage_rows,
                 params.gravity,
                 2,
             )?);
@@ -295,23 +546,39 @@ impl Model {
                 b,
                 &net,
                 &profile,
-                &storage_rows,
+                storage_rows,
                 params.gravity,
                 1,
             )?)
-        } else if fast_unsteady_bundle::lateral_weir::supported(h)? {
+        } else if fast_unsteady_bundle::lateral_weir::supported(h)?
+            || (forms.lateral_gate_and_culvert
+                && layout == Layout::River
+                && fast_unsteady_bundle::lateral_weir::supported_gate_and_culvert(h)?)
+        {
             Some(crate::lateral_weir::read(
                 b,
                 &net,
                 &profile,
-                &storage_rows,
+                storage_rows,
                 params.gravity,
             )?)
         } else {
             None
         };
         let lateral_pool = lateral_weir.as_ref().and_then(|weir| weir.pool_index());
-        let pump = crate::structure_pump::read(b)?;
+        // Pool rows that a lateral serves: one outside the pool network, where the pools of all
+        // the laterals count once each.
+        let lateral_pool_rows = if pool_network.is_some() {
+            lateral_weir
+                .iter()
+                .chain(&additional_lateral_weirs)
+                .filter_map(|weir| weir.pool_index())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        } else {
+            usize::from(lateral_pool.is_some())
+        };
+        let pump = crate::structure_pump::read(b, forms)?;
         let mut pool_rows: Vec<_> = storage_rows.iter().copied().filter(|&r| r != 0).collect();
         pool_rows.sort_unstable();
         if nrow != 2 * nodes + pool_rows.len()
@@ -320,7 +587,7 @@ impl Model {
                     .iter()
                     .map(|&r| r as usize)
                     .eq(2 * nodes + 1..=nrow))
-            || (!storage_weir_family && pool_rows.len() != usize::from(lateral_pool.is_some()))
+            || (!direct_mesh_inflow && !storage_weir_family && pool_rows.len() != lateral_pool_rows)
         {
             return Err(Refusal::unsupported(
                 "network.extra_unknowns",
@@ -358,7 +625,27 @@ impl Model {
         if coupled && (!mesh_lateral_stability.is_finite() || mesh_lateral_stability <= 0.0) {
             return Err(Refusal::invalid("invalid 1D–2D lateral stability factor"));
         }
-        let inline_overflows = crate::structure_path::InlineOverflow::read(b, &net, &node_map)?;
+        // A station's rule set is labelled with its name, and is read as the pump's only when
+        // the caller opted in.
+        let rule_station = pump
+            .as_ref()
+            .filter(|_| forms.pump_rules)
+            .map(|station| station.name.as_str());
+        let mut inline_overflows = crate::structure_path::InlineOverflow::read(
+            b,
+            &net,
+            &node_map,
+            allow_centerline_sluice,
+            forms,
+            rule_station,
+            inline_opt_ins,
+            params.gravity,
+        )?;
+        if inline_opt_ins.gate_trials {
+            inline_overflows
+                .iter_mut()
+                .for_each(crate::structure_path::InlineOverflow::use_gate_trials);
+        }
         let lateral_rules = if let (Some(weir), Some(inline)) =
             (&lateral_weir, inline_overflows.first())
         {
@@ -414,7 +701,16 @@ impl Model {
                 "P2",
             ));
         }
-        let bridges = crate::structure_bridge::Bridge::read(b, &net)?;
+        // The lateral reader has accepted every internal boundary of a coupled layout, so its
+        // lateral rows may sit beside the rated crossings, as in the direct mesh layout.
+        let bridges = crate::structure_bridge::Bridge::read_with_storage_laterals(
+            b,
+            &net,
+            coupled || direct_mesh_inflow || pool_network.is_some(),
+        )?;
+        if coupled {
+            accounts::check_coupled_crossings(b, &bridges)?;
+        }
         for name in ["NODE2IBC", "NODE2NRC"] {
             if !bridges.is_empty() {
                 break;
@@ -458,6 +754,7 @@ impl Model {
         let (zstrt, zinc, zmn) = (xp("ZSTRT")?, xp("ZINC")?, xp("ZMN")?);
         let (elv, zob) = (xp("ELV")?, xp("Z_OB_Store")?);
         let (pilot, slot) = (xp("Top of Pilot Channel")?, xp("Priessman Elevation")?);
+        let core_switches = CoreSwitches::from_env().map_err(Refusal::invalid)?;
         let mut tables = Vec::with_capacity(nodes);
         for i in 0..nodes {
             let (st, cnt) = (info[3 * i] as usize, info[3 * i + 1] as usize);
@@ -477,7 +774,10 @@ impl Model {
                 pilot_top: pilot[i],
                 slot_elev: slot[i],
             };
-            tables.push(XsTable::new(&rows, sc, i)?);
+            let mut table = XsTable::new(&rows, sc, i)?;
+            table.set_pilot_tie_first_row(core_switches.pilot_tie_first_row);
+            table.set_pilot_below_top_from_invert(core_switches.pilot_below_top_from_invert);
+            tables.push(table);
         }
 
         // Reach lengths to the next node downstream, as the preprocessor stores them for the
@@ -487,7 +787,11 @@ impl Model {
         let unsteady_losses = unsteady_loss_coefficients(h, nodes)?;
 
         // Boundaries.
-        let bc = Boundaries::read(b, nodes)?;
+        let bc = if direct_mesh_inflow {
+            Boundaries::read_with_mesh(b, nodes)?
+        } else {
+            Boundaries::read(b, nodes)?
+        };
         let (pool_inflows, reach_inflows): (Vec<_>, Vec<_>) =
             fast_unsteady_bundle::lateral_inflow::read(&s.boundary_sidecar.path)
                 .map_err(|e| Refusal::unsupported("bc.lateral_inflow", e, "P2"))?
@@ -519,20 +823,38 @@ impl Model {
             ));
         }
         // The preprocessor includes placeholders for DW areas in IROWZSA.
-        let active_storage_rows = if coupled {
-            &[][..]
-        } else {
-            storage_rows.as_slice()
-        };
+        let active_storage_rows = if coupled { &[][..] } else { storage_rows };
         let storage = crate::storage::read(
             b,
             active_storage_rows,
             pool_inflows,
             pump.is_some() || gated_pool_pair,
+            direct_mesh_inflow,
         )?;
         let pump = pump
             .map(|station| station.bind(&storage, lateral_pool, &net))
             .transpose()?;
+        let pump_rules = match &pump {
+            Some(pump) if forms.pump_rules => {
+                let text = std::fs::read_to_string(&s.boundary_sidecar.path)
+                    .map_err(|err| Refusal::invalid(format!("boundary sidecar: {err}")))?;
+                crate::structure_rules::InlineRules::read_pump(
+                    &text,
+                    &node_map,
+                    &pump.station.name,
+                )?
+            }
+            _ => None,
+        };
+        if let (Some(rules), Some(pump)) = (&pump_rules, &pump) {
+            check_pump_rules(rules, pump, &inline_overflows)?;
+        }
+        // Rules and ramps fix each pump's status once per step, before the iterations.
+        let pump_switch_once = pump.as_ref().is_some_and(|pump| {
+            pump_rules.is_some()
+                || pump.station.has_ramps()
+                || core_switches.pump_switch_accepted_stage
+        });
         if (storage_weir_family || lateral_pool.is_some())
             && (!params.zsatol.is_finite() || params.zsatol <= 0.0)
         {
@@ -582,10 +904,14 @@ impl Model {
         }
         if rules.is_some_and(|rules| {
             rules.pool_sources().any(|(node, source)| {
-                use crate::structure_rules::ConnectionSource::{GateOpening, PoolInflow};
+                use crate::structure_rules::ConnectionSource::{
+                    GateOpening, GateTarget, PoolInflow, PoolStage,
+                };
                 match source {
                     GateOpening => storage_gate.is_none_or(|gate| gate.schematic_node != node),
                     PoolInflow => !gated_pool_pair || node >= storage.len(),
+                    // Sources of pump rules only.
+                    PoolStage | GateTarget => true,
                 }
             })
         }) {
@@ -602,27 +928,29 @@ impl Model {
         let mut bc_up = Vec::new();
         let mut bc_down = Vec::new();
         for (r, reach) in net.reaches.iter().enumerate() {
-            bc_up.push(if reach.upstream == EndKind::External {
-                let k = bc
-                    .flow
-                    .iter()
-                    .position(|f| f.node == reach.first)
-                    .ok_or_else(|| {
-                        Refusal::unsupported(
-                            "bc.upstream_type",
-                            format!(
-                                "reach {} upstream end has no flow hydrograph (other upstream \
+            bc_up.push(
+                if reach.upstream == EndKind::External && !direct_mesh_inflow {
+                    let k = bc
+                        .flow
+                        .iter()
+                        .position(|f| f.node == reach.first)
+                        .ok_or_else(|| {
+                            Refusal::unsupported(
+                                "bc.upstream_type",
+                                format!(
+                                    "reach {} upstream end has no flow hydrograph (other upstream \
                                  types are spec gap 2)",
-                                r + 1
-                            ),
-                            "P1",
-                        )
-                    })?;
-                used_flow[k] = true;
-                Some(ExternalBc::Flow(k))
-            } else {
-                None
-            });
+                                    r + 1
+                                ),
+                                "P1",
+                            )
+                        })?;
+                    used_flow[k] = true;
+                    Some(ExternalBc::Flow(k))
+                } else {
+                    None
+                },
+            );
             bc_down.push(if reach.downstream == EndKind::External {
                 let at = reach.last;
                 if let Some(k) = bc.normal_depth.iter().position(|f| f.node == at) {
@@ -683,7 +1011,7 @@ impl Model {
             .map(|mut steady| {
                 // Mesh laterals need the lateral sidecar records but not the finite-difference
                 // repeated lateral-profile pass.
-                steady.lateral = lateral_weir.is_some();
+                steady.lateral = lateral_weir.is_some() && !direct_mesh_inflow;
                 Some(steady)
             })
         } else if bridges.is_empty() {
@@ -702,9 +1030,13 @@ impl Model {
             && lateral_weir
                 .as_ref()
                 .is_some_and(|weir| weir.pool_index().is_some() && weir.uses_initial_ratio());
-        let startup_weir = lateral_weir
-            .as_ref()
-            .filter(|_| !compound && pump.is_none() && !lateral_warmup && lateral_rules.is_none());
+        let startup_weir = lateral_weir.as_ref().filter(|_| {
+            !direct_mesh_inflow
+                && !compound
+                && pump.is_none()
+                && !lateral_warmup
+                && lateral_rules.is_none()
+        });
         let mut restart = None;
         let (ic, steady, steady_state, initial_pool_spill, initial_inline_gate_flow) =
             match ic_oracle {
@@ -805,14 +1137,40 @@ impl Model {
                     (ic, Some(steady), prof.state, spill, prof.inline_gate_flow)
                 }
             };
+        // The computed start checks only the first lateral weir for flow at time zero. In the
+        // pool network, hold every further weir to the same test.
+        if pool_network.is_some()
+            && startup_weir.is_some()
+            && additional_lateral_weirs
+                .iter()
+                .any(|weir| !weir.is_dry(&ic.z))
+        {
+            return Err(Refusal::unsupported(
+                "structure.lateral_wet_start",
+                "a further lateral weir is not dry in the computed start",
+                "P2",
+            ));
+        }
+        if let Some(pump) = &pump
+            && let crate::structure_pump::Source::Section(inlet) = pump.source
+            && !pump.station.inactive_at(ic.z[inlet])
+        {
+            return Err(Refusal::unsupported(
+                "structure.pump_station",
+                "pump needs an inactive computed start",
+                "P2",
+            ));
+        }
         let outputs = crate::outputs::OutputSpec::read(b, &tables, comp, nodes)?;
-        Ok(Self {
+        let mut model = Self {
             params,
             lpi,
             net,
             tables,
             inline_overflows,
             bridges,
+            routing: None,
+            bridge_curve_memory: false,
             len_ch: lc,
             len_ob,
             unsteady_losses,
@@ -821,6 +1179,8 @@ impl Model {
             storage,
             storage_weirs,
             pump,
+            pump_rules,
+            pump_switch_once,
             lateral_weir,
             additional_lateral_weirs,
             lateral_rules,
@@ -834,6 +1194,7 @@ impl Model {
             profile,
             ic,
             restart,
+            restart_write: None,
             steady,
             steady_state,
             xs,
@@ -842,8 +1203,52 @@ impl Model {
             steps,
             out_stride: (outi / comp) as usize,
             outputs,
-        })
+        };
+        // The step loop (shared by the river, coupled and direct-mesh layouts) refuses
+        // critical-boundary slicing combined with other per-step state at the first sliced step.
+        // Predicting it here keeps `capabilities` equal to `solve`.
+        crate::time_slice::preflight(&model)?;
+        model.restart_write = crate::restart_write::plan(b, &model, restart_start);
+        Ok(model)
     }
+}
+
+/// Hold the pump rules to their station: it is all they may drive, and the inlet pool's level
+/// and the target of a single inline gate are all they may read from a structure.
+fn check_pump_rules(
+    rules: &crate::structure_rules::InlineRules,
+    pump: &crate::structure_pump::Connection,
+    inline_overflows: &[crate::structure_path::InlineOverflow],
+) -> Result<(), Refusal> {
+    use crate::structure_pump::Source;
+    use crate::structure_rules::ConnectionSource;
+    rules.check_pumps(
+        &pump.station.group_name,
+        &pump.station.pump_names,
+        pump.station.capacity(),
+    )?;
+    let supported = rules.structure_sources().next().is_none()
+        && rules.pool_sources().all(|(node, source)| match source {
+            ConnectionSource::PoolStage => {
+                matches!(pump.source, Source::Pool { pool, .. } if pool == node)
+            }
+            ConnectionSource::GateTarget => inline_overflows.iter().any(|inline| {
+                inline.schematic_node + 1 == node
+                    && inline
+                        .rules
+                        .as_ref()
+                        .is_some_and(|rules| rules.gate_count() == 1)
+            }),
+            ConnectionSource::GateOpening | ConnectionSource::PoolInflow => false,
+        });
+    if !supported {
+        return Err(Refusal::unsupported(
+            "bc.rule_source",
+            "pump rule source is outside the inlet pool or one inline gate",
+            "P2",
+        ));
+    }
+    Ok(())
 }
 
 /// Reads the unsteady contraction and expansion coefficients in geometry order.

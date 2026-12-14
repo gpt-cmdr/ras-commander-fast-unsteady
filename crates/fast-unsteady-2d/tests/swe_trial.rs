@@ -26,6 +26,7 @@ fn chippewa_swe_writes_the_complete_plan() {
         eprintln!("set FAST_UNSTEADY_SWE_TRIAL_BUNDLE, _NATIVE and _OUT to run the SWE plan gate");
         return;
     };
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     let bundle = Bundle::open(Path::new(&bundle), None).unwrap();
     let native = H5::open(Path::new(&native)).unwrap();
     let backend = std::env::var("FAST_UNSTEADY_SWE_TRIAL_BACKEND");

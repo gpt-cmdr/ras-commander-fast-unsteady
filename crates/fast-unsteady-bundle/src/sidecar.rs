@@ -50,7 +50,7 @@ fn fnv1a64(b: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-/// Titled blocks observed in boundary sidecars (from our own native runs).
+/// Titled blocks observed in boundary sidecars (prose from inspecting our own native captures).
 const BOUNDARY_TITLES: &[&str] = &[
     "Initial Conditions Flow Information",
     "Flow and Seasonal Roughness Flag (plan)",

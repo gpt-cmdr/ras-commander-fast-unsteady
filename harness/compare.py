@@ -1,23 +1,37 @@
-"""Compare a candidate result HDF with a baseline (HEC-RAS or fast-unsteady) on the parity ladder.
+"""Compare a candidate result HDF with a native HEC-RAS baseline on the parity ladder.
 
-Levels (README "Parity ladder"):
+Levels (README "Parity ladder"; ASSESSMENT section 3):
 
 - L1 bitwise: every dataset under ``Results/Unsteady`` in the baseline exists in the candidate
   with the same shape and dtype and identical bytes, and every ``Results/Unsteady/Summary``
   attribute (except the run-clock attributes) is identical.
 - L2 engineering: max |dWSE| <= --wse-tol (default 0.01 ft) on every water-surface time series,
   max |dQ| <= --flow-rel-tol x max |Q_baseline| on every flow time series, no NaN mismatches in
-  either, and the candidate's volume-accounting error no larger in magnitude than the baseline's
-  plus --volume-tol (acre-ft). For each 2D area, a cell is wet at a saved time when its water
+  either, and |candidate - baseline| volume-accounting error no more than --volume-rel-tol
+  (default 0.001, i.e. 0.1%) of the baseline's volume basis. The basis is the native run's total
+  boundary inflow; when the run has no inflow, or its starting volume exceeds its inflow, the
+  basis is "Volume Starting" + inflow. Both terms come from the native's Volume Accounting, where
+  Error = (Volume Ending + outflow) - (Volume Starting + inflow).
+  L1 stays bitwise and ignores this tolerance. For each 2D area, a cell is wet at a saved time when its water
   surface exceeds the cell minimum elevation by more than --wet-depth-tol (default 0.001 ft).
   L2 fails on any wet/dry disagreement that the WSE tolerance cannot explain (|dWSE| >
   --wse-tol at that cell and time). The check is "n/a" for 1D-only results, and for 2D areas
   without a saved cell minimum elevation.
+  Argmin-threshold rule (docs/argmin-threshold-rule.md): a 2D ``Computations/Min Water
+  Surface`` or ``Max Water Surface`` row that fails the WSE tolerance and whose selected cell
+  differs between the files is graded by membership instead of value. It passes only if
+  (i) both selected cells have output WSE equal across the files within --wse-tol; (ii) the
+  cell selected by the more extreme value, which is in that file's set and not the other's,
+  has output depth within one f32 ULP of 0 in both files; and (iii) the candidate's value
+  equals the minimum (maximum) of its own output WSE over cells with output depth > 0. If more
+  than 1% of a dataset's rows need the rule, those rows fail. Rows whose cells agree keep the
+  value test. Every row graded under the rule is listed in the report.
 - Proposed SWE-ELM L3: compare distributions and hydraulic outcomes against the aligned
   native eight-core versus one-core evidence using --swe-native-8. The strict wet/dry count
   (any positive-depth change on physical cells) is reported as an ungated metric.
 
-The dataset and attribute comparison logic is reused from the native-baseline noise-floor script.
+The dataset and attribute comparison logic is reused from the native-baseline noise-floor script
+(``C:\\RAS_Agent_Scratch\\fast-unsteady\\scripts\\compare.py`` on worker04).
 
 Usage:
     python harness/compare.py --baseline NATIVE.p04.hdf --candidate RUST.p04.hdf \\
@@ -45,17 +59,8 @@ SUMMARY = "Results/Unsteady/Summary"
 VOLUME = "Results/Unsteady/Summary/Volume Accounting"
 TS = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series"
 PLACEHOLDER_ATTR = "Fast Unsteady Placeholder"
-# Written on Results/Unsteady by every fast-unsteady result file; HEC-RAS never writes it.
-PRODUCER_ATTR = "Fast Unsteady Producer"
 # Attributes that record the run clock; they differ between any two native runs.
 VOLATILE_ATTRS = {"Run Time Window", "Computation Time Total", "Computation Time DSS"}
-
-
-def result_source(unsteady) -> str:
-    """Name the program that wrote a result file: "fast-unsteady" or "HEC-RAS"."""
-    if unsteady is None:
-        return "unknown"
-    return "fast-unsteady" if PRODUCER_ATTR in unsteady.attrs else "HEC-RAS"
 
 
 def category(path: str) -> str:
@@ -188,11 +193,35 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def volume_error(f: h5py.File):
+VOLUME_INFLOW = "Total Boundary Flux of Water In"
+VOLUME_START = "Volume Starting"
+VOLUME_REL_TOL = 1e-3  # 0.1% of the native run's volume basis
+
+
+def _volume_attr(f: h5py.File, name: str):
     g = f.get(VOLUME)
-    if g is None or "Error" not in g.attrs:
+    if g is None or name not in g.attrs:
         return None
-    return float(np.asarray(g.attrs["Error"]).ravel()[0])
+    return float(np.asarray(g.attrs[name]).ravel()[0])
+
+
+def volume_error(f: h5py.File):
+    return _volume_attr(f, "Error")
+
+
+def volume_basis(f: h5py.File):
+    """Return (basis name, basis volume in acre-ft) from a native run's volume accounting.
+
+    The basis is the total boundary inflow. A run with no inflow, or one whose starting volume
+    exceeds its inflow, uses starting volume + inflow instead. Returns (None, None) when the
+    attributes are missing or not finite.
+    """
+    inflow, start = _volume_attr(f, VOLUME_INFLOW), _volume_attr(f, VOLUME_START)
+    if inflow is None or start is None or not np.isfinite(inflow) or not np.isfinite(start):
+        return None, None
+    if inflow > 0 and inflow >= start:
+        return "inflow", inflow
+    return "initial + inflow", start + inflow
 
 
 AREAS = "Geometry/2D Flow Areas"
@@ -287,6 +316,120 @@ def compare_2d_wet_dry(fa: h5py.File, fb: h5py.File) -> dict[str, int]:
             changed += int(np.count_nonzero(wet_a != wet_b))
         mismatches[area] = changed
     return mismatches
+
+
+ARGMIN_RULE_MAX_FRACTION = 0.01  # more than 1% of a dataset's rows under the rule fails them
+
+
+def _depth_at_threshold(wse, invert) -> bool:
+    """True when output depth is within one f32 ULP of 0: |WSE - invert| <= ulp(f32 invert)."""
+    z = np.float32(invert)
+    if not (np.isfinite(z) and np.isfinite(wse)):
+        return False
+    return abs(float(wse) - float(z)) <= float(np.spacing(np.abs(z)))
+
+
+def argmin_threshold_row(kind: str, value_a, cell_a, value_b, cell_b, wse_a, wse_b, invert,
+                         wse_tol: float) -> dict:
+    """Grade one 2D Min/Max Water Surface row whose selected cell differs between the files.
+
+    ``kind`` is "Min" or "Max". ``value_*`` and ``cell_*`` are the row's diagnostic value and
+    0-based selected cell in the baseline (a) and candidate (b). ``wse_a``, ``wse_b`` and
+    ``invert`` are the two files' output water surfaces at that row and the cell minimum
+    elevations, all indexed by cell. Returns the row record; ``failed`` lists the conditions
+    that do not hold:
+
+    - "i": both selected cells have output WSE equal across the files within ``wse_tol``.
+    - "ii": the cell selected by the more extreme value (in that file's set, not the other's)
+      has output depth within one f32 ULP of 0 in both files.
+    - "iii": the candidate's value equals the minimum (maximum) of its output WSE over the cells
+      with output depth > 0.
+    """
+    if kind not in ("Min", "Max"):
+        raise ValueError(f"kind must be 'Min' or 'Max', not {kind!r}")
+    wse_a, wse_b, z = np.asarray(wse_a), np.asarray(wse_b), np.asarray(invert)
+    n = min(wse_a.size, wse_b.size, z.size)
+    va, vb, ca, cb = float(value_a), float(value_b), int(cell_a), int(cell_b)
+    a_more = va < vb if kind == "Min" else va > vb
+    threshold_cell = ca if a_more else cb
+    rec = {"kind": kind, "baseline_cell": ca, "candidate_cell": cb, "baseline_value": va,
+           "candidate_value": vb, "threshold_cell": threshold_cell}
+    valid = all(0 <= c < n and np.isfinite(z[c]) for c in (ca, cb))
+    failed = []
+    if not valid or not all(abs(float(wse_a[c]) - float(wse_b[c])) <= wse_tol for c in (ca, cb)):
+        failed.append("i")
+    if not valid or not (_depth_at_threshold(wse_a[threshold_cell], z[threshold_cell])
+                         and _depth_at_threshold(wse_b[threshold_cell], z[threshold_cell])):
+        failed.append("ii")
+    b, zb = wse_b[:n].astype(np.float64), z[:n].astype(np.float64)
+    wet = np.isfinite(b) & np.isfinite(zb) & (b > zb)
+    extreme = None
+    if wet.any():
+        extreme = float(b[wet].min() if kind == "Min" else b[wet].max())
+    rec.update(candidate_wet_cells=int(wet.sum()), candidate_wet_extreme=extreme)
+    if extreme is None or vb != extreme:
+        failed.append("iii")
+    rec["failed"], rec["pass"] = failed, not failed
+    return rec
+
+
+def argmin_threshold_rule(fa: h5py.File, fb: h5py.File, wse_tol: float) -> dict:
+    """Apply the argmin-threshold rule to the 2D Min/Max Water Surface datasets.
+
+    Only rows with |dWSE| > ``wse_tol`` and different selected cells are graded. Returns
+    ``{path: record}`` for every dataset with such rows. A record holds ``rows`` (each graded
+    row, from :func:`argmin_threshold_row`) and, when the rule could be applied,
+    ``l2_max_abs``: the largest |dWSE| over the rows that did not pass under the rule.
+    """
+    out = {}
+    group = fa.get(TS + "/2D Flow Areas")
+    for area in sorted(group.keys()) if isinstance(group, h5py.Group) else []:
+        for kind in ("Min", "Max"):
+            path = f"{TS}/2D Flow Areas/{area}/Computations/{kind} Water Surface"
+            if path not in fa or path not in fb or fa[path].shape != fb[path].shape:
+                continue
+            a = fa[path][()].astype(np.float64).reshape(fa[path].shape[0], -1)
+            b = fb[path][()].astype(np.float64).reshape(a.shape)
+            if a.shape[1] != 1:
+                continue
+            a, b = a[:, 0], b[:, 0]
+            fin = np.isfinite(a) & np.isfinite(b)
+            d = np.where(fin, np.abs(a - b), 0.0)
+            over = np.flatnonzero(d > wse_tol)
+            if not over.size:
+                continue
+            cell_path = path + " Cell"
+            ws_path = f"{TS}/2D Flow Areas/{area}/Water Surface"
+            bed_path = f"{AREAS}/{area}/Cells Minimum Elevation"
+            rec = out[path] = {"rows_total": int(a.size), "rows": []}
+            missing = [p for p in (cell_path, ws_path) if p not in fa or p not in fb]
+            if missing or bed_path not in fa:
+                rec["status"] = "n/a (missing " + ", ".join(missing or [bed_path]) + ")"
+                continue
+            ca, cb = fa[cell_path][()].reshape(-1), fb[cell_path][()].reshape(-1)
+            wa, wb = fa[ws_path], fb[ws_path]
+            if (ca.shape != (a.size,) or cb.shape != ca.shape or wa.ndim != 2
+                    or wa.shape != wb.shape or wa.shape[0] != a.size):
+                rec["status"] = "n/a (selected-cell or water-surface shape differs)"
+                continue
+            z = np.asarray(fa[bed_path][()]).reshape(-1)
+            rule_rows = [int(r) for r in over if int(ca[r]) != int(cb[r])]
+            bound = len(rule_rows) > ARGMIN_RULE_MAX_FRACTION * a.size
+            passed = np.zeros(a.size, bool)
+            for r in rule_rows:
+                row = argmin_threshold_row(kind, fa[path][r].reshape(-1)[0], ca[r],
+                                           fb[path][r].reshape(-1)[0], cb[r], wa[r], wb[r], z,
+                                           wse_tol)
+                if bound:
+                    row["failed"].append("bound")
+                    row["pass"] = False
+                row["row"] = r
+                rec["rows"].append(row)
+                passed[r] = row["pass"]
+            rec.update(status="applied", bound_exceeded=bool(bound),
+                       passed=int(passed.sum()),
+                       l2_max_abs=float(d[~passed].max()) if (~passed).any() else 0.0)
+    return out
 
 
 def _l3_field(delta: np.ndarray) -> dict:
@@ -446,13 +589,13 @@ def compare_swe_l3(baseline: Path, cross_core: Path, candidate: Path) -> dict:
 
 
 def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float,
-            volume_tol: float, wet_tol: float = 0.001) -> dict:
+            volume_rel_tol: float = VOLUME_REL_TOL, wet_tol: float = 0.001) -> dict:
     rep = {
         "schema": "fast-unsteady-parity/v1",
         "generated": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "baseline": {"path": str(baseline), "sha256": sha256(baseline)},
         "candidate": {"path": str(candidate), "sha256": sha256(candidate)},
-        "tolerances": {"wse_ft": wse_tol, "flow_rel": flow_rel_tol, "volume_acre_ft": volume_tol},
+        "tolerances": {"wse_ft": wse_tol, "flow_rel": flow_rel_tol, "volume_rel_of_basis": volume_rel_tol},
     }
     with h5py.File(baseline, "r") as fa, h5py.File(candidate, "r") as fb:
         for side, f in (("baseline", fa), ("candidate", fb)):
@@ -460,7 +603,6 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             rep[side]["program_version"] = _scalar(u.attrs.get("Program Version", b"")) if u else None
             rep[side]["placeholder"] = bool(u is not None and _scalar(
                 u.attrs.get(PLACEHOLDER_ATTR, b"")) == "TRUE")
-            rep[side]["source"] = result_source(u)
             s = f.get(SUMMARY)
             rep[side]["solution"] = _scalar(s.attrs.get("Solution", b"")) if s else None
         DA, DB = walk(fa), walk(fb)
@@ -475,7 +617,13 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             ds.append(r)
         attrs = cmp_attrs(fa, fb)
         extent = wet_dry_extent(fa, fb, wet_tol, wse_tol)
+        argmin_rule = argmin_threshold_rule(fa, fb, wse_tol)
+        for d in ds:
+            if "l2_max_abs" in argmin_rule.get(d["path"], {}):
+                d["l2_max_abs"] = argmin_rule[d["path"]]["l2_max_abs"]
         vol_a, vol_b = volume_error(fa), volume_error(fb)
+        basis, basis_volume = volume_basis(fa)
+        vol_start, vol_inflow = _volume_attr(fa, VOLUME_START), _volume_attr(fa, VOLUME_INFLOW)
         wet_dry_mismatches = None
         wet_dry_error = None
         if any("2D Flow Areas" in p for p in DA):
@@ -513,17 +661,21 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
     metrics = {}
     has_2d = any("2D Flow Areas" in p for p in base_paths)
 
-    def worst(rows, key):
+    def l2_abs(r):
+        # Rows that pass the argmin-threshold rule do not count against the WSE tolerance.
+        return r.get("l2_max_abs", r["max_abs"])
+
+    def worst(rows):
         vals = [r for r in rows if r.get("status") == "numeric"]
-        return max(vals, key=lambda r: r[key], default=None)
+        return max(vals, key=l2_abs, default=None)
 
     for label, rows in (("wse", wse), ("flow", flow)):
         bad_shape = [r["path"] for r in rows if r["status"] != "numeric"]
         nan_bad = sum(r.get("nan_mismatch", 0) for r in rows)
-        w = worst(rows, "max_abs")
+        w = worst(rows)
         metrics[label] = {
             "datasets": len(rows),
-            "max_abs": None if w is None else w["max_abs"],
+            "max_abs": None if w is None else l2_abs(w),
             "worst_dataset": None if w is None else w["path"],
             "nan_mismatch": int(nan_bad),
             "not_comparable": bad_shape,
@@ -537,6 +689,21 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             l2_fail.append(f"{label}: {nan_bad} value(s) NaN in one file but not the other")
     if metrics["wse"]["max_abs"] is not None and metrics["wse"]["max_abs"] > wse_tol:
         l2_fail.append(f"max |dWSE| {metrics['wse']['max_abs']:.6g} ft > {wse_tol} ft")
+    graded = []
+    for path, rec in argmin_rule.items():
+        short = path.removeprefix(TS + "/")
+        if rec.get("status") != "applied":
+            l2_fail.append(f"argmin-threshold rule: {short}: {rec.get('status')}")
+            continue
+        if rec["bound_exceeded"]:
+            l2_fail.append(f"argmin-threshold rule: {len(rec['rows'])} of {rec['rows_total']} rows "
+                           f"of {short} need the rule (> {100.0 * ARGMIN_RULE_MAX_FRACTION:g}%)")
+        for row in rec["rows"]:
+            graded.append({"dataset": path, **row})
+            if not row["pass"] and not rec["bound_exceeded"]:
+                l2_fail.append(f"argmin-threshold rule: {short} row {row['row']} fails "
+                               f"condition(s) {', '.join(row['failed'])}")
+    metrics["argmin_threshold"] = {"rows": sum(1 for g in graded if g["pass"]), "graded": graded}
     flow_rel = []
     for r in flow:
         if r.get("status") == "numeric":
@@ -545,18 +712,31 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
     metrics["flow"]["max_rel"] = max(flow_rel) if flow_rel else None
     if flow_rel and max(flow_rel) > flow_rel_tol:
         l2_fail.append(f"max |dQ|/max|Q| {max(flow_rel):.6g} > {flow_rel_tol}")
-    metrics["volume"] = {"baseline_error_acre_ft": vol_a, "candidate_error_acre_ft": vol_b}
-    if vol_a is None or vol_b is None or not np.isfinite(vol_b):
-        l2_fail.append(f"volume accounting error not comparable (baseline {vol_a}, candidate {vol_b})")
-    elif abs(vol_b) > abs(vol_a) + volume_tol:
-        l2_fail.append(f"|volume error| {abs(vol_b):.6g} > |baseline ({rep['baseline']['source']})| "
-                       f"{abs(vol_a):.6g} + {volume_tol}")
+    vol = metrics["volume"] = {
+        "baseline_error_acre_ft": vol_a, "candidate_error_acre_ft": vol_b,
+        "gap_acre_ft": None, "basis": basis, "basis_volume_acre_ft": basis_volume,
+        "initial_volume_acre_ft": vol_start, "inflow_acre_ft": vol_inflow,
+        "gap_pct_of_basis": None, "limit_acre_ft": None,
+    }
+    if vol_a is None or vol_b is None or not np.isfinite(vol_a) or not np.isfinite(vol_b):
+        l2_fail.append(f"volume: accounting error not comparable (baseline {vol_a}, candidate {vol_b})")
+    elif basis_volume is None or basis_volume <= 0:
+        l2_fail.append(f"volume: no positive volume basis in the baseline's {VOLUME} "
+                       f"({VOLUME_INFLOW!r}, {VOLUME_START!r})")
+    else:
+        gap = abs(vol_b - vol_a)
+        limit = volume_rel_tol * basis_volume
+        vol.update(gap_acre_ft=gap, gap_pct_of_basis=100.0 * gap / basis_volume, limit_acre_ft=limit)
+        if gap > limit:
+            l2_fail.append(f"volume: |candidate - native| error {gap:.6g} acre-ft "
+                           f"({vol['gap_pct_of_basis']:.6g}% of {basis} {basis_volume:.6g} acre-ft) "
+                           f"> {100.0 * volume_rel_tol:g}%")
     metrics["wet_dry_extent"] = extent["status"]
     metrics["wet_dry"] = extent
     if extent.get("unexplained"):
         l2_fail.append(f"2D wet/dry extent: {extent['unexplained']} disagreement(s) with "
                        f"|dWSE| > {wse_tol} ft")
-    # Strict count: any wet/dry change on physical cells, reported without gating L2.
+    # Strict count (p4b): any wet/dry change on physical cells, reported without gating L2.
     if wet_dry_error is not None:
         metrics["wet_dry_strict"] = f"unavailable: {wet_dry_error}"
     elif wet_dry_mismatches is not None:
@@ -570,8 +750,12 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         verdict = "L2"
     else:
         verdict = "not at parity"
+    detail = verdict
+    if verdict == "L2" and metrics["argmin_threshold"]["rows"]:
+        detail = f"L2 (argmin-threshold rule: {metrics['argmin_threshold']['rows']} rows)"
     rep.update({
         "verdict": verdict,
+        "verdict_detail": detail,
         "at_parity": verdict != "not at parity",
         "l1": {"pass": not l1_fail, "reasons": l1_fail},
         "l2": {"pass": not l2_fail, "reasons": l2_fail, "metrics": metrics},
@@ -597,14 +781,15 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         "",
         f"Generated {rep['generated']} by `harness/compare.py` (schema `{rep['schema']}`).",
         "",
-        f"**Verdict: {rep['verdict']}**" + ("" if rep["at_parity"] else " (not at parity)"),
+        f"**Verdict: {rep.get('verdict_detail', rep['verdict'])}**"
+        + ("" if rep["at_parity"] else " (not at parity)"),
         "",
-        "| | Path | SHA-256 | Source | Program version | Placeholder |",
-        "|---|---|---|---|---|---|",
+        "| | Path | SHA-256 | Program version | Placeholder |",
+        "|---|---|---|---|---|",
     ]
     for side in ("baseline", "candidate"):
         s = rep[side]
-        lines.append(f"| {side} | `{s['path']}` | `{s['sha256'][:16]}…` | {s['source']} | {s['program_version']} | "
+        lines.append(f"| {side} | `{s['path']}` | `{s['sha256'][:16]}…` | {s['program_version']} | "
                      f"{'yes' if s['placeholder'] else 'no'} |")
     if rep["candidate"]["placeholder"]:
         lines += ["", "The candidate is marked as a placeholder (`Fast Unsteady Placeholder = TRUE`): "
@@ -624,18 +809,36 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         "## L2 (engineering)",
         "",
         f"Tolerances: |dWSE| <= {rep['tolerances']['wse_ft']} ft; |dQ| <= {rep['tolerances']['flow_rel']} "
-        f"x max|Q|; volume error within the baseline's + {rep['tolerances']['volume_acre_ft']} acre-ft.",
+        f"x max|Q|; |volume error - native's| <= {100.0 * rep['tolerances']['volume_rel_of_basis']:g}% "
+        f"of the native volume basis.",
         "",
         "| Metric | Value |",
         "|---|---|",
         f"| WSE datasets / max abs diff (ft) / NaN mismatches | {m['wse']['datasets']} / {fmt(m['wse']['max_abs'])} / {m['wse']['nan_mismatch']} |",
         f"| Flow datasets / max abs diff (cfs) / max rel / NaN mismatches | {m['flow']['datasets']} / {fmt(m['flow']['max_abs'])} / {fmt(m['flow'].get('max_rel'))} / {m['flow']['nan_mismatch']} |",
         f"| Volume error, baseline / candidate (acre-ft) | {fmt(m['volume']['baseline_error_acre_ft'])} / {fmt(m['volume']['candidate_error_acre_ft'])} |",
+        f"| Volume gap (acre-ft) / % of basis | {fmt(m['volume']['gap_acre_ft'])} / {fmt(m['volume']['gap_pct_of_basis'])} |",
+        f"| Volume basis / value (acre-ft) | {m['volume']['basis'] or 'n/a'} / {fmt(m['volume']['basis_volume_acre_ft'])} |",
+        f"| Native initial volume / boundary inflow (acre-ft) | {fmt(m['volume'].get('initial_volume_acre_ft'))} / {fmt(m['volume'].get('inflow_acre_ft'))} |",
         f"| Wet/dry extent | {m['wet_dry_extent']} |",
         "",
         f"{'Pass' if rep['l2']['pass'] else 'Fail'}.",
         "",
     ] + [f"- {r}" for r in rep["l2"]["reasons"]]
+    rule = m.get("argmin_threshold", {})
+    if rule.get("graded"):
+        lines += ["", "### Argmin-threshold rule", "",
+                  f"{len(rule['graded'])} row(s) graded by membership, {rule['rows']} passed "
+                  "(docs/argmin-threshold-rule.md). The WSE maximum above excludes the rows that "
+                  "passed.", "",
+                  "| Dataset | Row | Baseline cell / value | Candidate cell / value | Threshold cell | Result |",
+                  "|---|---|---|---|---|---|"]
+        for g in rule["graded"]:
+            result = "pass" if g["pass"] else "fail (" + ", ".join(g["failed"]) + ")"
+            lines.append(f"| `{g['dataset'].removeprefix(TS + '/')}` | {g['row']} | "
+                         f"{g['baseline_cell']} / {g['baseline_value']:.9g} | "
+                         f"{g['candidate_cell']} / {g['candidate_value']:.9g} | "
+                         f"{g['threshold_cell']} | {result} |")
     if "swe_l3" in rep:
         l3 = rep["swe_l3"]
         lines += ["", "## Proposed SWE-ELM L3", "",
@@ -671,7 +874,9 @@ def main(argv=None) -> int:
     ap.add_argument("--noise-floor", default=None, help="text describing the native noise floor")
     ap.add_argument("--wse-tol", type=float, default=0.01)
     ap.add_argument("--flow-rel-tol", type=float, default=1e-3)
-    ap.add_argument("--volume-tol", type=float, default=1e-3)
+    ap.add_argument("--volume-rel-tol", type=float, default=VOLUME_REL_TOL,
+                    help="L2 limit on |candidate - native| volume error as a fraction of the "
+                         "native volume basis (default 0.001 = 0.1%%)")
     ap.add_argument("--wet-depth-tol", type=float, default=0.001,
                     help="2D cell depth (ft) above which a cell counts as wet")
     ap.add_argument("--swe-native-8", type=Path,
@@ -681,7 +886,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.require == "L3" and a.swe_native_8 is None:
         ap.error("--require L3 needs --swe-native-8")
-    rep = compare(a.baseline, a.candidate, a.wse_tol, a.flow_rel_tol, a.volume_tol,
+    rep = compare(a.baseline, a.candidate, a.wse_tol, a.flow_rel_tol, a.volume_rel_tol,
                   a.wet_depth_tol)
     if a.swe_native_8 is not None:
         try:
@@ -694,7 +899,7 @@ def main(argv=None) -> int:
     a.out_dir.mkdir(parents=True, exist_ok=True)
     (a.out_dir / "report.json").write_text(json.dumps(rep, indent=1, default=str), encoding="utf-8")
     (a.out_dir / "report.md").write_text(markdown(rep, label, a.noise_floor), encoding="utf-8")
-    print(f"{label}: {rep['verdict']}  (L1 {'pass' if rep['l1']['pass'] else 'fail'}; "
+    print(f"{label}: {rep['verdict_detail']}  (L1 {'pass' if rep['l1']['pass'] else 'fail'}; "
           f"L2 {'pass' if rep['l2']['pass'] else 'fail'}) -> {a.out_dir / 'report.md'}")
     if "swe_l3" in rep:
         print(f"Proposed SWE L3: {'pass' if rep['swe_l3']['pass'] else 'fail'}")

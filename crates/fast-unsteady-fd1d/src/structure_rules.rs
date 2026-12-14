@@ -1,4 +1,4 @@
-//! Compiled inline and lateral structure rules from the unsteady boundary sidecar.
+//! Compiled inline, lateral and pump-station rules from the unsteady boundary sidecar.
 
 use crate::Refusal;
 use crate::structure_input::SectionIndex;
@@ -52,12 +52,36 @@ enum Operation {
         action: GateAction,
     },
     FixedStructureFlow(Option<Expression>),
+    /// A pump-station statement. `pump` is empty for the station-wide limit and for the
+    /// statement that names no action.
+    Pump {
+        group: String,
+        pump: String,
+        action: PumpAction,
+    },
     Table {
         table: Table,
         x: Expression,
         y: Option<Expression>,
     },
     End,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+enum PumpAction {
+    On,
+    Off,
+    OnElevation(Expression),
+    StationMaximum(Expression),
+    /// An action row with no group and no function: it changes nothing and is traced.
+    Nothing,
+}
+
+/// What the rules have ordered for one pump. An order holds until another replaces it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PumpOrder {
+    pub(crate) forced: Option<bool>,
+    pub(crate) on_level: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -83,6 +107,7 @@ enum Source {
 enum Structure {
     Inline,
     Lateral,
+    Pump,
 }
 
 impl Structure {
@@ -90,6 +115,7 @@ impl Structure {
         match self {
             Self::Inline => "Inline Structures",
             Self::Lateral => "Lateral Structures",
+            Self::Pump => "Pump Stations",
         }
     }
 }
@@ -105,6 +131,10 @@ struct Table {
 pub(crate) enum ConnectionSource {
     GateOpening,
     PoolInflow,
+    /// Stage of a storage area, read by pump-station rules.
+    PoolStage,
+    /// Target opening of an inline structure's gate, read by pump-station rules.
+    GateTarget,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -142,6 +172,8 @@ pub(crate) struct RuleState {
     gates: Vec<GateState>,
     fixed_flow: Option<f32>,
     fixed_structure_flow: Option<f32>,
+    /// Orders given to each pump, by pump name.
+    pub(crate) pumps: BTreeMap<String, PumpOrder>,
     pub(crate) trace: Vec<[f32; 8]>,
 }
 
@@ -157,12 +189,15 @@ fn unsupported(detail: &str) -> Refusal {
 }
 
 impl InlineRules {
+    /// The inline rule set. A set labelled `pump_station` belongs to that station and is left
+    /// to [`InlineRules::read_pump`]; `None` reads every set as a structure's.
     pub(crate) fn read(
         text: &str,
         node: usize,
         sections: &SectionIndex,
+        pump_station: Option<&str>,
     ) -> Result<Option<Self>, Refusal> {
-        Self::read_for(text, node, sections, Structure::Inline)
+        Self::read_for(text, node, sections, Structure::Inline, pump_station)
     }
 
     pub(crate) fn read_lateral(
@@ -170,7 +205,17 @@ impl InlineRules {
         node: usize,
         sections: &SectionIndex,
     ) -> Result<Option<Self>, Refusal> {
-        Self::read_for(text, node, sections, Structure::Lateral)
+        Self::read_for(text, node, sections, Structure::Lateral, None)
+    }
+
+    /// The rule set of one pump station, which the sidecar labels with the station's name.
+    pub(crate) fn read_pump(
+        text: &str,
+        sections: &SectionIndex,
+        station: &str,
+    ) -> Result<Option<Self>, Refusal> {
+        // Schematic nodes count from one, so no node matches zero.
+        Self::read_for(text, 0, sections, Structure::Pump, Some(station))
     }
 
     fn read_for(
@@ -178,6 +223,7 @@ impl InlineRules {
         node: usize,
         sections: &SectionIndex,
         structure: Structure,
+        pump_station: Option<&str>,
     ) -> Result<Option<Self>, Refusal> {
         let mut lines = text.lines();
         if lines
@@ -209,14 +255,24 @@ impl InlineRules {
             inline_node,
             inline: gates,
             scheduled,
-        } = read_gates(text)?;
+        } = match read_gates(text) {
+            Ok(inputs) => inputs,
+            // A plan whose only rules drive pumps has no inline gate to read.
+            Err(_) if structure == Structure::Pump => GateInputs {
+                inline_node: 0,
+                inline: Vec::new(),
+                scheduled: BTreeMap::new(),
+            },
+            Err(error) => return Err(error),
+        };
         let mut selected = None;
         let mut seen_inline = false;
         let mut seen_lateral = false;
+        let mut seen_pump = false;
         let mut seen_lookbacks = 0;
         let mut seen_tables = 0;
         for _ in 0..sets {
-            let _label = lines.next().ok_or_else(invalid)?;
+            let label = lines.next().ok_or_else(invalid)?;
             let (rule_node, count) = pair(lines.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
             if rule_node == 0
                 || rule_node > sections.schematic_count()
@@ -226,12 +282,15 @@ impl InlineRules {
             {
                 return Err(invalid());
             }
-            let (kind, gates, seen) = if rule_node == inline_node {
+            let pump_set = pump_station.is_some_and(|station| label.trim() == station);
+            let (kind, gates, seen) = if pump_set {
+                (Structure::Pump, Vec::new(), &mut seen_pump)
+            } else if rule_node == inline_node {
                 (Structure::Inline, gates.clone(), &mut seen_inline)
             } else {
                 (Structure::Lateral, Vec::new(), &mut seen_lateral)
             };
-            if *seen || (kind == structure && node != rule_node) {
+            if *seen || (kind == structure && !pump_set && node != rule_node) {
                 return Err(scope());
             }
             *seen = true;
@@ -257,7 +316,8 @@ impl InlineRules {
                 selected = Some(rules);
             }
         }
-        if !seen_inline || seen_lookbacks != lookbacks || seen_tables != tables {
+        let missing_inline = structure != Structure::Pump && !seen_inline;
+        if missing_inline || seen_lookbacks != lookbacks || seen_tables != tables {
             return Err(scope());
         }
         Ok(selected)
@@ -310,7 +370,7 @@ impl InlineRules {
                     }
                 }
                 ["F", "T", "F", "F", "F", "F"] => {
-                    Operation::Read(read_source(lines, sections, scheduled)?)
+                    Operation::Read(read_source(lines, sections, scheduled, structure)?)
                 }
                 ["F", "F", "T", "F", "F", "F"] => {
                     let key = lines.next().ok_or_else(invalid)?;
@@ -367,6 +427,7 @@ impl InlineRules {
                 Operation::ControlGate { .. } | Operation::FixedStructureFlow(_) => {
                     control_description.expect("compiled gate description")
                 }
+                Operation::Pump { .. } => control_description.expect("compiled pump description"),
                 Operation::Calculate { destination, .. } if *destination != index => {
                     if label.is_empty() {
                         "Set".to_owned()
@@ -415,6 +476,47 @@ impl InlineRules {
                 None
             }
         })
+    }
+
+    pub(crate) fn gate_count(&self) -> usize {
+        self.gates.len()
+    }
+
+    /// Hold a pump rule set to the one station it may drive: its group, its pumps, and a
+    /// station limit that cannot bind.
+    pub(crate) fn check_pumps(
+        &self,
+        station_group: &str,
+        station_pumps: &[String],
+        capacity: f32,
+    ) -> Result<(), Refusal> {
+        for instruction in &self.instructions {
+            let Operation::Pump {
+                group,
+                pump,
+                action,
+            } = &instruction.operation
+            else {
+                continue;
+            };
+            match action {
+                PumpAction::Nothing => {}
+                PumpAction::StationMaximum(limit) => {
+                    let constant = limit.constant.filter(|_| limit.variable.is_none());
+                    if !group.is_empty() || constant.is_none_or(|limit| limit < capacity) {
+                        return Err(unsupported(
+                            "a pump station flow limit that could bind is unqualified",
+                        ));
+                    }
+                }
+                PumpAction::On | PumpAction::Off | PumpAction::OnElevation(_) => {
+                    if group != station_group || !station_pumps.contains(pump) {
+                        return Err(unsupported("rule action names no pump of the station"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn schedule_inputs(&self) -> impl Iterator<Item = (&str, f32)> {
@@ -478,6 +580,7 @@ impl InlineRules {
         );
         state.fixed_flow = None;
         state.fixed_structure_flow = None;
+        state.pumps.clear();
         state.gates.clear();
         state.gates.extend(self.gates.iter().map(|gate| GateState {
             target: gate.initial,
@@ -621,6 +724,30 @@ impl InlineRules {
                     inputs[0] = value;
                     value
                 }
+                Operation::Pump { pump, action, .. } => {
+                    let value = match *action {
+                        PumpAction::On => {
+                            state.pumps.entry(pump.clone()).or_default().forced = Some(true);
+                            0.0
+                        }
+                        PumpAction::Off => {
+                            state.pumps.entry(pump.clone()).or_default().forced = Some(false);
+                            0.0
+                        }
+                        PumpAction::OnElevation(expression) => {
+                            let level = expression.value(&state.variables);
+                            state.pumps.entry(pump.clone()).or_default().on_level = Some(level);
+                            level
+                        }
+                        // Admitted only where it cannot bind.
+                        PumpAction::StationMaximum(expression) => {
+                            expression.value(&state.variables)
+                        }
+                        PumpAction::Nothing => 0.0,
+                    };
+                    inputs[0] = value;
+                    value
+                }
                 Operation::Table { table, x, y } => {
                     let x = x.value(&state.variables);
                     let y = y.map_or(0.0, |value| value.value(&state.variables));
@@ -683,6 +810,11 @@ pub(crate) struct RuleStep<'a> {
 impl RuleState {
     pub(crate) fn fixed_flow(&self) -> Option<f32> {
         self.fixed_flow
+    }
+
+    /// Target opening of the first gate, for a structure that has one gate.
+    pub(crate) fn gate_target(&self) -> Option<f32> {
+        self.gates.first().map(|gate| gate.target)
     }
 
     pub(crate) fn fixed_structure_flow(&self) -> Option<f32> {
@@ -884,6 +1016,7 @@ fn read_source<'a>(
     lines: &mut impl Iterator<Item = &'a str>,
     sections: &SectionIndex,
     scheduled: &BTreeMap<usize, Vec<&str>>,
+    structure: Structure,
 ) -> Result<Source, Refusal> {
     let invalid = || Refusal::invalid("malformed operation-rule source");
     let line = lines.next().ok_or_else(invalid)?;
@@ -973,6 +1106,33 @@ fn read_source<'a>(
             };
             Ok(Source::Connection { node, kind })
         }
+        // The two sources below are read for pump-station rule sets only.
+        ("Storage Areas", "WS Elevation") if !end && structure == Structure::Pump => {
+            let node = line
+                .get(136..144)
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(invalid)?;
+            Ok(Source::Connection {
+                node,
+                kind: ConnectionSource::PoolStage,
+            })
+        }
+        ("Inline Structures", "Gate.Opening (target position)")
+            if !end && structure == Structure::Pump =>
+        {
+            let node = line
+                .get(136..144)
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| {
+                    n > 0 && n <= sections.schematic_count() && !sections.is_section(n - 1)
+                })
+                .ok_or_else(invalid)?;
+            Ok(Source::Connection {
+                node,
+                kind: ConnectionSource::GateTarget,
+            })
+        }
         _ => Err(unsupported(&format!(
             "unqualified operation-rule source {kind:?}/{function:?}"
         ))),
@@ -988,6 +1148,9 @@ fn read_control<'a>(
 ) -> Result<(Operation, String), Refusal> {
     let invalid = || Refusal::invalid("malformed operation-rule control");
     let (kind, function) = source_fields(key).ok_or_else(invalid)?;
+    if structure == Structure::Pump {
+        return read_pump_control(lines, key, (kind, function), index);
+    }
     if kind != structure.label() || key.get(128..144).is_none_or(|s| s.trim() != "0") {
         return Err(unsupported("rule action outside the local structure"));
     }
@@ -1025,6 +1188,57 @@ fn read_control<'a>(
         format!("{function} {name}")
     };
     Ok((Operation::ControlGate { gate, action }, description))
+}
+
+/// One pump-station action row. Columns after the two names: an eight-wide zero, an empty
+/// eight-wide field, the sixteen-wide group name and the pump name.
+fn read_pump_control<'a>(
+    lines: &mut impl Iterator<Item = &'a str>,
+    key: &str,
+    (kind, function): (&str, &str),
+    index: usize,
+) -> Result<(Operation, String), Refusal> {
+    let invalid = || Refusal::invalid("malformed operation-rule control");
+    if kind.is_empty() && function.is_empty() {
+        if read_optional_expression(lines, index)?.is_some() {
+            return Err(invalid());
+        }
+        let operation = Operation::Pump {
+            group: String::new(),
+            pump: String::new(),
+            action: PumpAction::Nothing,
+        };
+        return Ok((operation, String::new()));
+    }
+    if kind != Structure::Pump.label() || key.get(128..144).is_none_or(|s| s.trim() != "0") {
+        return Err(unsupported("rule action outside the pump station"));
+    }
+    let group = key.get(144..160).or_else(|| key.get(144..));
+    let group = group.unwrap_or_default().trim().to_owned();
+    let pump = key.get(160..).unwrap_or_default().trim().to_owned();
+    let action = match function {
+        "Turn Pump On" | "Turn Pump Off" => {
+            if read_optional_expression(lines, index)?.is_some() {
+                return Err(invalid());
+            }
+            if function == "Turn Pump On" {
+                PumpAction::On
+            } else {
+                PumpAction::Off
+            }
+        }
+        "WSEL On" => PumpAction::OnElevation(read_expression(lines, index)?),
+        "Station.Pump Flow Maximum" => PumpAction::StationMaximum(read_expression(lines, index)?),
+        _ => return Err(unsupported("unqualified pump action")),
+    };
+    // The row is described by the group name, not the pump name.
+    let description = format!("{function} {group}").trim_end().to_owned();
+    let operation = Operation::Pump {
+        group,
+        pump,
+        action,
+    };
+    Ok((operation, description))
 }
 
 fn read_expression<'a>(
@@ -1312,4 +1526,28 @@ fn pair(line: &str) -> Option<(usize, usize)> {
     let a = fields.next()?.parse().ok()?;
     let b = fields.next()?.parse().ok()?;
     fields.next().is_none().then_some((a, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeMap, SectionIndex, Structure, read_source};
+
+    /// Reference lines and points can be admitted as output-only locations because no
+    /// operation-rule source reads one, for any structure kind.
+    #[test]
+    fn a_rule_cannot_read_a_reference_line_or_point() {
+        let Ok(sections) = SectionIndex::from_mapping(0, &[], &[]) else {
+            panic!("an empty mapping is consistent");
+        };
+        for structure in [Structure::Inline, Structure::Lateral, Structure::Pump] {
+            for kind in ["Reference Lines", "Reference Points"] {
+                for function in ["WS Elevation", "Flow", "Velocity"] {
+                    let line = format!("{kind:<64}{function:<64}");
+                    let mut lines = [line.as_str(), "T F F F F F F F"].into_iter();
+                    let source = read_source(&mut lines, &sections, &BTreeMap::new(), structure);
+                    assert!(source.is_err(), "{structure:?} {kind} {function}");
+                }
+            }
+        }
+    }
 }

@@ -341,7 +341,7 @@ pub fn read_image_excluding(path: &Path, exclude: &[&str]) -> Result<File> {
 /// B-tree keep their stored (filtered) chunks in `Dataset::raw_chunks` and are not decoded
 /// (`data` is empty). Re-encoding them unchanged writes the same chunk bytes; this took the
 /// read-decompress-recompress of the plan image out of the solve (about 9 ms of 40 on
-/// JunctionHydraulics p04, the reference host).
+/// JunctionHydraulics p04, worker04).
 pub fn read_image_passthrough(path: &Path, exclude: &[&str]) -> Result<File> {
     read(path, exclude, true)
 }

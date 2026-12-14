@@ -264,7 +264,7 @@ impl Navigation {
                 .find(|reach| reach.first <= upstream && upstream <= reach.last)?;
             let mut by_segment = vec![0.0; len_ob.len()];
             crate::lateral_inflow::evaluate(lateral_inflow, len_ob, end_hour, &mut by_segment);
-            // Native sums each reach's segment sources in node order,
+            // Native UN_NAV_GO_Q_CP sums each reach's segment sources in node order,
             // starting from zero, and then adds that partial sum to the monitored flow.
             let partial = |range: std::ops::Range<usize>| {
                 by_segment
@@ -477,7 +477,7 @@ fn invert(
             let weight = (target - low[0]) / (high[0] - low[0]);
             (high[1] - low[1]) * weight + low[1]
         } else {
-            // Native: secant between the flow limits and their gate openings,
+            // Native WI_UN_NAV_GET_Q: INTRPT(Q_MAX, Q_MIN, Q_TAR, GO_MAX, GO_MIN),
             // anchored at the low-discharge bracket.
             interpolate(high[0], low[0], target, high[1], low[1])
         };

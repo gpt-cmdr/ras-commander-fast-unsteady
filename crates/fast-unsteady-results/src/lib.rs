@@ -2,7 +2,7 @@
 //!
 //! The layout follows the groups, datasets, datatypes, shapes and attributes HEC-RAS 7.0.2 writes
 //! for a 1D finite-difference plan, as inventoried from our own native baseline run
-//! (JunctionHydraulics p04, `baselines\JH_p04\c1a` on the reference host) with h5py; see
+//! (JunctionHydraulics p04, `baselines\JH_p04\c1a` on worker04) with h5py; see
 //! `docs/results-schema.md`. Nothing here comes from the native binary.
 //!
 //! P0 has no hydraulics. [`placeholder_1d`] builds the full 1D cross-section layout with the
@@ -35,6 +35,10 @@ use fast_unsteady_h5::{Attr, Dataset, File};
 pub const PLACEHOLDER_ATTR: &str = "Fast Unsteady Placeholder";
 /// Producer identity on `Results/Unsteady`.
 pub const PRODUCER_ATTR: &str = "Fast Unsteady Producer";
+/// Attribute on `Results/Unsteady` listing the applied native-defect corrections.
+pub const CORRECTIONS_ATTR: &str = "Fast Unsteady Corrections";
+/// Attribute on `Results/Unsteady/Summary` listing experimental features used under opt-in.
+pub const UNQUALIFIED_FEATURES_ATTR: &str = "Fast Unsteady Unqualified Features Used";
 pub const PRODUCER: &str = concat!("ras-commander-fast-unsteady ", env!("CARGO_PKG_VERSION"));
 pub const PLACEHOLDER_SOLUTION: &str =
     "PLACEHOLDER - fast-unsteady P0 skeleton, no hydraulics computed";
@@ -63,6 +67,38 @@ impl ResultsTree {
         let path = format!("{UNSTEADY}/Geometry Info/Node Info");
         self.datasets.retain(|dataset| dataset.name != path);
         self.datasets.push(string_dataset(&path, 132, names, false));
+    }
+
+    /// Record the applied native-defect corrections on `Results/Unsteady`
+    /// (`Fast Unsteady Corrections`, semicolon separated). Nothing is written without any.
+    pub fn record_corrections(&mut self, applied: &[&str]) {
+        if applied.is_empty() {
+            return;
+        }
+        let attr = attr_str(CORRECTIONS_ATTR, &applied.join("; "));
+        match self.groups.iter_mut().find(|(path, _)| path == UNSTEADY) {
+            Some((_, attrs)) => {
+                attrs.retain(|a| a.name != CORRECTIONS_ATTR);
+                attrs.push(attr);
+            }
+            None => self.group(UNSTEADY, vec![attr]),
+        }
+    }
+
+    /// Mark experimental features used by this solve in the unsteady summary.
+    pub fn record_unqualified_features(&mut self, features: &[&str]) {
+        if features.is_empty() {
+            return;
+        }
+        let summary = format!("{UNSTEADY}/Summary");
+        let attr = attr_str(UNQUALIFIED_FEATURES_ATTR, &features.join("; "));
+        match self.groups.iter_mut().find(|(path, _)| path == &summary) {
+            Some((_, attrs)) => {
+                attrs.retain(|a| a.name != UNQUALIFIED_FEATURES_ATTR);
+                attrs.push(attr);
+            }
+            None => self.group(&summary, vec![attr]),
+        }
     }
 
     /// Replaces any `Results` tree in `image` with this one.
@@ -189,6 +225,9 @@ pub struct VolumeAccounting {
     pub diversions: f32,
     pub volume_start: f32,
     pub volume_end: f32,
+    /// 2D precipitation excess `[acre-feet, inches over the physical cell area]`, when the plan
+    /// carries rainfall. Native books the excess into the inflow as well.
+    pub precipitation_excess: Option<[f32; 2]>,
 }
 
 /// The `DSS Hydrograph Output` and `DSS Profile Output` blocks: the stored series at the
@@ -447,11 +486,14 @@ fn build_1d(
                     .flat_map(|v| v.storage_connections.iter())
                     .map(|p| format!("{} SC", p.name)),
             )
-            .chain(
-                vals.into_iter()
-                    .filter_map(|v| v.pump.as_ref())
-                    .map(|p| format!("{} SA", p.name)),
-            )
+            .chain(vals.into_iter().filter_map(|v| v.pump.as_ref()).map(|p| {
+                // A pump between cross sections is listed by its name alone.
+                if p.inlet_pool.is_empty() {
+                    p.name.to_owned()
+                } else {
+                    format!("{} SA", p.name)
+                }
+            }))
             .chain(reach_nodes)
             .collect::<Vec<_>>(),
         false,
@@ -898,6 +940,11 @@ fn build_1d(
 
     if let Some(v) = vals {
         storage::write(&mut t, &v.storage, &v.storage_connections, v.pump.as_ref());
+        if let Some(pump) = &v.pump
+            && let Some(rules) = &pump.rules
+        {
+            inline_structure::write_rules(&mut t, pump.name, rules, pump.samples[0].len())?;
+        }
         for weir in v.lateral_weir.iter().chain(&v.additional_lateral_weirs) {
             weir.write(
                 &mut t,

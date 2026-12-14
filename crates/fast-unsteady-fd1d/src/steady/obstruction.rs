@@ -1,6 +1,6 @@
 //! Merge blocked-obstruction crests into the section ground before hydraulic integration.
 
-use super::section_hydraulics::interp_linear;
+use super::hydpar::intrpt;
 
 /// Apply one rectangular block. Vertical faces remain in the station-elevation line.
 pub(super) fn apply(x: &mut Vec<f32>, y: &mut Vec<f32>, [left, right, top]: [f32; 3]) {
@@ -30,12 +30,12 @@ pub(super) fn apply(x: &mut Vec<f32>, y: &mut Vec<f32>, [left, right, top]: [f32
         let zlo = if lo == a {
             za
         } else {
-            interp_linear(a, b, lo, za, zb)
+            intrpt(a, b, lo, za, zb)
         };
         let zhi = if hi == b {
             zb
         } else {
-            interp_linear(a, b, hi, za, zb)
+            intrpt(a, b, hi, za, zb)
         };
         if top <= zlo.min(zhi) {
             append(a, za);
@@ -48,7 +48,7 @@ pub(super) fn apply(x: &mut Vec<f32>, y: &mut Vec<f32>, [left, right, top]: [f32
         }
         append(lo, zlo.max(top));
         if (zlo < top && top < zhi) || (zhi < top && top < zlo) {
-            append(interp_linear(za, zb, top, a, b), top);
+            append(intrpt(za, zb, top, a, b), top);
         }
         append(hi, zhi.max(top));
         if hi < b {

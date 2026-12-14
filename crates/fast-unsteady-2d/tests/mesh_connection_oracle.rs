@@ -89,3 +89,78 @@ fn bald_eagle_p18_dam_layout() {
     assert_eq!(hw, ints(&native, &format!("{path}/Gate CL Cell HW")));
     assert_eq!(tw, ints(&native, &format!("{path}/Gate CL Cell TW")));
 }
+
+/// Supplementary 7.0.1 archaeology — not a parity gate.
+/// The 49 `lw_weir_` pieces of every step: start, end and crest elevations, from the Linux
+/// 7.0.1 one-core p18 trace (Slurm job 78986, steps 12392-12396; all three steps agree).
+const NATIVE_PIECES: [[u32; 4]; 49] = [
+    [0x00000000, 0x437d03d8, 0x442ac000, 0x442ac000],
+    [0x437d03d8, 0x440095c3, 0x442ac000, 0x442ac000],
+    [0x440095c3, 0x445440a4, 0x442ac000, 0x442ac000],
+    [0x445440a4, 0x4465cdc3, 0x442ac000, 0x442ac000],
+    [0x4465cdc3, 0x4493f5c3, 0x442ac000, 0x442ac000],
+    [0x4493f5c3, 0x44c28148, 0x442ac000, 0x442ac000],
+    [0x44c28148, 0x44e5cdc3, 0x442ac000, 0x442ac000],
+    [0x44e5cdc3, 0x44ed030a, 0x442ac000, 0x442ac000],
+    [0x44ed030a, 0x44f10ccd, 0x442ac000, 0x442ac000],
+    [0x44f10ccd, 0x44f43852, 0x442ac000, 0x442ac000],
+    [0x44f43852, 0x45096a66, 0x442ac000, 0x442ac000],
+    [0x45096a66, 0x450ca000, 0x442ac000, 0x442ac000],
+    [0x450ca000, 0x450ca000, 0x442ac000, 0x44244000],
+    [0x450ca000, 0x45096a66, 0x44244000, 0x44244000],
+    [0x45096a66, 0x451a4e66, 0x44244000, 0x44244000],
+    [0x451a4e66, 0x4529fa8f, 0x44244000, 0x44244000],
+    [0x4529fa8f, 0x45322000, 0x44244000, 0x44244000],
+    [0x45322000, 0x45322000, 0x44244000, 0x442ac000],
+    [0x45322000, 0x45346ef6, 0x442ac000, 0x442ac000],
+    [0x45346ef6, 0x4539bc29, 0x442ac000, 0x442ac000],
+    [0x4539bc29, 0x45497dc3, 0x442ac000, 0x442ac000],
+    [0x45497dc3, 0x454e8f85, 0x442ac000, 0x442ac000],
+    [0x454e8f85, 0x4555b5ec, 0x442ac000, 0x442ac000],
+    [0x4555b5ec, 0x4561ee14, 0x442ac000, 0x442ac000],
+    [0x4561ee14, 0x4566e8a4, 0x442ac000, 0x442ac000],
+    [0x4566e8a4, 0x45679e7a, 0x442ac000, 0x442ac000],
+    [0x45679e7a, 0x456d4ee1, 0x442ac000, 0x442ac000],
+    [0x456d4ee1, 0x457f41c3, 0x442ac000, 0x442ac000],
+    [0x457f41c3, 0x458071c2, 0x442ac000, 0x442ac000],
+    [0x458071c2, 0x458a3c14, 0x442ac000, 0x442ac000],
+    [0x458a3c14, 0x458ac47b, 0x442ac000, 0x442ac000],
+    [0x458ac47b, 0x458e62d7, 0x442ac000, 0x442ac000],
+    [0x458e62d7, 0x4592899a, 0x442ac000, 0x442ac000],
+    [0x4592899a, 0x4595e814, 0x442ac000, 0x442ac000],
+    [0x4595e814, 0x459ec4f6, 0x442ac000, 0x442ac000],
+    [0x459ec4f6, 0x45a0f63d, 0x442ac000, 0x442ac000],
+    [0x45a0f63d, 0x45ab0052, 0x442ac000, 0x442ac000],
+    [0x45ab0052, 0x45ac0466, 0x442ac000, 0x442ac000],
+    [0x45ac0466, 0x45b60fa4, 0x442ac000, 0x442ac000],
+    [0x45b60fa4, 0x45b7127a, 0x442ac000, 0x442ac000],
+    [0x45b7127a, 0x45c11ef6, 0x442ac000, 0x442ac000],
+    [0x45c11ef6, 0x45c2208f, 0x442ac000, 0x442ac000],
+    [0x45c2208f, 0x45cc2c48, 0x442ac000, 0x442ac000],
+    [0x45cc2c48, 0x45cd2ea4, 0x442ac000, 0x442ac000],
+    [0x45cd2ea4, 0x45d7399a, 0x442ac000, 0x442ac000],
+    [0x45d7399a, 0x45d83cb8, 0x442ac000, 0x442ac000],
+    [0x45d83cb8, 0x45e10200, 0x442ac000, 0x442ac000],
+    [0x45e10200, 0x45e31c85, 0x442ac000, 0x442ac000],
+    [0x45e31c85, 0x45e88000, 0x442ac000, 0x442ac000],
+];
+
+#[test]
+#[ignore = "supplementary 7.0.1 archaeology"]
+fn bald_eagle_p18_crest_pieces() {
+    let Some(cases) = std::env::var_os("FAST_UNSTEADY_BE_MESH_LINK_CASES").map(PathBuf::from)
+    else {
+        eprintln!("skipping p18 crest pieces: set FAST_UNSTEADY_BE_MESH_LINK_CASES");
+        return;
+    };
+    let bundle = Bundle::open(&cases.join("BE18/pre/BaldEagleDamBrk.p18.tmp.hdf"), None).unwrap();
+    let geometry = Geometry::from_bundle(&bundle).unwrap();
+    let links = MeshConnection::read_all(&bundle, &geometry).unwrap();
+    let pieces: Vec<[u32; 4]> = links[0]
+        .crest_pieces()
+        .unwrap()
+        .iter()
+        .map(|p| [p.start, p.end, p.crest[0], p.crest[1]].map(f32::to_bits))
+        .collect();
+    assert_eq!(pieces, NATIVE_PIECES);
+}

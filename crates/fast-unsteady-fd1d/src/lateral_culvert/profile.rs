@@ -12,6 +12,8 @@ pub(super) struct Grade {
     pub(super) area: [f32; 2],
     pub(super) inlet_control: bool,
     pub(super) full: bool,
+    /// Depth at the barrel inlet on the outlet-control profile.
+    pub(super) inlet_depth: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -224,12 +226,20 @@ impl Barrel {
             }
         };
         let free = free * barrels;
-        let lower = if score < 3.5 || tailwater < self.outlet_invert + self.diameter {
+        let lower = if score < 3.5
+            || self.tail_surface.unwrap_or(tailwater) < self.outlet_invert + self.diameter
+        {
             (first * barrels).min(free)
         } else {
             free
         };
         [lower, free.max(upper * barrels)]
+    }
+
+    /// Depth plus velocity head for one barrel carrying `flow`.
+    pub(super) fn energy_at(&self, flow: f32, depth: f32) -> f32 {
+        let velocity = flow / self.section(depth).area;
+        depth + (velocity * velocity) / self.double_gravity
     }
 
     pub(super) fn required_grade(&self, flow: f32, tailwater: f32) -> Grade {
@@ -239,6 +249,7 @@ impl Barrel {
                 area: [0.0; 2],
                 inlet_control: false,
                 full: false,
+                inlet_depth: 0.0,
             };
         }
         let flow = flow.min(self.area * 500.0);
@@ -249,7 +260,7 @@ impl Barrel {
             .max(critical)
             .min(self.diameter);
         let full_velocity = flow / self.area;
-        let (outlet_grade, area, full) = if outlet_depth == self.diameter {
+        let (outlet_grade, area, full, inlet_depth) = if outlet_depth == self.diameter {
             let velocity_head = self.velocity_head(full_velocity);
             let entrance = self.entrance_loss * velocity_head;
             let mut exit = self.exit_loss * velocity_head;
@@ -264,9 +275,9 @@ impl Barrel {
                 || (((exit + friction) + tailwater) - velocity_head - self.diameter) - self.invert
                     >= 0.0
             {
-                (full_grade, [self.area; 2], true)
+                (full_grade, [self.area; 2], true, self.diameter)
             } else {
-                let start_water = tailwater - crown;
+                let start_water = self.tail_surface.unwrap_or(tailwater) - crown;
                 let end_water = water_at_inlet - crown;
                 let water_slope = (end_water - start_water) / self.length;
                 let crown_slope = (self.invert - self.outlet_invert) / self.length;
@@ -284,7 +295,7 @@ impl Barrel {
             let inlet_depth = self.direct_step(flow, outlet_depth, self.bed_slope, critical, None);
             self.open_grade(flow, inlet_depth, outlet_depth)
         };
-        let inlet_control = inlet_grade > outlet_grade;
+        let inlet_control = !self.force_outlet && inlet_grade > outlet_grade;
         Grade {
             stage: if inlet_control {
                 inlet_grade
@@ -294,6 +305,7 @@ impl Barrel {
             area,
             inlet_control,
             full,
+            inlet_depth,
         }
     }
 
@@ -302,7 +314,7 @@ impl Barrel {
         flow: f32,
         inlet: InletProfile,
         outlet_depth: f32,
-    ) -> (f32, [f32; 2], bool) {
+    ) -> (f32, [f32; 2], bool, f32) {
         let inlet_depth = match inlet {
             InletProfile::Open(depth) => depth,
             InletProfile::Pressurized { open_length } => {
@@ -318,7 +330,8 @@ impl Barrel {
                     * velocity_head;
                 let entrance = self.entrance_loss * velocity_head;
                 let grade = ((crown + friction) + entrance) + velocity_head;
-                return (grade, [self.area, self.section(outlet_depth).area], false);
+                let area = [self.area, self.section(outlet_depth).area];
+                return (grade, area, false, self.diameter);
             }
         };
         let area = [inlet_depth, outlet_depth].map(|depth| self.section(depth).area);
@@ -328,6 +341,7 @@ impl Barrel {
             ((self.invert + entrance) + inlet_depth) + velocity_head,
             area,
             false,
+            inlet_depth,
         )
     }
 }

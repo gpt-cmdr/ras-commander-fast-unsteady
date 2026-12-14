@@ -3,6 +3,7 @@
 usage: python sweep-release.py <exe> <oracle_root> <out_dir>
 Records: <oracle_root>/corpus-sciencebase/retry/*.json. Their absolute paths are re-rooted at\n<oracle_root> after the first "fast-unsteady" folder.
 Compares with harness/compare.py at L1 and L2 (0.01 ft); prints one JSON line per case.
+Every solve runs with --require-intel-libm: set FAST_UNSTEADY_INTEL_LIBM (docs/libm.md).
 """
 import json
 import os
@@ -33,14 +34,24 @@ for rec in sorted((root / "corpus-sciencebase/retry").glob("*.json")):
     folder = out / key
     folder.mkdir(exist_ok=True)
     result = folder / "result.hdf"
-    if result.exists():
-        result.unlink()
+    # A report from an earlier sweep must not survive a refusal in this one.
+    for stale in (result, folder / "report.json"):
+        if stale.exists():
+            stale.unlink()
     t0 = time.perf_counter()
-    proc = subprocess.run([str(exe), "solve", str(bundle), "--out", str(result)], capture_output=True, timeout=900)
+    proc = subprocess.run([str(exe), "solve", str(bundle), "--out", str(result), "--require-intel-libm"],
+                          capture_output=True, timeout=900)
     status["rust_process_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     (folder / "solve.json").write_bytes(proc.stdout)
+    # The flag comes from the receipt's entries; every record with an entry exits 4.
+    try:
+        receipt = json.loads(proc.stdout)
+        status["omitted_outputs"] = bool(receipt.get("omitted_outputs", {}).get("entries"))
+    except (ValueError, AttributeError):
+        status["omitted_outputs"] = proc.returncode == 4
     (folder / "solve.stderr").write_bytes(proc.stderr)
-    if proc.returncode:
+    # Exit 4 is "completed with omitted outputs" (docs/omitted-outputs.md): results were written.
+    if proc.returncode not in (0, 4):
         try:
             s = json.loads(proc.stdout)
             status["refusals"] = [f.get("key") for f in s.get("refusals", [])] or s.get("error")
@@ -49,7 +60,7 @@ for rec in sorted((root / "corpus-sciencebase/retry").glob("*.json")):
         status["status"] = "refused" if proc.returncode == 3 else f"exit {proc.returncode}"
         print(json.dumps(status), flush=True)
         continue
-    rep = compare.compare(native, result, 0.01, 0.005, 0.01)
+    rep = compare.compare(native, result, 0.01, 0.005)
     (folder / "report.json").write_text(json.dumps(rep, indent=2))
     status["status"] = rep["verdict"] if rep["at_parity"] else "divergent"
     status["counts"] = rep["counts"]

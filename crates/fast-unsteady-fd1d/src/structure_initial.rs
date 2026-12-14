@@ -7,6 +7,14 @@ use crate::structure_path::InlineFlow;
 pub(crate) enum InitialBracket {
     CrestTrial(f32),
     Radial([f32; 2]),
+    /// The starting trials of an inline structure whose only outlets are free gates:
+    /// the upstream critical stage, the stage at which the gates alone pass the whole
+    /// flow, and the embankment threshold of [`Self::CrestTrial`].
+    GateTrials {
+        critical: f32,
+        direct: f32,
+        threshold: f32,
+    },
 }
 
 pub(crate) fn headwater(
@@ -21,7 +29,7 @@ pub(crate) fn headwater(
     if flow <= 0.0 {
         return None;
     }
-    // Relative flow tolerance for accepting a trial stage.
+    // WI_ITR passes a relative flow tolerance of 0.0001 to WI_MX_MN.
     let flow_tolerance = 0.0001;
     // The embankment flow starts above its minimum crest plus the 0.01 ft cutoff.
     // A gate that can pass water independently supplies its own lower stage.
@@ -29,15 +37,54 @@ pub(crate) fn headwater(
         Some(InitialBracket::Radial(bounds)) => bounds,
         _ => [(crest + 0.01).min(gate_sill), highest_crest],
     };
-    let (top_hyd, top_response) = evaluate(upper)?;
-    let top = top_response.total.discharge;
-    if (1.0 - top / flow).abs() < flow_tolerance {
-        return Some(top_hyd);
+    // Set when a starting trial already bounds the headwater from above.
+    let mut bounded = None;
+    if let Some(InitialBracket::GateTrials {
+        critical, direct, ..
+    }) = bracket
+    {
+        if critical > lower {
+            let (hyd, response) = evaluate(critical)?;
+            let discharge = response.total.discharge;
+            // A critical stage that already passes the flow is the headwater.
+            if discharge > flow || (1.0 - discharge / flow).abs() < flow_tolerance {
+                return Some(hyd);
+            }
+            lower = critical;
+        }
+        let (hyd, response) = evaluate(direct)?;
+        let discharge = response.total.discharge;
+        if (1.0 - discharge / flow).abs() < flow_tolerance {
+            return Some(hyd);
+        }
+        if discharge > flow {
+            upper = direct;
+            bounded = Some(hyd);
+        } else {
+            lower = lower.max(direct);
+        }
     }
-    if top < flow || upper <= lower {
-        return None;
-    }
-    if let Some(InitialBracket::CrestTrial(trial)) = bracket
+    // The top of the range is tried only when no starting trial bounded it.
+    let top_hyd = match bounded {
+        Some(hyd) => hyd,
+        None => {
+            let (top_hyd, top_response) = evaluate(upper)?;
+            let top = top_response.total.discharge;
+            if (1.0 - top / flow).abs() < flow_tolerance {
+                return Some(top_hyd);
+            }
+            if top < flow || upper <= lower {
+                return None;
+            }
+            top_hyd
+        }
+    };
+    let threshold = match bracket {
+        Some(InitialBracket::CrestTrial(trial)) => Some(trial),
+        Some(InitialBracket::GateTrials { threshold, .. }) => Some(threshold),
+        _ => None,
+    };
+    if let Some(trial) = threshold
         && lower < trial
         && trial < upper
     {

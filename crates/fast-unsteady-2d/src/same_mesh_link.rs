@@ -1,0 +1,1568 @@
+//! Same-mesh SA/2D connections in the diffusion-wave run (design C, gate C2).
+//!
+//! In the qualified form (`Use 2D for Overflow`), native routes the overflow through the
+//! connection's own mesh faces with the ordinary face equations, but over the structure's crest
+//! instead of the terrain: each connection face takes the section of the printed crest profile
+//! over its weir-station interval, as table rows at elevation knots (`install_crest_sections`).
+//! A stepped face's table is never read above its last knot: the run stops first
+//! (`SameMeshLink::check_crest_reads`).
+//! Gate openings move water between the headwater and tailwater cells of the face interval that
+//! holds their station. A gate is evaluated once per outer iteration of the DW step, at the stage
+//! entering it; inside the iteration it is that value plus the upstream cell's tangent
+//! (`dw::InteriorFlux`). Each structure's flow is relaxed from one outer iteration to the next and
+//! a moving flow takes another one (`gate_coupling`). The law (`Gate::law`) covers weir flow
+//! through the opening, free and submerged sluice flow and reverse flow. Its pieces beyond free
+//! flow are assumptions, so a run stops when it would take a submerged state
+//! (`SameMeshLink::check_gate_state`).
+
+use crate::coupling::Series;
+use crate::dw::Transfer;
+use crate::gate_coupling::FlowTolerance;
+use crate::geometry::{FlowArea, Geometry};
+use crate::plan_gravity::plan_two_g;
+use crate::same_mesh::{CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY};
+use crate::same_mesh_layout::SameMeshLayout;
+use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
+use fast_unsteady_fd1d::weir_submergence::broad_crest_factor;
+use fast_unsteady_results::twod::{MeshLinkGeometry, MeshLinkSample};
+use std::sync::Mutex;
+
+const GATES: &str = "Geometry/Structures/Gate Groups/Attributes";
+
+/// One gate opening: its interval face and the cells on each side.
+#[derive(Debug, Clone)]
+struct Opening {
+    face: usize,
+    headwater_cell: usize,
+    tailwater_cell: usize,
+}
+
+/// The single qualified sluice gate group of a connection.
+#[derive(Debug)]
+struct Gate {
+    width: f32,
+    height: f32,
+    invert: f32,
+    sluice_coefficient: f32,
+    orifice_coefficient: f32,
+    weir_coefficient: f32,
+    /// The group's spillway is broad-crested, the only weir form below the opening here.
+    broad_crested: bool,
+    /// Twice the plan's `Gravity` (see `plan_two_g`), in float32.
+    two_g: f32,
+    openings: Vec<Opening>,
+    schedule: Series,
+}
+
+#[derive(Debug)]
+pub(crate) struct SameMeshLink {
+    pub(crate) layout: SameMeshLayout,
+    gate: Option<Gate>,
+    /// Each connection face's crest table, in `layout.faces` order.
+    crest: Vec<CrestRange>,
+    reads: Mutex<CapRowTally>,
+}
+
+impl SameMeshLink {
+    /// Read every same-mesh connection and give its faces the crest section.
+    pub(crate) fn read_all(bundle: &Bundle, geometry: &mut Geometry) -> Result<Vec<Self>, String> {
+        let layouts = SameMeshLayout::read_all(bundle, geometry)?;
+        if layouts.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The route precheck refuses these first; the reader repeats the guard so a direct
+        // `Model::read` cannot route a connection outside the qualified form.
+        let refused: Vec<_> = crate::same_mesh::classify(bundle)?
+            .into_iter()
+            .filter(|c| !c.is_qualified())
+            .map(|c| c.detail())
+            .collect();
+        if !refused.is_empty() {
+            return Err(refused.join("; "));
+        }
+        // The classifier refuses other rule sets; the gate schedule is read under 7.0 rules.
+        let ruleset = RuleSet::Hecras70;
+        let h = &bundle.h5;
+        let two_g = plan_two_g(h)?;
+        let sidecar =
+            std::fs::read(&bundle.summary.boundary_sidecar.path).map_err(|e| e.to_string())?;
+        let sidecar = String::from_utf8_lossy(&sidecar);
+        let (structures, gate_fields) = if h.exists(GATES)? {
+            (
+                h.compound_number(GATES, "Structure ID")?,
+                [
+                    "Width",
+                    "Height",
+                    "Invert",
+                    "Sluice Coef",
+                    "Orifice Coef",
+                    "Weir Coef",
+                ]
+                .map(|field| h.compound_f32(GATES, field)),
+            )
+        } else {
+            (Vec::new(), std::array::from_fn(|_| Ok(Vec::new())))
+        };
+        // A group without this field is treated as not broad-crested.
+        let shapes = h
+            .compound_strings(GATES, &["Spillway Shape"])
+            .unwrap_or_default();
+        let [widths, heights, inverts, sluice, orifice, weir] = gate_fields;
+        let (widths, heights, inverts) = (widths?, heights?, inverts?);
+        let (sluice, orifice, weir) = (sluice?, orifice?, weir?);
+        let mut links = Vec::with_capacity(layouts.len());
+        for layout in layouts {
+            let gate = match layout.gates.as_slice() {
+                [] => None,
+                [group] => {
+                    let row = structures
+                        .iter()
+                        .position(|&id| id == layout.structure as f64)
+                        .ok_or_else(|| format!("{}: gate group row is missing", layout.name))?;
+                    let node = usize::try_from(layout.node_pointer)
+                        .map_err(|_| format!("{}: invalid node pointer", layout.name))?;
+                    let openings = group
+                        .openings
+                        .iter()
+                        .map(|opening| Opening {
+                            face: layout.faces[layout.interval(opening.station)],
+                            headwater_cell: opening.headwater_cell,
+                            tailwater_cell: opening.tailwater_cell,
+                        })
+                        .collect();
+                    Some(Gate {
+                        width: widths[row],
+                        height: heights[row],
+                        invert: inverts[row],
+                        sluice_coefficient: sluice[row],
+                        orifice_coefficient: orifice[row],
+                        weir_coefficient: weir[row],
+                        broad_crested: shapes.get(row).is_some_and(|s| s[0] == "Broad Crested"),
+                        two_g,
+                        openings,
+                        schedule: Series::gate(&sidecar, node, &group.name, ruleset)?,
+                    })
+                }
+                _ => return Err(format!("{}: more than one gate group", layout.name)),
+            };
+            let crest = install_crest_sections(geometry, &layout)?;
+            links.push(Self {
+                layout,
+                gate,
+                crest,
+                reads: Mutex::default(),
+            });
+        }
+        Ok(links)
+    }
+
+    /// Whether the connection has a gate group.
+    pub(crate) fn has_gate(&self) -> bool {
+        self.gate.is_some()
+    }
+
+    /// The transfer of each opening at a stage, in opening order. Refused where the gate law has
+    /// no value: the weir part of a spillway that is not broad-crested, from 0.76 of the head.
+    pub(crate) fn gate_transfers(
+        &self,
+        area: &FlowArea,
+        stage: &[f64],
+        hour: f32,
+    ) -> Result<Vec<Transfer>, String> {
+        let Some(gate) = &self.gate else {
+            return Ok(Vec::new());
+        };
+        let group = self.layout.gates.first().map_or("", |g| g.name.as_str());
+        let opening = gate.schedule.at(hour);
+        if opening > gate.height {
+            let stop = opening_above_height_stop(&self.layout.name, group, gate, opening, hour);
+            return Err(stop);
+        }
+        let mesh = &area.mesh;
+        let mut transfers = Vec::with_capacity(gate.openings.len());
+        for o in &gate.openings {
+            let head = stage[o.headwater_cell] as f32 - gate.invert;
+            let tail = stage[o.tailwater_cell] as f32 - gate.invert;
+            let Some(flow) = gate.law(opening, head, tail) else {
+                let name = &self.layout.name;
+                return Err(no_flow_law_stop(
+                    name, group, gate, opening, head, tail, hour,
+                ));
+            };
+            let first_is_headwater = mesh.faces[o.face].cells[0] == o.headwater_cell;
+            let upstream = if flow.reversed {
+                o.tailwater_cell
+            } else {
+                o.headwater_cell
+            };
+            transfers.push(Transfer {
+                face: o.face,
+                cell: upstream,
+                sign: if first_is_headwater != flow.reversed {
+                    1.0
+                } else {
+                    -1.0
+                },
+                discharge: f64::from(flow.flow),
+                slope: f64::from(flow.slope),
+                toward: if first_is_headwater { 1.0 } else { -1.0 },
+                group: 0,
+            });
+        }
+        Ok(transfers)
+    }
+
+    /// Stop the run on a submerged state it takes: the lower water at 0.67 of the higher above
+    /// the invert or more, with the gate open. No HEC-RAS result on this connection has been
+    /// compared there. A stage the solver only passes through is not checked.
+    pub(crate) fn check_gate_state(&self, stage: &[f64], hour: f32) -> Result<(), String> {
+        let Some(gate) = &self.gate else {
+            return Ok(());
+        };
+        let group = self.layout.gates.first().map_or("", |g| g.name.as_str());
+        let opening = gate.schedule.at(hour);
+        for o in &gate.openings {
+            let head = stage[o.headwater_cell] as f32 - gate.invert;
+            let tail = stage[o.tailwater_cell] as f32 - gate.invert;
+            let high = head.max(tail);
+            if opening > 0.0 && high > 0.0 && head.min(tail).max(0.0) / high >= SUBMERGED_FROM {
+                let name = &self.layout.name;
+                return Err(submerged_state_stop(
+                    name, group, gate, opening, head, tail, hour,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SameMeshLink {
+    /// Interval faces of the gate openings, each once, in opening order.
+    pub(crate) fn gate_faces(&self) -> Vec<usize> {
+        let mut faces = Vec::new();
+        for opening in self.gate.iter().flat_map(|gate| &gate.openings) {
+            if !faces.contains(&opening.face) {
+                faces.push(opening.face);
+            }
+        }
+        faces
+    }
+
+    /// Native `2D Hyd Conn` / `SA 2D Area Conn` geometry of this connection.
+    pub(crate) fn output_geometry(&self) -> MeshLinkGeometry {
+        let l = &self.layout;
+        let ids = |v: &[usize]| v.iter().map(|&c| c as i32).collect::<Vec<_>>();
+        let stations = l.output_stations();
+        let (gate_name, openings) = match l.gates.first() {
+            Some(group) => (group.name.clone(), group.openings.as_slice()),
+            None => (String::new(), &[][..]),
+        };
+        let reference = reference_station(openings);
+        let cells = [ids(&l.headwater_cells), ids(&l.tailwater_cells)];
+        MeshLinkGeometry {
+            connection_name: l.name.clone(),
+            gate_name,
+            node_pointer: l.node_pointer,
+            starting_station: l.starting_station(),
+            reference_station: reference,
+            face_points: [ids(&l.face_points), ids(&l.face_points)],
+            face_point_stations: [stations.clone(), stations.clone()],
+            cells: cells.clone(),
+            segment_stations: stations,
+            segment_cells: cells,
+            truncate_tailwater_cells_to_headwater: false,
+            gate_cells: [
+                openings.iter().map(|o| o.headwater_cell as i32).collect(),
+                openings.iter().map(|o| o.tailwater_cell as i32).collect(),
+            ],
+        }
+    }
+
+    /// Whether the cell and segment water surfaces are reported at the stage the step started
+    /// from: a connection without a gate (BaldEagle N1, 7.0.2). With a gate,
+    /// native reports the accepted stage.
+    pub(crate) fn reports_step_start(&self) -> bool {
+        self.gate.is_none()
+    }
+
+    /// One output row after a step: `taken` is this connection's transfers as the step took them
+    /// (empty before any step), `used` is the stage of the step's last gate evaluation,
+    /// `stage` and `discharge` the accepted state, and `report` the stage the cell and segment
+    /// water surfaces are written at (`reports_step_start`). Gate Flow is the relaxed flow in
+    /// `taken` (the law at `used` when it is empty), without the tangent the step's volume balance
+    /// carries.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn result_sample(
+        &self,
+        area: &FlowArea,
+        used: &[f64],
+        stage: &[f64],
+        report: &[f64],
+        discharge: &[f64],
+        hour: f32,
+        taken: &[Transfer],
+    ) -> Result<MeshLinkSample, String> {
+        self.record_cap_rows(area, stage, hour);
+        let l = &self.layout;
+        let mesh = &area.mesh;
+        let n = l.face_points.len();
+        let mut segment_flows = vec![0.0_f32; n];
+        let mut weir = 0.0_f32;
+        // A gate face carries the gate transfer as its flux: report the gate there instead.
+        // Weir Flow is the sum over the faces without a gate opening. BaldEagle p06 matches it on
+        // all 257 rows with overflow (to 7.3e-4 cfs), but its gate face never overtops, so p06
+        // cannot tell it from the sum over all faces minus the gate flow.
+        let gate_faces: Vec<usize> = self
+            .gate
+            .iter()
+            .flat_map(|g| g.openings.iter().map(|o| o.face))
+            .collect();
+        for (k, &face) in l.faces.iter().enumerate() {
+            if gate_faces.contains(&face) {
+                continue;
+            }
+            let sign = if mesh.faces[face].cells[0] == l.headwater_cells[k] {
+                1.0
+            } else {
+                -1.0
+            };
+            let q = (sign * discharge[face]) as f32;
+            segment_flows[k] = q;
+            weir += q;
+        }
+        let side = |cells: &[usize]| cells.iter().map(|&c| report[c] as f32).collect::<Vec<_>>();
+        let cells = [side(&l.headwater_cells), side(&l.tailwater_cells)];
+        let mut gate_row = [0.0_f32; 6];
+        let mut gate_flow = 0.0_f32;
+        let [mut head_stage, mut tail_stage] = [f32::NAN; 2];
+        if let Some(gate) = &self.gate {
+            let opening = gate.schedule.at(hour);
+            let mut area_open = 0.0_f32;
+            for (i, o) in gate.openings.iter().enumerate() {
+                let used_head = used[o.headwater_cell] as f32 - gate.invert;
+                let used_tail = used[o.tailwater_cell] as f32 - gate.invert;
+                // The relaxed flow the step took; before any step, the law.
+                let q = match taken.get(i) {
+                    Some(t) => t.headwater_flow(),
+                    None => gate
+                        .discharge(opening, used_head, used_tail)
+                        .unwrap_or(f32::NAN),
+                };
+                gate_flow += q;
+                // Native reports the area of one opening at the head the law was evaluated at
+                // (BaldEagle p03: 2 x 7 ft at 2 ft; p06 on 6577 of 6577 rows at full opening).
+                // Known difference: on five one-minute p06 rows with that head just below the
+                // opening, native's area is up to 0.155 ft2 smaller; not reproduced.
+                area_open = gate.width * used_head.max(used_tail).clamp(0.0, opening);
+                // The same value as in Gate Flow.
+                segment_flows[gate_interval(&l.faces, o.face)] += q;
+                if i == 0 {
+                    head_stage = stage[o.headwater_cell] as f32;
+                    tail_stage = stage[o.tailwater_cell] as f32;
+                }
+            }
+            let submergence = if gate_flow != 0.0 {
+                let low = head_stage.min(tail_stage) - gate.invert;
+                low.max(0.0) / (head_stage.max(tail_stage) - gate.invert)
+            } else {
+                0.0
+            };
+            gate_row = [
+                gate_flow,
+                opening,
+                head_stage,
+                tail_stage,
+                area_open,
+                submergence,
+            ];
+        }
+        Ok(MeshLinkSample {
+            gate: gate_row,
+            structure: [weir + gate_flow, weir, head_stage, tail_stage, gate_flow],
+            weir: [f32::NAN; 9],
+            segment_flows,
+            segment_stages: [
+                point_stages(report, &l.headwater_cells, mesh),
+                point_stages(report, &l.tailwater_cells, mesh),
+            ],
+            cells,
+        })
+    }
+
+    /// Stop the run when a step starting at `stage` would read a stepped crest face's table
+    /// above its last knot: the section there is not established and no HEC-RAS result has been
+    /// compared with it, so the run does not solve on it. A flat face keeps the cap row and a
+    /// gate face carries the gate transfer instead; neither stops the run. The stop opens with
+    /// [`CREST_ABOVE_LAST_KNOT_KEY`].
+    pub(crate) fn check_crest_reads(
+        &self,
+        area: &FlowArea,
+        stage: &[f64],
+        hour: f32,
+    ) -> Result<(), String> {
+        let heights = self.heights_over_last_knot(area, stage);
+        let above = heights
+            .iter()
+            .enumerate()
+            .filter(|&(k, &height)| self.crest[k].stepped && height > 0.0)
+            .max_by(|a, b| a.1.total_cmp(b.1));
+        let Some((k, &height)) = above else {
+            return Ok(());
+        };
+        Err(crest_above_last_knot_stop(
+            &self.layout.name,
+            self.layout.faces[k],
+            f64::from(self.crest[k].last),
+            height,
+            hour,
+        ))
+    }
+
+    /// The height of each face's table read above its last knot at `stage`, the state
+    /// the next step reads the tables at (`interior_face_stage`, as `forcing` does), in
+    /// `layout.faces` order. Gate faces carry the gate transfer instead and are NaN.
+    fn heights_over_last_knot(&self, area: &FlowArea, stage: &[f64]) -> Vec<f64> {
+        let mesh = &area.mesh;
+        let gated = |face: usize| {
+            self.gate
+                .iter()
+                .any(|g| g.openings.iter().any(|o| o.face == face))
+        };
+        self.layout
+            .faces
+            .iter()
+            .zip(&self.crest)
+            .map(|(&face, range)| {
+                if gated(face) {
+                    return f64::NAN;
+                }
+                let f = &mesh.faces[face];
+                let read = crate::forcing::interior_face_stage(
+                    f.cells.map(|cell| stage[cell]),
+                    f.cells
+                        .map(|cell| f64::from(mesh.cells[cell].minimum_elevation)),
+                    f64::from(f.minimum_elevation),
+                );
+                read - f64::from(range.last)
+            })
+            .collect()
+    }
+
+    /// The height of each face's table read above its last knot at `stage`, joined to the tally
+    /// of the accepted steps (`heights_over_last_knot`).
+    fn record_cap_rows(&self, area: &FlowArea, stage: &[f64], hour: f32) {
+        let heights = self.heights_over_last_knot(area, stage);
+        let stepped: Vec<bool> = self.crest.iter().map(|r| r.stepped).collect();
+        self.reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(&stepped, &self.layout.faces, hour, heights);
+    }
+}
+
+/// The last knot of a connection face's crest table; `stepped` when it has more than
+/// one knot. A flat face reads the cap row, which is ours, above its single knot. A stepped
+/// face is not read above its last knot: `check_crest_reads` stops the run first.
+#[derive(Debug, Clone, Copy)]
+struct CrestRange {
+    last: f32,
+    stepped: bool,
+}
+
+/// Table reads above the last knot over the accepted steps of one connection. A step
+/// reads the tables at its start state, which `result_sample` saw one call earlier (the
+/// initial state, then each accepted state): each call keeps its heights pending and counts
+/// the pending heights of the call before, so the final state, never read, is not counted.
+#[derive(Debug, Default)]
+struct CapRowTally {
+    pending: Option<(f32, Vec<f64>)>,
+    /// Per accepted step: whether a stepped face read above its last knot.
+    steps: Vec<bool>,
+    /// The stepped faces (`layout.faces` order) that did.
+    faces: Vec<bool>,
+    /// The largest height above a stepped face's last knot: (ft, face, hour of the state read).
+    largest: Option<(f64, usize, f32)>,
+    /// The largest head over a flat face's single knot (ft).
+    flat_head: f64,
+}
+
+impl CapRowTally {
+    /// `heights`: per face, the read stage minus the last knot (NaN for a gate face). The first
+    /// call of a run (hour 0) starts the tally again.
+    fn observe(&mut self, stepped: &[bool], faces: &[usize], hour: f32, heights: Vec<f64>) {
+        if hour == 0.0 {
+            *self = Self::default();
+        }
+        if let Some((read_hour, read)) = self.pending.take() {
+            self.faces.resize(read.len(), false);
+            let mut above = false;
+            for (k, &height) in read.iter().enumerate() {
+                if height.is_nan() || height <= 0.0 {
+                    continue;
+                }
+                if !stepped[k] {
+                    self.flat_head = self.flat_head.max(height);
+                    continue;
+                }
+                above = true;
+                self.faces[k] = true;
+                if self.largest.is_none_or(|(largest, ..)| height > largest) {
+                    self.largest = Some((height, faces[k], read_hour));
+                }
+            }
+            self.steps.push(above);
+        }
+        self.pending = Some((hour, heights));
+    }
+}
+
+/// Same-mesh crest tables read above their last knot, over accepted steps, at the stage
+/// each step read them. A face with more than one knot would read our cap row there (100 ft
+/// above the crest's highest point), a range no HEC-RAS result has been compared with:
+/// `check_crest_reads` stops the run before such a step, so these counts stay 0 in a finished
+/// run and the warning is the backstop for a caller that skips the check. A flat face's single
+/// knot is its crest, so every wet flat face reads the cap row; only its largest head is
+/// reported (`docs/same-mesh-connections.md` gives the comparison with HEC-RAS).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CapRowReads {
+    /// Accepted steps in which a stepped face read above its last knot.
+    pub steps: u64,
+    /// Stepped faces that did, each counted once.
+    pub faces: u64,
+    /// The largest height above a stepped face's last knot (ft; 0 when none).
+    pub largest_height_ft: f64,
+    /// Where: connection, mesh face, and the step's start in hours after the simulation start.
+    pub at: Option<(String, usize, f32)>,
+    /// The largest head over a flat face's knot (ft; 0 when none).
+    pub flat_largest_head_ft: f64,
+}
+
+impl CapRowReads {
+    pub(crate) fn collect(links: &[SameMeshLink]) -> Self {
+        let tallies: Vec<_> = links
+            .iter()
+            .map(|link| {
+                let tally = link
+                    .reads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (link.layout.name.as_str(), tally)
+            })
+            .collect();
+        Self::merge(tallies.iter().map(|(name, tally)| (*name, &**tally)))
+    }
+
+    /// One report over connections: a step counts when any connection's stepped face read
+    /// above its last knot in it.
+    fn merge<'a>(tallies: impl IntoIterator<Item = (&'a str, &'a CapRowTally)>) -> Self {
+        let mut out = Self::default();
+        let mut steps: Vec<bool> = Vec::new();
+        for (name, tally) in tallies {
+            if steps.len() < tally.steps.len() {
+                steps.resize(tally.steps.len(), false);
+            }
+            for (step, &above) in steps.iter_mut().zip(&tally.steps) {
+                *step |= above;
+            }
+            out.faces += tally.faces.iter().filter(|&&f| f).count() as u64;
+            if let Some((height, face, hour)) = tally.largest
+                && height > out.largest_height_ft
+            {
+                out.largest_height_ft = height;
+                out.at = Some((name.to_owned(), face, hour));
+            }
+            out.flat_largest_head_ft = out.flat_largest_head_ft.max(tally.flat_head);
+        }
+        out.steps = steps.iter().filter(|&&s| s).count() as u64;
+        out
+    }
+
+    /// The stderr warning, when a stepped face read above its last knot.
+    pub fn warning(&self) -> Option<String> {
+        let (connection, face, hour) = self.at.as_ref()?;
+        Some(format!(
+            "same-mesh crest tables were read above their last knot on {} accepted steps ({} \
+             faces; largest {:.4} ft above the last knot, {connection} face {face}, step \
+             starting {hour:.4} h after the simulation start). The rows there are ours: this \
+             range has not been compared with HEC-RAS.",
+            self.steps, self.faces, self.largest_height_ft
+        ))
+    }
+}
+
+fn gate_interval(faces: &[usize], face: usize) -> usize {
+    faces.iter().position(|&f| f == face).unwrap_or(0)
+}
+
+/// Reported face-point water surfaces of one side, as on the two-mesh connection: the mean of
+/// two wet cells, else the lower stage, and the end cell at either end of the map.
+fn point_stages(stage: &[f64], cells: &[usize], mesh: &crate::mesh::Mesh) -> Vec<f32> {
+    let n = cells.len() + 1;
+    let stages: Vec<f32> = cells.iter().map(|&c| stage[c] as f32).collect();
+    let wet = |i: usize| stage[cells[i]] > f64::from(mesh.cells[cells[i]].minimum_elevation);
+    (0..n)
+        .map(|j| {
+            if j == 0 {
+                stages[0]
+            } else if j + 1 == n {
+                stages[n - 2]
+            } else if wet(j - 1) && wet(j) {
+                0.5 * (stages[j - 1] + stages[j])
+            } else {
+                stages[j - 1].min(stages[j])
+            }
+        })
+        .collect()
+}
+
+/// The stages a same-mesh gate row's discharge is evaluated at.
+///
+/// After a step they are the stages of the step's final evaluation (`used`). A plan with no warm-up
+/// has run no step when the time-zero row is taken; the starting stages stand in for them then.
+/// ASSUMPTION: native has no evidence for a wet start without a warm-up. The stand-in is exact
+/// when the headwater is below the gate invert (every gate discharge is then 0 cfs, as in the p06
+/// native up to DSS row 169). After any step an empty or short `used` is an error, never a fallback.
+pub(crate) fn used_gate_stage<'a>(
+    stepped: bool,
+    used: &'a [f64],
+    starting: &'a [f64],
+) -> Result<&'a [f64], String> {
+    if used.len() == starting.len() {
+        Ok(used)
+    } else if !stepped && used.is_empty() {
+        Ok(starting)
+    } else {
+        Err(format!(
+            "the gate stages of the last step cover {} cells of {}",
+            used.len(),
+            starting.len()
+        ))
+    }
+}
+
+/// The gates of one area's same-mesh connections at one time, for the DW outer iterations.
+pub(crate) struct GateFlux<'a> {
+    pub(crate) links: &'a [&'a SameMeshLink],
+    pub(crate) area: &'a FlowArea,
+    pub(crate) hour: f32,
+    /// The stage of the latest evaluation: the one the last outer iteration was entered at.
+    pub(crate) last: std::cell::RefCell<Vec<f64>>,
+    /// The plan's 1D-2D flow tolerances; `None` only in an area without a gate.
+    pub(crate) tolerance: Option<FlowTolerance>,
+    /// The transfers the step takes, after the latest evaluation.
+    pub(crate) applied: std::cell::RefCell<Vec<Transfer>>,
+}
+
+impl crate::dw::InteriorFlux for GateFlux<'_> {
+    fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
+        let mut last = self.last.borrow_mut();
+        last.clear();
+        last.extend_from_slice(stage);
+        drop(last);
+        let mut all = Vec::new();
+        for (group, link) in self.links.iter().enumerate() {
+            let transfers = link.gate_transfers(self.area, stage, self.hour)?;
+            all.extend(transfers.into_iter().map(|t| Transfer { group, ..t }));
+        }
+        Ok(all)
+    }
+
+    fn relax(
+        &self,
+        fresh: &mut [Transfer],
+        applied: &[Transfer],
+        k: usize,
+    ) -> Result<bool, String> {
+        if fresh.is_empty() && applied.is_empty() {
+            return Ok(false);
+        }
+        let tolerance = self
+            .tolerance
+            .ok_or("a same-mesh gate without flow tolerances")?;
+        crate::gate_coupling::relax(fresh, applied, k, tolerance)
+    }
+
+    fn applied(&self, transfers: &[Transfer]) {
+        let mut applied = self.applied.borrow_mut();
+        applied.clear();
+        applied.extend_from_slice(transfers);
+    }
+}
+
+/// The flow of one opening out of its upstream side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GateFlow {
+    flow: f32,
+    /// d flow / d upstream stage.
+    slope: f32,
+    /// The tail water is above the head water, which is then the downstream side.
+    reversed: bool,
+}
+
+/// Submergence (lower over higher water above the invert) from which the sluice flow is no longer
+/// the free one: the sluice head becomes 3 times the head difference, and above it orifice flow
+/// enters. Assumption.
+const SUBMERGED_FROM: f32 = 0.67;
+/// Submergence from which the flow above the opening is orifice flow alone. Assumption.
+const ORIFICE_ALONE: f32 = 0.8;
+/// Submergence up to which the weir reduction factor is 1. From here up only the broad-crested
+/// curve is applied. Assumption.
+const WEIR_KNOWN_BELOW: f32 = 0.76;
+/// A head or head difference at or below this gives no flow (ft). Assumption.
+const LEAST_HEAD: f32 = 0.001;
+
+/// What the gate law reads from a gate group, for every kind of connection.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GateCoefficients {
+    pub(crate) width: f32,
+    pub(crate) sluice_coefficient: f32,
+    pub(crate) orifice_coefficient: f32,
+    pub(crate) weir_coefficient: f32,
+    pub(crate) broad_crested: bool,
+    pub(crate) two_g: f32,
+}
+
+impl Gate {
+    fn coefficients(&self) -> GateCoefficients {
+        GateCoefficients {
+            width: self.width,
+            sluice_coefficient: self.sluice_coefficient,
+            orifice_coefficient: self.orifice_coefficient,
+            weir_coefficient: self.weir_coefficient,
+            broad_crested: self.broad_crested,
+            two_g: self.two_g,
+        }
+    }
+
+    fn discharge(&self, opening: f32, head: f32, tail: f32) -> Option<f32> {
+        self.coefficients().discharge(opening, head, tail)
+    }
+
+    fn law(&self, opening: f32, head: f32, tail: f32) -> Option<GateFlow> {
+        self.coefficients().law(opening, head, tail)
+    }
+}
+
+impl GateCoefficients {
+    /// Signed flow of one opening, positive from head water to tail water; `None` where the law
+    /// has no value.
+    pub(crate) fn discharge(&self, opening: f32, head: f32, tail: f32) -> Option<f32> {
+        self.law(opening, head, tail).map(|g| {
+            if g.reversed && g.flow != 0.0 {
+                -g.flow
+            } else {
+                g.flow
+            }
+        })
+    }
+
+    /// The gate law at head-water and tail-water heights above the invert, in float32.
+    ///
+    /// Free flow, compared with HEC-RAS: sluice flow from 1.25 times the opening with the
+    /// submergence below 0.67 (BaldEagle p06 rows). Weir flow through the opening while the head
+    /// is at most the opening, and the blend from it to sluice flow up to 1.25 times the opening,
+    /// follow BaldEagle p03 rows with the tail water below the invert.
+    ///
+    /// Assumptions, none compared with HEC-RAS on this connection: the tail water above the
+    /// invert in weir flow with a reduction factor of 1 below 0.76; a sluice head of 3 times the
+    /// head difference from 0.67; orifice flow above 0.67, blended with the sluice flow up to 0.8
+    /// and alone from there; and a tail water above the head water swapping the two sides.
+    fn law(&self, opening: f32, head: f32, tail: f32) -> Option<GateFlow> {
+        use crate::native_pow::pow32;
+        let reversed = tail > head;
+        let (high, low) = if reversed { (tail, head) } else { (head, tail) };
+        let gate = |(flow, slope)| {
+            Some(GateFlow {
+                flow,
+                slope,
+                reversed,
+            })
+        };
+        if opening <= 0.0 || high <= 0.0 {
+            return gate((0.0, 0.0));
+        }
+        let difference = high - low;
+        if low > 0.0 && difference <= LEAST_HEAD {
+            return gate((0.0, 0.0));
+        }
+        let submergence = low.max(0.0) / high;
+        let full = 1.25 * opening;
+        if high >= full {
+            return gate(self.sluice_side(opening, high, difference, submergence));
+        }
+        if submergence >= WEIR_KNOWN_BELOW && !self.broad_crested {
+            return None;
+        }
+        // Weir flow through the opening. A broad-crested weir is reduced from 0.76 by the
+        // submergence curve the 1D weirs use (an assumption for a gate); the factor is exactly 1
+        // below that.
+        let factor = if self.broad_crested {
+            broad_crest_factor(submergence)
+        } else {
+            1.0
+        };
+        let weir = self.weir_coefficient * factor * self.width * pow32(high, 1.5);
+        let weir_slope = 1.5 * weir / high.max(LEAST_HEAD);
+        if high <= opening {
+            return gate((weir, weir_slope));
+        }
+        // Between the opening and 1.25 times it: the weir flow at the full head moved toward the
+        // sluice side at that head in proportion to the head's way through the band (native p03
+        // DSS rows 251, 260 and 299 to 1e-3 cfs). The slope is the two slopes by the same weight,
+        // without the weight's own rise; the relaxation of the flows damps the outer iterations.
+        // Which slope to hold here is an assumption.
+        let (sluice, sluice_slope) = self.sluice_side(opening, high, difference, submergence);
+        let fraction = (high - opening) / (full - opening);
+        let slope = weir_slope + fraction * (sluice_slope - weir_slope);
+        gate((weir + fraction * (sluice - weir), slope.max(0.0)))
+    }
+
+    /// Flow and slope of an opening below the upstream water: sluice flow, orifice flow or their
+    /// blend by submergence.
+    fn sluice_side(
+        &self,
+        opening: f32,
+        head: f32,
+        difference: f32,
+        submergence: f32,
+    ) -> (f32, f32) {
+        use crate::native_pow::pow32;
+        // 2g is twice the plan's Gravity. BaldEagle p06 stores 32.174, so its 2g is 64.348, and
+        // its results confirm the law on their own: on 3161 free-sluice rows of steps without
+        // outer iterations, Gate Flow is within one float32 step of it, while 64.3481 puts every
+        // row 6e-7 to 8e-7 high. The gated BaldEagle p03 base plan stores 32.17405 and fits
+        // 2 x 32.17405 better than 64.348, but a check of its rows does not separate steps without
+        // outer iterations.
+        let free = (submergence < ORIFICE_ALONE).then(|| {
+            let h = if submergence < SUBMERGED_FROM {
+                head
+            } else {
+                3.0 * difference
+            };
+            let flow = pow32(self.two_g, 0.5)
+                * self.sluice_coefficient
+                * self.width
+                * opening
+                * pow32(h, 0.5);
+            (flow, 0.5 * flow / h)
+        });
+        let orifice = (submergence > SUBMERGED_FROM && difference > LEAST_HEAD).then(|| {
+            let root = pow32(self.two_g * difference, 0.5);
+            let flow = self.orifice_coefficient * self.width * opening * root;
+            (flow, 0.5 * flow / difference)
+        });
+        match (free, orifice) {
+            (Some((free, free_slope)), Some((orifice, orifice_slope))) => {
+                let weight = (submergence - SUBMERGED_FROM) / (ORIFICE_ALONE - SUBMERGED_FROM);
+                (
+                    free + weight * (orifice - free),
+                    free_slope + weight * (orifice_slope - free_slope),
+                )
+            }
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => (0.0, 0.0),
+        }
+    }
+}
+
+/// The station a gated connection's head-water and tail-water stages refer to: the midpoint of
+/// the openings' station extent, as read from the HEC-RAS 7.0.2 solver.
+/// BaldEagle p06's two openings (5258 and 5278 ft, reference 5268 ft) confirm it but cannot tell
+/// it from their mean; for three or more unevenly spaced openings it is an assumption. NaN
+/// without an opening.
+fn reference_station(openings: &[crate::same_mesh_layout::SameMeshOpening]) -> f32 {
+    let mut stations = openings.iter().map(|o| o.station);
+    let Some(first) = stations.next() else {
+        return f32::NAN;
+    };
+    let (low, high) = stations.fold((first, first), |(low, high), s| (low.min(s), high.max(s)));
+    0.5 * (low + high)
+}
+
+/// The run-time stop on a submerged state the run would take. Whether a run reaches one depends
+/// on the stages, so no plan check can refuse it before the run.
+fn submerged_state_stop(
+    connection: &str,
+    group: &str,
+    gate: &Gate,
+    opening: f32,
+    head: f32,
+    tail: f32,
+    hour: f32,
+) -> String {
+    format!(
+        "{GATE_RANGE_KEY}: {connection}: gate group {group:?} is submerged {hour:.4} h after the \
+         simulation start (head water {head:.3} ft and tail water {tail:.3} ft above the {invert} \
+         ft invert, opening {opening} ft; the lower water is at or above 0.67 of the higher). \
+         Submerged gate flow has not been compared with HEC-RAS on this connection, so the run \
+         stops here and writes no results.",
+        invert = gate.invert,
+    )
+}
+
+/// The run-time stop when the gate law has no value at a stage the step evaluates it at.
+fn no_flow_law_stop(
+    connection: &str,
+    group: &str,
+    gate: &Gate,
+    opening: f32,
+    head: f32,
+    tail: f32,
+    hour: f32,
+) -> String {
+    format!(
+        "{GATE_RANGE_KEY}: {connection}: gate group {group:?} has no flow law {hour:.4} h after \
+         the simulation start (head water {head:.3} ft and tail water {tail:.3} ft above the \
+         {invert} ft invert, opening {opening} ft). Below 1.25 openings of head the weir \
+         part from submergence 0.76 has a curve only for a broad-crested spillway, so the \
+         run stops here and writes no results.",
+        invert = gate.invert,
+    )
+}
+
+/// The run-time stop when a step would read a stepped crest face's table above its last knot.
+/// The section above that knot is not established and no HEC-RAS result has been compared with
+/// it, so the run does not solve there. The stable key leads the detail.
+fn crest_above_last_knot_stop(
+    connection: &str,
+    face: usize,
+    last: f64,
+    height: f64,
+    hour: f32,
+) -> String {
+    format!(
+        "{CREST_ABOVE_LAST_KNOT_KEY}: {connection}: the crest table of mesh face {face} would be \
+         read {height:.4} ft above its last knot ({last:.5} ft) in the step starting {hour:.4} h \
+         after the simulation start (0 in a warm-up step). The section above the last knot is \
+         not established, so the run stops here and writes no results."
+    )
+}
+
+/// The run-time stop when the prescribed opening is above the gate height. The plan check
+/// refuses such a schedule before the run; this is the backstop.
+fn opening_above_height_stop(
+    connection: &str,
+    group: &str,
+    gate: &Gate,
+    opening: f32,
+    hour: f32,
+) -> String {
+    format!(
+        "{GATE_RANGE_KEY}: {connection}: gate group {group:?}: gate opening exceeds the group \
+         height ({opening} ft against {height} ft, {hour:.4} h after the simulation start). \
+         The run stops here and writes no results.",
+        height = gate.height,
+    )
+}
+
+/// Replace each connection face's hydraulic table by crest-section rows at elevation knots over
+/// its weir-station interval ([`crest_knots`], [`section_table`]), and its minimum elevation by
+/// the first knot. Between rows the ordinary face-table interpolation applies
+/// (`htab::face_section`: area and hydraulic radius linear in stage), as in HEC-RAS 7.0.2
+/// (observed on BaldEagle N1: the stepped faces 7 and 10 show the radius linear between knots
+/// about 0.52 ft apart). The earlier exact radius at the stage was chosen against a three-row
+/// table (crest minimum, top, top + 100 ft) on BaldEagle p03.
+fn install_crest_sections(
+    geometry: &mut Geometry,
+    layout: &SameMeshLayout,
+) -> Result<Vec<CrestRange>, String> {
+    let area = &mut geometry.areas[layout.area];
+    let mut ranges = Vec::with_capacity(layout.faces.len());
+    for (k, &face) in layout.faces.iter().enumerate() {
+        let [start, end] = [layout.stations[k], layout.stations[k + 1]];
+        let roughness = area
+            .tables
+            .face_area
+            .curve(face)
+            .first()
+            .map(|row| row[3])
+            .ok_or_else(|| format!("{}: face {face} has no hydraulic table", layout.name))?;
+        let profile = clip_profile(&layout.crest, start, end);
+        let knots = crest_knots(&layout.crest, start, end)
+            .ok_or_else(|| format!("{}: face {face} has no crest elevation", layout.name))?;
+        let curve = section_table(&profile, &knots, roughness);
+        let begin = area.tables.face_area.values.len();
+        area.tables.face_area.values.extend_from_slice(&curve);
+        area.tables.face_area.ranges[face] = begin..area.tables.face_area.values.len();
+        area.mesh.faces[face].minimum_elevation = curve[0][0];
+        ranges.push(CrestRange {
+            last: knots[knots.len() - 1],
+            stepped: knots.len() > 1,
+        });
+    }
+    Ok(ranges)
+}
+
+/// A crest elevation at or above this is unset.
+const UNSET_CREST: f32 = 1.0e38;
+
+/// Elevation knots of a connection face's crest table, by the rule read from HEC-RAS 7.0.2
+/// (a hypothesis until a native confirms it). The crest points that bracket
+/// `[start, end]` run from the last at or before `start` to the first at or after `end`, at least
+/// two points. Bottom and top are their lowest and highest set elevation;
+/// `dz = max((top - bottom) / 50, 0.5)`; the knots run from bottom by repeated float32 addition
+/// until one reaches top. A flat face has the single knot `bottom`. `None` when no elevation is set.
+fn crest_knots(crest: &[[f32; 2]], start: f32, end: f32) -> Option<Vec<f32>> {
+    let last = crest.len().checked_sub(1)?;
+    let first = crest.partition_point(|p| p[0] <= start).saturating_sub(1);
+    let stop = crest
+        .partition_point(|p| p[0] < end)
+        .max(first + 1)
+        .min(last);
+    let (bottom, top) = crest[first..=stop]
+        .iter()
+        .map(|p| p[1])
+        .filter(|&z| z < UNSET_CREST)
+        .fold(None, |range: Option<(f32, f32)>, z| {
+            Some(range.map_or((z, z), |(low, high)| (low.min(z), high.max(z))))
+        })?;
+    let dz = ((top - bottom) / 50.0).max(0.5);
+    let mut knots = vec![bottom];
+    let mut z = bottom;
+    while z < top {
+        z += dz;
+        knots.push(z);
+    }
+    Some(knots)
+}
+
+/// Crest elevation just right of `station` (`right`) or just left of it.
+fn crest_at(profile: &[[f32; 2]], station: f32, right: bool) -> f32 {
+    let index = if right {
+        profile.partition_point(|p| p[0] <= station)
+    } else {
+        profile.partition_point(|p| p[0] < station)
+    };
+    if index == 0 {
+        return profile[0][1];
+    }
+    let Some(&[s1, z1]) = profile.get(index) else {
+        return profile[profile.len() - 1][1];
+    };
+    let [s0, z0] = profile[index - 1];
+    if s1 == s0 {
+        return z1;
+    }
+    z0 + (z1 - z0) * (station - s0) / (s1 - s0)
+}
+
+/// The crest profile over `[start, end]`, keeping interior vertical steps.
+fn clip_profile(profile: &[[f32; 2]], start: f32, end: f32) -> Vec<[f64; 2]> {
+    let mut out = vec![[f64::from(start), f64::from(crest_at(profile, start, true))]];
+    out.extend(
+        profile
+            .iter()
+            .filter(|p| start < p[0] && p[0] < end)
+            .map(|p| [f64::from(p[0]), f64::from(p[1])]),
+    );
+    out.push([f64::from(end), f64::from(crest_at(profile, end, false))]);
+    out
+}
+
+/// Area and wetted perimeter of a station-elevation profile at a water surface.
+fn section(profile: &[[f64; 2]], water: f64) -> (f64, f64) {
+    let (mut area, mut perimeter) = (0.0, 0.0);
+    for pair in profile.windows(2) {
+        let ([s0, z0], [s1, z1]) = (pair[0], pair[1]);
+        let width = s1 - s0;
+        let (low, high) = (z0.min(z1), z0.max(z1));
+        if water <= low {
+            continue;
+        }
+        if width == 0.0 {
+            // A vertical step wets its wall (p03 face 10: excluding it is 42% fast at 36 h).
+            perimeter += water.min(high) - low;
+            continue;
+        }
+        let length = width.hypot(z1 - z0);
+        if water >= high {
+            area += width * (water - (z0 + z1) * 0.5);
+            perimeter += length;
+        } else {
+            let wet = (water - low) / (high - low);
+            area += 0.5 * wet * width * (water - low);
+            perimeter += wet * length;
+        }
+    }
+    (area, perimeter)
+}
+
+/// Rows (elevation, area, wetted perimeter, Manning's n): the exact section of `profile` at each
+/// knot, with zero area at the first, then one row 100 ft above the highest profile elevation.
+/// That last row is ours, not native's: the section above the last knot is not established. A
+/// stepped face is never read there (`check_crest_reads` stops the run first). A flat face is, and
+/// the row keeps its radius exact (R = depth) at any stage.
+fn section_table(profile: &[[f64; 2]], knots: &[f32], roughness: f32) -> Vec<[f32; 4]> {
+    let mut rows: Vec<[f32; 4]> = knots
+        .iter()
+        .enumerate()
+        .map(|(k, &knot)| {
+            let (area, perimeter) = section(profile, f64::from(knot));
+            let area = if k == 0 { 0.0 } else { area as f32 };
+            [knot, area, perimeter as f32, roughness]
+        })
+        .collect();
+    let cap = profile.iter().map(|p| p[1]).fold(f64::MIN, f64::max) + 100.0;
+    if rows.last().is_some_and(|row| cap > f64::from(row[0])) {
+        let (area, perimeter) = section(profile, cap);
+        rows.push([cap as f32, area as f32, perimeter as f32, roughness]);
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CREST: [[f32; 2]; 7] = [
+        [-0.08, 683.0],
+        [0.0, 683.0],
+        [1774.3, 683.0],
+        [1774.3, 657.0],
+        [2374.3, 657.0],
+        [2374.3, 683.0],
+        [6823.917, 683.0],
+    ];
+
+    #[test]
+    fn clips_the_crest_with_its_steps() {
+        let face = clip_profile(&CREST, 1762.955, 1965.452);
+        assert_eq!(face.len(), 4);
+        assert_eq!(face[0][1], 683.0);
+        assert_eq!(face[1], [f64::from(1774.3_f32), 683.0]);
+        assert_eq!(face[2], [f64::from(1774.3_f32), 657.0]);
+        assert_eq!(face[3][1], 657.0);
+        let flat = clip_profile(&CREST, 1965.452, 2211.492);
+        assert_eq!(
+            flat.iter().map(|p| p[1]).collect::<Vec<_>>(),
+            [657.0, 657.0]
+        );
+    }
+
+    #[test]
+    fn crest_section_of_a_flat_face_is_rectangular() {
+        let flat = clip_profile(&CREST, 1965.452, 2211.492);
+        let table = section_table(&flat, &[657.0], 0.1);
+        assert_eq!(table[0], [657.0, 0.0, 0.0, 0.1]);
+        let width = f64::from(2211.492_f32) - f64::from(1965.452_f32);
+        let (area, perimeter) = section(&flat, 670.0);
+        assert!((area - 13.0 * width).abs() < 1e-9);
+        assert!((perimeter - width).abs() < 1e-9);
+    }
+
+    fn gate() -> Gate {
+        Gate {
+            width: 7.0,
+            height: 15.0,
+            invert: 593.0,
+            sluice_coefficient: 0.65,
+            orifice_coefficient: 0.8,
+            weir_coefficient: 3.0,
+            broad_crested: true,
+            two_g: 2.0 * 32.17405,
+            openings: Vec::new(),
+            schedule: Series::constant(2.0),
+        }
+    }
+
+    #[test]
+    fn gate_regimes_follow_the_native_rows() {
+        let g = gate();
+        // Weir through the opening (p03 DSS row 236: 112.9856 cfs for two openings).
+        let weir = 2.0 * g.discharge(2.0, 1.93427, 0.0).unwrap();
+        assert!((weir - 112.9856).abs() < 2e-3, "{weir}");
+        // Transition: weir at the full head moved toward sluice (rows 251, 260, 299).
+        for (head, native) in [
+            (2.02112, 124.3497),
+            (2.04736, 131.1719),
+            (2.21991, 173.4893),
+        ] {
+            let q = 2.0 * g.discharge(2.0, head, 0.0).unwrap();
+            assert!((q - native).abs() < 5e-3, "{head}: {q} vs {native}");
+        }
+        // Free sluice from 1.25 times the opening (row 480 segment flow at 10.75018 ft).
+        let sluice = 2.0 * g.discharge(2.0, 10.75018, 0.0).unwrap();
+        assert!((sluice - 478.6821).abs() < 2e-3, "{sluice}");
+        assert_eq!(g.discharge(0.0, 5.0, 0.0), Some(0.0));
+        // From 0.76 the broad-crested curve reduces the weir part below 1.25 openings.
+        let drowned = g.discharge(2.0, 2.2, 1.76).unwrap();
+        assert!(drowned < g.discharge(2.0, 2.2, 0.0).unwrap(), "{drowned}");
+    }
+
+    #[test]
+    fn time_zero_gate_row_uses_the_starting_stages_before_any_step() {
+        let starting = [590.0, 591.0, 600.0];
+        // No step yet and no gate stages: the starting stages stand in.
+        assert_eq!(used_gate_stage(false, &[], &starting).unwrap(), &starting);
+        // The gate is dry at that start (head below the invert 593 ft): every opening reads 0 cfs.
+        let g = gate();
+        assert_eq!(
+            g.discharge(2.0, 591.0 - g.invert, 590.0 - g.invert),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn an_empty_or_short_gate_stage_after_a_step_is_an_error() {
+        let starting = [590.0, 591.0, 600.0];
+        assert!(used_gate_stage(true, &[], &starting).is_err());
+        assert!(used_gate_stage(true, &[590.0], &starting).is_err());
+        assert!(used_gate_stage(false, &[590.0], &starting).is_err());
+        // A full set is used as it is, stepped or not.
+        let used = [591.5, 592.0, 601.0];
+        assert_eq!(used_gate_stage(true, &used, &starting).unwrap(), &used);
+    }
+
+    #[test]
+    fn stepped_face_counts_the_wall() {
+        let face = clip_profile(&CREST, 1762.955, 1965.452);
+        let (area, perimeter) = section(&face, 670.0);
+        let spill = f64::from(1965.452_f32) - f64::from(1774.3_f32);
+        assert!((area - 13.0 * spill).abs() < 1e-6);
+        assert!((perimeter - (spill + 13.0)).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod same_mesh_form_tests {
+    use super::{CapRowReads, CapRowTally, clip_profile, crest_knots, section, section_table};
+    use crate::htab::face_section;
+
+    /// Sayers Dam's crest (BaldEagle N1 `.x09`).
+    const CREST: [[f32; 2]; 7] = [
+        [-0.08, 683.0],
+        [0.0, 683.0],
+        [1774.3, 683.0],
+        [1774.3, 657.0],
+        [2374.3, 657.0],
+        [2374.3, 683.0],
+        [6823.917, 683.0],
+    ];
+
+    #[test]
+    fn stepped_face_knots_follow_the_rule() {
+        // Segment 7: bracketing points 1..=4, bottom 657, top 683.
+        let knots = crest_knots(&CREST, 1762.955, 1965.452).unwrap();
+        let dz = 26.0_f32 / 50.0;
+        assert_eq!(dz.to_bits(), 0x3f05_1eb8);
+        assert_eq!(knots.len(), 51);
+        assert_eq!(knots[0], 657.0);
+        assert_eq!(knots[1], 657.0_f32 + dz);
+        assert_eq!(knots[2], 657.0_f32 + dz + dz);
+        assert!(
+            knots[49] < 683.0 && knots[50] >= 683.0,
+            "{:?}",
+            &knots[48..]
+        );
+        // 683 + 2^-10: sixteen f32 steps above the top.
+        assert_eq!(knots[50].to_bits(), 683.0_f32.to_bits() + 16);
+        // Segment 10 brackets the step from the other side and gets the same knots.
+        assert_eq!(crest_knots(&CREST, 2365.105, 2672.695).unwrap(), knots);
+    }
+
+    #[test]
+    fn flat_face_has_one_knot_and_the_cap_row() {
+        let knots = crest_knots(&CREST, 1965.452, 2211.492).unwrap();
+        assert_eq!(knots, [657.0]);
+        let flat = clip_profile(&CREST, 1965.452, 2211.492);
+        let table = section_table(&flat, &knots, 0.1);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[0], [657.0, 0.0, 0.0, 0.1]);
+        assert_eq!(table[1][0], 757.0);
+        // The radius stays the depth between the bottom and the cap.
+        let width = f64::from(2211.492_f32) - f64::from(1965.452_f32);
+        for stage in [657.0309, 657.5344, 658.4485] {
+            let (h, radius) = face_section(&table, width, stage, 1.0);
+            let depth = stage - 657.0;
+            assert!((radius / depth - 1.0).abs() < 1e-6, "{stage}: {radius}");
+            assert!(
+                (h.area / (width * depth) - 1.0).abs() < 1e-6,
+                "{stage}: {}",
+                h.area
+            );
+        }
+    }
+
+    #[test]
+    fn stepped_face_radius_is_linear_between_knots() {
+        let face = clip_profile(&CREST, 2365.105, 2672.695);
+        let knots = crest_knots(&CREST, 2365.105, 2672.695).unwrap();
+        let table = section_table(&face, &knots, 0.08);
+        assert_eq!(table.len(), 52);
+        assert_eq!(table[0], [657.0, 0.0, 0.0, 0.08]);
+        assert_eq!(table[51][0], 783.0);
+        let width = f64::from(2374.3_f32) - f64::from(2365.105_f32);
+        let exact = |depth: f64| width * depth / (width + depth);
+        for (k, row) in table.iter().enumerate().take(50).skip(1) {
+            let depth = f64::from(row[0]) - 657.0;
+            let (area, perimeter) = section(&face, f64::from(row[0]));
+            assert_eq!(row[1], area as f32, "knot {k}");
+            assert_eq!(row[2], perimeter as f32, "knot {k}");
+            assert!((f64::from(row[1] / row[2]) / exact(depth) - 1.0).abs() < 1e-6);
+        }
+        // Halfway to the first knot the radius is half the knot's, below the exact radius.
+        let half = (657.0 + f64::from(table[1][0])) / 2.0;
+        let (h, radius) = face_section(&table, width, half, 1.0);
+        let at_knot = f64::from(table[1][1] / table[1][2]);
+        assert!((radius - at_knot / 2.0).abs() < 1e-7, "{radius}");
+        assert!(radius < exact(half - 657.0));
+        assert!((h.area - width * (half - 657.0)).abs() < 1e-4, "{}", h.area);
+    }
+
+    #[test]
+    fn bracket_reaches_the_points_outside_the_face() {
+        // The face [12, 18] lies on a slope; its bracketing points are 10 (650) and 20 (683).
+        let crest = [[0.0, 683.0], [10.0, 650.0], [20.0, 683.0]];
+        let knots = crest_knots(&crest, 12.0, 18.0).unwrap();
+        assert_eq!(knots[0], 650.0);
+        assert_eq!(knots[1], 650.0_f32 + 33.0 / 50.0);
+        assert!(*knots.last().unwrap() >= 683.0);
+        // Unset elevations do not count; none set gives no knots.
+        let unset = [[0.0, 3.4e38], [10.0, 657.0], [20.0, 3.4e38]];
+        assert_eq!(crest_knots(&unset, 12.0, 18.0).unwrap(), [657.0]);
+        assert_eq!(crest_knots(&[[0.0, 3.4e38], [1.0, 3.4e38]], 0.0, 1.0), None);
+    }
+
+    /// Each step reads the state of the call before it; the final state is never read.
+    #[test]
+    fn cap_row_reads_count_the_step_that_reads_the_state() {
+        let stepped = [true, false];
+        let faces = [28334, 28248];
+        let mut tally = CapRowTally::default();
+        tally.observe(&stepped, &faces, 0.0, vec![-0.1, 0.2]);
+        tally.observe(&stepped, &faces, 0.5, vec![0.3, 0.4]);
+        tally.observe(&stepped, &faces, 1.0, vec![0.05, f64::NAN]);
+        tally.observe(&stepped, &faces, 1.5, vec![9.0, 9.0]);
+        assert_eq!(tally.steps, [false, true, true]);
+        assert_eq!(tally.faces, [true, false]);
+        assert_eq!(tally.largest, Some((0.3, 28334, 0.5)));
+        assert_eq!(tally.flat_head, 0.4);
+        // A run starts the tally again.
+        tally.observe(&stepped, &faces, 0.0, vec![-1.0, -1.0]);
+        assert!(tally.steps.is_empty() && tally.largest.is_none());
+        assert_eq!(tally.flat_head, 0.0);
+    }
+
+    #[test]
+    fn cap_row_report_joins_connections_by_step() {
+        let mut first = CapRowTally::default();
+        let mut second = CapRowTally::default();
+        let rows = [
+            (0.0, 0.2, -1.0),
+            (1.0, -1.0, -1.0),
+            (2.0, -1.0, 0.5),
+            (3.0, 0.0, 0.0),
+        ];
+        for (hour, a, b) in rows {
+            first.observe(&[true], &[7], hour, vec![a]);
+            second.observe(&[true], &[10], hour, vec![b]);
+        }
+        let report = CapRowReads::merge([("Dam A", &first), ("Dam B", &second)]);
+        assert_eq!(report.steps, 2);
+        assert_eq!(report.faces, 2);
+        assert_eq!(report.largest_height_ft, 0.5);
+        assert_eq!(report.at, Some(("Dam B".to_owned(), 10, 2.0)));
+        let warning = report.warning().unwrap();
+        assert!(
+            warning.contains("on 2 accepted steps (2 faces"),
+            "{warning}"
+        );
+        assert!(warning.contains("Dam B face 10"), "{warning}");
+        assert!(
+            warning.contains("has not been compared with HEC-RAS"),
+            "{warning}"
+        );
+        // Flat faces alone: the largest head, no warning.
+        let mut flat = CapRowTally::default();
+        flat.observe(&[false], &[8], 0.0, vec![1.2]);
+        flat.observe(&[false], &[8], 1.0, vec![1.3]);
+        let report = CapRowReads::merge([("Dam A", &flat)]);
+        assert_eq!((report.steps, report.faces), (0, 0));
+        assert_eq!(report.flat_largest_head_ft, 1.2);
+        assert_eq!(report.warning(), None);
+    }
+
+    /// Sayers Dam's gate group in stock BaldEagle p06 (`Gate Groups/Attributes`).
+    fn sayers_gate() -> super::Gate {
+        super::Gate {
+            width: 7.0,
+            height: 15.0,
+            invert: 593.0,
+            sluice_coefficient: 0.65,
+            orifice_coefficient: 0.8,
+            weir_coefficient: 3.0,
+            broad_crested: true,
+            two_g: 2.0 * 32.174,
+            openings: Vec::new(),
+            schedule: super::Series::constant(2.0),
+        }
+    }
+
+    /// Stock BaldEagle p06 (HEC-RAS 7.0.2, one core), Sayers Dam's DSS Hydrograph Output gate
+    /// table: free-sluice rows of steps without outer iterations, as float32 bits (row, head
+    /// water, tail water, opening, Gate Flow of the two openings).
+    const P06_SLUICE: [(usize, u32, u32, u32, u32); 10] = [
+        (1737, 0x441e_78de, 0x4414_3a58, 0x4000_0000, 0x4469_6380),
+        (1882, 0x441f_1bd9, 0x4414_3f6b, 0x4000_0000, 0x4470_8bf6),
+        (3594, 0x4423_124c, 0x4414_55e4, 0x4000_0000, 0x448c_8400),
+        (3889, 0x4423_72b2, 0x4414_56b9, 0x4000_0000, 0x448e_4a16),
+        (4923, 0x4424_7c05, 0x4414_5c07, 0x4000_0000, 0x4493_0fa2),
+        (5048, 0x4424_9172, 0x4414_5f2b, 0x4000_0000, 0x4493_708d),
+        (5374, 0x4424_bc09, 0x4414_6762, 0x4000_0000, 0x4494_3079),
+        (6130, 0x4424_e8f5, 0x4414_731f, 0x4000_0000, 0x4494_f9db),
+        (6849, 0x4424_f217, 0x4414_75d4, 0x4000_0000, 0x4495_22ab),
+        (7200, 0x4424_f1c1, 0x4414_75d9, 0x4000_0000, 0x4495_212a),
+    ];
+
+    /// With p06's Gravity (32.174) the free-sluice law equals native's Gate Flow bitwise on every
+    /// row; with the other plan gravity (32.17405) the same rows are at least five float32 steps
+    /// high, so 2g cannot stay one constant.
+    #[test]
+    fn p06_free_sluice_rows_follow_twice_the_plan_gravity() {
+        use crate::native_pow::pow32;
+        let gate = sayers_gate();
+        for (row, hw, tw, opening, flow) in P06_SLUICE {
+            let [hw, tw, opening, flow] = [hw, tw, opening, flow].map(f32::from_bits);
+            let (head, tail) = (hw - 593.0, tw - 593.0);
+            let q = 2.0 * gate.discharge(opening, head, tail).unwrap();
+            assert_eq!(q.to_bits(), flow.to_bits(), "row {row}: {q} against {flow}");
+            let old = 2.0 * (pow32(64.3481, 0.5) * 0.65 * 7.0 * opening * pow32(head, 0.5));
+            assert!(
+                old.to_bits() >= flow.to_bits() + 5,
+                "row {row}: 64.3481 gives {old}"
+            );
+        }
+    }
+
+    #[test]
+    fn reference_station_is_the_midpoint_of_the_openings() {
+        let opening = |station: f32| crate::same_mesh_layout::SameMeshOpening {
+            name: String::new(),
+            station,
+            headwater_cell: 0,
+            tailwater_cell: 0,
+        };
+        let p06 = [opening(5258.0), opening(5278.0)];
+        assert_eq!(super::reference_station(&p06), 5268.0);
+        // Three unevenly spaced openings: the extent midpoint, not the mean (an assumption).
+        let uneven = [opening(0.0), opening(10.0), opening(40.0)];
+        assert_eq!(super::reference_station(&uneven), 20.0);
+        assert!(super::reference_station(&[]).is_nan());
+    }
+
+    /// The submerged pieces at p06's gate, at stages a solver passed through (an independent
+    /// evaluation of the same formulas gives these values).
+    #[test]
+    fn submerged_sluice_follows_the_blend_and_orifice_formulas() {
+        let g = sayers_gate();
+        let two = |hw: f32, tw: f32| 2.0 * g.discharge(2.0, hw - 593.0, tw - 593.0).unwrap();
+        // Submergence 0.7029: sluice and orifice flow blended, then weir and sluice side.
+        let blend = two(595.13687, 594.502);
+        assert!((blend - 146.40).abs() < 0.02, "{blend}");
+        // The tail water below the invert: free flow.
+        let free = two(595.1197, 588.3881);
+        assert!((free - 149.465).abs() < 0.02, "{free}");
+        // Orifice flow alone from 0.8.
+        let orifice = g.discharge(2.0, 10.0, 9.0).unwrap();
+        assert!((orifice - 89.843).abs() < 1e-3, "{orifice}");
+    }
+
+    #[test]
+    fn the_law_is_continuous_across_its_switch_points() {
+        let g = sayers_gate();
+        let q = |head: f32, tail: f32| g.discharge(2.0, head, tail).unwrap();
+        let near = |a: f32, b: f32, limit: f32| assert!((a / b - 1.0).abs() < limit, "{a} {b}");
+        // Submergence 0.67: the sluice head becomes 3 times the head difference.
+        near(q(10.0, 6.699), q(10.0, 6.701), 0.01);
+        near(q(2.136871, 1.4316), q(2.136871, 1.4318), 0.003);
+        // Submergence 0.8: orifice flow alone.
+        near(q(10.0, 7.999), q(10.0, 8.001), 0.002);
+        // The head at the opening and at 1.25 times it.
+        near(q(1.9999, 0.0), q(2.0001, 0.0), 1e-3);
+        near(q(2.4999, 0.0), q(2.5001, 0.0), 1e-3);
+    }
+
+    #[test]
+    fn the_tangent_weights_the_two_slopes_through_the_opening_blend() {
+        // Tail water below the invert. Outside the band the slope held is the derivative of the
+        // flow; inside it, the two slopes by the head's place in the band, without the rise of
+        // that weight.
+        let g = sayers_gate();
+        let law = |head: f32| g.law(2.0, head, 0.0).unwrap();
+        for head in [1.5_f32, 3.0] {
+            let rise = (law(head + 0.01).flow - law(head - 0.01).flow) / 0.02;
+            let slope = law(head).slope;
+            assert!((slope / rise - 1.0).abs() < 0.01, "{head}: {slope} {rise}");
+        }
+        for head in [2.05_f32, 2.25, 2.45] {
+            let weir_slope = 1.5 * 3.0 * 7.0 * head.sqrt();
+            let sluice_slope = 0.5 * (2.0 * 32.174_f32).sqrt() * 0.65 * 7.0 * 2.0 / head.sqrt();
+            let fraction = (head - 2.0) / 0.5;
+            let held = weir_slope + fraction * (sluice_slope - weir_slope);
+            let slope = law(head).slope;
+            assert!((slope / held - 1.0).abs() < 1e-5, "{head}: {slope} {held}");
+        }
+    }
+
+    #[test]
+    fn tail_water_above_head_water_swaps_the_sides() {
+        let g = sayers_gate();
+        for (high, low) in [(5.0, 3.0), (2.2, 0.5), (1.5, 0.5), (10.0, -4.0)] {
+            let forward = g.discharge(2.0, high, low).unwrap();
+            assert!(forward > 0.0, "{high} {low}");
+            assert_eq!(g.discharge(2.0, low, high), Some(-forward), "{high} {low}");
+        }
+        // Level water, or both sides below the invert: no flow.
+        for (head, tail) in [(5.0, 5.0), (1.5, 1.5), (-1.0, -2.0)] {
+            assert_eq!(g.discharge(2.0, head, tail), Some(0.0), "{head} {tail}");
+        }
+    }
+
+    #[test]
+    fn weir_flow_follows_the_broad_crested_curve_from_076() {
+        let g = sayers_gate();
+        assert_eq!(g.discharge(2.0, 1.0, 0.25), g.discharge(2.0, 1.0, 0.0));
+        // Submergence 0.8 sits halfway between the 0.76 and 0.84 knots of the curve.
+        let free = g.discharge(2.0, 1.5, 0.0).unwrap();
+        let drowned = g.discharge(2.0, 1.5, 1.2).unwrap();
+        assert!(drowned < free && drowned > 0.98 * free, "{drowned} {free}");
+    }
+
+    #[test]
+    fn the_gate_stops_carry_the_key_and_plain_messages() {
+        let gate = sayers_gate();
+        let text =
+            super::submerged_state_stop("Sayers Dam", "Gate #1", &gate, 2.0, 10.0, 7.0, 12.5);
+        assert_eq!(
+            text,
+            "geometry.same_mesh_gate_range: Sayers Dam: gate group \"Gate #1\" is submerged \
+             12.5000 h after the simulation start (head water 10.000 ft and tail water 7.000 ft \
+             above the 593 ft invert, opening 2 ft; the lower water is at or above 0.67 of the \
+             higher). Submerged gate flow has not been compared with HEC-RAS on this connection, \
+             so the run stops here and writes no results."
+        );
+        let none = super::no_flow_law_stop("Dam", "G", &gate, 2.0, 2.2, 1.76, 0.0);
+        assert!(
+            none.starts_with("geometry.same_mesh_gate_range: Dam: gate group \"G\" has no flow"),
+            "{none}"
+        );
+    }
+
+    #[test]
+    fn an_opening_above_the_gate_height_stops_with_a_plain_message() {
+        let gate = sayers_gate();
+        let text = super::opening_above_height_stop("Sayers Dam", "Gate #1", &gate, 16.0, 3.25);
+        assert_eq!(
+            text,
+            "geometry.same_mesh_gate_range: Sayers Dam: gate group \"Gate #1\": gate opening \
+             exceeds the group height (16 ft against 15 ft, 3.2500 h after the simulation \
+             start). The run stops here and writes no results."
+        );
+    }
+}
+
+#[cfg(test)]
+mod gate_p06_tests;
+
+#[cfg(test)]
+mod crest_stop_tests;

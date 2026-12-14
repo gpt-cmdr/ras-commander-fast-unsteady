@@ -1,4 +1,5 @@
-//! Vendored from the ras-commander pure-Rust plan pre-compute prototype, itself derived
+//! Vendored from the ras-commander pure-Rust plan pre-compute prototype
+//! (`feature_dev_notes/pure_rust_plan_precompute/rust-writer/src/h5write.rs`), itself derived
 //! from the fast-preprocess copy of the HDF5 writer from terrio-clb
 //! (`crates/terrio/src/drivers/hdf5_write.rs`, MIT, Copyright (c) 2026 Qiusheng Wu and Terrio
 //! contributors). See THIRD_PARTY_NOTICES.md. Replace with a shared crate once one of the
@@ -389,7 +390,7 @@ use miniz_oxide::deflate::core::CompressorOxide;
 thread_local! {
     /// One zlib compressor per thread, reset between chunks. Creating a fresh encoder per chunk
     /// allocated the whole miniz state each time and was 77% of the end-to-end solve time on
-    /// JunctionHydraulics p04 (samply on the reference host). The stream is identical: same engine, same
+    /// JunctionHydraulics p04 (samply on worker04). The stream is identical: same engine, same
     /// level, a fresh (reset) state per chunk.
     static ZLIB: std::cell::RefCell<Option<(u8, Box<CompressorOxide>)>> =
         const { std::cell::RefCell::new(None) };

@@ -13,7 +13,8 @@ Usage:
         [--oracle NATIVE.p04.hdf] --native RUN_DIR [RUN_DIR ...] --label JH_p04 --out-dir DIR \\
         [--repeat 20] [--solve-repeat 10]
 
-Writes timing.json and timing.md. Requires h5py.
+Writes timing.json and timing.md. Requires h5py. Both commands run with --require-intel-libm,
+so set FAST_UNSTEADY_INTEL_LIBM to the libmmd.dll in HEC-RAS 7.0.2's x64 folder (docs/libm.md).
 """
 
 from __future__ import annotations
@@ -30,6 +31,16 @@ import time
 from pathlib import Path
 
 import h5py
+
+
+def run_checked(cmd: list[str]) -> str:
+    """Run a command; on failure, exit with its code and show its stderr (a refusal reason)."""
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"{' '.join(cmd)} exited with {proc.returncode}\n{proc.stderr.strip()}"
+        )
+    return proc.stdout
 
 
 def native_times(run_dir: Path) -> dict:
@@ -70,9 +81,8 @@ def main() -> None:
     nat_ms = [n["rasunsteady_ms"] for n in native if "rasunsteady_ms" in n]
 
     ic = ["--ic-oracle", a.oracle] if a.oracle else []
-    eng = json.loads(subprocess.run([a.exe, "time", a.bundle, *ic,
-                                     "--repeat", str(a.repeat)], capture_output=True, text=True,
-                                    check=True).stdout)
+    eng = json.loads(run_checked([a.exe, "time", a.bundle, *ic, "--require-intel-libm",
+                                  "--repeat", str(a.repeat)]))
 
     bundle = Path(a.bundle)
     stem = bundle.name[: -len(".tmp.hdf")]
@@ -81,8 +91,7 @@ def main() -> None:
         for k in range(a.solve_repeat):
             dst = Path(td) / f"{stem}.{k}.hdf"
             t0 = time.perf_counter()
-            subprocess.run([a.exe, "solve", a.bundle, "--out", str(dst), *ic],
-                           capture_output=True, check=True)
+            run_checked([a.exe, "solve", a.bundle, "--out", str(dst), *ic, "--require-intel-libm"])
             solve_s.append(time.perf_counter() - t0)
             dst.unlink()
     rec = {

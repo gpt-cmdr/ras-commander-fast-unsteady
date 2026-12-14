@@ -8,6 +8,7 @@ use super::ordered_row_product;
 /// Fixed-grid stencils for the nodal velocity field used by the backtrack.
 pub struct NodeVelocityFit {
     face_count: usize,
+    legacy_swe: bool,
     rows: Vec<Vec<NodeTerm>>,
 }
 
@@ -32,7 +33,7 @@ impl NodeVelocityFit {
         let geometry: Vec<_> = mesh
             .faces
             .iter()
-            .map(|face| (face.solver_normal(), 1.0 / f64::from(face.length)))
+            .map(|face| (mesh.swe_normal(face), 1.0 / f64::from(face.length)))
             .collect();
 
         let mut stencils = Vec::with_capacity(rings.len());
@@ -84,6 +85,7 @@ impl NodeVelocityFit {
         }
         Ok(Self {
             face_count: mesh.faces.len(),
+            legacy_swe: mesh.legacy_swe,
             rows: stencils,
         })
     }
@@ -101,10 +103,12 @@ impl NodeVelocityFit {
         }
         let predict = |row: &[NodeTerm]| {
             [0, 1].map(|component| {
-                ordered_row_product(0, row.len(), |i| {
-                    let term = &row[i];
-                    term.weights[component] * face_velocity[term.face]
-                })
+                let term = |i: usize| row[i].weights[component] * face_velocity[row[i].face];
+                if self.legacy_swe {
+                    (0..row.len()).fold(0.0, |sum, i| sum + term(i))
+                } else {
+                    ordered_row_product(0, row.len(), term)
+                }
             })
         };
         if let Some(active) = active {

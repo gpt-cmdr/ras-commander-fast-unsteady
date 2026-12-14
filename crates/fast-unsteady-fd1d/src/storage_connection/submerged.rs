@@ -109,6 +109,6 @@ fn flow_at_drop(points: &[[f32; 2]], gap: f32) -> (f32, f32) {
         .partition_point(|p| p[1] < stage)
         .clamp(1, points.len() - 1);
     let [[q0, z0], [q1, z1]] = [points[i - 1], points[i]];
-    let flow = crate::steady::section_hydraulics::interp_linear(z0, z1, stage, q0, q1);
+    let flow = crate::steady::hydpar::intrpt(z0, z1, stage, q0, q1);
     (flow, (q1 - q0) / (z1 - z0))
 }

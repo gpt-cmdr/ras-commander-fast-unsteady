@@ -51,7 +51,7 @@ fn write_computed_fv_plans() {
 }
 
 #[test]
-#[ignore = "requires the retained FV and FD plans on the reference host"]
+#[ignore = "requires the retained FV and FD plans on worker04"]
 fn finite_volume_cell_datasets_match_native_layout() {
     let path = |name| PathBuf::from(std::env::var_os(name).unwrap());
     for (label, fv_input, fv_result, fd_input) in [

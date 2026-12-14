@@ -47,10 +47,21 @@ fn gridded_period_depth_matches_native() {
         let count = area.mesh.physical_cell_count;
         assert_eq!(shape, [times.len() as u64, width as u64]);
         let mut depth = vec![0.0; count];
+        let mut rate = vec![0.0; count];
+        let mut state = rain.state(index);
+        let mut hours = 0.0_f64;
         let mut maximum_error_inches = 0.0_f64;
         for (&time, row) in times.iter().zip(native_depth.chunks_exact(width)).skip(1) {
             let end = (time * 86_400.0).round();
-            rain.step_depth_ft(index, 0.0, end, &mut depth).unwrap();
+            while hours * 3600.0 < end - 1e-6 {
+                let next = hours + 60.0 / 3600.0;
+                rain.step_rates(index, &mut state, hours, next, 60.0, &mut rate)
+                    .unwrap();
+                for (total, &r) in depth.iter_mut().zip(&rate) {
+                    *total += r * ((next - hours) * 3600.0);
+                }
+                hours = next;
+            }
             for (&depth_ft, &inches) in depth.iter().zip(row) {
                 maximum_error_inches =
                     maximum_error_inches.max((depth_ft * 12.0 - f64::from(inches)).abs());
@@ -96,12 +107,14 @@ fn bald_eagle_p06_courant_clock_and_infiltration() {
         .unwrap();
     let series = format!("{base}/2D Flow Areas/{}", area.name);
     let (shape, courant) = native.f32_array(&format!("{series}/Face Courant")).unwrap();
-    let mut controller = NativeStepController::new(controls, 20).unwrap();
+    let mapping = to_seconds(base_days[1]) - to_seconds(base_days[0]);
+    let mut controller = NativeStepController::new(controls, 20, mapping).unwrap();
     let mut last_courant = 0.0;
     let mut base_row = 0;
-    let mut elapsed = 0;
+    let mut ticks = 0;
     for &expected in &steps[1..] {
-        elapsed += controller.next_seconds();
+        ticks += controller.next_ticks();
+        let elapsed = (ticks as f64 * controller.tick_seconds()).round() as i64;
         assert_eq!(elapsed, expected);
         if base_days
             .get(base_row + 1)
@@ -118,7 +131,7 @@ fn bald_eagle_p06_courant_clock_and_infiltration() {
         }
         // The first saved Courant field is zero. Subsequent base fields are held until the
         // next output. The saved native computation clock supplies the independent step oracle.
-        controller.accept(elapsed, last_courant);
+        controller.accept(ticks, last_courant);
     }
     assert_eq!(steps[4], 80);
     assert_eq!(steps[5], 120);
@@ -136,13 +149,21 @@ fn bald_eagle_p06_courant_clock_and_infiltration() {
         [base_days.len() as u64, area.mesh.cells.len() as u64]
     );
     let mut depth = vec![0.0; count];
+    let mut rain_state = rain.state(area_index);
     let mut next_row = 1;
     let mut max_error_in = 0.0_f64;
     let mut maximum_net_depth = 0.0_f64;
     for window in steps.windows(2) {
         let [start, end] = [window[0] as f64, window[1] as f64];
-        rain.step_depth_ft(area_index, start, end, &mut depth)
-            .unwrap();
+        rain.step_rates(
+            area_index,
+            &mut rain_state,
+            start / 3600.0,
+            end / 3600.0,
+            end - start,
+            &mut depth,
+        )
+        .unwrap();
         state.route_trial(end - start, &mut depth).unwrap();
         state.accept_trial();
         maximum_net_depth = depth.iter().copied().fold(maximum_net_depth, f64::max);

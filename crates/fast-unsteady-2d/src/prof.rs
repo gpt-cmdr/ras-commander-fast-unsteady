@@ -37,49 +37,29 @@ mod imp {
         }
     }
 
-    /// (probe, key) -> last argument bits.
-    type LastArguments = std::collections::HashMap<(&'static str, usize), u64>;
-    /// Per probe: (name, calls, repeats).
-    type MemoCounts = Vec<(&'static str, u64, u64)>;
+    /// Per counter: (name, total). Callers add a whole step's tally at once.
+    static COUNTS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
-    thread_local! {
-        static MEMO: std::cell::RefCell<(LastArguments, MemoCounts)> = Default::default();
+    /// Add `amount` to the counter `name`.
+    pub fn count(name: &'static str, amount: u64) {
+        let mut counts = COUNTS.lock().unwrap();
+        if let Some(entry) = counts.iter_mut().find(|e| e.0 == name) {
+            entry.1 += amount;
+        } else {
+            counts.push((name, amount));
+        }
     }
 
-    /// Counts calls whose argument equals the previous call's argument for the same key
-    /// (the hit rate a per-key memo of a pure function would have).
-    pub fn memo_probe(probe: &'static str, key: usize, argument: u64) {
-        MEMO.with(|m| {
-            let (last, counts) = &mut *m.borrow_mut();
-            let repeat = last.insert((probe, key), argument) == Some(argument);
-            if let Some(e) = counts.iter_mut().find(|e| e.0 == probe) {
-                e.1 += 1;
-                e.2 += u64::from(repeat);
-            } else {
-                counts.push((probe, 1, u64::from(repeat)));
-            }
-        });
-    }
-
-    fn memo_report() -> String {
-        MEMO.with(|m| {
-            let (last, counts) = &mut *m.borrow_mut();
-            last.clear();
-            std::mem::take(counts)
-                .into_iter()
-                .map(|(p, calls, hits)| {
-                    format!(
-                        "memo {p:<24} calls {calls:>12} repeats {hits:>12} ({:.1}%)\n",
-                        100.0 * hits as f64 / calls.max(1) as f64
-                    )
-                })
-                .collect()
-        })
+    fn count_report() -> String {
+        std::mem::take(&mut *COUNTS.lock().unwrap())
+            .into_iter()
+            .map(|(name, total)| format!("count {name:<28} {total:>14}\n"))
+            .collect()
     }
 
     /// One line per phase: name, total seconds, calls. Clears the counters.
     pub fn report() -> String {
-        let solver = fast_unsteady_linalg::spd_reuse::report() + &memo_report();
+        let solver = fast_unsteady_linalg::spd_reuse::report() + &count_report();
         let mut totals = std::mem::take(&mut *TOTALS.lock().unwrap());
         totals.sort_by(|a, b| b.1.total_cmp(&a.1));
         totals
@@ -112,7 +92,7 @@ mod imp {
     }
 
     #[inline(always)]
-    pub fn memo_probe(_: &'static str, _: usize, _: u64) {}
+    pub fn count(_: &'static str, _: u64) {}
 }
 
-pub use imp::{Phase, memo_probe, phase, report};
+pub use imp::{Phase, count, phase, report};

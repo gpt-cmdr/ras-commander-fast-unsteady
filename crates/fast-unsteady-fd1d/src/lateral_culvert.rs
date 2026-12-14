@@ -12,6 +12,8 @@ const BARRELS: &str = "Geometry/Structures/Culvert Groups/Barrels/Attributes";
 
 const CIRCLE_PI: f32 = f32::from_bits(0x4049_0fdc);
 const HEAD_TOLERANCE: f32 = 0.02;
+/// Headwater tolerance of a live transfer.
+const LIVE_HEAD_TOLERANCE: f32 = 0.001;
 
 #[derive(Debug, Clone, Copy)]
 enum Shape {
@@ -35,6 +37,11 @@ struct Barrel {
     gravity: f32,
     double_gravity: f32,
     bed_slope: f32,
+    /// The downstream water surface where it differs from the tailwater the flow is solved
+    /// against (an inline structure); `None` for a level pool.
+    tail_surface: Option<f32>,
+    /// Take the outlet-control grade whatever the inlet grade is.
+    force_outlet: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -79,6 +86,8 @@ struct Flow {
     total: f32,
     slopes: [f32; 2],
     area: [f32; 2],
+    inlet_control: bool,
+    inlet_depth: f32,
 }
 
 impl Flow {
@@ -97,6 +106,8 @@ impl Flow {
             total,
             slopes,
             area: grade.area,
+            inlet_control: grade.inlet_control,
+            inlet_depth: grade.inlet_depth,
         }
     }
 }
@@ -136,6 +147,8 @@ impl Barrel {
             gravity,
             double_gravity: gravity + gravity,
             bed_slope: fall / (length * length - fall * fall).sqrt(),
+            tail_surface: None,
+            force_outlet: false,
         }
     }
 
@@ -481,6 +494,165 @@ pub(crate) fn read(
     }))
 }
 
+/// Water surface and energy stages on the two sides of an inline structure.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InlineStages {
+    pub(crate) up_energy: f32,
+    pub(crate) up_stage: f32,
+    pub(crate) down_energy: f32,
+    pub(crate) down_stage: f32,
+}
+
+/// One culvert group through an inline structure, evaluated in the downstream direction.
+#[derive(Debug, Clone)]
+pub(crate) struct InlineCulvert {
+    barrel: Barrel,
+    count: f32,
+    flap: u32,
+}
+
+impl InlineCulvert {
+    /// The lower of the two inverts.
+    pub(crate) fn lowest_invert(&self) -> f32 {
+        self.barrel.invert.min(self.barrel.outlet_invert)
+    }
+
+    /// Discharge of the group and its slopes with respect to the upstream and downstream
+    /// energies, or the reason the state is outside the implemented regime.
+    pub(crate) fn evaluate(&self, stages: InlineStages) -> Result<[f32; 3], &'static str> {
+        let barrel = &self.barrel;
+        if self.flap == 2 || stages.up_stage <= barrel.invert.max(barrel.outlet_invert) {
+            return Ok([0.0; 3]);
+        }
+        if stages.up_energy <= stages.down_energy {
+            return Err("culvert flow would reverse");
+        }
+        let crown = barrel.outlet_invert + barrel.diameter;
+        if stages.down_energy >= crown
+            && (stages.down_stage <= crown || barrel.invert < barrel.outlet_invert)
+        {
+            return Err("the downstream energy reaches the outlet crown and the stage does not");
+        }
+        let mut barrel = barrel.clone();
+        barrel.tail_surface = Some(stages.down_stage);
+        let solve = |barrel: &Barrel| {
+            barrel.discharge_with_tolerance(
+                stages.up_energy,
+                stages.down_energy,
+                self.count,
+                LIVE_HEAD_TOLERANCE,
+            )
+        };
+        let mut flow = solve(&barrel);
+        // Assumption: an inlet-controlled result is solved again under outlet control when
+        // the downstream stage is at or above the energy at the barrel's inlet depth.
+        if flow.inlet_control
+            && stages.down_stage
+                >= barrel.outlet_invert
+                    + barrel.energy_at(flow.total / self.count, flow.inlet_depth)
+        {
+            barrel.force_outlet = true;
+            flow = solve(&barrel);
+        }
+        let per_barrel = flow.total / self.count;
+        let [up_slope, down_slope] = flow.slopes;
+        if !(flow.total.is_finite() && up_slope.is_finite() && down_slope.is_finite()) {
+            return Err("non-finite culvert flow");
+        }
+        Ok([per_barrel * self.count, up_slope, down_slope])
+    }
+}
+
+/// Reads the culvert groups of the inline structure `structure_id`, in table order.
+pub(crate) fn read_inline(
+    h: &fast_unsteady_bundle::hdf::H5,
+    structure_id: usize,
+    gravity: f32,
+) -> Result<Vec<InlineCulvert>, Refusal> {
+    let unsupported = || {
+        Refusal::unsupported(
+            "structure.inline_culvert_geometry",
+            "requires unblocked scale 1 box (chart 8) or circular (chart 1 or 2) barrels with \
+             a uniform lining and exit loss 1",
+            "P2",
+        )
+    };
+    let missing = |field: &str| Refusal::invalid(format!("missing inline culvert {field}"));
+    let flap = h
+        .compound_number(GEOMETRY, "Culverts Flap Gates")?
+        .get(structure_id)
+        .copied()
+        .filter(|code| [0.0, 1.0, 2.0].contains(code))
+        .ok_or_else(|| missing("flap code"))?;
+    let expected = h
+        .compound_number(GEOMETRY, "Culvert Groups")?
+        .get(structure_id)
+        .copied();
+    let ids = h.compound_number(GROUPS, "Structure ID")?;
+    let mut culverts = Vec::new();
+    for (i, _) in ids
+        .iter()
+        .enumerate()
+        .filter(|&(_, &id)| id == structure_id as f64)
+    {
+        let number = |field: &str| -> Result<f32, Refusal> {
+            h.compound_f32(GROUPS, field)?
+                .get(i)
+                .copied()
+                .ok_or_else(|| missing(field))
+        };
+        let code = |field: &str| -> Result<f64, Refusal> {
+            h.compound_number(GROUPS, field)?
+                .get(i)
+                .copied()
+                .ok_or_else(|| missing(field))
+        };
+        let width = number("Span")?;
+        let rise = number("Rise")?;
+        let n = number("Mann Top")?;
+        let [up, down] = [number("US Invert")?, number("DS Invert")?];
+        let length = number("Length")?;
+        let entrance = number("Entrance Loss")?;
+        let count = code("Barrels")?;
+        let shape = match (code("Shape")?, code("Chart")?) {
+            (2.0, 8.0) => Shape::Rectangular { width },
+            (1.0, 1.0) if width == rise => Shape::Circular,
+            (1.0, 2.0) if width == rise => Shape::CircularCmp,
+            _ => return Err(unsupported()),
+        };
+        if code("Scale")? != 1.0
+            || code("Use Momentum")? != 0.0
+            || number("Mann Bottom")? != n
+            || number("Depth for Bottom Mann")? != 0.0
+            || number("Depth Blocked")? != 0.0
+            || number("Exit Loss")? != 1.0
+            || [width, rise, n, up, down, length, entrance]
+                .iter()
+                .any(|v| !v.is_finite())
+            || width <= 0.0
+            || rise <= 0.0
+            || n <= 0.0
+            || entrance < 0.0
+            || length <= (up - down).abs()
+            || !(1.0..=1000.0).contains(&count)
+            || count.fract() != 0.0
+        {
+            return Err(unsupported());
+        }
+        culverts.push(InlineCulvert {
+            barrel: Barrel::new([up, down], rise, length, n, entrance, shape, gravity),
+            count: count as f32,
+            flap: flap as u32,
+        });
+    }
+    if culverts.is_empty() || expected != Some(culverts.len() as f64) {
+        return Err(Refusal::invalid(
+            "wrong culvert group count for inline structure",
+        ));
+    }
+    Ok(culverts)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StartupBox {
     pub(crate) name: String,
@@ -573,7 +745,7 @@ impl StartupBox {
     }
 
     pub(crate) fn live_transfer(&self, stage: [f32; 2]) -> (f32, [f32; 2]) {
-        self.transfer(stage, 0.001)
+        self.transfer(stage, LIVE_HEAD_TOLERANCE)
     }
 
     fn transfer(&self, stage: [f32; 2], tolerance: f32) -> (f32, [f32; 2]) {
@@ -590,6 +762,154 @@ impl StartupBox {
             (-flow.total, [-dt, -dh])
         } else {
             (flow.total, flow.slopes)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Barrel, InlineCulvert, InlineStages, Shape};
+    use std::path::PathBuf;
+
+    #[test]
+    fn part_full_barrel_matches_native_culvert_calls() {
+        let Some(root) = std::env::var_os("FAST_UNSTEADY_STRUCTURE_FIXTURES").map(PathBuf::from)
+        else {
+            return;
+        };
+        for (case, capture) in [
+            ("LC01", "r2barrel"),
+            ("SC01", "r2barrel"),
+            ("LC01", "r2parityExact"),
+            ("SC01", "r2parityExact"),
+        ] {
+            let path = root.join(format!("capture/{case}/{capture}/open-barrel.tsv"));
+            let Ok(samples) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            assert!(!samples.is_empty());
+            for (i, row) in samples.lines().enumerate() {
+                let mut words = row
+                    .split_ascii_whitespace()
+                    .map(|word| word.parse::<u32>().unwrap());
+                let barrel_values: [f32; 7] =
+                    std::array::from_fn(|_| f32::from_bits(words.next().unwrap()));
+                let [diameter, length, n, entrance, exit, invert, out_invert] = barrel_values;
+                assert_eq!(exit, 1.0);
+                let count = words.next().unwrap() as f32;
+                let headwater = f32::from_bits(words.next().unwrap());
+                let tailwater = f32::from_bits(words.next().unwrap());
+                let expected: [u32; 3] = std::array::from_fn(|_| words.next().unwrap());
+                assert_eq!(words.next(), None);
+                let barrel = Barrel::new(
+                    [invert, out_invert],
+                    diameter,
+                    length,
+                    n,
+                    entrance,
+                    Shape::Circular,
+                    32.174_05,
+                );
+                let flow = barrel.discharge(headwater, tailwater, count);
+                let actual = [
+                    (flow.total / count).to_bits(),
+                    flow.slopes[0].to_bits(),
+                    flow.slopes[1].to_bits(),
+                ];
+                assert_eq!(
+                    actual, expected,
+                    "{case}/{capture} culvert call {i}: {headwater}, {tailwater}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_full_barrel_matches_native_culvert_calls() {
+        let Some(root) = std::env::var_os("FAST_UNSTEADY_STRUCTURE_FIXTURES").map(PathBuf::from)
+        else {
+            return;
+        };
+        let path = root.join("capture/CF01/r2barrel/full-barrel.tsv");
+        let Ok(samples) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let barrel = Barrel::new(
+            [205.0; 2],
+            5.0,
+            10.0,
+            0.013,
+            0.2,
+            Shape::Circular,
+            32.174_05,
+        );
+        assert!(!samples.is_empty());
+        for (i, row) in samples.lines().enumerate() {
+            let words: Vec<_> = row
+                .split_ascii_whitespace()
+                .map(|word| word.parse::<u32>().unwrap())
+                .collect();
+            let [hw, tw, expected_q, expected_dh, expected_dt] = words[..] else {
+                panic!("invalid native culvert call row");
+            };
+            let flow = barrel.discharge(f32::from_bits(hw), f32::from_bits(tw), 1.0);
+            assert_eq!(
+                [
+                    flow.total.to_bits(),
+                    flow.slopes[0].to_bits(),
+                    flow.slopes[1].to_bits()
+                ],
+                [expected_q, expected_dh, expected_dt],
+                "culvert call {i}",
+            );
+        }
+    }
+
+    /// Run-through of the inline group on a made-up barrel: it checks the guards and that a
+    /// solve ends with a finite flow, not agreement with any HEC-RAS result.
+    #[test]
+    fn an_inline_group_solves_or_says_why_not() {
+        let barrel = Barrel::new(
+            [100.0, 99.5],
+            4.0,
+            100.0,
+            0.013,
+            0.5,
+            Shape::Circular,
+            32.174,
+        );
+        let group = InlineCulvert {
+            barrel,
+            count: 2.0,
+            flap: 0,
+        };
+        let stages = |up: f32, down: f32, down_stage: f32| InlineStages {
+            up_energy: up,
+            up_stage: up,
+            down_energy: down,
+            down_stage,
+        };
+        let closed = InlineCulvert {
+            flap: 2,
+            ..group.clone()
+        };
+        assert_eq!(closed.evaluate(stages(103.0, 99.6, 99.6)), Ok([0.0; 3]));
+        assert_eq!(group.evaluate(stages(100.0, 99.6, 99.6)), Ok([0.0; 3]));
+        assert_eq!(
+            group.evaluate(stages(102.0, 102.5, 102.4)),
+            Err("culvert flow would reverse")
+        );
+        assert_eq!(
+            group.evaluate(stages(106.0, 103.6, 103.4)),
+            Err("the downstream energy reaches the outlet crown and the stage does not")
+        );
+        for [up, down] in [[103.0, 99.6], [106.0, 99.6], [103.2, 103.0], [106.0, 103.0]] {
+            let [flow, up_slope, down_slope] = group.evaluate(stages(up, down, down)).unwrap();
+            assert!(flow.is_finite() && flow > 0.0, "{up} {down}: {flow}");
+            assert!(
+                up_slope.is_finite() && down_slope.is_finite(),
+                "{up} {down}"
+            );
         }
     }
 }

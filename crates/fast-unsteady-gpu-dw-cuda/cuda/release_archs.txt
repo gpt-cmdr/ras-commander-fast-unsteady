@@ -1,0 +1,11 @@
+# The cards the ready-built GPU plugin is built for. One list for both operating systems:
+# build_plugin.sh (CUDA_ARCH=release) and build_plugin.ps1 (-Arch release) read it, and so does
+# the CI job that builds the Windows file.
+#
+#   sm_NN       machine code for compute capability N.N (cubin; runs on that card and, within the
+#               same major number, on later minor revisions: sm_80 also runs on 8.6 and 8.9)
+#   compute_NN  PTX, which the NVIDIA driver compiles at load for a card newer than any sm_NN here
+#
+# CUDA 12.4's nvcc accepts sm_50 through sm_90. Turing is the oldest generation listed; Maxwell,
+# Pascal and Volta are left out (add sm_70 / sm_61 here to include them).
+sm_75 sm_80 sm_86 sm_89 sm_90 compute_90

@@ -7,7 +7,7 @@ use fast_unsteady_bundle::{Bundle, hdf::H5};
 use fast_unsteady_results::twod::{
     AreaIterations, AreaSeries, DssIntervals, add_area_summary, add_base_computations,
     add_boundary_lines, add_dss_hydrograph_computations, add_iterations, add_run_summary,
-    prototype_fixed_step_series,
+    fixed_step_series,
 };
 use std::path::Path;
 use std::time::Instant;
@@ -20,16 +20,32 @@ fn chippewa_prototype_comparison() {
     fast_unsteady_2d::par::force_parallel(
         std::env::var_os("FAST_UNSTEADY_2D_FORCE_PARALLEL").is_some(),
     );
-    let (Some(bundle), Some(oracle)) = (
-        std::env::var_os("FAST_UNSTEADY_DW_TRIAL_BUNDLE"),
-        std::env::var_os("FAST_UNSTEADY_DW_TRIAL_NATIVE"),
-    ) else {
-        eprintln!("skipping DW trial: set both FAST_UNSTEADY_DW_TRIAL_* paths");
+    let Some(bundle) = std::env::var_os("FAST_UNSTEADY_DW_TRIAL_BUNDLE") else {
+        eprintln!("skipping DW trial: set FAST_UNSTEADY_DW_TRIAL_BUNDLE");
         return;
     };
+    let native_path = std::env::var_os("FAST_UNSTEADY_DW_TRIAL_NATIVE");
+    let write_path = std::env::var_os("FAST_UNSTEADY_DW_TRIAL_OUT");
+    if native_path.is_none() && write_path.is_none() {
+        eprintln!("skipping DW trial: provide a native reference or candidate output path");
+        return;
+    }
+    fast_unsteady_2d::require_intel_libm_from_env().unwrap();
     let bundle = Bundle::open(Path::new(&bundle), None).unwrap();
-    let oracle = H5::open(Path::new(&oracle)).unwrap();
-    let mut model = Model::read(&bundle).unwrap();
+    let oracle = native_path.map(|path| H5::open(Path::new(&path)).unwrap());
+    let mut model = match std::env::var("FAST_UNSTEADY_DW_TRIAL_WITH_BRIDGES").as_deref() {
+        Ok("1") => Model::read_bridge_trial(&bundle, true),
+        Ok("0") => Model::read_bridge_trial(&bundle, false),
+        Err(std::env::VarError::NotPresent) => Model::read(&bundle),
+        other => panic!("unsupported bridge trial setting {other:?}"),
+    }
+    .unwrap();
+    // Opt-in, an assumption: the bridge controller takes the rating lookup's value as it is.
+    match std::env::var("FAST_UNSTEADY_DW_TRIAL_BRIDGE_LOOKUP").as_deref() {
+        Ok("direct") => model.use_direct_bridge_lookup(),
+        Err(std::env::VarError::NotPresent) => {}
+        other => panic!("unsupported bridge lookup setting {other:?}"),
+    }
     let hours: i64 = std::env::var("FAST_UNSTEADY_DW_TRIAL_HOURS")
         .map_or(Ok(2), |value| value.parse())
         .unwrap();
@@ -61,6 +77,9 @@ fn chippewa_prototype_comparison() {
     );
     eprint!("{}", fast_unsteady_2d::prof::report());
     for (i, area) in model.geometry.areas.iter().enumerate() {
+        let Some(oracle) = &oracle else {
+            break;
+        };
         let report = |label: &str, values: &[f32], width: usize| {
             let address = format!("{TS}/{}/{label}", area.name);
             let (shape, native) = oracle.f32_array(&address).unwrap();
@@ -133,7 +152,7 @@ fn chippewa_prototype_comparison() {
             }
         }
     }
-    if let Some(path) = std::env::var_os("FAST_UNSTEADY_DW_TRIAL_OUT") {
+    if let Some(path) = write_path {
         let areas: Vec<_> = model
             .geometry
             .areas
@@ -147,12 +166,24 @@ fn chippewa_prototype_comparison() {
                 face_velocity: &r.face_velocity,
             })
             .collect();
-        let mut tree =
-            prototype_fixed_step_series(&bundle, &output.times, &output.step_seconds, &areas)
-                .unwrap();
+        let mut tree = fixed_step_series(
+            &bundle,
+            &output.times,
+            &output.step_seconds,
+            &areas,
+            model.initial_output_day(&output),
+        )
+        .unwrap();
         for (area, values) in areas.iter().zip(&output.areas) {
             add_base_computations(&mut tree, area.name, &values.computations);
             add_boundary_lines(&mut tree, area.name, &values.boundaries).unwrap();
+            fast_unsteady_2d::model::add_area_bridges(
+                &mut tree,
+                &values.bridges,
+                &dss,
+                model.output_seconds,
+            )
+            .unwrap();
             add_area_summary(&mut tree, area.name, values.summary.as_ref().unwrap()).unwrap();
             add_dss_hydrograph_computations(&mut tree, area.name, &values.hydrograph_computations);
         }
@@ -199,18 +230,20 @@ fn chippewa_prototype_comparison() {
         );
         let written = H5::open(Path::new(&path)).unwrap();
         let root = "Results/Unsteady/Output/Output Blocks";
-        for block in [
-            "Base Output/Unsteady Time Series",
-            "Computation Block/Global",
-            "DSS Hydrograph Output/Unsteady Time Series",
-            "DSS Profile Output/Unsteady Time Series",
-        ] {
-            let dataset = format!("{root}/{block}/Time");
-            let (_, expected) = oracle.f64_array(&dataset).unwrap();
-            let (_, actual) = written.f64_array(&dataset).unwrap();
-            assert!(expected.len() >= actual.len(), "{dataset} length");
-            for (row, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
-                assert_eq!(expected.to_bits(), actual.to_bits(), "{dataset} row {row}");
+        if let Some(oracle) = &oracle {
+            for block in [
+                "Base Output/Unsteady Time Series",
+                "Computation Block/Global",
+                "DSS Hydrograph Output/Unsteady Time Series",
+                "DSS Profile Output/Unsteady Time Series",
+            ] {
+                let dataset = format!("{root}/{block}/Time");
+                let (_, expected) = oracle.f64_array(&dataset).unwrap();
+                let (_, actual) = written.f64_array(&dataset).unwrap();
+                assert!(expected.len() >= actual.len(), "{dataset} length");
+                for (row, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
+                    assert_eq!(expected.to_bits(), actual.to_bits(), "{dataset} row {row}");
+                }
             }
         }
         for (area, values) in model.geometry.areas.iter().zip(&output.areas) {

@@ -1,8 +1,8 @@
 //! Result series for calibration regions in a dry coupled mesh.
 
 use super::{LateralCoupledModel, LateralCoupledOutput};
+use crate::model::regions::{RegionOutput, add_region_series};
 use fast_unsteady_bundle::Bundle;
-use fast_unsteady_h5::build::{attr_str, f32_dataset};
 use fast_unsteady_results::ResultsTree;
 
 const LAND_COVER: &str = "Geometry/Land Cover (Manning's n)";
@@ -53,37 +53,29 @@ pub(super) fn write_dry_regions(
         .computation_times
         .len()
         .div_ceil((model.hydrograph_seconds / model.mesh.base_step_seconds) as usize);
-    for (block, rows) in blocks.iter().zip(row_counts) {
-        let root = format!("{block}/Calibration Regions");
-        tree.groups
-            .push((root.clone(), vec![attr_str("Vol Accounting in", "acre-ft")]));
-        let width = [rows as u64, count as u64];
+    let mut output = RegionOutput {
+        count,
+        blocks: Default::default(),
+    };
+    for (block, rows) in output.blocks.iter_mut().zip(row_counts) {
         let zero = vec![0.0_f32; rows * count];
-        let negative_zero = vec![-0.0_f32; rows * count];
         let mut internal = zero.clone();
         internal[..count].fill(-0.0);
-        let roughness = vec![1.0_f32; rows * count];
         let stage = minimum.repeat(rows);
-        for (name, units, values) in [
-            ("Flow Roughness Factor", "-", &roughness),
-            ("Inflow - Perimeter", "cfs", &zero),
-            ("Net Inflow - Internal", "cfs", &internal),
-            ("Net Inflow - Perimeter", "cfs", &negative_zero),
-            ("Outflow - Perimeter", "cfs", &zero),
-            ("Volume", "acre-ft", &zero),
-            ("Volume Error", "acre-ft", &zero),
-            ("WSE Avg", "ft", &stage),
-            ("WSE Max", "ft", &stage),
-            ("WSE Min", "ft", &stage),
-        ] {
-            tree.datasets.push(f32_dataset(
-                &format!("{root}/{name}"),
-                &width,
-                values,
-                vec![attr_str("Units", units)],
-            ));
-        }
+        block.series = [
+            vec![1.0; rows * count],
+            zero.clone(),
+            internal,
+            vec![-0.0; rows * count],
+            zero.clone(),
+            zero.clone(),
+            zero,
+            stage.clone(),
+            stage.clone(),
+            stage,
+        ];
     }
+    add_region_series(tree, &blocks[..2], &output)?;
     Ok(())
 }
 

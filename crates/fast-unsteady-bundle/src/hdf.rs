@@ -170,7 +170,7 @@ impl H5 {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         Ok(Self {
             // Whole-file read, then parse from memory: the reader's many small positioned reads
-            // were a large share of end-to-end time (samply, the reference host). Plan HDFs are small.
+            // were a large share of end-to-end time (samply, worker04). Plan HDFs are small.
             // `from_vec` keeps the buffer; `from_bytes` copied it once more.
             file: Hdf5File::from_vec(std::fs::read(path).map_err(err)?).map_err(err)?,
             members_cache: Mutex::new(HashMap::new()),
@@ -389,6 +389,15 @@ impl H5 {
             .into_iter()
             .map(|v| v as f32)
             .collect())
+    }
+
+    /// Whether a compound dataset has a member named `field`. A missing dataset has none.
+    pub fn has_compound_member(&self, path: &str, field: &str) -> Result<bool> {
+        let Some(d) = self.dataset(path)? else {
+            return Ok(false);
+        };
+        let dt = d.raw_datatype().map_err(err)?;
+        Ok(compound_members(&dt)?.iter().any(|m| m.name == field))
     }
 
     /// Reads the named fixed-string members of a compound dataset (one row per record).

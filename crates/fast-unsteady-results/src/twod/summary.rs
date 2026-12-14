@@ -39,24 +39,39 @@ pub fn add_coupled_run_summary(
     let root_2d = format!("{root}/Volume Accounting 2D");
     tree.group(&root_2d, vec![units()]);
     let mut total = VolumeAccounting::default();
+    // Plan precipitation excess: acre-feet summed over areas; inches from the summed volume and
+    // the summed physical cell area (each area's acres = acre-feet * 12 / inches).
+    let mut precip: Option<(f32, f64)> = None;
     for (area, volume) in areas {
         total.error += volume.error;
         total.flux_in += volume.flux_in;
         total.flux_out += volume.flux_out;
         total.volume_start += volume.volume_start;
         total.volume_end += volume.volume_end;
-        tree.group(
-            &format!("{root_2d}/{area}"),
-            vec![
-                attr_f32("Cum Inflow", volume.flux_in),
-                attr_f32("Cum Outflow", volume.flux_out),
-                attr_f32("Error", volume.error),
-                attr_f32("Error Percent", volume.error_percent),
-                attr_f32("Vol Starting", volume.volume_start),
-                attr_f32("Vol Ending", volume.volume_end),
-                units(),
-            ],
-        );
+        let mut attrs = vec![
+            attr_f32("Cum Inflow", volume.flux_in),
+            attr_f32("Cum Outflow", volume.flux_out),
+            attr_f32("Error", volume.error),
+            attr_f32("Error Percent", volume.error_percent),
+        ];
+        if let Some([acre_feet, inches]) = volume.precipitation_excess {
+            attrs.push(attr_f32("Precip Excess (acre feet)", acre_feet));
+            attrs.push(attr_f32("Precip Excess (inches)", inches));
+            let acres = if inches > 0.0 {
+                f64::from(acre_feet) * 12.0 / f64::from(inches)
+            } else {
+                0.0
+            };
+            let (sum, area_acres) = precip.get_or_insert((0.0, 0.0));
+            *sum += acre_feet;
+            *area_acres += acres;
+        }
+        attrs.extend([
+            attr_f32("Vol Starting", volume.volume_start),
+            attr_f32("Vol Ending", volume.volume_end),
+            units(),
+        ]);
+        tree.group(&format!("{root_2d}/{area}"), attrs);
     }
     let available = total.volume_start + total.flux_in;
     let mut percent = match areas {
@@ -77,8 +92,8 @@ pub fn add_coupled_run_summary(
         total.error = acre_feet(error);
         total.flux_in = acre_feet(inflow);
         total.flux_out = acre_feet(pool.boundary_outflow);
-        // Open native rule: DW BaldEagle p19 matches the sum of the rounded storage and
-        // mesh parts; SWE-ELM p19 matches one rounding of the unrounded system volume
+        // Open native rule: DW BaldEagle p19 (p4a) matches the sum of the rounded storage and
+        // mesh parts; SWE-ELM p19 (p4b) matches one rounding of the unrounded system volume
         // and differs by one float32 step in the ending volume with the DW form.
         if pool.sum_rounded_parts {
             total.volume_start = storage_start + acre_feet(pool.mesh_start);
@@ -87,25 +102,37 @@ pub fn add_coupled_run_summary(
             total.volume_start = acre_feet(pool.storage_start + pool.mesh_start);
             total.volume_end = acre_feet(pool.storage_end + pool.mesh_end);
         }
-        let available = pool.mesh_start + inflow;
+        // Water the pool gave up counts with the inflow, as in the 1D and 1D-2D percents.
+        // Without a breach this is an assumption: no HEC-RAS result covers it yet.
+        let release = (f64::from(storage_start) - f64::from(storage_end)).max(0.0);
+        let available = pool.mesh_start + inflow + release * 43_560.0;
         percent = if available > 0.0 {
             (100.0 * (error / available).abs()) as f32
         } else {
             0.0
         };
     }
-    tree.group(
-        &root,
-        vec![
-            attr_f32("Error", total.error),
-            attr_f32("Error Percent", percent),
-            attr_f32("Total Boundary Flux of Water In", total.flux_in),
-            attr_f32("Total Boundary Flux of Water Out", total.flux_out),
-            attr_f32("Volume Starting", total.volume_start),
-            attr_f32("Volume Ending", total.volume_end),
-            units(),
-        ],
-    );
+    let mut root_attrs = vec![
+        attr_f32("Error", total.error),
+        attr_f32("Error Percent", percent),
+    ];
+    if let Some((acre_feet, acres)) = precip {
+        let inches = if acres > 0.0 {
+            (f64::from(acre_feet) * 12.0 / acres) as f32
+        } else {
+            0.0
+        };
+        root_attrs.push(attr_f32("Precipitation Excess (acre feet)", acre_feet));
+        root_attrs.push(attr_f32("Precipitation Excess (inches)", inches));
+    }
+    root_attrs.extend([
+        attr_f32("Total Boundary Flux of Water In", total.flux_in),
+        attr_f32("Total Boundary Flux of Water Out", total.flux_out),
+        attr_f32("Volume Starting", total.volume_start),
+        attr_f32("Volume Ending", total.volume_end),
+        units(),
+    ]);
+    tree.group(&root, root_attrs);
     let mut one_d = vec![
         units(),
         attr_f32("Diversions", -0.0),
@@ -134,7 +161,43 @@ pub fn add_coupled_run_summary(
             attr_f32(name, acre_feet(value))
         }),
     );
+    if precip.is_some() {
+        // Native 7.0.2 adds the inches field to the 1D group of a rain plan (BaldEagle p06).
+        one_d.push(attr_f32("Precip Excess (inches)", 0.0));
+    }
     tree.group(&format!("{root}/Volume Accounting 1D"), one_d);
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use fast_unsteady_h5::Values;
+
+    #[test]
+    fn pool_error_percent_counts_only_positive_storage_release() {
+        let acre_foot = 43_560.0;
+        for (storage_end, mesh_end, expected_percent) in [(2.0, 6.0, 50.0_f32), (5.0, 3.0, 100.0)] {
+            let mut tree = ResultsTree::default();
+            let pool = PoolVolume {
+                storage_start: 4.0 * acre_foot,
+                storage_end: storage_end * acre_foot,
+                external_inflow: acre_foot,
+                mesh_start: acre_foot,
+                mesh_end: mesh_end * acre_foot,
+                ..Default::default()
+            };
+            add_coupled_run_summary(&mut tree, 1, &[], Some(&pool), 0.0);
+            let path = format!("{UNSTEADY}/Summary/Volume Accounting");
+            let (_, attrs) = tree.groups.iter().find(|(name, _)| name == &path).unwrap();
+            for (name, expected) in [("Error", 2.0), ("Error Percent", expected_percent)] {
+                let attr = attrs.iter().find(|attr| attr.name == name).unwrap();
+                let Values::Bytes(bytes) = &attr.values else {
+                    panic!("{name} must store a float32");
+                };
+                assert_eq!(bytes.as_slice(), expected.to_le_bytes());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

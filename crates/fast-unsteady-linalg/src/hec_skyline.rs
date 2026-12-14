@@ -1,5 +1,5 @@
 //! Single-precision skyline elimination in the order specified for the HEC-RAS 7.0.2 classic 1D
-//! finite-difference solver.
+//! finite-difference solver (prose spec `specs/P1-03-skyline-solver.md`, sections 2-5).
 //!
 //! The profile is **not** computed here: it is read from the geometry preprocessor's
 //! `Geometry/GeomPreprocess/Skyline` group (`IDIA`, `ILEFT`, `IHIGH`, `IRIGHT`, `ICSPRW`,
@@ -350,6 +350,53 @@ impl SkylineSystem {
         self.profile.index(r, c).map_or(0.0, |k| self.a[k])
     }
 
+    /// Adds the one-based row `src` into the one-based row `dst`, single precision throughout.
+    ///
+    /// Every stored, nonzero coefficient of `src` is added to the coefficient of `dst` in the
+    /// same column: the lower part, the diagonal and the dense right part, then the far-coupled
+    /// columns, each add rounded once to binary32. The right-hand side of `src` is then added to
+    /// that of `dst`. A nonzero coefficient of `src` whose column has no stored slot in `dst`
+    /// (outside the profile, or beyond the reach the elimination reads for `dst`) stops the
+    /// operation with that (row, column) and nothing after it is added.
+    pub fn add_row(&mut self, dst: usize, src: usize) -> Result<(), (usize, usize)> {
+        let n = self.profile.n();
+        assert!(
+            dst >= 1 && src >= 1 && dst <= n && src <= n && dst != src,
+            "add_row rows {dst} and {src} of {n}"
+        );
+        let lower = self.profile.left(src);
+        let dense_end = (src + self.profile.right(src)).min(n);
+        let columns: Vec<usize> = (src - lower..=dense_end)
+            .chain(
+                self.profile
+                    .far_columns(src)
+                    .iter()
+                    .copied()
+                    .filter(|&c| c > dense_end),
+            )
+            .collect();
+        for c in columns {
+            let Some(from) = self.profile.index(src, c) else {
+                continue;
+            };
+            let value = self.a[from];
+            if value == 0.0 {
+                continue;
+            }
+            // Columns right of the diagonal must lie inside the dense reach or the far list
+            // the elimination reads for `dst`, or the added value would never be used.
+            let read = c <= dst
+                || c <= (dst + self.profile.right(dst)).min(n)
+                || self.profile.far_columns(dst).contains(&c);
+            let Some(to) = self.profile.index(dst, c).filter(|_| read) else {
+                return Err((dst, c));
+            };
+            self.a[to] += value;
+        }
+        self.rhs[dst - 1] += self.rhs[src - 1];
+        Ok(())
+    }
+
     /// Forward elimination and back substitution (spec sections 4 and 5). Destroys `a` and
     /// `rhs`; writes the solution to `x`.
     pub fn solve(&mut self, x: &mut [f32]) {
@@ -398,7 +445,7 @@ impl SkylineSystem {
 mod tests {
     use super::*;
 
-    /// The JunctionHydraulics g03 profile, from the spec's table.
+    /// The JunctionHydraulics g03 profile, from the spec's table (P1-03 section 2).
     pub(crate) fn jh_profile() -> SkylineProfile {
         SkylineProfile::from_preprocessor(
             24,
@@ -504,6 +551,38 @@ mod tests {
                 b[r]
             );
         }
+    }
+
+    #[test]
+    fn add_row_adds_coefficients_and_rhs_in_single_precision() {
+        let mut s = SkylineSystem::new(jh_profile());
+        // Row 1 stores columns 1 and 2 densely and 3 and 4 as far-coupled; row 2 stores 1..=4.
+        for (c, v) in [(1, 1.0f32), (2, 0.25), (4, 3.0)] {
+            s.set(1, c, v);
+        }
+        for (c, v) in [(1, 2.0f32.powi(-25)), (2, 4.0), (3, 5.0), (4, -3.0)] {
+            s.set(2, c, v);
+        }
+        s.rhs[0] = 0.5;
+        s.rhs[1] = 7.0;
+        s.add_row(2, 1).unwrap();
+        // 2^-25 + 1 rounds to 1 in binary32.
+        assert_eq!(s.get(2, 1).to_bits(), 1.0f32.to_bits());
+        assert_eq!(
+            [s.get(2, 2), s.get(2, 3), s.get(2, 4), s.rhs[1]],
+            [4.25, 5.0, 0.0, 7.5]
+        );
+        // The source row is unchanged.
+        assert_eq!([s.get(1, 1), s.get(1, 4), s.rhs[0]], [1.0, 3.0, 0.5]);
+    }
+
+    #[test]
+    fn add_row_refuses_a_coefficient_without_a_slot() {
+        let mut s = SkylineSystem::new(jh_profile());
+        s.set(1, 1, 1.0);
+        s.rhs[0] = 1.0;
+        assert_eq!(s.add_row(5, 1), Err((5, 1)));
+        assert_eq!(s.rhs[4], 0.0);
     }
 
     #[test]

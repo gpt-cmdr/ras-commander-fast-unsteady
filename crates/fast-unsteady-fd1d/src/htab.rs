@@ -1,11 +1,12 @@
 //! Cross-section hydraulic property tables (HTAB) and the property lookup at a stage.
 //!
 //! Source data: `Geometry/Cross Sections/Property Tables` (`XSEC Info`, `XSEC Value`, 23 float32
-//! columns) and `Geometry/GeomPreprocess/XSEC Properties` (per-section
+//! columns; spec P1-02 section 5) and `Geometry/GeomPreprocess/XSEC Properties` (per-section
 //! table origin `ZSTRT`, spacing `ZINC`, invert `ZMN`, channel-bank elevation `ELV`, overbank
 //! start `Z_OB_Store`, pilot-channel top and slot elevation).
 //!
-//! The lookup reproduces HEC-RAS 7.0.2's single-precision property lookup:
+//! The lookup reproduces the native single-precision property routine (our own code, written from
+//! the 2026-11-30 archaeology of HEC-RAS 7.0.2; ASSESSMENT section 4 step 3):
 //! - the table is held as zone arrays: channel area and conveyance, overbank area and conveyance
 //!   (left + right summed once per row), ineffective-flow storage area and top width;
 //! - `s = (z - ZSTRT)/ZINC + 1`, `k = min(trunc(s), rows - 1)`, `r = s - k`, every value is
@@ -13,7 +14,7 @@
 //! - zone 2 (overbank) is active only above `ELV` (the bank elevation); its area is then
 //!   `interp + 0.001`, otherwise exactly 0.001 with zero width and conveyance;
 //! - the ineffective-flow storage term is active above `ELV`, and also in the band between
-//!   `Z_OB_Store` and `ELV` (confirmed on the 3ReachUnsteady p02 reference matrix recorded while HEC-RAS was running: storage
+//!   `Z_OB_Store` and `ELV` (confirmed on the 3ReachUnsteady p02 captured matrix: storage
 //!   width counts at nodes above both thresholds and not at nodes below both);
 //! - between `ZMN` and `ZSTRT` the first regular row is scaled by `(z - ZMN)/(ZSTRT - ZMN)`,
 //!   with 0.001 added to areas and width and slopes taken as value / (z - ZMN).
@@ -86,7 +87,7 @@ pub struct XsScalars {
 
 /// Fraction of the pilot band between the pilot-channel top and `ZSTRT` at stage `z`. Native
 /// measures it down from `ZSTRT` and takes the complement; the direct ratio from the pilot top
-/// rounds differently (Canal p01, Green reach 1 station 605250, reference solve 4 recorded while HEC-RAS was running).
+/// rounds differently (Canal p01, Green reach 1 station 605250, captured solve 4).
 fn pilot_fraction(z: f32, top: f32, zstrt: f32) -> f32 {
     1.0 - (zstrt - z) / (zstrt - top)
 }
@@ -103,6 +104,12 @@ pub struct XsTable {
     alpha: Vec<f32>,
     /// Number of regular rows (rows above the invert row).
     count: usize,
+    /// `FAST_UNSTEADY_PILOT_TIE_FIRST_ROW`: a stage exactly on the pilot channel's top takes the
+    /// first-row scaling instead of the pilot band.
+    pilot_tie_first_row: bool,
+    /// `FAST_UNSTEADY_PILOT_BELOW_TOP_FROM_INVERT`: a stage below the pilot channel's top is
+    /// scaled from the invert to the first regular row instead of stopping the run.
+    pilot_below_top_from_invert: bool,
     pub s: XsScalars,
 }
 
@@ -145,12 +152,31 @@ impl XsTable {
             tw: col(col::TOP_WIDTH),
             alpha: col(col::ALPHA),
             count: rows.len() - 1,
+            pilot_tie_first_row: false,
+            pilot_below_top_from_invert: false,
             s,
         })
     }
 
-    /// Velocity head from the cross-section table used by the lateral structure.
-    pub(crate) fn energy_head(&self, z: f32, q: f32, gravity: f32) -> f32 {
+    pub(crate) fn set_pilot_tie_first_row(&mut self, on: bool) {
+        self.pilot_tie_first_row = on;
+    }
+
+    pub(crate) fn set_pilot_below_top_from_invert(&mut self, on: bool) {
+        self.pilot_below_top_from_invert = on;
+    }
+
+    /// Velocity head from the cross-section table used by the lateral structure. With
+    /// `rebuild_above_table` (static-confirmed, ungraded) the velocity coefficient above the
+    /// table top is not extrapolated: it is formed again from the two zones' areas and
+    /// conveyances at the stage.
+    pub(crate) fn energy_head(
+        &self,
+        z: f32,
+        q: f32,
+        gravity: f32,
+        rebuild_above_table: bool,
+    ) -> f32 {
         let sc = &self.s;
         let (area, alpha) = if sc.zstrt <= z {
             let s = (z - sc.zstrt) / sc.zinc + 1.0 + f32::from(u8::from(sc.pilot_top < BIG));
@@ -159,8 +185,30 @@ impl XsTable {
             let lerp = |t: &[f32]| (t[k + 1] - t[k]) * r + t[k];
             let a1 = lerp(&self.a1);
             let a2 = if sc.elv < z { lerp(&self.a2) } else { 0.0 };
-            (a1 + a2, lerp(&self.alpha))
-        } else if sc.pilot_top < BIG {
+            let mut alpha = lerp(&self.alpha);
+            if rebuild_above_table && (self.count as f32) * sc.zinc + sc.zstrt < z {
+                let zone2 = sc.elv < z;
+                let k1 = lerp(&self.k1);
+                let k2 = if zone2 { lerp(&self.k2) } else { 0.0 };
+                let floored = if zone2 {
+                    lerp(&self.a2) + ZONE2_FLOOR
+                } else {
+                    ZONE2_FLOOR
+                };
+                alpha = 1.0;
+                if floored > 0.0 && a1 > 0.0 {
+                    let sum = k2 + k1;
+                    alpha = (k1 * k1 / a1 + k2 * k2 / floored) / (sum * sum / (a1 + floored));
+                }
+            }
+            (a1 + a2, alpha)
+        } else if sc.pilot_top < BIG
+            && (!self.pilot_below_top_from_invert
+                || (sc.pilot_top <= z && !(self.pilot_tie_first_row && z == sc.pilot_top)))
+        {
+            // Off by default, every stage below the first regular row takes the pilot band here.
+            // With the switch, stages below the pilot top, and a tie when that switch is on,
+            // take the invert scaling below (static-confirmed, ungraded).
             let r = pilot_fraction(z, sc.pilot_top, sc.zstrt);
             let lerp = |t: &[f32]| (t[2] - t[1]) * r + t[1];
             let a2 = if sc.elv < z { lerp(&self.a2) } else { 0.0 };
@@ -187,7 +235,8 @@ impl XsTable {
         if z.is_nan() {
             return None;
         }
-        if sc.zstrt <= z || (sc.pilot_top < BIG && sc.pilot_top <= z) {
+        let on_the_tie = self.pilot_tie_first_row && z == sc.pilot_top;
+        if sc.zstrt <= z || (sc.pilot_top < BIG && sc.pilot_top <= z && !on_the_tie) {
             let s = (z - sc.zstrt) / sc.zinc + 1.0;
             let s = s + f32::from(u8::from(sc.pilot_top < BIG));
             let mut ext = Extension::None;
@@ -237,7 +286,10 @@ impl XsTable {
             }
             Some(p)
         } else {
-            if sc.pilot_top < BIG {
+            // Off by default, a stage below a pilot channel's top stops the run. With
+            // `FAST_UNSTEADY_PILOT_BELOW_TOP_FROM_INVERT` the section is scaled from the invert
+            // like any other stage the pilot band does not take (static-confirmed, ungraded).
+            if sc.pilot_top < BIG && z < sc.pilot_top && !self.pilot_below_top_from_invert {
                 return None;
             }
             let d = z - sc.zmn;
@@ -373,6 +425,83 @@ mod tests {
         assert_eq!(p.extension, Extension::None);
         assert!((p.a1 - 169.03601).abs() < 1e-4);
         assert!((p.k1 - 16793.213).abs() < 1e-2);
+    }
+
+    #[test]
+    fn the_velocity_coefficient_is_rebuilt_only_above_the_table_with_the_switch() {
+        let t = jh101();
+        let (q, g) = (500.0f32, 32.174f32);
+        // Seven regular rows 1 ft apart from 75.03 ft.
+        for z in [79.5f32, 7.0 * 1.0 + 75.03] {
+            let [off, on] = [false, true].map(|on| t.energy_head(z, q, g, on).to_bits());
+            assert_eq!(off, on);
+        }
+        let z = 83.5f32;
+        let p = t.eval(z).unwrap();
+        // These rows hold no velocity coefficient and no overbank conveyance.
+        assert_eq!(t.energy_head(z, q, g, false), z);
+        let alpha = (p.k1 * p.k1 / p.a1) / (p.k1 * p.k1 / (p.a1 + ZONE2_FLOOR));
+        let v = q / p.a1;
+        assert_eq!(t.energy_head(z, q, g, true), z + (v * v * alpha) / (g + g));
+    }
+
+    #[test]
+    fn a_stage_on_the_pilot_top_takes_the_first_row_only_with_the_switch() {
+        let scalars = XsScalars {
+            zstrt: 12.0,
+            zinc: 1.0,
+            zmn: 10.0,
+            elv: 20.0,
+            z_ob_store: 21.0,
+            pilot_top: 11.0,
+            slot_elev: BIG,
+        };
+        let rows = [
+            row(10.0, 0.0, 0.0),
+            row(11.0, 1.0, 10.0),
+            row(12.0, 4.0, 60.0),
+            row(13.0, 8.0, 140.0),
+        ];
+        let mut t = XsTable::new(&rows, scalars, 0).unwrap();
+        let off = t.eval(11.0).unwrap();
+        assert_eq!((off.a1, off.extension), (1.0, Extension::None));
+        let above = t.eval(11.5).unwrap();
+        t.set_pilot_tie_first_row(true);
+        let tie = t.eval(11.0).unwrap();
+        assert_eq!(tie.extension, Extension::BelowFirstRow);
+        assert_eq!(tie.a1, 0.5 + ZONE2_FLOOR);
+        assert_eq!(t.eval(11.5), Some(above));
+        assert!(t.eval(10.5).is_none());
+    }
+
+    #[test]
+    fn a_stage_below_the_pilot_top_is_scaled_from_the_invert_only_with_the_switch() {
+        let scalars = XsScalars {
+            zstrt: 12.0,
+            zinc: 1.0,
+            zmn: 10.0,
+            elv: 20.0,
+            z_ob_store: 21.0,
+            pilot_top: 11.0,
+            slot_elev: BIG,
+        };
+        let rows = [
+            row(10.0, 0.0, 0.0),
+            row(11.0, 1.0, 10.0),
+            row(12.0, 4.0, 60.0),
+            row(13.0, 8.0, 140.0),
+        ];
+        let mut t = XsTable::new(&rows, scalars, 0).unwrap();
+        // Off by default, the stage stops the run.
+        assert!(t.eval(10.5).is_none());
+        t.set_pilot_below_top_from_invert(true);
+        // A quarter of the way from the invert to the first regular elevation.
+        let p = t.eval(10.5).unwrap();
+        assert_eq!(p.extension, Extension::BelowFirstRow);
+        assert_eq!((p.a1, p.k1), (0.25 + ZONE2_FLOOR, 2.5));
+        assert!(t.eval(9.5).is_none());
+        // These rows hold no velocity coefficient, so the head is the stage.
+        assert_eq!(t.energy_head(10.5, 1.0, 32.174, false), 10.5);
     }
 
     #[test]

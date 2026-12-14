@@ -5,64 +5,7 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
-### Documentation
-
-- The README gains "How the rules were found": some rules were identified by inspecting HEC-RAS
-  program files and its behavior while running, then checked against HEC-RAS results.
-
-### faer solver (opt-in `--solver faer`)
-
-- `FAST_UNSTEADY_FAER_ORDERING` gains `auto` (now the default) and `auto:N`: AMD for patterns of
-  at most 30,000 rows, Nested Dissection above. Every pattern of 30,000 rows or fewer is
-  ordered and factored exactly as before, so every qualified plan (all at most 5,391 cells)
-  keeps its bits. Solvers that re-analyse per wet set or local grid (DW active domain, DW
-  partial grid, SWE-ELM partial pressure) keep AMD under `auto`, because Nested Dissection's
-  analysis costs 4-8x AMD's. `amd` restores the previous behaviour at every size.
-- `FaerSpdSolver::factor` skips its O(nnz) pattern comparison when the caller passes the same
-  pattern buffers that last passed it (debug builds still compare in full). Bitwise unchanged.
-- New benchmark `examples/faer_sprint1_bench.rs` (min / median / max over repeats, solution-bit
-  dumps for cross-build SHA-256 parity).
-- `FAST_UNSTEADY_FAER_PRECISION` defaults to `auto` (`PrecisionMode::AutoMixed`). Fixed-pattern
-  u32 direct solves with at least 400,000 rows try diagonally equilibrated f32 Cholesky with up
-  to six f64 PCG iterations. A mixed solution is accepted when its recomputed relative residual
-  is at most `1e-12` in both the original and equilibrated norms. Failures fall back to f64
-  Cholesky. After two consecutive failures, the pattern uses f64 until the next analysis.
-  Below 400,000 rows and on variable patterns, `auto` keeps the f64 results bit for bit.
-  `auto:N` sets a custom cutoff, `f32-pcg` removes the cutoff, and `f64` or an unrecognized setting
-  selects direct f64 at every size. The public API includes `PrecisionMode`,
-  `FaerSpdSolver::with_precision_mode`, `AUTO_MIXED_MIN_ROWS`, and `MixedStats`. Solver stats
-  reports include `faer.mixed_solve` and `faer.mixed_fallback`.
-
-### Documentation
-
-- The engine's short name is now **fun** (Fast UNsteady), introduced in the README. Only the prose
-  name changes: the repository, crates, the `fast-unsteady` binary, CLI options, JSON field names
-  and recorded benchmark data keep their existing names.
-
-### Opt-in CPU AMG qualification
-
-- CPU AMG (`--solver amg`) is marked not qualified on the 2D SWE-ELM route. The 2026-12-08
-  equivalence sweep against HEC-RAS 7.0.2 found an L2 failure on Chippewa p02 SWE-ELM (sediment
-  off): the maximum WSE difference was 0.371 ft and the maximum relative flow difference was
-  0.44 %, with no fail-closed counter events. The default solver matches HEC-RAS bitwise on that
-  plan. The README, `docs/known-gaps.md` and `equivalence/cpu-amg.json` (`route_qualification`,
-  `equivalence_sweeps`) record the result. The default solver is unchanged.
-
-### Scope guard
-
-- Refuse CPU AMG (`--solver amg`) on the 2D SWE-ELM route with
-  `solver.amg_route_unqualified` and exit code 3 before writing results. Use the default
-  solver for SWE-ELM plans. Diffusion-wave routes still accept AMG.
-
-- Plans with land-cover calibration regions (`LCMann Region` in the geometry) are refused with
-  `geometry.calibration_region_output` on the 2D-only diffusion-wave and SWE-ELM paths, which do
-  not write the `Calibration Regions` group of unsteady time series HEC-RAS writes for them
-  (volume, water-surface statistics, perimeter and internal flows, roughness factor). Before, such
-  plans were accepted and their results lacked those datasets; the regional Manning's n reaches the
-  solver through the preprocessed values, so hydraulics were unaffected. The coupled 1D + 2D
-  diffusion-wave path, which writes the group for a dry mesh, still accepts them.
-  `fast_unsteady_2d::route::solve` applies the same rule to callers that skip the capability
-  report. No previously qualified plan is refused.
+Entries for the next release are one file per pull request in [changelog.d](changelog.d/README.md).
 
 ## 0.1.1-exp (2026-12-04)
 

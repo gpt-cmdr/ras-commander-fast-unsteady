@@ -206,7 +206,7 @@ fn run_fixed_step(
                         perimeter_faces,
                     )
                     .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
-                // Native books the float32 gate and weir totals.
+                // Native books the float32 gate and weir totals (p4a 286e390).
                 let transfer = next.sample.gate_cfs + next.sample.weir_cfs;
                 volume.internal_inflow += f64::from(transfer) * dt as f64;
                 output.volume.external_inflow += f64::from(next.sample.inflow_cfs) * dt as f64;
@@ -289,8 +289,10 @@ fn run_fixed_step(
         // SWE-ELM does not route two-mesh links.
         mesh_links: Vec::new(),
         mesh_link_steps: Vec::new(),
+        same_mesh_steps: Vec::new(),
         pool_results,
         areas: vec![output],
+        calibration_regions: None,
     })
 }
 
@@ -322,12 +324,12 @@ fn record(
             [face.output_elevation, flow as f32]
         };
         let samples: Vec<_> = faces.iter().map(sample).collect();
-        let stage = if matches!(faces[0].prescription, Prescription::NormalDepth(_)) {
-            normal_depth_line_stage(&samples)
-        } else {
-            flow_stage.unwrap_or(samples[0][0])
+        let stage = match faces[0].prescription {
+            Prescription::NormalDepth(_) => normal_depth_line_stage(&samples),
+            Prescription::Flow(_) => crate::forcing::flow_line_stage(&samples),
+            _ => flow_stage.unwrap_or(samples[0][0]),
         };
-        let flow = samples.iter().map(|row| row[1]).sum::<f32>();
+        let flow = crate::forcing::line_total(samples.iter().map(|row| row[1]));
         for block in [
             base.then_some(&mut line.base),
             dss.then_some(&mut line.hydrograph),
@@ -380,10 +382,11 @@ fn record(
     }
     let computation = AreaComputation {
         step_seconds,
-        volume_acre_feet: volume as f32 / ACRE_FOOT as f32,
+        volume_acre_feet: mesh.reported_acre_feet(volume),
         maximum_velocity,
         maximum_stage: (maximum.0 as f32, maximum.1),
         minimum_stage: (minimum.0 as f32, minimum.1),
+        courant: None,
     };
     if base {
         output.computations.push(computation);
@@ -406,7 +409,6 @@ fn normal_depth_line_stage(samples: &[[f32; 2]]) -> f32 {
     if flow > f64::from(1e-5_f32) {
         (weighted_stage / flow) as f32
     } else {
-        // Assumption: this negligible-flow branch is not yet checked against a HEC-RAS result.
         samples
             .iter()
             .map(|row| row[0])

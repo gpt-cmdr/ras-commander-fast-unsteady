@@ -1,17 +1,17 @@
 //! Bracketed critical-depth search for sections with changes in effective geometry.
 
-use super::section_hydraulics::{Hyd, XsSteady};
-use super::step::{SteadyCtx, elevation_step_for_flow};
+use super::hydpar::{Hyd, XsSteady};
+use super::step::{SteadyCtx, el_dif_q};
 
 pub(super) fn incremental(ctx: &SteadyCtx, xs: &XsSteady, q: f32, breaks: &[f32]) -> Option<Hyd> {
-    // The incremental search starts at the lowest effective ground plus the wet increment.
+    // CRIT_INC starts at SE_ELMIN's lowest effective ground plus the wet increment.
     let bottom = xs.lowest_effective_stage();
     let bank = xs
-        .ground_at_station(xs.bank_left)
+        .seintr(xs.bank_left)
         .0
         .max(xs.right_elevation(xs.bank_right));
     let bank_range = (bank - bottom) * 1.5;
-    let mut top = bottom + elevation_step_for_flow(q, xs.zmax - bottom);
+    let mut top = bottom + el_dif_q(q, xs.zmax - bottom);
     if let Some(&highest) = breaks.last() {
         top = top.max(highest + 0.1);
     }

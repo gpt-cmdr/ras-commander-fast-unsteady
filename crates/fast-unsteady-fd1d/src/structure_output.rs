@@ -2,6 +2,7 @@
 
 use crate::Refusal;
 use crate::engine::Engine;
+use crate::lateral_culvert::InlineStages;
 use crate::structure_path::{InlineFlow, InlineOverflow};
 use fast_unsteady_results::InlineSeries;
 
@@ -112,10 +113,17 @@ impl InlineOutput {
             let energy = steady.ctx.hyd(&steady.xs[i], e.zold[i], e.qold[i]).eg;
             let tailwater = steady.ctx.hyd(&steady.xs[j], e.zold[j], e.qold[j]);
             self.gate_sample.clear();
+            let stages = InlineStages {
+                up_energy: energy,
+                up_stage: e.zold[i],
+                down_energy: tailwater.eg,
+                down_stage: e.zold[j],
+            };
             let mut flow = s
                 .evaluate(hour, energy, e.zold[j], tailwater.eg, g, |q, opening| {
                     self.gate_sample.push([q, opening])
                 })
+                .and_then(|flow| s.with_culverts(flow, stages, &Default::default()))
                 .ok_or_else(|| {
                     Refusal::unsupported(
                         "output.inline_flow",

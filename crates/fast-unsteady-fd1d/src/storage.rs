@@ -42,8 +42,7 @@ impl Shape {
             Self::Constant(area) => ((stage - minimum) * area, *area),
             Self::Table(table) => {
                 let [[v_lo, z_lo, _], [v_hi, z_hi, area]] = Self::bracket(table, stage, 1);
-                let volume =
-                    crate::steady::section_hydraulics::interp_linear(z_lo, z_hi, stage, v_lo, v_hi);
+                let volume = crate::steady::hydpar::intrpt(z_lo, z_hi, stage, v_lo, v_hi);
                 (volume, area)
             }
         }
@@ -54,9 +53,7 @@ impl Shape {
             Self::Constant(_) => None,
             Self::Table(table) => {
                 let [[v_lo, z_lo, _], [v_hi, z_hi, area]] = Self::bracket(table, volume, 0);
-                let stage = crate::steady::section_hydraulics::interp_linear(
-                    v_lo, v_hi, volume, z_lo, z_hi,
-                );
+                let stage = crate::steady::hydpar::intrpt(v_lo, v_hi, volume, z_lo, z_hi);
                 Some((stage, area))
             }
         }
@@ -94,12 +91,19 @@ fn read_tables(
 fn initial_indices(
     h: &fast_unsteady_bundle::hdf::H5,
     pools: &[Vec<String>],
-) -> Result<Vec<usize>, Refusal> {
+    count: usize,
+    allow_unset: bool,
+) -> Result<Vec<Option<usize>>, Refusal> {
     let Some(names) = h.dataset(&format!("{INITIAL}/Storage Area Names"))? else {
         // Older solver bundles can omit names when the records are in geometry order.
-        return Ok((0..pools.len()).collect());
+        if count != pools.len() {
+            return Err(Refusal::invalid(
+                "sparse storage initial levels require pool names",
+            ));
+        }
+        return Ok((0..count).map(Some).collect());
     };
-    if names.shape() != [pools.len() as u64] {
+    if names.shape() != [count as u64] {
         return Err(Refusal::invalid("inconsistent Storage Area Names count"));
     }
     let datatype = names
@@ -113,31 +117,33 @@ fn initial_indices(
     let raw = names
         .read_raw_bytes()
         .map_err(|e| Refusal::invalid(e.to_string()))?;
-    if width == 0 || pools.len().checked_mul(width) != Some(raw.len()) {
+    if width == 0 || count.checked_mul(width) != Some(raw.len()) {
         return Err(Refusal::invalid("invalid Storage Area Names payload"));
     }
-    let Value::Texts(names) = decode(&datatype, &raw, pools.len(), false) else {
+    let Value::Texts(names) = decode(&datatype, &raw, count, false) else {
         return Err(Refusal::invalid(
             "Storage Area Names must be fixed-width strings",
         ));
     };
-    let mut used = vec![false; names.len()];
-    pools
-        .iter()
-        .map(|row| {
-            let name = &row[0];
-            let index = names
-                .iter()
-                .position(|value| value == name)
-                .ok_or_else(|| Refusal::invalid(format!("no starting level for pool {name:?}")))?;
-            if std::mem::replace(&mut used[index], true) {
-                return Err(Refusal::invalid(format!(
-                    "duplicate storage area name {name:?}"
-                )));
-            }
-            Ok(index)
-        })
-        .collect()
+    let mut indices = vec![None; pools.len()];
+    for (index, name) in names.iter().enumerate() {
+        let mut matching = pools.iter().enumerate().filter(|(_, row)| &row[0] == name);
+        let (pool, _) = matching
+            .next()
+            .ok_or_else(|| Refusal::invalid(format!("initial level for unknown pool {name:?}")))?;
+        if matching.next().is_some() || indices[pool].replace(index).is_some() {
+            return Err(Refusal::invalid(format!(
+                "duplicate storage area name {name:?}"
+            )));
+        }
+    }
+    if !allow_unset && let Some(pool) = indices.iter().position(Option::is_none) {
+        return Err(Refusal::invalid(format!(
+            "no starting level for pool {:?}",
+            pools[pool][0]
+        )));
+    }
+    Ok(indices)
 }
 
 pub(crate) fn read(
@@ -145,6 +151,7 @@ pub(crate) fn read(
     rows: &[i32],
     inflows: Vec<LateralInflow>,
     coupled_inflow: bool,
+    allow_unset: bool,
 ) -> Result<Vec<Pool>, Refusal> {
     if rows.is_empty() {
         if inflows.iter().any(|inflow| inflow.storage_area.is_some()) {
@@ -163,16 +170,18 @@ pub(crate) fn read(
         .read_raw_bytes()
         .map_err(|e| Refusal::invalid(e.to_string()))?;
     let n = rows.len();
-    if [data.len(), areas.len(), minimums.len(), fixed.len()]
+    if [data.len(), areas.len(), minimums.len()]
         .iter()
         .any(|&i| i != n)
-        || shape != [n as u64]
+        || shape != [initial.len() as u64]
+        || fixed.len() != initial.len()
+        || (!allow_unset && initial.len() != n)
     {
         return Err(Refusal::invalid(
             "inconsistent storage-area geometry or initial conditions",
         ));
     }
-    let initial_indices = initial_indices(h, &data)?;
+    let initial_indices = initial_indices(h, &data, initial.len(), allow_unset)?;
     let mut tables = if data.iter().any(|r| r[1] == "Elev Vol RC") {
         read_tables(h, n)?
     } else {
@@ -182,8 +191,7 @@ pub(crate) fn read(
     for (i, row) in data.into_iter().enumerate() {
         let name = &row[0];
         let initial_index = initial_indices[i];
-        let initial = initial[initial_index];
-        if fixed[initial_index] != 0 {
+        if initial_index.is_some_and(|index| fixed[index] != 0) {
             return Err(Refusal::unsupported(
                 "geometry.storage_area_mode",
                 format!("pool {name:?} uses a fixed stage"),
@@ -234,6 +242,8 @@ pub(crate) fn read(
                 "P2",
             ));
         };
+        // An unauthored computed-start pool begins empty at its hydraulic minimum.
+        let initial = initial_index.map_or(minimum, |index| initial[index]);
         if !minimum.is_finite() || !initial.is_finite() || initial < minimum {
             return Err(Refusal::invalid(format!(
                 "invalid area or elevation for pool {name:?}"
@@ -323,7 +333,7 @@ impl Pool {
     fn accounting_volume_at(&self, stage: f32) -> f32 {
         match (&self.shape, self.row) {
             (Shape::Constant(area), Some(_)) => {
-                // The summary volume is formed in cubic feet before conversion.
+                // SAVOL forms the summary volume in cubic feet before conversion.
                 let volume_ft3 = (stage - self.minimum) * (area * 43560.0);
                 volume_ft3 / 43560.0
             }
@@ -411,6 +421,7 @@ pub(crate) struct ConnectionSeries {
     pub(crate) gate_total: [Vec<f32>; 3],
 }
 
+#[derive(Clone)]
 pub(crate) struct PoolRun<'a> {
     models: &'a [Pool],
     states: Vec<PoolState>,
@@ -619,6 +630,11 @@ impl<'a> PoolRun<'a> {
 
     pub(crate) fn assembly_stage(&self, pool: usize) -> f32 {
         self.states[pool].stage_iter
+    }
+
+    /// The stage accepted at the end of the last step.
+    pub(crate) fn accepted_stage(&self, pool: usize) -> f32 {
+        self.states[pool].stage
     }
 
     pub(crate) fn add_lateral_flow(&mut self, pool: usize, flow: f32) {

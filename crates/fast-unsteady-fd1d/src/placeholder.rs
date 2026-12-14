@@ -11,7 +11,7 @@ use crate::{
     params::Params,
     steady::{SteadyModel, ic},
 };
-use fast_unsteady_bundle::{Bundle, hdf::Value};
+use fast_unsteady_bundle::{Bundle, hdf::Value, ruleset::RuleSet};
 use fast_unsteady_linalg::hec_skyline::{SkylineProfile, SkylineSystem};
 use fast_unsteady_results::time;
 
@@ -146,6 +146,7 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
             upstream: EndKind::External,
             downstream: EndKind::External,
         }],
+        upstream_mesh: false,
         row_z: vec![2, 4],
         nrow: REACH_ROWS,
         storage_attachments: Vec::new(),
@@ -186,7 +187,14 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
         slope: PLACEHOLDER_SLOPE,
     }];
     let stations = [up[2].clone(), down[2].clone()];
-    let steady = SteadyModel::build(&s.execution_sidecar.path, &net, &stations, &params)?;
+    let allow_zero_pilot = s.ruleset == Some(RuleSet::Hecras66);
+    let steady = SteadyModel::build_placeholder(
+        &s.execution_sidecar.path,
+        &net,
+        &stations,
+        &params,
+        allow_zero_pilot,
+    )?;
     if !steady.geom.junctions.is_empty() || steady.geom.nodes.iter().any(|node| node.reach != up[1])
     {
         return Ok(None);
@@ -259,6 +267,8 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
         tables,
         inline_overflows: Vec::new(),
         bridges: Default::default(),
+        routing: None,
+        bridge_curve_memory: false,
         len_ch: xprop("SLGCH")?,
         len_ob: xprop("SLGV")?,
         // The placeholder reach was qualified without unsteady contraction/expansion terms.
@@ -268,6 +278,8 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
         storage: Vec::new(),
         storage_weirs: Vec::new(),
         pump: None,
+        pump_rules: None,
+        pump_switch_once: false,
         lateral_weir: None,
         additional_lateral_weirs: Vec::new(),
         lateral_rules: None,
@@ -286,6 +298,7 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
             flows_match_oracle: None,
         },
         restart: None,
+        restart_write: None,
         steady: Some(steady),
         steady_state: start.state,
         xs: [up, down]

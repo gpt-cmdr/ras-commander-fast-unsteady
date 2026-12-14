@@ -7,22 +7,175 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      qualify:
+        description: Run full Windows and Linux release qualification
+        type: boolean
+        default: true
+      gpu_amg_windows:
+        description: Run only the Windows faer + gpu-amg exe build (set qualify=false); no CUDA step, artifact is our own exe
+        type: boolean
+        default: false
+      gpu_plugin_windows:
+        description: Run only the Windows CUDA plugin job (set qualify=false). Private repository only. The job downloads NVIDIA's pinned nvcc and cudart archives into its workspace, tests them with one trivial .cu, and removes them at the end
+        type: boolean
+        default: false
+      gpu_plugin_full:
+        description: With gpu_plugin_windows, also build fast_unsteady_gpu_agmg.dll for the card list in cuda/release_archs.txt and upload the DLL; off means the small test only
+        type: boolean
+        default: false
+      q019_l1:
+        description: Run the Q-019 Windows L1 gate (set qualify=false; needs the three inputs below)
+        type: boolean
+        default: false
+      q019_data_root:
+        description: Read-only folder the runner can read (the NAS share, jobs/ras-commander/s2-sweep-20261209/inputs/fucover/native), holding <label>/bundle and <label>/native
+        type: string
+        default: ""
+      q019_manifest:
+        description: Path of q019-l1-manifest.json on the runner
+        type: string
+        default: ""
+      q019_manifest_sha256:
+        description: SHA-256 of that manifest
+        type: string
+        default: ""
+      q019_tarball:
+        description: Optional path of the manifest-pinned input tarball on the runner, used only when the data root cannot be read
+        type: string
+        default: ""
+      wl_build:
+        description: WL - build the CLI and the 2D test binary of one commit on Windows and upload them (set qualify=false)
+        type: boolean
+        default: false
+      wl_head_sha:
+        description: WL - full 40-hex commit of this repository to build
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
+  fast:
+    name: PR checks
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          # rust-toolchain.toml pins the toolchain. Install it and its components only when missing,
+          # so jobs sharing a rustup home on a runner do not race to update it; no `rustup default`.
+          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if ! rustup run "$tc" cargo clippy --version >/dev/null 2>&1 \
+             || ! rustup run "$tc" rustfmt --version >/dev/null 2>&1 \
+             || ! rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^llvm-tools'; then
+            rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
+          fi
+          echo "toolchain: $tc"; rustup run "$tc" rustc --version
+      - name: Restore Cargo build artifacts
+        id: restore-target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # Cargo needs its marker to clean a restored target directory.
+          path: &ci-cache-paths |
+            target/CACHEDIR.TAG
+            target/ci
+          key: rust-ci-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/config*') }}
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
+
+      - name: Format and lint
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
+
+      - name: Workspace unit tests
+        run: cargo test --locked --profile ci --workspace --lib --bins
+
+      - name: Standalone solver tests and lint
+        run: |
+          for features in mkl faer; do
+            cargo clippy --locked --profile ci -p ras-commander-fast-unsteady-linalg --all-targets --features "$features" -- -D warnings
+            cargo test --locked --profile ci -p ras-commander-fast-unsteady-linalg --features "$features"
+          done
+
+      - name: CLI smoke test
+        run: |
+          cargo test --locked --profile ci -p ras-commander-fast-unsteady-cli --test intel_libm
+          target/ci/fast-unsteady --help > help.txt
+          grep -q "fast-unsteady solve" help.txt
+
+      - name: Dependency notices and faer pins
+        run: |
+          python3 -I scripts/third-party-crates.py --check THIRD_PARTY_NOTICES.md
+          python3 -I scripts/check-faer-features.py
+
+      - name: Harness Python dependencies
+        run: |
+          # The volume and HDF5 pair tests must run, not skip: install pinned h5py/numpy into a
+          # per-job venv and put it first on PATH for the next step.
+          python3 -m venv "$RUNNER_TEMP/harness-venv"
+          "$RUNNER_TEMP/harness-venv/bin/python" -m pip install --quiet --disable-pip-version-check -r harness/requirements-ci.txt
+          echo "$RUNNER_TEMP/harness-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/harness-venv/bin/python" -c "import h5py, numpy; print('h5py', h5py.__version__, 'numpy', numpy.__version__)"
+
+      - name: Harness syntax and tests
+        run: |
+          python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py harness/tree_compare.py harness/test_tree_compare.py harness/test_compare_volume.py harness/test_compare_argmin_threshold.py harness/caps/*.py harness/test_caps_sweep.py scripts/*.py
+          python3 -I harness/test_tree_compare.py
+          python3 -I harness/test_compare_volume.py
+          python3 -I harness/test_compare_argmin_threshold.py
+          python3 -I harness/test_rain_courant_summary.py
+          python3 -I harness/test_caps_sweep.py
+          python3 -I scripts/test_github_release.py
+
+      - name: Check Cargo cache size
+        id: target-size
+        if: steps.restore-target.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          size=$(du --apparent-size -sm -- target/ci | cut -f1)
+          echo "Cargo CI artifacts: $size MiB before compression"
+          if (( size <= 3072 )); then
+            echo 'cacheable=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::Skipping Cargo cache upload above 3 GiB'
+          fi
+
+      - name: Save Cargo build artifacts
+        if: steps.target-size.outputs.cacheable == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *ci-cache-paths
+          key: ${{ steps.restore-target.outputs.cache-primary-key }}
+
+      - &clean-target
+        name: Remove job-local Cargo build artifacts
+        if: always()
+        shell: bash
+        run: |
+          if [[ -d target ]]; then
+            cargo clean --target-dir target
+          fi
+
   rust:
     name: windows / ${{ matrix.features }}
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualify)
     runs-on: [self-hosted, Windows, X64, clb-ci-windows]
     timeout-minutes: 45
     strategy:
@@ -94,11 +247,13 @@ jobs:
         if: matrix.features == 'default'
         run: python -I scripts/check-faer-features.py
 
+      - *clean-target
+
   # The shipped configuration: pinned oneMKL 2026.1.0 from PyPI (SHA-256 checked) and faer in one
   # binary, oneMKL the default solver. Same steps as release.yml, without packaging.
   release-config:
     name: release config / ${{ matrix.os }}
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualify)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -191,12 +346,704 @@ jobs:
           py=python3; command -v python3 >/dev/null 2>&1 || py=python
           $py -I scripts/bundle-smoke.py build/onemkl/runtime "$exe" $(cat tests.txt)
 
-  harness:
-    name: harness syntax
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+      - *clean-target
+
+  # Windows L1 gate for the Q-019 broad-crested sluice route (Q-079). Dispatch only, one run per
+  # head: gh workflow run ci.yml --ref <branch> -f qualify=false -f q019_l1=true -f ... It builds
+  # the shipped release binary from this checkout and solves the manifest's case bundles on one
+  # core with the Intel libm required, then grades each candidate against its retained Windows
+  # native with harness/compare.py. It never starts HEC-RAS or Ras.exe. Inputs are read only,
+  # staged into the runner temp folder, and checked by SHA-256 before the copy and after it
+  # against a manifest whose own SHA-256 is a dispatch input; model data never enters the repo
+  # and is never uploaded as an artifact. The runs-on labels are those of the Windows qualify jobs
+  # above (the self-hosted Windows runners carry them).
+  # The first check is the Intel libm: its path and SHA-256 against the manifest pin, before any
+  # build. docs/q019-l1-gate.md is the design note.
+  # Input probe for the Q-019 gate. Presence only (the gate itself checks every SHA-256 and fails
+  # closed on a mismatch): the manifest, the data root or the pinned tarball, and the Intel libm at
+  # its pinned path. When any is absent from this runner the gate job below is SKIPPED, not passed,
+  # and the summary says "inputs not available on this runner, see receipt": the comparison then
+  # runs where the inputs are (the Windows lane) and its receipt carries the result. Empty
+  # dispatch inputs are a dispatch error and fail here. Same runner labels as the gate; the Windows
+  # runners boot one template image, so what this job finds holds for the gate job too.
+  q019-inputs:
+    name: q019 L1 gate / input probe
+    if: github.event_name == 'workflow_dispatch' && inputs.q019_l1
+    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
     timeout-minutes: 10
+    outputs:
+      available: ${{ steps.probe.outputs.available }}
+    env:
+      Q019_DATA_ROOT: ${{ inputs.q019_data_root }}
+      Q019_MANIFEST: ${{ inputs.q019_manifest }}
+      Q019_MANIFEST_SHA256: ${{ inputs.q019_manifest_sha256 }}
+      Q019_TARBALL: ${{ inputs.q019_tarball }}
     steps:
       - uses: actions/checkout@v4
-      - name: Byte-compile the harness and scripts
-        run: python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py scripts/*.py
+        with:
+          sparse-checkout: harness/q019-l1.ps1
+          sparse-checkout-cone-mode: false
+
+      # The gate's pass/fail rule on fixed cases (l1 unchanged; l2 = verdict L1 or L2 and engine
+      # tier exactly L2). No inputs, no engine. A failure here stops the dispatch before the probe.
+      - name: Self-test of the gate's pass/fail rule
+        shell: pwsh
+        run: ./harness/q019-l1.ps1 -SelfTest
+
+      - name: Are the gate's inputs on this runner?
+        id: probe
+        shell: pwsh
+        run: |
+          foreach ($n in 'Q019_DATA_ROOT', 'Q019_MANIFEST', 'Q019_MANIFEST_SHA256') {
+            if ([string]::IsNullOrWhiteSpace((Get-Item "env:$n").Value)) { throw "dispatch input $n is empty; nothing was probed" }
+          }
+          # Each probe gets 60 s, so an unreachable share reads as absent instead of hanging the job.
+          function Test-Present([string]$path, [string]$type) {
+            $j = Start-Job -ArgumentList $path, $type -ScriptBlock {
+              param($p, $t)
+              if ($t -eq 'Container') { (Test-Path -LiteralPath $p -PathType Container) -and ($null -ne (Get-ChildItem -LiteralPath $p | Select-Object -First 1)) }
+              else { Test-Path -LiteralPath $p -PathType Leaf }
+            }
+            $done = Wait-Job $j -Timeout 60
+            $r = if ($done) { [bool](Receive-Job $j -ErrorAction SilentlyContinue) } else { $false }
+            Remove-Job $j -Force
+            return $r
+          }
+          $missing = @()
+          $libm = 'C:\Program Files (x86)\HEC\HEC-RAS\7.0.2\x64\libmmd.dll'
+          if (Test-Present $env:Q019_MANIFEST 'Leaf') {
+            $m = Get-Content -LiteralPath $env:Q019_MANIFEST -Raw | ConvertFrom-Json
+            if ($m.intel_libm.path) { $libm = "$($m.intel_libm.path)" }
+          } else { $missing += "manifest $env:Q019_MANIFEST" }
+          $data = Test-Present $env:Q019_DATA_ROOT 'Container'
+          $tar = $env:Q019_TARBALL -and (Test-Present $env:Q019_TARBALL 'Leaf')
+          if (-not ($data -or $tar)) { $missing += "data root $env:Q019_DATA_ROOT" + $(if ($env:Q019_TARBALL) { " and tarball $env:Q019_TARBALL" } else { '' }) }
+          if (-not (Test-Present $libm 'Leaf')) { $missing += "Intel libm $libm" }
+          $available = $missing.Count -eq 0
+          "available=$($available.ToString().ToLowerInvariant())" | Out-File -Append $env:GITHUB_OUTPUT
+          if ($available) {
+            Write-Host "q019 inputs present on $env:RUNNER_NAME; the gate runs and checks every SHA-256"
+          } else {
+            $msg = "SKIPPED: inputs not available on this runner ($env:RUNNER_NAME), see receipt. The Q-019 gate did not build, solve or compare; this is not a pass."
+            Write-Host "::notice title=q019 L1 gate skipped::$msg"
+            $missing | ForEach-Object { Write-Host "missing: $_" }
+            @('### Q-019 Windows L1 gate: SKIPPED', '', $msg, '', 'Not present on this runner:', '') + ($missing | ForEach-Object { "- $_" }) |
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          }
+
+  q019-l1:
+    name: q019 L1 gate / windows
+    needs: q019-inputs
+    if: github.event_name == 'workflow_dispatch' && inputs.q019_l1 && needs.q019-inputs.outputs.available == 'true'
+    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    timeout-minutes: 60
+    env:
+      Q019_DATA_ROOT: ${{ inputs.q019_data_root }}
+      Q019_MANIFEST: ${{ inputs.q019_manifest }}
+      Q019_MANIFEST_SHA256: ${{ inputs.q019_manifest_sha256 }}
+      Q019_TARBALL: ${{ inputs.q019_tarball }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Intel libm path and SHA-256 (fail closed)
+        shell: pwsh
+        run: |
+          ./harness/check_intel_libm.ps1 -Manifest $env:Q019_MANIFEST -ManifestSha256 $env:Q019_MANIFEST_SHA256
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if ! rustup run "$tc" cargo clippy --version >/dev/null 2>&1 \
+             || ! rustup run "$tc" rustfmt --version >/dev/null 2>&1 \
+             || ! rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^llvm-tools'; then
+            rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
+          fi
+          echo "toolchain: $tc"; rustup run "$tc" rustc --version
+          cargo_exe="$(rustup which cargo)"
+          cargo_exe="${cargo_exe//\//}"
+          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
+
+      - name: Stage oneMKL 2026.1.0
+        shell: pwsh
+        run: |
+          python -I scripts/fetch-onemkl.py build/onemkl
+          "LIB=$((Resolve-Path build/onemkl/lib).Path);$env:LIB" | Out-File -Append $env:GITHUB_ENV
+          "$((Resolve-Path build/onemkl/runtime).Path)" | Out-File -Append $env:GITHUB_PATH
+
+      - name: Build the release binary
+        run: cargo build --locked --release -p ras-commander-fast-unsteady-cli --features release
+
+      - name: Harness Python dependencies
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP\harness-venv"
+          & "$env:RUNNER_TEMP\harness-venv\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check -r harness/requirements-ci.txt
+          "$env:RUNNER_TEMP\harness-venv\Scripts" | Out-File -Append $env:GITHUB_PATH
+
+      - name: Q-019 L1 gate
+        shell: pwsh
+        run: |
+          $extra = @()
+          if ($env:Q019_TARBALL) { $extra += @('-Tarball', $env:Q019_TARBALL) }
+          ./harness/q019-l1.ps1 -DataRoot $env:Q019_DATA_ROOT -Manifest $env:Q019_MANIFEST -ManifestSha256 $env:Q019_MANIFEST_SHA256 -Exe target/release/fast-unsteady.exe -OutRoot "$env:RUNNER_TEMP\q019-out" -WorkRoot "$env:RUNNER_TEMP\q019-work" @extra
+
+      # The staged model inputs and the candidate HDFs stay on the runner only for this job.
+      - name: Remove the staged inputs and candidates
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($d in "q019-work", "q019-out") {
+            Remove-Item -Recurse -Force -LiteralPath (Join-Path $env:RUNNER_TEMP $d) -ErrorAction SilentlyContinue
+          }
+
+      - *clean-target
+
+  # WL binaries (slot WL), dispatch only. Builds one exact commit on a clb-ci-windows runner with
+  # no model inputs: the release CLI (--features release) and the 2D crate's test binary
+  # (cargo test --no-run, --features mkl-link), and uploads them as a short-lived artifact with the
+  # oneMKL 2026.1.0 runtime they load (the same pinned set release.yml ships next to the
+  # executable) and that commit's compare harness scripts. The comparison itself runs elsewhere
+  # (worker901, harness/wl/worker901/). The artifact never holds a HEC-RAS file, a native, model data or
+  # libmmd.dll. Release qualifies go first: wl-gate holds the build while any other Windows job is
+  # queued or running, and the build job runs one at a time.
+  wl-gate:
+    name: wl gate / wait for Windows qualify
+    if: github.event_name == 'workflow_dispatch' && inputs.wl_build
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Validate the dispatch inputs
+        env:
+          HEAD: ${{ inputs.wl_head_sha }}
+          QUALIFY: ${{ inputs.qualify }}
+        run: |
+          [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::wl_head_sha must be a full 40-hex commit, got '$HEAD'"; exit 1; }
+          [[ "$QUALIFY" == "false" ]] || { echo "::error::dispatch the WL build with qualify=false"; exit 1; }
+          echo "head=$HEAD"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: harness/wl
+      - name: Wait until no qualify or other Windows job is waiting
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I harness/wl/wait_for_qualify.py --max-wait-min 50 --poll-s 60
+
+  wl-build:
+    name: wl build / windows
+    needs: wl-gate
+    if: github.event_name == 'workflow_dispatch' && inputs.wl_build
+    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    timeout-minutes: 120
+    concurrency:
+      group: wl-build
+      cancel-in-progress: false
+    env:
+      WL_HEAD: ${{ inputs.wl_head_sha }}
+    steps:
+      - name: Lane tools (this workflow's commit)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: lane
+          sparse-checkout: harness/wl
+
+      - name: Commit to build
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.wl_head_sha }}
+          path: src
+
+      - name: Confirm the commit
+        shell: bash
+        run: |
+          got="$(git -C src rev-parse HEAD)"
+          [[ "$got" == "$WL_HEAD" ]] || { echo "::error::checked out $got, asked for $WL_HEAD"; exit 1; }
+          echo "building $got"
+
+      - name: Rust toolchain
+        shell: bash
+        working-directory: src
+        run: |
+          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if ! rustup run "$tc" cargo --version >/dev/null 2>&1; then
+            rustup toolchain install "$tc" --profile minimal
+          fi
+          echo "toolchain: $tc"; rustup run "$tc" rustc --version --verbose
+          cargo_exe="$(rustup which cargo)"
+          cargo_exe="${cargo_exe//\//}"
+          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
+
+      - name: Stage oneMKL 2026.1.0
+        shell: pwsh
+        working-directory: src
+        run: |
+          python -I scripts/fetch-onemkl.py build/onemkl
+          "LIB=$((Resolve-Path build/onemkl/lib).Path);$env:LIB" | Out-File -Append $env:GITHUB_ENV
+          "$((Resolve-Path build/onemkl/runtime).Path)" | Out-File -Append $env:GITHUB_PATH
+
+      - name: Restore our build output
+        id: wl-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &wl-cache-paths |
+            target/CACHEDIR.TAG
+            target/release
+          key: wl-build-v1-${{ runner.os }}-${{ hashFiles('src/rust-toolchain.toml', 'src/Cargo.lock') }}-${{ inputs.wl_head_sha }}
+          restore-keys: |
+            wl-build-v1-${{ runner.os }}-${{ hashFiles('src/rust-toolchain.toml', 'src/Cargo.lock') }}-
+            wl-build-v1-${{ runner.os }}-
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
+
+      - name: Build the CLI and the 2D test binary
+        shell: pwsh
+        working-directory: src
+        run: |
+          $t = Get-Date
+          cargo build --locked --release -p ras-commander-fast-unsteady-cli --features release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --release -p ras-commander-fast-unsteady-2d --features mkl-link --lib --no-run --message-format=json > "$env:RUNNER_TEMP\wl-test-build.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The CLI integration tests (shipped configuration), run on worker901 with FAST_UNSTEADY_BIN (#89).
+          cargo test --locked --release -p ras-commander-fast-unsteady-cli --features release --tests --no-run --message-format=json >> "$env:RUNNER_TEMP\wl-test-build.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The 2D crate's oracle integration tests named in harness/wl/oracle-tests.txt (only those this commit has).
+          $oracles = @(Get-Content ../lane/harness/wl/oracle-tests.txt | Where-Object { $_ -match '^\w+$' } | Where-Object { Test-Path "crates/fast-unsteady-2d/tests/$_.rs" })
+          if ($oracles.Count -gt 0) {
+            $oracleArgs = @($oracles | ForEach-Object { '--test'; $_ })
+            cargo test --locked --release -p ras-commander-fast-unsteady-2d --features mkl-link @oracleArgs --no-run --message-format=json >> "$env:RUNNER_TEMP\wl-test-build.json"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          "WL_BUILD_S=$([math]::Round(((Get-Date) - $t).TotalSeconds))" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Check build output size
+        id: wl-size
+        if: steps.wl-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          size=$(du --apparent-size -sm -- target/release | cut -f1)
+          echo "WL build output: $size MiB before compression"
+          if (( size <= 4096 )); then echo 'cacheable=true' >> "$GITHUB_OUTPUT"; else echo '::notice::WL cache not saved above 4 GiB'; fi
+
+      - name: Save our build output
+        if: steps.wl-size.outputs.cacheable == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *wl-cache-paths
+          key: ${{ steps.wl-cache.outputs.cache-primary-key }}
+
+      - name: Package and hash
+        shell: pwsh
+        run: |
+          ./lane/harness/wl/package-binaries.ps1 -Src src -TestBuildJson "$env:RUNNER_TEMP\wl-test-build.json" `
+            -Lane lane -Out "$env:RUNNER_TEMP\wl-binaries" -CacheHit '${{ steps.wl-cache.outputs.cache-hit }}'
+
+      # WL-SKIP-CHECK self-test of the packaged runner, on the packaged binaries (no model data): a known
+      # skip must fail it, a real pass must pass it, and a build without FAST_UNSTEADY_BIN must refuse CLI tests.
+      - name: Self-test the test runner
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\wl-binaries\wl\run-tests.ps1" -BinDir "$env:RUNNER_TEMP\wl-binaries" -Out "$env:RUNNER_TEMP\wl-selftest" -SelfTest
+          $rc = $LASTEXITCODE
+          Get-ChildItem "$env:RUNNER_TEMP\wl-selftest" -Recurse -Filter results.md | ForEach-Object { Get-Content $_.FullName | Add-Content $env:GITHUB_STEP_SUMMARY }
+          exit $rc
+
+      - name: Upload the self-test record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wl-selftest-${{ inputs.wl_head_sha }}
+          path: ${{ runner.temp }}/wl-selftest/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload the binaries (short-lived)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wl-binaries-${{ inputs.wl_head_sha }}
+          path: ${{ runner.temp }}/wl-binaries/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove job-local build output
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($d in 'wl-binaries', 'wl-selftest') { Remove-Item -Recurse -Force -LiteralPath (Join-Path $env:RUNNER_TEMP $d) -ErrorAction SilentlyContinue }
+          if (Test-Path target) { Remove-Item -Recurse -Force target -ErrorAction SilentlyContinue }
+
+  # The host side of the opt-in CUDA solver on Windows: fast-unsteady.exe with faer and gpu-amg, no
+  # oneMKL and no Intel runtime. The CUDA plugin DLL (fast_unsteady_gpu_agmg.dll) is NOT built here: it
+  # needs a CUDA compiler (job gpu-plugin-windows below builds it, by dispatch). The exe only loads the DLL at run time, and a
+  # run without it fails with a typed error (the CUDA path is never silently replaced). The artifact is
+  # one exe and its SHA-256: no HEC-RAS file, no Intel DLL.
+  gpu-amg-windows:
+    name: windows / faer + gpu-amg
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.qualify || inputs.gpu_amg_windows))
+    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          # rust-toolchain.toml pins the toolchain. Install it and its components only when missing,
+          # so jobs sharing a rustup home on a runner do not race to update it; no `rustup default`.
+          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if ! rustup run "$tc" cargo clippy --version >/dev/null 2>&1 \
+             || ! rustup run "$tc" rustfmt --version >/dev/null 2>&1 \
+             || ! rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^llvm-tools'; then
+            rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
+          fi
+          echo "toolchain: $tc"; rustup run "$tc" rustc --version
+          cargo_exe="$(rustup which cargo)"
+          cargo_exe="${cargo_exe//\//}"
+          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
+
+      - name: Toolchain versions
+        shell: bash
+        run: |
+          rustc --version --verbose
+          cargo --version
+
+      - name: cargo clippy (faer, gpu-amg)
+        run: cargo clippy --locked --release --workspace --all-targets --features faer,gpu-amg -- -D warnings
+
+      # Includes the CLI's strict reading of the FAST_UNSTEADY_AMG_* and FAST_UNSTEADY_GPU_AMG_* settings,
+      # the refusal of the VRAM-resident path, and the Windows LoadLibraryW loader code.
+      - name: cargo test (faer, gpu-amg)
+        run: cargo test --locked --release --workspace --features faer,gpu-amg -- --test-threads=1
+
+      - name: Build fast-unsteady.exe (faer, gpu-amg)
+        run: cargo build --locked --release -p ras-commander-fast-unsteady-cli --features faer,gpu-amg
+
+      # The exe runs alone, from its own folder, with only the Windows system folders on PATH, and
+      # imports no Intel runtime.
+      - name: Smoke test (clean folder, system PATH only) and import list
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/fast-unsteady.exe dist/fast-unsteady.exe
+          # Find the toolchain's llvm-tools objdump while rustc is still on PATH.
+          $sysroot = (& rustc --print sysroot).Trim()
+          $objdump = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-objdump.exe'
+          if (-not (Test-Path $objdump)) { throw 'llvm-objdump not found; rustup component add llvm-tools' }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $help = & "$PWD/dist/fast-unsteady.exe" --help 2>&1 | Out-String
+          if ($help -notmatch 'gpu-amg') { throw '--help does not mention gpu-amg' }
+          # Which DLLs the exe imports.
+          $imports = & $objdump -p "$PWD/dist/fast-unsteady.exe" | Select-String -Pattern 'DLL Name:' | ForEach-Object { $_.Line.Trim() }
+          $imports
+          if ($imports -match '(?i)mkl|iomp|svml|libm(d|msdll)|libiomp|tbb') { throw 'the exe imports an Intel runtime DLL' }
+
+      - name: Hash and hand over the exe
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash -Algorithm SHA256 dist/fast-unsteady.exe).Hash.ToLower()
+          "$h  fast-unsteady.exe" | Out-File -Encoding ascii dist/fast-unsteady.exe.sha256
+          "fast-unsteady.exe sha256 $h"
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload the exe and its hash
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-faer-gpu-amg-${{ github.sha }}
+          path: |
+            dist/fast-unsteady.exe
+            dist/fast-unsteady.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - *clean-target
+
+  # The ready-built GPU plugin for Windows: fast_unsteady_gpu_agmg.dll. The CUDA compiler is NOT on the runner image. This job
+  # downloads two NVIDIA redistributable archives (cuda_nvcc 12.4.131 and cuda_cudart 12.4.127) from NVIDIA's official site into
+  # the job's workspace, checks their pinned SHA-256, unpacks them there, uses them in one step only (paths are set for that
+  # step, nothing machine-wide), and removes its own files at the end by listed path, also when the job fails.
+  # Guards: the private repository only, workflow_dispatch only, gpu_plugin_windows=true. By default (gpu_plugin_full=false) it
+  # runs the small test only: download, hash check, one trivial .cu compiled to a DLL with the image's MSVC. With
+  # gpu_plugin_full=true it also builds the plugin for the card list in cuda/release_archs.txt. The only artifact is the DLL.
+  # The DLL contains NVIDIA's statically linked CUDA runtime (cudart_static.lib, a file the CUDA 12.4.1 licence lists as
+  # distributable), which is not under the MIT licence. nvcc itself is never uploaded or shipped. No HEC-RAS file, no Intel DLL.
+  # The plugin is built with the DLL C runtime (build_plugin.ps1 passes -Xcompiler /MD), the same way fast-unsteady.exe links
+  # it: the DLL imports KERNEL32, VCRUNTIME140, VCRUNTIME140_1, MSVCP140 and api-ms-win-crt-*, all from the Visual C++
+  # Redistributable the CLI already needs. No Microsoft DLL is shipped. The build step fails on any other import, and on
+  # LNK4098 (two C runtimes in one DLL).
+  gpu-plugin-windows:
+    name: windows / cuda plugin
+    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.gpu_plugin_windows
+    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    timeout-minutes: 60
+    env:
+      FULL_BUILD: ${{ inputs.gpu_plugin_full }}
+      CUDA_REDIST_BASE: https://developer.download.nvidia.com/compute/cuda/redist/
+      NVCC_DIR: cuda_nvcc/windows-x86_64/
+      NVCC_ZIP: cuda_nvcc-windows-x86_64-12.4.131-archive.zip
+      NVCC_SHA256: 3b14cf8dd9dda4a3b1a9682270d46eef775f018e17650187a8a448a06111f2b8
+      NVCC_BYTES: '63662970'
+      CUDART_DIR: cuda_cudart/windows-x86_64/
+      CUDART_ZIP: cuda_cudart-windows-x86_64-12.4.127-archive.zip
+      CUDART_SHA256: 6a1c32e68ee1a95ca17334691ff9ad1ffe7f352c24a083d55e4c96b8063b2bcb
+      CUDART_BYTES: '2474721'
+    steps:
+      - name: Guard (private repository, dispatch only)
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REPOSITORY -ne 'gpt-cmdr/ras-commander-fast-unsteady-private') { throw "not the private repository: $env:GITHUB_REPOSITORY" }
+          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw "not a dispatch: $env:GITHUB_EVENT_NAME" }
+          "repository $env:GITHUB_REPOSITORY, event $env:GITHUB_EVENT_NAME, runner $env:RUNNER_NAME, ref $env:GITHUB_REF_NAME, commit $env:GITHUB_SHA, full build $env:FULL_BUILD"
+
+      - uses: actions/checkout@v4
+
+      # Everything the compiler needs is fetched, used and removed inside this step's workspace folder cuda-redist\.
+      # PATH, CUDA_PATH and TEMP are set for this step's process only (no GITHUB_ENV, no GITHUB_PATH, no machine or user
+      # variable, no installer, no cache). The Visual C++ environment is the image's existing MSVC.
+      - name: Fetch the pinned compiler archives, test-compile, build the plugin when asked
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $base = Join-Path $env:GITHUB_WORKSPACE 'cuda-redist'
+          $zips = Join-Path $base 'zips'
+          $cuda = Join-Path $base 'unpack'
+          $smoke = Join-Path $base 'smoke'
+          $tmp = Join-Path $base 'tmp'
+          foreach ($d in $base, $zips, $cuda, $smoke, $tmp) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+
+          # The folder under the redistributable site is the one in NVIDIA's own manifest (redistrib_12.4.1.json, relative_path).
+          function Get-Pinned([string]$Dir, [string]$Name, [string]$Sha, [int64]$Bytes) {
+            $dest = Join-Path $zips $Name
+            $uri = $env:CUDA_REDIST_BASE + $Dir + $Name
+            $ok = $false
+            for ($try = 1; $try -le 3 -and -not $ok; $try++) {
+              try { Invoke-WebRequest -Uri $uri -OutFile $dest -UseBasicParsing -TimeoutSec 900; $ok = $true }
+              catch { Write-Host "download try $try failed: $($_.Exception.Message)"; Start-Sleep -Seconds (5 * $try) }
+            }
+            if (-not $ok) { throw "this runner cannot download $uri" }
+            $len = (Get-Item -LiteralPath $dest).Length
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash.ToLower()
+            Write-Host "$Name  $len bytes  sha256 $got  (pinned $Sha, $Bytes bytes)"
+            if ($got -ne $Sha) { throw "SHA-256 of $Name is $got, pinned $Sha" }
+            if ($len -ne $Bytes) { throw "size of $Name is $len, pinned $Bytes" }
+            return $dest
+          }
+
+          # Unpack one archive into $Dest without its top folder. A path that leaves $Dest stops the job. Both archives
+          # carry the same LICENSE file; any other name that is already there stops the job.
+          function Expand-Redist([string]$Zip, [string]$Dest) {
+            $root = [IO.Path]::GetFullPath($Dest).TrimEnd('\') + '\'
+            $z = [IO.Compression.ZipFile]::OpenRead($Zip)
+            try {
+              foreach ($e in $z.Entries) {
+                $parts = $e.FullName -split '/', 2
+                if ($parts.Count -lt 2 -or [string]::IsNullOrEmpty($parts[1])) { continue }
+                $target = [IO.Path]::GetFullPath((Join-Path $Dest ($parts[1] -replace '/', '\')))
+                if (-not $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw "unsafe path in archive: $($e.FullName)" }
+                if ($e.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $target | Out-Null; continue }
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+                if (Test-Path -LiteralPath $target) {
+                  if ($parts[1] -ne 'LICENSE' -or (Get-Item -LiteralPath $target).Length -ne $e.Length) { throw "name collision between the two archives: $($parts[1])" }
+                  continue
+                }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $false)
+              }
+            } finally { $z.Dispose() }
+          }
+
+          Write-Host "=== download and hash check"
+          $nvccZip = Get-Pinned $env:NVCC_DIR $env:NVCC_ZIP $env:NVCC_SHA256 ([int64]$env:NVCC_BYTES)
+          $cudartZip = Get-Pinned $env:CUDART_DIR $env:CUDART_ZIP $env:CUDART_SHA256 ([int64]$env:CUDART_BYTES)
+          Expand-Redist $nvccZip $cuda
+          Expand-Redist $cudartZip $cuda
+          foreach ($need in 'bin\nvcc.exe', 'bin\nvcc.profile', 'bin\ptxas.exe', 'bin\fatbinary.exe', 'bin\cudafe++.exe', 'nvvm\bin\cicc.exe', 'include\crt\host_config.h', 'include\cuda_runtime.h', 'lib\x64\cudart_static.lib') {
+            if (-not (Test-Path -LiteralPath (Join-Path $cuda $need))) { throw "missing after unpacking: $need" }
+          }
+
+          # The Visual C++ environment of the image, imported into this process only.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'no Visual Studio C++ tools found on the image' }
+          $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          cmd /c "`"$bat`" >nul 2>&1 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process') }
+          }
+          $env:CUDA_PATH = $cuda
+          $env:PATH = (Join-Path $cuda 'bin') + ';' + $env:PATH
+          $env:TEMP = $tmp
+          $env:TMP = $tmp
+          $nvcc = Join-Path $cuda 'bin\nvcc.exe'
+
+          Write-Host "=== versions"
+          $nvccVersion = (& $nvcc --version | Out-String).Trim()
+          Write-Host $nvccVersion
+          # cl.exe with no arguments prints its banner on stderr and exits 0; read it with errors not fatal.
+          $ErrorActionPreference = 'Continue'
+          $clText = (& cl.exe 2>&1 | Out-String)
+          $ErrorActionPreference = 'Stop'
+          # stdout and stderr arrive in either order: take the line that carries the compiler version.
+          $cl = (($clText -split "`r?`n") | Where-Object { $_ -match 'Optimizing Compiler Version 19\.' } | Select-Object -First 1)
+          if (-not $cl) { throw "cl.exe did not print a Microsoft C/C++ banner: $clText" }
+          $cl = $cl.Trim()
+          Write-Host "cl: $cl"
+          if ($nvccVersion -notmatch 'release 12\.4,') { throw "nvcc is not CUDA 12.4: $nvccVersion" }
+
+          Write-Host "=== small test: one trivial .cu compiled to a DLL"
+          $src = @(
+            '#include <cuda_runtime.h>',
+            '__global__ void fu_smoke_kernel(int* p) { p[0] = 42; }',
+            'extern "C" __declspec(dllexport) int fu_smoke_runtime_version(void) { int v = 0; cudaRuntimeGetVersion(&v); return v; }',
+            'extern "C" __declspec(dllexport) int fu_smoke_launch(int* d) { fu_smoke_kernel<<<1, 1>>>(d); return (int)cudaGetLastError(); }'
+          )
+          Set-Content -LiteralPath (Join-Path $smoke 'smoke.cu') -Value $src -Encoding ascii
+          Push-Location $smoke
+          try {
+            & $nvcc -O1 -std=c++17 -arch=sm_75 --shared smoke.cu -o smoke.dll
+            if ($LASTEXITCODE -ne 0) { throw "nvcc failed on the small test, exit $LASTEXITCODE" }
+          } finally { Pop-Location }
+          $smokeDll = Join-Path $smoke 'smoke.dll'
+          if (-not (Test-Path -LiteralPath $smokeDll)) { throw 'smoke.dll was not written' }
+          $smokeExports = (& dumpbin.exe /exports $smokeDll | Out-String)
+          foreach ($n in 'fu_smoke_runtime_version', 'fu_smoke_launch') { if ($smokeExports -notmatch $n) { throw "smoke.dll does not export $n" } }
+          $smokeDeps = (& dumpbin.exe /dependents $smokeDll | Out-String)
+          Write-Host $smokeDeps
+          if ($smokeDeps -match '(?i)cudart') { throw 'smoke.dll imports a CUDA runtime DLL (the static runtime was expected)' }
+          Write-Host ("small test OK: smoke.dll {0} bytes sha256 {1}" -f (Get-Item -LiteralPath $smokeDll).Length, (Get-FileHash -Algorithm SHA256 -LiteralPath $smokeDll).Hash.ToLower())
+
+          if ($env:FULL_BUILD -ne 'true') { Write-Host 'gpu_plugin_full is off: the plugin is not built in this run'; exit 0 }
+
+          Write-Host "=== plugin build, card list from release_archs.txt"
+          # The build output is shown and also kept (inside cuda-redist\tmp, removed by the last step) to check the linker's
+          # warnings. Errors are not fatal while it is read; the script itself throws when nvcc fails.
+          $buildLog = Join-Path $tmp 'plugin-build.log'
+          Push-Location crates/fast-unsteady-gpu-dw-cuda/cuda
+          $ErrorActionPreference = 'Continue'
+          try { ./build_plugin.ps1 -Arch release *>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $buildLog } finally { Pop-Location; $ErrorActionPreference = 'Stop' }
+          if (-not (Test-Path -LiteralPath $buildLog)) { throw 'no build log was written' }
+          if (Select-String -LiteralPath $buildLog -Pattern 'LNK4098|LNK2005|LNK4217|LNK4286' -Quiet) { throw 'the link printed LNK4098 or a duplicate-symbol message: two C runtimes in one DLL' }
+          Write-Host 'link check: no LNK4098 and no duplicate-symbol message in the build output'
+          $dll = (Resolve-Path crates/fast-unsteady-gpu-dw-cuda/cuda/fast_unsteady_gpu_agmg.dll).Path
+
+          # Six C-ABI functions, no fu_gpu_dw_*: the VRAM-resident engine is not in this file.
+          $exports = (& dumpbin.exe /exports $dll | Out-String)
+          $names = [regex]::Matches($exports, 'fu_gpu_\w+') | ForEach-Object { $_.Value } | Sort-Object -Unique
+          $expected = 'fu_gpu_agmg_analyze', 'fu_gpu_agmg_create', 'fu_gpu_agmg_destroy', 'fu_gpu_agmg_factor_solve', 'fu_gpu_agmg_last_error', 'fu_gpu_agmg_probe'
+          Write-Host "exports: $($names -join ' ')"
+          if (Compare-Object $names $expected) { throw 'the DLL does not export exactly the six fu_gpu_agmg_* functions' }
+
+          # The CUDA runtime is inside the file (static); no CUDA runtime DLL and no Intel runtime is imported. The C runtime
+          # is the DLL runtime (/MD): KERNEL32, VCRUNTIME140, VCRUNTIME140_1, MSVCP140 and api-ms-win-crt-*, all from the
+          # Visual C++ Redistributable or Windows itself. Any other import stops the job.
+          $deps = (& dumpbin.exe /dependents $dll | Out-String)
+          Write-Host $deps
+          if ($deps -match '(?i)cudart|mkl|iomp|svml|libm(d|msdll)|tbb') { throw 'the DLL imports a CUDA or Intel runtime DLL' }
+          $imports = @(($deps -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '(?i)^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
+          Write-Host "imports: $($imports -join ' ')"
+          $unexpected = @($imports | Where-Object { $_ -notmatch '(?i)^(KERNEL32|VCRUNTIME140|VCRUNTIME140_1|MSVCP140)\.dll$' -and $_ -notmatch '(?i)^api-ms-win-crt-[a-z0-9\-]+-l\d+-\d+-\d+\.dll$' })
+          if ($unexpected.Count -gt 0) { throw "the DLL imports DLLs outside KERNEL32, VCRUNTIME140(_1), MSVCP140 and api-ms-win-crt-*: $($unexpected -join ' ')" }
+          if (-not ($imports -match '(?i)^(VCRUNTIME140|api-ms-win-crt-)')) { throw 'no VCRUNTIME140 or api-ms-win-crt-* import: the DLL runtime (/MD) did not take effect' }
+
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -LiteralPath $dll dist/fast_unsteady_gpu_agmg.dll
+          $sha = { param($p) (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLower() }
+          $dllHash = & $sha (Join-Path $PWD 'dist/fast_unsteady_gpu_agmg.dll')
+          $dllBytes = (Get-Item -LiteralPath (Join-Path $PWD 'dist/fast_unsteady_gpu_agmg.dll')).Length
+          $cards = (Get-Content crates/fast-unsteady-gpu-dw-cuda/cuda/release_archs.txt | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') }) -join ' '
+          # The record of the build goes to the log and the job summary, not into the artifact.
+          $record = @(
+            '### Windows GPU plugin',
+            "- commit $env:GITHUB_SHA, run $env:GITHUB_RUN_ID/$env:GITHUB_RUN_ATTEMPT, runner $env:RUNNER_NAME",
+            "- fast_unsteady_gpu_agmg.dll $dllBytes bytes, sha256 $dllHash",
+            "- card list: $cards",
+            "- nvcc: $($nvccVersion -replace '\r?\n', ' | ')",
+            "- cl: $cl",
+            "- nvcc archive $env:NVCC_ZIP sha256 $env:NVCC_SHA256 (verified)",
+            "- cudart archive $env:CUDART_ZIP sha256 $env:CUDART_SHA256 (verified)",
+            "- nvcc.exe sha256 $(& $sha $nvcc), cudart_static.lib sha256 $(& $sha (Join-Path $cuda 'lib\x64\cudart_static.lib'))",
+            "- exports: $($names -join ' ')",
+            "- imports (dumpbin /dependents): $($imports -join ' ')",
+            "- link: no LNK4098 and no duplicate-symbol message in the build output"
+          )
+          $record | ForEach-Object { Write-Host $_ }
+          $record | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      # Loads the DLL and reads its C ABI on a runner with no GPU: the exports resolve, and a probe returns the
+      # typed "no device" status with the driver message (it is not an error that this runner has no NVIDIA driver).
+      - name: Load the DLL and probe
+        if: inputs.gpu_plugin_full
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class FuPlugin {
+              [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string path);
+              [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)] public static extern IntPtr GetProcAddress(IntPtr module, string name);
+              [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int Probe(IntPtr info);
+              [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate IntPtr LastError(IntPtr handle);
+          }
+          '@
+          $dll = (Resolve-Path dist/fast_unsteady_gpu_agmg.dll).Path
+          $m = [FuPlugin]::LoadLibraryW($dll)
+          if ($m -eq [IntPtr]::Zero) { throw "LoadLibrary failed, Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          foreach ($n in 'fu_gpu_agmg_probe', 'fu_gpu_agmg_create', 'fu_gpu_agmg_analyze', 'fu_gpu_agmg_factor_solve', 'fu_gpu_agmg_destroy', 'fu_gpu_agmg_last_error') {
+            if ([FuPlugin]::GetProcAddress($m, $n) -eq [IntPtr]::Zero) { throw "export not found: $n" }
+          }
+          "LoadLibrary succeeded; all six fu_gpu_agmg_* exports resolve (VCRUNTIME140 and the UCRT were found on this runner)"
+          $probe = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer([FuPlugin]::GetProcAddress($m, 'fu_gpu_agmg_probe'), [FuPlugin+Probe])
+          $last = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer([FuPlugin]::GetProcAddress($m, 'fu_gpu_agmg_last_error'), [FuPlugin+LastError])
+          $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal(312)
+          try {
+            for ($i = 0; $i -lt 312; $i++) { [Runtime.InteropServices.Marshal]::WriteByte($buf, $i, 0) }
+            $rc = $probe.Invoke($buf)
+            $msg = [Runtime.InteropServices.Marshal]::PtrToStringAnsi($last.Invoke([IntPtr]::Zero))
+            "fu_gpu_agmg_probe rc=$rc"
+            "fu_gpu_agmg_last_error: $msg"
+          } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($buf) }
+
+      # Only the built library is uploaded: not the compiler, not the unpacked archives, not the zips.
+      - name: Upload the plugin DLL only
+        if: inputs.gpu_plugin_full
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-gpu-plugin-${{ github.sha }}
+          path: dist/fast_unsteady_gpu_agmg.dll
+          if-no-files-found: error
+          retention-days: 14
+
+      # Runs also when an earlier step failed or the job was cancelled. Each item is named; the three folders are the only
+      # recursive removals, and each is a fixed path under this job's workspace. Nothing is removed by wildcard.
+      - name: Remove the compiler files this job fetched
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
+          $base = "$ws\cuda-redist"
+          $items = @(
+            @{ Path = "$base\zips\cuda_nvcc-windows-x86_64-12.4.131-archive.zip"; Recurse = $false },
+            @{ Path = "$base\zips\cuda_cudart-windows-x86_64-12.4.127-archive.zip"; Recurse = $false },
+            @{ Path = "$base\unpack"; Recurse = $true },
+            @{ Path = "$base\smoke"; Recurse = $true },
+            @{ Path = "$base\tmp"; Recurse = $true },
+            @{ Path = "$base\zips"; Recurse = $false },
+            @{ Path = $base; Recurse = $false }
+          )
+          $left = @()
+          foreach ($i in $items) {
+            if (-not $i.Path.StartsWith("$ws\cuda-redist", [StringComparison]::OrdinalIgnoreCase)) { throw "refusing to remove a path outside cuda-redist: $($i.Path)" }
+            if (Test-Path -LiteralPath $i.Path) {
+              try {
+                if ($i.Recurse) { Remove-Item -LiteralPath $i.Path -Recurse -Force -ErrorAction Stop } else { Remove-Item -LiteralPath $i.Path -Force -ErrorAction Stop }
+                Write-Host "removed $($i.Path)"
+              } catch { Write-Host "COULD NOT REMOVE $($i.Path): $($_.Exception.Message)"; $left += $i.Path }
+            } else { Write-Host "not there: $($i.Path)" }
+          }
+          if ($left.Count -gt 0) { throw "left behind: $($left -join ', ')" }

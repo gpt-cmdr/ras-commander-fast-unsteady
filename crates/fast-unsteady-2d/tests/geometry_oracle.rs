@@ -6,7 +6,7 @@ use std::path::Path;
 #[test]
 fn bald_eagle_p19_geometry() {
     let Some(path) = std::env::var_os("FAST_UNSTEADY_BE19_HDF") else {
-        eprintln!("skipping: set FAST_UNSTEADY_BE19_HDF to the reference host 7.0.2 fixture");
+        eprintln!("skipping: set FAST_UNSTEADY_BE19_HDF to the worker04 7.0.2 fixture");
         return;
     };
     let geometry = Geometry::open(Path::new(&path)).unwrap();
@@ -31,7 +31,7 @@ fn chippewa_presolve_bundle_and_native_topology() {
     use fast_unsteady_2d::{boundary, dw};
     use fast_unsteady_bundle::Bundle;
     let Some(path) = std::env::var_os("FAST_UNSTEADY_CHIPPEWA_BUNDLE") else {
-        eprintln!("skipping: set FAST_UNSTEADY_CHIPPEWA_BUNDLE to the reference host fixture");
+        eprintln!("skipping: set FAST_UNSTEADY_CHIPPEWA_BUNDLE to the worker04 fixture");
         return;
     };
     let bundle = Bundle::open(Path::new(&path), None).unwrap();
