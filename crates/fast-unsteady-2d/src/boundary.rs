@@ -117,13 +117,14 @@ pub fn initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
 }
 
 pub fn read(bundle: &Bundle, geometry: &Geometry) -> Result<Vec<Vec<BoundaryLine>>, String> {
-    read_with_reach(bundle, geometry, false)
+    read_with_reach(bundle, geometry, false, false)
 }
 
 pub(crate) fn read_with_reach(
     bundle: &Bundle,
     geometry: &Geometry,
     coupled: bool,
+    area_precipitation_loaded: bool,
 ) -> Result<Vec<Vec<BoundaryLine>>, String> {
     let start = parse_datetime(&bundle.summary.plan.simulation_start)?;
     let mut boundaries: Vec<Vec<BoundaryLine>> =
@@ -136,6 +137,11 @@ pub(crate) fn read_with_reach(
         return Err(format!("{ROOT}: unexpected datasets {datasets:?}"));
     }
     for group in groups {
+        if area_precipitation_loaded
+            && group == fast_unsteady_bundle::precipitation_hydrograph::GROUP
+        {
+            continue;
+        }
         let base = format!("{ROOT}/{group}");
         let (children, datasets) = bundle.h5.members(&base)?;
         if !children.is_empty() {

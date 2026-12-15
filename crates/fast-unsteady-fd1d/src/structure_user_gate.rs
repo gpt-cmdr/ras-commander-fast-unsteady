@@ -5,15 +5,28 @@ use fast_unsteady_bundle::hdf::H5;
 
 const CURVES: &str = "Geometry/Structures/Gate Groups/User Curves";
 
+/// Discharges for one opening, indexed by the opening height and headwater stage.
 #[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct UserGateCurve {
+pub struct UserGateCurve {
     headwater: Vec<f32>,
     opening: Vec<f32>,
     discharge: Vec<f32>,
 }
 
 impl UserGateCurve {
-    pub(crate) fn read(h: &H5, structure: usize, name: &str) -> Result<Self, Refusal> {
+    /// Read one curve set from the structure's compiled geometry.
+    pub fn read(h: &H5, structure: usize, name: &str) -> Result<Self, Refusal> {
+        let curve = Self::read_connection(h, structure, name)?;
+        if curve.opening[0] != 0.0 {
+            return Err(Refusal::invalid(format!(
+                "invalid user gate curve {name:?}"
+            )));
+        }
+        Ok(curve)
+    }
+
+    /// Read a connection gate curve, whose first tabulated opening can be positive.
+    pub fn read_connection(h: &H5, structure: usize, name: &str) -> Result<Self, Refusal> {
         let attributes = format!("{CURVES}/Attributes");
         let rows = h.compound_strings(
             &attributes,
@@ -45,7 +58,7 @@ impl UserGateCurve {
             || qshape != [openings, heads]
             || !axis(&headwater)
             || !axis(&opening)
-            || opening[0] != 0.0
+            || opening[0] < 0.0
             || discharge.iter().any(|&q| !q.is_finite() || q < 0.0)
         {
             return Err(Refusal::invalid(format!(
@@ -59,7 +72,8 @@ impl UserGateCurve {
         })
     }
 
-    pub(crate) fn evaluate(&self, count: u32, opening: f32, stage: f32) -> GateFlow {
+    /// Interpolate one opening's discharge and slope with respect to headwater stage.
+    pub fn sample(&self, opening: f32, stage: f32) -> [f32; 2] {
         let n = self.headwater.len();
         let evaluate = |row: usize| {
             let v = &self.discharge[row * n..(row + 1) * n];
@@ -76,7 +90,7 @@ impl UserGateCurve {
             [((q1 - q0) * (h1 - stage)) / (h0 - h1) + q1, slope]
         };
         let t = self.opening.partition_point(|&o| o < opening);
-        let [q, dz] = if t == 0 {
+        if t == 0 {
             evaluate(0)
         } else if t == self.opening.len() || self.opening[t] == opening {
             evaluate(t.min(self.opening.len() - 1))
@@ -86,7 +100,26 @@ impl UserGateCurve {
             let [q1, d1] = evaluate(t);
             let blend = |lo, hi| ((hi - lo) * (o1 - opening)) / (o0 - o1) + hi;
             [blend(q0, q1), blend(d0, d1)]
-        };
+        }
+    }
+
+    /// The signed connection flow and its slope with respect to the higher water surface.
+    pub fn sample_connection(&self, opening: f32, headwater: f32, tailwater: f32) -> [f32; 2] {
+        if opening <= 0.0 || headwater == tailwater {
+            return [0.0, 0.0];
+        }
+        let first = self.opening[0];
+        let [mut flow, mut slope] = self.sample(opening, headwater.max(tailwater));
+        if opening < first {
+            let fraction = opening / first;
+            flow *= fraction;
+            slope *= fraction;
+        }
+        [if tailwater > headwater { -flow } else { flow }, slope]
+    }
+
+    pub(crate) fn evaluate(&self, count: u32, opening: f32, stage: f32) -> GateFlow {
+        let [q, dz] = self.sample(opening, stage);
         GateFlow {
             discharge: count as f32 * q,
             upstream_slope: count as f32 * dz,
@@ -129,5 +162,55 @@ mod tests {
     #[test]
     fn closed_gate_passes_nothing() {
         assert_eq!(curve().evaluate(1, 0.0, 2965.5).discharge, 0.0);
+    }
+
+    #[test]
+    fn stage_and_opening_are_interpolated_for_one_opening() {
+        let curve = curve();
+        let [full, full_slope] = curve.sample(1.0, 2965.5);
+        assert_eq!(curve.sample(0.5, 2965.5), [full * 0.5, full_slope * 0.5]);
+        assert_eq!(curve.sample(0.0, 2965.5), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn connection_uses_the_higher_stage_and_closes_below_a_positive_first_knot() {
+        let mut curve = curve();
+        curve.opening.remove(0);
+        curve.discharge.drain(..curve.headwater.len());
+        curve.opening.push(2.0);
+        curve.discharge.extend_from_within(..);
+        let [full, slope] = curve.sample(1.0, 2965.5);
+        assert_eq!(
+            curve.sample_connection(0.5, 2965.5, 2964.5),
+            [full * 0.5, slope * 0.5]
+        );
+        assert_eq!(
+            curve.sample_connection(0.5, 2964.5, 2965.5),
+            [-full * 0.5, slope * 0.5]
+        );
+        assert_eq!(curve.sample_connection(0.0, 2964.5, 2965.5), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn connection_gate_flow_at_equal_and_adjacent_stages() {
+        let curve = curve();
+        let stage = 2965.5_f32;
+        let lower = stage.next_down();
+        let [flow, slope] = curve.sample(1.0, stage);
+
+        assert_eq!(curve.sample_connection(1.0, stage, stage), [0.0, 0.0]);
+        assert_eq!(curve.sample_connection(1.0, stage, lower), [flow, slope]);
+        assert_eq!(curve.sample_connection(1.0, lower, stage), [-flow, slope]);
+        assert_eq!(curve.sample_connection(0.0, stage, lower), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn connection_gate_flow_is_continuous_at_an_opening_knot() {
+        let curve = curve();
+        let knot = 1.0_f32;
+        let [flow, slope] = curve.sample_connection(knot, 2965.5, 2964.5);
+        let [below, below_slope] = curve.sample_connection(knot.next_down(), 2965.5, 2964.5);
+        assert!((below - flow).abs() <= flow * f32::EPSILON);
+        assert!((below_slope - slope).abs() <= slope * f32::EPSILON);
     }
 }

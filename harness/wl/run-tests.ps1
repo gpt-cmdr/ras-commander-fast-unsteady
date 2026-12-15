@@ -188,7 +188,7 @@ Check 'real: known skip (libmmd absent) under expect pass FAILS the run' ($s1.ve
 $s2 = Invoke-Plan @($passCase) $BinDir (Join-Path $Out 'real-pass')
 Check 'real: a real pass PASSES the run' ($s2.verdict -eq 'pass' -and $s2.tests[0].status -eq 'passed')
 # An inherited FAST_UNSTEADY_INTEL_LIBM pointing at a missing DLL must be removed: the test then
-# reads its default path. Absent on CI (skip), present on worker901 (pass); either way the inherited
+# reads its default path. Absent on CI (skip), present on the validation host (pass); either way the inherited
 # value must not appear in its output and the variable must be listed as cleared.
 [Environment]::SetEnvironmentVariable('FAST_UNSTEADY_INTEL_LIBM', $missingDll)
 try { $s5 = Invoke-Plan @([pscustomobject]@{ exe = $lib; name = $skipCase.name; ignored = $false; expect = 'may-skip'; needs_cli = $false; env = $null }) $BinDir (Join-Path $Out 'hermetic') }

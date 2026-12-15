@@ -1,6 +1,6 @@
 # P2-00 stock-plan refusal ledger
 
-The frozen 31-plan sweep used the release Skyline executable at `4f4b3a6bc873609d4961e7394b082d5a8792c884`, with Intel libm and computed initial conditions. The input was the same set of retained completed plan HDFs and sidecars used in the previous sweep. Native results are from RAS Commander runs on worker04 with HEC-RAS 7.0.2 October 2026 at one core. Native solver SHA-256 is `5d9efa539681a5f80830c1c4bdee43c686bb5aa22deb2e783ad2858e7e07c95f`.
+The frozen 31-plan sweep used the release Skyline executable at `4f4b3a6bc873609d4961e7394b082d5a8792c884`, with Intel libm and computed initial conditions. The input was the same set of retained completed plan HDFs and sidecars used in the previous sweep. Native results are from RAS Commander runs on the validation host with HEC-RAS 7.0.2 October 2026 at one core. Native solver SHA-256 is `5d9efa539681a5f80830c1c4bdee43c686bb5aa22deb2e783ad2858e7e07c95f`.
 
 All 31 plans reached whole-file L1 with computed initial conditions. The [integration 3 handoff](../handoffs/2026-11-30-integration-3.md) records the navigation, lateral, storage and pump qualifications.
 
@@ -38,7 +38,7 @@ All 31 plans reached whole-file L1 with computed initial conditions. The [integr
 | Overflow p04 | 750 | L1 | 54/54 · 24/24 |
 | Pumps p01 | 1140 | L1 | 91/91 · 24/24 |
 
-The worker04 receipt is `C:\RAS_Agent_Scratch\fast-unsteady\integration-3\stock-diamond\index.json`. The preceding sweeps include `stock-rule-pool/index.json`, `stock-p2b-radial/index.json` and `stock-p2b-flap/index.json`. Dedicated comparisons in `p2b-radial-check` retain L1 for SCflapForward and SCflapReverse with both initial states.
+The validation host receipt is `the configured working directory`. The preceding sweeps include `stock-rule-pool/index.json`, `stock-p2b-radial/index.json` and `stock-p2b-flap/index.json`. Dedicated comparisons in `p2b-radial-check` retain L1 for SCflapForward and SCflapReverse with both initial states.
 
 RuleAndTimeSeries p01 and RuleTSArea qualify outside the frozen set. Both match 84/84 result datasets and 24/24 nonvolatile Summary attributes with computed and native starts. Their receipts are in `rule-ts-effective-floor`.
 
@@ -46,4 +46,4 @@ RulePoolAndLat p01 also qualifies outside the frozen set. It matches 82/82 resul
 
 ## Integration 3 time-of-day rule checkpoint
 
-Release solver `a243ea90e9714536b34ef2c7acec81476c10115f` produced 17 whole-file L1 results, one completed plan with differences, and 13 refusals in the computed-start sweep. The worker04 receipt is `C:\RAS_Agent_Scratch\fast-unsteady\integration-3\stock-rule-qualified\index.json`. RuleTimeofDay p01 is a dedicated fixture outside the frozen set. It reached whole-file L1 with 56/56 result datasets and 24/24 nonvolatile Summary attributes in both initial-condition modes against native 7.0.2 at one core. See the [integration 3 qualification](../handoffs/2026-11-30-integration-3.md#time-of-day-rule-qualification).
+Release solver `a243ea90e9714536b34ef2c7acec81476c10115f` produced 17 whole-file L1 results, one completed plan with differences, and 13 refusals in the computed-start sweep. The validation host receipt is `the configured working directory`. RuleTimeofDay p01 is a dedicated fixture outside the frozen set. It reached whole-file L1 with 56/56 result datasets and 24/24 nonvolatile Summary attributes in both initial-condition modes against native 7.0.2 at one core. See the [integration 3 qualification](../handoffs/2026-11-30-integration-3.md#time-of-day-rule-qualification).

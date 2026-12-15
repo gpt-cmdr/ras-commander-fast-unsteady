@@ -3,9 +3,9 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{10}$')][string]$CandidateSha,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{10}$')][string]$BaselineSha,
-    [string]$WorkRoot = 'X:\CLB-Work\g5',
-    [string]$Python = 'X:\CLB-Work\venv-ras\Scripts\python.exe',
-    [string]$OneMklRuntime = 'X:\CLB-Work\onemkl\runtime',
+    [Parameter(Mandatory)][string]$WorkRoot,
+    [Parameter(Mandatory)][string]$Python,
+    [Parameter(Mandatory)][string]$OneMklRuntime,
     [string]$IntelLibm = 'C:\Program Files (x86)\HEC\HEC-RAS\7.0.2\x64\libmmd.dll'
 )
 $ProgressPreference = 'SilentlyContinue'

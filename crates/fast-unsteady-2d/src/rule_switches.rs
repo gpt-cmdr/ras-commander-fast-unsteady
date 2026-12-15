@@ -15,6 +15,11 @@ const WARMUP_WEIGHT_INTEL_POWF_ENV: &str = "FAST_UNSTEADY_WARMUP_WEIGHT_INTEL_PO
 /// `1`: in a fixed-step plan, a warmup step setting longer than the computation interval is cut
 /// to the computation interval.
 const CAP_WARMUP_STEP_ENV: &str = "FAST_UNSTEADY_CAP_WARMUP_STEP";
+/// `1`: report zero ungated same-mesh segment flow at simulation start.
+const ZERO_INITIAL_WEIR_FLOW_ENV: &str = "FAST_UNSTEADY_ZERO_INITIAL_WEIR_FLOW";
+const SAME_MESH_CULVERT_ENV: &str = "FAST_UNSTEADY_SAME_MESH_CULVERT";
+const SAME_MESH_WEIR_EQUATION_ENV: &str = "FAST_UNSTEADY_SAME_MESH_WEIR_EQUATION";
+const SAME_MESH_USER_GATE_ENV: &str = "FAST_UNSTEADY_SAME_MESH_USER_GATE";
 
 /// Which of the opt-in 2D rules are on. The solve receipt records each one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -22,6 +27,10 @@ pub struct RuleSwitches {
     pub face_split_intel_powf: bool,
     pub warmup_weight_intel_powf: bool,
     pub cap_warmup_step: bool,
+    pub zero_initial_weir_flow: bool,
+    pub same_mesh_culvert: bool,
+    pub same_mesh_weir_equation: bool,
+    pub same_mesh_user_gate: bool,
 }
 
 impl RuleSwitches {
@@ -35,6 +44,10 @@ impl RuleSwitches {
             (self.face_split_intel_powf, FACE_SPLIT_INTEL_POWF_ENV),
             (self.warmup_weight_intel_powf, WARMUP_WEIGHT_INTEL_POWF_ENV),
             (self.cap_warmup_step, CAP_WARMUP_STEP_ENV),
+            (self.zero_initial_weir_flow, ZERO_INITIAL_WEIR_FLOW_ENV),
+            (self.same_mesh_culvert, SAME_MESH_CULVERT_ENV),
+            (self.same_mesh_weir_equation, SAME_MESH_WEIR_EQUATION_ENV),
+            (self.same_mesh_user_gate, SAME_MESH_USER_GATE_ENV),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -46,6 +59,10 @@ impl RuleSwitches {
             face_split_intel_powf: on(FACE_SPLIT_INTEL_POWF_ENV)?,
             warmup_weight_intel_powf: on(WARMUP_WEIGHT_INTEL_POWF_ENV)?,
             cap_warmup_step: on(CAP_WARMUP_STEP_ENV)?,
+            zero_initial_weir_flow: on(ZERO_INITIAL_WEIR_FLOW_ENV)?,
+            same_mesh_culvert: on(SAME_MESH_CULVERT_ENV)?,
+            same_mesh_weir_equation: on(SAME_MESH_WEIR_EQUATION_ENV)?,
+            same_mesh_user_gate: on(SAME_MESH_USER_GATE_ENV)?,
         })
     }
 }
@@ -83,6 +100,10 @@ mod tests {
             FACE_SPLIT_INTEL_POWF_ENV,
             WARMUP_WEIGHT_INTEL_POWF_ENV,
             CAP_WARMUP_STEP_ENV,
+            ZERO_INITIAL_WEIR_FLOW_ENV,
+            SAME_MESH_CULVERT_ENV,
+            SAME_MESH_WEIR_EQUATION_ENV,
+            SAME_MESH_USER_GATE_ENV,
         ] {
             let switches =
                 RuleSwitches::from_values(|asked| (asked == name).then(|| "1".into())).unwrap();

@@ -92,7 +92,7 @@ fn bald_eagle_p18_dam_layout() {
 
 /// Supplementary 7.0.1 archaeology — not a parity gate.
 /// The 49 `lw_weir_` pieces of every step: start, end and crest elevations, from the Linux
-/// 7.0.1 one-core p18 trace (Slurm job 78986, steps 12392-12396; all three steps agree).
+/// 7.0.1 one-core p18 trace (validation job 78986, steps 12392-12396; all three steps agree).
 const NATIVE_PIECES: [[u32; 4]; 49] = [
     [0x00000000, 0x437d03d8, 0x442ac000, 0x442ac000],
     [0x437d03d8, 0x440095c3, 0x442ac000, 0x442ac000],

@@ -374,6 +374,13 @@ impl InitialState {
         Ok(Self::computed(b, &steady, &net)?.0)
     }
 
+    /// Computes the startup profile for a reach whose mesh laterals are dry at startup.
+    pub fn computed_with_dry_mesh_laterals(b: &Bundle) -> Result<Self, Refusal> {
+        let (mut steady, net) = Self::startup_model(b, false, true)?;
+        steady.lateral = false;
+        Ok(Self::computed(b, &steady, &net)?.0)
+    }
+
     /// Computes the initial stages from the preprocessed bridge and culvert ratings.
     pub fn computed_with_crossings(b: &Bundle) -> Result<Self, Refusal> {
         let (steady, net) = Self::startup_model(b, true, false)?;

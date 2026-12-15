@@ -2,9 +2,9 @@
 
 ## Starting checkpoint
 
-The integration branch starts at `71b06b9b36efd745a14373c49dc1a09d286872ef`. A fresh release build on worker04 at that commit reproduced the frozen 31-plan computed-start sweep. Seventeen plans reached whole-file L1, one completed with differences, and 13 refused before writing results. LatMultXS p01 matched 34/85 result datasets and 18/24 nonvolatile Summary attributes, with five differing initial stages. The native baseline is Windows HEC-RAS 7.0.2 October 2026 at one core, SHA-256 `5d9efa539681a5f80830c1c4bdee43c686bb5aa22deb2e783ad2858e7e07c95f`.
+The integration branch starts at `71b06b9b36efd745a14373c49dc1a09d286872ef`. A fresh release build on the validation host at that commit reproduced the frozen 31-plan computed-start sweep. Seventeen plans reached whole-file L1, one completed with differences, and 13 refused before writing results. LatMultXS p01 matched 34/85 result datasets and 18/24 nonvolatile Summary attributes, with five differing initial stages. The native baseline is Windows HEC-RAS 7.0.2 October 2026 at one core, SHA-256 `5d9efa539681a5f80830c1c4bdee43c686bb5aa22deb2e783ad2858e7e07c95f`.
 
-The worker04 checkout, build and receipt are in `C:\RAS_Agent_Scratch\fast-unsteady\integration-3`. The baseline receipt is `stock-base/index.json`. The [refusal ledger](../specs/P2-00-refusal-ledger.md) records each stock plan. The [round 2 handoff](2026-11-30-integration-2.md) records the prior qualification of 146 L1 runs and six expected L2 runs.
+The validation host checkout, build and receipt are in `the configured working directory`. The baseline receipt is `stock-base/index.json`. The [refusal ledger](../specs/P2-00-refusal-ledger.md) records each stock plan. The [round 2 handoff](2026-11-30-integration-2.md) records the prior qualification of 146 L1 runs and six expected L2 runs.
 
 ## Navigation and rule inputs
 

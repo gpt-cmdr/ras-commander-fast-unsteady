@@ -2,7 +2,7 @@
 //!
 //! The layout follows the groups, datasets, datatypes, shapes and attributes HEC-RAS 7.0.2 writes
 //! for a 1D finite-difference plan, as inventoried from our own native baseline run
-//! (JunctionHydraulics p04, `baselines\JH_p04\c1a` on worker04) with h5py; see
+//! (JunctionHydraulics p04, `baselines\JH_p04\c1a` on the validation host) with h5py; see
 //! `docs/results-schema.md`. Nothing here comes from the native binary.
 //!
 //! P0 has no hydraulics. [`placeholder_1d`] builds the full 1D cross-section layout with the

@@ -111,10 +111,14 @@ fn sayers() -> (SameMeshLink, FlowArea) {
     let link = SameMeshLink {
         layout,
         gate: Some(gate),
+        culvert: None,
+        equation_overflow: None,
+        user_curve: None,
         crest: vec![CrestRange {
             last: 0.0,
             stepped: false,
         }],
+        zero_initial_weir_flow: false,
         reads: Mutex::default(),
     };
     (link, two_cell_area())

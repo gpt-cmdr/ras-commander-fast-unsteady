@@ -31,7 +31,7 @@ Levels (README "Parity ladder"; ASSESSMENT section 3):
   (any positive-depth change on physical cells) is reported as an ungated metric.
 
 The dataset and attribute comparison logic is reused from the native-baseline noise-floor script
-(``C:\\RAS_Agent_Scratch\\fast-unsteady\\scripts\\compare.py`` on worker04).
+(``the configured working directory`` on the validation host).
 
 Usage:
     python harness/compare.py --baseline NATIVE.p04.hdf --candidate RUST.p04.hdf \\

@@ -21,15 +21,15 @@ const BIG: f32 = 3.4e38;
 /// Module-level state of the native steady routines.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SteadyState {
-    /// Average friction slope of the last step (`DAT_1481f3754`).
+    /// Average friction slope of the last step.
     pub prev_sf: f32,
-    /// Error of the previous trial (`DAT_1481f374c`).
+    /// Error of the previous trial.
     err_prev: f32,
-    /// Next trial (`DAT_1481f3750`).
+    /// Next trial.
     next: f32,
-    /// Critical depth of the last critical search (`DAT_1481c7af0`).
+    /// Critical depth of the last critical search.
     pub crit_depth: f32,
-    /// Counter of the critical checks after convergence (`DAT_148204ba0`).
+    /// Counter of the critical checks after convergence.
     conv_checks: i32,
 }
 
@@ -644,7 +644,7 @@ impl SteadyCtx {
             t.f12 = false;
             return Ok(false);
         }
-        // Subcritical bracket logic (LAB_1400698d3).
+        // Subcritical bracket logic.
         let (f20, f10) = (t.up, t.lo);
         if f10 <= -E38 || E38 <= f20 {
             if f11 <= f15b * 4.0 {

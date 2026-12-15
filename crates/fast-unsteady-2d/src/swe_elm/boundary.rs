@@ -16,6 +16,12 @@ pub enum Prescription {
     Stage,
 }
 
+impl Prescription {
+    fn connection(inflow: f64, outward_sign: i32) -> Self {
+        Self::Connection(-f64::from(outward_sign) * inflow)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PrescribedFace {
     pub index: usize,
@@ -272,10 +278,43 @@ impl<'a> PrescribedBoundaries<'a> {
                 face,
                 stage[cell],
                 None,
-                Prescription::Connection(-f64::from(sign) * inflow),
+                Prescription::connection(inflow, sign),
                 None,
             );
         }
         Ok(&mut self.faces)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FaceContinuityFlux, FaceHydraulics, PrescribedFace, Prescription};
+
+    #[test]
+    fn lateral_connection_supplies_the_same_volume_to_either_dry_face_orientation() {
+        let pressure = FaceContinuityFlux {
+            known_volume: 0.0,
+            pressure_weight: 0.0,
+        };
+        for sign in [-1, 1] {
+            for inflow in [-2.0, 0.0, 2.0] {
+                let face = PrescribedFace {
+                    index: 0,
+                    cell: 0,
+                    outward_sign: sign,
+                    elevation: 100.0,
+                    output_elevation: 100.0,
+                    normal_depth_slope: None,
+                    section: FaceHydraulics {
+                        area: 0.0,
+                        perimeter: 0.0,
+                        manning_n: 0.03,
+                    },
+                    radius: 0.0,
+                    prescription: Prescription::connection(inflow, sign),
+                };
+                assert_eq!(face.add_to_target(8.0, 3.0, pressure), 8.0 + inflow * 3.0);
+            }
+        }
     }
 }

@@ -21,7 +21,7 @@
 # any solve when one differs. Exit 0 only when every case meets its expectation; an l1 case
 # passes only on the comparator verdict L1 (flow tolerance 0.001 relative). The rule is
 # Test-CaseMet below; -SelfTest checks it on fixed cases.
-# DataRoot is read in place (the NAS share, \\192.0.2.20\... jobs/ras-commander/s2-sweep-20261209/
+# DataRoot is read in place (the NAS share, the input share the qualification input directory
 # inputs/fucover/native). It is probed first; when it is unreadable the script stops with a clear
 # error, unless -Tarball is given: the tarball is then checked against the manifest's
 # tarball.sha256, unpacked under WorkRoot, and every extracted file is re-checked against its

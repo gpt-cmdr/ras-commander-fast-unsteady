@@ -172,3 +172,89 @@ fn the_same_bundle_with_a_flow_hydrograph_is_not_refused_for_its_type() {
         report.refusals().collect::<Vec<_>>()
     );
 }
+
+fn area_plan() -> File {
+    let mut file = plan_hdf("Precipitation Hydrographs", "2D: Area 1", "PER-CUM");
+    let settings = &mut file
+        .group_attrs
+        .iter_mut()
+        .find(|(path, _)| path == "Plan Data/Plan Parameters")
+        .unwrap()
+        .1;
+    settings.extend([
+        attr_str("2D Only", "True"),
+        attr_str("2D Equation Set", "Diffusion Wave"),
+    ]);
+    file.datasets[0] = f32_dataset(
+        &format!("{BC_ROOT}/Precipitation Hydrographs/2D: Area 1"),
+        &[4, 2],
+        &[0.0, 0.0, 0.01, 0.25, 0.02, 0.5, 0.03, 0.0],
+        vec![
+            attr_str("Data Type", "PER-CUM"),
+            attr_str("2D Flow Area", "Area 1"),
+            attr_str("Interval", "Days"),
+            attr_str("Start Date", "01JAN2020 00:00:00"),
+        ],
+    );
+    file
+}
+
+fn area_report(scratch: &mut Scratch, file: &File) -> capability::CapabilityReport {
+    let bundle = open_bundle(scratch, file);
+    capability::assess_admitting(
+        &bundle,
+        capability::Forms::default(),
+        capability::Admissions {
+            precipitation_hydrograph: true,
+            ..capability::Admissions::default()
+        },
+    )
+    .expect("assess area precipitation")
+}
+
+#[test]
+fn the_opt_in_admits_one_area_precipitation_record() {
+    let mut scratch = Scratch::new("area-opt-in");
+    let file = area_plan();
+    let report = area_report(&mut scratch, &file);
+    let feature = report
+        .features
+        .iter()
+        .find(|f| f.key == fast_unsteady_bundle::precipitation_hydrograph::KEY)
+        .expect("area precipitation capability");
+    assert_eq!(feature.support, Support::Supported);
+    assert!(report.refusals().all(|f| f.key != "bc.unsupported_type"));
+}
+
+#[test]
+fn the_opt_in_refuses_a_duplicate_area_precipitation_record() {
+    let mut scratch = Scratch::new("area-duplicate");
+    let mut file = area_plan();
+    file.datasets.push(f32_dataset(
+        &format!("{BC_ROOT}/Precipitation Hydrographs/2D: Area 1 duplicate"),
+        &[2, 2],
+        &[0.0, 0.0, 0.02, 0.5],
+        vec![attr_str("2D Flow Area", "Area 1")],
+    ));
+    let report = area_report(&mut scratch, &file);
+    assert!(
+        report
+            .refusals()
+            .any(|f| f.key == fast_unsteady_bundle::precipitation_hydrograph::OUT_OF_SCOPE)
+    );
+}
+
+#[test]
+fn the_opt_in_refuses_an_empty_precipitation_group() {
+    let mut scratch = Scratch::new("area-empty");
+    let mut file = area_plan();
+    file.datasets.clear();
+    file.group_attrs
+        .push((format!("{BC_ROOT}/Precipitation Hydrographs"), Vec::new()));
+    let report = area_report(&mut scratch, &file);
+    assert!(
+        report
+            .refusals()
+            .any(|f| f.key == fast_unsteady_bundle::precipitation_hydrograph::OUT_OF_SCOPE)
+    );
+}

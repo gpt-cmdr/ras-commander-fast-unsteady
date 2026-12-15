@@ -23,6 +23,7 @@ pub mod engine;
 pub mod htab;
 pub mod initial;
 mod lateral_culvert;
+pub use lateral_culvert::{LevelCulvert, LevelCulvertFlow};
 mod lateral_gate;
 mod lateral_inflow;
 pub mod lateral_mesh;
@@ -57,7 +58,7 @@ mod structure_pump;
 mod structure_radial;
 pub mod structure_rating;
 mod structure_rules;
-mod structure_user_gate;
+pub mod structure_user_gate;
 mod time_slice;
 pub mod weir_submergence;
 

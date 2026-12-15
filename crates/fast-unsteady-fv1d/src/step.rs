@@ -53,6 +53,8 @@ pub struct WetStepSolution {
     /// Pool stage used to evaluate the last outer pass's lateral exchange.
     pub pool_assembly_stage_ft: Option<f32>,
     pub lateral_headwater_flow_cfs: Option<f32>,
+    /// Signed lateral inflows that entered the final frozen continuity system, in cell order.
+    pub lateral_inflows_cfs: Vec<f64>,
     pub(crate) crossing_samples: Vec<[f32; 3]>,
     /// Crossing node values left by the last outer pass, for the summary envelopes.
     pub(crate) crossing_pass_values: Vec<Option<[f32; 3]>>,
@@ -72,10 +74,16 @@ pub struct CrossingStep<'a> {
     pub warmup_weight: f32,
 }
 
+/// Evaluates lateral inflows from the face stages used by a frozen momentum pass.
+pub trait CellInflows {
+    fn evaluate(&mut self, face_stages_ft: &[f64], inflows_cfs: &mut [f64]) -> Result<(), String>;
+}
+
 enum InternalBoundaries<'a> {
     None,
     Lateral(LateralStep<'a>),
     Crossings(CrossingStep<'a>),
+    MeshLateral(&'a mut dyn CellInflows),
 }
 
 impl WetStep<'_> {
@@ -139,13 +147,31 @@ impl WetStep<'_> {
         )
     }
 
+    /// Advances from an accepted river state with lateral mesh exchange in the physical rows.
+    pub fn advance_with_mesh_lateral(
+        &self,
+        solver: &mut dyn LinearSolver,
+        previous: &WetStepState,
+        dt_s: f64,
+        elapsed_hours: f64,
+        inflows: &mut dyn CellInflows,
+    ) -> Result<WetStepSolution, String> {
+        self.advance_with_boundaries(
+            solver,
+            previous,
+            dt_s,
+            elapsed_hours,
+            InternalBoundaries::MeshLateral(inflows),
+        )
+    }
+
     fn advance_with_boundaries(
         &self,
         solver: &mut dyn LinearSolver,
         previous: &WetStepState,
         dt_s: f64,
         elapsed_hours: f64,
-        internal: InternalBoundaries<'_>,
+        mut internal: InternalBoundaries<'_>,
     ) -> Result<WetStepSolution, String> {
         let n = self.grid.faces().len();
         let lateral = match &internal {
@@ -153,9 +179,11 @@ impl WetStep<'_> {
             _ => None,
         };
         let crossings = match &internal {
-            InternalBoundaries::Crossings(value) => Some(value),
+            InternalBoundaries::Crossings(value) => Some(*value),
             _ => None,
         };
+        let mesh_lateral = matches!(internal, InternalBoundaries::MeshLateral(_));
+        let lateral = lateral.copied();
         let previous_stage_ft = &previous.cell_stage_ft;
         let previous_velocity_ft_s = &previous.face_velocity_ft_s;
         if previous_stage_ft.len() != self.grid.cells().len()
@@ -239,6 +267,11 @@ impl WetStep<'_> {
             stage_change_ft: 0.0,
             pool_assembly_stage_ft: None,
             lateral_headwater_flow_cfs: None,
+            lateral_inflows_cfs: if mesh_lateral {
+                vec![0.0; self.grid.cells().len()]
+            } else {
+                Vec::new()
+            },
             crossing_samples: Vec::new(),
             crossing_pass_values: Vec::new(),
         };
@@ -253,9 +286,8 @@ impl WetStep<'_> {
             } else {
                 let stage = if let Some(inlet) = inlets[face] {
                     inlet.stage_ft
-                } else if crossings.is_some() {
-                    // Start tracking from the projected wet area, including the
-                    // upstream face at an energy junction.
+                } else if crossings.is_some() || mesh_lateral {
+                    // Seed the first characteristic pass from the projected wet area.
                     self.grid
                         .wet_face_stage(face, previous_stage_ft, velocity)?
                 } else {
@@ -452,6 +484,13 @@ impl WetStep<'_> {
                 )
             }
             .map_err(|e| e.to_string())?;
+            if let InternalBoundaries::MeshLateral(inflows) = &mut internal {
+                result.lateral_inflows_cfs.fill(0.0);
+                inflows.evaluate(&result.face_stage_ft, &mut result.lateral_inflows_cfs)?;
+                balance
+                    .add_cell_inflows(&result.lateral_inflows_cfs, dt_s)
+                    .map_err(|e| e.to_string())?;
+            }
             let inner = balance
                 .solve_stages(
                     solver,

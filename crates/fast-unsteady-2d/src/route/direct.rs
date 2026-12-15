@@ -110,6 +110,7 @@ pub(super) fn solve(
     let tree = model.result_tree(bundle, &output, seconds)?;
     Ok(super::Solved {
         tree,
+        restart_output: None,
         run_s: seconds,
         linear_solver: name,
         corrections: Vec::new(),

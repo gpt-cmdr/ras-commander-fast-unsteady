@@ -41,7 +41,11 @@ fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, FlowArea) {
     let link = SameMeshLink {
         layout,
         gate,
+        culvert: None,
+        equation_overflow: None,
+        user_curve: None,
         crest: vec![CrestRange { last, stepped }],
+        zero_initial_weir_flow: false,
         reads: Mutex::default(),
     };
     (link, two_cell_area())
@@ -121,6 +125,23 @@ fn a_flat_face_keeps_the_cap_row() {
 }
 
 #[test]
+fn the_opt_in_zeros_only_the_initial_ungated_segment_flow() {
+    let (mut link, area) = link(101.0, false, false);
+    let sample = |link: &SameMeshLink, hour| {
+        let stage = [104.0, 103.0, 104.0, 103.0];
+        link.result_sample(&area, &stage, &stage, &stage, &[0.0, 0.0, 6.0], hour, &[])
+            .unwrap()
+            .segment_flows
+    };
+    let reference = sample(&link, 0.0);
+    assert_eq!(reference[0].abs(), 6.0);
+    link.zero_initial_weir_flow = true;
+    assert_eq!(sample(&link, 0.0), [0.0, 0.0]);
+    assert_eq!(sample(&link, -0.0), [0.0, 0.0]);
+    assert_eq!(sample(&link, 1.0), reference);
+}
+
+#[test]
 fn a_gate_face_carries_the_gate_transfer_and_is_not_checked() {
     let (link, area) = link(101.0, true, true);
     assert_eq!(check(&link, &area, 110.0, 1.0), Ok(()));
@@ -132,7 +153,7 @@ fn a_submerged_stage_takes_the_law_and_a_submerged_state_stops() {
     // Head 5 ft and tail 4 ft above the 100 ft invert with a 2 ft opening: submergence 0.8.
     let submerged = [105.0, 104.0, 105.0, 104.0];
     let free = [105.0, 100.0, 105.0, 100.0];
-    let evaluate = |stage: &[f64]| link.gate_transfers(&area, stage, 1.0).unwrap()[0];
+    let evaluate = |stage: &[f64]| link.outlet_transfers(&area, stage, 1.0).unwrap()[0];
     let [low, high] = [evaluate(&submerged), evaluate(&free)];
     assert!(low.discharge > 0.0 && low.discharge < high.discharge);
     assert_eq!((low.face, low.cell, low.sign), (2, 0, 1.0));

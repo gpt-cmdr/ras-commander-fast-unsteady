@@ -57,7 +57,7 @@ overflow-checks = true
 # Cross-crate inlining (linalg, 2d, h5); results are bitwise those without it.
 lto = "thin"
 
-# Release code with full debug info, for sampling profilers (samply on worker04).
+# Release code with full debug info, for sampling profilers (samply on the validation host).
 [profile.profiling]
 inherits = "release"
 debug = true

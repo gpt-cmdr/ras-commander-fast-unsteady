@@ -21,7 +21,7 @@ The stock HEC-RAS 7.0.2 p18 bundle carries
 stock run and its breach-disabled counterpart match at L1 across all 202
 result datasets and all 39 nonvolatile Summary attributes.
 
-On VM162, fast-unsteady solved the paired stock one-core bundle using
+on the validation host, fast-unsteady solved the paired stock one-core bundle using
 `--require-intel-libm --solver mkl` and one worker. The whole-file comparison
 with the one-core native stock result is L1. All 202 result datasets are
 bitwise identical and all 39 nonvolatile Summary attributes match.

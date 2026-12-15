@@ -2,14 +2,14 @@ use crate::mesh::Cell;
 use fast_unsteady_bundle::Bundle;
 
 #[derive(Debug)]
-pub(super) struct CouplingIterations {
-    pub(super) maximum: u32,
+pub(crate) struct CouplingIterations {
+    pub(crate) maximum: u32,
     relative_flow_tolerance: f32,
     minimum_flow_tolerance: f32,
 }
 
 impl CouplingIterations {
-    pub(super) fn read(bundle: &Bundle) -> Result<Self, String> {
+    pub(crate) fn read(bundle: &Bundle) -> Result<Self, String> {
         let parameters = &bundle.summary.plan_parameters;
         let maximum = parameters
             .get("1D-2D Maximum Iterations")
@@ -24,8 +24,7 @@ impl CouplingIterations {
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .ok_or_else(|| format!("invalid {name}"))
         };
-        // The plan flow tolerance is a percentage: native `redo_1d_2d_q_tol` holds it / 100
-        // (9.9999997e-10 for a 1e-7 plan value on Linux 7.0.1).
+        // The plan flow tolerance is a percentage. Compare residuals as a fraction.
         let (relative_flow_tolerance, minimum_flow_tolerance) = if maximum == 0 {
             (0.0, 0.0)
         } else {
@@ -41,7 +40,7 @@ impl CouplingIterations {
         })
     }
 
-    pub(super) fn flow_error(&self, prior: &[f32], checked: &[f32]) -> Option<f32> {
+    pub(crate) fn flow_error(&self, prior: &[f32], checked: &[f32]) -> Option<f32> {
         let prior: f32 = prior.iter().copied().sum();
         let checked: f32 = checked.iter().copied().sum();
         let residual = checked - prior;
@@ -53,7 +52,7 @@ impl CouplingIterations {
             .then_some(residual)
     }
 
-    pub(super) fn weights(retries: u32, residual: f32, previous: f32) -> [f32; 3] {
+    pub(crate) fn weights(retries: u32, residual: f32, previous: f32) -> [f32; 3] {
         if retries == 0 {
             return [0.3, 0.7, 0.0];
         }
@@ -67,7 +66,7 @@ impl CouplingIterations {
         [0.5, 0.5, 0.0]
     }
 
-    pub(super) fn relax(
+    pub(crate) fn relax(
         held: &mut [Option<f32>],
         updated: &[Option<f32>],
         initial: &[Option<f32>],

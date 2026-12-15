@@ -1,5 +1,5 @@
 //! Differential checks on existing 7.0.2 one-core native runs and their preprocessed bundles.
-//! FAST_UNSTEADY_STRUCTURE_FIXTURES points to the worker04 workstream root with bundles/ and runs/.
+//! FAST_UNSTEADY_STRUCTURE_FIXTURES points to the validation host workstream root with bundles/ and runs/.
 
 use std::path::{Path, PathBuf};
 

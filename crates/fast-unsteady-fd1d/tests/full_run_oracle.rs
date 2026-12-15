@@ -8,7 +8,7 @@
 //!
 //! Derived variants (friction methods, theta, stage-hydrograph and rating-curve boundaries) run
 //! when `FAST_UNSTEADY_VARIANT_ROOT` holds `bundles/<name>/*.tmp.hdf` and
-//! `runs/<name>/n1/*.p04.hdf` (the layout `bcvariants.py` writes on worker04), with computed and
+//! `runs/<name>/n1/*.p04.hdf` (the layout `bcvariants.py` writes on the validation host), with computed and
 //! with oracle initial stages. The geometric-mean variant gates L1 with
 //! `FAST_UNSTEADY_INTEL_LIBM` and the L2 WSE tolerance with the default Rust backend.
 

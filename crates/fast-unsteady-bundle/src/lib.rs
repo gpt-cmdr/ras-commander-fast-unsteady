@@ -19,6 +19,7 @@ pub mod hdf;
 pub mod lateral_inflow;
 pub mod lateral_weir;
 pub mod omitted_outputs;
+pub mod precipitation_hydrograph;
 pub mod pump_rules;
 pub mod restart;
 pub mod restart_write;

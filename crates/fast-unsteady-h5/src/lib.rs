@@ -72,7 +72,7 @@ pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
             .write(true)
             .create_new(true)
             .open(&staging)?;
-        // No fsync: it cost about 3 ms of a 30 ms solve on worker04, and HDF5 (native HEC-RAS)
+        // No fsync: it cost about 3 ms of a 30 ms solve on the validation host, and HDF5 (native HEC-RAS)
         // does not sync either. The staging-then-rename still keeps a failed or interrupted
         // write from leaving a partial file at `path`.
         f.write_all(&bytes)?;

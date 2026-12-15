@@ -1,6 +1,6 @@
 """Compare a native hot start to fast-unsteady over a caller-selected window.
 
-Run manually through the native queue on worker10 (worker154) or worker04. Use a
+Run manually through the configured native queue. Use a
 public project with external inputs resolved, and choose times aligned to
 the computation and output intervals.
 """
@@ -23,10 +23,6 @@ from threading import Event, Thread
 
 MIN_FREE_BYTES = 15_000_000_000
 MIN_NATIVE_TIMEOUT = 3 * 60 * 60
-NATIVE_WORK_ROOTS = {
-    "clb-jacob": Path("X:/CLB-Work"),
-    "clb-04": Path("C:/RAS_Agent_Scratch/CLB-Work"),
-}
 HEARTBEAT_SECONDS = 30
 
 
@@ -46,10 +42,10 @@ def file_evidence(path: Path) -> dict:
 
 
 def validate_native_host(run_dir: Path) -> Path:
-    host = socket.gethostname().casefold()
-    work_root = NATIVE_WORK_ROOTS.get(host)
-    if os.name != "nt" or work_root is None:
-        raise RuntimeError(f"native restart captures require worker10 (worker154) or worker04, got {host}")
+    native_root = os.environ.get("FAST_UNSTEADY_NATIVE_WORK_ROOT")
+    if os.name != "nt" or not native_root or not Path(native_root).is_absolute():
+        raise RuntimeError("set FAST_UNSTEADY_NATIVE_WORK_ROOT to an absolute Windows work directory")
+    work_root = Path(native_root).resolve()
     drive = work_root.anchor
     if run_dir == Path(drive) or not run_dir.is_relative_to(Path(drive)):
         raise RuntimeError(f"work directory must be on the local {drive} drive")

@@ -1,16 +1,16 @@
 # 2D infiltration (HEC-RAS 7.0.2)
 
-Stage b of [2d-rain-adaptive.md](2d-rain-adaptive.md). The engine admits one infiltration form:
-an **SCS curve-number** layer, optionally with its **percent-impervious** layer
+Stage b of [2d-rain-adaptive.md](2d-rain-adaptive.md). The default infiltration form is an
+**SCS curve-number** layer, optionally with its **percent-impervious** layer
 ([Percent impervious](#percent-impervious)), on a 2D-only diffusion-wave plan with one 2D flow
-area, a fixed time step and gridded rainfall. Every other infiltration or impervious layer is
-refused before any output is written (see [Scope guard](#scope-guard)).
+area, a fixed time step and gridded rainfall. **Deficit and constant** can be enabled for
+qualification with the [infiltration opt-in](#scope-guard).
 
 Gridded rainfall is admitted by default inside its qualified form (HEC-RAS 7.0 rule set, 2D-only
 diffusion wave, one 2D area, no structures, no storage areas; see
 [2d-rain-adaptive.md](2d-rain-adaptive.md#default-admission)), and rain with a curve-number layer
-has its own switch (`route::admitted::RAIN_CURVE_NUMBER`). The infiltration guard adds no opt-in
-of its own: inside the qualified form it admits the layer, outside it refuses.
+has its own switch (`route::admitted::RAIN_CURVE_NUMBER`). The qualified curve-number form
+is available by default.
 
 ## Methods in public models
 
@@ -24,8 +24,8 @@ A scan of the public models available to this project:
 | Deficit and constant | Initial Deficit, Maximum Deficit, Potential Percolation Rate | LWI models (Bayou Cocodrie, Macon, Boeuf, Teche, Atchafalaya, Mermentau, Vermilion), all SWE-LIA, SWE-ELM or mixed |
 | Green-Ampt | Wetting Front Suction, Saturated Hydraulic Conductivity, soil water contents | none found |
 
-The curve-number method on diffusion wave is the form that public 2D-DW models use, so it is
-qualified first. Deficit and constant follows (its public models are shallow-water plans).
+The curve-number method was qualified first on diffusion wave. The deficit-and-constant
+opt-in supports the tested diffusion-wave configuration.
 
 ## Rules
 
@@ -261,13 +261,46 @@ through the curve-number key. Under Courant-controlled stepping, with
 `geometry.2d_percent_impervious` as well, until
 `route::admitted::RAIN_COURANT_PERCENT_IMPERVIOUS` (see [Courant stepping](#courant-stepping)).
 
+## Deficit-and-constant qualification
+
+The six Chippewa_2D p02 derivatives share a four-hour, single-area diffusion-wave plan
+with sediment disabled, a fixed 120 s step, and a 1 in gridded storm from minute 30 to
+minute 60. The mapping interval is 30 minutes, hydrographs and profiles use 10 minutes,
+and computation output uses 2 minutes. The projection is NAD83 USGS Albers in US survey
+feet. The three compiled land-cover classes use uniform authored parameters for each
+variant. All six compiled layers retained their parameters in the HEC-RAS 7.0.2 output.
+
+The base inputs are 0.25 in initial deficit, 1.0 in maximum deficit and 0.10 in/hr
+constant rate. Four variants change the initial deficit to 0.50 in, the constant rate to
+0.25 in/hr, the constant rate to zero, or the initial deficit to zero, respectively. The
+rain-below-rate variant starts saturated and uses a 3 in/hr constant rate. Both solvers used each compiled bundle.
+Native execution used RasSlurm and Wine. The engine used oneMKL. Both ran on one core.
+
+| Variant | Max water-surface difference (ft) | Max relative flow difference | Volume gap (% of inflow) | Bitwise HDF datasets | Native execution (s) | Engine solve (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| base | 0 | 0 | 6.12584e-11 | 72/88 | 8.149 | 0.818 |
+| initial | 0 | 0 | 2.98975e-10 | 72/88 | 8.177 | 0.957 |
+| rate | 0 | 0 | 0 | 71/88 | 7.960 | 0.679 |
+| zero-rate | 0 | 0 | 4.82324e-10 | 72/88 | 7.441 | 0.681 |
+| saturated | 0 | 0 | 2.29458e-10 | 72/88 | 9.653 | 0.561 |
+| below-rate | 0 | 0 | 2.70364e-10 | 73/88 | 8.927 | 0.507 |
+
+Native times come from the execution receipts. Engine times include container startup.
+All six meet the 0.02 ft and 0.1% campaign thresholds. Precipitation, infiltration, excess
+and percolation arrays match bitwise, and all 88 compared HDF datasets are present. The
+whole-file comparator returned L2 for the remaining diagnostics. In the below-rate case,
+multiplying the signed deficit by the negative step reciprocal preserves the positive
+rounding in surface excess. Percolation can restore deficit while water infiltrates.
+The three-hour dry tail contains no evapotranspiration, and the cumulative percolation
+values hold steady over it.
+
 ## Scope guard
 
 The 2D precheck reads each area's infiltration members and `Properties` names and refuses:
 
 | Key | When |
 |---|---|
-| `geometry.2d_infiltration_deficit_constant` | a deficit-and-constant layer (the engine carries the 7.0.2 rules; admission waits for native references) |
+| `geometry.2d_infiltration_deficit_constant` | a deficit-and-constant layer. Pass `--allow-unqualified-feature geometry.2d_infiltration_deficit_constant` for the fixed-step 7.0 single-area diffusion-wave form with gridded rainfall and no percent-impervious layer. Results include base-output cumulative percolation depth in inches. |
 | `geometry.2d_infiltration_green_ampt` | a Green-Ampt layer |
 | `geometry.2d_percent_impervious` | a percent-impervious layer (area or top level) other than exactly its three native members beside a qualified curve-number layer; with the rounding switch on, the qualified layer under Courant-controlled stepping |
 | `geometry.2d_infiltration` | any other layer; a curve-number layer whose members are not exactly the five per-cell datasets plus `Properties`, or whose only property is not `SCS Initial Loss Reset Time`; a curve-number layer on a plan with 1D reaches, another equation set, more than one 2D area, Courant-controlled stepping, or without gridded rainfall. A top-level group with an active area layer also refuses (see below). |
@@ -317,9 +350,9 @@ carries infiltration or impervious parameters, the capability report lists the g
 
 ## Still to establish
 
-- Deficit and constant on diffusion wave (the engine carries the rules; admission waits for the
-  native references of the derived fixtures), then shallow-water plans; a native reference for
-  Courant stepping with curve-number infiltration; percent impervious beside deficit and constant.
+- Deficit and constant with shallow-water equations, Courant stepping, evapotranspiration,
+  or a percent-impervious layer.
+- A native reference for Courant stepping with curve-number infiltration.
 - A curve-number layer in a plan with no meteorology and no precipitation hydrographs
   (BaldEagleCrkMulti2D p03): native never solves it; admission waits for a native comparison.
 - 6.6 rule set: the same rules are expected (the 6.6 code is the same); no 6.6 references yet.

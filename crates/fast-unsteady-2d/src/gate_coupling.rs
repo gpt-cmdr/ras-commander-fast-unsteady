@@ -125,7 +125,7 @@ pub(crate) fn relax(
 #[cfg(test)]
 mod tests {
     use super::{FlowTolerance, previous_weight, relax, structure_flow};
-    use crate::dw::Transfer;
+    use crate::dw::{Transfer, TransferMode};
     use fast_unsteady_bundle::hdf::Value;
     use std::collections::BTreeMap;
 
@@ -143,6 +143,7 @@ mod tests {
             group,
             discharge: 0.0,
             slope: 2.0,
+            mode: TransferMode::ReplaceFace,
         };
         t.set_headwater_flow(flow);
         t

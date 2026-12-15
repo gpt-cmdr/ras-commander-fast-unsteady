@@ -1,7 +1,7 @@
 # Same-mesh SA/2D connections (design C)
 
 A same-mesh SA/2D connection is a weir, dam or levee whose upstream and downstream sides are the
-same 2D flow area. The diffusion-wave engine can route one form as an **experimental opt-in**.
+same 2D flow area. The diffusion-wave engine routes supported forms through an **experimental opt-in**.
 The default path refuses it. To run the experiment, pass:
 
 ```text
@@ -34,17 +34,34 @@ the experiment's scope.
 - with a gate group, the water surface as the weir reference (`Use WS for Weir Reference = 1`).
   With it off the plan is taken to ask for energy-grade heads (assumption), which are not
   implemented;
-- no culverts, breach, override HW/TW connectivity, or velocity transfer into 2D;
+- no breach, override HW/TW connectivity, or velocity transfer into 2D;
 - a 2D-only diffusion-wave plan under the HEC-RAS 7.0 rule set.
 
-Weir-equation overflow (`Use 2D for Overflow = 0`) is a later gate (C3). Bridge mode is out of
-scope. The crest tables below exist only for the 2D overflow method. The plan HDF's
+The original form uses mesh overflow. The crest tables below apply to that method. The plan HDF's
 `Use 2D for Overflow` (`Geometry/Structures/Attributes`) is the setting of the geometry card
 `Conn OverFlow Method 2D`: BaldEagle g09's Sayers Dam (the retained N1, p03 and p06 results) and
-g11's Dam (p18) have the card `True` and the column 1. A connection whose column reads 0, or is
-absent, is refused with `geometry.same_mesh_connection` before any table is built. No retained
-plan result pairs the card `False` with a connection row, so that direction is the refusal, not a
-measured case.
+g11's Dam (p18) have the card `True` and the column 1.
+
+### Additional experimental switches
+
+Set these environment variables to `1` alongside the `geometry.same_mesh_experimental` opt-in.
+Each variable defaults to `0`. The capability guard reports unsupported combinations under
+`geometry.same_mesh_connection`.
+
+| Variable | Admitted form |
+| --- | --- |
+| `FAST_UNSTEADY_SAME_MESH_CULVERT` | One level barrel with coincident end stations in an ungated connection with mesh overflow. The barrel moves water between its two cells while the crest continues to overflow through the mesh. |
+| `FAST_UNSTEADY_SAME_MESH_WEIR_EQUATION` | A level broad crest over one mesh face with `Use 2D for Overflow = 0`, and a plan submergence decay exponent from 1 to 3. |
+| `FAST_UNSTEADY_SAME_MESH_USER_GATE` | One method-4 gate group with head reference 0, a compiled headwater-only curve, and prescribed openings. This form also requires the weir-equation switch. |
+
+For a method-4 gate, the higher water surface supplies the curve's stage. Flow is signed from the
+geometric headwater side to the tailwater side. A closed gate passes zero flow. Below the first
+tabulated opening, flow increases linearly from zero to that opening's curve. A one-core HEC-RAS
+7.0.2 Chippewa reference exercised reverse flow and closure with `Use WS for Weir Reference = 1`.
+The configuration with that flag off still needs a native comparison.
+
+These routes are limited to US customary units. Qualified production routing, bridge mode, culvert
+groups with multiple barrels, and cross-area culverts remain outside this experiment.
 
 ## Method
 
@@ -172,6 +189,15 @@ measured case.
   that holds a gate reports the same value; the volume balance carries that value plus the
   tangent. Before any step (a run without warm-up steps) the first row is the law at the starting
   stages.
+
+  Set `FAST_UNSTEADY_ZERO_INITIAL_WEIR_FLOW=1` to write zero segment flow at time zero for an
+  ungated connection. The one-core Chippewa weir reference reports that initial value while the
+  crest face already carries velocity. The switch defaults to off and affects only that report
+  row.
+
+  A level culvert with a single-face broad crest and usable weir equation settings reports the
+  weir equation discharge at time zero. Following rows report the mesh-face overflow. The one-core
+  Chippewa 7.0.2 culvert reference exercises this transition during a wet start.
 - **Warm-up and wetting.** The connection's headwater and tailwater cells seed the active grid at
   level 0, like wet cells (five hops). Boundary-condition cells start one hop out. The area takes
   the connection warm-up steps.

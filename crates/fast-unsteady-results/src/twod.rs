@@ -17,6 +17,7 @@ mod connection;
 mod courant;
 mod diagnostics;
 mod mesh_link;
+mod reference;
 mod rows;
 mod summary;
 pub use boundary::{BoundarySamples, BoundarySeries, add_boundary_lines};
@@ -30,9 +31,14 @@ pub use mesh_link::{
     MeshLinkGeometry, MeshLinkSample, add_area_volume_attributes, add_mesh_link,
     add_same_mesh_connection,
 };
+pub use reference::{
+    ReferenceLineSeries, ReferencePointSeries, add_reference_lines, add_reference_points,
+    wrote_reference_output,
+};
 pub use rows::BlockRows;
 pub use summary::{
-    AreaSummary, Extremum, add_area_summary, add_coupled_run_summary, add_run_summary,
+    AreaSummary, Extremum, add_area_summary, add_coupled_run_summary, add_restarted_area_summary,
+    add_run_summary,
 };
 
 pub struct AreaSeries<'a> {
@@ -242,15 +248,25 @@ pub fn fixed_step_series(
     areas: &[AreaSeries<'_>],
     initial_day: f64,
 ) -> Result<ResultsTree, String> {
-    let (&start, &end) = times
-        .first()
-        .zip(times.last())
-        .ok_or("missing 2D output times")?;
+    let end = *times.last().ok_or("missing 2D output times")?;
+    fixed_step_series_through(bundle, times, step_seconds, areas, initial_day, end)
+}
+
+/// Build a fixed-step series with computation and DSS samples through the requested end.
+pub fn fixed_step_series_through(
+    bundle: &Bundle,
+    times: &[time::Instant],
+    step_seconds: &[f32],
+    areas: &[AreaSeries<'_>],
+    initial_day: f64,
+    computation_end: time::Instant,
+) -> Result<ResultsTree, String> {
+    let &start = times.first().ok_or("missing 2D output times")?;
     let step = time::parse_interval(&bundle.summary.plan.computation_interval)?;
     if step_seconds.iter().any(|seconds| *seconds != step as f32) {
         return Err("fixed-step 2D output received variable computation steps".into());
     }
-    let comp_times = time::axis(start, end, step)?;
+    let comp_times = time::axis(start, computation_end, step)?;
     let comp_days = time::fixed_step_days(comp_times.len(), step, initial_day);
     let days = times
         .iter()
@@ -471,6 +487,25 @@ pub fn add_cumulative_losses(
         add_cumulative_depth(tree, area, rows, cells, values, name, true)?;
     }
     Ok(())
+}
+
+/// Append base-output cumulative percolation depth in inches for deficit-and-constant.
+pub fn add_cumulative_percolation(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    cells: usize,
+    depth_inches: &[f32],
+) -> Result<(), String> {
+    add_cumulative_depth(
+        tree,
+        area,
+        rows,
+        cells,
+        depth_inches,
+        "Cumulative Percolation Depth",
+        true,
+    )
 }
 
 /// A per-cell cumulative depth series in inches. Native marks the loss series (not the
@@ -745,6 +780,22 @@ mod face_series_tests {
         assert!(dataset.name.ends_with("/Area/Face Water Surface"));
         assert_eq!(text(dataset, "Orientation").as_deref(), Some("Scalar"));
         assert_eq!(text(dataset, "Units").as_deref(), Some("ft"));
+    }
+
+    #[test]
+    fn cumulative_percolation_uses_base_output_cells_and_inches() {
+        let mut tree = ResultsTree::default();
+        add_cumulative_percolation(&mut tree, "Area", 2, 2, &[0.0, 0.0, 0.25, 0.0]).unwrap();
+        let [dataset] = &tree.datasets[..] else {
+            panic!("expected one dataset")
+        };
+        assert_eq!(
+            dataset.name,
+            format!("{BASE_TS}/2D Flow Areas/Area/Cell Cumulative Percolation Depth")
+        );
+        assert_eq!(dataset.shape.as_deref(), Some(&[2, 2][..]));
+        assert_eq!(text(dataset, "Can Interpolate").as_deref(), Some("False"));
+        assert_eq!(text(dataset, "Units").as_deref(), Some("in"));
     }
 
     #[test]

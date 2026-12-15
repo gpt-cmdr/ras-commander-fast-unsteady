@@ -1,7 +1,7 @@
 //! Scope guard for SA/2D connections whose two sides are the same 2D flow area (design C).
 //!
 //! HEC-RAS models a weir or embankment across the interior of one mesh as a "Connection" with
-//! the same 2D area upstream and downstream. One form is available as an experimental opt-in:
+//! the same 2D area upstream and downstream. The original experimental route admits this form:
 //!
 //! - routing type 1 (`Mode = Weir/Gate/Culverts`), no rating-curve family;
 //! - overflow through the 2D equations (`Use 2D for Overflow = 1`), with a broad-crested or
@@ -14,9 +14,9 @@
 //! - no culverts, no breach, no override HW/TW connectivity, no velocity transfer into 2D;
 //! - a 2D-only diffusion-wave plan.
 //!
-//! Every other form is refused before any model is built, with the stable key
-//! [`REFUSAL_KEY`] and one detail per connection that names every disqualifier. Weir-equation
-//! overflow (`Use 2D for Overflow = 0`) is a separate later gate (design C3).
+//! Separate default-off switches extend this route to level culverts with mesh overflow,
+//! broad-crested weir-equation overflow, and prescribed user gate curves with that overflow.
+//! Other forms are refused with [`REFUSAL_KEY`] and a detail for each disqualifier.
 
 use fast_unsteady_bundle::{Bundle, hdf::Value, ruleset::RuleSet};
 
@@ -168,6 +168,10 @@ pub struct GateDetail {
 /// compared with HEC-RAS only there, so any other option or a schedule that closes the gate,
 /// changes it or opens it beyond the gate height is refused before the run.
 pub fn gate_disqualifiers(gate: &GateDetail) -> Vec<String> {
+    scheduled_gate_disqualifiers(gate, false)
+}
+
+fn scheduled_gate_disqualifiers(gate: &GateDetail, uses_curve: bool) -> Vec<String> {
     let mut out = Vec::new();
     for (value, column, set) in [
         (gate.use_momentum, "Use Momentum", "momentum option"),
@@ -180,17 +184,23 @@ pub fn gate_disqualifiers(gate: &GateDetail) -> Vec<String> {
     ] {
         flag(value, column, set, &mut out);
     }
-    match gate.spillway_shape.as_deref() {
-        Some("Broad Crested") => {}
-        Some(shape) => out.push(format!(
-            "gate spillway shape {shape:?} (broad crested only)"
-        )),
-        None => out.push("no 'Spillway Shape' column".into()),
-    }
-    match gate.user_curve_set.as_deref() {
-        Some("") => {}
-        Some(set) => out.push(format!("user curve set {set:?}")),
-        None => out.push("no 'User Curve Set' column".into()),
+    if uses_curve {
+        if gate.user_curve_set.as_deref().is_none_or(str::is_empty) {
+            out.push("no user curve set".into());
+        }
+    } else {
+        match gate.spillway_shape.as_deref() {
+            Some("Broad Crested") => {}
+            Some(shape) => out.push(format!(
+                "gate spillway shape {shape:?} (broad crested only)"
+            )),
+            None => out.push("no 'Spillway Shape' column".into()),
+        }
+        match gate.user_curve_set.as_deref() {
+            Some("") => {}
+            Some(set) => out.push(format!("user curve set {set:?}")),
+            None => out.push("no 'User Curve Set' column".into()),
+        }
     }
     match &gate.openings {
         Err(reason) => out.push(reason.clone()),
@@ -198,10 +208,12 @@ pub fn gate_disqualifiers(gate: &GateDetail) -> Vec<String> {
         Ok(values) => {
             let low = values.iter().copied().fold(f32::INFINITY, f32::min);
             let high = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            if low <= 0.0 {
+            if low <= 0.0 && !uses_curve {
                 out.push(format!(
                     "the opening schedule closes the gate ({low} ft; an open gate only)"
                 ));
+            } else if low < 0.0 {
+                out.push(format!("negative gate opening ({low} ft)"));
             }
             match gate.height {
                 Some(height) if f64::from(high) > height => out.push(format!(
@@ -210,7 +222,7 @@ pub fn gate_disqualifiers(gate: &GateDetail) -> Vec<String> {
                 Some(_) => {}
                 None => out.push("no 'Height' column".into()),
             }
-            if low != high {
+            if low != high && !uses_curve {
                 out.push(format!(
                     "the opening schedule changes from {low} to {high} ft (a constant opening only)"
                 ));
@@ -282,7 +294,32 @@ fn prescribed_openings(sidecar: &str, node: f64, name: &str) -> Result<Vec<f32>,
 
 /// The disqualifiers of one same-mesh connection row, in a fixed order.
 pub fn disqualifiers(row: &ConnectionRow, gates: &[GateRow], plan: &PlanContext) -> Vec<String> {
+    connection_disqualifiers(row, gates, plan, crate::RuleSwitches::default())
+}
+
+fn curve_form(row: &ConnectionRow, gates: &[GateRow], switches: crate::RuleSwitches) -> bool {
+    switches.same_mesh_weir_equation
+        && switches.same_mesh_user_gate
+        && row.use_2d_for_overflow == Some(0.0)
+        && matches!(row.use_ws_for_weir_reference, Some(0.0 | 1.0))
+        && row.gate_groups == Some(1.0)
+        && matches!(
+            gates,
+            [GateRow {
+                method: 4.0,
+                head_reference: 0.0
+            }]
+        )
+}
+
+fn connection_disqualifiers(
+    row: &ConnectionRow,
+    gates: &[GateRow],
+    plan: &PlanContext,
+    switches: crate::RuleSwitches,
+) -> Vec<String> {
     let mut out = Vec::new();
+    let curve = curve_form(row, gates, switches);
     match row.mode.as_str() {
         "Weir/Gate/Culverts" => {}
         "Bridge Opening" => out.push("bridge mode (routing type 32)".into()),
@@ -297,6 +334,11 @@ pub fn disqualifiers(row: &ConnectionRow, gates: &[GateRow], plan: &PlanContext)
     match row.use_2d_for_overflow {
         None => out.push("no 'Use 2D for Overflow' column".into()),
         Some(1.0) => {}
+        Some(0.0)
+            if switches.same_mesh_weir_equation
+                && row.weir_shape == "Broad Crested"
+                && (row.gate_groups == Some(0.0) || curve)
+                && row.culvert_groups == Some(0.0) => {}
         Some(_) => out.push("weir-equation overflow (Use 2D for Overflow = 0; design C3)".into()),
     }
     if !matches!(row.weir_shape.as_str(), "Broad Crested" | "Ogee") {
@@ -304,6 +346,10 @@ pub fn disqualifiers(row: &ConnectionRow, gates: &[GateRow], plan: &PlanContext)
     }
     match row.culvert_groups {
         None => out.push("no 'Culvert Groups' column".into()),
+        Some(1.0)
+            if switches.same_mesh_culvert
+                && row.gate_groups == Some(0.0)
+                && row.use_2d_for_overflow == Some(1.0) => {}
         Some(n) if n != 0.0 => out.push(format!("{n} culvert group(s)")),
         Some(_) => {}
     }
@@ -316,7 +362,7 @@ pub fn disqualifiers(row: &ConnectionRow, gates: &[GateRow], plan: &PlanContext)
                     "gate group count 1 but {} gate group row(s)",
                     gates.len()
                 ));
-            } else if gates[0].method != 0.0 || gates[0].head_reference != 0.0 {
+            } else if !curve && (gates[0].method != 0.0 || gates[0].head_reference != 0.0) {
                 out.push(format!(
                     "non-sluice gate (method {}, head reference {})",
                     gates[0].method, gates[0].head_reference
@@ -327,7 +373,7 @@ pub fn disqualifiers(row: &ConnectionRow, gates: &[GateRow], plan: &PlanContext)
     }
     // The gate law takes its heads from the cell water surfaces. With the weir reference off the
     // plan is taken to ask for energy-grade heads (assumption), which are not implemented.
-    if row.gate_groups.is_some_and(|groups| groups > 0.0) {
+    if row.gate_groups.is_some_and(|groups| groups > 0.0) && !curve {
         match row.use_ws_for_weir_reference {
             Some(1.0) => {}
             None => out.push("no 'Use WS for Weir Reference' column".into()),
@@ -522,7 +568,9 @@ fn connections(bundle: &Bundle) -> Result<Vec<(Classified, bool)>, String> {
             .filter(|(id, _)| *id == i as f64)
             .map(|&(_, g)| g)
             .collect();
-        let mut reasons = disqualifiers(&row, &own, &plan);
+        let switches = crate::rule_switches::switches();
+        let curve = curve_form(&row, &own, switches);
+        let mut reasons = connection_disqualifiers(&row, &own, &plan, switches);
         if let Some((names, [height, momentum, rehbok, kindsvater], [shape, curves], nodes)) =
             &gate_detail
         {
@@ -545,7 +593,7 @@ fn connections(bundle: &Bundle) -> Result<Vec<(Classified, bool)>, String> {
                     (Ok(_), None) => Err("no 'SNN ID' column".into()),
                     (Ok(text), Some(node)) => prescribed_openings(text, node, &name),
                 };
-                reasons.extend(gate_disqualifiers(&GateDetail {
+                let detail = GateDetail {
                     name,
                     height: at(height, g),
                     use_momentum: at(momentum, g),
@@ -554,7 +602,20 @@ fn connections(bundle: &Bundle) -> Result<Vec<(Classified, bool)>, String> {
                     spillway_shape: texts(shape, g),
                     user_curve_set: texts(curves, g),
                     openings,
-                }));
+                };
+                reasons.extend(scheduled_gate_disqualifiers(&detail, curve));
+                if curve
+                    && let Some(name) = detail
+                        .user_curve_set
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                    && let Err(error) =
+                        fast_unsteady_fd1d::structure_user_gate::UserGateCurve::read_connection(
+                            h, i, name,
+                        )
+                {
+                    reasons.push(error.to_string());
+                }
             }
         }
         let gated = row.gate_groups.is_some_and(|groups| groups > 0.0);
@@ -846,11 +907,62 @@ mod tests {
         }
     }
 
-    /// The crest-section tables exist only for the 2D overflow method. The plan HDF's
-    /// `Use 2D for Overflow` is the setting of the geometry card `Conn OverFlow Method 2D`
-    /// (BaldEagle g09's Sayers Dam, in N1 and p06: card True, column 1). A column that reads 0 or
-    /// is absent is refused under the shared key, with and without a gate group, so no table is
-    /// built for a connection the file does not say overflows through the mesh.
+    #[test]
+    fn user_curve_requires_both_switches_and_the_compiled_reference_settings() {
+        let plan = dw_plan();
+        let row = ConnectionRow {
+            weir_shape: "Broad Crested".into(),
+            use_2d_for_overflow: Some(0.0),
+            use_ws_for_weir_reference: Some(0.0),
+            ..qualified_row()
+        };
+        let gate = GateRow {
+            method: 4.0,
+            head_reference: 0.0,
+        };
+        let switches = crate::RuleSwitches {
+            same_mesh_weir_equation: true,
+            same_mesh_user_gate: true,
+            ..Default::default()
+        };
+        assert!(connection_disqualifiers(&row, &[gate], &plan, switches).is_empty());
+        let water_surface = ConnectionRow {
+            use_ws_for_weir_reference: Some(1.0),
+            ..row.clone()
+        };
+        assert!(connection_disqualifiers(&water_surface, &[gate], &plan, switches).is_empty());
+        for toggle in [
+            crate::RuleSwitches {
+                same_mesh_user_gate: false,
+                ..switches
+            },
+            crate::RuleSwitches {
+                same_mesh_weir_equation: false,
+                ..switches
+            },
+        ] {
+            assert!(!connection_disqualifiers(&row, &[gate], &plan, toggle).is_empty());
+        }
+        let no_reference = ConnectionRow {
+            use_ws_for_weir_reference: None,
+            ..row.clone()
+        };
+        assert!(!connection_disqualifiers(&no_reference, &[gate], &plan, switches).is_empty());
+        assert!(
+            !connection_disqualifiers(
+                &row,
+                &[GateRow {
+                    head_reference: 1.0,
+                    ..gate
+                }],
+                &plan,
+                switches
+            )
+            .is_empty()
+        );
+    }
+
+    /// A missing or disabled 2D overflow setting refuses the original crest-table route.
     #[test]
     fn crest_tables_need_the_2d_overflow_method() {
         let plan = dw_plan();

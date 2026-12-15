@@ -131,16 +131,22 @@ USAGE:
       --allow-unqualified-feature KEY admits one unqualified 2D-only feature for a
       qualification run: event.2d_rainfall, plan.2d_adaptive_time_step,
       geometry.same_mesh_experimental (experimental same-mesh SA/2D routing) or plan.breach.
+      bc.2d_precipitation_hydrograph admits a single area-wide precipitation record on a
+      fixed-step, US customary 2D diffusion-wave plan for qualification.
+      ic.2d_startup_mode enables standalone diffusion-wave restart replay.
+      restart.write_time_name uses the previous date and 2400 for a 1D restart at midnight.
       On a finite-difference 1D plan, geometry.modified_puls_experimental admits a Modified Puls
       routing reach, which is not natively qualified.
       The capability report lists the same-mesh, breach and Modified Puls paths in
       unqualified_features_used when admitted. A gate key (geometry.coupled_bridges,
-      geometry.direct_1d_2d_interface, geometry.2d_infiltration.courant,
-      geometry.2d_percent_impervious.courant or event.2d_rainfall.straddling_step) waives only the
-      refusals tagged with it, and only once the route behind it is built; until then it is
-      accepted and changes nothing. The two .courant gate keys act only with
-      FAST_UNSTEADY_CN_ROUNDING_NATIVE=1, which also takes the HEC-RAS 7.0.2 rounding forms of the
-      2D curve-number loss (docs/2d-infiltration.md).
+      geometry.direct_1d_2d_interface, plan.2d_with_fv1d, geometry.2d_infiltration.courant,
+       geometry.2d_percent_impervious.courant, event.2d_rainfall.straddling_step or
+       geometry.2d_infiltration_deficit_constant) waives only the refusals tagged with it, and
+       only once the route behind it is built; until then it is accepted and changes nothing.
+       The two .courant gate keys act only with FAST_UNSTEADY_CN_ROUNDING_NATIVE=1, which also
+       takes the HEC-RAS 7.0.2 rounding forms of the 2D curve-number loss (docs/2d-infiltration.md).
+      plan.2d_with_fv1d admits one fixed-step, theta-one finite-volume reach connected
+      to one diffusion-wave area by plain broad-crested lateral weirs. The route is unqualified.
       geometry.pool_network admits, for a qualification run, a finite-difference 1D plan with
       river crossings beside several lateral weirs into storage areas. The capability report
       lists it in unqualified_features_used when admitted. geometry.lateral_gate_and_culvert
@@ -170,7 +176,7 @@ USAGE:
       levels on 2D-only diffusion wave and refuses a level below the area's starting level.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg|gpu-amg] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N] [--allow-unqualified-ruleset] [--require-intel-libm]
-        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|bc.pump_rules|geometry.pump_ramps|geometry.reach_pump|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory]...
+        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|bc.pump_rules|geometry.pump_ramps|geometry.reach_pump|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode]...
         [--correct-face-courant-record] [--correct-bc-withdrawal-volume] [--experimental-first-row-rule]
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
@@ -325,8 +331,11 @@ impl Args {
             allow_unqualified_inline_weir: has(dispatch::INLINE_WEIR_KEY),
             admissions: Admissions {
                 ic_point_levels: has(capability::IC_POINTS),
+                precipitation_hydrograph: has(fast_unsteady_bundle::precipitation_hydrograph::KEY),
             },
             allow_unqualified_short_step: has(fast_unsteady_2d::route::UNQUALIFIED_SHORT_STEP),
+            allow_unqualified_dw_restart: has(fast_unsteady_2d::route::UNQUALIFIED_DW_RESTART),
+            allow_unqualified_midnight_restart_name: has(dispatch::MIDNIGHT_RESTART_NAME),
             gates: Gate::ALL
                 .into_iter()
                 .filter(|gate| has(gate.name()))
@@ -351,8 +360,10 @@ impl Args {
     /// The switches a 2D solve runs with. Pass-through only: the short-step opt-in is the one
     /// parsed from `--allow-unqualified-feature`, and stays false without it.
     fn route_switches(&self) -> fast_unsteady_2d::route::Switches {
+        let options = self.dispatch_options();
         fast_unsteady_2d::route::Switches {
-            allow_short_step: self.dispatch_options().allow_unqualified_short_step,
+            allow_short_step: options.allow_unqualified_short_step,
+            allow_swe_rain: options.allow_unqualified_rain,
             ..self.switches
         }
     }
@@ -586,9 +597,7 @@ fn plan_restart(
     if route != Some(Route::Fd1d) || !requested {
         return serde_json::Value::Null;
     }
-    let opt_ins = options.inline_opt_ins();
-    let Ok(model) = Model::from_bundle_with_inline_opt_ins(b, ic_oracle, options.forms, opt_ins)
-    else {
+    let Ok(model) = dispatch::read_fd_model(b, ic_oracle, options) else {
         return serde_json::Value::Null;
     };
     let Some(write) = model.restart_write.as_ref() else {
@@ -1194,6 +1203,7 @@ fn run(argv: &[String]) -> ExitCode {
             let mut restart_report = serde_json::Value::Null;
             let mut restart_files: Vec<(String, Vec<u8>)> = Vec::new();
             let mut restart_written = RestartWritten::default();
+            let mut dw_restart_files = false;
             let tree = match route {
                 Route::Fv1d { crossings } => {
                     let (result, backend) = match solve_fv(&b, args.backend.as_deref(), crossings) {
@@ -1272,6 +1282,31 @@ fn run(argv: &[String]) -> ExitCode {
                     applied_corrections = solved.corrections.clone();
                     solve_warnings = solved.warnings.clone();
                     applied_switches = solved.assumption_switches.clone();
+                    if let Some(restart) = solved.restart_output {
+                        restart_report = json!({
+                            "request": restart.request,
+                            "refusal": restart.refusal,
+                            "written": restart.written,
+                            "files": restart.files.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                        });
+                        restart_written = restart.written;
+                        restart_files = restart.files;
+                        dw_restart_files = !restart_files.is_empty();
+                        if dw_restart_files {
+                            caps.unqualified_features_used.push("restart.2d_write");
+                        }
+                    }
+                    let omitted_before = caps.omitted_outputs.entries.len();
+                    caps.omitted_outputs.entries.retain(|entry| {
+                        entry.family != omitted_outputs::FAMILY_REFERENCE_OUTPUT
+                            || !fast_unsteady_results::twod::wrote_reference_output(
+                                &solved.tree,
+                                entry.output,
+                            )
+                    });
+                    if caps.omitted_outputs.entries.len() != omitted_before {
+                        caps.unqualified_features_used.push("output.2d_reference");
+                    }
                     let cap_rows = solved.same_mesh_cap_rows.as_ref();
                     if let Some(warning) = cap_rows.and_then(|c| c.warning()) {
                         eprintln!("Warning: {warning}");
@@ -1315,13 +1350,24 @@ fn run(argv: &[String]) -> ExitCode {
                         "linear_solver": solved.linear_solver,
                         "mkl_threads": (backend == Backend::Mkl)
                             .then_some(fast_unsteady_2d::route::MKL_THREADS),
-                        "ic_source": "computed",
+                        "ic_source": if caps.features.iter().any(|feature| feature.key == "ic.restart_file") {
+                            "restart_file"
+                        } else {
+                            "computed"
+                        },
                         "powf": powf_source,
                         "run_s": solved.run_s,
-                        "threads": if engine == Engine2d::SweElm { args.threads } else { 1 },
+                        "threads": if matches!(engine, Engine2d::SweElm | Engine2d::CoupledSweElm) {
+                            args.threads
+                        } else {
+                            1
+                        },
                         "placeholder_reach": !matches!(
                             engine,
-                            Engine2d::CoupledDiffusionWave | Engine2d::DirectCoupledDiffusionWave
+                            Engine2d::CoupledDiffusionWave
+                                | Engine2d::CoupledSweElm
+                                | Engine2d::CoupledFv1dDiffusionWave
+                                | Engine2d::DirectCoupledDiffusionWave
                         ),
                     });
                     if let Some(c) = cap_rows {
@@ -1389,6 +1435,17 @@ fn run(argv: &[String]) -> ExitCode {
                         let t_run = t1.elapsed().as_secs_f64();
                         (restart_files, restart_report, restart_written) =
                             restart_outputs(&model, &out, &b.summary);
+                        solve_warnings.extend(
+                            restart_files
+                                .iter()
+                                .filter(|(name, _)| name.ends_with(" 2400.rst"))
+                                .map(|(name, _)| {
+                                    format!(
+                                        "restart file {name}: the midnight name form is an \
+                                         assumption for HEC-RAS 7.0.2"
+                                    )
+                                }),
+                        );
                         let v = report::values(&model, &out, t_run);
                         engine_report = json!({"engine": "fd1d", "route": route.name(),
                             "solver": solver_of(model.linear_solver()),
@@ -1404,6 +1461,17 @@ fn run(argv: &[String]) -> ExitCode {
                     }
                 }
             };
+            if dw_restart_files {
+                for (name, _) in &restart_files {
+                    let path = fast_unsteady_bundle::restart_write::output_path(&out, name);
+                    if path == out || path.symlink_metadata().is_ok() {
+                        return fail(
+                            1,
+                            format!("restart output already exists: {}", path.display()),
+                        );
+                    }
+                }
+            }
             let t_engine_end = t0.elapsed().as_secs_f64();
             let t_img = Instant::now();
             let mut image =
@@ -1449,7 +1517,16 @@ fn run(argv: &[String]) -> ExitCode {
             let write_s = t_w.elapsed().as_secs_f64();
             for (name, bytes) in &restart_files {
                 let path = fast_unsteady_bundle::restart_write::output_path(&out, name);
-                if let Err(e) = std::fs::write(&path, bytes) {
+                let write = if dw_restart_files {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+                } else {
+                    std::fs::write(&path, bytes)
+                };
+                if let Err(e) = write {
                     return fail(1, format!("{}: {e}", path.display()));
                 }
             }
@@ -1711,6 +1788,10 @@ fn record_rule_switches(receipt: &mut serde_json::Value, switches: RuleSwitches)
     receipt["face_split_intel_powf"] = json!(switches.face_split_intel_powf);
     receipt["warmup_weight_intel_powf"] = json!(switches.warmup_weight_intel_powf);
     receipt["cap_warmup_step"] = json!(switches.cap_warmup_step);
+    receipt["zero_initial_weir_flow"] = json!(switches.zero_initial_weir_flow);
+    receipt["same_mesh_culvert"] = json!(switches.same_mesh_culvert);
+    receipt["same_mesh_weir_equation"] = json!(switches.same_mesh_weir_equation);
+    receipt["same_mesh_user_gate"] = json!(switches.same_mesh_user_gate);
 }
 
 /// Records in a solve receipt whether each default-off rule switch was on, by its field name.
@@ -2040,11 +2121,19 @@ mod tests {
                 face_split_intel_powf: on,
                 warmup_weight_intel_powf: !on,
                 cap_warmup_step: on,
+                zero_initial_weir_flow: !on,
+                same_mesh_culvert: on,
+                same_mesh_weir_equation: !on,
+                same_mesh_user_gate: on,
             };
             record_rule_switches(&mut receipt, switches);
             assert_eq!(receipt["face_split_intel_powf"], json!(on));
             assert_eq!(receipt["warmup_weight_intel_powf"], json!(!on));
             assert_eq!(receipt["cap_warmup_step"], json!(on));
+            assert_eq!(receipt["zero_initial_weir_flow"], json!(!on));
+            assert_eq!(receipt["same_mesh_culvert"], json!(on));
+            assert_eq!(receipt["same_mesh_weir_equation"], json!(!on));
+            assert_eq!(receipt["same_mesh_user_gate"], json!(on));
             assert_eq!(receipt["verdict"], "written");
         }
     }

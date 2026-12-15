@@ -56,7 +56,7 @@ one- and eight-core runs. The native eight-core control and the retained
 one-core oneMKL 2026.1 result pass the proposal. The retained MKL result took
 19.129 s with result collection under load and preserves whole-plan L1.
 
-worker04 receipts are under
+validation host receipts are under
 `p4b/reports/Chippewa_p02_swe/r4-{faer,native,mkl}-l3*`.
 
 ## BaldEagle stock structure dependencies
@@ -150,7 +150,7 @@ the row selection and keeps the first six matrix systems available for
 arithmetic comparison. Later spillway transport, the carried connection
 face velocity and output precision require further qualification.
 
-worker04 evidence is `p4b/r4-swe-p19-opening-partial.log`,
+validation host evidence is `p4b/r4-swe-p19-opening-partial.log`,
 `p4b/reports/BE19_swe/r4-opening-partial/report.json` and
 `p4b/captures/BE19_swe/startup2`.
 
@@ -182,7 +182,7 @@ openings and gate flows. The maximum physical WSE difference remains
 whole-file L1 at 84/84 datasets and all compared summary attributes.
 It took 19.251 s under load versus 29.422 s native unsteady.
 
-worker04 evidence is `p4b/captures/BE19_swe/r5-geometry2`,
+validation host evidence is `p4b/captures/BE19_swe/r5-geometry2`,
 `p4b/r5-pressure-probe-gravity.log`, `p4b/scripts/p4b-r5-next.py` and
 `p4b/reports/BE19_swe/r5-gravity/report.json`.
 
@@ -220,7 +220,7 @@ largest remaining face velocity difference is 11.334108 ft/s at the gate
 face. The replay fails L1 and L2. Chippewa p02 retains L1 across all 84
 result datasets and all compared nonvolatile attributes.
 
-worker04 evidence is `p4b/captures/BE19_swe/r5-grid`,
+validation host evidence is `p4b/captures/BE19_swe/r5-grid`,
 `p4b/r5-pressure-probe-grid-exact.log`, `p4b/r5-swe-grid-crest.log` and
 `p4b/reports/BE19_swe/r5-grid-crest/report.json`.
 
@@ -237,7 +237,7 @@ and 2,399,102 of 3,230,613 base velocity values are bitwise. The maximum
 WSE error and physical wet/dry count remain 2.4960938 ft and 104. The run
 fails L1 and L2. Chippewa p02 passes whole-file L1 again.
 
-worker04 evidence is in the `r5-half-crest-port` comparison reports for
+validation host evidence is in the `r5-half-crest-port` comparison reports for
 both plans. The full p19 and Chippewa replays took 102.509 s and 19.316 s
 under load.
 
@@ -279,7 +279,7 @@ removes that drift and keeps the maximum physical WSE difference below
 1.7e-11 ft through native step 5452. Computing those carry velocities
 from the structure-adjusted section area remains open.
 
-worker04 evidence is `p4b/r5-swe-outlet-exact-clean.log`,
+validation host evidence is `p4b/r5-swe-outlet-exact-clean.log`,
 `p4b/reports/BE19_swe/r5-outlet-exact-clean/report.json`,
 `p4b/captures/BE19_swe/r5-main`, and the two comparison traces under
 `p4b/r5-main-outlet-crest-rust` and `p4b/r5-main-held-crest-carry`.
@@ -321,7 +321,7 @@ matches 74 of 136 datasets and has seven differing summary attributes.
 L1 and L2 still fail. The whole-model volume error is -53.9317 acre-ft
 against -45.2978 acre-ft native. Chippewa p02 retains whole-file L1.
 
-worker04 evidence is `p4b/runs/BE19_swe/r5-linux-velocity-writes`,
+validation host evidence is `p4b/runs/BE19_swe/r5-linux-velocity-writes`,
 `p4b/scripts/p4b-r5-limiter-grouped.py`,
 `p4b/r5-swe-connection-limit.log` and the `r5-connection-limit`
 comparison reports for both plans.
@@ -362,7 +362,7 @@ match. Held samples through warmup steps five and six verify the
 existing known-volume multiplication order. The characteristic
 departure term is the next source to trace.
 
-worker04 evidence is `p4b/r5-swe-opening-cap.log` and the
+validation host evidence is `p4b/r5-swe-opening-cap.log` and the
 `r5-opening-cap` reports for both plans, the selector under
 `p4b/captures/BE19_swe/r5-grid`, and the startup capture under
 `p4b/captures/BE19_swe/r5-startup-known`.
@@ -391,7 +391,7 @@ Dry-face stage reporting and iteration diagnostics still differ.
 
 Evidence is under `p4b/captures/BE19_swe/r5-partial-outlet`,
 `p4b/r5-departure-outlet-rust.log` and the two `r5-outlet-refresh`
-comparison reports on worker04.
+comparison reports on the validation host.
 
 ### Round 5 terminal tangent stencil
 
@@ -426,7 +426,7 @@ row 49 on face 3739. The largest face-velocity difference is
 whole-file L1 across its 84 datasets and compared nonvolatile attributes.
 
 The complete comparisons are in the two `r5-stencil-pack` report
-directories and `p4b/r5-swe-stencil-pack.log` on worker04.
+directories and `p4b/r5-swe-stencil-pack.log` on the validation host.
 
 The follow-up trace compares the first 110 MKL pressure systems during
 warmup, including each CSR pattern, matrix, right-hand side and correction.
@@ -467,7 +467,7 @@ counts match. Normal-depth stages per face differ by at most one
 float32 step, and maximum per-face flow difference is 0.0078125 cfs.
 L1 and L2 fail. Chippewa retains whole-file L1.
 
-worker04 evidence is in `r5-ghost-and-crest` for both plans, the normal-depth
+validation host evidence is in `r5-ghost-and-crest` for both plans, the normal-depth
 lookup samples in `p4b/captures/BE19_swe/r5-main`, and the starting
 profiles in `p4b/captures/BE19_swe/r5-warmup`.
 
@@ -496,7 +496,7 @@ The former precomputed slope quotient reproduces 331.
 The signed-zero and outlet-order checkpoint matches the saved
 velocities through base row 177. The first grid WSE and velocity
 differences occur together at row 178. The step 1832 and outlet
-evidence is in worker04 `p4b/captures/BE19_swe/r5-wet-transition` and
+evidence is in validation host `p4b/captures/BE19_swe/r5-wet-transition` and
 `p4b/captures/BE19_swe/r5-spillway-onset`.
 
 ### Round 5 single-precision pool row
@@ -532,7 +532,7 @@ The candidate volume error is -45.2959 acre-ft against -45.2978 acre-ft
 native. Five summary attributes differ. L1 and L2 fail. Chippewa
 retains whole-file L1.
 
-worker04 evidence is in the two `r5-pool-f32` reports and
+validation host evidence is in the two `r5-pool-f32` reports and
 `p4b/r5-swe-pool-f32.log`. The native and Rust pressure evidence
 before the pool correction is in `r5-spillway-onset` and
 `r5-spillway-slope-rust`. The slope-order correction matches the
@@ -575,4 +575,4 @@ has the same face area and a departure-velocity difference of about
 cell 3076. The prior state needs a closer comparison to find its source.
 
 The complete p19 and Chippewa results are in the two
-`r5-sampled-status` comparison directories on worker04.
+`r5-sampled-status` comparison directories on the validation host.

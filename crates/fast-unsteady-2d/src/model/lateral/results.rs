@@ -1,7 +1,7 @@
 //! Native-layout finite-difference, mesh and lateral-weir results on the shared clock.
 
 use super::{LateralCoupledModel, LateralCoupledOutput};
-use crate::model::AreaRun;
+use crate::mesh::Mesh;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_fd1d::{lateral_mesh::LateralMesh, model::CrossingNode, report};
 use fast_unsteady_h5::build::{
@@ -13,7 +13,7 @@ use fast_unsteady_results::{
 use std::collections::BTreeMap;
 
 #[derive(Debug)]
-pub(super) struct LateralOutputMap {
+pub(in crate::model) struct LateralOutputMap {
     cells: Vec<usize>,
     segment_cells: Vec<usize>,
     hydraulic_cells: Vec<usize>,
@@ -22,7 +22,7 @@ pub(super) struct LateralOutputMap {
 }
 
 impl LateralOutputMap {
-    pub(super) fn new(
+    pub(in crate::model) fn new(
         weir: &LateralMesh,
         edges: &BTreeMap<[usize; 2], (usize, usize)>,
     ) -> Result<Self, String> {
@@ -67,7 +67,7 @@ impl LateralOutputMap {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct LateralSeries {
+pub(in crate::model) struct LateralSeries {
     common: [LateralWeirSeries; 3],
     tailwater: [Vec<f32>; 3],
     cells: [Vec<f32>; 3],
@@ -95,12 +95,12 @@ fn at_station(
 }
 
 impl LateralSeries {
-    pub(super) fn record(
+    pub(in crate::model) fn record(
         &mut self,
         map: &LateralOutputMap,
         weir: &LateralMesh,
         [section_stage, section_flow]: [&[f32]; 2],
-        (area, stages): (&AreaRun<'_>, &[f64]),
+        (mesh, stages): (&Mesh, &[f64]),
         flow: &[f32],
         cadence: [bool; 3],
     ) {
@@ -127,7 +127,7 @@ impl LateralSeries {
         let cells: Vec<_> = map.cells.iter().map(|&i| stage_of(i) as f32).collect();
         let wet = |i: usize| {
             let cell = map.cells[i];
-            stage_of(cell) > f64::from(area.geometry.mesh.cells[cell].minimum_elevation)
+            stage_of(cell) > f64::from(mesh.cells[cell].minimum_elevation)
         };
         let mut tailwater = vec![cells[0]];
         for (i, pair) in cells.windows(2).enumerate() {
@@ -160,7 +160,7 @@ impl LateralSeries {
                 continue;
             }
             let elevation = stage_of(cell);
-            let invert = f64::from(area.geometry.mesh.cells[cell].minimum_elevation);
+            let invert = f64::from(mesh.cells[cell].minimum_elevation);
             let tail = (elevation > invert).then_some(elevation as f32);
             let (_, _, ratio) = weir.hydraulics(piece, section_stage, tail);
             submergence = submergence.max(ratio);
@@ -283,31 +283,23 @@ impl LateralCoupledModel {
     ) -> Result<ResultsTree, String> {
         let river = report::values(&self.river, &output.river, wall_seconds);
         let mut tree = computed_1d(&bundle.summary, &self.river.xs, &river)?;
-        self.write_schematic_nodes(bundle, &mut tree)?;
-        let mesh = self.mesh.fixed_step_result_tree(bundle, &output.mesh)?;
-        let mesh_path = |name: &str| {
-            [
-                "/2D Flow Areas",
-                "/2D Global",
-                "/Geometry Info/2D Area(s)",
-                "/Volume Accounting 2D",
-            ]
-            .iter()
-            .any(|part| name.contains(part))
+        let laterals = LateralOutputs {
+            xs: &self.river.xs,
+            weirs: &self.river.mesh_laterals,
+            geometry: &self.mesh.geometry,
+            maps: &self.lateral_maps,
+            series: &output.lateral_series,
         };
-        tree.groups
-            .extend(mesh.groups.into_iter().filter(|(name, _)| mesh_path(name)));
-        tree.datasets.extend(
-            mesh.datasets
-                .into_iter()
-                .filter(|dataset| mesh_path(&dataset.name)),
-        );
+        laterals.write_schematic_nodes(bundle, &mut tree, &self.river.crossing_nodes())?;
+        let mesh = self.mesh.fixed_step_result_tree(bundle, &output.mesh)?;
+        append_mesh_outputs(&mut tree, mesh);
         let mesh_volume = output.mesh.areas[0].volume_accounting;
         let internal = (output.internal_inflow_ft3 / 43_560.0) as f32;
         let start = river.volume.volume_start + mesh_volume.volume_start;
         let end = river.volume.volume_end + mesh_volume.volume_end;
         let inflow = river.volume.flux_in + (mesh_volume.flux_in - internal);
-        let outflow = river.volume.flux_out + mesh_volume.flux_out;
+        let internal_out = (output.internal_outflow_ft3 / 43_560.0) as f32;
+        let outflow = river.volume.flux_out + (mesh_volume.flux_out - internal_out);
         let mesh_contributes = [
             mesh_volume.volume_start,
             mesh_volume.volume_end,
@@ -338,17 +330,26 @@ impl LateralCoupledModel {
                 attr_str("Vol Accounting in", "Acre Feet"),
             ],
         ));
-        let blocks = ["Base Output", "DSS Hydrograph Output", "DSS Profile Output"]
-            .map(|block| format!("{UNSTEADY}/Output/Output Blocks/{block}/Unsteady Time Series"));
+        let blocks = lateral_result_blocks();
         debug_assert_eq!(blocks[0], BASE_TS);
         super::calibration::write_dry_regions(self, bundle, output, &blocks[..2], &mut tree)?;
-        for ((weir, map), series) in self
-            .river
-            .mesh_laterals
-            .iter()
-            .zip(&self.lateral_maps)
-            .zip(&output.lateral_series)
-        {
+        laterals.write_series(&mut tree);
+        Ok(tree)
+    }
+}
+
+pub(in crate::model) struct LateralOutputs<'a> {
+    pub xs: &'a [[String; 4]],
+    pub weirs: &'a [LateralMesh],
+    pub geometry: &'a crate::geometry::Geometry,
+    pub maps: &'a [LateralOutputMap],
+    pub series: &'a [LateralSeries],
+}
+
+impl LateralOutputs<'_> {
+    pub(in crate::model) fn write_series(&self, tree: &mut ResultsTree) {
+        let blocks = lateral_result_blocks();
+        for ((weir, map), series) in self.weirs.iter().zip(self.maps).zip(self.series) {
             let last = weir.stations.len() - 1;
             let stations: Vec<_> = weir
                 .stations
@@ -363,7 +364,7 @@ impl LateralCoupledModel {
                             .partition_point(|&point| point <= station)
                             - 1
                     };
-                    self.river.xs[map.headwater_sections[i]][2].clone()
+                    self.xs[map.headwater_sections[i]][2].clone()
                 })
                 .collect();
             LateralWeirValues {
@@ -379,7 +380,7 @@ impl LateralCoupledModel {
                 cadences: &series.common,
                 rules: None,
             }
-            .write(&mut tree, &blocks);
+            .write(tree, &blocks);
             let face_points: Vec<_> = weir.tailwater_points.iter().map(|&i| i as i32).collect();
             let segment_cells: Vec<_> = map
                 .segment_cells
@@ -439,38 +440,42 @@ impl LateralCoupledModel {
                 );
             }
         }
-        Ok(tree)
     }
 
-    fn write_schematic_nodes(&self, bundle: &Bundle, tree: &mut ResultsTree) -> Result<(), String> {
+    pub(in crate::model) fn write_schematic_nodes(
+        &self,
+        bundle: &Bundle,
+        tree: &mut ResultsTree,
+        crossings: &[CrossingNode],
+    ) -> Result<(), String> {
         let group = "Geometry/GeomPreprocess/NODE2ICS";
         let (_, xs_nodes) = bundle.h5.i32_array(&format!("{group}/ICS2NODE"))?;
         let (_, node_sections) = bundle.h5.i32_array(&format!("{group}/NODE2ICS"))?;
         let count = node_sections.len();
-        if xs_nodes.len() < self.river.xs.len() {
+        if xs_nodes.len() < self.xs.len() {
             return Err("coupled schematic is missing cross-section nodes".into());
         }
         let mut nodes = vec![String::new(); count];
-        for ([river, reach, station, _], node) in self.river.xs.iter().zip(xs_nodes) {
+        for ([river, reach, station, _], node) in self.xs.iter().zip(xs_nodes) {
             let index = usize::try_from(node - 1)
                 .ok()
                 .filter(|&i| i < count)
                 .ok_or("cross section points outside the coupled schematic")?;
             nodes[index] = format!("{river} {reach} {station} XS");
         }
-        for weir in &self.river.mesh_laterals {
+        for weir in self.weirs {
             let label = nodes
                 .get_mut(weir.node)
                 .filter(|value| value.is_empty())
                 .ok_or("lateral structure overlaps the coupled schematic")?;
             *label = format!("{} LS", weir.name);
         }
-        label_crossings(&mut nodes, &self.river.crossing_nodes())?;
+        label_crossings(&mut nodes, crossings)?;
         let empty: Vec<_> = nodes.iter_mut().filter(|s| s.is_empty()).collect();
-        if empty.len() != self.mesh.geometry.areas.len() {
+        if empty.len() != self.geometry.areas.len() {
             return Err("coupled schematic has unexpected unbound nodes".into());
         }
-        for (label, area) in empty.into_iter().zip(&self.mesh.geometry.areas) {
+        for (label, area) in empty.into_iter().zip(&self.geometry.areas) {
             *label = format!("{} 2D", area.name);
         }
         let path = format!("{UNSTEADY}/Geometry Info/Node Info");
@@ -479,6 +484,61 @@ impl LateralCoupledModel {
             .push(string_dataset(&path, 132, &nodes, false));
         Ok(())
     }
+}
+
+fn lateral_result_blocks() -> [String; 3] {
+    ["Base Output", "DSS Hydrograph Output", "DSS Profile Output"]
+        .map(|block| format!("{UNSTEADY}/Output/Output Blocks/{block}/Unsteady Time Series"))
+}
+
+pub(in crate::model) fn append_mesh_outputs(tree: &mut ResultsTree, mesh: ResultsTree) {
+    let mesh_path = |name: &str| {
+        [
+            "/2D Flow Areas",
+            "/2D Global",
+            "/Geometry Info/2D Area(s)",
+            "/Volume Accounting 2D",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+    };
+    tree.groups
+        .extend(mesh.groups.into_iter().filter(|(name, _)| mesh_path(name)));
+    tree.datasets.extend(
+        mesh.datasets
+            .into_iter()
+            .filter(|dataset| mesh_path(&dataset.name)),
+    );
+}
+
+/// The faces in link order and their wetted crest-call areas for DW velocity reporting.
+pub(in crate::model) fn wetted_weir_faces(
+    weir: &LateralMesh,
+    receivers: &[(usize, usize)],
+    section_stages: &[f32],
+    tailwater: &[Option<f32>],
+) -> (Vec<usize>, Vec<(usize, f32)>) {
+    let mut faces = Vec::new();
+    let mut spans = Vec::<(usize, [f32; 2])>::new();
+    let mut total = 0.0f32;
+    for ((piece, &(face, _)), &tail) in weir.pieces.iter().zip(receivers).zip(tailwater) {
+        if !faces.contains(&face) {
+            faces.push(face);
+        }
+        for call in weir.weir_calls(piece, section_stages, tail).calls {
+            let before = total;
+            total += (0.5 * (call.end - call.start)) * (call.head[0] + call.head[1]);
+            match spans.iter_mut().find(|entry| entry.0 == face) {
+                Some(entry) => entry.1[1] = total,
+                None => spans.push((face, [before, total])),
+            }
+        }
+    }
+    let wetted = spans
+        .into_iter()
+        .map(|(face, [before, after])| (face, after - before))
+        .collect();
+    (faces, wetted)
 }
 
 /// Names the rated river crossings in the coupled node table, as the standalone writer does:

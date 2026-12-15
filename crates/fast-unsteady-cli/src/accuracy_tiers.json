@@ -24,7 +24,7 @@
     },
     "aq-addendum": {
       "sha256": "9386c621b0c08b1c28ee296a507f50a0fb80bb8c312df65fac19f54ae7e8dfa9",
-      "description": "Accelerator qualification (AQ) addendum, closed 2026-12-09, Linux x86_64 (worker07, oneMKL). SWE-ELM Chippewa p02: the Linux oneMKL CPU path (main d2a2ac84, job 84508) is not at parity with native HEC-RAS (0.165771 ft, 314 wet/dry changes); the GPU AMG path is not qualified. Diffusion-wave GPU AMG qualified at L2."
+      "description": "Accelerator qualification (AQ) addendum, closed 2026-12-09, Linux x86_64 (validation host, oneMKL). SWE-ELM Chippewa p02: the Linux oneMKL CPU path (main d2a2ac84, job 84508) is not at parity with native HEC-RAS (0.165771 ft, 314 wet/dry changes); the GPU AMG path is not qualified. Diffusion-wave GPU AMG qualified at L2."
     }
   },
   "entries": [

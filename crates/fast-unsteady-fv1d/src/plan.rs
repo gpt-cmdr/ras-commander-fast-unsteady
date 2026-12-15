@@ -2,7 +2,7 @@
 
 use crate::arithmetic::Arithmetic;
 use crate::boundary::{self, Boundary};
-use crate::clock::Schedule;
+use crate::clock::{Schedule, StepTime};
 use crate::continuity::IterationLimits;
 use crate::crossing::read_crossings;
 use crate::crossing_output::CrossingOutput;
@@ -11,7 +11,7 @@ use crate::initial::FaceProfile;
 use crate::node_envelope::NodeEnvelope;
 use crate::pool::{HagerWeir, attach_lateral_pool};
 use crate::pool_output::{PoolOutput, PoolSample};
-use crate::step::{CrossingStep, LateralStep, WetStep, WetStepState};
+use crate::step::{CrossingStep, LateralStep, WetStep, WetStepSolution, WetStepState};
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_fd1d::engine::Output;
 use fast_unsteady_fd1d::htab::{read_xs_property, read_xs_tables};
@@ -31,9 +31,39 @@ pub struct PlanResult {
     pub solves: usize,
 }
 
+/// The reach state and clock for a coupled trial. Each repeat starts at the same accepted state.
+pub struct MeshTrial<'a> {
+    pub river: &'a WetStep<'a>,
+    pub previous: &'a WetStepState,
+    pub time: StepTime,
+    pub main_step: Option<usize>,
+}
+
+/// Connects the existing FV plan clock and result writer to a mesh exchange driver.
+pub trait MeshLateral {
+    fn initialize(&mut self, face_stages_ft: &[f32]) -> Result<(), String>;
+    fn record_main_start(&mut self, stages_ft: &[f32], flows_cfs: &[f32]) -> Result<(), String>;
+    fn advance(
+        &mut self,
+        trial: MeshTrial<'_>,
+        solver: &mut dyn LinearSolver,
+    ) -> Result<WetStepSolution, String>;
+    fn record_river_balance(&mut self, river: &Output);
+}
+
+/// Runs a validated lateral mesh route with the standalone FV startup, clock and output sampling.
+/// The caller supplies the validated structure and 2D inputs it consumes.
+pub fn solve_mesh_lateral(
+    bundle: &Bundle,
+    solver: &mut dyn LinearSolver,
+    coupling: &mut dyn MeshLateral,
+) -> Result<PlanResult, String> {
+    solve_plan(bundle, solver, false, Some(coupling))
+}
+
 /// Runs the supported finite-volume plan and constructs its HDF results tree.
 pub fn solve(bundle: &Bundle, solver: &mut dyn LinearSolver) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, false)
+    solve_plan(bundle, solver, false, None)
 }
 
 /// Runs a native-bundle crossing comparison through the experimental FV coupling.
@@ -41,7 +71,7 @@ pub fn solve_crossings(
     bundle: &Bundle,
     solver: &mut dyn LinearSolver,
 ) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, true)
+    solve_plan(bundle, solver, true, None)
 }
 
 /// The encroachment feature in `caps`, as a refusal message, whatever its support class.
@@ -62,21 +92,31 @@ fn solve_plan(
     bundle: &Bundle,
     solver: &mut dyn LinearSolver,
     rated: bool,
+    mut mesh: Option<&mut dyn MeshLateral>,
 ) -> Result<PlanResult, String> {
     let caps = fast_unsteady_bundle::capability::assess(bundle)?;
-    if let Some(refused) = caps
-        .refusals()
-        .find(|f| !rated || f.key != "geometry.structures")
-    {
+    if let Some(refused) = caps.refusals().find(|feature| {
+        let key = feature.key.as_str();
+        !(rated && key == "geometry.structures"
+            || mesh.is_some()
+                && matches!(
+                    key,
+                    "geometry.structures"
+                        | "geometry.2d_flow_areas"
+                        | "geometry.bc_lines"
+                        | "geometry.2d_mesh_authoring"
+                ))
+    }) {
         return Err(format!("{}: {}", refused.key, refused.detail));
     }
     if let Some(refused) = encroachment_refusal(&caps) {
         return Err(refused);
     }
-    let lateral = caps
-        .features
-        .iter()
-        .any(|feature| feature.key == "geometry.fv_lateral_pool");
+    let lateral = mesh.is_none()
+        && caps
+            .features
+            .iter()
+            .any(|feature| feature.key == "geometry.fv_lateral_pool");
     let plan = &bundle.summary.plan;
     let parameters = &bundle.summary.plan_parameters;
     if parameters.get("1D Methodology").and_then(|v| v.as_text()) != Some("Finite Volume")
@@ -94,6 +134,8 @@ fn solve_plan(
     let grid = Grid::read(&bundle.h5)?;
     let grid = if lateral {
         attach_lateral_pool(bundle, grid)?
+    } else if mesh.is_some() {
+        grid.with_coupled_terminal_storage(&bundle.h5)?
     } else {
         grid
     };
@@ -114,7 +156,7 @@ fn solve_plan(
     let geometry = if rated {
         XGeometry::read_with_crossings(geometry_path)
     } else {
-        XGeometry::read_with_lateral(geometry_path, lateral)
+        XGeometry::read_with_lateral(geometry_path, lateral || mesh.is_some())
     }
     .map_err(|e| e.to_string())?;
     let boundaries = boundary::read(&bundle.h5, &grid)?;
@@ -135,6 +177,8 @@ fn solve_plan(
         weir.computed_profile(bundle, grid.initial_pool_stage_ft().unwrap() as f32)?
     } else if rated {
         (FaceProfile::computed_with_crossings(bundle)?, 0.0)
+    } else if mesh.is_some() {
+        (FaceProfile::computed_with_dry_mesh_laterals(bundle)?, 0.0)
     } else {
         (FaceProfile::computed(bundle)?, 0.0)
     };
@@ -143,7 +187,12 @@ fn solve_plan(
     } else {
         profile.cell_stages(&grid)?
     };
-    let mut state = WetStepState::starting(cell_stages, profile.velocities_ft_s(&grid)?);
+    let velocities = if mesh.is_some() {
+        profile.mesh_velocities_ft_s(&grid, bundle)?
+    } else {
+        profile.velocities_ft_s(&grid)?
+    };
+    let mut state = WetStepState::starting(cell_stages, velocities);
     let step = WetStep {
         grid: &grid,
         geometry: &geometry,
@@ -185,6 +234,9 @@ fn solve_plan(
     };
     let mut wse = as_f32(&profile.elevation_ft);
     let mut flow = as_f32(&profile.discharge_cfs);
+    if let Some(mesh) = mesh.as_deref_mut() {
+        mesh.initialize(&wse)?;
+    }
     let mut node_envelope = NodeEnvelope::new(&wse, &flow);
     let mut envelope = (wse.clone(), flow.clone());
     let starting_faces = weir.as_ref().map(|_| wse.clone());
@@ -263,6 +315,9 @@ fn solve_plan(
                     .collect::<Vec<_>>();
                 output.record(&initial, [true; 3]);
             }
+            if let Some(mesh) = mesh.as_deref_mut() {
+                mesh.record_main_start(&wse, &flow)?;
+            }
             record(
                 &mut out,
                 &spec,
@@ -286,7 +341,17 @@ fn solve_plan(
             starts = false;
         }
         let start = Instant::now();
-        let next = if rated {
+        let next = if let Some(mesh) = mesh.as_deref_mut() {
+            mesh.advance(
+                MeshTrial {
+                    river: &step,
+                    previous: &state,
+                    time: input,
+                    main_step: (!input.warmup).then_some(out.steps + 1),
+                },
+                solver,
+            )
+        } else if rated {
             step.advance_with_crossings(
                 solver,
                 &state,
@@ -418,6 +483,9 @@ fn solve_plan(
         return Err("Q1D output requires at least one simulation time step".into());
     }
     out.volume_end = volume(&wse);
+    if let Some(mesh) = mesh {
+        mesh.record_river_balance(&out);
+    }
     if let Some(pool) = &pool_output {
         storage_volume.as_mut().unwrap()[1] =
             pool.summary_volume_acre_ft(state.cell_stage_ft[0] as f32);

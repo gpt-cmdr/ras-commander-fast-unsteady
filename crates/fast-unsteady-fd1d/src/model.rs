@@ -1208,7 +1208,7 @@ impl Model {
         // critical-boundary slicing combined with other per-step state at the first sliced step.
         // Predicting it here keeps `capabilities` equal to `solve`.
         crate::time_slice::preflight(&model)?;
-        model.restart_write = crate::restart_write::plan(b, &model, restart_start);
+        model.restart_write = crate::restart_write::plan(b, &model, restart_start, false);
         Ok(model)
     }
 }

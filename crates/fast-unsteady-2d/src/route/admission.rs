@@ -27,6 +27,8 @@ pub enum Gate {
     CoupledBridges,
     /// The direct 1D/2D reach-end interface route (slot DS).
     DirectInterface,
+    /// A finite-difference reach connected to a SWE-ELM mesh by lateral structures.
+    CoupledSweElm,
     /// A curve-number infiltration layer under Courant stepping.
     InfiltrationCourant,
     /// A percent-impervious layer under Courant stepping.
@@ -34,16 +36,23 @@ pub enum Gate {
     /// A step across a rain record time where the rate changes, with structures: split it by
     /// time instead of refusing it ([`straddling_step`]).
     RainStraddlingStep,
+    /// Deficit-and-constant infiltration on the fixed-step 2D diffusion-wave route.
+    DeficitConstant,
+    /// Fixed-step FV 1D and diffusion-wave 2D lateral exchange.
+    CoupledFv1d,
 }
 
 impl Gate {
     /// Every gate, in declaration order.
-    pub const ALL: [Gate; 5] = [
+    pub const ALL: [Gate; 8] = [
         Self::CoupledBridges,
         Self::DirectInterface,
+        Self::CoupledSweElm,
         Self::InfiltrationCourant,
         Self::ImperviousCourant,
         Self::RainStraddlingStep,
+        Self::DeficitConstant,
+        Self::CoupledFv1d,
     ];
 
     /// The key `--allow-unqualified-feature` accepts and the capability report names.
@@ -51,9 +60,12 @@ impl Gate {
         match self {
             Self::CoupledBridges => "geometry.coupled_bridges",
             Self::DirectInterface => crate::model::direct::KEY,
+            Self::CoupledSweElm => "plan.2d_equation_set",
             Self::InfiltrationCourant => "geometry.2d_infiltration.courant",
             Self::ImperviousCourant => "geometry.2d_percent_impervious.courant",
             Self::RainStraddlingStep => crate::precipitation::STRADDLING_STEP,
+            Self::DeficitConstant => super::INFILTRATION_DEFICIT_CONSTANT,
+            Self::CoupledFv1d => "plan.2d_with_fv1d",
         }
     }
 
@@ -64,7 +76,10 @@ impl Gate {
     /// Whether the gate may waive a refusal on a plan with 1D reaches. The infiltration and
     /// rain gates belong to 2D-only plans.
     pub const fn applies_to_coupled(self) -> bool {
-        matches!(self, Self::CoupledBridges | Self::DirectInterface)
+        matches!(
+            self,
+            Self::CoupledBridges | Self::DirectInterface | Self::CoupledSweElm | Self::CoupledFv1d
+        )
     }
 
     const fn bit(self) -> u8 {
@@ -92,10 +107,14 @@ impl GateSet {
 pub struct BuildOptions {
     /// Build the experimental storage-to-2D breach route.
     pub allow_breach: bool,
+    /// Admit experimental gridded rainfall on the SWE-ELM route.
+    pub allow_swe_rain: bool,
     /// The gates the caller opted in to.
     pub gates: GateSet,
     /// Apply IC point levels (`geometry.2d_ic_points`; 2D-only diffusion wave).
     pub ic_point_levels: bool,
+    /// Apply an area-wide precipitation hydrograph when the caller opts in.
+    pub precipitation_hydrograph: bool,
 }
 
 /// The kind of one `Geometry/Structures` row, as far as the rain and Courant scope needs.
@@ -331,11 +350,19 @@ const AMG_ADMITTED_ENGINES: [Engine; 2] = [Engine::DiffusionWave, Engine::Couple
 /// any gate or opt-in. `solve` calls it first and the dispatcher calls it once the route is
 /// built, so `capabilities --solver X` and `solve --solver X` give one verdict.
 ///
-/// The mkl and faer backends are never refused here; an AMG backend (`amg`, `gpu-amg`) is
-/// refused on every engine outside [`AMG_ADMITTED_ENGINES`]. SWE-ELM is outside it: its AMG
+/// The FV lateral engine requires a compiled mkl or faer backend. An AMG backend
+/// (`amg`, `gpu-amg`) is refused on every engine outside [`AMG_ADMITTED_ENGINES`].
+/// SWE-ELM is outside it: its AMG
 /// comparisons (Chippewa p02 off by 0.371 ft, BE19 SWE failing at a 1e-6 tolerance) are outside
 /// L2, so no tier is claimed there and the solve does not start.
 pub fn solver_refusal(engine: Engine, backend: Backend) -> Option<Refusal> {
+    if engine == Engine::CoupledFv1dDiffusionWave && !backend.is_amg() && !backend.available() {
+        return Some(refusal(
+            "route.backend_unavailable",
+            format!("{} is unavailable for {}", backend.name(), engine.name()),
+            "build",
+        ));
+    }
     (backend.is_amg() && !AMG_ADMITTED_ENGINES.contains(&engine)).then(|| {
         refusal(
             AMG_ROUTE_UNQUALIFIED,
@@ -608,7 +635,7 @@ mod admission_tests {
     }
 
     #[test]
-    fn no_backend_is_refused_for_any_engine_yet() {
+    fn legacy_routes_do_not_check_mkl_and_faer_availability_here() {
         for engine in [
             Engine::DiffusionWave,
             Engine::SweElm,
@@ -677,10 +704,12 @@ mod amg_solver_tests {
     use crate::route::{Backend, Engine};
 
     const AMG: [Backend; 2] = [Backend::Amg, Backend::GpuAmg];
-    const ENGINES: [Engine; 4] = [
+    const ENGINES: [Engine; 6] = [
         Engine::DiffusionWave,
         Engine::SweElm,
         Engine::CoupledDiffusionWave,
+        Engine::CoupledSweElm,
+        Engine::CoupledFv1dDiffusionWave,
         Engine::DirectCoupledDiffusionWave,
     ];
 
@@ -698,7 +727,12 @@ mod amg_solver_tests {
                     engine.name()
                 );
             }
-            for engine in [Engine::SweElm, Engine::DirectCoupledDiffusionWave] {
+            for engine in [
+                Engine::SweElm,
+                Engine::CoupledSweElm,
+                Engine::CoupledFv1dDiffusionWave,
+                Engine::DirectCoupledDiffusionWave,
+            ] {
                 let refused = solver_refusal(engine, backend).unwrap_or_else(|| {
                     panic!("{} must be refused on {}", backend.name(), engine.name())
                 });
@@ -732,12 +766,15 @@ mod amg_solver_tests {
         }
     }
 
-    /// The default solvers are never refused here.
+    /// The FV lateral route checks that the selected backend was compiled in.
     #[test]
-    fn mkl_and_faer_are_never_refused() {
-        for engine in ENGINES {
-            for backend in [Backend::Mkl, Backend::Faer] {
-                assert_eq!(solver_refusal(engine, backend), None);
+    fn fv_lateral_requires_an_available_mkl_or_faer_backend() {
+        for backend in [Backend::Mkl, Backend::Faer] {
+            let refusal = solver_refusal(Engine::CoupledFv1dDiffusionWave, backend);
+            if backend.available() {
+                assert_eq!(refusal, None);
+            } else {
+                assert_eq!(refusal.unwrap().key, "route.backend_unavailable");
             }
         }
     }
@@ -770,7 +807,11 @@ mod amg_solver_tests {
         let path = std::env::var("FAST_UNSTEADY_ANY_2D_BUNDLE")
             .expect("set FAST_UNSTEADY_ANY_2D_BUNDLE to a pre-solve 2D plan HDF");
         let bundle = Bundle::open(Path::new(&path), None).expect("bundle opens");
-        for engine in [Engine::SweElm, Engine::DirectCoupledDiffusionWave] {
+        for engine in [
+            Engine::SweElm,
+            Engine::CoupledSweElm,
+            Engine::DirectCoupledDiffusionWave,
+        ] {
             for backend in AMG {
                 let err = solve(
                     &bundle,

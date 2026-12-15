@@ -1156,7 +1156,7 @@
      "tie": "final_sweep_report"
     }
    ],
-   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: validation host, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
    "row": 76,
@@ -1171,7 +1171,7 @@
      "tie": "final_sweep_report"
     }
    ],
-   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: validation host, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
    "row": 77,
@@ -1186,7 +1186,7 @@
      "tie": "final_sweep_report"
     }
    ],
-   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: validation host, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
    "row": 78,
@@ -1201,7 +1201,7 @@
      "tie": "final_sweep_report"
     }
    ],
-   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: validation host, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
    "row": 79,
@@ -1216,7 +1216,7 @@
      "tie": "final_sweep_report"
     }
    ],
-   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: validation host, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
    "row": 80,
@@ -1231,7 +1231,7 @@
      "tie": "final_sweep_report"
     }
    ],
-   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: worker04, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
+   "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: validation host, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
    "row": 81,
@@ -1274,6 +1274,131 @@
     }
    ],
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
+  },
+  {
+   "row": 85,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d84ab6bfbf2af059a796feb69475915b3ec3bc724eac5c6328718c3c913acb8a",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "31ad1235d5277ad41f0940cc95f1e38dcd50daf1b42710b2a085bcdc1651f9c3",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "7935a68f5e0b7d8cd3270c23df65b30c6793a16cd9acb0da9f3ab609f0b1c562",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "04877c57d8e8e8df0f822f67dd5454f6b0b9681654dea69f0af64d1e80228595",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "71c7d427a7591d39dbbd33caccae0e012f2dd86b8d9675c93b287618eb67da01",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "15cb3aca8e05cb05eb5379e70043bd919144cc77ae621c2248e2b9b0569380f4",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained native results for base, initial, rate, zero-rate, saturated and below-rate, in fixture order."
+  },
+  {
+   "row": 86,
+   "project": "Chippewa_2D (area precipitation hydrograph, uniform)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "6e2dca3b6f6be272177ca39a51442b80e1bcbfca7ef5026ac4063a3df64c2cf7",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core 7.0.2 reference used for the credited area precipitation comparison."
+  },
+  {
+   "row": 87,
+   "project": "Chippewa_2D (area precipitation hydrograph, dry-start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "86aa931789896fa62480b27f024a759344f8873849e8f58f0aa55f4499303592",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core 7.0.2 reference used for the credited area precipitation comparison."
+  },
+  {
+   "row": 88,
+   "project": "Chippewa_2D (area precipitation hydrograph, truncated)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d582887138459b87ae64788251266c70d041ff133bd84064ebbf59e87306074b",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core 7.0.2 reference used for the credited area precipitation comparison."
+  },
+  {
+   "row": 89,
+   "project": "Chippewa_2D (area precipitation hydrograph, zero-control)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d4df38f6a59941637dc18352a2a8663ab1939e374c772caab8d8f92a63dc9e9f",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core 7.0.2 reference used for the credited area precipitation comparison."
+  },
+  {
+   "row": 90,
+   "project": "Muncie (P7 active lateral exchange, FD + SWE-ELM)",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d45f8a34f0d2f388c75b736bc2caa2c89d7ec79c7073ddde8b1ff88bef4d7a5d",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core 7.0.2 reference used for the coupled FD and SWE-ELM comparison."
+  },
+  {
+   "row": 91,
+   "project": "Muncie",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e963891dcdadf2c2e14d917c38739384fe32f4bf4677e6a195ffc6a5848c8209",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core finite-volume and diffusion-wave reference with 289 saved rows. The coupled comparison names the retained result hash."
   }
  ]
 }

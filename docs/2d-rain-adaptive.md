@@ -103,7 +103,7 @@ The largest volume-error difference, 4.1e-8 acre-ft, is about 1.4e-7 % of the 29
 precipitation excess it accompanies, six orders of magnitude inside the 0.1% criterion.
 
 **Re-measure on the pinned tuple (2026-12-09).** The shared build `8f0482b2...` (main `e5d4040`)
-re-solved the eight bundles on worker154 with `--solver mkl --threads 1 --require-intel-libm` and no
+re-solved the eight bundles on the validation host with `--solver mkl --threads 1 --require-intel-libm` and no
 `--allow-unqualified-feature`. All eight result files have the SHA-256 recorded for the stored
 native comparison, so the L2 verdicts above carry over unchanged. The four 6.6 variants behave as
 documented: `66_fixed_rain`, `66_adapt_rain` and `66_adapt_norain` are refused with

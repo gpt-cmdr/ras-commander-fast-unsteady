@@ -12,11 +12,11 @@ The integration starts at 0edd330f9bdf35212e62da9d71a037a12692dcc3. The followin
 
 The structures snapshot incorporates P2a through 5e20d5d. The P2a merge preserves that integration and applies the remaining LatMultXS submerged and reverse flow change. Conflict resolution retains the integration branch's mixed-flow startup, flow distribution at time zero and geometric-mean math backend alongside the structure startup, pool residual and lateral-flow paths. Boundary, lateral and pool volume accounting share one initialization-step call.
 
-The worker04 clone and qualification receipts are under `C:\RAS_Agent_Scratch\fast-unsteady\integration-2`. The qualified source commit is 9015fa4bf6c3da280e99eebcf0105bdeb09d96ed.
+The validation host clone and qualification receipts are under `the configured working directory`. The qualified source commit is 9015fa4bf6c3da280e99eebcf0105bdeb09d96ed.
 
 ## Qualification checkpoint
 
-Native HEC-RAS 7.0.2 October 2026 ran on worker04 through RAS Commander at one core. The retained native unsteady executable SHA-256 is 5d9efa539681a5f80830c1c4bdee43c686bb5aa22deb2e783ad2858e7e07c95f. The qualified release Skyline SHA-256 is a95ab7319beb5f4cf6f858386c1339808a456baaa4a4266dbbaa19cb160841cb.
+Native HEC-RAS 7.0.2 October 2026 ran on the validation host through RAS Commander at one core. The retained native unsteady executable SHA-256 is 5d9efa539681a5f80830c1c4bdee43c686bb5aa22deb2e783ad2858e7e07c95f. The qualified release Skyline SHA-256 is a95ab7319beb5f4cf6f858386c1339808a456baaa4a4266dbbaa19cb160841cb.
 
 - Format, release tests and Clippy passed on default, faer and linked MKL. The MKL-only binding tests and Clippy and the all-feature Clippy run also passed. The P1 variants and six capture-oracle systems passed with both Intel and Rust math. The no-FMA scan found zero instructions in 473,751 Skyline and 476,116 linked-MKL disassembly lines.
 - All 19 P2a cases reached whole-file L1. Stock LatMultXS with native initial stages and flows matched 1,036/1,036 packed matrices, right-hand sides and solution vectors bitwise.
@@ -28,7 +28,7 @@ Native HEC-RAS 7.0.2 October 2026 ran on worker04 through RAS Commander at one c
 
 Sixteen of 31 stock plans reached whole-file L1, up from nine. The seven additions are Beav_Culvert p01, UnsteadyEncroachment p02, Overflow p01/p02/p06/p07 and Ungaged_area p03. LatMultXS p01 completed with 34 of 85 result datasets bitwise and five initial-stage differences. Fourteen plans refused before writing output. See the [stock refusal ledger](../specs/P2-00-refusal-ledger.md).
 
-### worker04 evidence
+### validation host evidence
 
 | Evidence | Path relative to integration-2 |
 |---|---|
@@ -50,13 +50,13 @@ The pinned D1 commit is 3acdceac5514d58ffa6ccca3f4d3f090865c5d47 and still uses 
 
 The elevation-control implementation is 12e914ca8e9ce7269a3008304ee2b6f50363e0fa. The structures branch later published 8006e9303e996fdabfab8004737ee78029468eb8, which merged as 5902842. It adds prescribed lateral sluice groups and already carries the LatMultXS change as a cherry-pick. The merge preserves the existing LatMultXS code and adds the gate implementation. Both inline and lateral gate checks run during warm-up. The prep branch later published e88bc5aa4e41e1960261fa14593c02af8c4da360, which merged as 00cf2a8. It adds crossing-table serialization evidence and a culvert inlet arithmetic probe.
 
-The combined source tested on worker04 is 00cf2a87289178da111b313867c319b3c5a2aa65. Formatting, the release suites, all five Clippy configurations, cached and cold preparation, edited-input refusals, native repeat comparison, and both capture gates passed. The no-FMA scans found zero instructions in 488,240 Skyline and 493,495 linked-MKL disassembly lines. RAS Commander returned all six checked reader outputs on 13 result HDFs, including the new inline and lateral gate cases.
+The combined source tested on the validation host is 00cf2a87289178da111b313867c319b3c5a2aa65. Formatting, the release suites, all five Clippy configurations, cached and cold preparation, edited-input refusals, native repeat comparison, and both capture gates passed. The no-FMA scans found zero instructions in 488,240 Skyline and 493,495 linked-MKL disassembly lines. RAS Commander returned all six checked reader outputs on 13 result HDFs, including the new inline and lateral gate cases.
 
 ### Elevation-controlled gates
 
 Overflow p03 and its one-minute-output derivative match 54/54 result datasets and 24/24 nonvolatile Summary attributes with computed and native initial stages. The control advances each opening once at the transient step boundary using the previous accepted headwater. Linux 7.0.1 UN_GATE_OPEN_CON at 0x999ac0 gives the threshold comparisons and the float32 rate multiplication order. The opening stays within the prescribed travel limits. A fresh p03 repeat through RAS Commander matched the retained one-core native baseline at L1.
 
-The Linux WI_ITR1 branch and two fresh Windows startup traces resolve the computed initial headwater. The preliminary trial subtracts the upstream critical-section velocity head from the minimum embankment crest plus 0.01 ft. For p03 the trial was 94.6677856 ft and the accepted stage after bracketing was 95.2196198 ft. The capture is under capture/OV03/r2ic3 on worker04. Both owned native tasks were unregistered after their runs.
+The Linux WI_ITR1 branch and two fresh Windows startup traces resolve the computed initial headwater. The preliminary trial subtracts the upstream critical-section velocity head from the minimum embankment crest plus 0.01 ft. For p03 the trial was 94.6677856 ft and the accepted stage after bracketing was 95.2196198 ft. The capture is under capture/OV03/r2ic3 on the validation host. Both owned native tasks were unregistered after their runs.
 
 ElevControledGates p01 matches 54/54 datasets and 24/24 attributes with native initial stages. Its gate holds the minimum opening during 20 warm-up steps. Computed startup through the ogee spillway continues to return ic.inline_regime.
 
@@ -72,7 +72,7 @@ Overflow p04 still requires navigation-dam control. Rule-controlled operations, 
 
 The elevation-control optimization moves the dry crest cutoff outside the segment loop and avoids temporary allocations when verifying the control record. Sampled release profiles and paired before-and-after timings are retained. Overflow p03's computed-start engine medians were 6.187 and 6.255 ms. The one-minute variant's computed-start medians were 18.213 and 11.527 ms, and ElevControledGates p01's native-start medians were 8.485 and 6.715 ms. Process times and repeat spreads varied on the shared host. The integrated TwoGateGrps profile collected 2,452 samples in the standalone run. The profiles retain some frames as executable offsets.
 
-| Evidence | Path relative to worker04 integration-2 |
+| Evidence | Path relative to validation host integration-2 |
 |---|---|
 | Final source, executable hashes and release gates | combined-repo/, combined-binary-hashes.json, gates-combined/, combined-status.txt |
 | Previous parity gates and final added comparisons | combined/matrix.json, combined-extra/matrix.json, combined-feature-timings/matrix.json, elevation-timings.json |
@@ -87,7 +87,7 @@ The elevation-control optimization moves the dry crest cutoff outside the segmen
 
 152 runs across the listed plans, variants and initial-stage modes reached their expected levels. 146 reached L1 and 6 reached L2.
 
-Native ms is the retained HDF's Unsteady Flow Computations time, with the median of two native repeats for the two P1 base plans. Rust process time is the median of seven CLI solves including model load, initialization and HDF output. Rust engine time is the median of 31 in-process transient runs and excludes initialization and HDF I/O. The shared worker04 host also ran other workstreams. Initial stages marked Oracle came from the native result HDF. The models retain their authored coordinates and use feet and cfs. L1 counts cover datasets under Results/Unsteady and nonvolatile Summary attributes. The L2 comparator uses a 0.01 ft WSE tolerance, 0.1% normalized flow tolerance and 0.001 acre-ft volume error allowance.
+Native ms is the retained HDF's Unsteady Flow Computations time, with the median of two native repeats for the two P1 base plans. Rust process time is the median of seven CLI solves including model load, initialization and HDF output. Rust engine time is the median of 31 in-process transient runs and excludes initialization and HDF I/O. The shared validation host host also ran other workstreams. Initial stages marked Oracle came from the native result HDF. The models retain their authored coordinates and use feet and cfs. L1 counts cover datasets under Results/Unsteady and nonvolatile Summary attributes. The L2 comparator uses a 0.01 ft WSE tolerance, 0.1% normalized flow tolerance and 0.001 acre-ft volume error allowance.
 
 | Gate | Plan or variant | Solver / math | Initial stages | Level | Datasets / attributes bitwise | Max WSE delta (ft) | Native ms | Rust process ms | Rust engine ms |
 |---|---|---|---|---|---|---:|---:|---:|---:|

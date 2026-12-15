@@ -16,13 +16,16 @@
 //! (`SameMeshLink::check_gate_state`).
 
 use crate::coupling::Series;
-use crate::dw::Transfer;
+use crate::dw::{Transfer, TransferMode};
 use crate::gate_coupling::FlowTolerance;
 use crate::geometry::{FlowArea, Geometry};
 use crate::plan_gravity::plan_two_g;
 use crate::same_mesh::{CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY};
+use crate::same_mesh_culvert::Culvert;
 use crate::same_mesh_layout::SameMeshLayout;
+use crate::same_mesh_weir::EquationOverflow;
 use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
+use fast_unsteady_fd1d::structure_user_gate::UserGateCurve;
 use fast_unsteady_fd1d::weir_submergence::broad_crest_factor;
 use fast_unsteady_results::twod::{MeshLinkGeometry, MeshLinkSample};
 use std::sync::Mutex;
@@ -58,8 +61,12 @@ struct Gate {
 pub(crate) struct SameMeshLink {
     pub(crate) layout: SameMeshLayout,
     gate: Option<Gate>,
+    culvert: Option<Culvert>,
+    equation_overflow: Option<EquationOverflow>,
+    user_curve: Option<UserGateCurve>,
     /// Each connection face's crest table, in `layout.faces` order.
     crest: Vec<CrestRange>,
+    zero_initial_weir_flow: bool,
     reads: Mutex<CapRowTally>,
 }
 
@@ -111,7 +118,28 @@ impl SameMeshLink {
         let (widths, heights, inverts) = (widths?, heights?, inverts?);
         let (sluice, orifice, weir) = (sluice?, orifice?, weir?);
         let mut links = Vec::with_capacity(layouts.len());
+        let switches = crate::rule_switches::switches();
+        let zero_initial_weir_flow = switches.zero_initial_weir_flow;
+        let culvert_counts = if switches.same_mesh_culvert {
+            h.compound_number("Geometry/Structures/Attributes", "Culvert Groups")?
+        } else {
+            Vec::new()
+        };
+        let overflow_modes = if switches.same_mesh_weir_equation {
+            h.compound_number("Geometry/Structures/Attributes", "Use 2D for Overflow")?
+        } else {
+            Vec::new()
+        };
+        let (methods, curve_sets) = if switches.same_mesh_user_gate && !structures.is_empty() {
+            (
+                h.compound_number(GATES, "Method")?,
+                h.compound_strings(GATES, &["User Curve Set"])?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         for layout in layouts {
+            let mut user_curve = None;
             let gate = match layout.gates.as_slice() {
                 [] => None,
                 [group] => {
@@ -121,6 +149,16 @@ impl SameMeshLink {
                         .ok_or_else(|| format!("{}: gate group row is missing", layout.name))?;
                     let node = usize::try_from(layout.node_pointer)
                         .map_err(|_| format!("{}: invalid node pointer", layout.name))?;
+                    if methods.get(row) == Some(&4.0) {
+                        user_curve = Some(
+                            UserGateCurve::read_connection(
+                                h,
+                                layout.structure,
+                                &curve_sets[row][0],
+                            )
+                            .map_err(|error| error.to_string())?,
+                        );
+                    }
                     let openings = group
                         .openings
                         .iter()
@@ -145,32 +183,71 @@ impl SameMeshLink {
                 }
                 _ => return Err(format!("{}: more than one gate group", layout.name)),
             };
+            let culvert = if culvert_counts.get(layout.structure) == Some(&1.0) {
+                Some(Culvert::read(
+                    bundle,
+                    &geometry.areas[layout.area],
+                    &layout,
+                    two_g * 0.5,
+                )?)
+            } else {
+                None
+            };
+            let equation_overflow = if overflow_modes.get(layout.structure) == Some(&0.0) {
+                Some(EquationOverflow::read(
+                    bundle,
+                    &geometry.areas[layout.area],
+                    &layout,
+                )?)
+            } else {
+                None
+            };
             let crest = install_crest_sections(geometry, &layout)?;
             links.push(Self {
                 layout,
                 gate,
+                culvert,
+                equation_overflow,
+                user_curve,
                 crest,
+                zero_initial_weir_flow,
                 reads: Mutex::default(),
             });
         }
         Ok(links)
     }
 
-    /// Whether the connection has a gate group.
-    pub(crate) fn has_gate(&self) -> bool {
-        self.gate.is_some()
+    /// Face indices whose crest discharge comes from the weir equation.
+    pub(crate) fn equation_pressure_faces(&self) -> impl Iterator<Item = usize> + '_ {
+        self.layout
+            .faces
+            .iter()
+            .copied()
+            .filter(|_| self.equation_overflow.is_some())
+    }
+
+    /// Whether the connection has a prescribed transfer between cells.
+    pub(crate) fn has_outlets(&self) -> bool {
+        self.gate.is_some() || self.culvert.is_some() || self.equation_overflow.is_some()
     }
 
     /// The transfer of each opening at a stage, in opening order. Refused where the gate law has
     /// no value: the weir part of a spillway that is not broad-crested, from 0.76 of the head.
-    pub(crate) fn gate_transfers(
+    pub(crate) fn outlet_transfers(
         &self,
         area: &FlowArea,
         stage: &[f64],
         hour: f32,
     ) -> Result<Vec<Transfer>, String> {
+        if let Some(culvert) = &self.culvert {
+            return Ok(vec![culvert.transfer(stage)?]);
+        }
         let Some(gate) = &self.gate else {
-            return Ok(Vec::new());
+            return Ok(self
+                .equation_overflow
+                .iter()
+                .map(|weir| weir.transfer(stage))
+                .collect());
         };
         let group = self.layout.gates.first().map_or("", |g| g.name.as_str());
         let opening = gate.schedule.at(hour);
@@ -181,9 +258,22 @@ impl SameMeshLink {
         let mesh = &area.mesh;
         let mut transfers = Vec::with_capacity(gate.openings.len());
         for o in &gate.openings {
-            let head = stage[o.headwater_cell] as f32 - gate.invert;
-            let tail = stage[o.tailwater_cell] as f32 - gate.invert;
-            let Some(flow) = gate.law(opening, head, tail) else {
+            let upstream_stage = stage[o.headwater_cell] as f32;
+            let downstream_stage = stage[o.tailwater_cell] as f32;
+            let head = upstream_stage - gate.invert;
+            let tail = downstream_stage - gate.invert;
+            let evaluated = if let Some(curve) = &self.user_curve {
+                let [flow, slope] =
+                    curve.sample_connection(opening, upstream_stage, downstream_stage);
+                Some(GateFlow {
+                    flow: flow.abs(),
+                    slope,
+                    reversed: flow < 0.0,
+                })
+            } else {
+                gate.law(opening, head, tail)
+            };
+            let Some(flow) = evaluated else {
                 let name = &self.layout.name;
                 return Err(no_flow_law_stop(
                     name, group, gate, opening, head, tail, hour,
@@ -207,7 +297,11 @@ impl SameMeshLink {
                 slope: f64::from(flow.slope),
                 toward: if first_is_headwater { 1.0 } else { -1.0 },
                 group: 0,
+                mode: TransferMode::ReplaceFace,
             });
+        }
+        if let Some(weir) = &self.equation_overflow {
+            transfers.push(weir.transfer(stage));
         }
         Ok(transfers)
     }
@@ -216,6 +310,9 @@ impl SameMeshLink {
     /// the invert or more, with the gate open. No HEC-RAS result on this connection has been
     /// compared there. A stage the solver only passes through is not checked.
     pub(crate) fn check_gate_state(&self, stage: &[f64], hour: f32) -> Result<(), String> {
+        if self.user_curve.is_some() {
+            return Ok(());
+        }
         let Some(gate) = &self.gate else {
             return Ok(());
         };
@@ -257,11 +354,22 @@ impl SameMeshLink {
             Some(group) => (group.name.clone(), group.openings.as_slice()),
             None => (String::new(), &[][..]),
         };
-        let reference = reference_station(openings);
+        let reference = if let Some(culvert) = &self.culvert {
+            culvert.reference_station
+        } else if self.equation_overflow.is_some() && openings.is_empty() {
+            (l.stations[0] + l.stations[l.stations.len() - 1]) * 0.5
+        } else {
+            reference_station(openings)
+        };
         let cells = [ids(&l.headwater_cells), ids(&l.tailwater_cells)];
         MeshLinkGeometry {
             connection_name: l.name.clone(),
             gate_name,
+            culvert: self
+                .culvert
+                .as_ref()
+                .map(|culvert| (culvert.name().to_owned(), culvert.output_cells())),
+            equation_weir: self.equation_overflow.is_some(),
             node_pointer: l.node_pointer,
             starting_station: l.starting_station(),
             reference_station: reference,
@@ -283,6 +391,13 @@ impl SameMeshLink {
     /// native reports the accepted stage.
     pub(crate) fn reports_step_start(&self) -> bool {
         self.gate.is_none()
+    }
+
+    pub(crate) fn overflow_velocity_section(&self, used: &[f64]) -> Option<(usize, f64)> {
+        self.equation_overflow
+            .as_ref()
+            .filter(|_| self.gate.is_none())
+            .map(|weir| weir.velocity_section(used))
     }
 
     /// One output row after a step: `taken` is this connection's transfers as the step took them
@@ -308,6 +423,11 @@ impl SameMeshLink {
         let n = l.face_points.len();
         let mut segment_flows = vec![0.0_f32; n];
         let mut weir = 0.0_f32;
+        // The overtopping Chippewa reference reports zero in the first segment-flow row.
+        let zero_start = self.zero_initial_weir_flow
+            && self.gate.is_none()
+            && self.equation_overflow.is_none()
+            && hour == 0.0;
         // A gate face carries the gate transfer as its flux: report the gate there instead.
         // Weir Flow is the sum over the faces without a gate opening. BaldEagle p06 matches it on
         // all 257 rows with overflow (to 7.3e-4 cfs), but its gate face never overtops, so p06
@@ -317,24 +437,44 @@ impl SameMeshLink {
             .iter()
             .flat_map(|g| g.openings.iter().map(|o| o.face))
             .collect();
-        for (k, &face) in l.faces.iter().enumerate() {
-            if gate_faces.contains(&face) {
-                continue;
-            }
-            let sign = if mesh.faces[face].cells[0] == l.headwater_cells[k] {
-                1.0
+        if let Some(equation) = &self.equation_overflow {
+            weir = if let Some(held) = taken.last() {
+                held.headwater_flow()
             } else {
-                -1.0
+                equation.transfer(used).headwater_flow()
             };
-            let q = (sign * discharge[face]) as f32;
-            segment_flows[k] = q;
-            weir += q;
+            segment_flows[0] = weir;
+        } else if let Some(initial) = self
+            .culvert
+            .as_ref()
+            .and_then(|culvert| culvert.start_overflow(hour, used))
+        {
+            weir = initial;
+            segment_flows[0] = initial;
+        } else {
+            for (k, &face) in l.faces.iter().enumerate() {
+                if zero_start || gate_faces.contains(&face) {
+                    continue;
+                }
+                let sign = if mesh.faces[face].cells[0] == l.headwater_cells[k] {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let q = (sign * discharge[face]) as f32;
+                segment_flows[k] = q;
+                weir += q;
+            }
         }
         let side = |cells: &[usize]| cells.iter().map(|&c| report[c] as f32).collect::<Vec<_>>();
         let cells = [side(&l.headwater_cells), side(&l.tailwater_cells)];
         let mut gate_row = [0.0_f32; 6];
         let mut gate_flow = 0.0_f32;
         let [mut head_stage, mut tail_stage] = [f32::NAN; 2];
+        if self.equation_overflow.is_some() {
+            head_stage = report[l.headwater_cells[0]] as f32;
+            tail_stage = report[l.tailwater_cells[0]] as f32;
+        }
         if let Some(gate) = &self.gate {
             let opening = gate.schedule.at(hour);
             let mut area_open = 0.0_f32;
@@ -344,9 +484,19 @@ impl SameMeshLink {
                 // The relaxed flow the step took; before any step, the law.
                 let q = match taken.get(i) {
                     Some(t) => t.headwater_flow(),
-                    None => gate
-                        .discharge(opening, used_head, used_tail)
-                        .unwrap_or(f32::NAN),
+                    None => self.user_curve.as_ref().map_or_else(
+                        || {
+                            gate.discharge(opening, used_head, used_tail)
+                                .unwrap_or(f32::NAN)
+                        },
+                        |curve| {
+                            curve.sample_connection(
+                                opening,
+                                used[o.headwater_cell] as f32,
+                                used[o.tailwater_cell] as f32,
+                            )[0]
+                        },
+                    ),
                 };
                 gate_flow += q;
                 // Native reports the area of one opening at the head the law was evaluated at
@@ -361,7 +511,11 @@ impl SameMeshLink {
                     tail_stage = stage[o.tailwater_cell] as f32;
                 }
             }
-            let submergence = if gate_flow != 0.0 {
+            // A tabulated gate that starts closed has no initial submergence value.
+            // Later rows report zero for this gate method, including while it passes flow.
+            let submergence = if self.user_curve.is_some() && opening == 0.0 && hour == 0.0 {
+                f32::NAN
+            } else if self.user_curve.is_none() && gate_flow != 0.0 {
                 let low = head_stage.min(tail_stage) - gate.invert;
                 low.max(0.0) / (head_stage.max(tail_stage) - gate.invert)
             } else {
@@ -376,10 +530,26 @@ impl SameMeshLink {
                 submergence,
             ];
         }
+        let culvert = self
+            .culvert
+            .as_ref()
+            .map(|culvert| culvert.sample(used, taken.first()))
+            .transpose()?;
+        let outlet_flow = if let Some([flow, head, tail, ..]) = culvert {
+            head_stage = head;
+            tail_stage = tail;
+            flow
+        } else {
+            gate_flow
+        };
         Ok(MeshLinkSample {
             gate: gate_row,
-            structure: [weir + gate_flow, weir, head_stage, tail_stage, gate_flow],
-            weir: [f32::NAN; 9],
+            culvert,
+            structure: [weir + gate_flow, weir, head_stage, tail_stage, outlet_flow],
+            weir: self
+                .equation_overflow
+                .as_ref()
+                .map_or([f32::NAN; 9], |equation| equation.sample(used, weir)),
             segment_flows,
             segment_stages: [
                 point_stages(report, &l.headwater_cells, mesh),
@@ -641,7 +811,7 @@ pub(crate) fn used_gate_stage<'a>(
 }
 
 /// The gates of one area's same-mesh connections at one time, for the DW outer iterations.
-pub(crate) struct GateFlux<'a> {
+pub(crate) struct StructureFlux<'a> {
     pub(crate) links: &'a [&'a SameMeshLink],
     pub(crate) area: &'a FlowArea,
     pub(crate) hour: f32,
@@ -653,7 +823,7 @@ pub(crate) struct GateFlux<'a> {
     pub(crate) applied: std::cell::RefCell<Vec<Transfer>>,
 }
 
-impl crate::dw::InteriorFlux for GateFlux<'_> {
+impl crate::dw::InteriorFlux for StructureFlux<'_> {
     fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
         let mut last = self.last.borrow_mut();
         last.clear();
@@ -661,7 +831,7 @@ impl crate::dw::InteriorFlux for GateFlux<'_> {
         drop(last);
         let mut all = Vec::new();
         for (group, link) in self.links.iter().enumerate() {
-            let transfers = link.gate_transfers(self.area, stage, self.hour)?;
+            let transfers = link.outlet_transfers(self.area, stage, self.hour)?;
             all.extend(transfers.into_iter().map(|t| Transfer { group, ..t }));
         }
         Ok(all)

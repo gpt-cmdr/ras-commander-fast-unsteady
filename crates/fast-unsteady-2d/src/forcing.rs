@@ -32,6 +32,7 @@ pub struct FaceForcing<'a> {
     mapped_stage: Option<MappedStage<'a>>,
     gradients: Vec<FaceGradient>,
     normal_gradient: Vec<f64>,
+    prescribed_structure_faces: Vec<bool>,
     terms: Vec<FaceTerm>,
     implicit_face_weights: Vec<f64>,
     corrected_stage_weights: Vec<f64>,
@@ -124,6 +125,7 @@ impl<'a> FaceForcing<'a> {
             mapped_stage: None,
             gradients,
             normal_gradient: vec![0.0; n],
+            prescribed_structure_faces: Vec::new(),
             terms: vec![FaceTerm::Closed; n],
             implicit_face_weights: vec![0.0; n],
             corrected_stage_weights: vec![0.0; n],
@@ -146,6 +148,19 @@ impl<'a> FaceForcing<'a> {
 
     fn section(&self, face: usize, stage: f64) -> (f64, f64, f64) {
         section_with_exponent(self.area, face, stage, 2.0 / 3.0)
+    }
+
+    /// Exclude prescribed overflow faces before building the neighboring pressure gradients.
+    pub(crate) fn omit_structure_pressure_faces(&mut self, faces: impl Iterator<Item = usize>) {
+        let mut faces = faces.peekable();
+        if faces.peek().is_none() {
+            return;
+        }
+        self.prescribed_structure_faces
+            .resize(self.terms.len(), false);
+        for face in faces {
+            self.prescribed_structure_faces[face] = true;
+        }
     }
 
     pub(crate) fn set_workers(&mut self, workers: Option<Arc<ThreadPool>>) {
@@ -241,12 +256,15 @@ impl<'a> FaceForcing<'a> {
         self.withdrawing.fill(false);
         let area = self.area;
         let gradients = &self.gradients;
+        let prescribed_faces = &self.prescribed_structure_faces;
         let initialize_face =
             |i: usize, term: &mut FaceTerm, wetted: &mut f64, normal: &mut f64| {
                 let face = &mesh.faces[i];
                 let [a, b] = face.cells;
                 *normal = 0.0;
-                if mesh.boundary_cell(i).is_some() {
+                if mesh.boundary_cell(i).is_some()
+                    || prescribed_faces.get(i).copied().unwrap_or(false)
+                {
                     *term = FaceTerm::Closed;
                     *wetted = 0.0;
                 } else {
@@ -527,6 +545,11 @@ impl<'a> FaceForcing<'a> {
         self.flow_area[face] = 0.0;
     }
 
+    /// Report weir-equation face velocity using the area at the last weir evaluation.
+    pub(crate) fn record_interior_weir_area(&mut self, face: usize, area: f64) {
+        self.flow_area[face] = area;
+    }
+
     pub(crate) fn record_connection_velocities(
         &mut self,
         faces: impl IntoIterator<Item = usize>,
@@ -775,6 +798,49 @@ impl<'a> FaceForcing<'a> {
                 add(weighted * seconds);
             }
         }
+    }
+
+    /// A restart records the prescribed hydraulic split with the boundary-cell bed elevations.
+    pub(crate) fn restart_boundary_output(
+        &self,
+        line_index: usize,
+        stage: &[f64],
+        discharge: &[f64],
+        precipitation: bool,
+        flow_row: FlowRow,
+    ) -> (f32, Vec<[f32; 2]>) {
+        let line = &self.boundaries[line_index];
+        if !matches!(line.kind, BoundaryKind::Flow { .. }) {
+            return self.boundary_output(
+                line_index,
+                stage,
+                discharge,
+                true,
+                precipitation,
+                flow_row,
+            );
+        }
+        let mesh = &self.area.mesh;
+        let samples: Vec<_> = line
+            .faces
+            .iter()
+            .map(|entry| {
+                let (cell, sign) = mesh.boundary_cell(entry.index).unwrap();
+                let FaceTerm::Flux { discharge } = self.terms[entry.index] else {
+                    unreachable!("flow hydrograph must prepare a flux at each face");
+                };
+                let inward = -discharge * f64::from(sign);
+                [
+                    mesh.cells[cell].minimum_elevation,
+                    if inward == 0.0 { 0.0 } else { inward as f32 },
+                ]
+            })
+            .collect();
+        let line_stage = samples
+            .iter()
+            .map(|row| row[0])
+            .fold(f32::INFINITY, f32::min);
+        (line_stage, samples)
     }
 
     /// Whether boundary line `line_index` is a normal-depth line.
@@ -1459,6 +1525,27 @@ pub(crate) mod tests {
     use crate::boundary::BoundaryFace;
     use crate::htab::{FaceMemo, HydraulicTables, Tables};
     use crate::mesh::{Cell, Face, Mesh, OrientedFace};
+
+    #[test]
+    fn prescribed_structure_flow_is_added_after_pressure_preparation() {
+        let area = two_cell_area();
+        let mut forcing = FaceForcing::new(&area, &[]).unwrap();
+        let stage = [104.0, 103.0];
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        assert_ne!(forcing.normal_gradient[2], 0.0);
+
+        forcing.omit_structure_pressure_faces(std::iter::once(2));
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        assert_eq!(forcing.normal_gradient[2], 0.0);
+        assert_eq!(forcing.prepared_terms().1.pressure[2].factor, 0.0);
+        assert!(matches!(forcing.terms[2], FaceTerm::Closed));
+
+        forcing.add_interior_transfer(2, 1.5);
+        assert!(matches!(
+            forcing.terms[2],
+            FaceTerm::Flux { discharge: 1.5 }
+        ));
+    }
 
     /// Two physical cells (0, 1) with one flow-boundary face each (faces 0 and 1, ghosts 2
     /// and 3) and an interior face 2 between them. Face inverts 100 and 100.5 ft.

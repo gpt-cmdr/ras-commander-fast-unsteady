@@ -38,6 +38,34 @@ pub struct RestartWrite {
     end_step: Option<usize>,
     #[serde(skip)]
     layout: Option<Layout>,
+    /// The run started from a restart file.
+    #[serde(skip)]
+    restart_start: bool,
+    /// A midnight write is named `2400` (`restart.write_time_name`).
+    #[serde(skip)]
+    midnight_2400: bool,
+}
+
+/// The file-name form this run uses.
+type FileName = fn(&str, &str, &str) -> Result<String, WriteRefusal>;
+
+fn name_form(midnight_2400: bool) -> FileName {
+    if midnight_2400 {
+        native::file_name_midnight_2400
+    } else {
+        native::file_name
+    }
+}
+
+impl Model {
+    /// Plans the restart write again with the midnight `2400` name admitted. Without this call a
+    /// write at midnight is refused as `restart.write_time_name`.
+    pub fn admit_midnight_restart_name(&mut self, b: &Bundle) {
+        let Some(restart_start) = self.restart_write.as_ref().map(|w| w.restart_start) else {
+            return;
+        };
+        self.restart_write = plan(b, self, restart_start, true);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -63,7 +91,12 @@ pub struct Checkpoint {
 }
 
 /// The plan's restart request and the steps it can be written at, or `None` without a request.
-pub(crate) fn plan(b: &Bundle, m: &Model, restart_start: bool) -> Option<RestartWrite> {
+pub(crate) fn plan(
+    b: &Bundle,
+    m: &Model,
+    restart_start: bool,
+    midnight_2400: bool,
+) -> Option<RestartWrite> {
     let request = match WriteRequest::read(b) {
         Ok(None) => return None,
         Ok(Some(request)) => request,
@@ -75,10 +108,12 @@ pub(crate) fn plan(b: &Bundle, m: &Model, restart_start: bool) -> Option<Restart
                 timed_step: None,
                 end_step: None,
                 layout: None,
+                restart_start,
+                midnight_2400,
             });
         }
     };
-    Some(match evaluate(b, m, &request, restart_start) {
+    let write = match evaluate(b, m, &request, restart_start, midnight_2400) {
         Ok((steps, layout)) => {
             let timed_step = request.fixed_hours.map(|hours| {
                 // `evaluate` validated that the time is a whole number of steps.
@@ -92,6 +127,8 @@ pub(crate) fn plan(b: &Bundle, m: &Model, restart_start: bool) -> Option<Restart
                 timed_step,
                 end_step,
                 layout: Some(layout),
+                restart_start,
+                midnight_2400,
             }
         }
         Err(refusal) => RestartWrite {
@@ -101,8 +138,11 @@ pub(crate) fn plan(b: &Bundle, m: &Model, restart_start: bool) -> Option<Restart
             timed_step: None,
             end_step: None,
             layout: None,
+            restart_start,
+            midnight_2400,
         },
-    })
+    };
+    Some(write)
 }
 
 /// A Modified Puls plan may not ask for a restart file: the write plan is built before routing is
@@ -123,6 +163,7 @@ fn evaluate(
     m: &Model,
     request: &WriteRequest,
     restart_start: bool,
+    midnight_2400: bool,
 ) -> Result<(Vec<usize>, Layout), WriteRefusal> {
     let s = &b.summary;
     if !s.file_version.starts_with(RELEASE_PREFIX) {
@@ -220,7 +261,7 @@ fn evaluate(
     steps.dedup();
     for &step in &steps {
         let at = m.sim_start + step as i64 * comp;
-        native::file_name("", "", &time::stamp(at))?;
+        name_form(midnight_2400)("", "", &time::stamp(at))?;
     }
 
     let rows = |path: &str| -> Result<(usize, usize), WriteRefusal> {
@@ -400,15 +441,12 @@ impl Checkpoint {
 
     /// The native file name of this checkpoint.
     pub fn file_name(&self, m: &Model, project: &str, plan: &str) -> Result<String, WriteRefusal> {
-        let layout = m
-            .restart_write
-            .as_ref()
-            .and_then(|w| w.layout.as_ref())
-            .ok_or_else(|| {
-                WriteRefusal::new("restart.write_layout", "the model has no restart layout")
-            })?;
+        let write = m.restart_write.as_ref();
+        let layout = write.and_then(|w| w.layout.as_ref()).ok_or_else(|| {
+            WriteRefusal::new("restart.write_layout", "the model has no restart layout")
+        })?;
         let at = m.sim_start + self.step as i64 * layout.step_seconds;
-        native::file_name(project, plan, &time::stamp(at))
+        name_form(write.is_some_and(|w| w.midnight_2400))(project, plan, &time::stamp(at))
     }
 }
 
@@ -501,7 +539,23 @@ mod tests {
             timed_step,
             end_step,
             layout: None,
+            restart_start: false,
+            midnight_2400: false,
         }
+    }
+
+    /// Only the admitted form names a write at midnight.
+    #[test]
+    fn the_midnight_name_needs_its_admission() {
+        let midnight = "16AUG1998 00:00:00";
+        assert_eq!(
+            name_form(false)("P", "01", midnight).unwrap_err().key,
+            "restart.write_time_name"
+        );
+        assert_eq!(
+            name_form(true)("P", "01", midnight).unwrap(),
+            "P.p01.15AUG1998 2400.rst"
+        );
     }
 
     /// The omitted-output record drops what the writer wrote and keeps the rest.

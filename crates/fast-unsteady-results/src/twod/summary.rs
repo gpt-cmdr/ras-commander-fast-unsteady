@@ -240,6 +240,24 @@ pub fn add_area_summary(
     area: &str,
     summary: &AreaSummary,
 ) -> Result<(), String> {
+    area_summary(tree, area, summary, true)
+}
+
+/// A native restart omits the warmup and first-step comparison datasets.
+pub fn add_restarted_area_summary(
+    tree: &mut ResultsTree,
+    area: &str,
+    summary: &AreaSummary,
+) -> Result<(), String> {
+    area_summary(tree, area, summary, false)
+}
+
+fn area_summary(
+    tree: &mut ResultsTree,
+    area: &str,
+    summary: &AreaSummary,
+    starting_differences: bool,
+) -> Result<(), String> {
     let root = format!("{BASE_SUMMARY}/2D Flow Areas/{area}");
     let cells = summary.maximum_stage.len();
     let faces = summary.maximum_velocity.len();
@@ -248,11 +266,12 @@ pub fn add_area_summary(
         || summary.last_iteration.len() != cells
         || summary.cumulative_iteration.len() != cells
         || summary.minimum_velocity.len() != faces
-        || summary.starting_stage.iter().any(|row| row.len() != cells)
-        || summary
-            .starting_velocity
-            .iter()
-            .any(|row| row.len() != faces)
+        || (starting_differences
+            && (summary.starting_stage.iter().any(|row| row.len() != cells)
+                || summary
+                    .starting_velocity
+                    .iter()
+                    .any(|row| row.len() != faces)))
     {
         return Err(format!("{root}: inconsistent 2D summary widths"));
     }
@@ -340,28 +359,30 @@ pub fn add_area_summary(
         ));
     }
 
-    for (name, snapshots, units) in [
-        ("WSE", &summary.starting_stage, "ft"),
-        ("Velocity", &summary.starting_velocity, "ft/s"),
-    ] {
-        let [first, second] = snapshots;
-        let values: Vec<_> = first
-            .iter()
-            .chain(second)
-            .copied()
-            .chain(first.iter().zip(second).map(|(a, b)| b - a))
-            .collect();
-        tree.datasets.push(f32_dataset(
-            &format!("{root}/Starting Differences {name}"),
-            &[3, first.len() as u64],
-            &values,
-            vec![
-                attr_str("Row0", &format!("Prior Profile {name}")),
-                attr_str("Row1", &format!("First Time Step {name}")),
-                attr_str("Row2", "Difference"),
-                attr_str("Units", units),
-            ],
-        ));
+    if starting_differences {
+        for (name, snapshots, units) in [
+            ("WSE", &summary.starting_stage, "ft"),
+            ("Velocity", &summary.starting_velocity, "ft/s"),
+        ] {
+            let [first, second] = snapshots;
+            let values: Vec<_> = first
+                .iter()
+                .chain(second)
+                .copied()
+                .chain(first.iter().zip(second).map(|(a, b)| b - a))
+                .collect();
+            tree.datasets.push(f32_dataset(
+                &format!("{root}/Starting Differences {name}"),
+                &[3, first.len() as u64],
+                &values,
+                vec![
+                    attr_str("Row0", &format!("Prior Profile {name}")),
+                    attr_str("Row1", &format!("First Time Step {name}")),
+                    attr_str("Row2", "Difference"),
+                    attr_str("Units", units),
+                ],
+            ));
+        }
     }
     tree.datasets.push(i32_dataset(
         &format!("{root}/Cell Last Iteration"),

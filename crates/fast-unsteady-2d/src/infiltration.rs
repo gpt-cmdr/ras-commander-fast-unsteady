@@ -455,7 +455,7 @@ impl CellState {
     /// - the capacity is the rain rate; with `w = (deficit / dt) / max(capacity,
     ///   max(deficit / dt, 1e-20))` the potential rate is `capacity x w + rate x (1 - w)`, and
     ///   the infiltration rate is the lesser of capacity and potential;
-    /// - the deficit loses `infiltration x dt`; percolation is `min(max(deficit / -dt, 0), rate)`
+    /// - the deficit loses `infiltration x dt`; percolation is `min(max(deficit x (-1/dt), 0), rate)`
     ///   and the deficit gains `percolation x dt`;
     /// - a deficit above the maximum adds the overshoot per second to percolation and is held
     ///   at the maximum; a negative deficit removes its depth per second from infiltration and
@@ -474,7 +474,9 @@ impl CellState {
         let potential = capacity * weight + p.rate * (1.0 - weight);
         let mut infiltration = minsd(capacity, potential);
         self.deficit -= infiltration * dt;
-        let mut percolation = minsd(maxsd(self.deficit / -dt, 0.0), p.rate);
+        // The reciprocal product preserves the rounding of drainage in a saturated cell.
+        let percolation_capacity = self.deficit * (-1.0 / dt);
+        let mut percolation = minsd(maxsd(percolation_capacity, 0.0), p.rate);
         self.deficit += percolation * dt;
         if self.deficit > p.maximum {
             percolation += (self.deficit - p.maximum) / dt;
@@ -567,6 +569,14 @@ impl LossState<'_> {
     /// Deficit and constant: running sum of percolation, per physical cell, ft.
     pub fn cumulative_percolation_ft(&self) -> impl Iterator<Item = f64> + '_ {
         self.accepted.iter().map(|state| state.percolated)
+    }
+
+    /// Deficit-and-constant percolation as reported at the base output interval.
+    pub(crate) fn cumulative_percolation_inches(&self) -> Option<impl Iterator<Item = f32> + '_> {
+        self.loss.is_deficit_constant().then(|| {
+            self.cumulative_percolation_ft()
+                .map(|depth| (12.0 * depth) as f32)
+        })
     }
 }
 
@@ -700,11 +710,73 @@ mod tests {
     #[test]
     fn rate_above_the_rain_rate_takes_all_of_it() {
         let p = DeficitParameters::new(0.0, 0.0, 3.0);
-        for (rate, state) in deficit_run(&p, &[TWO_IN_PER_HOUR; 10]) {
-            assert_eq!(rate, TWO_IN_PER_HOUR);
+        let rain = 1.0 / 32_768.0;
+        for (index, (rate, state)) in deficit_run(&p, &[rain; 10]).into_iter().enumerate() {
+            assert_eq!(rate, rain);
             assert_eq!(state.excess_total, 0.0);
             assert_eq!(state.deficit, 0.0);
+            let expected = rain * DT * (index + 1) as f64;
+            assert!((state.percolated - expected).abs() < 1e-16);
         }
+    }
+
+    #[test]
+    fn deficit_constant_zero_rate_limits_loss_to_initial_deficit() {
+        let p = DeficitParameters::new(0.075, 0.5, 0.0);
+        let steps = deficit_run(&p, &[TWO_IN_PER_HOUR; 5]);
+        let (last_rate, last) = steps.last().unwrap();
+        assert_eq!(*last_rate, 0.0);
+        assert_eq!(last.deficit, 0.0);
+        assert_eq!(last.percolated, 0.0);
+        assert!((last.infiltrated - p.initial).abs() < 1e-16);
+    }
+
+    #[test]
+    fn deficit_constant_saturated_start_passes_the_constant_rate_through() {
+        let p = DeficitParameters {
+            initial: 0.0,
+            maximum: 0.5,
+            rate: 1.0 / 65_536.0,
+        };
+        let (rate, state) = deficit_run(&p, &[TWO_IN_PER_HOUR])[0];
+        assert_eq!(rate, p.rate);
+        assert_eq!(state.deficit, 0.0);
+        assert_eq!(state.infiltrated, p.rate * DT);
+        assert_eq!(state.percolated, state.infiltrated);
+    }
+
+    #[test]
+    fn deficit_constant_dry_steps_preserve_soil_state_without_evapotranspiration() {
+        for initial in [0.0, 1.0 / 32.0] {
+            let p = DeficitParameters {
+                initial,
+                maximum: 0.5,
+                rate: 1.0 / 65_536.0,
+            };
+            let steps = deficit_run(&p, &[TWO_IN_PER_HOUR, 0.0, 0.0, TWO_IN_PER_HOUR]);
+            for (rate, state) in &steps[1..3] {
+                assert_eq!(*rate, 0.0);
+                assert_eq!(*state, steps[0].1);
+            }
+            assert_eq!(steps[0].0, steps[3].0);
+        }
+    }
+
+    #[test]
+    fn deficit_constant_percolation_reciprocal_retains_the_positive_rounding() {
+        let first = (1.0_f64 / (256.0 * DT)).to_bits();
+        let rain = (first..first + 128)
+            .map(f64::from_bits)
+            .find(|&rate| {
+                let depth = rate * DT;
+                (depth * (1.0 / DT)) * DT < depth
+            })
+            .expect("a below-capacity rate that distinguishes the drainage roundings");
+        let p = DeficitParameters::new(0.0, 0.5, 3.0);
+        let (rate, state) = deficit_run(&p, &[rain])[0];
+        assert!(rate < rain);
+        assert_eq!(state.deficit, 0.0);
+        assert_eq!(state.excess_total, (rain - rate) * DT);
     }
 
     #[test]

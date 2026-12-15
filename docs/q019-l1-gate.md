@@ -41,8 +41,8 @@ never hashes anything: the gate job below checks every SHA-256 and fails closed 
 
 ## Inputs
 
-The data root is read in place from the NAS share, `\\192.0.2.20\...` for
-`jobs/ras-commander/s2-sweep-20261209/inputs/fucover/native`, laid out as `<label>/bundle` and
+The data root is read in place from the NAS share, `the input share` for
+`the qualification input directory`, laid out as `<label>/bundle` and
 `<label>/native`. The script probes it first (the folder exists and can be listed) and stops with
 a clear error when it cannot be read. If the runners cannot read the share, the same four case
 folders are staged from a tarball that the manifest pins: `-Tarball` (dispatch input

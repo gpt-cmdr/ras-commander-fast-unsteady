@@ -190,6 +190,60 @@ pub fn file_name(project: &str, plan: &str, stamp: &str) -> Result<String, Write
     Ok(format!("{project}.p{plan}.{date} {hh}{mm}.rst"))
 }
 
+/// As [`file_name`], but a write at midnight is named `DDMMMYYYY 2400` with the date of the day
+/// that ends, the form held HEC-RAS 6.3.1 and 6.5 restart files carry. No 7.0.2 restart written
+/// at midnight has been held (assumption), so callers use it only under the
+/// `restart.write_time_name` opt-in.
+pub fn file_name_midnight_2400(
+    project: &str,
+    plan: &str,
+    stamp: &str,
+) -> Result<String, WriteRefusal> {
+    let (date, time) = stamp.split_once(' ').unwrap_or((stamp, ""));
+    if time != "00:00:00" {
+        return file_name(project, plan, stamp);
+    }
+    let previous = previous_day(date).ok_or_else(|| {
+        WriteRefusal::new(
+            "restart.write_time_name",
+            format!("unrecognised date {date:?}"),
+        )
+    })?;
+    Ok(format!("{project}.p{plan}.{previous} 2400.rst"))
+}
+
+/// `DDMMMYYYY` of the day before `date` (Gregorian), keeping the month text's case.
+fn previous_day(date: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let (day, month_text, year) = (date.get(..2)?, date.get(2..5)?, date.get(5..)?);
+    if year.len() != 4 {
+        return None;
+    }
+    let (day, year): (u32, i32) = (day.parse().ok()?, year.parse().ok()?);
+    let month = MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(month_text))?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let february = if leap { 29 } else { 28 };
+    let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > lengths[month] {
+        return None;
+    }
+    let (y, m, d) = match (day, month) {
+        (1, 0) => (year - 1, 11, 31),
+        (1, m) => (year, m - 1, lengths[m - 1]),
+        (d, m) => (year, m, d - 1),
+    };
+    let text = if month_text.bytes().all(|b| b.is_ascii_uppercase()) {
+        MONTHS[m].to_owned()
+    } else {
+        format!("{}{}", &MONTHS[m][..1], MONTHS[m][1..].to_ascii_lowercase())
+    };
+    Some(format!("{d:02}{text}{y:04}"))
+}
+
 /// Path of the restart beside `result`.
 pub fn output_path(result: &std::path::Path, name: &str) -> PathBuf {
     result.with_file_name(name)
@@ -214,6 +268,17 @@ pub struct Timing {
     pub clock_hours: f64,
     /// Plan start year, month, day (the `2400` convention puts midnight on the previous day).
     pub date: [i32; 3],
+}
+
+/// Writes the timing record common to the two restart layouts.
+pub(crate) fn write_timing(out: &mut [u8], timing: &Timing) {
+    out[TIMING_AT..][..4].copy_from_slice(&(timing.elapsed_hours as f32).to_le_bytes());
+    out[TIMING_AT + 4..][..8].copy_from_slice(&timing.clock_hours.to_le_bytes());
+    for (index, part) in timing.date.iter().enumerate() {
+        out[TIMING_AT + 12 + 4 * index..][..4].copy_from_slice(&part.to_le_bytes());
+    }
+    out[TIMING_AT + 24..][..8].copy_from_slice(&timing.elapsed_hours.to_le_bytes());
+    out[TIMING_AT + 32..][..8].copy_from_slice(&timing.following_hours.to_le_bytes());
 }
 
 /// One saved cross section.
@@ -306,14 +371,7 @@ pub fn encode_fd1d(r: &Fd1dRestart<'_>) -> Result<Vec<u8>, WriteRefusal> {
     for (index, value) in table(&r.counts, r.theta)?.iter().enumerate() {
         out[TABLE_AT + 4 * index..][..4].copy_from_slice(&value.to_le_bytes());
     }
-    let t = &r.timing;
-    out[TIMING_AT..][..4].copy_from_slice(&(t.elapsed_hours as f32).to_le_bytes());
-    out[TIMING_AT + 4..][..8].copy_from_slice(&t.clock_hours.to_le_bytes());
-    for (index, part) in t.date.iter().enumerate() {
-        out[TIMING_AT + 12 + 4 * index..][..4].copy_from_slice(&part.to_le_bytes());
-    }
-    out[TIMING_AT + 24..][..8].copy_from_slice(&t.elapsed_hours.to_le_bytes());
-    out[TIMING_AT + 32..][..8].copy_from_slice(&t.following_hours.to_le_bytes());
+    write_timing(&mut out, &r.timing);
     for (index, value) in r.volumes.iter().enumerate() {
         out[VOLUMES_AT + 8 * index..][..8].copy_from_slice(&value.to_le_bytes());
     }
@@ -419,6 +477,34 @@ mod tests {
             WriteRequest::parse(garbled).unwrap_err().key,
             "restart.write_request"
         );
+    }
+
+    #[test]
+    fn names_a_midnight_write_with_2400_on_the_day_that_ends() {
+        for (stamp, name) in [
+            ("16AUG1998 00:00:00", "P.p01.15AUG1998 2400.rst"),
+            ("01MAR2000 00:00:00", "P.p01.29FEB2000 2400.rst"),
+            ("01MAR1900 00:00:00", "P.p01.28FEB1900 2400.rst"),
+            ("01JAN2025 00:00:00", "P.p01.31DEC2024 2400.rst"),
+            ("01Jan2025 00:00:00", "P.p01.31Dec2024 2400.rst"),
+        ] {
+            assert_eq!(file_name_midnight_2400("P", "01", stamp).unwrap(), name);
+        }
+        let other = "16AUG1998 18:00:00";
+        assert_eq!(
+            file_name_midnight_2400("P", "01", other),
+            file_name("P", "01", other)
+        );
+        for stamp in [
+            "16AUG1998 00:00:30",
+            "16AUG1998 18:00:30",
+            "32AUG1998 00:00:00",
+        ] {
+            assert!(
+                file_name_midnight_2400("P", "01", stamp).is_err(),
+                "{stamp}"
+            );
+        }
     }
 
     #[test]

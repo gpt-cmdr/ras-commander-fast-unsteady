@@ -698,7 +698,7 @@ mod tests {
         });
         match solver.analyze(&mat.pattern) {
             Ok(()) => {
-                // Live GPU plugin is present (e.g. worker07)! Verify full solve + O(N) diag refresh.
+                // Live GPU plugin is present (e.g. validation host)! Verify full solve + O(N) diag refresh.
                 let mut x = vec![0.0; mat.pattern.n];
                 solver.factor_solve(&mat, &rhs, &mut x).unwrap();
                 let info1 = solver.last_gpu_info().expect("GPU solve info present");
@@ -738,7 +738,7 @@ mod tests {
                 assert!(max_err2 < 1e-6, "live GPU refresh max_err={max_err2:.3e}");
             }
             Err(SolverError::Unavailable(msg)) => {
-                // Expected on CPU-only build hosts (e.g. worker08 without compiled CUDA DLL).
+                // Expected on CPU-only build hosts (e.g. validation host without compiled CUDA DLL).
                 assert!(
                     msg.contains("fast_unsteady_gpu_agmg") || msg.contains("CUDA"),
                     "unexpected unavailable message: {msg}"

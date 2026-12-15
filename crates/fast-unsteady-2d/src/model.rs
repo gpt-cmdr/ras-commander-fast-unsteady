@@ -3,6 +3,9 @@
 mod adaptive_run;
 mod connections;
 pub(crate) mod direct;
+pub(crate) mod exchange;
+#[cfg_attr(not(any(feature = "faer", feature = "mkl-link")), allow(dead_code))]
+pub(crate) mod fv_lateral;
 mod lateral;
 mod regions;
 pub use adaptive_run::{CourantOutput, StepCourant};
@@ -27,13 +30,17 @@ use crate::infiltration::{InfiltrationLoss, LossState};
 use crate::mesh::Mesh;
 use crate::mesh_connection::{CREST_BELOW_CELLS_KEY, CrestPiece, MeshConnection, MeshExchange};
 use crate::precipitation::{GriddedRain, RainState};
+use crate::reference_output;
+use crate::restart_output;
 use crate::rule_switches::RuleSwitches;
 use crate::same_mesh::STOP_KEYS;
-use crate::same_mesh_link::{GateFlux, SameMeshLink};
+use crate::same_mesh_link::{SameMeshLink, StructureFlux};
 use crate::start_row::{FlowRow, StartFlows, StartRow};
-use fast_unsteady_bundle::capability::INITIAL_CONDITIONS_KEY;
+use fast_unsteady_bundle::capability::{Admissions, INITIAL_CONDITIONS_KEY};
 use fast_unsteady_bundle::hdf::{H5, Value};
-use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
+use fast_unsteady_bundle::precipitation_hydrograph;
+use fast_unsteady_bundle::restart_write::{WriteRefusal, WriteRequest};
+use fast_unsteady_bundle::{Bundle, restart::DwRestart, ruleset::RuleSet};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::{Instant, axis, parse_datetime, parse_interval};
 use fast_unsteady_results::twod::{
@@ -41,7 +48,7 @@ use fast_unsteady_results::twod::{
     BoundarySeries, DssIntervals, Extremum, MeshLinkSample, PoolResult, add_area_summary,
     add_area_volume_attributes, add_base_computations, add_boundary_lines, add_coupled_run_summary,
     add_dss_hydrograph_computations, add_iterations, add_mesh_link, add_pool_connection,
-    add_same_mesh_connection, fixed_step_series,
+    add_restarted_area_summary, add_same_mesh_connection, fixed_step_series_through,
 };
 use fast_unsteady_results::{ResultsTree, VolumeAccounting};
 use std::collections::BTreeMap;
@@ -49,6 +56,11 @@ use std::sync::Arc;
 
 const PLAN: &str = "Plan Data/Plan Parameters";
 const INITIAL: &str = "Event Conditions/Unsteady/Initial Conditions";
+
+enum StartupAdmission {
+    Admitted(Admissions),
+    Restart,
+}
 
 #[derive(Debug)]
 pub struct AreaControls {
@@ -61,6 +73,7 @@ pub struct AreaControls {
 #[derive(Debug)]
 pub struct Model {
     pub geometry: Geometry,
+    reference_locations: Vec<reference_output::Locations>,
     /// Additional 2D outputs the engine writes (none while the switch is off).
     pub(crate) additional: crate::additional_outputs::AdditionalOutputs,
     /// Why a requested Cell Velocity stays omitted, when the rule has not been read for the plan.
@@ -90,6 +103,8 @@ pub struct Model {
     initial_elevations: Vec<Option<f32>>,
     /// Per-cell IC point levels of each area; empty unless the caller opted in.
     point_levels: Vec<Vec<f32>>,
+    restart: Option<DwRestart>,
+    pub(crate) restart_targets: Vec<restart_output::Target>,
     pub(crate) connection_warmup_steps: usize,
     /// The plan's `1D-2D Number of Warmup Steps` for every plan, 0 when absent; the first
     /// output row follows it (`start_row`). Only a run with a connection takes the steps.
@@ -271,6 +286,8 @@ fn link_flows(
 #[derive(Debug)]
 pub struct AreaOutput {
     pub water_surface: Vec<f32>,
+    pub(crate) restart_checkpoints: Vec<restart_output::Checkpoint>,
+    pub(crate) reference: Option<reference_output::Samples>,
     pub face_velocity: Vec<f32>,
     /// `Face Flow` per base-output row and face, cfs (empty unless the additional-output switch
     /// is on and the plan names it).
@@ -307,6 +324,8 @@ pub struct AreaOutput {
     /// Running sum of the rainfall excess per base-output row and cell, inches (empty without
     /// infiltration).
     pub cumulative_excess_inches: Vec<f32>,
+    /// Base-output cumulative percolation depth in inches for deficit-and-constant.
+    pub cumulative_percolation_inches: Vec<f32>,
     /// Gross cumulative rainfall per base-output row and cell, inches (empty without rain).
     pub cumulative_precipitation_inches: Vec<f32>,
     /// Mode-32 bridge series of the opt-in bridge trial (empty otherwise).
@@ -322,6 +341,8 @@ impl AreaOutput {
     ) -> Self {
         Self {
             water_surface: Vec::with_capacity(rows * mesh.cells.len()),
+            restart_checkpoints: Vec::new(),
+            reference: None,
             face_velocity: Vec::with_capacity(rows * mesh.faces.len()),
             face_flow: Vec::new(),
             face_water_surface: Vec::new(),
@@ -344,6 +365,7 @@ impl AreaOutput {
             external_volume: [0.0; 4],
             cumulative_infiltration_inches: Vec::new(),
             cumulative_excess_inches: Vec::new(),
+            cumulative_percolation_inches: Vec::new(),
             cumulative_precipitation_inches: Vec::new(),
             bridges: Vec::new(),
         }
@@ -384,6 +406,80 @@ pub struct Output {
 }
 
 impl Model {
+    pub(crate) fn plan_restart_write(
+        &mut self,
+        bundle: &Bundle,
+        request: WriteRequest,
+    ) -> Result<(), WriteRefusal> {
+        if !bundle
+            .summary
+            .file_version
+            .starts_with(fast_unsteady_bundle::restart_write::RELEASE_PREFIX)
+            || bundle.summary.units_system != "US Customary"
+        {
+            return Err(WriteRefusal::new(
+                "restart.write_2d_version",
+                "unsupported release or units for 2D restart output",
+            ));
+        }
+        if self.geometry.areas.len() != 1
+            || self.restart.is_some()
+            || self.pool_connection.is_some()
+            || !self.mesh_links.is_empty()
+            || !self.same_mesh_links.is_empty()
+            || !self.bridges.is_empty()
+        {
+            return Err(WriteRefusal::new(
+                "restart.write_2d_scope",
+                "2D restart output requires a computed start on one standalone area",
+            ));
+        }
+        let area = &self.geometry.areas[0];
+        let infiltration = bundle
+            .h5
+            .exists(&format!(
+                "{}/{}/Infiltration",
+                crate::geometry::AREAS,
+                area.name
+            ))
+            .map_err(|error| WriteRefusal::new("restart.write_2d_scope", error))?;
+        if let Some(reason) = restart_refusal(
+            self.areas[0].step.theta == 1.0,
+            self.native_courant.is_some(),
+            self.precipitation.is_some(),
+            infiltration,
+            self.additional.any(),
+        ) {
+            return Err(WriteRefusal::new("restart.write_2d_scope", reason));
+        }
+        self.restart_targets = restart_output::targets(
+            request,
+            self.start,
+            self.end,
+            self.base_step_seconds,
+            &bundle.summary.project_stem,
+            &bundle.summary.plan_number,
+        )?;
+        Ok(())
+    }
+
+    /// Enable experimental fixed-step output at the plan's compiled reference locations.
+    pub fn enable_reference_output(&mut self, bundle: &Bundle) -> Result<(), String> {
+        if self.native_courant.is_some() {
+            return Err("2D reference output requires fixed computation steps".into());
+        }
+        let locations = reference_output::read(&bundle.h5, &self.geometry)?;
+        if locations.iter().any(|area| !area.is_empty()) {
+            if bundle.summary.units_system != "US Customary" || self.ruleset != RuleSet::Hecras70 {
+                return Err(
+                    "2D reference output requires the 7.0 rule set and US Customary units".into(),
+                );
+            }
+            self.reference_locations = locations;
+        }
+        Ok(())
+    }
+
     /// Day value of the first saved row. Retained 7.0.2 results hold +0 when a plan with a
     /// connection (a storage pool, linked meshes, bridge or same-mesh connections) has warmup
     /// steps, and -0 when a plan has none. No retained result covers a plan with warmup steps and
@@ -431,13 +527,23 @@ impl Model {
             })
             .collect();
         let initial_day = self.initial_output_day(output);
-        let mut tree = fixed_step_series(
+        let mut tree = fixed_step_series_through(
             bundle,
             &output.times,
             &output.step_seconds,
             &areas,
             initial_day,
+            self.end,
         )?;
+        if !self.reference_locations.is_empty() {
+            reference_output::write(
+                &mut tree,
+                &self.geometry,
+                &self.reference_locations,
+                output,
+                dss.hydrograph_seconds,
+            )?;
+        }
         for (area, values) in areas.iter().zip(&output.areas) {
             add_base_computations(&mut tree, area.name, &values.computations);
             add_boundary_lines(&mut tree, area.name, &values.boundaries)?;
@@ -446,7 +552,11 @@ impl Model {
                 .summary
                 .as_ref()
                 .ok_or("fixed-step result tree requires recorded summaries")?;
-            add_area_summary(&mut tree, area.name, summary)?;
+            if self.restart.is_some() {
+                add_restarted_area_summary(&mut tree, area.name, summary)?;
+            } else {
+                add_area_summary(&mut tree, area.name, summary)?;
+            }
             add_dss_hydrograph_computations(&mut tree, area.name, &values.hydrograph_computations);
             if !values.cumulative_precipitation_inches.is_empty() {
                 fast_unsteady_results::twod::add_cumulative_precipitation(
@@ -509,6 +619,15 @@ impl Model {
                 &values.cumulative_infiltration_inches,
                 &values.cumulative_excess_inches,
             )?;
+            if !values.cumulative_percolation_inches.is_empty() {
+                fast_unsteady_results::twod::add_cumulative_percolation(
+                    &mut tree,
+                    area.name,
+                    output.times.len(),
+                    values.cell_count,
+                    &values.cumulative_percolation_inches,
+                )?;
+            }
         }
         let cores = bundle
             .summary
@@ -646,6 +765,10 @@ impl Model {
         self.mesh_links.len()
     }
 
+    pub(crate) fn has_infiltration(&self) -> bool {
+        self.infiltration.iter().any(Option::is_some)
+    }
+
     /// Number of admitted same-mesh connections (design C qualified form).
     pub fn same_mesh_count(&self) -> usize {
         self.same_mesh_links.len()
@@ -691,8 +814,15 @@ impl Model {
         {
             return Err("bridge trial requires only mode-32 connections".into());
         }
-        let mut model =
-            Self::read_with_options(bundle, false, "Diffusion Wave", false, false, true, false)?;
+        let mut model = Self::read_with_options(
+            bundle,
+            false,
+            "Diffusion Wave",
+            false,
+            false,
+            true,
+            StartupAdmission::Admitted(Admissions::default()),
+        )?;
         let [area] = &model.geometry.areas[..] else {
             return Err("bridge trial requires one 2D area".into());
         };
@@ -721,17 +851,31 @@ impl Model {
         Self::read_with_reach(bundle, false, equation)
     }
 
-    /// Read a 2D-only DW plan and apply its IC point levels (`geometry.2d_ic_points` opt-in).
-    pub(crate) fn read_point_levels(bundle: &Bundle, equation: &str) -> Result<Self, String> {
-        Self::read_with_options(bundle, false, equation, false, false, false, true)
-    }
-
-    pub(crate) fn read_with_breach(bundle: &Bundle, equation: &str) -> Result<Self, String> {
-        Self::read_with_breach_option(bundle, false, equation, true)
+    pub(crate) fn read_admitting(
+        bundle: &Bundle,
+        equation: &str,
+        allow_breach: bool,
+        inputs: Admissions,
+        allow_restart: bool,
+    ) -> Result<Self, String> {
+        let startup = if allow_restart {
+            StartupAdmission::Restart
+        } else {
+            StartupAdmission::Admitted(inputs)
+        };
+        Self::read_with_options(bundle, false, equation, false, allow_breach, false, startup)
     }
 
     fn read_with_reach(bundle: &Bundle, coupled: bool, equation: &str) -> Result<Self, String> {
-        Self::read_with_options(bundle, coupled, equation, false, false, false, false)
+        Self::read_with_options(
+            bundle,
+            coupled,
+            equation,
+            false,
+            false,
+            false,
+            StartupAdmission::Admitted(Admissions::default()),
+        )
     }
 
     fn read_with_reach_options(
@@ -740,16 +884,15 @@ impl Model {
         equation: &str,
         direct: bool,
     ) -> Result<Self, String> {
-        Self::read_with_options(bundle, coupled, equation, direct, false, false, false)
-    }
-
-    fn read_with_breach_option(
-        bundle: &Bundle,
-        coupled: bool,
-        equation: &str,
-        allow_breach: bool,
-    ) -> Result<Self, String> {
-        Self::read_with_options(bundle, coupled, equation, false, allow_breach, false, false)
+        Self::read_with_options(
+            bundle,
+            coupled,
+            equation,
+            direct,
+            false,
+            false,
+            StartupAdmission::Admitted(Admissions::default()),
+        )
     }
 
     fn read_with_options(
@@ -759,9 +902,13 @@ impl Model {
         direct: bool,
         allow_breach: bool,
         bridge_trial: bool,
-        point_levels_admitted: bool,
+        startup_admission: StartupAdmission,
     ) -> Result<Self, String> {
         reader_options_admitted(direct, allow_breach, bridge_trial)?;
+        let inputs = match startup_admission {
+            StartupAdmission::Admitted(inputs) => inputs,
+            StartupAdmission::Restart => Admissions::default(),
+        };
         // Refuses a bad value here, so no engine runs on one.
         let switches = RuleSwitches::from_env()?;
         let h = &bundle.h5;
@@ -838,16 +985,61 @@ impl Model {
                 "same-mesh connections are admitted in 2D-only diffusion-wave plans".into(),
             );
         }
+        let initial_attrs = h.attrs(INITIAL)?;
+        let startup = initial_attrs.get("Startup Mode").and_then(Value::as_text);
+        let restart = if startup == Some("Restart File") {
+            if !matches!(startup_admission, StartupAdmission::Restart) {
+                return Err(
+                    "ic.restart_file: diffusion-wave replay requires ic.2d_startup_mode".into(),
+                );
+            }
+            // The qualified restart form carries one mesh and no structure, connection or
+            // breach state. Every route main added since is named here so that it refuses
+            // with a reason instead of relying on the decoder to reject the layout.
+            if !dw_only
+                || direct
+                || bridge_trial
+                || authored_breach
+                || geometry.areas.len() != 1
+                || !mesh_links.is_empty()
+                || !same_mesh_links.is_empty()
+            {
+                return Err(
+                    "ic.restart_file: restart requires standalone single-area diffusion wave"
+                        .into(),
+                );
+            }
+            let read_stage = || {
+                let area = &geometry.areas[0];
+                let point_path =
+                    format!("Geometry/2D Flow Areas/{}/FacePoints Coordinate", area.name);
+                let points = h
+                    .shape(&point_path)?
+                    .and_then(|shape| shape.first().copied())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("missing DW restart face-point count")?;
+                let path = fast_unsteady_bundle::restart::input_path(bundle, &initial_attrs)?;
+                fast_unsteady_bundle::restart::read_dw(
+                    &path,
+                    &bundle.summary.file_version,
+                    [area.mesh.cells.len(), points, area.mesh.faces.len()],
+                    &bundle.summary.plan.simulation_start,
+                )
+            };
+            Some(read_stage().map_err(|e| format!("ic.restart_file: {e}"))?)
+        } else {
+            None
+        };
         let initial_elevations = if direct {
             direct::initial_elevations(bundle, geometry.areas.len())?
-        } else if !dw_only {
+        } else if !dw_only || restart.is_some() {
             vec![None; geometry.areas.len()]
         } else {
             area_initial_elevations(bundle, geometry.areas.len())?
         };
         let (initial_groups, initial_sets) = h.members(INITIAL)?;
         // The admitted IC point form: the per-cell group holds the points' flooded regions.
-        let point_data = point_levels_admitted
+        let point_data = inputs.ic_point_levels
             && dw_only
             && !direct
             && initial_groups == ["2D Flow Areas"]
@@ -875,10 +1067,7 @@ impl Model {
             ));
         }
         if (!initial_sets.is_empty() && pool_connection.is_none() && !direct)
-            || h.attrs(INITIAL)?
-                .get("Startup Mode")
-                .and_then(Value::as_text)
-                != Some("Computed")
+            || (startup != Some("Computed") && restart.is_none())
         {
             return Err(
                 "prototype requires computed initial conditions without point or restart data"
@@ -886,7 +1075,13 @@ impl Model {
             );
         }
 
-        let boundaries = boundary::read_with_reach(bundle, &geometry, coupled)?;
+        let area_rain = if inputs.precipitation_hydrograph {
+            precipitation_hydrograph::read(bundle)?
+        } else {
+            None
+        };
+        let boundaries =
+            boundary::read_with_reach(bundle, &geometry, coupled, area_rain.is_some())?;
         if let Some(connection) = &pool_connection {
             connection.check_boundaries(&boundaries[connection.area])?;
         }
@@ -947,11 +1142,27 @@ impl Model {
         };
         let gate_flow_tolerance = same_mesh_links
             .iter()
-            .any(SameMeshLink::has_gate)
+            .any(SameMeshLink::has_outlets)
             .then(|| FlowTolerance::read(&bundle.summary.plan_parameters))
             .transpose()?;
         let start = parse_datetime(&bundle.summary.plan.simulation_start)?;
-        let precipitation = GriddedRain::read(h, &geometry, start)?;
+        let area_hydrograph = area_rain.is_some();
+        // A zero-ramp start with imposed flow needs a first-row discharge and stage rule.
+        if area_hydrograph
+            && warm == [0.0]
+            && boundaries.iter().flatten().any(|line| {
+                matches!(&line.kind, BoundaryKind::Flow { series, .. } if series.at(0.0) != 0.0)
+            })
+        {
+            return Err(format!(
+                "{}: a zero-ramp start with nonzero imposed flow is outside the area precipitation form",
+                precipitation_hydrograph::OUT_OF_SCOPE
+            ));
+        }
+        let precipitation = match area_rain {
+            Some(record) => Some(GriddedRain::read_area_hydrograph(record, &geometry, start)?),
+            None => GriddedRain::read(h, &geometry, start)?,
+        };
         let precipitation_group = h.exists(crate::precipitation::ROOT)?;
         let infiltration = geometry
             .areas
@@ -964,9 +1175,50 @@ impl Model {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if area_hydrograph
+            && (precipitation_group
+                || NativeCourantControls::read(h)?.is_some()
+                || crate::route::rows(bundle, "Geometry/Structures/Attributes")? != 0
+                || crate::route::rows(bundle, "Geometry/Storage Areas/Attributes")? != 0
+                || infiltration.iter().any(Option::is_some))
+        {
+            return Err(format!(
+                "{}: precipitation hydrograph requires a fixed-step plan without global precipitation, infiltration, structures or storage areas",
+                precipitation_hydrograph::OUT_OF_SCOPE
+            ));
+        }
         let end = parse_datetime(&bundle.summary.plan.simulation_end)?;
         let output_seconds = parse_interval(&bundle.summary.plan.output_interval)?;
         let base_step_seconds = parse_interval(&bundle.summary.plan.computation_interval)?;
+        let native_courant = NativeCourantControls::read(h)?;
+        if restart.is_some() {
+            let mut infiltrated = false;
+            for area in &geometry.areas {
+                infiltrated |= h.exists(&format!(
+                    "Geometry/2D Flow Areas/{}/Infiltration",
+                    area.name
+                ))?;
+            }
+            if let Some(reason) = restart_refusal(
+                theta.first().copied() == Some(1.0),
+                native_courant.is_some(),
+                precipitation.is_some(),
+                infiltrated,
+                additional.any(),
+            ) {
+                return Err(format!("ic.restart_file: {reason}"));
+            }
+        }
+        if restart.is_some() {
+            // Checked here as well as when the run starts so that `capabilities` refuses
+            // exactly what `solve` refuses.
+            let window = end - start;
+            if window < 0 || window % base_step_seconds != 0 {
+                return Err(
+                    "ic.restart_file: restart window must end on a fixed computation step".into(),
+                );
+            }
+        }
         // Courant stepping already cuts the warmup step to its starting step.
         let cap_warm_step = switches.cap_warmup_step && NativeCourantControls::read(h)?.is_none();
         let mut controls = Vec::with_capacity(n);
@@ -1082,10 +1334,13 @@ impl Model {
             bridge_structure_cells: Vec::new(),
             initial_elevations,
             point_levels,
+            restart,
+            restart_targets: Vec::new(),
+            reference_locations: Vec::new(),
             connection_warmup_steps,
             plan_warmup_count: plan_warmup_count.unwrap_or(0),
             unverified_first_row: false,
-            native_courant: NativeCourantControls::read(h)?,
+            native_courant,
             calibration,
             ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
             corrections: Default::default(),
@@ -1210,8 +1465,17 @@ impl Model {
         if self.native_courant.is_some() && options.courant.is_none() {
             return Err("native Courant stepping requires the adaptive run".into());
         }
-        let times = axis(self.start, self.end, self.output_seconds)?;
         let base = self.base_step_seconds;
+        let duration = self.end - self.start;
+        let base_end = if self.restart.is_some() {
+            if duration < 0 || duration % base != 0 {
+                return Err("restart window must end on a fixed computation step".into());
+            }
+            self.end - duration % self.output_seconds
+        } else {
+            self.end
+        };
+        let times = axis(self.start, base_end, self.output_seconds)?;
         let minimum = match options.courant {
             Some(control) => control.minimum_step(base)?,
             None => base,
@@ -1254,7 +1518,10 @@ impl Model {
         let mut step_seconds = Vec::with_capacity(times.len());
         let mut computation_times = vec![self.start];
         connections.begin(&runs, hydrograph_seconds.is_some())?;
-        for &output_time in &times {
+        // A restart window may end between output intervals; the tail advances to the end.
+        let tail = (base_end < self.end).then_some(self.end);
+        for output_time in times.iter().copied().chain(tail) {
+            let base_output = output_time <= base_end;
             let target = output_time - self.start;
             while time < target {
                 let mut step = proposed.min(target - time);
@@ -1369,6 +1636,15 @@ impl Model {
                     rain_hours += step as f64 / 3600.0;
                     computation_times.push(self.start + time);
                     accepted_step = step;
+                    if self
+                        .restart_targets
+                        .iter()
+                        .any(|target| target.elapsed_seconds == time)
+                    {
+                        let run = &mut runs[0];
+                        let checkpoint = run.checkpoint(rain_hours);
+                        run.output.restart_checkpoints.push(checkpoint);
+                    }
                     if let Some(regions) = &mut region_run {
                         regions.step(&runs, step as f64 / 3600.0);
                     }
@@ -1385,7 +1661,10 @@ impl Model {
             }
             let _p = crate::prof::phase("model.record");
             for run in &mut runs {
-                run.record(true, hydrograph_due(time))?;
+                run.record(base_output, hydrograph_due(time))?;
+            }
+            if !base_output {
+                break;
             }
             if let Some(regions) = &mut region_run {
                 regions.write(0, rain_hours, &runs);
@@ -1487,9 +1766,22 @@ impl Model {
         let mesh = &area.mesh;
         let setup = &self.areas[i];
         let bc = &self.boundaries[i];
-        let stage = self.starting_stage(i)?;
+        let restart = self.restart.as_ref();
+        let stage = match restart {
+            Some(state) => state.stage[..mesh.physical_cell_count].to_vec(),
+            None => self.starting_stage(i)?,
+        };
+        let reference = self
+            .reference_locations
+            .get(i)
+            .filter(|area| !area.is_empty());
+        let mut output = AreaOutput::new(mesh, bc, rows, summaries);
+        output.reference = reference
+            .map(|locations| reference_output::Samples::new(locations, self.initial_elevations[i]));
         let mut run = AreaRun {
             geometry: area,
+            restart,
+            reference,
             last_step_seconds: setup.step.seconds,
             controls: setup.step,
             engine: DiffusionWave::new(area, solver)?,
@@ -1498,11 +1790,12 @@ impl Model {
                 .then(|| crate::bridge::DwBridges::new(&self.bridges, self.bridge_direct_lookup)),
             state: Step {
                 stage,
+                // The native initial result has zero face velocities on a restart.
                 discharge: vec![0.0; mesh.faces.len()],
                 iterations: 0,
                 maximum_volume_residual: 0.0,
             },
-            output: AreaOutput::new(mesh, bc, rows, summaries),
+            output,
             additional: self.additional,
             cell_velocity_input: Default::default(),
             precipitation_flag: self.precipitation_group,
@@ -1613,7 +1906,12 @@ impl Model {
         structures.sort_unstable();
         structures.dedup();
         run.engine.set_active_structure_cells(structures);
-        let area_steps = area_warmup_steps(setup.warm_seconds, warm_step_seconds);
+        // A native restart reads the saved state and skips the area warm-up.
+        let area_steps = if self.restart.is_some() {
+            0
+        } else {
+            area_warmup_steps(setup.warm_seconds, warm_step_seconds)
+        };
         let same_mesh_here = self.same_mesh_links.iter().any(|l| l.layout.area == i);
         // The bridge trial's connections are in its only area. Native follows the area warmup
         // with the combined warmup, reaching model start after the last combined step
@@ -1625,6 +1923,11 @@ impl Model {
         };
         let steps = area_steps + connection_steps;
         run.forcing.set_workers(workers);
+        run.forcing.omit_structure_pressure_faces(
+            run.same_mesh
+                .iter()
+                .flat_map(|link| link.equation_pressure_faces()),
+        );
         run.forcing.update(&run.state.stage, 0.0, 1.0)?;
         if steps == 0
             && let Some(pool) = &mut pool
@@ -1843,6 +2146,8 @@ struct RainDepths {
 
 struct AreaRun<'a> {
     geometry: &'a FlowArea,
+    restart: Option<&'a DwRestart>,
+    reference: Option<&'a reference_output::Locations>,
     last_step_seconds: f64,
     controls: StepControls,
     engine: DiffusionWave<'a>,
@@ -1886,6 +2191,42 @@ struct AreaRun<'a> {
 }
 
 impl AreaRun<'_> {
+    fn checkpoint(&self, elapsed_hours: f64) -> restart_output::Checkpoint {
+        let mesh = &self.geometry.mesh;
+        let mut stage = self.state.stage.clone();
+        stage.resize(mesh.cells.len(), 0.0);
+        let face_velocity = mesh
+            .faces
+            .iter()
+            .enumerate()
+            .map(|(face, geometry)| {
+                if let Some((cell, _)) = mesh.boundary_cell(face) {
+                    let ghost = if geometry.cells[0] == cell {
+                        geometry.cells[1]
+                    } else {
+                        geometry.cells[0]
+                    };
+                    stage[ghost] = self
+                        .forcing
+                        .ghost_stage_at_face(face, self.state.stage[cell]);
+                }
+                self.forcing.output_velocity_exact(
+                    face,
+                    self.state.discharge[face],
+                    &self.state.stage,
+                    false,
+                )
+            })
+            .collect();
+        restart_output::Checkpoint {
+            elapsed_hours,
+            state: DwRestart {
+                stage,
+                face_velocity,
+            },
+        }
+    }
+
     /// Close the start-up phase: diagnostics, initial storage and the time-zero summary.
     fn finish_start(&mut self, summaries: bool) {
         self.output.iterations.push(self.engine.diagnostics());
@@ -1980,7 +2321,7 @@ impl AreaRun<'_> {
         for &(face, discharge) in connection_flows {
             self.forcing.add_connection_flow(face, discharge);
         }
-        let gates = GateFlux {
+        let gates = StructureFlux {
             links: &self.same_mesh,
             area: self.geometry,
             hour: (sample_time / 3600.0) as f32,
@@ -1991,8 +2332,10 @@ impl AreaRun<'_> {
         let interior = !self.same_mesh.is_empty();
         if interior {
             for t in gates.evaluate(&self.state.stage)? {
-                self.forcing
-                    .add_interior_transfer(t.face, t.sign * t.discharge);
+                if matches!(t.mode, crate::dw::TransferMode::ReplaceFace) {
+                    self.forcing
+                        .add_interior_transfer(t.face, t.sign * t.discharge);
+                }
             }
         }
         self.forcing
@@ -2019,6 +2362,11 @@ impl AreaRun<'_> {
         if interior {
             self.gate_stage = gates.last.take();
             self.gate_applied = gates.applied.take();
+            for link in &self.same_mesh {
+                if let Some((face, area)) = link.overflow_velocity_section(&self.gate_stage) {
+                    self.forcing.record_interior_weir_area(face, area);
+                }
+            }
         }
         // The step ends at the accepted stage: a submerged gate there stops the run.
         if let Ok(step) = &result {
@@ -2119,11 +2467,12 @@ impl AreaRun<'_> {
     fn record_summary_seconds(&mut self, elapsed_seconds: f64) {
         let initial = elapsed_seconds == 0.0;
         let starting = usize::from(!initial);
-        if self
-            .output
-            .summary
-            .as_ref()
-            .is_some_and(|summary| summary.starting_stage[starting].is_empty())
+        if self.restart.is_none()
+            && self
+                .output
+                .summary
+                .as_ref()
+                .is_some_and(|summary| summary.starting_stage[starting].is_empty())
         {
             self.record_starting_state(starting, initial);
         }
@@ -2207,6 +2556,20 @@ impl AreaRun<'_> {
         let mesh = &self.geometry.mesh;
         let start = self.output.water_surface.len();
         let initial = start == 0;
+        let saved = self.restart.filter(|_| initial);
+        if let Some((locations, samples)) = self.reference.zip(self.output.reference.as_mut()) {
+            samples.record(
+                locations,
+                reference_output::AcceptedRow {
+                    area: self.geometry,
+                    forcing: &self.forcing,
+                    state: &self.state,
+                    initial,
+                },
+                base,
+                dss,
+            );
+        }
         // Native's per-area precipitation flag (`Model::precipitation_group`).
         let precipitation = self.precipitation_flag;
         let flow_row = if initial {
@@ -2231,14 +2594,24 @@ impl AreaRun<'_> {
         let unstepped =
             initial && !self.boundary_flows_at_start && !self.stepped && !self.same_mesh.is_empty();
         for (index, line) in self.output.boundaries.iter_mut().enumerate() {
-            let (mut stage, mut samples) = self.forcing.boundary_output(
-                index,
-                &self.state.stage,
-                discharge,
-                initial && !self.boundary_flows_at_start,
-                precipitation,
-                flow_row,
-            );
+            let (mut stage, mut samples) = if saved.is_some() {
+                self.forcing.restart_boundary_output(
+                    index,
+                    &self.state.stage,
+                    &self.state.discharge,
+                    precipitation,
+                    flow_row,
+                )
+            } else {
+                self.forcing.boundary_output(
+                    index,
+                    &self.state.stage,
+                    discharge,
+                    initial && !self.boundary_flows_at_start,
+                    precipitation,
+                    flow_row,
+                )
+            };
             if precipitation
                 && self.forcing.is_normal_depth_line(index)
                 && crate::forcing::line_stage_rests_on_assumption(&samples, precipitation)
@@ -2266,9 +2639,12 @@ impl AreaRun<'_> {
             }
         }
         if base {
-            self.output
-                .water_surface
-                .extend(self.state.stage.iter().map(|&z| z as f32));
+            self.output.water_surface.extend(
+                saved
+                    .map_or(&self.state.stage, |state| &state.stage)
+                    .iter()
+                    .map(|&z| z as f32),
+            );
             self.output
                 .water_surface
                 .resize(start + mesh.cells.len(), 0.0);
@@ -2296,12 +2672,23 @@ impl AreaRun<'_> {
                 self.output
                     .cumulative_excess_inches
                     .resize(start + mesh.cells.len(), 0.0);
+                if let Some(percolation) = loss.cumulative_percolation_inches() {
+                    self.output
+                        .cumulative_percolation_inches
+                        .extend(percolation);
+                    self.output
+                        .cumulative_percolation_inches
+                        .resize(start + mesh.cells.len(), 0.0);
+                }
             }
         }
 
         let mut maximum_velocity = (0.0_f32, -1);
         for (face, f) in mesh.faces.iter().enumerate() {
-            if base && let Some((cell, _)) = mesh.boundary_cell(face) {
+            if base
+                && saved.is_none()
+                && let Some((cell, _)) = mesh.boundary_cell(face)
+            {
                 let ghost = if f.cells[0] == cell {
                     f.cells[1]
                 } else {
@@ -2312,11 +2699,22 @@ impl AreaRun<'_> {
                     .ghost_stage_at_face(face, self.state.stage[cell])
                     as f32;
             }
-            let exact = self.forcing.output_velocity_exact(
-                face,
-                self.state.discharge[face],
-                &self.state.stage,
-                initial,
+            let exact = saved.map_or_else(
+                || {
+                    self.forcing.output_velocity_exact(
+                        face,
+                        self.state.discharge[face],
+                        &self.state.stage,
+                        initial,
+                    )
+                },
+                |state| {
+                    if state.face_velocity[face] > 0.0 {
+                        -0.0
+                    } else {
+                        0.0
+                    }
+                },
             );
             let velocity = exact as f32;
             if base {
@@ -2641,11 +3039,50 @@ fn reader_options_admitted(
     Ok(())
 }
 
+/// Why a 2D restart start is refused for this plan's controls, if it is. The reader restores cell
+/// stages and face velocities only.
+fn restart_refusal(
+    fully_implicit: bool,
+    courant_stepping: bool,
+    precipitation: bool,
+    infiltration: bool,
+    additional_outputs: bool,
+) -> Option<&'static str> {
+    if !fully_implicit || courant_stepping || precipitation {
+        Some("restart requires a fixed time step, theta = 1, and no precipitation")
+    } else if infiltration {
+        // A HEC-RAS 7.0.2 restart also carries the soil state (static-confirmed, ungraded).
+        Some("restart with 2D infiltration: the saved soil state is not restored")
+    } else if additional_outputs {
+        Some("restart with additional output variables is unqualified")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::forcing::tests::two_cell_area;
     use fast_unsteady_linalg::skyline::SkylineSolver;
+
+    /// A restart file holds more than this reader restores: each of these refuses by name.
+    #[test]
+    fn a_restart_start_refuses_state_and_controls_it_does_not_restore() {
+        assert_eq!(restart_refusal(true, false, false, false, false), None);
+        for (implicit, courant, rain) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let reason = restart_refusal(implicit, courant, rain, false, false).unwrap();
+            assert!(reason.contains("fixed time step"), "{reason}");
+        }
+        let reason = restart_refusal(true, false, false, true, false).unwrap();
+        assert!(reason.contains("infiltration"), "{reason}");
+        let reason = restart_refusal(true, false, false, false, true).unwrap();
+        assert!(reason.contains("additional output"), "{reason}");
+    }
 
     #[test]
     fn ic_point_levels_raise_cells_and_refuse_a_level_below_the_start() {
@@ -2699,6 +3136,9 @@ mod tests {
             bridge_structure_cells: Vec::new(),
             initial_elevations: vec![None],
             point_levels: Vec::new(),
+            restart: None,
+            restart_targets: Vec::new(),
+            reference_locations: Vec::new(),
             connection_warmup_steps: 0,
             plan_warmup_count: 0,
             unverified_first_row: false,
@@ -2791,6 +3231,9 @@ mod tests {
             bridge_structure_cells: Vec::new(),
             initial_elevations: vec![None],
             point_levels: Vec::new(),
+            restart: None,
+            restart_targets: Vec::new(),
+            reference_locations: Vec::new(),
             connection_warmup_steps: 0,
             plan_warmup_count,
             unverified_first_row: false,

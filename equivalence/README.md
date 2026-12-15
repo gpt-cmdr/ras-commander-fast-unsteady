@@ -80,6 +80,22 @@ Pin the Windows reference, its frozen solver inputs, reproducibility mode, effec
 [C7 mode-0 repeat pairs](#c7-mode-0-repeat-pairs). Across cores and platforms, the spread depended
 on the case.
 
+## Muncie finite volume with diffusion wave
+
+Muncie p03 meets the coupled 1D L1 bounds through `--allow-unqualified-feature
+plan.2d_with_fv1d`. The fixed 10-second solve used one thread with oneMKL and
+the one-core 7.0.2 reference has 289 aligned output rows. The coupled solve took
+26.64 s. The native compute took 93 s.
+
+| Max WSE difference (ft) | Max relative discharge difference | Volume gap (% of reference inflow) | Bitwise datasets |
+| ---: | ---: | ---: | ---: |
+| 0.00006103515625 | 8.267195767195767e-8 | 2.375973831460639e-9 | 135/175 |
+
+The maximum WSE difference was 0.00006103515625 ft for both river and mesh
+series. The saved lateral segment tailwater and FV cell stages matched
+bitwise. Above the final cell storage-table elevation, the coupled solver
+extends the stage-volume curve using the full cross-section footprint.
+
 ## Proposed equivalence tiers
 
 For solver results these tiers are superseded by the [maximum-difference labels](#maximum-difference-labels).

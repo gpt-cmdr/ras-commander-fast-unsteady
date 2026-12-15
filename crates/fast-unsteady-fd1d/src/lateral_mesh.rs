@@ -513,6 +513,25 @@ fn split_crest(
         .collect()
 }
 
+/// Reads the crest and receiver geometry independently of the river solver.
+pub fn read_geometry(bundle: &Bundle, xs: &[[String; 4]]) -> Result<Vec<LateralMesh>, Refusal> {
+    let (_, sections) = bundle.h5.i32_array(&format!("{SCHEMATIC}/ICS2NODE"))?;
+    let mut section_nodes = std::collections::BTreeSet::new();
+    for node in sections.into_iter().take(xs.len()) {
+        let node = usize::try_from(node)
+            .ok()
+            .and_then(|node| node.checked_sub(1))
+            .ok_or_else(|| Refusal::invalid("invalid cross-section schematic node"))?;
+        if !section_nodes.insert(node) {
+            return Err(Refusal::invalid("duplicate cross-section schematic node"));
+        }
+    }
+    if section_nodes.len() != xs.len() {
+        return Err(Refusal::invalid("missing cross-section schematic nodes"));
+    }
+    read(bundle, xs, |node| section_nodes.contains(&node))
+}
+
 pub(crate) fn read(
     bundle: &Bundle,
     xs: &[[String; 4]],

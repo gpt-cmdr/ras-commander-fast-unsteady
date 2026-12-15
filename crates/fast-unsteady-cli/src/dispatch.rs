@@ -28,6 +28,7 @@ use fast_unsteady_bundle::capability::{
     INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, PUMP_RAMPS_KEY, PUMP_RULES_KEY,
     REACH_PUMP_KEY, REFERENCE_OUTPUT, Support, XS_MINOR_LOSS_KEY,
 };
+use fast_unsteady_bundle::precipitation_hydrograph::KEY as AREA_PRECIPITATION;
 use fast_unsteady_bundle::ruleset::{RuleSet, TwoDEquations};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_fd1d::{
@@ -147,6 +148,10 @@ pub struct Options {
     /// Inputs that change the solve (`--allow-unqualified-feature geometry.2d_ic_points`).
     /// [`plan_admissions`] narrows them to the plans they cover.
     pub admissions: Admissions,
+    /// Admit a standalone fixed-step DW restart for qualification.
+    pub allow_unqualified_dw_restart: bool,
+    /// Name a restart written at midnight `2400` (`restart.write_time_name`; FD 1D writer).
+    pub allow_unqualified_midnight_restart_name: bool,
 }
 
 impl Options {
@@ -167,6 +172,7 @@ impl Options {
             || (key == same_mesh::UNQUALIFIED_KEY && self.allow_unqualified_same_mesh)
             || (key == BRIDGE_CURVE_MEMORY_KEY && self.allow_unqualified_bridge_curve_memory)
             || (key == route::UNQUALIFIED_SHORT_STEP && self.allow_unqualified_short_step)
+            || (key == route::UNQUALIFIED_DW_RESTART && self.allow_unqualified_dw_restart)
     }
 
     /// The gate that waives this refusal, if the caller opted in to it. The refusal carries its
@@ -189,9 +195,12 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     same_mesh::UNQUALIFIED_KEY,
     Gate::CoupledBridges.name(),
     Gate::DirectInterface.name(),
+    Gate::CoupledSweElm.name(),
     Gate::InfiltrationCourant.name(),
     Gate::ImperviousCourant.name(),
     Gate::RainStraddlingStep.name(),
+    Gate::DeficitConstant.name(),
+    Gate::CoupledFv1d.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
     PUMP_RULES_KEY,
@@ -206,6 +215,9 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     INLINE_WEIR_KEY,
     IC_POINTS,
     route::UNQUALIFIED_SHORT_STEP,
+    AREA_PRECIPITATION,
+    route::UNQUALIFIED_DW_RESTART,
+    MIDNIGHT_RESTART_NAME,
 ];
 
 /// Keep each rated crossing's submerged curve index across lookups (assumption, FD 1D).
@@ -219,15 +231,21 @@ pub const INLINE_CULVERT_KEY: &str = "structure.inline_culvert";
 /// The opt-in for an inline weir with no gate groups.
 pub const INLINE_WEIR_KEY: &str = "structure.inline_weir_only";
 
+/// The opt-in that names a restart written at midnight `2400` (assumption for 7.0.2).
+pub const MIDNIGHT_RESTART_NAME: &str = "restart.write_time_name";
+
 /// Experimental opt-ins whose use is recorded in the capability report and run receipt.
 pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     same_mesh::UNQUALIFIED_KEY,
     route::UNQUALIFIED_BREACH,
     Gate::CoupledBridges.name(),
     Gate::DirectInterface.name(),
+    Gate::CoupledSweElm.name(),
     Gate::InfiltrationCourant.name(),
     Gate::ImperviousCourant.name(),
     Gate::RainStraddlingStep.name(),
+    Gate::DeficitConstant.name(),
+    Gate::CoupledFv1d.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
     PUMP_RULES_KEY,
@@ -242,6 +260,7 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     INLINE_WEIR_KEY,
     IC_POINTS,
     route::UNQUALIFIED_SHORT_STEP,
+    AREA_PRECIPITATION,
 ];
 
 /// The supported feature an FD 1D plan reports when an inline gate uses the free-flow
@@ -272,6 +291,7 @@ impl Route {
             Self::TwoD(
                 route::Engine::DiffusionWave
                     | route::Engine::CoupledDiffusionWave
+                    | route::Engine::CoupledFv1dDiffusionWave
                     | route::Engine::DirectCoupledDiffusionWave
             )
         )
@@ -436,7 +456,7 @@ fn cap_gate_conflict(options: Options, gated_connection: bool) -> Option<Feature
     })
 }
 
-/// The input opt-ins that cover this plan: IC point levels belong to 2D-only diffusion wave.
+/// IC point levels and area precipitation apply to 2D-only diffusion-wave plans.
 fn plan_admissions(b: &Bundle, mut admit: Admissions, two_d: bool) -> Admissions {
     let two_d_only = b
         .summary
@@ -449,6 +469,7 @@ fn plan_admissions(b: &Bundle, mut admit: Admissions, two_d: bool) -> Admissions
         TwoDEquations::DiffusionWave
     );
     admit.ic_point_levels &= two_d && two_d_only && diffusion;
+    admit.precipitation_hydrograph &= two_d && two_d_only && diffusion;
     admit
 }
 
@@ -538,6 +559,9 @@ pub fn read_fd_model(
     model.bridge_curve_memory = options.allow_unqualified_bridge_curve_memory;
     if options.allow_unqualified_modified_puls {
         model.attach_modified_puls(b)?;
+    }
+    if options.allow_unqualified_midnight_restart_name {
+        model.admit_midnight_restart_name(b);
     }
     Ok(model)
 }
@@ -813,7 +837,9 @@ fn two_d(
                     r.detail
                 ),
             ));
-        } else if let Some(gate) = options.admitting_gate(&r, two_d_only) {
+        } else if let Some(gate) = options.admitting_gate(&r, two_d_only)
+            && (gate != Gate::DeficitConstant || b.summary.ruleset == Some(RuleSet::Hecras70))
+        {
             admitted.push(ok(
                 gate.name(),
                 format!(
@@ -839,6 +865,21 @@ fn two_d(
             admitted.push(ok(key, format!("{what} ({})", route::QUALIFIED_FORM)));
         }
     }
+    const WEIR_DECAY_EXPONENT: &str = "plan.weir_submergence_decay_exponent";
+    const GATE_DECAY_EXPONENT: &str = "plan.gate_submergence_decay_exponent";
+    let same_mesh_admitted = options.allow_unqualified_same_mesh
+        && admitted.iter().any(|f| f.key == same_mesh::UNQUALIFIED_KEY);
+    let switches = if same_mesh_admitted {
+        fast_unsteady_2d::RuleSwitches::from_env().unwrap_or_default()
+    } else {
+        fast_unsteady_2d::RuleSwitches::default()
+    };
+    let gate_decay_inactive = switches.same_mesh_user_gate
+        && features.iter().any(|f| f.key == GATE_DECAY_EXPONENT)
+        && b.h5
+            .compound_number("Geometry/Structures/Gate Groups/Attributes", "Method")?
+            .iter()
+            .all(|&method| method == 4.0);
     if route::Backend::default_available().is_none() {
         pre.push(refuse(
             "route.backend_unavailable",
@@ -853,18 +894,30 @@ fn two_d(
             && !is_advisory(f)
             && !converts.contains(&f.key.as_str())
             && !structural.contains(&f.key.as_str())
+            && !(same_mesh_admitted && f.key == WEIR_DECAY_EXPONENT)
+            && !(gate_decay_inactive && f.key == GATE_DECAY_EXPONENT)
             && !(two_d_only && f.key == RULESET_66)
             && !(two_d_only
                 && options.allow_unqualified_breach
                 && f.key == route::UNQUALIFIED_BREACH)
     });
     let built = if pre.is_empty() && !blocking {
-        Some(route::build_with(
+        let build = if admitted
+            .iter()
+            .any(|feature| feature.key == route::UNQUALIFIED_DW_RESTART)
+        {
+            route::build_with_restart
+        } else {
+            route::build_with
+        };
+        Some(build(
             b,
             &BuildOptions {
                 allow_breach: options.allow_unqualified_breach,
+                allow_swe_rain: options.allow_unqualified_rain,
                 gates: options.gates,
                 ic_point_levels: options.admissions.ic_point_levels,
+                precipitation_hydrograph: options.admissions.precipitation_hydrograph,
             },
         )?)
     } else {
@@ -883,7 +936,34 @@ fn two_d(
             if let Some(feature) = two_d_backend_unavailable(options.solver) {
                 features.push(feature);
             }
+            if r.engine == route::Engine::CoupledSweElm
+                && let Some(backend) = options
+                    .solver
+                    .backend()
+                    .filter(|b| !b.is_amg() && !b.available())
+            {
+                features.push(refuse(
+                    "route.backend_unavailable",
+                    format!("2D backend {} is unavailable in this build", backend.name()),
+                    "build",
+                ));
+            }
+            let weir_decay_accounted = same_mesh_admitted && r.counts.same_mesh != 0;
             for f in features.iter_mut().filter(|f| is_refused(f)) {
+                if weir_decay_accounted && f.key == WEIR_DECAY_EXPONENT {
+                    f.support = Support::Supported;
+                    f.detail = if switches.same_mesh_weir_equation {
+                        "the same-mesh weir-equation route uses the plan's weir submergence exponent".into()
+                    } else {
+                        "the admitted same-mesh connection routes overflow through mesh faces; the 1D–2D weir decay exponent is inactive".into()
+                    };
+                    continue;
+                }
+                if gate_decay_inactive && f.key == GATE_DECAY_EXPONENT {
+                    f.support = Support::Supported;
+                    f.detail = "the admitted method-4 gate uses a discharge table without a gate submergence exponent".into();
+                    continue;
+                }
                 let accounted = converts.contains(&f.key.as_str())
                     || (f.key == route::UNQUALIFIED_BREACH && r.accounts_breach)
                     || (f.key == "geometry.structures" && r.accounts_structures)
@@ -904,8 +984,24 @@ fn two_d(
             allowed.extend(converts);
             allowed.extend(ruleset_ok);
             allowed.extend(admitted.iter().map(|f| f.key.as_str()));
+            if options.admissions.precipitation_hydrograph {
+                allowed.push(AREA_PRECIPITATION);
+            }
+            if r.engine == route::Engine::DiffusionWave
+                && admitted
+                    .iter()
+                    .any(|f| f.key == route::UNQUALIFIED_DW_RESTART)
+            {
+                allowed.push("ic.restart_file");
+            }
             if r.accounts_structures {
                 allowed.push("geometry.structures");
+            }
+            if weir_decay_accounted {
+                allowed.push(WEIR_DECAY_EXPONENT);
+            }
+            if gate_decay_inactive {
+                allowed.push(GATE_DECAY_EXPONENT);
             }
             if r.accounts_storage_areas {
                 allowed.push("geometry.storage_areas");
@@ -914,6 +1010,9 @@ fn two_d(
             // handover switch; with the switch off it refuses the plan when it reads it.
             if r.engine == route::Engine::DirectCoupledDiffusionWave {
                 allowed.push("plan.theta");
+            }
+            if r.engine == route::Engine::CoupledFv1dDiffusionWave {
+                allowed.push("plan.1d_finite_volume");
             }
             // A plan whose only structures are bridge or culvert crossings is reported as
             // `geometry.river_crossings`, not `geometry.structures`. A route that models bridges
@@ -959,6 +1058,50 @@ fn two_d(
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_explicit_coupled_swe_gate_only_waives_a_tagged_refusal() {
+        let gate = Gate::CoupledSweElm;
+        let tagged = route::Refusal {
+            key: gate.name(),
+            detail: "coupled SWE-ELM".into(),
+            planned: "P4b",
+            gate: Some(gate),
+        };
+        let untagged = route::Refusal {
+            gate: None,
+            ..tagged.clone()
+        };
+        assert_eq!(Options::default().admitting_gate(&tagged, false), None);
+        let options = Options {
+            gates: GateSet::default().with(gate),
+            ..Options::default()
+        };
+        assert_eq!(options.admitting_gate(&tagged, false), Some(gate));
+        assert_eq!(options.admitting_gate(&untagged, false), None);
+    }
+
+    #[test]
+    #[ignore = "requires the verified P7 plan HDF and its compiled sidecars"]
+    fn verified_p7_bundle_builds_only_with_the_coupled_swe_gate() {
+        let path = std::path::PathBuf::from(std::env::var_os("FAST_UNSTEADY_P7_PLAN").unwrap());
+        let bundle = Bundle::open(&path, None).unwrap();
+        let (refused, engine) = assess(&bundle, Options::default()).unwrap();
+        assert_eq!(engine, None);
+        let gate = Gate::CoupledSweElm;
+        assert!(refused.refusals().any(|feature| feature.key == gate.name()));
+        let options = Options {
+            gates: GateSet::default().with(gate),
+            ..Options::default()
+        };
+        let (report, engine) = assess(&bundle, options).unwrap();
+        assert_eq!(
+            engine,
+            Some(Route::TwoD(route::Engine::CoupledSweElm)),
+            "{report:?}"
+        );
+        assert_eq!(report.unqualified_features_used, [gate.name()]);
+    }
+
     /// ras-commander reports these names and keys; changing one is a contract change.
     #[test]
     fn route_names_and_converted_keys_are_stable() {
@@ -969,6 +1112,8 @@ mod tests {
             Route::TwoD(route::Engine::DiffusionWave),
             Route::TwoD(route::Engine::SweElm),
             Route::TwoD(route::Engine::CoupledDiffusionWave),
+            Route::TwoD(route::Engine::CoupledSweElm),
+            Route::TwoD(route::Engine::CoupledFv1dDiffusionWave),
             Route::TwoD(route::Engine::DirectCoupledDiffusionWave),
         ]
         .into_iter()
@@ -983,6 +1128,8 @@ mod tests {
                 "2d_diffusion_wave",
                 "2d_swe_elm",
                 "1d_2d_coupled_diffusion_wave",
+                "1d_2d_coupled_swe_elm",
+                "fv1d_2d_coupled_diffusion_wave",
                 "1d_2d_direct_diffusion_wave"
             ]
         );
@@ -1010,6 +1157,18 @@ mod tests {
         assert_eq!(route::Backend::parse("mkl"), Some(route::Backend::Mkl));
         assert_eq!(route::Backend::parse("faer"), Some(route::Backend::Faer));
         assert_eq!(route::Backend::parse("skyline"), None);
+    }
+
+    #[test]
+    fn fv_lateral_gate_is_explicit_and_route_specific() {
+        let key = "plan.2d_with_fv1d";
+        let gate = Gate::parse(key).unwrap();
+        assert_eq!(gate, Gate::CoupledFv1d);
+        assert!(gate.applies_to_coupled());
+        assert!(!Options::default().gates.contains(gate));
+        assert!(Options::default().gates.with(gate).contains(gate));
+        assert!(MARKED_UNQUALIFIED_FEATURE_KEYS.contains(&key));
+        assert!(Route::TwoD(route::Engine::CoupledFv1dDiffusionWave).steps_diffusion_wave());
     }
 
     #[test]
@@ -1199,26 +1358,25 @@ mod tests {
         assert!(rain.admits_unqualified(route::UNQUALIFIED_RAIN));
         assert!(!rain.admits_unqualified(route::UNQUALIFIED_ADAPTIVE));
         assert!(!rain.admits_unqualified("geometry.2d_reference_output"));
-        // No opt-in admits an infiltration layer outside the qualified curve-number form: the
-        // qualified form needs no opt-in, and `geometry.2d_infiltration` also covers
-        // unrecognized methods.
+        // Infiltration opt-ins only waive refusals tagged with their gates.
         let every = Options {
             allow_unqualified_rain: true,
             allow_unqualified_adaptive: true,
             allow_unqualified_breach: true,
             allow_unqualified_same_mesh: true,
             allow_unqualified_ruleset: true,
+            allow_unqualified_dw_restart: true,
             ..Options::default()
         };
         for key in [
             route::INFILTRATION,
-            route::INFILTRATION_DEFICIT_CONSTANT,
             route::INFILTRATION_GREEN_AMPT,
             route::PERCENT_IMPERVIOUS,
         ] {
             assert!(!every.admits_unqualified(key), "{key}");
             assert!(!UNQUALIFIED_FEATURE_KEYS.contains(&key), "{key}");
         }
+        assert!(!every.admits_unqualified(route::INFILTRATION_DEFICIT_CONSTANT));
         assert!(!rain.admits_unqualified(same_mesh::UNQUALIFIED_KEY));
         assert!(!rain.admits_unqualified(route::UNQUALIFIED_BREACH));
         let breach = Options {
@@ -1234,6 +1392,16 @@ mod tests {
         assert!(same.admits_unqualified(same_mesh::UNQUALIFIED_KEY));
         // The opt-in covers only the experimental same-mesh form.
         assert!(!same.admits_unqualified(same_mesh::REFUSAL_KEY));
+        // The 2D restart opt-in admits only its own key, and no other opt-in admits it.
+        let restart = Options {
+            allow_unqualified_dw_restart: true,
+            ..Default::default()
+        };
+        assert!(restart.admits_unqualified(route::UNQUALIFIED_DW_RESTART));
+        assert!(!restart.admits_unqualified(route::UNQUALIFIED_RAIN));
+        assert!(!restart.admits_unqualified(route::UNQUALIFIED_BREACH));
+        assert!(!none.admits_unqualified(route::UNQUALIFIED_DW_RESTART));
+        assert!(!rain.admits_unqualified(route::UNQUALIFIED_DW_RESTART));
         assert_eq!(
             UNQUALIFIED_FEATURE_KEYS,
             [
@@ -1243,9 +1411,12 @@ mod tests {
                 "geometry.same_mesh_experimental",
                 "geometry.coupled_bridges",
                 "geometry.direct_1d_2d_interface",
+                "plan.2d_equation_set",
                 "geometry.2d_infiltration.courant",
                 "geometry.2d_percent_impervious.courant",
                 "event.2d_rainfall.straddling_step",
+                "geometry.2d_infiltration_deficit_constant",
+                "plan.2d_with_fv1d",
                 "geometry.pool_network",
                 "geometry.lateral_gate_and_culvert",
                 "bc.pump_rules",
@@ -1259,7 +1430,10 @@ mod tests {
                 "structure.inline_culvert",
                 "structure.inline_weir_only",
                 "geometry.2d_ic_points",
-                "plan.2d_adaptive_time_step.short_step"
+                "plan.2d_adaptive_time_step.short_step",
+                "bc.2d_precipitation_hydrograph",
+                "ic.2d_startup_mode",
+                "restart.write_time_name",
             ]
         );
     }
@@ -1297,6 +1471,7 @@ mod tests {
             Route::Fd1d,
             Route::Fv1d { crossings: false },
             Route::TwoD(route::Engine::SweElm),
+            Route::TwoD(route::Engine::CoupledSweElm),
         ] {
             assert!(!other.steps_diffusion_wave(), "{other:?}");
         }

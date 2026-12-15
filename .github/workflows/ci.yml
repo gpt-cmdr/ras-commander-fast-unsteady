@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       gpu_plugin_windows:
-        description: Run only the Windows CUDA plugin job (set qualify=false). Private repository only. The job downloads NVIDIA's pinned nvcc and cudart archives into its workspace, tests them with one trivial .cu, and removes them at the end
+        description: Run only the Windows CUDA plugin job (set qualify=false). Disabled for public CI. The job downloads NVIDIA's pinned nvcc and cudart archives into its workspace, tests them with one trivial .cu, and removes them at the end
         type: boolean
         default: false
       gpu_plugin_full:
@@ -29,7 +29,7 @@ on:
         type: boolean
         default: false
       q019_data_root:
-        description: Read-only folder the runner can read (the NAS share, jobs/ras-commander/s2-sweep-20261209/inputs/fucover/native), holding <label>/bundle and <label>/native
+        description: Read-only folder the runner can read (the NAS share, the qualification input directory), holding <label>/bundle and <label>/native
         type: string
         default: ""
       q019_manifest:
@@ -767,7 +767,7 @@ jobs:
   # downloads two NVIDIA redistributable archives (cuda_nvcc 12.4.131 and cuda_cudart 12.4.127) from NVIDIA's official site into
   # the job's workspace, checks their pinned SHA-256, unpacks them there, uses them in one step only (paths are set for that
   # step, nothing machine-wide), and removes its own files at the end by listed path, also when the job fails.
-  # Guards: the private repository only, workflow_dispatch only, gpu_plugin_windows=true. By default (gpu_plugin_full=false) it
+  # The public workflow keeps the plugin build disabled. By default (gpu_plugin_full=false) it
   # runs the small test only: download, hash check, one trivial .cu compiled to a DLL with the image's MSVC. With
   # gpu_plugin_full=true it also builds the plugin for the card list in cuda/release_archs.txt. The only artifact is the DLL.
   # The DLL contains NVIDIA's statically linked CUDA runtime (cudart_static.lib, a file the CUDA 12.4.1 licence lists as
@@ -778,7 +778,7 @@ jobs:
   # LNK4098 (two C runtimes in one DLL).
   gpu-plugin-windows:
     name: windows / cuda plugin
-    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.gpu_plugin_windows
+    if: ${{ false }} # The CUDA plugin build is disabled for public CI.
     runs-on: [self-hosted, Windows, X64, clb-ci-windows]
     timeout-minutes: 60
     env:
@@ -793,10 +793,9 @@ jobs:
       CUDART_SHA256: 6a1c32e68ee1a95ca17334691ff9ad1ffe7f352c24a083d55e4c96b8063b2bcb
       CUDART_BYTES: '2474721'
     steps:
-      - name: Guard (private repository, dispatch only)
+      - name: Guard (dispatch only)
         shell: pwsh
         run: |
-          if ($env:GITHUB_REPOSITORY -ne 'gpt-cmdr/ras-commander-fast-unsteady-private') { throw "not the private repository: $env:GITHUB_REPOSITORY" }
           if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw "not a dispatch: $env:GITHUB_EVENT_NAME" }
           "repository $env:GITHUB_REPOSITORY, event $env:GITHUB_EVENT_NAME, runner $env:RUNNER_NAME, ref $env:GITHUB_REF_NAME, commit $env:GITHUB_SHA, full build $env:FULL_BUILD"
 

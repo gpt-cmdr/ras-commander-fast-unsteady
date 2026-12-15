@@ -1,7 +1,7 @@
 //! Staggered-grid topology from the plan preprocessor.
 
 use fast_unsteady_bundle::hdf::H5;
-use fast_unsteady_fd1d::htab::read_xs_property;
+use fast_unsteady_fd1d::htab::{ZONE2_FLOOR, read_xs_property};
 use fast_unsteady_fd1d::steady::XGeometry;
 use fast_unsteady_linalg::CsrPattern;
 
@@ -77,6 +77,25 @@ impl CellTable {
             },
             surface_area: row.area,
         })
+    }
+
+    fn set_terminal_area(
+        &mut self,
+        upstream_widths: [f64; 3],
+        downstream_widths: [f64; 3],
+        reach_lengths: [f64; 3],
+    ) -> Result<(), String> {
+        let area = upstream_widths
+            .into_iter()
+            .zip(downstream_widths)
+            .zip(reach_lengths)
+            .map(|((up, down), length)| 0.5 * (up + down) * length)
+            .sum::<f64>();
+        if !area.is_finite() || area <= 0.0 {
+            return Err("Q1D terminal storage needs a positive cross-section footprint".into());
+        }
+        self.0.last_mut().unwrap().area = area;
+        Ok(())
     }
 }
 
@@ -326,6 +345,86 @@ impl Grid {
         self.junction_cells
     }
 
+    /// Whether this grid has one reach and no junction cells.
+    pub fn is_single_reach(&self) -> bool {
+        self.reach_ends.len() == 1 && self.junction_cells == 0
+    }
+
+    /// Extend storage above the last elevation by the full cross-section footprint.
+    pub(crate) fn with_coupled_terminal_storage(mut self, hdf: &H5) -> Result<Self, String> {
+        const XS: &str = "Geometry/Cross Sections";
+        let count = self.faces.len();
+        if !self.is_single_reach() || self.cells.len() + 1 != count {
+            return Err("Q1D terminal storage requires one unbranched reach".into());
+        }
+        let (info_shape, info) = hdf.i32_array(&format!("{XS}/Station Elevation Info"))?;
+        let (point_shape, point_data) = hdf.f32_array(&format!("{XS}/Station Elevation Values"))?;
+        if info_shape != [count as u64, 2] || point_shape.len() != 2 || point_shape[1] != 2 {
+            return Err(
+                "Q1D terminal storage requires one station-elevation profile per face".into(),
+            );
+        }
+        let (points, _) = point_data.as_chunks::<2>();
+        let attrs = format!("{XS}/Attributes");
+        let left_bank = hdf.compound_number(&attrs, "Left Bank")?;
+        let right_bank = hdf.compound_number(&attrs, "Right Bank")?;
+        let left_length = hdf.compound_number(&attrs, "Len Left")?;
+        let channel_length = hdf.compound_number(&attrs, "Len Channel")?;
+        let right_length = hdf.compound_number(&attrs, "Len Right")?;
+        if [
+            left_bank.len(),
+            right_bank.len(),
+            left_length.len(),
+            channel_length.len(),
+            right_length.len(),
+        ] != [count; 5]
+        {
+            return Err("Q1D terminal storage geometry dimensions differ from the grid".into());
+        }
+        let (profile_ranges, _) = info.as_chunks::<2>();
+        let widths = profile_ranges
+            .iter()
+            .enumerate()
+            .map(|(face, &[offset, size])| {
+                let start = offset as usize;
+                let profile = (offset >= 0 && size >= 2)
+                    .then(|| points.get(start..start + size as usize))
+                    .flatten()
+                    .ok_or_else(|| {
+                        format!("Q1D face {} has no station-elevation profile", face + 1)
+                    })?;
+                let stations = [
+                    f64::from(profile[0][0]),
+                    left_bank[face],
+                    right_bank[face],
+                    f64::from(profile[profile.len() - 1][0]),
+                ];
+                let widths = std::array::from_fn(|zone| stations[zone + 1] - stations[zone]);
+                if widths
+                    .iter()
+                    .any(|width| !width.is_finite() || *width < 0.0)
+                {
+                    return Err(format!("Q1D face {} has invalid bank stations", face + 1));
+                }
+                Ok(widths)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for (up, pair) in widths.windows(2).enumerate() {
+            let cell = self.faces[up]
+                .downstream
+                .ok_or("Q1D terminal storage face has no downstream cell")?;
+            let lengths = [left_length[up], channel_length[up], right_length[up]];
+            if lengths
+                .iter()
+                .any(|length| !length.is_finite() || *length < 0.0)
+            {
+                return Err(format!("Q1D face {} has invalid reach lengths", up + 1));
+            }
+            self.cells[cell].set_terminal_area(pair[0], pair[1], lengths)?;
+        }
+        Ok(self)
+    }
+
     pub fn sections(&self) -> &[Vec<SectionRow>] {
         &self.sections
     }
@@ -506,9 +605,45 @@ impl Grid {
         } else {
             0.0
         };
-        let area = channel + (overbank + 0.001);
+        let area = channel + (overbank + ZONE2_FLOOR);
         let alpha = interpolate(lo.alpha, hi.alpha);
         let velocity = (discharge_cfs / area) * alpha;
+        if !velocity.is_finite() {
+            return Err(format!(
+                "Q1D face {} has an invalid initial velocity",
+                face + 1
+            ));
+        }
+        Ok(velocity)
+    }
+
+    /// Seeds a coupled FV face from the first regular row when the steady stage
+    /// falls between the invert and the regular table.
+    pub(crate) fn starting_mesh_velocity(
+        &self,
+        face: usize,
+        stage_ft: f32,
+        discharge_cfs: f32,
+        invert_ft: f32,
+    ) -> Result<f32, String> {
+        let axis = &self.startup_axes[face];
+        if stage_ft >= axis.origin {
+            return self.starting_velocity(face, stage_ft, discharge_cfs);
+        }
+        if !invert_ft.is_finite() || stage_ft < invert_ft {
+            return Err(format!("Q1D face {} starts below its invert", face + 1));
+        }
+
+        let fraction = (stage_ft - invert_ft) / (axis.origin - invert_ft);
+        let row = &self.sections[face][1];
+        let channel = row.area[1] as f32 * fraction;
+        let overbank = if stage_ft > axis.bank_stage {
+            (row.area[0] as f32 + row.area[2] as f32) * fraction
+        } else {
+            0.0
+        };
+        let area = channel + (overbank + ZONE2_FLOOR);
+        let velocity = (discharge_cfs / area) * (row.alpha * fraction);
         if !velocity.is_finite() {
             return Err(format!(
                 "Q1D face {} has an invalid initial velocity",
@@ -687,4 +822,112 @@ fn read_tables<const INDEX_WIDTH: usize, const ROW_WIDTH: usize, Row>(
         return Err(format!("Q1D {table}: unused property table rows"));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_cross_section_widths_extend_only_the_terminal_storage_segment() {
+        let mut table = CellTable(vec![
+            CellRow {
+                elevation: 10.0,
+                volume: 0.0,
+                area: 50.0,
+            },
+            CellRow {
+                elevation: 12.0,
+                volume: 100.0,
+                area: 80.0,
+            },
+        ]);
+        table
+            .set_terminal_area([4.0, 10.0, 2.0], [6.0, 14.0, 4.0], [30.0, 20.0, 40.0])
+            .unwrap();
+
+        assert_eq!(table.at_stage(11.0).unwrap().volume, 50.0);
+        assert_eq!(table.at_stage(12.0).unwrap().volume, 100.0);
+        let above = table.at_stage(12.5).unwrap();
+        assert_eq!(above.surface_area, 510.0);
+        assert_eq!(above.volume, 355.0);
+    }
+
+    fn startup_grid() -> Grid {
+        let section = |elevation, area, alpha| SectionRow {
+            elevation,
+            area,
+            area_ineff: [0.0; 3],
+            conveyance: [0.0; 3],
+            wetted_perimeter: [0.0; 3],
+            manning_n: [0.0; 3],
+            alpha,
+        };
+        let face_table = vec![
+            section(10.0, [0.0; 3], 1.0),
+            section(11.0, [4.0, 40.0, 8.0], 1.25),
+            section(12.0, [8.0, 80.0, 16.0], 1.25),
+        ];
+        Grid {
+            faces: vec![
+                Face {
+                    upstream: None,
+                    downstream: Some(0),
+                },
+                Face {
+                    upstream: Some(0),
+                    downstream: None,
+                },
+            ],
+            cells: vec![CellTable(vec![
+                CellRow {
+                    elevation: 10.0,
+                    volume: 0.0,
+                    area: 100.0,
+                },
+                CellRow {
+                    elevation: 11.0,
+                    volume: 100.0,
+                    area: 100.0,
+                },
+            ])],
+            junction_cells: 0,
+            reach_ends: vec![(0, 1)],
+            sections: vec![face_table.clone(), face_table],
+            startup_axes: (0..2)
+                .map(|_| StartupAxis {
+                    origin: 11.0,
+                    increment: 1.0,
+                    bank_stage: 10.25,
+                })
+                .collect(),
+            pool: None,
+        }
+    }
+
+    #[test]
+    fn mesh_startup_scales_area_and_alpha_below_the_regular_table() {
+        let grid = startup_grid();
+        let expected = (50.0_f32 / (20.0 + (6.0 + ZONE2_FLOOR))) * 0.625;
+        assert_eq!(
+            grid.starting_mesh_velocity(0, 10.5, 50.0, 10.0),
+            Ok(expected)
+        );
+    }
+
+    #[test]
+    fn mesh_startup_respects_invert_bank_and_first_regular_row() {
+        let grid = startup_grid();
+        assert!(grid.starting_mesh_velocity(0, 9.75, 50.0, 10.0).is_err());
+        assert_eq!(grid.starting_mesh_velocity(0, 10.0, 50.0, 10.0), Ok(0.0));
+        let at_bank = (50.0_f32 / (10.0 + ZONE2_FLOOR)) * 0.3125;
+        assert_eq!(
+            grid.starting_mesh_velocity(0, 10.25, 50.0, 10.0),
+            Ok(at_bank)
+        );
+        assert_eq!(
+            grid.starting_mesh_velocity(0, 11.0, 50.0, 10.0),
+            grid.starting_velocity(0, 11.0, 50.0)
+        );
+    }
 }

@@ -19,6 +19,15 @@ omission in four places, so a run with omitted outputs never looks like a plain 
 `capabilities` also exits 4 for a plan that is supported and has an omitted output. A refusal (exit 3)
 takes precedence over the warning.
 
+## 2D reference locations
+
+Set `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT=1` for experimental reference output from fixed-step
+diffusion-wave plans in US Customary units with the 7.0 rule set. The writer uses the plan's
+compiled face and cell assignments and includes base and DSS hydrograph series. Each
+reference line needs its face assignments in the input bundle. The solve receipt removes each
+reference omission when the corresponding series was written and records `output.2d_reference`
+in the result provenance.
+
 ## Parity scope
 
 Parity claims for a run with omitted outputs cover **the results HDF only**. The record carries
@@ -81,7 +90,7 @@ Rules:
 
 ### Evidence for the key names
 
-Read-only census of the shared oracle mirror on worker154 (2026-12-09). Counts are files.
+Read-only census of the shared oracle mirror on the validation host (2026-12-09). Counts are files.
 
 - Plan HDFs: 2,695 `*.pNN.hdf` and `*.pNN.tmp.hdf` files under `baselines`, `corpus-sciencebase`,
   `icwork`, `integration-3`, `integration-4`, `p1bcperf`, `p1work`, `p2b`, `p2c`, `p2net`, `p3`
@@ -115,9 +124,9 @@ engine does not write the file; it makes no claim about the native file's conten
 
 A 2D plan whose geometry holds reference lines or points runs, and each group is listed as
 `reference_output/reference_lines` or `reference_output/reference_points`, with its row count,
-from the plan HDF `Geometry/Reference * /Attributes`. No reference series is written, so the run
-exits 4. These are sampling locations, not solver input, and no operation-rule source reads them
-(assumed, ungraded). A reference line whose name contains `centerline` stays refused
+from the plan HDF `Geometry/Reference * /Attributes`. With the default settings, the run exits
+4. The experimental writer can fulfill these requests on supported plans. A reference line whose
+name contains `centerline` stays refused
 (`geometry.2d_reference_output`).
 
 ## Record schema

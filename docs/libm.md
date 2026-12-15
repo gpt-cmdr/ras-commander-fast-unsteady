@@ -87,7 +87,7 @@ and the power-of-three retry in the standard-step solver.
 
 ## Measured accuracy and speed
 
-These worker04 measurements use Rust 1.100.1 x86-64 MSVC, HEC-RAS 7.0.2's
+These validation host measurements use Rust 1.100.1 x86-64 MSVC, HEC-RAS 7.0.2's
 `libmmd.dll` 2026.0.0, and MPFR 4.2.2 at binary32 precision, round-to-nearest
 even. Timings are median throughput per call on operands captured from P1
 plans. The wider samples cover the inclusive captured input ranges.

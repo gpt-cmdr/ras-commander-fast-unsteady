@@ -390,13 +390,13 @@ use miniz_oxide::deflate::core::CompressorOxide;
 thread_local! {
     /// One zlib compressor per thread, reset between chunks. Creating a fresh encoder per chunk
     /// allocated the whole miniz state each time and was 77% of the end-to-end solve time on
-    /// JunctionHydraulics p04 (samply on worker04). The stream is identical: same engine, same
+    /// JunctionHydraulics p04 (samply on the validation host). The stream is identical: same engine, same
     /// level, a fresh (reset) state per chunk.
     static ZLIB: std::cell::RefCell<Option<(u8, Box<CompressorOxide>)>> =
         const { std::cell::RefCell::new(None) };
     /// The thread's deflate output buffer, zeroed once and grown as needed; each chunk's stream
     /// is copied out at its exact length. A zeroed worst-case buffer per chunk made
-    /// encode-and-write 5-10% slower than flate2 on small 1D results (Slurm-node A/B, job 78954).
+    /// encode-and-write 5-10% slower than flate2 on small 1D results (validation A/B, job 78954).
     static OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

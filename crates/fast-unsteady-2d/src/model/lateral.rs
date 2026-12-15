@@ -1,17 +1,18 @@
-//! Classic finite-difference reaches connected to a diffusion-wave mesh.
+//! Classic finite-difference reaches connected to one 2D mesh.
 
 mod calibration;
-mod iterations;
-mod results;
+pub(super) mod results;
+mod swe;
 
+use super::exchange::{
+    CouplingIterations, LateralExchangeMap, face_transfers, sample_tailwater, structure_transfer,
+};
 use super::{Model, Output, VolumeTally};
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_fd1d::{Refusal, engine::Engine, model::Model as River};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::{time::axis, twod::DssIntervals};
-use iterations::CouplingIterations;
-use results::{LateralOutputMap, LateralSeries};
-use std::collections::{BTreeMap, BTreeSet};
+use results::{LateralOutputMap, LateralSeries, wetted_weir_faces};
 
 /// A single reach and mesh linked by broad-crested lateral structures.
 #[derive(Debug)]
@@ -35,14 +36,19 @@ pub struct LateralCoupledOutput {
     pub coupling_retries: Vec<u32>,
     lateral_series: Vec<LateralSeries>,
     internal_inflow_ft3: f64,
+    internal_outflow_ft3: f64,
     /// Starting and ending area storage and external boundary fluxes, in cubic feet.
     area_volumes: fast_unsteady_fd1d::report::CoupledAreaVolumes,
 }
 
 impl LateralCoupledModel {
     pub fn read(bundle: &Bundle) -> Result<Self, String> {
+        Self::read_equation(bundle, "Diffusion Wave")
+    }
+
+    fn read_equation(bundle: &Bundle, equation: &str) -> Result<Self, String> {
         let mut river = River::from_coupled_bundle(bundle).map_err(|error| error.to_string())?;
-        let mesh = Model::read_with_reach(bundle, true, "Diffusion Wave")?;
+        let mesh = Model::read_with_reach(bundle, true, equation)?;
         let iterations = CouplingIterations::read(bundle)?;
         for weir in &mut river.mesh_laterals {
             weir.whole_pieces = iterations.maximum > 0;
@@ -62,19 +68,7 @@ impl LateralCoupledModel {
         }
 
         let area = &mesh.geometry.areas[0];
-        let external: BTreeSet<_> = mesh.boundaries[0]
-            .iter()
-            .flat_map(|line| line.faces.iter())
-            .map(|face| face.index)
-            .collect();
-        let mut edges = BTreeMap::new();
-        for (index, face) in area.mesh.faces.iter().enumerate() {
-            if let Some((cell, _)) = area.mesh.boundary_cell(index) {
-                let mut key = face.points;
-                key.sort_unstable();
-                edges.insert(key, (index, cell));
-            }
-        }
+        let exchange_map = LateralExchangeMap::new(&area.mesh, &mesh.boundaries[0]);
         let mut receivers = Vec::with_capacity(river.mesh_laterals.len());
         let mut lateral_maps = Vec::with_capacity(river.mesh_laterals.len());
         for weir in &river.mesh_laterals {
@@ -84,26 +78,11 @@ impl LateralCoupledModel {
                     weir.name, weir.area
                 ));
             }
-            let mut sections = Vec::with_capacity(weir.pieces.len());
-            for piece in &weir.pieces {
-                let mut key = piece.tailwater_points;
-                key.sort_unstable();
-                let (face, cell) = edges.get(&key).copied().ok_or_else(|| {
-                    format!(
-                        "{}: face-point pair {key:?} is not on the mesh perimeter",
-                        weir.name
-                    )
-                })?;
-                if external.contains(&face) {
-                    return Err(format!(
-                        "{}: lateral face overlaps an external boundary",
-                        weir.name
-                    ));
-                }
-                sections.push((face, cell));
-            }
-            receivers.push(sections);
-            lateral_maps.push(LateralOutputMap::new(weir, &edges)?);
+            receivers.push(exchange_map.receivers(
+                &weir.name,
+                weir.pieces.iter().map(|piece| piece.tailwater_points),
+            )?);
+            lateral_maps.push(LateralOutputMap::new(weir, exchange_map.edges())?);
         }
         let dss = DssIntervals::read(bundle, mesh.base_step_seconds)?;
         Ok(Self {
@@ -190,7 +169,14 @@ impl LateralCoupledModel {
                     let stages = checked
                         .filter(|(relaxed, _)| relaxed[i])
                         .map_or(&area.state.stage[..], |(_, stages)| stages);
-                    series.record(map, weir, sections, (area, stages), flows, cadence);
+                    series.record(
+                        map,
+                        weir,
+                        sections,
+                        (&area.geometry.mesh, stages),
+                        flows,
+                        cadence,
+                    );
                 }
             };
         let fd_output = river
@@ -212,7 +198,12 @@ impl LateralCoupledModel {
                     };
                     record_laterals(sections, &area, &flow_by_piece, [true; 3], None);
                 }
-                self.sample_tailwater(&area, &area.state.stage, &mut tailwater);
+                sample_tailwater(
+                    &area.geometry.mesh,
+                    &self.receivers,
+                    &area.state.stage,
+                    &mut tailwater,
+                );
                 let elapsed = clock
                     .main_step
                     .map_or(0, |step| step as i64 * model.base_step_seconds);
@@ -235,24 +226,11 @@ impl LateralCoupledModel {
                 let (iteration, state) = loop {
                     let iteration =
                         river.step_with_mesh_tailwater(clock, &tailwater, &mut flow_by_piece)?;
-                    // Native totals each receiving face's piece transfers in float32.
-                    face_totals.clear();
-                    for (flows, link) in flow_by_piece.iter().zip(&self.receivers) {
-                        for (&flow, &(face, _)) in flows.iter().zip(link) {
-                            if flow == 0.0 {
-                                continue;
-                            }
-                            match face_totals.iter_mut().find(|entry| entry.0 == face) {
-                                Some(entry) => entry.1 += flow,
-                                None => face_totals.push((face, flow)),
-                            }
-                        }
-                    }
-                    face_flows.clear();
-                    face_flows.extend(
-                        face_totals
-                            .iter()
-                            .map(|&(face, flow)| (face, f64::from(flow))),
+                    face_transfers(
+                        &self.receivers,
+                        &flow_by_piece,
+                        &mut face_totals,
+                        &mut face_flows,
                     );
                     let state = area
                         .advance(elapsed as f64, seconds, None, &face_flows)
@@ -263,7 +241,12 @@ impl LateralCoupledModel {
                     if retries == maximum {
                         break (iteration, state);
                     }
-                    self.sample_tailwater(&area, &state.stage, &mut updated_tailwater);
+                    sample_tailwater(
+                        &area.geometry.mesh,
+                        &self.receivers,
+                        &state.stage,
+                        &mut updated_tailwater,
+                    );
                     self.check_transfers(river, &updated_tailwater, &mut checked_flows);
                     for ((error, previous), checked) in
                         errors.iter_mut().zip(&flow_by_piece).zip(&checked_flows)
@@ -310,27 +293,7 @@ impl LateralCoupledModel {
                     .zip(&self.receivers)
                     .zip(&tailwater)
                 {
-                    let mut faces = Vec::new();
-                    let mut spans = Vec::<(usize, [f32; 2])>::new();
-                    let mut total = 0.0f32;
-                    for ((piece, &(face, _)), &tail) in weir.pieces.iter().zip(link).zip(tail) {
-                        if !faces.contains(&face) {
-                            faces.push(face);
-                        }
-                        for call in weir.weir_calls(piece, &river.asm.z, tail).calls {
-                            let before = total;
-                            total +=
-                                (0.5 * (call.end - call.start)) * (call.head[0] + call.head[1]);
-                            match spans.iter_mut().find(|entry| entry.0 == face) {
-                                Some(entry) => entry.1[1] = total,
-                                None => spans.push((face, [before, total])),
-                            }
-                        }
-                    }
-                    let wetted: Vec<_> = spans
-                        .into_iter()
-                        .map(|(face, [before, after])| (face, after - before))
-                        .collect();
+                    let (faces, wetted) = wetted_weir_faces(weir, link, &river.asm.z, tail);
                     area.forcing
                         .record_connection_velocities(faces, &state.discharge, &wetted);
                 }
@@ -344,10 +307,11 @@ impl LateralCoupledModel {
                     );
                 }
                 if clock.main_step.is_some() {
-                    // Native `q2d_solve_area_beg_lat_` books each structure's float32 total
-                    // transfer times the step length, in double, by direction.
                     for (flows, weir) in flow_by_piece.iter().zip(&self.river.mesh_laterals) {
-                        let total = structure_transfer(weir, flows);
+                        let total = structure_transfer(
+                            weir.pieces.iter().map(|piece| piece.tailwater_points),
+                            flows,
+                        );
                         let volume = f64::from(total) * seconds;
                         if total > 0.0 {
                             area.volume.internal_inflow += volume;
@@ -410,6 +374,7 @@ impl LateralCoupledModel {
             coupling_retries,
             lateral_series,
             internal_inflow_ft3,
+            internal_outflow_ft3: 0.0,
             area_volumes,
         })
     }
@@ -427,40 +392,4 @@ impl LateralCoupledModel {
             }
         }
     }
-
-    fn sample_tailwater(
-        &self,
-        area: &super::AreaRun<'_>,
-        stages: &[f64],
-        tailwater: &mut [Vec<Option<f32>>],
-    ) {
-        for (tailwater, link) in tailwater.iter_mut().zip(&self.receivers) {
-            for (tail, &(_, cell)) in tailwater.iter_mut().zip(link) {
-                let elevation = stages[cell];
-                let invert = f64::from(area.geometry.mesh.cells[cell].minimum_elevation);
-                *tail = (elevation > invert).then_some(elevation as f32);
-            }
-        }
-    }
-}
-
-/// A lateral structure's total transfer into the mesh for volume accounting.
-///
-/// Native `q2d_solve_area_beg_lat_` keeps one float32 transfer per tailwater face-point
-/// interval: consecutive crest pieces that share tailwater points are summed first. It then
-/// totals those intervals in station order in float32. The reported structure `Flow` sums the
-/// reporting segments instead and can differ from this total by one float32 step.
-fn structure_transfer(weir: &fast_unsteady_fd1d::lateral_mesh::LateralMesh, flows: &[f32]) -> f32 {
-    let mut total = 0.0f32;
-    let mut interval = 0.0f32;
-    let mut points = None;
-    for (piece, &flow) in weir.pieces.iter().zip(flows) {
-        if points.is_some_and(|points| points != piece.tailwater_points) {
-            total += interval;
-            interval = 0.0;
-        }
-        points = Some(piece.tailwater_points);
-        interval += flow;
-    }
-    total + interval
 }

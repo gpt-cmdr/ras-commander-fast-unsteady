@@ -352,6 +352,27 @@ impl FrozenContinuity {
         solver.analyze(&self.pressure.pattern)
     }
 
+    /// Adds lateral discharges to the physical cell continuity equations. Inflow is positive.
+    pub(crate) fn add_cell_inflows(
+        &mut self,
+        inflows_cfs: &[f64],
+        dt_s: f64,
+    ) -> Result<(), SolverError> {
+        if inflows_cfs.len() != self.source.len() {
+            return Err(SolverError::DimensionMismatch(
+                "Q1D lateral inflow row count differs from the cell count".into(),
+            ));
+        }
+        for (source, discharge) in self.source.iter_mut().zip(inflows_cfs) {
+            let volume = discharge * dt_s;
+            if !volume.is_finite() {
+                return Err(SolverError::Backend("non-finite Q1D lateral inflow".into()));
+            }
+            *source += volume;
+        }
+        Ok(())
+    }
+
     /// Updates the pressure residual and adds the trial stage's storage derivatives.
     pub fn assemble(
         &mut self,

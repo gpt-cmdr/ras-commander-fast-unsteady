@@ -14,7 +14,13 @@ use fast_unsteady_results::twod::AreaIteration;
 
 pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
 
-/// One interior-face transfer (a same-mesh gate opening) as evaluated at one stage.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TransferMode {
+    ReplaceFace,
+    AddBetweenCells { downstream_slope: f64 },
+}
+
+/// One same-mesh structure transfer as evaluated at one stage.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Transfer {
     pub face: usize,
@@ -32,6 +38,7 @@ pub(crate) struct Transfer {
     pub discharge: f64,
     /// d discharge / d stage of the upstream cell; 0 or more.
     pub slope: f64,
+    pub mode: TransferMode,
 }
 
 impl Transfer {
@@ -69,6 +76,7 @@ pub(crate) trait InteriorFlux {
 /// Set each transfer face to the held evaluation taken to `stage`: the discharge at the
 /// evaluation stage `entry` plus the upstream cell's tangent. Both cells of a face see it, so
 /// no water is made or lost. Openings on one face add up in opening order.
+#[allow(clippy::too_many_arguments)]
 fn apply_transfers(
     mesh: &crate::mesh::Mesh,
     dt: f64,
@@ -77,10 +85,23 @@ fn apply_transfers(
     stage: &[f64],
     terms: &mut std::borrow::Cow<'_, [FaceTerm]>,
     target: &mut [f64],
+    added: &mut [f64],
 ) -> Result<(), String> {
     let mut faces: Vec<(usize, f64)> = Vec::with_capacity(held.len());
-    for t in held {
-        let discharge = t.sign * (t.discharge + t.slope * (stage[t.cell] - entry[t.cell]));
+    for (index, t) in held.iter().enumerate() {
+        let upstream_flow = t.discharge + t.slope * (stage[t.cell] - entry[t.cell]);
+        if let TransferMode::AddBetweenCells { downstream_slope } = t.mode {
+            let [a, b] = mesh.faces[t.face].cells;
+            let downstream = if t.cell == a { b } else { a };
+            let flow = upstream_flow + downstream_slope * (stage[downstream] - entry[downstream]);
+            let face_flow = t.sign * flow;
+            let delta = dt * (face_flow - added[index]);
+            target[a] -= delta;
+            target[b] += delta;
+            added[index] = face_flow;
+            continue;
+        }
+        let discharge = t.sign * upstream_flow;
         match faces.iter_mut().find(|(face, _)| *face == t.face) {
             Some((_, total)) => *total += discharge,
             None => faces.push((t.face, discharge)),
@@ -620,6 +641,14 @@ impl<'a> DiffusionWave<'a> {
             Some(interior) => interior.evaluate(outer_stage)?,
             None => Vec::new(),
         };
+        let mut added = if held
+            .iter()
+            .any(|t| matches!(t.mode, TransferMode::AddBetweenCells { .. }))
+        {
+            vec![0.0; held.len()]
+        } else {
+            Vec::new()
+        };
         if let Some(interior) = interior {
             interior.applied(&held);
         }
@@ -633,7 +662,16 @@ impl<'a> DiffusionWave<'a> {
             {
                 tracked.copy_from_slice(&stage);
             }
-            apply_transfers(mesh, dt, &held, outer_stage, &stage, &mut terms, target)?;
+            apply_transfers(
+                mesh,
+                dt,
+                &held,
+                outer_stage,
+                &stage,
+                &mut terms,
+                target,
+                &mut added,
+            )?;
             let p_rows = crate::prof::phase("dw.rows");
             pressure_diag.copy_from_slice(conductance_sum);
             target_with_stage.copy_from_slice(target);
@@ -663,6 +701,11 @@ impl<'a> DiffusionWave<'a> {
             }
             for transfer in &held {
                 self.matrix.values[diagonal[transfer.cell]] += dt * transfer.slope;
+                if let TransferMode::AddBetweenCells { downstream_slope } = transfer.mode {
+                    let [a, b] = mesh.faces[transfer.face].cells;
+                    let downstream = if transfer.cell == a { b } else { a };
+                    self.matrix.values[diagonal[downstream]] -= dt * downstream_slope;
+                }
             }
             drop(p_rows);
             let p_product = crate::prof::phase("dw.pressure_product");
@@ -739,7 +782,9 @@ impl<'a> DiffusionWave<'a> {
                     gates_moving = interior.relax(&mut fresh, &held, outer_iterations)?;
                     held = fresh;
                     interior.applied(&held);
-                    apply_transfers(mesh, dt, &held, &stage, &stage, &mut terms, target)?;
+                    apply_transfers(
+                        mesh, dt, &held, &stage, &stage, &mut terms, target, &mut added,
+                    )?;
                 }
                 // Native evaluates a local grid at the start of every later outer iteration.
                 // A local grid ends the step, so it waits while the flow test holds it open.
@@ -786,6 +831,11 @@ impl<'a> DiffusionWave<'a> {
                         self.solver.name(),
                     )?
                 {
+                    crate::prof::count("dw.partial.applied", 1);
+                    if controls.native_partial_structure_seeds && !self.active_structures.is_empty()
+                    {
+                        crate::prof::count("dw.partial.structure_seeded", 1);
+                    }
                     self.outer_reference.copy_from_slice(&partial.reference);
                     // The last local solve starts from `reference` without a later residual.
                     if let Some(tracked) = self.volume_stage.as_mut() {
@@ -1238,6 +1288,58 @@ mod interior_flux_tests {
     use crate::forcing::tests::two_cell_area;
     use std::cell::RefCell;
 
+    #[test]
+    fn an_added_transfer_keeps_the_crest_and_replaces_its_previous_volume() {
+        let area = two_cell_area();
+        let original = FaceTerm::Interior { conductance: 15.0 };
+        let mut terms = std::borrow::Cow::Owned(vec![original; area.mesh.faces.len()]);
+        let mut target = [20.0, 20.0];
+        let mut added = [0.0];
+        let mut transfer = Transfer {
+            face: 2,
+            cell: 0,
+            sign: 1.0,
+            toward: 1.0,
+            group: 0,
+            discharge: 2.0,
+            slope: 0.0,
+            mode: TransferMode::AddBetweenCells {
+                downstream_slope: 0.0,
+            },
+        };
+        let entry = [105.0, 101.0];
+        for _ in 0..2 {
+            apply_transfers(
+                &area.mesh,
+                5.0,
+                &[transfer],
+                &entry,
+                &entry,
+                &mut terms,
+                &mut target,
+                &mut added,
+            )
+            .unwrap();
+            assert_eq!(target, [10.0, 30.0]);
+        }
+        transfer.cell = 1;
+        transfer.sign = -1.0;
+        transfer.discharge = 1.0;
+        apply_transfers(
+            &area.mesh,
+            5.0,
+            &[transfer],
+            &entry,
+            &entry,
+            &mut terms,
+            &mut target,
+            &mut added,
+        )
+        .unwrap();
+        assert_eq!(target, [25.0, 15.0]);
+        assert!(matches!(terms[2], FaceTerm::Interior { conductance: 15.0 }));
+    }
+
     /// A transfer out of cell 0 across face 2 of (stage - 100 ft) squared cfs.
     struct Spill(RefCell<Vec<[f64; 2]>>);
 
@@ -1253,6 +1355,7 @@ mod interior_flux_tests {
                 group: 0,
                 discharge: head * head,
                 slope: 2.0 * head,
+                mode: TransferMode::ReplaceFace,
             }])
         }
     }
@@ -1325,6 +1428,50 @@ mod interior_flux_tests {
 
         fn applied(&self, transfers: &[Transfer]) {
             self.applied.borrow_mut().push(transfers[0].discharge);
+        }
+    }
+
+    #[test]
+    fn culvert_transfer_conserves_water_with_or_without_crest_flow() {
+        let area = two_cell_area();
+        let [a, b] = area.mesh.faces[2].cells;
+        let transfer = Transfer {
+            face: 2,
+            cell: b,
+            sign: -1.0,
+            toward: 1.0,
+            group: 0,
+            discharge: 1.5,
+            slope: 0.0,
+            mode: TransferMode::AddBetweenCells {
+                downstream_slope: 0.0,
+            },
+        };
+        for discharge in [0.0, 5.0] {
+            let face_terms = [
+                FaceTerm::Closed,
+                FaceTerm::Closed,
+                FaceTerm::Flux { discharge },
+            ];
+            let mut terms = std::borrow::Cow::Borrowed(face_terms.as_slice());
+            let mut target = [0.0; 2];
+            let mut added = [0.0];
+            let stage = [101.0, 102.0];
+            for _ in 0..2 {
+                apply_transfers(
+                    &area.mesh,
+                    2.0,
+                    &[transfer],
+                    &stage,
+                    &stage,
+                    &mut terms,
+                    &mut target,
+                    &mut added,
+                )
+                .unwrap();
+                assert_eq!([target[a], target[b]], [3.0, -3.0]);
+                assert!(matches!(terms[2], FaceTerm::Flux { discharge: q } if q == discharge));
+            }
         }
     }
 

@@ -19,7 +19,7 @@ fn old_same_mesh_opt_in_key_is_rejected() {
     );
 }
 
-/// The worker154 release gate provides the retained no-infiltration, no-impervious p03 bundle
+/// The validation host release gate provides the retained no-infiltration, no-impervious p03 bundle
 /// and an unused output path. The resulting HDF also serves the numerical comparison.
 #[cfg(feature = "mkl-link")]
 #[test]

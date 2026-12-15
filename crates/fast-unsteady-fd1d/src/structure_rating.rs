@@ -36,7 +36,7 @@ pub struct SubmergedHeadwater {
 /// Feet by which a tailwater must exceed the free-flow headwater for the state to count as a
 /// gap in the table. BaldEagle p01 RS 23828 sits 1.0 to 1.1 ft inside the gap; Rio Grande de
 /// Manati RS 9.1 sits 4.08 ft or more outside it in every accepted state of the 13 L1 bridge
-/// plans (Slurm job 89088).
+/// plans (validation job 89088).
 const GAP_TOLERANCE: f32 = 0.1;
 
 /// Smallest depth, ft, the initial headwater keeps above the first point of the free-flow curve,

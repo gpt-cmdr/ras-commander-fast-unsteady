@@ -534,6 +534,8 @@ pub fn assess_with(b: &Bundle, forms: Forms) -> Result<CapabilityReport> {
 pub struct Admissions {
     /// Per-cell levels of initial-condition points (2D-only diffusion wave).
     pub ic_point_levels: bool,
+    /// One area-wide precipitation record in a 2D-only diffusion-wave plan.
+    pub precipitation_hydrograph: bool,
 }
 
 /// Feature key of an `Observed Data` group other than the high-water-mark table.
@@ -1102,6 +1104,13 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                 ),
                 "P3",
             ));
+        } else if g == crate::precipitation_hydrograph::GROUP && admit.precipitation_hydrograph {
+            use crate::precipitation_hydrograph::{KEY, OUT_OF_SCOPE, read};
+            f.push(match read(b) {
+                Ok(Some(_)) => ok(KEY, "2D area-wide rainfall excess (admitted by opt-in)"),
+                Ok(None) => refuse(OUT_OF_SCOPE, "missing precipitation hydrograph", "P4"),
+                Err(detail) => refuse(OUT_OF_SCOPE, detail, "P4"),
+            });
         } else if SUPPORTED_BC.contains(&g.as_str()) {
             f.push(ok(
                 &format!("bc.{}", g.to_lowercase().replace(' ', "_")),
@@ -2278,6 +2287,7 @@ Extra Commands
 
     const WITH_POINT_LEVELS: Admissions = Admissions {
         ic_point_levels: true,
+        precipitation_hydrograph: false,
     };
 
     #[test]

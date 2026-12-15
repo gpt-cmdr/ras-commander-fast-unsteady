@@ -1,6 +1,6 @@
 # Private ↔ public synchronisation
 
-The private repository (`gpt-cmdr/ras-commander-fast-unsteady-private`) is the development source.
+Development is staged separately before each qualified public milestone.
 The public repository (`gpt-cmdr/ras-commander-fast-unsteady`) receives scrubbed release syncs, made
 by the reproducible public-tree scrub. A change that lands in public first is ported back to
 private at once.

@@ -16,7 +16,6 @@
 //! [`dw::faer_solver`].
 
 use crate::adaptive::NativeCourantControls;
-use crate::boundary::BoundaryKind;
 use crate::mesh_connection::CREST_BELOW_CELLS_KEY;
 use crate::model::{LateralCoupledModel, Model};
 use fast_unsteady_bundle::capability::{Admissions, initial_conditions_members};
@@ -36,7 +35,14 @@ pub mod admission;
 mod coupled;
 mod direct;
 
+pub use crate::restart_output::RestartOutput;
 use admission::{BuildOptions, Gate, RouteCounts};
+
+/// Default-off switch for experimental 2D reference-location output.
+pub const REFERENCE_OUTPUT_ENV: &str = crate::reference_output::SWITCH;
+
+/// Opt-in path to the native layout template for 2D restart writes.
+pub const RESTART_TEMPLATE_ENV: &str = crate::restart_output::TEMPLATE_ENV;
 
 const AREAS: &str = "Geometry/2D Flow Areas/Attributes";
 const STRUCTURES: &str = "Geometry/Structures/Attributes";
@@ -63,6 +69,10 @@ pub enum Engine {
     SweElm,
     /// One classic finite-difference reach linked to one DW mesh by lateral structures.
     CoupledDiffusionWave,
+    /// One classic finite-difference reach linked to one SWE-ELM mesh by lateral structures.
+    CoupledSweElm,
+    /// One finite-volume reach linked to one DW mesh by lateral structures.
+    CoupledFv1dDiffusionWave,
     /// One classic finite-difference reach attached directly to a DW mesh's perimeter faces,
     /// without lateral structures. Declared by the integration scaffold; not built yet.
     DirectCoupledDiffusionWave,
@@ -75,6 +85,8 @@ impl Engine {
             Self::DiffusionWave => "2d_diffusion_wave",
             Self::SweElm => "2d_swe_elm",
             Self::CoupledDiffusionWave => "1d_2d_coupled_diffusion_wave",
+            Self::CoupledSweElm => "1d_2d_coupled_swe_elm",
+            Self::CoupledFv1dDiffusionWave => "fv1d_2d_coupled_diffusion_wave",
             Self::DirectCoupledDiffusionWave => "1d_2d_direct_diffusion_wave",
         }
     }
@@ -236,7 +248,7 @@ pub(crate) fn swe_coriolis_refusals(parameters: &BTreeMap<String, Value>) -> Vec
     }
 }
 
-fn rows(bundle: &Bundle, path: &str) -> Result<u64, String> {
+pub(crate) fn rows(bundle: &Bundle, path: &str) -> Result<u64, String> {
     Ok(bundle
         .h5
         .shape(path)?
@@ -461,17 +473,25 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     let parameters = &bundle.summary.plan_parameters;
     let mut out = Vec::new();
     let two_d_only = parameters.get("2D Only").and_then(Value::as_text) == Some("True");
-    if !two_d_only && let Some(found) = direct::refusal(bundle)? {
-        out.push(found);
-    }
+    let direct = if two_d_only {
+        None
+    } else {
+        direct::refusal(bundle)?
+    };
+    let attached = direct.is_some();
+    out.extend(direct);
     let finite_volume =
         parameters.get("1D Methodology").and_then(Value::as_text) == Some("Finite Volume");
     if !two_d_only && finite_volume {
-        out.push(refusal(
-            "plan.2d_with_fv1d",
-            "1D finite-volume reaches coupled to 2D flow areas",
-            "P3",
-        ));
+        let key = Gate::CoupledFv1d.name();
+        let detail = "1D finite-volume reaches coupled to 2D flow areas";
+        let lateral_dw = texts(parameters.get("2D Equation Set")).as_slice() == ["Diffusion Wave"]
+            && out.is_empty();
+        out.push(if lateral_dw {
+            refusal_gated(key, detail, "P3", Gate::CoupledFv1d)
+        } else {
+            refusal(key, detail, "P3")
+        });
     }
     let areas = rows(bundle, AREAS)?;
     if areas != 1 && !two_mesh_candidate(bundle, areas, two_d_only)? {
@@ -500,11 +520,8 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         [e] if e == "Diffusion Wave" => {}
         [e] if e == "SWE-ELM" => {
             if !two_d_only {
-                out.push(refusal(
-                    "plan.2d_equation_set",
-                    "SWE-ELM with 1D reaches (coupled SWE-ELM is not qualified)",
-                    "P4b",
-                ));
+                let fixed_lateral_shape = lateral_swe_shape(bundle, areas, attached);
+                out.push(coupled_swe_refusal(fixed_lateral_shape));
             }
             out.extend(swe_coriolis_refusals(parameters));
         }
@@ -623,7 +640,7 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         .map(str::to_owned);
     if startup.as_deref() != Some("Computed") {
         out.push(refusal(
-            "ic.2d_startup_mode",
+            UNQUALIFIED_DW_RESTART,
             format!("Startup Mode = {startup:?} with 2D flow areas"),
             "P5",
         ));
@@ -669,9 +686,6 @@ pub const INFILTRATION_DEFICIT_CONSTANT: &str = "geometry.2d_infiltration_defici
 pub const INFILTRATION_GREEN_AMPT: &str = "geometry.2d_infiltration_green_ampt";
 /// Refusal key for a percent-impervious layer on a 2D area.
 pub const PERCENT_IMPERVIOUS: &str = "geometry.2d_percent_impervious";
-/// Whether the native-form deficit-and-constant layer is admitted. The engine applies the
-/// 7.0.2 rules, but admission waits for native references on the derived fixtures.
-const DEFICIT_CONSTANT_QUALIFIED: bool = false;
 
 /// The infiltration and impervious layers of one 2D area, as stored in the bundle.
 #[derive(Debug, Clone, Default)]
@@ -752,11 +766,10 @@ fn area_infiltration(bundle: &Bundle) -> Result<Vec<AreaInfiltration>, String> {
 
 /// Typed refusals for every infiltration layer outside the qualified forms: an SCS
 /// curve-number layer with exactly the native per-cell datasets and the single
-/// `SCS Initial Loss Reset Time` property (a deficit-and-constant layer with exactly the
-/// native per-cell datasets and no `Properties` is the next form, refused until
-/// `DEFICIT_CONSTANT_QUALIFIED`); a percent-impervious layer only with exactly
+/// `SCS Initial Loss Reset Time` property; a percent-impervious layer only with exactly
 /// its native members beside a qualified curve-number layer; on a 2D-only diffusion-wave plan
-/// with one area, a fixed step and gridded rainfall.
+/// with one area, a fixed step and gridded rainfall. The deficit-and-constant opt-in covers
+/// the same plan context, with the expected cell datasets and no percent-impervious layer.
 ///
 /// Only with [`crate::infiltration::CN_ROUNDING_NATIVE_ENV`] on does a refusal under Courant
 /// stepping carry a gate, and a percent-impervious layer get a Courant refusal of its own.
@@ -839,8 +852,7 @@ fn infiltration_refusals_with(
             }
             (INFILTRATION, "curve-number")
         } else if named(&["Deficit", "Percolation"]) {
-            // Qualified: exactly the native per-cell datasets, with no Properties table.
-            if *members != DEFICIT_CONSTANT_DATASETS {
+            if *members != DEFICIT_CONSTANT_DATASETS || !entry.properties.is_empty() {
                 out.push(refusal(
                     INFILTRATION_DEFICIT_CONSTANT,
                     format!(
@@ -851,18 +863,28 @@ fn infiltration_refusals_with(
                 ));
                 continue;
             }
-            if !DEFICIT_CONSTANT_QUALIFIED {
-                out.push(refusal(
-                    INFILTRATION_DEFICIT_CONSTANT,
-                    format!(
-                        "{area}: deficit-and-constant infiltration (engine rules in place; \
-                         admission waits for native 7.0.2 references)"
-                    ),
-                    "P4",
-                ));
-                continue;
+            let mut blocked = refusal(
+                INFILTRATION_DEFICIT_CONSTANT,
+                format!(
+                    "{area}: deficit-and-constant infiltration (engine rules in place; \
+                     admission waits for native 7.0.2 references)"
+                ),
+                "P4",
+            );
+            if context.two_d_only
+                && context.diffusion_wave
+                && context.areas == 1
+                && !context.courant
+                && context.rain
+                && entry.impervious.is_none()
+            {
+                blocked.gate = Some(Gate::DeficitConstant);
+                blocked.detail = format!(
+                    "{area}: deficit-and-constant infiltration requires its experimental opt-in"
+                );
             }
-            (INFILTRATION_DEFICIT_CONSTANT, "deficit-and-constant")
+            out.push(blocked);
+            continue;
         } else {
             let (key, method) = if named(&["Suction", "Conductivity", "Soil Water"]) {
                 (INFILTRATION_GREEN_AMPT, "Green-Ampt")
@@ -1065,6 +1087,8 @@ fn courant_switch_refusals(
     .collect()
 }
 
+/// Precheck key for a 2D start other than computed initial conditions.
+pub const UNQUALIFIED_DW_RESTART: &str = "ic.2d_startup_mode";
 /// Refusal key for 2D gridded rainfall until it is qualified.
 pub const UNQUALIFIED_RAIN: &str = "event.2d_rainfall";
 /// Diagnostic-only 7.0 diffusion-wave breach on a storage-to-2D connection.
@@ -1489,6 +1513,22 @@ pub fn build_with(
     bundle: &Bundle,
     options: &BuildOptions,
 ) -> Result<Result<Route, Refusal>, String> {
+    build_with_startup(bundle, options, false)
+}
+
+/// Build with the experimental standalone diffusion-wave replay form enabled.
+pub fn build_with_restart(
+    bundle: &Bundle,
+    options: &BuildOptions,
+) -> Result<Result<Route, Refusal>, String> {
+    build_with_startup(bundle, options, true)
+}
+
+fn build_with_startup(
+    bundle: &Bundle,
+    options: &BuildOptions,
+    allow_dw_restart: bool,
+) -> Result<Result<Route, Refusal>, String> {
     let allow_breach = options.allow_breach;
     let parameters = &bundle.summary.plan_parameters;
     let two_d_only = parameters.get("2D Only").and_then(Value::as_text) == Some("True");
@@ -1497,7 +1537,13 @@ pub fn build_with(
         .is_some_and(|e| e == "SWE-ELM");
     let structures = rows(bundle, STRUCTURES)?;
     let storage = rows(bundle, STORAGE)?;
-    let rejected = |engine: Engine, e: String| Ok(Err(model_rejection(engine, e)));
+    // The restart reader prefixes its errors with the key they belong to.
+    let rejected = |engine: Engine, e: String| {
+        if let Some(detail) = e.strip_prefix("ic.restart_file: ") {
+            return Ok(Err(refusal("ic.restart_file", detail, "P5")));
+        }
+        Ok(Err(model_rejection(engine, e)))
+    };
     if two_d_only {
         let engine = if swe {
             Engine::SweElm
@@ -1505,14 +1551,22 @@ pub fn build_with(
             Engine::DiffusionWave
         };
         let equation = if swe { "SWE-ELM" } else { "Diffusion Wave" };
-        let read_model = if allow_breach {
-            Model::read_with_breach
-        } else if options.ic_point_levels {
-            Model::read_point_levels
-        } else {
-            Model::read_equation
+        if swe
+            && let Some(found) = swe_rain_refusal(has_gridded_rain(bundle)?, options.allow_swe_rain)
+        {
+            return Ok(Err(found));
+        }
+        let admit = Admissions {
+            ic_point_levels: options.ic_point_levels && !allow_breach,
+            precipitation_hydrograph: options.precipitation_hydrograph,
         };
-        let mut model = match read_model(bundle, equation) {
+        let mut model = match Model::read_admitting(
+            bundle,
+            equation,
+            allow_breach && !allow_dw_restart,
+            admit,
+            allow_dw_restart,
+        ) {
             Ok(m) => m,
             Err(e) => return rejected(engine, e),
         };
@@ -1525,7 +1579,7 @@ pub fn build_with(
         }
         // Rainfall outside QUALIFIED_FORM is refused by `precheck` (UNQUALIFIED_RAIN) unless
         // the caller opts in.
-        if swe && let Err(e) = swe_preconditions(bundle, &model) {
+        if swe && let Err(e) = crate::swe_elm::model::preconditions(bundle, &model) {
             return rejected(engine, e);
         }
         let outcome = two_d_route(bundle, engine, swe, &model, structures, storage);
@@ -1533,10 +1587,42 @@ pub fn build_with(
             stash_model(bundle, model);
         }
         outcome
+    } else if swe && options.gates.contains(Gate::CoupledSweElm) {
+        if lateral_swe_shape(
+            bundle,
+            rows(bundle, AREAS)?,
+            direct::refusal(bundle)?.is_some(),
+        ) {
+            return Ok(coupled::swe_route(bundle, structures));
+        }
+        Ok(Err(coupled_swe_refusal(false)))
+    } else if parameters.get("1D Methodology").and_then(Value::as_text) == Some("Finite Volume")
+        && options.gates.contains(Gate::CoupledFv1d)
+    {
+        coupled::fv_route(bundle, structures, storage)
     } else if options.gates.contains(Gate::DirectInterface) && direct::refusal(bundle)?.is_some() {
         direct::route(bundle)
     } else {
         coupled::route(bundle, structures)
+    }
+}
+
+fn lateral_swe_shape(bundle: &Bundle, areas: u64, attached: bool) -> bool {
+    let parameters = &bundle.summary.plan_parameters;
+    !attached
+        && areas == 1
+        && bundle.summary.ruleset == Some(RuleSet::Hecras70)
+        && texts(parameters.get("2D Equation Set")) == ["SWE-ELM"]
+        && parameters.get("1D Methodology").and_then(Value::as_text) == Some("Finite Difference")
+}
+
+fn coupled_swe_refusal(lateral_swe: bool) -> Refusal {
+    let gate = Gate::CoupledSweElm;
+    let detail = "SWE-ELM with 1D reaches (coupled SWE-ELM is not qualified)";
+    if lateral_swe {
+        refusal_gated(gate.name(), detail, "P4b", gate)
+    } else {
+        refusal(gate.name(), detail, "P4b")
     }
 }
 
@@ -1657,49 +1743,22 @@ fn two_d_route(
     }))
 }
 
-/// The preconditions `swe_elm::model::fixed_step_results` checks before and inside its run,
-/// evaluated without running (keep in step with `swe_elm/model.rs`).
-fn swe_preconditions(bundle: &Bundle, model: &Model) -> Result<(), String> {
-    let parameters = &bundle.summary.plan_parameters;
-    if model.pool_connection.is_none()
-        && model
-            .boundaries
-            .iter()
-            .flatten()
-            .any(|line| matches!(line.kind, BoundaryKind::NormalDepth { .. }))
-    {
-        return Err("structure-free SWE-ELM requires flow or stage boundaries".into());
-    }
-    if model.pool_connection.is_some()
-        && bundle
-            .h5
-            .compound_number(STRUCTURES, "Use Velocity into 2D")?
-            != [0.0]
-    {
-        return Err("SWE-ELM connection momentum transfer is unsupported".into());
-    }
-    if model.geometry.areas.len() != 1
-        || model.native_courant.is_some()
-        || model.areas[0].step.theta != 1.0
-        || !matches!(parameters.get("2D Advanced Convergence"), Some(Value::Ints(a)) if a == &[0])
-        || !matches!(parameters.get("2D Boundary Condition Volume Check"), Some(Value::Texts(a)) if a == &["False"])
-    {
-        return Err("SWE-ELM output requires one unit-theta area with fixed steps, prescribed boundaries and standard convergence".into());
-    }
-    let span = model.end - model.start;
-    let hydrograph =
-        fast_unsteady_results::twod::DssIntervals::read(bundle, model.base_step_seconds)?
-            .hydrograph_seconds;
-    if span % model.output_seconds != 0 || span % hydrograph != 0 {
-        return Err("SWE-ELM output intervals must divide the simulation span".into());
-    }
-    Ok(())
+/// The direct route builder and the SWE runner enforce the same opt-in.
+pub(crate) fn swe_rain_refusal(gridded: bool, allowed: bool) -> Option<Refusal> {
+    (gridded && !allowed).then(|| {
+        refusal(
+            UNQUALIFIED_RAIN,
+            "SWE-ELM gridded rainfall requires --allow-unqualified-feature event.2d_rainfall",
+            "P4",
+        )
+    })
 }
 
 /// A completed 2D solve.
 #[derive(Debug)]
 pub struct Solved {
     pub tree: ResultsTree,
+    pub restart_output: Option<RestartOutput>,
     /// Engine (and, for SWE-ELM, result collection) wall time in seconds.
     pub run_s: f64,
     /// The correction solver used, as the oracles name it.
@@ -1794,6 +1853,8 @@ pub struct Switches {
     /// Carry on past a Courant step of 0.288 s or less instead of stopping
     /// ([`UNQUALIFIED_SHORT_STEP`]). Only the run with the Courant switch on reads it.
     pub allow_short_step: bool,
+    /// Admit experimental gridded rainfall on the SWE-ELM route.
+    pub allow_swe_rain: bool,
 }
 
 /// The command-line flag for `Switches::unverified_first_row`.
@@ -1872,6 +1933,18 @@ pub fn solve_with(
             model.rules = crate::assumed_rules::AssumedRules::from_env()?;
             model.set_dw_opt_ins(dw_opt_ins);
             model.unverified_first_row = switches.unverified_first_row;
+            let writer = std::env::var_os(RESTART_TEMPLATE_ENV)
+                .filter(|name| !name.is_empty())
+                .and_then(|name| {
+                    crate::restart_output::Writer::prepare(
+                        bundle,
+                        &mut model,
+                        std::path::Path::new(&name),
+                    )
+                });
+            if model.native_courant.is_none() && crate::env_switch(REFERENCE_OUTPUT_ENV)? {
+                model.enable_reference_output(bundle)?;
+            }
             // ND-1 (the face Courant record) exists only under Courant stepping.
             let applied = if model.native_courant.is_some() {
                 corrections.applied()
@@ -1879,7 +1952,8 @@ pub fn solve_with(
                 Vec::new()
             };
             let mut unqualified_used = Vec::new();
-            let (run_s, tree, warnings) = if model.native_courant.is_some() {
+            let (run_s, tree, warnings, restart_output) = if model.native_courant.is_some() {
+                let restart_output = writer.map(|writer| writer.refused());
                 // Courant steps need not divide the DSS interval; the tick clock checks the rest.
                 let dss = DssIntervals::read(bundle, 1)?;
                 let output = model.run_native_courant(
@@ -1893,20 +1967,28 @@ pub fn solve_with(
                 }
                 let run_s = start.elapsed().as_secs_f64();
                 let warnings = line_stage_warnings(&output.areas);
-                (run_s, model.courant_result_tree(bundle, &output)?, warnings)
+                (
+                    run_s,
+                    model.courant_result_tree(bundle, &output)?,
+                    warnings,
+                    restart_output,
+                )
             } else {
                 let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
                 let output = model.run_fixed_step_outputs(make, dss.hydrograph_seconds)?;
                 let run_s = start.elapsed().as_secs_f64();
+                let restart_output = writer.map(|writer| writer.finish(bundle, &model, &output));
                 let warnings = line_stage_warnings(&output.areas);
                 (
                     run_s,
                     model.fixed_step_result_tree(bundle, &output)?,
                     warnings,
+                    restart_output,
                 )
             };
             Ok(Solved {
                 tree,
+                restart_output,
                 run_s,
                 linear_solver: name,
                 corrections: applied,
@@ -1916,7 +1998,7 @@ pub fn solve_with(
                 unqualified_used,
             })
         }
-        Engine::SweElm => {
+        Engine::SweElm | Engine::CoupledSweElm => {
             if !backend.available() {
                 return Err(format!(
                     "2D backend {} is unavailable in this build",
@@ -1944,10 +2026,21 @@ pub fn solve_with(
                     _ => unreachable!("backend availability is checked above"),
                 }
             };
-            let tree =
-                crate::swe_elm::model::fixed_step_results_with_threads(bundle, make, threads)?;
+            let tree = if engine == Engine::CoupledSweElm {
+                let model = LateralCoupledModel::read_swe(bundle)?;
+                let output = model.run_swe(bundle, make, threads)?;
+                model.fixed_step_result_tree(bundle, &output, start.elapsed().as_secs_f64())?
+            } else {
+                crate::swe_elm::model::fixed_step_results_with_rain_option(
+                    bundle,
+                    make,
+                    threads,
+                    switches.allow_swe_rain,
+                )?
+            };
             Ok(Solved {
                 tree,
+                restart_output: None,
                 run_s: start.elapsed().as_secs_f64(),
                 linear_solver: match backend {
                     Backend::Mkl => "mkl-pardiso-native-spd",
@@ -1960,7 +2053,10 @@ pub fn solve_with(
                 warnings: Vec::new(),
                 assumption_switches: Vec::new(),
                 same_mesh_cap_rows: None,
-                unqualified_used: Vec::new(),
+                unqualified_used: (engine == Engine::CoupledSweElm)
+                    .then_some(Gate::CoupledSweElm.name())
+                    .into_iter()
+                    .collect(),
             })
         }
         Engine::CoupledDiffusionWave => {
@@ -1974,6 +2070,7 @@ pub fn solve_with(
             let tree = model.fixed_step_result_tree(bundle, &output, seconds)?;
             Ok(Solved {
                 tree,
+                restart_output: None,
                 run_s: seconds,
                 linear_solver: name,
                 corrections: Vec::new(),
@@ -1981,6 +2078,38 @@ pub fn solve_with(
                 assumption_switches: Vec::new(),
                 same_mesh_cap_rows: None,
                 unqualified_used: Vec::new(),
+            })
+        }
+        Engine::CoupledFv1dDiffusionWave => {
+            let (make, name) = dw_solver(backend)?;
+            let mut model =
+                coupled::read_fv_model(bundle, rows(bundle, STRUCTURES)?, rows(bundle, STORAGE)?)?;
+            model.mesh.set_dw_opt_ins(dw_opt_ins);
+            model.mesh.unverified_first_row = switches.unverified_first_row;
+            let mut river_solver: Box<dyn LinearSolver> = match backend {
+                #[cfg(feature = "mkl-link")]
+                Backend::Mkl => Box::new(fast_unsteady_fv1d::native_parity_solver()),
+                #[cfg(feature = "faer")]
+                Backend::Faer => crate::dw::faer_solver(),
+                _ => {
+                    return Err(format!(
+                        "{} is unavailable for FV lateral exchange",
+                        backend.name()
+                    ));
+                }
+            };
+            let started = std::time::Instant::now();
+            let (tree, output) = model.solve(bundle, river_solver.as_mut(), make())?;
+            Ok(Solved {
+                restart_output: None,
+                tree,
+                run_s: started.elapsed().as_secs_f64(),
+                linear_solver: name,
+                corrections: Vec::new(),
+                warnings: line_stage_warnings(&output.areas),
+                assumption_switches: Vec::new(),
+                same_mesh_cap_rows: None,
+                unqualified_used: vec![Gate::CoupledFv1d.name()],
             })
         }
         Engine::DirectCoupledDiffusionWave => direct::solve(bundle, backend, dw_opt_ins),
@@ -2226,14 +2355,11 @@ mod tests {
     }
 
     #[test]
-    fn deficit_constant_is_refused_until_qualified() {
-        // The native-form layer keeps its typed key until native references qualify it.
-        let expected: &[&str] = if super::DEFICIT_CONSTANT_QUALIFIED {
-            &[]
-        } else {
-            &[INFILTRATION_DEFICIT_CONSTANT]
-        };
-        assert_eq!(keys(&[deficit_constant()], &QUALIFIED), expected);
+    fn deficit_constant_requires_its_gate() {
+        let refusals = infiltration_refusals(&[deficit_constant()], &QUALIFIED);
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].key, INFILTRATION_DEFICIT_CONSTANT);
+        assert_eq!(refusals[0].gate, Some(super::Gate::DeficitConstant));
     }
 
     #[test]
@@ -2253,21 +2379,35 @@ mod tests {
         let mut impervious = deficit_constant();
         impervious.impervious = percent_impervious();
         assert_eq!(
-            keys(&[properties], &QUALIFIED),
+            keys(std::slice::from_ref(&properties), &QUALIFIED),
             [INFILTRATION_DEFICIT_CONSTANT]
         );
-        assert_eq!(keys(&[extra], &QUALIFIED), [INFILTRATION_DEFICIT_CONSTANT]);
-        // Percent impervious is qualified only beside curve number; the layer itself keeps its
-        // key while deficit and constant is unqualified.
-        let expected: &[&str] = if super::DEFICIT_CONSTANT_QUALIFIED {
-            &[PERCENT_IMPERVIOUS]
-        } else {
-            &[PERCENT_IMPERVIOUS, INFILTRATION_DEFICIT_CONSTANT]
-        };
-        assert_eq!(keys(&[impervious], &QUALIFIED), expected);
+        assert_eq!(
+            keys(std::slice::from_ref(&extra), &QUALIFIED),
+            [INFILTRATION_DEFICIT_CONSTANT]
+        );
+        assert_eq!(
+            keys(std::slice::from_ref(&impervious), &QUALIFIED),
+            [PERCENT_IMPERVIOUS, INFILTRATION_DEFICIT_CONSTANT]
+        );
+        for unsupported in [properties, extra, impervious] {
+            assert!(
+                infiltration_refusals(&[unsupported], &QUALIFIED)
+                    .iter()
+                    .all(|r| r.gate.is_none())
+            );
+        }
         for context in [
             InfiltrationContext {
+                two_d_only: false,
+                ..QUALIFIED
+            },
+            InfiltrationContext {
                 diffusion_wave: false,
+                ..QUALIFIED
+            },
+            InfiltrationContext {
+                areas: 2,
                 ..QUALIFIED
             },
             InfiltrationContext {
@@ -2279,11 +2419,10 @@ mod tests {
                 ..QUALIFIED
             },
         ] {
-            assert_eq!(
-                keys(&[deficit_constant()], &context),
-                [INFILTRATION_DEFICIT_CONSTANT],
-                "{context:?}"
-            );
+            let refusals = infiltration_refusals(&[deficit_constant()], &context);
+            assert_eq!(refusals.len(), 1, "{context:?}");
+            assert_eq!(refusals[0].key, INFILTRATION_DEFICIT_CONSTANT);
+            assert_eq!(refusals[0].gate, None, "{context:?}");
         }
     }
 

@@ -54,6 +54,16 @@ pub struct State {
     terminal: TerminalVelocities,
 }
 
+#[cfg(any(feature = "faer", feature = "mkl-link"))]
+pub(crate) struct StepCheckpoint<'a> {
+    state: State,
+    boundaries: PrescribedBoundaries<'a>,
+    carry_velocity: Vec<f64>,
+    reported_velocity: Vec<f64>,
+    output_discharge: Vec<f64>,
+    outer_reference_stage: Vec<f64>,
+}
+
 struct SweepFace {
     area: f64,
     momentum: FrozenFaceMomentum,
@@ -162,6 +172,31 @@ impl<'a> SweElm<'a> {
         &self.state
     }
 
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn checkpoint(&self) -> StepCheckpoint<'a> {
+        StepCheckpoint {
+            state: self.state.clone(),
+            boundaries: self.boundaries.clone(),
+            carry_velocity: self.carry_velocity.clone(),
+            reported_velocity: self.reported_velocity.clone(),
+            output_discharge: self.output_discharge.clone(),
+            outer_reference_stage: self.outer_reference_stage.clone(),
+        }
+    }
+
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn restore(&mut self, checkpoint: &StepCheckpoint<'a>) {
+        self.state.clone_from(&checkpoint.state);
+        self.boundaries.clone_from(&checkpoint.boundaries);
+        self.carry_velocity.clone_from(&checkpoint.carry_velocity);
+        self.reported_velocity
+            .clone_from(&checkpoint.reported_velocity);
+        self.output_discharge
+            .clone_from(&checkpoint.output_discharge);
+        self.outer_reference_stage
+            .clone_from(&checkpoint.outer_reference_stage);
+    }
+
     pub(crate) fn output_velocity(&self) -> &[f64] {
         &self.reported_velocity
     }
@@ -171,7 +206,17 @@ impl<'a> SweElm<'a> {
         self.record_connection_group(&connection.wetted_crests, true);
     }
 
-    fn record_connection_group(&mut self, wetted_areas: &[(usize, f32)], crest: bool) {
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn record_lateral_velocities(&mut self, wetted_areas: &[(usize, f32)]) {
+        // Lateral momentum uses the hydraulic area of the wetted crest pieces.
+        self.record_connection_group(wetted_areas, false);
+    }
+
+    fn record_connection_group(
+        &mut self,
+        wetted_areas: &[(usize, f32)],
+        include_face_section: bool,
+    ) {
         // The minimum energy is shared by the faces visited in this connection.
         let mut minimum_energy = 3.4e38_f32;
         for &(index, wetted_area) in wetted_areas {
@@ -180,7 +225,7 @@ impl<'a> SweElm<'a> {
                 continue;
             }
             let mut area = wetted_area;
-            if crest {
+            if include_face_section {
                 let section_area = self
                     .boundaries
                     .faces()
@@ -224,10 +269,28 @@ impl<'a> SweElm<'a> {
         warmup_ramp: Option<f32>,
         controls: StepControls,
     ) -> Result<StepOutcome, String> {
-        self.advance(sample_seconds, warmup_ramp, controls, &[], None)
+        self.advance(sample_seconds, warmup_ramp, controls, &[], None, &[])
     }
 
-    pub(super) fn step_coupled(
+    /// Advance with one integrated rainfall volume (ft³) per physical cell.
+    pub(super) fn step_with_rain(
+        &mut self,
+        sample_seconds: f64,
+        controls: StepControls,
+        rain_volume: &[f64],
+    ) -> Result<StepOutcome, String> {
+        if rain_volume.len() != self.area.mesh.physical_cell_count
+            || rain_volume.iter().any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err("invalid SWE-ELM cell rainfall volume".into());
+        }
+        if rain_volume.iter().all(|&v| v == 0.0) {
+            return self.step(sample_seconds, None, controls);
+        }
+        self.advance(sample_seconds, None, controls, &[], None, rain_volume)
+    }
+
+    pub(crate) fn step_coupled(
         &mut self,
         sample_seconds: f64,
         warmup_ramp: Option<f32>,
@@ -241,6 +304,7 @@ impl<'a> SweElm<'a> {
             controls,
             connection_flows,
             Some(perimeter_faces),
+            &[],
         )
     }
 
@@ -251,6 +315,7 @@ impl<'a> SweElm<'a> {
         controls: StepControls,
         connection_flows: &[(usize, f64)],
         connection_faces: Option<&[usize]>,
+        rain_volume: &[f64],
     ) -> Result<StepOutcome, String> {
         if !controls.seconds.is_finite()
             || controls.seconds <= 0.0
@@ -283,14 +348,20 @@ impl<'a> SweElm<'a> {
         let mut iterate = self.state.clone();
         iterate.normal_velocity.clone_from(&self.carry_velocity);
         set_ghost_stages(self.area, &mut iterate.stage, boundary, true);
-        let mut grid = PartialGrid::from_previous_stage(
-            mesh,
-            &previous.stage,
-            boundary
-                .iter()
-                .map(|face| face.index)
-                .chain(connection_faces.into_iter().flatten().copied()),
-        )?;
+        // A rainfall source can wet cells outside the prior wet grid and halo. Use the
+        // full continuity system throughout a step that supplies rain to any cell.
+        let mut grid = if rain_volume.is_empty() {
+            PartialGrid::from_previous_stage(
+                mesh,
+                &previous.stage,
+                boundary
+                    .iter()
+                    .map(|face| face.index)
+                    .chain(connection_faces.into_iter().flatten().copied()),
+            )?
+        } else {
+            None
+        };
         if grid.is_some() && connection_faces.is_none() {
             return Err("opening SWE-ELM partial sweep needs a prior momentum state".into());
         }
@@ -531,6 +602,9 @@ impl<'a> SweElm<'a> {
                 };
                 targets[row] = face.add_to_target(targets[row], seconds, pressure);
             }
+            for (target, &volume) in targets.iter_mut().zip(rain_volume) {
+                *target += volume;
+            }
             let mut rows: Vec<_> = cells
                 .iter()
                 .zip(targets)
@@ -742,13 +816,15 @@ impl<'a> SweElm<'a> {
             }
             drop(p_accept);
             let _p_grid = crate::prof::phase("swe.partial_grid");
-            if let Some(subset) = PartialGrid::after_sweep(
-                mesh,
-                &before,
-                &iterate.stage,
-                controls.stage_tolerance,
-                requested,
-            )? {
+            if rain_volume.is_empty()
+                && let Some(subset) = PartialGrid::after_sweep(
+                    mesh,
+                    &before,
+                    &iterate.stage,
+                    controls.stage_tolerance,
+                    requested,
+                )?
+            {
                 for (&i, term) in faces.iter().zip(&pressure_faces) {
                     if !subset.face_mask[i] {
                         let stage = mesh.faces[i].cells.map(|cell| iterate.stage[cell]);

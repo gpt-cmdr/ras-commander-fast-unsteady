@@ -12,6 +12,9 @@ pub struct MeshLinkGeometry {
     /// The connection's gate group, empty for a connection without gates: then no gate
     /// datasets are written, and no `Structure Variables` either (see `add_connection`).
     pub gate_name: String,
+    /// Optional culvert group name and its endpoint cells.
+    pub culvert: Option<(String, [i32; 2])>,
+    pub equation_weir: bool,
     pub node_pointer: i32,
     pub starting_station: f32,
     pub reference_station: f32,
@@ -33,6 +36,7 @@ pub struct MeshLinkGeometry {
 #[derive(Debug, Clone)]
 pub struct MeshLinkSample {
     pub gate: [f32; 6],
+    pub culvert: Option<[f32; 5]>,
     pub structure: [f32; 5],
     pub weir: [f32; 9],
     pub segment_flows: Vec<f32>,
@@ -109,7 +113,7 @@ pub fn add_same_mesh_connection(
         samples,
         blocks,
         [own.clone(), alias.clone()],
-        false,
+        geometry.equation_weir,
     )?;
     let base = format!("{UNSTEADY}/Output/Output Blocks/Base Output/Unsteady Time Series");
     let parent = format!("{base}/SA 2D Area Conn");
@@ -139,6 +143,7 @@ fn add_connection(
         || (0..2).any(|k| g.face_points[k].len() != g.face_point_stations[k].len())
         || samples.iter().any(|s| {
             s.segment_flows.len() != n
+                || s.culvert.is_some() != g.culvert.is_some()
                 || s.segment_stages.iter().any(|v| v.len() != n)
                 || (0..2).any(|k| s.cells[k].len() != g.cells[k].len())
         })
@@ -183,7 +188,13 @@ fn add_connection(
                     g.gate_cells[k].as_slice(),
                 )
             });
-            for (name, values) in gate_cells.into_iter().chain([
+            let culvert_cells = g.culvert.as_ref().map(|(name, endpoints)| {
+                (
+                    format!("{info}/Gates and Culverts/{name}/Culvert CL Cell {tag}"),
+                    &endpoints[k..=k],
+                )
+            });
+            for (name, values) in gate_cells.into_iter().chain(culvert_cells).chain([
                 (
                     format!("{info}/{side} Face Points"),
                     g.face_points[k].as_slice(),
@@ -249,21 +260,43 @@ fn add_connection(
                     ("Gate Submergence", ""),
                 ])],
             );
+        }
+        if let Some((name, _)) = &g.culvert {
+            add(
+                format!("{conn}/Culvert Groups/{name}"),
+                5,
+                values(&|s| s.culvert.as_ref().unwrap()),
+                vec![variable_unit(&[
+                    ("Culvert Flow", "cfs"),
+                    ("Stage HW", "ft"),
+                    ("Stage TW", "ft"),
+                    ("Velocity HW", "ft/s"),
+                    ("Velocity TW", "ft/s"),
+                ])],
+            );
+        }
+        if gated || g.culvert.is_some() || g.equation_weir {
+            let mut structure_columns = vec![
+                ("Total Flow", "cfs"),
+                ("Weir Flow", "cfs"),
+                ("Stage HW", "ft"),
+                ("Stage TW", "ft"),
+            ];
+            if gated {
+                structure_columns.push(("Total Gate Flow", "cfs"));
+            } else if g.culvert.is_some() {
+                structure_columns.push(("Total Culvert Flow", "cfs"));
+            }
+            let width = structure_columns.len();
             add(
                 format!("{conn}/Structure Variables"),
-                5,
-                values(&|s| &s.structure),
+                width,
+                values(&|s| &s.structure[..width]),
                 vec![
                     attr_f32("Starting Weir Sta", g.starting_station),
                     attr_f32("Weir Sta for WS HW", g.reference_station),
                     attr_f32("Weir Sta for WS TW", g.reference_station),
-                    variable_unit(&[
-                        ("Total Flow", "cfs"),
-                        ("Weir Flow", "cfs"),
-                        ("Stage HW", "ft"),
-                        ("Stage TW", "ft"),
-                        ("Total Gate Flow", "cfs"),
-                    ]),
+                    variable_unit(&structure_columns),
                 ],
             );
         }
@@ -327,6 +360,8 @@ mod tests {
         MeshLinkGeometry {
             connection_name: "Dam".into(),
             gate_name: "Gate #1".into(),
+            culvert: None,
+            equation_weir: false,
             node_pointer: 1,
             starting_station: 0.0,
             reference_station: 50.0,
@@ -343,6 +378,7 @@ mod tests {
     fn sample_row() -> MeshLinkSample {
         MeshLinkSample {
             gate: [0.0; 6],
+            culvert: None,
             structure: [0.0; 5],
             weir: [0.0; 9],
             segment_flows: vec![0.0; 3],
@@ -419,6 +455,8 @@ mod same_mesh_layout_tests {
         MeshLinkGeometry {
             connection_name: "Dam".into(),
             gate_name: gate_name.into(),
+            culvert: None,
+            equation_weir: false,
             node_pointer: 1,
             starting_station: 0.0,
             reference_station: 50.0,
@@ -439,6 +477,7 @@ mod same_mesh_layout_tests {
     fn row() -> MeshLinkSample {
         MeshLinkSample {
             gate: [1.0; 6],
+            culvert: None,
             structure: [2.0; 5],
             weir: [3.0; 9],
             segment_flows: vec![4.0; 3],

@@ -5,6 +5,18 @@ a plan requests, in the native Windows form. A restart written at time T starts 
 (see `ic.restart_file` in [known-gaps.md](known-gaps.md)), which makes late-simulation behaviour of a
 large model reproducible without repeating the earlier part of the run.
 
+## Experimental 2D restart output
+
+Set `FAST_UNSTEADY_2D_RESTART_TEMPLATE` to a retained native checkpoint for the same mesh and
+release. The fixed-step diffusion-wave writer uses the template's layout fields and writes the
+clock, cell elevations and face velocities from the accepted computation step. The supported
+form is one standalone US Customary area starting from computed initial conditions.
+
+The plan requests timed and end writes through its compiled boundary file. The writer checks
+each time against the run window and computation interval and writes beside the result HDF.
+For replay, stage the checkpoint beside the continuation bundle, align the continuation start
+with the checkpoint, and pass `--allow-unqualified-feature ic.2d_startup_mode`.
+
 ## Request
 
 The compiled boundary file (`.b##`) carries the request:
@@ -22,8 +34,11 @@ records are `Write IC File`, `Write IC File at Fixed DateTime`, `IC Time`,
 (`RasPlan.set_restart_output_settings`).
 
 The file is named `<Project>.p<NN>.<DDMMMYYYY> <HHMM>.rst` for the write time and is written
-beside the `--out` HDF. Times that fall on midnight or on a whole second that is not a minute
-are refused because no native name has been observed for them.
+beside the `--out` HDF. Times that fall on a whole second that is not a minute are refused because
+no native name has been observed for them. A write at midnight is refused too, unless
+`--allow-unqualified-feature restart.write_time_name` is given: the file is then named with the
+previous date and `2400`. Held HEC-RAS 6.3.1 and 6.5 restart files name midnight writes that way;
+no 7.0.2 file written at midnight has been held (assumption), and the solve receipt warns.
 
 ## Qualified form
 

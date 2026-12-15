@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Reproduces the P0 exit-gate evidence on worker04.
+  Reproduces the P0 exit-gate evidence on the validation host.
 
 .DESCRIPTION
   Copies (never modifies) the native JunctionHydraulics p04 baseline. It derives a pre-solve HDF
@@ -13,9 +13,9 @@
   and ras-commander.
 #>
 param(
-  [string]$Baselines = 'C:\RAS_Agent_Scratch\fast-unsteady\baselines',
-  [string]$Work = 'C:\RAS_Agent_Scratch\fast-unsteady\p0work\exit-gate',
-  [string]$Python = 'C:\RAS_Agent_Scratch\fast-unsteady\.venv\Scripts\python.exe'
+  [Parameter(Mandatory)][string]$Baselines,
+  [Parameter(Mandatory)][string]$Work,
+  [Parameter(Mandatory)][string]$Python
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot

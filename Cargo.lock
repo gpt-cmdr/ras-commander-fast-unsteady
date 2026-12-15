@@ -1041,6 +1041,7 @@ version = "0.1.1-exp"
 dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-fd1d",
+ "ras-commander-fast-unsteady-fv1d",
  "ras-commander-fast-unsteady-gpu-dw-cuda",
  "ras-commander-fast-unsteady-h5",
  "ras-commander-fast-unsteady-linalg",

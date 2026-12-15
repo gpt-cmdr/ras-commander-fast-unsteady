@@ -940,6 +940,8 @@ impl MeshConnection {
         Ok(MeshLinkGeometry {
             connection_name: self.name.clone(),
             gate_name: group.name.clone(),
+            culvert: None,
+            equation_weir: false,
             node_pointer: self.node_pointer,
             starting_station: self.segment_stations[0],
             reference_station: stations.iter().sum::<f32>() / stations.len() as f32,
@@ -1073,6 +1075,7 @@ impl MeshConnection {
         let cells = [&exchange.headwater_cells, &exchange.tailwater_cells]
             .map(|v| v.iter().map(|&z| z as f32).collect());
         MeshLinkSample {
+            culvert: None,
             gate: [
                 exchange.gate_cfs,
                 exchange.gate_opening,

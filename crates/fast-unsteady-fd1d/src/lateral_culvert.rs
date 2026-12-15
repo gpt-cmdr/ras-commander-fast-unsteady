@@ -659,6 +659,80 @@ pub(crate) struct StartupBox {
     barrel: Barrel,
 }
 
+/// One level, uniform barrel with two stage-controlled ends.
+#[derive(Debug, Clone)]
+pub struct LevelCulvert(StartupBox);
+
+/// Flow and derivatives in the geometry's headwater-to-tailwater orientation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LevelCulvertFlow {
+    pub discharge: f32,
+    pub slopes: [f32; 2],
+    pub velocity: [f32; 2],
+}
+
+impl LevelCulvert {
+    /// Read the barrel parameters for a connection with one level barrel and no flap gate.
+    pub fn read(
+        h: &fast_unsteady_bundle::hdf::H5,
+        structure: usize,
+        gravity: f32,
+    ) -> Result<Self, Refusal> {
+        let barrel = StartupBox::read(h, structure, gravity)?;
+        let flap = h.compound_number(GEOMETRY, "Culverts Flap Gates")?;
+        if !barrel.level_invert() || flap.get(structure) != Some(&0.0) {
+            return Err(Refusal::unsupported(
+                "geometry.2d_culvert",
+                "requires one level barrel without a flap gate",
+                "P2",
+            ));
+        }
+        Ok(Self(barrel))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    pub fn invert(&self) -> f32 {
+        self.0.barrel.invert
+    }
+
+    /// Evaluate the barrel for a pair of endpoint stages in ft.
+    pub fn evaluate(&self, stage: [f32; 2]) -> Result<LevelCulvertFlow, Refusal> {
+        let mut result = LevelCulvertFlow::default();
+        let Some((flow, reverse)) = self.0.solve(stage, HEAD_TOLERANCE) else {
+            return Ok(result);
+        };
+        let [dh, dt] = flow.slopes;
+        let [mut entry, mut exit] = flow.area;
+        if reverse {
+            result.discharge = -flow.total;
+            result.slopes = [-dt, -dh];
+            std::mem::swap(&mut entry, &mut exit);
+        } else {
+            result.discharge = flow.total;
+            result.slopes = flow.slopes;
+        }
+        result.velocity = [entry, exit].map(|area| {
+            if area > 0.0 {
+                result.discharge / area
+            } else {
+                0.0
+            }
+        });
+        if std::iter::once(result.discharge)
+            .chain(result.slopes)
+            .chain(result.velocity)
+            .all(f32::is_finite)
+        {
+            Ok(result)
+        } else {
+            Err(Refusal::invalid("non-finite connection culvert flow"))
+        }
+    }
+}
+
 impl StartupBox {
     pub(crate) fn read(
         h: &fast_unsteady_bundle::hdf::H5,
@@ -749,14 +823,9 @@ impl StartupBox {
     }
 
     fn transfer(&self, stage: [f32; 2], tolerance: f32) -> (f32, [f32; 2]) {
-        let reverse = stage[1] > stage[0];
-        let [headwater, tailwater] = if reverse { [stage[1], stage[0]] } else { stage };
-        if headwater <= tailwater || headwater <= self.barrel.invert {
+        let Some((flow, reverse)) = self.solve(stage, tolerance) else {
             return (0.0, [0.0; 2]);
-        }
-        let flow = self
-            .barrel
-            .discharge_with_tolerance(headwater, tailwater, 1.0, tolerance);
+        };
         let [dh, dt] = flow.slopes;
         if reverse {
             (-flow.total, [-dt, -dh])
@@ -764,12 +833,58 @@ impl StartupBox {
             (flow.total, flow.slopes)
         }
     }
+
+    fn solve(&self, stage: [f32; 2], tolerance: f32) -> Option<(Flow, bool)> {
+        let reverse = stage[1] > stage[0];
+        let [headwater, tailwater] = if reverse { [stage[1], stage[0]] } else { stage };
+        if headwater <= tailwater || headwater <= self.barrel.invert {
+            return None;
+        }
+        Some((
+            self.barrel
+                .discharge_with_tolerance(headwater, tailwater, 1.0, tolerance),
+            reverse,
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Barrel, InlineCulvert, InlineStages, Shape};
+    use super::{Barrel, InlineCulvert, InlineStages, LevelCulvert, Shape, StartupBox};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_level_barrel_carries_flow_in_either_direction() {
+        let culvert = LevelCulvert(StartupBox {
+            name: "box".into(),
+            barrel: Barrel::new(
+                [100.0; 2],
+                2.0,
+                100.0,
+                0.024,
+                0.5,
+                Shape::Rectangular { width: 4.0 },
+                32.174,
+            ),
+        });
+        for levels in [[104.0, 103.0], [101.0, 100.25]] {
+            let forward = culvert.evaluate(levels).unwrap();
+            let reverse = culvert.evaluate([levels[1], levels[0]]).unwrap();
+            assert!(forward.discharge > 0.0);
+            assert_eq!(reverse.discharge, -forward.discharge);
+            assert_eq!(reverse.slopes, [-forward.slopes[1], -forward.slopes[0]]);
+            assert_eq!(
+                reverse.velocity,
+                [-forward.velocity[1], -forward.velocity[0]]
+            );
+        }
+        for levels in [[103.0, 103.0], [100.0, 99.5], [99.5, 99.0]] {
+            let dry_or_level = culvert.evaluate(levels).unwrap();
+            assert_eq!(dry_or_level.discharge, 0.0);
+            assert_eq!(dry_or_level.slopes, [0.0; 2]);
+            assert_eq!(dry_or_level.velocity, [0.0; 2]);
+        }
+    }
 
     #[test]
     fn part_full_barrel_matches_native_culvert_calls() {

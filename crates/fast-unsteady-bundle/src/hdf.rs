@@ -170,7 +170,7 @@ impl H5 {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         Ok(Self {
             // Whole-file read, then parse from memory: the reader's many small positioned reads
-            // were a large share of end-to-end time (samply, worker04). Plan HDFs are small.
+            // were a large share of end-to-end time (samply, validation host). Plan HDFs are small.
             // `from_vec` keeps the buffer; `from_bytes` copied it once more.
             file: Hdf5File::from_vec(std::fs::read(path).map_err(err)?).map_err(err)?,
             members_cache: Mutex::new(HashMap::new()),
