@@ -1,0 +1,139 @@
+//! Common geometry for the 2D finite-volume engines.
+
+pub mod adaptive;
+pub mod additional_outputs;
+pub mod assumed_rules;
+pub mod bench_window;
+pub mod boundary;
+mod breach;
+pub mod bridge;
+mod cell_trace;
+pub mod cell_velocity;
+mod checkpoint;
+pub mod corrections;
+mod coupling;
+pub mod dw;
+mod dw_active;
+mod dw_gradient;
+mod dw_partial;
+pub mod forcing;
+mod gate_coupling;
+pub mod geometry;
+pub mod htab;
+pub mod infiltration;
+pub mod mesh;
+pub mod mesh_connection;
+pub mod model;
+pub mod multirate;
+mod native_pow;
+pub mod par;
+mod plan_gravity;
+pub mod precipitation;
+pub mod prof;
+mod reference_output;
+pub mod restart_output;
+pub mod route;
+mod rule_switches;
+pub mod same_mesh;
+mod same_mesh_culvert;
+pub mod same_mesh_layout;
+mod same_mesh_link;
+mod same_mesh_weir;
+mod start_row;
+mod structure_velocity;
+pub mod swe_elm;
+pub mod tuning;
+mod weir_connectivity;
+
+/// The default-off assumption switch for imposed-stage ghosts, for callers that report it
+/// before a solve.
+pub use dw_partial::{IMPOSED_GHOSTS_DO_NOT_SEED_ENV, imposed_ghosts_do_not_seed_from_env};
+pub use rule_switches::RuleSwitches;
+
+/// Rule switches of the diffusion-wave step (default on) and of the direct reach-end exchange
+/// (default off), for callers that report them before a solve.
+pub use dw::{DISCHARGE_AFTER_FLOOR_ENV, discharge_after_floor_from_env};
+pub use model::{DIRECT_NATIVE_HANDOVER_ENV, direct_native_handover_from_env};
+
+/// A rule switch read from `name`: unset, empty or `0` is off and `1` is on.
+pub(crate) fn env_switch(name: &str) -> Result<bool, String> {
+    switch_value(name, std::env::var_os(name).as_deref())
+}
+
+/// A default-on rule switch read from `name`: unset, empty or `1` is on and `0` is off; any
+/// other value is an error.
+pub fn env_switch_default_on(name: &str) -> Result<bool, String> {
+    default_on_value(name, std::env::var_os(name).as_deref())
+}
+
+/// [`env_switch_default_on`] on an already read value.
+fn default_on_value(name: &str, value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value.map(std::ffi::OsStr::to_str) {
+        None | Some(Some("" | "1")) => Ok(true),
+        Some(Some("0")) => Ok(false),
+        Some(_) => Err(format!(
+            "{name} must be 0 or 1, not {:?}",
+            value.unwrap_or_default()
+        )),
+    }
+}
+
+/// [`env_switch`] on an already read value; any other value is an error.
+fn switch_value(name: &str, value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value.map(std::ffi::OsStr::to_str) {
+        None | Some(Some("" | "0")) => Ok(false),
+        Some(Some("1")) => Ok(true),
+        Some(_) => Err(format!(
+            "{name} must be 0 or 1, not {:?}",
+            value.unwrap_or_default()
+        )),
+    }
+}
+
+/// The `pow` and `powf` the 2D engines use. `IntelDll(path)` when `FAST_UNSTEADY_INTEL_LIBM`
+/// names a library that exports both (Windows only), otherwise `Rust`. Loads the library on
+/// first use; the engines then call the same functions for the rest of the process.
+pub fn libm_source() -> fast_unsteady_fd1d::libm::PowfSource {
+    native_pow::source()
+}
+
+/// The `FAST_UNSTEADY_REQUIRE_INTEL_LIBM=1` check for harnesses that drive the 2D engines
+/// without the CLI (the CLI flag is `--require-intel-libm`): an error when the switch is set
+/// and the 2D engines would use Rust `pow`/`powf`.
+pub fn require_intel_libm_from_env() -> Result<(), String> {
+    use fast_unsteady_fd1d::libm;
+    if libm::intel_required_by_env()? && libm_source() == libm::PowfSource::Rust {
+        return Err(format!(
+            "{}=1 but the 2D engines would use Rust pow/powf; set FAST_UNSTEADY_INTEL_LIBM to \
+             HEC-RAS 7.0.2's x64\\libmmd.dll (Windows only)",
+            libm::REQUIRE_INTEL_LIBM_ENV
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_on_value, switch_value};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_rule_switch_accepts_only_zero_and_one() {
+        for off in [None, Some(""), Some("0")] {
+            assert_eq!(switch_value("NAME", off.map(OsStr::new)), Ok(false));
+        }
+        assert_eq!(switch_value("NAME", Some(OsStr::new("1"))), Ok(true));
+        let error = switch_value("NAME", Some(OsStr::new("yes"))).unwrap_err();
+        assert!(error.contains("NAME must be 0 or 1"), "{error}");
+    }
+
+    #[test]
+    fn a_default_on_switch_is_off_only_at_zero() {
+        for on in [None, Some(""), Some("1")] {
+            assert_eq!(default_on_value("NAME", on.map(OsStr::new)), Ok(true));
+        }
+        assert_eq!(default_on_value("NAME", Some(OsStr::new("0"))), Ok(false));
+        let error = default_on_value("NAME", Some(OsStr::new("yes"))).unwrap_err();
+        assert!(error.contains("NAME must be 0 or 1"), "{error}");
+    }
+}

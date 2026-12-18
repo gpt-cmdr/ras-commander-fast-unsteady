@@ -1,0 +1,512 @@
+/*
+ * MIT License — Fast-Unsteady Zero-Dependency CUDA Multi-Level AGMG-FCG C ABI
+ *
+ * Versioned C ABI for dynamically loaded CUDA 12.x SPD linear solver plugin
+ * (`libfast_unsteady_gpu_agmg.so` / `fast_unsteady_gpu_agmg.dll`).
+ *
+ * Accepts 0-based upper-triangle CSR directly from `fast_unsteady_linalg::CsrPattern`
+ * (diagonal stored first in every row, followed by strictly increasing upper column indices).
+ */
+
+#ifndef FAST_UNSTEADY_GPU_AGMG_PLUGIN_H
+#define FAST_UNSTEADY_GPU_AGMG_PLUGIN_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#  if defined(FU_GPU_AGMG_EXPORTS)
+#    define FU_GPU_AGMG_API __declspec(dllexport)
+#  else
+#    define FU_GPU_AGMG_API __declspec(dllimport)
+#  endif
+#else
+#  define FU_GPU_AGMG_API __attribute__((visibility("default")))
+#endif
+
+#define FU_GPU_AGMG_ABI_VERSION 1u
+
+/* Status codes returned by C ABI functions */
+#define FU_GPU_AGMG_OK                  0
+#define FU_GPU_AGMG_ERR_INVALID_ARG    -1
+#define FU_GPU_AGMG_ERR_ABI_MISMATCH   -2
+#define FU_GPU_AGMG_ERR_NO_DEVICE      -3
+#define FU_GPU_AGMG_ERR_BUDGET_EXCEEDED -4
+#define FU_GPU_AGMG_ERR_CUDA           -5
+#define FU_GPU_AGMG_ERR_PATTERN        -6
+#define FU_GPU_AGMG_ERR_NOT_CONVERGED  -7
+#define FU_GPU_AGMG_ERR_OUT_OF_ORDER   -8
+#define FU_GPU_AGMG_ERR_ZERO_PIVOT     -9
+
+/* Cycle modes */
+#define FU_GPU_AGMG_CYCLE_ADAPTIVE     0 /* V-cycle PCG -> K-top2 + cheb4k3 FCG(4) fallback */
+#define FU_GPU_AGMG_CYCLE_V_PCG        1 /* Always V-cycle + cheb2 + PCG */
+#define FU_GPU_AGMG_CYCLE_KTOP2_FCG1   2 /* Always K-top2 (0x6) + cheb4k3 + FCG(4) */
+#define FU_GPU_AGMG_CYCLE_RELAXED_W    3 /* Dot-product-free relaxed W-cycle (two coarse visits, fixed relaxation) + cheb2 + FCG(4) */
+
+/* Precision modes */
+#define FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL 0 /* Row-normalized FP32 smoothers, FP64 residuals/Krylov */
+#define FU_GPU_AGMG_PREC_FP64            1 /* Pure FP64 everywhere */
+#define FU_GPU_AGMG_PREC_V_FP32          2 /* FP32 V-cycle (smooth, residual SpMV, restrict, prolong) inside exact FP64 outer Krylov + FP64 coarsest Cholesky */
+#define FU_GPU_AGMG_PREC_RTZ_Q16         3 /* RTZ unsigned Q0.16 row-normalized smoother values (+ sign bits) inside exact FP64 outer Krylov + FP64 coarsest Cholesky */
+#define FU_GPU_AGMG_PREC_RTZ_Q16_V32     4 /* RTZ unsigned Q0.16 smoothers + scaled Q0.16/FP32 V-cycle residual & restriction inside exact FP64 outer Krylov + FP64 coarsest Cholesky */
+
+typedef struct FuGpuAgmgHandle FuGpuAgmgHandle;
+
+typedef struct FuGpuAgmgDeviceInfo {
+    uint32_t abi_version;
+    int32_t device_id;
+    int32_t sm_major;
+    int32_t sm_minor;
+    int32_t multiprocessor_count;
+    int32_t unified_memory;
+    int32_t native_f64;
+    int32_t _pad0;
+    uint64_t total_vram_bytes;
+    uint64_t free_vram_bytes;
+    double peak_bandwidth_gb_s;
+    char name[256];
+} FuGpuAgmgDeviceInfo;
+
+typedef struct FuGpuAgmgConfig {
+    uint32_t abi_version;
+    int32_t device_id;
+    uint64_t max_vram_bytes;        /* 0 = no explicit cap beyond device free memory */
+    double tol;                     /* Relative residual tolerance ||r||_2 / ||b||_2 (default 1e-9) */
+    int32_t max_iters;              /* Maximum outer Krylov iterations (default 100) */
+    int32_t cycle_mode;             /* FU_GPU_AGMG_CYCLE_* */
+    int32_t precision_mode;         /* FU_GPU_AGMG_PREC_* */
+    int32_t adaptive_switch_iters;  /* V-cycle iters before switching to K-top2 (default 16) */
+    int32_t use_cuda_graph;         /* 1 = capture CUDA graphs for preconditioner cycles */
+    int32_t coarsest_max;           /* Direct dense Cholesky cutoff dimension (default 64) */
+    int32_t fuse_threshold;         /* Single-block coarse sub-cycle cutoff (default 512) */
+    int32_t freeze_steps;           /* Timesteps to reuse frozen P via GPU Galerkin refresh (0 = disable, <0 = default 20) */
+    double beta;                    /* Notay strong negative coupling threshold (default 0.25) */
+    double mu_max;                  /* Napov-Notay 2x2 quality bound (default 4.0) */
+} FuGpuAgmgConfig;
+
+typedef struct FuGpuAgmgSolveInfo {
+    int32_t converged;              /* 1 if converged to tol, 0 otherwise */
+    int32_t iters;                  /* Total Krylov iterations executed */
+    int32_t num_levels;             /* Multi-level AGMG hierarchy depth */
+    int32_t used_diag_refresh;      /* 0 = full rebuild, 1 = O(N) GPU diag refresh, 2 = bitwise skip, 3 = O(N) GPU Galerkin refresh */
+    int32_t used_k_cycle;           /* 0 = V-cycle PCG, 1 = K-top2 + cheb4k3 FCG(4) */
+    int32_t galerkin_refreshes;     /* Cumulative O(N) in-VRAM GPU Galerkin refreshes on this handle */
+    uint64_t vram_used_bytes;       /* GPU VRAM allocated by this handle */
+    double rel_residual;            /* True ||b - A x||_2 / ||b||_2 */
+    double setup_ms;                /* Host setup+upload or GPU diag-refresh wall time (ms) */
+    double solve_ms;                /* GPU Krylov solve time (ms) */
+    double operator_complexity;     /* C_op = sum(nnz_l) / nnz_0 */
+} FuGpuAgmgSolveInfo;
+
+/* Cumulative hierarchy / Krylov telemetry for one solver handle (all solves since create). */
+typedef struct FuGpuAgmgHierarchyStats {
+    int32_t num_levels;             /* Multi-level AGMG hierarchy depth (0 before first build) */
+    int32_t coarsest_n;             /* Dimension of the coarsest level */
+    int32_t solves;                 /* Krylov solves recorded on this handle */
+    int32_t iters_median;           /* Median Krylov iterations per solve */
+    int32_t iters_p95;              /* 95th-percentile Krylov iterations per solve */
+    int32_t iters_max;              /* Maximum Krylov iterations in one solve */
+    int32_t _pad0;
+    int32_t _pad1;
+    double operator_complexity;     /* C_op = sum(nnz_l) / nnz_0 */
+    double setup_ms_total;          /* Sum of per-solve setup/refresh times */
+    double solve_ms_total;          /* Sum of per-solve Krylov times */
+} FuGpuAgmgHierarchyStats;
+
+/* Probe CUDA device 0 (or out->device_id if pre-populated >= 0) and report capabilities. */
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_probe(FuGpuAgmgDeviceInfo *out);
+
+/* Create a new solver handle with the given configuration. */
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig *cfg, FuGpuAgmgHandle **out);
+
+/* Register and validate a 0-based upper-triangle CSR sparsity pattern (diagonal first per row). */
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_analyze(FuGpuAgmgHandle *h,
+                                            int32_t n,
+                                            const int32_t *row_ptr,
+                                            const int32_t *col_idx);
+
+/*
+ * Factor (or refresh) and solve A x = rhs using upper-triangle values matching the analyzed pattern.
+ * Automatically detects bitwise-identical off-diagonals for O(N) in-VRAM coarse-diagonal refresh
+ * (or full skip when all values are bitwise equal).
+ */
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle *h,
+                                                 const double *upper_values,
+                                                 const double *rhs,
+                                                 double *sol,
+                                                 FuGpuAgmgSolveInfo *info);
+
+/*
+ * As `fu_gpu_agmg_factor_solve`, with caller hints the caller must guarantee:
+ * `diag_only_hint != 0` promises every off-diagonal value is bitwise identical to the last
+ * values this handle factored, so the O(nnz) host rescan is skipped and only the diagonals
+ * are compared. `tol_scale >= 1` loosens this solve's relative tolerance to
+ * `cfg.tol * tol_scale` (clamped to [1, 1000]; values below 1 mean 1). Optional export:
+ * loaders without it use `fu_gpu_agmg_factor_solve`.
+ */
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve_hinted(FuGpuAgmgHandle *h,
+                                                        const double *upper_values,
+                                                        const double *rhs,
+                                                        double *sol,
+                                                        FuGpuAgmgSolveInfo *info,
+                                                        int32_t diag_only_hint,
+                                                        double tol_scale);
+
+/* Scale the retained warm-start solution by `scale` (clamped to [0.25, 2.0]) before the next
+ * solve on `h`; consumed by that solve. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_set_warm_scale(FuGpuAgmgHandle *h, double scale);
+
+/* Fill cumulative hierarchy / Krylov telemetry for `h`. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_hierarchy_stats(const FuGpuAgmgHandle *h,
+                                                    FuGpuAgmgHierarchyStats *out);
+
+/* Release all GPU and host resources held by the handle. Safe to call with NULL. */
+FU_GPU_AGMG_API void fu_gpu_agmg_destroy(FuGpuAgmgHandle *h);
+
+/* Return a NUL-terminated error message for the last failed operation on `h` (or global if NULL). */
+FU_GPU_AGMG_API const char *fu_gpu_agmg_last_error(const FuGpuAgmgHandle *h);
+
+/* ============================================================================
+ * Full VRAM-Resident 2D Diffusion Wave Engine C ABI (`fu_gpu_dw_*`)
+ * ============================================================================ */
+
+#define FU_GPU_DW_ABI_VERSION 3u
+
+/* Face step term kinds */
+#define FU_GPU_DW_FACE_CLOSED   0u
+#define FU_GPU_DW_FACE_INTERIOR 1u
+#define FU_GPU_DW_FACE_STAGE    2u
+#define FU_GPU_DW_FACE_FLUX     3u
+
+typedef struct FuGpuDwHandle FuGpuDwHandle;
+
+typedef struct FuGpuDwStageBc {
+    int32_t face;
+    int32_t _pad0;
+    double elevation;
+    /* < 0.0: compute conductance from face HTAB + dw_gradient (exact 7.0.2).
+     * >= 0.0: use prescribed conductance directly (unit/synthetic tests). */
+    double override_conductance;
+} FuGpuDwStageBc;
+
+typedef struct FuGpuDwFluxBc {
+    int32_t face;
+    int32_t _pad0;
+    double discharge;
+    /* Flow-line distributed stage (for normal_gradient ghost cell when > face_invert).
+     * Pass NaN or <= -1e300 when absent. */
+    double face_stage;
+    /* Flow area (ft^2) of the distributed face at its evaluation elevation, for the
+     * per-step face velocity / Courant report. Zero where the split sets no velocity. */
+    double face_area;
+} FuGpuDwFluxBc;
+
+typedef struct FuGpuDwNormalDepthBc {
+    int32_t face;
+    int32_t _pad0;
+    double energy_slope;
+} FuGpuDwNormalDepthBc;
+
+typedef struct FuGpuDwMeshDesc {
+    uint32_t abi_version;
+    int32_t num_cells;              /* Physical cell count N */
+    int32_t num_faces;              /* Total face count F */
+    int32_t upper_nnz;              /* Upper-triangle CSR nnz (diagonal first per row) */
+
+    /* Cell geometry (length num_cells) */
+    const float *cell_min_elev;
+    const float *cell_surface_area;
+    const double *initial_stage;
+
+    /* Upper-triangle SPD CSR pattern (length num_cells+1, upper_nnz) */
+    const int32_t *upper_row_ptr;
+    const int32_t *upper_col_idx;
+
+    /* Face geometry (length num_faces) */
+    const int32_t *face_cell_a;      /* [0..num_cells) or ghost >= num_cells */
+    const int32_t *face_cell_b;
+    const float *face_length;
+    const float *face_min_elev;
+    const double *face_inv_dist;
+    const int32_t *face_upper_slot;  /* Upper CSR slot for interior faces, -1 for boundary */
+    const uint8_t *face_is_boundary; /* 0 = interior, 1 = boundary */
+    const int8_t *face_boundary_sign;/* +1 if cell_a is physical, -1 if cell_b is physical, 0 if interior */
+    const uint8_t *face_type;        /* Static face classification (0 = interior, 1 = boundary) */
+
+    /* Cell-face CSR adjacency (length num_cells+1, cell_face_offsets[num_cells]) */
+    const uint32_t *cell_face_offsets;
+    /* Packed u32: low 31 bits = face index, bit 31 = 1 if orientation == -1 else 0 */
+    const uint32_t *cell_face_entries;
+
+    /* Flat CSR dw_gradient tangential stencil per face (length num_faces+1, grad_row_ptr[num_faces]) */
+    const int32_t *grad_row_ptr;
+    const int32_t *grad_nbr_face;
+    const double *grad_weight;
+
+    /* Cell volume HTAB CSR (length num_cells+1, cell_htab_offsets[num_cells])
+     * Converted internally into warp-coalesced AoSoA-32 in VRAM. */
+    const uint32_t *cell_htab_offsets;
+    const float *cell_htab_elev;
+    const float *cell_htab_vol;
+
+    /* Face hydraulics HTAB CSR (length num_faces+1, face_htab_offsets[num_faces])
+     * Converted internally into warp-coalesced AoSoA-32 in VRAM. */
+    const uint32_t *face_htab_offsets;
+    const float *face_htab_elev;
+    const float *face_htab_area;
+    const float *face_htab_perim;
+    const float *face_htab_manning_n;
+    /* Inverse projected centroid distance for boundary result gradients (length num_faces).
+     * The reported stage-line flow uses this distance; the solve uses face_inv_dist. */
+    const double *face_output_inv_dist;
+    /* Optional device SCS curve-number parameters (length num_cells, all NULL = no device CN). */
+    const double *cn_retention;
+    const double *cn_abstraction;
+    const double *cn_minimum_rate;
+    const double *cn_pervious;
+    double cn_reset_seconds;        /* > 0 when CN arrays are present */
+    int32_t cn_native_rounding;     /* SCS denominator form selector */
+    int32_t _pad_cn;
+} FuGpuDwMeshDesc;
+
+typedef struct FuGpuDwConfig {
+    uint32_t abi_version;
+    int32_t _pad0;
+    FuGpuAgmgConfig agmg;           /* Embedded AGMG config + MemoryBudget VRAM cap */
+    double manning_scale;           /* Default 0.6729843849755062 (0.3048^(1/3)); <=0 uses default */
+    double gradient_root_floor;     /* Default 1e-6; <=0 uses default */
+    double min_face_radius_ft;      /* Default 1e-6; <=0 uses default */
+    double residual_area_fraction;  /* Default 0.1; <=0 uses default */
+} FuGpuDwConfig;
+
+typedef struct FuGpuDwStepInput {
+    double dt;                      /* Time step in seconds (> 0) */
+    double theta;                   /* Implicit weighting in [0.5, 1.0] */
+    double stage_tolerance;         /* Outer stage correction tolerance (ft) */
+    double volume_tolerance;        /* Inner volume residual depth tolerance (ft) */
+    int32_t max_iterations;         /* Max inner/outer iterations */
+    int32_t num_stage_faces;
+    int32_t num_flux_faces;
+    int32_t num_normal_depth_faces;
+    const FuGpuDwStageBc *stage_faces;              /* NULL if num_stage_faces == 0 */
+    const FuGpuDwFluxBc *flux_faces;                /* NULL if num_flux_faces == 0 */
+    const FuGpuDwNormalDepthBc *normal_depth_faces; /* NULL if num_normal_depth_faces == 0 */
+    const double *source_rates;     /* Optional per-cell volumetric source rate (ft^3/s), NULL = zero */
+    double uniform_rain_rate;       /* >= 0: device uniform gross rain (ft/s); < 0: disabled. Mutually exclusive with source_rates. */
+} FuGpuDwStepInput;
+
+typedef struct FuGpuDwStepOutput {
+    int32_t converged;              /* 1 if stage_tol reached, 0 if stopped at max_iterations */
+    int32_t iterations;             /* Total linear solves executed in this step */
+    int32_t outer_iterations;       /* Outer iterations completed (1-based) */
+    int32_t inner_iterations;       /* Inner iterations in last outer loop */
+    int32_t max_res_cell;           /* Cell index of max_res_depth (-1 if all dry) */
+    int32_t max_corr_cell;          /* Cell index of max_correction (-1 if all dry) */
+    int32_t total_krylov_iters;     /* Total AGMG Krylov iterations across all Newton solves */
+    int32_t refresh_kind;           /* 0=full rebuild, 1=diag refresh, 3=in-VRAM Galerkin refresh */
+    uint64_t vram_used_bytes;       /* Total VRAM used by DW engine + embedded AGMG */
+    double max_vol_res;             /* Max |rhs[i]| (ft^3) */
+    double max_res_depth;           /* Max residual depth (ft), reported for diagnostics */
+    double max_correction;          /* Max outer stage correction (ft) */
+    double forcing_ms;              /* GPU face forcing kernels (ms) */
+    double assemble_ms;             /* GPU matrix + target assembly kernel (ms) */
+    double refresh_ms;              /* GPU Galerkin + inner diag refresh (ms) */
+    double rows_spmv_ms;            /* GPU rows + SpMV + residual reduction (ms) */
+    double solve_ms;                /* GPU AGMG Krylov solves (ms) */
+    double finish_ms;               /* GPU discharge + stage clamp (ms) */
+    /* Largest face Courant number of the accepted step (|velocity| * dt * inverse
+     * spacing over every face) and its face (-1 when every face is dry). */
+    double max_courant;
+    int32_t max_courant_face;
+    int32_t _pad1;
+    /* This step's boundary inflow / outflow volumes (ft^3, both >= 0) over the stage and
+     * normal-depth boundary faces, theta-weighted between the previous and current face
+     * discharges exactly as the host volume tally books them. Imposed-flow lines are not
+     * included: the host books those from the prescribed ordinate. */
+    double boundary_vol_in;
+    double boundary_vol_out;
+    /* This step's device-rain source volume (ft^3): sum of excess rate x area x dt over cells
+     * when uniform_rain_rate >= 0, else 0. */
+    double source_vol;
+} FuGpuDwStepOutput;
+
+/* Create a VRAM-resident 2D DW engine handle, uploading static mesh & AoSoA-32 HTABs once. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc *mesh,
+                                         const FuGpuDwConfig *cfg,
+                                         FuGpuDwHandle **out);
+
+/* Execute one full 7.0.2 semi-implicit 2D DW timestep 100% in VRAM in FP64. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle *h,
+                                       const FuGpuDwStepInput *in,
+                                       FuGpuDwStepOutput *out);
+
+/* Read back current cell stages (length num_cells) and/or face discharges (length num_faces).
+ * Either output pointer may be NULL to skip that D2H copy. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_state(FuGpuDwHandle *h,
+                                             double *out_stage,
+                                             double *out_discharge);
+
+/* Read back the cell stages the last accepted step started from (length num_cells).
+ * Output rows rebuild that step's boundary forcing from these stages on the host. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_prev_stage(FuGpuDwHandle *h,
+                                                  double *out_stage);
+
+/* Read back device curve-number state (each length num_cells, any may be NULL). Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_cn_state(FuGpuDwHandle *h,
+                                                double *out_rainfall,
+                                                double *out_infiltrated,
+                                                double *out_excess,
+                                                double *out_dry_seconds,
+                                                double *out_excess_total);
+
+/* Register calibration-region perimeter faces (flattened region order) and start tracking the
+ * stage of the last cell-volume evaluation from the current stage. Every later step records one
+ * value per face. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_region_faces(FuGpuDwHandle *h,
+                                                   int32_t count,
+                                                   const int32_t *faces);
+
+/* The last step's value of each registered face, in the face's stored direction: the final face
+ * factor at the accepted (clamped) stage for an interior face, else the face discharge.
+ * `count` must equal the registered count. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_region_flows(FuGpuDwHandle *h,
+                                                    double *out_flow,
+                                                    int32_t count);
+
+/* Read back the stage of the last cell-volume evaluation (length num_cells). Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_volume_stage(FuGpuDwHandle *h,
+                                                    double *out_stage);
+
+/* Per-step water-surface envelope, kept in VRAM so the summary maxima and minima see every
+ * accepted step rather than only the steps the host reads back. Values are the binary32-rounded
+ * stage (widened to binary64) and the binary32 elapsed day each was first reached.
+ * fu_gpu_dw_envelope_start seeds the maximum from the current stage at `days` and empties the
+ * minimum (DBL_MAX); it may be called again to restart. Optional exports (all or none). */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_envelope_start(FuGpuDwHandle *h, float days);
+
+/* Fold the current stage into the envelope at `days`: a strictly larger stage replaces the
+ * maximum and a strictly smaller one the minimum, so ties keep the earliest day. Enqueued on the
+ * engine stream with no host synchronization. Call once after each accepted fu_gpu_dw_step. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_envelope_update(FuGpuDwHandle *h, float days);
+
+/* Read back the envelope (each length num_cells; none may be NULL). */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_envelope(FuGpuDwHandle *h,
+                                                double *out_maximum,
+                                                float *out_maximum_days,
+                                                double *out_minimum,
+                                                float *out_minimum_days);
+
+/* Fill cumulative hierarchy / Krylov telemetry of the embedded AGMG solver. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_hierarchy_stats(const FuGpuDwHandle *h,
+                                                  FuGpuAgmgHierarchyStats *out);
+
+/* Release all GPU and host resources held by the DW engine handle. Safe to call with NULL. */
+FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle *h);
+
+/* Return a NUL-terminated error message for the last failed DW engine operation. */
+FU_GPU_AGMG_API const char *fu_gpu_dw_last_error(const FuGpuDwHandle *h);
+
+/* ============================================================================
+ * Opt-in batched multi-storm solver `Ensemble-AGMG-B` C ABI (`fu_gpu_ens_*`, optional exports)
+ *
+ * B storms on one mesh share one upper-triangle CSR pattern with different SPD M-matrix values.
+ * One unscaled boolean double-pairwise hierarchy is built on the entrywise envelope of the
+ * storms (largest diagonal, most negative off-diagonal); each storm gets its own exact Galerkin
+ * operators on the shared coarse patterns and all storms run V-cycle PCG together with a
+ * per-storm active mask. A storm's iterates are bitwise the same for every batch size and
+ * layout. Host arrays are storm-major: storm s occupies [s * len, (s + 1) * len).
+ * ============================================================================ */
+
+#define FU_GPU_ENS_ABI_VERSION 1u
+#define FU_GPU_ENS_MAX_BATCH 16
+
+/* Device value / vector layouts */
+#define FU_GPU_ENS_LAYOUT_INTERLEAVED 0 /* values [nnz][B], vectors [n][B] (storm fastest) */
+#define FU_GPU_ENS_LAYOUT_BLOCKED     1 /* values [B][nnz], vectors [B][n] (storm slowest) */
+
+typedef struct FuGpuEnsHandle FuGpuEnsHandle;
+
+typedef struct FuGpuEnsConfig {
+    uint32_t abi_version;           /* FU_GPU_ENS_ABI_VERSION */
+    int32_t device_id;
+    int32_t batch;                  /* Storms solved together, 1..FU_GPU_ENS_MAX_BATCH */
+    int32_t layout;                 /* FU_GPU_ENS_LAYOUT_* */
+    double tol;                     /* True relative residual per storm (<= 0: 1e-12) */
+    int32_t max_iters;              /* PCG iterations per storm over all rounds (<= 0: 500) */
+    int32_t coarsest_max;           /* Dense coarsest-level cutoff (<= 0: 128; at most 1024) */
+    double beta;                    /* Strong-coupling threshold (<= 0: 0.25) */
+    double mu_max;                  /* Pair quality bound (<= 1: 4.0) */
+    double omega_c;                 /* Coarse-correction scale (<= 0: 1.0) */
+    int32_t use_cuda_graph;         /* 1 = replay the iteration body as two CUDA graphs */
+    int32_t polish_rounds;          /* Restarts from the true residual (< 0: 3) */
+} FuGpuEnsConfig;
+
+typedef struct FuGpuEnsHierarchyInfo {
+    int32_t num_levels;             /* Levels including the dense coarsest level */
+    int32_t coarsest_n;
+    int32_t n;                      /* Fine rows */
+    int32_t full_nnz;               /* Fine symmetric (both-triangle) nnz */
+    double operator_complexity;     /* sum(nnz_l) / nnz_0 over the shared patterns */
+    double setup_ms;                /* Host envelope + aggregation + pattern upload */
+    uint64_t vram_bytes;            /* Device bytes allocated by the handle */
+} FuGpuEnsHierarchyInfo;
+
+typedef struct FuGpuEnsSolveInfo {
+    int32_t batch;
+    int32_t all_converged;          /* 1 if every storm met tol on the true residual */
+    int32_t iters[FU_GPU_ENS_MAX_BATCH];       /* PCG iterations per storm */
+    int32_t converged[FU_GPU_ENS_MAX_BATCH];
+    double rel_residual[FU_GPU_ENS_MAX_BATCH]; /* True ||b - A x||_2 / ||b||_2 per storm */
+    double solve_ms;                /* Host wall from rhs upload to solution download */
+    double gpu_ms;                  /* cudaEvent time of the device work of the solve */
+    int64_t kernels;                /* Kernels executed (graph nodes included) */
+    int64_t launches;               /* Host launch calls (a graph launch counts once) */
+    int32_t polish_rounds_used;
+    int32_t loop_iters;             /* Batched PCG loop iterations */
+    uint64_t vram_bytes;            /* Device bytes allocated by the handle */
+    uint64_t device_used_bytes;     /* Device total - free at the end of the solve */
+} FuGpuEnsSolveInfo;
+
+/* Create a batched ensemble solver handle. */
+FU_GPU_AGMG_API int32_t fu_gpu_ens_create(const FuGpuEnsConfig *cfg, FuGpuEnsHandle **out);
+
+/* Analyze the upper-triangle CSR pattern (diagonal present in every row, columns >= row), build
+ * the shared hierarchy on the envelope of `num_env` storm value sets (`num_env * upper_nnz`
+ * values, storm-major) and upload the patterns. `info` may be NULL. */
+FU_GPU_AGMG_API int32_t fu_gpu_ens_setup(FuGpuEnsHandle *h,
+                                         int32_t n,
+                                         const int32_t *row_ptr,
+                                         const int32_t *col_idx,
+                                         int32_t num_env,
+                                         const double *env_values,
+                                         FuGpuEnsHierarchyInfo *info);
+
+/* Upload the batch's values (`batch * upper_nnz`, storm-major) and rebuild every storm's
+ * Galerkin operators and dense coarsest inverse on the frozen hierarchy. `out_ms` may be NULL. */
+FU_GPU_AGMG_API int32_t fu_gpu_ens_update(FuGpuEnsHandle *h,
+                                          const double *values,
+                                          double *out_ms);
+
+/* Solve every storm's system from a zero start (`batch * n` right-hand sides and solutions,
+ * storm-major). Returns FU_GPU_AGMG_ERR_NOT_CONVERGED (with `sol` and `info` filled) when a
+ * storm misses tol. */
+FU_GPU_AGMG_API int32_t fu_gpu_ens_solve(FuGpuEnsHandle *h,
+                                         const double *rhs,
+                                         double *sol,
+                                         FuGpuEnsSolveInfo *info);
+
+/* Release all resources of the handle. Safe to call with NULL. */
+FU_GPU_AGMG_API void fu_gpu_ens_destroy(FuGpuEnsHandle *h);
+
+/* Last error of `h` (or of the calling thread when NULL). */
+FU_GPU_AGMG_API const char *fu_gpu_ens_last_error(const FuGpuEnsHandle *h);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FAST_UNSTEADY_GPU_AGMG_PLUGIN_H */

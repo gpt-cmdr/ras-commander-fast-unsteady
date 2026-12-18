@@ -1,0 +1,1044 @@
+//! Structure-free SWE-ELM timestep with unit implicit weight.
+
+use super::FaceContinuityFlux;
+use super::advection::FacePoint;
+use super::boundary::{PrescribedBoundaries, PrescribedFace, Prescription};
+use super::partial::PartialGrid;
+use super::pressure::{
+    ActivePressure, FixedContinuityRow, FrozenFaceMomentum, PartialTransport, apply_correction,
+    interior_continuity_target, interior_face_hydraulics, manning_gamma,
+    projected_inverse_distances,
+};
+use super::terminal::{ActiveTerminalStencils, TerminalVelocities, TerminalVelocityFit};
+use super::velocity::NodeVelocityFit;
+use crate::boundary::{BoundaryLine, initial_stage};
+use crate::coupling::ConnectionStep;
+use crate::dw::{iteration_record, update_maximum};
+use crate::forcing::table_section;
+use crate::geometry::FlowArea;
+use crate::htab::cell_storage;
+use crate::native_pow::pow32;
+use fast_unsteady_bundle::hdf::{H5, Value};
+use fast_unsteady_linalg::LinearSolver;
+use fast_unsteady_results::twod::AreaIteration;
+use rayon::ThreadPool;
+use std::sync::Arc;
+
+const MINIMUM_RADIUS: f64 = 1e-6;
+const MINIMUM_RESIDUAL_AREA_FRACTION: f64 = 0.1;
+
+#[derive(Debug, Clone, Copy)]
+pub struct StepControls {
+    pub seconds: f64,
+    pub stage_tolerance: f64,
+    /// Continuity residual expressed as an equivalent depth in feet.
+    pub volume_tolerance: f64,
+    /// Pressure solve limit checked after each completed outer sweep.
+    pub maximum_sweeps: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StepOutcome {
+    pub sweeps: usize,
+    pub pressure_solves: usize,
+    /// Maximum change among cells still above their invert after this sweep.
+    pub maximum_stage_change: f64,
+    pub converged: bool,
+    pub(crate) diagnostic: AreaIteration,
+}
+
+#[derive(Clone)]
+pub struct State {
+    pub stage: Vec<f64>,
+    pub normal_velocity: Vec<f64>,
+    terminal: TerminalVelocities,
+}
+
+#[cfg(any(feature = "faer", feature = "mkl-link"))]
+pub(crate) struct StepCheckpoint<'a> {
+    state: State,
+    boundaries: PrescribedBoundaries<'a>,
+    carry_velocity: Vec<f64>,
+    reported_velocity: Vec<f64>,
+    output_discharge: Vec<f64>,
+    outer_reference_stage: Vec<f64>,
+}
+
+struct SweepFace {
+    area: f64,
+    momentum: FrozenFaceMomentum,
+}
+
+pub struct SweElm<'a> {
+    area: &'a FlowArea,
+    boundaries: PrescribedBoundaries<'a>,
+    state: State,
+    carry_velocity: Vec<f64>,
+    reported_velocity: Vec<f64>,
+    output_discharge: Vec<f64>,
+    outer_reference_stage: Vec<f64>,
+    /// Accepted section areas, retained only for reference and region output.
+    output_sections: Option<Vec<f64>>,
+    /// Section elevations for just the faces crossed by reference lines.
+    reference_stages: std::collections::BTreeMap<usize, f64>,
+    gravity: f64,
+    inverse_distance: Vec<f64>,
+    node_fit: NodeVelocityFit,
+    terminal_fit: TerminalVelocityFit,
+    full_rows: Vec<usize>,
+    full_pressure: ActivePressure,
+    full_solver: Box<dyn LinearSolver>,
+    partial_solver: Box<dyn LinearSolver>,
+    workers: Option<Arc<ThreadPool>>,
+    /// Exact per-cell memo of `storage` (perf/2d-analysis): the last stage bits and result,
+    /// one slot for prior-stage calls and one for iterate-stage calls.
+    prior_storage_memo: Vec<StorageMemo>,
+    iterate_storage_memo: Vec<StorageMemo>,
+}
+
+/// Stage bits and the `storage` result for that stage. The initial key is a NaN pattern,
+/// for which `storage` returns the initial (0, 0) anyway.
+type StorageMemo = (u64, f64, f64);
+const EMPTY_STORAGE_MEMO: StorageMemo = (u64::MAX, 0.0, 0.0);
+
+#[inline]
+fn memo_storage(memo: &mut [StorageMemo], area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+    let entry = &mut memo[cell];
+    if entry.0 == stage.to_bits() {
+        return (entry.1, entry.2);
+    }
+    let (volume, derivative) = storage(area, cell, stage);
+    *entry = (stage.to_bits(), volume, derivative);
+    (volume, derivative)
+}
+
+impl<'a> SweElm<'a> {
+    pub fn new(
+        h5: &H5,
+        area: &'a FlowArea,
+        lines: &'a [BoundaryLine],
+        mut full_solver: Box<dyn LinearSolver>,
+        partial_solver: Box<dyn LinearSolver>,
+    ) -> Result<Self, String> {
+        let gravity = h5
+            .attrs("Plan Data/Plan Parameters")?
+            .get("Gravity")
+            .and_then(Value::as_f64)
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or("SWE-ELM requires positive plan gravity")?;
+        let mesh = &area.mesh;
+        let full_rows: Vec<_> = (0..mesh.physical_cell_count).collect();
+        let full_pressure = ActivePressure::new(mesh, &full_rows).map_err(|e| e.to_string())?;
+        full_solver
+            .analyze(full_pressure.pattern())
+            .map_err(|e| e.to_string())?;
+
+        let terminal_fit = TerminalVelocityFit::read(h5, area)?;
+        let mut stage = initial_stage(mesh, lines);
+        stage.resize(mesh.cells.len(), 0.0);
+        let mut boundaries = PrescribedBoundaries::new_with_state(area, lines, &stage)?;
+        let initial = boundaries.update_with_state(0.0, None, &stage, &[])?;
+        set_ghost_stages(area, &mut stage, initial, true);
+        let state = State {
+            stage,
+            normal_velocity: vec![0.0; mesh.faces.len()],
+            terminal: terminal_fit.empty_fields(),
+        };
+        Ok(Self {
+            area,
+            boundaries,
+            state,
+            carry_velocity: vec![0.0; mesh.faces.len()],
+            reported_velocity: vec![0.0; mesh.faces.len()],
+            output_discharge: vec![0.0; mesh.faces.len()],
+            outer_reference_stage: Vec::new(),
+            output_sections: None,
+            reference_stages: Default::default(),
+            gravity: f64::from(gravity),
+            inverse_distance: projected_inverse_distances(mesh)?,
+            node_fit: NodeVelocityFit::read(h5, area)?,
+            terminal_fit,
+            full_rows,
+            full_pressure,
+            full_solver,
+            partial_solver,
+            workers: None,
+            prior_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
+            iterate_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
+        })
+    }
+
+    /// Worker pool for the face, node and cell loops. Results do not depend on it.
+    pub(crate) fn set_workers(&mut self, workers: Option<Arc<ThreadPool>>) {
+        self.workers = workers;
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn checkpoint(&self) -> StepCheckpoint<'a> {
+        StepCheckpoint {
+            state: self.state.clone(),
+            boundaries: self.boundaries.clone(),
+            carry_velocity: self.carry_velocity.clone(),
+            reported_velocity: self.reported_velocity.clone(),
+            output_discharge: self.output_discharge.clone(),
+            outer_reference_stage: self.outer_reference_stage.clone(),
+        }
+    }
+
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn restore(&mut self, checkpoint: &StepCheckpoint<'a>) {
+        self.state.clone_from(&checkpoint.state);
+        self.boundaries.clone_from(&checkpoint.boundaries);
+        self.carry_velocity.clone_from(&checkpoint.carry_velocity);
+        self.reported_velocity
+            .clone_from(&checkpoint.reported_velocity);
+        self.output_discharge
+            .clone_from(&checkpoint.output_discharge);
+        self.outer_reference_stage
+            .clone_from(&checkpoint.outer_reference_stage);
+    }
+
+    pub(crate) fn output_velocity(&self) -> &[f64] {
+        &self.reported_velocity
+    }
+
+    pub(super) fn record_connection_velocities(&mut self, connection: &ConnectionStep) {
+        self.record_connection_group(&connection.wetted_gates, false);
+        self.record_connection_group(&connection.wetted_crests, true);
+    }
+
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn record_lateral_velocities(&mut self, wetted_areas: &[(usize, f32)]) {
+        // Lateral momentum uses the hydraulic area of the wetted crest pieces.
+        self.record_connection_group(wetted_areas, false);
+    }
+
+    fn record_connection_group(
+        &mut self,
+        wetted_areas: &[(usize, f32)],
+        include_face_section: bool,
+    ) {
+        // The minimum energy is shared by the faces visited in this connection.
+        let mut minimum_energy = 3.4e38_f32;
+        for &(index, wetted_area) in wetted_areas {
+            let discharge = self.output_discharge[index] as f32;
+            if discharge == 0.0 {
+                continue;
+            }
+            let mut area = wetted_area;
+            if include_face_section {
+                let section_area = self
+                    .boundaries
+                    .faces()
+                    .iter()
+                    .find(|face| face.index == index)
+                    .map_or(0.0, |face| face.section.area);
+                area = area.max(section_area as f32);
+            }
+            let velocity = connection_velocity(
+                discharge,
+                area,
+                self.area.mesh.faces[index].length,
+                self.area.tables.face_area.curve(index),
+                self.gravity as f32,
+                &mut minimum_energy,
+            );
+            self.reported_velocity[index] = f64::from(velocity);
+            self.carry_velocity[index] = f64::from(velocity);
+        }
+    }
+
+    pub(super) fn track_sections(&mut self, faces: impl Iterator<Item = usize>) {
+        for face in faces {
+            let geometry = &self.area.mesh.faces[face];
+            let elevation = crate::forcing::swe_interior_face_stage(
+                geometry.cells.map(|cell| self.state.stage[cell]),
+                geometry
+                    .cells
+                    .map(|cell| f64::from(self.area.mesh.cells[cell].minimum_elevation)),
+                f64::from(geometry.minimum_elevation),
+            );
+            self.reference_stages.insert(face, elevation);
+        }
+        self.output_sections = Some(vec![0.0; self.area.mesh.faces.len()]);
+    }
+
+    pub(crate) fn reference_stage(&self, face: usize) -> f64 {
+        self.reference_stages[&face]
+    }
+
+    pub(crate) fn output_sections(&self) -> &[f64] {
+        self.output_sections
+            .as_deref()
+            .expect("section tracking enabled")
+    }
+
+    pub(crate) fn output_discharge(&self) -> &[f64] {
+        &self.output_discharge
+    }
+
+    pub(crate) fn outer_reference_stage(&self) -> &[f64] {
+        &self.outer_reference_stage
+    }
+
+    pub(crate) fn boundary_samples(
+        &self,
+    ) -> impl Iterator<Item = (Option<f32>, &[PrescribedFace])> {
+        self.boundaries.line_samples()
+    }
+
+    /// Advance the unit-theta outer sweeps, freezing hydraulics for the inner solve.
+    /// Keep the final iterate when the pressure solve limit is reached.
+    pub fn step(
+        &mut self,
+        sample_seconds: f64,
+        warmup_ramp: Option<f32>,
+        controls: StepControls,
+    ) -> Result<StepOutcome, String> {
+        self.advance(sample_seconds, warmup_ramp, controls, &[], None, &[])
+    }
+
+    /// Advance with one integrated rainfall volume (ft³) per physical cell.
+    pub(super) fn step_with_rain(
+        &mut self,
+        sample_seconds: f64,
+        controls: StepControls,
+        rain_volume: &[f64],
+    ) -> Result<StepOutcome, String> {
+        if rain_volume.len() != self.area.mesh.physical_cell_count
+            || rain_volume.iter().any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err("invalid SWE-ELM cell rainfall volume".into());
+        }
+        if rain_volume.iter().all(|&v| v == 0.0) {
+            return self.step(sample_seconds, None, controls);
+        }
+        self.advance(sample_seconds, None, controls, &[], None, rain_volume)
+    }
+
+    pub(crate) fn step_coupled(
+        &mut self,
+        sample_seconds: f64,
+        warmup_ramp: Option<f32>,
+        controls: StepControls,
+        connection_flows: &[(usize, f64)],
+        perimeter_faces: &[usize],
+    ) -> Result<StepOutcome, String> {
+        self.advance(
+            sample_seconds,
+            warmup_ramp,
+            controls,
+            connection_flows,
+            Some(perimeter_faces),
+            &[],
+        )
+    }
+
+    fn advance(
+        &mut self,
+        sample_seconds: f64,
+        warmup_ramp: Option<f32>,
+        controls: StepControls,
+        connection_flows: &[(usize, f64)],
+        connection_faces: Option<&[usize]>,
+        rain_volume: &[f64],
+    ) -> Result<StepOutcome, String> {
+        if !controls.seconds.is_finite()
+            || controls.seconds <= 0.0
+            || !controls.stage_tolerance.is_finite()
+            || controls.stage_tolerance <= 0.0
+            || !controls.volume_tolerance.is_finite()
+            || controls.volume_tolerance <= 0.0
+            || controls.maximum_sweeps == 0
+        {
+            return Err("invalid SWE-ELM step controls".into());
+        }
+        let _p = crate::prof::phase("swe.step");
+        let p_setup = crate::prof::phase("swe.setup");
+        let mesh = &self.area.mesh;
+        let pool = self.workers.clone();
+        let workers = pool.as_deref();
+        let mut pending_boundaries = self.boundaries.clone();
+        let boundary = pending_boundaries.update_with_state(
+            sample_seconds,
+            warmup_ramp,
+            &self.state.stage,
+            connection_flows,
+        )?;
+        let mut prescribed = vec![None; mesh.faces.len()];
+        for &face in boundary.iter() {
+            prescribed[face.index] = Some(face);
+        }
+
+        let previous = &self.state;
+        let mut iterate = self.state.clone();
+        iterate.normal_velocity.clone_from(&self.carry_velocity);
+        set_ghost_stages(self.area, &mut iterate.stage, boundary, true);
+        // A rainfall source can wet cells outside the prior wet grid and halo. Use the
+        // full continuity system throughout a step that supplies rain to any cell.
+        let mut grid = if rain_volume.is_empty() {
+            PartialGrid::from_previous_stage(
+                mesh,
+                &previous.stage,
+                boundary
+                    .iter()
+                    .map(|face| face.index)
+                    .chain(connection_faces.into_iter().flatten().copied()),
+            )?
+        } else {
+            None
+        };
+        if grid.is_some() && connection_faces.is_none() {
+            return Err("opening SWE-ELM partial sweep needs a prior momentum state".into());
+        }
+        let mut partial_pressure = grid
+            .as_ref()
+            .map(|grid| ActivePressure::new(mesh, &grid.cells))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        if let Some(pressure) = &partial_pressure {
+            self.partial_solver
+                .analyze(pressure.pattern())
+                .map_err(|e| e.to_string())?;
+        }
+        // An opening selection covers the previous wet cells and their halo.
+        // Omitted dry faces carry zero transport on the first sweep.
+        let mut frozen_discharge = vec![0.0; mesh.faces.len()];
+        let mut area = vec![0.0; mesh.faces.len()];
+        let mut nodes = vec![[0.0; 2]; mesh.face_points.len()];
+        let mut trace_velocity = vec![0.0; mesh.faces.len()];
+        let mut known = vec![0.0; mesh.faces.len()];
+        let mut weights = vec![0.0; mesh.faces.len()];
+        let mut stage_faces = Vec::new();
+        let seconds = controls.seconds;
+        let gravity_step = self.gravity * seconds;
+        let pressure_scale = self.gravity * (seconds * seconds);
+        let all_faces: Vec<_> = (0..mesh.faces.len()).collect();
+        let mut pressure_faces = Vec::with_capacity(mesh.faces.len());
+        let mut pressure_solves = 0;
+        let mut structure_face = vec![false; mesh.faces.len()];
+        for &face in connection_faces.into_iter().flatten() {
+            structure_face[face] = true;
+        }
+
+        drop(p_setup);
+        for sweep in 1..=controls.maximum_sweeps {
+            let p_nodes = crate::prof::phase("swe.node_fit");
+            let requested = grid.as_ref();
+            let faces = requested.map_or(all_faces.as_slice(), |grid| &grid.faces);
+            let cells = requested.map_or(self.full_rows.as_slice(), |grid| &grid.cells);
+            // Normal-depth reporting refreshes the boundary section on every sweep.
+            for face in boundary.iter_mut() {
+                if let Some(slope) = face.normal_depth_slope {
+                    let invert = f64::from(mesh.faces[face.index].minimum_elevation);
+                    let old_ghost = previous.stage[face.cell].max(invert);
+                    let stage = if sweep == 1 {
+                        old_ghost
+                    } else {
+                        0.5 * old_ghost + 0.5 * iterate.stage[face.cell]
+                    };
+                    face.update_normal_depth(self.area, stage, slope);
+                    prescribed[face.index] = Some(*face);
+                }
+            }
+            for (face, velocity) in trace_velocity.iter_mut().enumerate() {
+                *velocity = 0.5 * self.carry_velocity[face] + 0.5 * iterate.normal_velocity[face];
+            }
+            self.node_fit.refresh(
+                &trace_velocity,
+                &mut nodes,
+                requested.map(|grid| grid.nodes.as_slice()),
+            )?;
+
+            drop(p_nodes);
+            let p_faces = crate::prof::phase("swe.faces");
+            let face_section = |face: usize| {
+                let geom = &mesh.faces[face];
+                let has_connection = prescribed[face]
+                    .is_some_and(|face| matches!(face.prescription, Prescription::Connection(_)));
+                // Structure perimeter faces take the higher time-averaged
+                // side, including the ghost floored at the face invert.
+                let structure_wall = structure_face[face] && prescribed[face].is_none();
+                if has_connection || structure_wall {
+                    let [left, right] = geom
+                        .cells
+                        .map(|cell| 0.5 * previous.stage[cell] + 0.5 * iterate.stage[cell]);
+                    let stage = left.max(right);
+                    let (section, radius) = table_section(self.area, face, stage);
+                    (stage, section, radius)
+                } else if let Some(face) = prescribed[face] {
+                    (face.elevation, face.section, face.radius)
+                } else if let Some((cell, _)) = mesh.boundary_cell(face) {
+                    let stage = 0.5 * previous.stage[cell] + 0.5 * iterate.stage[cell];
+                    let (section, radius) = table_section(self.area, face, stage);
+                    (stage, section, radius)
+                } else {
+                    let old = geom.cells.map(|c| previous.stage[c]);
+                    let new = geom.cells.map(|c| iterate.stage[c]);
+                    interior_face_hydraulics(self.area, face, old, new, 0.5)
+                }
+            };
+            for (&face, stage) in &mut self.reference_stages {
+                *stage = face_section(face).0;
+            }
+            // Native evaluates every face section on a partial sweep. Faces
+            // outside the selection keep their frozen transport, but their
+            // current area still decides the terminal tangent and node fits.
+            if let Some(grid) = requested {
+                crate::par::each_mut(workers, crate::par::Cost::Heavy, &mut area, |face, area| {
+                    if !grid.face_mask[face] {
+                        *area = face_section(face).1.area;
+                    }
+                });
+            }
+
+            // Each face's momentum depends only on the frozen sweep state. Faces are
+            // evaluated in parallel and stored in face order; the first error in that
+            // order is the one returned.
+            let evaluate = |&face: &usize| -> Result<(f64, SweepFace), String> {
+                // Ordinary walls carry no momentum.
+                let no_advection = mesh.boundary_cell(face).is_some()
+                    && prescribed[face].is_none()
+                    && !structure_face[face];
+                let (_, section, radius) = face_section(face);
+                // Native traces the perimeter faces of a structure connection
+                // and applies friction to them wherever they are wet, whether
+                // or not the structure is passing flow through the face.
+                let b = if no_advection {
+                    0.0
+                } else {
+                    self.terminal_fit
+                        .trace_departure(
+                            mesh,
+                            FacePoint {
+                                face,
+                                fraction: 0.5,
+                            },
+                            seconds,
+                            &nodes,
+                        )
+                        .map_err(|e| format!("face {face}: characteristic trace {e:?}"))?
+                        .map_or(0.0, |path| {
+                            self.terminal_fit.departure_components(
+                                mesh,
+                                &previous.terminal,
+                                face,
+                                path,
+                            )[0]
+                        })
+                };
+                let (friction_section, friction_radius) = if mesh.legacy_swe
+                    && let Some(prescription) = prescribed[face]
+                    && !matches!(prescription.prescription, Prescription::Connection(_))
+                {
+                    let cell = prescription.cell;
+                    let cell_stage = 0.5 * previous.stage[cell] + 0.5 * iterate.stage[cell];
+                    let stage = if matches!(prescription.prescription, Prescription::Stage) {
+                        let face_invert = f64::from(mesh.faces[face].minimum_elevation);
+                        let cell_invert = f64::from(mesh.cells[cell].minimum_elevation);
+                        let cell_top = self
+                            .area
+                            .tables
+                            .cell_volume
+                            .curve(cell)
+                            .last()
+                            .map_or(cell_invert, |row| f64::from(row[0]));
+                        legacy_boundary_face_stage(
+                            cell_stage,
+                            prescription.elevation,
+                            cell_invert,
+                            face_invert,
+                            cell_top,
+                            prescription.outward_sign > 0,
+                        )
+                    } else {
+                        cell_stage
+                    };
+                    table_section(self.area, face, stage)
+                } else {
+                    (section, radius)
+                };
+                let gamma = if !no_advection && friction_radius > MINIMUM_RADIUS {
+                    let power = crate::native_pow::pow(friction_radius, 4.0 / 3.0);
+                    let speed = if sweep == 1 {
+                        previous.terminal.initial_friction_speed(face)
+                    } else {
+                        previous.terminal.friction_speed(&iterate.terminal, face)
+                    };
+                    manning_gamma(power, friction_section.manning_n, speed, gravity_step)
+                } else {
+                    0.0
+                };
+                let momentum = FrozenFaceMomentum {
+                    b,
+                    inverse_distance: self.inverse_distance[face],
+                    gamma,
+                };
+                Ok((
+                    section.area,
+                    SweepFace {
+                        area: section.area,
+                        momentum,
+                    },
+                ))
+            };
+            let evaluated =
+                crate::par::map_collect(workers, crate::par::Cost::Heavy, faces, evaluate);
+            pressure_faces.clear();
+            for (&face, result) in faces.iter().zip(evaluated) {
+                let (section_area, sweep_face) = result?;
+                area[face] = section_area;
+                known[face] = sweep_face.momentum.known_volume(section_area, seconds);
+                weights[face] = sweep_face
+                    .momentum
+                    .pressure_weight(section_area, pressure_scale);
+                pressure_faces.push(sweep_face);
+            }
+
+            drop(p_faces);
+            let p_targets = crate::prof::phase("swe.targets");
+            let partial = requested.map(|grid| PartialTransport {
+                active_faces: &grid.face_mask,
+                frozen_discharge: &frozen_discharge,
+                seconds,
+            });
+            let mut targets: Vec<_> = cells
+                .iter()
+                .map(|&cell| {
+                    let prior = memo_storage(
+                        &mut self.prior_storage_memo,
+                        self.area,
+                        cell,
+                        previous.stage[cell],
+                    )
+                    .0;
+                    interior_continuity_target(mesh, cell, prior, &known, partial)
+                })
+                .collect();
+            stage_faces.clear();
+            for &face in boundary.iter() {
+                if requested.is_some_and(|grid| !grid.face_mask[face.index]) {
+                    continue;
+                }
+                let row = cells
+                    .binary_search(&face.cell)
+                    .map_err(|_| "SWE boundary has no active row")?;
+                if matches!(face.prescription, Prescription::Stage) {
+                    stage_faces.push(face.index);
+                }
+                let pressure = FaceContinuityFlux {
+                    known_volume: known[face.index],
+                    pressure_weight: weights[face.index],
+                };
+                targets[row] = face.add_to_target(targets[row], seconds, pressure);
+            }
+            for (target, &volume) in targets.iter_mut().zip(rain_volume) {
+                *target += volume;
+            }
+            let mut rows: Vec<_> = cells
+                .iter()
+                .zip(targets)
+                .map(|(&cell, target)| {
+                    let stage = iterate.stage[cell];
+                    let (storage, storage_derivative) =
+                        memo_storage(&mut self.iterate_storage_memo, self.area, cell, stage);
+                    FixedContinuityRow {
+                        stage,
+                        storage,
+                        storage_derivative,
+                        target,
+                    }
+                })
+                .collect();
+
+            drop(p_targets);
+            let p_prepare = crate::prof::phase("swe.prepare");
+            let (pressure, solver) = if requested.is_some() {
+                (
+                    partial_pressure
+                        .as_mut()
+                        .expect("selected grid has a pressure pattern"),
+                    &mut self.partial_solver,
+                )
+            } else {
+                (&mut self.full_pressure, &mut self.full_solver)
+            };
+            pressure
+                .prepare_native(
+                    mesh,
+                    &weights,
+                    &stage_faces,
+                    requested.map(|grid| grid.face_mask.as_slice()),
+                )
+                .map_err(|e| e.to_string())?;
+
+            drop(p_prepare);
+            let before = iterate.stage.clone();
+            let mut delta = vec![0.0; cells.len()];
+            let mut residual = (0.0, -1);
+            for inner in 0..controls.maximum_sweeps {
+                let p_assemble = crate::prof::phase("swe.assemble");
+                let (matrix, rhs) = pressure
+                    .assemble_prepared(&rows)
+                    .map_err(|e| e.to_string())?;
+                drop(p_assemble);
+                let p_residual = crate::prof::phase("swe.residual");
+                residual = (0.0, -1);
+                for ((&cell, row), &rhs) in cells.iter().zip(&rows).zip(rhs) {
+                    let geometry = &mesh.cells[cell];
+                    if row.stage > f64::from(geometry.minimum_elevation) {
+                        let area_floor =
+                            MINIMUM_RESIDUAL_AREA_FRACTION * f64::from(geometry.surface_area);
+                        let area = row.storage_derivative.max(area_floor);
+                        update_maximum(&mut residual, (rhs / area).abs(), cell);
+                    }
+                }
+                drop(p_residual);
+                let residual_above_tolerance = residual.0 >= controls.volume_tolerance;
+                if inner > 0 && !residual_above_tolerance {
+                    break;
+                }
+                let p_solve = crate::prof::phase("swe.solve");
+                solver
+                    .factor_solve(matrix, rhs, &mut delta)
+                    .map_err(|e| e.to_string())?;
+                drop(p_solve);
+                pressure_solves += 1;
+                apply_correction(&mut iterate.stage, cells, &delta).map_err(|e| e.to_string())?;
+                // A sweep always takes its first correction. The residual used for
+                // that solve also controls whether to assemble the next correction.
+                if !residual_above_tolerance {
+                    break;
+                }
+                let _p = crate::prof::phase("swe.rows");
+                for (&cell, row) in cells.iter().zip(&mut rows) {
+                    row.stage = iterate.stage[cell];
+                    (row.storage, row.storage_derivative) =
+                        memo_storage(&mut self.iterate_storage_memo, self.area, cell, row.stage);
+                }
+            }
+            let p_velocity = crate::prof::phase("swe.velocity");
+            set_ghost_stages(self.area, &mut iterate.stage, boundary, false);
+            for (&face, term) in faces.iter().zip(&pressure_faces) {
+                let stage = mesh.faces[face].cells.map(|cell| iterate.stage[cell]);
+                let velocity = match prescribed[face].map(|face| face.prescription) {
+                    Some(Prescription::Flow(q)) => {
+                        if term.area > 0.0 {
+                            f64::from((q / term.area) as f32)
+                        } else {
+                            q
+                        }
+                    }
+                    // A wet structure perimeter face keeps its momentum velocity
+                    // for the terminal fit. Acceptance stores zero for it.
+                    // Ordinary walls have no friction factor and stay at zero.
+                    Some(Prescription::Connection(_)) | None
+                        if mesh.boundary_cell(face).is_some() && term.momentum.gamma == 0.0 =>
+                    {
+                        0.0
+                    }
+                    Some(Prescription::NormalDepth(_)) if term.momentum.gamma == 0.0 => 0.0,
+                    Some(Prescription::Stage)
+                        if stage[0] == stage[1] && term.momentum.gamma == 0.0 =>
+                    {
+                        term.momentum.b * 0.0
+                    }
+                    _ => term.momentum.velocity(stage, gravity_step),
+                };
+                iterate.normal_velocity[face] = velocity;
+            }
+            drop(p_velocity);
+            let p_terminal = crate::prof::phase("swe.terminal_fit");
+            self.terminal_fit.refresh_with(
+                workers,
+                &iterate.normal_velocity,
+                &area,
+                &mut iterate.terminal,
+                requested.map(|grid| ActiveTerminalStencils {
+                    faces: &grid.faces,
+                    nodes: &grid.nodes,
+                }),
+            )?;
+
+            drop(p_terminal);
+            let p_accept = crate::prof::phase("swe.correction_accept");
+            let mut correction = (0.0, -1);
+            for &cell in cells {
+                if iterate.stage[cell] > f64::from(mesh.cells[cell].minimum_elevation) {
+                    update_maximum(
+                        &mut correction,
+                        (iterate.stage[cell] - before[cell]).abs(),
+                        cell,
+                    );
+                }
+            }
+            let reached_limit = pressure_solves >= controls.maximum_sweeps;
+            let converged = correction.0 < controls.stage_tolerance;
+            if converged || reached_limit {
+                for (cell, stage) in mesh
+                    .cells
+                    .iter()
+                    .zip(&mut iterate.stage)
+                    .take(mesh.physical_cell_count)
+                {
+                    *stage = stage.max(f64::from(cell.minimum_elevation));
+                }
+                set_ghost_stages(self.area, &mut iterate.stage, boundary, true);
+                for (face, velocity) in iterate.normal_velocity.iter_mut().enumerate() {
+                    let held = prescribed[face].is_none_or(|face| {
+                        matches!(face.prescription, Prescription::Connection(_))
+                    });
+                    if held && mesh.boundary_cell(face).is_some() {
+                        *velocity = 0.0;
+                    }
+                }
+                self.carry_velocity.clone_from(&iterate.normal_velocity);
+                if let Some(sections) = &mut self.output_sections {
+                    sections.copy_from_slice(&area);
+                    for (face, &section) in area.iter().enumerate() {
+                        self.output_discharge[face] = iterate.normal_velocity[face] * section;
+                    }
+                }
+                for face in boundary.iter() {
+                    let section = match face.prescription {
+                        Prescription::NormalDepth(_) => face.section.area,
+                        _ => area[face.index],
+                    };
+                    let discharge = match face.prescription {
+                        Prescription::NormalDepth(_) if face.radius <= MINIMUM_RADIUS => 0.0,
+                        Prescription::Flow(discharge)
+                        | Prescription::NormalDepth(discharge)
+                        | Prescription::Connection(discharge) => discharge,
+                        Prescription::Stage => iterate.normal_velocity[face.index] * section,
+                    };
+                    self.output_discharge[face.index] = discharge;
+                    if warmup_ramp.is_none()
+                        && matches!(
+                            face.prescription,
+                            Prescription::Stage | Prescription::NormalDepth(_)
+                        )
+                        && section > 0.0
+                    {
+                        // Both carry and output divide narrowed discharge by narrowed area.
+                        self.carry_velocity[face.index] =
+                            f64::from((discharge as f32) / (section as f32));
+                    }
+                }
+                let mut diagnostic = iteration_record(
+                    pressure_solves,
+                    sweep - 1,
+                    residual,
+                    correction,
+                    converged,
+                    (cells.len() as f64 * 100.0 / mesh.physical_cell_count as f64) as f32,
+                );
+                if let Ok(cell) = usize::try_from(correction.1) {
+                    let invert = f64::from(mesh.cells[cell].minimum_elevation);
+                    diagnostic.trimmed_correction =
+                        Some((iterate.stage[cell] - before[cell].max(invert)).abs() as f32);
+                }
+                diagnostic.sampled_status = reached_limit.then_some(-1);
+                self.reported_velocity.clone_from(&self.carry_velocity);
+                self.outer_reference_stage = before;
+                self.state = iterate;
+                self.boundaries = pending_boundaries;
+                return Ok(StepOutcome {
+                    sweeps: sweep,
+                    pressure_solves,
+                    maximum_stage_change: correction.0,
+                    converged,
+                    diagnostic,
+                });
+            }
+            drop(p_accept);
+            let _p_grid = crate::prof::phase("swe.partial_grid");
+            if rain_volume.is_empty()
+                && let Some(subset) = PartialGrid::after_sweep(
+                    mesh,
+                    &before,
+                    &iterate.stage,
+                    controls.stage_tolerance,
+                    requested,
+                )?
+            {
+                for (&i, term) in faces.iter().zip(&pressure_faces) {
+                    if !subset.face_mask[i] {
+                        let stage = mesh.faces[i].cells.map(|cell| iterate.stage[cell]);
+                        frozen_discharge[i] =
+                            term.momentum.discharge(stage, gravity_step, term.area);
+                    }
+                }
+                let pressure =
+                    ActivePressure::new(mesh, &subset.cells).map_err(|e| e.to_string())?;
+                self.partial_solver
+                    .analyze(pressure.pattern())
+                    .map_err(|e| e.to_string())?;
+                partial_pressure = Some(pressure);
+                grid = Some(subset);
+            }
+        }
+        unreachable!("the last sweep accepts the timestep")
+    }
+}
+
+fn connection_velocity(
+    discharge: f32,
+    area: f32,
+    width: f32,
+    curve: &[[f32; 4]],
+    gravity: f32,
+    minimum_energy: &mut f32,
+) -> f32 {
+    let flow = discharge.abs();
+    let initial = flow / area;
+    let (Some(first), Some(last)) = (curve.first(), curve.last()) else {
+        return initial.copysign(discharge);
+    };
+    let unit_flow = flow / width;
+    let critical = pow32((unit_flow * unit_flow) / gravity, 1.0 / 3.0);
+    let minimum_speed = flow / (critical * width) / 3.0;
+    let mut selected_speed = minimum_speed;
+    let depth = (last[0] - first[0]) + critical;
+    for i in 1..=100 {
+        let stage = (i as f32 * depth) / 100.0 + first[0];
+        let area = if stage <= first[0] {
+            first[1]
+        } else if stage > last[0] {
+            (stage - last[0]) * width + last[1]
+        } else {
+            let upper = curve.partition_point(|row| row[0] < stage);
+            let low = curve[upper - 1].map(f64::from);
+            let high = curve[upper].map(f64::from);
+            (low[1] + (f64::from(stage) - low[0]) * (high[1] - low[1]) / (high[0] - low[0])) as f32
+        };
+        let speed = flow / area;
+        if speed < 100.0 {
+            let energy = stage + (speed * speed) / (gravity + gravity);
+            if energy <= *minimum_energy {
+                *minimum_energy = energy;
+                selected_speed = speed;
+            }
+        }
+    }
+    initial
+        .min(minimum_speed.max(selected_speed))
+        .copysign(discharge)
+}
+
+fn storage(area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+    let curve = area.tables.cell_volume.curve(cell);
+    let surface = f64::from(area.mesh.cells[cell].surface_area);
+    cell_storage(curve, surface, stage)
+}
+
+// 6.6 evaluates Manning friction before prescribing the boundary face section.
+fn legacy_boundary_face_stage(
+    cell_stage: f64,
+    ghost_stage: f64,
+    cell_invert: f64,
+    face_invert: f64,
+    cell_top: f64,
+    ghost_on_right: bool,
+) -> f64 {
+    let upper = cell_stage.max(ghost_stage);
+    let bed_difference = cell_top - face_invert;
+    if cell_stage <= ghost_stage || upper <= face_invert || bed_difference <= 0.0 {
+        return upper;
+    }
+    let depth = upper - cell_invert;
+    let transition = bed_difference + bed_difference;
+    if depth >= transition {
+        return upper;
+    }
+    let lower = if ghost_on_right {
+        ghost_stage - (cell_stage - ghost_stage)
+    } else {
+        ghost_stage
+    };
+    let base = face_invert.max(lower);
+    let base_depth = base - cell_invert;
+    let limited = base + (depth * depth - base_depth * base_depth) / transition;
+    if depth > bed_difference {
+        (((transition - depth) * limited + (depth - bed_difference) * upper) / bed_difference)
+            .min(upper)
+    } else {
+        limited.min(upper)
+    }
+}
+
+fn set_ghost_stages(
+    area: &FlowArea,
+    stage: &mut [f64],
+    boundary: &[PrescribedFace],
+    floor_walls: bool,
+) {
+    let mesh = &area.mesh;
+    for (i, face) in mesh.faces.iter().enumerate() {
+        let Some((cell, sign)) = mesh.boundary_cell(i) else {
+            continue;
+        };
+        let ghost = face.cells[usize::from(sign > 0)];
+        stage[ghost] = if floor_walls {
+            stage[cell].max(f64::from(face.minimum_elevation))
+        } else {
+            stage[cell]
+        };
+    }
+    for face in boundary {
+        let ghost = mesh.faces[face.index].cells[usize::from(face.outward_sign > 0)];
+        stage[ghost] = match face.prescription {
+            Prescription::Flow(_) => stage[face.cell],
+            Prescription::NormalDepth(_) | Prescription::Connection(_) if !floor_walls => {
+                stage[face.cell]
+            }
+            Prescription::NormalDepth(_) | Prescription::Connection(_) => {
+                stage[face.cell].max(f64::from(mesh.faces[face.index].minimum_elevation))
+            }
+            Prescription::Stage => face.elevation,
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_boundary_face_stage;
+
+    #[test]
+    fn legacy_boundary_stage_keeps_the_upper_stage_outside_the_limiter() {
+        // Cell at or below the ghost stage, or dry face: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(10.0, 11.0, 5.0, 6.0, 7.0, true),
+            11.0
+        );
+        assert_eq!(
+            legacy_boundary_face_stage(5.5, 5.2, 5.0, 6.0, 7.0, true),
+            5.5
+        );
+        // No bed difference: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(10.0, 9.0, 5.0, 7.0, 7.0, true),
+            10.0
+        );
+        // Deep flow beyond the transition depth: the upper stage.
+        assert_eq!(
+            legacy_boundary_face_stage(20.0, 19.0, 5.0, 6.0, 7.0, true),
+            20.0
+        );
+    }
+
+    #[test]
+    fn legacy_boundary_stage_limits_shallow_flow_toward_the_ghost() {
+        // Shallow flow above the face invert: limited below the upper stage.
+        let right = legacy_boundary_face_stage(6.2, 6.0, 5.0, 5.5, 7.0, true);
+        let left = legacy_boundary_face_stage(6.2, 6.0, 5.0, 5.5, 7.0, false);
+        assert!((right - (5.8 + 0.8 / 3.0)).abs() < 1e-12, "{right}");
+        assert!((left - (6.0 + 0.44 / 3.0)).abs() < 1e-12, "{left}");
+        // The right-hand ghost is reflected below the ghost stage before limiting.
+        assert!(right < left, "{right} {left}");
+    }
+}

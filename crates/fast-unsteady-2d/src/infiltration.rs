@@ -1,0 +1,1170 @@
+//! SCS curve-number losses on 2D cells, with HEC-RAS 7.0.2 arithmetic, and the per-cell event
+//! state of accepted steps.
+//!
+//! The rules are in docs/2d-infiltration.md. Per cell and step, with the step's gross rainfall
+//! depth `P = rate x dt` (ft) and binary64 throughout:
+//!
+//! - the curve number is clamped to [30, 100]; `S = (1000 / CN - 10) / 12` ft; the initial
+//!   abstraction is `ratio x S`; the minimum rate is in/hr converted to ft/s;
+//! - `Pcum += P`. Above the initial abstraction, the SCS excess is
+//!   `(Pcum - Ia)^2 / ((S + Pcum) - Ia)` and the infiltration rate is
+//!   `min(max(((excess + P) - scs) x (1 / dt), minimum), P x (1 / dt))` (native multiplies by
+//!   the reciprocal of the step, which rounds differently from a division), where `excess` is
+//!   the stored `Pcum - infiltrated` of the previous step; the step's infiltration is
+//!   `rate x dt` and the stored excess becomes `Pcum - infiltrated`. At or below it, all of `P` infiltrates, the
+//!   rate is `P x (1 / dt)` and the stored excess is zero;
+//! - the excess rate that reaches the surface is `max(rain rate - infiltration rate, +0)`, so
+//!   the reciprocal cap can leave one rounding of the rain rate as excess;
+//! - a step with `P < 1e-30` adds `dt` to the dry time, and when the dry time plus `dt` exceeds
+//!   the reset time it zeroes `Pcum`, the infiltrated depth, the stored excess and the dry time.
+//!   A wet step zeroes the dry time.
+//!
+//! The reported `Cumulative Infiltration Depth` is the infiltrated depth (it restarts after a
+//! reset); `Cumulative Excess Depth` sums each step's excess rate x dt and never restarts.
+//!
+//! Percent impervious (the area's `Percent Impervious` layer, binary32 percent per cell) sets a
+//! pervious fraction `f = 1 - (PI / 100)` per cell; a negative value keeps the default `f = 1`.
+//! The loss is computed on the gross rain rate only where `f > 0` (elsewhere the infiltration
+//! rate stays 0), the surface excess is `max(rain rate - f x infiltration rate, +0)`, and the
+//! reported infiltration depth is `(f x 12) x depth`. With `f = 1` every product is exact, so a
+//! layer without percent impervious is unchanged.
+//!
+//! [`CN_ROUNDING_NATIVE_ENV`], off by default, takes alternative rounding forms instead, which are
+//! our own assumptions: `S = (1 / CN) x (1000 / 12) + (-10 / 12)` with two assumed binary64
+//! constants (`RETENTION_SCALE`, `RETENTION_OFFSET`), the minimum rate as in/hr times
+//! the binary64 `1 / 43200`, the SCS denominator `(Pcum - Ia) + S`, `f = PI x (-0.01) + 1` and
+//! the reported depth `(depth x 12) x f`. The forms of `S` and the SCS denominator move last
+//! bits of the hydraulics; they are consistent with HEC-RAS 7.0.2 results, exact form not
+//! singled out. The other three are assumptions: they give the same bits as the default forms
+//! on every native reference held.
+
+use fast_unsteady_bundle::hdf::H5;
+
+/// The one property of the qualified curve-number layer.
+pub const RESET_PROPERTY: &str = "SCS Initial Loss Reset Time";
+/// Per-cell datasets of the qualified curve-number layer (`Geometry/2D Flow Areas/<area>/
+/// Infiltration`), besides `Properties`.
+pub const CURVE_NUMBER_DATASETS: [&str; 5] = [
+    "Abstraction Ratio",
+    "Cell Center Classifications",
+    "Curve Number",
+    "Face Center Classifications",
+    "Minimum Infiltration Rate",
+];
+
+/// Per-cell datasets of the qualified deficit-and-constant layer, besides the classifications.
+pub const DEFICIT_CONSTANT_DATASETS: [&str; 5] = [
+    "Cell Center Classifications",
+    "Face Center Classifications",
+    "Initial Deficit",
+    "Maximum Deficit",
+    "Potential Percolation Rate",
+];
+
+/// Members of the qualified percent-impervious layer (`Geometry/2D Flow Areas/<area>/
+/// Percent Impervious`).
+pub const PERCENT_IMPERVIOUS_DATASETS: [&str; 3] = [
+    "Cell Center Classifications",
+    "Face Center Classifications",
+    "Percent Impervious",
+];
+
+/// Native rainfall below this depth (ft) is a dry step.
+const DRY_DEPTH: f64 = 1e-30;
+/// Native unit factors for deficit-and-constant inputs (US units): inches to feet and in/hr to
+/// ft/s, applied as multiplications by these binary64 constants.
+const INCHES_TO_FEET: f64 = f64::from_bits(0x3fb5_5555_5555_5555);
+const INCHES_PER_HOUR_TO_FEET_PER_SECOND: f64 = f64::from_bits(0x3ef8_45c8_a0ce_5129);
+/// Native lower bound of the deficit rate in the potential-rate weight (ft/s).
+const DEFICIT_RATE_FLOOR: f64 = 1e-20;
+/// Assumed constants of the curve-number retention `S = (1 / CN) x RETENTION_SCALE +
+/// RETENTION_OFFSET` (ft): binary64 `1000 / 12`, and `-10 / 12` one unit in the last place
+/// toward zero from its nearest binary64 (assumptions). Read only under
+/// [`CN_ROUNDING_NATIVE_ENV`].
+const RETENTION_SCALE: f64 = f64::from_bits(0x4054_d555_5555_5555);
+const RETENTION_OFFSET: f64 = f64::from_bits(0xbfea_aaaa_aaaa_aaaa);
+/// Native factor of the pervious fraction `f = PI x IMPERVIOUS_SCALE + 1` (binary64 `-0.01`).
+/// Read only under [`CN_ROUNDING_NATIVE_ENV`].
+const IMPERVIOUS_SCALE: f64 = f64::from_bits(0xbf84_7ae1_47ae_147b);
+
+/// `1`: the losses take the 7.0.2 rounding forms of the module documentation, and the
+/// curve-number and percent-impervious refusals under Courant stepping carry their gates (so
+/// `--allow-unqualified-feature` can waive them, and the Courant result tree writes the loss
+/// series). It also takes two no-data rules of the curve-number layer, our assumptions: a negative
+/// minimum rate sets no floor, and a `NaN` reset time never resets. Unset, empty or `0`: the
+/// default forms, and Courant stepping with infiltration stays refused with no gate.
+pub const CN_ROUNDING_NATIVE_ENV: &str = "FAST_UNSTEADY_CN_ROUNDING_NATIVE";
+
+/// Whether [`CN_ROUNDING_NATIVE_ENV`] is on; a value other than `0`, `1` or empty is an error.
+pub fn cn_rounding_native_from_env() -> Result<bool, String> {
+    crate::env_switch(CN_ROUNDING_NATIVE_ENV)
+}
+
+/// The 2D infiltration loss of one area: SCS curve number or deficit and constant.
+#[derive(Debug)]
+pub struct InfiltrationLoss {
+    method: Method,
+    /// Pervious fraction per physical cell (1 without a percent-impervious layer).
+    pervious: Vec<f64>,
+    /// Whether [`CN_ROUNDING_NATIVE_ENV`] was on when the layer was read.
+    native_rounding: bool,
+}
+
+/// SCS curve-number losses using the original curve-number-only API.
+/// Use [`InfiltrationLoss`] to include the area's percent-impervious layer.
+#[derive(Debug)]
+pub struct CurveNumberLoss(InfiltrationLoss);
+
+#[derive(Debug)]
+enum Method {
+    CurveNumber {
+        cells: Vec<Parameters>,
+        reset_seconds: f64,
+    },
+    DeficitConstant {
+        cells: Vec<DeficitParameters>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Parameters {
+    retention: f64,
+    abstraction: f64,
+    minimum_rate: f64,
+    /// Whether the step takes the SCS denominator of [`CN_ROUNDING_NATIVE_ENV`].
+    native_rounding: bool,
+}
+
+/// Deficit-and-constant parameters of one cell, in feet and ft/s.
+#[derive(Debug, Clone, Copy)]
+struct DeficitParameters {
+    initial: f64,
+    maximum: f64,
+    rate: f64,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct CellState {
+    rainfall: f64,
+    infiltrated: f64,
+    excess: f64,
+    dry_seconds: f64,
+    /// Running sum of the step's surface excess rate x dt, ft (never reset).
+    excess_total: f64,
+    /// Deficit and constant: the soil moisture deficit, ft.
+    deficit: f64,
+    /// Deficit and constant: running sum of percolation rate x dt, ft.
+    percolated: f64,
+}
+
+/// Per-cell curve-number parameters for a device evaluation of the loss (depths in ft, rates
+/// in ft/s).
+#[cfg(feature = "gpu-amg")]
+pub(crate) struct CurveNumberArrays {
+    pub retention: Vec<f64>,
+    pub abstraction: Vec<f64>,
+    pub minimum_rate: Vec<f64>,
+    pub pervious: Vec<f64>,
+    pub reset_seconds: f64,
+    pub native_rounding: bool,
+}
+
+/// A tentative solve can route losses without changing the accepted storm state.
+pub struct LossState<'a> {
+    loss: &'a InfiltrationLoss,
+    accepted: Vec<CellState>,
+    trial: Vec<CellState>,
+}
+
+impl Parameters {
+    fn new(curve_number: f32, ratio: f32, minimum_in_per_hour: f32) -> Self {
+        let cn = f64::from(curve_number).clamp(30.0, 100.0);
+        let retention = (1000.0 / cn - 10.0) / 12.0;
+        Self {
+            retention,
+            abstraction: f64::from(ratio) * retention,
+            minimum_rate: f64::from(minimum_in_per_hour) / 12.0 / 3600.0,
+            native_rounding: false,
+        }
+    }
+
+    /// [`Parameters::new`] with the forms of [`CN_ROUNDING_NATIVE_ENV`].
+    fn native(curve_number: f32, ratio: f32, minimum_in_per_hour: f32) -> Self {
+        let cn = f64::from(curve_number).clamp(30.0, 100.0);
+        let retention = (1.0 / cn) * RETENTION_SCALE + RETENTION_OFFSET;
+        Self {
+            retention,
+            abstraction: f64::from(ratio) * retention,
+            minimum_rate: f64::from(minimum_in_per_hour) * INCHES_PER_HOUR_TO_FEET_PER_SECOND,
+            native_rounding: true,
+        }
+    }
+}
+
+impl DeficitParameters {
+    /// Native conversion of the geometry values (inches and in/hr, binary32): each is widened
+    /// and multiplied by the binary64 unit factor.
+    fn new(initial_inches: f32, maximum_inches: f32, rate_in_per_hour: f32) -> Self {
+        Self {
+            initial: f64::from(initial_inches) * INCHES_TO_FEET,
+            maximum: f64::from(maximum_inches) * INCHES_TO_FEET,
+            rate: f64::from(rate_in_per_hour) * INCHES_PER_HOUR_TO_FEET_PER_SECOND,
+        }
+    }
+}
+
+impl CurveNumberLoss {
+    /// Read the area's curve-number parameters. Returns `None` when the area has no
+    /// infiltration layer. As in the original API, all cells are treated as pervious.
+    pub fn read(h5: &H5, area: &str, cells: usize) -> Result<Option<Self>, String> {
+        let path = format!("Geometry/2D Flow Areas/{area}/Infiltration");
+        if !h5.exists(&path)? {
+            return Ok(None);
+        }
+        let native_rounding = cn_rounding_native_from_env()?;
+        Ok(Some(Self(InfiltrationLoss {
+            method: read_curve_number(h5, &path, cells, native_rounding)?,
+            pervious: vec![1.0; cells],
+            native_rounding,
+        })))
+    }
+
+    pub fn state(&self) -> LossState<'_> {
+        self.0.state()
+    }
+}
+
+impl InfiltrationLoss {
+    #[cfg(test)]
+    pub(crate) fn fully_pervious_curve_numbers(curve_numbers: &[f32]) -> Self {
+        Self {
+            method: Method::CurveNumber {
+                cells: curve_numbers
+                    .iter()
+                    .map(|&cn| Parameters::new(cn, 0.5, 0.0))
+                    .collect(),
+                reset_seconds: 86400.0,
+            },
+            pervious: vec![1.0; curve_numbers.len()],
+            native_rounding: false,
+        }
+    }
+
+    /// Read the infiltration layer of one 2D area: an SCS curve-number layer (curve numbers,
+    /// abstraction ratios, minimum rates in in/hr and the reset time) or a deficit-and-constant
+    /// layer (initial and maximum deficits in inches, potential percolation rates in in/hr).
+    /// `None` when the area has no infiltration layer. The capability guard admits only these
+    /// forms; anything else is an error here.
+    pub fn read(h5: &H5, area: &str, cells: usize) -> Result<Option<Self>, String> {
+        let path = format!("Geometry/2D Flow Areas/{area}/Infiltration");
+        if !h5.exists(&path)? {
+            return Ok(None);
+        }
+        let native_rounding = cn_rounding_native_from_env()?;
+        if !h5.exists(&format!("{path}/Curve Number"))? {
+            let initial = cell_values(h5, &path, "Initial Deficit", cells)?;
+            let maximum = cell_values(h5, &path, "Maximum Deficit", cells)?;
+            let rates = cell_values(h5, &path, "Potential Percolation Rate", cells)?;
+            let mut params = Vec::with_capacity(cells);
+            for (index, ((initial, maximum), rate)) in
+                initial.into_iter().zip(maximum).zip(rates).enumerate()
+            {
+                // Native keeps its default for a negative value; the qualified form has none.
+                if initial < 0.0 || maximum < 0.0 || rate < 0.0 {
+                    return Err(format!(
+                        "{path}: negative deficit-and-constant values for cell {index}"
+                    ));
+                }
+                params.push(DeficitParameters::new(initial, maximum, rate));
+            }
+            return Ok(Some(Self {
+                method: Method::DeficitConstant { cells: params },
+                pervious: pervious_fractions(h5, area, cells, native_rounding)?,
+                native_rounding,
+            }));
+        }
+        Ok(Some(Self {
+            method: read_curve_number(h5, &path, cells, native_rounding)?,
+            pervious: pervious_fractions(h5, area, cells, native_rounding)?,
+            native_rounding,
+        }))
+    }
+
+    /// Whether any cell has an impervious part.
+    pub fn has_impervious(&self) -> bool {
+        self.pervious.iter().any(|&f| f != 1.0)
+    }
+
+    /// Whether this is a deficit-and-constant layer.
+    pub fn is_deficit_constant(&self) -> bool {
+        matches!(self.method, Method::DeficitConstant { .. })
+    }
+
+    /// The curve-number parameters as flat arrays; `None` for a deficit-and-constant layer.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn curve_number_arrays(&self) -> Option<CurveNumberArrays> {
+        let Method::CurveNumber {
+            cells,
+            reset_seconds,
+        } = &self.method
+        else {
+            return None;
+        };
+        Some(CurveNumberArrays {
+            retention: cells.iter().map(|p| p.retention).collect(),
+            abstraction: cells.iter().map(|p| p.abstraction).collect(),
+            minimum_rate: cells.iter().map(|p| p.minimum_rate).collect(),
+            pervious: self.pervious.clone(),
+            reset_seconds: *reset_seconds,
+            native_rounding: self.native_rounding,
+        })
+    }
+
+    pub fn state(&self) -> LossState<'_> {
+        let accepted = match &self.method {
+            Method::CurveNumber { cells, .. } => vec![CellState::default(); cells.len()],
+            Method::DeficitConstant { cells } => cells
+                .iter()
+                .map(|p| CellState {
+                    deficit: p.initial,
+                    ..CellState::default()
+                })
+                .collect(),
+        };
+        LossState {
+            trial: accepted.clone(),
+            accepted,
+            loss: self,
+        }
+    }
+}
+
+fn cell_values(h5: &H5, layer: &str, name: &str, cells: usize) -> Result<Vec<f32>, String> {
+    let path = format!("{layer}/{name}");
+    let (shape, values) = h5.f32_array(&path)?;
+    if shape != [cells as u64] || values.iter().any(|v| !v.is_finite()) {
+        return Err(format!("{path}: expected {cells} finite cell values"));
+    }
+    Ok(values)
+}
+
+fn read_curve_number(
+    h5: &H5,
+    path: &str,
+    cells: usize,
+    native_rounding: bool,
+) -> Result<Method, String> {
+    let numbers = cell_values(h5, path, "Curve Number", cells)?;
+    let ratios = cell_values(h5, path, "Abstraction Ratio", cells)?;
+    let rates = cell_values(h5, path, "Minimum Infiltration Rate", cells)?;
+    let reset_hours = reset_hours(h5, path)?;
+    let mut params = Vec::with_capacity(cells);
+    for (index, ((cn, ratio), rate)) in numbers.into_iter().zip(ratios).zip(rates).enumerate() {
+        let rate = minimum_rate_in_per_hour(rate, native_rounding);
+        if !(0.0..=100.0).contains(&cn) || !(0.0..=1.0).contains(&ratio) || rate < 0.0 {
+            return Err(format!(
+                "{path}: invalid curve-number values for cell {index} (curve number {cn}, \
+                 abstraction ratio {ratio}, minimum infiltration rate {rate})"
+            ));
+        }
+        params.push(if native_rounding {
+            Parameters::native(cn, ratio, rate)
+        } else {
+            Parameters::new(cn, ratio, rate)
+        });
+    }
+    Ok(Method::CurveNumber {
+        cells: params,
+        reset_seconds: f64::from(reset_hours) * 3600.0,
+    })
+}
+
+/// The pervious fraction of each cell from the area's percent-impervious layer: native widens
+/// the binary32 percent and stores `1 - (PI / 100)` where `PI >= 0`; elsewhere, and without the
+/// layer, the fraction is 1. With `native_rounding` the form is `PI x (-0.01) + 1`.
+fn pervious_fractions(
+    h5: &H5,
+    area: &str,
+    cells: usize,
+    native_rounding: bool,
+) -> Result<Vec<f64>, String> {
+    let path = format!("Geometry/2D Flow Areas/{area}/Percent Impervious/Percent Impervious");
+    if !h5.exists(&format!("Geometry/2D Flow Areas/{area}/Percent Impervious"))? {
+        return Ok(vec![1.0; cells]);
+    }
+    let (shape, values) = h5.f32_array(&path)?;
+    if shape != [cells as u64] || values.iter().any(|v| !v.is_finite()) {
+        return Err(format!("{path}: expected {cells} finite cell values"));
+    }
+    Ok(values
+        .into_iter()
+        .map(|percent| {
+            if percent >= 0.0 {
+                if native_rounding {
+                    f64::from(percent) * IMPERVIOUS_SCALE + 1.0
+                } else {
+                    1.0 - f64::from(percent) / 100.0
+                }
+            } else {
+                1.0
+            }
+        })
+        .collect())
+}
+
+/// The no-data rules of a curve-number layer, taken only under [`CN_ROUNDING_NATIVE_ENV`] (our
+/// assumptions, ungraded): a negative minimum rate marks no data and sets no floor (`0`).
+fn minimum_rate_in_per_hour(rate: f32, assumed: bool) -> f32 {
+    if assumed && rate < 0.0 { 0.0 } else { rate }
+}
+
+/// The reset time (hours) a `Properties` value gives. Under [`CN_ROUNDING_NATIVE_ENV`] a `NaN`
+/// value marks no data: the strict test `dry + dt > reset` is then never true, so the loss
+/// never resets (an infinite reset time). Any other value must be finite and positive.
+fn assumed_reset_hours(hours: f32, assumed: bool) -> Option<f32> {
+    if hours.is_finite() && hours > 0.0 {
+        Some(hours)
+    } else if assumed && hours.is_nan() {
+        Some(f32::INFINITY)
+    } else {
+        None
+    }
+}
+
+/// The reset time (hours) of a curve-number layer: its single `Properties` row.
+pub fn reset_hours(h5: &H5, layer: &str) -> Result<f32, String> {
+    let properties = format!("{layer}/Properties");
+    let names = h5.compound_strings(&properties, &["Name"])?;
+    let values = h5.compound_f32(&properties, "Value")?;
+    let assumed = cn_rounding_native_from_env().unwrap_or(false);
+    if let ([name], [hours]) = (names.as_slice(), values.as_slice())
+        && name[0] == RESET_PROPERTY
+        && let Some(hours) = assumed_reset_hours(*hours, assumed)
+    {
+        return Ok(hours);
+    }
+    Err(format!(
+        "{properties}: expected one positive {RESET_PROPERTY:?} row (found {names:?} with \
+         values {values:?})"
+    ))
+}
+
+/// `maxsd a, b`: `a` when `a > b`, else `b` (so `max(-0, +0)` is `+0`).
+fn maxsd(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// `minsd a, b`: `a` when `a < b`, else `b`.
+fn minsd(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+/// The surface excess rate (ft/s): the rain rate less the pervious fraction times the
+/// infiltration rate, floored at +0 as native does (the reciprocal cap `depth x (1 / dt)` can
+/// leave the difference one rounding either side of zero). `pervious x rate` is exact at 1.
+fn excess_rate(rain_rate: f64, pervious: f64, infiltration_rate: f64) -> f64 {
+    let excess = rain_rate - pervious * infiltration_rate;
+    if excess > 0.0 { excess } else { 0.0 }
+}
+
+impl CellState {
+    /// One native step of gross rainfall at `rain_rate` (ft/s) over `dt` seconds on a cell with
+    /// pervious fraction `pervious`; returns the infiltration rate (ft/s). The step depth is
+    /// `rain_rate x dt`; the excess that reaches the surface is [`excess_rate`] x dt.
+    fn step(
+        &mut self,
+        p: &Parameters,
+        reset_seconds: f64,
+        pervious: f64,
+        rain_rate: f64,
+        dt: f64,
+    ) -> f64 {
+        let rain = rain_rate * dt;
+        // Native multiplies by the reciprocal of the step rather than dividing.
+        let per_second = 1.0 / dt;
+        let rainfall = self.rainfall + rain;
+        let infiltration = if rainfall > p.abstraction {
+            let available = rainfall - p.abstraction;
+            let scs = if p.native_rounding {
+                available * available / (available + p.retention)
+            } else {
+                available * available / ((p.retention + rainfall) - p.abstraction)
+            };
+            let rate = (((self.excess + rain) - scs) * per_second)
+                .max(p.minimum_rate)
+                .min(rain * per_second);
+            self.infiltrated += rate * dt;
+            self.excess = rainfall - self.infiltrated;
+            rate
+        } else {
+            // All of the depth infiltrates; native adds the depth itself to the total and
+            // stores the rate `P x (1 / dt)`.
+            self.infiltrated += rain;
+            self.excess = 0.0;
+            rain * per_second
+        };
+        self.rainfall = rainfall;
+        self.excess_total += excess_rate(rain_rate, pervious, infiltration) * dt;
+        if rain < DRY_DEPTH {
+            if self.dry_seconds + dt > reset_seconds {
+                self.rainfall = 0.0;
+                self.infiltrated = 0.0;
+                self.excess = 0.0;
+                self.dry_seconds = 0.0;
+            } else {
+                self.dry_seconds += dt;
+            }
+        } else {
+            self.dry_seconds = 0.0;
+        }
+        infiltration
+    }
+
+    /// One native deficit-and-constant step at gross rain rate `rain_rate` (ft/s) over `dt`
+    /// seconds, without evapotranspiration or surface storage; returns the infiltration rate
+    /// (ft/s). In native order:
+    ///
+    /// - the capacity is the rain rate; with `w = (deficit / dt) / max(capacity,
+    ///   max(deficit / dt, 1e-20))` the potential rate is `capacity x w + rate x (1 - w)`, and
+    ///   the infiltration rate is the lesser of capacity and potential;
+    /// - the deficit loses `infiltration x dt`; percolation is `min(max(deficit x (-1/dt), 0), rate)`
+    ///   and the deficit gains `percolation x dt`;
+    /// - a deficit above the maximum adds the overshoot per second to percolation and is held
+    ///   at the maximum; a negative deficit removes its depth per second from infiltration and
+    ///   is set to zero;
+    /// - the totals gain infiltration x dt and percolation x dt.
+    fn deficit_step(
+        &mut self,
+        p: &DeficitParameters,
+        pervious: f64,
+        rain_rate: f64,
+        dt: f64,
+    ) -> f64 {
+        let capacity = rain_rate;
+        let deficit_rate = self.deficit / dt;
+        let weight = deficit_rate / maxsd(capacity, maxsd(deficit_rate, DEFICIT_RATE_FLOOR));
+        let potential = capacity * weight + p.rate * (1.0 - weight);
+        let mut infiltration = minsd(capacity, potential);
+        self.deficit -= infiltration * dt;
+        // The reciprocal product preserves the rounding of drainage in a saturated cell.
+        let percolation_capacity = self.deficit * (-1.0 / dt);
+        let mut percolation = minsd(maxsd(percolation_capacity, 0.0), p.rate);
+        self.deficit += percolation * dt;
+        if self.deficit > p.maximum {
+            percolation += (self.deficit - p.maximum) / dt;
+            self.deficit = p.maximum;
+        } else if self.deficit < 0.0 {
+            infiltration += self.deficit / dt;
+            self.deficit = 0.0;
+        }
+        self.infiltrated += infiltration * dt;
+        self.percolated += percolation * dt;
+        self.excess_total += excess_rate(rain_rate, pervious, infiltration) * dt;
+        infiltration
+    }
+
+    /// A fully impervious cell (`pervious <= 0`): native skips its loss, so the infiltration
+    /// rate stays 0 and the whole rain rate is excess.
+    fn impervious_step(&mut self, pervious: f64, rain_rate: f64, dt: f64) -> f64 {
+        self.excess_total += excess_rate(rain_rate, pervious, 0.0) * dt;
+        0.0
+    }
+}
+
+impl LossState<'_> {
+    /// Write the accepted state of every cell (a slab checkpoint).
+    pub(crate) fn save(&self, out: &mut crate::checkpoint::Writer) {
+        out.u64(self.accepted.len() as u64);
+        for s in &self.accepted {
+            for value in [
+                s.rainfall,
+                s.infiltrated,
+                s.excess,
+                s.dry_seconds,
+                s.excess_total,
+                s.deficit,
+                s.percolated,
+            ] {
+                out.f64(value);
+            }
+        }
+    }
+
+    /// Replace the accepted state with a saved one; the trial state is rebuilt by the next step.
+    pub(crate) fn load(&mut self, input: &mut crate::checkpoint::Reader) -> Result<(), String> {
+        if input.u64()? != self.accepted.len() as u64 {
+            return Err("state file infiltration cell count differs".into());
+        }
+        for s in &mut self.accepted {
+            s.rainfall = input.f64()?;
+            s.infiltrated = input.f64()?;
+            s.excess = input.f64()?;
+            s.dry_seconds = input.f64()?;
+            s.excess_total = input.f64()?;
+            s.deficit = input.f64()?;
+            s.percolated = input.f64()?;
+        }
+        Ok(())
+    }
+
+    /// Replace gross rainfall rates (ft/s) of a step of `seconds` with the excess rates that
+    /// reach the surface. The accepted state is unchanged until
+    /// [`accept_trial`](Self::accept_trial).
+    pub fn route_trial(&mut self, seconds: f64, rates: &mut [f64]) -> Result<(), String> {
+        if !seconds.is_finite()
+            || seconds <= 0.0
+            || rates.len() != self.accepted.len()
+            || rates.iter().any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err("invalid infiltration time step or rainfall rates".into());
+        }
+        for (index, rain) in rates.iter_mut().enumerate() {
+            let mut state = self.accepted[index];
+            let pervious = self.loss.pervious[index];
+            let loss = match &self.loss.method {
+                _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
+                Method::CurveNumber {
+                    cells,
+                    reset_seconds,
+                } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
+                Method::DeficitConstant { cells } => {
+                    state.deficit_step(&cells[index], pervious, *rain, seconds)
+                }
+            };
+            self.trial[index] = state;
+            *rain = excess_rate(*rain, pervious, loss);
+        }
+        Ok(())
+    }
+
+    /// The reported `Cell Cumulative Infiltration Depth` per physical cell, inches: native
+    /// scales the depth by the pervious fraction times 12, then rounds to binary32. Under
+    /// [`CN_ROUNDING_NATIVE_ENV`] the depth is scaled by 12, then by the pervious fraction.
+    pub fn cumulative_infiltration_inches(&self) -> impl Iterator<Item = f32> + '_ {
+        let native_rounding = self.loss.native_rounding;
+        self.accepted
+            .iter()
+            .zip(&self.loss.pervious)
+            .map(move |(state, &pervious)| {
+                if native_rounding {
+                    ((state.infiltrated * 12.0) * pervious) as f32
+                } else {
+                    ((pervious * 12.0) * state.infiltrated) as f32
+                }
+            })
+    }
+
+    pub fn accept_trial(&mut self) {
+        std::mem::swap(&mut self.accepted, &mut self.trial);
+    }
+
+    /// Replace the accepted curve-number state with a device evaluation's, per physical cell.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn set_accepted_curve_number(
+        &mut self,
+        rainfall: &[f64],
+        infiltrated: &[f64],
+        excess: &[f64],
+        dry_seconds: &[f64],
+        excess_total: &[f64],
+    ) -> Result<(), String> {
+        let n = self.accepted.len();
+        if [
+            rainfall.len(),
+            infiltrated.len(),
+            excess.len(),
+            dry_seconds.len(),
+            excess_total.len(),
+        ]
+        .iter()
+        .any(|&len| len != n)
+        {
+            return Err("device infiltration state disagrees with the cell count".into());
+        }
+        for (i, state) in self.accepted.iter_mut().enumerate() {
+            state.rainfall = rainfall[i];
+            state.infiltrated = infiltrated[i];
+            state.excess = excess[i];
+            state.dry_seconds = dry_seconds[i];
+            state.excess_total = excess_total[i];
+        }
+        Ok(())
+    }
+
+    /// Infiltrated depth since the last reset, per physical cell, ft.
+    pub fn cumulative_depth_ft(&self) -> impl Iterator<Item = f64> + '_ {
+        self.accepted.iter().map(|state| state.infiltrated)
+    }
+
+    /// Running sum of the step excess, per physical cell, ft.
+    pub fn cumulative_excess_ft(&self) -> impl Iterator<Item = f64> + '_ {
+        self.accepted.iter().map(|state| state.excess_total)
+    }
+
+    /// Deficit and constant: the moisture deficit per physical cell, ft.
+    pub fn deficit_ft(&self) -> impl Iterator<Item = f64> + '_ {
+        self.accepted.iter().map(|state| state.deficit)
+    }
+
+    /// Deficit and constant: running sum of percolation, per physical cell, ft.
+    pub fn cumulative_percolation_ft(&self) -> impl Iterator<Item = f64> + '_ {
+        self.accepted.iter().map(|state| state.percolated)
+    }
+
+    /// Deficit-and-constant percolation as reported at the base output interval.
+    pub(crate) fn cumulative_percolation_inches(&self) -> Option<impl Iterator<Item = f32> + '_> {
+        self.loss.is_deficit_constant().then(|| {
+            self.cumulative_percolation_ft()
+                .map(|depth| (12.0 * depth) as f32)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DT: f64 = 120.0;
+
+    fn run(p: &Parameters, reset: f64, rains: &[f64]) -> Vec<(f64, CellState)> {
+        let mut state = CellState::default();
+        rains
+            .iter()
+            .map(|&rain| {
+                let rate = state.step(p, reset, 1.0, rain / DT, DT);
+                (rate * DT, state)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn curve_number_is_clamped_and_converted() {
+        let low = Parameters::new(25.0, 0.2, 0.0);
+        let thirty = Parameters::new(30.0, 0.2, 0.0);
+        assert_eq!(low.retention, thirty.retention);
+        assert_eq!(low.abstraction, thirty.abstraction);
+        let full = Parameters::new(100.0, 0.2, 1.2);
+        assert_eq!(full.retention, 0.0);
+        assert_eq!(full.minimum_rate, 1.2_f32 as f64 / 12.0 / 3600.0);
+        let cn = Parameters::new(80.0, 0.05, 0.0);
+        assert_eq!(cn.retention, (1000.0 / 80.0 - 10.0) / 12.0);
+        assert_eq!(cn.abstraction, f64::from(0.05_f32) * cn.retention);
+    }
+
+    #[test]
+    fn abstraction_infiltrates_all_then_scs_excess() {
+        let p = Parameters::new(88.0, 0.2, 0.0);
+        let step = 1.0 / 15.0 / 12.0;
+        let steps = run(&p, 86400.0, &[step; 15]);
+        let mut rainfall = 0.0;
+        for (loss, state) in &steps {
+            rainfall += step;
+            if rainfall <= p.abstraction {
+                assert_eq!(*loss, step);
+                assert_eq!(state.excess, 0.0);
+            }
+            assert!((state.excess_total - (state.rainfall - state.infiltrated)).abs() < 1e-15);
+        }
+        let last = steps.last().unwrap().1;
+        let available = last.rainfall - p.abstraction;
+        let scs = available * available / (available + p.retention);
+        assert!((last.excess - scs).abs() < 1e-12);
+        // 1 inch on CN 88 leaves 0.2530 in of excess.
+        assert!((12.0 * last.excess - 0.2530).abs() < 1e-4);
+    }
+
+    #[test]
+    fn minimum_rate_floor_and_rain_cap() {
+        // Floor above the rain rate: everything infiltrates (cap at P x (1 / dt)).
+        let p = Parameters::new(100.0, 0.0, 3.0);
+        let rain = 2.0 / 12.0 / 3600.0 * DT;
+        let rate = rain / DT;
+        let capped = (rate * DT) * (1.0 / DT);
+        let residual = excess_rate(rate, 1.0, capped) * DT;
+        for (step, (loss, state)) in run(&p, 3600.0, &[rain; 5]).into_iter().enumerate() {
+            assert_eq!(loss, capped * DT);
+            // Only the rounding of the reciprocal cap can reach the surface.
+            assert_eq!(state.excess_total, residual * (step + 1) as f64);
+            assert!(state.excess_total < 1e-17);
+        }
+        // Floor below the rain rate but above the SCS rate.
+        let p = Parameters::new(99.0, 0.0, 1.0);
+        let steps = run(&p, 3600.0, &[rain; 15]);
+        let (loss, _) = steps.last().unwrap();
+        assert_eq!(*loss, p.minimum_rate * DT);
+    }
+
+    fn deficit_run(p: &DeficitParameters, rates: &[f64]) -> Vec<(f64, CellState)> {
+        let mut state = CellState {
+            deficit: p.initial,
+            ..CellState::default()
+        };
+        rates
+            .iter()
+            .map(|&rate| (state.deficit_step(p, 1.0, rate, DT), state))
+            .collect()
+    }
+
+    const TWO_IN_PER_HOUR: f64 = 2.0 / 12.0 / 3600.0;
+
+    #[test]
+    fn deficit_constant_units_are_native_multiplications() {
+        assert_eq!(INCHES_TO_FEET, 1.0 / 12.0);
+        assert_eq!(INCHES_PER_HOUR_TO_FEET_PER_SECOND, 1.0 / 43200.0);
+        let p = DeficitParameters::new(0.6, 0.4, 0.1);
+        assert_eq!(p.initial, f64::from(0.6_f32) * (1.0 / 12.0));
+        assert_eq!(p.maximum, f64::from(0.4_f32) * (1.0 / 12.0));
+        assert_eq!(p.rate, f64::from(0.1_f32) * (1.0 / 43200.0));
+        // A multiplication by 1/12 is not always the division by 12.
+        assert_ne!(
+            (0..1000)
+                .map(|i| i as f32 * 0.01)
+                .filter(|&v| f64::from(v) * INCHES_TO_FEET != f64::from(v) / 12.0)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn deficit_fills_then_infiltrates_at_the_constant_rate() {
+        let p = DeficitParameters::new(0.1, 0.5, 0.2);
+        let steps = deficit_run(&p, &[TWO_IN_PER_HOUR; 30]);
+        // While the deficit per second exceeds the rain rate, all of the rain infiltrates.
+        assert_eq!(steps[0].0, TWO_IN_PER_HOUR);
+        assert_eq!(steps[0].1.percolated, 0.0);
+        // Once filled, the loss is the constant rate, percolated at the same rate.
+        let (rate, last) = steps.last().unwrap();
+        assert!((rate - p.rate).abs() < 1e-18, "{rate} vs {}", p.rate);
+        assert!(last.deficit.abs() < 1e-15);
+        for (step, (rate, state)) in steps.iter().enumerate() {
+            assert!(*rate <= TWO_IN_PER_HOUR);
+            // Mass: infiltration less percolation is the deficit that was filled, and rain is
+            // infiltration plus excess.
+            let filled = p.initial - state.deficit;
+            assert!((state.infiltrated - state.percolated - filled).abs() < 1e-15);
+            let rain = TWO_IN_PER_HOUR * DT * (step + 1) as f64;
+            assert!((state.excess_total + state.infiltrated - rain).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn rate_above_the_rain_rate_takes_all_of_it() {
+        let p = DeficitParameters::new(0.0, 0.0, 3.0);
+        let rain = 1.0 / 32_768.0;
+        for (index, (rate, state)) in deficit_run(&p, &[rain; 10]).into_iter().enumerate() {
+            assert_eq!(rate, rain);
+            assert_eq!(state.excess_total, 0.0);
+            assert_eq!(state.deficit, 0.0);
+            let expected = rain * DT * (index + 1) as f64;
+            assert!((state.percolated - expected).abs() < 1e-16);
+        }
+    }
+
+    #[test]
+    fn deficit_constant_zero_rate_limits_loss_to_initial_deficit() {
+        let p = DeficitParameters::new(0.075, 0.5, 0.0);
+        let steps = deficit_run(&p, &[TWO_IN_PER_HOUR; 5]);
+        let (last_rate, last) = steps.last().unwrap();
+        assert_eq!(*last_rate, 0.0);
+        assert_eq!(last.deficit, 0.0);
+        assert_eq!(last.percolated, 0.0);
+        assert!((last.infiltrated - p.initial).abs() < 1e-16);
+    }
+
+    #[test]
+    fn deficit_constant_saturated_start_passes_the_constant_rate_through() {
+        let p = DeficitParameters {
+            initial: 0.0,
+            maximum: 0.5,
+            rate: 1.0 / 65_536.0,
+        };
+        let (rate, state) = deficit_run(&p, &[TWO_IN_PER_HOUR])[0];
+        assert_eq!(rate, p.rate);
+        assert_eq!(state.deficit, 0.0);
+        assert_eq!(state.infiltrated, p.rate * DT);
+        assert_eq!(state.percolated, state.infiltrated);
+    }
+
+    #[test]
+    fn deficit_constant_dry_steps_preserve_soil_state_without_evapotranspiration() {
+        for initial in [0.0, 1.0 / 32.0] {
+            let p = DeficitParameters {
+                initial,
+                maximum: 0.5,
+                rate: 1.0 / 65_536.0,
+            };
+            let steps = deficit_run(&p, &[TWO_IN_PER_HOUR, 0.0, 0.0, TWO_IN_PER_HOUR]);
+            for (rate, state) in &steps[1..3] {
+                assert_eq!(*rate, 0.0);
+                assert_eq!(*state, steps[0].1);
+            }
+            assert_eq!(steps[0].0, steps[3].0);
+        }
+    }
+
+    #[test]
+    fn deficit_constant_percolation_reciprocal_retains_the_positive_rounding() {
+        let first = (1.0_f64 / (256.0 * DT)).to_bits();
+        let rain = (first..first + 128)
+            .map(f64::from_bits)
+            .find(|&rate| {
+                let depth = rate * DT;
+                (depth * (1.0 / DT)) * DT < depth
+            })
+            .expect("a below-capacity rate that distinguishes the drainage roundings");
+        let p = DeficitParameters::new(0.0, 0.5, 3.0);
+        let (rate, state) = deficit_run(&p, &[rain])[0];
+        assert!(rate < rain);
+        assert_eq!(state.deficit, 0.0);
+        assert_eq!(state.excess_total, (rain - rate) * DT);
+    }
+
+    #[test]
+    fn deficit_above_maximum_is_clamped_through_percolation() {
+        let p = DeficitParameters::new(0.6, 0.4, 0.1);
+        let (rate, state) = deficit_run(&p, &[0.0])[0];
+        assert_eq!(rate, 0.0);
+        assert_eq!(state.deficit, p.maximum);
+        assert_eq!(state.percolated, ((p.initial - p.maximum) / DT) * DT);
+        // A dry step at zero deficit infiltrates nothing.
+        let p = DeficitParameters::new(0.0, 0.4, 0.1);
+        let (rate, state) = deficit_run(&p, &[0.0])[0];
+        assert_eq!((rate, state.deficit, state.percolated), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn native_min_max_operand_order() {
+        assert_eq!(maxsd(-0.0, 0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(maxsd(0.0, -0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(minsd(1.0, 2.0), 1.0);
+        assert_eq!(minsd(2.0, 2.0), 2.0);
+    }
+
+    #[test]
+    fn no_data_rules_apply_only_under_the_assumption_switch() {
+        // A negative minimum rate: refused (kept negative) by default, no floor when assumed.
+        assert_eq!(minimum_rate_in_per_hour(-9999.0, false), -9999.0);
+        assert_eq!(minimum_rate_in_per_hour(-9999.0, true), 0.0);
+        assert_eq!(minimum_rate_in_per_hour(0.25, true), 0.25);
+        // A NaN reset time: refused by default, never reached when assumed.
+        assert_eq!(assumed_reset_hours(f32::NAN, false), None);
+        assert_eq!(assumed_reset_hours(f32::NAN, true), Some(f32::INFINITY));
+        assert_eq!(assumed_reset_hours(24.0, false), Some(24.0));
+        for bad in [0.0, -1.0, f32::INFINITY] {
+            assert_eq!(assumed_reset_hours(bad, true), None, "{bad}");
+        }
+        // An infinite reset time never zeroes a dry cell's storm state.
+        let reset_seconds = f64::from(f32::INFINITY) * 3600.0;
+        assert!(reset_seconds.is_infinite());
+        assert!(1.0e12 + 600.0 <= reset_seconds);
+    }
+
+    #[test]
+    fn excess_rate_is_floored_at_positive_zero() {
+        assert_eq!(excess_rate(1.0, 1.0, 0.25), 0.75);
+        let below = excess_rate(1.0, 1.0, 1.0 + f64::EPSILON);
+        assert_eq!(below.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(excess_rate(1.0, 1.0, 1.0).to_bits(), 0.0_f64.to_bits());
+    }
+
+    fn loss_with(pervious: Vec<f64>) -> InfiltrationLoss {
+        let cells = vec![Parameters::new(80.0, 0.05, 0.0); pervious.len()];
+        InfiltrationLoss {
+            method: Method::CurveNumber {
+                cells,
+                reset_seconds: 86400.0,
+            },
+            pervious,
+            native_rounding: false,
+        }
+    }
+
+    #[test]
+    fn full_pervious_fraction_leaves_the_loss_bitwise_unchanged() {
+        // The fraction 1 - (0 / 100) is exactly 1, so the products are exact.
+        assert_eq!(1.0 - f64::from(0.0_f32) / 100.0, 1.0);
+        let p = Parameters::new(80.0, 0.05, 0.0);
+        let loss = loss_with(vec![1.0]);
+        assert!(!loss.has_impervious());
+        let mut state = loss.state();
+        let mut reference = CellState::default();
+        for depth in [0.3 / 12.0, 0.4 / 12.0, 0.0, 0.2 / 12.0] {
+            let rain = depth / DT;
+            // Without the fraction: the curve-number step and `max(rain - rate, +0)`.
+            let rate = reference.step(&p, 86400.0, 1.0, rain, DT);
+            let excess = rain - rate;
+            let expected = if excess > 0.0 { excess } else { 0.0 };
+            let mut rates = [rain];
+            state.route_trial(DT, &mut rates).unwrap();
+            state.accept_trial();
+            assert_eq!(state.accepted[0], reference);
+            assert_eq!(rates[0].to_bits(), expected.to_bits());
+        }
+        let inches: Vec<f32> = state.cumulative_infiltration_inches().collect();
+        assert_eq!(inches, [(12.0 * reference.infiltrated) as f32]);
+    }
+
+    #[test]
+    fn impervious_part_scales_only_the_infiltration() {
+        let p = Parameters::new(80.0, 0.05, 0.0);
+        let rain = 0.5 / 12.0 / DT;
+        let rate = CellState::default().step(&p, 86400.0, 1.0, rain, DT);
+        assert!(rate > 0.0 && rate < rain);
+        let loss = loss_with(vec![1.0, 0.25, 0.0, -0.0]);
+        assert!(loss.has_impervious());
+        let mut state = loss.state();
+        let mut rates = [rain; 4];
+        state.route_trial(DT, &mut rates).unwrap();
+        state.accept_trial();
+        // The pervious part sees the gross rain: the loss state matches the fully pervious cell.
+        assert_eq!(state.accepted[1].infiltrated, state.accepted[0].infiltrated);
+        assert_eq!(rates[0], rain - rate);
+        assert_eq!(rates[1], rain - 0.25 * rate);
+        // Fully impervious cells skip the loss: all of the rain is excess.
+        for cell in [2, 3] {
+            assert_eq!(rates[cell], rain);
+            assert_eq!(state.accepted[cell].infiltrated, 0.0);
+            assert_eq!(state.accepted[cell].excess_total, rain * DT);
+        }
+        let inches: Vec<f32> = state.cumulative_infiltration_inches().collect();
+        let depth = state.accepted[0].infiltrated;
+        assert_eq!(inches[1], ((0.25 * 12.0) * depth) as f32);
+        assert_eq!(inches[2], 0.0);
+    }
+
+    #[test]
+    fn dry_reset_is_strict_and_keeps_the_excess_total() {
+        let p = Parameters::new(88.0, 0.2, 0.0);
+        let rain = 1.0 / 15.0 / 12.0;
+        let mut rains = vec![rain; 15];
+        // 1800 s reset: 15 dry steps reach 1800 s, the 16th resets.
+        rains.extend([0.0; 16]);
+        let steps = run(&p, 1800.0, &rains);
+        let wet = steps[14].1;
+        assert!(wet.infiltrated > 0.0 && wet.excess > 0.0);
+        let held = steps[14 + 15].1;
+        assert_eq!(held.dry_seconds, 1800.0);
+        assert_eq!(held.infiltrated, wet.infiltrated);
+        let reset = steps[14 + 16].1;
+        assert_eq!(
+            (
+                reset.rainfall,
+                reset.infiltrated,
+                reset.excess,
+                reset.dry_seconds
+            ),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(reset.excess_total, wet.excess_total);
+    }
+}
+
+/// The 7.0.2 rounding forms of [`CN_ROUNDING_NATIVE_ENV`] beside the default forms.
+#[cfg(test)]
+mod rounding_form_tests {
+    use super::{
+        CellState, IMPERVIOUS_SCALE, INCHES_PER_HOUR_TO_FEET_PER_SECOND, InfiltrationLoss, Method,
+        Parameters, RETENTION_OFFSET, RETENTION_SCALE,
+    };
+
+    #[test]
+    fn native_constants_are_the_stated_binary64_values() {
+        assert_eq!(RETENTION_SCALE, 1000.0 / 12.0);
+        // One unit in the last place toward zero from the nearest binary64 of -10 / 12.
+        let nearest = 10.0_f64 / 12.0;
+        assert_eq!(-RETENTION_OFFSET, f64::from_bits(nearest.to_bits() - 1));
+        assert_eq!(IMPERVIOUS_SCALE, -0.01);
+        assert_eq!(INCHES_PER_HOUR_TO_FEET_PER_SECOND, 1.0 / 43200.0);
+    }
+
+    /// `S = (1 / CN) x (1000 / 12) + (-10 / 12)`: CN 100 retains nothing, and CN 80 is five
+    /// units in the last place above the default `(1000 / CN - 10) / 12`.
+    #[test]
+    fn native_parameters_take_the_reciprocal_retention_and_rate() {
+        assert_eq!(Parameters::native(100.0, 0.2, 0.0).retention, 0.0);
+        let default = Parameters::new(80.0, 0.05, 1.2);
+        let native = Parameters::native(80.0, 0.05, 1.2);
+        assert!(native.native_rounding && !default.native_rounding);
+        assert_eq!(default.retention, (1000.0 / 80.0 - 10.0) / 12.0);
+        assert_eq!(native.retention.to_bits(), default.retention.to_bits() + 5);
+        assert_eq!(native.abstraction, f64::from(0.05_f32) * native.retention);
+        assert_eq!(default.minimum_rate, f64::from(1.2_f32) / 12.0 / 3600.0);
+        assert_eq!(
+            native.minimum_rate,
+            f64::from(1.2_f32) * INCHES_PER_HOUR_TO_FEET_PER_SECOND
+        );
+    }
+
+    /// Above the initial abstraction the native SCS excess divides by `(Pcum - Ia) + S`, the
+    /// default by `(S + Pcum) - Ia`.
+    #[test]
+    fn scs_denominator_follows_the_parameters() {
+        const DT: f64 = 120.0;
+        for p in [
+            Parameters::new(88.0, 0.2, 0.0),
+            Parameters::native(88.0, 0.2, 0.0),
+        ] {
+            for depth in [0.05, 0.3, 1.0, 2.5] {
+                let rain_rate = depth / 12.0 / DT;
+                let mut state = CellState::default();
+                let rate = state.step(&p, 86400.0, 1.0, rain_rate, DT);
+                let rain = rain_rate * DT;
+                let per_second = 1.0 / DT;
+                let expected = if rain > p.abstraction {
+                    let available = rain - p.abstraction;
+                    let denominator = if p.native_rounding {
+                        available + p.retention
+                    } else {
+                        (p.retention + rain) - p.abstraction
+                    };
+                    let scs = available * available / denominator;
+                    ((rain - scs) * per_second)
+                        .max(p.minimum_rate)
+                        .min(rain * per_second)
+                } else {
+                    rain * per_second
+                };
+                assert_eq!(rate.to_bits(), expected.to_bits(), "{depth} in");
+            }
+        }
+    }
+
+    /// `f = PI x (-0.01) + 1`; a fully impervious cell has `f = 0` and a fully pervious one 1.
+    #[test]
+    fn pervious_fraction_takes_the_multiplied_form() {
+        for percent in [0.0_f32, 12.5, 37.3, 100.0] {
+            let f = f64::from(percent) * IMPERVIOUS_SCALE + 1.0;
+            assert!((f - (1.0 - f64::from(percent) / 100.0)).abs() <= f64::EPSILON);
+        }
+        assert_eq!(100.0 * IMPERVIOUS_SCALE + 1.0, 0.0);
+    }
+
+    /// The reported depth is `(depth x 12) x f` with the switch and `(f x 12) x depth` without.
+    #[test]
+    fn reported_depth_order_follows_the_loss() {
+        for native_rounding in [false, true] {
+            let loss = InfiltrationLoss {
+                method: Method::CurveNumber {
+                    cells: vec![Parameters::new(80.0, 0.05, 0.0); 3],
+                    reset_seconds: 86400.0,
+                },
+                pervious: vec![0.1, 0.3, 0.7],
+                native_rounding,
+            };
+            let mut state = loss.state();
+            let mut rates = [0.5 / 12.0 / 120.0; 3];
+            state.route_trial(120.0, &mut rates).unwrap();
+            state.accept_trial();
+            let inches: Vec<f32> = state.cumulative_infiltration_inches().collect();
+            for (cell, &f) in loss.pervious.iter().enumerate() {
+                let depth = state.accepted[cell].infiltrated;
+                let expected = if native_rounding {
+                    (depth * 12.0) * f
+                } else {
+                    (f * 12.0) * depth
+                };
+                assert_eq!(inches[cell], expected as f32, "{native_rounding} {cell}");
+            }
+        }
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "ras-commander-fast-unsteady-fd1d"
+description = "1D finite-difference unsteady engine for the RAS Commander fast-unsteady solver (experimental)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_fd1d"
+
+[features]
+faer = ["fast-unsteady-linalg/faer", "fast-unsteady-bundle/pardiso"]
+mkl = ["fast-unsteady-linalg/mkl"]
+mkl-link = ["mkl", "fast-unsteady-linalg/mkl-link", "fast-unsteady-bundle/pardiso"]
+
+[dependencies]
+fast-unsteady-bundle.workspace = true
+fast-unsteady-linalg.workspace = true
+fast-unsteady-results.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "fd1d"
+harness = false

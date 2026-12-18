@@ -1,0 +1,481 @@
+//! Broad-crested weirs and tabulated culverts coupling 1D level pools.
+
+use crate::{
+    Refusal,
+    lateral_culvert::StartupBox,
+    storage::Pool,
+    structure_rating::{RatingFamily, read_family, read_pool_family},
+};
+use fast_unsteady_bundle::{Bundle, hdf::H5};
+use fast_unsteady_linalg::hec_skyline::SkylineProfile;
+
+mod flap;
+mod submerged;
+
+const ATTR: &str = "Geometry/Structures/Attributes";
+const INFO: &str = "Geometry/Structures/Table Info";
+
+#[derive(Debug, Clone)]
+struct Curve {
+    /// Discharge, elevation and slope of the interval ending at this point.
+    points: Vec<[f32; 3]>,
+    submerged: Option<submerged::Family>,
+}
+
+impl Curve {
+    fn read(h: &H5, name: &str) -> Result<Self, Refusal> {
+        let key = format!("Geometry/Structures/Property Tables/{name}");
+        let (shape, bounds) = h.i32_array(&format!("{key}/Info"))?;
+        let (value_shape, values) = h.f32_array(&format!("{key}/Values"))?;
+        if !matches!(shape.as_slice(), [n, 2] if *n > 0)
+            || !matches!(value_shape.as_slice(), [_, 2])
+            || bounds[0] != 0
+            || bounds[1] < 2
+        {
+            return Err(Refusal::invalid(format!(
+                "invalid pool weir curve {name:?}"
+            )));
+        }
+        let rows = values.as_chunks::<2>().0;
+        let points = rows.get(..bounds[1] as usize).ok_or_else(|| {
+            Refusal::invalid(format!("pool weir curve {name:?} exceeds its value table"))
+        })?;
+        if points.iter().flatten().any(|v| !v.is_finite())
+            || points
+                .windows(2)
+                .any(|w| w[0][1] >= w[1][1] || w[0][0] > w[1][0])
+        {
+            return Err(Refusal::invalid(format!(
+                "nonmonotone pool weir curve {name:?}"
+            )));
+        }
+        let mut intervals = Vec::with_capacity(points.len());
+        intervals.push([points[0][0], points[0][1], 0.0]);
+        for pair in points.windows(2) {
+            let [[q0, z0], [q1, z1]] = [pair[0], pair[1]];
+            intervals.push([q1, z1, (q1 - q0) / (z1 - z0)]);
+        }
+        let submerged = submerged::Family::read(&bounds.as_chunks::<2>().0[1..], rows);
+        Ok(Self {
+            points: intervals,
+            submerged,
+        })
+    }
+
+    /// Native free-flow curve computes the slope before applying the stage offset.
+    fn discharge(&self, stage: f32) -> Option<(f32, f32)> {
+        if stage < self.points[0][1] || stage > self.points[self.points.len() - 1][1] {
+            return None;
+        }
+        let hi = self.points.partition_point(|p| p[1] < stage).max(1);
+        let [[q0, z0, _], [_, _, d]] = [self.points[hi - 1], self.points[hi]];
+        Some((d * (stage - z0) + q0, d))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Hydraulic {
+    Weir(Curve),
+    DryGated(PrescribedGate),
+    Flap(flap::FlapCulvert),
+    Rated {
+        family: RatingFamily,
+        group: String,
+        startup: f32,
+        reversible: bool,
+        reverse_invert: f32,
+        dry_crest_only: bool,
+    },
+}
+
+pub(crate) struct PoolTransfer {
+    pub(crate) discharge: f32,
+    pub(crate) slopes: [f32; 2],
+    /// Geometric weir, culvert subtotal and individual culvert output.
+    pub(crate) components: Option<[f32; 3]>,
+}
+
+impl PoolTransfer {
+    fn rated(discharge: f32, slopes: [f32; 2]) -> Self {
+        Self {
+            discharge,
+            slopes,
+            components: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Weir {
+    pub(crate) name: String,
+    pub(crate) pools: [usize; 2],
+    pub(crate) rows: [usize; 2],
+    pub(crate) slots: [[usize; 2]; 2],
+    crest: f32,
+    width: f32,
+    coefficient: f32,
+    hydraulic: Hydraulic,
+    stability: f32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PrescribedGate {
+    pub(crate) name: String,
+    pub(crate) schematic_node: usize,
+    pub(crate) schedule: crate::structure_gate::GateSchedule,
+    invert: f32,
+}
+
+impl Weir {
+    pub(crate) fn direct_flow(&self, stage: [f32; 2]) -> f32 {
+        if self.gate().is_some() {
+            return 0.0;
+        }
+        let h = stage[0].max(stage[1]) - self.crest;
+        let mut q = (self.coefficient * self.width) * crate::libm::powf(h.max(0.0), 1.5);
+        if h > 0.0 {
+            let ratio = ((stage[0].min(stage[1]) - self.crest) / h).clamp(0.0, 1.0);
+            q *= crate::weir_submergence::broad_crest_factor(ratio);
+        }
+        if stage[0] >= stage[1] { q } else { -q }
+    }
+
+    pub(crate) fn culvert_output(&self) -> Option<(&str, f32)> {
+        match &self.hydraulic {
+            Hydraulic::Flap(culvert) => Some((&culvert.barrel.name, culvert.initial)),
+            Hydraulic::Rated { group, startup, .. } => Some((group, *startup)),
+            Hydraulic::Weir(_) | Hydraulic::DryGated(_) => None,
+        }
+    }
+
+    pub(crate) fn gate(&self) -> Option<&PrescribedGate> {
+        match &self.hydraulic {
+            Hydraulic::DryGated(gate) => Some(gate),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_direct(&self) -> bool {
+        matches!(self.hydraulic, Hydraulic::Flap(_))
+    }
+
+    pub(crate) fn flow(&self, stage: [f32; 2]) -> Result<PoolTransfer, Refusal> {
+        let curve = match &self.hydraulic {
+            Hydraulic::Weir(curve) => curve,
+            Hydraulic::Flap(culvert) => return Ok(culvert.transfer(self, stage)),
+            Hydraulic::Rated {
+                family,
+                reversible,
+                reverse_invert,
+                dry_crest_only,
+                ..
+            } => {
+                let reverse = stage[1] > stage[0];
+                let [headwater, tailwater] = if reverse { [stage[1], stage[0]] } else { stage };
+                if *dry_crest_only && headwater > self.crest {
+                    return Err(Refusal::unsupported(
+                        "structure.storage_culvert_rating",
+                        format!(
+                            "compound pool connection {:?} overtops its crest",
+                            self.name
+                        ),
+                        "P2",
+                    ));
+                }
+                if reverse && !*reversible && headwater < *reverse_invert && headwater < self.crest
+                {
+                    return Ok(PoolTransfer::rated(-0.0, [0.0; 2]));
+                }
+                let (q, [dh, dt]) = (!reverse || *reversible)
+                    .then(|| family.pool_discharge(headwater, tailwater))
+                    .flatten()
+                    .ok_or_else(|| {
+                        Refusal::unsupported(
+                            "structure.storage_culvert_rating",
+                            format!(
+                                "pool connection {:?} left its supported rating range",
+                                self.name
+                            ),
+                            "P2",
+                        )
+                    })?;
+                return Ok(if reverse {
+                    PoolTransfer::rated(-q, [-dt, -dh])
+                } else {
+                    PoolTransfer::rated(q, [dh, dt])
+                });
+            }
+            Hydraulic::DryGated(gate) => {
+                if stage[0].max(stage[1]) <= self.crest.min(gate.invert) {
+                    return Ok(PoolTransfer::rated(0.0, [0.0; 2]));
+                }
+                return Err(Refusal::unsupported(
+                    "structure.storage_gate_flow",
+                    format!(
+                        "gated pool connection {:?} became hydraulically active",
+                        self.name
+                    ),
+                    "P2",
+                ));
+            }
+        };
+        let upper = usize::from(stage[1] > stage[0]);
+        let head = stage[upper] - self.crest;
+        if head <= 0.0 {
+            return Ok(PoolTransfer::rated(0.0, [0.0; 2]));
+        }
+        let tail = stage[1 - upper] - self.crest;
+        if tail / head >= 0.75 {
+            let (q, derivative) = curve
+                .submerged
+                .as_ref()
+                .and_then(|curves| curves.discharge(stage[upper], stage[1 - upper]))
+                .ok_or_else(|| {
+                    Refusal::unsupported(
+                        "structure.weir_submergence",
+                        format!(
+                            "pool weir {:?} has no submerged curve for stages {stage:?}",
+                            self.name
+                        ),
+                        "P2",
+                    )
+                })?;
+            let [up, down] = derivative.map(|d| d * self.stability);
+            return Ok(if stage[0] > stage[1] {
+                PoolTransfer::rated(q, [up, down])
+            } else {
+                PoolTransfer::rated(-q, [-down, -up])
+            });
+        }
+        let z = stage[upper];
+        let (q, slope) = if z < curve.points[0][1] {
+            let q = self.direct_flow(stage).abs();
+            (q, (q * 1.5) / head.max(0.001))
+        } else {
+            curve.discharge(z).ok_or_else(|| {
+                Refusal::unsupported(
+                    "structure.weir_curve_range",
+                    format!(
+                        "pool weir {:?} stage {z} exceeds its free-flow curve",
+                        self.name
+                    ),
+                    "P2",
+                )
+            })?
+        };
+        let s = slope * self.stability;
+        Ok(if upper == 0 {
+            PoolTransfer::rated(q, [s, 0.0])
+        } else {
+            PoolTransfer::rated(-q, [0.0, -s])
+        })
+    }
+}
+
+pub(crate) fn read(
+    b: &Bundle,
+    pools: &[Pool],
+    skyline: &SkylineProfile,
+    gravity: f32,
+    gated_pair: bool,
+) -> Result<Vec<Weir>, Refusal> {
+    let h = &b.h5;
+    let compound = fast_unsteady_bundle::storage_connection::compound_river_storage_supported(h)?;
+    let schematic_nodes = if compound {
+        h.compound_number(ATTR, "SNN ID")?
+    } else {
+        Vec::new()
+    };
+    let meta = h.compound_strings(ATTR, &["Type", "Connection", "US SA/2D", "DS SA/2D"])?;
+    let culverts = h.compound_number(ATTR, "Culvert Groups")?;
+    let flaps = h.compound_number(ATTR, "Culverts Flap Gates")?;
+    let coef = h.compound_f32(ATTR, "Weir Coef")?;
+    let start = h.compound_number(INFO, "Centerline Profile (Index)")?;
+    let count = h.compound_number(INFO, "Centerline Profile (Count)")?;
+    let (shape, raw) = h.f32_array("Geometry/Structures/Profile Data")?;
+    if !matches!(shape.as_slice(), [_, 2])
+        || [
+            culverts.len(),
+            flaps.len(),
+            coef.len(),
+            start.len(),
+            count.len(),
+        ]
+        .iter()
+        .any(|&n| n != meta.len())
+    {
+        return Err(Refusal::invalid("inconsistent pool weir profile arrays"));
+    }
+    let profile = raw.as_chunks::<2>().0;
+    let stable = b
+        .summary
+        .plan_parameters
+        .get("1D-2D IS Stablity Factor")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(1.0) as f32;
+    let mut weirs = Vec::with_capacity(meta.len());
+    for (i, m) in meta.into_iter().enumerate() {
+        let [kind, name, up, down]: [String; 4] = m
+            .try_into()
+            .map_err(|_| Refusal::invalid("missing pool weir fields"))?;
+        if kind != "Connection" {
+            continue;
+        }
+        let find_pool = |n: &str| -> Result<usize, Refusal> {
+            pools
+                .iter()
+                .position(|p| p.name == n && p.row.is_some())
+                .ok_or_else(|| {
+                    Refusal::invalid(format!("weir {name:?} endpoint {n:?} lacks a pool row"))
+                })
+        };
+        let ends = [find_pool(&up)?, find_pool(&down)?];
+        if ends[0] == ends[1] {
+            return Err(Refusal::invalid(format!(
+                "weir {name:?} connects a pool to itself"
+            )));
+        }
+        let at = start[i] as usize;
+        let n = count[i] as usize;
+        let p = profile
+            .get(at..at.saturating_add(n))
+            .filter(|v| v.len() >= 2)
+            .ok_or_else(|| Refusal::invalid(format!("invalid crest profile for weir {name:?}")))?;
+        let crest = p[0][1];
+        let width = p[p.len() - 1][0] - p[0][0];
+        if p.iter().any(|[x, z]| !x.is_finite() || *z != crest)
+            || !crest.is_finite()
+            || !width.is_finite()
+            || width <= 0.0
+            || !coef[i].is_finite()
+            || coef[i] <= 0.0
+        {
+            return Err(Refusal::unsupported(
+                "structure.weir_crest",
+                format!("pool weir {name:?} requires a level broad crest"),
+                "P2",
+            ));
+        }
+        let hydraulic = if gated_pair {
+            Hydraulic::DryGated(read_prescribed_gate(b, i)?)
+        } else if culverts[i] == 0.0 {
+            Hydraulic::Weir(Curve::read(h, &name)?)
+        } else {
+            let barrel = StartupBox::read(h, i, gravity)?;
+            let initial = ends.map(|i| pools[i].initial);
+            let reversible = barrel.level_invert();
+            if (initial[0] < initial[1] && (!reversible || initial[1] > crest))
+                || (compound && initial[0].max(initial[1]) > crest)
+            {
+                return Err(Refusal::unsupported(
+                    "structure.storage_culvert_start",
+                    format!(
+                        "rated pool connection {name:?} starts outside the qualified rating configuration"
+                    ),
+                    "P2",
+                ));
+            }
+            if flaps[i] != 0.0 {
+                if !reversible {
+                    return Err(Refusal::unsupported(
+                        "structure.storage_culvert_flap",
+                        format!("flapped pool connection {name:?} requires a level invert"),
+                        "P2",
+                    ));
+                }
+                Hydraulic::Flap(flap::FlapCulvert::new(barrel, flaps[i] == 2.0, initial))
+            } else {
+                let family = if compound {
+                    let node = schematic_nodes[i];
+                    let native = node as i32;
+                    if f64::from(native) != node {
+                        return Err(Refusal::invalid(format!(
+                            "invalid schematic node for pool connection {name:?}"
+                        )));
+                    }
+                    read_pool_family(h, &name, native, ends[0])?
+                } else {
+                    read_family(h, &name)?
+                };
+                Hydraulic::Rated {
+                    family,
+                    startup: barrel.flow(initial),
+                    reverse_invert: barrel.inverts()[1],
+                    dry_crest_only: compound,
+                    group: barrel.name,
+                    reversible,
+                }
+            }
+        };
+        let rows = ends.map(|i| pools[i].row.unwrap());
+        let mut slots = [[0; 2]; 2];
+        for (i, &row) in rows.iter().enumerate() {
+            for (j, &col) in rows.iter().enumerate() {
+                slots[i][j] = skyline.index(row, col).ok_or_else(|| {
+                    Refusal::invalid(format!(
+                        "weir {name:?} has no skyline slot at ({row}, {col})"
+                    ))
+                })?;
+            }
+        }
+        let weir = Weir {
+            name,
+            pools: ends,
+            rows,
+            slots,
+            crest,
+            width,
+            coefficient: coef[i],
+            hydraulic,
+            stability: stable,
+        };
+        if gated_pair {
+            weir.flow(ends.map(|i| pools[i].initial))?;
+        }
+        weirs.push(weir);
+    }
+    Ok(weirs)
+}
+
+fn read_prescribed_gate(b: &Bundle, index: usize) -> Result<PrescribedGate, Refusal> {
+    const GATES: &str = "Geometry/Structures/Gate Groups/Attributes";
+    const IBC: &str = "Geometry/GeomPreprocess/IBC_CON";
+    let h = &b.h5;
+    let invalid = || Refusal::invalid("inconsistent prescribed pool gate geometry");
+    let owners = h.compound_number(GATES, "Structure ID")?;
+    let mut at_connection = owners
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &value)| (value == index as f64).then_some(i));
+    let gate = at_connection.next().ok_or_else(invalid)?;
+    if at_connection.next().is_some() {
+        return Err(invalid());
+    }
+    let names = h.compound_strings(GATES, &["Name"])?;
+    let name = names[gate][0].clone();
+    let invert = h.compound_f32(GATES, "Invert")?[gate];
+    let height = h.compound_f32(GATES, "Height")?[gate];
+    let nodes = h.i32_array(&format!("{IBC}/snet_node_pt"))?.1;
+    let [node, _] = nodes.as_slice() else {
+        return Err(invalid());
+    };
+    if h.compound_number(ATTR, "SNN ID")?[index] != f64::from(*node)
+        || h.compound_number(GATES, "Method")?[gate] != 0.0
+        || !invert.is_finite()
+        || !height.is_finite()
+        || height <= 0.0
+        || *node <= 0
+    {
+        return Err(invalid());
+    }
+    let text = std::fs::read_to_string(&b.summary.boundary_sidecar.path)
+        .map_err(|error| Refusal::invalid(format!("boundary sidecar: {error}")))?;
+    let schedule = crate::structure_gate::read_prescribed_group(&text, *node as usize, &name)?;
+    Ok(PrescribedGate {
+        name,
+        schematic_node: *node as usize - 1,
+        schedule,
+        invert,
+    })
+}

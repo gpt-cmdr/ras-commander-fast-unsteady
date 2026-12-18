@@ -1,0 +1,1252 @@
+//! Scope guard for SA/2D connections whose two sides are the same 2D flow area (design C).
+//!
+//! HEC-RAS models a weir or embankment across the interior of one mesh as a "Connection" with
+//! the same 2D area upstream and downstream. The original experimental route admits this form:
+//!
+//! - routing type 1 (`Mode = Weir/Gate/Culverts`), no rating-curve family: `Use RC Family` may be
+//!   set only where the structure's rating-curve count (`RC (Count)`) is 0;
+//! - overflow through the 2D equations (`Use 2D for Overflow = 1`), with a broad-crested or
+//!   ogee crest (the crest enters only as the per-face crest elevation);
+//! - at most one gate group, and that group a conventional sluice gate (method 0, head
+//!   reference 0) with what stock BaldEagle p06 uses: a broad-crested gate spillway shape, no
+//!   momentum, Rehbok, Kindsvater-Carter or user-curve option, and a prescribed opening that stays
+//!   constant, open and within the gate height for the whole run ([`gate_disqualifiers`]);
+//! - with a gate, the water surface as the weir reference (`Use WS for Weir Reference = 1`);
+//! - no culverts, no breach, no override HW/TW connectivity, no velocity transfer into 2D;
+//! - a 2D-only diffusion-wave plan.
+//!
+//! Separate default-off switches extend this route to level culverts with mesh overflow,
+//! broad-crested weir-equation overflow, and prescribed user gate curves with that overflow.
+//! Other forms are refused with [`REFUSAL_KEY`] and a detail for each disqualifier.
+
+use fast_unsteady_bundle::{Bundle, hdf::Value, ruleset::RuleSet};
+
+/// Stable refusal key for same-mesh connections.
+pub const REFUSAL_KEY: &str = "geometry.same_mesh_connection";
+
+const STRUCTURES: &str = "Geometry/Structures/Attributes";
+/// Per-structure table counts, in the row order of [`STRUCTURES`].
+const TABLES: &str = "Geometry/Structures/Table Info";
+const GATES: &str = "Geometry/Structures/Gate Groups/Attributes";
+
+/// Refusal and opt-in key for the experimental connection form. The derived BaldEagle p03
+/// misses standard L2 against HEC-RAS 7.0.2.
+pub const UNQUALIFIED_KEY: &str = "geometry.same_mesh_experimental";
+
+/// Stable key of the run-time stop when a step would read a stepped crest face's table above its
+/// last knot (`same_mesh_link`). The detail opens with the key; the solve writes no results.
+pub const CREST_ABOVE_LAST_KNOT_KEY: &str = "geometry.same_mesh_crest_above_last_knot";
+
+/// Stable key of the run-time stop when a connection's gate leaves the range its law covers:
+/// free flow (a submerged weir or sluice state) or an opening above the gate height. The detail
+/// opens with the key; the solve writes no results.
+pub const GATE_RANGE_KEY: &str = "geometry.same_mesh_gate_range";
+
+/// The stable keys a 2D run-time stop opens its detail with. `solve` reports such a stop under
+/// its key instead of the generic `route.solve_rejected`.
+pub const STOP_KEYS: [&str; 2] = [CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY];
+
+/// Whether a connection without gates that fits the experimental form is admitted without the
+/// opt-in. It stays `false` until the form grades against HEC-RAS 7.0.2 on its qualifying models.
+pub const WEIR_ONLY_QUALIFIED: bool = false;
+
+/// Whether a connection with one sluice gate group that fits the experimental form is admitted
+/// without the opt-in. It stays `false` until a stock BaldEagle p06 run stays inside the free gate
+/// range and grades against HEC-RAS 7.0.2.
+pub const GATED_QUALIFIED: bool = false;
+
+/// Whether a connection that fits the experimental form needs no opt-in, by its form.
+pub const fn default_admitted(gated: bool) -> bool {
+    if gated {
+        GATED_QUALIFIED
+    } else {
+        WEIR_ONLY_QUALIFIED
+    }
+}
+
+/// The `Geometry/Structures/Attributes` fields the guard reads for one connection row.
+/// A numeric field is `None` when the bundle has no such column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionRow {
+    pub name: String,
+    pub mode: String,
+    pub weir_shape: String,
+    pub use_2d_for_overflow: Option<f64>,
+    pub use_rc_family: Option<f64>,
+    /// `RC (Count)` of the structure's `Table Info` row.
+    pub rc_count: Option<f64>,
+    pub culvert_groups: Option<f64>,
+    pub gate_groups: Option<f64>,
+    pub override_hw: Option<f64>,
+    pub override_tw: Option<f64>,
+    pub use_velocity_into_2d: Option<f64>,
+    pub use_ws_for_weir_reference: Option<f64>,
+}
+
+impl ConnectionRow {
+    /// Whether the rating-curve flag is set on a structure that has no rating curve.
+    fn has_empty_rc_family(&self) -> bool {
+        self.use_rc_family.is_some_and(|v| v != 0.0) && self.rc_count == Some(0.0)
+    }
+}
+
+/// One `Gate Groups/Attributes` row that belongs to the connection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateRow {
+    pub method: f64,
+    pub head_reference: f64,
+}
+
+/// Plan-level restrictions on the experimental form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanContext {
+    /// Distinct `2D Equation Set` values of the plan.
+    pub equation_sets: Vec<String>,
+    pub two_d_only: bool,
+    /// The plan has active or unresolved breach data.
+    pub breach: bool,
+    /// The plan's HEC-RAS rule set. The experimental route uses the 7.0 rule set.
+    pub ruleset: RuleSet,
+}
+
+/// One same-mesh connection and its disqualifiers for the experimental form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Classified {
+    pub name: String,
+    pub area: String,
+    pub disqualifiers: Vec<String>,
+}
+
+impl Classified {
+    /// Whether this connection fits the form implemented by the experimental route.
+    pub fn is_qualified(&self) -> bool {
+        self.disqualifiers.is_empty()
+    }
+
+    /// The refusal key: [`UNQUALIFIED_KEY`] for the experimental form, else [`REFUSAL_KEY`].
+    pub fn key(&self) -> &'static str {
+        if self.is_qualified() {
+            UNQUALIFIED_KEY
+        } else {
+            REFUSAL_KEY
+        }
+    }
+
+    /// The refusal detail; it is pinned by tests and reported by the CLI.
+    pub fn detail(&self) -> String {
+        if self.is_qualified() {
+            format!(
+                "{} (same-mesh in {}): experimental routing requires --allow-unqualified-feature {UNQUALIFIED_KEY}",
+                self.name, self.area
+            )
+        } else {
+            format!(
+                "{} (same-mesh in {}): {}",
+                self.name,
+                self.area,
+                self.disqualifiers.join("; ")
+            )
+        }
+    }
+}
+
+fn flag(value: Option<f64>, column: &str, set: &str, out: &mut Vec<String>) {
+    match value {
+        None => out.push(format!("no '{column}' column")),
+        Some(v) if v != 0.0 => out.push(set.to_owned()),
+        Some(_) => {}
+    }
+}
+
+/// The gated form cut to what stock BaldEagle p06 uses: a connection gate group's options beyond its
+/// method and head reference, and its prescribed opening schedule. A numeric or text field is
+/// `None` when the bundle has no such column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GateDetail {
+    pub name: String,
+    pub height: Option<f64>,
+    pub use_momentum: Option<f64>,
+    pub use_rehbok: Option<f64>,
+    pub use_kindsvater_carter: Option<f64>,
+    pub spillway_shape: Option<String>,
+    pub user_curve_set: Option<String>,
+    /// The prescribed opening ordinates in ft, or why they could not be read.
+    pub openings: Result<Vec<f32>, String>,
+}
+
+/// The disqualifiers of one gate group beyond method and head reference: what stock BaldEagle
+/// p06 and the gated BaldEagle p03 base plan do not use (both have one Method 0 group, no options,
+/// a broad-crested gate spillway shape and a constant 2 ft opening). The gate law has been
+/// compared with HEC-RAS only there, so any other option or a schedule that closes the gate,
+/// changes it or opens it beyond the gate height is refused before the run.
+pub fn gate_disqualifiers(gate: &GateDetail) -> Vec<String> {
+    scheduled_gate_disqualifiers(gate, false)
+}
+
+fn scheduled_gate_disqualifiers(gate: &GateDetail, uses_curve: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for (value, column, set) in [
+        (gate.use_momentum, "Use Momentum", "momentum option"),
+        (gate.use_rehbok, "Use Rehbok", "Rehbok weir coefficient"),
+        (
+            gate.use_kindsvater_carter,
+            "Use Kindsvater Carter",
+            "Kindsvater-Carter weir coefficient",
+        ),
+    ] {
+        flag(value, column, set, &mut out);
+    }
+    if uses_curve {
+        if gate.user_curve_set.as_deref().is_none_or(str::is_empty) {
+            out.push("no user curve set".into());
+        }
+    } else {
+        match gate.spillway_shape.as_deref() {
+            Some("Broad Crested") => {}
+            Some(shape) => out.push(format!(
+                "gate spillway shape {shape:?} (broad crested only)"
+            )),
+            None => out.push("no 'Spillway Shape' column".into()),
+        }
+        match gate.user_curve_set.as_deref() {
+            Some("") => {}
+            Some(set) => out.push(format!("user curve set {set:?}")),
+            None => out.push("no 'User Curve Set' column".into()),
+        }
+    }
+    match &gate.openings {
+        Err(reason) => out.push(reason.clone()),
+        Ok(values) if values.is_empty() => out.push("the opening schedule has no ordinates".into()),
+        Ok(values) => {
+            let low = values.iter().copied().fold(f32::INFINITY, f32::min);
+            let high = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if low <= 0.0 && !uses_curve {
+                out.push(format!(
+                    "the opening schedule closes the gate ({low} ft; an open gate only)"
+                ));
+            } else if low < 0.0 {
+                out.push(format!("negative gate opening ({low} ft)"));
+            }
+            match gate.height {
+                Some(height) if f64::from(high) > height => out.push(format!(
+                    "the opening schedule reaches {high} ft, above the gate height {height} ft"
+                )),
+                Some(_) => {}
+                None => out.push("no 'Height' column".into()),
+            }
+            if low != high && !uses_curve {
+                out.push(format!(
+                    "the opening schedule changes from {low} to {high} ft (a constant opening only)"
+                ));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|reason| format!("gate group {:?}: {reason}", gate.name))
+        .collect()
+}
+
+/// The prescribed opening ordinates of gate group `name` at structure node `node` in the
+/// execution boundary file, in the layout `coupling::Series::gate` reads (HEC-RAS 7.0): each
+/// `Time Series of Gate Opening Data for:` block, its control line (node, then `1 T F F` for a
+/// prescribed time series), `Gate: <name>`, the ordinate count and 16-column (hour, opening)
+/// pairs. Only the admission check reads it; the run reads the schedule with `Series::gate`.
+fn prescribed_openings(sidecar: &str, node: f64, name: &str) -> Result<Vec<f32>, String> {
+    const HEADER: &str = "Number of Gate Groups and Internal Boundaries with Gates";
+    const BLOCK: &str = "Time Series of Gate Opening Data for:";
+    let lines: Vec<&str> = sidecar.lines().collect();
+    let Some(start) = lines.iter().position(|line| line.trim() == HEADER) else {
+        return Err("no prescribed opening schedule in the boundary file".into());
+    };
+    let mut k = start + 2;
+    while lines.get(k).is_some_and(|line| line.starts_with(BLOCK)) {
+        let control: Vec<&str> = lines
+            .get(k + 1)
+            .map(|line| line.split_whitespace().collect())
+            .unwrap_or_default();
+        let gate = lines
+            .get(k + 2)
+            .and_then(|line| line.strip_prefix("Gate:"))
+            .map(str::trim);
+        let count = lines
+            .get(k + 3)
+            .and_then(|line| line.trim().parse::<usize>().ok())
+            .ok_or("the opening schedule has no valid ordinate count")?;
+        let mut values = Vec::with_capacity(count);
+        k += 4;
+        while values.len() < count {
+            let line = lines.get(k).ok_or("the opening schedule ends early")?;
+            let (pairs, rest) = line.as_bytes().as_chunks::<16>();
+            if pairs.is_empty() || !rest.is_empty() || values.len() + pairs.len() > count {
+                return Err("the opening schedule is not fixed-width (hour, opening) pairs".into());
+            }
+            for pair in pairs {
+                let value = std::str::from_utf8(&pair[8..])
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .ok_or("the opening schedule has an invalid opening")?;
+                values.push(value);
+            }
+            k += 1;
+        }
+        if control.first().and_then(|c| c.parse::<f64>().ok()) == Some(node) && gate == Some(name) {
+            return if control.get(1..) == Some(&["1", "T", "F", "F"][..]) {
+                Ok(values)
+            } else {
+                Err(format!(
+                    "the opening is not a prescribed time series (control {:?})",
+                    control.get(1..).unwrap_or_default().join(" ")
+                ))
+            };
+        }
+    }
+    Err("no prescribed opening schedule for the gate group".into())
+}
+
+/// The disqualifiers of one same-mesh connection row, in a fixed order.
+pub fn disqualifiers(row: &ConnectionRow, gates: &[GateRow], plan: &PlanContext) -> Vec<String> {
+    connection_disqualifiers(row, gates, plan, crate::RuleSwitches::default())
+}
+
+fn curve_form(row: &ConnectionRow, gates: &[GateRow], switches: crate::RuleSwitches) -> bool {
+    switches.same_mesh_weir_equation
+        && switches.same_mesh_user_gate
+        && row.use_2d_for_overflow == Some(0.0)
+        && matches!(row.use_ws_for_weir_reference, Some(0.0 | 1.0))
+        && row.gate_groups == Some(1.0)
+        && matches!(
+            gates,
+            [GateRow {
+                method: 4.0,
+                head_reference: 0.0
+            }]
+        )
+}
+
+fn connection_disqualifiers(
+    row: &ConnectionRow,
+    gates: &[GateRow],
+    plan: &PlanContext,
+    switches: crate::RuleSwitches,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let curve = curve_form(row, gates, switches);
+    match row.mode.as_str() {
+        "Weir/Gate/Culverts" => {}
+        "Bridge Opening" => out.push("bridge mode (routing type 32)".into()),
+        other => out.push(format!("routing mode {other:?} (routing type 1 only)")),
+    }
+    if !row.has_empty_rc_family() {
+        flag(
+            row.use_rc_family,
+            "Use RC Family",
+            "rating-curve family",
+            &mut out,
+        );
+    }
+    match row.use_2d_for_overflow {
+        None => out.push("no 'Use 2D for Overflow' column".into()),
+        Some(1.0) => {}
+        Some(0.0)
+            if switches.same_mesh_weir_equation
+                && row.weir_shape == "Broad Crested"
+                && (row.gate_groups == Some(0.0) || curve)
+                && row.culvert_groups == Some(0.0) => {}
+        Some(_) => out.push("weir-equation overflow (Use 2D for Overflow = 0; design C3)".into()),
+    }
+    if !matches!(row.weir_shape.as_str(), "Broad Crested" | "Ogee") {
+        out.push(format!("weir shape {:?}", row.weir_shape));
+    }
+    match row.culvert_groups {
+        None => out.push("no 'Culvert Groups' column".into()),
+        Some(1.0)
+            if switches.same_mesh_culvert
+                && row.gate_groups == Some(0.0)
+                && row.use_2d_for_overflow == Some(1.0) => {}
+        Some(n) if n != 0.0 => out.push(format!("{n} culvert group(s)")),
+        Some(_) => {}
+    }
+    match row.gate_groups {
+        None => out.push("no 'Gate Groups' column".into()),
+        Some(0.0) => {}
+        Some(1.0) => {
+            if gates.len() != 1 {
+                out.push(format!(
+                    "gate group count 1 but {} gate group row(s)",
+                    gates.len()
+                ));
+            } else if !curve && (gates[0].method != 0.0 || gates[0].head_reference != 0.0) {
+                out.push(format!(
+                    "non-sluice gate (method {}, head reference {})",
+                    gates[0].method, gates[0].head_reference
+                ));
+            }
+        }
+        Some(n) => out.push(format!("{n} gate groups (at most one sluice group)")),
+    }
+    // The gate law takes its heads from the cell water surfaces. With the weir reference off the
+    // plan is taken to ask for energy-grade heads (assumption), which are not implemented.
+    if row.gate_groups.is_some_and(|groups| groups > 0.0) && !curve {
+        match row.use_ws_for_weir_reference {
+            Some(1.0) => {}
+            None => out.push("no 'Use WS for Weir Reference' column".into()),
+            Some(_) => out.push(
+                "gate heads from the energy grade (Use WS for Weir Reference = 0), not implemented"
+                    .into(),
+            ),
+        }
+    }
+    flag(
+        row.override_hw,
+        "Use Override HW Connectivity",
+        "override HW connectivity",
+        &mut out,
+    );
+    flag(
+        row.override_tw,
+        "Use Override TW Connectivity",
+        "override TW connectivity",
+        &mut out,
+    );
+    flag(
+        row.use_velocity_into_2d,
+        "Use Velocity into 2D",
+        "velocity transfer into 2D",
+        &mut out,
+    );
+    if plan.breach {
+        out.push("breach (Plan Data/Breach Data)".into());
+    }
+    if !plan.two_d_only {
+        out.push("1D reaches in the plan (2D-only plans only)".into());
+    }
+    match plan.equation_sets.as_slice() {
+        [e] if e == "Diffusion Wave" => {}
+        sets => out.push(format!("2D Equation Set {sets:?} (diffusion wave only)")),
+    }
+    if plan.ruleset != RuleSet::Hecras70 {
+        out.push(format!(
+            "rule set {} (HEC-RAS 7.0 only)",
+            plan.ruleset.name()
+        ));
+    }
+    out
+}
+
+fn texts(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Texts(v)) => v.clone(),
+        Some(Value::Text(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// Classify every same-mesh connection in the bundle, in structure-table order. A connection
+/// that fits a form admitted by default raises no refusal and is left out.
+pub fn classify(bundle: &Bundle) -> Result<Vec<Classified>, String> {
+    Ok(connections(bundle)?
+        .into_iter()
+        .filter(|c| !c.admitted_by_default())
+        .map(|c| c.classified)
+        .collect())
+}
+
+/// Whether the plan has a same-mesh connection with gates, admitted or not.
+pub fn has_gated_connection(bundle: &Bundle) -> Result<bool, String> {
+    Ok(connections(bundle)?.iter().any(|c| c.gated))
+}
+
+/// Whether the plan has at least one same-mesh connection and none of them has gates.
+pub fn has_only_ungated_connections(bundle: &Bundle) -> Result<bool, String> {
+    let all = connections(bundle)?;
+    Ok(!all.is_empty() && all.iter().all(|c| !c.gated))
+}
+
+/// One same-mesh connection as [`connections`] reads it.
+struct Connection {
+    classified: Classified,
+    gated: bool,
+    /// The form runs only with the opt-in, whatever [`default_admitted`] says for it.
+    opt_in_only: bool,
+}
+
+impl Connection {
+    fn admitted_by_default(&self) -> bool {
+        self.classified.is_qualified() && default_admitted(self.gated) && !self.opt_in_only
+    }
+}
+
+/// Every same-mesh connection with its disqualifiers.
+fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
+    let h = &bundle.h5;
+    let count = h
+        .shape(STRUCTURES)?
+        .and_then(|s| s.first().copied())
+        .unwrap_or(0);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let fields = h.compound_strings(
+        STRUCTURES,
+        &[
+            "Type",
+            "Mode",
+            "US Type",
+            "US SA/2D",
+            "DS Type",
+            "DS SA/2D",
+            "Weir Shape",
+            "Connection",
+        ],
+    )?;
+    let column = |name: &str| h.compound_number(STRUCTURES, name).ok();
+    let [
+        rc,
+        overflow,
+        culverts,
+        gates,
+        hw,
+        tw,
+        velocity,
+        ws_reference,
+    ] = [
+        "Use RC Family",
+        "Use 2D for Overflow",
+        "Culvert Groups",
+        "Gate Groups",
+        "Use Override HW Connectivity",
+        "Use Override TW Connectivity",
+        "Use Velocity into 2D",
+        "Use WS for Weir Reference",
+    ]
+    .map(column);
+    let rc_counts = h.compound_number(TABLES, "RC (Count)").ok();
+    let at = |values: &Option<Vec<f64>>, i: usize| values.as_ref().and_then(|v| v.get(i).copied());
+    let gate_rows: Vec<(f64, GateRow)> = if h.exists(GATES)? {
+        let ids = h.compound_number(GATES, "Structure ID")?;
+        let methods = h.compound_number(GATES, "Method")?;
+        let references = h.compound_number(GATES, "Head Reference")?;
+        ids.into_iter()
+            .zip(methods.into_iter().zip(references))
+            .map(|(id, (method, head_reference))| {
+                (
+                    id,
+                    GateRow {
+                        method,
+                        head_reference,
+                    },
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // The gate options and opening schedule of each gate group (`gate_disqualifiers`).
+    let gate_detail = if h.exists(GATES)? {
+        let number = |field: &str| h.compound_number(GATES, field).ok();
+        let text = |field: &str| {
+            h.compound_strings(GATES, &[field]).ok().map(|rows| {
+                rows.into_iter()
+                    .map(|mut r| r.remove(0))
+                    .collect::<Vec<_>>()
+            })
+        };
+        Some((
+            h.compound_strings(GATES, &["Name"])?,
+            [
+                "Height",
+                "Use Momentum",
+                "Use Rehbok",
+                "Use Kindsvater Carter",
+            ]
+            .map(number),
+            ["Spillway Shape", "User Curve Set"].map(text),
+            h.compound_number(STRUCTURES, "SNN ID").ok(),
+        ))
+    } else {
+        None
+    };
+    let mut sidecar: Option<Result<String, String>> = None;
+    let parameters = &bundle.summary.plan_parameters;
+    let mut equation_sets = texts(parameters.get("2D Equation Set"));
+    equation_sets.sort();
+    equation_sets.dedup();
+    let plan = PlanContext {
+        equation_sets,
+        two_d_only: parameters.get("2D Only").and_then(Value::as_text) == Some("True"),
+        breach: fast_unsteady_bundle::breach::requires_routing(bundle),
+        ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
+    };
+    let mut out = Vec::new();
+    for (i, item) in fields.iter().enumerate() {
+        let same_mesh =
+            item[0] == "Connection" && item[2] == "2D" && item[4] == "2D" && item[3] == item[5];
+        if !same_mesh {
+            continue;
+        }
+        let row = ConnectionRow {
+            name: item[7].clone(),
+            mode: item[1].clone(),
+            weir_shape: item[6].clone(),
+            use_2d_for_overflow: at(&overflow, i),
+            use_rc_family: at(&rc, i),
+            rc_count: at(&rc_counts, i),
+            culvert_groups: at(&culverts, i),
+            gate_groups: at(&gates, i),
+            override_hw: at(&hw, i),
+            override_tw: at(&tw, i),
+            use_velocity_into_2d: at(&velocity, i),
+            use_ws_for_weir_reference: at(&ws_reference, i),
+        };
+        let own: Vec<GateRow> = gate_rows
+            .iter()
+            .filter(|(id, _)| *id == i as f64)
+            .map(|&(_, g)| g)
+            .collect();
+        let switches = crate::rule_switches::switches();
+        let curve = curve_form(&row, &own, switches);
+        let mut reasons = connection_disqualifiers(&row, &own, &plan, switches);
+        if let Some((names, [height, momentum, rehbok, kindsvater], [shape, curves], nodes)) =
+            &gate_detail
+        {
+            let texts = |values: &Option<Vec<String>>, g: usize| {
+                values.as_ref().and_then(|v| v.get(g).cloned())
+            };
+            for (g, _) in gate_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (id, _))| *id == i as f64)
+            {
+                let name = names[g][0].clone();
+                let text = sidecar.get_or_insert_with(|| {
+                    std::fs::read(&bundle.summary.boundary_sidecar.path)
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .map_err(|e| format!("the boundary file is not readable ({e})"))
+                });
+                let openings = match (&*text, at(nodes, i)) {
+                    (Err(e), _) => Err(e.clone()),
+                    (Ok(_), None) => Err("no 'SNN ID' column".into()),
+                    (Ok(text), Some(node)) => prescribed_openings(text, node, &name),
+                };
+                let detail = GateDetail {
+                    name,
+                    height: at(height, g),
+                    use_momentum: at(momentum, g),
+                    use_rehbok: at(rehbok, g),
+                    use_kindsvater_carter: at(kindsvater, g),
+                    spillway_shape: texts(shape, g),
+                    user_curve_set: texts(curves, g),
+                    openings,
+                };
+                reasons.extend(scheduled_gate_disqualifiers(&detail, curve));
+                if curve
+                    && let Some(name) = detail
+                        .user_curve_set
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                    && let Err(error) =
+                        fast_unsteady_fd1d::structure_user_gate::UserGateCurve::read_connection(
+                            h, i, name,
+                        )
+                {
+                    reasons.push(error.to_string());
+                }
+            }
+        }
+        let gated = row.gate_groups.is_some_and(|groups| groups > 0.0);
+        let opt_in_only = row.has_empty_rc_family();
+        let classified = Classified {
+            disqualifiers: reasons,
+            name: row.name,
+            area: item[3].clone(),
+        };
+        out.push(Connection {
+            classified,
+            gated,
+            opt_in_only,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qualified_row() -> ConnectionRow {
+        ConnectionRow {
+            name: "Sayers Dam".into(),
+            mode: "Weir/Gate/Culverts".into(),
+            weir_shape: "Ogee".into(),
+            use_2d_for_overflow: Some(1.0),
+            use_rc_family: Some(0.0),
+            rc_count: Some(0.0),
+            culvert_groups: Some(0.0),
+            gate_groups: Some(1.0),
+            override_hw: Some(0.0),
+            override_tw: Some(0.0),
+            use_velocity_into_2d: Some(0.0),
+            use_ws_for_weir_reference: Some(1.0),
+        }
+    }
+
+    fn dw_plan() -> PlanContext {
+        PlanContext {
+            equation_sets: vec!["Diffusion Wave".into()],
+            two_d_only: true,
+            breach: false,
+            ruleset: RuleSet::Hecras70,
+        }
+    }
+
+    const SLUICE: GateRow = GateRow {
+        method: 0.0,
+        head_reference: 0.0,
+    };
+
+    fn classified(row: &ConnectionRow, gates: &[GateRow], plan: &PlanContext) -> Classified {
+        Classified {
+            name: row.name.clone(),
+            area: "BaldEagleCr".into(),
+            disqualifiers: disqualifiers(row, gates, plan),
+        }
+    }
+
+    #[test]
+    fn refusal_key_is_stable() {
+        assert_eq!(REFUSAL_KEY, "geometry.same_mesh_connection");
+        assert_eq!(UNQUALIFIED_KEY, "geometry.same_mesh_experimental");
+        assert_eq!(
+            CREST_ABOVE_LAST_KNOT_KEY,
+            "geometry.same_mesh_crest_above_last_knot"
+        );
+        assert_eq!(GATE_RANGE_KEY, "geometry.same_mesh_gate_range");
+        assert_eq!(STOP_KEYS, [CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY]);
+    }
+
+    /// Flipping either constant admits a form by default: that needs a HEC-RAS comparison, so the
+    /// flip must change this test with it.
+    #[test]
+    fn no_form_is_admitted_by_default() {
+        let both = [default_admitted(false), default_admitted(true)];
+        assert_eq!(both, [false; 2]);
+    }
+
+    /// BaldEagle p03 (no breach): ogee crest, 2D overflow, one sluice group.
+    #[test]
+    fn ogee_with_one_sluice_group_and_2d_overflow_fits_experimental_form() {
+        let c = classified(&qualified_row(), &[SLUICE], &dw_plan());
+        assert!(c.is_qualified(), "{:?}", c.disqualifiers);
+        assert_eq!(c.key(), UNQUALIFIED_KEY);
+        assert_eq!(
+            c.detail(),
+            "Sayers Dam (same-mesh in BaldEagleCr): experimental routing requires --allow-unqualified-feature geometry.same_mesh_experimental"
+        );
+    }
+
+    /// A set rating-curve flag with no curve fits the experimental form, and only that form: it
+    /// is refused without the opt-in even where the form would be admitted by default.
+    #[test]
+    fn an_empty_rating_curve_family_runs_only_with_the_opt_in() {
+        let row = ConnectionRow {
+            use_rc_family: Some(1.0),
+            rc_count: Some(0.0),
+            ..qualified_row()
+        };
+        assert!(row.has_empty_rc_family());
+        let c = classified(&row, &[SLUICE], &dw_plan());
+        assert!(c.is_qualified(), "{:?}", c.disqualifiers);
+        assert_eq!(c.key(), UNQUALIFIED_KEY);
+        for gated in [false, true] {
+            let connection = Connection {
+                classified: c.clone(),
+                gated,
+                opt_in_only: row.has_empty_rc_family(),
+            };
+            assert!(!connection.admitted_by_default());
+        }
+        assert!(!qualified_row().has_empty_rc_family());
+        let with_curves = ConnectionRow {
+            rc_count: Some(1.0),
+            ..row
+        };
+        assert!(!with_curves.has_empty_rc_family());
+        assert_eq!(
+            classified(&with_curves, &[SLUICE], &dw_plan()).key(),
+            REFUSAL_KEY
+        );
+    }
+
+    /// The regional benchmark structure targets: broad-crested, 2D overflow, no gates.
+    #[test]
+    fn broad_crested_without_gates_fits_experimental_form() {
+        let row = ConnectionRow {
+            weir_shape: "Broad Crested".into(),
+            gate_groups: Some(0.0),
+            ..qualified_row()
+        };
+        assert!(classified(&row, &[], &dw_plan()).is_qualified());
+    }
+
+    #[test]
+    fn every_other_form_has_a_pinned_detail() {
+        let plan = dw_plan();
+        let cases: Vec<(ConnectionRow, Vec<GateRow>, PlanContext, &str)> = vec![
+            (
+                ConnectionRow {
+                    mode: "Bridge Opening".into(),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "bridge mode (routing type 32)",
+            ),
+            (
+                ConnectionRow {
+                    mode: "Linear Routing".into(),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "routing mode \"Linear Routing\" (routing type 1 only)",
+            ),
+            (
+                ConnectionRow {
+                    use_rc_family: Some(1.0),
+                    rc_count: Some(2.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "rating-curve family",
+            ),
+            (
+                ConnectionRow {
+                    use_rc_family: Some(1.0),
+                    rc_count: None,
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "rating-curve family",
+            ),
+            (
+                ConnectionRow {
+                    use_2d_for_overflow: Some(0.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "weir-equation overflow (Use 2D for Overflow = 0; design C3)",
+            ),
+            (
+                ConnectionRow {
+                    weir_shape: "Hager".into(),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "weir shape \"Hager\"",
+            ),
+            (
+                ConnectionRow {
+                    culvert_groups: Some(2.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "2 culvert group(s)",
+            ),
+            (
+                ConnectionRow {
+                    gate_groups: Some(2.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE, SLUICE],
+                plan.clone(),
+                "2 gate groups (at most one sluice group)",
+            ),
+            (
+                qualified_row(),
+                vec![GateRow {
+                    method: 1.0,
+                    head_reference: 0.0,
+                }],
+                plan.clone(),
+                "non-sluice gate (method 1, head reference 0)",
+            ),
+            (
+                qualified_row(),
+                vec![GateRow {
+                    method: 0.0,
+                    head_reference: 1.0,
+                }],
+                plan.clone(),
+                "non-sluice gate (method 0, head reference 1)",
+            ),
+            (
+                qualified_row(),
+                vec![],
+                plan.clone(),
+                "gate group count 1 but 0 gate group row(s)",
+            ),
+            (
+                ConnectionRow {
+                    override_hw: Some(1.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "override HW connectivity",
+            ),
+            (
+                ConnectionRow {
+                    override_tw: Some(1.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "override TW connectivity",
+            ),
+            (
+                ConnectionRow {
+                    use_velocity_into_2d: Some(1.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "velocity transfer into 2D",
+            ),
+            (
+                ConnectionRow {
+                    use_2d_for_overflow: None,
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "no 'Use 2D for Overflow' column",
+            ),
+            (
+                ConnectionRow {
+                    use_ws_for_weir_reference: Some(0.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "gate heads from the energy grade (Use WS for Weir Reference = 0), not implemented",
+            ),
+            (
+                ConnectionRow {
+                    use_ws_for_weir_reference: None,
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "no 'Use WS for Weir Reference' column",
+            ),
+            (
+                qualified_row(),
+                vec![SLUICE],
+                PlanContext {
+                    breach: true,
+                    ..plan.clone()
+                },
+                "breach (Plan Data/Breach Data)",
+            ),
+            (
+                qualified_row(),
+                vec![SLUICE],
+                PlanContext {
+                    two_d_only: false,
+                    ..plan.clone()
+                },
+                "1D reaches in the plan (2D-only plans only)",
+            ),
+            (
+                qualified_row(),
+                vec![SLUICE],
+                PlanContext {
+                    equation_sets: vec!["SWE-ELM".into()],
+                    ..plan.clone()
+                },
+                "2D Equation Set [\"SWE-ELM\"] (diffusion wave only)",
+            ),
+            (
+                qualified_row(),
+                vec![SLUICE],
+                PlanContext {
+                    ruleset: RuleSet::Hecras66,
+                    ..plan.clone()
+                },
+                "rule set hecras_6_6 (HEC-RAS 7.0 only)",
+            ),
+        ];
+        for (row, gates, plan, expected) in cases {
+            let c = classified(&row, &gates, &plan);
+            assert_eq!(c.disqualifiers, [expected], "{row:?} {gates:?} {plan:?}");
+            assert_eq!(c.key(), REFUSAL_KEY);
+            assert_eq!(
+                c.detail(),
+                format!("{} (same-mesh in BaldEagleCr): {expected}", row.name)
+            );
+        }
+    }
+
+    #[test]
+    fn user_curve_requires_both_switches_and_the_compiled_reference_settings() {
+        let plan = dw_plan();
+        let row = ConnectionRow {
+            weir_shape: "Broad Crested".into(),
+            use_2d_for_overflow: Some(0.0),
+            use_ws_for_weir_reference: Some(0.0),
+            ..qualified_row()
+        };
+        let gate = GateRow {
+            method: 4.0,
+            head_reference: 0.0,
+        };
+        let switches = crate::RuleSwitches {
+            same_mesh_weir_equation: true,
+            same_mesh_user_gate: true,
+            ..Default::default()
+        };
+        assert!(connection_disqualifiers(&row, &[gate], &plan, switches).is_empty());
+        let water_surface = ConnectionRow {
+            use_ws_for_weir_reference: Some(1.0),
+            ..row.clone()
+        };
+        assert!(connection_disqualifiers(&water_surface, &[gate], &plan, switches).is_empty());
+        for toggle in [
+            crate::RuleSwitches {
+                same_mesh_user_gate: false,
+                ..switches
+            },
+            crate::RuleSwitches {
+                same_mesh_weir_equation: false,
+                ..switches
+            },
+        ] {
+            assert!(!connection_disqualifiers(&row, &[gate], &plan, toggle).is_empty());
+        }
+        let no_reference = ConnectionRow {
+            use_ws_for_weir_reference: None,
+            ..row.clone()
+        };
+        assert!(!connection_disqualifiers(&no_reference, &[gate], &plan, switches).is_empty());
+        assert!(
+            !connection_disqualifiers(
+                &row,
+                &[GateRow {
+                    head_reference: 1.0,
+                    ..gate
+                }],
+                &plan,
+                switches
+            )
+            .is_empty()
+        );
+    }
+
+    /// A missing or disabled 2D overflow setting refuses the original crest-table route.
+    #[test]
+    fn crest_tables_need_the_2d_overflow_method() {
+        let plan = dw_plan();
+        for (gate_groups, gates) in [(Some(1.0), vec![SLUICE]), (Some(0.0), Vec::new())] {
+            let row = ConnectionRow {
+                gate_groups,
+                ..qualified_row()
+            };
+            assert!(classified(&row, &gates, &plan).is_qualified());
+            for (setting, detail) in [
+                (
+                    Some(0.0),
+                    "weir-equation overflow (Use 2D for Overflow = 0; design C3)",
+                ),
+                (None, "no 'Use 2D for Overflow' column"),
+            ] {
+                let row = ConnectionRow {
+                    use_2d_for_overflow: setting,
+                    ..row.clone()
+                };
+                let refused = classified(&row, &gates, &plan);
+                assert!(!refused.is_qualified());
+                assert_eq!(refused.key(), REFUSAL_KEY);
+                assert_eq!(refused.disqualifiers, [detail], "{gate_groups:?}");
+            }
+        }
+    }
+
+    /// BaldEagle g02 (Dam: ogee, weir-equation overflow, gated) lists each disqualifier once.
+    #[test]
+    fn several_disqualifiers_are_joined_in_order() {
+        let row = ConnectionRow {
+            use_2d_for_overflow: Some(0.0),
+            culvert_groups: Some(1.0),
+            ..qualified_row()
+        };
+        let plan = PlanContext {
+            breach: true,
+            ..dw_plan()
+        };
+        assert_eq!(
+            classified(&row, &[SLUICE], &plan).detail(),
+            "Sayers Dam (same-mesh in BaldEagleCr): weir-equation overflow (Use 2D for Overflow = 0; design C3); 1 culvert group(s); breach (Plan Data/Breach Data)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod p06_gate_form_tests {
+    use super::*;
+
+    /// Stock BaldEagle p06's execution boundary file, gate section (BaldEagleDamBrk.b06 of the
+    /// HEC-RAS 7.0.2 one-core run): Sayers Dam at node 2, Gate #1, 21 ordinates of 2 ft.
+    const P06_GATES: &str = "Number of Gate Groups and Internal Boundaries with Gates\r
+       1      21       1       0\r
+Time Series of Gate Opening Data for:Sayers Dam      \r
+       2       1       T       F       F\r
+Gate:Gate #1     \r
+      21\r
+       0       2       6       2      12       2      18       2      24       2\r
+      30       2      36       2      42       2      48       2      54       2\r
+      60       2      66       2      72       2      78       2      84       2\r
+      90       2      96       2     102       2     108       2     114       2\r
+     120       2\r
+";
+
+    /// The gate group of stock p06 and the gated BaldEagle p03 base plan.
+    fn p06_gate() -> GateDetail {
+        GateDetail {
+            name: "Gate #1".into(),
+            height: Some(15.0),
+            use_momentum: Some(0.0),
+            use_rehbok: Some(0.0),
+            use_kindsvater_carter: Some(0.0),
+            spillway_shape: Some("Broad Crested".into()),
+            user_curve_set: Some(String::new()),
+            openings: prescribed_openings(P06_GATES, 2.0, "Gate #1"),
+        }
+    }
+
+    #[test]
+    fn p06_schedule_reads_21_openings_of_2_ft() {
+        assert_eq!(
+            prescribed_openings(P06_GATES, 2.0, "Gate #1"),
+            Ok(vec![2.0; 21])
+        );
+    }
+
+    #[test]
+    fn p06_and_be_p03r2_gate_groups_are_not_refused() {
+        assert_eq!(gate_disqualifiers(&p06_gate()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_other_gate_option_has_a_pinned_detail() {
+        let cases: Vec<(GateDetail, &str)> = vec![
+            (
+                GateDetail {
+                    use_momentum: Some(1.0),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": momentum option",
+            ),
+            (
+                GateDetail {
+                    use_rehbok: Some(1.0),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": Rehbok weir coefficient",
+            ),
+            (
+                GateDetail {
+                    use_kindsvater_carter: Some(1.0),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": Kindsvater-Carter weir coefficient",
+            ),
+            (
+                GateDetail {
+                    use_momentum: None,
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": no 'Use Momentum' column",
+            ),
+            (
+                GateDetail {
+                    spillway_shape: Some("Ogee".into()),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": gate spillway shape \"Ogee\" (broad crested only)",
+            ),
+            (
+                GateDetail {
+                    user_curve_set: Some("Curves A".into()),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": user curve set \"Curves A\"",
+            ),
+            (
+                GateDetail {
+                    openings: Ok(vec![2.0, 2.0, 0.0]),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": the opening schedule closes the gate (0 ft; an open gate only); \
+                 gate group \"Gate #1\": the opening schedule changes from 0 to 2 ft (a constant opening only)",
+            ),
+            (
+                GateDetail {
+                    openings: Ok(vec![16.0]),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": the opening schedule reaches 16 ft, above the gate height 15 ft",
+            ),
+            (
+                GateDetail {
+                    openings: Ok(vec![2.0, 3.5]),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": the opening schedule changes from 2 to 3.5 ft (a constant opening only)",
+            ),
+            (
+                GateDetail {
+                    openings: Ok(Vec::new()),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": the opening schedule has no ordinates",
+            ),
+            (
+                GateDetail {
+                    openings: prescribed_openings(P06_GATES, 3.0, "Gate #1"),
+                    ..p06_gate()
+                },
+                "gate group \"Gate #1\": no prescribed opening schedule for the gate group",
+            ),
+        ];
+        for (gate, expected) in cases {
+            assert_eq!(gate_disqualifiers(&gate).join("; "), expected);
+        }
+    }
+
+    #[test]
+    fn a_gate_opening_that_is_not_a_prescribed_time_series_is_refused() {
+        let elevation = P06_GATES.replace(
+            "2       1       T       F       F",
+            "2       2       T       F       F",
+        );
+        assert_eq!(
+            prescribed_openings(&elevation, 2.0, "Gate #1"),
+            Err("the opening is not a prescribed time series (control \"2 T F F\")".into())
+        );
+        assert_eq!(
+            prescribed_openings("no gates here\r\n", 2.0, "Gate #1"),
+            Err("no prescribed opening schedule in the boundary file".into())
+        );
+        let short = P06_GATES.replace("     120       2\r\n", "");
+        assert_eq!(
+            prescribed_openings(&short, 2.0, "Gate #1"),
+            Err("the opening schedule ends early".into())
+        );
+    }
+}

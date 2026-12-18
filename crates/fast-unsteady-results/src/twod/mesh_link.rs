@@ -1,0 +1,662 @@
+//! Native-layout results for a gated weir connection between two 2D areas.
+
+use super::BlockRows;
+use crate::{BASE_SUMMARY, ResultsTree, UNSTEADY, VolumeAccounting, variable_unit};
+use fast_unsteady_h5::build::{
+    attr_f32, attr_i32, attr_str, f32_dataset, i32_dataset, string_dataset,
+};
+
+#[derive(Debug, Clone)]
+pub struct MeshLinkGeometry {
+    pub connection_name: String,
+    /// The connection's gate group, empty for a connection without gates: then no gate
+    /// datasets are written, and no `Structure Variables` either (see `add_connection`).
+    pub gate_name: String,
+    /// Optional culvert group name and its endpoint cells.
+    pub culvert: Option<(String, [i32; 2])>,
+    pub equation_weir: bool,
+    pub node_pointer: i32,
+    pub starting_station: f32,
+    pub reference_station: f32,
+    pub face_points: [Vec<i32>; 2],
+    pub face_point_stations: [Vec<f32>; 2],
+    /// Headwater and tailwater perimeter cells.
+    pub cells: [Vec<i32>; 2],
+    pub segment_stations: Vec<f32>,
+    /// Headwater and tailwater cell of each segment.
+    pub segment_cells: [Vec<i32>; 2],
+    /// Headwater and tailwater cell of each gate opening centerline.
+    pub gate_cells: [Vec<i32>; 2],
+    /// HEC-RAS 6.6 reuses the `Headwater Cells` dataspace when creating
+    /// `Tailwater Cells`, writing only the first `cells[0].len()` tailwater cells in that 1D
+    /// dataset while keeping all tailwater cells in `HW TW Cells/Water Surface TW Cells`.
+    pub truncate_tailwater_cells_to_headwater: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MeshLinkSample {
+    pub gate: [f32; 6],
+    pub culvert: Option<[f32; 5]>,
+    pub structure: [f32; 5],
+    pub weir: [f32; 9],
+    pub segment_flows: Vec<f32>,
+    /// Headwater and tailwater perimeter cell stages.
+    pub cells: [Vec<f32>; 2],
+    /// Headwater and tailwater water surfaces at the segment stations.
+    pub segment_stages: [Vec<f32>; 2],
+}
+
+/// Per-area volume accounting attributes that native writes on the summary group of each
+/// area of a two-mesh run, with the connection transfer as internal flow.
+pub fn add_area_volume_attributes(
+    tree: &mut ResultsTree,
+    area: &str,
+    volume: &VolumeAccounting,
+    [external_in, external_out, internal_in, internal_out]: [f32; 4],
+) {
+    tree.group(
+        &format!("{BASE_SUMMARY}/2D Flow Areas/{area}"),
+        vec![
+            attr_str("Vol Accounting", "Volume Accounting in Acre Feet"),
+            attr_f32("Vol Accounting Starting Volume", volume.volume_start),
+            attr_f32("Vol Accounting Ending Volume", volume.volume_end),
+            attr_f32("Vol Accounting External Inflow", external_in),
+            attr_f32("Vol Accounting External Outflow", external_out),
+            attr_f32("Vol Accounting Internal Inflow", internal_in),
+            attr_f32("Vol Accounting Internal Outflow", internal_out),
+            attr_f32("Vol Acct. Inflow from Net Precip", 0.0),
+            attr_f32("Vol Accounting Error", volume.error),
+            attr_f32("Vol Accounting Error Percentage", volume.error_percent),
+        ],
+    );
+}
+
+/// Write the connection datasets on the three fixed-step output clocks.
+pub fn add_mesh_link(
+    tree: &mut ResultsTree,
+    geometry: &MeshLinkGeometry,
+    samples: &[MeshLinkSample],
+    blocks: &BlockRows,
+) -> Result<(), String> {
+    let name = &geometry.connection_name;
+    add_connection(
+        tree,
+        geometry,
+        samples,
+        blocks,
+        [
+            format!("SA 2D Area Conn/{name}"),
+            format!("SA 2D Area Conn/{name}"),
+        ],
+        true,
+    )
+}
+
+/// Write a same-mesh SA/2D connection (design C): the two-mesh layout without `Weir
+/// Variables`, under `2D Flow Areas/<area>/2D Hyd Conn/<name>` in the base block and
+/// `SA 2D Area Conn/<area> <name>` in the DSS blocks. The base-block group is also hard-linked
+/// as `SA 2D Area Conn/<area> <name>`: one object under two names, as native writes it
+/// (BaldEagle N1, p03 and p06 natives, HEC-RAS 7.0.2).
+pub fn add_same_mesh_connection(
+    tree: &mut ResultsTree,
+    area: &str,
+    geometry: &MeshLinkGeometry,
+    samples: &[MeshLinkSample],
+    blocks: &BlockRows,
+) -> Result<(), String> {
+    let name = &geometry.connection_name;
+    let own = format!("2D Flow Areas/{area}/2D Hyd Conn/{name}");
+    let alias = format!("SA 2D Area Conn/{area} {name}");
+    add_connection(
+        tree,
+        geometry,
+        samples,
+        blocks,
+        [own.clone(), alias.clone()],
+        geometry.equation_weir,
+    )?;
+    let base = format!("{UNSTEADY}/Output/Output Blocks/Base Output/Unsteady Time Series");
+    let parent = format!("{base}/SA 2D Area Conn");
+    if !tree.groups.iter().any(|(path, _)| *path == parent) {
+        tree.groups.push((parent, Vec::new()));
+    }
+    tree.hard_links
+        .push((format!("{base}/{alias}"), format!("{base}/{own}")));
+    Ok(())
+}
+
+/// `paths` are the connection group below the base and the DSS time-series roots.
+fn add_connection(
+    tree: &mut ResultsTree,
+    geometry: &MeshLinkGeometry,
+    samples: &[MeshLinkSample],
+    blocks: &BlockRows,
+    paths: [String; 2],
+    weir_variables: bool,
+) -> Result<(), String> {
+    let g = geometry;
+    let n = g.segment_stations.len();
+    if n < 2
+        || samples.is_empty()
+        || !blocks.is_valid()
+        || g.segment_cells.iter().any(|cells| cells.len() + 1 != n)
+        || (0..2).any(|k| g.face_points[k].len() != g.face_point_stations[k].len())
+        || samples.iter().any(|s| {
+            s.segment_flows.len() != n
+                || s.culvert.is_some() != g.culvert.is_some()
+                || s.segment_stages.iter().any(|v| v.len() != n)
+                || (0..2).any(|k| s.cells[k].len() != g.cells[k].len())
+        })
+    {
+        return Err(format!(
+            "{}: inconsistent connection result dimensions",
+            g.connection_name
+        ));
+    }
+    // Native writes no gate datasets for a connection without gates (BaldEagle N1). Its
+    // `Structure Variables` then has four columns whose stages are reported at a weir station
+    // not yet traced, so the dataset is omitted and the CLI reports the omission.
+    let gated = !g.gate_name.is_empty();
+    let sides = ["Headwater", "Tailwater"];
+    for (index, &block) in blocks.blocks().iter().enumerate() {
+        let root = format!("{UNSTEADY}/Output/Output Blocks/{block}/Unsteady Time Series");
+        let conn = format!("{root}/{}", paths[usize::from(block != "Base Output")]);
+        let info = format!("{conn}/Geometric Info");
+        let segments = format!("{conn}/HW TW Segments");
+        let rows = blocks.select(index, samples);
+        tree.group(&conn, vec![attr_i32("Node Pointer", g.node_pointer)]);
+        tree.group(
+            &segments,
+            vec![attr_str(
+                "HW TW Segments",
+                "Structure Segments Between any HW and/or TW Intersection",
+            )],
+        );
+        for (k, side) in sides.into_iter().enumerate() {
+            let tag = ["HW", "TW"][k];
+            let reported_cells: &[i32] = if k == 1 && g.truncate_tailwater_cells_to_headwater {
+                &g.cells[1][..g.cells[1].len().min(g.cells[0].len())]
+            } else {
+                &g.cells[k]
+            };
+            let gate_cells = gated.then(|| {
+                (
+                    format!(
+                        "{info}/Gates and Culverts/{}/Gate CL Cell {tag}",
+                        g.gate_name
+                    ),
+                    g.gate_cells[k].as_slice(),
+                )
+            });
+            let culvert_cells = g.culvert.as_ref().map(|(name, endpoints)| {
+                (
+                    format!("{info}/Gates and Culverts/{name}/Culvert CL Cell {tag}"),
+                    &endpoints[k..=k],
+                )
+            });
+            for (name, values) in gate_cells.into_iter().chain(culvert_cells).chain([
+                (
+                    format!("{info}/{side} Face Points"),
+                    g.face_points[k].as_slice(),
+                ),
+                (format!("{conn}/{side} Cells"), reported_cells),
+            ]) {
+                tree.datasets
+                    .push(i32_dataset(&name, &[values.len() as u64], values, vec![]));
+            }
+            let stations = &g.face_point_stations[k];
+            tree.datasets.push(f32_dataset(
+                &format!("{info}/{side} Face Points Stations"),
+                &[stations.len() as u64],
+                stations,
+                vec![],
+            ));
+            let cells: Vec<_> = g.segment_cells[k]
+                .iter()
+                .map(|id| format!("{id:>10}"))
+                .collect();
+            let mut ids = string_dataset(&format!("{segments}/{side} Cells"), 10, &cells, false);
+            ids.attrs.push(attr_str(
+                &format!("{side} Cells"),
+                "The given Segment is inside of this Cell",
+            ));
+            tree.datasets.push(ids);
+        }
+        tree.datasets.push(f32_dataset(
+            &format!("{segments}/HW TW Station"),
+            &[n as u64],
+            &g.segment_stations,
+            vec![attr_str(
+                "HW TW Station",
+                "Starting/Ending station for given segment",
+            )],
+        ));
+
+        let values = |get: &dyn Fn(&MeshLinkSample) -> &[f32]| {
+            rows.iter()
+                .flat_map(|s| get(s))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        let mut add = |name: String, width: usize, data: Vec<f32>, attrs| {
+            tree.datasets.push(f32_dataset(
+                &name,
+                &[rows.len() as u64, width as u64],
+                &data,
+                attrs,
+            ));
+        };
+        if gated {
+            add(
+                format!("{conn}/Gate Groups/{}", g.gate_name),
+                6,
+                values(&|s| &s.gate),
+                vec![variable_unit(&[
+                    ("Gate Flow", "cfs"),
+                    ("Gate Opening", "ft"),
+                    ("Stage HW", "ft"),
+                    ("Stage TW", "ft"),
+                    ("Gate Area", "ft^2"),
+                    ("Gate Submergence", ""),
+                ])],
+            );
+        }
+        if let Some((name, _)) = &g.culvert {
+            add(
+                format!("{conn}/Culvert Groups/{name}"),
+                5,
+                values(&|s| s.culvert.as_ref().unwrap()),
+                vec![variable_unit(&[
+                    ("Culvert Flow", "cfs"),
+                    ("Stage HW", "ft"),
+                    ("Stage TW", "ft"),
+                    ("Velocity HW", "ft/s"),
+                    ("Velocity TW", "ft/s"),
+                ])],
+            );
+        }
+        if gated || g.culvert.is_some() || g.equation_weir {
+            let mut structure_columns = vec![
+                ("Total Flow", "cfs"),
+                ("Weir Flow", "cfs"),
+                ("Stage HW", "ft"),
+                ("Stage TW", "ft"),
+            ];
+            if gated {
+                structure_columns.push(("Total Gate Flow", "cfs"));
+            } else if g.culvert.is_some() {
+                structure_columns.push(("Total Culvert Flow", "cfs"));
+            }
+            let width = structure_columns.len();
+            add(
+                format!("{conn}/Structure Variables"),
+                width,
+                values(&|s| &s.structure[..width]),
+                vec![
+                    attr_f32("Starting Weir Sta", g.starting_station),
+                    attr_f32("Weir Sta for WS HW", g.reference_station),
+                    attr_f32("Weir Sta for WS TW", g.reference_station),
+                    variable_unit(&structure_columns),
+                ],
+            );
+        }
+        if weir_variables {
+            add(
+                format!("{conn}/Weir Variables"),
+                9,
+                values(&|s| &s.weir),
+                vec![variable_unit(&[
+                    ("Weir Flow", "cfs"),
+                    ("Weir Sta US", "ft"),
+                    ("Weir Sta DS", "ft"),
+                    ("Weir Top Width", "ft"),
+                    ("Weir Max Depth", "ft"),
+                    ("Weir Avg Depth", "ft"),
+                    ("Weir Flow Area", "ft^2"),
+                    ("Weir Coef", ""),
+                    ("Weir Submergence", ""),
+                ])],
+            );
+        }
+        for (k, tag) in ["HW", "TW"].into_iter().enumerate() {
+            add(
+                format!("{conn}/HW TW Cells/Water Surface {tag} Cells"),
+                g.cells[k].len(),
+                values(&|s| &s.cells[k]),
+                vec![],
+            );
+            add(
+                format!("{segments}/Water Surface {tag}"),
+                n,
+                values(&|s| &s.segment_stages[k]),
+                vec![
+                    attr_str("Units", "ft"),
+                    attr_str(
+                        &format!("Water Surface {tag}"),
+                        &format!("WSEL on {tag} side for given Station Location and Time Step"),
+                    ),
+                ],
+            );
+        }
+        add(
+            format!("{segments}/Flow"),
+            n,
+            values(&|s| &s.segment_flows),
+            vec![
+                attr_str("Flow", "Flow Across the given Segment for the Time Step"),
+                attr_str("Units", "cfs"),
+            ],
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockRows, MeshLinkGeometry, MeshLinkSample, add_mesh_link};
+    use crate::ResultsTree;
+
+    fn sample_geometry(truncate: bool) -> MeshLinkGeometry {
+        MeshLinkGeometry {
+            connection_name: "Dam".into(),
+            gate_name: "Gate #1".into(),
+            culvert: None,
+            equation_weir: false,
+            node_pointer: 1,
+            starting_station: 0.0,
+            reference_station: 50.0,
+            face_points: [vec![0, 1], vec![10, 11, 12]],
+            face_point_stations: [vec![0.0, 100.0], vec![0.0, 50.0, 100.0]],
+            cells: [vec![100], vec![200, 201]],
+            segment_stations: vec![0.0, 50.0, 100.0],
+            segment_cells: [vec![100, 100], vec![200, 201]],
+            gate_cells: [vec![100], vec![201]],
+            truncate_tailwater_cells_to_headwater: truncate,
+        }
+    }
+
+    fn sample_row() -> MeshLinkSample {
+        MeshLinkSample {
+            gate: [0.0; 6],
+            culvert: None,
+            structure: [0.0; 5],
+            weir: [0.0; 9],
+            segment_flows: vec![0.0; 3],
+            cells: [vec![650.0], vec![640.0, 641.0]],
+            segment_stages: [vec![650.0; 3], vec![640.0; 3]],
+        }
+    }
+
+    #[test]
+    fn hecras66_tailwater_cells_truncation_preserves_ws_matrix_width() {
+        let mut t66 = ResultsTree::default();
+        add_mesh_link(
+            &mut t66,
+            &sample_geometry(true),
+            &[sample_row()],
+            &BlockRows::Stride([1, 1, 1]),
+        )
+        .unwrap();
+        let tw_cells = t66
+            .datasets
+            .iter()
+            .find(|d| {
+                d.name.ends_with(
+                    "Base Output/Unsteady Time Series/SA 2D Area Conn/Dam/Tailwater Cells",
+                )
+            })
+            .unwrap();
+        assert_eq!(tw_cells.shape, Some(vec![1]));
+        let ws_tw = t66
+            .datasets
+            .iter()
+            .find(|d| {
+                d.name.ends_with(
+                    "Base Output/Unsteady Time Series/SA 2D Area Conn/Dam/HW TW Cells/Water Surface TW Cells",
+                )
+            })
+            .unwrap();
+        assert_eq!(ws_tw.shape, Some(vec![1, 2]));
+
+        let mut t70 = ResultsTree::default();
+        add_mesh_link(
+            &mut t70,
+            &sample_geometry(false),
+            &[sample_row()],
+            &BlockRows::Stride([1, 1, 1]),
+        )
+        .unwrap();
+        let tw_cells_70 = t70
+            .datasets
+            .iter()
+            .find(|d| {
+                d.name.ends_with(
+                    "Base Output/Unsteady Time Series/SA 2D Area Conn/Dam/Tailwater Cells",
+                )
+            })
+            .unwrap();
+        assert_eq!(tw_cells_70.shape, Some(vec![2]));
+    }
+}
+
+/// The layout of a connection without gates and the gated layouts it
+/// must leave unchanged.
+#[cfg(test)]
+mod same_mesh_layout_tests {
+    use super::{
+        BlockRows, MeshLinkGeometry, MeshLinkSample, add_mesh_link, add_same_mesh_connection,
+    };
+    use crate::ResultsTree;
+
+    const BASE: &str = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series";
+    const ONE: &BlockRows = &BlockRows::Stride([1, 1, 1]);
+
+    fn geometry(gate_name: &str) -> MeshLinkGeometry {
+        MeshLinkGeometry {
+            connection_name: "Dam".into(),
+            gate_name: gate_name.into(),
+            culvert: None,
+            equation_weir: false,
+            node_pointer: 1,
+            starting_station: 0.0,
+            reference_station: 50.0,
+            face_points: [vec![0, 1, 2], vec![0, 1, 2]],
+            face_point_stations: [vec![0.0, 50.0, 100.0], vec![0.0, 50.0, 100.0]],
+            cells: [vec![100, 101], vec![200, 201]],
+            segment_stations: vec![0.0, 50.0, 100.0],
+            segment_cells: [vec![100, 101], vec![200, 201]],
+            gate_cells: if gate_name.is_empty() {
+                [vec![], vec![]]
+            } else {
+                [vec![100], vec![201]]
+            },
+            truncate_tailwater_cells_to_headwater: false,
+        }
+    }
+
+    fn row() -> MeshLinkSample {
+        MeshLinkSample {
+            gate: [1.0; 6],
+            culvert: None,
+            structure: [2.0; 5],
+            weir: [3.0; 9],
+            segment_flows: vec![4.0; 3],
+            cells: [vec![650.0, 651.0], vec![640.0, 641.0]],
+            segment_stages: [vec![650.0; 3], vec![640.0; 3]],
+        }
+    }
+
+    /// Dataset names under `root` in write order, with `root/` removed, and their shapes.
+    fn under(tree: &ResultsTree, root: &str) -> Vec<(String, Vec<u64>)> {
+        tree.datasets
+            .iter()
+            .filter_map(|d| {
+                let rest = d.name.strip_prefix(&format!("{root}/"))?;
+                Some((rest.to_owned(), d.shape.clone().unwrap_or_default()))
+            })
+            .collect()
+    }
+
+    fn same_mesh(gate_name: &str) -> ResultsTree {
+        let mut tree = ResultsTree::default();
+        add_same_mesh_connection(&mut tree, "Area", &geometry(gate_name), &[row()], ONE).unwrap();
+        tree
+    }
+
+    fn names(list: &[(String, Vec<u64>)]) -> Vec<&str> {
+        list.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// The gated layout (BaldEagle p03, and every two-mesh link) in write order.
+    fn gated_layout(weir_variables: bool) -> Vec<(&'static str, Vec<u64>)> {
+        let mut out = vec![
+            (
+                "Geometric Info/Gates and Culverts/Gate #1/Gate CL Cell HW",
+                vec![1],
+            ),
+            ("Geometric Info/Headwater Face Points", vec![3]),
+            ("Headwater Cells", vec![2]),
+            ("Geometric Info/Headwater Face Points Stations", vec![3]),
+            ("HW TW Segments/Headwater Cells", vec![2]),
+            (
+                "Geometric Info/Gates and Culverts/Gate #1/Gate CL Cell TW",
+                vec![1],
+            ),
+            ("Geometric Info/Tailwater Face Points", vec![3]),
+            ("Tailwater Cells", vec![2]),
+            ("Geometric Info/Tailwater Face Points Stations", vec![3]),
+            ("HW TW Segments/Tailwater Cells", vec![2]),
+            ("HW TW Segments/HW TW Station", vec![3]),
+            ("Gate Groups/Gate #1", vec![1, 6]),
+            ("Structure Variables", vec![1, 5]),
+        ];
+        if weir_variables {
+            out.push(("Weir Variables", vec![1, 9]));
+        }
+        out.extend([
+            ("HW TW Cells/Water Surface HW Cells", vec![1, 2]),
+            ("HW TW Segments/Water Surface HW", vec![1, 3]),
+            ("HW TW Cells/Water Surface TW Cells", vec![1, 2]),
+            ("HW TW Segments/Water Surface TW", vec![1, 3]),
+            ("HW TW Segments/Flow", vec![1, 3]),
+        ]);
+        out
+    }
+
+    fn owned(list: Vec<(&'static str, Vec<u64>)>) -> Vec<(String, Vec<u64>)> {
+        list.into_iter().map(|(n, s)| (n.to_owned(), s)).collect()
+    }
+
+    #[test]
+    fn gated_same_mesh_layout_is_unchanged() {
+        let tree = same_mesh("Gate #1");
+        let conn = format!("{BASE}/2D Flow Areas/Area/2D Hyd Conn/Dam");
+        assert_eq!(under(&tree, &conn), owned(gated_layout(false)));
+        let structure = tree
+            .datasets
+            .iter()
+            .find(|d| d.name == format!("{conn}/Structure Variables"))
+            .unwrap();
+        assert_eq!(structure.data.len(), 5 * 4);
+    }
+
+    #[test]
+    fn two_mesh_layout_is_unchanged() {
+        let mut tree = ResultsTree::default();
+        add_mesh_link(&mut tree, &geometry("Gate #1"), &[row()], ONE).unwrap();
+        let conn = format!("{BASE}/SA 2D Area Conn/Dam");
+        assert_eq!(under(&tree, &conn), owned(gated_layout(true)));
+    }
+
+    /// BaldEagle N1 (Sayers Dam without its gate group): native writes no `Gates and Culverts`
+    /// and no `Gate Groups`; `Structure Variables` is omitted until its stage rule is traced.
+    #[test]
+    fn connection_without_gates_writes_no_gate_datasets() {
+        let tree = same_mesh("");
+        for d in &tree.datasets {
+            assert!(
+                !d.name.split('/').any(str::is_empty),
+                "empty path component in {:?}",
+                d.name
+            );
+            for word in ["Gates and Culverts", "Gate Groups", "Structure Variables"] {
+                assert!(!d.name.contains(word), "{word} written: {}", d.name);
+            }
+        }
+        let conn = format!("{BASE}/2D Flow Areas/Area/2D Hyd Conn/Dam");
+        let expected: Vec<_> = gated_layout(false)
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| {
+                !n.contains("Gates and Culverts")
+                    && !n.starts_with("Gate Groups")
+                    && *n != "Structure Variables"
+            })
+            .collect();
+        assert_eq!(names(&under(&tree, &conn)), expected);
+        // The DSS blocks follow the base block.
+        for block in ["DSS Hydrograph Output", "DSS Profile Output"] {
+            let root = format!(
+                "Results/Unsteady/Output/Output Blocks/{block}/Unsteady Time Series/SA 2D Area Conn/Area Dam"
+            );
+            assert_eq!(names(&under(&tree, &root)), expected, "{block}");
+        }
+    }
+
+    /// BaldEagle N1, p03 and p06 natives: in the base block, `SA 2D Area Conn/<area> <name>`
+    /// and `2D Flow Areas/<area>/2D Hyd Conn/<name>` are one group (reference count 2). The
+    /// DSS blocks hold only `SA 2D Area Conn/<area> <name>`. compare.py does not report a
+    /// missing link, so this writes the file and reads it back.
+    #[test]
+    fn same_mesh_base_group_is_one_object_under_both_names() {
+        let own = format!("{BASE}/2D Flow Areas/Area/2D Hyd Conn/Dam");
+        let alias = format!("{BASE}/SA 2D Area Conn/Area Dam");
+        for gate in ["Gate #1", ""] {
+            let tree = same_mesh(gate);
+            assert_eq!(
+                tree.hard_links,
+                vec![(alias.clone(), own.clone())],
+                "{gate:?}"
+            );
+            assert!(!tree.datasets.iter().any(|d| d.name.starts_with(&alias)));
+            let mut image = fast_unsteady_h5::File::default();
+            tree.apply(&mut image);
+            let path = std::env::temp_dir().join(format!(
+                "fun-s1-same-mesh-link-{}-{}.hdf",
+                std::process::id(),
+                gate.is_empty()
+            ));
+            std::fs::write(&path, fast_unsteady_h5::writer::encode(&image)).unwrap();
+            let read = fast_unsteady_h5::image::read_image(&path);
+            std::fs::remove_file(&path).unwrap();
+            let read = read.unwrap();
+            // The reader records each object once; a second path to it comes back as a link.
+            let pair = |(a, b): &(String, String)| {
+                (a == &alias && b == &own) || (a == &own && b == &alias)
+            };
+            assert_eq!(
+                read.hard_links.iter().filter(|l| pair(l)).count(),
+                1,
+                "{gate:?}"
+            );
+            assert_eq!(read.hard_links.len(), 1, "{gate:?}");
+            for block in ["DSS Hydrograph Output", "DSS Profile Output"] {
+                let dss = format!(
+                    "Results/Unsteady/Output/Output Blocks/{block}/Unsteady Time Series/SA 2D Area Conn/Area Dam"
+                );
+                assert!(
+                    read.datasets.iter().any(|d| d.name.starts_with(&dss)),
+                    "{block}"
+                );
+            }
+        }
+    }
+
+    /// A two-mesh link writes its base group once, under `SA 2D Area Conn` only.
+    #[test]
+    fn two_mesh_link_adds_no_hard_link() {
+        let mut tree = ResultsTree::default();
+        add_mesh_link(&mut tree, &geometry("Gate #1"), &[row()], ONE).unwrap();
+        assert!(tree.hard_links.is_empty());
+    }
+}

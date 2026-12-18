@@ -1,0 +1,5375 @@
+// MIT License — Zero-Dependency CUDA 12.x Multi-Level Pairwise-Aggregation
+// GPU AGMG-FCG/PCG Shared-Library Plugin (`libfast_unsteady_gpu_agmg.{so,dll}`)
+//
+// Ported from the verified P06 kill-test (`working/kill-tests/kt0b-gpu-agmg/kt0b_cuda_agmg.cu`)
+// with zero external library dependencies beyond CUDA Runtime (`cudart`).
+//
+// Key properties:
+//   - Accepts 0-based upper-triangle CSR directly from `fast_unsteady_linalg::CsrPattern`.
+//   - Exact unscaled FP64 Notay (2010) double-pairwise aggregation with Napov-Notay (2012)
+//     2x2 quality bound (preserves exact constant near-nullspace 1 in range(P)).
+//   - Automatic O(N) in-VRAM coarse-diagonal refresh when off-diagonals are bitwise unchanged
+//     (and zero-cost skip when all entries are bitwise equal).
+//   - Adaptive cycle switching on the same uploaded hierarchy:
+//       V-cycle + cheb2 + PCG  --->  K-top2 (0x6) + cheb4k3 + FCG(1)
+//   - MP-SafeF32-All row-normalized FP32 smoothers with full FP64 residuals, Krylov, and
+//     coarsest dense Cholesky (100% immune to FP32 diagonal absorption at 1e16x contrast).
+//   - Pre-allocation VRAM MemoryBudget enforcement with clean error reporting (never exits).
+
+#define FU_GPU_AGMG_EXPORTS
+#include "agmg_plugin.h"
+#include "agmg_internal.h"
+
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+thread_local std::string g_last_error;
+
+static void set_error(std::string* slot, const std::string& msg) {
+    g_last_error = msg;
+    if (slot) *slot = msg;
+}
+
+// ---- Cards and drivers this file can run on ----------------------------------------------------
+// The file carries machine code for the architectures it was built for, and PTX for the newest of
+// them (a newer card compiles the PTX at load). __CUDA_ARCH_LIST__ is nvcc's own list of the
+// architectures ("750,800,900"). A card outside that list, or a driver too old for this runtime or
+// for that compile, must stop the run with a message that names the cause and the remedy. The
+// engine prints the message and refuses the run; it does not continue on another solver.
+#define FU_STR2(...) #__VA_ARGS__
+#define FU_STR(...) FU_STR2(__VA_ARGS__)
+#ifdef __CUDA_ARCH_LIST__
+static const char kBuiltForArchs[] = FU_STR(__CUDA_ARCH_LIST__);
+#else
+static const char kBuiltForArchs[] = "";
+#endif
+
+// "750,800,900" -> "7.5, 8.0, 9.0"
+static std::string built_for_text() {
+    std::string out;
+    const char* p = kBuiltForArchs;
+    while (*p) {
+        int v = 0;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        char one[16];
+        std::snprintf(one, sizeof(one), "%d.%d", v / 100, (v / 10) % 10);
+        if (!out.empty()) out += ", ";
+        out += one;
+        while (*p && !(*p >= '0' && *p <= '9')) ++p;
+    }
+    return out.empty() ? std::string("(not recorded)") : out;
+}
+
+// 12040 -> "12.4"; 0 (no driver found) -> "none".
+static std::string cuda_version_text(int v) {
+    if (v <= 0) return "none";
+    char b[32];
+    std::snprintf(b, sizeof(b), "%d.%d", v / 1000, (v % 1000) / 10);
+    return b;
+}
+
+static const char kDriverNeeds[] =
+    "an NVIDIA driver for CUDA 12 (Linux 525.60.13 or newer, Windows 528.33 or newer; "
+    "Linux 550.54.15 or newer, Windows 551.78 or newer, for a card that compiles this file's PTX)";
+
+// The text for the errors that mean "this card or this driver cannot run this file"; "" for any other
+// error.
+static std::string explain_cuda_error(cudaError_t err) {
+    if (err != cudaErrorNoKernelImageForDevice && err != cudaErrorInsufficientDriver &&
+        err != cudaErrorUnsupportedPtxVersion && err != cudaErrorCallRequiresNewerDriver) {
+        return std::string();
+    }
+    int drv = 0;
+    cudaDriverGetVersion(&drv);
+    int dev = 0;
+    cudaDeviceProp prop{};
+    const bool have_card = cudaGetDevice(&dev) == cudaSuccess &&
+                           cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
+    (void)cudaGetLastError();
+    const std::string driver = cuda_version_text(drv);
+    char buf[1024];
+    if (err == cudaErrorInsufficientDriver) {
+        std::snprintf(buf, sizeof(buf),
+                      "the NVIDIA driver is missing or too old for this plugin (the driver reports CUDA %s; "
+                      "\"none\" means no driver was found). It needs %s.",
+                      driver.c_str(), kDriverNeeds);
+    } else if (err == cudaErrorNoKernelImageForDevice) {
+        if (have_card) {
+            std::snprintf(buf, sizeof(buf),
+                          "GPU '%s' (compute capability %d.%d) is not supported by this plugin file: it holds code "
+                          "for compute capability %s, plus PTX for the newest of them, which a newer card compiles "
+                          "at load (the driver reports CUDA %s). To use this card, build the plugin for it "
+                          "(CUDA_ARCH=sm_%d%d with build_plugin.sh, or -Arch sm_%d%d with build_plugin.ps1).",
+                          prop.name, prop.major, prop.minor, built_for_text().c_str(), driver.c_str(),
+                          prop.major, prop.minor, prop.major, prop.minor);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "this GPU is not supported by this plugin file: it holds code for compute capability "
+                          "%s, plus PTX for the newest of them (the driver reports CUDA %s).",
+                          built_for_text().c_str(), driver.c_str());
+        }
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "the NVIDIA driver (it reports CUDA %s) cannot compile the PTX in this plugin file for %s"
+                      ", or lacks a feature this CUDA 12.4 build needs. Update the driver: it needs %s.",
+                      driver.c_str(), have_card ? prop.name : "this GPU", kDriverNeeds);
+    }
+    return buf;
+}
+
+static std::string no_device_message(cudaError_t err) {
+    if (err == cudaSuccess) return "no CUDA-capable GPU detected";
+    const std::string why = explain_cuda_error(err);
+    return std::string("cudaGetDeviceCount failed: ") + cudaGetErrorString(err) +
+           (why.empty() ? std::string() : ". " + why);
+}
+
+static int32_t cuda_fail(std::string* slot, cudaError_t err, const char* expr, int line) {
+    {
+        const std::string why = explain_cuda_error(err);
+        if (!why.empty()) {
+            set_error(slot, why);
+            return FU_GPU_AGMG_ERR_CUDA;
+        }
+    }
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "CUDA error at agmg_plugin.cu:%d (%s): %s",
+                  line, expr, cudaGetErrorString(err));
+    set_error(slot, buf);
+    return FU_GPU_AGMG_ERR_CUDA;
+}
+
+#define CUDA_TRY(slot_ptr, call)                                  \
+    do {                                                          \
+        cudaError_t err__ = (call);                               \
+        if (err__ != cudaSuccess) {                               \
+            return cuda_fail((slot_ptr), err__, #call, __LINE__); \
+        }                                                         \
+    } while (0)
+
+static inline uint64_t f64_bits(double v) {
+    uint64_t b = 0;
+    std::memcpy(&b, &v, sizeof(double));
+    return b;
+}
+
+// ============================================================================
+// Host CSR & Unscaled FP64 Notay Double-Pairwise Aggregation
+// ============================================================================
+
+struct HostCsr {
+    int32_t n = 0;
+    int32_t nnz = 0;
+    std::vector<int32_t> row_ptr;
+    std::vector<int32_t> col_idx;
+    std::vector<double> val;
+    std::vector<double> diag;
+    std::vector<int32_t> diag_pos;
+    std::vector<double> l1_inv_diag;
+    std::vector<double> jac_inv_diag;
+};
+
+struct HostLevel {
+    HostCsr A;
+    std::vector<int32_t> agg;
+    std::vector<int32_t> agg_ptr;
+    std::vector<int32_t> agg_members;
+    // Gather CSR mapping fine (level l-1) full-CSR entries that sum into each coarse entry of A.
+    // Empty on level 0; on level l >= 1, src_ptr has length A.nnz + 1.
+    std::vector<int32_t> coarse_src_ptr;
+    std::vector<int32_t> coarse_src_idx;
+    int32_t n_coarse = 0;
+};
+
+static void populate_csr_diags(HostCsr& M) {
+    M.diag.assign(M.n, 1.0);
+    M.diag_pos.assign(M.n, -1);
+    M.l1_inv_diag.assign(M.n, 1.0);
+    M.jac_inv_diag.assign(M.n, 1.0);
+    for (int32_t i = 0; i < M.n; ++i) {
+        double off_abs = 0.0;
+        double d = 1.0;
+        int32_t dpos = M.row_ptr[i];
+        for (int32_t k = M.row_ptr[i]; k < M.row_ptr[i + 1]; ++k) {
+            if (M.col_idx[k] == i) {
+                d = M.val[k];
+                dpos = k;
+            } else {
+                off_abs += std::fabs(M.val[k]);
+            }
+        }
+        M.diag[i] = d;
+        M.diag_pos[i] = dpos;
+        M.jac_inv_diag[i] = (d > 1e-300) ? (1.0 / d) : 0.0;
+        double d_l1 = d + off_abs;
+        M.l1_inv_diag[i] = (d_l1 > 1e-300) ? (1.0 / d_l1) : 0.0;
+    }
+}
+
+// Expand 0-based upper-triangle CSR (diagonal first per row) into full symmetric CSR,
+// omitting exact-zero off-diagonal entries so isolated dry cells have empty neighbor lists.
+// Also builds `full_from_upper` (length `out.nnz`) and `upper_in_full` (length `u_row_ptr[n]`)
+// for O(nnz) atomic-free GPU level-0 value refresh across timesteps.
+static int32_t expand_upper_to_full_csr(int32_t n,
+                                        const std::vector<int32_t>& u_row_ptr,
+                                        const std::vector<int32_t>& u_col_idx,
+                                        const double* u_val,
+                                        HostCsr& out,
+                                        std::vector<int32_t>& full_from_upper,
+                                        std::vector<uint8_t>& upper_in_full,
+                                        std::string* err) {
+    int32_t u_nnz = u_row_ptr[n];
+    upper_in_full.assign(static_cast<size_t>(u_nnz), 0);
+    std::vector<int32_t> deg(n, 1); // Always include diagonal
+    for (int32_t i = 0; i < n; ++i) {
+        int32_t start = u_row_ptr[i];
+        int32_t end = u_row_ptr[i + 1];
+        double d = u_val[start];
+        if (!std::isfinite(d) || d <= 0.0) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "non-positive or non-finite diagonal pivot at row %d (%g)", i, d);
+            set_error(err, buf);
+            return FU_GPU_AGMG_ERR_ZERO_PIVOT;
+        }
+        upper_in_full[start] = 1;
+        for (int32_t k = start + 1; k < end; ++k) {
+            double v = u_val[k];
+            if (!std::isfinite(v)) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "non-finite off-diagonal entry at row %d", i);
+                set_error(err, buf);
+                return FU_GPU_AGMG_ERR_INVALID_ARG;
+            }
+            // Keep all fixed-pattern off-diagonals (even if initially 0.0 on dry faces) so
+            // in-VRAM frozen-P Galerkin refresh handles advancing wetting fronts without rebuilds.
+            int32_t j = u_col_idx[k];
+            deg[i]++;
+            deg[j]++;
+            upper_in_full[k] = 1;
+        }
+    }
+
+    out.n = n;
+    out.row_ptr.resize(static_cast<size_t>(n) + 1);
+    out.row_ptr[0] = 0;
+    int64_t acc = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        acc += deg[i];
+        if (acc > INT32_MAX) {
+            set_error(err, "expanded symmetric CSR nnz exceeds INT32_MAX");
+            return FU_GPU_AGMG_ERR_PATTERN;
+        }
+        out.row_ptr[i + 1] = static_cast<int32_t>(acc);
+    }
+    out.nnz = static_cast<int32_t>(acc);
+    out.col_idx.resize(static_cast<size_t>(out.nnz));
+    out.val.resize(static_cast<size_t>(out.nnz));
+    full_from_upper.resize(static_cast<size_t>(out.nnz));
+
+    std::vector<int32_t> cursor(out.row_ptr.begin(), out.row_ptr.begin() + n);
+    // Ascending row sweep: lower entries (j < i) arrive in strictly ascending order in row j,
+    // then diagonal (i), then upper entries (j > i) which are already sorted.
+    for (int32_t i = 0; i < n; ++i) {
+        int32_t start = u_row_ptr[i];
+        int32_t end = u_row_ptr[i + 1];
+        // Diagonal entry for row i (all lower entries j < i have already been written to row i)
+        int32_t pos_d = cursor[i]++;
+        out.col_idx[pos_d] = i;
+        out.val[pos_d] = u_val[start];
+        full_from_upper[pos_d] = start;
+        for (int32_t k = start + 1; k < end; ++k) {
+            double v = u_val[k];
+            int32_t j = u_col_idx[k];
+            int32_t pos_i = cursor[i]++;
+            out.col_idx[pos_i] = j;
+            out.val[pos_i] = v;
+            full_from_upper[pos_i] = k;
+            int32_t pos_j = cursor[j]++;
+            out.col_idx[pos_j] = i;
+            out.val[pos_j] = v;
+            full_from_upper[pos_j] = k;
+        }
+    }
+    populate_csr_diags(out);
+    return FU_GPU_AGMG_OK;
+}
+
+static HostCsr build_galerkin_boolean(const HostCsr& A,
+                                      const std::vector<int32_t>& agg,
+                                      int32_t n_c,
+                                      std::vector<int32_t>& agg_ptr,
+                                      std::vector<int32_t>& agg_members,
+                                      std::vector<int32_t>* out_src_ptr = nullptr,
+                                      std::vector<int32_t>* out_src_idx = nullptr) {
+    agg_ptr.assign(static_cast<size_t>(n_c) + 1, 0);
+    for (int32_t i = 0; i < A.n; ++i) {
+        if (agg[i] >= 0) agg_ptr[agg[i] + 1]++;
+    }
+    for (int32_t I = 0; I < n_c; ++I) agg_ptr[I + 1] += agg_ptr[I];
+    agg_members.resize(static_cast<size_t>(agg_ptr[n_c]));
+    std::vector<int32_t> write_pos = agg_ptr;
+    for (int32_t i = 0; i < A.n; ++i) {
+        int32_t I = agg[i];
+        if (I >= 0) agg_members[write_pos[I]++] = i;
+    }
+
+    HostCsr Ac;
+    Ac.n = n_c;
+    Ac.row_ptr.assign(static_cast<size_t>(n_c) + 1, 0);
+    Ac.col_idx.reserve(static_cast<size_t>(n_c) * 8);
+    Ac.val.reserve(static_cast<size_t>(n_c) * 8);
+
+    const bool build_map = (out_src_ptr != nullptr && out_src_idx != nullptr);
+    if (build_map) {
+        out_src_ptr->clear();
+        out_src_ptr->reserve(static_cast<size_t>(n_c) * 8 + 1);
+        out_src_ptr->push_back(0);
+        out_src_idx->clear();
+        out_src_idx->reserve(static_cast<size_t>(A.nnz));
+    }
+
+    std::vector<int32_t> marker(n_c, -1);
+    std::vector<double> acc(n_c, 0.0);
+    std::vector<int32_t> cnt(build_map ? static_cast<size_t>(n_c) : 0, 0);
+    std::vector<int32_t> src_cursor(build_map ? static_cast<size_t>(n_c) : 0, 0);
+    std::vector<int32_t> row_cols;
+    row_cols.reserve(64);
+    std::vector<std::pair<int32_t, int32_t>> row_pairs;
+    if (build_map) row_pairs.reserve(128);
+
+    for (int32_t I = 0; I < n_c; ++I) {
+        row_cols.clear();
+        if (build_map) row_pairs.clear();
+        for (int32_t p = agg_ptr[I]; p < agg_ptr[I + 1]; ++p) {
+            int32_t i = agg_members[p];
+            for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+                int32_t J = agg[A.col_idx[k]];
+                if (J < 0) continue;
+                if (marker[J] != I) {
+                    marker[J] = I;
+                    acc[J] = A.val[k];
+                    if (build_map) cnt[J] = 1;
+                    row_cols.push_back(J);
+                } else {
+                    acc[J] += A.val[k];
+                    if (build_map) cnt[J]++;
+                }
+                if (build_map) row_pairs.push_back({J, k});
+            }
+        }
+        std::sort(row_cols.begin(), row_cols.end());
+        int32_t total_src = build_map ? out_src_ptr->back() : 0;
+        for (int32_t J : row_cols) {
+            double v = acc[J];
+            if (build_map || J == I || v != 0.0) {
+                Ac.col_idx.push_back(J);
+                Ac.val.push_back(v);
+                if (build_map) {
+                    src_cursor[J] = total_src;
+                    total_src += cnt[J];
+                    out_src_ptr->push_back(total_src);
+                }
+            }
+        }
+        if (build_map) {
+            out_src_idx->resize(static_cast<size_t>(total_src));
+            for (const auto& pr : row_pairs) {
+                (*out_src_idx)[static_cast<size_t>(src_cursor[pr.first]++)] = pr.second;
+            }
+        }
+        Ac.row_ptr[I + 1] = static_cast<int32_t>(Ac.col_idx.size());
+    }
+    Ac.nnz = static_cast<int32_t>(Ac.col_idx.size());
+    populate_csr_diags(Ac);
+    return Ac;
+}
+
+static int32_t single_pairwise_pass(const HostCsr& A,
+                                    double beta,
+                                    double mu_max,
+                                    std::vector<int32_t>& agg_out) {
+    const int32_t n = A.n;
+    agg_out.assign(n, -2);
+
+    std::vector<double> max_off(n, 0.0);
+    std::vector<double> row_sum(n, 0.0);
+    for (int32_t i = 0; i < n; ++i) {
+        double mo = 0.0, rs = 0.0;
+        for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+            int32_t j = A.col_idx[k];
+            double v = A.val[k];
+            rs += v;
+            if (j != i && -v > mo) mo = -v;
+        }
+        max_off[i] = mo;
+        row_sum[i] = (rs > 0.0) ? rs : 0.0;
+        if (mo <= 0.0) agg_out[i] = -1;
+    }
+
+    auto quality_mu = [&](int32_t i, int32_t j, double w) -> double {
+        double ai = A.diag[i], aj = A.diag[j];
+        double si = row_sum[i], sj = row_sum[j];
+        double s_harm = (si + sj > 0.0) ? (si * sj / (si + sj)) : 0.0;
+        double a_harm = (ai + aj > 0.0) ? (ai * aj / (ai + aj)) : 0.0;
+        double denom = w + s_harm;
+        return (denom > 1e-300) ? (a_harm / denom) : 1e30;
+    };
+
+    std::vector<int32_t> m_deg(n, 0);
+    int32_t max_m = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        if (agg_out[i] == -1) continue;
+        double thresh_i = beta * max_off[i];
+        for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+            int32_t j = A.col_idx[k];
+            if (j == i || agg_out[j] == -1) continue;
+            if (-A.val[k] >= thresh_i) {
+                m_deg[j]++;
+                if (m_deg[j] > max_m) max_m = m_deg[j];
+            }
+        }
+    }
+
+    std::vector<int32_t> head(static_cast<size_t>(max_m) + 1, -1);
+    std::vector<int32_t> prev(n, -1), next(n, -1);
+    auto bucket_insert = [&](int32_t u, int32_t d) {
+        int32_t h = head[d];
+        prev[u] = -1;
+        next[u] = h;
+        if (h >= 0) prev[h] = u;
+        head[d] = u;
+    };
+    auto bucket_remove = [&](int32_t u, int32_t d) {
+        int32_t p = prev[u], nx = next[u];
+        if (p >= 0) next[p] = nx;
+        else head[d] = nx;
+        if (nx >= 0) prev[nx] = p;
+        prev[u] = -1;
+        next[u] = -1;
+    };
+
+    for (int32_t i = n - 1; i >= 0; --i) {
+        if (agg_out[i] == -2) bucket_insert(i, m_deg[i]);
+    }
+
+    int32_t n_agg = 0;
+    int32_t cur_min_m = 0;
+
+    auto decrement_neighbors = [&](int32_t u) {
+        double thresh_u = beta * max_off[u];
+        for (int32_t k = A.row_ptr[u]; k < A.row_ptr[u + 1]; ++k) {
+            int32_t v = A.col_idx[k];
+            if (v == u || agg_out[v] != -2) continue;
+            if (-A.val[k] >= thresh_u && m_deg[v] > 0) {
+                int32_t old_d = m_deg[v];
+                bucket_remove(v, old_d);
+                m_deg[v] = old_d - 1;
+                bucket_insert(v, old_d - 1);
+                if (old_d - 1 < cur_min_m) cur_min_m = old_d - 1;
+            }
+        }
+    };
+
+    while (cur_min_m <= max_m) {
+        while (cur_min_m <= max_m && head[cur_min_m] < 0) cur_min_m++;
+        if (cur_min_m > max_m) break;
+
+        int32_t i = head[cur_min_m];
+        bucket_remove(i, cur_min_m);
+
+        int32_t best_j = -1, best_prio = 0;
+        double best_mu = 1e30, best_w = -1.0;
+        double thresh_i = beta * max_off[i];
+        for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+            int32_t j = A.col_idx[k];
+            if (j == i || agg_out[j] != -2) continue;
+            double w = -A.val[k];
+            if (w < thresh_i) continue;
+            double mu = quality_mu(i, j, w);
+            if (mu > mu_max) continue;
+            int32_t prio = (w >= beta * max_off[j]) ? 2 : 1;
+            if (prio > best_prio ||
+                (prio == best_prio && (mu < best_mu - 1e-12 ||
+                                       (std::fabs(mu - best_mu) <= 1e-12 && w > best_w)))) {
+                best_prio = prio;
+                best_mu = mu;
+                best_w = w;
+                best_j = j;
+            }
+        }
+
+        if (best_j >= 0) {
+            bucket_remove(best_j, m_deg[best_j]);
+            agg_out[i] = n_agg;
+            agg_out[best_j] = n_agg;
+            n_agg++;
+            decrement_neighbors(i);
+            decrement_neighbors(best_j);
+        } else {
+            agg_out[i] = n_agg++;
+            decrement_neighbors(i);
+        }
+    }
+    return n_agg;
+}
+
+// Most polish passes after a solve whose true residual misses tolerance.
+static constexpr int POLISH_ROUNDS = 8;
+
+static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
+                                                   double beta,
+                                                   double mu_max,
+                                                   int32_t coarsest_max,
+                                                   int32_t max_levels = 16) {
+    std::vector<HostLevel> levels;
+    HostLevel lvl0;
+    lvl0.A = std::move(fine_a);
+    levels.push_back(std::move(lvl0));
+
+    for (int32_t l = 0; l < max_levels - 1; ++l) {
+        const HostCsr& Af = levels[l].A;
+        if (Af.n <= coarsest_max) break;
+
+        std::vector<int32_t> agg1;
+        int32_t n1 = single_pairwise_pass(Af, beta, mu_max, agg1);
+        if (n1 <= 0 || n1 >= static_cast<int32_t>(0.90 * Af.n)) {
+            n1 = single_pairwise_pass(Af, 0.10, 10.0, agg1);
+            if (n1 <= 0 || n1 >= static_cast<int32_t>(0.90 * Af.n)) break;
+        }
+
+        std::vector<int32_t> dummy_ptr, dummy_mem;
+        HostCsr Ahalf = build_galerkin_boolean(Af, agg1, n1, dummy_ptr, dummy_mem);
+
+        std::vector<int32_t> agg_final;
+        int32_t n_coarse = n1;
+        if (n1 > coarsest_max) {
+            std::vector<int32_t> agg2;
+            int32_t n2 = single_pairwise_pass(Ahalf, beta, mu_max, agg2);
+            if (n2 > 0 && n2 < static_cast<int32_t>(0.85 * n1)) {
+                agg_final.resize(Af.n);
+                for (int32_t i = 0; i < Af.n; ++i) {
+                    agg_final[i] = (agg1[i] >= 0) ? agg2[agg1[i]] : -1;
+                }
+                n_coarse = n2;
+            } else {
+                agg_final = std::move(agg1);
+            }
+        } else {
+            agg_final = std::move(agg1);
+        }
+
+        std::vector<int32_t> agg_ptr, agg_members, coarse_src_ptr, coarse_src_idx;
+        HostCsr Ac = build_galerkin_boolean(Af, agg_final, n_coarse, agg_ptr, agg_members,
+                                            &coarse_src_ptr, &coarse_src_idx);
+
+        levels[l].agg = std::move(agg_final);
+        levels[l].agg_ptr = std::move(agg_ptr);
+        levels[l].agg_members = std::move(agg_members);
+        levels[l].n_coarse = n_coarse;
+
+        HostLevel next_lvl;
+        next_lvl.A = std::move(Ac);
+        next_lvl.coarse_src_ptr = std::move(coarse_src_ptr);
+        next_lvl.coarse_src_idx = std::move(coarse_src_idx);
+        levels.push_back(std::move(next_lvl));
+    }
+    return levels;
+}
+
+// ============================================================================
+// CUDA Device Kernels
+// ============================================================================
+
+__device__ __forceinline__ double warp_reduce_sum(double val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ double block_reduce_sum(double val) {
+    __shared__ double smem[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    val = warp_reduce_sum(val);
+    if (lane == 0) smem[wid] = val;
+    __syncthreads();
+    int nwarps = (blockDim.x + 31) >> 5;
+    val = (threadIdx.x < nwarps) ? smem[lane] : 0.0;
+    // Prevent warps > 0 from re-entering a back-to-back block_reduce_sum and
+    // overwriting smem[wid] before warp 0 has finished reading smem[lane].
+    __syncthreads();
+    if (wid == 0) val = warp_reduce_sum(val);
+    return val;
+}
+
+// ----------------------------------------------------------------------------
+// Deterministic two-pass dot / norm reductions
+//
+// Pass 1 (the kernels below): each block writes its partial sum for value `v`
+// to partial[v * gridDim.x + blockIdx.x]. No cross-block atomics, so no value
+// depends on the order in which blocks finish.
+// Pass 2 (`sum_block_partials_kernel`): one block adds the partials in an order
+// fixed by the block count alone.
+// A one-block launch has nothing to add, so the caller passes the final output
+// as `partial` (the layout then coincides) and skips pass 2.
+// ----------------------------------------------------------------------------
+// ============================================================================
+// Rung 3 Fused Krylov Orthogonalization & Deflation Parameter Packs
+// ============================================================================
+static constexpr int MAX_FCG_M = 16;
+static constexpr int MAX_DEFLATE_K = 16;
+static constexpr int MAX_ORTHO_PACK = MAX_FCG_M + MAX_DEFLATE_K; // 32
+
+struct VecPtrPack32 {
+    const double* p[MAX_ORTHO_PACK];
+};
+struct IntPack32 {
+    int32_t v[MAX_ORTHO_PACK];
+};
+struct VecPtrPack16 {
+    const double* p[MAX_DEFLATE_K];
+};
+struct MutVecPtrPack16 {
+    double* p[MAX_DEFLATE_K];
+};
+
+__global__ void sum_block_partials_kernel(int num_blocks, int num_values,
+                                          const double* partial, double* out) {
+    for (int v = 0; v < num_values; ++v) {
+        const double* p = partial + static_cast<size_t>(v) * num_blocks;
+        double s = 0.0;
+        for (int b = threadIdx.x; b < num_blocks; b += blockDim.x) s += p[b];
+        double total = block_reduce_sum(s);
+        if (threadIdx.x == 0) out[v] = total;
+    }
+}
+
+// Parallel multi-value block partial reduction (one block per value v = blockIdx.x).
+__global__ void sum_block_partials_parallel_kernel(int num_blocks,
+                                                   const double* __restrict__ partial,
+                                                   double* __restrict__ out) {
+    int v = blockIdx.x;
+    const double* p = partial + static_cast<size_t>(v) * num_blocks;
+    double s = 0.0;
+    for (int b = threadIdx.x; b < num_blocks; b += blockDim.x) s += p[b];
+    double total = block_reduce_sum(s);
+    if (threadIdx.x == 0) out[v] = total;
+}
+
+// Block partial reduction that mirrors value 0 to up to two scalar slots (eliminates
+// per-iteration 8-byte D2D cudaMemcpyAsync launches inside PCG/FCG loops).
+__global__ void sum_block_partials_mirror_kernel(int num_blocks, int num_values,
+                                                 const double* __restrict__ partial,
+                                                 double* __restrict__ out,
+                                                 double* __restrict__ mirror0_a,
+                                                 double* __restrict__ mirror0_b) {
+    for (int v = 0; v < num_values; ++v) {
+        const double* p = partial + static_cast<size_t>(v) * num_blocks;
+        double s = 0.0;
+        for (int b = threadIdx.x; b < num_blocks; b += blockDim.x) s += p[b];
+        double total = block_reduce_sum(s);
+        if (threadIdx.x == 0) {
+            out[v] = total;
+            if (v == 0) {
+                if (mirror0_a) *mirror0_a = total;
+                if (mirror0_b) *mirror0_b = total;
+            }
+        }
+    }
+}
+
+// Fused multi-dot kernel for FCG(m) + deflated modes: reads `w[i]` ONCE and computes
+// block partial sums for `m <= 32` dot products `w^T Q[j]` deterministically.
+__global__ void fcg_multi_dots_kernel(int n, int m,
+                                      const double* __restrict__ w,
+                                      VecPtrPack32 Q,
+                                      double* __restrict__ partials) {
+    __shared__ double s_warp[8][MAX_ORTHO_PACK];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int nwarps = (blockDim.x + 31) >> 5;
+    double wi = (i < n) ? w[i] : 0.0;
+    for (int j = 0; j < m; ++j) {
+        double v = (i < n) ? (wi * Q.p[j][i]) : 0.0;
+        v = warp_reduce_sum(v);
+        if (lane == 0) s_warp[wid][j] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < m) {
+        int j = threadIdx.x;
+        double sum = 0.0;
+        for (int w_id = 0; w_id < nwarps; ++w_id) sum += s_warp[w_id][j];
+        partials[static_cast<size_t>(j) * gridDim.x + blockIdx.x] = sum;
+    }
+}
+
+// Fused multi-vector orthogonalization for FCG(m) + deflated modes: reads `w[i]` ONCE,
+// subtracts all `m` projections, and writes directly into `d_out[i]`.
+// Entries with `den_idx.v[j] < 0` use unit denominator 1.0 (A-orthonormal deflated mode).
+__global__ void fcg_multi_ortho_kernel(int n, int m,
+                                       const double* __restrict__ w,
+                                       VecPtrPack32 D,
+                                       const double* __restrict__ num,
+                                       const double* __restrict__ den,
+                                       IntPack32 den_idx,
+                                       double* __restrict__ d_out) {
+    __shared__ double s_coeff[MAX_ORTHO_PACK];
+    if (threadIdx.x < m) {
+        int j = threadIdx.x;
+        double wq = num[j];
+        int idx = den_idx.v[j];
+        double g = (idx >= 0) ? den[idx] : 1.0;
+        double c = (isfinite(g) && g > 1e-300 && isfinite(wq)) ? (wq / g) : 0.0;
+        s_coeff[j] = isfinite(c) ? c : 0.0;
+    }
+    __syncthreads();
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double val = w[i];
+    for (int j = 0; j < m; ++j) {
+        double c = s_coeff[j];
+        if (c != 0.0) val -= c * D.p[j][i];
+    }
+    d_out[i] = val;
+}
+
+// Multi-RHS FP64 SpMV for deflation basis setup: reads CSR matrix A ONCE for all k vectors.
+__global__ void spmv_multi_f64_kernel(int n, int k,
+                                      const int32_t* __restrict__ row_ptr,
+                                      const int32_t* __restrict__ col_idx,
+                                      const double* __restrict__ val,
+                                      VecPtrPack16 U,
+                                      MutVecPtrPack16 Q) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double acc[MAX_DEFLATE_K];
+    for (int j = 0; j < k; ++j) acc[j] = 0.0;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    for (int p = start; p < end; ++p) {
+        double a = val[p];
+        int col = col_idx[p];
+        for (int j = 0; j < k; ++j) {
+            acc[j] += a * __ldg(&U.p[j][col]);
+        }
+    }
+    for (int j = 0; j < k; ++j) Q.p[j][i] = acc[j];
+}
+
+// In-place A-orthonormalization of deflation basis (U, Q) -> (V, W) with V^T A V = I_r,
+// fused with the exact initial deflation update x += V * alpha, r -= W * alpha.
+__global__ void deflate_transform_and_project_kernel(int n, int c, int r,
+                                                     MutVecPtrPack16 U,
+                                                     MutVecPtrPack16 Q,
+                                                     const double* __restrict__ T,
+                                                     const double* __restrict__ alpha,
+                                                     double* __restrict__ x,
+                                                     double* __restrict__ r_vec) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double u_in[MAX_DEFLATE_K];
+    double q_in[MAX_DEFLATE_K];
+    for (int j = 0; j < c; ++j) {
+        u_in[j] = U.p[j][i];
+        q_in[j] = Q.p[j][i];
+    }
+    double dx = 0.0, dr = 0.0;
+    for (int p = 0; p < r; ++p) {
+        double vp = 0.0, wp = 0.0;
+        const double* Tp = T + p * c;
+        for (int j = 0; j < c; ++j) {
+            double t = Tp[j];
+            if (t != 0.0) {
+                vp += t * u_in[j];
+                wp += t * q_in[j];
+            }
+        }
+        U.p[p][i] = vp;
+        Q.p[p][i] = wp;
+        double ap = alpha[p];
+        dx += ap * vp;
+        dr += ap * wp;
+    }
+    x[i] += dx;
+    r_vec[i] -= dr;
+}
+
+// Fused SpMV + 2 dot products: q = A * d; out[0] = d^T q; out[1] = d^T r
+__global__ void spmv_and_2dots_kernel(int n,
+                                      const int32_t* __restrict__ row_ptr,
+                                      const int32_t* __restrict__ col_idx,
+                                      const double* __restrict__ val,
+                                      const double* __restrict__ d,
+                                      const double* __restrict__ r,
+                                      double* __restrict__ q,
+                                      double* __restrict__ partial) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double dq = 0.0, dr = 0.0;
+    if (i < n) {
+        int start = row_ptr[i], end = row_ptr[i + 1];
+        double sum = 0.0;
+        for (int k = start; k < end; ++k) sum += val[k] * __ldg(&d[col_idx[k]]);
+        q[i] = sum;
+        double di = d[i];
+        dq = di * sum;
+        dr = di * r[i];
+    }
+    double bdq = block_reduce_sum(dq);
+    double bdr = block_reduce_sum(dr);
+    if (threadIdx.x == 0) {
+        partial[blockIdx.x] = bdq;
+        partial[gridDim.x + blockIdx.x] = bdr;
+    }
+}
+
+__global__ void spmv_and_3dots_kernel(int n,
+                                      const int32_t* __restrict__ row_ptr,
+                                      const int32_t* __restrict__ col_idx,
+                                      const double* __restrict__ val,
+                                      const double* __restrict__ c2,
+                                      const double* __restrict__ v1,
+                                      const double* __restrict__ t,
+                                      double* __restrict__ v2,
+                                      double* __restrict__ partial) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double g = 0.0, b = 0.0, a2 = 0.0;
+    if (i < n) {
+        int start = row_ptr[i], end = row_ptr[i + 1];
+        double sum = 0.0;
+        for (int k = start; k < end; ++k) sum += val[k] * __ldg(&c2[col_idx[k]]);
+        v2[i] = sum;
+        double ci = c2[i];
+        g = ci * v1[i];
+        b = ci * sum;
+        a2 = ci * t[i];
+    }
+    double bg = block_reduce_sum(g);
+    double bb = block_reduce_sum(b);
+    double ba = block_reduce_sum(a2);
+    if (threadIdx.x == 0) {
+        partial[blockIdx.x] = bg;
+        partial[gridDim.x + blockIdx.x] = bb;
+        partial[2 * gridDim.x + blockIdx.x] = ba;
+    }
+}
+
+__global__ void dot_kernel(int n, const double* __restrict__ a, const double* __restrict__ b,
+                           double* __restrict__ partial) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double v = (i < n) ? (a[i] * b[i]) : 0.0;
+    double s = block_reduce_sum(v);
+    if (threadIdx.x == 0) partial[blockIdx.x] = s;
+}
+
+__global__ void residual_and_norm2_kernel(int n,
+                                          const int32_t* __restrict__ row_ptr,
+                                          const int32_t* __restrict__ col_idx,
+                                          const double* __restrict__ val,
+                                          const double* __restrict__ b,
+                                          const double* __restrict__ x,
+                                          double* __restrict__ r,
+                                          double* __restrict__ partial) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double r2 = 0.0;
+    if (i < n) {
+        int start = row_ptr[i], end = row_ptr[i + 1];
+        double ax = 0.0;
+        for (int k = start; k < end; ++k) ax += val[k] * __ldg(&x[col_idx[k]]);
+        double ri = b[i] - ax;
+        r[i] = ri;
+        r2 = ri * ri;
+    }
+    double br2 = block_reduce_sum(r2);
+    if (threadIdx.x == 0) partial[blockIdx.x] = br2;
+}
+
+// Certified-inexact stop: per-block max_i |r_i| * w_i (a non-finite term counts as 1e308,
+// which no tolerance accepts). Launched with 256 threads per block.
+__global__ void cert_wmax_partial_kernel(int n,
+                                         const double* __restrict__ r,
+                                         const double* __restrict__ w,
+                                         double* __restrict__ out) {
+    __shared__ double s[256];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double v = 0.0;
+    if (i < n) {
+        double t = fabs(r[i]) * w[i];
+        v = isfinite(t) ? t : 1.0e308;
+    }
+    s[threadIdx.x] = v;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (static_cast<int>(threadIdx.x) < stride) {
+            s[threadIdx.x] = fmax(s[threadIdx.x], s[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = s[0];
+}
+
+// Final single-block max over `num_blocks` partials (256 threads).
+__global__ void cert_wmax_final_kernel(int num_blocks,
+                                       const double* __restrict__ in,
+                                       double* __restrict__ out) {
+    __shared__ double s[256];
+    double v = 0.0;
+    for (int k = threadIdx.x; k < num_blocks; k += blockDim.x) v = fmax(v, in[k]);
+    s[threadIdx.x] = v;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (static_cast<int>(threadIdx.x) < stride) {
+            s[threadIdx.x] = fmax(s[threadIdx.x], s[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out = s[0];
+}
+
+// Ping-pong FCG(1) orthogonalization: d_cur = w - (wq / gamma_prev) * d_prev
+__global__ void fcg1_ortho_kernel(int n, const double* __restrict__ w,
+                                  const double* __restrict__ d_prev,
+                                  const double* __restrict__ wq_ptr,
+                                  const double* __restrict__ gamma_prev_ptr,
+                                  double* __restrict__ d_cur) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double g = *gamma_prev_ptr;
+    double wq = *wq_ptr;
+    double coeff = (isfinite(g) && g > 1e-300 && isfinite(wq)) ? (wq / g) : 0.0;
+    d_cur[i] = (isfinite(coeff) && coeff != 0.0) ? (w[i] - coeff * d_prev[i]) : w[i];
+}
+
+// PCG direction update: p = w + (rz_new / rz_old) * p
+__global__ void pcg_p_update_kernel(int n, const double* __restrict__ w,
+                                    const double* __restrict__ rz_new_ptr,
+                                    double rz_old,
+                                    double* __restrict__ p) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double rz_new = *rz_new_ptr;
+    double beta = (isfinite(rz_old) && rz_old > 1e-300 && isfinite(rz_new)) ? (rz_new / rz_old) : 0.0;
+    p[i] = (isfinite(beta) && beta != 0.0) ? (w[i] + beta * p[i]) : w[i];
+}
+
+// PCG direction update with both rz values on the device, so a batch of PCG iterations
+// can be enqueued without a host sync between them: p = w + (rz_new / rz_old) * p
+__global__ void pcg_p_update_dev_kernel(int n, const double* __restrict__ w,
+                                        const double* __restrict__ rz_new_ptr,
+                                        const double* __restrict__ rz_old_ptr,
+                                        double* __restrict__ p) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double rz_new = *rz_new_ptr;
+    double rz_old = *rz_old_ptr;
+    double beta = (isfinite(rz_old) && rz_old > 1e-300 && isfinite(rz_new)) ? (rz_new / rz_old) : 0.0;
+    p[i] = (isfinite(beta) && beta != 0.0) ? (w[i] + beta * p[i]) : w[i];
+}
+
+// Fused x += alpha * d; r -= alpha * q; rr = sum r_new^2
+__global__ void fcg_update_xr_norm_kernel(int n,
+                                          const double* __restrict__ dots,
+                                          const double* __restrict__ d,
+                                          const double* __restrict__ q,
+                                          double* __restrict__ x,
+                                          double* __restrict__ r,
+                                          double* __restrict__ partial) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double gamma = dots[0];
+    double delta = dots[1];
+    double alpha = (isfinite(gamma) && gamma > 1e-300 && isfinite(delta)) ? (delta / gamma) : 0.0;
+    bool apply = isfinite(alpha) && alpha != 0.0;
+    double r2 = 0.0;
+    if (i < n) {
+        double rn = r[i];
+        if (apply) {
+            x[i] += alpha * d[i];
+            rn -= alpha * q[i];
+            r[i] = rn;
+        }
+        r2 = rn * rn;
+    }
+    double br2 = block_reduce_sum(r2);
+    if (threadIdx.x == 0) partial[blockIdx.x] = br2;
+}
+
+__global__ void kcycle_step1_res_kernel(int n, const double* __restrict__ dots1,
+                                        const double* __restrict__ b,
+                                        const double* __restrict__ v1,
+                                        double* __restrict__ t) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double rho1 = dots1[0], alpha1 = dots1[1];
+    double s = (isfinite(rho1) && rho1 > 1e-300 && isfinite(alpha1)) ? (alpha1 / rho1) : 0.0;
+    t[i] = (isfinite(s) && s != 0.0) ? (b[i] - s * v1[i]) : b[i];
+}
+
+__global__ void kcycle_combine_kernel(int n, const double* __restrict__ dots1,
+                                      const double* __restrict__ dots2,
+                                      const double* __restrict__ c1,
+                                      const double* __restrict__ c2,
+                                      double* __restrict__ e_out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double rho1 = dots1[0], alpha1 = dots1[1];
+    double gamma = dots2[0], beta = dots2[1], alpha2 = dots2[2];
+    double eta2 = 0.0, eta1 = 0.0;
+    if (isfinite(rho1) && rho1 > 1e-300 && isfinite(alpha1)) {
+        double rho2_tilde = (isfinite(beta) && isfinite(gamma)) ? (beta - (gamma / rho1) * gamma) : 0.0;
+        if (isfinite(rho2_tilde) && isfinite(alpha2) && beta > 1e-300 && rho2_tilde > 1e-24 * beta) {
+            double e2 = alpha2 / rho2_tilde;
+            if (isfinite(e2)) eta2 = e2;
+        }
+        double e1 = (eta2 != 0.0) ? ((alpha1 - eta2 * gamma) / rho1) : (alpha1 / rho1);
+        if (isfinite(e1)) eta1 = e1;
+    }
+    double out = 0.0;
+    if (eta1 != 0.0) out += eta1 * c1[i];
+    if (eta2 != 0.0) out += eta2 * c2[i];
+    e_out[i] = out;
+}
+
+// Smoothers
+__global__ void smooth_init_f64_kernel(int n, double omega,
+                                       const double* __restrict__ inv_d,
+                                       const double* __restrict__ b,
+                                       double* __restrict__ x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = omega * inv_d[i] * b[i];
+}
+
+__global__ void smooth_step_f64_kernel(int n, double omega,
+                                       const int32_t* __restrict__ row_ptr,
+                                       const int32_t* __restrict__ col_idx,
+                                       const double* __restrict__ val,
+                                       const double* __restrict__ inv_d,
+                                       const double* __restrict__ b,
+                                       const double* __restrict__ x_in,
+                                       double* __restrict__ x_out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    double ax = 0.0;
+    for (int k = start; k < end; ++k) ax += val[k] * __ldg(&x_in[col_idx[k]]);
+    x_out[i] = x_in[i] + omega * inv_d[i] * (b[i] - ax);
+}
+
+// One row-normalized value decoded from RTZ Q0.16 magnitude + sign bit.
+__device__ __forceinline__ float q16_decode(const uint16_t* __restrict__ val_q16,
+                                            const uint32_t* __restrict__ sign_bits, int k) {
+    float mag = static_cast<float>(val_q16[k]) * (1.0f / 65536.0f);
+    return ((sign_bits[k >> 5] >> (k & 31)) & 1u) ? -mag : mag;
+}
+
+__global__ void smooth_step_mp_safe_f32_kernel(int n, float omega,
+                                               const int32_t* __restrict__ row_ptr,
+                                               const int32_t* __restrict__ col_idx,
+                                               const float* __restrict__ val_norm_f32,
+                                               const float* __restrict__ b_scaled_f32,
+                                               const float* __restrict__ x_in,
+                                               float* __restrict__ x_out,
+                                               const int32_t* __restrict__ diag_pos,
+                                               const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    float ax = 0.0f;
+    if (tile_active && tile_active[i >> 5] == 0u) {
+        // Strictly diagonal 32-row tile: every off-diagonal term is exactly 0 * x_j.
+        ax = val_norm_f32[diag_pos[i]] * x_in[i];
+    } else {
+        for (int k = start; k < end; ++k) ax += val_norm_f32[k] * __ldg(&x_in[col_idx[k]]);
+    }
+    x_out[i] = x_in[i] + omega * (b_scaled_f32[i] - ax);
+}
+
+__global__ void smooth_step_mp_safe_f32_to_f64_kernel(int n, float omega,
+                                                      const int32_t* __restrict__ row_ptr,
+                                                      const int32_t* __restrict__ col_idx,
+                                                      const float* __restrict__ val_norm_f32,
+                                                      const float* __restrict__ b_scaled_f32,
+                                                      const float* __restrict__ x_in,
+                                                      double* __restrict__ x_out_f64,
+                                                      const int32_t* __restrict__ diag_pos,
+                                                      const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    float ax = 0.0f;
+    if (tile_active && tile_active[i >> 5] == 0u) {
+        ax = val_norm_f32[diag_pos[i]] * x_in[i];
+    } else {
+        for (int k = start; k < end; ++k) ax += val_norm_f32[k] * __ldg(&x_in[col_idx[k]]);
+    }
+    x_out_f64[i] = static_cast<double>(x_in[i] + omega * (b_scaled_f32[i] - ax));
+}
+
+__global__ void scale_f64_to_f32_kernel(int n, const double* __restrict__ inv_d,
+                                        const double* __restrict__ b,
+                                        float* __restrict__ b_scaled,
+                                        float* __restrict__ x_init, float omega0) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float bs = static_cast<float>(inv_d[i] * b[i]);
+        b_scaled[i] = bs;
+        x_init[i] = omega0 * bs;
+    }
+}
+
+__global__ void scale_b_only_f32_kernel(int n, const double* __restrict__ inv_d,
+                                        const double* __restrict__ b,
+                                        float* __restrict__ b_scaled) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) b_scaled[i] = static_cast<float>(inv_d[i] * b[i]);
+}
+
+__global__ void smooth_pre_cheb2_mp_safe_f32_kernel(int n, float w_sum, float w_prod,
+                                                    const int32_t* __restrict__ row_ptr,
+                                                    const int32_t* __restrict__ col_idx,
+                                                    const float* __restrict__ val_norm_f32,
+                                                    const float* __restrict__ b_scaled_f32,
+                                                    float* __restrict__ x_out,
+                                                    const int32_t* __restrict__ diag_pos,
+                                                    const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    float ab = 0.0f;
+    if (tile_active && tile_active[i >> 5] == 0u) {
+        ab = val_norm_f32[diag_pos[i]] * b_scaled_f32[i];
+    } else {
+        for (int k = start; k < end; ++k) ab += val_norm_f32[k] * __ldg(&b_scaled_f32[col_idx[k]]);
+    }
+    x_out[i] = w_sum * b_scaled_f32[i] - w_prod * ab;
+}
+
+// RTZ Q0.16 smoothers: identical recurrences to the MP-SafeF32 ones above, with
+// row-normalized values decoded from unsigned Q0.16 magnitudes (round-toward-zero
+// at build time) plus one sign bit per value. Preconditioner only; the outer
+// Krylov iteration, residuals and coarsest solve stay in exact FP64.
+__global__ void smooth_step_q16_kernel(int n, float omega,
+                                       const int32_t* __restrict__ row_ptr,
+                                       const int32_t* __restrict__ col_idx,
+                                       const uint16_t* __restrict__ val_q16,
+                                       const uint32_t* __restrict__ sign_bits,
+                                       const float* __restrict__ b_scaled_f32,
+                                       const float* __restrict__ x_in,
+                                       float* __restrict__ x_out,
+                                       const int32_t* __restrict__ diag_pos,
+                                       const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    float ax = 0.0f;
+    if (tile_active && tile_active[i >> 5] == 0u) {
+        ax = q16_decode(val_q16, sign_bits, diag_pos[i]) * x_in[i];
+    } else {
+        for (int k = start; k < end; ++k) ax += q16_decode(val_q16, sign_bits, k) * __ldg(&x_in[col_idx[k]]);
+    }
+    x_out[i] = x_in[i] + omega * (b_scaled_f32[i] - ax);
+}
+
+__global__ void smooth_step_q16_to_f64_kernel(int n, float omega,
+                                              const int32_t* __restrict__ row_ptr,
+                                              const int32_t* __restrict__ col_idx,
+                                              const uint16_t* __restrict__ val_q16,
+                                              const uint32_t* __restrict__ sign_bits,
+                                              const float* __restrict__ b_scaled_f32,
+                                              const float* __restrict__ x_in,
+                                              double* __restrict__ x_out_f64,
+                                              const int32_t* __restrict__ diag_pos,
+                                              const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    float ax = 0.0f;
+    if (tile_active && tile_active[i >> 5] == 0u) {
+        ax = q16_decode(val_q16, sign_bits, diag_pos[i]) * x_in[i];
+    } else {
+        for (int k = start; k < end; ++k) ax += q16_decode(val_q16, sign_bits, k) * __ldg(&x_in[col_idx[k]]);
+    }
+    x_out_f64[i] = static_cast<double>(x_in[i] + omega * (b_scaled_f32[i] - ax));
+}
+
+__global__ void smooth_pre_cheb2_q16_kernel(int n, float w_sum, float w_prod,
+                                            const int32_t* __restrict__ row_ptr,
+                                            const int32_t* __restrict__ col_idx,
+                                            const uint16_t* __restrict__ val_q16,
+                                            const uint32_t* __restrict__ sign_bits,
+                                            const float* __restrict__ b_scaled_f32,
+                                            float* __restrict__ x_out,
+                                            const int32_t* __restrict__ diag_pos,
+                                            const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    float ab = 0.0f;
+    if (tile_active && tile_active[i >> 5] == 0u) {
+        ab = q16_decode(val_q16, sign_bits, diag_pos[i]) * b_scaled_f32[i];
+    } else {
+        for (int k = start; k < end; ++k) ab += q16_decode(val_q16, sign_bits, k) * __ldg(&b_scaled_f32[col_idx[k]]);
+    }
+    x_out[i] = w_sum * b_scaled_f32[i] - w_prod * ab;
+}
+
+// M-matrix RTZ Q0.16 smoothers (exact unit diagonal, non-positive off-diagonals
+// stored as unsigned Q0.16 magnitudes with zero at the diagonal slot): zero
+// sign-bit loads, zero atomicOr on rebuild, one scale multiply per row.
+__global__ void smooth_step_q16_m_kernel(int n, float omega,
+                                         const int32_t* __restrict__ row_ptr,
+                                         const int32_t* __restrict__ col_idx,
+                                         const uint16_t* __restrict__ val_q16,
+                                         const float* __restrict__ b_scaled_f32,
+                                         const float* __restrict__ x_in,
+                                         float* __restrict__ x_out,
+                                         const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float xi = x_in[i];
+    float ax = xi;
+    if (!(tile_active && tile_active[i >> 5] == 0u)) {
+        int start = row_ptr[i], end = row_ptr[i + 1];
+        float off = 0.0f;
+        for (int k = start; k < end; ++k) {
+            off += static_cast<float>(val_q16[k]) * __ldg(&x_in[col_idx[k]]);
+        }
+        ax = xi - off * (1.0f / 65536.0f);
+    }
+    x_out[i] = xi + omega * (b_scaled_f32[i] - ax);
+}
+
+__global__ void smooth_step_q16_m_to_f64_kernel(int n, float omega,
+                                                const int32_t* __restrict__ row_ptr,
+                                                const int32_t* __restrict__ col_idx,
+                                                const uint16_t* __restrict__ val_q16,
+                                                const float* __restrict__ b_scaled_f32,
+                                                const float* __restrict__ x_in,
+                                                double* __restrict__ x_out_f64,
+                                                const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float xi = x_in[i];
+    float ax = xi;
+    if (!(tile_active && tile_active[i >> 5] == 0u)) {
+        int start = row_ptr[i], end = row_ptr[i + 1];
+        float off = 0.0f;
+        for (int k = start; k < end; ++k) {
+            off += static_cast<float>(val_q16[k]) * __ldg(&x_in[col_idx[k]]);
+        }
+        ax = xi - off * (1.0f / 65536.0f);
+    }
+    x_out_f64[i] = static_cast<double>(xi + omega * (b_scaled_f32[i] - ax));
+}
+
+__global__ void smooth_pre_cheb2_q16_m_kernel(int n, float w_sum, float w_prod,
+                                              const int32_t* __restrict__ row_ptr,
+                                              const int32_t* __restrict__ col_idx,
+                                              const uint16_t* __restrict__ val_q16,
+                                              const float* __restrict__ b_scaled_f32,
+                                              float* __restrict__ x_out,
+                                              const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float bi = b_scaled_f32[i];
+    float ab = bi;
+    if (!(tile_active && tile_active[i >> 5] == 0u)) {
+        int start = row_ptr[i], end = row_ptr[i + 1];
+        float off = 0.0f;
+        for (int k = start; k < end; ++k) {
+            off += static_cast<float>(val_q16[k]) * __ldg(&b_scaled_f32[col_idx[k]]);
+        }
+        ab = bi - off * (1.0f / 65536.0f);
+    }
+    x_out[i] = w_sum * bi - w_prod * ab;
+}
+
+// Packed 4-byte M-matrix RTZ Q0.16 off-diagonal kernels: each off-diagonal entry
+// packs `(int16_t delta_col << 16) | uint16_t mag_q16` into one `uint32_t` and omits
+// the implicit unit diagonal completely. Escape sentinel `delta_col == -32768` falls
+// back to exact `col_idx` via `k = p + i + (p + i >= diag_pos[i])`.
+__device__ __forceinline__ int32_t packed_q16_col(int i,
+                                                  int p,
+                                                  uint32_t entry,
+                                                  const int32_t* __restrict__ col_idx,
+                                                  const int32_t* __restrict__ diag_pos) {
+    int32_t delta = static_cast<int32_t>(static_cast<int16_t>(entry >> 16));
+    if (delta != -32768) return i + delta;
+    int32_t pi = p + i;
+    return col_idx[pi + ((pi >= diag_pos[i]) ? 1 : 0)];
+}
+
+__global__ void smooth_step_q16_packed_kernel(int n, float omega,
+                                              const int32_t* __restrict__ row_ptr,
+                                              const int32_t* __restrict__ col_idx,
+                                              const int32_t* __restrict__ diag_pos,
+                                              const uint32_t* __restrict__ off_packed,
+                                              const float* __restrict__ b_scaled_f32,
+                                              const float* __restrict__ x_in,
+                                              float* __restrict__ x_out,
+                                              const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float xi = x_in[i];
+    float ax = xi;
+    if (!(tile_active && tile_active[i >> 5] == 0u)) {
+        int ps = row_ptr[i] - i;
+        int pe = row_ptr[i + 1] - (i + 1);
+        float off = 0.0f;
+        for (int p = ps; p < pe; ++p) {
+            uint32_t entry = off_packed[p];
+            int32_t col = packed_q16_col(i, p, entry, col_idx, diag_pos);
+            off += static_cast<float>(entry & 0xFFFFu) * __ldg(&x_in[col]);
+        }
+        ax = xi - off * (1.0f / 65536.0f);
+    }
+    x_out[i] = xi + omega * (b_scaled_f32[i] - ax);
+}
+
+__global__ void smooth_step_q16_packed_to_f64_kernel(int n, float omega,
+                                                     const int32_t* __restrict__ row_ptr,
+                                                     const int32_t* __restrict__ col_idx,
+                                                     const int32_t* __restrict__ diag_pos,
+                                                     const uint32_t* __restrict__ off_packed,
+                                                     const float* __restrict__ b_scaled_f32,
+                                                     const float* __restrict__ x_in,
+                                                     double* __restrict__ x_out_f64,
+                                                     const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float xi = x_in[i];
+    float ax = xi;
+    if (!(tile_active && tile_active[i >> 5] == 0u)) {
+        int ps = row_ptr[i] - i;
+        int pe = row_ptr[i + 1] - (i + 1);
+        float off = 0.0f;
+        for (int p = ps; p < pe; ++p) {
+            uint32_t entry = off_packed[p];
+            int32_t col = packed_q16_col(i, p, entry, col_idx, diag_pos);
+            off += static_cast<float>(entry & 0xFFFFu) * __ldg(&x_in[col]);
+        }
+        ax = xi - off * (1.0f / 65536.0f);
+    }
+    x_out_f64[i] = static_cast<double>(xi + omega * (b_scaled_f32[i] - ax));
+}
+
+__global__ void smooth_pre_cheb2_q16_packed_kernel(int n, float w_sum, float w_prod,
+                                                   const int32_t* __restrict__ row_ptr,
+                                                   const int32_t* __restrict__ col_idx,
+                                                   const int32_t* __restrict__ diag_pos,
+                                                   const uint32_t* __restrict__ off_packed,
+                                                   const float* __restrict__ b_scaled_f32,
+                                                   float* __restrict__ x_out,
+                                                   const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float bi = b_scaled_f32[i];
+    float ab = bi;
+    if (!(tile_active && tile_active[i >> 5] == 0u)) {
+        int ps = row_ptr[i] - i;
+        int pe = row_ptr[i + 1] - (i + 1);
+        float off = 0.0f;
+        for (int p = ps; p < pe; ++p) {
+            uint32_t entry = off_packed[p];
+            int32_t col = packed_q16_col(i, p, entry, col_idx, diag_pos);
+            off += static_cast<float>(entry & 0xFFFFu) * __ldg(&b_scaled_f32[col]);
+        }
+        ab = bi - off * (1.0f / 65536.0f);
+    }
+    x_out[i] = w_sum * bi - w_prod * ab;
+}
+
+__global__ void build_packed_q16_m_kernel(int n,
+                                          const int32_t* __restrict__ row_ptr,
+                                          const int32_t* __restrict__ col_idx,
+                                          const double* __restrict__ val,
+                                          const double* __restrict__ jac_inv_d,
+                                          uint32_t* __restrict__ off_packed,
+                                          int32_t* __restrict__ non_m_flag) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double inv = jac_inv_d[i];
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    int p = start - i;
+    for (int k = start; k < end; ++k) {
+        int32_t col = col_idx[k];
+        if (col == i) continue;
+        double w = val[k] * inv;
+        uint32_t mag_u = 0u;
+        if (w > 0.0) {
+            if (non_m_flag) *non_m_flag = 1;
+        } else {
+            double mag = floor((-w) * 65536.0);
+            if (!(mag >= 0.0)) mag = 0.0;
+            if (mag > 65535.0) mag = 65535.0;
+            mag_u = static_cast<uint32_t>(static_cast<uint16_t>(mag));
+        }
+        int32_t diff = col - i;
+        int16_t d16 = (diff >= -32767 && diff <= 32767)
+                          ? static_cast<int16_t>(diff)
+                          : static_cast<int16_t>(-32768);
+        off_packed[p++] = (static_cast<uint32_t>(static_cast<uint16_t>(d16)) << 16) | mag_u;
+    }
+}
+
+// Atomic-free M-matrix RTZ Q0.16 rebuild: diagonal stored as 0 (implicit exact +1.0f),
+// non-positive off-diagonals quantized via floor(|w| * 65536). Flags any unexpected
+// positive off-diagonal in `non_m_flag` so Galerkin refresh safely rebuilds signed.
+__global__ void build_q16_m_kernel(int n,
+                                   const int32_t* __restrict__ row_ptr,
+                                   const int32_t* __restrict__ col_idx,
+                                   const double* __restrict__ val,
+                                   const double* __restrict__ jac_inv_d,
+                                   uint16_t* __restrict__ val_q16,
+                                   int32_t* __restrict__ non_m_flag) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double inv = jac_inv_d[i];
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    for (int k = start; k < end; ++k) {
+        if (col_idx[k] == i) {
+            val_q16[k] = 0u;
+        } else {
+            double w = val[k] * inv;
+            if (w > 0.0) {
+                if (non_m_flag) *non_m_flag = 1;
+                val_q16[k] = 0u;
+            } else {
+                double mag = floor((-w) * 65536.0);
+                if (!(mag >= 0.0)) mag = 0.0;
+                if (mag > 65535.0) mag = 65535.0;
+                val_q16[k] = static_cast<uint16_t>(mag);
+            }
+        }
+    }
+}
+
+// Rebuild RTZ Q0.16 values from the FP64 matrix: q = min(65535, floor(|w| * 65536))
+// with w = val * jac_inv computed in FP64, so quantization only ever shrinks |w|
+// (round toward zero) and row sums of |w| never grow. Sign bits must be zeroed first.
+__global__ void build_q16_kernel(int n,
+                                 const int32_t* __restrict__ row_ptr,
+                                 const double* __restrict__ val,
+                                 const double* __restrict__ jac_inv_d,
+                                 uint16_t* __restrict__ val_q16,
+                                 uint32_t* __restrict__ sign_bits) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double inv = jac_inv_d[i];
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    for (int k = start; k < end; ++k) {
+        double w = val[k] * inv;
+        double mag = floor(fabs(w) * 65536.0);
+        if (!(mag >= 0.0)) mag = 0.0;
+        if (mag > 65535.0) mag = 65535.0;
+        val_q16[k] = static_cast<uint16_t>(mag);
+        if (w < 0.0) atomicOr(&sign_bits[k >> 5], 1u << (k & 31));
+    }
+}
+
+// One 32-row tile per word: nonzero when any row of the tile has a nonzero
+// off-diagonal value. Tiles must be zeroed first.
+__global__ void tile_mask_kernel(int n,
+                                 const int32_t* __restrict__ row_ptr,
+                                 const int32_t* __restrict__ col_idx,
+                                 const double* __restrict__ val,
+                                 uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    for (int k = start; k < end; ++k) {
+        if (col_idx[k] != i && val[k] != 0.0) {
+            atomicOr(&tile_active[i >> 5], 1u);
+            return;
+        }
+    }
+}
+
+__global__ void spmv_f64_kernel(int n,
+                                const int32_t* __restrict__ row_ptr,
+                                const int32_t* __restrict__ col_idx,
+                                const double* __restrict__ val,
+                                const double* __restrict__ x,
+                                double* __restrict__ y) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    double ax = 0.0;
+    for (int k = start; k < end; ++k) ax += val[k] * __ldg(&x[col_idx[k]]);
+    y[i] = ax;
+}
+
+__global__ void axpy_f64_kernel(int n, double alpha, const double* __restrict__ x,
+                                double* __restrict__ y) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += alpha * x[i];
+}
+
+// x = c0*u0 + c1*u1 + c2*u2 + c3*u3 (POD/Galerkin seed combination).
+__global__ void pod_combine_kernel(int n, double c0, double c1, double c2, double c3,
+                                   const double* __restrict__ u0, const double* __restrict__ u1,
+                                   const double* __restrict__ u2, const double* __restrict__ u3,
+                                   double* __restrict__ x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = c0 * u0[i] + c1 * u1[i] + c2 * u2[i] + c3 * u3[i];
+}
+
+__global__ void residual_f64_kernel(int n,
+                                    const int32_t* __restrict__ row_ptr,
+                                    const int32_t* __restrict__ col_idx,
+                                    const double* __restrict__ val,
+                                    const double* __restrict__ b,
+                                    const double* __restrict__ x,
+                                    double* __restrict__ r) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    double ax = 0.0;
+    for (int k = start; k < end; ++k) ax += val[k] * __ldg(&x[col_idx[k]]);
+    r[i] = b[i] - ax;
+}
+
+// Discard a warm-start guess that is no better than zero: unless ||b - A x|| < ||b||,
+// reset to x = 0, r = b. The norm is read on the device, so no host sync is needed.
+__global__ void warm_guess_select_kernel(int n, const double* __restrict__ rr0_ptr,
+                                         double b_norm2, const double* __restrict__ b,
+                                         double* __restrict__ x, double* __restrict__ r) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (*rr0_ptr < b_norm2) return; // false for a NaN norm, which also resets
+    x[i] = 0.0;
+    r[i] = b[i];
+}
+
+__global__ void residual_f64_from_f32x_kernel(int n,
+                                              const int32_t* __restrict__ row_ptr,
+                                              const int32_t* __restrict__ col_idx,
+                                              const double* __restrict__ val,
+                                              const double* __restrict__ b,
+                                              const float* __restrict__ x_f32,
+                                              double* __restrict__ r) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    double ax = 0.0;
+    for (int k = start; k < end; ++k) ax += val[k] * static_cast<double>(__ldg(&x_f32[col_idx[k]]));
+    r[i] = b[i] - ax;
+}
+
+// FP32 V-cycle residual in row-scaled space: r = D * (D^-1 b - (D^-1 A) x_f32), SpMV in FP32
+// over the row-normalized values, one FP64 diagonal rescale per row. Preconditioner only.
+__global__ void residual_f32_scaled_kernel(int n,
+                                           const int32_t* __restrict__ row_ptr,
+                                           const int32_t* __restrict__ col_idx,
+                                           const float* __restrict__ val_norm_f32,
+                                           const float* __restrict__ b_scaled_f32,
+                                           const float* __restrict__ x_f32,
+                                           const double* __restrict__ diag,
+                                           float* __restrict__ r_f32) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    float ax = 0.0f;
+    for (int k = start; k < end; ++k) ax += val_norm_f32[k] * __ldg(&x_f32[col_idx[k]]);
+    r_f32[i] = static_cast<float>(diag[i] * static_cast<double>(b_scaled_f32[i] - ax));
+}
+
+__global__ void residual_q16_packed_scaled_kernel(int n,
+                                                  const int32_t* __restrict__ row_ptr,
+                                                  const int32_t* __restrict__ col_idx,
+                                                  const int32_t* __restrict__ diag_pos,
+                                                  const uint32_t* __restrict__ off_packed,
+                                                  const float* __restrict__ b_scaled_f32,
+                                                  const float* __restrict__ x_f32,
+                                                  const double* __restrict__ diag,
+                                                  float* __restrict__ r_f32,
+                                                  const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float ax = x_f32[i];
+    if (!(tile_active && tile_active[i >> 5] == 0u)) {
+        int ps = row_ptr[i] - i;
+        int pe = row_ptr[i + 1] - (i + 1);
+        float off = 0.0f;
+        for (int p = ps; p < pe; ++p) {
+            uint32_t entry = off_packed[p];
+            int32_t col = packed_q16_col(i, p, entry, col_idx, diag_pos);
+            off += static_cast<float>(entry & 0xFFFFu) * __ldg(&x_f32[col]);
+        }
+        ax -= off * (1.0f / 65536.0f);
+    }
+    r_f32[i] = static_cast<float>(diag[i] * static_cast<double>(b_scaled_f32[i] - ax));
+}
+
+__global__ void residual_q16_m_scaled_kernel(int n,
+                                             const int32_t* __restrict__ row_ptr,
+                                             const int32_t* __restrict__ col_idx,
+                                             const uint16_t* __restrict__ val_q16,
+                                             const float* __restrict__ b_scaled_f32,
+                                             const float* __restrict__ x_f32,
+                                             const double* __restrict__ diag,
+                                             float* __restrict__ r_f32,
+                                             const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float ax = x_f32[i];
+    if (!(tile_active && tile_active[i >> 5] == 0u)) {
+        int start = row_ptr[i], end = row_ptr[i + 1];
+        float off = 0.0f;
+        for (int k = start; k < end; ++k) {
+            off += static_cast<float>(val_q16[k]) * __ldg(&x_f32[col_idx[k]]);
+        }
+        ax -= off * (1.0f / 65536.0f);
+    }
+    r_f32[i] = static_cast<float>(diag[i] * static_cast<double>(b_scaled_f32[i] - ax));
+}
+
+__global__ void residual_q16_scaled_kernel(int n,
+                                           const int32_t* __restrict__ row_ptr,
+                                           const int32_t* __restrict__ col_idx,
+                                           const uint16_t* __restrict__ val_q16,
+                                           const uint32_t* __restrict__ sign_bits,
+                                           const float* __restrict__ b_scaled_f32,
+                                           const float* __restrict__ x_f32,
+                                           const double* __restrict__ diag,
+                                           float* __restrict__ r_f32) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    float ax = 0.0f;
+    for (int k = start; k < end; ++k) ax += q16_decode(val_q16, sign_bits, k) * __ldg(&x_f32[col_idx[k]]);
+    r_f32[i] = static_cast<float>(diag[i] * static_cast<double>(b_scaled_f32[i] - ax));
+}
+
+__global__ void restrict_f32_to_f64_kernel(int n_c,
+                                           const int32_t* __restrict__ agg_ptr,
+                                           const int32_t* __restrict__ agg_members,
+                                           const float* __restrict__ r_f32,
+                                           double* __restrict__ b_c) {
+    int I = blockIdx.x * blockDim.x + threadIdx.x;
+    if (I >= n_c) return;
+    int start = agg_ptr[I], end = agg_ptr[I + 1];
+    float s = 0.0f;
+    for (int p = start; p < end; ++p) s += r_f32[agg_members[p]];
+    b_c[I] = static_cast<double>(s);
+}
+
+__global__ void scale_vector_f64_kernel(int n, double scale, double* __restrict__ x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= scale;
+}
+
+__global__ void restrict_f64_kernel(int n_c,
+                                    const int32_t* __restrict__ agg_ptr,
+                                    const int32_t* __restrict__ agg_members,
+                                    const double* __restrict__ r,
+                                    double* __restrict__ b_c) {
+    int I = blockIdx.x * blockDim.x + threadIdx.x;
+    if (I >= n_c) return;
+    int start = agg_ptr[I], end = agg_ptr[I + 1];
+    double s = 0.0;
+    for (int p = start; p < end; ++p) s += r[agg_members[p]];
+    b_c[I] = s;
+}
+
+__global__ void prolong_add_f64_kernel(int n, double omega_c,
+                                       const int32_t* __restrict__ agg,
+                                       const double* __restrict__ e_c,
+                                       double* __restrict__ x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int I = agg[i];
+    if (I >= 0) x[i] += omega_c * e_c[I];
+}
+
+__global__ void prolong_add_f64_to_f32_kernel(int n, double omega_c,
+                                              const int32_t* __restrict__ agg,
+                                              const double* __restrict__ e_c,
+                                              float* __restrict__ x_f32) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int I = agg[i];
+    if (I >= 0) x_f32[i] += static_cast<float>(omega_c * e_c[I]);
+}
+
+// ============================================================================
+// Fast O(N) GPU Coarse-Diagonal Refresh, Atomic-Free GPU Galerkin Refresh & 1-Block Coarsest Cholesky
+// ============================================================================
+
+__global__ void refresh_lvl0_from_upper_kernel(int n,
+                                               const int32_t* __restrict__ row_ptr,
+                                               const int32_t* __restrict__ col_idx,
+                                               const int32_t* __restrict__ full_from_upper,
+                                               const double* __restrict__ upper_val,
+                                               const int32_t* __restrict__ agg,
+                                               double* __restrict__ val,
+                                               double* __restrict__ diag,
+                                               double* __restrict__ jac_inv_d,
+                                               double* __restrict__ l1_inv_d,
+                                               float* __restrict__ val_norm_f32,
+                                               int32_t* __restrict__ newly_wet_count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int start = row_ptr[i], end = row_ptr[i + 1];
+    double d = 0.0;
+    double off_abs = 0.0;
+    for (int k = start; k < end; ++k) {
+        double v = __ldg(&upper_val[full_from_upper[k]]);
+        val[k] = v;
+        if (col_idx[k] == i) {
+            d = v;
+        } else {
+            off_abs += fabs(v);
+        }
+    }
+    if (agg && newly_wet_count && agg[i] < 0 && off_abs > 0.0) {
+        atomicAdd(newly_wet_count, 1);
+    }
+    diag[i] = d;
+    double jac_inv = (d > 1e-300) ? (1.0 / d) : 0.0;
+    double d_l1 = d + off_abs;
+    double l1_inv = (d_l1 > 1e-300) ? (1.0 / d_l1) : 0.0;
+    jac_inv_d[i] = jac_inv;
+    l1_inv_d[i] = l1_inv;
+    if (val_norm_f32) {
+        for (int k = start; k < end; ++k) {
+            val_norm_f32[k] = static_cast<float>(val[k] * jac_inv);
+        }
+    }
+}
+
+__global__ void refresh_coarse_galerkin_kernel(int n_c,
+                                               const int32_t* __restrict__ c_row_ptr,
+                                               const int32_t* __restrict__ c_col_idx,
+                                               const int32_t* __restrict__ src_ptr,
+                                               const int32_t* __restrict__ src_idx,
+                                               const double* __restrict__ fine_val,
+                                               double* __restrict__ c_val,
+                                               double* __restrict__ c_diag,
+                                               double* __restrict__ c_jac_inv_d,
+                                               double* __restrict__ c_l1_inv_d,
+                                               float* __restrict__ c_val_norm_f32,
+                                               int32_t* __restrict__ bad_diag_flag) {
+    int I = blockIdx.x * blockDim.x + threadIdx.x;
+    if (I >= n_c) return;
+    int start = c_row_ptr[I], end = c_row_ptr[I + 1];
+    double d = 0.0;
+    double off_abs = 0.0;
+    for (int k = start; k < end; ++k) {
+        int ps = src_ptr[k], pe = src_ptr[k + 1];
+        double sum = 0.0;
+        for (int p = ps; p < pe; ++p) {
+            sum += __ldg(&fine_val[src_idx[p]]);
+        }
+        c_val[k] = sum;
+        if (c_col_idx[k] == I) {
+            d = sum;
+        } else {
+            off_abs += fabs(sum);
+        }
+    }
+    if (!(d > 0.0) || !isfinite(d)) {
+        *bad_diag_flag = 1;
+    }
+    c_diag[I] = d;
+    double jac_inv = (d > 1e-300) ? (1.0 / d) : 0.0;
+    double d_l1 = d + off_abs;
+    double l1_inv = (d_l1 > 1e-300) ? (1.0 / d_l1) : 0.0;
+    c_jac_inv_d[I] = jac_inv;
+    c_l1_inv_d[I] = l1_inv;
+    if (c_val_norm_f32) {
+        for (int k = start; k < end; ++k) {
+            c_val_norm_f32[k] = static_cast<float>(c_val[k] * jac_inv);
+        }
+    }
+}
+
+__global__ void refresh_diag_lvl0_kernel(int n,
+                                         const double* __restrict__ new_diag,
+                                         const int32_t* __restrict__ diag_pos,
+                                         const int32_t* __restrict__ row_ptr,
+                                         double* __restrict__ val,
+                                         double* __restrict__ diag,
+                                         double* __restrict__ jac_inv_d,
+                                         double* __restrict__ l1_inv_d,
+                                         double* __restrict__ delta_d,
+                                         float* __restrict__ val_norm_f32) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double old_d = diag[i];
+    double nd = new_diag[i];
+    double dd = nd - old_d;
+    delta_d[i] = dd;
+    if (dd != 0.0) {
+        diag[i] = nd;
+        val[diag_pos[i]] = nd;
+        double old_l1_inv = l1_inv_d[i];
+        double old_l1 = (old_l1_inv > 0.0) ? (1.0 / old_l1_inv) : old_d;
+        double new_l1 = old_l1 + dd;
+        double new_jac_inv = (nd > 1e-300) ? (1.0 / nd) : 0.0;
+        double new_l1_inv = (new_l1 > 1e-300) ? (1.0 / new_l1) : 0.0;
+        jac_inv_d[i] = new_jac_inv;
+        l1_inv_d[i] = new_l1_inv;
+        if (val_norm_f32) {
+            int start = row_ptr[i], end = row_ptr[i + 1];
+            for (int k = start; k < end; ++k) {
+                val_norm_f32[k] = static_cast<float>(val[k] * new_jac_inv);
+            }
+        }
+    }
+}
+
+__global__ void refresh_diag_lvl0_from_upper_kernel(int n,
+                                                    const double* __restrict__ upper_val,
+                                                    const int32_t* __restrict__ upper_row_ptr,
+                                                    const int32_t* __restrict__ diag_pos,
+                                                    const int32_t* __restrict__ row_ptr,
+                                                    double* __restrict__ val,
+                                                    double* __restrict__ diag,
+                                                    double* __restrict__ jac_inv_d,
+                                                    double* __restrict__ l1_inv_d,
+                                                    double* __restrict__ delta_d,
+                                                    float* __restrict__ val_norm_f32) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double old_d = diag[i];
+    double nd = __ldg(&upper_val[upper_row_ptr[i]]);
+    double dd = nd - old_d;
+    delta_d[i] = dd;
+    if (dd != 0.0) {
+        diag[i] = nd;
+        val[diag_pos[i]] = nd;
+        double old_l1_inv = l1_inv_d[i];
+        double old_l1 = (old_l1_inv > 0.0) ? (1.0 / old_l1_inv) : old_d;
+        double new_l1 = old_l1 + dd;
+        double new_jac_inv = (nd > 1e-300) ? (1.0 / nd) : 0.0;
+        double new_l1_inv = (new_l1 > 1e-300) ? (1.0 / new_l1) : 0.0;
+        jac_inv_d[i] = new_jac_inv;
+        l1_inv_d[i] = new_l1_inv;
+        if (val_norm_f32) {
+            int start = row_ptr[i], end = row_ptr[i + 1];
+            for (int k = start; k < end; ++k) {
+                val_norm_f32[k] = static_cast<float>(val[k] * new_jac_inv);
+            }
+        }
+    }
+}
+
+__global__ void refresh_diag_coarse_kernel(int n_c,
+                                           const int32_t* __restrict__ agg_ptr,
+                                           const int32_t* __restrict__ agg_members,
+                                           const double* __restrict__ delta_fine,
+                                           const int32_t* __restrict__ diag_pos,
+                                           const int32_t* __restrict__ row_ptr,
+                                           double* __restrict__ val,
+                                           double* __restrict__ diag,
+                                           double* __restrict__ jac_inv_d,
+                                           double* __restrict__ l1_inv_d,
+                                           double* __restrict__ delta_coarse,
+                                           float* __restrict__ val_norm_f32) {
+    int I = blockIdx.x * blockDim.x + threadIdx.x;
+    if (I >= n_c) return;
+    double dd = 0.0;
+    for (int p = agg_ptr[I]; p < agg_ptr[I + 1]; ++p) dd += delta_fine[agg_members[p]];
+    delta_coarse[I] = dd;
+    if (dd != 0.0) {
+        double old_d = diag[I];
+        double nd = old_d + dd;
+        diag[I] = nd;
+        val[diag_pos[I]] = nd;
+        double old_l1_inv = l1_inv_d[I];
+        double old_l1 = (old_l1_inv > 0.0) ? (1.0 / old_l1_inv) : old_d;
+        double new_l1 = old_l1 + dd;
+        double new_jac_inv = (nd > 1e-300) ? (1.0 / nd) : 0.0;
+        double new_l1_inv = (new_l1 > 1e-300) ? (1.0 / new_l1) : 0.0;
+        jac_inv_d[I] = new_jac_inv;
+        l1_inv_d[I] = new_l1_inv;
+        if (val_norm_f32) {
+            int start = row_ptr[I], end = row_ptr[I + 1];
+            for (int k = start; k < end; ++k) {
+                val_norm_f32[k] = static_cast<float>(val[k] * new_jac_inv);
+            }
+        }
+    }
+}
+
+__global__ void coarsest_cholesky_factor_kernel(int n,
+                                                const int32_t* __restrict__ row_ptr,
+                                                const int32_t* __restrict__ col_idx,
+                                                const double* __restrict__ val,
+                                                const double* __restrict__ orig_diag,
+                                                double* L_row,
+                                                double* L_col,
+                                                double* inv_diag) {
+    __shared__ double s_inv_k;
+    int total = n * n;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) L_row[idx] = 0.0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
+            int j = col_idx[k];
+            if (j <= i) {
+                L_row[i * n + j] = val[k];
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int k = 0; k < n; ++k) {
+        if (threadIdx.x == 0) {
+            double d = L_row[k * n + k];
+            double orig_d = fabs(orig_diag[k]);
+            if (!isfinite(d) || d <= 0.0) {
+                // Match CPU `DenseCholesky::factorize` proportional pivot shift on ultra-high-contrast
+                // coarse levels, avoiding catastrophic 1e+15 Schur-complement blow-up.
+                d = fmax(1e-15 * orig_d, 1e-30);
+            }
+            double s = sqrt(d);
+            L_row[k * n + k] = s;
+            double inv_v = 1.0 / s;
+            inv_diag[k] = inv_v;
+            // Broadcast via __shared__ (and omit __restrict__ on cross-thread outputs) so
+            // nvcc/cicc cannot PRE-hoist global loads ahead of __syncthreads().
+            s_inv_k = inv_v;
+        }
+        __syncthreads();
+        double inv_k = s_inv_k;
+        for (int i = k + 1 + threadIdx.x; i < n; i += blockDim.x) {
+            L_row[i * n + k] *= inv_k;
+        }
+        __syncthreads();
+        int m = n - (k + 1);
+        int sq = m * m;
+        for (int idx = threadIdx.x; idx < sq; idx += blockDim.x) {
+            int r_off = idx / m;
+            int c_off = idx - r_off * m;
+            if (c_off <= r_off) {
+                int i = k + 1 + r_off;
+                int j = k + 1 + c_off;
+                L_row[i * n + j] -= L_row[i * n + k] * L_row[j * n + k];
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        int i = idx / n;
+        int j = idx % n;
+        L_col[j * n + i] = (j <= i) ? L_row[i * n + j] : 0.0;
+    }
+}
+
+// ============================================================================
+// Single-Block Shared-Memory Coarse Sub-Cycle Kernel (tiny levels n <= 512)
+// ============================================================================
+
+static constexpr int MAX_LEVELS = 16;
+
+struct CoarseLevelDevView {
+    int32_t n;
+    int32_t n_coarse;
+    const int32_t* row_ptr;
+    const int32_t* col_idx;
+    const double* val;
+    const double* inv_d;
+    const int32_t* agg;
+    const int32_t* agg_ptr;
+    const int32_t* agg_members;
+    double* x;
+    double* tmp;
+    double* b;
+    double* r;
+    double* delta_d;
+    double* c1;
+    double* v1;
+    double* t;
+    double* c2;
+    double* v2;
+};
+
+struct CoarseSubcycleDesc {
+    int start_level;
+    int num_levels;
+    uint32_t kcycle_mask;
+    int w_mode;
+    int num_pre;
+    int num_post;
+    double pre_omegas[3];
+    double post_omegas[3];
+    double omega_c;
+    int coarsest_mode; // 0 = dense Cholesky, 1 = exact diagonal, 2 = iterative cheb
+    CoarseLevelDevView lvl[MAX_LEVELS];
+    double* L_row;
+    double* L_col;
+    double* L_inv_diag;
+};
+
+__device__ void sb_smooth_pre(const CoarseLevelDevView& L, int num_sweeps, const double omegas[3],
+                              const double* b_in, double* x_out) {
+    int n = L.n;
+    double w0 = omegas[0];
+    double* dst = (num_sweeps == 1) ? x_out : ((num_sweeps % 2 == 1) ? x_out : L.tmp);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = w0 * L.inv_d[i] * b_in[i];
+    __syncthreads();
+    double* cur = dst;
+    double* nxt = (cur == x_out) ? L.tmp : x_out;
+    for (int s = 1; s < num_sweeps; ++s) {
+        double w = omegas[s];
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            int st = L.row_ptr[i], en = L.row_ptr[i + 1];
+            double ax = 0.0;
+            for (int k = st; k < en; ++k) ax += L.val[k] * cur[L.col_idx[k]];
+            nxt[i] = cur[i] + w * L.inv_d[i] * (b_in[i] - ax);
+        }
+        __syncthreads();
+        double* sw = cur; cur = nxt; nxt = sw;
+    }
+}
+
+__device__ void sb_smooth_post(const CoarseLevelDevView& L, int num_sweeps, const double omegas[3],
+                               const double* b_in, double* x_io) {
+    int n = L.n;
+    double* cur = x_io;
+    double* nxt = L.tmp;
+    for (int s = 0; s < num_sweeps; ++s) {
+        double w = omegas[s];
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            int st = L.row_ptr[i], en = L.row_ptr[i + 1];
+            double ax = 0.0;
+            for (int k = st; k < en; ++k) ax += L.val[k] * cur[L.col_idx[k]];
+            nxt[i] = cur[i] + w * L.inv_d[i] * (b_in[i] - ax);
+        }
+        __syncthreads();
+        double* sw = cur; cur = nxt; nxt = sw;
+    }
+    if (cur != x_io) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_io[i] = cur[i];
+        __syncthreads();
+    }
+}
+
+__device__ void sb_coarsest_solve(const CoarseSubcycleDesc& desc, const double* b_in, double* x_out) {
+    const CoarseLevelDevView& L = desc.lvl[desc.num_levels - 1];
+    int n = L.n;
+    if (desc.coarsest_mode == 1) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = L.inv_d[i] * b_in[i];
+        __syncthreads();
+        return;
+    }
+    if (desc.coarsest_mode == 2) {
+        sb_smooth_pre(L, desc.num_pre, desc.pre_omegas, b_in, x_out);
+        for (int rep = 0; rep < 3; ++rep) {
+            sb_smooth_post(L, desc.num_post, desc.post_omegas, b_in, x_out);
+        }
+        return;
+    }
+    __shared__ double s_vec[256];
+    if (n <= 256) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s_vec[i] = b_in[i];
+        __syncthreads();
+        for (int j = 0; j < n; ++j) {
+            if (threadIdx.x == 0) s_vec[j] *= desc.L_inv_diag[j];
+            __syncthreads();
+            double yj = s_vec[j];
+            for (int i = j + 1 + threadIdx.x; i < n; i += blockDim.x) {
+                s_vec[i] -= desc.L_col[j * n + i] * yj;
+            }
+            __syncthreads();
+        }
+        for (int j = n - 1; j >= 0; --j) {
+            if (threadIdx.x == 0) s_vec[j] *= desc.L_inv_diag[j];
+            __syncthreads();
+            double xj = s_vec[j];
+            for (int i = threadIdx.x; i < j; i += blockDim.x) {
+                s_vec[i] -= desc.L_row[j * n + i] * xj;
+            }
+            __syncthreads();
+        }
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = s_vec[i];
+        __syncthreads();
+        return;
+    }
+    double* y = L.tmp;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = b_in[i];
+    __syncthreads();
+    for (int j = 0; j < n; ++j) {
+        if (threadIdx.x == 0) {
+            double v = y[j] * desc.L_inv_diag[j];
+            y[j] = v;
+            s_vec[0] = v;
+        }
+        __syncthreads();
+        double yj = s_vec[0];
+        for (int i = j + 1 + threadIdx.x; i < n; i += blockDim.x) y[i] -= desc.L_col[j * n + i] * yj;
+        __syncthreads();
+    }
+    for (int j = n - 1; j >= 0; --j) {
+        if (threadIdx.x == 0) {
+            double v = y[j] * desc.L_inv_diag[j];
+            y[j] = v;
+            s_vec[0] = v;
+        }
+        __syncthreads();
+        double xj = s_vec[0];
+        for (int i = threadIdx.x; i < j; i += blockDim.x) y[i] -= desc.L_row[j * n + i] * xj;
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = y[i];
+    __syncthreads();
+}
+
+__global__ void coarse_subcycle_single_block_kernel(CoarseSubcycleDesc desc,
+                                                    const double* b_entry,
+                                                    double* x_entry) {
+    __shared__ double s_rho1[MAX_LEVELS];
+    __shared__ double s_alpha1[MAX_LEVELS];
+    __shared__ double s_bnorm2[MAX_LEVELS];
+    __shared__ double s_scalars[4];
+
+    const double* frame_b[MAX_LEVELS];
+    double* frame_x[MAX_LEVELS];
+    int frame_lvl[MAX_LEVELS];
+    int frame_state[MAX_LEVELS];
+
+    int sp = 0;
+    frame_lvl[0] = desc.start_level;
+    frame_b[0] = b_entry;
+    frame_x[0] = x_entry;
+    frame_state[0] = 0;
+
+    while (sp >= 0) {
+        int l = frame_lvl[sp];
+        int st = frame_state[sp];
+        const CoarseLevelDevView& L = desc.lvl[l];
+
+        if (l == desc.num_levels - 1) {
+            sb_coarsest_solve(desc, frame_b[sp], frame_x[sp]);
+            sp--;
+            continue;
+        }
+
+        const CoarseLevelDevView& Lc = desc.lvl[l + 1];
+        bool k_on_next = ((desc.kcycle_mask & (1u << (l + 1))) != 0u) && (l + 1 < desc.num_levels - 1);
+
+        if (st == 0) {
+            sb_smooth_pre(L, desc.num_pre, desc.pre_omegas, frame_b[sp], frame_x[sp]);
+            for (int i = threadIdx.x; i < L.n; i += blockDim.x) {
+                int s0 = L.row_ptr[i], e0 = L.row_ptr[i + 1];
+                double ax = 0.0;
+                for (int k = s0; k < e0; ++k) ax += L.val[k] * frame_x[sp][L.col_idx[k]];
+                L.r[i] = frame_b[sp][i] - ax;
+            }
+            __syncthreads();
+            double b2 = 0.0;
+            for (int I = threadIdx.x; I < L.n_coarse; I += blockDim.x) {
+                double sum = 0.0;
+                for (int p = L.agg_ptr[I]; p < L.agg_ptr[I + 1]; ++p) sum += L.r[L.agg_members[p]];
+                Lc.b[I] = sum;
+                b2 += sum * sum;
+            }
+            double tot_b2 = block_reduce_sum(b2);
+            if (threadIdx.x == 0) s_bnorm2[l + 1] = tot_b2;
+            __syncthreads();
+
+            frame_state[sp] = 1;
+            sp++;
+            frame_lvl[sp] = l + 1;
+            frame_b[sp] = Lc.b;
+            frame_x[sp] = k_on_next ? Lc.c1 : Lc.x;
+            frame_state[sp] = 0;
+        } else if (st == 1) {
+            if (desc.w_mode && (l + 1 < desc.num_levels - 1)) {
+                for (int i = threadIdx.x; i < Lc.n; i += blockDim.x) {
+                    int s0 = Lc.row_ptr[i], e0 = Lc.row_ptr[i + 1];
+                    double ax = 0.0;
+                    for (int k = s0; k < e0; ++k) ax += Lc.val[k] * Lc.x[Lc.col_idx[k]];
+                    Lc.delta_d[i] = Lc.b[i] - ax;
+                }
+                __syncthreads();
+                frame_state[sp] = 3;
+                sp++;
+                frame_lvl[sp] = l + 1;
+                frame_b[sp] = Lc.delta_d;
+                frame_x[sp] = Lc.b;
+                frame_state[sp] = 0;
+            } else if (!k_on_next) {
+                for (int i = threadIdx.x; i < L.n; i += blockDim.x) {
+                    int I = L.agg[i];
+                    if (I >= 0) frame_x[sp][i] += desc.omega_c * Lc.x[I];
+                }
+                __syncthreads();
+                sb_smooth_post(L, desc.num_post, desc.post_omegas, frame_b[sp], frame_x[sp]);
+                sp--;
+            } else {
+                double d_rho = 0.0, d_alp = 0.0;
+                for (int i = threadIdx.x; i < Lc.n; i += blockDim.x) {
+                    int s0 = Lc.row_ptr[i], e0 = Lc.row_ptr[i + 1];
+                    double ax = 0.0;
+                    for (int k = s0; k < e0; ++k) ax += Lc.val[k] * Lc.c1[Lc.col_idx[k]];
+                    Lc.v1[i] = ax;
+                    double c = Lc.c1[i];
+                    d_rho += c * ax;
+                    d_alp += c * Lc.b[i];
+                }
+                double rho1 = block_reduce_sum(d_rho);
+                double alpha1 = block_reduce_sum(d_alp);
+                if (threadIdx.x == 0) {
+                    s_rho1[l + 1] = rho1;
+                    s_alpha1[l + 1] = alpha1;
+                    double s1_raw = (isfinite(rho1) && rho1 > 1e-300 && isfinite(alpha1))
+                                        ? (alpha1 / rho1)
+                                        : 0.0;
+                    s_scalars[0] = isfinite(s1_raw) ? s1_raw : 0.0;
+                }
+                __syncthreads();
+                double s1 = s_scalars[0];
+                double t2 = 0.0;
+                for (int i = threadIdx.x; i < Lc.n; i += blockDim.x) {
+                    double tv = (s1 != 0.0) ? (Lc.b[i] - s1 * Lc.v1[i]) : Lc.b[i];
+                    Lc.t[i] = tv;
+                    t2 += tv * tv;
+                }
+                double tot_t2 = block_reduce_sum(t2);
+                if (threadIdx.x == 0) s_scalars[1] = tot_t2;
+                __syncthreads();
+
+                if (!isfinite(s_scalars[1]) || s_scalars[1] <= 0.0625 * s_bnorm2[l + 1] ||
+                    !(s_rho1[l + 1] > 1e-300)) {
+                    if (s1 != 0.0) {
+                        for (int i = threadIdx.x; i < L.n; i += blockDim.x) {
+                            int I = L.agg[i];
+                            if (I >= 0) frame_x[sp][i] += s1 * Lc.c1[I];
+                        }
+                    }
+                    __syncthreads();
+                    sb_smooth_post(L, desc.num_post, desc.post_omegas, frame_b[sp], frame_x[sp]);
+                    sp--;
+                } else {
+                    frame_state[sp] = 2;
+                    sp++;
+                    frame_lvl[sp] = l + 1;
+                    frame_b[sp] = Lc.t;
+                    frame_x[sp] = Lc.c2;
+                    frame_state[sp] = 0;
+                }
+            }
+        } else if (st == 3) {
+            for (int i = threadIdx.x; i < Lc.n; i += blockDim.x) {
+                Lc.x[i] += Lc.b[i];
+            }
+            __syncthreads();
+            for (int i = threadIdx.x; i < L.n; i += blockDim.x) {
+                int I = L.agg[i];
+                if (I >= 0) frame_x[sp][i] += desc.omega_c * Lc.x[I];
+            }
+            __syncthreads();
+            sb_smooth_post(L, desc.num_post, desc.post_omegas, frame_b[sp], frame_x[sp]);
+            sp--;
+        } else {
+            double d_gam = 0.0, d_bet = 0.0, d_a2 = 0.0;
+            for (int i = threadIdx.x; i < Lc.n; i += blockDim.x) {
+                int s0 = Lc.row_ptr[i], e0 = Lc.row_ptr[i + 1];
+                double ax = 0.0;
+                for (int k = s0; k < e0; ++k) ax += Lc.val[k] * Lc.c2[Lc.col_idx[k]];
+                Lc.v2[i] = ax;
+                double c = Lc.c2[i];
+                d_gam += c * Lc.v1[i];
+                d_bet += c * ax;
+                d_a2 += c * Lc.t[i];
+            }
+            double gam = block_reduce_sum(d_gam);
+            double bet = block_reduce_sum(d_bet);
+            double a2 = block_reduce_sum(d_a2);
+            if (threadIdx.x == 0) {
+                double rho1 = s_rho1[l + 1], alpha1 = s_alpha1[l + 1];
+                double eta2 = 0.0, eta1 = 0.0;
+                if (isfinite(rho1) && rho1 > 1e-300 && isfinite(alpha1)) {
+                    double rho2_t = (isfinite(bet) && isfinite(gam)) ? (bet - (gam / rho1) * gam) : 0.0;
+                    if (isfinite(rho2_t) && isfinite(a2) && bet > 1e-300 && rho2_t > 1e-24 * bet) {
+                        double e2 = a2 / rho2_t;
+                        if (isfinite(e2)) eta2 = e2;
+                    }
+                    double e1 = (eta2 != 0.0) ? ((alpha1 - eta2 * gam) / rho1) : (alpha1 / rho1);
+                    if (isfinite(e1)) eta1 = e1;
+                }
+                s_scalars[0] = eta1;
+                s_scalars[1] = eta2;
+            }
+            __syncthreads();
+            double eta1 = s_scalars[0], eta2 = s_scalars[1];
+            for (int i = threadIdx.x; i < L.n; i += blockDim.x) {
+                int I = L.agg[i];
+                if (I >= 0) {
+                    double corr = 0.0;
+                    if (eta1 != 0.0) corr += eta1 * Lc.c1[I];
+                    if (eta2 != 0.0) corr += eta2 * Lc.c2[I];
+                    frame_x[sp][i] += corr;
+                }
+            }
+            __syncthreads();
+            sb_smooth_post(L, desc.num_post, desc.post_omegas, frame_b[sp], frame_x[sp]);
+            sp--;
+        }
+    }
+}
+
+// ============================================================================
+// Device Hierarchy State
+// ============================================================================
+
+struct DevLevel {
+    int32_t n = 0;
+    int32_t nnz = 0;
+    int32_t n_coarse = 0;
+    int32_t* d_row_ptr = nullptr;
+    int32_t* d_col_idx = nullptr;
+    double* d_val = nullptr;
+    double* d_diag = nullptr;
+    int32_t* d_diag_pos = nullptr;
+    double* d_jac_inv_d = nullptr;
+    double* d_l1_inv_d = nullptr;
+    int32_t* d_agg = nullptr;
+    int32_t* d_agg_ptr = nullptr;
+    int32_t* d_agg_members = nullptr;
+    int32_t* d_src_ptr = nullptr;
+    int32_t* d_src_idx = nullptr;
+    int32_t src_idx_len = 0;
+
+    float* d_val_norm_f32 = nullptr;
+    uint16_t* d_val_q16 = nullptr;
+    uint32_t* d_val_sign = nullptr;
+    uint32_t* d_off_packed = nullptr;
+    bool q16_is_m_matrix = false;
+    uint32_t* d_tile_active = nullptr;
+    float* d_x_f32 = nullptr;
+    float* d_tmp_f32 = nullptr;
+    float* d_b_f32 = nullptr;
+    float* d_r_f32 = nullptr;
+
+    double* d_x = nullptr;
+    double* d_tmp = nullptr;
+    double* d_b = nullptr;
+    double* d_r = nullptr;
+    double* d_delta_d = nullptr;
+
+    double* d_c1 = nullptr;
+    double* d_v1 = nullptr;
+    double* d_t = nullptr;
+    double* d_c2 = nullptr;
+    double* d_v2 = nullptr;
+    double* d_dots1 = nullptr;
+    double* d_dots2 = nullptr;
+};
+
+struct SmootherParams {
+    int num_pre;
+    int num_post;
+    double pre_omegas[3];
+    double post_omegas[3];
+};
+
+static SmootherParams make_jac1(double omega) {
+    SmootherParams p{};
+    p.num_pre = 1;
+    p.num_post = 1;
+    p.pre_omegas[0] = omega;
+    p.post_omegas[0] = omega;
+    return p;
+}
+
+static SmootherParams make_cheb2() {
+    SmootherParams p{};
+    p.num_pre = 2;
+    p.num_post = 2;
+    double c = 1.125, d = 0.875;
+    double w1 = 1.0 / (c + d * 0.7071067811865475);
+    double w2 = 1.0 / (c - d * 0.7071067811865475);
+    p.pre_omegas[0] = w1; p.pre_omegas[1] = w2;
+    p.post_omegas[0] = w2; p.post_omegas[1] = w1;
+    return p;
+}
+
+static SmootherParams make_cheb4k3() {
+    SmootherParams p{};
+    p.num_pre = 3;
+    p.num_post = 3;
+    double w1 = 1.0 / 1.9009688679024191;
+    double w2 = 1.0 / 1.2225209339563144;
+    double w3 = 1.0 / 0.3765101981412665;
+    p.pre_omegas[0] = w1; p.pre_omegas[1] = w2; p.pre_omegas[2] = w3;
+    p.post_omegas[0] = w3; p.post_omegas[1] = w2; p.post_omegas[2] = w1;
+    return p;
+}
+
+} // namespace
+
+struct FuGpuAgmgHandle {
+    FuGpuAgmgConfig cfg{};
+    std::string last_error;
+
+    // Analyzed upper-triangle pattern
+    bool analyzed = false;
+    int32_t upper_n = 0;
+    int32_t upper_nnz = 0;
+    std::vector<int32_t> upper_row_ptr;
+    std::vector<int32_t> upper_col_idx;
+
+    // Cached upper values from last upload/refresh
+    bool uploaded = false;
+    std::vector<double> last_upper_values;
+    std::vector<double> diag_scratch;
+    std::vector<uint8_t> upper_in_full;
+
+    // Adaptive frozen-P Galerkin refresh state
+    int32_t steps_since_rebuild = 0;
+    int32_t base_iters = 0;
+    int32_t last_iters = 0;
+    int32_t last_full_iters = 0;
+    bool has_base_iters = false;
+    bool has_full_base_iters = false;
+    bool force_rebuild_next = false;
+    int32_t galerkin_refreshes = 0;
+
+    // Cumulative Krylov telemetry for this handle (all solves since create, across
+    // rebuilds): a histogram of iterations per solve plus setup/solve time sums.
+    std::vector<uint64_t> iters_hist;
+    uint64_t stat_solves = 0;
+    double stat_setup_ms = 0.0;
+    double stat_solve_ms = 0.0;
+
+    void record_solve_stats(int32_t iters, double setup_ms, double solve_ms) {
+        if (iters < 0) iters = 0;
+        if (static_cast<size_t>(iters) >= iters_hist.size()) {
+            iters_hist.resize(static_cast<size_t>(iters) + 1, 0);
+        }
+        iters_hist[static_cast<size_t>(iters)]++;
+        stat_solves++;
+        if (std::isfinite(setup_ms) && setup_ms > 0.0) stat_setup_ms += setup_ms;
+        if (std::isfinite(solve_ms) && solve_ms > 0.0) stat_solve_ms += solve_ms;
+    }
+
+    // Nearest-rank percentile of the recorded iterations-per-solve histogram.
+    int32_t iters_percentile(double p) const {
+        if (stat_solves == 0) return 0;
+        uint64_t rank = static_cast<uint64_t>(std::ceil(p * static_cast<double>(stat_solves)));
+        if (rank < 1) rank = 1;
+        uint64_t cum = 0;
+        for (size_t k = 0; k < iters_hist.size(); ++k) {
+            cum += iters_hist[k];
+            if (cum >= rank) return static_cast<int32_t>(k);
+        }
+        return iters_hist.empty() ? 0 : static_cast<int32_t>(iters_hist.size() - 1);
+    }
+
+    void fill_hierarchy_stats(FuGpuAgmgHierarchyStats* out) const {
+        std::memset(out, 0, sizeof(*out));
+        out->num_levels = num_levels;
+        out->coarsest_n = levels.empty() ? 0 : levels.back().n;
+        out->solves = static_cast<int32_t>(stat_solves);
+        out->iters_median = iters_percentile(0.50);
+        out->iters_p95 = iters_percentile(0.95);
+        out->iters_max = iters_hist.empty() ? 0 : static_cast<int32_t>(iters_hist.size() - 1);
+        out->operator_complexity = operator_complexity;
+        out->setup_ms_total = stat_setup_ms;
+        out->solve_ms_total = stat_solve_ms;
+    }
+
+    // Device state
+    std::vector<DevLevel> levels;
+    int num_levels = 0;
+    int fuse_start_level = 0;
+    int coarsest_mode = 0; // 0 = dense Cholesky, 1 = exact diagonal, 2 = iterative cheb
+    bool use_diag_precond_only = false;
+    bool sticky_k_cycle = false;
+    int32_t v_fail_streak = 0;
+    double operator_complexity = 1.0;
+    uint64_t vram_used_bytes = 0;
+
+    double* d_L_row = nullptr;
+    double* d_L_col = nullptr;
+    double* d_L_inv_diag = nullptr;
+
+    double* d_x = nullptr;
+    double* d_b = nullptr;
+    double* d_r = nullptr;
+    double* d_w = nullptr;
+    // FCG(m) cyclic direction window (m <= 16, default 4): search directions and
+    // their matrix products, orthogonalized via fused multi-dot/multi-ortho kernels.
+    double* d_D_hist[MAX_FCG_M] = {};
+    double* d_Q_hist[MAX_FCG_M] = {};
+    double* d_wq = nullptr;
+    double* d_dots = nullptr;
+    double* d_rr = nullptr;
+    double* d_gamma_hist = nullptr; // hist_pairs FCG window denominators d_j^T q_j
+    double* d_rz_pair = nullptr;    // 2-slot ping-pong r^T z for zero-memcpy PCG
+    double* d_ortho_num = nullptr;  // MAX_ORTHO_PACK projection numerators for fused FCG/deflation
+    // True when `d_x` holds the previous solve's solution on this pattern, usable
+    // as the next solve's warm-start guess.
+    bool has_prev_x = false;
+    // Per-iteration Krylov scalars of the current host-check batch (8 iterations x
+    // [rr, gamma, rz]), written directly by `sum_block_partials_mirror_kernel` and
+    // read back once per batch by the batched PCG/FCG convergence checks.
+    double* d_scalars_hist = nullptr;
+    double* d_partials = nullptr; // max(3, hist_pairs + deflate_k) * ceil(n0 / 256) partials
+    double* d_new_diag = nullptr;
+    double* d_upper_val = nullptr;
+    int32_t* d_full_from_upper = nullptr;
+    int32_t* d_bad_diag = nullptr;
+    double* h_scalars_pinned = nullptr;
+    double* h_diag_pinned = nullptr;
+    double* h_io_pinned = nullptr;
+    double* h_upper_pinned = nullptr;
+    int32_t* h_bad_diag_pinned = nullptr;
+
+    cudaStream_t stream = nullptr;
+    cudaStream_t external_stream = nullptr;
+    cudaEvent_t ev_start = nullptr;
+    cudaEvent_t ev_stop = nullptr;
+    cudaGraph_t v_graph = nullptr;
+    cudaGraphExec_t v_graph_exec = nullptr;
+    cudaGraph_t k_graph = nullptr;
+    cudaGraphExec_t k_graph_exec = nullptr;
+
+    CoarseSubcycleDesc v_sb_desc{};
+    CoarseSubcycleDesc w_sb_desc{};
+    CoarseSubcycleDesc k_sb_desc{};
+
+    // Warm-start scale for the next solve, clamped on set and consumed by that solve.
+    double warm_scale_pending = 1.0;
+
+    // Wave-3 / Frontier opt-ins read from the environment at create.
+    int32_t pod_k = 0;
+    bool vram_active = false;
+    bool use_packed_q16 = false;
+    // Rung 3 controls: bounded top-k W-cycle, adaptive W escalation, fused FCG(m),
+    // Braess-Notay over-relaxed prolongation omega_c, single-block coarse W-cycle,
+    // and cross-Newton slow-mode deflated FCG (subspace recycling).
+    uint32_t w_cycle_mask = 0x6u; // default W-top2 (levels 1 and 2 only, V below)
+    bool adaptive_use_w = false;
+    bool w_use_pcg = false;
+    bool sticky_k_persist = false;
+    bool sb_w_mode = false;
+    bool use_jac1_smoother = false;
+    double jac1_omega = 0.8;
+    double w_omega_c = 1.0;
+    double v_omega_c = 1.0;
+    int32_t v_grace_iters = -1;
+    int32_t fcg_m = 4;
+    int32_t deflate_k = 0;
+    int32_t deflate_min_iters = 12;
+    // Cross-Newton deflation subspace (V, W = A V) with V^T A V = I_r.
+    double* d_def_U[MAX_DEFLATE_K] = {};
+    double* d_def_Q[MAX_DEFLATE_K] = {};
+    double* d_def_gram = nullptr;
+    double* d_def_T = nullptr;
+    double* d_def_alpha = nullptr;
+    double* h_def_pinned = nullptr;
+    int32_t def_count = 0;
+    int32_t def_active = 0;
+    int32_t def_next = 0;
+    // Ring of the last accepted solution deltas for the POD/Galerkin seed. All four
+    // slots are allocated when pod_k > 0 so the combine kernel always reads valid
+    // pointers; only the first pod_k slots take part in the ring.
+    double* d_pod_u[4] = {nullptr, nullptr, nullptr, nullptr};
+    int32_t pod_count = 0;
+    int32_t pod_next = 0;
+
+    // Certified-inexact stop (device solves only; see `set_certified_stop`). The weights are
+    // owned by the caller; the max scalar and its pinned mirror live outside `free_gpu`, so a
+    // hierarchy rebuild keeps them.
+    const double* cert_w = nullptr;
+    double cert_tol = 0.0;
+    double* d_cert_max = nullptr;
+    double* h_cert_pinned = nullptr;
+    bool cert_armed = false; // true only inside `solve_device`
+    int32_t cert_n = 0;
+    uint64_t cert_stop_count = 0;
+
+    bool cert_enabled() const { return cert_w != nullptr && cert_tol > 0.0 && d_cert_max != nullptr; }
+
+    // Enqueue max_i |d_r[i]| * cert_w[i] into `d_cert_max` and its async copy to the pinned
+    // mirror; the caller's next stream sync makes `*h_cert_pinned` valid.
+    int32_t enqueue_cert_max(int n) {
+        int blk = 256, grd = (n + blk - 1) / blk;
+        if (grd > 1) {
+            cert_wmax_partial_kernel<<<grd, blk, 0, stream>>>(n, d_r, cert_w, d_partials);
+            cert_wmax_final_kernel<<<1, blk, 0, stream>>>(grd, d_partials, d_cert_max);
+        } else {
+            cert_wmax_partial_kernel<<<1, blk, 0, stream>>>(n, d_r, cert_w, d_cert_max);
+        }
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_cert_pinned, d_cert_max, sizeof(double),
+                                              cudaMemcpyDeviceToHost, stream));
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Weighted max of the current `d_r` (one sync).
+    int32_t cert_residual_max(int n, double& out) {
+        int32_t rc = enqueue_cert_max(n);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        out = *h_cert_pinned;
+        return FU_GPU_AGMG_OK;
+    }
+
+    bool use_v_fp32() const {
+        return cfg.precision_mode == FU_GPU_AGMG_PREC_V_FP32 ||
+               cfg.precision_mode == FU_GPU_AGMG_PREC_RTZ_Q16_V32;
+    }
+
+    bool use_q16() const {
+        return cfg.precision_mode == FU_GPU_AGMG_PREC_RTZ_Q16 ||
+               cfg.precision_mode == FU_GPU_AGMG_PREC_RTZ_Q16_V32;
+    }
+
+    bool use_relaxed_w() const {
+        return cfg.cycle_mode == FU_GPU_AGMG_CYCLE_RELAXED_W;
+    }
+
+    bool uses_w_cycle() const {
+        return use_relaxed_w() || (cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && adaptive_use_w);
+    }
+
+    bool w_at_level(int l, int nl) const {
+        return ((w_cycle_mask & (1u << l)) != 0u) && (l >= 1) && (l < nl - 1);
+    }
+
+    bool use_safe_f32() const {
+        return cfg.precision_mode == FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL || use_v_fp32() ||
+               use_q16();
+    }
+
+    bool level_uses_f32(int l) const {
+        return use_safe_f32() && l < fuse_start_level;
+    }
+
+    bool level_uses_q16(int l) const {
+        return use_q16() && l < fuse_start_level;
+    }
+
+    bool alloc_k_buffers_for(int l) const {
+        if (cfg.cycle_mode == FU_GPU_AGMG_CYCLE_V_PCG) return false;
+        // Bounded W-cycle needs no K-cycle dot-product buffers at any level.
+        if (uses_w_cycle()) return false;
+        // K-top2 (0x6) uses K-cycle on levels 1 and 2 (when not the coarsest level)
+        return (l == 1 || l == 2) && (l < num_levels - 1);
+    }
+
+    int alloc_hist_pairs() const {
+        const bool need_fcg =
+            (cfg.cycle_mode != FU_GPU_AGMG_CYCLE_V_PCG) || (deflate_k > 0) || (pod_k > 0);
+        if (vram_active && !need_fcg) return 1;
+        return std::max(fcg_m, (pod_k > 0 ? 4 : 1));
+    }
+
+    void free_gpu() {
+        if (v_graph_exec) { cudaGraphExecDestroy(v_graph_exec); v_graph_exec = nullptr; }
+        if (v_graph) { cudaGraphDestroy(v_graph); v_graph = nullptr; }
+        if (k_graph_exec) { cudaGraphExecDestroy(k_graph_exec); k_graph_exec = nullptr; }
+        if (k_graph) { cudaGraphDestroy(k_graph); k_graph = nullptr; }
+        for (auto& dl : levels) {
+            if (dl.d_row_ptr) cudaFree(dl.d_row_ptr);
+            if (dl.d_col_idx) cudaFree(dl.d_col_idx);
+            if (dl.d_val) cudaFree(dl.d_val);
+            if (dl.d_diag) cudaFree(dl.d_diag);
+            if (dl.d_diag_pos) cudaFree(dl.d_diag_pos);
+            if (dl.d_jac_inv_d) cudaFree(dl.d_jac_inv_d);
+            if (dl.d_l1_inv_d) cudaFree(dl.d_l1_inv_d);
+            if (dl.d_agg) cudaFree(dl.d_agg);
+            if (dl.d_agg_ptr) cudaFree(dl.d_agg_ptr);
+            if (dl.d_agg_members) cudaFree(dl.d_agg_members);
+            if (dl.d_src_ptr) cudaFree(dl.d_src_ptr);
+            if (dl.d_src_idx) cudaFree(dl.d_src_idx);
+            if (dl.d_val_norm_f32) cudaFree(dl.d_val_norm_f32);
+            if (dl.d_val_q16) cudaFree(dl.d_val_q16);
+            if (dl.d_val_sign) cudaFree(dl.d_val_sign);
+            if (dl.d_off_packed) cudaFree(dl.d_off_packed);
+            if (dl.d_tile_active) cudaFree(dl.d_tile_active);
+            if (dl.d_x_f32) cudaFree(dl.d_x_f32);
+            if (dl.d_tmp_f32) cudaFree(dl.d_tmp_f32);
+            if (dl.d_b_f32) cudaFree(dl.d_b_f32);
+            if (dl.d_r_f32) cudaFree(dl.d_r_f32);
+            if (dl.d_x) cudaFree(dl.d_x);
+            if (dl.d_tmp) cudaFree(dl.d_tmp);
+            if (dl.d_b) cudaFree(dl.d_b);
+            if (dl.d_r) cudaFree(dl.d_r);
+            if (dl.d_delta_d && dl.d_delta_d != dl.d_tmp) cudaFree(dl.d_delta_d);
+            if (dl.d_c1) cudaFree(dl.d_c1);
+            if (dl.d_v1) cudaFree(dl.d_v1);
+            if (dl.d_t) cudaFree(dl.d_t);
+            if (dl.d_c2) cudaFree(dl.d_c2);
+            if (dl.d_v2) cudaFree(dl.d_v2);
+            if (dl.d_dots1) cudaFree(dl.d_dots1);
+            if (dl.d_dots2) cudaFree(dl.d_dots2);
+        }
+        levels.clear();
+        num_levels = 0;
+        if (d_L_row) { cudaFree(d_L_row); d_L_row = nullptr; }
+        if (d_L_col) { cudaFree(d_L_col); d_L_col = nullptr; }
+        if (d_L_inv_diag) { cudaFree(d_L_inv_diag); d_L_inv_diag = nullptr; }
+        if (d_x) { cudaFree(d_x); d_x = nullptr; }
+        if (d_b) { cudaFree(d_b); d_b = nullptr; }
+        if (d_r) { cudaFree(d_r); d_r = nullptr; }
+        if (d_new_diag && d_new_diag != d_w) { cudaFree(d_new_diag); }
+        d_new_diag = nullptr;
+        if (d_w) { cudaFree(d_w); d_w = nullptr; }
+        for (int j = 0; j < MAX_FCG_M; ++j) {
+            if (d_D_hist[j]) { cudaFree(d_D_hist[j]); d_D_hist[j] = nullptr; }
+            if (d_Q_hist[j]) { cudaFree(d_Q_hist[j]); d_Q_hist[j] = nullptr; }
+        }
+        if (d_wq) { cudaFree(d_wq); d_wq = nullptr; }
+        if (d_dots) { cudaFree(d_dots); d_dots = nullptr; }
+        if (d_rr) { cudaFree(d_rr); d_rr = nullptr; }
+        if (d_gamma_hist) { cudaFree(d_gamma_hist); d_gamma_hist = nullptr; }
+        if (d_rz_pair) { cudaFree(d_rz_pair); d_rz_pair = nullptr; }
+        if (d_ortho_num) { cudaFree(d_ortho_num); d_ortho_num = nullptr; }
+        if (d_scalars_hist) { cudaFree(d_scalars_hist); d_scalars_hist = nullptr; }
+        if (d_partials) { cudaFree(d_partials); d_partials = nullptr; }
+        for (int j = 0; j < MAX_DEFLATE_K; ++j) {
+            if (d_def_U[j]) { cudaFree(d_def_U[j]); d_def_U[j] = nullptr; }
+            if (d_def_Q[j]) { cudaFree(d_def_Q[j]); d_def_Q[j] = nullptr; }
+        }
+        if (d_def_gram) { cudaFree(d_def_gram); d_def_gram = nullptr; }
+        if (d_def_T) { cudaFree(d_def_T); d_def_T = nullptr; }
+        if (d_def_alpha) { cudaFree(d_def_alpha); d_def_alpha = nullptr; }
+        if (h_def_pinned) { cudaFreeHost(h_def_pinned); h_def_pinned = nullptr; }
+        def_count = 0;
+        def_active = 0;
+        def_next = 0;
+        for (int j = 0; j < 4; ++j) {
+            if (d_pod_u[j]) { cudaFree(d_pod_u[j]); d_pod_u[j] = nullptr; }
+        }
+        pod_count = 0;
+        pod_next = 0;
+        if (d_upper_val) { cudaFree(d_upper_val); d_upper_val = nullptr; }
+        if (d_full_from_upper) { cudaFree(d_full_from_upper); d_full_from_upper = nullptr; }
+        if (d_bad_diag) { cudaFree(d_bad_diag); d_bad_diag = nullptr; }
+        if (h_scalars_pinned) { cudaFreeHost(h_scalars_pinned); h_scalars_pinned = nullptr; }
+        if (h_diag_pinned) { cudaFreeHost(h_diag_pinned); h_diag_pinned = nullptr; }
+        if (h_io_pinned) { cudaFreeHost(h_io_pinned); h_io_pinned = nullptr; }
+        if (h_upper_pinned) { cudaFreeHost(h_upper_pinned); h_upper_pinned = nullptr; }
+        if (h_bad_diag_pinned) { cudaFreeHost(h_bad_diag_pinned); h_bad_diag_pinned = nullptr; }
+        if (ev_start) { cudaEventDestroy(ev_start); ev_start = nullptr; }
+        if (ev_stop) { cudaEventDestroy(ev_stop); ev_stop = nullptr; }
+        if (stream && stream != external_stream) { cudaStreamDestroy(stream); }
+        stream = external_stream;
+        uploaded = false;
+        has_prev_x = false;
+        if (!sticky_k_persist) {
+            sticky_k_cycle = false;
+            v_fail_streak = 0;
+        }
+        steps_since_rebuild = 0;
+        has_base_iters = false;
+        has_full_base_iters = false;
+        force_rebuild_next = false;
+        base_iters = 0;
+        last_iters = 0;
+        last_full_iters = 0;
+        vram_used_bytes = 0;
+    }
+
+    ~FuGpuAgmgHandle() {
+        free_gpu();
+        if (d_cert_max) { cudaFree(d_cert_max); d_cert_max = nullptr; }
+        if (h_cert_pinned) { cudaFreeHost(h_cert_pinned); h_cert_pinned = nullptr; }
+    }
+
+    uint64_t compute_required_vram(const std::vector<HostLevel>& host_levels,
+                                   int f_start,
+                                   int c_mode) const {
+        int nl = static_cast<int>(host_levels.size());
+        uint64_t bytes = 0;
+        for (int l = 0; l < nl; ++l) {
+            uint64_t n = static_cast<uint64_t>(host_levels[l].A.n);
+            uint64_t nnz = static_cast<uint64_t>(host_levels[l].A.nnz);
+            bytes += (n + 1) * 4 + nnz * 4 + nnz * 8 + n * 8 * 3 + n * 4;
+            if (l + 1 < nl) {
+                uint64_t nc = static_cast<uint64_t>(host_levels[l].n_coarse);
+                uint64_t nm = static_cast<uint64_t>(host_levels[l].agg_members.size());
+                bytes += n * 4 + (nc + 1) * 4 + nm * 4;
+            }
+            if (l > 0) {
+                uint64_t sp = static_cast<uint64_t>(host_levels[l].coarse_src_ptr.size());
+                uint64_t si = static_cast<uint64_t>(host_levels[l].coarse_src_idx.size());
+                bytes += sp * 4 + si * 4;
+            }
+            // d_x, d_tmp, d_b, d_r, d_delta_d (delta aliased to d_tmp under vram_active
+            // except on coarse levels where bounded/single-block W-cycle stores its residual)
+            bool sep_delta = !vram_active ||
+                             (uses_w_cycle() &&
+                              (w_at_level(l, nl) || (sb_w_mode && l >= f_start && l < nl - 1)));
+            bytes += n * 8 * (sep_delta ? 5 : 4);
+            if (cfg.cycle_mode != FU_GPU_AGMG_CYCLE_V_PCG && !uses_w_cycle() &&
+                (l == 1 || l == 2) && (l < nl - 1)) {
+                bytes += n * 8 * 5 + 5 * 8;
+            }
+            if (use_safe_f32() && l < f_start) {
+                if (use_q16()) {
+                    uint64_t q16_bytes = use_packed_q16
+                                             ? ((nnz > n ? (nnz - n) : 1) * 4)
+                                             : (nnz * 2 + ((nnz + 31) / 32) * 4);
+                    bytes += std::max(q16_bytes, nnz * 2 + ((nnz + 31) / 32) * 4) + n * 4 * 3;
+                } else {
+                    bytes += nnz * 4 + n * 4 * 3;
+                }
+                if (use_v_fp32()) bytes += n * 4; // d_r_f32
+                if (vram_active) bytes += ((n + 31) / 32) * 4; // d_tile_active
+            }
+        }
+        if (c_mode == 0) {
+            uint64_t nc = static_cast<uint64_t>(host_levels[nl - 1].A.n);
+            bytes += nc * nc * 8 * 2 + nc * 8;
+        }
+        uint64_t n0 = static_cast<uint64_t>(host_levels[0].A.n);
+        uint64_t nnz0 = static_cast<uint64_t>(host_levels[0].A.nnz);
+        uint64_t u_nnz = static_cast<uint64_t>(upper_nnz);
+        // d_x, d_b, d_r, d_w, d_new_diag, 4*d_D_hist, 4*d_Q_hist + d_upper_val + d_full_from_upper + scalars
+        // (+ d_rz_prev, the 4 FCG denominators and the 24-double batched-check history)
+        // Under vram_active: d_new_diag aliases d_w, a V-PCG-only handle keeps one
+        // D/Q history pair, an embedded (external-stream) handle never uploads host
+        // upper values, and the POD ring adds its four slots when enabled.
+        {
+            uint64_t hist_pairs = static_cast<uint64_t>(alloc_hist_pairs());
+            uint64_t vecs = 5 + 2 * hist_pairs;
+            if (vram_active) vecs -= 1;
+            if (pod_k > 0) vecs += 4;
+            if (deflate_k > 0) vecs += 2 * static_cast<uint64_t>(deflate_k);
+            bytes += n0 * 8 * vecs + nnz0 * 4 + 76 + 16 + hist_pairs * 8 +
+                     static_cast<uint64_t>(MAX_ORTHO_PACK) * 8 + 24 * 8;
+            if (deflate_k > 0) {
+                bytes += static_cast<uint64_t>(MAX_DEFLATE_K * (2 * MAX_DEFLATE_K + 3)) * 8;
+            }
+            if (!(vram_active && external_stream)) bytes += u_nnz * 8;
+        }
+        {
+            uint64_t p_slots = static_cast<uint64_t>(std::max(3, alloc_hist_pairs() + deflate_k));
+            bytes += ((n0 + 255) / 256) * p_slots * 8; // d_partials
+        }
+        return bytes;
+    }
+
+    int32_t upload_hierarchy(const std::vector<HostLevel>& host_levels,
+                             const std::vector<int32_t>& full_from_upper) {
+        free_gpu();
+        CUDA_TRY(&last_error, cudaSetDevice(cfg.device_id));
+
+        int nl = static_cast<int>(host_levels.size());
+        int f_start = nl - 1;
+        for (int l = 1; l < nl; ++l) {
+            if (host_levels[l].A.n <= cfg.fuse_threshold) {
+                f_start = l;
+                break;
+            }
+        }
+
+        const HostCsr& Ac_last = host_levels[nl - 1].A;
+        int c_mode = 0;
+        bool diag_only = false;
+        if (Ac_last.nnz == Ac_last.n) {
+            c_mode = 1; // Exact diagonal coarsest level (e.g. all-dry mesh!)
+            if (nl == 1) diag_only = true;
+        } else if (Ac_last.n > 512) {
+            c_mode = 2; // Safeguard: never allocate O(n^2) dense Cholesky for >512
+            if (nl == 1) diag_only = true;
+        }
+
+        uint64_t req_bytes = compute_required_vram(host_levels, f_start, c_mode);
+        if (cfg.max_vram_bytes > 0 && req_bytes > cfg.max_vram_bytes) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "VRAM memory budget exceeded: required %.1f MiB > configured cap %.1f MiB",
+                          static_cast<double>(req_bytes) / (1024.0 * 1024.0),
+                          static_cast<double>(cfg.max_vram_bytes) / (1024.0 * 1024.0));
+            set_error(&last_error, buf);
+            return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
+        }
+        size_t free_vram = 0, total_vram = 0;
+        CUDA_TRY(&last_error, cudaMemGetInfo(&free_vram, &total_vram));
+        if (req_bytes > free_vram) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "insufficient free VRAM: required %.1f MiB > free %.1f MiB",
+                          static_cast<double>(req_bytes) / (1024.0 * 1024.0),
+                          static_cast<double>(free_vram) / (1024.0 * 1024.0));
+            set_error(&last_error, buf);
+            return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
+        }
+
+        num_levels = nl;
+        fuse_start_level = f_start;
+        coarsest_mode = c_mode;
+        use_diag_precond_only = diag_only;
+        vram_used_bytes = req_bytes;
+
+        double total_nnz = 0.0;
+        for (const auto& hl : host_levels) total_nnz += static_cast<double>(hl.A.nnz);
+        operator_complexity = (host_levels[0].A.nnz > 0)
+                                  ? (total_nnz / static_cast<double>(host_levels[0].A.nnz))
+                                  : 1.0;
+
+        if (external_stream) {
+            stream = external_stream;
+        } else {
+            CUDA_TRY(&last_error, cudaStreamCreate(&stream));
+        }
+        levels.resize(num_levels);
+
+        for (int l = 0; l < num_levels; ++l) {
+            const HostLevel& hl = host_levels[l];
+            DevLevel& dl = levels[l];
+            dl.n = hl.A.n;
+            dl.nnz = hl.A.nnz;
+            dl.n_coarse = hl.n_coarse;
+
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_row_ptr, (dl.n + 1) * sizeof(int32_t)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_col_idx, dl.nnz * sizeof(int32_t)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_val, dl.nnz * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_diag, dl.n * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_diag_pos, dl.n * sizeof(int32_t)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_jac_inv_d, dl.n * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_l1_inv_d, dl.n * sizeof(double)));
+
+            CUDA_TRY(&last_error, cudaMemcpy(dl.d_row_ptr, hl.A.row_ptr.data(), (dl.n + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_TRY(&last_error, cudaMemcpy(dl.d_col_idx, hl.A.col_idx.data(), dl.nnz * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_TRY(&last_error, cudaMemcpy(dl.d_val, hl.A.val.data(), dl.nnz * sizeof(double), cudaMemcpyHostToDevice));
+            CUDA_TRY(&last_error, cudaMemcpy(dl.d_diag, hl.A.diag.data(), dl.n * sizeof(double), cudaMemcpyHostToDevice));
+            CUDA_TRY(&last_error, cudaMemcpy(dl.d_diag_pos, hl.A.diag_pos.data(), dl.n * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_TRY(&last_error, cudaMemcpy(dl.d_jac_inv_d, hl.A.jac_inv_diag.data(), dl.n * sizeof(double), cudaMemcpyHostToDevice));
+            CUDA_TRY(&last_error, cudaMemcpy(dl.d_l1_inv_d, hl.A.l1_inv_diag.data(), dl.n * sizeof(double), cudaMemcpyHostToDevice));
+
+            if (l + 1 < num_levels) {
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_agg, dl.n * sizeof(int32_t)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_agg_ptr, (dl.n_coarse + 1) * sizeof(int32_t)));
+                size_t mem_count = std::max<size_t>(hl.agg_members.size(), 1);
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_agg_members, mem_count * sizeof(int32_t)));
+                CUDA_TRY(&last_error, cudaMemcpy(dl.d_agg, hl.agg.data(), dl.n * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_TRY(&last_error, cudaMemcpy(dl.d_agg_ptr, hl.agg_ptr.data(), (dl.n_coarse + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+                if (!hl.agg_members.empty()) {
+                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_agg_members, hl.agg_members.data(), hl.agg_members.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                }
+            }
+            if (l > 0) {
+                dl.src_idx_len = static_cast<int32_t>(hl.coarse_src_idx.size());
+                size_t sp_count = std::max<size_t>(hl.coarse_src_ptr.size(), 1);
+                size_t si_count = std::max<size_t>(hl.coarse_src_idx.size(), 1);
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_src_ptr, sp_count * sizeof(int32_t)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_src_idx, si_count * sizeof(int32_t)));
+                if (!hl.coarse_src_ptr.empty()) {
+                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_src_ptr, hl.coarse_src_ptr.data(), hl.coarse_src_ptr.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                }
+                if (!hl.coarse_src_idx.empty()) {
+                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_src_idx, hl.coarse_src_idx.data(), hl.coarse_src_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                }
+            }
+
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_x, dl.n * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_tmp, dl.n * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_b, dl.n * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&dl.d_r, dl.n * sizeof(double)));
+            bool sep_delta = !vram_active ||
+                             (uses_w_cycle() &&
+                              (w_at_level(l, num_levels) ||
+                               (sb_w_mode && l >= fuse_start_level && l < num_levels - 1)));
+            if (!sep_delta) {
+                // d_delta_d is touched only by the diagonal-refresh kernels on levels
+                // without a bounded W-cycle; alias it to d_tmp instead of allocating.
+                dl.d_delta_d = dl.d_tmp;
+            } else {
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_delta_d, dl.n * sizeof(double)));
+            }
+
+            if (alloc_k_buffers_for(l)) {
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_c1, dl.n * sizeof(double)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_v1, dl.n * sizeof(double)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_t, dl.n * sizeof(double)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_c2, dl.n * sizeof(double)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_v2, dl.n * sizeof(double)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_dots1, 2 * sizeof(double)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_dots2, 3 * sizeof(double)));
+            }
+
+            if (level_uses_f32(l)) {
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_x_f32, dl.n * sizeof(float)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_tmp_f32, dl.n * sizeof(float)));
+                CUDA_TRY(&last_error, cudaMalloc(&dl.d_b_f32, dl.n * sizeof(float)));
+                if (use_v_fp32()) {
+                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_r_f32, dl.n * sizeof(float)));
+                }
+                if (use_q16()) {
+                    bool is_m = true;
+                    for (int32_t i = 0; i < dl.n && is_m; ++i) {
+                        if (!(hl.A.diag[i] > 1e-300)) {
+                            is_m = false;
+                            break;
+                        }
+                        for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
+                            if (hl.A.col_idx[k] != i && hl.A.val[k] > 0.0) {
+                                is_m = false;
+                                break;
+                            }
+                        }
+                    }
+                    dl.q16_is_m_matrix = is_m;
+                    if (is_m && use_packed_q16) {
+                        size_t nnz_off = static_cast<size_t>(std::max<int32_t>(dl.nnz - dl.n, 0));
+                        std::vector<uint32_t> packed(std::max<size_t>(nnz_off, 1), 0u);
+                        for (int32_t i = 0; i < dl.n; ++i) {
+                            double inv = hl.A.jac_inv_diag[i];
+                            size_t p = static_cast<size_t>(hl.A.row_ptr[i] - i);
+                            for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
+                                int32_t col = hl.A.col_idx[k];
+                                if (col == i) continue;
+                                double w = -hl.A.val[k] * inv;
+                                double mag = std::floor(w * 65536.0);
+                                if (!(mag >= 0.0)) mag = 0.0;
+                                if (mag > 65535.0) mag = 65535.0;
+                                int32_t diff = col - i;
+                                int16_t d16 = (diff >= -32767 && diff <= 32767)
+                                                  ? static_cast<int16_t>(diff)
+                                                  : static_cast<int16_t>(-32768);
+                                packed[p++] =
+                                    (static_cast<uint32_t>(static_cast<uint16_t>(d16)) << 16) |
+                                    static_cast<uint32_t>(static_cast<uint16_t>(mag));
+                            }
+                        }
+                        CUDA_TRY(&last_error, cudaMalloc(&dl.d_off_packed, packed.size() * sizeof(uint32_t)));
+                        CUDA_TRY(&last_error, cudaMemcpy(dl.d_off_packed, packed.data(), packed.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    } else if (is_m) {
+                        std::vector<uint16_t> q16(static_cast<size_t>(dl.nnz));
+                        for (int32_t i = 0; i < dl.n; ++i) {
+                            double inv = hl.A.jac_inv_diag[i];
+                            for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
+                                if (hl.A.col_idx[k] == i) {
+                                    q16[static_cast<size_t>(k)] = 0u;
+                                } else {
+                                    double w = -hl.A.val[k] * inv;
+                                    double mag = std::floor(w * 65536.0);
+                                    if (!(mag >= 0.0)) mag = 0.0;
+                                    if (mag > 65535.0) mag = 65535.0;
+                                    q16[static_cast<size_t>(k)] = static_cast<uint16_t>(mag);
+                                }
+                            }
+                        }
+                        CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_q16, dl.nnz * sizeof(uint16_t)));
+                        CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_q16, q16.data(), dl.nnz * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                    } else {
+                        std::vector<uint16_t> q16(static_cast<size_t>(dl.nnz));
+                        std::vector<uint32_t> signs(static_cast<size_t>((dl.nnz + 31) / 32), 0u);
+                        for (int32_t i = 0; i < dl.n; ++i) {
+                            double inv = hl.A.jac_inv_diag[i];
+                            for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
+                                double w = hl.A.val[k] * inv;
+                                double mag = std::floor(std::fabs(w) * 65536.0);
+                                if (!(mag >= 0.0)) mag = 0.0;
+                                if (mag > 65535.0) mag = 65535.0;
+                                q16[static_cast<size_t>(k)] = static_cast<uint16_t>(mag);
+                                if (w < 0.0) signs[static_cast<size_t>(k) >> 5] |= (1u << (k & 31));
+                            }
+                        }
+                        CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_q16, dl.nnz * sizeof(uint16_t)));
+                        CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_sign, signs.size() * sizeof(uint32_t)));
+                        CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_q16, q16.data(), dl.nnz * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                        CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_sign, signs.data(), signs.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    }
+                } else {
+                    std::vector<float> vn(dl.nnz);
+                    for (int32_t i = 0; i < dl.n; ++i) {
+                        double inv = hl.A.jac_inv_diag[i];
+                        for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
+                            vn[k] = static_cast<float>(hl.A.val[k] * inv);
+                        }
+                    }
+                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_norm_f32, dl.nnz * sizeof(float)));
+                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_norm_f32, vn.data(), dl.nnz * sizeof(float), cudaMemcpyHostToDevice));
+                }
+                if (vram_active) {
+                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_tile_active,
+                                                     static_cast<size_t>((dl.n + 31) / 32) * sizeof(uint32_t)));
+                }
+            }
+        }
+
+        if (coarsest_mode == 0) {
+            int nc = levels[num_levels - 1].n;
+            CUDA_TRY(&last_error, cudaMalloc(&d_L_row, static_cast<size_t>(nc) * nc * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&d_L_col, static_cast<size_t>(nc) * nc * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&d_L_inv_diag, nc * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMemset(d_L_inv_diag, 0, nc * sizeof(double)));
+            factor_coarsest();
+        }
+
+        auto fill_sb_desc = [&](CoarseSubcycleDesc& desc, uint32_t kmask, int wmode,
+                                double om_c, const SmootherParams& sp) {
+            desc.start_level = fuse_start_level;
+            desc.num_levels = num_levels;
+            desc.kcycle_mask = kmask;
+            desc.w_mode = wmode;
+            desc.num_pre = sp.num_pre;
+            desc.num_post = sp.num_post;
+            desc.omega_c = om_c;
+            desc.coarsest_mode = coarsest_mode;
+            for (int s = 0; s < 3; ++s) {
+                desc.pre_omegas[s] = sp.pre_omegas[s];
+                desc.post_omegas[s] = sp.post_omegas[s];
+            }
+            desc.L_row = d_L_row;
+            desc.L_col = d_L_col;
+            desc.L_inv_diag = d_L_inv_diag;
+            for (int l = 0; l < num_levels; ++l) {
+                auto& v = desc.lvl[l];
+                const auto& dl = levels[l];
+                v.n = dl.n; v.n_coarse = dl.n_coarse;
+                v.row_ptr = dl.d_row_ptr; v.col_idx = dl.d_col_idx; v.val = dl.d_val;
+                v.inv_d = dl.d_jac_inv_d;
+                v.agg = dl.d_agg; v.agg_ptr = dl.d_agg_ptr; v.agg_members = dl.d_agg_members;
+                v.x = dl.d_x; v.tmp = dl.d_tmp; v.b = dl.d_b; v.r = dl.d_r;
+                v.delta_d = dl.d_delta_d;
+                v.c1 = dl.d_c1; v.v1 = dl.d_v1; v.t = dl.d_t; v.c2 = dl.d_c2; v.v2 = dl.d_v2;
+            }
+        };
+        const SmootherParams v_sp = use_jac1_smoother ? make_jac1(jac1_omega) : make_cheb2();
+        fill_sb_desc(v_sb_desc, 0u, 0, v_omega_c, v_sp);
+        fill_sb_desc(w_sb_desc, 0u, sb_w_mode ? 1 : 0, w_omega_c, v_sp);
+        fill_sb_desc(k_sb_desc, 0x6u, 0, 1.0, make_cheb4k3());
+
+        int n0 = levels[0].n;
+        int nnz0 = levels[0].nnz;
+        CUDA_TRY(&last_error, cudaMalloc(&d_x, n0 * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_b, n0 * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_r, n0 * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_w, n0 * sizeof(double)));
+        if (vram_active) {
+            // d_new_diag is used only by the host diagonal-refresh upload, before
+            // any preconditioner application writes d_w.
+            d_new_diag = d_w;
+        } else {
+            CUDA_TRY(&last_error, cudaMalloc(&d_new_diag, n0 * sizeof(double)));
+        }
+        if (!(vram_active && external_stream)) {
+            CUDA_TRY(&last_error, cudaMalloc(&d_upper_val, static_cast<size_t>(upper_nnz) * sizeof(double)));
+        }
+        CUDA_TRY(&last_error, cudaMalloc(&d_full_from_upper, static_cast<size_t>(nnz0) * sizeof(int32_t)));
+        CUDA_TRY(&last_error, cudaMemcpy(d_full_from_upper, full_from_upper.data(),
+                                         static_cast<size_t>(nnz0) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        // [0] = bad coarse diag, [1] = newly wet unaggregated L0 rows, [2] = non-M-matrix Q16 flag
+        CUDA_TRY(&last_error, cudaMalloc(&d_bad_diag, 3 * sizeof(int32_t)));
+        const int hist_pairs = alloc_hist_pairs();
+        for (int j = 0; j < hist_pairs; ++j) {
+            CUDA_TRY(&last_error, cudaMalloc(&d_D_hist[j], n0 * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMalloc(&d_Q_hist[j], n0 * sizeof(double)));
+        }
+        if (deflate_k > 0) {
+            for (int j = 0; j < deflate_k; ++j) {
+                CUDA_TRY(&last_error, cudaMalloc(&d_def_U[j], n0 * sizeof(double)));
+                CUDA_TRY(&last_error, cudaMalloc(&d_def_Q[j], n0 * sizeof(double)));
+            }
+            CUDA_TRY(&last_error,
+                     cudaMalloc(&d_def_gram,
+                                static_cast<size_t>(MAX_DEFLATE_K * (MAX_DEFLATE_K + 2)) *
+                                    sizeof(double)));
+            CUDA_TRY(&last_error,
+                     cudaMalloc(&d_def_T,
+                                static_cast<size_t>(MAX_DEFLATE_K * MAX_DEFLATE_K) *
+                                    sizeof(double)));
+            CUDA_TRY(&last_error,
+                     cudaMalloc(&d_def_alpha,
+                                static_cast<size_t>(MAX_DEFLATE_K) * sizeof(double)));
+            CUDA_TRY(&last_error,
+                     cudaMallocHost(&h_def_pinned,
+                                    static_cast<size_t>(MAX_DEFLATE_K * (MAX_DEFLATE_K + 2)) *
+                                        sizeof(double)));
+        }
+        if (pod_k > 0) {
+            for (int j = 0; j < 4; ++j) {
+                CUDA_TRY(&last_error, cudaMalloc(&d_pod_u[j], n0 * sizeof(double)));
+                // Zeroed so unused combine slots contribute exactly 0 * 0, never
+                // 0 * uninitialized memory.
+                CUDA_TRY(&last_error, cudaMemset(d_pod_u[j], 0, n0 * sizeof(double)));
+            }
+        }
+        CUDA_TRY(&last_error, cudaMalloc(&d_wq, sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_dots, 2 * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_rr, sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_gamma_hist, static_cast<size_t>(hist_pairs) * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_rz_pair, 2 * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_ortho_num, static_cast<size_t>(MAX_ORTHO_PACK) * sizeof(double)));
+        CUDA_TRY(&last_error, cudaMalloc(&d_scalars_hist, 24 * sizeof(double)));
+        const int partial_slots = std::max(3, hist_pairs + deflate_k);
+        CUDA_TRY(&last_error,
+                 cudaMalloc(&d_partials,
+                            static_cast<size_t>(partial_slots) *
+                                static_cast<size_t>((n0 + 255) / 256) * sizeof(double)));
+        // 4 legacy scalar slots + the 24-double batched-check history readback.
+        CUDA_TRY(&last_error, cudaMallocHost(&h_scalars_pinned, 28 * sizeof(double)));
+        if (!(vram_active && external_stream)) {
+            // An embedded handle only ever runs the device paths, which touch none
+            // of these host staging buffers.
+            CUDA_TRY(&last_error, cudaMallocHost(&h_diag_pinned, n0 * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMallocHost(&h_io_pinned, n0 * sizeof(double)));
+            CUDA_TRY(&last_error, cudaMallocHost(&h_upper_pinned, static_cast<size_t>(upper_nnz) * sizeof(double)));
+        }
+        CUDA_TRY(&last_error, cudaMallocHost(&h_bad_diag_pinned, 3 * sizeof(int32_t)));
+        CUDA_TRY(&last_error, cudaEventCreate(&ev_start));
+        CUDA_TRY(&last_error, cudaEventCreate(&ev_stop));
+
+        refresh_q16_and_tiles();
+        CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        if (cfg.use_cuda_graph && !use_diag_precond_only) {
+            if (cfg.cycle_mode == FU_GPU_AGMG_CYCLE_KTOP2_FCG1 || use_relaxed_w()) {
+                int32_t rc = capture_graph(true);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+            } else {
+                int32_t rc = capture_graph(false);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+            }
+        }
+        uploaded = true;
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Pass-1 destination and pass-2 launch of a deterministic reduction over
+    // `grd` blocks. Every level has at most as many blocks as level 0, and each
+    // pass-2 launch directly follows its pass 1 on the same stream, so one
+    // shared `d_partials` buffer is enough.
+    double* partial_dest(int grd, double* out) const {
+        return (grd > 1) ? d_partials : out;
+    }
+
+    void sum_partials(int grd, int num_values, double* out) {
+        if (grd > 1) {
+            sum_block_partials_kernel<<<1, 256, 0, stream>>>(grd, num_values, d_partials, out);
+        }
+    }
+
+    void sum_partials_mirror(int grd, int num_values, double* out, double* mirror0_a,
+                             double* mirror0_b = nullptr) {
+        sum_block_partials_mirror_kernel<<<1, 256, 0, stream>>>(
+            grd, num_values, d_partials, out, mirror0_a, mirror0_b);
+    }
+
+    void launch_dot(int n, const double* a, const double* b, double* out) {
+        int blk = 256, grd = (n + blk - 1) / blk;
+        dot_kernel<<<grd, blk, 0, stream>>>(n, a, b, partial_dest(grd, out));
+        sum_partials(grd, 1, out);
+    }
+
+    void launch_dot_mirror(int n, const double* a, const double* b, double* out,
+                           double* mirror0_a, double* mirror0_b = nullptr) {
+        int blk = 256, grd = (n + blk - 1) / blk;
+        dot_kernel<<<grd, blk, 0, stream>>>(n, a, b, d_partials);
+        sum_partials_mirror(grd, 1, out, mirror0_a, mirror0_b);
+    }
+
+    // Rebuild the RTZ Q0.16 smoother values and the 32-row active-tile masks from
+    // the current FP64 level values. Every value-changing path (upload, diagonal
+    // refresh, Galerkin refresh) funnels through `factor_coarsest`, which calls
+    // this first; upload also calls it directly for non-Cholesky coarsest modes.
+    void refresh_q16_and_tiles(int32_t* d_non_m_flag = nullptr) {
+        if (!use_q16() && !vram_active) return;
+        int blk = 256;
+        for (int l = 0; l < num_levels; ++l) {
+            if (!level_uses_f32(l)) continue;
+            DevLevel& dl = levels[l];
+            int grd = (dl.n + blk - 1) / blk;
+            if (use_q16() && (dl.d_off_packed || dl.d_val_q16)) {
+                if (dl.d_off_packed) {
+                    build_packed_q16_m_kernel<<<grd, blk, 0, stream>>>(
+                        dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_jac_inv_d,
+                        dl.d_off_packed, d_non_m_flag);
+                } else if (dl.q16_is_m_matrix) {
+                    build_q16_m_kernel<<<grd, blk, 0, stream>>>(
+                        dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_jac_inv_d,
+                        dl.d_val_q16, d_non_m_flag);
+                } else {
+                    cudaMemsetAsync(dl.d_val_sign, 0,
+                                    static_cast<size_t>((dl.nnz + 31) / 32) * sizeof(uint32_t),
+                                    stream);
+                    build_q16_kernel<<<grd, blk, 0, stream>>>(
+                        dl.n, dl.d_row_ptr, dl.d_val, dl.d_jac_inv_d, dl.d_val_q16,
+                        dl.d_val_sign);
+                }
+            }
+            if (vram_active && dl.d_tile_active) {
+                cudaMemsetAsync(dl.d_tile_active, 0,
+                                static_cast<size_t>((dl.n + 31) / 32) * sizeof(uint32_t),
+                                stream);
+                tile_mask_kernel<<<grd, blk, 0, stream>>>(
+                    dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_tile_active);
+            }
+        }
+    }
+
+    void factor_coarsest(int32_t* d_non_m_flag = nullptr) {
+        refresh_q16_and_tiles(d_non_m_flag);
+        if (coarsest_mode != 0) return;
+        const DevLevel& L = levels[num_levels - 1];
+        coarsest_cholesky_factor_kernel<<<1, 256, 0, stream>>>(
+            L.n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag, d_L_row, d_L_col, d_L_inv_diag);
+    }
+
+    int32_t refresh_diagonals(const double* new_diag_host, double& gpu_refresh_ms) {
+        int n0 = levels[0].n;
+        int blk = 256;
+        std::memcpy(h_diag_pinned, new_diag_host, static_cast<size_t>(n0) * sizeof(double));
+        CUDA_TRY(&last_error, cudaMemcpyAsync(d_new_diag, h_diag_pinned, n0 * sizeof(double),
+                                              cudaMemcpyHostToDevice, stream));
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        refresh_diag_lvl0_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
+            n0, d_new_diag, levels[0].d_diag_pos, levels[0].d_row_ptr,
+            levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
+            levels[0].d_delta_d, levels[0].d_val_norm_f32);
+        for (int l = 0; l + 1 < num_levels; ++l) {
+            int nc = levels[l + 1].n;
+            refresh_diag_coarse_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
+                nc, levels[l].d_agg_ptr, levels[l].d_agg_members, levels[l].d_delta_d,
+                levels[l + 1].d_diag_pos, levels[l + 1].d_row_ptr,
+                levels[l + 1].d_val, levels[l + 1].d_diag,
+                levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
+                levels[l + 1].d_val_norm_f32);
+        }
+        factor_coarsest();
+        CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
+        CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        gpu_refresh_ms = static_cast<double>(ms);
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t refresh_galerkin_device_only(const double* d_upper_src,
+                                         double& gpu_refresh_ms,
+                                         bool& bad_diag_out) {
+        int n0 = levels[0].n;
+        int blk = 256;
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        CUDA_TRY(&last_error, cudaMemsetAsync(d_bad_diag, 0, 3 * sizeof(int32_t), stream));
+        refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
+            n0, levels[0].d_row_ptr, levels[0].d_col_idx, d_full_from_upper, d_upper_src,
+            levels[0].d_agg, levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d,
+            levels[0].d_l1_inv_d, levels[0].d_val_norm_f32, &d_bad_diag[1]);
+        for (int l = 0; l + 1 < num_levels; ++l) {
+            const DevLevel& fine = levels[l];
+            DevLevel& coarse = levels[l + 1];
+            int nc = coarse.n;
+            refresh_coarse_galerkin_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
+                nc, coarse.d_row_ptr, coarse.d_col_idx, coarse.d_src_ptr, coarse.d_src_idx,
+                fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
+                coarse.d_val_norm_f32, &d_bad_diag[0]);
+        }
+        factor_coarsest(&d_bad_diag[2]);
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, 3 * sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, stream));
+        CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
+        CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        gpu_refresh_ms = static_cast<double>(ms);
+        const int32_t wet_thresh = std::max<int32_t>(512, n0 / 50);
+        bad_diag_out = (h_bad_diag_pinned[0] != 0) ||
+                       (h_bad_diag_pinned[1] > wet_thresh) ||
+                       (h_bad_diag_pinned[2] != 0);
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t refresh_diagonals_from_upper_device(const double* d_upper_src,
+                                                const int32_t* d_upper_row_ptr,
+                                                double& gpu_refresh_ms) {
+        int n0 = levels[0].n;
+        int blk = 256;
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        refresh_diag_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
+            n0, d_upper_src, d_upper_row_ptr, levels[0].d_diag_pos, levels[0].d_row_ptr,
+            levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
+            levels[0].d_delta_d, levels[0].d_val_norm_f32);
+        for (int l = 0; l + 1 < num_levels; ++l) {
+            int nc = levels[l + 1].n;
+            refresh_diag_coarse_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
+                nc, levels[l].d_agg_ptr, levels[l].d_agg_members, levels[l].d_delta_d,
+                levels[l + 1].d_diag_pos, levels[l + 1].d_row_ptr,
+                levels[l + 1].d_val, levels[l + 1].d_diag,
+                levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
+                levels[l + 1].d_val_norm_f32);
+        }
+        factor_coarsest();
+        CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
+        CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        gpu_refresh_ms = static_cast<double>(ms);
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t refresh_galerkin(const double* upper_values_host,
+                             double& gpu_refresh_ms,
+                             bool& bad_diag_out) {
+        int n0 = levels[0].n;
+        int blk = 256;
+        std::memcpy(h_upper_pinned, upper_values_host, static_cast<size_t>(upper_nnz) * sizeof(double));
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        CUDA_TRY(&last_error, cudaMemcpyAsync(d_upper_val, h_upper_pinned,
+                                              static_cast<size_t>(upper_nnz) * sizeof(double),
+                                              cudaMemcpyHostToDevice, stream));
+        CUDA_TRY(&last_error, cudaMemsetAsync(d_bad_diag, 0, 3 * sizeof(int32_t), stream));
+        refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
+            n0, levels[0].d_row_ptr, levels[0].d_col_idx, d_full_from_upper, d_upper_val,
+            levels[0].d_agg, levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d,
+            levels[0].d_l1_inv_d, levels[0].d_val_norm_f32, &d_bad_diag[1]);
+        for (int l = 0; l + 1 < num_levels; ++l) {
+            const DevLevel& fine = levels[l];
+            DevLevel& coarse = levels[l + 1];
+            int nc = coarse.n;
+            refresh_coarse_galerkin_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
+                nc, coarse.d_row_ptr, coarse.d_col_idx, coarse.d_src_ptr, coarse.d_src_idx,
+                fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
+                coarse.d_val_norm_f32, &d_bad_diag[0]);
+        }
+        factor_coarsest(&d_bad_diag[2]);
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, 3 * sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, stream));
+        CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
+        CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        gpu_refresh_ms = static_cast<double>(ms);
+        const int32_t wet_thresh = std::max<int32_t>(512, n0 / 50);
+        bad_diag_out = (h_bad_diag_pinned[0] != 0) ||
+                       (h_bad_diag_pinned[1] > wet_thresh) ||
+                       (h_bad_diag_pinned[2] != 0);
+        return FU_GPU_AGMG_OK;
+    }
+
+    void launch_smooth_pre(int l, const SmootherParams& sp, const double* b_in, double* x_out) {
+        const DevLevel& L = levels[l];
+        int blk = 256, grd = (L.n + blk - 1) / blk;
+        if (level_uses_q16(l)) {
+            if (sp.num_pre == 2) {
+                scale_b_only_f32_kernel<<<grd, blk, 0, stream>>>(L.n, L.d_jac_inv_d, b_in, L.d_b_f32);
+                float w_sum = static_cast<float>(sp.pre_omegas[0] + sp.pre_omegas[1]);
+                float w_prod = static_cast<float>(sp.pre_omegas[0] * sp.pre_omegas[1]);
+                if (L.d_off_packed) {
+                    smooth_pre_cheb2_q16_packed_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_diag_pos, L.d_off_packed,
+                        L.d_b_f32, L.d_x_f32, L.d_tile_active);
+                } else if (L.q16_is_m_matrix) {
+                    smooth_pre_cheb2_q16_m_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_val_q16,
+                        L.d_b_f32, L.d_x_f32, L.d_tile_active);
+                } else {
+                    smooth_pre_cheb2_q16_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_val_q16, L.d_val_sign,
+                        L.d_b_f32, L.d_x_f32, L.d_diag_pos, L.d_tile_active);
+                }
+                return;
+            }
+            float* dst = (sp.num_pre % 2 == 1) ? L.d_x_f32 : L.d_tmp_f32;
+            scale_f64_to_f32_kernel<<<grd, blk, 0, stream>>>(
+                L.n, L.d_jac_inv_d, b_in, L.d_b_f32, dst, static_cast<float>(sp.pre_omegas[0]));
+            float* cur = dst;
+            float* nxt = (cur == L.d_x_f32) ? L.d_tmp_f32 : L.d_x_f32;
+            for (int s = 1; s < sp.num_pre; ++s) {
+                if (L.d_off_packed) {
+                    smooth_step_q16_packed_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                        L.d_diag_pos, L.d_off_packed, L.d_b_f32, cur, nxt, L.d_tile_active);
+                } else if (L.q16_is_m_matrix) {
+                    smooth_step_q16_m_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                        L.d_val_q16, L.d_b_f32, cur, nxt, L.d_tile_active);
+                } else {
+                    smooth_step_q16_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                        L.d_val_q16, L.d_val_sign, L.d_b_f32, cur, nxt, L.d_diag_pos,
+                        L.d_tile_active);
+                }
+                std::swap(cur, nxt);
+            }
+            return;
+        }
+        if (level_uses_f32(l)) {
+            if (sp.num_pre == 2) {
+                scale_b_only_f32_kernel<<<grd, blk, 0, stream>>>(L.n, L.d_jac_inv_d, b_in, L.d_b_f32);
+                float w_sum = static_cast<float>(sp.pre_omegas[0] + sp.pre_omegas[1]);
+                float w_prod = static_cast<float>(sp.pre_omegas[0] * sp.pre_omegas[1]);
+                smooth_pre_cheb2_mp_safe_f32_kernel<<<grd, blk, 0, stream>>>(
+                    L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_val_norm_f32, L.d_b_f32, L.d_x_f32,
+                    L.d_diag_pos, L.d_tile_active);
+                return;
+            }
+            float* dst = (sp.num_pre % 2 == 1) ? L.d_x_f32 : L.d_tmp_f32;
+            scale_f64_to_f32_kernel<<<grd, blk, 0, stream>>>(
+                L.n, L.d_jac_inv_d, b_in, L.d_b_f32, dst, static_cast<float>(sp.pre_omegas[0]));
+            float* cur = dst;
+            float* nxt = (cur == L.d_x_f32) ? L.d_tmp_f32 : L.d_x_f32;
+            for (int s = 1; s < sp.num_pre; ++s) {
+                smooth_step_mp_safe_f32_kernel<<<grd, blk, 0, stream>>>(
+                    L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                    L.d_val_norm_f32, L.d_b_f32, cur, nxt, L.d_diag_pos, L.d_tile_active);
+                std::swap(cur, nxt);
+            }
+            return;
+        }
+        double* dst = (sp.num_pre % 2 == 1) ? x_out : L.d_tmp;
+        smooth_init_f64_kernel<<<grd, blk, 0, stream>>>(L.n, sp.pre_omegas[0], L.d_jac_inv_d, b_in, dst);
+        double* cur = dst;
+        double* nxt = (cur == x_out) ? L.d_tmp : x_out;
+        for (int s = 1; s < sp.num_pre; ++s) {
+            smooth_step_f64_kernel<<<grd, blk, 0, stream>>>(
+                L.n, sp.pre_omegas[s], L.d_row_ptr, L.d_col_idx, L.d_val, L.d_jac_inv_d, b_in, cur, nxt);
+            std::swap(cur, nxt);
+        }
+    }
+
+    int32_t launch_smooth_post(int l, const SmootherParams& sp, const double* b_in, double* x_io) {
+        const DevLevel& L = levels[l];
+        int blk = 256, grd = (L.n + blk - 1) / blk;
+        if (level_uses_q16(l)) {
+            float* cur = L.d_x_f32;
+            float* nxt = L.d_tmp_f32;
+            for (int s = 0; s < sp.num_post - 1; ++s) {
+                if (L.d_off_packed) {
+                    smooth_step_q16_packed_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                        L.d_diag_pos, L.d_off_packed, L.d_b_f32, cur, nxt, L.d_tile_active);
+                } else if (L.q16_is_m_matrix) {
+                    smooth_step_q16_m_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                        L.d_val_q16, L.d_b_f32, cur, nxt, L.d_tile_active);
+                } else {
+                    smooth_step_q16_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                        L.d_val_q16, L.d_val_sign, L.d_b_f32, cur, nxt, L.d_diag_pos,
+                        L.d_tile_active);
+                }
+                std::swap(cur, nxt);
+            }
+            float w_last = static_cast<float>(sp.post_omegas[sp.num_post - 1]);
+            if (L.d_off_packed) {
+                smooth_step_q16_packed_to_f64_kernel<<<grd, blk, 0, stream>>>(
+                    L.n, w_last, L.d_row_ptr, L.d_col_idx, L.d_diag_pos, L.d_off_packed,
+                    L.d_b_f32, cur, x_io, L.d_tile_active);
+            } else if (L.q16_is_m_matrix) {
+                smooth_step_q16_m_to_f64_kernel<<<grd, blk, 0, stream>>>(
+                    L.n, w_last, L.d_row_ptr, L.d_col_idx, L.d_val_q16,
+                    L.d_b_f32, cur, x_io, L.d_tile_active);
+            } else {
+                smooth_step_q16_to_f64_kernel<<<grd, blk, 0, stream>>>(
+                    L.n, w_last, L.d_row_ptr, L.d_col_idx, L.d_val_q16, L.d_val_sign,
+                    L.d_b_f32, cur, x_io, L.d_diag_pos, L.d_tile_active);
+            }
+            return FU_GPU_AGMG_OK;
+        }
+        if (level_uses_f32(l)) {
+            float* cur = L.d_x_f32;
+            float* nxt = L.d_tmp_f32;
+            for (int s = 0; s < sp.num_post - 1; ++s) {
+                smooth_step_mp_safe_f32_kernel<<<grd, blk, 0, stream>>>(
+                    L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
+                    L.d_val_norm_f32, L.d_b_f32, cur, nxt, L.d_diag_pos, L.d_tile_active);
+                std::swap(cur, nxt);
+            }
+            float w_last = static_cast<float>(sp.post_omegas[sp.num_post - 1]);
+            smooth_step_mp_safe_f32_to_f64_kernel<<<grd, blk, 0, stream>>>(
+                L.n, w_last, L.d_row_ptr, L.d_col_idx, L.d_val_norm_f32, L.d_b_f32, cur, x_io,
+                L.d_diag_pos, L.d_tile_active);
+            return FU_GPU_AGMG_OK;
+        }
+        double* cur = x_io;
+        double* nxt = L.d_tmp;
+        for (int s = 0; s < sp.num_post; ++s) {
+            smooth_step_f64_kernel<<<grd, blk, 0, stream>>>(
+                L.n, sp.post_omegas[s], L.d_row_ptr, L.d_col_idx, L.d_val, L.d_jac_inv_d, b_in, cur, nxt);
+            std::swap(cur, nxt);
+        }
+        if (cur != x_io) {
+            CUDA_TRY(&last_error, cudaMemcpyAsync(x_io, cur, L.n * sizeof(double),
+                                                  cudaMemcpyDeviceToDevice, stream));
+        }
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t launch_cycle(int l, bool k_mode, const double* b_in, double* x_out) {
+        if (use_diag_precond_only) {
+            int n0 = levels[0].n;
+            int blk = 256, grd = (n0 + blk - 1) / blk;
+            smooth_init_f64_kernel<<<grd, blk, 0, stream>>>(n0, 1.0, levels[0].d_jac_inv_d, b_in, x_out);
+            return FU_GPU_AGMG_OK;
+        }
+        if (l >= fuse_start_level) {
+            // In bounded-W mode, optionally run a zero-launch L2-resident W-cycle
+            // inside the single-block coarse tail (`w_sb_desc`).
+            const CoarseSubcycleDesc& sb =
+                k_mode ? (uses_w_cycle() ? w_sb_desc : k_sb_desc) : v_sb_desc;
+            coarse_subcycle_single_block_kernel<<<1, 256, 0, stream>>>(sb, b_in, x_out);
+            return FU_GPU_AGMG_OK;
+        }
+
+        const bool w_mode = k_mode && uses_w_cycle();
+        const SmootherParams v_sp = use_jac1_smoother ? make_jac1(jac1_omega) : make_cheb2();
+        const SmootherParams sp = (k_mode && !uses_w_cycle()) ? make_cheb4k3() : v_sp;
+        const uint32_t kmask = (k_mode && !uses_w_cycle()) ? 0x6u : 0u;
+        const DevLevel& L = levels[l];
+        const DevLevel& Lc = levels[l + 1];
+        int blk = 256;
+        int grd = (L.n + blk - 1) / blk;
+        int grd_c = (Lc.n + blk - 1) / blk;
+
+        launch_smooth_pre(l, sp, b_in, x_out);
+        if (level_uses_f32(l)) {
+            if (use_v_fp32()) {
+                if (level_uses_q16(l)) {
+                    if (L.d_off_packed) {
+                        residual_q16_packed_scaled_kernel<<<grd, blk, 0, stream>>>(
+                            L.n, L.d_row_ptr, L.d_col_idx, L.d_diag_pos, L.d_off_packed,
+                            L.d_b_f32, L.d_x_f32, L.d_diag, L.d_r_f32, L.d_tile_active);
+                    } else if (L.q16_is_m_matrix) {
+                        residual_q16_m_scaled_kernel<<<grd, blk, 0, stream>>>(
+                            L.n, L.d_row_ptr, L.d_col_idx, L.d_val_q16, L.d_b_f32, L.d_x_f32,
+                            L.d_diag, L.d_r_f32, L.d_tile_active);
+                    } else {
+                        residual_q16_scaled_kernel<<<grd, blk, 0, stream>>>(
+                            L.n, L.d_row_ptr, L.d_col_idx, L.d_val_q16, L.d_val_sign, L.d_b_f32,
+                            L.d_x_f32, L.d_diag, L.d_r_f32);
+                    }
+                } else {
+                    residual_f32_scaled_kernel<<<grd, blk, 0, stream>>>(
+                        L.n, L.d_row_ptr, L.d_col_idx, L.d_val_norm_f32, L.d_b_f32, L.d_x_f32,
+                        L.d_diag, L.d_r_f32);
+                }
+            } else {
+                residual_f64_from_f32x_kernel<<<grd, blk, 0, stream>>>(
+                    L.n, L.d_row_ptr, L.d_col_idx, L.d_val, b_in, L.d_x_f32, L.d_r);
+            }
+        } else {
+            residual_f64_kernel<<<grd, blk, 0, stream>>>(
+                L.n, L.d_row_ptr, L.d_col_idx, L.d_val, b_in, x_out, L.d_r);
+        }
+        if (use_v_fp32() && level_uses_f32(l)) {
+            restrict_f32_to_f64_kernel<<<grd_c, blk, 0, stream>>>(
+                Lc.n, L.d_agg_ptr, L.d_agg_members, L.d_r_f32, Lc.d_b);
+        } else {
+            restrict_f64_kernel<<<grd_c, blk, 0, stream>>>(
+                Lc.n, L.d_agg_ptr, L.d_agg_members, L.d_r, Lc.d_b);
+        }
+
+        bool w_on_next = w_mode && w_at_level(l + 1, num_levels);
+        bool k_on_next = ((kmask & (1u << (l + 1))) != 0u) && (l + 1 < num_levels - 1);
+        if (w_on_next) {
+            // Bounded top-k dot-product-free W-cycle: two coarse visits ONLY on
+            // levels selected by `w_cycle_mask` (default 0x6 = L1 & L2), V-cycle
+            // below. Zero inner dot products; 100% captured in one CUDA graph.
+            int32_t rc = launch_cycle(l + 1, k_mode, Lc.d_b, Lc.d_x);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            residual_f64_kernel<<<grd_c, blk, 0, stream>>>(
+                Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_b, Lc.d_x, Lc.d_delta_d);
+            rc = launch_cycle(l + 1, k_mode, Lc.d_delta_d, Lc.d_b);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            axpy_f64_kernel<<<grd_c, blk, 0, stream>>>(Lc.n, 1.0, Lc.d_b, Lc.d_x);
+        } else if (!k_on_next) {
+            int32_t rc = launch_cycle(l + 1, k_mode, Lc.d_b, Lc.d_x);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        } else {
+            int32_t rc = launch_cycle(l + 1, k_mode, Lc.d_b, Lc.d_c1);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            spmv_and_2dots_kernel<<<grd_c, blk, 0, stream>>>(
+                Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_c1, Lc.d_b, Lc.d_v1,
+                partial_dest(grd_c, Lc.d_dots1));
+            sum_partials(grd_c, 2, Lc.d_dots1);
+            kcycle_step1_res_kernel<<<grd_c, blk, 0, stream>>>(
+                Lc.n, Lc.d_dots1, Lc.d_b, Lc.d_v1, Lc.d_t);
+
+            rc = launch_cycle(l + 1, k_mode, Lc.d_t, Lc.d_c2);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            spmv_and_3dots_kernel<<<grd_c, blk, 0, stream>>>(
+                Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_c2, Lc.d_v1, Lc.d_t, Lc.d_v2,
+                partial_dest(grd_c, Lc.d_dots2));
+            sum_partials(grd_c, 3, Lc.d_dots2);
+            kcycle_combine_kernel<<<grd_c, blk, 0, stream>>>(
+                Lc.n, Lc.d_dots1, Lc.d_dots2, Lc.d_c1, Lc.d_c2, Lc.d_x);
+        }
+
+        const double om_c = w_mode ? w_omega_c : (k_mode ? 1.0 : v_omega_c);
+        if (level_uses_f32(l)) {
+            prolong_add_f64_to_f32_kernel<<<grd, blk, 0, stream>>>(L.n, om_c, L.d_agg, Lc.d_x, L.d_x_f32);
+        } else {
+            prolong_add_f64_kernel<<<grd, blk, 0, stream>>>(L.n, om_c, L.d_agg, Lc.d_x, x_out);
+        }
+        return launch_smooth_post(l, sp, b_in, x_out);
+    }
+
+    int32_t capture_graph(bool k_mode) {
+        cudaGraph_t& g = k_mode ? k_graph : v_graph;
+        cudaGraphExec_t& ge = k_mode ? k_graph_exec : v_graph_exec;
+        if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
+        if (g) { cudaGraphDestroy(g); g = nullptr; }
+        CUDA_TRY(&last_error, cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        int32_t rc = launch_cycle(0, k_mode, d_r, d_w);
+        cudaError_t end_err = cudaStreamEndCapture(stream, &g);
+        if (rc != FU_GPU_AGMG_OK) {
+            if (g) { cudaGraphDestroy(g); g = nullptr; }
+            return rc;
+        }
+        if (end_err != cudaSuccess) {
+            return cuda_fail(&last_error, end_err, "cudaStreamEndCapture", __LINE__);
+        }
+        CUDA_TRY(&last_error, cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t apply_preconditioner(bool k_mode) {
+        if (cfg.use_cuda_graph && !use_diag_precond_only) {
+            cudaGraphExec_t& ge = k_mode ? k_graph_exec : v_graph_exec;
+            if (!ge) {
+                int32_t rc = capture_graph(k_mode);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+            }
+            CUDA_TRY(&last_error, cudaGraphLaunch(ge, stream));
+            return FU_GPU_AGMG_OK;
+        }
+        return launch_cycle(0, k_mode, d_r, d_w);
+    }
+
+    // Batched host convergence check: the Krylov loop enqueues up to
+    // `KRYLOV_CHECK_EVERY` iterations (each iteration's [rr, gamma, rz] scalars are
+    // copied device-to-device into `d_scalars_hist`) and syncs to the host only once
+    // per batch. A batch ends the phase when its last iteration meets target2, or when
+    // any iteration broke down (non-finite value or non-positive denominator).
+    // Updates after a breakdown are guarded (alpha is 0 when gamma is unusable), and
+    // the true-residual verification after the phase is unaffected.
+    static constexpr int KRYLOV_CHECK_EVERY = 8;
+
+    // Iterations to enqueue before the next host check, given `done` already run in
+    // this phase. An iteration (one multigrid cycle) costs far more than a sync, so
+    // aim the check at the previous solve's count instead of always running a full
+    // batch, and check every 2 iterations once past it.
+    int krylov_batch_len(int done) const {
+        if (!has_base_iters) return KRYLOV_CHECK_EVERY;
+        const int ahead = last_iters - done;
+        if (ahead <= 0) return 2;
+        return std::min(ahead, KRYLOV_CHECK_EVERY);
+    }
+
+    int32_t read_krylov_batch(int batch_n, double target2, bool need_rz, bool& converged,
+                              bool& bad, double& rr_out, int& used) {
+        // The certified test reads the residual of the batch's last iteration in the same sync.
+        const bool cert = cert_armed;
+        if (cert) {
+            int32_t rc = enqueue_cert_max(cert_n);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        }
+        CUDA_TRY(&last_error, cudaMemcpyAsync(&h_scalars_pinned[4], d_scalars_hist,
+                                              24 * sizeof(double), cudaMemcpyDeviceToHost,
+                                              stream));
+        CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        converged = false;
+        bad = false;
+        // Iterations of this batch up to and including the one that ended the phase.
+        used = batch_n;
+        rr_out = h_scalars_pinned[4 + batch_n - 1];
+        // `d_x` is the solution after the *last* enqueued iteration, and Krylov residual
+        // norms are not monotone: accept the batch only if it ends converged. `used` is
+        // then the first iteration from which the batch stayed converged.
+        if (std::isfinite(rr_out) && rr_out <= target2) {
+            converged = true;
+            while (used > 1 && h_scalars_pinned[4 + used - 2] <= target2) --used;
+            return FU_GPU_AGMG_OK;
+        }
+        for (int k = 0; k < batch_n; ++k) {
+            double rr_k = h_scalars_pinned[4 + k];
+            double gamma_k = h_scalars_pinned[12 + k];
+            double rz_k = h_scalars_pinned[20 + k];
+            if (!std::isfinite(rr_k) || !std::isfinite(gamma_k) || gamma_k <= 0.0 ||
+                (need_rz && !std::isfinite(rz_k))) {
+                bad = true;
+                rr_out = rr_k;
+                used = k + 1;
+                return FU_GPU_AGMG_OK;
+            }
+        }
+        if (cert && std::isfinite(rr_out) && *h_cert_pinned <= cert_tol) {
+            converged = true;
+        }
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Record the just-accepted solution (a stage delta in the DW Newton loop) in
+    // the POD ring. Called after a converged solve leaves the solution in `d_x`.
+    void pod_record(int n) {
+        if (pod_k <= 0 || !d_pod_u[0]) return;
+        cudaMemcpyAsync(d_pod_u[pod_next], d_x, static_cast<size_t>(n) * sizeof(double),
+                        cudaMemcpyDeviceToDevice, stream);
+        pod_next = (pod_next + 1) % pod_k;
+        if (pod_count < pod_k) ++pod_count;
+    }
+
+    // Seed a Krylov solve: warm-start from the previous solve's solution kept in
+    // `d_x` (scaled by the pending time-step ratio) when that lowers the residual
+    // below the zero guess's, else start from zero. Successive systems are
+    // corrections that can shrink by orders of magnitude, and starting far above
+    // ||b|| lets the recursive residual drift beyond what the true-residual check
+    // accepts. No host sync either way.
+    int32_t seed_initial_guess(int n, const double* d_rhs_vec, double b_norm2) {
+        if (has_prev_x && warm_scale_pending != 1.0) {
+            int blk0 = 256, grd0 = (n + blk0 - 1) / blk0;
+            scale_vector_f64_kernel<<<grd0, blk0, 0, stream>>>(n, warm_scale_pending, d_x);
+        }
+        warm_scale_pending = 1.0;
+        if (pod_k > 0 && pod_count > 0 && !use_diag_precond_only && d_pod_u[0]) {
+            // POD/Galerkin predictor: the A-energy-optimal point of span(U) for
+            // this right-hand side solves (U^T A U) c = U^T b. The tiny system is
+            // formed with device dots (reusing the FCG Q window for A*U, which the
+            // coming Krylov phase overwrites anyway) and solved on the host; a
+            // non-SPD or non-finite Gram matrix falls through to the warm start.
+            // The candidate then faces the same keep-only-if-it-lowers-the-residual
+            // device guard as the warm guess, so it can never seed worse than zero.
+            const int m = pod_count;
+            int blk = 256, grd = (n + blk - 1) / blk;
+            for (int j = 0; j < m; ++j) {
+                spmv_f64_kernel<<<grd, blk, 0, stream>>>(
+                    n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
+                    d_pod_u[j], d_Q_hist[j]);
+            }
+            for (int i2 = 0; i2 < m; ++i2) {
+                for (int j = 0; j < m; ++j) {
+                    launch_dot(n, d_pod_u[i2], d_Q_hist[j], &d_scalars_hist[i2 * 4 + j]);
+                }
+            }
+            for (int j = 0; j < m; ++j) {
+                launch_dot(n, d_pod_u[j], d_rhs_vec, &d_scalars_hist[16 + j]);
+            }
+            CUDA_TRY(&last_error, cudaMemcpyAsync(h_scalars_pinned, d_scalars_hist,
+                                                  20 * sizeof(double),
+                                                  cudaMemcpyDeviceToHost, stream));
+            CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+            double gram[4][4] = {};
+            double rhs_g[4] = {};
+            bool finite = true;
+            for (int i2 = 0; i2 < m; ++i2) {
+                rhs_g[i2] = h_scalars_pinned[16 + i2];
+                if (!std::isfinite(rhs_g[i2])) finite = false;
+                for (int j = 0; j < m; ++j) {
+                    double v = 0.5 * (h_scalars_pinned[i2 * 4 + j] +
+                                      h_scalars_pinned[j * 4 + i2]);
+                    gram[i2][j] = v;
+                    if (!std::isfinite(v)) finite = false;
+                }
+            }
+            double coef[4] = {0.0, 0.0, 0.0, 0.0};
+            bool ok = finite;
+            if (ok) {
+                for (int col = 0; col < m && ok; ++col) {
+                    double piv = gram[col][col];
+                    for (int s = 0; s < col; ++s) piv -= gram[col][s] * gram[col][s];
+                    if (!(piv > 0.0) || !std::isfinite(piv)) { ok = false; break; }
+                    gram[col][col] = std::sqrt(piv);
+                    for (int row = col + 1; row < m; ++row) {
+                        double v = gram[row][col];
+                        for (int s = 0; s < col; ++s) v -= gram[row][s] * gram[col][s];
+                        gram[row][col] = v / gram[col][col];
+                    }
+                }
+            }
+            if (ok) {
+                double y[4] = {};
+                for (int row = 0; row < m; ++row) {
+                    double v = rhs_g[row];
+                    for (int s = 0; s < row; ++s) v -= gram[row][s] * y[s];
+                    y[row] = v / gram[row][row];
+                }
+                for (int row = m - 1; row >= 0; --row) {
+                    double v = y[row];
+                    for (int s = row + 1; s < m; ++s) v -= gram[s][row] * coef[s];
+                    coef[row] = v / gram[row][row];
+                    if (!std::isfinite(coef[row])) ok = false;
+                }
+            }
+            if (ok) {
+                pod_combine_kernel<<<grd, blk, 0, stream>>>(
+                    n, coef[0], coef[1], coef[2], coef[3], d_pod_u[0], d_pod_u[1],
+                    d_pod_u[2], d_pod_u[3], d_x);
+                residual_and_norm2_kernel<<<grd, blk, 0, stream>>>(
+                    n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
+                    d_rhs_vec, d_x, d_r, partial_dest(grd, d_rr));
+                sum_partials(grd, 1, d_rr);
+                warm_guess_select_kernel<<<grd, blk, 0, stream>>>(n, d_rr, b_norm2,
+                                                                  d_rhs_vec, d_x, d_r);
+                CUDA_TRY(&last_error, cudaGetLastError());
+                return FU_GPU_AGMG_OK;
+            }
+        }
+        if (has_prev_x) {
+            int blk = 256, grd = (n + blk - 1) / blk;
+            residual_and_norm2_kernel<<<grd, blk, 0, stream>>>(
+                n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
+                d_rhs_vec, d_x, d_r, partial_dest(grd, d_rr));
+            sum_partials(grd, 1, d_rr);
+            warm_guess_select_kernel<<<grd, blk, 0, stream>>>(n, d_rr, b_norm2, d_rhs_vec,
+                                                              d_x, d_r);
+            CUDA_TRY(&last_error, cudaGetLastError());
+            return FU_GPU_AGMG_OK;
+        }
+        CUDA_TRY(&last_error, cudaMemsetAsync(d_x, 0, n * sizeof(double), stream));
+        CUDA_TRY(&last_error, cudaMemcpyAsync(d_r, d_rhs_vec, n * sizeof(double),
+                                              cudaMemcpyDeviceToDevice, stream));
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Prepare A-orthonormal cross-Newton deflation basis (V, W = A V) with V^T A V = I_r
+    // from the `def_count` recycled slow directions in `d_def_U`, and apply exact initial
+    // A-orthogonal projection `x += V (V^T r)`, `r -= W (V^T r)`.
+    int32_t prepare_deflation(int n) {
+        def_active = 0;
+        if (deflate_k <= 0 || def_count <= 0 || use_diag_precond_only || !d_def_U[0]) {
+            return FU_GPU_AGMG_OK;
+        }
+        const int c = std::min(def_count, deflate_k);
+        int blk = 256, grd = (n + blk - 1) / blk;
+        VecPtrPack16 U_pack{};
+        MutVecPtrPack16 Q_mut{};
+        MutVecPtrPack16 U_mut{};
+        for (int j = 0; j < c; ++j) {
+            U_pack.p[j] = d_def_U[j];
+            U_mut.p[j] = d_def_U[j];
+            Q_mut.p[j] = d_def_Q[j];
+        }
+        spmv_multi_f64_kernel<<<grd, blk, 0, stream>>>(
+            n, c, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val, U_pack, Q_mut);
+
+        int offset = 0;
+        for (int a = 0; a < c; ++a) {
+            VecPtrPack32 Q_sub{};
+            int m_row = 0;
+            for (int b = a; b < c; ++b) Q_sub.p[m_row++] = d_def_Q[b];
+            Q_sub.p[m_row++] = d_r;
+            fcg_multi_dots_kernel<<<grd, blk, 0, stream>>>(n, m_row, d_def_U[a], Q_sub, d_partials);
+            sum_block_partials_parallel_kernel<<<m_row, 256, 0, stream>>>(
+                grd, d_partials, &d_def_gram[offset]);
+            offset += m_row;
+        }
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_def_pinned, d_def_gram,
+                                              static_cast<size_t>(offset) * sizeof(double),
+                                              cudaMemcpyDeviceToHost, stream));
+        CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+
+        double G[MAX_DEFLATE_K][MAX_DEFLATE_K] = {};
+        double g[MAX_DEFLATE_K] = {};
+        int pos = 0;
+        for (int a = 0; a < c; ++a) {
+            for (int b = a; b < c; ++b) {
+                double v = h_def_pinned[pos++];
+                G[a][b] = v;
+                G[b][a] = v;
+            }
+            g[a] = h_def_pinned[pos++];
+        }
+
+        double scale[MAX_DEFLATE_K] = {};
+        for (int a = 0; a < c; ++a) {
+            if (std::isfinite(G[a][a]) && G[a][a] > 1e-300) {
+                scale[a] = 1.0 / std::sqrt(G[a][a]);
+            }
+        }
+        double C[MAX_DEFLATE_K][MAX_DEFLATE_K] = {};
+        for (int a = 0; a < c; ++a) {
+            for (int b = 0; b < c; ++b) {
+                double v = scale[a] * scale[b] * G[a][b];
+                C[a][b] = std::isfinite(v) ? v : 0.0;
+            }
+        }
+
+        // Pivoted Cholesky on the scaled correlation matrix C with strict rank cutoff
+        // (pivot > 1e-6 => cond(L) <= 1e3, guaranteeing clean A-orthonormality).
+        int perm[MAX_DEFLATE_K] = {};
+        uint8_t used[MAX_DEFLATE_K] = {};
+        double L_work[MAX_DEFLATE_K][MAX_DEFLATE_K] = {};
+        double diag_rem[MAX_DEFLATE_K] = {};
+        for (int a = 0; a < c; ++a) diag_rem[a] = (scale[a] > 0.0) ? 1.0 : 0.0;
+        int r = 0;
+        for (int step = 0; step < c; ++step) {
+            int best = -1;
+            double best_v = 1e-6;
+            for (int a = 0; a < c; ++a) {
+                if (!used[a] && std::isfinite(diag_rem[a]) && diag_rem[a] > best_v) {
+                    best_v = diag_rem[a];
+                    best = a;
+                }
+            }
+            if (best < 0) break;
+            used[best] = 1;
+            perm[r] = best;
+            double diag_l = std::sqrt(best_v);
+            L_work[best][r] = diag_l;
+            for (int a = 0; a < c; ++a) {
+                if (used[a] || scale[a] == 0.0) continue;
+                double v = C[a][best];
+                for (int p = 0; p < r; ++p) v -= L_work[a][p] * L_work[best][p];
+                double l_val = v / diag_l;
+                L_work[a][r] = l_val;
+                diag_rem[a] -= l_val * l_val;
+            }
+            ++r;
+        }
+        if (r <= 0) {
+            def_count = 0;
+            def_next = 0;
+            return FU_GPU_AGMG_OK;
+        }
+
+        // Invert lower-triangular L_sub[p][q] = L_work[perm[p]][q] -> Y[p][q].
+        double Y[MAX_DEFLATE_K][MAX_DEFLATE_K] = {};
+        bool ok = true;
+        for (int p = 0; p < r && ok; ++p) {
+            double lp = L_work[perm[p]][p];
+            if (!std::isfinite(lp) || lp <= 1e-12) { ok = false; break; }
+            Y[p][p] = 1.0 / lp;
+            for (int q = 0; q < p; ++q) {
+                double s = 0.0;
+                for (int m = q; m < p; ++m) s += L_work[perm[p]][m] * Y[m][q];
+                Y[p][q] = -s / lp;
+                if (!std::isfinite(Y[p][q])) ok = false;
+            }
+        }
+        if (!ok) {
+            def_count = 0;
+            def_next = 0;
+            return FU_GPU_AGMG_OK;
+        }
+
+        // Build row-major T (r x c) and initial projection alpha (r).
+        double* h_T = h_def_pinned;
+        double* h_alpha = h_def_pinned + r * c;
+        std::memset(h_T, 0, static_cast<size_t>(r * c) * sizeof(double));
+        for (int p = 0; p < r; ++p) {
+            double ap = 0.0;
+            for (int q = 0; q <= p; ++q) {
+                int col = perm[q];
+                double t_pq = Y[p][q] * scale[col];
+                h_T[p * c + col] = t_pq;
+                ap += t_pq * g[col];
+            }
+            if (!std::isfinite(ap)) ok = false;
+            h_alpha[p] = ap;
+        }
+        if (!ok) {
+            def_count = 0;
+            def_next = 0;
+            return FU_GPU_AGMG_OK;
+        }
+
+        CUDA_TRY(&last_error, cudaMemcpyAsync(d_def_T, h_T,
+                                              static_cast<size_t>(r * c) * sizeof(double),
+                                              cudaMemcpyHostToDevice, stream));
+        CUDA_TRY(&last_error, cudaMemcpyAsync(d_def_alpha, h_alpha,
+                                              static_cast<size_t>(r) * sizeof(double),
+                                              cudaMemcpyHostToDevice, stream));
+        deflate_transform_and_project_kernel<<<grd, blk, 0, stream>>>(
+            n, c, r, U_mut, Q_mut, d_def_T, d_def_alpha, d_x, d_r);
+        CUDA_TRY(&last_error, cudaGetLastError());
+        def_active = r;
+        def_count = r;
+        def_next = (r < deflate_k) ? r : (def_next % deflate_k);
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Recycle the slowest Krylov search directions from a converged stiff solve
+    // into the cross-Newton deflation pool.
+    void deflate_record(int n, int total_iters, bool ran_fcg, int fcg_iters) {
+        if (deflate_k <= 0 || !d_def_U[0] || use_diag_precond_only) return;
+        if (total_iters < deflate_min_iters) return;
+        if (ran_fcg && fcg_iters > 0) {
+            const int avail = std::min(fcg_iters, fcg_m);
+            const int n_add = (def_count < deflate_k)
+                                  ? std::min(avail, deflate_k - def_count)
+                                  : std::min(avail, std::max(1, deflate_k / 4));
+            for (int s = 0; s < n_add; ++s) {
+                int src_slot = (fcg_iters - 1 - s) % fcg_m;
+                cudaMemcpyAsync(d_def_U[def_next], d_D_hist[src_slot],
+                                static_cast<size_t>(n) * sizeof(double),
+                                cudaMemcpyDeviceToDevice, stream);
+                def_next = (def_next + 1) % deflate_k;
+                if (def_count < deflate_k) ++def_count;
+            }
+        } else if (d_D_hist[0]) {
+            cudaMemcpyAsync(d_def_U[def_next], d_D_hist[0],
+                            static_cast<size_t>(n) * sizeof(double),
+                            cudaMemcpyDeviceToDevice, stream);
+            def_next = (def_next + 1) % deflate_k;
+            if (def_count < deflate_k) ++def_count;
+        }
+    }
+
+    int32_t run_pcg_phase(int n, int max_it, double target2, bool k_mode, int& iters_done,
+                          bool& converged, double& rr_out) {
+        int blk = 256, grd = (n + blk - 1) / blk;
+        converged = false;
+        iters_done = 0;
+        int batch_start = 1;
+        int batch_len = krylov_batch_len(0);
+        for (int it = 1; it <= max_it; ++it) {
+            int32_t rc = apply_preconditioner(k_mode);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            int slot = it - batch_start;
+            double* rz_cur = &d_rz_pair[it & 1];
+            double* rz_prv = &d_rz_pair[(it - 1) & 1];
+            launch_dot_mirror(n, d_r, d_w, rz_cur, &d_scalars_hist[16 + slot]);
+            if (it == 1) {
+                CUDA_TRY(&last_error, cudaMemcpyAsync(d_D_hist[0], d_w, n * sizeof(double),
+                                                      cudaMemcpyDeviceToDevice, stream));
+            } else {
+                pcg_p_update_dev_kernel<<<grd, blk, 0, stream>>>(n, d_w, rz_cur, rz_prv, d_D_hist[0]);
+            }
+            spmv_and_2dots_kernel<<<grd, blk, 0, stream>>>(
+                n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
+                d_D_hist[0], d_r, d_Q_hist[0], d_partials);
+            sum_partials_mirror(grd, 2, d_dots, &d_scalars_hist[8 + slot]);
+            fcg_update_xr_norm_kernel<<<grd, blk, 0, stream>>>(
+                n, d_dots, d_D_hist[0], d_Q_hist[0], d_x, d_r, d_partials);
+            sum_partials_mirror(grd, 1, d_rr, &d_scalars_hist[slot]);
+
+            if (slot != batch_len - 1 && it != max_it) continue;
+            bool bad = false;
+            int used = 0;
+            rc = read_krylov_batch(slot + 1, target2, true, converged, bad, rr_out, used);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            iters_done = it - (slot + 1) + used;
+            if (bad || converged) break;
+            batch_start = it + 1;
+            batch_len = krylov_batch_len(it);
+        }
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Fused FCG(m) + cross-Newton deflated orthogonalization: reads `d_w` ONCE for all
+    // `num_prev + def_active` inner products (`fcg_multi_dots_kernel`) and ONCE for all
+    // projections (`fcg_multi_ortho_kernel`), writing directly into `d_cur` with zero
+    // scalar D2D `cudaMemcpyAsync` launches inside the Krylov loop.
+    int32_t run_fcg_phase(int n, int max_it, double target2, bool k_mode, int& iters_done,
+                          bool& converged, double& rr_out) {
+        int blk = 256, grd = (n + blk - 1) / blk;
+        converged = false;
+        iters_done = 0;
+        int batch_start = 1;
+        int batch_len = krylov_batch_len(0);
+        for (int it = 1; it <= max_it; ++it) {
+            int32_t rc = apply_preconditioner(k_mode);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            int k = it - 1;
+            int cur = k % fcg_m;
+            double* d_cur = d_D_hist[cur];
+            double* q_cur = d_Q_hist[cur];
+            int num_prev = (k < fcg_m) ? k : fcg_m;
+            int m_tot = num_prev + def_active;
+            if (m_tot == 0) {
+                CUDA_TRY(&last_error, cudaMemcpyAsync(d_cur, d_w, n * sizeof(double),
+                                                      cudaMemcpyDeviceToDevice, stream));
+            } else {
+                VecPtrPack32 Q_pack{};
+                VecPtrPack32 D_pack{};
+                IntPack32 den_idx{};
+                for (int j = 0; j < num_prev; ++j) {
+                    int prv = (k - 1 - j) % fcg_m;
+                    Q_pack.p[j] = d_Q_hist[prv];
+                    D_pack.p[j] = d_D_hist[prv];
+                    den_idx.v[j] = prv;
+                }
+                for (int d = 0; d < def_active; ++d) {
+                    Q_pack.p[num_prev + d] = d_def_Q[d];
+                    D_pack.p[num_prev + d] = d_def_U[d];
+                    den_idx.v[num_prev + d] = -1;
+                }
+                fcg_multi_dots_kernel<<<grd, blk, 0, stream>>>(n, m_tot, d_w, Q_pack, d_partials);
+                sum_block_partials_parallel_kernel<<<m_tot, 256, 0, stream>>>(
+                    grd, d_partials, d_ortho_num);
+                fcg_multi_ortho_kernel<<<grd, blk, 0, stream>>>(
+                    n, m_tot, d_w, D_pack, d_ortho_num, d_gamma_hist, den_idx, d_cur);
+            }
+            int slot = it - batch_start;
+            spmv_and_2dots_kernel<<<grd, blk, 0, stream>>>(
+                n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
+                d_cur, d_r, q_cur, d_partials);
+            sum_partials_mirror(grd, 2, d_dots, &d_gamma_hist[cur], &d_scalars_hist[8 + slot]);
+            fcg_update_xr_norm_kernel<<<grd, blk, 0, stream>>>(
+                n, d_dots, d_cur, q_cur, d_x, d_r, d_partials);
+            sum_partials_mirror(grd, 1, d_rr, &d_scalars_hist[slot], &d_scalars_hist[16 + slot]);
+
+            if (slot != batch_len - 1 && it != max_it) continue;
+            bool bad = false;
+            int used = 0;
+            rc = read_krylov_batch(slot + 1, target2, false, converged, bad, rr_out, used);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            iters_done = it - (slot + 1) + used;
+            if (bad || converged) break;
+            batch_start = it + 1;
+            batch_len = krylov_batch_len(it);
+        }
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t compute_true_residual_norm2_with_b(int n, const double* d_b_in, double& true_rr_out) {
+        int blk = 256, grd = (n + blk - 1) / blk;
+        residual_and_norm2_kernel<<<grd, blk, 0, stream>>>(
+            n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val, d_b_in, d_x, d_r,
+            partial_dest(grd, d_rr));
+        sum_partials(grd, 1, d_rr);
+        CUDA_TRY(&last_error, cudaMemcpyAsync(&h_scalars_pinned[2], d_rr, sizeof(double),
+                                              cudaMemcpyDeviceToHost, stream));
+        CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        true_rr_out = h_scalars_pinned[2];
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t compute_true_residual_norm2(int n, double& true_rr_out) {
+        return compute_true_residual_norm2_with_b(n, d_b, true_rr_out);
+    }
+};
+
+// ============================================================================
+// C ABI Exports
+// ============================================================================
+
+// Make `dev_id` the current device and check that this file holds code the card can run (machine
+// code for its architecture, or PTX the driver can compile). Kernels load lazily, so without this
+// check the first launch fails deep inside a solve with a bare CUDA error. A card or driver that
+// cannot run the file is "no device" to the engine, which refuses the run and prints the message.
+static int32_t device_ready(int dev_id, std::string* slot) {
+    cudaError_t err = cudaSetDevice(dev_id);
+    if (err == cudaSuccess) {
+        cudaFuncAttributes attr{};
+        err = cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(dot_kernel));
+    }
+    if (err == cudaSuccess) return FU_GPU_AGMG_OK;
+    const std::string why = explain_cuda_error(err);
+    if (why.empty()) return cuda_fail(slot, err, "cudaFuncGetAttributes", __LINE__);
+    set_error(slot, why);
+    (void)cudaGetLastError();
+    return FU_GPU_AGMG_ERR_NO_DEVICE;
+}
+
+extern "C" {
+
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_probe(FuGpuAgmgDeviceInfo* out) {
+    if (!out) {
+        set_error(nullptr, "fu_gpu_agmg_probe: null output pointer");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || count <= 0) {
+        set_error(nullptr, no_device_message(err));
+        return FU_GPU_AGMG_ERR_NO_DEVICE;
+    }
+    int dev_id = (out->device_id >= 0 && out->device_id < count) ? out->device_id : 0;
+    cudaDeviceProp prop{};
+    err = cudaGetDeviceProperties(&prop, dev_id);
+    if (err != cudaSuccess) {
+        return cuda_fail(nullptr, err, "cudaGetDeviceProperties", __LINE__);
+    }
+    // A card this file has no code for stops here, with the card named, before any solve.
+    {
+        const int32_t ready = device_ready(dev_id, nullptr);
+        if (ready != FU_GPU_AGMG_OK) return ready;
+    }
+    int mem_clock_khz = 0, mem_bus_bits = 0;
+    cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, dev_id);
+    cudaDeviceGetAttribute(&mem_bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev_id);
+    double peak_bw_gbs = 2.0 * static_cast<double>(mem_clock_khz) * (static_cast<double>(mem_bus_bits) / 8.0) / 1e6;
+
+    size_t free_vram = 0, total_vram = prop.totalGlobalMem;
+    if (cudaSetDevice(dev_id) == cudaSuccess) {
+        cudaMemGetInfo(&free_vram, &total_vram);
+    }
+
+    std::memset(out, 0, sizeof(*out));
+    out->abi_version = FU_GPU_AGMG_ABI_VERSION;
+    out->device_id = dev_id;
+    out->sm_major = prop.major;
+    out->sm_minor = prop.minor;
+    out->multiprocessor_count = prop.multiProcessorCount;
+    out->unified_memory = prop.integrated ? 1 : 0;
+    out->native_f64 = (prop.major >= 2) ? 1 : 0;
+    out->total_vram_bytes = static_cast<uint64_t>(total_vram);
+    out->free_vram_bytes = static_cast<uint64_t>(free_vram);
+    out->peak_bandwidth_gb_s = peak_bw_gbs;
+    std::snprintf(out->name, sizeof(out->name), "%s", prop.name);
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmgHandle** out) {
+    if (!cfg || !out) {
+        set_error(nullptr, "fu_gpu_agmg_create: null config or output pointer");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    *out = nullptr;
+    if (cfg->abi_version != FU_GPU_AGMG_ABI_VERSION) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "ABI version mismatch: expected %u, got %u",
+                      FU_GPU_AGMG_ABI_VERSION, cfg->abi_version);
+        set_error(nullptr, buf);
+        return FU_GPU_AGMG_ERR_ABI_MISMATCH;
+    }
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || count <= 0) {
+        set_error(nullptr, no_device_message(err));
+        return FU_GPU_AGMG_ERR_NO_DEVICE;
+    }
+    if (cfg->device_id < 0 || cfg->device_id >= count) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "invalid CUDA device_id %d (available: %d)", cfg->device_id, count);
+        set_error(nullptr, buf);
+        return FU_GPU_AGMG_ERR_NO_DEVICE;
+    }
+    {
+        const int32_t ready = device_ready(cfg->device_id, nullptr);
+        if (ready != FU_GPU_AGMG_OK) return ready;
+    }
+
+    FuGpuAgmgHandle* h = new FuGpuAgmgHandle();
+    h->cfg = *cfg;
+    if (!std::isfinite(h->cfg.tol) || h->cfg.tol <= 0.0) h->cfg.tol = 1e-9;
+    if (h->cfg.max_iters <= 0) h->cfg.max_iters = 100;
+    if (h->cfg.adaptive_switch_iters <= 0) h->cfg.adaptive_switch_iters = 160;
+    if (h->cfg.coarsest_max <= 0) h->cfg.coarsest_max = 64;
+    // Coarsening stops at or below this many rows. The upper bound is the largest
+    // coarsest level that is factored densely.
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_COARSEST_MAX")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 8 && v <= 512) h->cfg.coarsest_max = static_cast<int32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_POD_K")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= 4) h->pod_k = static_cast<int32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_VRAM_ACTIVE")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->vram_active = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_PACKED_Q16")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->use_packed_q16 = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_FUSE_THRESHOLD")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 64 && v <= 8192) h->cfg.fuse_threshold = static_cast<int32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_W_MASK")) {
+        const unsigned long v = std::strtoul(e, nullptr, 0);
+        if (v <= 0xFFFFul) h->w_cycle_mask = static_cast<uint32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_ADAPTIVE_W")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->adaptive_use_w = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_W_PCG")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->w_use_pcg = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_STICKY_PERSIST")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->sticky_k_persist = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_SB_W")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->sb_w_mode = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_OMEGA_C")) {
+        const double v = std::strtod(e, nullptr);
+        if (std::isfinite(v) && v > 0.0 && v <= 1.95) h->w_omega_c = v;
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_V_OMEGA_C")) {
+        const double v = std::strtod(e, nullptr);
+        if (std::isfinite(v) && v > 0.0 && v <= 1.95) h->v_omega_c = v;
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_SWITCH_ITERS")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 4 && v <= 1000) h->cfg.adaptive_switch_iters = static_cast<int32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_SMOOTHER")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->use_jac1_smoother = (v == "jac1" || v == "1" || v == "damped-jacobi");
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_JAC_OMEGA")) {
+        const double v = std::strtod(e, nullptr);
+        if (std::isfinite(v) && v > 0.0 && v <= 1.2) h->jac1_omega = v;
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_V_GRACE")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= 1000) h->v_grace_iters = static_cast<int32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_FCG_M")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 1 && v <= MAX_FCG_M) h->fcg_m = static_cast<int32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DEFLATE_K")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= MAX_DEFLATE_K) h->deflate_k = static_cast<int32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DEFLATE_MIN_ITERS")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 1 && v <= 1000) h->deflate_min_iters = static_cast<int32_t>(v);
+    }
+    if (h->cfg.fuse_threshold <= 0) h->cfg.fuse_threshold = 2048;
+    if (h->cfg.freeze_steps < 0) h->cfg.freeze_steps = 60;
+    if (!std::isfinite(h->cfg.beta) || h->cfg.beta <= 0.0 || h->cfg.beta >= 1.0) h->cfg.beta = 0.25;
+    if (!std::isfinite(h->cfg.mu_max) || h->cfg.mu_max <= 1.0) h->cfg.mu_max = 4.0;
+    *out = h;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_analyze(FuGpuAgmgHandle* h,
+                                            int32_t n,
+                                            const int32_t* row_ptr,
+                                            const int32_t* col_idx) {
+    if (!h || !row_ptr || !col_idx) {
+        set_error(h ? &h->last_error : nullptr, "fu_gpu_agmg_analyze: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (n <= 0 || row_ptr[0] != 0) {
+        set_error(&h->last_error, "fu_gpu_agmg_analyze: n <= 0 or row_ptr[0] != 0");
+        return FU_GPU_AGMG_ERR_PATTERN;
+    }
+    int32_t nnz = row_ptr[n];
+    if (nnz < n) {
+        set_error(&h->last_error, "fu_gpu_agmg_analyze: nnz < n (missing diagonals)");
+        return FU_GPU_AGMG_ERR_PATTERN;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        int32_t s = row_ptr[i], e = row_ptr[i + 1];
+        if (s < 0 || s >= e || e > nnz) {
+            set_error(&h->last_error, "fu_gpu_agmg_analyze: invalid row_ptr bounds");
+            return FU_GPU_AGMG_ERR_PATTERN;
+        }
+        if (col_idx[s] != i) {
+            set_error(&h->last_error, "fu_gpu_agmg_analyze: expected diagonal first in upper CSR row");
+            return FU_GPU_AGMG_ERR_PATTERN;
+        }
+        for (int32_t k = s + 1; k < e; ++k) {
+            if (col_idx[k] <= col_idx[k - 1] || col_idx[k] >= n) {
+                set_error(&h->last_error, "fu_gpu_agmg_analyze: column indices not strictly increasing or out of range");
+                return FU_GPU_AGMG_ERR_PATTERN;
+            }
+        }
+    }
+
+    h->free_gpu();
+    h->sticky_k_cycle = false;
+    h->v_fail_streak = 0;
+    h->upper_n = n;
+    h->upper_nnz = nnz;
+    h->upper_row_ptr.assign(row_ptr, row_ptr + n + 1);
+    h->upper_col_idx.assign(col_idx, col_idx + nnz);
+    h->last_upper_values.clear();
+    h->upper_in_full.clear();
+    h->diag_scratch.resize(n);
+    h->galerkin_refreshes = 0;
+    h->analyzed = true;
+    h->uploaded = false;
+    return FU_GPU_AGMG_OK;
+}
+
+static int32_t factor_solve_impl(FuGpuAgmgHandle* h,
+                                 const double* upper_values,
+                                 const double* rhs,
+                                 double* sol,
+                                 FuGpuAgmgSolveInfo* info,
+                                 bool diag_only_hint,
+                                 double tol_scale_in) {
+    if (!h || !upper_values || !rhs || !sol) {
+        set_error(h ? &h->last_error : nullptr, "fu_gpu_agmg_factor_solve: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->analyzed) {
+        set_error(&h->last_error, "fu_gpu_agmg_factor_solve called before fu_gpu_agmg_analyze");
+        return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    }
+
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+
+    const int32_t n = h->upper_n;
+    const int32_t nnz = h->upper_nnz;
+    auto t_setup0 = std::chrono::steady_clock::now();
+
+    auto do_full_rebuild = [&](double& out_setup_ms) -> int32_t {
+        auto t0 = std::chrono::steady_clock::now();
+        HostCsr full_a;
+        std::vector<int32_t> full_from_upper;
+        std::vector<uint8_t> upper_in_full;
+        int32_t rc = expand_upper_to_full_csr(n, h->upper_row_ptr, h->upper_col_idx,
+                                              upper_values, full_a, full_from_upper,
+                                              upper_in_full, &h->last_error);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        std::vector<HostLevel> host_levels = build_agmg_hierarchy(
+            std::move(full_a), h->cfg.beta, h->cfg.mu_max, h->cfg.coarsest_max, MAX_LEVELS);
+        rc = h->upload_hierarchy(host_levels, full_from_upper);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        h->upper_in_full = std::move(upper_in_full);
+        h->last_upper_values.assign(upper_values, upper_values + nnz);
+        h->steps_since_rebuild = 0;
+        h->has_base_iters = false;
+        h->has_full_base_iters = false;
+        h->base_iters = 0;
+        h->last_iters = 0;
+        h->last_full_iters = 0;
+        auto t1 = std::chrono::steady_clock::now();
+        out_setup_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return FU_GPU_AGMG_OK;
+    };
+
+    int32_t refresh_kind = 0; // 0 = full rebuild, 1 = GPU diag refresh, 2 = bitwise skip, 3 = GPU Galerkin refresh
+    bool has_cached = h->uploaded && static_cast<int32_t>(h->last_upper_values.size()) == nnz &&
+                      static_cast<int32_t>(h->upper_in_full.size()) == nnz;
+    bool all_diag_eq = true;
+    bool all_off_eq = true;
+    bool newly_nonzero = false;
+    if (has_cached && diag_only_hint) {
+        // The caller guarantees every off-diagonal is bitwise identical to the last
+        // factored values, so only the diagonals are validated and compared here.
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t s = h->upper_row_ptr[i];
+            double d = upper_values[s];
+            if (!std::isfinite(d) || d <= 0.0) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "non-positive or non-finite diagonal pivot at row %d (%g)", i, d);
+                set_error(&h->last_error, buf);
+                return FU_GPU_AGMG_ERR_ZERO_PIVOT;
+            }
+            if (f64_bits(d) != f64_bits(h->last_upper_values[s])) {
+                all_diag_eq = false;
+            }
+        }
+    } else if (has_cached) {
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t s = h->upper_row_ptr[i];
+            int32_t e = h->upper_row_ptr[i + 1];
+            double d = upper_values[s];
+            if (!std::isfinite(d) || d <= 0.0) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "non-positive or non-finite diagonal pivot at row %d (%g)", i, d);
+                set_error(&h->last_error, buf);
+                return FU_GPU_AGMG_ERR_ZERO_PIVOT;
+            }
+            if (f64_bits(d) != f64_bits(h->last_upper_values[s])) {
+                all_diag_eq = false;
+            }
+            for (int32_t k = s + 1; k < e; ++k) {
+                double v = upper_values[k];
+                if (!std::isfinite(v)) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf), "non-finite off-diagonal entry at row %d", i);
+                    set_error(&h->last_error, buf);
+                    return FU_GPU_AGMG_ERR_INVALID_ARG;
+                }
+                if (f64_bits(v) != f64_bits(h->last_upper_values[k])) {
+                    all_off_eq = false;
+                }
+                if (!h->upper_in_full[k] && v != 0.0) {
+                    newly_nonzero = true;
+                }
+            }
+        }
+    }
+
+    double setup_ms = 0.0;
+    bool iter_degraded =
+        (h->has_full_base_iters &&
+         h->last_full_iters > std::max(60, 2 * std::max(h->base_iters, 10))) ||
+        (h->has_base_iters && h->last_iters > std::max(80, 3 * std::max(h->base_iters, 10)));
+    bool can_galerkin = has_cached && !newly_nonzero &&
+                        !h->use_diag_precond_only &&
+                        (h->cfg.freeze_steps > 0) &&
+                        (h->steps_since_rebuild < h->cfg.freeze_steps) &&
+                        !iter_degraded;
+
+    if (has_cached && all_off_eq && all_diag_eq) {
+        refresh_kind = 2;
+        auto t_setup1 = std::chrono::steady_clock::now();
+        setup_ms = std::chrono::duration<double, std::milli>(t_setup1 - t_setup0).count();
+    } else if (has_cached && all_off_eq) {
+        refresh_kind = 1;
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t s = h->upper_row_ptr[i];
+            h->diag_scratch[i] = upper_values[s];
+            h->last_upper_values[s] = upper_values[s];
+        }
+        int32_t rc = h->refresh_diagonals(h->diag_scratch.data(), setup_ms);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+    } else if (can_galerkin) {
+        bool bad_diag = false;
+        int32_t rc = h->refresh_galerkin(upper_values, setup_ms, bad_diag);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        if (!bad_diag) {
+            refresh_kind = 3;
+            h->last_upper_values.assign(upper_values, upper_values + nnz);
+            h->steps_since_rebuild++;
+            h->galerkin_refreshes++;
+        } else {
+            refresh_kind = 0;
+            rc = do_full_rebuild(setup_ms);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        }
+    } else {
+        refresh_kind = 0;
+        int32_t rc = do_full_rebuild(setup_ms);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+    }
+
+    // Solve phase (pinned H2D/D2H for full PCIe DMA throughput)
+    std::memcpy(h->h_io_pinned, rhs, static_cast<size_t>(n) * sizeof(double));
+    CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_b, h->h_io_pinned, n * sizeof(double),
+                                             cudaMemcpyHostToDevice, h->stream));
+    h->launch_dot(n, h->d_b, h->d_b, h->d_rr);
+    CUDA_TRY(&h->last_error, cudaMemcpyAsync(&h->h_scalars_pinned[2], h->d_rr, sizeof(double),
+                                             cudaMemcpyDeviceToHost, h->stream));
+    CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    double b_norm2 = h->h_scalars_pinned[2];
+
+    if (!std::isfinite(b_norm2)) {
+        set_error(&h->last_error, "rhs contains non-finite values");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+
+    if (b_norm2 == 0.0) {
+        std::memset(sol, 0, static_cast<size_t>(n) * sizeof(double));
+        if (info) {
+            std::memset(info, 0, sizeof(*info));
+            info->converged = 1;
+            info->iters = 0;
+            info->num_levels = h->num_levels;
+            info->used_diag_refresh = refresh_kind;
+            info->used_k_cycle = 0;
+            info->galerkin_refreshes = h->galerkin_refreshes;
+            info->vram_used_bytes = h->vram_used_bytes;
+            info->rel_residual = 0.0;
+            info->setup_ms = setup_ms;
+            info->solve_ms = 0.0;
+            info->operator_complexity = h->operator_complexity;
+        }
+        return FU_GPU_AGMG_OK;
+    }
+
+    double tol_scale = (std::isfinite(tol_scale_in) && tol_scale_in > 1.0)
+                             ? std::min(tol_scale_in, 1000.0)
+                             : 1.0;
+    double eff_tol = h->cfg.tol * tol_scale;
+    double target2 = eff_tol * eff_tol * b_norm2;
+    int total_iters = 0;
+    bool converged = false;
+    bool used_k = false;
+    bool ran_fcg = false;
+    int last_fcg_iters = 0;
+    double true_rr = b_norm2;
+    double solve_ms = 0.0;
+
+    auto run_krylov_solve = [&]() -> int32_t {
+        total_iters = 0;
+        converged = false;
+        used_k = false;
+        ran_fcg = false;
+        last_fcg_iters = 0;
+        double rr = b_norm2;
+
+        {
+            int32_t rc = h->seed_initial_guess(n, h->d_b, b_norm2);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            rc = h->prepare_deflation(n);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        }
+        CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_start, h->stream));
+
+        bool start_with_k = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_KTOP2_FCG1) ||
+                            h->use_relaxed_w() ||
+                            (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && h->sticky_k_cycle);
+
+        auto run_phase = [&](bool k_mode, int limit, int& it_out, bool& conv_out,
+                             double& rr_val) -> int32_t {
+            const bool use_pcg =
+                (!k_mode && h->def_active == 0) ||
+                (k_mode && h->uses_w_cycle() && h->w_use_pcg && h->def_active == 0);
+            if (use_pcg) {
+                return h->run_pcg_phase(n, limit, target2, k_mode, it_out, conv_out, rr_val);
+            }
+            ran_fcg = true;
+            int32_t rc = h->run_fcg_phase(n, limit, target2, k_mode, it_out, conv_out, rr_val);
+            last_fcg_iters = it_out;
+            return rc;
+        };
+
+        if (start_with_k && !h->use_diag_precond_only) {
+            used_k = true;
+            int it_k = 0;
+            int32_t rc = run_phase(true, h->cfg.max_iters, it_k, converged, rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            total_iters += it_k;
+        } else {
+            // The V-PCG probe never runs past `max_iters`: a caller's iteration cap is a cap.
+            int probe_limit = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !h->use_diag_precond_only)
+                                  ? std::min(h->cfg.max_iters,
+                                             std::min(h->cfg.adaptive_switch_iters, std::max(16, h->cfg.max_iters / 2)))
+                                  : h->cfg.max_iters;
+            int it_v = 0;
+            int32_t rc = run_phase(false, probe_limit, it_v, converged, rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            total_iters += it_v;
+
+            if (converged) {
+                h->v_fail_streak = 0;
+            } else if (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
+                       !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
+                // In the V-PCG-first regime (probe_limit >= 100), V-PCG already had ample budget;
+                // escalate straight to true-residual restart + FCG(m) without another V-PCG spin.
+                bool fast_v_progress =
+                    (probe_limit < 100) && std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
+                int grace = (h->v_grace_iters >= 0)
+                                ? h->v_grace_iters
+                                : (h->adaptive_use_w ? 16 : h->cfg.max_iters);
+                if (fast_v_progress && grace > 0) {
+                    int it_v2 = 0;
+                    int lim = std::min(grace, h->cfg.max_iters - total_iters);
+                    rc = run_phase(false, lim, it_v2, converged, rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_v2;
+                }
+                if (converged) {
+                    h->v_fail_streak = 0;
+                } else if (total_iters < h->cfg.max_iters) {
+                    used_k = true;
+                    // Only latch sticky K/W escalation after 2 consecutive V-PCG escalations
+                    // when probe_limit >= 100, so one isolated stiff step never poisons normal steps.
+                    if (probe_limit < 100 || ++h->v_fail_streak >= 2) {
+                        h->sticky_k_cycle = true;
+                    }
+                    double cur_true_rr = b_norm2;
+                    rc = h->compute_true_residual_norm2(n, cur_true_rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    if (!std::isfinite(cur_true_rr) || cur_true_rr > b_norm2) {
+                        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, n * sizeof(double), h->stream));
+                        CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_r, h->d_b, n * sizeof(double),
+                                                                 cudaMemcpyDeviceToDevice, h->stream));
+                    }
+                    int it_k = 0;
+                    rc = run_phase(true, h->cfg.max_iters - total_iters, it_k, converged, rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_k;
+                }
+            }
+        }
+
+        // Verify true residual on GPU; if recursive residual drifted slightly above tol, polish!
+        true_rr = rr;
+        {
+            int32_t rc = h->compute_true_residual_norm2(n, true_rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            // Each round restarts from the true residual just computed. Rounds after the
+            // first run only where the solve would otherwise be rejected.
+            for (int round = 0; round < POLISH_ROUNDS && converged &&
+                                true_rr > (round == 0 ? target2 : target2 * 1.05) &&
+                                total_iters < h->cfg.max_iters;
+                 ++round) {
+                int polish_max = std::min((round == 0) ? 4 : 8, h->cfg.max_iters - total_iters);
+                int it_p = 0;
+                bool p_conv = false;
+                rc = run_phase(used_k && !h->use_diag_precond_only, polish_max, it_p, p_conv,
+                               true_rr);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+                total_iters += it_p;
+                rc = h->compute_true_residual_norm2(n, true_rr);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+            }
+            converged = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+        }
+
+        CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_stop, h->stream));
+        CUDA_TRY(&h->last_error, cudaEventSynchronize(h->ev_stop));
+        float gpu_solve_ms_f = 0.0f;
+        CUDA_TRY(&h->last_error, cudaEventElapsedTime(&gpu_solve_ms_f, h->ev_start, h->ev_stop));
+        solve_ms = static_cast<double>(gpu_solve_ms_f);
+        return FU_GPU_AGMG_OK;
+    };
+
+    int32_t solve_rc = run_krylov_solve();
+    if (solve_rc != FU_GPU_AGMG_OK) return solve_rc;
+
+    // Adaptive fallback: if frozen-P Galerkin refresh or diagonal-only refresh failed to converge
+    // (e.g., sudden wetting-front conductance shock), immediately rebuild the hierarchy once.
+    if ((refresh_kind == 3 || refresh_kind == 1) && !converged) {
+        double rebuild_ms = 0.0;
+        int32_t rc = do_full_rebuild(rebuild_ms);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        setup_ms += rebuild_ms;
+        refresh_kind = 0;
+        // Re-upload RHS into freshly allocated d_b after full rebuild.
+        std::memcpy(h->h_io_pinned, rhs, static_cast<size_t>(n) * sizeof(double));
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_b, h->h_io_pinned, n * sizeof(double),
+                                                 cudaMemcpyHostToDevice, h->stream));
+        solve_rc = run_krylov_solve();
+        if (solve_rc != FU_GPU_AGMG_OK) return solve_rc;
+    }
+
+    h->last_iters = total_iters;
+    if (tol_scale <= 1.01) {
+        h->last_full_iters = total_iters;
+        if (!h->has_full_base_iters) {
+            h->base_iters = total_iters;
+            h->has_full_base_iters = true;
+            h->has_base_iters = true;
+        }
+    } else if (!h->has_base_iters) {
+        h->base_iters = std::max(total_iters, 10);
+        h->has_base_iters = true;
+    }
+
+    CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_io_pinned, h->d_x, n * sizeof(double),
+                                             cudaMemcpyDeviceToHost, h->stream));
+    CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    std::memcpy(sol, h->h_io_pinned, static_cast<size_t>(n) * sizeof(double));
+    h->has_prev_x = converged;
+    if (converged) {
+        h->pod_record(n);
+        h->deflate_record(n, total_iters, ran_fcg, last_fcg_iters);
+    }
+    h->record_solve_stats(total_iters, setup_ms, solve_ms);
+    double rel_res = std::sqrt(std::max(true_rr, 0.0)) / std::sqrt(b_norm2);
+
+    if (info) {
+        std::memset(info, 0, sizeof(*info));
+        info->converged = converged ? 1 : 0;
+        info->iters = total_iters;
+        info->num_levels = h->num_levels;
+        info->used_diag_refresh = refresh_kind;
+        info->used_k_cycle = used_k ? 1 : 0;
+        info->galerkin_refreshes = h->galerkin_refreshes;
+        info->vram_used_bytes = h->vram_used_bytes;
+        info->rel_residual = rel_res;
+        info->setup_ms = setup_ms;
+        info->solve_ms = solve_ms;
+        info->operator_complexity = h->operator_complexity;
+    }
+
+    if (!converged) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "GPU AGMG did not converge in %d iterations (rel_res=%.3e > tol=%.3e)",
+                      total_iters, rel_res, eff_tol);
+        set_error(&h->last_error, buf);
+        return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+    }
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve(FuGpuAgmgHandle* h,
+                                                 const double* upper_values,
+                                                 const double* rhs,
+                                                 double* sol,
+                                                 FuGpuAgmgSolveInfo* info) {
+    return factor_solve_impl(h, upper_values, rhs, sol, info, false, 1.0);
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_factor_solve_hinted(FuGpuAgmgHandle* h,
+                                                        const double* upper_values,
+                                                        const double* rhs,
+                                                        double* sol,
+                                                        FuGpuAgmgSolveInfo* info,
+                                                        int32_t diag_only_hint,
+                                                        double tol_scale) {
+    return factor_solve_impl(h, upper_values, rhs, sol, info, diag_only_hint != 0,
+                             tol_scale);
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_hierarchy_stats(const FuGpuAgmgHandle* h,
+                                                    FuGpuAgmgHierarchyStats* out) {
+    if (!h || !out) {
+        set_error(h ? const_cast<std::string*>(&h->last_error) : nullptr,
+                  "fu_gpu_agmg_hierarchy_stats: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    h->fill_hierarchy_stats(out);
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_agmg_set_warm_scale(FuGpuAgmgHandle* h, double scale) {
+    if (!h) {
+        set_error(nullptr, "fu_gpu_agmg_set_warm_scale: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    h->warm_scale_pending = (std::isfinite(scale) && scale > 0.0)
+                                 ? std::min(2.0, std::max(0.25, scale))
+                                 : 1.0;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API void fu_gpu_agmg_destroy(FuGpuAgmgHandle* h) {
+    delete h;
+}
+
+FU_GPU_AGMG_API const char* fu_gpu_agmg_last_error(const FuGpuAgmgHandle* h) {
+    if (h && !h->last_error.empty()) {
+        return h->last_error.c_str();
+    }
+    return g_last_error.c_str();
+}
+
+} // extern "C"
+
+// ============================================================================
+// Internal Device-Resident Bridge for `dw_vram_engine.cu`
+// ============================================================================
+
+namespace fu_agmg_internal {
+
+void bind_external_stream(FuGpuAgmgHandle* h, cudaStream_t stream) {
+    if (!h) return;
+    h->external_stream = stream;
+    if (!h->stream) {
+        h->stream = stream;
+    }
+}
+
+void set_vram_active(FuGpuAgmgHandle* h, bool active) {
+    if (!h) return;
+    h->vram_active = active;
+}
+
+int32_t set_certified_stop(FuGpuAgmgHandle* h, const double* d_inv_weight, double tol) {
+    if (!h) return FU_GPU_AGMG_ERR_INVALID_ARG;
+    if (!d_inv_weight || !(std::isfinite(tol) && tol > 0.0)) {
+        h->cert_w = nullptr;
+        h->cert_tol = 0.0;
+        return FU_GPU_AGMG_OK;
+    }
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    if (!h->d_cert_max) {
+        CUDA_TRY(&h->last_error, cudaMalloc(&h->d_cert_max, sizeof(double)));
+    }
+    if (!h->h_cert_pinned) {
+        CUDA_TRY(&h->last_error, cudaMallocHost(&h->h_cert_pinned, sizeof(double)));
+    }
+    h->cert_w = d_inv_weight;
+    h->cert_tol = tol;
+    return FU_GPU_AGMG_OK;
+}
+
+uint64_t certified_stops(const FuGpuAgmgHandle* h) {
+    return h ? h->cert_stop_count : 0ULL;
+}
+
+uint64_t vram_used_bytes(const FuGpuAgmgHandle* h) {
+    return h ? h->vram_used_bytes : 0ULL;
+}
+
+uint64_t estimate_vram_bytes(int32_t n, int32_t upper_nnz) {
+    uint64_t nu = (n > 0) ? static_cast<uint64_t>(n) : 0ULL;
+    uint64_t full_nnz = (upper_nnz > 0) ? (static_cast<uint64_t>(upper_nnz) * 2ULL) : 0ULL;
+    return nu * 360ULL + full_nnz * 48ULL + (4ULL << 20);
+}
+
+void set_warm_scale(FuGpuAgmgHandle* h, double scale) {
+    if (!h) return;
+    h->warm_scale_pending = (std::isfinite(scale) && scale > 0.0)
+                                 ? std::min(2.0, std::max(0.25, scale))
+                                 : 1.0;
+}
+
+const double* get_solution_device_ptr(const FuGpuAgmgHandle* h) {
+    return h ? h->d_x : nullptr;
+}
+
+static int32_t rebuild_from_device_upper(FuGpuAgmgHandle* h,
+                                         const double* d_upper_values,
+                                         double& out_ms) {
+    auto t0 = std::chrono::steady_clock::now();
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const int32_t n = h->upper_n;
+    const int32_t nnz = h->upper_nnz;
+    std::vector<double> host_upper(static_cast<size_t>(nnz));
+    if (h->stream) {
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(host_upper.data(), d_upper_values,
+                                                 static_cast<size_t>(nnz) * sizeof(double),
+                                                 cudaMemcpyDeviceToHost, h->stream));
+        CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    } else {
+        CUDA_TRY(&h->last_error, cudaMemcpy(host_upper.data(), d_upper_values,
+                                            static_cast<size_t>(nnz) * sizeof(double),
+                                            cudaMemcpyDeviceToHost));
+    }
+    HostCsr full_a;
+    std::vector<int32_t> full_from_upper;
+    std::vector<uint8_t> upper_in_full;
+    int32_t rc = expand_upper_to_full_csr(n, h->upper_row_ptr, h->upper_col_idx,
+                                          host_upper.data(), full_a, full_from_upper,
+                                          upper_in_full, &h->last_error);
+    if (rc != FU_GPU_AGMG_OK) return rc;
+    std::vector<HostLevel> host_levels = build_agmg_hierarchy(
+        std::move(full_a), h->cfg.beta, h->cfg.mu_max, h->cfg.coarsest_max, MAX_LEVELS);
+    rc = h->upload_hierarchy(host_levels, full_from_upper);
+    if (rc != FU_GPU_AGMG_OK) return rc;
+    h->upper_in_full = std::move(upper_in_full);
+    h->steps_since_rebuild = 0;
+    h->has_base_iters = false;
+    h->has_full_base_iters = false;
+    h->force_rebuild_next = false;
+    h->base_iters = 0;
+    h->last_iters = 0;
+    h->last_full_iters = 0;
+    auto t1 = std::chrono::steady_clock::now();
+    out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return FU_GPU_AGMG_OK;
+}
+
+int32_t refresh_galerkin_device(FuGpuAgmgHandle* h,
+                                const double* d_upper_values,
+                                bool force_rebuild,
+                                int32_t& refresh_kind_out,
+                                double& refresh_ms_out) {
+    if (!h || !d_upper_values) {
+        set_error(h ? &h->last_error : nullptr, "refresh_galerkin_device: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->analyzed) {
+        set_error(&h->last_error, "refresh_galerkin_device called before analyze");
+        return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    }
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+
+    bool iter_degraded =
+        (h->has_full_base_iters &&
+         h->last_full_iters > std::max(60, 2 * std::max(h->base_iters, 10))) ||
+        (h->has_base_iters && h->last_iters > std::max(80, 3 * std::max(h->base_iters, 10)));
+    bool can_galerkin = h->uploaded &&
+                        !force_rebuild &&
+                        !h->force_rebuild_next &&
+                        !h->use_diag_precond_only &&
+                        (h->cfg.freeze_steps > 0) &&
+                        (h->steps_since_rebuild < h->cfg.freeze_steps) &&
+                        !iter_degraded;
+
+    if (can_galerkin) {
+        bool bad_diag = false;
+        int32_t rc = h->refresh_galerkin_device_only(d_upper_values, refresh_ms_out, bad_diag);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        if (!bad_diag) {
+            refresh_kind_out = 3;
+            h->steps_since_rebuild++;
+            h->galerkin_refreshes++;
+            return FU_GPU_AGMG_OK;
+        }
+    }
+
+    refresh_kind_out = 0;
+    return rebuild_from_device_upper(h, d_upper_values, refresh_ms_out);
+}
+
+int32_t refresh_diag_from_upper_device(FuGpuAgmgHandle* h,
+                                       const double* d_upper_values,
+                                       const int32_t* d_upper_row_ptr,
+                                       double& refresh_ms_out) {
+    if (!h || !d_upper_values || !d_upper_row_ptr) {
+        set_error(h ? &h->last_error : nullptr, "refresh_diag_from_upper_device: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->uploaded) {
+        set_error(&h->last_error, "refresh_diag_from_upper_device called before hierarchy upload");
+        return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    }
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    return h->refresh_diagonals_from_upper_device(d_upper_values, d_upper_row_ptr, refresh_ms_out);
+}
+
+int32_t solve_device(FuGpuAgmgHandle* h,
+                     const double* d_rhs,
+                     const double* d_upper_values,
+                     double* d_sol_out,
+                     double tol_scale_in,
+                     int32_t& refresh_kind_io,
+                     int32_t& iters_out,
+                     int32_t& used_k_out,
+                     bool& converged_out,
+                     double& solve_ms_out,
+                     double& extra_rebuild_ms_out) {
+    if (!h || !d_rhs || !d_upper_values) {
+        set_error(h ? &h->last_error : nullptr, "solve_device: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->uploaded) {
+        set_error(&h->last_error, "solve_device called before hierarchy upload");
+        return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    }
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+
+    const int32_t n = h->upper_n;
+    const int blk = 256, grd = (n + blk - 1) / blk;
+    extra_rebuild_ms_out = 0.0;
+    solve_ms_out = 0.0;
+    iters_out = 0;
+    used_k_out = 0;
+    converged_out = false;
+
+    // Two-pass deterministic reduction, as in `launch_dot`: `dot_kernel` writes one partial
+    // per block, so it must not write into the single-double `d_rr` directly.
+    dot_kernel<<<grd, blk, 0, h->stream>>>(n, d_rhs, d_rhs, h->partial_dest(grd, h->d_rr));
+    h->sum_partials(grd, 1, h->d_rr);
+    CUDA_TRY(&h->last_error, cudaMemcpyAsync(&h->h_scalars_pinned[2], h->d_rr, sizeof(double),
+                                             cudaMemcpyDeviceToHost, h->stream));
+    CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    double b_norm2 = h->h_scalars_pinned[2];
+
+    if (!std::isfinite(b_norm2)) {
+        set_error(&h->last_error, "device rhs contains non-finite values");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (b_norm2 == 0.0) {
+        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, static_cast<size_t>(n) * sizeof(double), h->stream));
+        if (d_sol_out && d_sol_out != h->d_x) {
+            CUDA_TRY(&h->last_error, cudaMemsetAsync(d_sol_out, 0, static_cast<size_t>(n) * sizeof(double), h->stream));
+        }
+        converged_out = true;
+        return FU_GPU_AGMG_OK;
+    }
+
+    double tol_scale = (std::isfinite(tol_scale_in) && tol_scale_in > 1.0)
+                             ? std::min(tol_scale_in, 1000.0)
+                             : 1.0;
+    double eff_tol = h->cfg.tol * tol_scale;
+    double target2 = eff_tol * eff_tol * b_norm2;
+    int total_iters = 0;
+    bool converged = false;
+    bool used_k = false;
+    bool ran_fcg = false;
+    int last_fcg_iters = 0;
+    double true_rr = b_norm2;
+
+    // Arm the certified test for this solve only; disarmed on every return below.
+    struct CertArm {
+        FuGpuAgmgHandle* h;
+        CertArm(FuGpuAgmgHandle* hh, int32_t nn) : h(hh) {
+            h->cert_armed = h->cert_enabled();
+            h->cert_n = nn;
+        }
+        ~CertArm() { h->cert_armed = false; }
+    } cert_arm(h, n);
+
+    auto run_krylov_device = [&]() -> int32_t {
+        total_iters = 0;
+        converged = false;
+        used_k = false;
+        ran_fcg = false;
+        last_fcg_iters = 0;
+        double rr = b_norm2;
+
+        {
+            int32_t rc = h->seed_initial_guess(n, d_rhs, b_norm2);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            rc = h->prepare_deflation(n);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        }
+        CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_start, h->stream));
+
+        bool start_with_k = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_KTOP2_FCG1) ||
+                            h->use_relaxed_w() ||
+                            (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && h->sticky_k_cycle);
+
+        auto run_phase = [&](bool k_mode, int limit, int& it_out, bool& conv_out,
+                             double& rr_val) -> int32_t {
+            const bool use_pcg =
+                (!k_mode && h->def_active == 0) ||
+                (k_mode && h->uses_w_cycle() && h->w_use_pcg && h->def_active == 0);
+            if (use_pcg) {
+                return h->run_pcg_phase(n, limit, target2, k_mode, it_out, conv_out, rr_val);
+            }
+            ran_fcg = true;
+            int32_t rc = h->run_fcg_phase(n, limit, target2, k_mode, it_out, conv_out, rr_val);
+            last_fcg_iters = it_out;
+            return rc;
+        };
+
+        if (start_with_k && !h->use_diag_precond_only) {
+            used_k = true;
+            int it_k = 0;
+            int32_t rc = run_phase(true, h->cfg.max_iters, it_k, converged, rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            total_iters += it_k;
+        } else {
+            int probe_limit = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !h->use_diag_precond_only)
+                                  ? std::min(h->cfg.max_iters,
+                                             std::min(h->cfg.adaptive_switch_iters, std::max(16, h->cfg.max_iters / 2)))
+                                  : h->cfg.max_iters;
+            int it_v = 0;
+            int32_t rc = run_phase(false, probe_limit, it_v, converged, rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            total_iters += it_v;
+
+            if (converged) {
+                h->v_fail_streak = 0;
+            } else if (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
+                       !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
+                bool fast_v_progress =
+                    (probe_limit < 100) && std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
+                int grace = (h->v_grace_iters >= 0)
+                                ? h->v_grace_iters
+                                : (h->adaptive_use_w ? 16 : h->cfg.max_iters);
+                if (fast_v_progress && grace > 0) {
+                    int it_v2 = 0;
+                    int lim = std::min(grace, h->cfg.max_iters - total_iters);
+                    rc = run_phase(false, lim, it_v2, converged, rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_v2;
+                }
+                if (converged) {
+                    h->v_fail_streak = 0;
+                } else if (total_iters < h->cfg.max_iters) {
+                    used_k = true;
+                    if (probe_limit < 100 || ++h->v_fail_streak >= 2) {
+                        h->sticky_k_cycle = true;
+                    }
+                    double cur_true_rr = b_norm2;
+                    rc = h->compute_true_residual_norm2_with_b(n, d_rhs, cur_true_rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    if (!std::isfinite(cur_true_rr) || cur_true_rr > b_norm2) {
+                        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_x, 0, static_cast<size_t>(n) * sizeof(double), h->stream));
+                        CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_r, d_rhs, static_cast<size_t>(n) * sizeof(double),
+                                                                 cudaMemcpyDeviceToDevice, h->stream));
+                    }
+                    int it_k = 0;
+                    rc = run_phase(true, h->cfg.max_iters - total_iters, it_k, converged, rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_k;
+                }
+            }
+        }
+
+        true_rr = rr;
+        {
+            int32_t rc = h->compute_true_residual_norm2_with_b(n, d_rhs, true_rr);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            // The certified test on the true residual (`d_r` now holds rhs - A x).
+            bool cert_ok = false;
+            auto check_cert = [&]() -> int32_t {
+                cert_ok = false;
+                if (!h->cert_armed || !std::isfinite(true_rr)) return FU_GPU_AGMG_OK;
+                double cmax = 0.0;
+                int32_t crc = h->cert_residual_max(n, cmax);
+                if (crc != FU_GPU_AGMG_OK) return crc;
+                cert_ok = cmax <= h->cert_tol;
+                return FU_GPU_AGMG_OK;
+            };
+            rc = check_cert();
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            // Same bounded polish as the host path.
+            for (int round = 0; round < POLISH_ROUNDS && converged && !cert_ok &&
+                                true_rr > (round == 0 ? target2 : target2 * 1.05) &&
+                                total_iters < h->cfg.max_iters;
+                 ++round) {
+                int polish_max = std::min((round == 0) ? 4 : 8, h->cfg.max_iters - total_iters);
+                int it_p = 0;
+                bool p_conv = false;
+                rc = run_phase(used_k && !h->use_diag_precond_only, polish_max, it_p, p_conv,
+                               true_rr);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+                total_iters += it_p;
+                rc = h->compute_true_residual_norm2_with_b(n, d_rhs, true_rr);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+                rc = check_cert();
+                if (rc != FU_GPU_AGMG_OK) return rc;
+            }
+            const bool norm_ok = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+            if (cert_ok && !norm_ok) ++h->cert_stop_count;
+            converged = norm_ok || cert_ok;
+        }
+
+        CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_stop, h->stream));
+        CUDA_TRY(&h->last_error, cudaEventSynchronize(h->ev_stop));
+        float ms_f = 0.0f;
+        CUDA_TRY(&h->last_error, cudaEventElapsedTime(&ms_f, h->ev_start, h->ev_stop));
+        solve_ms_out += static_cast<double>(ms_f);
+        return FU_GPU_AGMG_OK;
+    };
+
+    int32_t rc = run_krylov_device();
+    if (rc != FU_GPU_AGMG_OK) return rc;
+
+    // Adaptive fallback if frozen-P Galerkin or diagonal refresh failed to converge
+    if ((refresh_kind_io == 3 || refresh_kind_io == 1) && !converged) {
+        rc = rebuild_from_device_upper(h, d_upper_values, extra_rebuild_ms_out);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        refresh_kind_io = 0;
+        rc = run_krylov_device();
+        if (rc != FU_GPU_AGMG_OK) return rc;
+    }
+
+    h->last_iters = total_iters;
+    if (tol_scale <= 1.01) {
+        h->last_full_iters = total_iters;
+        if (!h->has_full_base_iters) {
+            h->base_iters = total_iters;
+            h->has_full_base_iters = true;
+            h->has_base_iters = true;
+        }
+        if ((refresh_kind_io == 3 || refresh_kind_io == 1) &&
+            total_iters > std::max(60, 2 * std::max(h->base_iters, 10))) {
+            h->force_rebuild_next = true;
+        }
+    } else {
+        if (!h->has_base_iters) {
+            h->base_iters = std::max(total_iters, 10);
+            h->has_base_iters = true;
+        }
+        if ((refresh_kind_io == 3 || refresh_kind_io == 1) &&
+            total_iters > std::max(80, 3 * std::max(h->base_iters, 10))) {
+            h->force_rebuild_next = true;
+        }
+    }
+
+    if (d_sol_out && d_sol_out != h->d_x) {
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(d_sol_out, h->d_x, static_cast<size_t>(n) * sizeof(double),
+                                                 cudaMemcpyDeviceToDevice, h->stream));
+    }
+
+    h->has_prev_x = converged;
+    if (converged) {
+        h->pod_record(n);
+        h->deflate_record(n, total_iters, ran_fcg, last_fcg_iters);
+    }
+    h->record_solve_stats(total_iters, extra_rebuild_ms_out, solve_ms_out);
+    iters_out = total_iters;
+    used_k_out = used_k ? 1 : 0;
+    converged_out = converged;
+
+    if (!converged) {
+        double rel_res = std::sqrt(std::max(true_rr, 0.0)) / std::sqrt(b_norm2);
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "GPU AGMG (VRAM-DW) did not converge in %d iterations (rel_res=%.3e > tol=%.3e)",
+                      total_iters, rel_res, eff_tol);
+        set_error(&h->last_error, buf);
+        return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+    }
+    return FU_GPU_AGMG_OK;
+}
+
+int32_t hierarchy_stats(const FuGpuAgmgHandle* h, FuGpuAgmgHierarchyStats* out) {
+    if (!h || !out) {
+        set_error(h ? const_cast<std::string*>(&h->last_error) : nullptr,
+                  "hierarchy_stats: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    h->fill_hierarchy_stats(out);
+    return FU_GPU_AGMG_OK;
+}
+
+} // namespace fu_agmg_internal

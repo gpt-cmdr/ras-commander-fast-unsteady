@@ -1,0 +1,8 @@
+# The 2D crate integration-test targets (crates/fast-unsteady-2d/tests/<name>.rs) packaged for the Windows lane (list v3, V01-V09).
+# One name per line. A name whose .rs file the commit does not have is skipped; a name it has but cargo did not build fails the packaging.
+lateral_coupling_oracle
+mesh_link_oracle
+mesh_connection_oracle
+pool_connection_oracle
+same_mesh_layout_oracle
+structure_admission

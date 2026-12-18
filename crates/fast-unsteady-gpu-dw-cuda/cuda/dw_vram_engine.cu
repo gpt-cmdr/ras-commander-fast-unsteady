@@ -1,0 +1,4901 @@
+// MIT License — Full VRAM-Resident Semi-Implicit 2D Diffusion Wave Engine (HEC-RAS 7.0.2 FP64)
+//
+// Moves the entire 2D Diffusion Wave timestep into GPU VRAM alongside `agmg_plugin.cu`:
+//   1. Warp-coalesced `AoSoA-32` subgrid HTABs (`cell_volume` & `face_area/perimeter/manning_n`)
+//      with per-entity `u8` segment hints (`seg_hint`).
+//   2. Exact 7.0.2 face hydraulics (`bed_limited_face_stage`, `cbrt(R)^2`, exact `dw_gradient`
+//      CSR tangential stencil, native slope/radius floors).
+//   3. Atomic-free cell-row matrix & target assembly (`d_upper_values`, `d_conductance_sum`, `d_target`).
+//   4. Zero-H2D in-VRAM Frozen-P Galerkin refresh (with adaptive re-aggregation fallback).
+//   5. 100% VRAM-resident Casulli inner volume-balance Newton loop:
+//      - Fused atomic-free `dw_rows_spmv_reduce_kernel` (cell storage HTAB + diag update + full
+//        symmetric `P*z` + deterministic block/device reduction downloading only 48 bytes/iter).
+//      - O(N) in-VRAM diagonal-only refresh on inner iters > 0 (~0.46 ms at 500k cells).
+//      - In-VRAM AGMG Krylov solve sharing `d_upper_values` / `d_rhs` / `d_delta` (zero PCIe copy).
+//   6. Exact unclamped face discharge evaluation followed by bed-invert stage clamping.
+
+#define FU_GPU_AGMG_EXPORTS
+#include "agmg_plugin.h"
+#include "agmg_internal.h"
+
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cctype>
+#include <cfloat>
+#include <chrono>
+#include <cstdlib>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+
+thread_local std::string g_dw_last_error;
+
+static void set_dw_error(std::string* slot, const std::string& msg) {
+    g_dw_last_error = msg;
+    if (slot) *slot = msg;
+}
+
+static int32_t dw_cuda_fail(std::string* slot, cudaError_t err, const char* expr, int line) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "CUDA error at dw_vram_engine.cu:%d (%s): %s",
+                  line, expr, cudaGetErrorString(err));
+    set_dw_error(slot, buf);
+    return FU_GPU_AGMG_ERR_CUDA;
+}
+
+#define DW_CUDA_TRY(slot_ptr, call)                                  \
+    do {                                                             \
+        cudaError_t err__ = (call);                                  \
+        if (err__ != cudaSuccess) {                                  \
+            return dw_cuda_fail((slot_ptr), err__, #call, __LINE__); \
+        }                                                            \
+    } while (0)
+
+static constexpr double DEFAULT_MANNING_ENGLISH_SCALE = 0.6729843849755062; // 0.3048^(1/3)
+static constexpr double DEFAULT_GRADIENT_ROOT_FLOOR = 1e-6;
+static constexpr double DEFAULT_MIN_FACE_RADIUS_FT = 1e-6;
+static constexpr double DEFAULT_RESIDUAL_AREA_FRACTION = 0.1;
+static constexpr double MINIMUM_NORMAL_SLOPE = 1e-10;
+
+// Deterministic reduction summary (56 bytes total, copied D2H once per Newton iteration).
+// `max_res_depth` covers wet cells only (the native volume test); `max_res_depth_unmasked`
+// covers every physical cell, wet or dry, with the same residual area.
+struct DwReduceSummary {
+    double max_vol_res;
+    double max_res_depth;
+    double max_correction;
+    int32_t max_res_cell;
+    int32_t max_corr_cell;
+    int32_t nonfinite_flag;
+    int32_t _pad0;
+    double max_res_depth_unmasked;
+};
+
+// ============================================================================
+// Per-step report summary: largest face Courant number and the theta-weighted boundary
+// inflow / outflow volumes of the stage and normal-depth faces (copied D2H once per step).
+struct DwReportSummary {
+    double max_courant;
+    int32_t max_courant_face;
+    int32_t _pad0;
+    double vol_in;
+    double vol_out;
+};
+
+// Device Helpers: Warp-Coalesced AoSoA-32 HTAB Lookup & 7.0.2 Hydraulics
+// ============================================================================
+
+__device__ __forceinline__ float aosoa32_load(const float* __restrict__ arr,
+                                              uint32_t group_base,
+                                              int k,
+                                              int lane) {
+    return arr[(static_cast<size_t>(group_base) + static_cast<size_t>(k)) * 32ULL +
+               static_cast<size_t>(lane)];
+}
+
+// Exact equivalent of `elev_lookup_hinted` (`crates/fast-unsteady-2d/src/htab.rs:262-303`)
+// operating over warp-coalesced AoSoA-32 elevation knots.
+__device__ __forceinline__ int aosoa32_elev_lookup_hinted(const float* __restrict__ z_arr,
+                                                          uint32_t group_base,
+                                                          int len,
+                                                          int lane,
+                                                          double elevation,
+                                                          uint8_t* __restrict__ hint_ptr) {
+    if (len == 0 || isnan(elevation)) {
+        return 0;
+    }
+    int h = static_cast<int>(*hint_ptr);
+    if (h == 0) {
+        if (elevation <= static_cast<double>(aosoa32_load(z_arr, group_base, 0, lane))) {
+            return 0;
+        }
+        if (len == 1 ||
+            elevation <= static_cast<double>(aosoa32_load(z_arr, group_base, 1, lane))) {
+            *hint_ptr = 1u;
+            return 1;
+        }
+    } else if (h < len) {
+        double lo = static_cast<double>(aosoa32_load(z_arr, group_base, h - 1, lane));
+        double hi = static_cast<double>(aosoa32_load(z_arr, group_base, h, lane));
+        if (lo < elevation) {
+            if (elevation <= hi) {
+                return h;
+            }
+            if (h + 1 == len ||
+                elevation <= static_cast<double>(aosoa32_load(z_arr, group_base, h + 1, lane))) {
+                int next = h + 1;
+                if (next <= 255) *hint_ptr = static_cast<uint8_t>(next);
+                return next;
+            }
+        } else {
+            int prev = h - 1;
+            if (prev == 0 ||
+                static_cast<double>(aosoa32_load(z_arr, group_base, prev - 1, lane)) < elevation) {
+                *hint_ptr = static_cast<uint8_t>(prev);
+                return prev;
+            }
+        }
+    } else if (h == len &&
+               static_cast<double>(aosoa32_load(z_arr, group_base, len - 1, lane)) < elevation) {
+        return len;
+    }
+
+    int lo = 0;
+    int hi = len;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (static_cast<double>(aosoa32_load(z_arr, group_base, mid, lane)) < elevation) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    *hint_ptr = static_cast<uint8_t>(lo < 255 ? lo : 255);
+    return lo;
+}
+
+// Exact equivalent of `cell_storage_hinted` (`htab.rs:308-329`) with an explicit hint pointer.
+__device__ __forceinline__ void eval_cell_storage_aosoa32_hint(
+    int cell,
+    double surface_area,
+    double elevation,
+    const uint32_t* __restrict__ group_base_arr,
+    const uint16_t* __restrict__ len_arr,
+    const float* __restrict__ z_arr,
+    const float* __restrict__ v_arr,
+    uint8_t* __restrict__ hint_ptr,
+    double& out_volume,
+    double& out_surface) {
+    int len = static_cast<int>(len_arr[cell]);
+    if (len == 0 || isnan(elevation)) {
+        out_volume = 0.0;
+        out_surface = 0.0;
+        return;
+    }
+    uint32_t gbase = group_base_arr[cell >> 5];
+    int lane = cell & 31;
+    int upper = aosoa32_elev_lookup_hinted(z_arr, gbase, len, lane, elevation, hint_ptr);
+    if (upper < 1) upper = 1;
+    double low_z = static_cast<double>(aosoa32_load(z_arr, gbase, upper - 1, lane));
+    double low_v = static_cast<double>(aosoa32_load(v_arr, gbase, upper - 1, lane));
+    double slope;
+    if (upper < len) {
+        double high_z = static_cast<double>(aosoa32_load(z_arr, gbase, upper, lane));
+        double high_v = static_cast<double>(aosoa32_load(v_arr, gbase, upper, lane));
+        slope = (high_v - low_v) / (high_z - low_z);
+    } else {
+        slope = surface_area;
+    }
+    double z0 = static_cast<double>(aosoa32_load(z_arr, gbase, 0, lane));
+    double volume = (elevation <= z0) ? 0.0 : (low_v + (elevation - low_z) * slope);
+    out_volume = volume;
+    out_surface = slope;
+}
+
+// Exact equivalent of `cell_storage_hinted` (`htab.rs:308-329`).
+__device__ __forceinline__ void eval_cell_storage_aosoa32(
+    int cell,
+    double surface_area,
+    double elevation,
+    const uint32_t* __restrict__ group_base_arr,
+    const uint16_t* __restrict__ len_arr,
+    const float* __restrict__ z_arr,
+    const float* __restrict__ v_arr,
+    uint8_t* __restrict__ hints,
+    double& out_volume,
+    double& out_surface) {
+    eval_cell_storage_aosoa32_hint(
+        cell, surface_area, elevation, group_base_arr, len_arr, z_arr, v_arr,
+        &hints[cell], out_volume, out_surface);
+}
+
+__device__ __forceinline__ double hydraulic_radius_f32(float area, float perim) {
+    return (perim > 0.0f) ? static_cast<double>(area / perim) : 0.0;
+}
+
+__device__ __forceinline__ double scaled_roughness(double raw_n, double manning_scale) {
+    return static_cast<double>(static_cast<float>(raw_n * manning_scale));
+}
+
+// Exact equivalent of `face_section` (`htab.rs:366-427`) using AoSoA-32 + u8 seg_hint.
+__device__ __forceinline__ void eval_face_section_aosoa32(
+    int face,
+    double length,
+    double elevation,
+    double manning_scale,
+    const uint32_t* __restrict__ group_base_arr,
+    const uint16_t* __restrict__ len_arr,
+    const float* __restrict__ z_arr,
+    const float* __restrict__ a_arr,
+    const float* __restrict__ p_arr,
+    const float* __restrict__ n_arr,
+    uint8_t* __restrict__ hints,
+    double& out_area,
+    double& out_manning_n,
+    double& out_radius) {
+    int len = static_cast<int>(len_arr[face]);
+    if (len == 0 || isnan(elevation)) {
+        out_area = 0.0;
+        out_manning_n = 0.0;
+        out_radius = 0.0;
+        return;
+    }
+    uint32_t gbase = group_base_arr[face >> 5];
+    int lane = face & 31;
+    float z0 = aosoa32_load(z_arr, gbase, 0, lane);
+    if (elevation <= static_cast<double>(z0)) {
+        float a0 = aosoa32_load(a_arr, gbase, 0, lane);
+        float p0 = aosoa32_load(p_arr, gbase, 0, lane);
+        float n0 = aosoa32_load(n_arr, gbase, 0, lane);
+        out_area = static_cast<double>(a0);
+        out_manning_n = scaled_roughness(static_cast<double>(n0), manning_scale);
+        out_radius = hydraulic_radius_f32(a0, p0);
+        return;
+    }
+    int upper = aosoa32_elev_lookup_hinted(z_arr, gbase, len, lane, elevation, &hints[face]);
+    int lo_idx = (upper > 0) ? (upper - 1) : 0;
+    float lz = aosoa32_load(z_arr, gbase, lo_idx, lane);
+    float la = aosoa32_load(a_arr, gbase, lo_idx, lane);
+    float lp = aosoa32_load(p_arr, gbase, lo_idx, lane);
+    float ln = aosoa32_load(n_arr, gbase, lo_idx, lane);
+    double low_z = static_cast<double>(lz);
+    double low_a = static_cast<double>(la);
+    double low_r = hydraulic_radius_f32(la, lp);
+    if (upper < len) {
+        float hz = aosoa32_load(z_arr, gbase, upper, lane);
+        float ha = aosoa32_load(a_arr, gbase, upper, lane);
+        float hp = aosoa32_load(p_arr, gbase, upper, lane);
+        float hn = aosoa32_load(n_arr, gbase, upper, lane);
+        double high_z = static_cast<double>(hz);
+        double high_a = static_cast<double>(ha);
+        double frac = (high_z - elevation) / (low_z - high_z);
+        double high_r = hydraulic_radius_f32(ha, hp);
+        double lower_n = scaled_roughness(static_cast<double>(ln), manning_scale);
+        double upper_n = scaled_roughness(static_cast<double>(hn), manning_scale);
+        out_area = high_a + (high_a - low_a) * frac;
+        out_manning_n = upper_n + (upper_n - lower_n) * frac;
+        out_radius = high_r + (high_r - low_r) * frac;
+        return;
+    }
+    double depth_above = elevation - low_z;
+    double area = low_a + depth_above * length;
+    double radius = (low_r > 0.0) ? (low_r * area / low_a) : depth_above;
+    out_area = area;
+    out_manning_n = scaled_roughness(static_cast<double>(ln), manning_scale);
+    out_radius = radius;
+}
+
+// Exact equivalent of `interior_face_stage` / `bed_limited_face_stage` (`forcing.rs:910-941`).
+__device__ __forceinline__ double interior_face_stage_702(double sa,
+                                                          double sb,
+                                                          double inv_a,
+                                                          double inv_b,
+                                                          double face_inv) {
+    if (sa == sb) {
+        return sa;
+    }
+    double upper, lower, inv_hi, inv_lo;
+    if (sa >= sb) {
+        upper = sa; lower = sb; inv_hi = inv_a; inv_lo = inv_b;
+    } else {
+        upper = sb; lower = sa; inv_hi = inv_b; inv_lo = inv_a;
+    }
+    double bed_diff = inv_hi - inv_lo;
+    double depth = upper - inv_hi;
+    double transition = bed_diff + bed_diff;
+    if (bed_diff <= 0.0 || upper <= face_inv || depth >= transition) {
+        return upper;
+    }
+    double base = fmax(face_inv, lower);
+    double base_depth = base - inv_hi;
+    double limited = base + (depth * depth - base_depth * base_depth) / transition;
+    double interp = (depth > bed_diff)
+        ? (((transition - depth) * limited + (depth - bed_diff) * upper) / bed_diff)
+        : limited;
+    return fmin(upper, interp);
+}
+
+// Deterministic (val, cell) max merge matching `dw.rs:188-196`.
+__device__ __forceinline__ void merge_max_cell_dev(double& val_a, int32_t& cell_a,
+                                                   double val_b, int32_t cell_b) {
+    if (cell_b < 0) return;
+    if (cell_a < 0 || val_b > val_a || (val_b == val_a && cell_b < cell_a)) {
+        val_a = val_b;
+        cell_a = cell_b;
+    }
+}
+
+// ============================================================================
+// CUDA Physics Kernels
+// ============================================================================
+
+__global__ void dw_forcing_stage1_kernel(
+    int num_faces,
+    double manning_scale,
+    double min_face_radius_ft,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const float* __restrict__ face_length,
+    const float* __restrict__ face_min_elev,
+    const double* __restrict__ face_inv_dist,
+    const uint8_t* __restrict__ face_is_boundary,
+    const float* __restrict__ cell_min_elev,
+    const double* __restrict__ stage,
+    const uint32_t* __restrict__ fhtab_group_base,
+    const uint16_t* __restrict__ fhtab_len,
+    const float* __restrict__ fhtab_z,
+    const float* __restrict__ fhtab_a,
+    const float* __restrict__ fhtab_p,
+    const float* __restrict__ fhtab_n,
+    uint8_t* __restrict__ face_seg_hints,
+    double* __restrict__ face_normal_grad,
+    double* __restrict__ face_conveyance,
+    double* __restrict__ face_corr_conv,
+    double* __restrict__ face_bc_val,
+    double* __restrict__ face_override_k,
+    uint8_t* __restrict__ face_type_step,
+    double* __restrict__ face_flow_area,
+    uint8_t* __restrict__ face_is_nd) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= num_faces) return;
+
+    face_normal_grad[f] = 0.0;
+    face_conveyance[f] = 0.0;
+    face_corr_conv[f] = 0.0;
+    face_bc_val[f] = 0.0;
+    face_override_k[f] = -1.0;
+    face_flow_area[f] = 0.0;
+    face_is_nd[f] = 0u;
+
+    if (face_is_boundary[f] != 0u) {
+        face_type_step[f] = FU_GPU_DW_FACE_CLOSED;
+        return;
+    }
+
+    int32_t a = face_cell_a[f];
+    int32_t b = face_cell_b[f];
+    double sa = __ldg(&stage[a]);
+    double sb = __ldg(&stage[b]);
+    double inv_a = static_cast<double>(__ldg(&cell_min_elev[a]));
+    double inv_b = static_cast<double>(__ldg(&cell_min_elev[b]));
+    double finv = static_cast<double>(face_min_elev[f]);
+    double fstage = interior_face_stage_702(sa, sb, inv_a, inv_b, finv);
+
+    double area = 0.0, manning_n = 0.0, radius = 0.0;
+    eval_face_section_aosoa32(
+        f, static_cast<double>(face_length[f]), fstage, manning_scale,
+        fhtab_group_base, fhtab_len, fhtab_z, fhtab_a, fhtab_p, fhtab_n, face_seg_hints,
+        area, manning_n, radius);
+
+    face_flow_area[f] = area;
+    if (radius > min_face_radius_ft) {
+        double c = cbrt(radius);
+        double r23 = c * c;
+        double conv = (area <= 0.0 || manning_n <= 0.0) ? 0.0 : ((r23 / manning_n) * area);
+        face_normal_grad[f] = (sb - sa) * face_inv_dist[f];
+        face_conveyance[f] = conv;
+        face_type_step[f] = FU_GPU_DW_FACE_INTERIOR;
+    } else {
+        face_type_step[f] = FU_GPU_DW_FACE_CLOSED;
+    }
+}
+
+__global__ void dw_apply_stage_bc_kernel(
+    int count,
+    int num_cells,
+    double manning_scale,
+    double min_face_radius_ft,
+    const FuGpuDwStageBc* __restrict__ bcs,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const int8_t* __restrict__ face_boundary_sign,
+    const float* __restrict__ face_length,
+    const double* __restrict__ face_inv_dist,
+    const double* __restrict__ stage,
+    const uint32_t* __restrict__ fhtab_group_base,
+    const uint16_t* __restrict__ fhtab_len,
+    const float* __restrict__ fhtab_z,
+    const float* __restrict__ fhtab_a,
+    const float* __restrict__ fhtab_p,
+    const float* __restrict__ fhtab_n,
+    uint8_t* __restrict__ face_seg_hints,
+    double* __restrict__ face_normal_grad,
+    double* __restrict__ face_conveyance,
+    double* __restrict__ face_corr_conv,
+    double* __restrict__ face_bc_val,
+    double* __restrict__ face_override_k,
+    uint8_t* __restrict__ face_type_step,
+    double* __restrict__ face_flow_area) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+
+    FuGpuDwStageBc bc = bcs[idx];
+    int f = bc.face;
+    face_type_step[f] = FU_GPU_DW_FACE_STAGE;
+    face_bc_val[f] = bc.elevation;
+    face_override_k[f] = bc.override_conductance;
+
+    if (bc.override_conductance >= 0.0) {
+        face_conveyance[f] = bc.override_conductance;
+        face_corr_conv[f] = bc.override_conductance;
+        return;
+    }
+
+    int32_t a = face_cell_a[f];
+    int32_t b = face_cell_b[f];
+    int32_t cell = (a < num_cells) ? a : b;
+    double sign = static_cast<double>(face_boundary_sign[f]);
+
+    double area = 0.0, manning_n = 0.0, radius = 0.0;
+    eval_face_section_aosoa32(
+        f, static_cast<double>(face_length[f]), bc.elevation, manning_scale,
+        fhtab_group_base, fhtab_len, fhtab_z, fhtab_a, fhtab_p, fhtab_n, face_seg_hints,
+        area, manning_n, radius);
+    face_flow_area[f] = area;
+
+    if (radius > min_face_radius_ft) {
+        double c = cbrt(radius);
+        double r23 = c * c;
+        double conv = (area <= 0.0 || manning_n <= 0.0) ? 0.0 : ((r23 / manning_n) * area);
+        double corr = (conv > 0.0) ? ((r23 * area) / manning_n) : 0.0;
+        face_normal_grad[f] = sign * ((bc.elevation - stage[cell]) * face_inv_dist[f]);
+        face_conveyance[f] = conv;
+        face_corr_conv[f] = corr;
+    } else {
+        face_conveyance[f] = 0.0;
+        face_corr_conv[f] = 0.0;
+    }
+}
+
+__global__ void dw_apply_flux_bc_kernel(
+    int count,
+    int num_cells,
+    const FuGpuDwFluxBc* __restrict__ bcs,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const float* __restrict__ face_min_elev,
+    const double* __restrict__ face_inv_dist,
+    const double* __restrict__ stage,
+    double* __restrict__ face_normal_grad,
+    double* __restrict__ face_bc_val,
+    uint8_t* __restrict__ face_type_step,
+    double* __restrict__ face_flow_area) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+
+    FuGpuDwFluxBc bc = bcs[idx];
+    int f = bc.face;
+    face_type_step[f] = FU_GPU_DW_FACE_FLUX;
+    face_bc_val[f] = bc.discharge;
+    face_flow_area[f] = bc.face_area;
+
+    double invert = static_cast<double>(face_min_elev[f]);
+    if (isfinite(bc.face_stage) && bc.face_stage > invert) {
+        int32_t a = face_cell_a[f];
+        int32_t b = face_cell_b[f];
+        bool a_phys = (a < num_cells);
+        double cell_stage = stage[a_phys ? a : b];
+        double ghost = fmax(cell_stage, invert);
+        double za = a_phys ? cell_stage : ghost;
+        double zb = a_phys ? ghost : cell_stage;
+        face_normal_grad[f] = (zb - za) * face_inv_dist[f];
+    }
+}
+
+__global__ void dw_apply_nd_bc_kernel(
+    int count,
+    int num_cells,
+    double manning_scale,
+    const FuGpuDwNormalDepthBc* __restrict__ bcs,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const int8_t* __restrict__ face_boundary_sign,
+    const float* __restrict__ face_length,
+    const double* __restrict__ stage,
+    const uint32_t* __restrict__ fhtab_group_base,
+    const uint16_t* __restrict__ fhtab_len,
+    const float* __restrict__ fhtab_z,
+    const float* __restrict__ fhtab_a,
+    const float* __restrict__ fhtab_p,
+    const float* __restrict__ fhtab_n,
+    uint8_t* __restrict__ face_seg_hints,
+    double* __restrict__ face_bc_val,
+    uint8_t* __restrict__ face_type_step,
+    double* __restrict__ face_flow_area,
+    uint8_t* __restrict__ face_is_nd) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+
+    FuGpuDwNormalDepthBc bc = bcs[idx];
+    int f = bc.face;
+    int32_t a = face_cell_a[f];
+    int32_t b = face_cell_b[f];
+    int32_t cell = (a < num_cells) ? a : b;
+    double sign = static_cast<double>(face_boundary_sign[f]);
+
+    double area = 0.0, manning_n = 0.0, radius = 0.0;
+    eval_face_section_aosoa32(
+        f, static_cast<double>(face_length[f]), stage[cell], manning_scale,
+        fhtab_group_base, fhtab_len, fhtab_z, fhtab_a, fhtab_p, fhtab_n, face_seg_hints,
+        area, manning_n, radius);
+
+    double conv = 0.0;
+    if (area > 0.0 && radius > 0.0 && manning_n > 0.0) {
+        double c = cbrt(radius);
+        conv = ((c * c) / manning_n) * area;
+    }
+    double discharge = (bc.energy_slope > MINIMUM_NORMAL_SLOPE)
+        ? (sign * (conv * bc.energy_slope / sqrt(bc.energy_slope)))
+        : 0.0;
+    face_type_step[f] = FU_GPU_DW_FACE_FLUX;
+    face_bc_val[f] = discharge;
+    face_flow_area[f] = area;
+    face_is_nd[f] = 1u;
+}
+
+__global__ void dw_forcing_stage2_kernel(
+    int num_faces,
+    double implicit_dt,
+    double gradient_root_floor,
+    const double* __restrict__ face_inv_dist,
+    const int32_t* __restrict__ grad_row_ptr,
+    const int32_t* __restrict__ grad_nbr_face,
+    const double* __restrict__ grad_weight,
+    const double* __restrict__ face_normal_grad,
+    const double* __restrict__ face_conveyance,
+    const double* __restrict__ face_corr_conv,
+    const double* __restrict__ face_override_k,
+    const uint8_t* __restrict__ face_type_step,
+    double* __restrict__ face_conductance,
+    double* __restrict__ face_weight,
+    double* __restrict__ face_outer_stage_weight,
+    double* __restrict__ face_pressure_factor) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= num_faces) return;
+
+    uint8_t ftype = face_type_step[f];
+    double conv = face_conveyance[f];
+    if ((ftype != FU_GPU_DW_FACE_INTERIOR && ftype != FU_GPU_DW_FACE_STAGE) || conv <= 0.0) {
+        face_conductance[f] = 0.0;
+        face_weight[f] = 0.0;
+        face_outer_stage_weight[f] = 0.0;
+        face_pressure_factor[f] = 0.0;
+        return;
+    }
+
+    if (ftype == FU_GPU_DW_FACE_STAGE && face_override_k[f] >= 0.0) {
+        double k = face_override_k[f];
+        face_conductance[f] = k;
+        face_weight[f] = implicit_dt * k;
+        face_outer_stage_weight[f] = implicit_dt * k;
+        double inv_d = face_inv_dist[f];
+        face_pressure_factor[f] = (inv_d != 0.0) ? (k / inv_d) : 0.0;
+        return;
+    }
+
+    // Exact 4-unrolled + reversed tail summation order matching `dw_gradient.rs:76-91`.
+    int gs = grad_row_ptr[f];
+    int ge = grad_row_ptr[f + 1];
+    int len = ge - gs;
+    int tail = gs + (len / 4) * 4;
+    double parallel = 0.0;
+    for (int k = gs; k < tail; k += 4) {
+        double p0 = grad_weight[k]     * __ldg(&face_normal_grad[grad_nbr_face[k]]);
+        double p1 = grad_weight[k + 1] * __ldg(&face_normal_grad[grad_nbr_face[k + 1]]);
+        double p2 = grad_weight[k + 2] * __ldg(&face_normal_grad[grad_nbr_face[k + 2]]);
+        double p3 = grad_weight[k + 3] * __ldg(&face_normal_grad[grad_nbr_face[k + 3]]);
+        parallel += (p0 + p2) + (p1 + p3);
+    }
+    for (int k = ge - 1; k >= tail; --k) {
+        parallel += grad_weight[k] * __ldg(&face_normal_grad[grad_nbr_face[k]]);
+    }
+    double perp = face_normal_grad[f];
+    double root = fmax(sqrt(sqrt(perp * perp + parallel * parallel)), gradient_root_floor);
+    double grad_factor = 1.0 / root;
+    double inv_d = face_inv_dist[f];
+
+    face_weight[f] = (conv * implicit_dt) * grad_factor * inv_d;
+    face_outer_stage_weight[f] = (face_corr_conv[f] * implicit_dt) * grad_factor * inv_d;
+    face_conductance[f] = (conv * grad_factor) * inv_d;
+    face_pressure_factor[f] = conv * grad_factor;
+}
+
+// 32-cell active-tile mask for assembly: a tile is inactive only when every face
+// of its cells carries exactly zero weight and conductance (and no flux or
+// source term), which is exactly when the assembly face loop would add only
+// zeros for those cells. One word per tile; must be zeroed first.
+__global__ void dw_tile_mask_kernel(
+    int num_cells,
+    const uint32_t* __restrict__ cell_face_offsets,
+    const uint32_t* __restrict__ cell_face_entries,
+    const uint8_t* __restrict__ face_type_step,
+    const double* __restrict__ face_weight,
+    const double* __restrict__ face_outer_stage_weight,
+    const double* __restrict__ face_conductance,
+    const double* __restrict__ face_bc_val,
+    const double* __restrict__ source_rates,
+    uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_cells) return;
+    bool active = (source_rates != nullptr && source_rates[i] != 0.0);
+    uint32_t fs = cell_face_offsets[i];
+    uint32_t fe = cell_face_offsets[i + 1];
+    for (uint32_t k = fs; k < fe && !active; ++k) {
+        int f = static_cast<int>(cell_face_entries[k] & 0x7FFFFFFFu);
+        uint8_t ftype = face_type_step[f];
+        if (ftype == FU_GPU_DW_FACE_INTERIOR || ftype == FU_GPU_DW_FACE_STAGE) {
+            active = face_weight[f] != 0.0 || face_outer_stage_weight[f] != 0.0 ||
+                     face_conductance[f] != 0.0;
+        } else if (ftype == FU_GPU_DW_FACE_FLUX) {
+            active = face_bc_val[f] != 0.0;
+        }
+    }
+    if (active) atomicOr(&tile_active[i >> 5], 1u);
+}
+
+// Atomic-free per-cell assembly of upper CSR off-diagonals, conductance_sum, target,
+// stage-BC diagonal/target accumulators, and outer_stage snapshot.
+__global__ void dw_assemble_kernel(
+    int num_cells,
+    double dt,
+    double explicit_dt,
+    const float* __restrict__ cell_surface_area,
+    const int32_t* __restrict__ upper_row_ptr,
+    const uint32_t* __restrict__ cell_face_offsets,
+    const uint32_t* __restrict__ cell_face_entries,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const int32_t* __restrict__ face_upper_slot,
+    const uint8_t* __restrict__ face_type_step,
+    const double* __restrict__ face_weight,
+    const double* __restrict__ face_outer_stage_weight,
+    const double* __restrict__ face_conductance,
+    const double* __restrict__ face_bc_val,
+    const double* __restrict__ stage,
+    const double* __restrict__ source_rates,
+    const uint32_t* __restrict__ chtab_group_base,
+    const uint16_t* __restrict__ chtab_len,
+    const float* __restrict__ chtab_z,
+    const float* __restrict__ chtab_v,
+    uint8_t* __restrict__ cell_seg_hints,
+    double* __restrict__ upper_values,
+    double* __restrict__ conductance_sum,
+    double* __restrict__ target,
+    double* __restrict__ stage_pdiag_iter1,
+    double* __restrict__ stage_pdiag_outer,
+    double* __restrict__ stage_tgt_iter1,
+    double* __restrict__ stage_tgt_outer,
+    double* __restrict__ outer_stage,
+    const uint32_t* __restrict__ tile_active) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_cells) return;
+
+    double zi = stage[i];
+    outer_stage[i] = zi;
+
+    double v_prev = 0.0, a_prev = 0.0;
+    eval_cell_storage_aosoa32(
+        i, static_cast<double>(cell_surface_area[i]), zi,
+        chtab_group_base, chtab_len, chtab_z, chtab_v, cell_seg_hints,
+        v_prev, a_prev);
+
+    double tgt = v_prev + ((source_rates != nullptr) ? (dt * source_rates[i]) : 0.0);
+
+    // Zero this cell's upper-triangle CSR row (disjoint across threads).
+    int us = upper_row_ptr[i];
+    int ue = upper_row_ptr[i + 1];
+    for (int k = us; k < ue; ++k) {
+        upper_values[k] = 0.0;
+    }
+
+    double csum = 0.0;
+    double sp1 = 0.0, spo = 0.0;
+    double st1 = 0.0, sto = 0.0;
+
+    uint32_t fs = cell_face_offsets[i];
+    uint32_t fe = cell_face_offsets[i + 1];
+    // Inactive tile: the mask guarantees every face term below is exactly zero,
+    // so skipping the loop writes the same outputs (storage target included).
+    if (tile_active && tile_active[i >> 5] == 0u) fe = fs;
+    for (uint32_t k = fs; k < fe; ++k) {
+        uint32_t packed = cell_face_entries[k];
+        int f = static_cast<int>(packed & 0x7FFFFFFFu);
+        double sign = ((packed & 0x80000000u) != 0u) ? -1.0 : 1.0;
+        uint8_t ftype = face_type_step[f];
+        if (ftype == FU_GPU_DW_FACE_INTERIOR) {
+            double fw = face_weight[f];
+            csum += fw;
+            int32_t a = face_cell_a[f];
+            int32_t b = face_cell_b[f];
+            int32_t other = (a == i) ? b : a;
+            if (other > i && other < num_cells) {
+                int32_t slot = face_upper_slot[f];
+                upper_values[slot] -= fw;
+            }
+            if (explicit_dt != 0.0) {
+                double vol = explicit_dt * face_conductance[f] * (__ldg(&stage[a]) - __ldg(&stage[b]));
+                tgt += (a == i) ? (-vol) : vol;
+            }
+        } else if (ftype == FU_GPU_DW_FACE_STAGE) {
+            double fw = face_weight[f];
+            double ow = face_outer_stage_weight[f];
+            double elev = face_bc_val[f];
+            if (explicit_dt != 0.0) {
+                tgt -= explicit_dt * face_conductance[f] * (zi - elev);
+            }
+            sp1 += fw;
+            spo += ow;
+            st1 += fw * elev;
+            sto += ow * elev;
+        } else if (ftype == FU_GPU_DW_FACE_FLUX) {
+            tgt -= dt * sign * face_bc_val[f];
+        }
+    }
+
+    conductance_sum[i] = csum;
+    target[i] = tgt;
+    stage_pdiag_iter1[i] = sp1;
+    stage_pdiag_outer[i] = spo;
+    stage_tgt_iter1[i] = st1;
+    stage_tgt_outer[i] = sto;
+}
+
+// Fused atomic-free kernel:
+//   1. Cell storage (V_i, A_i) via AoSoA-32 HTAB
+//   2. Update diagonal upper_values[upper_row_ptr[i]] = A_i + pressure_diag[i] (with dry floor)
+//   3. Exact symmetric pressure product (P * z)_i via upper + lower off-diagonal CSR
+//   4. rhs[i] = target_with_stage[i] - V_i - (P * z)_i
+//   5. Deterministic block reduction of (max_vol_res, max_res_depth+cell, max_correction+cell, nonfinite)
+__global__ void dw_rows_spmv_reduce_kernel(
+    int num_cells,
+    int use_outer_stage_weights,
+    double residual_area_fraction,
+    const float* __restrict__ cell_min_elev,
+    const float* __restrict__ cell_surface_area,
+    const int32_t* __restrict__ upper_row_ptr,
+    const int32_t* __restrict__ upper_col_idx,
+    const int32_t* __restrict__ lower_row_ptr,
+    const int32_t* __restrict__ lower_col_idx,
+    const int32_t* __restrict__ lower_val_slot,
+    const double* __restrict__ conductance_sum,
+    const double* __restrict__ target,
+    const double* __restrict__ stage_pdiag_iter1,
+    const double* __restrict__ stage_pdiag_outer,
+    const double* __restrict__ stage_tgt_iter1,
+    const double* __restrict__ stage_tgt_outer,
+    const double* __restrict__ stage,
+    const double* __restrict__ outer_stage,
+    const uint32_t* __restrict__ chtab_group_base,
+    const uint16_t* __restrict__ chtab_len,
+    const float* __restrict__ chtab_z,
+    const float* __restrict__ chtab_v,
+    uint8_t* __restrict__ cell_seg_hints,
+    double* __restrict__ upper_values,
+    double* __restrict__ rhs,
+    double* __restrict__ inv_res_area_out,
+    DwReduceSummary* __restrict__ block_out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    double mv = 0.0;
+    double rd_val = 0.0;
+    int32_t rd_cell = -1;
+    double co_val = 0.0;
+    int32_t co_cell = -1;
+    int32_t nf = 0;
+    double ru_val = 0.0;
+
+    if (i < num_cells) {
+        double zi = stage[i];
+        double cell_area = static_cast<double>(cell_surface_area[i]);
+        double vol = 0.0, surf = 0.0;
+        eval_cell_storage_aosoa32(
+            i, cell_area, zi,
+            chtab_group_base, chtab_len, chtab_z, chtab_v, cell_seg_hints,
+            vol, surf);
+
+        double pdiag = conductance_sum[i] +
+                       (use_outer_stage_weights ? stage_pdiag_outer[i] : stage_pdiag_iter1[i]);
+        double tgt = target[i] +
+                     (use_outer_stage_weights ? stage_tgt_outer[i] : stage_tgt_iter1[i]);
+
+        int us = upper_row_ptr[i];
+        int ue = upper_row_ptr[i + 1];
+        double d = surf + pdiag;
+        if (d == 0.0) d = cell_area;
+        upper_values[us] = d;
+
+        // Exact symmetric pressure product matching `dw.rs:1106-1131` (4-unrolled + reverse tail + lower).
+        auto upper_prod = [&](int idx) -> double {
+            double coeff = (idx == us) ? pdiag : upper_values[idx];
+            return coeff * __ldg(&stage[upper_col_idx[idx]]);
+        };
+        int utail = us + ((ue - us) / 4) * 4;
+        double psum = 0.0;
+        for (int k = us; k < utail; k += 4) {
+            psum += (upper_prod(k) + upper_prod(k + 2)) + (upper_prod(k + 1) + upper_prod(k + 3));
+        }
+        for (int k = ue - 1; k >= utail; --k) {
+            psum += upper_prod(k);
+        }
+        int ls = lower_row_ptr[i];
+        int le = lower_row_ptr[i + 1];
+        for (int k = ls; k < le; ++k) {
+            psum += upper_values[lower_val_slot[k]] * __ldg(&stage[lower_col_idx[k]]);
+        }
+
+        double ri = (tgt - vol) - psum;
+        rhs[i] = ri;
+        double res_area = fmax(surf, residual_area_fraction * cell_area);
+        if (inv_res_area_out) {
+            inv_res_area_out[i] = (res_area > 0.0) ? (1.0 / res_area) : 0.0;
+        }
+
+        if (!isfinite(zi) || !isfinite(ri)) {
+            nf = 1;
+        } else {
+            mv = fabs(ri);
+            if (res_area > 0.0) ru_val = mv / res_area;
+            if (zi > static_cast<double>(cell_min_elev[i])) {
+                rd_val = mv / res_area;
+                rd_cell = i;
+                co_val = fabs(zi - outer_stage[i]);
+                co_cell = i;
+            }
+        }
+    }
+
+    __shared__ double s_mv[256];
+    __shared__ double s_rdv[256];
+    __shared__ int32_t s_rdc[256];
+    __shared__ double s_cov[256];
+    __shared__ int32_t s_coc[256];
+    __shared__ int32_t s_nf[256];
+    __shared__ double s_ru[256];
+
+    int tid = threadIdx.x;
+    s_mv[tid] = mv;
+    s_rdv[tid] = rd_val;
+    s_rdc[tid] = rd_cell;
+    s_cov[tid] = co_val;
+    s_coc[tid] = co_cell;
+    s_nf[tid] = nf;
+    s_ru[tid] = ru_val;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (s_mv[tid + stride] > s_mv[tid]) s_mv[tid] = s_mv[tid + stride];
+            merge_max_cell_dev(s_rdv[tid], s_rdc[tid], s_rdv[tid + stride], s_rdc[tid + stride]);
+            merge_max_cell_dev(s_cov[tid], s_coc[tid], s_cov[tid + stride], s_coc[tid + stride]);
+            s_nf[tid] |= s_nf[tid + stride];
+            if (s_ru[tid + stride] > s_ru[tid]) s_ru[tid] = s_ru[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        DwReduceSummary out{};
+        out.max_vol_res = s_mv[0];
+        out.max_res_depth = s_rdv[0];
+        out.max_correction = s_cov[0];
+        out.max_res_cell = s_rdc[0];
+        out.max_corr_cell = s_coc[0];
+        out.nonfinite_flag = s_nf[0];
+        out.max_res_depth_unmasked = s_ru[0];
+        block_out[blockIdx.x] = out;
+    }
+}
+
+__global__ void dw_reduce_finalize_kernel(int num_blocks,
+                                          const DwReduceSummary* __restrict__ block_in,
+                                          DwReduceSummary* __restrict__ final_out) {
+    double mv = 0.0;
+    double rd_val = 0.0;
+    int32_t rd_cell = -1;
+    double co_val = 0.0;
+    int32_t co_cell = -1;
+    int32_t nf = 0;
+    int32_t extra = 0;
+    double ru = 0.0;
+
+    for (int idx = threadIdx.x; idx < num_blocks; idx += blockDim.x) {
+        DwReduceSummary b = block_in[idx];
+        if (b.max_vol_res > mv) mv = b.max_vol_res;
+        merge_max_cell_dev(rd_val, rd_cell, b.max_res_depth, b.max_res_cell);
+        merge_max_cell_dev(co_val, co_cell, b.max_correction, b.max_corr_cell);
+        nf |= b.nonfinite_flag;
+        extra |= b._pad0;
+        if (b.max_res_depth_unmasked > ru) ru = b.max_res_depth_unmasked;
+    }
+
+    __shared__ double s_mv[256];
+    __shared__ double s_rdv[256];
+    __shared__ int32_t s_rdc[256];
+    __shared__ double s_cov[256];
+    __shared__ int32_t s_coc[256];
+    __shared__ int32_t s_nf[256];
+    __shared__ int32_t s_ex[256];
+    __shared__ double s_ru[256];
+
+    int tid = threadIdx.x;
+    s_mv[tid] = mv;
+    s_rdv[tid] = rd_val;
+    s_rdc[tid] = rd_cell;
+    s_cov[tid] = co_val;
+    s_coc[tid] = co_cell;
+    s_nf[tid] = nf;
+    s_ex[tid] = extra;
+    s_ru[tid] = ru;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (s_mv[tid + stride] > s_mv[tid]) s_mv[tid] = s_mv[tid + stride];
+            merge_max_cell_dev(s_rdv[tid], s_rdc[tid], s_rdv[tid + stride], s_rdc[tid + stride]);
+            merge_max_cell_dev(s_cov[tid], s_coc[tid], s_cov[tid + stride], s_coc[tid + stride]);
+            s_nf[tid] |= s_nf[tid + stride];
+            s_ex[tid] |= s_ex[tid + stride];
+            if (s_ru[tid + stride] > s_ru[tid]) s_ru[tid] = s_ru[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        DwReduceSummary out{};
+        out.max_vol_res = s_mv[0];
+        out.max_res_depth = s_rdv[0];
+        out.max_correction = s_cov[0];
+        out.max_res_cell = s_rdc[0];
+        out.max_corr_cell = s_coc[0];
+        out.nonfinite_flag = s_nf[0];
+        out._pad0 = s_ex[0];
+        out.max_res_depth_unmasked = s_ru[0];
+        *final_out = out;
+    }
+}
+
+// ============================================================================
+// In-VRAM Local Partial-Grid Selection, Assembly & Compact Solvers
+// Matches `crates/fast-unsteady-2d/src/dw_partial.rs` (5-hop BFS, 0.3 limit,
+// cut-face balances, fixed local matrix across local inner iterations).
+// ============================================================================
+
+static constexpr uint8_t PG_FRINGE = 5u;
+static constexpr uint8_t PG_OUTSIDE = 255u;
+static constexpr double PG_FRACTION = 0.3;
+
+__device__ __forceinline__ bool pg_keeps(uint8_t la, uint8_t lb) {
+    return la != PG_OUTSIDE && lb != PG_OUTSIDE && (la < PG_FRINGE || lb < PG_FRINGE);
+}
+
+__global__ void dw_pg_seed_cells_kernel(int n,
+                                        double stage_tol,
+                                        const double* __restrict__ stage,
+                                        const double* __restrict__ outer_stage,
+                                        uint8_t* __restrict__ pg_levels) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && fabs(stage[i] - outer_stage[i]) > stage_tol) {
+        pg_levels[i] = 0u;
+    }
+}
+
+__global__ void dw_pg_seed_ghosts_kernel(int nf,
+                                         int n,
+                                         int first_outer,
+                                         double stage_tol,
+                                         const int32_t* __restrict__ face_cell_a,
+                                         const int32_t* __restrict__ face_cell_b,
+                                         const float* __restrict__ face_min_elev,
+                                         const double* __restrict__ stage,
+                                         const double* __restrict__ outer_stage,
+                                         const double* __restrict__ prev_stage,
+                                         uint8_t* __restrict__ pg_levels) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= nf) return;
+    int32_t a = face_cell_a[f];
+    int32_t b = face_cell_b[f];
+    bool a_phys = (a < n);
+    bool b_phys = (b < n);
+    if (a_phys == b_phys) return;
+    int32_t cell = a_phys ? a : b;
+    int32_t ghost = a_phys ? b : a;
+    double ref = first_outer
+        ? fmax(prev_stage[cell], static_cast<double>(face_min_elev[f]))
+        : outer_stage[cell];
+    if (fabs(stage[cell] - ref) > stage_tol) {
+        pg_levels[ghost] = 0u;
+    }
+}
+
+__global__ void dw_pg_expand_hop_kernel(int nf,
+                                        uint8_t hop,
+                                        const int32_t* __restrict__ face_cell_a,
+                                        const int32_t* __restrict__ face_cell_b,
+                                        uint8_t* __restrict__ pg_levels) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= nf) return;
+    int32_t a = face_cell_a[f];
+    int32_t b = face_cell_b[f];
+    uint8_t la = pg_levels[a];
+    uint8_t lb = pg_levels[b];
+    if (la == hop && lb == PG_OUTSIDE) {
+        pg_levels[b] = static_cast<uint8_t>(hop + 1u);
+    }
+    if (lb == hop && la == PG_OUTSIDE) {
+        pg_levels[a] = static_cast<uint8_t>(hop + 1u);
+    }
+}
+
+__global__ void dw_pg_mark_fringe_ghosts_kernel(int nf,
+                                                int n,
+                                                const int32_t* __restrict__ face_cell_a,
+                                                const int32_t* __restrict__ face_cell_b,
+                                                uint8_t* __restrict__ pg_levels) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= nf) return;
+    int32_t a = face_cell_a[f];
+    int32_t b = face_cell_b[f];
+    if (a < n && b >= n && pg_levels[a] == PG_FRINGE && pg_levels[b] == PG_OUTSIDE) {
+        pg_levels[b] = PG_FRINGE;
+    }
+    if (b < n && a >= n && pg_levels[b] == PG_FRINGE && pg_levels[a] == PG_OUTSIDE) {
+        pg_levels[a] = PG_FRINGE;
+    }
+}
+
+__global__ void dw_pg_count_marked_kernel(int num_total,
+                                          int n,
+                                          int phys_blocks,
+                                          const uint8_t* __restrict__ pg_levels,
+                                          int32_t* __restrict__ block_phys_counts,
+                                          int32_t* __restrict__ counts_out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int32_t in_tot = (i < num_total && pg_levels[i] != PG_OUTSIDE) ? 1 : 0;
+    int32_t in_phys = (i < n && pg_levels[i] != PG_OUTSIDE) ? 1 : 0;
+    __shared__ int32_t s_tot[256];
+    __shared__ int32_t s_phys[256];
+    int tid = threadIdx.x;
+    s_tot[tid] = in_tot;
+    s_phys[tid] = in_phys;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_tot[tid] += s_tot[tid + stride];
+            s_phys[tid] += s_phys[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (s_tot[0] > 0) atomicAdd(&counts_out[0], s_tot[0]);
+        if (blockIdx.x < phys_blocks) {
+            block_phys_counts[blockIdx.x] = s_phys[0];
+        }
+        if (s_phys[0] > 0) atomicAdd(&counts_out[1], s_phys[0]);
+    }
+}
+
+__global__ void dw_pg_prefix_sum_single_block_kernel(int num_items,
+                                                     const int32_t* __restrict__ in_counts,
+                                                     int32_t* __restrict__ out_offsets,
+                                                     int32_t* __restrict__ total_out) {
+    __shared__ int32_t sh[256];
+    __shared__ int32_t running_base;
+    if (threadIdx.x == 0) running_base = 0;
+    __syncthreads();
+    for (int base = 0; base < num_items; base += 256) {
+        int idx = base + static_cast<int>(threadIdx.x);
+        int32_t v = (idx < num_items) ? in_counts[idx] : 0;
+        sh[threadIdx.x] = v;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            int32_t add = (static_cast<int>(threadIdx.x) >= off) ? sh[threadIdx.x - off] : 0;
+            __syncthreads();
+            sh[threadIdx.x] += add;
+            __syncthreads();
+        }
+        if (idx < num_items) {
+            out_offsets[idx] = running_base + sh[threadIdx.x] - v;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) running_base += sh[255];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && total_out) {
+        *total_out = running_base;
+    }
+}
+
+__global__ void dw_pg_compact_cells_kernel(int n,
+                                           const uint8_t* __restrict__ pg_levels,
+                                           const int32_t* __restrict__ block_offsets,
+                                           int32_t* __restrict__ pg_cells,
+                                           int32_t* __restrict__ pg_pos) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int32_t is_in = (i < n && pg_levels[i] != PG_OUTSIDE) ? 1 : 0;
+    __shared__ int32_t sh[256];
+    sh[threadIdx.x] = is_in;
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        int32_t add = (static_cast<int>(threadIdx.x) >= off) ? sh[threadIdx.x - off] : 0;
+        __syncthreads();
+        sh[threadIdx.x] += add;
+        __syncthreads();
+    }
+    if (i < n) {
+        if (is_in) {
+            int32_t pos = block_offsets[blockIdx.x] + sh[threadIdx.x] - 1;
+            pg_cells[pos] = i;
+            pg_pos[i] = pos;
+        } else {
+            pg_pos[i] = -1;
+        }
+    }
+}
+
+__global__ void dw_pg_count_nnz_kernel(int len,
+                                       const int32_t* __restrict__ pg_cells,
+                                       const uint8_t* __restrict__ pg_levels,
+                                       const int32_t* __restrict__ upper_row_ptr,
+                                       const int32_t* __restrict__ upper_col_idx,
+                                       const int32_t* __restrict__ lower_row_ptr,
+                                       const int32_t* __restrict__ lower_col_idx,
+                                       int32_t* __restrict__ row_nnz) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= len) return;
+    int32_t cell = pg_cells[r];
+    uint8_t lc = pg_levels[cell];
+    int32_t cnt = 1; // diagonal
+    for (int k = lower_row_ptr[cell]; k < lower_row_ptr[cell + 1]; ++k) {
+        int32_t col = lower_col_idx[k];
+        if (pg_keeps(lc, pg_levels[col])) cnt++;
+    }
+    for (int k = upper_row_ptr[cell] + 1; k < upper_row_ptr[cell + 1]; ++k) {
+        int32_t col = upper_col_idx[k];
+        if (pg_keeps(lc, pg_levels[col])) cnt++;
+    }
+    row_nnz[r] = cnt;
+}
+
+__global__ void dw_pg_assemble_kernel(
+    int len,
+    double dt,
+    double residual_area_fraction,
+    const int32_t* __restrict__ pg_cells,
+    const uint8_t* __restrict__ pg_levels,
+    const int32_t* __restrict__ pg_pos,
+    const int32_t* __restrict__ pg_row_ptr,
+    const float* __restrict__ cell_min_elev,
+    const float* __restrict__ cell_surface_area,
+    const uint32_t* __restrict__ cell_face_offsets,
+    const uint32_t* __restrict__ cell_face_entries,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const int32_t* __restrict__ face_upper_slot,
+    const uint8_t* __restrict__ face_type_step,
+    const double* __restrict__ face_bc_val,
+    const double* __restrict__ face_inv_dist,
+    const double* __restrict__ face_pressure_factor,
+    const int32_t* __restrict__ upper_row_ptr,
+    const int32_t* __restrict__ upper_col_idx,
+    const double* __restrict__ upper_values,
+    const int32_t* __restrict__ lower_row_ptr,
+    const int32_t* __restrict__ lower_col_idx,
+    const int32_t* __restrict__ lower_val_slot,
+    const double* __restrict__ stage_pdiag_outer,
+    const double* __restrict__ stage_tgt_outer,
+    const double* __restrict__ stage,
+    const double* __restrict__ prev_stage,
+    const double* __restrict__ source_rates,
+    const uint32_t* __restrict__ chtab_group_base,
+    const uint16_t* __restrict__ chtab_len,
+    const float* __restrict__ chtab_z,
+    const float* __restrict__ chtab_v,
+    uint8_t* __restrict__ cell_seg_hints,
+    int32_t* __restrict__ pg_col_idx,
+    double* __restrict__ pg_val,
+    double* __restrict__ pg_diag,
+    double* __restrict__ pg_inv_diag,
+    double* __restrict__ pg_pdiag,
+    double* __restrict__ pg_target,
+    double* __restrict__ pg_stage,
+    double* __restrict__ pg_rhs,
+    DwReduceSummary* __restrict__ block_out) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    double mv = 0.0;
+    double rd_val = 0.0;
+    int32_t rd_cell = -1;
+    int32_t nf = 0;
+
+    if (r < len) {
+        int32_t cell = pg_cells[r];
+        uint8_t lc = pg_levels[cell];
+        double z_cur = stage[cell];
+        double z_prev = prev_stage[cell];
+        double cell_area = static_cast<double>(cell_surface_area[cell]);
+
+        double vol_cur = 0.0, area_cur = 0.0;
+        eval_cell_storage_aosoa32(
+            cell, cell_area, z_cur,
+            chtab_group_base, chtab_len, chtab_z, chtab_v, cell_seg_hints,
+            vol_cur, area_cur);
+
+        uint8_t tmp_hint = cell_seg_hints[cell];
+        double vol_prev = 0.0, area_prev = 0.0;
+        eval_cell_storage_aosoa32_hint(
+            cell, cell_area, z_prev,
+            chtab_group_base, chtab_len, chtab_z, chtab_v, &tmp_hint,
+            vol_prev, area_prev);
+
+        double balance = vol_prev + ((source_rates != nullptr) ? (dt * source_rates[cell]) : 0.0);
+        double weights = 0.0;
+
+        uint32_t fs = cell_face_offsets[cell];
+        uint32_t fe = cell_face_offsets[cell + 1];
+        for (uint32_t k = fs; k < fe; ++k) {
+            uint32_t packed = cell_face_entries[k];
+            int f = static_cast<int>(packed & 0x7FFFFFFFu);
+            double orient = ((packed & 0x80000000u) != 0u) ? -1.0 : 1.0;
+            uint8_t ftype = face_type_step[f];
+            if (ftype == FU_GPU_DW_FACE_FLUX) {
+                double q = face_bc_val[f];
+                if (isfinite(q)) {
+                    balance -= dt * orient * q;
+                }
+                continue;
+            }
+            int32_t slot = face_upper_slot[f];
+            if (slot < 0) continue;
+            int32_t a = face_cell_a[f];
+            int32_t b = face_cell_b[f];
+            double slot_val = upper_values[slot];
+            if (pg_keeps(pg_levels[a], pg_levels[b])) {
+                weights -= slot_val;
+            } else if (slot_val != 0.0) {
+                double inv_d = face_inv_dist[f];
+                double cut_q = face_pressure_factor[f] *
+                               (__ldg(&stage[a]) * inv_d - __ldg(&stage[b]) * inv_d);
+                balance -= (cut_q * dt) * orient;
+            }
+        }
+        weights += stage_pdiag_outer[cell];
+        balance += stage_tgt_outer[cell];
+
+        double diag = weights + area_cur;
+        if (diag == 0.0) diag = cell_area;
+        pg_diag[r] = diag;
+        pg_inv_diag[r] = (diag > 1e-300) ? (1.0 / diag) : 0.0;
+        pg_pdiag[r] = weights;
+        pg_target[r] = balance;
+        pg_stage[r] = z_cur;
+
+        int pos = pg_row_ptr[r];
+        pg_col_idx[pos] = r;
+        pg_val[pos] = diag;
+        pos++;
+
+        double psum = weights * z_cur;
+        for (int k = lower_row_ptr[cell]; k < lower_row_ptr[cell + 1]; ++k) {
+            int32_t col = lower_col_idx[k];
+            if (pg_keeps(lc, pg_levels[col])) {
+                double v = upper_values[lower_val_slot[k]];
+                pg_col_idx[pos] = pg_pos[col];
+                pg_val[pos] = v;
+                pos++;
+                psum += v * __ldg(&stage[col]);
+            }
+        }
+        for (int k = upper_row_ptr[cell] + 1; k < upper_row_ptr[cell + 1]; ++k) {
+            int32_t col = upper_col_idx[k];
+            if (pg_keeps(lc, pg_levels[col])) {
+                double v = upper_values[k];
+                pg_col_idx[pos] = pg_pos[col];
+                pg_val[pos] = v;
+                pos++;
+                psum += v * __ldg(&stage[col]);
+            }
+        }
+
+        double ri = (balance - vol_cur) - psum;
+        pg_rhs[r] = ri;
+        if (!isfinite(z_cur) || !isfinite(ri)) {
+            nf = 1;
+        } else {
+            mv = fabs(ri);
+            if (z_cur > static_cast<double>(cell_min_elev[cell])) {
+                double res_area = fmax(area_cur, residual_area_fraction * cell_area);
+                rd_val = mv / res_area;
+                rd_cell = cell;
+            }
+        }
+    }
+
+    __shared__ double s_mv[256];
+    __shared__ double s_rdv[256];
+    __shared__ int32_t s_rdc[256];
+    __shared__ int32_t s_nf[256];
+    int tid = threadIdx.x;
+    s_mv[tid] = mv;
+    s_rdv[tid] = rd_val;
+    s_rdc[tid] = rd_cell;
+    s_nf[tid] = nf;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (s_mv[tid + stride] > s_mv[tid]) s_mv[tid] = s_mv[tid + stride];
+            merge_max_cell_dev(s_rdv[tid], s_rdc[tid], s_rdv[tid + stride], s_rdc[tid + stride]);
+            s_nf[tid] |= s_nf[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        DwReduceSummary out{};
+        out.max_vol_res = s_mv[0];
+        out.max_res_depth = s_rdv[0];
+        out.max_res_cell = s_rdc[0];
+        out.max_corr_cell = -1;
+        out.nonfinite_flag = s_nf[0];
+        out._pad0 = 0;
+        block_out[blockIdx.x] = out;
+    }
+}
+
+__global__ void dw_pg_apply_delta_kernel(int len,
+                                         const double* __restrict__ pg_delta,
+                                         double* __restrict__ pg_stage,
+                                         double* __restrict__ pg_stage_before) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < len) {
+        double z = pg_stage[r];
+        pg_stage_before[r] = z;
+        pg_stage[r] = z + pg_delta[r];
+    }
+}
+
+__global__ void dw_pg_eval_res_reduce_kernel(
+    int len,
+    double residual_area_fraction,
+    double stage_tol,
+    double vol_tol,
+    const int32_t* __restrict__ pg_cells,
+    const int32_t* __restrict__ pg_row_ptr,
+    const int32_t* __restrict__ pg_col_idx,
+    const double* __restrict__ pg_val,
+    const double* __restrict__ pg_pdiag,
+    const double* __restrict__ pg_target,
+    const double* __restrict__ pg_stage,
+    const double* __restrict__ pg_stage_before,
+    const float* __restrict__ cell_min_elev,
+    const float* __restrict__ cell_surface_area,
+    const uint32_t* __restrict__ chtab_group_base,
+    const uint16_t* __restrict__ chtab_len,
+    const float* __restrict__ chtab_z,
+    const float* __restrict__ chtab_v,
+    uint8_t* __restrict__ cell_seg_hints,
+    double* __restrict__ pg_rhs,
+    DwReduceSummary* __restrict__ block_out) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    double mv = 0.0;
+    double rd_val = 0.0;
+    int32_t rd_cell = -1;
+    double co_val = 0.0;
+    int32_t co_cell = -1;
+    int32_t nf = 0;
+    int32_t unsettled = 0;
+
+    if (r < len) {
+        int32_t cell = pg_cells[r];
+        double elev = pg_stage[r];
+        double cell_area = static_cast<double>(cell_surface_area[cell]);
+        double vol = 0.0, area = 0.0;
+        eval_cell_storage_aosoa32(
+            cell, cell_area, elev,
+            chtab_group_base, chtab_len, chtab_z, chtab_v, cell_seg_hints,
+            vol, area);
+        int rs = pg_row_ptr[r];
+        int re = pg_row_ptr[r + 1];
+        double psum = pg_pdiag[r] * elev;
+        for (int k = rs + 1; k < re; ++k) {
+            psum += pg_val[k] * __ldg(&pg_stage[pg_col_idx[k]]);
+        }
+        double ri = (pg_target[r] - vol) - psum;
+        pg_rhs[r] = ri;
+        if (!isfinite(elev) || !isfinite(ri)) {
+            nf = 1;
+        } else {
+            mv = fabs(ri);
+            if (elev > static_cast<double>(cell_min_elev[cell])) {
+                double res_area = fmax(area, residual_area_fraction * cell_area);
+                double rd = mv / res_area;
+                double inc = fabs(elev - pg_stage_before[r]);
+                rd_val = rd;
+                rd_cell = cell;
+                co_val = inc;
+                co_cell = cell;
+                if (inc >= stage_tol || rd >= vol_tol) {
+                    unsettled = 1;
+                }
+            }
+        }
+    }
+
+    __shared__ double s_mv[256];
+    __shared__ double s_rdv[256];
+    __shared__ int32_t s_rdc[256];
+    __shared__ double s_cov[256];
+    __shared__ int32_t s_coc[256];
+    __shared__ int32_t s_nf[256];
+    __shared__ int32_t s_un[256];
+
+    int tid = threadIdx.x;
+    s_mv[tid] = mv;
+    s_rdv[tid] = rd_val;
+    s_rdc[tid] = rd_cell;
+    s_cov[tid] = co_val;
+    s_coc[tid] = co_cell;
+    s_nf[tid] = nf;
+    s_un[tid] = unsettled;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (s_mv[tid + stride] > s_mv[tid]) s_mv[tid] = s_mv[tid + stride];
+            merge_max_cell_dev(s_rdv[tid], s_rdc[tid], s_rdv[tid + stride], s_rdc[tid + stride]);
+            merge_max_cell_dev(s_cov[tid], s_coc[tid], s_cov[tid + stride], s_coc[tid + stride]);
+            s_nf[tid] |= s_nf[tid + stride];
+            s_un[tid] |= s_un[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        DwReduceSummary out{};
+        out.max_vol_res = s_mv[0];
+        out.max_res_depth = s_rdv[0];
+        out.max_correction = s_cov[0];
+        out.max_res_cell = s_rdc[0];
+        out.max_corr_cell = s_coc[0];
+        out.nonfinite_flag = s_nf[0];
+        out._pad0 = s_un[0];
+        block_out[blockIdx.x] = out;
+    }
+}
+
+__global__ void dw_pg_scatter_kernel(int len,
+                                     const int32_t* __restrict__ pg_cells,
+                                     const double* __restrict__ pg_src,
+                                     double* __restrict__ full_dst) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < len) {
+        full_dst[pg_cells[r]] = pg_src[r];
+    }
+}
+
+// ============================================================================
+// Front-local nonlinear pre-collapse (opt-in, FAST_UNSTEADY_GPU_DW_ASPIN). After an inner
+// solve that leaves wet cells outside the volume tolerance, those cells plus a halo across
+// nonzero conductances solve their exact nonlinear volume balance with every other stage
+// frozen (Dirichlet). The local Jacobian is the global one restricted to the subset: fixed
+// conductances, with the storage area re-evaluated at each local iterate. The local residual
+// is r(z) = r0 - (V(z) - V(z0)) - P_loc (z - z0), exact for a frozen exterior. Reuses the
+// compact partial-grid buffers (`d_pg_*`) and solvers; selection levels run 0..hops.
+// ============================================================================
+__global__ void dw_aspin_seed_kernel(int n,
+                                     double vol_tol,
+                                     double residual_area_fraction,
+                                     const float* __restrict__ cell_min_elev,
+                                     const float* __restrict__ cell_surface_area,
+                                     const double* __restrict__ stage,
+                                     const double* __restrict__ rhs,
+                                     const uint32_t* __restrict__ chtab_group_base,
+                                     const uint16_t* __restrict__ chtab_len,
+                                     const float* __restrict__ chtab_z,
+                                     const float* __restrict__ chtab_v,
+                                     uint8_t* __restrict__ cell_seg_hints,
+                                     uint8_t* __restrict__ levels) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double z = stage[i];
+    if (!(z > static_cast<double>(cell_min_elev[i]))) return;
+    double cell_area = static_cast<double>(cell_surface_area[i]);
+    double vol = 0.0, surf = 0.0;
+    eval_cell_storage_aosoa32(i, cell_area, z, chtab_group_base, chtab_len, chtab_z, chtab_v,
+                              cell_seg_hints, vol, surf);
+    double res_area = fmax(surf, residual_area_fraction * cell_area);
+    if (res_area > 0.0 && fabs(rhs[i]) / res_area >= vol_tol) {
+        levels[i] = 0u;
+    }
+}
+
+__global__ void dw_aspin_expand_hop_kernel(int nf,
+                                           int n,
+                                           uint8_t hop,
+                                           const int32_t* __restrict__ face_cell_a,
+                                           const int32_t* __restrict__ face_cell_b,
+                                           const int32_t* __restrict__ face_upper_slot,
+                                           const double* __restrict__ upper_values,
+                                           uint8_t* __restrict__ levels) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= nf) return;
+    int32_t a = face_cell_a[f];
+    int32_t b = face_cell_b[f];
+    if (a >= n || b >= n) return;
+    int32_t slot = face_upper_slot[f];
+    if (slot < 0 || upper_values[slot] == 0.0) return;
+    uint8_t la = levels[a];
+    uint8_t lb = levels[b];
+    if (la == hop && lb == PG_OUTSIDE) levels[b] = static_cast<uint8_t>(hop + 1u);
+    if (lb == hop && la == PG_OUTSIDE) levels[a] = static_cast<uint8_t>(hop + 1u);
+}
+
+__global__ void dw_aspin_assemble_kernel(
+    int len,
+    int use_outer_stage_weights,
+    double residual_area_fraction,
+    const int32_t* __restrict__ pg_cells,
+    const uint8_t* __restrict__ levels,
+    const int32_t* __restrict__ pg_pos,
+    const int32_t* __restrict__ pg_row_ptr,
+    const float* __restrict__ cell_min_elev,
+    const float* __restrict__ cell_surface_area,
+    const int32_t* __restrict__ upper_row_ptr,
+    const int32_t* __restrict__ upper_col_idx,
+    const double* __restrict__ upper_values,
+    const int32_t* __restrict__ lower_row_ptr,
+    const int32_t* __restrict__ lower_col_idx,
+    const int32_t* __restrict__ lower_val_slot,
+    const double* __restrict__ conductance_sum,
+    const double* __restrict__ stage_pdiag_iter1,
+    const double* __restrict__ stage_pdiag_outer,
+    const double* __restrict__ stage,
+    const double* __restrict__ rhs,
+    const uint32_t* __restrict__ chtab_group_base,
+    const uint16_t* __restrict__ chtab_len,
+    const float* __restrict__ chtab_z,
+    const float* __restrict__ chtab_v,
+    uint8_t* __restrict__ cell_seg_hints,
+    int32_t* __restrict__ pg_col_idx,
+    double* __restrict__ pg_val,
+    double* __restrict__ pg_diag,
+    double* __restrict__ pg_inv_diag,
+    double* __restrict__ pg_pdiag,
+    double* __restrict__ pg_target,
+    double* __restrict__ pg_stage,
+    double* __restrict__ pg_stage0,
+    double* __restrict__ pg_rhs,
+    DwReduceSummary* __restrict__ block_out) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    double rd_val = 0.0;
+    int32_t rd_cell = -1;
+    int32_t nf = 0;
+    if (r < len) {
+        int32_t cell = pg_cells[r];
+        uint8_t lc = levels[cell];
+        double z0 = stage[cell];
+        double cell_area = static_cast<double>(cell_surface_area[cell]);
+        double vol0 = 0.0, surf0 = 0.0;
+        eval_cell_storage_aosoa32(cell, cell_area, z0, chtab_group_base, chtab_len, chtab_z,
+                                  chtab_v, cell_seg_hints, vol0, surf0);
+        double pdiag = conductance_sum[cell] +
+                       (use_outer_stage_weights ? stage_pdiag_outer[cell] : stage_pdiag_iter1[cell]);
+        double diag = surf0 + pdiag;
+        if (diag == 0.0) diag = cell_area;
+        double r0 = rhs[cell];
+        pg_diag[r] = diag;
+        pg_inv_diag[r] = (diag > 1e-300) ? (1.0 / diag) : 0.0;
+        pg_pdiag[r] = pdiag;
+        pg_target[r] = r0 + vol0;
+        pg_stage[r] = z0;
+        pg_stage0[r] = z0;
+        pg_rhs[r] = r0;
+
+        int pos = pg_row_ptr[r];
+        pg_col_idx[pos] = r;
+        pg_val[pos] = diag;
+        pos++;
+        for (int k = lower_row_ptr[cell]; k < lower_row_ptr[cell + 1]; ++k) {
+            int32_t col = lower_col_idx[k];
+            if (pg_keeps(lc, levels[col])) {
+                pg_col_idx[pos] = pg_pos[col];
+                pg_val[pos] = upper_values[lower_val_slot[k]];
+                pos++;
+            }
+        }
+        for (int k = upper_row_ptr[cell] + 1; k < upper_row_ptr[cell + 1]; ++k) {
+            int32_t col = upper_col_idx[k];
+            if (pg_keeps(lc, levels[col])) {
+                pg_col_idx[pos] = pg_pos[col];
+                pg_val[pos] = upper_values[k];
+                pos++;
+            }
+        }
+        if (!isfinite(z0) || !isfinite(r0) || !isfinite(diag)) {
+            nf = 1;
+        } else if (z0 > static_cast<double>(cell_min_elev[cell])) {
+            rd_val = fabs(r0) / fmax(surf0, residual_area_fraction * cell_area);
+            rd_cell = cell;
+        }
+    }
+    __shared__ double s_rdv[256];
+    __shared__ int32_t s_rdc[256];
+    __shared__ int32_t s_nf[256];
+    int tid = threadIdx.x;
+    s_rdv[tid] = rd_val;
+    s_rdc[tid] = rd_cell;
+    s_nf[tid] = nf;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_max_cell_dev(s_rdv[tid], s_rdc[tid], s_rdv[tid + stride], s_rdc[tid + stride]);
+            s_nf[tid] |= s_nf[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        DwReduceSummary out{};
+        out.max_res_depth = s_rdv[0];
+        out.max_res_cell = s_rdc[0];
+        out.max_corr_cell = -1;
+        out.nonfinite_flag = s_nf[0];
+        block_out[blockIdx.x] = out;
+    }
+}
+
+// z += delta; storage and Jacobian diagonal at the new local iterate.
+__global__ void dw_aspin_update_kernel(int len,
+                                       const int32_t* __restrict__ pg_cells,
+                                       const float* __restrict__ cell_surface_area,
+                                       const int32_t* __restrict__ pg_row_ptr,
+                                       const double* __restrict__ pg_delta,
+                                       const double* __restrict__ pg_pdiag,
+                                       const uint32_t* __restrict__ chtab_group_base,
+                                       const uint16_t* __restrict__ chtab_len,
+                                       const float* __restrict__ chtab_z,
+                                       const float* __restrict__ chtab_v,
+                                       uint8_t* __restrict__ cell_seg_hints,
+                                       double* __restrict__ pg_stage,
+                                       double* __restrict__ pg_val,
+                                       double* __restrict__ pg_diag,
+                                       double* __restrict__ pg_inv_diag,
+                                       double* __restrict__ vol_out,
+                                       double* __restrict__ surf_out) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= len) return;
+    int32_t cell = pg_cells[r];
+    double cell_area = static_cast<double>(cell_surface_area[cell]);
+    double z = pg_stage[r] + pg_delta[r];
+    double vol = 0.0, surf = 0.0;
+    eval_cell_storage_aosoa32(cell, cell_area, z, chtab_group_base, chtab_len, chtab_z, chtab_v,
+                              cell_seg_hints, vol, surf);
+    double diag = surf + pg_pdiag[r];
+    if (diag == 0.0) diag = cell_area;
+    pg_stage[r] = z;
+    pg_val[pg_row_ptr[r]] = diag;
+    pg_diag[r] = diag;
+    pg_inv_diag[r] = (diag > 1e-300) ? (1.0 / diag) : 0.0;
+    vol_out[r] = vol;
+    surf_out[r] = surf;
+}
+
+// Local residual r(z) = target - V(z) - pdiag (z - z0) - sum_q a_rq (z_q - z0_q) and its
+// masked (wet) maximum residual depth; `max_correction` carries max |delta|.
+__global__ void dw_aspin_residual_kernel(int len,
+                                         double residual_area_fraction,
+                                         const int32_t* __restrict__ pg_cells,
+                                         const float* __restrict__ cell_min_elev,
+                                         const float* __restrict__ cell_surface_area,
+                                         const int32_t* __restrict__ pg_row_ptr,
+                                         const int32_t* __restrict__ pg_col_idx,
+                                         const double* __restrict__ pg_val,
+                                         const double* __restrict__ pg_pdiag,
+                                         const double* __restrict__ pg_target,
+                                         const double* __restrict__ pg_stage,
+                                         const double* __restrict__ pg_stage0,
+                                         const double* __restrict__ vol_in,
+                                         const double* __restrict__ surf_in,
+                                         const double* __restrict__ pg_delta,
+                                         double* __restrict__ pg_rhs,
+                                         DwReduceSummary* __restrict__ block_out) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    double rd_val = 0.0;
+    int32_t rd_cell = -1;
+    double co_val = 0.0;
+    int32_t co_cell = -1;
+    int32_t nf = 0;
+    if (r < len) {
+        int32_t cell = pg_cells[r];
+        double z = pg_stage[r];
+        double psum = pg_pdiag[r] * (z - pg_stage0[r]);
+        for (int k = pg_row_ptr[r] + 1; k < pg_row_ptr[r + 1]; ++k) {
+            int32_t q = pg_col_idx[k];
+            psum += pg_val[k] * (pg_stage[q] - pg_stage0[q]);
+        }
+        double ri = (pg_target[r] - vol_in[r]) - psum;
+        pg_rhs[r] = ri;
+        double dz = fabs(pg_delta[r]);
+        if (!isfinite(z) || !isfinite(ri)) {
+            nf = 1;
+        } else {
+            co_val = dz;
+            co_cell = cell;
+            if (z > static_cast<double>(cell_min_elev[cell])) {
+                double cell_area = static_cast<double>(cell_surface_area[cell]);
+                rd_val = fabs(ri) / fmax(surf_in[r], residual_area_fraction * cell_area);
+                rd_cell = cell;
+            }
+        }
+    }
+    __shared__ double s_rdv[256];
+    __shared__ int32_t s_rdc[256];
+    __shared__ double s_cov[256];
+    __shared__ int32_t s_coc[256];
+    __shared__ int32_t s_nf[256];
+    int tid = threadIdx.x;
+    s_rdv[tid] = rd_val;
+    s_rdc[tid] = rd_cell;
+    s_cov[tid] = co_val;
+    s_coc[tid] = co_cell;
+    s_nf[tid] = nf;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_max_cell_dev(s_rdv[tid], s_rdc[tid], s_rdv[tid + stride], s_rdc[tid + stride]);
+            merge_max_cell_dev(s_cov[tid], s_coc[tid], s_cov[tid + stride], s_coc[tid + stride]);
+            s_nf[tid] |= s_nf[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        DwReduceSummary out{};
+        out.max_res_depth = s_rdv[0];
+        out.max_res_cell = s_rdc[0];
+        out.max_correction = s_cov[0];
+        out.max_corr_cell = s_coc[0];
+        out.nonfinite_flag = s_nf[0];
+        block_out[blockIdx.x] = out;
+    }
+}
+
+// Tier-1 PartialGrid direct solver (len <= 256): single-block FP64 dense Cholesky.
+__global__ void dw_pg_cholesky_factor_kernel(int n,
+                                             const int32_t* __restrict__ row_ptr,
+                                             const int32_t* __restrict__ col_idx,
+                                             const double* __restrict__ val,
+                                             const double* __restrict__ orig_diag,
+                                             double* L_row,
+                                             double* L_col,
+                                             double* inv_diag) {
+    __shared__ double s_inv_k;
+    int total = n * n;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) L_row[idx] = 0.0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
+            int j = col_idx[k];
+            if (j <= i) L_row[i * n + j] = val[k];
+        }
+    }
+    __syncthreads();
+    for (int k = 0; k < n; ++k) {
+        if (threadIdx.x == 0) {
+            double d = L_row[k * n + k];
+            double orig_d = fabs(orig_diag[k]);
+            if (!isfinite(d) || d <= 0.0) d = fmax(1e-15 * orig_d, 1e-30);
+            double s = sqrt(d);
+            L_row[k * n + k] = s;
+            double inv_v = 1.0 / s;
+            inv_diag[k] = inv_v;
+            s_inv_k = inv_v;
+        }
+        __syncthreads();
+        double inv_k = s_inv_k;
+        for (int i = k + 1 + threadIdx.x; i < n; i += blockDim.x) {
+            L_row[i * n + k] *= inv_k;
+        }
+        __syncthreads();
+        int m = n - (k + 1);
+        int sq = m * m;
+        for (int idx = threadIdx.x; idx < sq; idx += blockDim.x) {
+            int r_off = idx / m;
+            int c_off = idx - r_off * m;
+            if (c_off <= r_off) {
+                int i = k + 1 + r_off;
+                int j = k + 1 + c_off;
+                L_row[i * n + j] -= L_row[i * n + k] * L_row[j * n + k];
+            }
+        }
+        __syncthreads();
+    }
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        int i = idx / n;
+        int j = idx % n;
+        L_col[j * n + i] = (j <= i) ? L_row[i * n + j] : 0.0;
+    }
+}
+
+__global__ void dw_pg_cholesky_solve_kernel(int n,
+                                            const double* __restrict__ L_row,
+                                            const double* __restrict__ L_col,
+                                            const double* __restrict__ inv_diag,
+                                            const double* __restrict__ rhs,
+                                            double* __restrict__ x_out) {
+    __shared__ double s_vec[256];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s_vec[i] = rhs[i];
+    __syncthreads();
+    for (int j = 0; j < n; ++j) {
+        if (threadIdx.x == 0) s_vec[j] *= inv_diag[j];
+        __syncthreads();
+        double yj = s_vec[j];
+        for (int i = j + 1 + threadIdx.x; i < n; i += blockDim.x) {
+            s_vec[i] -= L_col[j * n + i] * yj;
+        }
+        __syncthreads();
+    }
+    for (int j = n - 1; j >= 0; --j) {
+        if (threadIdx.x == 0) s_vec[j] *= inv_diag[j];
+        __syncthreads();
+        double xj = s_vec[j];
+        for (int i = threadIdx.x; i < j; i += blockDim.x) {
+            s_vec[i] -= L_row[j * n + i] * xj;
+        }
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = s_vec[i];
+}
+
+// Tier-2 PartialGrid fast in-VRAM FP64 Jacobi-PCG kernels.
+__global__ void dw_pg_pcg_init_kernel(int n,
+                                      const double* __restrict__ inv_diag,
+                                      const double* __restrict__ rhs,
+                                      double* __restrict__ x,
+                                      double* __restrict__ r,
+                                      double* __restrict__ p,
+                                      double* __restrict__ partials) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double rr = 0.0, rz = 0.0;
+    if (i < n) {
+        double bi = rhs[i];
+        double zi = inv_diag[i] * bi;
+        x[i] = 0.0;
+        r[i] = bi;
+        p[i] = zi;
+        rr = bi * bi;
+        rz = bi * zi;
+    }
+    __shared__ double s_rr[256];
+    __shared__ double s_rz[256];
+    int tid = threadIdx.x;
+    s_rr[tid] = rr;
+    s_rz[tid] = rz;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_rr[tid] += s_rr[tid + stride];
+            s_rz[tid] += s_rz[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        partials[blockIdx.x] = s_rr[0];
+        partials[gridDim.x + blockIdx.x] = s_rz[0];
+    }
+}
+
+__global__ void dw_pg_pcg_spmv_dot_kernel(int n,
+                                          const int32_t* __restrict__ row_ptr,
+                                          const int32_t* __restrict__ col_idx,
+                                          const double* __restrict__ val,
+                                          const double* __restrict__ p,
+                                          double* __restrict__ q,
+                                          double* __restrict__ partials) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double pq = 0.0;
+    if (i < n) {
+        int rs = row_ptr[i], re = row_ptr[i + 1];
+        double sum = 0.0;
+        for (int k = rs; k < re; ++k) sum += val[k] * __ldg(&p[col_idx[k]]);
+        q[i] = sum;
+        pq = p[i] * sum;
+    }
+    __shared__ double s_pq[256];
+    int tid = threadIdx.x;
+    s_pq[tid] = pq;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) s_pq[tid] += s_pq[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) partials[blockIdx.x] = s_pq[0];
+}
+
+__global__ void dw_pg_pcg_update_xr_kernel(int n,
+                                           const double* __restrict__ scalars,
+                                           const double* __restrict__ inv_diag,
+                                           const double* __restrict__ p,
+                                           const double* __restrict__ q,
+                                           double* __restrict__ x,
+                                           double* __restrict__ r,
+                                           double* __restrict__ z,
+                                           double* __restrict__ partials) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double rz_old = scalars[1];
+    double pq = scalars[2];
+    double alpha = (isfinite(pq) && pq > 1e-300 && isfinite(rz_old)) ? (rz_old / pq) : 0.0;
+    bool apply = isfinite(alpha) && alpha != 0.0;
+    double rr = 0.0, rz = 0.0;
+    if (i < n) {
+        double rn = r[i];
+        if (apply) {
+            x[i] += alpha * p[i];
+            rn -= alpha * q[i];
+            r[i] = rn;
+        }
+        double zn = inv_diag[i] * rn;
+        z[i] = zn;
+        rr = rn * rn;
+        rz = rn * zn;
+    }
+    __shared__ double s_rr[256];
+    __shared__ double s_rz[256];
+    int tid = threadIdx.x;
+    s_rr[tid] = rr;
+    s_rz[tid] = rz;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_rr[tid] += s_rr[tid + stride];
+            s_rz[tid] += s_rz[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        partials[blockIdx.x] = s_rr[0];
+        partials[gridDim.x + blockIdx.x] = s_rz[0];
+    }
+}
+
+__global__ void dw_pg_pcg_sum_partials_kernel(int num_blocks,
+                                              int num_values,
+                                              const double* __restrict__ partials,
+                                              double* __restrict__ out) {
+    __shared__ double sh[256];
+    for (int v = 0; v < num_values; ++v) {
+        const double* p = partials + static_cast<size_t>(v) * num_blocks;
+        double s = 0.0;
+        for (int b = threadIdx.x; b < num_blocks; b += blockDim.x) s += p[b];
+        sh[threadIdx.x] = s;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) sh[threadIdx.x] += sh[threadIdx.x + stride];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) out[v] = sh[0];
+        __syncthreads();
+    }
+}
+
+__global__ void dw_pg_pcg_p_update_kernel(int n,
+                                          const double* __restrict__ rz_new_ptr,
+                                          const double* __restrict__ rz_old_ptr,
+                                          const double* __restrict__ z,
+                                          double* __restrict__ p) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double rz_new = *rz_new_ptr;
+    double rz_old = *rz_old_ptr;
+    double beta = (isfinite(rz_old) && rz_old > 1e-300 && isfinite(rz_new)) ? (rz_new / rz_old) : 0.0;
+    p[i] = (isfinite(beta) && beta != 0.0) ? (z[i] + beta * p[i]) : z[i];
+}
+
+__global__ void dw_apply_delta_kernel(int num_cells,
+                                      const double* __restrict__ delta,
+                                      double* __restrict__ stage) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < num_cells) {
+        stage[i] += delta[i];
+    }
+}
+
+__global__ void dw_finish_discharge_kernel(int num_faces,
+                                           int num_cells,
+                                           const int32_t* __restrict__ face_cell_a,
+                                           const int32_t* __restrict__ face_cell_b,
+                                           const int8_t* __restrict__ face_boundary_sign,
+                                           const uint8_t* __restrict__ face_type_step,
+                                           const double* __restrict__ face_conductance,
+                                           const double* __restrict__ face_bc_val,
+                                           const double* __restrict__ stage,
+                                           double* __restrict__ discharge) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= num_faces) return;
+
+    uint8_t ftype = face_type_step[f];
+    if (ftype == FU_GPU_DW_FACE_INTERIOR) {
+        int32_t a = face_cell_a[f];
+        int32_t b = face_cell_b[f];
+        discharge[f] = face_conductance[f] * (__ldg(&stage[a]) - __ldg(&stage[b]));
+    } else if (ftype == FU_GPU_DW_FACE_STAGE) {
+        int32_t a = face_cell_a[f];
+        int32_t b = face_cell_b[f];
+        int32_t cell = (a < num_cells) ? a : b;
+        double sign = static_cast<double>(face_boundary_sign[f]);
+        discharge[f] = face_conductance[f] * (__ldg(&stage[cell]) - face_bc_val[f]) * sign;
+    } else if (ftype == FU_GPU_DW_FACE_FLUX) {
+        discharge[f] = face_bc_val[f];
+    } else {
+        discharge[f] = 0.0;
+    }
+}
+
+__global__ void dw_clamp_stage_kernel(int num_cells,
+                                      const float* __restrict__ cell_min_elev,
+                                      double* __restrict__ stage) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < num_cells) {
+        double zmin = static_cast<double>(cell_min_elev[i]);
+        double z = stage[i];
+        if (z < zmin) stage[i] = zmin;
+    }
+}
+
+// Per-step water-surface envelope. The summary records the binary32 stage, so the comparison
+// is made on the rounded value; strict comparisons keep the earliest day on ties, as the host
+// per-step summary does.
+__global__ void dw_envelope_start_kernel(int num_cells,
+                                         float days,
+                                         const double* __restrict__ stage,
+                                         double* __restrict__ maximum,
+                                         float* __restrict__ maximum_days,
+                                         double* __restrict__ minimum,
+                                         float* __restrict__ minimum_days) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < num_cells) {
+        maximum[i] = static_cast<double>(static_cast<float>(stage[i]));
+        maximum_days[i] = days;
+        minimum[i] = DBL_MAX;
+        minimum_days[i] = days;
+    }
+}
+
+__global__ void dw_envelope_update_kernel(int num_cells,
+                                          float days,
+                                          const double* __restrict__ stage,
+                                          double* __restrict__ maximum,
+                                          float* __restrict__ maximum_days,
+                                          double* __restrict__ minimum,
+                                          float* __restrict__ minimum_days) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < num_cells) {
+        double value = static_cast<double>(static_cast<float>(stage[i]));
+        if (value > maximum[i]) {
+            maximum[i] = value;
+            maximum_days[i] = days;
+        }
+        if (value < minimum[i]) {
+            minimum[i] = value;
+            minimum_days[i] = days;
+        }
+    }
+}
+
+// ============================================================================
+// Per-step report: largest face Courant number over every face and the theta-weighted
+// boundary volumes of the stage and normal-depth faces, matching the host forcing
+// formulas (face velocity from the step-start flow area; stage-line flow from the
+// pressure factor and the output inverse distance at the accepted stage).
+__global__ void dw_report_kernel(
+    int num_faces,
+    int num_cells,
+    double dt,
+    double theta,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const int8_t* __restrict__ face_boundary_sign,
+    const double* __restrict__ face_inv_dist,
+    const double* __restrict__ face_output_inv_dist,
+    const uint8_t* __restrict__ face_type_step,
+    const uint8_t* __restrict__ face_is_nd,
+    const double* __restrict__ face_flow_area,
+    const double* __restrict__ face_pressure_factor,
+    const double* __restrict__ face_bc_val,
+    const double* __restrict__ stage,
+    const double* __restrict__ discharge,
+    const double* __restrict__ prev_discharge,
+    DwReportSummary* __restrict__ block_out) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+
+    double courant = 0.0;
+    int32_t courant_face = -1;
+    double vol_in = 0.0;
+    double vol_out = 0.0;
+
+    if (f < num_faces) {
+        double area = face_flow_area[f];
+        double velocity = (area > 0.0) ? (discharge[f] / area) : 0.0;
+        double c = fabs(velocity) * dt * face_inv_dist[f];
+        if (c > 0.0) {
+            courant = c;
+            courant_face = f;
+        }
+        uint8_t ftype = face_type_step[f];
+        if (ftype == FU_GPU_DW_FACE_STAGE ||
+            (ftype == FU_GPU_DW_FACE_FLUX && face_is_nd[f] != 0u)) {
+            double sign = static_cast<double>(face_boundary_sign[f]);
+            double outward;
+            if (ftype == FU_GPU_DW_FACE_STAGE) {
+                int32_t a = face_cell_a[f];
+                int32_t b = face_cell_b[f];
+                int32_t cell = (a < num_cells) ? a : b;
+                double inv_out = face_output_inv_dist[f];
+                outward = face_pressure_factor[f] *
+                          (__ldg(&stage[cell]) * inv_out - face_bc_val[f] * inv_out);
+            } else {
+                outward = sign * discharge[f];
+            }
+            double weighted = theta * outward + (1.0 - theta) * sign * prev_discharge[f];
+            double volume = weighted * dt;
+            if (volume > 0.0) {
+                vol_out = volume;
+            } else {
+                vol_in = -volume;
+            }
+        }
+    }
+
+    __shared__ double s_c[256];
+    __shared__ int32_t s_f[256];
+    __shared__ double s_in[256];
+    __shared__ double s_out[256];
+
+    int tid = threadIdx.x;
+    s_c[tid] = courant;
+    s_f[tid] = courant_face;
+    s_in[tid] = vol_in;
+    s_out[tid] = vol_out;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_max_cell_dev(s_c[tid], s_f[tid], s_c[tid + stride], s_f[tid + stride]);
+            s_in[tid] += s_in[tid + stride];
+            s_out[tid] += s_out[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        DwReportSummary out{};
+        out.max_courant = s_c[0];
+        out.max_courant_face = s_f[0];
+        out.vol_in = s_in[0];
+        out.vol_out = s_out[0];
+        block_out[blockIdx.x] = out;
+    }
+}
+
+__global__ void dw_report_finalize_kernel(int num_blocks,
+                                          const DwReportSummary* __restrict__ block_in,
+                                          DwReportSummary* __restrict__ final_out) {
+    double courant = 0.0;
+    int32_t courant_face = -1;
+    double vol_in = 0.0;
+    double vol_out = 0.0;
+
+    for (int idx = threadIdx.x; idx < num_blocks; idx += blockDim.x) {
+        DwReportSummary b = block_in[idx];
+        merge_max_cell_dev(courant, courant_face, b.max_courant, b.max_courant_face);
+        vol_in += b.vol_in;
+        vol_out += b.vol_out;
+    }
+
+    __shared__ double s_c[256];
+    __shared__ int32_t s_f[256];
+    __shared__ double s_in[256];
+    __shared__ double s_out[256];
+
+    int tid = threadIdx.x;
+    s_c[tid] = courant;
+    s_f[tid] = courant_face;
+    s_in[tid] = vol_in;
+    s_out[tid] = vol_out;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_max_cell_dev(s_c[tid], s_f[tid], s_c[tid + stride], s_f[tid + stride]);
+            s_in[tid] += s_in[tid + stride];
+            s_out[tid] += s_out[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        DwReportSummary out{};
+        out.max_courant = s_c[0];
+        out.max_courant_face = s_f[0];
+        out.vol_in = s_in[0];
+        out.vol_out = s_out[0];
+        *final_out = out;
+    }
+}
+
+// Host Helpers: AoSoA-32 Packing & Strictly-Lower Off-Diagonal CSR
+// ============================================================================
+
+struct PackedCellHtab {
+    std::vector<uint32_t> group_base;
+    std::vector<uint16_t> lengths;
+    std::vector<float> elev;
+    std::vector<float> vol;
+};
+
+static bool pack_cell_htab_aosoa32(int32_t n,
+                                   const uint32_t* offsets,
+                                   const float* elev,
+                                   const float* vol,
+                                   PackedCellHtab& out,
+                                   std::string* err) {
+    int32_t num_groups = (n + 31) / 32;
+    out.group_base.resize(static_cast<size_t>(num_groups));
+    out.lengths.resize(static_cast<size_t>(n));
+    uint64_t total_slices = 0;
+    for (int32_t g = 0; g < num_groups; ++g) {
+        if (total_slices > UINT32_MAX) {
+            set_dw_error(err, "cell HTAB AoSoA-32 slice offset overflow");
+            return false;
+        }
+        out.group_base[static_cast<size_t>(g)] = static_cast<uint32_t>(total_slices);
+        uint32_t max_k = 0;
+        for (int32_t lane = 0; lane < 32; ++lane) {
+            int32_t id = g * 32 + lane;
+            if (id >= n) break;
+            uint32_t s = offsets[id];
+            uint32_t e = offsets[id + 1];
+            if (e < s || (e - s) > UINT16_MAX) {
+                set_dw_error(err, "invalid cell HTAB curve range");
+                return false;
+            }
+            uint32_t len = e - s;
+            out.lengths[static_cast<size_t>(id)] = static_cast<uint16_t>(len);
+            if (len > max_k) max_k = len;
+        }
+        total_slices += max_k;
+    }
+    size_t total_elems = static_cast<size_t>(total_slices) * 32ULL;
+    out.elev.assign(total_elems, 0.0f);
+    out.vol.assign(total_elems, 0.0f);
+    for (int32_t g = 0; g < num_groups; ++g) {
+        size_t base = static_cast<size_t>(out.group_base[static_cast<size_t>(g)]);
+        for (int32_t lane = 0; lane < 32; ++lane) {
+            int32_t id = g * 32 + lane;
+            if (id >= n) break;
+            uint32_t s = offsets[id];
+            uint32_t e = offsets[id + 1];
+            for (uint32_t k = 0; k < e - s; ++k) {
+                size_t dst = (base + static_cast<size_t>(k)) * 32ULL + static_cast<size_t>(lane);
+                out.elev[dst] = elev[s + k];
+                out.vol[dst] = vol[s + k];
+            }
+        }
+    }
+    return true;
+}
+
+struct PackedFaceHtab {
+    std::vector<uint32_t> group_base;
+    std::vector<uint16_t> lengths;
+    std::vector<float> elev;
+    std::vector<float> area;
+    std::vector<float> perim;
+    std::vector<float> manning_n;
+};
+
+static bool pack_face_htab_aosoa32(int32_t nf,
+                                   const uint32_t* offsets,
+                                   const float* elev,
+                                   const float* area,
+                                   const float* perim,
+                                   const float* manning_n,
+                                   PackedFaceHtab& out,
+                                   std::string* err) {
+    int32_t num_groups = (nf + 31) / 32;
+    out.group_base.resize(static_cast<size_t>(num_groups));
+    out.lengths.resize(static_cast<size_t>(nf));
+    uint64_t total_slices = 0;
+    for (int32_t g = 0; g < num_groups; ++g) {
+        if (total_slices > UINT32_MAX) {
+            set_dw_error(err, "face HTAB AoSoA-32 slice offset overflow");
+            return false;
+        }
+        out.group_base[static_cast<size_t>(g)] = static_cast<uint32_t>(total_slices);
+        uint32_t max_k = 0;
+        for (int32_t lane = 0; lane < 32; ++lane) {
+            int32_t id = g * 32 + lane;
+            if (id >= nf) break;
+            uint32_t s = offsets[id];
+            uint32_t e = offsets[id + 1];
+            if (e < s || (e - s) > UINT16_MAX) {
+                set_dw_error(err, "invalid face HTAB curve range");
+                return false;
+            }
+            uint32_t len = e - s;
+            out.lengths[static_cast<size_t>(id)] = static_cast<uint16_t>(len);
+            if (len > max_k) max_k = len;
+        }
+        total_slices += max_k;
+    }
+    size_t total_elems = static_cast<size_t>(total_slices) * 32ULL;
+    out.elev.assign(total_elems, 0.0f);
+    out.area.assign(total_elems, 0.0f);
+    out.perim.assign(total_elems, 0.0f);
+    out.manning_n.assign(total_elems, 0.0f);
+    for (int32_t g = 0; g < num_groups; ++g) {
+        size_t base = static_cast<size_t>(out.group_base[static_cast<size_t>(g)]);
+        for (int32_t lane = 0; lane < 32; ++lane) {
+            int32_t id = g * 32 + lane;
+            if (id >= nf) break;
+            uint32_t s = offsets[id];
+            uint32_t e = offsets[id + 1];
+            for (uint32_t k = 0; k < e - s; ++k) {
+                size_t dst = (base + static_cast<size_t>(k)) * 32ULL + static_cast<size_t>(lane);
+                out.elev[dst] = elev[s + k];
+                out.area[dst] = area[s + k];
+                out.perim[dst] = perim[s + k];
+                out.manning_n[dst] = manning_n[s + k];
+            }
+        }
+    }
+    return true;
+}
+
+static void build_lower_off_diag(int32_t n,
+                                 const int32_t* u_row_ptr,
+                                 const int32_t* u_col_idx,
+                                 std::vector<int32_t>& l_row_ptr,
+                                 std::vector<int32_t>& l_col_idx,
+                                 std::vector<int32_t>& l_val_slot) {
+    std::vector<int32_t> deg(static_cast<size_t>(n), 0);
+    for (int32_t i = 0; i < n; ++i) {
+        for (int32_t k = u_row_ptr[i] + 1; k < u_row_ptr[i + 1]; ++k) {
+            deg[static_cast<size_t>(u_col_idx[k])]++;
+        }
+    }
+    l_row_ptr.resize(static_cast<size_t>(n) + 1);
+    l_row_ptr[0] = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        l_row_ptr[static_cast<size_t>(i + 1)] = l_row_ptr[static_cast<size_t>(i)] + deg[static_cast<size_t>(i)];
+    }
+    int32_t l_nnz = l_row_ptr[static_cast<size_t>(n)];
+    l_col_idx.resize(static_cast<size_t>(l_nnz));
+    l_val_slot.resize(static_cast<size_t>(l_nnz));
+    std::vector<int32_t> cursor(l_row_ptr.begin(), l_row_ptr.begin() + n);
+    for (int32_t i = 0; i < n; ++i) {
+        for (int32_t k = u_row_ptr[i] + 1; k < u_row_ptr[i + 1]; ++k) {
+            int32_t j = u_col_idx[k];
+            int32_t pos = cursor[static_cast<size_t>(j)]++;
+            l_col_idx[static_cast<size_t>(pos)] = i;
+            l_val_slot[static_cast<size_t>(pos)] = k;
+        }
+    }
+}
+
+} // namespace
+
+// Device uniform rainfall with optional SCS curve-number loss. Arithmetic mirrors the host
+// loss step in binary64 with round-to-nearest intrinsics (no FMA contraction). Writes the
+// per-cell volumetric source (excess rate x surface area, ft^3/s) and one partial sum of it
+// per block; `dw_rain_sum_kernel` adds the partials in block order.
+__device__ __forceinline__ double dw_block_sum(double v) {
+    __shared__ double sh[256];
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) sh[threadIdx.x] = __dadd_rn(sh[threadIdx.x], sh[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    return sh[0];
+}
+
+__global__ void dw_uniform_rain_kernel(int num_cells, double gross_rate, double dt,
+                                       int has_cn, double cn_reset_seconds, int cn_native_rounding,
+                                       const double* __restrict__ cn_retention,
+                                       const double* __restrict__ cn_abstraction,
+                                       const double* __restrict__ cn_minimum_rate,
+                                       const double* __restrict__ cn_pervious,
+                                       const float* __restrict__ cell_surface_area,
+                                       double* __restrict__ st_rainfall,
+                                       double* __restrict__ st_infiltrated,
+                                       double* __restrict__ st_excess,
+                                       double* __restrict__ st_dry_seconds,
+                                       double* __restrict__ st_excess_total,
+                                       double* __restrict__ source_rates,
+                                       double* __restrict__ block_sums) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double source = 0.0;
+    if (i < num_cells) {
+        double excess_rate = gross_rate;
+        if (has_cn) {
+            const double pervious = cn_pervious[i];
+            double infiltration = 0.0;
+            if (pervious <= 0.0) {
+                double e = __dsub_rn(gross_rate, __dmul_rn(pervious, 0.0));
+                e = (e > 0.0) ? e : 0.0;
+                st_excess_total[i] = __dadd_rn(st_excess_total[i], __dmul_rn(e, dt));
+            } else {
+                const double retention = cn_retention[i];
+                const double abstraction = cn_abstraction[i];
+                const double minimum_rate = cn_minimum_rate[i];
+                double rainfall = st_rainfall[i];
+                double infiltrated = st_infiltrated[i];
+                double excess = st_excess[i];
+                double dry_seconds = st_dry_seconds[i];
+                const double rain = __dmul_rn(gross_rate, dt);
+                const double per_second = __ddiv_rn(1.0, dt);
+                const double rainfall_new = __dadd_rn(rainfall, rain);
+                if (rainfall_new > abstraction) {
+                    const double available = __dsub_rn(rainfall_new, abstraction);
+                    const double denom = cn_native_rounding
+                        ? __dadd_rn(available, retention)
+                        : __dsub_rn(__dadd_rn(retention, rainfall_new), abstraction);
+                    const double scs = __ddiv_rn(__dmul_rn(available, available), denom);
+                    double rate = __dmul_rn(__dsub_rn(__dadd_rn(excess, rain), scs), per_second);
+                    rate = fmin(fmax(rate, minimum_rate), __dmul_rn(rain, per_second));
+                    infiltrated = __dadd_rn(infiltrated, __dmul_rn(rate, dt));
+                    excess = __dsub_rn(rainfall_new, infiltrated);
+                    infiltration = rate;
+                } else {
+                    infiltrated = __dadd_rn(infiltrated, rain);
+                    excess = 0.0;
+                    infiltration = __dmul_rn(rain, per_second);
+                }
+                rainfall = rainfall_new;
+                double e = __dsub_rn(gross_rate, __dmul_rn(pervious, infiltration));
+                e = (e > 0.0) ? e : 0.0;
+                st_excess_total[i] = __dadd_rn(st_excess_total[i], __dmul_rn(e, dt));
+                if (rain < 1e-30) {
+                    if (__dadd_rn(dry_seconds, dt) > cn_reset_seconds) {
+                        rainfall = 0.0;
+                        infiltrated = 0.0;
+                        excess = 0.0;
+                        dry_seconds = 0.0;
+                    } else {
+                        dry_seconds = __dadd_rn(dry_seconds, dt);
+                    }
+                } else {
+                    dry_seconds = 0.0;
+                }
+                st_rainfall[i] = rainfall;
+                st_infiltrated[i] = infiltrated;
+                st_excess[i] = excess;
+                st_dry_seconds[i] = dry_seconds;
+            }
+            double e = __dsub_rn(gross_rate, __dmul_rn(pervious, infiltration));
+            excess_rate = (e > 0.0) ? e : 0.0;
+        }
+        source = __dmul_rn(excess_rate, static_cast<double>(cell_surface_area[i]));
+        source_rates[i] = source;
+    }
+    double total = dw_block_sum(source);
+    if (threadIdx.x == 0) block_sums[blockIdx.x] = total;
+}
+
+__global__ void dw_rain_sum_kernel(int num_blocks, const double* __restrict__ block_sums,
+                                   double* __restrict__ out) {
+    __shared__ double sh[256];
+    double s = 0.0;
+    for (int base = 0; base < num_blocks; base += 256) {
+        int idx = base + static_cast<int>(threadIdx.x);
+        sh[threadIdx.x] = (idx < num_blocks) ? block_sums[idx] : 0.0;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) sh[threadIdx.x] = __dadd_rn(sh[threadIdx.x], sh[threadIdx.x + stride]);
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) s = __dadd_rn(s, sh[0]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out = s;
+}
+
+// Calibration-region perimeter values of one step: the final face factor at the accepted
+// (clamped) stage for an interior face, else the face discharge. Operation order matches the
+// host region tally (difference, inverse distance, then factor).
+__global__ void dw_region_flow_kernel(int count,
+                                      const int32_t* __restrict__ region_faces,
+                                      const int32_t* __restrict__ face_cell_a,
+                                      const int32_t* __restrict__ face_cell_b,
+                                      const uint8_t* __restrict__ face_type_step,
+                                      const double* __restrict__ face_pressure_factor,
+                                      const double* __restrict__ face_inv_dist,
+                                      const double* __restrict__ stage,
+                                      const double* __restrict__ discharge,
+                                      double* __restrict__ out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    int f = region_faces[i];
+    if (face_type_step[f] == FU_GPU_DW_FACE_INTERIOR) {
+        double gradient = __dmul_rn(__dsub_rn(stage[face_cell_a[f]], stage[face_cell_b[f]]),
+                                    face_inv_dist[f]);
+        out[i] = __dmul_rn(face_pressure_factor[f], gradient);
+    } else {
+        out[i] = discharge[f];
+    }
+}
+
+struct FuGpuDwHandle {
+    FuGpuDwConfig cfg{};
+    std::string last_error;
+
+    int32_t num_cells = 0;
+    int32_t num_total_cells = 0;
+    int32_t num_faces = 0;
+    int32_t upper_nnz = 0;
+    int32_t num_reduce_blocks = 0;
+    int32_t num_face_blocks = 0;
+    uint64_t dw_vram_bytes = 0;
+    // 32-cell active-tile mask & buffer dedup (default on; FAST_UNSTEADY_GPU_VRAM_ACTIVE=0 disables).
+    bool vram_active = true;
+    bool enable_partial_grid = true;
+    uint32_t* d_tile_active = nullptr;
+
+    // Unmasked outer-2 skip (FAST_UNSTEADY_GPU_DW_OUTER2_SKIP, default off): 0 off, 1 the step's
+    // volume tolerance, 2 the explicit residual-depth threshold `outer2_skip_tol` (ft). Opt-in:
+    // the skipped outer 2 still moved WSE beyond the parity tolerances on the test meshes.
+    int32_t outer2_skip_mode = 0;
+    double outer2_skip_tol = 0.0;
+    // Certified-inexact Krylov stop (FAST_UNSTEADY_GPU_DW_CERT_TOL, ft; default 1e-6, 0/off
+    // disables): the embedded solver also stops once max_i |r_i| / residual_area_i is at most
+    // min(cert_tol, 1e-3 x the step's volume tolerance), with the residual areas of the last
+    // row evaluation in `d_cert_inv_area`. Measured on the 292k and 980k meshes against native
+    // 1c: 0.0% volume, wet/dry unchanged, instantaneous and window-envelope WSE no worse.
+    double cert_tol = 1e-6;
+    double cert_tol_active = -1.0; // tolerance last handed to the embedded solver
+    double* d_cert_inv_area = nullptr;
+    // Front-local nonlinear pre-collapse (FAST_UNSTEADY_GPU_DW_ASPIN, default off): one pass
+    // per outer iteration after an inner solve; the step may then end without another full
+    // solve only when the unmasked residual depth is below `aspin_polish_tol` (ft). On the 980k
+    // mesh it cut outer-1 full solves from 3.68 to 2.04 per step but settled on iterates whose
+    // window envelope sat further from native 1c than the default path, so it stays opt-in.
+    bool aspin_enabled = false;
+    int32_t aspin_hops = 3;
+    int32_t aspin_max_iters = 8;
+    int32_t aspin_max_cells = 60000;
+    int32_t aspin_max_passes = 1;
+    double aspin_tol_factor = 1e-4;
+    double aspin_polish_tol = 1e-5;
+
+    // Opt-in outer-loop diagnostics (FAST_UNSTEADY_DW_DIAG=1), printed once at destroy.
+    struct Diag {
+        bool enabled = false;
+        uint64_t steps = 0;
+        uint64_t solves_o1 = 0;        // full-mesh solves in outer iteration 1
+        uint64_t solves_o2 = 0;        // full-mesh solves in later outer iterations
+        uint64_t krylov_o1 = 0;
+        uint64_t krylov_o2 = 0;
+        double solve_ms_o1 = 0.0;
+        double solve_ms_o2 = 0.0;
+        uint64_t o1_newton_hist[5] = {0, 0, 0, 0, 0}; // outer-1 solves: 0,1,2,3,>=4
+        uint64_t o1_stage_converged = 0; // step ended in outer 1 on the stage test
+        uint64_t o1_accept = 0;          // outer 1 passed the volume test, stage not converged
+        uint64_t o1_unmasked_lt_1e6 = 0;
+        uint64_t o1_unmasked_lt_1e5 = 0;
+        uint64_t o1_unmasked_lt_vol = 0;
+        uint64_t o1_unmasked_ge_vol = 0;
+        uint64_t outer2_skipped = 0;
+        uint64_t stage_face_reevals = 0;
+        uint64_t pg_calls = 0;
+        uint64_t pg_accepted = 0;
+        uint64_t pg_solves = 0;
+        double pg_ms = 0.0;
+        uint64_t outer2_full = 0;      // steps that ran a full-mesh outer 2
+        uint64_t outer_ge3 = 0;        // steps that reached outer 3 or later
+        double step_ms = 0.0;          // host wall time inside fu_gpu_dw_step
+        double rows_ms = 0.0;
+        double refresh_ms = 0.0;
+        double front_ms = 0.0;         // forcing + assembly
+        double finish_ms = 0.0;
+        uint64_t aspin_calls = 0;      // collapse attempts
+        uint64_t aspin_applied = 0;    // attempts that moved the local stages
+        uint64_t aspin_too_large = 0;  // selections over the cell cap
+        uint64_t aspin_cells = 0;      // summed local subset sizes
+        uint64_t aspin_local_solves = 0;
+        uint64_t aspin_polish = 0;     // applied, then a full solve still ran (polish/unsettled)
+        uint64_t aspin_exit = 0;       // applied, and the next residual test passed directly
+        double aspin_ms = 0.0;
+    } diag;
+
+    FuGpuAgmgHandle* agmg = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev_forcing_start = nullptr;
+    cudaEvent_t ev_assemble_start = nullptr;
+    cudaEvent_t ev_assemble_end = nullptr;
+    cudaEvent_t ev_rows_start = nullptr;
+    cudaEvent_t ev_rows_end = nullptr;
+    cudaEvent_t ev_finish_start = nullptr;
+    cudaEvent_t ev_finish_end = nullptr;
+
+    // Static cell geometry
+    float* d_cell_min_elev = nullptr;
+    float* d_cell_surface_area = nullptr;
+
+    // Static upper + lower CSR patterns
+    int32_t* d_upper_row_ptr = nullptr;
+    int32_t* d_upper_col_idx = nullptr;
+    int32_t* d_lower_row_ptr = nullptr;
+    int32_t* d_lower_col_idx = nullptr;
+    int32_t* d_lower_val_slot = nullptr;
+
+    // Static face geometry
+    int32_t* d_face_cell_a = nullptr;
+    int32_t* d_face_cell_b = nullptr;
+    float* d_face_length = nullptr;
+    float* d_face_min_elev = nullptr;
+    double* d_face_inv_dist = nullptr;
+    double* d_face_output_inv_dist = nullptr;
+    int32_t* d_face_upper_slot = nullptr;
+    uint8_t* d_face_is_boundary = nullptr;
+    int8_t* d_face_boundary_sign = nullptr;
+
+    // Static cell-face CSR adjacency
+    uint32_t* d_cell_face_offsets = nullptr;
+    uint32_t* d_cell_face_entries = nullptr;
+
+    // Static dw_gradient CSR stencil
+    int32_t* d_grad_row_ptr = nullptr;
+    int32_t* d_grad_nbr_face = nullptr;
+    double* d_grad_weight = nullptr;
+
+    // Warp-coalesced AoSoA-32 cell volume HTAB + u8 hints
+    uint32_t* d_chtab_group_base = nullptr;
+    uint16_t* d_chtab_len = nullptr;
+    float* d_chtab_z = nullptr;
+    float* d_chtab_v = nullptr;
+    uint8_t* d_cell_seg_hints = nullptr;
+
+    // Warp-coalesced AoSoA-32 face hydraulics HTAB + u8 hints
+    uint32_t* d_fhtab_group_base = nullptr;
+    uint16_t* d_fhtab_len = nullptr;
+    float* d_fhtab_z = nullptr;
+    float* d_fhtab_a = nullptr;
+    float* d_fhtab_p = nullptr;
+    float* d_fhtab_n = nullptr;
+    uint8_t* d_face_seg_hints = nullptr;
+
+    // Persistent state & per-step working buffers (100% VRAM resident)
+    double* d_stage = nullptr;
+    double* d_outer_stage = nullptr;
+    double* d_discharge = nullptr;
+    double* d_prev_stage = nullptr;
+    double* d_prev_discharge = nullptr;
+    double* d_upper_values = nullptr;
+    double* d_rhs = nullptr;
+    double* d_conductance_sum = nullptr;
+    double* d_target = nullptr;
+    double* d_stage_pdiag_iter1 = nullptr;
+    double* d_stage_pdiag_outer = nullptr;
+    double* d_stage_tgt_iter1 = nullptr;
+    double* d_stage_tgt_outer = nullptr;
+
+    // Per-face step scratch
+    double* d_face_normal_grad = nullptr;
+    double* d_face_conveyance = nullptr;
+    double* d_face_corr_conv = nullptr;
+    double* d_face_conductance = nullptr;
+    double* d_face_weight = nullptr;
+    double* d_face_outer_stage_weight = nullptr;
+    double* d_face_bc_val = nullptr;
+    double* d_face_override_k = nullptr;
+    uint8_t* d_face_type_step = nullptr;
+    double* d_face_flow_area = nullptr;
+    double* d_face_pressure_factor = nullptr;
+    uint8_t* d_face_is_nd = nullptr;
+
+    // Reduction buffers + tiny pinned host summary (48 B)
+    DwReduceSummary* d_block_reduce = nullptr;
+    DwReduceSummary* d_final_reduce = nullptr;
+    DwReduceSummary* h_summary_pinned = nullptr;
+    DwReportSummary* d_block_report = nullptr;
+    DwReportSummary* d_final_report = nullptr;
+    DwReportSummary* h_report_pinned = nullptr;
+
+    // Dynamic compact per-step BC upload buffers (grow on demand)
+    int32_t cap_stage_bc = 0;
+    FuGpuDwStageBc* d_stage_bc = nullptr;
+    FuGpuDwStageBc* h_stage_bc_pinned = nullptr;
+
+    int32_t cap_flux_bc = 0;
+    FuGpuDwFluxBc* d_flux_bc = nullptr;
+    FuGpuDwFluxBc* h_flux_bc_pinned = nullptr;
+
+    int32_t cap_nd_bc = 0;
+    FuGpuDwNormalDepthBc* d_nd_bc = nullptr;
+    FuGpuDwNormalDepthBc* h_nd_bc_pinned = nullptr;
+
+    // Optional rainfall/source buffer (lazily allocated only if source_rates != NULL)
+    double* d_source_rates = nullptr;
+    double* h_source_rates_pinned = nullptr;
+
+    // Device uniform-rain / curve-number state (allocated at create when CN arrays are
+    // present; rain reduction buffers are lazy, like the source buffer).
+    double prev_dt = 0.0;
+    int has_cn = 0;
+    double cn_reset_seconds = 0.0;
+    int32_t cn_native_rounding = 0;
+    double* d_cn_retention = nullptr;
+    double* d_cn_abstraction = nullptr;
+    double* d_cn_minimum_rate = nullptr;
+    double* d_cn_pervious = nullptr;
+    double* d_cn_rainfall = nullptr;
+    double* d_cn_infiltrated = nullptr;
+    double* d_cn_excess = nullptr;
+    double* d_cn_dry_seconds = nullptr;
+    double* d_cn_excess_total = nullptr;
+    double* d_rain_partials = nullptr;
+    double* d_rain_sum = nullptr;
+    double* h_rain_sum_pinned = nullptr;
+
+    // Calibration-region perimeter values and the stage of the last cell-volume evaluation
+    // (allocated by fu_gpu_dw_set_region_faces).
+    int32_t region_count = 0;
+    int32_t* d_region_faces = nullptr;
+    double* d_region_flow = nullptr;
+    double* h_region_flow_pinned = nullptr;
+    double* d_volume_stage = nullptr;
+
+    // Per-step water-surface envelope (allocated by fu_gpu_dw_envelope_start).
+    double* d_env_maximum = nullptr;
+    float* d_env_maximum_days = nullptr;
+    double* d_env_minimum = nullptr;
+    float* d_env_minimum_days = nullptr;
+
+    // In-VRAM PartialGrid buffers (fixed selection arrays + lazily grown compact work arrays).
+    uint8_t* d_pg_levels = nullptr;
+    int32_t* d_pg_pos = nullptr;
+    int32_t* d_pg_block_counts = nullptr;
+    int32_t* d_pg_block_offsets = nullptr;
+    int32_t* d_pg_counts = nullptr;
+    int32_t* h_pg_counts_pinned = nullptr;
+    int32_t cap_pg_cells = 0;
+    int32_t cap_pg_nnz = 0;
+    int32_t* d_pg_cells = nullptr;
+    int32_t* d_pg_row_nnz = nullptr;
+    int32_t* d_pg_row_ptr = nullptr;
+    int32_t* d_pg_col_idx = nullptr;
+    double* d_pg_val = nullptr;
+    double* d_pg_diag = nullptr;
+    double* d_pg_inv_diag = nullptr;
+    double* d_pg_pdiag = nullptr;
+    double* d_pg_target = nullptr;
+    double* d_pg_stage = nullptr;
+    double* d_pg_stage_before = nullptr;
+    double* d_pg_rhs = nullptr;
+    double* d_pg_delta = nullptr;
+    double* d_pg_pcg_r = nullptr;
+    double* d_pg_pcg_p = nullptr;
+    double* d_pg_pcg_q = nullptr;
+    double* d_pg_pcg_z = nullptr;
+    double* d_pg_partials = nullptr;
+    double* d_pg_scalars = nullptr;
+    double* h_pg_scalars_pinned = nullptr;
+    double* d_pg_L_row = nullptr;
+    double* d_pg_L_col = nullptr;
+    double* d_pg_L_inv = nullptr;
+
+    void free_all() {
+        if (agmg) {
+            fu_gpu_agmg_destroy(agmg);
+            agmg = nullptr;
+        }
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        auto cfh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+        cf(d_tile_active);
+        cf(d_cell_min_elev);
+        cf(d_cell_surface_area);
+        cf(d_upper_row_ptr);
+        cf(d_upper_col_idx);
+        cf(d_lower_row_ptr);
+        cf(d_lower_col_idx);
+        cf(d_lower_val_slot);
+        cf(d_face_cell_a);
+        cf(d_face_cell_b);
+        cf(d_face_length);
+        cf(d_face_min_elev);
+        cf(d_face_inv_dist);
+        cf(d_face_output_inv_dist);
+        cf(d_face_upper_slot);
+        cf(d_face_is_boundary);
+        cf(d_face_boundary_sign);
+        cf(d_cell_face_offsets);
+        cf(d_cell_face_entries);
+        cf(d_grad_row_ptr);
+        cf(d_grad_nbr_face);
+        cf(d_grad_weight);
+        cf(d_chtab_group_base);
+        cf(d_chtab_len);
+        cf(d_chtab_z);
+        cf(d_chtab_v);
+        cf(d_cell_seg_hints);
+        cf(d_fhtab_group_base);
+        cf(d_fhtab_len);
+        cf(d_fhtab_z);
+        cf(d_fhtab_a);
+        cf(d_fhtab_p);
+        cf(d_fhtab_n);
+        cf(d_face_seg_hints);
+        cf(d_stage);
+        cf(d_outer_stage);
+        cf(d_discharge);
+        cf(d_prev_stage);
+        cf(d_prev_discharge);
+        cf(d_upper_values);
+        cf(d_rhs);
+        cf(d_conductance_sum);
+        cf(d_target);
+        cf(d_stage_pdiag_iter1);
+        cf(d_stage_pdiag_outer);
+        cf(d_stage_tgt_iter1);
+        cf(d_stage_tgt_outer);
+        cf(d_face_normal_grad);
+        cf(d_face_conveyance);
+        cf(d_face_corr_conv);
+        cf(d_face_conductance);
+        cf(d_face_weight);
+        cf(d_face_outer_stage_weight);
+        cf(d_face_bc_val);
+        cf(d_face_override_k);
+        cf(d_face_type_step);
+        cf(d_face_flow_area);
+        cf(d_face_pressure_factor);
+        cf(d_face_is_nd);
+        cf(d_block_reduce);
+        cf(d_final_reduce);
+        cfh(h_summary_pinned);
+        cf(d_block_report);
+        cf(d_final_report);
+        cfh(h_report_pinned);
+        cf(d_stage_bc);
+        cfh(h_stage_bc_pinned);
+        cf(d_flux_bc);
+        cfh(h_flux_bc_pinned);
+        cf(d_nd_bc);
+        cfh(h_nd_bc_pinned);
+        cf(d_source_rates);
+        cf(d_cn_retention);
+        cf(d_cn_abstraction);
+        cf(d_cn_minimum_rate);
+        cf(d_cn_pervious);
+        cf(d_cn_rainfall);
+        cf(d_cn_infiltrated);
+        cf(d_cn_excess);
+        cf(d_cn_dry_seconds);
+        cf(d_cn_excess_total);
+        cf(d_rain_partials);
+        cf(d_rain_sum);
+        cfh(h_rain_sum_pinned);
+        cfh(h_source_rates_pinned);
+        cf(d_region_faces);
+        cf(d_region_flow);
+        cfh(h_region_flow_pinned);
+        cf(d_volume_stage);
+        cf(d_env_maximum);
+        cf(d_env_maximum_days);
+        cf(d_env_minimum);
+        cf(d_env_minimum_days);
+        cf(d_pg_levels);
+        cf(d_pg_pos);
+        cf(d_pg_block_counts);
+        cf(d_pg_block_offsets);
+        cf(d_pg_counts);
+        cfh(h_pg_counts_pinned);
+        cf(d_pg_cells);
+        cf(d_pg_row_nnz);
+        cf(d_pg_row_ptr);
+        cf(d_pg_col_idx);
+        cf(d_pg_val);
+        cf(d_pg_diag);
+        cf(d_pg_inv_diag);
+        cf(d_pg_pdiag);
+        cf(d_pg_target);
+        cf(d_pg_stage);
+        cf(d_pg_stage_before);
+        cf(d_pg_rhs);
+        cf(d_pg_delta);
+        cf(d_pg_pcg_r);
+        cf(d_pg_pcg_p);
+        cf(d_pg_pcg_q);
+        cf(d_pg_pcg_z);
+        cf(d_pg_partials);
+        cf(d_pg_scalars);
+        cfh(h_pg_scalars_pinned);
+        cf(d_pg_L_row);
+        cf(d_pg_L_col);
+        cf(d_pg_L_inv);
+        cf(d_cert_inv_area);
+
+        auto de = [](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
+        de(ev_forcing_start);
+        de(ev_assemble_start);
+        de(ev_assemble_end);
+        de(ev_rows_start);
+        de(ev_rows_end);
+        de(ev_finish_start);
+        de(ev_finish_end);
+        if (stream) {
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+    }
+
+    ~FuGpuDwHandle() { free_all(); }
+
+    int32_t ensure_stage_bc_cap(int32_t need) {
+        if (need <= cap_stage_bc) return FU_GPU_AGMG_OK;
+        int32_t next = std::max(need, std::max(cap_stage_bc * 2, 256));
+        if (d_stage_bc) { cudaFree(d_stage_bc); d_stage_bc = nullptr; }
+        if (h_stage_bc_pinned) { cudaFreeHost(h_stage_bc_pinned); h_stage_bc_pinned = nullptr; }
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_stage_bc, static_cast<size_t>(next) * sizeof(FuGpuDwStageBc)));
+        DW_CUDA_TRY(&last_error, cudaMallocHost(&h_stage_bc_pinned, static_cast<size_t>(next) * sizeof(FuGpuDwStageBc)));
+        cap_stage_bc = next;
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t ensure_flux_bc_cap(int32_t need) {
+        if (need <= cap_flux_bc) return FU_GPU_AGMG_OK;
+        int32_t next = std::max(need, std::max(cap_flux_bc * 2, 256));
+        if (d_flux_bc) { cudaFree(d_flux_bc); d_flux_bc = nullptr; }
+        if (h_flux_bc_pinned) { cudaFreeHost(h_flux_bc_pinned); h_flux_bc_pinned = nullptr; }
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_flux_bc, static_cast<size_t>(next) * sizeof(FuGpuDwFluxBc)));
+        DW_CUDA_TRY(&last_error, cudaMallocHost(&h_flux_bc_pinned, static_cast<size_t>(next) * sizeof(FuGpuDwFluxBc)));
+        cap_flux_bc = next;
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t ensure_nd_bc_cap(int32_t need) {
+        if (need <= cap_nd_bc) return FU_GPU_AGMG_OK;
+        int32_t next = std::max(need, std::max(cap_nd_bc * 2, 256));
+        if (d_nd_bc) { cudaFree(d_nd_bc); d_nd_bc = nullptr; }
+        if (h_nd_bc_pinned) { cudaFreeHost(h_nd_bc_pinned); h_nd_bc_pinned = nullptr; }
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_nd_bc, static_cast<size_t>(next) * sizeof(FuGpuDwNormalDepthBc)));
+        DW_CUDA_TRY(&last_error, cudaMallocHost(&h_nd_bc_pinned, static_cast<size_t>(next) * sizeof(FuGpuDwNormalDepthBc)));
+        cap_nd_bc = next;
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t ensure_rain_buf() {
+        if (int32_t rc = ensure_source_buf(); rc != FU_GPU_AGMG_OK) return rc;
+        if (d_rain_partials) return FU_GPU_AGMG_OK;
+        size_t blocks = static_cast<size_t>((num_cells + 255) / 256);
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_rain_partials, blocks * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_rain_sum, sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMallocHost(&h_rain_sum_pinned, sizeof(double)));
+        dw_vram_bytes += (blocks + 1) * sizeof(double);
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t ensure_source_buf() {
+        if (d_source_rates) return FU_GPU_AGMG_OK;
+        size_t bytes = static_cast<size_t>(num_cells) * sizeof(double);
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_source_rates, bytes));
+        DW_CUDA_TRY(&last_error, cudaMallocHost(&h_source_rates_pinned, bytes));
+        dw_vram_bytes += bytes;
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t ensure_pg_cell_cap(int32_t need) {
+        if (need <= cap_pg_cells) return FU_GPU_AGMG_OK;
+        int32_t next = std::max(need, std::max(cap_pg_cells * 3 / 2, 1024));
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_pg_cells);
+        cf(d_pg_row_nnz);
+        cf(d_pg_row_ptr);
+        cf(d_pg_diag);
+        cf(d_pg_inv_diag);
+        cf(d_pg_pdiag);
+        cf(d_pg_target);
+        cf(d_pg_stage);
+        cf(d_pg_stage_before);
+        cf(d_pg_rhs);
+        cf(d_pg_delta);
+        cf(d_pg_pcg_r);
+        cf(d_pg_pcg_p);
+        cf(d_pg_pcg_q);
+        cf(d_pg_pcg_z);
+        cf(d_pg_partials);
+        size_t n_s = static_cast<size_t>(next);
+        size_t blk_s = static_cast<size_t>((next + 255) / 256);
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_cells, n_s * sizeof(int32_t)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_row_nnz, n_s * sizeof(int32_t)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_row_ptr, (n_s + 1) * sizeof(int32_t)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_diag, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_inv_diag, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_pdiag, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_target, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_stage, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_stage_before, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_rhs, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_delta, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_pcg_r, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_pcg_p, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_pcg_q, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_pcg_z, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_partials, blk_s * 2 * sizeof(double)));
+        if (!d_pg_scalars) {
+            DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_scalars, 4 * sizeof(double)));
+            DW_CUDA_TRY(&last_error, cudaMallocHost(&h_pg_scalars_pinned, 4 * sizeof(double)));
+        }
+        cap_pg_cells = next;
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t ensure_pg_nnz_cap(int32_t need) {
+        if (need <= cap_pg_nnz) return FU_GPU_AGMG_OK;
+        int32_t next = std::max(need, std::max(cap_pg_nnz * 3 / 2, 4096));
+        if (d_pg_col_idx) { cudaFree(d_pg_col_idx); d_pg_col_idx = nullptr; }
+        if (d_pg_val) { cudaFree(d_pg_val); d_pg_val = nullptr; }
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_col_idx, static_cast<size_t>(next) * sizeof(int32_t)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_val, static_cast<size_t>(next) * sizeof(double)));
+        cap_pg_nnz = next;
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t ensure_pg_cholesky_buf() {
+        if (d_pg_L_row) return FU_GPU_AGMG_OK;
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_L_row, 256ULL * 256ULL * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_L_col, 256ULL * 256ULL * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_L_inv, 256ULL * sizeof(double)));
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Solve compact `len x len` SPD system `A_pg * d_pg_delta = d_pg_rhs` using 3-tier solver:
+    //   Tier 1 (len <= 256): single-block GPU dense Cholesky (factored once per partial grid)
+    //   Tier 2 (len > 256):  fast in-VRAM FP64 Jacobi-PCG (up to 128 iters <=4k, 32 iters >4k)
+    //   Tier 3 (fallback):   secondary FuGpuAgmgHandle on compact upper CSR (reused across inner iters)
+    int32_t solve_pg_linear(int32_t len,
+                            int32_t pg_nnz,
+                            bool& chol_factored,
+                            FuGpuAgmgHandle*& pg_agmg,
+                            std::vector<int32_t>& h_pg_u_rp,
+                            std::vector<int32_t>& h_pg_u_ci,
+                            std::vector<double>& h_pg_u_val,
+                            std::vector<double>& h_pg_rhs_buf,
+                            std::vector<double>& h_pg_sol_buf,
+                            int32_t& krylov_iters_acc,
+                            double& refresh_ms_acc,
+                            double& solve_ms_acc) {
+        const int blk = 256;
+        const int grd = (len + blk - 1) / blk;
+        auto t0 = std::chrono::steady_clock::now();
+
+        if (len <= 256) {
+            int32_t rc = ensure_pg_cholesky_buf();
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            if (!chol_factored) {
+                dw_pg_cholesky_factor_kernel<<<1, blk, 0, stream>>>(
+                    len, d_pg_row_ptr, d_pg_col_idx, d_pg_val, d_pg_diag,
+                    d_pg_L_row, d_pg_L_col, d_pg_L_inv);
+                chol_factored = true;
+            }
+            dw_pg_cholesky_solve_kernel<<<1, blk, 0, stream>>>(
+                len, d_pg_L_row, d_pg_L_col, d_pg_L_inv, d_pg_rhs, d_pg_delta);
+            DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+            auto t1 = std::chrono::steady_clock::now();
+            solve_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return FU_GPU_AGMG_OK;
+        }
+
+        // If Tier 3 AGMG was already built on local inner iter 1, reuse it directly
+        // (bitwise identical matrix -> refresh_kind=2 skip, zero setup!).
+        if (pg_agmg == nullptr) {
+            double* p_init = (grd > 1) ? d_pg_partials : d_pg_scalars;
+            dw_pg_pcg_init_kernel<<<grd, blk, 0, stream>>>(
+                len, d_pg_inv_diag, d_pg_rhs, d_pg_delta, d_pg_pcg_r, d_pg_pcg_p, p_init);
+            if (grd > 1) {
+                dw_pg_pcg_sum_partials_kernel<<<1, blk, 0, stream>>>(grd, 2, d_pg_partials, d_pg_scalars);
+            }
+            DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_scalars_pinned, d_pg_scalars,
+                                                     2 * sizeof(double), cudaMemcpyDeviceToHost, stream));
+            DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+            double b_norm2 = h_pg_scalars_pinned[0];
+            if (!std::isfinite(b_norm2)) {
+                set_dw_error(&last_error, "partial grid rhs contains non-finite values");
+                return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+            }
+            if (b_norm2 == 0.0) {
+                auto t1 = std::chrono::steady_clock::now();
+                solve_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                return FU_GPU_AGMG_OK;
+            }
+            double tol = (std::isfinite(cfg.agmg.tol) && cfg.agmg.tol > 0.0) ? cfg.agmg.tol : 1e-9;
+            double target2 = tol * tol * b_norm2;
+            const int max_pcg = (len <= 4096) ? 128 : 32;
+            const int check_every = 8;
+            bool pcg_conv = false;
+            int pcg_it = 0;
+            for (int it = 1; it <= max_pcg; ++it) {
+                double* pq_dst = (grd > 1) ? d_pg_partials : &d_pg_scalars[2];
+                dw_pg_pcg_spmv_dot_kernel<<<grd, blk, 0, stream>>>(
+                    len, d_pg_row_ptr, d_pg_col_idx, d_pg_val, d_pg_pcg_p, d_pg_pcg_q, pq_dst);
+                if (grd > 1) {
+                    dw_pg_pcg_sum_partials_kernel<<<1, blk, 0, stream>>>(grd, 1, d_pg_partials, &d_pg_scalars[2]);
+                }
+                double* upd_dst = (grd > 1) ? d_pg_partials : &d_pg_scalars[0];
+                // Save old rz to scalars[3] before overwriting scalars[0..1]
+                DW_CUDA_TRY(&last_error, cudaMemcpyAsync(&d_pg_scalars[3], &d_pg_scalars[1],
+                                                         sizeof(double), cudaMemcpyDeviceToDevice, stream));
+                dw_pg_pcg_update_xr_kernel<<<grd, blk, 0, stream>>>(
+                    len, d_pg_scalars, d_pg_inv_diag, d_pg_pcg_p, d_pg_pcg_q,
+                    d_pg_delta, d_pg_pcg_r, d_pg_pcg_z, upd_dst);
+                if (grd > 1) {
+                    dw_pg_pcg_sum_partials_kernel<<<1, blk, 0, stream>>>(grd, 2, d_pg_partials, d_pg_scalars);
+                }
+                dw_pg_pcg_p_update_kernel<<<grd, blk, 0, stream>>>(
+                    len, &d_pg_scalars[1], &d_pg_scalars[3], d_pg_pcg_z, d_pg_pcg_p);
+                pcg_it = it;
+                if (it % check_every == 0 || it == max_pcg) {
+                    DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_scalars_pinned, d_pg_scalars,
+                                                             3 * sizeof(double), cudaMemcpyDeviceToHost, stream));
+                    DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+                    double rr = h_pg_scalars_pinned[0];
+                    double pq = h_pg_scalars_pinned[2];
+                    if (std::isfinite(rr) && rr <= target2) {
+                        pcg_conv = true;
+                        break;
+                    }
+                    if (!std::isfinite(rr) || !std::isfinite(pq) || pq <= 0.0) {
+                        break;
+                    }
+                }
+            }
+            krylov_iters_acc += pcg_it;
+            if (pcg_conv) {
+                auto t1 = std::chrono::steady_clock::now();
+                solve_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                return FU_GPU_AGMG_OK;
+            }
+
+            // Escalate to Tier 3: build compact upper CSR and create temporary AGMG handle.
+            std::vector<int32_t> h_rp(static_cast<size_t>(len) + 1);
+            std::vector<int32_t> h_ci(static_cast<size_t>(pg_nnz));
+            std::vector<double> h_val(static_cast<size_t>(pg_nnz));
+            DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_rp.data(), d_pg_row_ptr,
+                                                     (static_cast<size_t>(len) + 1) * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, stream));
+            DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_ci.data(), d_pg_col_idx,
+                                                     static_cast<size_t>(pg_nnz) * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, stream));
+            DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_val.data(), d_pg_val,
+                                                     static_cast<size_t>(pg_nnz) * sizeof(double),
+                                                     cudaMemcpyDeviceToHost, stream));
+            DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+
+            h_pg_u_rp.clear();
+            h_pg_u_rp.reserve(static_cast<size_t>(len) + 1);
+            h_pg_u_ci.clear();
+            h_pg_u_ci.reserve(static_cast<size_t>(pg_nnz / 2 + len));
+            h_pg_u_val.clear();
+            h_pg_u_val.reserve(static_cast<size_t>(pg_nnz / 2 + len));
+            h_pg_u_rp.push_back(0);
+            for (int32_t r = 0; r < len; ++r) {
+                int32_t rs = h_rp[static_cast<size_t>(r)];
+                int32_t re = h_rp[static_cast<size_t>(r + 1)];
+                // Diagonal is stored first at rs; upper cols (> r) follow in ascending order.
+                h_pg_u_ci.push_back(r);
+                h_pg_u_val.push_back(h_val[static_cast<size_t>(rs)]);
+                for (int32_t k = rs + 1; k < re; ++k) {
+                    int32_t c = h_ci[static_cast<size_t>(k)];
+                    if (c > r) {
+                        h_pg_u_ci.push_back(c);
+                        h_pg_u_val.push_back(h_val[static_cast<size_t>(k)]);
+                    }
+                }
+                h_pg_u_rp.push_back(static_cast<int32_t>(h_pg_u_ci.size()));
+            }
+
+            FuGpuAgmgConfig pg_cfg = cfg.agmg;
+            pg_cfg.use_cuda_graph = 0;
+            pg_cfg.max_vram_bytes = 0;
+            if (pg_cfg.max_iters < 500) pg_cfg.max_iters = 500;
+            int32_t rc = fu_gpu_agmg_create(&pg_cfg, &pg_agmg);
+            if (rc != FU_GPU_AGMG_OK) {
+                set_dw_error(&last_error, fu_gpu_agmg_last_error(nullptr));
+                return rc;
+            }
+            rc = fu_gpu_agmg_analyze(pg_agmg, len, h_pg_u_rp.data(), h_pg_u_ci.data());
+            if (rc != FU_GPU_AGMG_OK) {
+                set_dw_error(&last_error, fu_gpu_agmg_last_error(pg_agmg));
+                fu_gpu_agmg_destroy(pg_agmg);
+                pg_agmg = nullptr;
+                return rc;
+            }
+        }
+
+        h_pg_rhs_buf.resize(static_cast<size_t>(len));
+        h_pg_sol_buf.assign(static_cast<size_t>(len), 0.0);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_rhs_buf.data(), d_pg_rhs,
+                                                 static_cast<size_t>(len) * sizeof(double),
+                                                 cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        FuGpuAgmgSolveInfo pg_info{};
+        int32_t rc = fu_gpu_agmg_factor_solve(pg_agmg, h_pg_u_val.data(), h_pg_rhs_buf.data(),
+                                              h_pg_sol_buf.data(), &pg_info);
+        if (rc != FU_GPU_AGMG_OK) {
+            set_dw_error(&last_error, fu_gpu_agmg_last_error(pg_agmg));
+            return rc;
+        }
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_pg_delta, h_pg_sol_buf.data(),
+                                                 static_cast<size_t>(len) * sizeof(double),
+                                                 cudaMemcpyHostToDevice, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        krylov_iters_acc += pg_info.iters;
+        refresh_ms_acc += pg_info.setup_ms;
+        solve_ms_acc += pg_info.solve_ms;
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Attempt exact PartialGrid selection + local correction loop in VRAM.
+    // Sets `accepted_out = true` and updates `d_stage` / `d_volume_stage` / metrics if settled;
+    // leaves `d_stage` untouched and sets `accepted_out = false` to fall back to full mesh.
+    int32_t try_partial_correction(
+        const FuGpuDwStepInput* in,
+        const double* d_src_ptr,
+        int32_t outer_iterations,
+        bool& accepted_out,
+        int32_t& pg_solves_out,
+        double& max_vol_res_out,
+        double& reported_res_depth_out,
+        int32_t& reported_res_cell_out,
+        double& max_corr_out,
+        int32_t& max_corr_cell_out,
+        int32_t& total_krylov_iters_io,
+        double& refresh_ms_io,
+        double& solve_ms_io) {
+        accepted_out = false;
+        pg_solves_out = 0;
+        const int32_t n = num_cells;
+        const int32_t n_tot = num_total_cells;
+        const int32_t nf = num_faces;
+        const int blk = 256;
+        const int grd_cells = (n + blk - 1) / blk;
+        const int grd_total = (n_tot + blk - 1) / blk;
+        const int grd_faces = (nf + blk - 1) / blk;
+        const int32_t pg_limit = static_cast<int32_t>(static_cast<double>(n_tot) * PG_FRACTION);
+        if (pg_limit <= 0) return FU_GPU_AGMG_OK;
+
+        // 1. 5-hop BFS selection over physical + ghost cells.
+        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_levels, 0xFF, static_cast<size_t>(n_tot), stream));
+        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_counts, 0, 2 * sizeof(int32_t), stream));
+        dw_pg_seed_cells_kernel<<<grd_cells, blk, 0, stream>>>(
+            n, in->stage_tolerance, d_stage, d_outer_stage, d_pg_levels);
+        dw_pg_seed_ghosts_kernel<<<grd_faces, blk, 0, stream>>>(
+            nf, n, (outer_iterations == 1) ? 1 : 0, in->stage_tolerance,
+            d_face_cell_a, d_face_cell_b, d_face_min_elev,
+            d_stage, d_outer_stage, d_prev_stage, d_pg_levels);
+        for (uint8_t hop = 0; hop < PG_FRINGE; ++hop) {
+            dw_pg_expand_hop_kernel<<<grd_faces, blk, 0, stream>>>(
+                nf, hop, d_face_cell_a, d_face_cell_b, d_pg_levels);
+        }
+        dw_pg_mark_fringe_ghosts_kernel<<<grd_faces, blk, 0, stream>>>(
+            nf, n, d_face_cell_a, d_face_cell_b, d_pg_levels);
+        dw_pg_count_marked_kernel<<<grd_total, blk, 0, stream>>>(
+            n_tot, n, grd_cells, d_pg_levels, d_pg_block_counts, d_pg_counts);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, d_pg_counts,
+                                                 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+
+        const int32_t total_marked = h_pg_counts_pinned[0];
+        const int32_t len = h_pg_counts_pinned[1];
+        if (total_marked <= 0 || total_marked > pg_limit || len <= 0) {
+            return FU_GPU_AGMG_OK;
+        }
+
+        // 2. Deterministic sorted compaction of physical cells.
+        int32_t rc = ensure_pg_cell_cap(len);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        dw_pg_prefix_sum_single_block_kernel<<<1, blk, 0, stream>>>(
+            grd_cells, d_pg_block_counts, d_pg_block_offsets, nullptr);
+        dw_pg_compact_cells_kernel<<<grd_cells, blk, 0, stream>>>(
+            n, d_pg_levels, d_pg_block_offsets, d_pg_cells, d_pg_pos);
+
+        // 3. Compact CSR row count + prefix sum + local assembly + initial residual.
+        const int grd_pg = (len + blk - 1) / blk;
+        dw_pg_count_nnz_kernel<<<grd_pg, blk, 0, stream>>>(
+            len, d_pg_cells, d_pg_levels, d_upper_row_ptr, d_upper_col_idx,
+            d_lower_row_ptr, d_lower_col_idx, d_pg_row_nnz);
+        dw_pg_prefix_sum_single_block_kernel<<<1, blk, 0, stream>>>(
+            len, d_pg_row_nnz, d_pg_row_ptr, &d_pg_row_ptr[len]);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, &d_pg_row_ptr[len],
+                                                 sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        const int32_t pg_nnz = h_pg_counts_pinned[0];
+        rc = ensure_pg_nnz_cap(pg_nnz);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+
+        dw_pg_assemble_kernel<<<grd_pg, blk, 0, stream>>>(
+            len, in->dt, cfg.residual_area_fraction,
+            d_pg_cells, d_pg_levels, d_pg_pos, d_pg_row_ptr,
+            d_cell_min_elev, d_cell_surface_area,
+            d_cell_face_offsets, d_cell_face_entries,
+            d_face_cell_a, d_face_cell_b, d_face_upper_slot,
+            d_face_type_step, d_face_bc_val, d_face_inv_dist, d_face_pressure_factor,
+            d_upper_row_ptr, d_upper_col_idx, d_upper_values,
+            d_lower_row_ptr, d_lower_col_idx, d_lower_val_slot,
+            d_stage_pdiag_outer, d_stage_tgt_outer,
+            d_stage, d_prev_stage, d_src_ptr,
+            d_chtab_group_base, d_chtab_len, d_chtab_z, d_chtab_v, d_cell_seg_hints,
+            d_pg_col_idx, d_pg_val, d_pg_diag, d_pg_inv_diag, d_pg_pdiag, d_pg_target,
+            d_pg_stage, d_pg_rhs, d_block_reduce);
+        dw_reduce_finalize_kernel<<<1, blk, 0, stream>>>(grd_pg, d_block_reduce, d_final_reduce);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_summary_pinned, d_final_reduce,
+                                                 sizeof(DwReduceSummary), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        DwReduceSummary first_sum = *h_summary_pinned;
+        if (first_sum.nonfinite_flag != 0) {
+            set_dw_error(&last_error, "partial grid assembly produced non-finite values");
+            return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+        }
+
+        // 4. Local inner Newton loop with FIXED local matrix (`dw_partial.rs:381-447`).
+        bool chol_factored = false;
+        FuGpuAgmgHandle* pg_agmg = nullptr;
+        std::vector<int32_t> h_pg_u_rp, h_pg_u_ci;
+        std::vector<double> h_pg_u_val, h_pg_rhs_buf, h_pg_sol_buf;
+
+        auto cleanup_pg = [&]() {
+            if (pg_agmg) {
+                fu_gpu_agmg_destroy(pg_agmg);
+                pg_agmg = nullptr;
+            }
+        };
+
+        double before_last_depth = first_sum.max_res_depth;
+        int32_t before_last_cell = first_sum.max_res_cell;
+        int32_t pg_inner = 1;
+        while (true) {
+            rc = solve_pg_linear(len, pg_nnz, chol_factored, pg_agmg,
+                                 h_pg_u_rp, h_pg_u_ci, h_pg_u_val, h_pg_rhs_buf, h_pg_sol_buf,
+                                 total_krylov_iters_io, refresh_ms_io, solve_ms_io);
+            if (rc != FU_GPU_AGMG_OK) {
+                cleanup_pg();
+                return rc;
+            }
+            dw_pg_apply_delta_kernel<<<grd_pg, blk, 0, stream>>>(
+                len, d_pg_delta, d_pg_stage, d_pg_stage_before);
+            dw_pg_eval_res_reduce_kernel<<<grd_pg, blk, 0, stream>>>(
+                len, cfg.residual_area_fraction, in->stage_tolerance, in->volume_tolerance,
+                d_pg_cells, d_pg_row_ptr, d_pg_col_idx, d_pg_val, d_pg_pdiag, d_pg_target,
+                d_pg_stage, d_pg_stage_before, d_cell_min_elev, d_cell_surface_area,
+                d_chtab_group_base, d_chtab_len, d_chtab_z, d_chtab_v, d_cell_seg_hints,
+                d_pg_rhs, d_block_reduce);
+            dw_reduce_finalize_kernel<<<1, blk, 0, stream>>>(grd_pg, d_block_reduce, d_final_reduce);
+            DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_summary_pinned, d_final_reduce,
+                                                     sizeof(DwReduceSummary), cudaMemcpyDeviceToHost, stream));
+            DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+            DwReduceSummary pg_sum = *h_summary_pinned;
+            if (pg_sum.nonfinite_flag != 0) {
+                cleanup_pg();
+                set_dw_error(&last_error, "non-finite partial DW stage correction");
+                return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+            }
+            bool settled = (pg_sum._pad0 == 0);
+            if (settled) {
+                if (d_volume_stage) {
+                    DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_volume_stage, d_stage,
+                                                             static_cast<size_t>(n) * sizeof(double),
+                                                             cudaMemcpyDeviceToDevice, stream));
+                    dw_pg_scatter_kernel<<<grd_pg, blk, 0, stream>>>(
+                        len, d_pg_cells, d_pg_stage_before, d_volume_stage);
+                }
+                dw_pg_scatter_kernel<<<grd_pg, blk, 0, stream>>>(
+                    len, d_pg_cells, d_pg_stage, d_stage);
+                accepted_out = true;
+                pg_solves_out = pg_inner;
+                max_vol_res_out = pg_sum.max_vol_res;
+                if (pg_inner > 1) {
+                    reported_res_depth_out = before_last_depth;
+                    reported_res_cell_out = before_last_cell;
+                } else if (first_sum.max_res_depth < in->volume_tolerance) {
+                    reported_res_depth_out = first_sum.max_res_depth;
+                    reported_res_cell_out = first_sum.max_res_cell;
+                } else {
+                    reported_res_depth_out = pg_sum.max_res_depth;
+                    reported_res_cell_out = pg_sum.max_res_cell;
+                }
+                max_corr_out = pg_sum.max_correction;
+                max_corr_cell_out = pg_sum.max_corr_cell;
+                cleanup_pg();
+                return FU_GPU_AGMG_OK;
+            }
+            if (pg_inner >= in->max_iterations) {
+                cleanup_pg();
+                return FU_GPU_AGMG_OK; // accepted_out stays false -> full mesh continues from prior stage
+            }
+            before_last_depth = pg_sum.max_res_depth;
+            before_last_cell = pg_sum.max_res_cell;
+            pg_inner += 1;
+        }
+    }
+
+    // Front-local nonlinear pre-collapse on the residual `d_rhs` of the current `d_stage`
+    // (evaluated with the outer-1 or later stage weights, `use_outer`). Sets `applied_out`
+    // when the local stages were written back to `d_stage`; leaves `d_stage` untouched
+    // otherwise (empty or oversized selection, non-finite local iterate).
+    int32_t try_aspin_collapse(const FuGpuDwStepInput* in,
+                               int use_outer,
+                               bool& applied_out,
+                               int32_t& cells_out,
+                               int32_t& local_solves_out,
+                               int32_t& total_krylov_iters_io,
+                               double& refresh_ms_io,
+                               double& solve_ms_io) {
+        applied_out = false;
+        cells_out = 0;
+        local_solves_out = 0;
+        const int32_t n = num_cells;
+        const int32_t nf = num_faces;
+        const int blk = 256;
+        const int grd_cells = (n + blk - 1) / blk;
+        const int grd_faces = (nf + blk - 1) / blk;
+        const int32_t max_cells = std::max<int32_t>(16, std::min<int32_t>(aspin_max_cells, n / 2));
+
+        // 1. Seed the failing wet cells and grow `aspin_hops` hops across nonzero conductances.
+        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_levels, 0xFF, static_cast<size_t>(num_total_cells), stream));
+        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_counts, 0, 2 * sizeof(int32_t), stream));
+        dw_aspin_seed_kernel<<<grd_cells, blk, 0, stream>>>(
+            n, in->volume_tolerance, cfg.residual_area_fraction, d_cell_min_elev, d_cell_surface_area,
+            d_stage, d_rhs, d_chtab_group_base, d_chtab_len, d_chtab_z, d_chtab_v, d_cell_seg_hints,
+            d_pg_levels);
+        for (int32_t hop = 0; hop < aspin_hops; ++hop) {
+            dw_aspin_expand_hop_kernel<<<grd_faces, blk, 0, stream>>>(
+                nf, n, static_cast<uint8_t>(hop), d_face_cell_a, d_face_cell_b, d_face_upper_slot,
+                d_upper_values, d_pg_levels);
+        }
+        dw_pg_count_marked_kernel<<<grd_cells, blk, 0, stream>>>(
+            n, n, grd_cells, d_pg_levels, d_pg_block_counts, d_pg_counts);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, d_pg_counts,
+                                                 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        const int32_t len = h_pg_counts_pinned[1];
+        cells_out = len;
+        if (len <= 0) return FU_GPU_AGMG_OK;
+        if (len > max_cells) {
+            diag.aspin_too_large += 1;
+            return FU_GPU_AGMG_OK;
+        }
+
+        // 2. Sorted compaction, compact CSR pattern of the subset, local assembly.
+        int32_t rc = ensure_pg_cell_cap(len);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        dw_pg_prefix_sum_single_block_kernel<<<1, blk, 0, stream>>>(
+            grd_cells, d_pg_block_counts, d_pg_block_offsets, nullptr);
+        dw_pg_compact_cells_kernel<<<grd_cells, blk, 0, stream>>>(
+            n, d_pg_levels, d_pg_block_offsets, d_pg_cells, d_pg_pos);
+        const int grd_loc = (len + blk - 1) / blk;
+        dw_pg_count_nnz_kernel<<<grd_loc, blk, 0, stream>>>(
+            len, d_pg_cells, d_pg_levels, d_upper_row_ptr, d_upper_col_idx,
+            d_lower_row_ptr, d_lower_col_idx, d_pg_row_nnz);
+        dw_pg_prefix_sum_single_block_kernel<<<1, blk, 0, stream>>>(
+            len, d_pg_row_nnz, d_pg_row_ptr, &d_pg_row_ptr[len]);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, &d_pg_row_ptr[len],
+                                                 sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        const int32_t loc_nnz = h_pg_counts_pinned[0];
+        rc = ensure_pg_nnz_cap(loc_nnz);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        dw_aspin_assemble_kernel<<<grd_loc, blk, 0, stream>>>(
+            len, use_outer, cfg.residual_area_fraction,
+            d_pg_cells, d_pg_levels, d_pg_pos, d_pg_row_ptr,
+            d_cell_min_elev, d_cell_surface_area,
+            d_upper_row_ptr, d_upper_col_idx, d_upper_values,
+            d_lower_row_ptr, d_lower_col_idx, d_lower_val_slot,
+            d_conductance_sum, d_stage_pdiag_iter1, d_stage_pdiag_outer,
+            d_stage, d_rhs,
+            d_chtab_group_base, d_chtab_len, d_chtab_z, d_chtab_v, d_cell_seg_hints,
+            d_pg_col_idx, d_pg_val, d_pg_diag, d_pg_inv_diag, d_pg_pdiag, d_pg_target,
+            d_pg_stage, d_pg_stage_before, d_pg_rhs, d_block_reduce);
+        dw_reduce_finalize_kernel<<<1, blk, 0, stream>>>(grd_loc, d_block_reduce, d_final_reduce);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_summary_pinned, d_final_reduce,
+                                                 sizeof(DwReduceSummary), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        DwReduceSummary sum = *h_summary_pinned;
+        if (sum.nonfinite_flag != 0) return FU_GPU_AGMG_OK;
+
+        // 3. Local Newton: the Jacobian diagonal follows the storage area of each iterate.
+        // `d_pg_pcg_q` / `d_pg_pcg_z` carry V(z) / storage area between the update and the
+        // residual kernels (the compact PCG overwrites them only inside the next solve).
+        const double local_tol = std::max(in->volume_tolerance * aspin_tol_factor, 1e-12);
+        bool chol_factored = false;
+        FuGpuAgmgHandle* loc_agmg = nullptr;
+        std::vector<int32_t> h_u_rp, h_u_ci;
+        std::vector<double> h_u_val, h_rhs_buf, h_sol_buf;
+        auto drop_agmg = [&]() {
+            if (loc_agmg) {
+                fu_gpu_agmg_destroy(loc_agmg);
+                loc_agmg = nullptr;
+            }
+        };
+        for (int32_t it = 0; it < aspin_max_iters; ++it) {
+            if (it > 0 && sum.max_res_depth < local_tol) break;
+            chol_factored = false;
+            drop_agmg(); // the diagonal changed: no reuse of a compact hierarchy
+            rc = solve_pg_linear(len, loc_nnz, chol_factored, loc_agmg,
+                                 h_u_rp, h_u_ci, h_u_val, h_rhs_buf, h_sol_buf,
+                                 total_krylov_iters_io, refresh_ms_io, solve_ms_io);
+            if (rc != FU_GPU_AGMG_OK) {
+                drop_agmg();
+                return rc;
+            }
+            local_solves_out += 1;
+            dw_aspin_update_kernel<<<grd_loc, blk, 0, stream>>>(
+                len, d_pg_cells, d_cell_surface_area, d_pg_row_ptr, d_pg_delta, d_pg_pdiag,
+                d_chtab_group_base, d_chtab_len, d_chtab_z, d_chtab_v, d_cell_seg_hints,
+                d_pg_stage, d_pg_val, d_pg_diag, d_pg_inv_diag, d_pg_pcg_q, d_pg_pcg_z);
+            dw_aspin_residual_kernel<<<grd_loc, blk, 0, stream>>>(
+                len, cfg.residual_area_fraction, d_pg_cells, d_cell_min_elev, d_cell_surface_area,
+                d_pg_row_ptr, d_pg_col_idx, d_pg_val, d_pg_pdiag, d_pg_target,
+                d_pg_stage, d_pg_stage_before, d_pg_pcg_q, d_pg_pcg_z, d_pg_delta,
+                d_pg_rhs, d_block_reduce);
+            dw_reduce_finalize_kernel<<<1, blk, 0, stream>>>(grd_loc, d_block_reduce, d_final_reduce);
+            DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_summary_pinned, d_final_reduce,
+                                                     sizeof(DwReduceSummary), cudaMemcpyDeviceToHost, stream));
+            DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+            sum = *h_summary_pinned;
+            if (sum.nonfinite_flag != 0) {
+                drop_agmg();
+                return FU_GPU_AGMG_OK; // d_stage untouched
+            }
+        }
+        drop_agmg();
+
+        // 4. Write the local stages back.
+        dw_pg_scatter_kernel<<<grd_loc, blk, 0, stream>>>(len, d_pg_cells, d_pg_stage, d_stage);
+        applied_out = true;
+        return FU_GPU_AGMG_OK;
+    }
+};
+
+// ============================================================================
+// C ABI Exports (`fu_gpu_dw_*`)
+// ============================================================================
+
+extern "C" {
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
+                                         const FuGpuDwConfig* cfg,
+                                         FuGpuDwHandle** out) {
+    if (!mesh || !cfg || !out) {
+        set_dw_error(nullptr, "fu_gpu_dw_create: null mesh, config, or output pointer");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    *out = nullptr;
+    if (mesh->abi_version != FU_GPU_DW_ABI_VERSION || cfg->abi_version != FU_GPU_DW_ABI_VERSION) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "DW ABI version mismatch: expected %u, got mesh=%u cfg=%u",
+                      FU_GPU_DW_ABI_VERSION, mesh->abi_version, cfg->abi_version);
+        set_dw_error(nullptr, buf);
+        return FU_GPU_AGMG_ERR_ABI_MISMATCH;
+    }
+    if (mesh->num_cells <= 0 || mesh->num_faces <= 0 || mesh->upper_nnz < mesh->num_cells) {
+        set_dw_error(nullptr, "fu_gpu_dw_create: invalid mesh dimensions");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!mesh->cell_min_elev || !mesh->cell_surface_area || !mesh->initial_stage ||
+        !mesh->upper_row_ptr || !mesh->upper_col_idx ||
+        !mesh->face_cell_a || !mesh->face_cell_b || !mesh->face_length ||
+        !mesh->face_min_elev || !mesh->face_inv_dist || !mesh->face_output_inv_dist || !mesh->face_upper_slot ||
+        !mesh->face_is_boundary || !mesh->face_boundary_sign ||
+        !mesh->cell_face_offsets || !mesh->cell_face_entries ||
+        !mesh->grad_row_ptr || !mesh->cell_htab_offsets || !mesh->face_htab_offsets) {
+        set_dw_error(nullptr, "fu_gpu_dw_create: required mesh pointer is null");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+
+    {
+        const int cn_ptrs = (mesh->cn_retention ? 1 : 0) + (mesh->cn_abstraction ? 1 : 0) +
+                            (mesh->cn_minimum_rate ? 1 : 0) + (mesh->cn_pervious ? 1 : 0);
+        if (cn_ptrs != 0 && cn_ptrs != 4) {
+            set_dw_error(nullptr, "fu_gpu_dw_create: curve-number arrays must be all set or all null");
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
+        if (cn_ptrs == 4 && !(mesh->cn_reset_seconds > 0.0)) {
+            set_dw_error(nullptr, "fu_gpu_dw_create: curve-number reset time must be positive");
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
+    }
+
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || count <= 0) {
+        set_dw_error(nullptr, err == cudaSuccess ? "no CUDA-capable GPU detected"
+                                                 : std::string("cudaGetDeviceCount failed: ") + cudaGetErrorString(err));
+        return FU_GPU_AGMG_ERR_NO_DEVICE;
+    }
+    int dev_id = cfg->agmg.device_id;
+    if (dev_id < 0 || dev_id >= count) {
+        set_dw_error(nullptr, "fu_gpu_dw_create: invalid CUDA device_id");
+        return FU_GPU_AGMG_ERR_NO_DEVICE;
+    }
+    DW_CUDA_TRY(nullptr, cudaSetDevice(dev_id));
+
+    const int32_t n = mesh->num_cells;
+    const int32_t nf = mesh->num_faces;
+    const int32_t u_nnz = mesh->upper_nnz;
+    const uint32_t cf_nnz = mesh->cell_face_offsets[n];
+    const int32_t grad_nnz = mesh->grad_row_ptr[nf];
+    int32_t num_total_cells = n;
+    for (int32_t f = 0; f < nf; ++f) {
+        if (mesh->face_cell_a[f] + 1 > num_total_cells) num_total_cells = mesh->face_cell_a[f] + 1;
+        if (mesh->face_cell_b[f] + 1 > num_total_cells) num_total_cells = mesh->face_cell_b[f] + 1;
+    }
+
+    // 1. Pack cell & face HTABs into warp-coalesced AoSoA-32 on host.
+    PackedCellHtab packed_cell;
+    if (!pack_cell_htab_aosoa32(n, mesh->cell_htab_offsets, mesh->cell_htab_elev,
+                                mesh->cell_htab_vol, packed_cell, nullptr)) {
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    PackedFaceHtab packed_face;
+    if (!pack_face_htab_aosoa32(nf, mesh->face_htab_offsets, mesh->face_htab_elev,
+                                mesh->face_htab_area, mesh->face_htab_perim,
+                                mesh->face_htab_manning_n, packed_face, nullptr)) {
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+
+    // 2. Build strictly-lower off-diagonal CSR for atomic-free symmetric P*z on GPU.
+    std::vector<int32_t> l_row_ptr, l_col_idx, l_val_slot;
+    build_lower_off_diag(n, mesh->upper_row_ptr, mesh->upper_col_idx,
+                         l_row_ptr, l_col_idx, l_val_slot);
+    const int32_t l_nnz = l_row_ptr[static_cast<size_t>(n)];
+    const int32_t reduce_blocks = (n + 255) / 256;
+    const int32_t face_blocks = (nf + 255) / 256;
+
+    // 3. Pre-allocation MemoryBudget VRAM accounting (DW engine + embedded AGMG estimate).
+    uint64_t dw_bytes = 0;
+    dw_bytes += static_cast<uint64_t>(n) * (4 + 4 + 1 + 8 * 10); // cell geom + hints + state/work vectors
+    dw_bytes += (static_cast<uint64_t>(n) + 1) * (4 + 4 + 4);   // upper/lower/cell_face row_ptr
+    dw_bytes += static_cast<uint64_t>(u_nnz) * (4 + 8);         // upper col_idx + values
+    dw_bytes += static_cast<uint64_t>(l_nnz) * (4 + 4);         // lower col_idx + val_slot
+    dw_bytes += static_cast<uint64_t>(cf_nnz) * 4;              // cell_face_entries
+    dw_bytes += static_cast<uint64_t>(nf) * (4 + 4 + 4 + 4 + 8 + 4 + 1 + 1 + 1 + 1 + 1 + 8 * 13); // face geom + work
+    dw_bytes += (static_cast<uint64_t>(nf) + 1) * 4 + static_cast<uint64_t>(grad_nnz) * (4 + 8);
+    dw_bytes += static_cast<uint64_t>(packed_cell.group_base.size()) * 4 +
+                static_cast<uint64_t>(n) * 2 +
+                static_cast<uint64_t>(packed_cell.elev.size()) * 4 * 2;
+    dw_bytes += static_cast<uint64_t>(packed_face.group_base.size()) * 4 +
+                static_cast<uint64_t>(nf) * 2 +
+                static_cast<uint64_t>(packed_face.elev.size()) * 4 * 4;
+    if (mesh->cn_retention) dw_bytes += static_cast<uint64_t>(n) * 8 * 9; // CN params + state
+    dw_bytes += static_cast<uint64_t>(reduce_blocks + 1) * sizeof(DwReduceSummary);
+    dw_bytes += static_cast<uint64_t>(face_blocks + 1) * sizeof(DwReportSummary);
+    dw_bytes += static_cast<uint64_t>(num_total_cells) + static_cast<uint64_t>(n) * 4 +
+                static_cast<uint64_t>(reduce_blocks) * 8 + 8;
+
+    uint64_t agmg_est = fu_agmg_internal::estimate_vram_bytes(n, u_nnz);
+    uint64_t total_est = dw_bytes + agmg_est;
+    if (cfg->agmg.max_vram_bytes > 0 && total_est > cfg->agmg.max_vram_bytes) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "VRAM memory budget exceeded for DW engine: estimated %.1f MiB "
+                      "(DW %.1f + AGMG %.1f) > configured cap %.1f MiB",
+                      static_cast<double>(total_est) / (1024.0 * 1024.0),
+                      static_cast<double>(dw_bytes) / (1024.0 * 1024.0),
+                      static_cast<double>(agmg_est) / (1024.0 * 1024.0),
+                      static_cast<double>(cfg->agmg.max_vram_bytes) / (1024.0 * 1024.0));
+        set_dw_error(nullptr, buf);
+        return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
+    }
+    size_t free_vram = 0, total_vram = 0;
+    DW_CUDA_TRY(nullptr, cudaMemGetInfo(&free_vram, &total_vram));
+    if (total_est > free_vram) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "insufficient free VRAM for DW engine: estimated %.1f MiB > free %.1f MiB",
+                      static_cast<double>(total_est) / (1024.0 * 1024.0),
+                      static_cast<double>(free_vram) / (1024.0 * 1024.0));
+        set_dw_error(nullptr, buf);
+        return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
+    }
+
+    // 4. Create handle and embedded AGMG handle sharing the exact same CUDA stream.
+    FuGpuDwHandle* h = new FuGpuDwHandle();
+    h->cfg = *cfg;
+    if (!std::isfinite(h->cfg.manning_scale) || h->cfg.manning_scale <= 0.0) {
+        h->cfg.manning_scale = DEFAULT_MANNING_ENGLISH_SCALE;
+    }
+    if (!std::isfinite(h->cfg.gradient_root_floor) || h->cfg.gradient_root_floor <= 0.0) {
+        h->cfg.gradient_root_floor = DEFAULT_GRADIENT_ROOT_FLOOR;
+    }
+    if (!std::isfinite(h->cfg.min_face_radius_ft) || h->cfg.min_face_radius_ft <= 0.0) {
+        h->cfg.min_face_radius_ft = DEFAULT_MIN_FACE_RADIUS_FT;
+    }
+    if (!std::isfinite(h->cfg.residual_area_fraction) || h->cfg.residual_area_fraction <= 0.0) {
+        h->cfg.residual_area_fraction = DEFAULT_RESIDUAL_AREA_FRACTION;
+    }
+    h->num_cells = n;
+    h->num_total_cells = num_total_cells;
+    h->num_faces = nf;
+    h->upper_nnz = u_nnz;
+    h->num_reduce_blocks = reduce_blocks;
+    h->num_face_blocks = face_blocks;
+    h->dw_vram_bytes = dw_bytes;
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_VRAM_ACTIVE")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->vram_active = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_VRAM_PARTIAL")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->enable_partial_grid = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    // Unmasked outer-2 skip: unset/0/off = off; 1/on/vol = the step's volume tolerance; a
+    // positive number = that residual-depth threshold in feet. Anything else is refused.
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DW_OUTER2_SKIP")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.empty() || v == "0" || v == "off" || v == "false" || v == "no") {
+            h->outer2_skip_mode = 0;
+        } else if (v == "1" || v == "on" || v == "vol") {
+            h->outer2_skip_mode = 1;
+        } else {
+            char* end = nullptr;
+            double t = std::strtod(v.c_str(), &end);
+            if (end == v.c_str() || *end != '\0' || !std::isfinite(t) || t <= 0.0) {
+                set_dw_error(nullptr, "FAST_UNSTEADY_GPU_DW_OUTER2_SKIP must be 0, 1, off, on, vol or a positive number");
+                delete h;
+                return FU_GPU_AGMG_ERR_INVALID_ARG;
+            }
+            h->outer2_skip_mode = 2;
+            h->outer2_skip_tol = t;
+        }
+    }
+    // Certified-inexact Krylov stop tolerance in feet (unset = 1e-6; 0/off = off).
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DW_CERT_TOL")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.empty() || v == "0" || v == "off" || v == "false" || v == "no") {
+            h->cert_tol = 0.0;
+        } else {
+            char* end = nullptr;
+            double t = std::strtod(v.c_str(), &end);
+            if (end == v.c_str() || *end != '\0' || !std::isfinite(t) || t <= 0.0) {
+                set_dw_error(nullptr, "FAST_UNSTEADY_GPU_DW_CERT_TOL must be 0, off or a positive number (ft)");
+                delete h;
+                return FU_GPU_AGMG_ERR_INVALID_ARG;
+            }
+            h->cert_tol = t;
+        }
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_DW_DIAG")) {
+        std::string v(e);
+        h->diag.enabled = !(v.empty() || v == "0" || v == "off");
+    }
+    // Front-local nonlinear pre-collapse: unset/0/off = off, 1/on = on. Its numeric controls
+    // must parse in full and stay in range, or the handle is refused.
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DW_ASPIN")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.empty() || v == "0" || v == "off" || v == "false" || v == "no") {
+            h->aspin_enabled = false;
+        } else if (v == "1" || v == "on" || v == "true" || v == "yes") {
+            h->aspin_enabled = true;
+        } else {
+            set_dw_error(nullptr, "FAST_UNSTEADY_GPU_DW_ASPIN must be 0, 1, off or on");
+            delete h;
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
+    }
+    {
+        auto parse_num = [](const char* name, double lo, double hi, double& out) -> bool {
+            const char* e = std::getenv(name);
+            if (!e) return true;
+            char* end = nullptr;
+            double t = std::strtod(e, &end);
+            if (end == e || *end != '\0' || !std::isfinite(t) || t < lo || t > hi) return false;
+            out = t;
+            return true;
+        };
+        double hops = h->aspin_hops, iters = h->aspin_max_iters, cells = h->aspin_max_cells;
+        double polish = h->aspin_polish_tol, factor = h->aspin_tol_factor;
+        // Hops stay below the partial-grid fringe level (5) so every subset edge is kept.
+        if (!parse_num("FAST_UNSTEADY_GPU_DW_ASPIN_HOPS", 0.0, 4.0, hops) ||
+            !parse_num("FAST_UNSTEADY_GPU_DW_ASPIN_MAX_ITERS", 1.0, 64.0, iters) ||
+            !parse_num("FAST_UNSTEADY_GPU_DW_ASPIN_MAX_CELLS", 16.0, 1.0e8, cells) ||
+            !parse_num("FAST_UNSTEADY_GPU_DW_ASPIN_POLISH_TOL", 0.0, 1.0, polish) ||
+            !parse_num("FAST_UNSTEADY_GPU_DW_ASPIN_TOL_FACTOR", 0.0, 1.0, factor)) {
+            set_dw_error(nullptr, "FAST_UNSTEADY_GPU_DW_ASPIN_* controls must be numbers in range "
+                                  "(HOPS 0-4, MAX_ITERS 1-64, MAX_CELLS >= 16, POLISH_TOL and "
+                                  "TOL_FACTOR 0-1)");
+            delete h;
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
+        h->aspin_hops = static_cast<int32_t>(hops);
+        h->aspin_max_iters = static_cast<int32_t>(iters);
+        h->aspin_max_cells = static_cast<int32_t>(cells);
+        h->aspin_polish_tol = polish;
+        h->aspin_tol_factor = factor;
+    }
+
+    FuGpuAgmgConfig agmg_cfg = cfg->agmg;
+    if (agmg_cfg.max_vram_bytes > dw_bytes) {
+        agmg_cfg.max_vram_bytes -= dw_bytes;
+    }
+    int32_t rc = fu_gpu_agmg_create(&agmg_cfg, &h->agmg);
+    if (rc != FU_GPU_AGMG_OK) {
+        set_dw_error(nullptr, fu_gpu_agmg_last_error(nullptr));
+        delete h;
+        return rc;
+    }
+    fu_agmg_internal::set_vram_active(h->agmg, h->vram_active);
+    rc = fu_gpu_agmg_analyze(h->agmg, n, mesh->upper_row_ptr, mesh->upper_col_idx);
+    if (rc != FU_GPU_AGMG_OK) {
+        set_dw_error(nullptr, fu_gpu_agmg_last_error(h->agmg));
+        delete h;
+        return rc;
+    }
+
+    auto alloc_upload = [&](auto** d_ptr, const auto* src, size_t count_elems) -> int32_t {
+        size_t elem_size = sizeof(**d_ptr);
+        size_t alloc_n = std::max<size_t>(count_elems, 1);
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(d_ptr, alloc_n * elem_size));
+        if (count_elems > 0 && src != nullptr) {
+            DW_CUDA_TRY(&h->last_error, cudaMemcpy(*d_ptr, src, count_elems * elem_size, cudaMemcpyHostToDevice));
+        } else {
+            DW_CUDA_TRY(&h->last_error, cudaMemset(*d_ptr, 0, alloc_n * elem_size));
+        }
+        return FU_GPU_AGMG_OK;
+    };
+    auto alloc_zero = [&](auto** d_ptr, size_t count_elems) -> int32_t {
+        size_t elem_size = sizeof(**d_ptr);
+        size_t alloc_n = std::max<size_t>(count_elems, 1);
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(d_ptr, alloc_n * elem_size));
+        DW_CUDA_TRY(&h->last_error, cudaMemset(*d_ptr, 0, alloc_n * elem_size));
+        return FU_GPU_AGMG_OK;
+    };
+
+    auto fail_cleanup = [&](int32_t code) -> int32_t {
+        set_dw_error(nullptr, h->last_error);
+        delete h;
+        return code;
+    };
+
+    if (cudaStreamCreate(&h->stream) != cudaSuccess) {
+        return fail_cleanup(dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaStreamCreate", __LINE__));
+    }
+    fu_agmg_internal::bind_external_stream(h->agmg, h->stream);
+
+    if (cudaEventCreate(&h->ev_forcing_start) != cudaSuccess ||
+        cudaEventCreate(&h->ev_assemble_start) != cudaSuccess ||
+        cudaEventCreate(&h->ev_assemble_end) != cudaSuccess ||
+        cudaEventCreate(&h->ev_rows_start) != cudaSuccess ||
+        cudaEventCreate(&h->ev_rows_end) != cudaSuccess ||
+        cudaEventCreate(&h->ev_finish_start) != cudaSuccess ||
+        cudaEventCreate(&h->ev_finish_end) != cudaSuccess) {
+        return fail_cleanup(dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaEventCreate", __LINE__));
+    }
+
+    // Upload static mesh, CSRs, gradients, AoSoA-32 HTABs, and initial stage ONCE.
+    if ((rc = alloc_upload(&h->d_cell_min_elev, mesh->cell_min_elev, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_cell_surface_area, mesh->cell_surface_area, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_stage, mesh->initial_stage, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_upper_row_ptr, mesh->upper_row_ptr, static_cast<size_t>(n) + 1)) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_upper_col_idx, mesh->upper_col_idx, static_cast<size_t>(u_nnz))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_lower_row_ptr, l_row_ptr.data(), static_cast<size_t>(n) + 1)) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_lower_col_idx, l_col_idx.data(), static_cast<size_t>(l_nnz))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_lower_val_slot, l_val_slot.data(), static_cast<size_t>(l_nnz))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_cell_a, mesh->face_cell_a, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_cell_b, mesh->face_cell_b, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_length, mesh->face_length, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_min_elev, mesh->face_min_elev, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_inv_dist, mesh->face_inv_dist, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_output_inv_dist, mesh->face_output_inv_dist, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_upper_slot, mesh->face_upper_slot, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_is_boundary, mesh->face_is_boundary, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_face_boundary_sign, mesh->face_boundary_sign, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_cell_face_offsets, mesh->cell_face_offsets, static_cast<size_t>(n) + 1)) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_cell_face_entries, mesh->cell_face_entries, static_cast<size_t>(cf_nnz))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_grad_row_ptr, mesh->grad_row_ptr, static_cast<size_t>(nf) + 1)) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_grad_nbr_face, mesh->grad_nbr_face, static_cast<size_t>(grad_nnz))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_grad_weight, mesh->grad_weight, static_cast<size_t>(grad_nnz))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_chtab_group_base, packed_cell.group_base.data(), packed_cell.group_base.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_chtab_len, packed_cell.lengths.data(), packed_cell.lengths.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_chtab_z, packed_cell.elev.data(), packed_cell.elev.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_chtab_v, packed_cell.vol.data(), packed_cell.vol.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_cell_seg_hints, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_fhtab_group_base, packed_face.group_base.data(), packed_face.group_base.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_fhtab_len, packed_face.lengths.data(), packed_face.lengths.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_fhtab_z, packed_face.elev.data(), packed_face.elev.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_fhtab_a, packed_face.area.data(), packed_face.area.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_fhtab_p, packed_face.perim.data(), packed_face.perim.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_fhtab_n, packed_face.manning_n.data(), packed_face.manning_n.size())) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_seg_hints, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_outer_stage, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_discharge, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_upload(&h->d_prev_stage, mesh->initial_stage, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_prev_discharge, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_upper_values, static_cast<size_t>(u_nnz))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_rhs, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_conductance_sum, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_target, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_stage_pdiag_iter1, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_stage_pdiag_outer, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_stage_tgt_iter1, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_stage_tgt_outer, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_normal_grad, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_conveyance, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_corr_conv, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_conductance, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_weight, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_outer_stage_weight, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_bc_val, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_override_k, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_type_step, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_flow_area, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_pressure_factor, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_face_is_nd, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_block_reduce, static_cast<size_t>(reduce_blocks))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_final_reduce, 1)) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_block_report, static_cast<size_t>(face_blocks))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_final_report, 1)) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_pg_levels, static_cast<size_t>(num_total_cells))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_pg_pos, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_pg_block_counts, static_cast<size_t>(reduce_blocks))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_pg_block_offsets, static_cast<size_t>(reduce_blocks))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_zero(&h->d_pg_counts, 2)) != FU_GPU_AGMG_OK) {
+        return fail_cleanup(rc);
+    }
+    if (h->vram_active) {
+        if ((rc = alloc_zero(&h->d_tile_active, static_cast<size_t>((n + 31) / 32))) != FU_GPU_AGMG_OK) {
+            return fail_cleanup(rc);
+        }
+        h->dw_vram_bytes += static_cast<uint64_t>((n + 31) / 32) * sizeof(uint32_t);
+    }
+    if (h->cert_tol > 0.0) {
+        if ((rc = alloc_zero(&h->d_cert_inv_area, static_cast<size_t>(n))) != FU_GPU_AGMG_OK) {
+            return fail_cleanup(rc);
+        }
+        h->dw_vram_bytes += static_cast<uint64_t>(n) * sizeof(double);
+        rc = fu_agmg_internal::set_certified_stop(h->agmg, h->d_cert_inv_area, h->cert_tol);
+        if (rc != FU_GPU_AGMG_OK) {
+            h->last_error = fu_gpu_agmg_last_error(h->agmg);
+            return fail_cleanup(rc);
+        }
+        h->cert_tol_active = h->cert_tol;
+    }
+
+    if (mesh->cn_retention) {
+        if ((rc = alloc_upload(&h->d_cn_retention, mesh->cn_retention, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+            (rc = alloc_upload(&h->d_cn_abstraction, mesh->cn_abstraction, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+            (rc = alloc_upload(&h->d_cn_minimum_rate, mesh->cn_minimum_rate, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+            (rc = alloc_upload(&h->d_cn_pervious, mesh->cn_pervious, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+            (rc = alloc_zero(&h->d_cn_rainfall, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+            (rc = alloc_zero(&h->d_cn_infiltrated, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+            (rc = alloc_zero(&h->d_cn_excess, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+            (rc = alloc_zero(&h->d_cn_dry_seconds, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+            (rc = alloc_zero(&h->d_cn_excess_total, static_cast<size_t>(n))) != FU_GPU_AGMG_OK) {
+            return fail_cleanup(rc);
+        }
+        h->has_cn = 1;
+        h->cn_reset_seconds = mesh->cn_reset_seconds;
+        h->cn_native_rounding = mesh->cn_native_rounding;
+    }
+
+    if (cudaMallocHost(&h->h_report_pinned, sizeof(DwReportSummary)) != cudaSuccess) {
+        return fail_cleanup(dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaMallocHost(report)", __LINE__));
+    }
+    if (cudaMallocHost(&h->h_summary_pinned, sizeof(DwReduceSummary)) != cudaSuccess) {
+        return fail_cleanup(dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaMallocHost(summary)", __LINE__));
+    }
+    if (cudaMallocHost(&h->h_pg_counts_pinned, 2 * sizeof(int32_t)) != cudaSuccess) {
+        return fail_cleanup(dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaMallocHost(pg_counts)", __LINE__));
+    }
+
+    *out = h;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
+                                       const FuGpuDwStepInput* in,
+                                       FuGpuDwStepOutput* out) {
+    if (!h || !in) {
+        set_dw_error(h ? &h->last_error : nullptr, "fu_gpu_dw_step: null handle or input");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(in->dt) || in->dt <= 0.0 ||
+        !std::isfinite(in->theta) || in->theta < 0.5 || in->theta > 1.0 ||
+        !std::isfinite(in->stage_tolerance) || in->stage_tolerance <= 0.0 ||
+        !std::isfinite(in->volume_tolerance) || in->volume_tolerance <= 0.0 ||
+        in->max_iterations <= 0) {
+        set_dw_error(&h->last_error, "fu_gpu_dw_step: invalid time-step or tolerance controls");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (in->num_stage_faces < 0 || in->num_flux_faces < 0 || in->num_normal_depth_faces < 0 ||
+        (in->num_stage_faces > 0 && !in->stage_faces) ||
+        (in->num_flux_faces > 0 && !in->flux_faces) ||
+        (in->num_normal_depth_faces > 0 && !in->normal_depth_faces)) {
+        set_dw_error(&h->last_error, "fu_gpu_dw_step: invalid boundary face count or null pointer");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const auto step_t0 = std::chrono::steady_clock::now();
+    if (h->cert_tol > 0.0 && h->d_cert_inv_area) {
+        // Keep the certified stop well inside this step's volume test, so a tight volume
+        // tolerance is never held up by the linear stop.
+        const double eff = std::min(h->cert_tol, 1e-3 * in->volume_tolerance);
+        if (eff != h->cert_tol_active) {
+            int32_t rc = fu_agmg_internal::set_certified_stop(h->agmg, h->d_cert_inv_area, eff);
+            if (rc != FU_GPU_AGMG_OK) {
+                set_dw_error(&h->last_error, fu_gpu_agmg_last_error(h->agmg));
+                return rc;
+            }
+            h->cert_tol_active = eff;
+        }
+    }
+
+    const int32_t n = h->num_cells;
+    const int32_t nf = h->num_faces;
+    const int blk = 256;
+    const int grd_cells = (n + blk - 1) / blk;
+    const int grd_faces = (nf + blk - 1) / blk;
+    const bool device_rain = in->uniform_rain_rate >= 0.0;
+    if (device_rain && (!std::isfinite(in->uniform_rain_rate) || in->source_rates != nullptr)) {
+        set_dw_error(&h->last_error, "fu_gpu_dw_step: uniform rain needs a finite rate and no source_rates");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (h->prev_dt > 0.0) {
+        fu_agmg_internal::set_warm_scale(h->agmg, in->dt / h->prev_dt);
+    }
+    h->prev_dt = in->dt;
+    const double dt = in->dt;
+    const double implicit_dt = in->theta * dt;
+    const double explicit_dt = (1.0 - in->theta) * dt;
+
+    // Upload compact per-step BCs & optional source rates (tiny H2D, 0 bytes when absent).
+    if (in->num_stage_faces > 0) {
+        int32_t rc = h->ensure_stage_bc_cap(in->num_stage_faces);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        size_t bytes = static_cast<size_t>(in->num_stage_faces) * sizeof(FuGpuDwStageBc);
+        std::memcpy(h->h_stage_bc_pinned, in->stage_faces, bytes);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_stage_bc, h->h_stage_bc_pinned, bytes,
+                                                    cudaMemcpyHostToDevice, h->stream));
+    }
+    if (in->num_flux_faces > 0) {
+        int32_t rc = h->ensure_flux_bc_cap(in->num_flux_faces);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        size_t bytes = static_cast<size_t>(in->num_flux_faces) * sizeof(FuGpuDwFluxBc);
+        std::memcpy(h->h_flux_bc_pinned, in->flux_faces, bytes);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_flux_bc, h->h_flux_bc_pinned, bytes,
+                                                    cudaMemcpyHostToDevice, h->stream));
+    }
+    if (in->num_normal_depth_faces > 0) {
+        int32_t rc = h->ensure_nd_bc_cap(in->num_normal_depth_faces);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        size_t bytes = static_cast<size_t>(in->num_normal_depth_faces) * sizeof(FuGpuDwNormalDepthBc);
+        std::memcpy(h->h_nd_bc_pinned, in->normal_depth_faces, bytes);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_nd_bc, h->h_nd_bc_pinned, bytes,
+                                                    cudaMemcpyHostToDevice, h->stream));
+    }
+    const double* d_src_ptr = nullptr;
+    if (in->source_rates != nullptr) {
+        int32_t rc = h->ensure_source_buf();
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        size_t bytes = static_cast<size_t>(n) * sizeof(double);
+        std::memcpy(h->h_source_rates_pinned, in->source_rates, bytes);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_source_rates, h->h_source_rates_pinned, bytes,
+                                                    cudaMemcpyHostToDevice, h->stream));
+        d_src_ptr = h->d_source_rates;
+    }
+
+    if (device_rain) {
+        int32_t rc = h->ensure_rain_buf();
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        dw_uniform_rain_kernel<<<grd_cells, blk, 0, h->stream>>>(
+            n, in->uniform_rain_rate, dt, h->has_cn, h->cn_reset_seconds,
+            h->cn_native_rounding, h->d_cn_retention, h->d_cn_abstraction,
+            h->d_cn_minimum_rate, h->d_cn_pervious, h->d_cell_surface_area,
+            h->d_cn_rainfall, h->d_cn_infiltrated, h->d_cn_excess,
+            h->d_cn_dry_seconds, h->d_cn_excess_total, h->d_source_rates,
+            h->d_rain_partials);
+        dw_rain_sum_kernel<<<1, blk, 0, h->stream>>>(grd_cells, h->d_rain_partials, h->d_rain_sum);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_rain_sum_pinned, h->d_rain_sum,
+                                                    sizeof(double), cudaMemcpyDeviceToHost, h->stream));
+        d_src_ptr = h->d_source_rates;
+    }
+
+    // Snapshot the step-start state for the theta-weighted boundary volumes and for
+    // host output rows, which rebuild this step's forcing from these stages.
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_prev_stage, h->d_stage,
+                                                static_cast<size_t>(n) * sizeof(double),
+                                                cudaMemcpyDeviceToDevice, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_prev_discharge, h->d_discharge,
+                                                static_cast<size_t>(nf) * sizeof(double),
+                                                cudaMemcpyDeviceToDevice, h->stream));
+
+    // ------------------------------------------------------------------------
+    // Phase 1: Exact 7.0.2 Face Forcing in VRAM
+    // ------------------------------------------------------------------------
+    DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_forcing_start, h->stream));
+    dw_forcing_stage1_kernel<<<grd_faces, blk, 0, h->stream>>>(
+        nf, h->cfg.manning_scale, h->cfg.min_face_radius_ft,
+        h->d_face_cell_a, h->d_face_cell_b, h->d_face_length, h->d_face_min_elev,
+        h->d_face_inv_dist, h->d_face_is_boundary, h->d_cell_min_elev, h->d_stage,
+        h->d_fhtab_group_base, h->d_fhtab_len, h->d_fhtab_z, h->d_fhtab_a, h->d_fhtab_p, h->d_fhtab_n,
+        h->d_face_seg_hints, h->d_face_normal_grad, h->d_face_conveyance, h->d_face_corr_conv,
+        h->d_face_bc_val, h->d_face_override_k, h->d_face_type_step,
+        h->d_face_flow_area, h->d_face_is_nd);
+
+    if (in->num_stage_faces > 0) {
+        int g = (in->num_stage_faces + blk - 1) / blk;
+        dw_apply_stage_bc_kernel<<<g, blk, 0, h->stream>>>(
+            in->num_stage_faces, n, h->cfg.manning_scale, h->cfg.min_face_radius_ft,
+            h->d_stage_bc, h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign,
+            h->d_face_length, h->d_face_inv_dist, h->d_stage,
+            h->d_fhtab_group_base, h->d_fhtab_len, h->d_fhtab_z, h->d_fhtab_a, h->d_fhtab_p, h->d_fhtab_n,
+            h->d_face_seg_hints, h->d_face_normal_grad, h->d_face_conveyance, h->d_face_corr_conv,
+            h->d_face_bc_val, h->d_face_override_k, h->d_face_type_step, h->d_face_flow_area);
+    }
+    if (in->num_flux_faces > 0) {
+        int g = (in->num_flux_faces + blk - 1) / blk;
+        dw_apply_flux_bc_kernel<<<g, blk, 0, h->stream>>>(
+            in->num_flux_faces, n, h->d_flux_bc,
+            h->d_face_cell_a, h->d_face_cell_b, h->d_face_min_elev, h->d_face_inv_dist, h->d_stage,
+            h->d_face_normal_grad, h->d_face_bc_val, h->d_face_type_step, h->d_face_flow_area);
+    }
+    if (in->num_normal_depth_faces > 0) {
+        int g = (in->num_normal_depth_faces + blk - 1) / blk;
+        dw_apply_nd_bc_kernel<<<g, blk, 0, h->stream>>>(
+            in->num_normal_depth_faces, n, h->cfg.manning_scale, h->d_nd_bc,
+            h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign, h->d_face_length, h->d_stage,
+            h->d_fhtab_group_base, h->d_fhtab_len, h->d_fhtab_z, h->d_fhtab_a, h->d_fhtab_p, h->d_fhtab_n,
+            h->d_face_seg_hints, h->d_face_bc_val, h->d_face_type_step,
+            h->d_face_flow_area, h->d_face_is_nd);
+    }
+
+    dw_forcing_stage2_kernel<<<grd_faces, blk, 0, h->stream>>>(
+        nf, implicit_dt, h->cfg.gradient_root_floor,
+        h->d_face_inv_dist, h->d_grad_row_ptr, h->d_grad_nbr_face, h->d_grad_weight,
+        h->d_face_normal_grad, h->d_face_conveyance, h->d_face_corr_conv, h->d_face_override_k,
+        h->d_face_type_step, h->d_face_conductance, h->d_face_weight, h->d_face_outer_stage_weight,
+        h->d_face_pressure_factor);
+
+    // ------------------------------------------------------------------------
+    // Phase 2: Atomic-Free Cell-Row Matrix & Target Assembly in VRAM
+    // ------------------------------------------------------------------------
+    DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_assemble_start, h->stream));
+    if (h->d_tile_active) {
+        DW_CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_tile_active, 0,
+                                                    static_cast<size_t>((n + 31) / 32) * sizeof(uint32_t),
+                                                    h->stream));
+        dw_tile_mask_kernel<<<grd_cells, blk, 0, h->stream>>>(
+            n, h->d_cell_face_offsets, h->d_cell_face_entries, h->d_face_type_step,
+            h->d_face_weight, h->d_face_outer_stage_weight, h->d_face_conductance,
+            h->d_face_bc_val, d_src_ptr, h->d_tile_active);
+    }
+    dw_assemble_kernel<<<grd_cells, blk, 0, h->stream>>>(
+        n, dt, explicit_dt, h->d_cell_surface_area, h->d_upper_row_ptr,
+        h->d_cell_face_offsets, h->d_cell_face_entries,
+        h->d_face_cell_a, h->d_face_cell_b, h->d_face_upper_slot,
+        h->d_face_type_step, h->d_face_weight, h->d_face_outer_stage_weight,
+        h->d_face_conductance, h->d_face_bc_val, h->d_stage, d_src_ptr,
+        h->d_chtab_group_base, h->d_chtab_len, h->d_chtab_z, h->d_chtab_v, h->d_cell_seg_hints,
+        h->d_upper_values, h->d_conductance_sum, h->d_target,
+        h->d_stage_pdiag_iter1, h->d_stage_pdiag_outer,
+        h->d_stage_tgt_iter1, h->d_stage_tgt_outer, h->d_outer_stage, h->d_tile_active);
+    DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_assemble_end, h->stream));
+
+    // ------------------------------------------------------------------------
+    // Phase 3 & 4: Casulli Inner Volume-Balance Newton Loop (100% in VRAM)
+    // ------------------------------------------------------------------------
+    int32_t outer_iterations = 1;
+    int32_t inner_iterations = 0;
+    int32_t iterations = 0;
+    int32_t total_krylov_iters = 0;
+    int32_t step_refresh_kind = 1;
+    bool step_matrix_refreshed = false;
+
+    bool has_accepted_before = false;
+    double accepted_before_depth = 0.0;
+    int32_t accepted_before_cell = -1;
+
+    double forcing_ms = 0.0;
+    double assemble_ms = 0.0;
+    double refresh_ms = 0.0;
+    double rows_spmv_ms = 0.0;
+    double solve_ms = 0.0;
+    double finish_ms = 0.0;
+    bool measured_front = false;
+
+    DwReduceSummary summary{};
+    double reported_res_depth = 0.0;
+    int32_t reported_res_cell = -1;
+    bool step_converged = false;
+    int32_t aspin_passes = 0;
+    bool need_aspin_polish = false;
+
+    while (true) {
+        // The host evaluates cell volumes with each residual, except the one repeated after an
+        // accepted unconditional correction.
+        if (h->d_volume_stage && !has_accepted_before) {
+            DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_volume_stage, h->d_stage,
+                                                        static_cast<size_t>(n) * sizeof(double),
+                                                        cudaMemcpyDeviceToDevice, h->stream));
+        }
+        DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_rows_start, h->stream));
+        dw_rows_spmv_reduce_kernel<<<grd_cells, blk, 0, h->stream>>>(
+            n, (outer_iterations > 1) ? 1 : 0, h->cfg.residual_area_fraction,
+            h->d_cell_min_elev, h->d_cell_surface_area,
+            h->d_upper_row_ptr, h->d_upper_col_idx,
+            h->d_lower_row_ptr, h->d_lower_col_idx, h->d_lower_val_slot,
+            h->d_conductance_sum, h->d_target,
+            h->d_stage_pdiag_iter1, h->d_stage_pdiag_outer,
+            h->d_stage_tgt_iter1, h->d_stage_tgt_outer,
+            h->d_stage, h->d_outer_stage,
+            h->d_chtab_group_base, h->d_chtab_len, h->d_chtab_z, h->d_chtab_v, h->d_cell_seg_hints,
+            h->d_upper_values, h->d_rhs, h->d_cert_inv_area, h->d_block_reduce);
+        dw_reduce_finalize_kernel<<<1, blk, 0, h->stream>>>(
+            h->num_reduce_blocks, h->d_block_reduce, h->d_final_reduce);
+        DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_rows_end, h->stream));
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_summary_pinned, h->d_final_reduce,
+                                                    sizeof(DwReduceSummary),
+                                                    cudaMemcpyDeviceToHost, h->stream));
+        DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+        summary = *h->h_summary_pinned;
+
+        float ms_tmp = 0.0f;
+        if (!measured_front) {
+            DW_CUDA_TRY(&h->last_error, cudaEventElapsedTime(&ms_tmp, h->ev_forcing_start, h->ev_assemble_start));
+            forcing_ms = static_cast<double>(ms_tmp);
+            DW_CUDA_TRY(&h->last_error, cudaEventElapsedTime(&ms_tmp, h->ev_assemble_start, h->ev_assemble_end));
+            assemble_ms = static_cast<double>(ms_tmp);
+            measured_front = true;
+        }
+        DW_CUDA_TRY(&h->last_error, cudaEventElapsedTime(&ms_tmp, h->ev_rows_start, h->ev_rows_end));
+        rows_spmv_ms += static_cast<double>(ms_tmp);
+
+        if (summary.nonfinite_flag != 0) {
+            set_dw_error(&h->last_error, "fu_gpu_dw_step: non-finite stage or volume residual");
+            return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+        }
+
+        // Exact convergence test matching `dw.rs:837-931`.
+        bool accepted_before = has_accepted_before;
+        has_accepted_before = false;
+        reported_res_depth = accepted_before ? accepted_before_depth : summary.max_res_depth;
+        reported_res_cell = accepted_before ? accepted_before_cell : summary.max_res_cell;
+
+        const bool volume_ok =
+            accepted_before || ((inner_iterations > 0 || summary.max_vol_res == 0.0) &&
+                                summary.max_res_depth < in->volume_tolerance);
+        // After a local collapse the outer iteration may end without another full solve only
+        // when every cell, wet or dry, balances within `aspin_polish_tol` (0 = always polish).
+        bool aspin_blocks_exit = false;
+        if (need_aspin_polish) {
+            need_aspin_polish = false;
+            aspin_blocks_exit = !(h->aspin_polish_tol > 0.0 &&
+                                  summary.max_res_depth_unmasked < h->aspin_polish_tol);
+            if (volume_ok && !aspin_blocks_exit) {
+                h->diag.aspin_exit += 1;
+            } else {
+                h->diag.aspin_polish += 1;
+            }
+        }
+        if (volume_ok && !aspin_blocks_exit) {
+            if (h->diag.enabled && outer_iterations == 1) {
+                h->diag.o1_newton_hist[std::min(inner_iterations, 4)] += 1;
+            }
+            if (summary.max_correction < in->stage_tolerance ||
+                outer_iterations == in->max_iterations) {
+                step_converged = (summary.max_correction < in->stage_tolerance);
+                if (h->diag.enabled && outer_iterations == 1 && step_converged) {
+                    h->diag.o1_stage_converged += 1;
+                }
+                break;
+            }
+            if (h->diag.enabled && outer_iterations == 1 && inner_iterations > 0) {
+                const double unmasked = summary.max_res_depth_unmasked;
+                h->diag.o1_accept += 1;
+                if (unmasked < 1e-6) h->diag.o1_unmasked_lt_1e6 += 1;
+                if (unmasked < 1e-5) h->diag.o1_unmasked_lt_1e5 += 1;
+                if (unmasked < in->volume_tolerance) {
+                    h->diag.o1_unmasked_lt_vol += 1;
+                } else {
+                    h->diag.o1_unmasked_ge_vol += 1;
+                }
+            }
+            if (h->enable_partial_grid && in->theta == 1.0) {
+                bool pg_accepted = false;
+                int32_t pg_solves = 0;
+                double pg_max_vol = 0.0, pg_res_depth = 0.0, pg_max_corr = 0.0;
+                int32_t pg_res_cell = -1, pg_corr_cell = -1;
+                const auto pg_t0 = std::chrono::steady_clock::now();
+                int32_t pg_rc = h->try_partial_correction(
+                    in, d_src_ptr, outer_iterations, pg_accepted, pg_solves,
+                    pg_max_vol, pg_res_depth, pg_res_cell, pg_max_corr, pg_corr_cell,
+                    total_krylov_iters, refresh_ms, solve_ms);
+                if (pg_rc != FU_GPU_AGMG_OK) return pg_rc;
+                if (h->diag.enabled) {
+                    h->diag.pg_calls += 1;
+                    h->diag.pg_ms += std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - pg_t0)
+                                         .count();
+                    if (pg_accepted) {
+                        h->diag.pg_accepted += 1;
+                        h->diag.pg_solves += static_cast<uint64_t>(pg_solves);
+                    }
+                }
+                if (pg_accepted) {
+                    iterations += pg_solves;
+                    outer_iterations += pg_solves;
+                    inner_iterations = pg_solves;
+                    summary.max_vol_res = pg_max_vol;
+                    reported_res_depth = pg_res_depth;
+                    reported_res_cell = pg_res_cell;
+                    summary.max_correction = pg_max_corr;
+                    summary.max_corr_cell = pg_corr_cell;
+                    step_converged = true;
+                    break;
+                }
+            }
+            // Unmasked full-mesh outer-2 skip (after the local partial grid declined, which
+            // leaves `d_stage` untouched): outer iteration 1 already balances every cell, wet or
+            // dry, of the outer-2 system (which differs from outer 1 only in its stage-face
+            // weights) within the threshold, so a full outer 2 would end after one unconditional
+            // correction of that size. The step ends here instead.
+            if (h->outer2_skip_mode != 0 && outer_iterations == 1 && inner_iterations > 0) {
+                double unmasked = summary.max_res_depth_unmasked;
+                if (in->num_stage_faces > 0) {
+                    // Re-evaluate the residual with the outer-2 stage weights at this stage.
+                    dw_rows_spmv_reduce_kernel<<<grd_cells, blk, 0, h->stream>>>(
+                        n, 1, h->cfg.residual_area_fraction,
+                        h->d_cell_min_elev, h->d_cell_surface_area,
+                        h->d_upper_row_ptr, h->d_upper_col_idx,
+                        h->d_lower_row_ptr, h->d_lower_col_idx, h->d_lower_val_slot,
+                        h->d_conductance_sum, h->d_target,
+                        h->d_stage_pdiag_iter1, h->d_stage_pdiag_outer,
+                        h->d_stage_tgt_iter1, h->d_stage_tgt_outer,
+                        h->d_stage, h->d_outer_stage,
+                        h->d_chtab_group_base, h->d_chtab_len, h->d_chtab_z, h->d_chtab_v, h->d_cell_seg_hints,
+                        h->d_upper_values, h->d_rhs, h->d_cert_inv_area, h->d_block_reduce);
+                    dw_reduce_finalize_kernel<<<1, blk, 0, h->stream>>>(
+                        h->num_reduce_blocks, h->d_block_reduce, h->d_final_reduce);
+                    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_summary_pinned, h->d_final_reduce,
+                                                                sizeof(DwReduceSummary),
+                                                                cudaMemcpyDeviceToHost, h->stream));
+                    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+                    const DwReduceSummary outer2 = *h->h_summary_pinned;
+                    if (outer2.nonfinite_flag != 0) {
+                        set_dw_error(&h->last_error, "fu_gpu_dw_step: non-finite outer-2 residual");
+                        return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+                    }
+                    unmasked = outer2.max_res_depth_unmasked;
+                    h->diag.stage_face_reevals += 1;
+                }
+                const double skip_tol = (h->outer2_skip_mode == 1) ? in->volume_tolerance
+                                                                    : h->outer2_skip_tol;
+                if (unmasked < skip_tol) {
+                    step_converged = true;
+                    h->diag.outer2_skipped += 1;
+                    break;
+                }
+            }
+            DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_outer_stage, h->d_stage,
+                                                        static_cast<size_t>(n) * sizeof(double),
+                                                        cudaMemcpyDeviceToDevice, h->stream));
+            outer_iterations += 1;
+            inner_iterations = 0;
+            aspin_passes = 0;
+            need_aspin_polish = false;
+            if (outer_iterations == 2) h->diag.outer2_full += 1;
+            if (outer_iterations == 3) h->diag.outer_ge3 += 1;
+            continue;
+        }
+
+        if (inner_iterations == in->max_iterations) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "VRAM DW volume balance did not converge: max_vol_res=%.3e ft^3, "
+                          "res_depth=%.3e ft (cell %d), max_corr=%.3e ft",
+                          summary.max_vol_res, summary.max_res_depth, summary.max_res_cell,
+                          summary.max_correction);
+            set_dw_error(&h->last_error, buf);
+            return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+        }
+
+        // Front-local nonlinear pre-collapse: one pass per outer iteration, after a full solve.
+        if (h->aspin_enabled && inner_iterations >= 1 && aspin_passes < h->aspin_max_passes) {
+            aspin_passes += 1;
+            bool applied = false;
+            int32_t cells = 0, local_solves = 0;
+            const auto as_t0 = std::chrono::steady_clock::now();
+            int32_t as_rc = h->try_aspin_collapse(in, (outer_iterations > 1) ? 1 : 0, applied, cells,
+                                                  local_solves, total_krylov_iters, refresh_ms, solve_ms);
+            if (as_rc != FU_GPU_AGMG_OK) return as_rc;
+            h->diag.aspin_calls += 1;
+            h->diag.aspin_ms += std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - as_t0)
+                                    .count();
+            if (applied) {
+                h->diag.aspin_applied += 1;
+                h->diag.aspin_cells += static_cast<uint64_t>(cells);
+                h->diag.aspin_local_solves += static_cast<uint64_t>(local_solves);
+                need_aspin_polish = true;
+                continue;
+            }
+        }
+
+        if (inner_iterations == 0 && summary.max_res_depth < in->volume_tolerance) {
+            has_accepted_before = true;
+            accepted_before_depth = summary.max_res_depth;
+            accepted_before_cell = summary.max_res_cell;
+        }
+
+        // Refresh AGMG matrix directly from device-resident `d_upper_values` (ZERO H2D!).
+        double this_ref_ms = 0.0;
+        int32_t iter_ref_kind = 1;
+        if (!step_matrix_refreshed) {
+            int32_t rc = fu_agmg_internal::refresh_galerkin_device(
+                h->agmg, h->d_upper_values, false, iter_ref_kind, this_ref_ms);
+            if (rc != FU_GPU_AGMG_OK) {
+                set_dw_error(&h->last_error, fu_gpu_agmg_last_error(h->agmg));
+                return rc;
+            }
+            step_refresh_kind = iter_ref_kind;
+            step_matrix_refreshed = true;
+        } else {
+            int32_t rc = fu_agmg_internal::refresh_diag_from_upper_device(
+                h->agmg, h->d_upper_values, h->d_upper_row_ptr, this_ref_ms);
+            if (rc != FU_GPU_AGMG_OK) {
+                set_dw_error(&h->last_error, fu_gpu_agmg_last_error(h->agmg));
+                return rc;
+            }
+            iter_ref_kind = 1;
+        }
+        refresh_ms += this_ref_ms;
+
+        // Solve A * delta = rhs 100% in VRAM via embedded AGMG. Inexact Newton:
+        // scale the Krylov tolerance with how far the volume residual sits above
+        // its tolerance (full tolerance at or below it, and on the unconditional
+        // first inner solve of an already converged residual); the nonlinear
+        // convergence test above re-checks the true residual every iteration.
+        double tol_scale = 1.0;
+        if (!(inner_iterations == 0 && summary.max_res_depth < in->volume_tolerance) &&
+            in->volume_tolerance > 0.0) {
+            double ratio = summary.max_res_depth / in->volume_tolerance;
+            if (std::isfinite(ratio) && ratio > 1.0) {
+                tol_scale = std::min(ratio, 1000.0);
+            }
+        }
+        int32_t krylov_it = 0, used_k = 0;
+        bool lin_conv = false;
+        double this_solve_ms = 0.0, extra_rebuild_ms = 0.0;
+        int32_t rc = fu_agmg_internal::solve_device(
+            h->agmg, h->d_rhs, h->d_upper_values, nullptr, tol_scale,
+            iter_ref_kind, krylov_it, used_k, lin_conv, this_solve_ms, extra_rebuild_ms);
+        if (rc != FU_GPU_AGMG_OK) {
+            set_dw_error(&h->last_error, fu_gpu_agmg_last_error(h->agmg));
+            return rc;
+        }
+        if (extra_rebuild_ms > 0.0) {
+            refresh_ms += extra_rebuild_ms;
+            step_refresh_kind = 0;
+        }
+        solve_ms += this_solve_ms;
+        total_krylov_iters += krylov_it;
+        if (outer_iterations == 1) {
+            h->diag.solves_o1 += 1;
+            h->diag.krylov_o1 += static_cast<uint64_t>(krylov_it);
+            h->diag.solve_ms_o1 += this_solve_ms;
+        } else {
+            h->diag.solves_o2 += 1;
+            h->diag.krylov_o2 += static_cast<uint64_t>(krylov_it);
+            h->diag.solve_ms_o2 += this_solve_ms;
+        }
+
+        // Apply delta in VRAM: stage[i] += agmg->d_x[i].
+        const double* d_delta = fu_agmg_internal::get_solution_device_ptr(h->agmg);
+        dw_apply_delta_kernel<<<grd_cells, blk, 0, h->stream>>>(n, d_delta, h->d_stage);
+
+        inner_iterations += 1;
+        iterations += 1;
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 5: Finish Step — Unclamped Face Discharges, Then Bed-Invert Clamp
+    // ------------------------------------------------------------------------
+    DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_finish_start, h->stream));
+    dw_finish_discharge_kernel<<<grd_faces, blk, 0, h->stream>>>(
+        nf, n, h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign,
+        h->d_face_type_step, h->d_face_conductance, h->d_face_bc_val,
+        h->d_stage, h->d_discharge);
+    dw_clamp_stage_kernel<<<grd_cells, blk, 0, h->stream>>>(
+        n, h->d_cell_min_elev, h->d_stage);
+    DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_finish_end, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaEventSynchronize(h->ev_finish_end));
+    float finish_ms_f = 0.0f;
+    DW_CUDA_TRY(&h->last_error, cudaEventElapsedTime(&finish_ms_f, h->ev_finish_start, h->ev_finish_end));
+    finish_ms = static_cast<double>(finish_ms_f);
+
+    // Per-step report at the accepted (clamped) stage: max face Courant + boundary volumes.
+    dw_report_kernel<<<grd_faces, blk, 0, h->stream>>>(
+        nf, n, dt, in->theta,
+        h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign,
+        h->d_face_inv_dist, h->d_face_output_inv_dist,
+        h->d_face_type_step, h->d_face_is_nd,
+        h->d_face_flow_area, h->d_face_pressure_factor, h->d_face_bc_val,
+        h->d_stage, h->d_discharge, h->d_prev_discharge, h->d_block_report);
+    dw_report_finalize_kernel<<<1, blk, 0, h->stream>>>(
+        h->num_face_blocks, h->d_block_report, h->d_final_report);
+    if (h->region_count > 0) {
+        dw_region_flow_kernel<<<(h->region_count + blk - 1) / blk, blk, 0, h->stream>>>(
+            h->region_count, h->d_region_faces, h->d_face_cell_a, h->d_face_cell_b,
+            h->d_face_type_step, h->d_face_pressure_factor, h->d_face_inv_dist,
+            h->d_stage, h->d_discharge, h->d_region_flow);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(
+                        h->h_region_flow_pinned, h->d_region_flow,
+                        static_cast<size_t>(h->region_count) * sizeof(double),
+                        cudaMemcpyDeviceToHost, h->stream));
+    }
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_report_pinned, h->d_final_report,
+                                                sizeof(DwReportSummary),
+                                                cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    DwReportSummary report = *h->h_report_pinned;
+
+    if (h->diag.enabled) {
+        h->diag.steps += 1;
+        h->diag.rows_ms += rows_spmv_ms;
+        h->diag.refresh_ms += refresh_ms;
+        h->diag.front_ms += forcing_ms + assemble_ms;
+        h->diag.finish_ms += finish_ms;
+        h->diag.step_ms += std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - step_t0)
+                               .count();
+    }
+
+    if (out) {
+        std::memset(out, 0, sizeof(*out));
+        out->converged = step_converged ? 1 : 0;
+        out->iterations = iterations;
+        out->outer_iterations = outer_iterations;
+        out->inner_iterations = inner_iterations;
+        out->max_res_cell = reported_res_cell;
+        out->max_corr_cell = summary.max_corr_cell;
+        out->total_krylov_iters = total_krylov_iters;
+        out->refresh_kind = step_refresh_kind;
+        out->vram_used_bytes = h->dw_vram_bytes + fu_agmg_internal::vram_used_bytes(h->agmg);
+        out->max_vol_res = summary.max_vol_res;
+        out->max_res_depth = reported_res_depth;
+        out->max_correction = summary.max_correction;
+        out->forcing_ms = forcing_ms;
+        out->assemble_ms = assemble_ms;
+        out->refresh_ms = refresh_ms;
+        out->rows_spmv_ms = rows_spmv_ms;
+        out->solve_ms = solve_ms;
+        out->finish_ms = finish_ms;
+        out->max_courant = report.max_courant;
+        out->max_courant_face = report.max_courant_face;
+        out->boundary_vol_in = report.vol_in;
+        out->boundary_vol_out = report.vol_out;
+        out->source_vol = device_rain ? (*h->h_rain_sum_pinned * dt) : 0.0;
+    }
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_state(FuGpuDwHandle* h,
+                                             double* out_stage,
+                                             double* out_discharge) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_read_state: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    if (out_stage) {
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_stage, h->d_stage,
+                                                    static_cast<size_t>(h->num_cells) * sizeof(double),
+                                                    cudaMemcpyDeviceToHost, h->stream));
+    }
+    if (out_discharge) {
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_discharge, h->d_discharge,
+                                                    static_cast<size_t>(h->num_faces) * sizeof(double),
+                                                    cudaMemcpyDeviceToHost, h->stream));
+    }
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_prev_stage(FuGpuDwHandle* h,
+                                                  double* out_stage) {
+    if (!h || !out_stage) {
+        set_dw_error(h ? &h->last_error : nullptr,
+                     "fu_gpu_dw_read_prev_stage: null handle or output pointer");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_stage, h->d_prev_stage,
+                                                static_cast<size_t>(h->num_cells) * sizeof(double),
+                                                cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_cn_state(FuGpuDwHandle* h,
+                                                double* out_rainfall,
+                                                double* out_infiltrated,
+                                                double* out_excess,
+                                                double* out_dry_seconds,
+                                                double* out_excess_total) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_read_cn_state: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->has_cn) {
+        set_dw_error(&h->last_error, "fu_gpu_dw_read_cn_state: no device curve-number state");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const size_t bytes = static_cast<size_t>(h->num_cells) * sizeof(double);
+    auto copy_one = [&](double* dst, const double* src) -> int32_t {
+        if (!dst) return FU_GPU_AGMG_OK;
+        return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, h->stream) == cudaSuccess)
+                   ? FU_GPU_AGMG_OK
+                   : dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaMemcpyAsync(cn)", __LINE__);
+    };
+    int32_t rc = FU_GPU_AGMG_OK;
+    if ((rc = copy_one(out_rainfall, h->d_cn_rainfall)) != FU_GPU_AGMG_OK) return rc;
+    if ((rc = copy_one(out_infiltrated, h->d_cn_infiltrated)) != FU_GPU_AGMG_OK) return rc;
+    if ((rc = copy_one(out_excess, h->d_cn_excess)) != FU_GPU_AGMG_OK) return rc;
+    if ((rc = copy_one(out_dry_seconds, h->d_cn_dry_seconds)) != FU_GPU_AGMG_OK) return rc;
+    if ((rc = copy_one(out_excess_total, h->d_cn_excess_total)) != FU_GPU_AGMG_OK) return rc;
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_region_faces(FuGpuDwHandle* h,
+                                                   int32_t count,
+                                                   const int32_t* faces) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_set_region_faces: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (count < 0 || (count > 0 && !faces) || h->d_volume_stage) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_set_region_faces: needs a face list, registered once");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    for (int32_t i = 0; i < count; ++i) {
+        if (faces[i] < 0 || faces[i] >= h->num_faces) {
+            set_dw_error(&h->last_error, "fu_gpu_dw_set_region_faces: face index out of range");
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const size_t nc = static_cast<size_t>(count);
+    const size_t stage_bytes = static_cast<size_t>(h->num_cells) * sizeof(double);
+    if (nc > 0) {
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_region_faces, nc * sizeof(int32_t)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_region_flow, nc * sizeof(double)));
+        DW_CUDA_TRY(&h->last_error, cudaMallocHost(&h->h_region_flow_pinned, nc * sizeof(double)));
+        DW_CUDA_TRY(&h->last_error, cudaMemcpy(h->d_region_faces, faces, nc * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice));
+        std::memset(h->h_region_flow_pinned, 0, nc * sizeof(double));
+    }
+    DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_volume_stage, stage_bytes));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_volume_stage, h->d_stage, stage_bytes,
+                                                cudaMemcpyDeviceToDevice, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    h->dw_vram_bytes += nc * (sizeof(int32_t) + sizeof(double)) + stage_bytes;
+    h->region_count = count;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_region_flows(FuGpuDwHandle* h,
+                                                    double* out_flow,
+                                                    int32_t count) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_read_region_flows: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (count != h->region_count || (count > 0 && !out_flow)) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_read_region_flows: count disagrees with the registered faces");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (count == 0) return FU_GPU_AGMG_OK;
+    // The step that wrote the pinned values synchronized the stream before returning.
+    std::memcpy(out_flow, h->h_region_flow_pinned, static_cast<size_t>(count) * sizeof(double));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_volume_stage(FuGpuDwHandle* h,
+                                                    double* out_stage) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_read_volume_stage: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!out_stage || !h->d_volume_stage) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_read_volume_stage: no region faces registered or null output");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_stage, h->d_volume_stage,
+                                                static_cast<size_t>(h->num_cells) * sizeof(double),
+                                                cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_envelope_start(FuGpuDwHandle* h, float days) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_envelope_start: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(days)) {
+        set_dw_error(&h->last_error, "fu_gpu_dw_envelope_start: non-finite day");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const int32_t n = h->num_cells;
+    const size_t nc = static_cast<size_t>(n);
+    if (!h->d_env_maximum) {
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_env_maximum, nc * sizeof(double)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_env_maximum_days, nc * sizeof(float)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_env_minimum, nc * sizeof(double)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_env_minimum_days, nc * sizeof(float)));
+        h->dw_vram_bytes += nc * 2 * (sizeof(double) + sizeof(float));
+    }
+    const int blk = 256;
+    dw_envelope_start_kernel<<<(n + blk - 1) / blk, blk, 0, h->stream>>>(
+        n, days, h->d_stage, h->d_env_maximum, h->d_env_maximum_days,
+        h->d_env_minimum, h->d_env_minimum_days);
+    DW_CUDA_TRY(&h->last_error, cudaGetLastError());
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_envelope_update(FuGpuDwHandle* h, float days) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_envelope_update: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->d_env_maximum || !std::isfinite(days)) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_envelope_update: envelope not started or non-finite day");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const int32_t n = h->num_cells;
+    const int blk = 256;
+    // Stream-ordered after the step that produced the stage; the next step or readback
+    // synchronizes the stream, so no host wait is needed here.
+    dw_envelope_update_kernel<<<(n + blk - 1) / blk, blk, 0, h->stream>>>(
+        n, days, h->d_stage, h->d_env_maximum, h->d_env_maximum_days,
+        h->d_env_minimum, h->d_env_minimum_days);
+    DW_CUDA_TRY(&h->last_error, cudaGetLastError());
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_envelope(FuGpuDwHandle* h,
+                                                double* out_maximum,
+                                                float* out_maximum_days,
+                                                double* out_minimum,
+                                                float* out_minimum_days) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_read_envelope: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->d_env_maximum || !out_maximum || !out_maximum_days || !out_minimum ||
+        !out_minimum_days) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_read_envelope: envelope not started or null output");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const size_t nc = static_cast<size_t>(h->num_cells);
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_maximum, h->d_env_maximum, nc * sizeof(double),
+                                                cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_maximum_days, h->d_env_maximum_days,
+                                                nc * sizeof(float), cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_minimum, h->d_env_minimum, nc * sizeof(double),
+                                                cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_minimum_days, h->d_env_minimum_days,
+                                                nc * sizeof(float), cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_hierarchy_stats(const FuGpuDwHandle* h,
+                                                  FuGpuAgmgHierarchyStats* out) {
+    if (!h || !out) {
+        set_dw_error(nullptr, "fu_gpu_dw_hierarchy_stats: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    return fu_agmg_internal::hierarchy_stats(h->agmg, out);
+}
+
+FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
+    if (h && h->diag.enabled && h->diag.steps > 0) {
+        const auto& d = h->diag;
+        const double steps = static_cast<double>(d.steps);
+        std::fprintf(stderr,
+                     "[gpu-dw-diag] steps=%llu solves_o1=%llu solves_o2=%llu solves_per_step=%.3f "
+                     "krylov_o1=%llu krylov_o2=%llu solve_ms_o1=%.1f solve_ms_o2=%.1f "
+                     "o1_solves_hist=[%llu,%llu,%llu,%llu,%llu] o1_stage_conv=%llu o1_accept=%llu "
+                     "o1_unmasked[<1e-6=%llu <1e-5=%llu <vol=%llu >=vol=%llu] outer2_skipped=%llu "
+                     "stage_face_reevals=%llu pg_calls=%llu pg_accepted=%llu pg_solves=%llu pg_ms=%.1f "
+                     "outer2_full=%llu outer_ge3=%llu cert_stops=%llu step_ms=%.1f front_ms=%.1f "
+                     "rows_ms=%.1f refresh_ms=%.1f finish_ms=%.1f\n",
+                     static_cast<unsigned long long>(d.steps),
+                     static_cast<unsigned long long>(d.solves_o1),
+                     static_cast<unsigned long long>(d.solves_o2),
+                     static_cast<double>(d.solves_o1 + d.solves_o2 + d.pg_solves) / steps,
+                     static_cast<unsigned long long>(d.krylov_o1),
+                     static_cast<unsigned long long>(d.krylov_o2),
+                     d.solve_ms_o1, d.solve_ms_o2,
+                     static_cast<unsigned long long>(d.o1_newton_hist[0]),
+                     static_cast<unsigned long long>(d.o1_newton_hist[1]),
+                     static_cast<unsigned long long>(d.o1_newton_hist[2]),
+                     static_cast<unsigned long long>(d.o1_newton_hist[3]),
+                     static_cast<unsigned long long>(d.o1_newton_hist[4]),
+                     static_cast<unsigned long long>(d.o1_stage_converged),
+                     static_cast<unsigned long long>(d.o1_accept),
+                     static_cast<unsigned long long>(d.o1_unmasked_lt_1e6),
+                     static_cast<unsigned long long>(d.o1_unmasked_lt_1e5),
+                     static_cast<unsigned long long>(d.o1_unmasked_lt_vol),
+                     static_cast<unsigned long long>(d.o1_unmasked_ge_vol),
+                     static_cast<unsigned long long>(d.outer2_skipped),
+                     static_cast<unsigned long long>(d.stage_face_reevals),
+                     static_cast<unsigned long long>(d.pg_calls),
+                     static_cast<unsigned long long>(d.pg_accepted),
+                     static_cast<unsigned long long>(d.pg_solves), d.pg_ms,
+                     static_cast<unsigned long long>(d.outer2_full),
+                     static_cast<unsigned long long>(d.outer_ge3),
+                     static_cast<unsigned long long>(fu_agmg_internal::certified_stops(h->agmg)),
+                     d.step_ms, d.front_ms, d.rows_ms, d.refresh_ms, d.finish_ms);
+        if (h->aspin_enabled) {
+            std::fprintf(stderr,
+                         "[gpu-dw-diag] aspin calls=%llu applied=%llu too_large=%llu cells=%llu "
+                         "local_solves=%llu exit=%llu polish=%llu ms=%.1f\n",
+                         static_cast<unsigned long long>(d.aspin_calls),
+                         static_cast<unsigned long long>(d.aspin_applied),
+                         static_cast<unsigned long long>(d.aspin_too_large),
+                         static_cast<unsigned long long>(d.aspin_cells),
+                         static_cast<unsigned long long>(d.aspin_local_solves),
+                         static_cast<unsigned long long>(d.aspin_exit),
+                         static_cast<unsigned long long>(d.aspin_polish), d.aspin_ms);
+        }
+    }
+    delete h;
+}
+
+FU_GPU_AGMG_API const char* fu_gpu_dw_last_error(const FuGpuDwHandle* h) {
+    if (h && !h->last_error.empty()) {
+        return h->last_error.c_str();
+    }
+    return g_dw_last_error.c_str();
+}
+
+} // extern "C"

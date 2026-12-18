@@ -1,0 +1,128 @@
+{
+  "schema": "fast-unsteady-accuracy-tiers/v1",
+  "rule": "One entry per (route, solver, platform). The tier is the weakest native-HEC-RAS verdict (L1 bitwise, L2 within the L2 criteria) across the cited qualification rows for that combination. A combination without an entry, or with tier unqualified, reports unqualified. A solve that uses any unqualified feature reports unqualified whatever its entry says. Every entry cites at least one evidence record by SHA-256.",
+  "evidence": {
+    "rescore-ce73515": {
+      "sha256": "7eae40d2c1f13d368a09dbcbfe4d3270fef6512891fe711bbef846748bf9c9ba",
+      "description": "Windows release-matrix native verdicts: 107 compare reports from the PR #46 v5 full gate at ce73515 (run full-20261209T0155Z), rescored with compare.py e19e65e. 0 errors; 102 L1 / 5 L2 (BE17DirectOnly, fd-3r-pardiso-faer, fd-jh-pardiso-faer, fv-jh04-faer, fv-jh04-mkl). accuracy_tier_rows.json lists every report with the route and solver the CLI recorded for it."
+    },
+    "gate-ce73515": {
+      "sha256": "7edac31ca96a65d02403b6cc5a0b8e49ec0a30fb128f1bdb18e49c508d1504ed",
+      "description": "Qualification receipt of the run the rescore scored (PR #46 v5 full gate, ce73515): all phases rc 0, 93/93 release-matrix rows bitwise to frozen r1-1a96891."
+    },
+    "gate-pr46-merged": {
+      "sha256": "7a164071c70ee5d6f60ad186e1cd7645333efd2d399b0e107c92a26584dc5119",
+      "description": "PR #46 merged-head gate (738746a): 93/93 release-matrix rows bitwise to r1-1a96891."
+    },
+    "gate-pr50": {
+      "sha256": "79fa7871914c12fbd0716ebf52383c9b71c3bf9bfcdc4e8c43cb33d88e602c22",
+      "description": "PR #50 combined gate (90b6f7da): 93/93 release-matrix rows bitwise to r1-1a96891, 8/8 DW CLI rows L1 against native HEC-RAS 7.0.2."
+    },
+    "gate-pr39": {
+      "sha256": "4cc9b0ade068fa7957a76a89a41630784101ef24cd28ec923eeeabfce83d1858",
+      "description": "PR #39 gate (08857958): 93/93 release-matrix rows bitwise to r1-1a96891, 8/8 DW CLI rows L1 against native HEC-RAS 7.0.2."
+    },
+    "aq-addendum": {
+      "sha256": "9386c621b0c08b1c28ee296a507f50a0fb80bb8c312df65fac19f54ae7e8dfa9",
+      "description": "Accelerator qualification (AQ) addendum, closed 2026-12-09, Linux x86_64 (oneMKL). SWE-ELM Chippewa p02: the Linux oneMKL CPU path (main d2a2ac84) is not at parity with native HEC-RAS (0.165771 ft, 314 wet/dry changes); the GPU AMG path is not qualified. Diffusion-wave GPU AMG qualified at L2."
+    }
+  },
+  "entries": [
+    {
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "tier": "L1",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr39"],
+      "basis": "22 rows: 10 FD CLI rows and 12 ScienceBase plans, all L1. The 31 stock-sweep rows (all L1) do not retain their route and are not counted."
+    },
+    {
+      "route": "fd1d",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "tier": "L1",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr39"],
+      "basis": "2 rows: fd-3r-pardiso-mkl, fd-jh-pardiso-mkl, both L1"
+    },
+    {
+      "route": "fd1d",
+      "solver": "faer",
+      "platform": "windows-x86_64",
+      "tier": "L2",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr39"],
+      "basis": "2 rows: fd-3r-pardiso-faer, fd-jh-pardiso-faer, both L2"
+    },
+    {
+      "route": "fv1d",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "tier": "L2",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr39"],
+      "basis": "4 rows: fv-3r02-mkl, fv-hager-mkl, fv-mixed-mkl L1; fv-jh04-mkl L2"
+    },
+    {
+      "route": "fv1d",
+      "solver": "faer",
+      "platform": "windows-x86_64",
+      "tier": "L2",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr39"],
+      "basis": "3 rows: fv-3r02-faer, fv-hager-faer L1; fv-jh04-faer L2"
+    },
+    {
+      "route": "fv1d_crossings",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "tier": "L1",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr39"],
+      "basis": "3 rows: fv-3r01-mkl, fv-jh01-mkl, fv-jh02-mkl, all L1"
+    },
+    {
+      "route": "2d_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "tier": "L1",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr50", "gate-pr39"],
+      "basis": "4 rows: dw-be18, dw-be19, dw-chippewa, nt-dw-chippewa, all L1. BE17 (L2, the PR #46 known gap) is not on this route: the CLI refuses its direct 1D-2D reach-end interface (geometry.direct_1d_2d_interface), so it never reports a tier."
+    },
+    {
+      "route": "2d_swe_elm",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "tier": "L1",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr39"],
+      "basis": "3 rows: swe-be19, swe-chippewa, nt-swe-chippewa, all L1"
+    },
+    {
+      "route": "1d_2d_coupled_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "tier": "L1",
+      "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr50", "gate-pr39"],
+      "basis": "6 rows: dw-mu03, dw-mu03active, dw-mu03i3, dw-mu03i3tight, dw-mu04, nt-dw-mu03active, all L1"
+    },
+    {
+      "route": "2d_swe_elm",
+      "solver": "mkl",
+      "platform": "linux-x86_64",
+      "tier": "unqualified",
+      "evidence": ["aq-addendum"],
+      "basis": "Chippewa p02 SWE-ELM on Linux oneMKL is not at parity with native"
+    },
+    {
+      "route": "2d_swe_elm",
+      "solver": "gpu-amg",
+      "platform": "linux-x86_64",
+      "tier": "unqualified",
+      "evidence": ["aq-addendum"],
+      "basis": "AQ did not qualify SWE-ELM on GPU AMG"
+    },
+    {
+      "route": "2d_diffusion_wave",
+      "solver": "gpu-amg",
+      "platform": "linux-x86_64",
+      "tier": "unqualified",
+      "evidence": ["aq-addendum"],
+      "basis": "Unqualified for now. The earlier L2 for diffusion-wave GPU AMG came from the AQ addendum, on a build that was never distributed. It returns to L2 only with the release grade of the exact shipped plugin file, and the entry must then cite that receipt. Opt-in and experimental, capped at L2 once graded. A gpu-amg request in which the GPU solved no system reads amg, which has no entry and also reports unqualified. Needs a build with the gpu-amg feature."
+    }
+  ]
+}

@@ -1,0 +1,665 @@
+{
+  "schema": "fast-unsteady-accuracy-tier-rows/v1",
+  "verdicts": {
+    "evidence": "rescore-ce73515",
+    "sha256": "7eae40d2c1f13d368a09dbcbfe4d3270fef6512891fe711bbef846748bf9c9ba",
+    "reports": 107
+  },
+  "routes": {
+    "source": "the route and solver each CLI row reported in the PR #58 gate on 575a3d1c (receipt sha256 adbad0614427a0b1d8b6b9dc37010cba3fc2ef1fb7d80cbec6c7ebd56b18a136)"
+  },
+  "not_listed": {
+    "count": 26,
+    "reason": "CLI-vs-oracle and oracle-vs-native reports; they do not compare a CLI solve with native HEC-RAS"
+  },
+  "rows": [
+    {
+      "row": "be17-direct",
+      "verdict": "L2",
+      "route": null,
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "excluded": "geometry.direct_1d_2d_interface: the CLI refuses this plan shape (route.rs); solved only by the ignored test bald_eagle_p17_write_direct_result_file"
+    },
+    {
+      "row": "dw-be18",
+      "verdict": "L1",
+      "route": "2d_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/dw-be18/solve.txt"
+    },
+    {
+      "row": "dw-be19",
+      "verdict": "L1",
+      "route": "2d_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/dw-be19/solve.txt"
+    },
+    {
+      "row": "dw-chippewa",
+      "verdict": "L1",
+      "route": "2d_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/dw-chippewa/solve.txt"
+    },
+    {
+      "row": "dw-mu03",
+      "verdict": "L1",
+      "route": "1d_2d_coupled_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/dw-mu03/solve.txt"
+    },
+    {
+      "row": "dw-mu03active",
+      "verdict": "L1",
+      "route": "1d_2d_coupled_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/dw-mu03active/solve.txt"
+    },
+    {
+      "row": "dw-mu03i3",
+      "verdict": "L1",
+      "route": "1d_2d_coupled_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/dw-mu03i3/solve.txt"
+    },
+    {
+      "row": "dw-mu03i3tight",
+      "verdict": "L1",
+      "route": "1d_2d_coupled_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/dw-mu03i3tight/solve.txt"
+    },
+    {
+      "row": "dw-mu04",
+      "verdict": "L1",
+      "route": "1d_2d_coupled_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/dw-mu04/solve.txt"
+    },
+    {
+      "row": "fd-3r-pardiso-faer",
+      "verdict": "L2",
+      "route": "fd1d",
+      "solver": "faer",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-3r-pardiso-faer/solve.txt"
+    },
+    {
+      "row": "fd-3r-pardiso-mkl",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-3r-pardiso-mkl/solve.txt"
+    },
+    {
+      "row": "fd-3r02",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-3r02/solve.txt"
+    },
+    {
+      "row": "fd-canal",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-canal/solve.txt"
+    },
+    {
+      "row": "fd-diamond",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-diamond/solve.txt"
+    },
+    {
+      "row": "fd-jh-lpi",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-jh-lpi/solve.txt"
+    },
+    {
+      "row": "fd-jh-pardiso-faer",
+      "verdict": "L2",
+      "route": "fd1d",
+      "solver": "faer",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-jh-pardiso-faer/solve.txt"
+    },
+    {
+      "row": "fd-jh-pardiso-mkl",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-jh-pardiso-mkl/solve.txt"
+    },
+    {
+      "row": "fd-jh04",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-jh04/solve.txt"
+    },
+    {
+      "row": "fd-net3",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-net3/solve.txt"
+    },
+    {
+      "row": "fd-rule-poolandlat",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-rule-poolandlat/solve.txt"
+    },
+    {
+      "row": "fd-rule-timeofday",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-rule-timeofday/solve.txt"
+    },
+    {
+      "row": "fd-rule-timeseries",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-rule-timeseries/solve.txt"
+    },
+    {
+      "row": "fd-rule-tsarea",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fd-rule-tsarea/solve.txt"
+    },
+    {
+      "row": "fv-3r01-mkl",
+      "verdict": "L1",
+      "route": "fv1d_crossings",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-3r01-mkl/solve.txt"
+    },
+    {
+      "row": "fv-3r02-faer",
+      "verdict": "L1",
+      "route": "fv1d",
+      "solver": "faer",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-3r02-faer/solve.txt"
+    },
+    {
+      "row": "fv-3r02-mkl",
+      "verdict": "L1",
+      "route": "fv1d",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-3r02-mkl/solve.txt"
+    },
+    {
+      "row": "fv-hager-faer",
+      "verdict": "L1",
+      "route": "fv1d",
+      "solver": "faer",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-hager-faer/solve.txt"
+    },
+    {
+      "row": "fv-hager-mkl",
+      "verdict": "L1",
+      "route": "fv1d",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-hager-mkl/solve.txt"
+    },
+    {
+      "row": "fv-jh01-mkl",
+      "verdict": "L1",
+      "route": "fv1d_crossings",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-jh01-mkl/solve.txt"
+    },
+    {
+      "row": "fv-jh02-mkl",
+      "verdict": "L1",
+      "route": "fv1d_crossings",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-jh02-mkl/solve.txt"
+    },
+    {
+      "row": "fv-jh04-faer",
+      "verdict": "L2",
+      "route": "fv1d",
+      "solver": "faer",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-jh04-faer/solve.txt"
+    },
+    {
+      "row": "fv-jh04-mkl",
+      "verdict": "L2",
+      "route": "fv1d",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-jh04-mkl/solve.txt"
+    },
+    {
+      "row": "fv-mixed-mkl",
+      "verdict": "L1",
+      "route": "fv1d",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/fv-mixed-mkl/solve.txt"
+    },
+    {
+      "row": "nt-dw-chippewa",
+      "verdict": "L1",
+      "route": "2d_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/nt-dw-chippewa/solve.txt"
+    },
+    {
+      "row": "nt-dw-mu03active",
+      "verdict": "L1",
+      "route": "1d_2d_coupled_diffusion_wave",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/nt-dw-mu03active/solve.txt"
+    },
+    {
+      "row": "nt-swe-chippewa",
+      "verdict": "L1",
+      "route": "2d_swe_elm",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/nt-swe-chippewa/solve.txt"
+    },
+    {
+      "row": "sb-mn01",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/MN01/solve.json"
+    },
+    {
+      "row": "sb-mn02",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/MN02/solve.json"
+    },
+    {
+      "row": "sb-mn03",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/MN03/solve.json"
+    },
+    {
+      "row": "sb-mn06",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/MN06/solve.json"
+    },
+    {
+      "row": "sb-mn07",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/MN07/solve.json"
+    },
+    {
+      "row": "sb-mn09",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/MN09/solve.json"
+    },
+    {
+      "row": "sb-tn01",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/TN01/solve.json"
+    },
+    {
+      "row": "sb-tn03",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/TN03/solve.json"
+    },
+    {
+      "row": "sb-tn06",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/TN06/solve.json"
+    },
+    {
+      "row": "sb-tn07",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/TN07/solve.json"
+    },
+    {
+      "row": "sb-tn08",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/TN08/solve.json"
+    },
+    {
+      "row": "sb-tu05",
+      "verdict": "L1",
+      "route": "fd1d",
+      "solver": "native-skyline",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/sciencebase/TU05/solve.json"
+    },
+    {
+      "row": "stock-01",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 01-JunctionHydraulics.p04.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-02",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 02-3ReachUnsteady.p02.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-03",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 03-JunctionHydraulics.p03.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-04",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 04-3ReachUnsteady.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-05",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 05-CulvertFlap.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-06",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 06-Beav_Culvert.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-07",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 07-IBStageFlowTest.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-08",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 08-Inline_3Gates.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-09",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 09-JunctionHydraulics.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-10",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 10-JunctionHydraulics.p02.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-11",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 11-LatWeirCulverts.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-12",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 12-Overflow.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-13",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 13-Overflow.p02.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-14",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 14-Overflow.p06.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-15",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 15-Overflow.p07.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-16",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 16-Beaver_LS_SAConn.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-17",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 17-TwoGateGrps.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-18",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 18-UnsteadyEncroachment.p02.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-19",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 19-beaver.p03.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-20",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 20-HagerLatWeir.p06.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-21",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 21-HagerLatWeir.p07.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-22",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 22-HagerLatWeir.p08.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-23",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 23-Ungaged_area.p03.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-24",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 24-LatMultXS.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-25",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 25-Diamond.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-26",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 26-ElevControledGates.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-27",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 27-MixedFlow.p02.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-28",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 28-ModPulsRoutingTes.p06.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-29",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 29-Overflow.p03.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-30",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 30-Overflow.p04.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "stock-31",
+      "verdict": "L1",
+      "route": null,
+      "solver": null,
+      "platform": "windows-x86_64",
+      "excluded": "stock sweep 31-Pumps.p01.hdf: CLI solve with the default solver; the gate does not retain its engine report"
+    },
+    {
+      "row": "swe-be19",
+      "verdict": "L1",
+      "route": "2d_swe_elm",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/swe-be19/solve.txt"
+    },
+    {
+      "row": "swe-chippewa",
+      "verdict": "L1",
+      "route": "2d_swe_elm",
+      "solver": "mkl",
+      "platform": "windows-x86_64",
+      "route_record": "out/parity/swe-chippewa/solve.txt"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+# The toolchain the parity baselines and the CLB runners use. CI installs it only when missing.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt", "llvm-tools"]
+profile = "minimal"

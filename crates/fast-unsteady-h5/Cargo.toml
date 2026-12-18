@@ -1,0 +1,29 @@
+[package]
+name = "ras-commander-fast-unsteady-h5"
+description = "Pure-Rust HDF5 image reading and writing for the RAS Commander fast-unsteady solver (experimental)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_h5"
+
+[features]
+default = ["parallel"]
+# Compress chunks on the rayon pool when a file has at least 1 MiB to filter. The stored bytes
+# do not depend on the thread count (every chunk is an independent zlib stream).
+parallel = ["dep:rayon"]
+
+[dependencies]
+hdf5-reader.workspace = true
+flate2.workspace = true
+# The writer's deflate: miniz_oxide called directly (flate2 itself is built with zlib-rs).
+miniz_oxide = "0.9"
+rayon = { version = "1.12", optional = true }
