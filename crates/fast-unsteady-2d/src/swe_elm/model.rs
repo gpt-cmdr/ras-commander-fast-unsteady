@@ -17,11 +17,13 @@ use crate::route::{
     admission::{Gate, GateSet},
 };
 use crate::route::{has_gridded_rain, swe_rain_refusal};
+use crate::same_mesh_link::SameMeshLink;
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::axis;
 use fast_unsteady_results::twod::{
-    AreaComputation, AreaIteration, AreaSummary, DssIntervals, Extremum, PoolResult, PoolVolume,
+    AreaComputation, AreaIteration, AreaSummary, DssIntervals, Extremum, MeshLinkSample,
+    PoolResult, PoolVolume,
 };
 use fast_unsteady_results::{ResultsTree, VolumeAccounting};
 
@@ -69,12 +71,19 @@ pub(crate) fn fixed_step_results_with_rain_option(
         stop_after,
         truncated_hours,
     )
-    .map(|(tree, _)| tree)
+    .map(|run| run.tree)
+}
+
+/// A finished standalone SWE-ELM run.
+pub(crate) struct SweRun {
+    pub(crate) tree: ResultsTree,
+    /// Courant steps of 0.288 s or less (nonzero only under the short-step opt-in).
+    pub(crate) short_steps: u64,
+    pub(crate) same_mesh_cap_rows: Option<crate::same_mesh_link::CapRowReads>,
 }
 
 /// The SWE-ELM run of a standalone plan: fixed steps, or Courant stepping when the plan selects
-/// it. Returns the result tree and the number of Courant steps of 0.288 s or less the run took
-/// (nonzero only under the short-step opt-in).
+/// it.
 pub(crate) fn results_with_options(
     bundle: &Bundle,
     make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
@@ -82,8 +91,17 @@ pub(crate) fn results_with_options(
     switches: Switches,
     stop_after: Option<f64>,
     truncated_hours: &mut Option<f64>,
-) -> Result<(ResultsTree, u64), String> {
-    if let Some(refusal) = swe_rain_refusal(has_gridded_rain(bundle)?, switches.allow_swe_rain) {
+) -> Result<SweRun, String> {
+    let local_inertia = super::local_inertia(&bundle.summary.plan_parameters);
+    let refused = if local_inertia {
+        crate::route::lia::refusal_of(bundle)?
+            .filter(|refusal| !refusal.gate.is_some_and(|g| switches.swe_gates.contains(g)))
+    } else {
+        let rain_admitted =
+            switches.allow_swe_rain || crate::route::rain_courant_admitted(bundle)?.0;
+        swe_rain_refusal(has_gridded_rain(bundle)?, rain_admitted)
+    };
+    if let Some(refusal) = refused {
         return Err(format!("{}: {}", refusal.key, refusal.detail));
     }
     let workers = match threads {
@@ -98,16 +116,22 @@ pub(crate) fn results_with_options(
     };
     let mut model = Model::read_admitting(
         bundle,
-        "SWE-ELM",
-        false,
+        if local_inertia {
+            super::SWE_LIA
+        } else {
+            super::SWE_ELM
+        },
+        switches.allow_swe_breach && !local_inertia,
         fast_unsteady_bundle::capability::Admissions {
             precipitation_hydrograph: switches.allow_swe_area_rain,
+            same_mesh_above_last_knot: switches.allow_swe_crest_extension,
             ..Default::default()
         },
         false,
     )?;
     if crate::env_switch(crate::route::REFERENCE_OUTPUT_ENV)? {
         model.enable_reference_output(bundle)?;
+        model.read_reference_elevations(bundle)?;
     }
     if switches.swe_gates.contains(Gate::RainStraddlingStep)
         && let Some(rain) = model.precipitation.as_mut()
@@ -131,11 +155,71 @@ pub(crate) fn results_with_options(
             workers,
             switches.allow_short_step,
         )?;
-        let short_steps = output.short_steps;
-        return Ok((model.courant_result_tree(bundle, &output)?, short_steps));
+        return Ok(SweRun {
+            tree: model.courant_result_tree(bundle, &output)?,
+            short_steps: output.short_steps,
+            same_mesh_cap_rows: None,
+        });
     }
     let output = run_fixed_step(bundle, &model, &intervals, make_solver, workers)?;
-    Ok((model.fixed_step_result_tree(bundle, &output)?, 0))
+    Ok(SweRun {
+        tree: model.fixed_step_result_tree(bundle, &output)?,
+        short_steps: 0,
+        same_mesh_cap_rows: model.same_mesh_cap_rows(),
+    })
+}
+
+/// The mesh-overflow connections of a run. Their crest sections sit in the face tables, so the
+/// ordinary face equations carry the flow; this keeps the stage each step starts from, which the
+/// connection rows report, and samples the rows.
+struct OverflowRows<'a> {
+    links: &'a [SameMeshLink],
+    step_start: Vec<f64>,
+    rows: Vec<Vec<MeshLinkSample>>,
+}
+
+impl<'a> OverflowRows<'a> {
+    fn new(links: &'a [SameMeshLink]) -> Self {
+        Self {
+            links,
+            step_start: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Check the crest tables the step ending at `hour` reads and keep its starting stage.
+    fn begin_step(&mut self, area: &FlowArea, stage: &[f64], hour: f32) -> Result<(), String> {
+        if self.links.is_empty() {
+            return Ok(());
+        }
+        for link in self.links {
+            link.check_crest_reads(area, stage, hour)?;
+        }
+        self.step_start.clear();
+        self.step_start.extend_from_slice(stage);
+        Ok(())
+    }
+
+    /// The rows of the accepted state at `hour`.
+    fn record(&mut self, area: &FlowArea, engine: &SweElm<'_>, hour: f32) -> Result<(), String> {
+        if self.links.is_empty() {
+            return Ok(());
+        }
+        let stage = &engine.state().stage;
+        let report = if self.step_start.is_empty() {
+            stage
+        } else {
+            &self.step_start
+        };
+        let flow = engine.output_discharge();
+        let row = self
+            .links
+            .iter()
+            .map(|link| link.result_sample(area, stage, stage, report, flow, hour, &[]))
+            .collect::<Result<_, _>>()?;
+        self.rows.push(row);
+        Ok(())
+    }
 }
 
 /// Validate the fixed-step driver before the route is advertised or the solve starts.
@@ -151,10 +235,19 @@ pub(crate) fn preconditions(
             "SWE-ELM calibration regions require the standalone region output opt-in".into(),
         );
     }
+    if model.calibration.is_some() && !model.same_mesh_links.is_empty() {
+        return Err(
+            "SWE-ELM calibration regions beside a same-mesh connection are ungraded".into(),
+        );
+    }
     for loss in model.infiltration.iter().flatten() {
-        if loss.is_deficit_constant()
-            && crate::route::swe_deficit_constant_admitted(loss.has_impervious())
-            && model.ruleset == fast_unsteady_bundle::ruleset::RuleSet::Hecras70
+        let hecras70 = model.ruleset == fast_unsteady_bundle::ruleset::RuleSet::Hecras70;
+        if hecras70
+            && ((loss.is_deficit_constant()
+                && crate::route::swe_deficit_constant_admitted(loss.has_impervious()))
+                || (loss.is_green_ampt()
+                    && !loss.has_impervious()
+                    && crate::route::swe_green_ampt_admitted()))
         {
             continue;
         }
@@ -165,16 +258,21 @@ pub(crate) fn preconditions(
         } else {
             (Gate::SweCurveNumber, "curve-number")
         };
-        if !gates.contains(gate) {
+        if !gates.contains(gate)
+            && !(gate == Gate::SweCurveNumber
+                && crate::route::swe_courant_curve_number_admitted(bundle)?)
+        {
             return Err(format!(
-                "SWE-ELM infiltration requires the fixed-step {what} opt-in ({})",
+                "SWE-ELM infiltration requires the {what} opt-in ({})",
                 gate.name()
             ));
         }
     }
     let parameters = &bundle.summary.plan_parameters;
+    // The SWE-LIA form covers normal depth with its own opt-in (`route::lia`).
     if model.pool_connection.is_none()
         && !gates.contains(Gate::SweNormalDepth)
+        && !super::local_inertia(parameters)
         && model
             .boundaries
             .iter()
@@ -282,15 +380,24 @@ fn run_fixed_step(
     }
     let mut output = AreaOutput::new(&area.mesh, boundaries, times.len(), true);
     let locations = model.reference_locations.first().filter(|l| !l.is_empty());
-    output.reference = locations.map(|l| Samples::new(l, None));
+    output.reference = locations.map(|l| Samples::new(l, &area.mesh, l.initial_elevation));
     let mut regions = model.calibration.as_ref().map(RegionRun::start);
-    if regions.is_some() || locations.is_some() {
+    let mut overflow = OverflowRows::new(&model.same_mesh_links);
+    if regions.is_some() || locations.is_some() || !overflow.links.is_empty() {
         engine.track_sections(
             locations
                 .into_iter()
                 .flat_map(|l| &l.lines)
                 .flat_map(|line| line.face_indices()),
         );
+    }
+    // A breach reads its tailwater at the interior face points from the last accepted sweep.
+    if let Some(pool) = model
+        .pool_connection
+        .as_ref()
+        .filter(|pool| pool.has_breach())
+    {
+        engine.track_sections(pool.breach_stage_face_ids());
     }
     let controls = StepControls {
         seconds: dt as f64,
@@ -352,6 +459,7 @@ fn run_fixed_step(
             pool.accepted = next;
             result.diagnostic
         } else {
+            overflow.begin_step(area, &engine.state().stage, 0.0)?;
             engine.step(0.0, Some(weight), warm)?.diagnostic
         };
         if let Some(prior) = prior_profile {
@@ -391,10 +499,15 @@ fn run_fixed_step(
             });
     for k in 0..=end / dt {
         let time = k * dt;
+        let hour = (time as f64 / 3600.0) as f32;
         if k > 0 {
+            overflow.begin_step(area, &engine.state().stage, hour)?;
             let result = if let Some((pool, output)) = pool.as_mut().zip(pool_results.as_mut()) {
+                let stage = &engine.state().stage;
                 let next = pool
-                    .trial(time as f64, dt as f64, &engine.state().stage, 1.0)
+                    .trial_with_sweep_stages(time as f64, dt as f64, stage, |face| {
+                        engine.reference_stage(face)
+                    })
                     .map_err(|e| format!("SWE-ELM connection at t={time} s: {e}"))?;
                 let result = engine
                     .step_coupled(
@@ -405,9 +518,9 @@ fn run_fixed_step(
                         perimeter_faces,
                     )
                     .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
-                // Native books the float32 gate and weir totals (p4a 286e390).
-                let transfer = next.sample.gate_cfs + next.sample.weir_cfs;
-                volume.internal_inflow += f64::from(transfer) * dt as f64;
+                // Native books the float32 gate and weir totals (p4a 286e390); with a breach, the
+                // total of its segment transfers.
+                volume.internal_inflow += f64::from(next.outflow_cfs()) * dt as f64;
                 output.volume.external_inflow += f64::from(next.sample.inflow_cfs) * dt as f64;
                 engine.record_connection_velocities(&next);
                 pool.accepted = next;
@@ -440,6 +553,7 @@ fn run_fixed_step(
             }
             volume.accept(area, boundaries, &engine, time as f64, dt as f64);
         }
+        overflow.record(area, &engine, hour)?;
         output.iterations.push(diagnostic);
         record_summary(
             output.summary.as_mut().expect("requested area summary"),
@@ -516,7 +630,7 @@ fn run_fixed_step(
         // SWE-ELM does not route two-mesh links.
         mesh_links: Vec::new(),
         mesh_link_steps: Vec::new(),
-        same_mesh_steps: Vec::new(),
+        same_mesh_steps: overflow.rows,
         pool_results,
         areas: vec![output],
         calibration_regions: regions.map(RegionRun::finish),
@@ -547,7 +661,32 @@ fn record_face_outputs(
         .collect();
     let flow = engine.output_discharge();
     if additional.face_flow {
-        output.face_flow.extend(flow.iter().map(|&q| q as f32));
+        // On the starting row HEC-RAS 7.0.2 writes a stage-boundary face's `Face Flow` as its
+        // written `Face Velocity` times the face area at its starting `Face Water Surface` (the
+        // own-cell section), not its boundary flow: within 0.023 cfs of the native value on the
+        // Chippewa_2D SWE-ELM Courant reference, where the boundary flow differs by 24 cfs.
+        let mut starting_flow: Vec<Option<f32>> = vec![None; if initial { faces } else { 0 }];
+        if initial {
+            for (_, line) in engine.boundary_samples() {
+                for face in line {
+                    if matches!(face.prescription, Prescription::Stage)
+                        && let Some((_, section, _)) = &starting[face.index]
+                    {
+                        let written = f64::from(velocity[face.index] as f32);
+                        starting_flow[face.index] = Some((written * section.area) as f32);
+                    }
+                }
+            }
+        }
+        output
+            .face_flow
+            .extend(flow.iter().enumerate().map(|(face, &q)| {
+                starting_flow
+                    .get(face)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(q as f32)
+            }));
     }
     if additional.face_water_surface {
         match engine.output_face_stage() {

@@ -17,16 +17,21 @@ overwritten: an existing file of the same name stops the solve before anything i
 | Key | Reason |
 |---|---|
 | `restart.write_2d_version` | a release other than `HEC-RAS 7.0.2 October 2026`, other units, or the 6.6 rule set |
-| `restart.write_2d_scope` | more than one area, a storage pool, a mesh link, a same-mesh connection, a bridge, a run started from a restart, theta other than 1, an infiltration layer, additional output variables, or multirate screening |
+| `restart.write_2d_scope` | more than one area, a storage pool, a mesh link, a same-mesh connection, a bridge, a run started from a restart, theta other than 1, an infiltration layer other than a curve-number layer without percent impervious on a fixed step, additional output variables, or multirate screening |
 | `restart.write_time_unaligned` | a fixed-step write time off the computation grid, or a Courant write time that is not a whole multiple of the ladder's largest step (the window's end is always written) |
 | `restart.write_time_range`, `restart.write_recurrence`, `restart.write_time_name` | as for the 1D writer |
-| `restart.write_2d_backend` | the VRAM-resident backend (`--solver gpu-amg-vram`), which does not capture checkpoints |
 | `restart.write_2d_missing_step` | the run did not reach a planned write (the prototype Courant driver, a shortened benchmark window) |
 | `restart.write_2d_state` | non-finite saved state |
 
-A plan with a curve-number infiltration layer is refused because two values of the saved loss
-record are not identified ([known gaps](known-gaps.md)); the decoder reads such files and the
-encoder writes them back byte for byte, but no file is built from engine state.
+A fixed-step plan with a curve-number layer (without percent impervious) writes the loss
+trailer from engine state (see [Curve-number loss trailer](#curve-number-loss-trailer)); other
+loss methods, percent impervious, and Courant stepping with a loss layer are refused.
+
+The VRAM-resident backend (`--solver gpu-amg-vram`) writes the same files: at each planned save
+its fixed-step and Courant drivers read the state back from the device, rebuild the boundary
+forcing of the step just taken, and capture the checkpoint with the host function and the host
+clock words. Its checkpoints carry no loss trailer, so with an infiltration layer it stops before
+stepping (`restart.write_2d_scope`); write such a restart with a host solver.
 `capabilities` plans the write on the model it routed and reports it as for the 1D route.
 
 ### Layout of a single-area DW restart
@@ -60,6 +65,44 @@ Clock record:
 - start date: the window's start, a midnight start being hour 24 of the day before;
 - following hours: elapsed hours plus the base interval in a fixed-step file, the end of the next
   ladder step in a Courant file, and equal to elapsed hours in a Courant file at the window's end.
+
+### Curve-number loss trailer
+
+After the velocities: 20 zero bytes, `ff ff ff ff`, `0x03`, the physical cell count `n` (`u32`),
+then a first record of five `f64` per cell, `ff ff ff ff` and `n` again, a second record of ten
+`f64` per cell, and `00 00 00 00 44`. Per cell:
+
+| Record, value | Content |
+|---|---|
+| first 0 | infiltration rate of the last step (ft/s) |
+| first 1 | cumulative infiltration (ft) since the last initial-loss reset |
+| first 2 | cumulative excess (ft) since that reset |
+| first 3 | cumulative rainfall (ft) since that reset |
+| first 4 | dry seconds counted toward the initial-loss reset |
+| second 3 | water volume over surface area (ft) at the stage at the **start** of the last step |
+| second 7 | surface excess rate of the last step (ft/s) |
+| second 8 | running excess total (ft), never reset: bitwise the reported cumulative excess depth |
+| second 9 | second 7 times the cell's surface area (ft³/s) |
+| second 0-2, 4-6 | zero in every native file held |
+
+Values 3 and 9 of the second record were the two that were not identified. They are now: value 9
+equals the excess rate times the cell's surface area bitwise in all 354 cells of every
+native file, and value 3 equals the elevation-volume table's volume at the step-start stage over
+the surface area to binary32 rounding of the table (at most 3e-5 ft, zeros at the same cells). On
+read, the engine restores the loss state from the first record and the excess rate and total from
+the second; values 3 and 9 are derived, so the engine recomputes them when it writes.
+
+Engine-written trailers against HEC-RAS 7.0.2 files of the same time (Chippewa_2D p02, curve
+number with a 1 h reset, 2-minute steps, a 1 in storm; one core, oneMKL, Linux):
+
+| File | Stage, max diff (ft) | Loss fields, max diff | Second 3, max diff (ft) | Layout |
+|---|---:|---:|---:|---|
+| 00:46 | 5.6e-11 | 5.9e-17 ft, 1.8e-19 ft/s | 1.1e-11 | identical length and zero fields |
+| 00:50 | 6.4e-11 | 7.6e-17 ft, 2.3e-19 ft/s | 3.3e-11 | identical length and zero fields |
+| 04:00 | 1.5e-11 | 8.3e-17 ft, rates bitwise | 2.1e-11 | identical length and zero fields |
+
+Cumulative rainfall and the dry-seconds clock are bitwise in every file; the remaining
+differences are the engine's own last-bit difference from native at that time.
 
 ### Measured against HEC-RAS 7.0.2
 
@@ -120,8 +163,26 @@ No grade has a wet/dry flip, and the remaining differences are solver diagnostic
 Compared with the continuous HEC-RAS run, the Courant restart repeats HEC-RAS's own restart
 difference to the bit, up to 4.76E-3 ft. Starting the ladder from the saved following step
 instead moves the result away from HEC-RAS. Reading a file is still behind the opt-in above.
-A curve-number plan is refused on read (`ic.restart_file`): its soil state is decoded but not
-restored, and no HEC-RAS 7.0.2 restart of a curve-number plan on a graded mesh is held.
+A fixed-step curve-number plan (without percent impervious) restores its soil state from the
+file: the first loss record, and the excess rate and running excess total of the second. Other
+loss methods, percent impervious, and Courant stepping with a loss layer are refused on read
+(`ic.restart_file`).
+
+**Curve-number round trips.** Chippewa_2D p02 with the curve-number layer (1 h reset, fixed
+2-minute steps, a 1 in storm from 00:30 to 01:00), the restart written at 00:50 in mid-storm,
+the restarted run from 00:50 to 04:00 with its hydrographs pinned to the continuous run's start.
+One core, oneMKL, Linux, `harness/compare.py`:
+
+| Grade | Baseline | Candidate | Max WSE diff (ft) | Max rel flow diff | Loss series | Bitwise datasets | Level |
+|---|---|---|---:|---:|---|---:|---|
+| Rust to native | HEC-RAS from its own 00:50 file | HEC-RAS from the engine's 00:50 file | 0 | 0 | bitwise | 68/85 | L2 |
+| Native to Rust | HEC-RAS from its own 00:50 file | engine from the HEC-RAS 00:50 file | 6.1e-5 | 1.7e-9 | within 1.2e-7 in | 61/85 | L2 |
+| Rust to Rust | HEC-RAS from the engine's 00:50 file | engine from the engine's 00:50 file | 6.1e-5 | 1.7e-9 | within 1.2e-7 in | 61/85 | L2 |
+
+No grade has a wet/dry disagreement. The 6.1e-5 ft is one binary32 step at these stages and the
+loss differences are the binary32 output rounding. The continuous runs that wrote the files are
+themselves L2 (zero WSE and flow differences, loss series bitwise). A run started from a restart
+still refuses to write one (`restart.write_2d_scope`).
 
 ## Request
 

@@ -56,6 +56,16 @@ pub struct Network {
     /// The first reach's upstream flow is supplied by the mesh at each trial.
     #[serde(skip)]
     pub(crate) upstream_mesh: bool,
+    /// The first reach's downstream stage is supplied by the mesh at each trial.
+    #[serde(skip)]
+    pub(crate) downstream_mesh: bool,
+    /// The mesh's interface stage that closes the steady initial profile at a downstream mesh
+    /// end, once the area has warmed up with the reach-end flow. `None` before then.
+    #[serde(skip)]
+    pub(crate) mesh_end_stage: Option<f32>,
+    /// Pools sit beside lateral weirs into 2D areas (a lateral-coupled layout with pools).
+    #[serde(skip)]
+    pub(crate) mesh_pools: bool,
     /// Zero-based reach-end nodes in native NSACON order for each geometry storage area.
     #[serde(skip)]
     pub(crate) storage_attachments: Vec<Vec<usize>>,
@@ -356,8 +366,24 @@ impl Network {
             row_z,
             nrow,
             upstream_mesh: false,
+            downstream_mesh: false,
+            mesh_end_stage: None,
+            mesh_pools: false,
             storage_attachments,
         })
+    }
+
+    /// Whether one reach end takes its flow from a directly attached 2D area at each trial.
+    #[inline]
+    pub(crate) fn mesh_end(&self) -> bool {
+        self.upstream_mesh || self.downstream_mesh
+    }
+
+    /// Whether the network is solved with 2D areas, so 1D-2D plan settings govern its pool
+    /// laterals.
+    #[inline]
+    pub(crate) fn with_2d(&self) -> bool {
+        self.mesh_end() || self.mesh_pools
     }
 
     /// One-based column of the flow unknown of a zero-based node.

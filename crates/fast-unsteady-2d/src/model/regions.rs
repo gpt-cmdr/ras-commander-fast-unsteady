@@ -324,23 +324,28 @@ impl<'a> RegionRun<'a> {
             let stage = &run.state.stage;
             let (mut inflow, mut outflow, mut internal) = (0.0_f64, 0.0_f64, 0.0_f64);
             // Gate transfers are cell sources: they enter the internal term through the member
-            // cells they leave or reach. Crest overflow is an ordinary face flow, booked on the
-            // perimeter. Static-confirmed, ungraded. HEC-RAS 7.0.2 p06 result: `Net Inflow -
-            // Internal` follows the total gate flow and leaves the weir flow out.
+            // cells they leave or reach, at the flow the step applied (the held flow plus the
+            // upstream tangent to the accepted stage). Crest overflow, a gate face's included,
+            // is an ordinary face flow, booked on the perimeter. Ungraded. HEC-RAS 7.0.2 p06
+            // result: `Net Inflow - Internal` follows the total gate flow and leaves the weir
+            // flow out.
             let gate_faces: Vec<usize> = run
                 .same_mesh
                 .iter()
                 .flat_map(|link| link.gate_faces())
                 .collect();
-            for &face in &gate_faces {
-                let cells = run.geometry.mesh.faces[face].cells;
-                let q = run.state.discharge[face];
-                book_gate(q, cells, &region.member, &mut internal);
+            if run.gate_stage.len() == stage.len() {
+                for t in run
+                    .gate_applied
+                    .iter()
+                    .filter(|t| gate_faces.contains(&t.face))
+                {
+                    let cells = run.geometry.mesh.faces[t.face].cells;
+                    let flow = t.discharge + t.slope * (stage[t.cell] - run.gate_stage[t.cell]);
+                    book_gate(t.sign * flow, cells, &region.member, &mut internal);
+                }
             }
             for &(face, sign) in &region.faces {
-                if gate_faces.contains(&face) {
-                    continue;
-                }
                 // Region accounting evaluates the final face conductance at the accepted
                 // stage after the dry-cell clamp. The solver discharge uses the pre-clamp stage.
                 let discharge = match terms[face] {

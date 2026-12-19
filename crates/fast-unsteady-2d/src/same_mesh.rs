@@ -13,7 +13,8 @@
 //!   constant, open and within the gate height for the whole run ([`gate_disqualifiers`]);
 //! - with a gate, the water surface as the weir reference (`Use WS for Weir Reference = 1`);
 //! - no culverts, no breach, no override HW/TW connectivity, no velocity transfer into 2D;
-//! - a 2D-only diffusion-wave plan.
+//! - a 2D-only diffusion-wave plan, or a 2D-only SWE-ELM plan whose connections have neither
+//!   gates nor culverts and overflow through the 2D equations.
 //!
 //! Separate default-off switches extend this route to level culverts with mesh overflow,
 //! broad-crested weir-equation overflow, and prescribed user gate curves with that overflow.
@@ -87,6 +88,14 @@ impl ConnectionRow {
     /// Whether the rating-curve flag is set on a structure that has no rating curve.
     fn has_empty_rc_family(&self) -> bool {
         self.use_rc_family.is_some_and(|v| v != 0.0) && self.rc_count == Some(0.0)
+    }
+
+    /// Whether the connection only overflows through the mesh faces: no gates, no culverts and
+    /// `Use 2D for Overflow`.
+    fn is_mesh_overflow(&self) -> bool {
+        self.gate_groups == Some(0.0)
+            && self.culvert_groups == Some(0.0)
+            && self.use_2d_for_overflow == Some(1.0)
     }
 }
 
@@ -423,6 +432,8 @@ fn connection_disqualifiers(
     }
     match plan.equation_sets.as_slice() {
         [e] if e == "Diffusion Wave" => {}
+        // The crest sections replace the face tables, which the SWE-ELM face equations read too.
+        [e] if e == "SWE-ELM" && row.is_mesh_overflow() => {}
         sets => out.push(format!("2D Equation Set {sets:?} (diffusion wave only)")),
     }
     if plan.ruleset != RuleSet::Hecras70 {
@@ -787,6 +798,48 @@ mod tests {
             ..qualified_row()
         };
         assert!(classified(&row, &[], &dw_plan()).is_qualified());
+    }
+
+    /// SWE-ELM takes the overflow-only connection; gates and culverts stay diffusion wave only.
+    #[test]
+    fn swe_elm_fits_only_without_outlets() {
+        let plan = PlanContext {
+            equation_sets: vec!["SWE-ELM".into()],
+            ..dw_plan()
+        };
+        let overflow = ConnectionRow {
+            weir_shape: "Broad Crested".into(),
+            gate_groups: Some(0.0),
+            ..qualified_row()
+        };
+        assert!(classified(&overflow, &[], &plan).is_qualified());
+        assert!(!classified(&qualified_row(), &[SLUICE], &plan).is_qualified());
+        for row in [
+            ConnectionRow {
+                culvert_groups: Some(1.0),
+                ..overflow.clone()
+            },
+            ConnectionRow {
+                use_2d_for_overflow: Some(0.0),
+                ..overflow.clone()
+            },
+            ConnectionRow {
+                gate_groups: None,
+                ..overflow
+            },
+        ] {
+            let every_switch = crate::RuleSwitches {
+                same_mesh_culvert: true,
+                same_mesh_weir_equation: true,
+                same_mesh_user_gate: true,
+                ..Default::default()
+            };
+            let reasons = connection_disqualifiers(&row, &[], &plan, every_switch);
+            assert!(
+                reasons.iter().any(|r| r.contains("diffusion wave only")),
+                "{reasons:?}"
+            );
+        }
     }
 
     #[test]

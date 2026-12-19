@@ -1,7 +1,7 @@
 //! A stepped crest face is never read above its last knot: the run stops first, under
 //! `geometry.same_mesh_crest_above_last_knot`. A flat face keeps the cap row, and a gate face
-//! carries the gate transfer instead. A submerged gate stops the states a step takes, not
-//! the stages the solver passes through.
+//! keeps its crest table beside the gate transfer. A gate state outside the graded submerged band
+//! stops the states a step takes, not the stages the solver passes through.
 
 use super::*;
 use crate::forcing::tests::two_cell_area;
@@ -173,13 +173,23 @@ fn the_opt_in_zeros_only_the_initial_ungated_segment_flow() {
 }
 
 #[test]
-fn a_gate_face_carries_the_gate_transfer_and_is_not_checked() {
+fn a_stepped_gate_face_keeps_its_crest_table_and_is_checked() {
     let (link, area) = link(101.0, true, true);
-    assert_eq!(check(&link, &area, 110.0, 1.0), Ok(()));
+    // The gate face keeps its crest flux beside the gate transfer, so its table is read above
+    // the last knot like any other stepped face.
+    let stop = check(&link, &area, 110.0, 1.0).unwrap_err();
+    assert!(stop.starts_with(CREST_ABOVE_LAST_KNOT_KEY), "{stop}");
+    let transfer = link
+        .outlet_transfers(&area, &[105.0, 100.0, 105.0, 100.0], 1.0)
+        .unwrap()[0];
+    assert!(matches!(
+        transfer.mode,
+        TransferMode::AddBetweenCells { downstream_slope } if downstream_slope == 0.0
+    ));
 }
 
 #[test]
-fn a_submerged_stage_takes_the_law_and_a_submerged_state_stops() {
+fn the_graded_submerged_band_runs_and_states_beyond_it_stop() {
     let (link, area) = link(101.0, true, true);
     // Head 5 ft and tail 4 ft above the 100 ft invert with a 2 ft opening: submergence 0.8.
     let submerged = [105.0, 104.0, 105.0, 104.0];
@@ -189,11 +199,33 @@ fn a_submerged_stage_takes_the_law_and_a_submerged_state_stops() {
     assert!(low.discharge > 0.0 && low.discharge < high.discharge);
     assert_eq!((low.face, low.cell, low.sign), (2, 0, 1.0));
     assert_eq!(link.check_gate_state(&free, 1.0), Ok(()));
-    let stop = link.check_gate_state(&submerged, 1.0).unwrap_err();
-    assert!(stop.starts_with(GATE_RANGE_KEY), "{stop}");
-    assert!(stop.contains("is submerged"), "{stop}");
+    assert_eq!(link.check_gate_state(&submerged, 1.0), Ok(()));
+    // At 0.9 of the head water, and with the tail water above it, the run stops.
+    for stage in [[105.0, 104.5, 105.0, 104.5], [104.0, 105.0, 104.0, 105.0]] {
+        let stop = link.check_gate_state(&stage, 1.0).unwrap_err();
+        assert!(stop.starts_with(GATE_RANGE_KEY), "{stop}");
+        assert!(stop.contains("is submerged"), "{stop}");
+    }
     // Tail water above the head water: the flow leaves the tail water cell.
     let reverse = evaluate(&[100.0, 105.0, 100.0, 105.0]);
     assert_eq!((reverse.cell, reverse.sign), (1, -1.0));
     assert_eq!(reverse.discharge, high.discharge);
+}
+
+#[test]
+fn a_gate_below_one_and_a_quarter_openings_holds_no_tangent() {
+    let (link, area) = link(101.0, true, true);
+    // Weir flow through the 2 ft opening (head 1.5 ft) and the band (head 2.2 ft): no tangent.
+    for head in [101.5, 102.2] {
+        let t = link
+            .outlet_transfers(&area, &[head, 99.0, head, 99.0], 1.0)
+            .unwrap()[0];
+        assert!(t.discharge > 0.0, "{head}");
+        assert_eq!(t.slope, 0.0, "{head}");
+    }
+    // Sluice flow from 2.5 ft keeps it.
+    let sluice = link
+        .outlet_transfers(&area, &[105.0, 99.0, 105.0, 99.0], 1.0)
+        .unwrap()[0];
+    assert!(sluice.slope > 0.0);
 }

@@ -294,6 +294,20 @@ impl TerminalVelocityFit {
         face_velocity_components(velocity, self.faces[target].normal)
     }
 
+    /// The face's own velocity on its normal and tangent: `normal_velocity` with the tangent of
+    /// the side-averaged midpoint vector in `fields`.
+    pub fn local_components(
+        &self,
+        fields: &TerminalVelocities,
+        face: usize,
+        normal_velocity: f64,
+    ) -> [f64; 2] {
+        let [left, right] = fields.face_midpoints[face];
+        let mean = [0, 1].map(|i| (left[i] + right[i]) * 0.5);
+        let tangent = face_velocity_components(mean, self.faces[face].normal)[1];
+        [normal_velocity, tangent]
+    }
+
     /// Sample the cell side of a face point using the terminal fields.
     pub fn sample(
         &self,

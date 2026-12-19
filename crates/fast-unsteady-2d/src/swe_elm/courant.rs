@@ -8,8 +8,9 @@
 //! number belong to SWE-ELM: the number is the face velocity times the step over the face's
 //! projected cell-center distance, the representative length of the pressure stencil.
 //!
-//! The form is the fixed-step SWE-ELM form with the Courant clock: one area, no connections, no
-//! calibration regions, no reference lines and no infiltration layer.
+//! The form is the fixed-step SWE-ELM form with the Courant clock: one area, no connections and
+//! no calibration regions. Rain may pass through a curve-number layer, and reference lines and
+//! points follow the output rows of the face and cell series.
 
 use super::model::{RainRun, VolumeTally, record, record_summary_at, total_storage};
 use super::step::{StepControls, SweElm};
@@ -21,6 +22,7 @@ use crate::model::adaptive_run::{
     short_step_check, writes_start_row,
 };
 use crate::model::{AreaOutput, Model};
+use crate::reference_output::Samples;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_bundle::ruleset::RuleSet;
 use fast_unsteady_linalg::LinearSolver;
@@ -31,7 +33,7 @@ use std::sync::Arc;
 
 /// Refuse the forms the Courant loop does not run.
 pub(crate) fn preconditions(model: &Model) -> Result<(), String> {
-    if model.pool_connection.is_some() {
+    if model.pool_connection.is_some() || !model.same_mesh_links.is_empty() {
         return Err(
             "SWE-ELM Courant stepping is qualified for one area without connections".into(),
         );
@@ -39,11 +41,13 @@ pub(crate) fn preconditions(model: &Model) -> Result<(), String> {
     if model.calibration.is_some() {
         return Err("SWE-ELM calibration regions are not written under Courant stepping".into());
     }
-    if model.reference_locations.iter().any(|l| !l.is_empty()) {
-        return Err("SWE-ELM reference lines are not written under Courant stepping".into());
-    }
-    if model.infiltration.iter().flatten().next().is_some() {
-        return Err("SWE-ELM infiltration is not run under Courant stepping".into());
+    if model
+        .infiltration
+        .iter()
+        .flatten()
+        .any(|loss| loss.is_deficit_constant() || loss.is_green_ampt())
+    {
+        return Err("SWE-ELM Courant stepping runs curve-number infiltration only".into());
     }
     if model
         .precipitation
@@ -96,7 +100,27 @@ fn record_adaptive(
         initial,
         None,
     );
+    record_reference(output, model, engine, initial, false, true);
     move_hydrograph_row_to_adaptive(output, courant)
+}
+
+/// Sample the reference lines and points beside the row just recorded.
+fn record_reference(
+    output: &mut AreaOutput,
+    model: &Model,
+    engine: &SweElm<'_>,
+    initial: bool,
+    base: bool,
+    hydrograph: bool,
+) {
+    if let Some((locations, samples)) = model
+        .reference_locations
+        .first()
+        .zip(output.reference.as_mut())
+    {
+        let area = &model.geometry.areas[0];
+        samples.record_swe(locations, area, engine, initial, base, hydrograph);
+    }
 }
 
 /// Run the plan's single SWE-ELM area on the native Courant clock.
@@ -167,6 +191,14 @@ pub(crate) fn run(
         engine.track_face_outputs();
     }
     let mut output = AreaOutput::new(&area.mesh, boundaries, times.len(), true);
+    if let Some(locations) = model.reference_locations.first().filter(|l| !l.is_empty()) {
+        output.reference = Some(Samples::new(
+            locations,
+            &area.mesh,
+            locations.initial_elevation,
+        ));
+        engine.track_sections(locations.lines.iter().flat_map(|line| line.face_indices()));
+    }
     let controls = |seconds: f64| StepControls {
         seconds,
         stage_tolerance: setup.step.stage_tolerance,
@@ -193,7 +225,7 @@ pub(crate) fn run(
     let mut rain = model
         .precipitation
         .as_ref()
-        .map(|forcing| RainRun::new(area, forcing, None));
+        .map(|forcing| RainRun::new(area, forcing, model.infiltration[0].as_ref()));
     let mut volume = VolumeTally {
         start: total_storage(area, &engine.state().stage),
         rain_area: rain.as_ref().map(|rain| rain.cell_areas.iter().sum()),
@@ -462,6 +494,7 @@ pub(crate) fn run(
             row == 0,
             None,
         );
+        record_reference(&mut output, model, &engine, row == 0, true, false);
         if let Some(last) = output.computations.last_mut() {
             last.courant = Some(area_courant);
         }

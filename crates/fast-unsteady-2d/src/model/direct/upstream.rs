@@ -3,7 +3,7 @@
 use super::super::{AreaRun, Model, Output, VolumeTally, axis, worker_pool};
 use super::read_faces;
 use crate::dw::Step;
-use crate::forcing::MappedStage;
+use crate::forcing::{MappedFlow, MappedStage};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_fd1d::{
     Refusal,
@@ -21,6 +21,12 @@ use fast_unsteady_results::{ResultsTree, UNSTEADY, Values1d, computed_1d};
 use std::fmt::Write;
 
 /// Experimental fixed-step DW/FD exchange. The regular solve route remains guarded.
+///
+/// One reach end attaches to one diffusion-wave area. At an upstream end the area supplies the
+/// reach inflow: the reach-end stage drives the mapped perimeter faces and their discharge sets
+/// the reach-end flow. At a downstream end the area takes the reach outflow: the faces deliver
+/// the reach-end flow, split by conveyance, and the conveyance-weighted stage of their cells
+/// closes the reach.
 #[derive(Debug)]
 pub struct DirectUpstreamModel {
     mesh: Model,
@@ -29,6 +35,13 @@ pub struct DirectUpstreamModel {
     iterations: Iterations,
     dss: DssIntervals,
     native_handover: bool,
+    /// The FD node at the attached reach end.
+    node: usize,
+    /// Whether the attached end is the reach's downstream end.
+    downstream: bool,
+    /// The reach-end flow and water surface a downstream area warmed up with (set by
+    /// [`Self::settle_downstream_start`], which closes the initial profile at the result).
+    warm_up: Option<[f32; 2]>,
 }
 
 #[derive(Debug)]
@@ -160,9 +173,19 @@ impl DirectUpstreamModel {
         self.mesh.set_dw_opt_ins(opt_ins);
     }
 
-    /// Read a fixed-step, breach-disabled, single-reach bundle with an upstream DW area.
+    /// Read a fixed-step, breach-disabled, single-reach bundle with a DW area attached to one
+    /// reach end.
     pub fn read(bundle: &Bundle) -> Result<Self, String> {
-        let river = River::from_direct_upstream_mesh_bundle(bundle).map_err(|e| e.to_string())?;
+        let downstream = super::attached_end(&bundle.h5)? == "downstream";
+        let river = if downstream {
+            River::from_direct_downstream_mesh_bundle(bundle)
+        } else {
+            River::from_direct_upstream_mesh_bundle(bundle)
+        }
+        .map_err(|e| e.to_string())?;
+        let node = river
+            .direct_mesh_node()
+            .ok_or("direct DW/FD exchange has no attached reach end")?;
         let mesh = Model::read_with_reach_options(bundle, true, "Diffusion Wave", true)?;
         if mesh.native_courant.is_some() || mesh.precipitation.is_some() {
             return Err("direct DW/FD exchange requires fixed steps without rain".into());
@@ -170,7 +193,8 @@ impl DirectUpstreamModel {
         let [area] = mesh.geometry.areas.as_slice() else {
             return Err("direct DW/FD exchange requires a single area".into());
         };
-        let faces = read_faces(&bundle.h5, 0, "upstream", &river.xs[0][..2], &area.name)?;
+        let end = if downstream { "downstream" } else { "upstream" };
+        let faces = read_faces(&bundle.h5, 0, end, &river.xs[node][..2], &area.name)?;
         let dss = DssIntervals::read(bundle, mesh.base_step_seconds)?;
         let iterations = Iterations::read(bundle)?;
         let native_handover = direct_native_handover_from_env()?;
@@ -182,7 +206,21 @@ impl DirectUpstreamModel {
             iterations,
             dss,
             native_handover,
+            node,
+            downstream,
+            warm_up: None,
         })
+    }
+
+    /// Whether the area is attached at the reach's downstream end.
+    pub fn is_downstream(&self) -> bool {
+        self.downstream
+    }
+
+    /// The mapped face discharge as the reach-end flow, positive in the river's direction: out
+    /// of the area at an upstream end, into it at a downstream end. Its own inverse.
+    fn oriented(&self, flow: f64) -> f64 {
+        if self.downstream { -flow } else { flow }
     }
 
     /// Run the coupled model using the requested sparse solver and DW worker count.
@@ -194,38 +232,68 @@ impl DirectUpstreamModel {
         let mesh = &self.mesh;
         let times = axis(mesh.start, mesh.end, mesh.output_seconds)?;
         let mut river = Engine::new(&self.river);
-        let mut area = mesh.start_area_with_initial_fd_stage(
-            0,
-            times.len(),
-            make_solver(),
-            true,
-            worker_pool(threads)?,
-            None,
-            mesh.areas[0].warm_step_seconds,
-            Some(self.stage(river.zold[0])),
-        )?;
+        let mut area = if self.downstream {
+            mesh.start_area_with_initial_fd_flow(
+                0,
+                times.len(),
+                make_solver(),
+                true,
+                worker_pool(threads)?,
+                mesh.areas[0].warm_step_seconds,
+                {
+                    let [flow, elevation] = self
+                        .warm_up
+                        .unwrap_or([river.qold[self.node], river.zold[self.node]]);
+                    self.flow(flow, elevation)
+                },
+            )?
+        } else {
+            mesh.start_area_with_initial_fd_stage(
+                0,
+                times.len(),
+                make_solver(),
+                true,
+                worker_pool(threads)?,
+                None,
+                mesh.areas[0].warm_step_seconds,
+                Some(self.stage(river.zold[self.node])),
+            )?
+        };
         area.record(true, true)?;
         let mut computation_times = Vec::with_capacity(self.river.steps + 1);
         computation_times.push(mesh.start);
         let mut retries = Vec::with_capacity(self.river.steps);
         let mut exchange_ft3 = [0.0; 2];
         let mut exchange_steps = Vec::with_capacity(self.river.steps);
-        let mut next_inflow = self.mapped_flow(&area, &area.state) as f32;
+        // An upstream reach starts from the completed area-ramp flux. A downstream reach starts
+        // from the interface stage of the area warmed with its initial end flow.
+        let mut next_inflow = if self.downstream {
+            area.forcing
+                .interface_stage(&self.faces, &area.state.stage)
+                .map_or(river.zold[self.node], |stage| stage as f32)
+        } else {
+            self.oriented(self.mapped_flow(&area, &area.state)) as f32
+        };
         let river = river
             .run_with_direct_mesh(|river, clock| {
                 let step = clock.main_step.ok_or_else(|| {
-                    Refusal::invalid("direct upstream exchange has no combined warmup")
+                    Refusal::invalid("direct mesh exchange has no combined warmup")
                 })?;
                 let elapsed = step as i64 * mesh.base_step_seconds;
                 // The DW step record and direct outlet tally use the nominal
                 // interval. The widened FD clock stays inside the FD solve.
                 let seconds = dw_step_seconds(mesh.base_step_seconds);
-                let trial = self.sweep(river, &mut area, clock, elapsed, next_inflow)?;
-                let volume = trial.mesh_flow * seconds;
+                let trial = if self.downstream {
+                    self.sweep_downstream(river, &mut area, clock, elapsed, next_inflow)?
+                } else {
+                    self.sweep(river, &mut area, clock, elapsed, next_inflow)?
+                };
+                // Positive volume leaves the area through the mapped faces.
+                let volume = self.oriented(trial.mesh_flow) * seconds;
                 area.volume.internal_outflow += volume.max(0.0);
                 area.volume.internal_inflow += (-volume).max(0.0);
                 exchange_ft3[0] += f64::from(trial.river_flow) * seconds;
-                exchange_ft3[1] += volume;
+                exchange_ft3[1] += trial.mesh_flow * seconds;
                 exchange_steps.push(ExchangeStep {
                     time: mesh.start + elapsed,
                     river_flow: trial.river_flow,
@@ -243,7 +311,11 @@ impl DirectUpstreamModel {
                 area.state = trial.state;
                 area.last_step_seconds = seconds;
                 area.forcing.accept_flow_stages();
-                next_inflow = trial.mesh_flow as f32;
+                next_inflow = if self.downstream {
+                    trial.next_stage
+                } else {
+                    trial.mesh_flow as f32
+                };
                 retries.push(trial.retries);
                 computation_times.push(mesh.start + elapsed);
                 area.output.iterations.push(area.engine.diagnostics());
@@ -306,7 +378,7 @@ impl DirectUpstreamModel {
             .filter(|step| step.iteration_limit)
             .peekable();
         if capped.peek().is_some() {
-            let [river_name, reach, station, _] = &self.river.xs[0];
+            let [river_name, reach, station, _] = &self.river.xs[self.node];
             river.messages.push_str("\r\nMaximum 1D/2D iterations\r\n");
             for step in capped {
                 let residual = (step.river_flow - step.mesh_flow as f32).abs();
@@ -432,14 +504,15 @@ impl DirectUpstreamModel {
         let mut upper = f32::INFINITY;
         for retries in 0..=maximum {
             // A retry restores the checkpoint, so this is the step-start stage in every sweep.
-            let start = river.zold[0];
+            let node = self.node;
+            let start = river.zold[node];
             let report = river.step_with_direct_mesh_inflow(clock, river_flow)?;
             let handover = handover_stage(
                 self.native_handover,
                 clock.theta,
-                river.dzc[0],
+                river.dzc[node],
                 start,
-                river.zold[0],
+                river.zold[node],
             );
             area.forcing
                 .set_mapped_stage(Some(self.stage(handover)))
@@ -452,7 +525,7 @@ impl DirectUpstreamModel {
                     &[],
                 )
                 .map_err(Refusal::invalid)?;
-            let mesh_flow = self.mapped_flow(area, &state);
+            let mesh_flow = self.oriented(self.mapped_flow(area, &state));
             // The mesh totals its face discharges in double precision. The FD interface
             // and iteration bounds use only the rounded total.
             let returned_flow = mesh_flow as f32;
@@ -461,6 +534,7 @@ impl DirectUpstreamModel {
                 return Ok(Trial {
                     river_flow,
                     mesh_flow,
+                    next_stage: f32::NAN,
                     retries,
                     iteration_limit: maximum > 0 && !converged,
                     report,
@@ -477,11 +551,123 @@ impl DirectUpstreamModel {
         }
         unreachable!("bounded coupling iterations")
     }
+
+    /// One coupled step of a reach drained into the area: the reach closes at the area's
+    /// interface stage, then the area takes the reach's new end flow through the mapped faces.
+    /// A sweep repeats from the step start, with the area's new interface stage, until the
+    /// reach-end flow of two sweeps agrees within the 1D-2D flow tolerance.
+    fn sweep_downstream<'a>(
+        &'a self,
+        river: &mut Engine<'_>,
+        area: &mut AreaRun<'a>,
+        clock: CoupledStep,
+        elapsed: i64,
+        starting_stage: f32,
+    ) -> Result<Trial, Refusal> {
+        let maximum = if clock.main_step == Some(1) {
+            0
+        } else {
+            self.iterations.maximum
+        };
+        let saved = (maximum > 0)
+            .then(|| river.checkpoint_coupled_step())
+            .transpose()?;
+        let mut stage = starting_stage;
+        let mut previous_flow = None;
+        for retries in 0..=maximum {
+            let node = self.node;
+            let report = river.step_with_direct_mesh_stage(clock, stage)?;
+            let river_flow = river.qold[node];
+            area.forcing
+                .set_mapped_flow(Some(self.flow(river_flow, river.zold[node])))
+                .map_err(Refusal::invalid)?;
+            let state = area
+                .advance(
+                    elapsed as f64,
+                    dw_step_seconds(self.mesh.base_step_seconds),
+                    None,
+                    &[],
+                )
+                .map_err(Refusal::invalid)?;
+            let mesh_flow = self.oriented(self.mapped_flow(area, &state));
+            let next_stage = area
+                .forcing
+                .interface_stage(&self.faces, &state.stage)
+                .map_or(stage, |z| z as f32);
+            let converged =
+                previous_flow.is_some_and(|before| self.iterations.accepts(before, river_flow));
+            if retries == maximum || converged {
+                return Ok(Trial {
+                    river_flow,
+                    mesh_flow,
+                    next_stage,
+                    retries,
+                    iteration_limit: maximum > 0 && !converged,
+                    report,
+                    state,
+                });
+            }
+            river.retry_coupled_step(saved.as_ref().expect("retry checkpoint"), report)?;
+            area.count_discarded_solve();
+            previous_flow = Some(river_flow);
+            stage = next_stage;
+        }
+        unreachable!("bounded coupling iterations")
+    }
+
+    /// The reach-end flow delivered through the interface faces at the reach-end water surface.
+    fn flow(&self, flow_cfs: f32, elevation_ft: f32) -> MappedFlow<'_> {
+        MappedFlow {
+            faces: &self.faces,
+            flow_cfs: f64::from(flow_cfs),
+            elevation_ft: f64::from(elevation_ft),
+        }
+    }
+
+    /// Settle a downstream attachment's starting state: warm the area up with the reach's
+    /// initial end flow, then close the reach's initial profile at the warmed area's interface
+    /// stage (HEC-RAS 7.0.2 BaldEagle p15 starts the reach end there, not at critical depth).
+    /// [`Self::run`] repeats the same deterministic warm-up. An upstream attachment is
+    /// unchanged.
+    pub fn settle_downstream_start(
+        &mut self,
+        bundle: &Bundle,
+        make_solver: fn() -> Box<dyn LinearSolver>,
+        threads: usize,
+    ) -> Result<(), String> {
+        if !self.downstream {
+            return Ok(());
+        }
+        let (warm_up, stage) = {
+            let river = Engine::new(&self.river);
+            let warm_up = [river.qold[self.node], river.zold[self.node]];
+            let area = self.mesh.start_area_with_initial_fd_flow(
+                0,
+                1,
+                make_solver(),
+                false,
+                worker_pool(threads)?,
+                self.mesh.areas[0].warm_step_seconds,
+                self.flow(warm_up[0], warm_up[1]),
+            )?;
+            let stage = area
+                .forcing
+                .interface_stage(&self.faces, &area.state.stage)
+                .ok_or("direct downstream interface is dry after the area warm-up")?;
+            (warm_up, stage)
+        };
+        self.river = River::from_direct_downstream_mesh_bundle_at(bundle, stage as f32)
+            .map_err(|e| e.to_string())?;
+        self.warm_up = Some(warm_up);
+        Ok(())
+    }
 }
 
 struct Trial {
     river_flow: f32,
     mesh_flow: f64,
+    /// The area's interface stage after this trial (a downstream attachment only).
+    next_stage: f32,
     retries: u32,
     iteration_limit: bool,
     report: StepReport,
@@ -536,7 +722,8 @@ impl Iterations {
     }
 }
 
-pub(super) fn schematic_nodes(bundle: &Bundle) -> Result<Vec<String>, String> {
+/// The `Node Info` labels from the compiled node attributes.
+pub(crate) fn schematic_nodes(bundle: &Bundle) -> Result<Vec<String>, String> {
     bundle
         .h5
         .compound_strings(
@@ -561,7 +748,9 @@ pub(super) fn schematic_nodes(bundle: &Bundle) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn write_pool_laterals(
+/// Rewrite each pool's `Connections to Storage Area` series when two or more 1D laterals reach
+/// it.
+pub(crate) fn write_pool_laterals(
     bundle: &Bundle,
     river: &Values1d<'_>,
     tree: &mut ResultsTree,

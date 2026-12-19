@@ -80,7 +80,12 @@ pub(super) fn route(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
         accounts_breach: false,
         counts: accounted.counts,
         detail: format!(
-            "one reach end attached to a 2D flow area by {} perimeter face(s); {} lateral weir(s), {} bridge(s) and {} pool(s) on the reach{}",
+            "the {} reach end attached to a 2D flow area by {} perimeter face(s); {} lateral weir(s), {} bridge(s) and {} pool(s) on the reach{}",
+            if model.is_downstream() {
+                "downstream"
+            } else {
+                "upstream"
+            },
             shape.faces,
             shape.laterals,
             shape.bridges,
@@ -104,6 +109,7 @@ pub(super) fn solve(
     let (make, name) = super::dw_solver(backend)?;
     let mut model = DirectUpstreamModel::read(bundle)?;
     model.set_dw_opt_ins(dw_opt_ins);
+    model.settle_downstream_start(bundle, make, 1)?;
     let started = std::time::Instant::now();
     let output = model.run(make, 1)?;
     let seconds = started.elapsed().as_secs_f64();

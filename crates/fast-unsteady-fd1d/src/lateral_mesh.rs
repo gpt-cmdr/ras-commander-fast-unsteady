@@ -295,6 +295,13 @@ fn is_bridge_row(fields: &[String]) -> bool {
     fields.first().is_some_and(|kind| kind == "Bridge")
 }
 
+/// Whether a structure row (fields in the order read by [`read`]) is a lateral weir into a
+/// storage-area pool. Such rows belong to the 1D lateral-weir reader.
+fn is_pool_row(fields: &[String]) -> bool {
+    fields.first().is_some_and(|kind| kind == "Lateral")
+        && fields.get(3).is_some_and(|ds| ds == "SA")
+}
+
 /// The lateral-weir checks that bridge rows cannot pass: a lateral exchanges flow with the mesh
 /// from the water surface (`Use WS for Weir Reference` = 1) with no Hager coefficient or
 /// pilot flow, while a bridge row carries 0 and no weir settings of that kind.
@@ -572,11 +579,9 @@ pub(crate) fn read(
             "DS SA/2D",
         ],
     )?;
-    let area = h.compound_strings("Geometry/2D Flow Areas/Attributes", &["Name"])?;
-    if area.len() != 1 || area[0][0].is_empty() {
-        return Err(unsupported(
-            "lateral exchange requires a single named 2D area",
-        ));
+    let areas = h.compound_strings("Geometry/2D Flow Areas/Attributes", &["Name"])?;
+    if areas.is_empty() || areas.iter().any(|area| area[0].is_empty()) {
+        return Err(unsupported("lateral exchange requires named 2D areas"));
     }
     let forbidden = [
         "Gate Groups",
@@ -598,7 +603,14 @@ pub(crate) fn read(
     }
     // River bridges that the finite-difference reach rates itself share the table with the
     // laterals. They are not exchanged with the mesh, so the lateral-weir checks skip them.
-    let bridge_rows: Vec<bool> = names.iter().map(|fields| is_bridge_row(fields)).collect();
+    // Lateral weirs into storage-area pools are the 1D lateral-weir reader's; this reader only
+    // accounts for their schematic nodes.
+    let pool_rows: Vec<bool> = names.iter().map(|fields| is_pool_row(fields)).collect();
+    let bridge_rows: Vec<bool> = names
+        .iter()
+        .zip(&pool_rows)
+        .map(|(fields, &pool)| pool || is_bridge_row(fields))
+        .collect();
     let reference = h.compound_number(ATTRIBUTES, "Use WS for Weir Reference")?;
     let hagers = h.compound_f32(ATTRIBUTES, "Hagers Weir Coef")?;
     let pilot = h.compound_f32(ATTRIBUTES, "Pilot Flow")?;
@@ -662,6 +674,21 @@ pub(crate) fn read(
     let mut result = Vec::with_capacity(count);
     let mut recognized = vec![false; node2ibc.len()];
     for (id, fields) in names.iter().enumerate() {
+        if pool_rows[id] {
+            let node = index(nodes[id], "SNN ID")?
+                .checked_sub(1)
+                .filter(|&node| node < node2ibc.len())
+                .ok_or_else(|| Refusal::invalid("pool lateral SNN ID lies outside NODE2IBC"))?;
+            if schematic_is_section(node) || recognized[node] || node2ibc[node] != (id + 1) as i32 {
+                return Err(unsupported(format!(
+                    "schematic node {} is not pool lateral structure {}",
+                    node + 1,
+                    id + 1
+                )));
+            }
+            recognized[node] = true;
+            continue;
+        }
         if bridge_rows[id] {
             // The reach solves the bridge from its rating family. Account for its schematic
             // node so that the unrecognized-boundary check below still covers every other one.
@@ -683,7 +710,7 @@ pub(crate) fn read(
             continue;
         }
         if fields[..5] != ["Lateral", "Weir/Gate/Culverts", "XS", "2D", "Broad Crested"]
-            || fields[11] != area[0][0]
+            || !areas.iter().any(|area| area[0] == fields[11])
             || fields[5..7] != fields[8..10]
         {
             return Err(unsupported(format!(

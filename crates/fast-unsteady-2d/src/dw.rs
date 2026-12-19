@@ -127,6 +127,33 @@ fn apply_transfers(
     Ok(())
 }
 
+/// The base balance of a local grid: `base` with each transfer added between two cells moved from
+/// its upstream to its downstream cell at its held discharge (no tangent), as the outer iteration
+/// that enters at the evaluation stage applies it. Borrowed when there is none.
+fn between_cells_base<'a>(
+    mesh: &crate::mesh::Mesh,
+    dt: f64,
+    held: &[Transfer],
+    base: &'a [f64],
+) -> std::borrow::Cow<'a, [f64]> {
+    if !held
+        .iter()
+        .any(|t| matches!(t.mode, TransferMode::AddBetweenCells { .. }))
+    {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let mut out = base.to_vec();
+    for t in held {
+        if matches!(t.mode, TransferMode::AddBetweenCells { .. }) {
+            let [a, b] = mesh.faces[t.face].cells;
+            let moved = dt * (t.sign * t.discharge);
+            out[a] -= moved;
+            out[b] += moved;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Face term in the outward direction of native connectivity column zero.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum FaceTerm {
@@ -1231,6 +1258,10 @@ impl<'a> DiffusionWave<'a> {
                     if let Some(cells) = selected {
                         let cell_count = cells.len();
                         let active_pct = (100.0 * (cell_count as f64 / n as f64)) as f32;
+                        // The local grid starts from the step's base balance and adds the flux
+                        // terms; a transfer added between two cells is not one, so it joins the
+                        // balance here at the value this iteration applies (no tangent).
+                        let partial_base = between_cells_base(mesh, dt, &held, base_target);
                         let maybe_partial = self.partial_work.try_correction(
                             &cells,
                             PartialStep {
@@ -1239,7 +1270,7 @@ impl<'a> DiffusionWave<'a> {
                                 full: &self.matrix,
                                 stage_faces,
                                 prepared,
-                                base_target,
+                                base_target: &partial_base,
                                 late_sources,
                                 face_terms: &terms,
                                 controls,

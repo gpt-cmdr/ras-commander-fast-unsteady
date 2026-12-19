@@ -1482,6 +1482,52 @@
   },
   {
    "row": 96,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant beside percent impervious)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5ea442c083171fafdafb4ecb870c613b652f36e2d7e01591c191876ad7879883",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "baf38692bba8e5385435c9dfd7343d12d095101fc2722974c0a92feb606e79e1",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "5fcad9b4b8bb04de85848d15d4c325c59db3d09f2c16443573cb0183e12b7c2c",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results for percent impervious by land-cover class and varied per cell on diffusion wave, and varied per cell on SWE-ELM, in that order."
+  },
+  {
+   "row": 97,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, curve number, restart at 00:50 mid-storm)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "172e2a61531c25e6d5d2e690e625329dde6d286980ed6afbffadb93fcda8bd25",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "de12efe137eab3c6893a33117748be0d513dc9899c7a31aa00448dd0102f8874",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0d31b3a193d284abbffe5fcf9012871600665c51255ee0c8aae7d5aab6426d97",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results: HEC-RAS restarted at 00:50 from its own file and from the engine's file, and the continuous run that wrote the 00:50 file, in that order."
+  },
+  {
+   "row": 98,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, Green-Ampt)",
    "plan": "p02",
    "geom": "g01",
@@ -1507,12 +1553,52 @@
     {
      "sha256": "f34124d8ddf63de80fbc099cfad267f6bcc0936c482c3fc527f8ae87d0c7a5af",
      "tie": "credited_report"
+    },
+    {
+     "sha256": "a5389a5a2243c0e7c6e537445a99397c7696783dfcb4b2e93deb78daa9243765",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "1b29f2b557990fb66531712f284ceac4bd64f0998c40172a96890987def9f6d3",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "13d6ce8a437fbede0f91508aefc797439bb460cb5113ecf86e550a68e30f8a15",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0e59443332e7e648d3e33f421fd0065a6141f0259d80b53226cbbe0582e92292",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "40766a3db745d761146abeb5f688736a595d9a173bc951d9ff9d4467a057b413",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "3de87b288c511abb2844c7c70d35fa2fbfe49f2c8d7110927aa67de4418f5572",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "00778dde15d7f20a40dfb1557a374ba32271343c3c6686703944454e2893e1cb",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "d7fb52898cd1f0c302e7b1011c626381a6d46ef76c56f0fa281a2b6455f6d7bd",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "945a201ef47c3613c226e3096608b78116c8724afbbf413b3da763b3f471a553",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "90fc4591a61650552521211f07f7bc268d41b922159336fbb2440dd9e239a76b",
+     "tie": "credited_report"
     }
    ],
-   "note": "Retained one-core native results for loam, clay, sand, loam on SWE-ELM and the near-saturated soil, in that order."
+   "note": "Retained one-core native results for loam, clay, sand, loam on SWE-ELM and the near-saturated soil, then the near-saturation variants (residual 0.25, index 0.5, index 1.0, conductivity 1.0 in/hr, suction 12 in, initial 0.38), near saturation on SWE-ELM, and the three dry-spell references (near saturation, loam, near saturation with conductivity 1.0 in/hr), in that order."
   },
   {
-   "row": 97,
+   "row": 99,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, Prior WS from a p01 result)",
    "plan": "p02",
    "geom": "g01",
@@ -1529,6 +1615,192 @@
     }
    ],
    "note": "Retained one-core native results of the Prior WS start on diffusion wave and on SWE-ELM, in that order."
+  },
+  {
+   "row": 100,
+   "project": "BaldEagleCrkMulti2D (p15 derivative: dam, gate series, breach and reservoir starting elevation removed; one core)",
+   "plan": "p15",
+   "geom": "g08",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "6da7dcbbd3199909b7381f1d75282edf9c478a828b7470ed94e10edf12dec478",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "108b96f8fd0a1494fa4ed711a3a0f87f79e7c897a56b1694c8598e8e5b0eeae3",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results without 1D/2D iterations and with three, in that order."
+  },
+  {
+   "row": 101,
+   "project": "BaldEagleCrkMulti2D (p13 derivative: dam, gate series, breaches, reservoir starting elevation and one area-to-pool connection removed; one core)",
+   "plan": "p13",
+   "geom": "g06",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "b2c7153050f516c9fdee167ddd50c6213351a40473cbcb4291ddddc66154a4c2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native result of the derived multi-area plan."
+  },
+  {
+   "row": 102,
+   "project": "BaldEagleCrkMulti2D (p13 derivative with one 4 ft circular culvert through a lateral structure into LockHaven)",
+   "plan": "p13",
+   "geom": "g06",
+   "hec_version": "7.0.2",
+   "state": "nothing_compared",
+   "note": "Refused; the retained native result is a reference for the lateral culvert work, not a comparison."
+  },
+  {
+   "row": 103,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, curve number, Courant stepping, SWE-ELM)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "44d5a91f25457b77b30fefde9dda45ade50959622d219e4cbc687a1966e0e298",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "49b9f7d307774540429289d665ff89346bbb98c5166c1db46d563570d2625890",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results without and with the two reference lines and three reference points, in that order."
+  },
+  {
+   "row": 104,
+   "project": "BaldEagleDamBrk (derived: SWE-ELM, breach off, submerged pool gate)",
+   "plan": "p19",
+   "geom": "g12",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "1d8f9525473e021df8920f3761248d28f7091e77bf6f291d972a9d5efd1849f6",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "46dd4e57c097f6f6b3c5a12a6a888f66993d515818743675bd9055d4e848d119",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "d0cd5a38be34950051cde6b9098fe05e3a642b051fda44bf729fce4652c241f0",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "86b7c77d3aab041f0384728cb3ed2a49ef95007c80e50e7441fa4446f835292a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results for Manning's n of 20, 40 and 80 and for the 72 h run with the stock gate geometry, in that order."
+  },
+  {
+   "row": 105,
+   "project": "BaldEagleDamBrk (derived: SWE-ELM, stock piping breach)",
+   "plan": "p19",
+   "geom": "g12",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "0e5429f51f7fa26bbc97c8871787aede1921305c1ec84be15a1997cdfb2cf32b",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native result of the 72 h breach run."
+  },
+  {
+   "row": 106,
+   "project": "Chippewa_2D (derived: same-mesh weir, mesh overflow, SWE-ELM)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "615eb52c7e3bea396842893620bc376381b2854f5bc76ad1ad6c6f4c6ad97053",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "05eaa28a0eb78f787e539f4c07763e6dc018435be5f17a43387614e2f2830111",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "54b0cbaff30927c603592d25dbf2b33febdedd925e4d302d1d96ca6416088eaa",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "73e044a3f81dad8d0477ee27ba52b96e68a00846e5d5c910213852b164570ce6",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results of the two weirs on a 2 min step and then on a 20 s step."
+  },
+  {
+   "row": 107,
+   "project": "Chippewa_2D (sediment-off derivative, SWE-LIA)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e4ba68cd693717bd0088c70538bc96168cae5eb3f42e3d35140ce97ee66b7e3e",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "25c795a366415516eeb72ad20d661e2524f6c8cb6430a7d1096b48f8fa1f0f2e",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "3e317bc3ee94114da2d24f400142b58d9ab858598d81a275adf2cbfe20761404",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2deb0b3679b5daa6db3e7db845dc0fc00d0c6f6838843e336ecb4eb7084f085b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "aaa2c0bbc10aaccf54b986ef97200d832e1ff26d06804587b3670f34e3bce172",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "ee199f0581bd065efdea938937a0982f1d4be605ceb106a424838c14d057c495",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "a0ce407af30d9b07af94fbb245291efd30e897d5bcd1a068012701bdd4f2655d",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "ffa630350c9ec01f9317c2c3d68a7b372d7c2588e56ac45ed66fffd089a29d05",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c5b946e3d53c0dc87eb9d2adac932fe5e637912be8a041fbe428b965338ebcb5",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "be3b8ac984088576d31a0b2ab4baa7de3635520b02bdbf980c4a44267a6dda14",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "e9202fdbe3026e1b974b3e4139fb2fb0e4a267aa626d18d9b7a9f4bad3c0f840",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results in the order of the row's detail: no rain (fixed 20 s, fixed 1 min, Courant 1.5 to 4, Courant 0.45 to 1), gridded rain (fixed, Courant), Coriolis (fixed, Courant), Coriolis with rain (fixed, Courant), additional outputs."
   }
  ]
 }

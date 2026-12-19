@@ -187,7 +187,7 @@ fn evaluate(
             "the timing record of a run that started from a restart file is unobserved",
         ));
     }
-    if m.net.reaches.len() != 1 || m.net.upstream_mesh {
+    if m.net.reaches.len() != 1 || m.net.mesh_end() {
         return Err(WriteRefusal::new(
             "restart.write_network",
             "only a single reach without a 2D connection is qualified",

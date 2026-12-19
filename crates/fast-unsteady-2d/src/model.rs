@@ -105,7 +105,7 @@ pub struct Model {
     pub(crate) pool_connection: Option<PoolConnection>,
     mesh_links: Vec<MeshLink>,
     /// Same-mesh connections in the qualified form (design C).
-    same_mesh_links: Vec<SameMeshLink>,
+    pub(crate) same_mesh_links: Vec<SameMeshLink>,
     bridges: Vec<crate::bridge::Bridge>,
     /// Read by the opt-in mode-32 bridge trial. Its SA/2D bridge connections take the plan's
     /// combined 1D-2D warmup after the area warmup, with or without bridge feedback.
@@ -473,9 +473,16 @@ impl Model {
                 area.name
             ))
             .map_err(|error| WriteRefusal::new("restart.write_2d_scope", error))?;
+        // The curve-number record is written on a fixed step without percent impervious, the
+        // form graded against native files; any other loss layer or clock is refused.
+        let curve_number = self
+            .infiltration
+            .first()
+            .and_then(Option::as_ref)
+            .is_some_and(|l| !l.is_deficit_constant() && !l.is_green_ampt() && !l.has_impervious());
         if let Some(reason) = restart_write_refusal(
             self.areas[0].step.theta == 1.0,
-            infiltration,
+            infiltration && !(curve_number && self.native_courant.is_none()),
             self.additional.any(),
             self.screening.is_some(),
         ) {
@@ -556,6 +563,19 @@ impl Model {
                 );
             }
             self.reference_locations = locations;
+        }
+        Ok(())
+    }
+
+    /// Give the reference lines of a SWE-ELM area its authored initial elevation. The SWE-ELM
+    /// start does not use it, but HEC-RAS reports it on the first row of a line.
+    pub(crate) fn read_reference_elevations(&mut self, bundle: &Bundle) -> Result<(), String> {
+        if self.reference_locations.iter().all(|l| l.is_empty()) {
+            return Ok(());
+        }
+        let elevations = area_initial_elevations(bundle, self.geometry.areas.len())?;
+        for (locations, elevation) in self.reference_locations.iter_mut().zip(elevations) {
+            locations.initial_elevation = elevation;
         }
         Ok(())
     }
@@ -1016,7 +1036,7 @@ impl Model {
         // plan-wide Coriolis option to shallow-water momentum equations.
         let authored_breach = crate::breach::present(bundle)?;
         if authored_breach && !allow_breach {
-            return Err("DW breach routing is unsupported".into());
+            return Err("2D breach routing needs its opt-in".into());
         }
         let (event_groups, event_sets) = h.members("Event Conditions/Unsteady")?;
         if !event_sets.is_empty()
@@ -1041,11 +1061,14 @@ impl Model {
             && (!allow_breach
                 || !has_breach
                 || geometry.areas.len() != 1
-                || equation != "Diffusion Wave"
+                || !matches!(equation, "Diffusion Wave" | "SWE-ELM")
                 || NativeCourantControls::read(h)?.is_some()
                 || crate::route::has_gridded_rain(bundle)?)
         {
-            return Err("breach requires one fixed-step diffusion-wave pool connection".into());
+            return Err(
+                "breach requires one fixed-step pool connection on a diffusion-wave or SWE-ELM area"
+                    .into(),
+            );
         }
         // Two-mesh links and authored area elevations are DW features (p4a); SWE-ELM plans keep
         // the reader they were qualified with.
@@ -1067,9 +1090,17 @@ impl Model {
                 .iter_mut()
                 .for_each(SameMeshLink::extend_above_last_knot);
         }
-        if !dw_only && !same_mesh_links.is_empty() {
+        // Without an outlet the crest sections are all a connection adds, and they sit in the
+        // face tables both equation sets read.
+        let swe_overflow = !coupled
+            && pool_connection.is_none()
+            && equation == "SWE-ELM"
+            && !same_mesh_links.iter().any(SameMeshLink::has_outlets);
+        if !dw_only && !swe_overflow && !same_mesh_links.is_empty() {
             return Err(
-                "same-mesh connections are admitted in 2D-only diffusion-wave plans".into(),
+                "same-mesh connections are admitted in 2D-only plans without storage connections: \
+                 diffusion wave, or SWE-ELM with mesh overflow only"
+                    .into(),
             );
         }
         let initial_attrs = h.attrs(INITIAL)?;
@@ -1139,8 +1170,12 @@ impl Model {
         } else {
             None
         };
+        // A lateral-coupled layout with storage-area pools lists its pools and areas together.
+        let coupled_pools = coupled && h.exists("Geometry/Storage Areas/Attributes")?;
         let initial_elevations = if direct {
             direct::initial_elevations(bundle, geometry.areas.len())?
+        } else if coupled_pools && restart.is_none() {
+            interleaved_area_elevations(bundle, geometry.areas.len())?
         } else if !dw_only || restart.is_some() || prior.is_some() {
             vec![None; geometry.areas.len()]
         } else {
@@ -1175,7 +1210,8 @@ impl Model {
                 fast_unsteady_bundle::capability::INITIAL_CONDITIONS_KEY
             ));
         }
-        if (!initial_sets.is_empty() && pool_connection.is_none() && !direct)
+        // The pools' own starting levels belong to the FD storage reader.
+        if (!initial_sets.is_empty() && pool_connection.is_none() && !direct && !coupled_pools)
             || (startup != Some("Computed") && restart.is_none() && prior.is_none())
         {
             return Err(
@@ -1337,9 +1373,15 @@ impl Model {
             if let Some(reason) = restart_loss_mismatch(saved.loss.is_some(), infiltrated) {
                 return Err(format!("ic.restart_file: {reason}"));
             }
+            // The saved curve-number state is restored on a fixed step without percent
+            // impervious, the form graded against native restarts; any other layer refuses.
+            let unqualified_loss = (native_courant.is_some() && infiltrated)
+                || infiltration.iter().flatten().any(|layer| {
+                    layer.is_deficit_constant() || layer.is_green_ampt() || layer.has_impervious()
+                });
             if let Some(reason) = restart_refusal(
                 theta.first().copied() == Some(1.0),
-                infiltrated,
+                unqualified_loss,
                 additional.any(),
             ) {
                 return Err(format!("ic.restart_file: {reason}"));
@@ -1366,6 +1408,7 @@ impl Model {
         }
         // Courant stepping already cuts the warmup step to its starting step.
         let cap_warm_step = switches.cap_warmup_step && NativeCourantControls::read(h)?.is_none();
+        let shallow_water = matches!(equation, crate::swe_elm::SWE_ELM | crate::swe_elm::SWE_LIA);
         let mut controls = Vec::with_capacity(n);
         for area in &geometry.areas {
             let i = names
@@ -1381,7 +1424,7 @@ impl Model {
             }
             let turbulence_inactive = match turbulence[i].as_str() {
                 "None" => true,
-                "Non-Conservative" if equation == "SWE-ELM" => {
+                "Non-Conservative" if shallow_water => {
                     areas.floats("2D Longitudinal Mixing Coefficient")?[i] == 0.0
                         && areas.floats("2D Transverse Mixing Coefficient")?[i] == 0.0
                         && areas.floats("2D Smagorinsky Mixing Coefficient")?[i] == 0.0
@@ -1392,8 +1435,9 @@ impl Model {
                 || !(solvers[i].eq_ignore_ascii_case("PARDISO")
                     || solvers[i].eq_ignore_ascii_case("PARDISO (Direct)"))
                 || !turbulence_inactive
-                // p4a admits zero time slices (BaldEagle p18); SWE-ELM keeps its qualified one.
-                || !if equation == "SWE-ELM" {
+                // p4a admits zero time slices (BaldEagle p18); the shallow-water sets keep their
+                // qualified one.
+                || !if shallow_water {
                     slices[i] == 1
                 } else {
                     (0..=1).contains(&slices[i])
@@ -1766,7 +1810,9 @@ impl Model {
                                 },
                             );
                         }
-                        if run.same_mesh.iter().any(|link| link.reports_step_start()) {
+                        if run.restart_loss
+                            || run.same_mesh.iter().any(|link| link.reports_step_start())
+                        {
                             run.step_start_stage.clone_from(&run.state.stage);
                         }
                         run.state = state;
@@ -1925,9 +1971,61 @@ impl Model {
         solver: Box<dyn LinearSolver>,
         summaries: bool,
         workers: Option<Arc<rayon::ThreadPool>>,
+        pool: Option<&mut PoolRun<'_>>,
+        warm_step_seconds: f64,
+        initial_fd_stage: Option<MappedStage<'a>>,
+    ) -> Result<AreaRun<'a>, String> {
+        self.start_area_with_initial_fd(
+            i,
+            rows,
+            solver,
+            summaries,
+            workers,
+            pool,
+            warm_step_seconds,
+            initial_fd_stage,
+            None,
+        )
+    }
+
+    /// Deliver the initial FD reach-end flow through mapped perimeter faces during the area
+    /// warmup (a reach drained into the area).
+    #[allow(clippy::too_many_arguments)]
+    fn start_area_with_initial_fd_flow<'a>(
+        &'a self,
+        i: usize,
+        rows: usize,
+        solver: Box<dyn LinearSolver>,
+        summaries: bool,
+        workers: Option<Arc<rayon::ThreadPool>>,
+        warm_step_seconds: f64,
+        initial_fd_flow: crate::forcing::MappedFlow<'a>,
+    ) -> Result<AreaRun<'a>, String> {
+        self.start_area_with_initial_fd(
+            i,
+            rows,
+            solver,
+            summaries,
+            workers,
+            None,
+            warm_step_seconds,
+            None,
+            Some(initial_fd_flow),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_area_with_initial_fd<'a>(
+        &'a self,
+        i: usize,
+        rows: usize,
+        solver: Box<dyn LinearSolver>,
+        summaries: bool,
+        workers: Option<Arc<rayon::ThreadPool>>,
         mut pool: Option<&mut PoolRun<'_>>,
         warm_step_seconds: f64,
         initial_fd_stage: Option<MappedStage<'a>>,
+        initial_fd_flow: Option<crate::forcing::MappedFlow<'a>>,
     ) -> Result<AreaRun<'a>, String> {
         let area = &self.geometry.areas[i];
         let mesh = &area.mesh;
@@ -1943,8 +2041,9 @@ impl Model {
             .get(i)
             .filter(|area| !area.is_empty());
         let mut output = AreaOutput::new(mesh, bc, rows, summaries);
-        output.reference = reference
-            .map(|locations| reference_output::Samples::new(locations, self.initial_elevations[i]));
+        output.reference = reference.map(|locations| {
+            reference_output::Samples::new(locations, mesh, self.initial_elevations[i])
+        });
         let mut run = AreaRun {
             geometry: area,
             restart,
@@ -2031,6 +2130,7 @@ impl Model {
             gate_flow_tolerance: self.gate_flow_tolerance,
             gate_applied: Vec::new(),
             step_start_stage: Vec::new(),
+            restart_loss: self.infiltration[i].is_some() && !self.restart_targets.is_empty(),
             stepped: false,
             unramped_start: self.plan_warmup_count == 0 && setup.warm_seconds == 0,
             prior: self.prior.as_ref(),
@@ -2040,6 +2140,7 @@ impl Model {
             rain.state.use_two_lanes(self.rules.rain_sum_order);
         }
         run.forcing.set_mapped_stage(initial_fd_stage)?;
+        run.forcing.set_mapped_flow(initial_fd_flow)?;
         if let Some(bridges) = &run.bridges {
             run.output.bridges = bridges.output_series(area);
         }
@@ -2065,6 +2166,11 @@ impl Model {
                 initial_fd_stage
                     .into_iter()
                     .flat_map(|stage| stage.faces.iter().copied()),
+            )
+            .chain(
+                initial_fd_flow
+                    .into_iter()
+                    .flat_map(|flow| flow.faces.iter().copied()),
             )
             .filter_map(|face| mesh.boundary_cell(face).map(|(cell, _)| cell))
             .collect();
@@ -2359,6 +2465,30 @@ fn area_initial_elevations(bundle: &Bundle, areas: usize) -> Result<Vec<Option<f
     sidecar_storage_elevations(bundle, areas)
 }
 
+/// The 2D areas' starting elevations when the storage elements interleave pools and areas in
+/// geometry order (BaldEagle g06: 190, 193, 194, 195, 255, LockHaven). The sidecar lists one
+/// level per element in that order; an area is an element with a zero skyline row (`IROWZSA`),
+/// and the areas keep their relative order in `Geometry/2D Flow Areas`.
+fn interleaved_area_elevations(bundle: &Bundle, areas: usize) -> Result<Vec<Option<f32>>, String> {
+    let (_, rows) = bundle
+        .h5
+        .i32_array("Geometry/GeomPreprocess/Skyline/IROWZSA")?;
+    let levels = sidecar_storage_elevations(bundle, rows.len())?;
+    let elevations: Vec<_> = rows
+        .iter()
+        .zip(levels)
+        .filter(|&(&row, _)| row == 0)
+        .map(|(_, level)| level)
+        .collect();
+    if elevations.len() != areas {
+        return Err(format!(
+            "storage elements list {} 2D areas for {areas} areas",
+            elevations.len()
+        ));
+    }
+    Ok(elevations)
+}
+
 fn sidecar_storage_elevations(bundle: &Bundle, areas: usize) -> Result<Vec<Option<f32>>, String> {
     let text = std::fs::read_to_string(&bundle.summary.boundary_sidecar.path)
         .map_err(|e| e.to_string())?;
@@ -2470,6 +2600,9 @@ struct AreaRun<'a> {
     /// The stage at the start of the last accepted or warmup step, kept
     /// only when a same-mesh connection without a gate reports it; empty before any step.
     step_start_stage: Vec<f64>,
+    /// The area has a loss layer and the run writes restart files: keep the stage at the start of
+    /// each accepted step, whose average depth the curve-number restart record carries.
+    restart_loss: bool,
     /// Whether any step, a warm-up step included, has run in this area.
     stepped: bool,
     /// No warm-up steps and no initial-conditions ramp: the area starts on the first output row
@@ -2480,43 +2613,72 @@ struct AreaRun<'a> {
     prior: Option<&'a PriorState>,
 }
 
+/// The restart checkpoint of an area's state: the cell stages with each ghost cell at its
+/// boundary face's stage, and the output velocity of every face, under `forcing` as the step
+/// that reached `state` left it (shared by the host and the VRAM-resident drivers).
+pub(crate) fn checkpoint_of(
+    mesh: &Mesh,
+    forcing: &FaceForcing<'_>,
+    state: &Step,
+    clock: restart_output::CheckpointClock,
+) -> restart_output::Checkpoint {
+    let mut stage = state.stage.clone();
+    stage.resize(mesh.cells.len(), 0.0);
+    let face_velocity = mesh
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(face, geometry)| {
+            if let Some((cell, _)) = mesh.boundary_cell(face) {
+                let ghost = if geometry.cells[0] == cell {
+                    geometry.cells[1]
+                } else {
+                    geometry.cells[0]
+                };
+                stage[ghost] = forcing.ghost_stage_at_face(face, state.stage[cell]);
+            }
+            forcing.output_velocity_exact(face, state.discharge[face], &state.stage, false)
+        })
+        .collect();
+    restart_output::Checkpoint {
+        clock,
+        state: DwRestart {
+            stage,
+            face_velocity,
+            next_step_seconds: None,
+            loss: None,
+        },
+    }
+}
+
 impl AreaRun<'_> {
     fn checkpoint(&self, clock: restart_output::CheckpointClock) -> restart_output::Checkpoint {
         let mesh = &self.geometry.mesh;
-        let mut stage = self.state.stage.clone();
-        stage.resize(mesh.cells.len(), 0.0);
-        let face_velocity = mesh
-            .faces
-            .iter()
-            .enumerate()
-            .map(|(face, geometry)| {
-                if let Some((cell, _)) = mesh.boundary_cell(face) {
-                    let ghost = if geometry.cells[0] == cell {
-                        geometry.cells[1]
-                    } else {
-                        geometry.cells[0]
-                    };
-                    stage[ghost] = self
-                        .forcing
-                        .ghost_stage_at_face(face, self.state.stage[cell]);
-                }
-                self.forcing.output_velocity_exact(
-                    face,
-                    self.state.discharge[face],
-                    &self.state.stage,
-                    false,
-                )
-            })
-            .collect();
-        restart_output::Checkpoint {
-            clock,
-            state: DwRestart {
-                stage,
-                face_velocity,
-                next_step_seconds: None,
-                loss: None,
-            },
-        }
+        let mut checkpoint = checkpoint_of(mesh, &self.forcing, &self.state, clock);
+        checkpoint.state.loss = self.loss.as_ref().and_then(|loss| {
+            // The cell's water volume over its surface area at the start of the last step.
+            let start = if self.step_start_stage.is_empty() {
+                &self.state.stage
+            } else {
+                &self.step_start_stage
+            };
+            let cells = &mesh.cells[..mesh.physical_cell_count];
+            let surface_area: Vec<f64> = cells.iter().map(|c| f64::from(c.surface_area)).collect();
+            let average_depth: Vec<f64> = surface_area
+                .iter()
+                .enumerate()
+                .map(|(cell, &area)| {
+                    crate::htab::cell_storage(
+                        self.geometry.tables.cell_volume.curve(cell),
+                        area,
+                        start[cell],
+                    )
+                    .0 / area
+                })
+                .collect();
+            loss.curve_number_restart(&average_depth, &surface_area)
+        });
+        checkpoint
     }
 
     /// Close the start-up phase: diagnostics, initial storage and the time-zero summary.
@@ -3546,19 +3708,20 @@ fn restart_loss_mismatch(saved_loss: bool, infiltration: bool) -> Option<&'stati
 /// Why a 2D restart start is refused for this plan's controls, if it is. The reader decodes cell
 /// stages, face velocities, the next step and a curve-number loss state; a run restores the
 /// stages, the loss state and, for Courant stepping, the step ladder at the saved next step.
-/// Fixed and Courant stepping, with or without precipitation, were graded against native
-/// restarts (`docs/restart-write.md`).
+/// Fixed and Courant stepping, with or without precipitation, and a fixed-step curve-number
+/// storm were graded against native restarts (`docs/restart-write.md`). `unqualified_loss` is
+/// any other infiltration layer or clock.
 fn restart_refusal(
     fully_implicit: bool,
-    infiltration: bool,
+    unqualified_loss: bool,
     additional_outputs: bool,
 ) -> Option<&'static str> {
     if !fully_implicit {
         Some("restart requires theta = 1")
-    } else if infiltration {
+    } else if unqualified_loss {
         Some(
-            "restart with 2D infiltration: the saved curve-number state is decoded and restored, \
-             but no restarted storm has been graded",
+            "restart with 2D infiltration other than curve number without percent impervious \
+             on a fixed step",
         )
     } else if additional_outputs {
         Some("restart with additional output variables is unqualified")
@@ -3569,18 +3732,21 @@ fn restart_refusal(
 
 /// Why a 2D restart write is refused for this plan's controls, if it is. The writer encodes the
 /// stages, face velocities and clock of a standalone area under fixed or Courant stepping, with
-/// or without precipitation. A curve-number plan's second loss record holds two values that are
-/// not identified, so its file is not written.
+/// or without precipitation, and the curve-number loss records of a fixed-step plan without
+/// percent impervious. `unqualified_loss` is any other infiltration layer or clock.
 fn restart_write_refusal(
     fully_implicit: bool,
-    infiltration: bool,
+    unqualified_loss: bool,
     additional_outputs: bool,
     multirate: bool,
 ) -> Option<&'static str> {
     if !fully_implicit {
         Some("2D restart output requires theta = 1")
-    } else if infiltration {
-        Some("2D restart output with an infiltration layer: two saved loss values are unidentified")
+    } else if unqualified_loss {
+        Some(
+            "2D restart output with an infiltration layer other than curve number without \
+             percent impervious on a fixed step",
+        )
     } else if additional_outputs {
         Some("2D restart output with additional output variables is unqualified")
     } else if multirate {
@@ -3591,7 +3757,7 @@ fn restart_write_refusal(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::forcing::tests::two_cell_area;
     use fast_unsteady_linalg::skyline::SkylineSolver;
@@ -3774,7 +3940,7 @@ mod tests {
     }
 
     /// A one-area plan without a connection, with one inflow line.
-    fn flow_model(warm_seconds: i64, plan_warmup_count: usize) -> Model {
+    pub(crate) fn flow_model(warm_seconds: i64, plan_warmup_count: usize) -> Model {
         Model {
             geometry: Geometry {
                 areas: vec![two_cell_area()],

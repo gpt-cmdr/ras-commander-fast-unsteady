@@ -206,7 +206,7 @@ impl Assembler {
         direct_inflow: Option<f32>,
     ) -> AssemblyFlags {
         let mut flags = AssemblyFlags::default();
-        if m.net.upstream_mesh != direct_inflow.is_some() {
+        if m.net.mesh_end() != direct_inflow.is_some() {
             flags.unsupported_structure_flow = true;
             return flags;
         }
@@ -296,10 +296,11 @@ impl Assembler {
             let row = m.net.col_q(reach.first);
             match &reach.upstream {
                 EndKind::External => {
-                    let flow = direct_inflow.unwrap_or_else(|| match m.bc_up[r] {
-                        Some(ExternalBc::Flow(k)) => self.bc_flow[k],
+                    let flow = match (m.net.upstream_mesh, direct_inflow, m.bc_up[r]) {
+                        (true, Some(flow), _) => flow,
+                        (false, _, Some(ExternalBc::Flow(k))) => self.bc_flow[k],
                         other => unreachable!("upstream external closure {other:?}"),
-                    });
+                    };
                     sys.set(row, m.net.col_q(reach.first), 1.0);
                     // rhs uses the unweighted Q_old + dQc.
                     sys.rhs[row - 1] = flow - (it.qold[reach.first] + it.dqc[reach.first]);
@@ -359,6 +360,15 @@ impl Assembler {
             let row = m.net.col_z(reach.last);
             match &reach.downstream {
                 EndKind::External => match m.bc_down[r] {
+                    None if m.net.downstream_mesh => {
+                        // A reach drained into a 2D area: the last node takes the stage of the
+                        // area's interface cells (conveyance-weighted) as a known-stage
+                        // closure, and the area takes the reach-end flow.
+                        let b = reach.last;
+                        let stage = direct_inflow.expect("downstream mesh stage");
+                        sys.set(row, m.net.col_z(b), 1.0);
+                        sys.rhs[row - 1] = stage - (it.zold[b] + it.dzc[b]);
+                    }
                     Some(ExternalBc::NormalDepth(k)) => {
                         let nd = &m.bc.normal_depth[k];
                         let nq = &self.node[reach.last];

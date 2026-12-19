@@ -109,7 +109,7 @@ struct Unsliceable {
 impl Unsliceable {
     fn of(m: &Model) -> Self {
         Self {
-            direct_interface: m.net.upstream_mesh,
+            direct_interface: m.net.mesh_end(),
             storage: !m.storage.is_empty(),
             pumps: m.pump.is_some(),
             laterals: m.lateral_weir.is_some() || !m.additional_lateral_weirs.is_empty(),

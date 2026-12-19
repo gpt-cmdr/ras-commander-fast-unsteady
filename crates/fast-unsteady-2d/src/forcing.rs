@@ -27,10 +27,21 @@ pub(crate) struct MappedStage<'a> {
     pub elevation_ft: f32,
 }
 
+/// The FD reach-end flow delivered through the faces of a reach drained into the area: positive
+/// into the area. Each face takes the share of its conveyance at the reach-end water surface
+/// (or its cell's, when higher), so faces above the river take none.
+#[derive(Clone, Copy)]
+pub(crate) struct MappedFlow<'a> {
+    pub faces: &'a [usize],
+    pub flow_cfs: f64,
+    pub elevation_ft: f64,
+}
+
 pub struct FaceForcing<'a> {
     area: &'a FlowArea,
     boundaries: &'a [BoundaryLine],
     mapped_stage: Option<MappedStage<'a>>,
+    mapped_flow: Option<MappedFlow<'a>>,
     gradients: Vec<FaceGradient>,
     normal_gradient: Vec<f64>,
     prescribed_structure_faces: Vec<bool>,
@@ -124,6 +135,7 @@ impl<'a> FaceForcing<'a> {
             area,
             boundaries,
             mapped_stage: None,
+            mapped_flow: None,
             gradients,
             normal_gradient: vec![0.0; n],
             prescribed_structure_faces: Vec::new(),
@@ -195,6 +207,49 @@ impl<'a> FaceForcing<'a> {
         }
         self.mapped_stage = stage;
         Ok(())
+    }
+
+    /// Deliver (or, with `None`, stop delivering) a reach-end flow through mapped faces.
+    pub(crate) fn set_mapped_flow(&mut self, flow: Option<MappedFlow<'a>>) -> Result<(), String> {
+        if let Some(flow) = flow {
+            let mesh = &self.area.mesh;
+            if !flow.flow_cfs.is_finite()
+                || !flow.elevation_ft.is_finite()
+                || flow.faces.is_empty()
+                || flow
+                    .faces
+                    .iter()
+                    .any(|&face| face >= mesh.faces.len() || mesh.boundary_cell(face).is_none())
+                || self.boundaries.iter().any(|line| {
+                    line.faces
+                        .iter()
+                        .any(|face| flow.faces.contains(&face.index))
+                })
+            {
+                return Err("invalid mapped flow faces or discharge".into());
+            }
+        }
+        self.mapped_flow = flow;
+        Ok(())
+    }
+
+    /// The conveyance-weighted water surface of the wet cells behind `faces`, each face weighed
+    /// by its conveyance at its cell's stage; `None` when every cell is at or below its face.
+    pub(crate) fn interface_stage(&self, faces: &[usize], stage: &[f64]) -> Option<f64> {
+        let mesh = &self.area.mesh;
+        let mut weighted = 0.0;
+        let mut total = 0.0;
+        for &face in faces {
+            let (cell, _) = mesh.boundary_cell(face)?;
+            let z = stage[cell];
+            if z <= f64::from(mesh.faces[face].minimum_elevation) {
+                continue;
+            }
+            let (_, conveyance, _) = self.section(face, z);
+            weighted += conveyance * z;
+            total += conveyance;
+        }
+        (total > 0.0).then(|| weighted / total)
     }
 
     fn apply_stage_face(&mut self, face: usize, cell_stage: &[f64], elevation: f64) {
@@ -467,6 +522,45 @@ impl<'a> FaceForcing<'a> {
         if let Some(mapped) = self.mapped_stage {
             for &face in mapped.faces {
                 self.apply_stage_face(face, stage, f64::from(mapped.elevation_ft));
+            }
+        }
+        if let Some(mapped) = self.mapped_flow {
+            // The area warm-up ramps the reach-end flow as it ramps a flow boundary line.
+            let flow = match warmup_ramp {
+                Some(weight) => f64::from(mapped.flow_cfs as f32 * weight),
+                None => mapped.flow_cfs * flow_multiplier,
+            };
+            let shares: Vec<(usize, i32, f64, f64)> = mapped
+                .faces
+                .iter()
+                .map(|&face| {
+                    let (cell, sign) = mesh.boundary_cell(face).unwrap();
+                    let (area, conveyance, _) =
+                        self.section(face, stage[cell].max(mapped.elevation_ft));
+                    (face, sign, area, conveyance.max(0.0))
+                })
+                .collect();
+            let total: f64 = shares.iter().map(|share| share.3).sum();
+            let count = shares.len() as f64;
+            for (face, sign, area, conveyance) in shares {
+                let share = if total > 0.0 {
+                    conveyance / total
+                } else {
+                    1.0 / count
+                };
+                // Positive flow enters the area: against the face's outward normal.
+                let discharge = -f64::from(sign) * (flow * share);
+                self.terms[face] = FaceTerm::Flux { discharge };
+                self.flow_area[face] = area;
+                if flow < 0.0 {
+                    let (cell, _) = mesh.boundary_cell(face).unwrap();
+                    self.withdrawals.push(Withdrawal {
+                        face,
+                        cell,
+                        sign,
+                        requested: discharge,
+                    });
+                }
             }
         }
         self.implicit_face_weights.fill(0.0);
@@ -1588,9 +1682,10 @@ pub(crate) fn line_stage_rests_on_assumption(samples: &[[f32; 2]], precipitation
 /// The additional outputs' section of a perimeter face on the starting row: HEC-RAS 7.0.2 reports
 /// `Face Water Surface` at the stage of the face's own cell floored at the face invert, whatever
 /// the boundary, and takes `Face Shear Stress` from that section. Graded on flow and stage
-/// boundaries; a normal-depth face takes the same rule by assumption. `Face Flow` keeps the
-/// boundary flow. Returns the stage and its section and hydraulic radius; `None` for an interior
-/// face.
+/// boundaries; a normal-depth face takes the same rule by assumption. The diffusion-wave writer
+/// keeps the boundary flow as `Face Flow`; the SWE-ELM writer writes a stage-boundary face's
+/// `Face Flow` as its written velocity times this section's area, as HEC-RAS 7.0.2 does. Returns
+/// the stage and its section and hydraulic radius; `None` for an interior face.
 pub(crate) fn starting_perimeter_section(
     area: &FlowArea,
     face: usize,

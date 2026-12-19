@@ -377,7 +377,6 @@ impl Args {
             allow_unqualified_modified_puls: has(dispatch::UNQUALIFIED_MODIFIED_PULS),
             allow_unqualified_inline_ic: has(dispatch::INLINE_IC_KEY),
             allow_unqualified_inline_culvert: has(dispatch::INLINE_CULVERT_KEY),
-            allow_unqualified_inline_weir: has(dispatch::INLINE_WEIR_KEY),
             allow_unqualified_gate_regimes: has(dispatch::GATE_REGIMES_KEY),
             allow_unqualified_crest_extension: has(
                 fast_unsteady_2d::same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
@@ -387,6 +386,7 @@ impl Args {
                 ic_point_levels: has(capability::IC_POINTS),
                 precipitation_hydrograph: has(fast_unsteady_bundle::precipitation_hydrograph::KEY),
                 advanced_convergence: has(fast_unsteady_2d::route::ADVANCED_CONVERGENCE),
+                wind: has(fast_unsteady_2d::wind::WIND_KEY),
                 ..Admissions::default()
             },
             allow_unqualified_short_step: has(fast_unsteady_2d::route::UNQUALIFIED_SHORT_STEP),
@@ -402,6 +402,7 @@ impl Args {
                 pump_rules: has(PUMP_RULES_KEY),
                 pump_ramps: has(PUMP_RAMPS_KEY),
                 reach_pump: has(REACH_PUMP_KEY),
+                encroachments: has(capability::ENCROACHMENT_PLAN_KEY),
             },
             dw: DwOptIns {
                 iteration_cap: has(fast_unsteady_2d::route::UNQUALIFIED_ITERATION_CAP),
@@ -430,6 +431,8 @@ impl Args {
             allow_swe_rain: options.allow_unqualified_rain,
             swe_gates: options.gates,
             allow_swe_area_rain: options.admissions.precipitation_hydrograph,
+            allow_swe_breach: options.allow_unqualified_breach,
+            allow_swe_crest_extension: options.allow_unqualified_crest_extension,
             allow_calibration_regions_2d: options.gates.contains(Gate::CalibrationRegions2d),
             screening_multirate,
             ..self.switches
@@ -1660,7 +1663,10 @@ fn run(argv: &[String]) -> ExitCode {
                         "run_s": solved.run_s,
                         "threads": if matches!(
                             engine,
-                            Engine2d::DiffusionWave | Engine2d::SweElm | Engine2d::CoupledSweElm
+                            Engine2d::DiffusionWave
+                                | Engine2d::SweElm
+                                | Engine2d::SweLia
+                                | Engine2d::CoupledSweElm
                         ) {
                             args.threads
                         } else {
@@ -2498,10 +2504,11 @@ mod tests {
     const FV: Route = Route::Fv1d { crossings: false };
     const FV_CROSSINGS: Route = Route::Fv1d { crossings: true };
 
-    fn two_d() -> [Route; 4] {
+    fn two_d() -> [Route; 5] {
         [
             Route::TwoD(Engine2d::DiffusionWave),
             Route::TwoD(Engine2d::SweElm),
+            Route::TwoD(Engine2d::SweLia),
             Route::TwoD(Engine2d::CoupledDiffusionWave),
             Route::TwoD(Engine2d::DirectCoupledDiffusionWave),
         ]

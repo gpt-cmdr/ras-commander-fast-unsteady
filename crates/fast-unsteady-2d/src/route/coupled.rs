@@ -12,11 +12,44 @@ use fast_unsteady_bundle::Bundle;
 /// Build the coupled route for a plan with `structures` rows in `Geometry/Structures`. A model
 /// the reader rejects is a `route.model_rejected` refusal.
 pub(super) fn route(bundle: &Bundle, structures: u64) -> Result<Result<Route, Refusal>, String> {
-    Ok(build(
-        LateralCoupledModel::read(bundle),
-        Engine::CoupledDiffusionWave,
-        structures,
-    ))
+    let model = match LateralCoupledModel::read(bundle) {
+        Ok(model) => model,
+        Err(error) => {
+            return Ok(Err(model_rejection(Engine::CoupledDiffusionWave, error)));
+        }
+    };
+    if model.area_count() == 1 && model.river.pool_count() == 0 {
+        return Ok(build(Ok(model), Engine::CoupledDiffusionWave, structures));
+    }
+    let storage = super::rows(bundle, super::STORAGE)?;
+    Ok(Ok(multi_area(&model, structures, storage)))
+}
+
+/// The lateral-coupled route over several areas or with pools: the mesh laterals, the pool
+/// laterals and the rated bridges are the structure rows, and the FD pools the storage areas.
+/// Reachable only through [`super::admission::Gate::CoupledMultipleAreas`].
+fn multi_area(model: &LateralCoupledModel, structures: u64, storage: u64) -> Route {
+    let mesh_laterals = model.river.mesh_laterals.len() as u64;
+    let (pool_laterals, bridges, pools) = model.river.direct_shape();
+    let counts = RouteCounts {
+        laterals: mesh_laterals + pool_laterals,
+        bridges,
+        ..RouteCounts::default()
+    };
+    Route {
+        engine: Engine::CoupledDiffusionWave,
+        accounts_structures: counts.balances(structures),
+        accounts_storage_areas: pools == storage,
+        // The FD model reads every sidecar lateral inflow (reach and pool) or rejects the plan.
+        accounts_lateral_inflows: true,
+        accounts_calibration_regions: false,
+        accounts_breach: false,
+        counts,
+        detail: format!(
+            "one reach and {} 2D flow area(s) linked by {mesh_laterals} lateral structure(s); {pool_laterals} lateral weir(s) into {pools} pool(s) and {bridges} bridge(s) on the reach",
+            model.area_count()
+        ),
+    }
 }
 
 pub(super) fn swe_route(bundle: &Bundle, structures: u64) -> Result<Route, Refusal> {

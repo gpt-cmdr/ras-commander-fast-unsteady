@@ -187,8 +187,32 @@ pub fn is_encroachment_key(key: &str) -> bool {
 /// preprocessor has not applied the stations; a table marker without the plan group means the
 /// tables were built for a different plan than the one being solved.
 pub fn encroachment_features(h: &H5) -> Result<Vec<Feature>> {
+    encroachment_features_with(h, false)
+}
+
+/// [`encroachment_features`], admitting the 1D finite-difference form when `admit` is set: the
+/// plan group and the encroached property tables together, the tables being what the
+/// finite-difference solver reads. Either marker alone still refuses.
+pub fn encroachment_features_with(h: &H5, admit: bool) -> Result<Vec<Feature>> {
+    let plan = h.exists(ENCROACHMENT_PLAN_GROUP)?;
+    let tables = h.exists(ENCROACHMENT_TABLE_MARKER)?;
+    if admit && plan && tables {
+        return Ok(vec![
+            ok(
+                ENCROACHMENT_PLAN_KEY,
+                format!(
+                    "'{ENCROACHMENT_PLAN_GROUP}': encroachment stations applied through the \
+                     preprocessed property tables (FD 1D)"
+                ),
+            ),
+            ok(
+                ENCROACHMENT_TABLE_KEY,
+                format!("'{ENCROACHMENT_TABLE_MARKER}': encroached property tables read as stored"),
+            ),
+        ]);
+    }
     let mut features = Vec::new();
-    if h.exists(ENCROACHMENT_PLAN_GROUP)? {
+    if plan {
         features.push(refuse(
             ENCROACHMENT_PLAN_KEY,
             format!(
@@ -197,7 +221,7 @@ pub fn encroachment_features(h: &H5) -> Result<Vec<Feature>> {
             "unsteady encroachment qualification",
         ));
     }
-    if h.exists(ENCROACHMENT_TABLE_MARKER)? {
+    if tables {
         features.push(refuse(
             ENCROACHMENT_TABLE_KEY,
             format!(
@@ -371,15 +395,49 @@ fn is_flag_metadata(h: &H5, group: &str) -> Result<bool> {
 enum Meteorology {
     Disabled,
     GriddedPrecipitation,
+    /// Wind forcing alone: the `Wind` record with its `Wind Speed`/`Wind Direction` (or velocity)
+    /// inputs and the air density. The 2D route decides whether its form is supported.
+    Wind,
     Other(String),
 }
 
-/// Classifies `Event Conditions/Meteorology`. Only period-cumulative gridded precipitation in
-/// inches (the native solver's materialized product) is recognised.
+/// Members of `Event Conditions/Meteorology` that belong to a wind record.
+const WIND_GROUPS: [&str; 6] = [
+    "Wind",
+    "Wind Speed",
+    "Wind Direction",
+    "Wind Velocity X",
+    "Wind Velocity Y",
+    "Air Density",
+];
+
+/// Classifies `Event Conditions/Meteorology`. Period-cumulative gridded precipitation in inches
+/// (the native solver's materialized product) and wind alone are recognised.
 fn meteorology(h: &H5) -> Result<Meteorology> {
     const MET: &str = "Event Conditions/Meteorology";
     const PRECIP: &str = "Event Conditions/Meteorology/Precipitation";
     let (groups, sets) = h.members(MET)?;
+    if groups.iter().any(|g| g == "Evapotranspiration") {
+        // HEC-RAS 7.0.2 removes it from ponded water and from the soil of the loss layer, and
+        // writes `Cell Cumulative Evapotranspiration Depth`; the engine has no rule for either
+        // (docs/2d-infiltration.md, "Evapotranspiration").
+        let mode = h
+            .attrs(&format!("{MET}/Evapotranspiration"))?
+            .get("Mode")
+            .and_then(|v| v.as_text())
+            .unwrap_or_default()
+            .to_string();
+        return Ok(Meteorology::Other(format!(
+            "evapotranspiration (Mode = {mode}) is not modeled: the engine has no rule for its \
+             removal from ponded water and soil"
+        )));
+    }
+    if groups.iter().any(|g| g == "Wind")
+        && groups.iter().all(|g| WIND_GROUPS.contains(&g.as_str()))
+        && sets.iter().all(|s| s == "Attributes")
+    {
+        return Ok(Meteorology::Wind);
+    }
     if groups.iter().any(|g| g != "Precipitation") || sets.iter().any(|s| s != "Attributes") {
         return Ok(Meteorology::Other(format!(
             "meteorology groups {groups:?}, datasets {sets:?}"
@@ -516,6 +574,8 @@ pub struct Forms {
     pub pump_ramps: bool,
     /// Admit [`REACH_PUMP_KEY`].
     pub reach_pump: bool,
+    /// Admit [`ENCROACHMENT_PLAN_KEY`] with [`ENCROACHMENT_TABLE_KEY`] on the FD 1D route.
+    pub encroachments: bool,
 }
 
 /// Classifies every feature of the bundle.
@@ -545,6 +605,9 @@ pub struct Admissions {
     /// Solve a plan with "2D Advanced Convergence" on with the standard water-surface test only
     /// (`plan.2d_advanced_convergence`; 2D-only diffusion wave).
     pub advanced_convergence: bool,
+    /// Uniform Eulerian 2D wind forcing on one 2D-only SWE-ELM area without structures
+    /// (`event.wind`).
+    pub wind: bool,
 }
 
 /// Feature key of the `Geometry/Connections` authoring lines of opted-in same-mesh connections.
@@ -764,7 +827,12 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
         ));
     }
 
-    f.extend(unread_plan_key_refusals(&pp));
+    // The slice limits act on 1D/2D coupling only: on a 1D finite-difference plan without 2D
+    // flow areas they change nothing (HEC-RAS 7.0.2, critical-boundary slicing measured).
+    let areas = "Geometry/2D Flow Areas";
+    let two_d = h.exists(areas)? && !h.members(areas)?.0.is_empty();
+    let limits_inert = !finite_volume && !two_d;
+    f.extend(unread_plan_key_refusals_with(&pp, limits_inert));
 
     // Plan Data children.
     let (pd_groups, pd_sets) = h.members("Plan Data")?;
@@ -781,7 +849,7 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
             ));
         }
     }
-    f.extend(encroachment_features(h)?);
+    f.extend(encroachment_features_with(h, forms.encroachments)?);
     let breach = crate::breach::assess(b);
     f.extend(
         breach
@@ -1139,6 +1207,15 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                     "event.meteorology",
                     "gridded precipitation without 2D flow areas",
                     "unknown",
+                ),
+                Meteorology::Wind if two_d_geometry => ok(
+                    "event.wind",
+                    "wind forcing; the 2D route checks its form (uniform, Eulerian, SWE-ELM)",
+                ),
+                Meteorology::Wind => refuse(
+                    "event.meteorology",
+                    "wind forcing without 2D flow areas",
+                    "P4",
                 ),
                 Meteorology::Other(detail) => refuse("event.meteorology", detail, "P4"),
             }),
@@ -1588,29 +1665,55 @@ pub fn theta_features(pp: &BTreeMap<String, Value>, finite_volume: bool) -> Vec<
 /// value is the HEC-RAS default, so a different value is a request for behaviour the solve
 /// cannot honour. Refusing it keeps every corpus plan admitted and stops a changed setting from
 /// being dropped without a word.
+#[cfg(test)]
 pub(crate) fn unread_plan_key_refusals(pp: &BTreeMap<String, Value>) -> Vec<Feature> {
+    unread_plan_key_refusals_with(pp, false)
+}
+
+/// [`unread_plan_key_refusals`]; with `limits_inert` (a 1D finite-difference plan without 2D
+/// flow areas) a changed `1D-2D Maximum Number of Time Slices` or `1D-2D Minimum Time Step for
+/// Slicing(hours)` is admitted. HEC-RAS 7.0.2 wrote bitwise the same result with 5, 20 and 50
+/// slices and with a 0.005 or 0.01 hour minimum on derived 3ReachUnsteady p02 fixtures, with
+/// critical-boundary slicing (up to 28 slices a step) and without it; neither caps the
+/// critical-boundary slice count.
+pub(crate) fn unread_plan_key_refusals_with(
+    pp: &BTreeMap<String, Value>,
+    limits_inert: bool,
+) -> Vec<Feature> {
     let mut f = Vec::new();
 
     let mut slicing = Vec::new();
+    let mut inert = Vec::new();
     if let Some(n) = pp
         .get("1D-2D Maximum Number of Time Slices")
         .and_then(Value::as_f64)
         && n != 20.0
     {
-        slicing.push(format!("1D-2D Maximum Number of Time Slices = {n}"));
+        inert.push(format!("1D-2D Maximum Number of Time Slices = {n}"));
     }
     if let Some(h) = pp
         .get("1D-2D Minimum Time Step for Slicing(hours)")
         .and_then(Value::as_f64)
         && h != 0.0
     {
-        slicing.push(format!("1D-2D Minimum Time Step for Slicing(hours) = {h}"));
+        inert.push(format!("1D-2D Minimum Time Step for Slicing(hours) = {h}"));
+    }
+    if !limits_inert {
+        slicing.append(&mut inert);
     }
     if pp.get("HDF Write Time Slices").and_then(Value::as_text) == Some("True") {
         slicing.push("HDF Write Time Slices = True".to_owned());
     }
     if !slicing.is_empty() {
         f.push(refuse("plan.time_slicing", slicing.join("; "), "unknown"));
+    } else if !inert.is_empty() {
+        f.push(ok(
+            "plan.time_slicing",
+            format!(
+                "{}: no effect on a 1D finite-difference plan (HEC-RAS 7.0.2 measured)",
+                inert.join("; ")
+            ),
+        ));
     }
 
     // The WS max, RMS and stalling tolerances are read only by the advanced convergence test:
@@ -1964,8 +2067,9 @@ mod tests {
         MESH_AUTHORING_GROUPS, MESH_AUTHORING_UNBUILT, REFERENCE_OUTPUT,
         SAME_MESH_CONNECTION_LINES, Support, admitted_group, authoring_feature,
         boundary_plan_refusals, calibration_region_refusal, decay_exponent_refusals,
-        encroachment_features, extra_command_refusals, is_encroachment_key, nonzero_minor_losses,
-        pump_rule_refusal, pump_rules_admissible, theta_features, unread_plan_key_refusals,
+        encroachment_features, encroachment_features_with, extra_command_refusals,
+        is_encroachment_key, nonzero_minor_losses, pump_rule_refusal, pump_rules_admissible,
+        theta_features, unread_plan_key_refusals, unread_plan_key_refusals_with,
         unread_sidecar_refusals,
     };
     use crate::boundary_plan::parse;
@@ -2158,6 +2262,36 @@ mod tests {
                 "{flag:?}"
             );
         }
+    }
+
+    /// On a 1D finite-difference plan the slice limits are admitted; the HDF slice output is not.
+    #[test]
+    fn slice_limits_are_inert_on_a_1d_finite_difference_plan() {
+        let mut pp = default_plan_parameters();
+        pp.insert("1D-2D Maximum Number of Time Slices".into(), Value::Int(5));
+        pp.insert(
+            "1D-2D Minimum Time Step for Slicing(hours)".into(),
+            Value::Float(0.01),
+        );
+        let features = unread_plan_key_refusals_with(&pp, true);
+        assert_eq!(keys(&features), ["plan.time_slicing"]);
+        assert_eq!(features[0].support, Support::Supported, "{features:?}");
+        assert!(features[0].detail.contains("= 5"), "{}", features[0].detail);
+        // Elsewhere they keep the refusal.
+        let refused = unread_plan_key_refusals_with(&pp, false);
+        assert!(matches!(refused[0].support, Support::Refused { .. }));
+        // HDF slice output refuses on every route, and takes the limits with it.
+        pp.insert("HDF Write Time Slices".into(), Value::Text("True".into()));
+        let features = unread_plan_key_refusals_with(&pp, true);
+        assert_eq!(keys(&features), ["plan.time_slicing"]);
+        assert!(matches!(features[0].support, Support::Refused { .. }));
+        assert!(
+            !features[0].detail.contains("= 5"),
+            "{}",
+            features[0].detail
+        );
+        // Defaults report nothing.
+        assert!(unread_plan_key_refusals_with(&default_plan_parameters(), true).is_empty());
     }
 
     #[test]
@@ -2471,6 +2605,7 @@ Extra Commands
         same_mesh_connections: false,
         same_mesh_above_last_knot: false,
         advanced_convergence: false,
+        wind: false,
     };
 
     /// A two-connection geometry with authoring lines. `rows` are (US area, DS area, name);
@@ -2683,6 +2818,36 @@ Extra Commands
             .map(|f| f.key)
             .collect();
         assert_eq!(keys, [ENCROACHMENT_PLAN_KEY, ENCROACHMENT_TABLE_KEY]);
+    }
+
+    /// The FD 1D form admits the plan group with its encroached tables, and nothing less.
+    #[test]
+    fn admitting_needs_both_markers() {
+        let both = scratch_hdf("admit-both", &["Plan Data", ENCROACHMENT_PLAN_GROUP], true);
+        let features = encroachment_features_with(&both, true).unwrap();
+        assert_eq!(features.len(), 2, "{features:?}");
+        assert!(
+            features
+                .iter()
+                .all(|f| matches!(f.support, Support::Supported)),
+            "{features:?}"
+        );
+        let group = scratch_hdf(
+            "admit-group",
+            &["Plan Data", ENCROACHMENT_PLAN_GROUP],
+            false,
+        );
+        let tables = scratch_hdf("admit-table", &["Plan Data"], true);
+        for h5 in [group, tables] {
+            let features = encroachment_features_with(&h5, true).unwrap();
+            assert_eq!(features.len(), 1, "{features:?}");
+            assert!(
+                matches!(features[0].support, Support::Refused { .. }),
+                "{features:?}"
+            );
+        }
+        let none = scratch_hdf("admit-none", &["Plan Data"], false);
+        assert!(encroachment_features_with(&none, true).unwrap().is_empty());
     }
 
     // Verbatim excerpts of the retained Manning'snCalibra sidecars (tests/fixtures).

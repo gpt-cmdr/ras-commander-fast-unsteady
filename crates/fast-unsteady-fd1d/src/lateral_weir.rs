@@ -1818,7 +1818,7 @@ pub(crate) fn read_at(
         });
     }
     let coefficient = number("Weir Coef")?;
-    let submergence_exponent = if net.upstream_mesh {
+    let submergence_exponent = if net.with_2d() {
         b.summary
             .plan_parameters
             .get("1D-2D Weir Flow Submergence Decay Exponent")

@@ -81,6 +81,7 @@ pub(crate) struct PoolConnection {
 
 #[derive(Debug)]
 struct BreachStageFace {
+    face: usize,
     cells: [usize; 2],
     cell_inverts: [f64; 2],
     face_invert: f64,
@@ -554,12 +555,13 @@ impl PoolConnection {
             breach_stage_faces.resize_with(face_points.len(), || None);
             for (j, neighbors) in sections.windows(2).enumerate() {
                 let cells = [neighbors[0].3, neighbors[1].3];
-                let stage_face = mesh.faces.iter().find(|face| {
+                let stage_face = mesh.faces.iter().enumerate().find(|(_, face)| {
                     face.points.contains(&face_points[j + 1])
                         && (face.cells == cells || face.cells == [cells[1], cells[0]])
                 });
-                if let Some(face) = stage_face {
+                if let Some((index, face)) = stage_face {
                     breach_stage_faces[j + 1] = Some(BreachStageFace {
+                        face: index,
                         cells,
                         cell_inverts: cells
                             .map(|cell| f64::from(mesh.cells[cell].minimum_elevation)),
@@ -614,6 +616,14 @@ impl PoolConnection {
 
     pub(crate) fn has_breach(&self) -> bool {
         self.breach.is_some()
+    }
+
+    /// The mesh faces a breach reads its tailwater at.
+    pub(crate) fn breach_stage_face_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.breach_stage_faces
+            .iter()
+            .flatten()
+            .map(|face| face.face)
     }
 
     pub(crate) fn check_boundaries(&self, lines: &[BoundaryLine]) -> Result<(), String> {
@@ -1178,6 +1188,8 @@ impl PoolRun<'_> {
         self.trial_with_face_stages(elapsed, seconds, tailwater, tailwater, outflow_fraction)
     }
 
+    /// A diffusion-wave step: a breach reads its tailwater at the interior face points from the
+    /// stages the previous step started at.
     pub(crate) fn trial_with_face_stages(
         &self,
         elapsed: f64,
@@ -1186,20 +1198,50 @@ impl PoolRun<'_> {
         previous: &[f64],
         outflow_fraction: f32,
     ) -> Result<ConnectionStep, String> {
-        let face_stages: Vec<_> = self
-            .model
+        let stages = self.wet_face_stages(|face| {
+            crate::forcing::interior_face_stage(
+                face.cells.map(|cell| previous[cell]),
+                face.cell_inverts,
+                face.face_invert,
+            )
+        });
+        self.trial_at(elapsed, seconds, tailwater, &stages, outflow_fraction)
+    }
+
+    /// A SWE-ELM step: the same face points read the section stage `face_stage` gives for their
+    /// mesh face, the one of the last accepted sweep.
+    pub(crate) fn trial_with_sweep_stages(
+        &self,
+        elapsed: f64,
+        seconds: f64,
+        tailwater: &[f64],
+        face_stage: impl Fn(usize) -> f64,
+    ) -> Result<ConnectionStep, String> {
+        let stages = self.wet_face_stages(|face| face_stage(face.face));
+        self.trial_at(elapsed, seconds, tailwater, &stages, 1.0)
+    }
+
+    /// The stage at each breach face point whose mesh face is wet.
+    fn wet_face_stages(&self, stage: impl Fn(&BreachStageFace) -> f64) -> Vec<Option<f32>> {
+        self.model
             .breach_stage_faces
             .iter()
             .map(|face| {
                 let face = face.as_ref()?;
-                let water = crate::forcing::interior_face_stage(
-                    face.cells.map(|cell| previous[cell]),
-                    face.cell_inverts,
-                    face.face_invert,
-                );
+                let water = stage(face);
                 (water > face.face_invert).then_some(water as f32)
             })
-            .collect();
+            .collect()
+    }
+
+    fn trial_at(
+        &self,
+        elapsed: f64,
+        seconds: f64,
+        tailwater: &[f64],
+        face_stages: &[Option<f32>],
+        outflow_fraction: f32,
+    ) -> Result<ConnectionStep, String> {
         let hour = (elapsed / 3600.0) as f32;
         let opening = self.model.schedule.at(hour);
         let inflow = self.model.inflows.iter().map(|s| s.at(hour)).sum::<f32>();
@@ -1225,7 +1267,7 @@ impl PoolRun<'_> {
                     .unwrap_or_default(),
                 elapsed,
                 step_start,
-                &face_stages,
+                face_stages,
             )?;
         }
         let area_ft2 = self.model.surface_area_acres(stage) * FT2_PER_ACRE as f32;
@@ -1253,7 +1295,7 @@ impl PoolRun<'_> {
                     progress,
                     elapsed,
                     step_start,
-                    &face_stages,
+                    face_stages,
                 )?;
                 progress = next.breach.unwrap().progress;
                 let area_ft2 = self.model.surface_area_acres(iterated_stage) * FT2_PER_ACRE as f32;

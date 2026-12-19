@@ -27,7 +27,9 @@ pub enum Gate {
     CoupledBridges,
     /// The direct 1D/2D reach-end interface route (slot DS).
     DirectInterface,
-    /// A finite-difference reach connected to a SWE-ELM mesh by lateral structures.
+    /// A 2D equation set outside its qualified form: a finite-difference reach connected to a
+    /// SWE-ELM mesh by lateral structures, or a SWE-LIA form that is not at L2
+    /// ([`super::lia`]).
     CoupledSweElm,
     /// A curve-number infiltration layer under Courant stepping.
     InfiltrationCourant,
@@ -57,11 +59,14 @@ pub enum Gate {
     GreenAmpt,
     /// A `Prior WS` startup on one standalone diffusion-wave or SWE-ELM area.
     PriorWaterSurface,
+    /// One finite-difference reach whose lateral weirs reach two or more diffusion-wave areas,
+    /// with or without storage-area pools beside them.
+    CoupledMultipleAreas,
 }
 
 impl Gate {
     /// Every gate, in declaration order.
-    pub const ALL: [Gate; 15] = [
+    pub const ALL: [Gate; 16] = [
         Self::CoupledBridges,
         Self::DirectInterface,
         Self::CoupledSweElm,
@@ -77,6 +82,7 @@ impl Gate {
         Self::MultipleAreas,
         Self::GreenAmpt,
         Self::PriorWaterSurface,
+        Self::CoupledMultipleAreas,
     ];
 
     /// The key `--allow-unqualified-feature` accepts and the capability report names.
@@ -97,6 +103,7 @@ impl Gate {
             Self::MultipleAreas => "geometry.2d_multiple_areas",
             Self::GreenAmpt => super::INFILTRATION_GREEN_AMPT,
             Self::PriorWaterSurface => super::PRIOR_WS_KEY,
+            Self::CoupledMultipleAreas => super::COUPLED_MULTI_AREA,
         }
     }
 
@@ -109,7 +116,11 @@ impl Gate {
     pub const fn applies_to_coupled(self) -> bool {
         matches!(
             self,
-            Self::CoupledBridges | Self::DirectInterface | Self::CoupledSweElm | Self::CoupledFv1d
+            Self::CoupledBridges
+                | Self::DirectInterface
+                | Self::CoupledSweElm
+                | Self::CoupledFv1d
+                | Self::CoupledMultipleAreas
         )
     }
 
@@ -690,6 +701,7 @@ mod admission_tests {
         for engine in [
             Engine::DiffusionWave,
             Engine::SweElm,
+            Engine::SweLia,
             Engine::CoupledDiffusionWave,
             Engine::DirectCoupledDiffusionWave,
         ] {
@@ -755,9 +767,10 @@ mod amg_solver_tests {
     use crate::route::{Backend, Engine};
 
     const AMG: [Backend; 2] = [Backend::Amg, Backend::GpuAmg];
-    const ENGINES: [Engine; 6] = [
+    const ENGINES: [Engine; 7] = [
         Engine::DiffusionWave,
         Engine::SweElm,
+        Engine::SweLia,
         Engine::CoupledDiffusionWave,
         Engine::CoupledSweElm,
         Engine::CoupledFv1dDiffusionWave,
@@ -780,6 +793,7 @@ mod amg_solver_tests {
             }
             for engine in [
                 Engine::SweElm,
+                Engine::SweLia,
                 Engine::CoupledSweElm,
                 Engine::CoupledFv1dDiffusionWave,
                 Engine::DirectCoupledDiffusionWave,
@@ -860,6 +874,7 @@ mod amg_solver_tests {
         let bundle = Bundle::open(Path::new(&path), None).expect("bundle opens");
         for engine in [
             Engine::SweElm,
+            Engine::SweLia,
             Engine::CoupledSweElm,
             Engine::DirectCoupledDiffusionWave,
         ] {

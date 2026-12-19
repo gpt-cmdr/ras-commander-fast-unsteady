@@ -61,12 +61,12 @@ discharges contribute to outflow. Each cumulative total grows by
 The gate flow of a same-mesh connection is a cell source, not a perimeter flow. Each gate face's
 flow counts as outflow of the internal total through its first cell if that cell is a member, and
 as inflow through its second cell if that cell is a member, so the two cancel when both are
-members. A gate face is not booked on the perimeter. Crest overflow is an ordinary face flow and
-is booked on the perimeter. The internal total grows like the others. Status: static-confirmed,
-ungraded. HEC-RAS 7.0.2 p06 result: `Net Inflow - Internal` follows the total gate flow (1193.098
-against 1193.1 cfs at row 695) and leaves out the weir flow (7,320 cfs at that row). One limit of
-this engine: on a gate face it carries the gate flow in place of the 2D overflow, so a perimeter
-total cannot show an overflow across that face. The p06 result does not test this.
+members. Crest overflow is an ordinary face flow and is booked on the perimeter, a gate face's
+own crest flux included: the gate's transfer runs beside that face's flux, not in its place. The
+internal total grows like the others. Status: static-confirmed, ungraded. HEC-RAS 7.0.2 p06
+result: `Net Inflow - Internal` follows the total gate flow (1193.098 against 1193.1 cfs at row
+695) and leaves out the weir flow (7,320 cfs at that row). The p06 gate face never overtops, so
+the booking of a gate face's overflow on the perimeter is not tested.
 
 The model clock is native's float64 hour clock: it grows by the step hours each step.
 
@@ -133,6 +133,26 @@ comes from the stored per-cell cumulative infiltration depth decreasing, not fro
 term; the stored value at that row is 0.03 cfs.
 
 The writer stays off by default behind the region admission switch.
+
+### Default admission: not yet (December 2026)
+
+Graduating the 2D-only forms (fixed step, rain with a curve-number layer, Courant stepping,
+SWE-ELM) needs HEC-RAS 7.0.2 results of plans with calibration regions in those forms, on a
+model that can be published. None is held:
+
+- The Chippewa_2D geometry has no land-cover Manning's association (`LCMann Table=0`; the area
+  takes its single `Storage Area Mannings`), so a region polygon added to its geometry text has
+  no classes to calibrate, and the region's member cells and perimeter faces
+  (`Geometry/Land Cover (Manning's n)`) are written by the geometry property preprocessing
+  that the headless executor does not run. No such fixture was generated.
+- The BaldEagleDamBrk geometries carry a region (`MainChannel`), but their 2D-only plans carry
+  SA/2D connections (same-mesh on p06, a two-mesh link on p18), outside the writer's forms.
+
+`geometry.calibration_region_output` therefore stays guarded, and the SWE-ELM writer stays behind
+`--allow-unqualified-feature geometry.calibration_region_output.2d_swe_elm`. What would close
+it: a public 2D-only model with a land-cover layer and one region, preprocessed by HEC-RAS 7.0.2
+with regions, run once per form above, and graded dataset by dataset as in the qualification
+above.
 
 The opt-in `calibration_region_oracle` test compares all 20 datasets bitwise. Supply the
 pre-solve bundle and matching native HDF through `FAST_UNSTEADY_CALREG_BUNDLE` and

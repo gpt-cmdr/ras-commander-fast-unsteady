@@ -8,7 +8,7 @@
 //!   structure that the solve has always admitted.
 //! - **FV 1D**: the plain FV plan path, or `solve_crossings` when the plan has bridges and
 //!   culverts (the oracle path for 3R p01 and JH p01/p02).
-//! - **2D** (DW, SWE-ELM, 1D FD + 2D DW by lateral structures): [`fast_unsteady_2d::route`]
+//! - **2D** (DW, SWE-ELM, SWE-LIA, 1D FD + 2D DW by lateral structures): [`fast_unsteady_2d::route`]
 //!   prechecks and builds the model; the 2D refusals the model accounts for become supported.
 //!
 //! Every non-FD path is default-deny: a feature the bundle report calls supported but the path
@@ -24,8 +24,8 @@ use fast_unsteady_2d::dw::DwOptIns;
 use fast_unsteady_2d::route::admission::{BuildOptions, Gate, GateSet};
 use fast_unsteady_2d::{mesh_connection, route, same_mesh};
 use fast_unsteady_bundle::capability::{
-    Admissions, CapabilityReport, Feature, Forms, GATE_AND_CULVERT_KEY, IC_POINTS,
-    INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, PUMP_RAMPS_KEY, PUMP_RULES_KEY,
+    Admissions, CapabilityReport, ENCROACHMENT_PLAN_KEY, Feature, Forms, GATE_AND_CULVERT_KEY,
+    IC_POINTS, INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, PUMP_RAMPS_KEY, PUMP_RULES_KEY,
     REACH_PUMP_KEY, REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, Support, XS_MINOR_LOSS_KEY,
 };
 use fast_unsteady_bundle::precipitation_hydrograph::KEY as AREA_PRECIPITATION;
@@ -136,9 +136,6 @@ pub struct Options {
     /// Admit culvert groups through an inline structure
     /// (`--allow-unqualified-feature structure.inline_culvert`; FD 1D plans).
     pub allow_unqualified_inline_culvert: bool,
-    /// Admit an inline weir with no gate groups
-    /// (`--allow-unqualified-feature structure.inline_weir_only`; FD 1D plans).
-    pub allow_unqualified_inline_weir: bool,
     /// Evaluate the closed, sill, blended and submerged regimes of a broad-crested sluice gate
     /// (`--allow-unqualified-feature structure.inline_gate_regimes`; FD 1D plans).
     pub allow_unqualified_gate_regimes: bool,
@@ -175,7 +172,6 @@ impl Options {
     pub(crate) fn inline_opt_ins(&self) -> InlineOptIns {
         InlineOptIns {
             culverts: self.allow_unqualified_inline_culvert,
-            weir_only: self.allow_unqualified_inline_weir,
             gate_trials: self.allow_unqualified_inline_ic,
             gate_regimes: self.allow_unqualified_gate_regimes,
         }
@@ -226,18 +222,19 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::MultipleAreas.name(),
     Gate::GreenAmpt.name(),
     Gate::PriorWaterSurface.name(),
+    Gate::CoupledMultipleAreas.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
     PUMP_RULES_KEY,
     PUMP_RAMPS_KEY,
     REACH_PUMP_KEY,
+    ENCROACHMENT_PLAN_KEY,
     route::UNQUALIFIED_ITERATION_CAP,
     route::UNQUALIFIED_PARTIAL_STRUCTURE_SEEDS,
     UNQUALIFIED_MODIFIED_PULS,
     BRIDGE_CURVE_MEMORY_KEY,
     INLINE_IC_KEY,
     INLINE_CULVERT_KEY,
-    INLINE_WEIR_KEY,
     GATE_REGIMES_KEY,
     IC_POINTS,
     route::UNQUALIFIED_SHORT_STEP,
@@ -250,6 +247,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     route::UNQUALIFIED_MULTIRATE_SCREENING,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
+    fast_unsteady_2d::wind::WIND_KEY,
 ];
 
 /// Keep each rated crossing's submerged curve index across lookups (assumption, FD 1D).
@@ -260,7 +258,8 @@ pub const INLINE_IC_KEY: &str = "structure.inline_ic_native";
 
 /// The opt-in for culvert groups through an inline structure.
 pub const INLINE_CULVERT_KEY: &str = "structure.inline_culvert";
-/// The opt-in for an inline weir with no gate groups.
+/// The feature an inline weir with no gate groups reports. Admitted by default; it is no longer
+/// an opt-in.
 pub const INLINE_WEIR_KEY: &str = "structure.inline_weir_only";
 /// The opt-in for the non-free regimes of a broad-crested sluice gate.
 pub const GATE_REGIMES_KEY: &str = "structure.inline_gate_regimes";
@@ -289,18 +288,19 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::MultipleAreas.name(),
     Gate::GreenAmpt.name(),
     Gate::PriorWaterSurface.name(),
+    Gate::CoupledMultipleAreas.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
     PUMP_RULES_KEY,
     PUMP_RAMPS_KEY,
     REACH_PUMP_KEY,
+    ENCROACHMENT_PLAN_KEY,
     route::UNQUALIFIED_ITERATION_CAP,
     route::UNQUALIFIED_PARTIAL_STRUCTURE_SEEDS,
     UNQUALIFIED_MODIFIED_PULS,
     BRIDGE_CURVE_MEMORY_KEY,
     INLINE_IC_KEY,
     INLINE_CULVERT_KEY,
-    INLINE_WEIR_KEY,
     GATE_REGIMES_KEY,
     IC_POINTS,
     route::UNQUALIFIED_SHORT_STEP,
@@ -313,6 +313,7 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     route::UNQUALIFIED_MULTIRATE_SCREENING,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
+    fast_unsteady_2d::wind::WIND_KEY,
 ];
 
 /// The supported feature an FD 1D plan reports when an inline gate uses the free-flow
@@ -407,6 +408,8 @@ const TWO_D_ONLY_OK: &[&str] = &[
     "geometry.auto_update_parameters",
     // Read by the 2D model; the route precheck refuses rainfall outside the qualified form.
     "event.gridded_precipitation",
+    // Read by the SWE-ELM model; the route precheck refuses wind outside the supported form.
+    "event.wind",
     // Reported only when the caller opted in to the same-mesh form.
     SAME_MESH_CONNECTION_LINES,
 ];
@@ -548,9 +551,17 @@ fn plan_admissions(b: &Bundle, mut admit: Admissions, two_d: bool) -> Admissions
                 TwoDEquations::from_plan_parameters(&b.summary.plan_parameters),
                 TwoDEquations::ShallowWater
             ));
-    admit.same_mesh_connections &= two_d && two_d_only && diffusion;
+    // The precheck refuses the SWE-ELM connection forms outside mesh overflow.
+    admit.same_mesh_connections &= two_d
+        && two_d_only
+        && (diffusion
+            || matches!(
+                TwoDEquations::from_plan_parameters(&b.summary.plan_parameters),
+                TwoDEquations::ShallowWater
+            ));
     admit.same_mesh_above_last_knot &= admit.same_mesh_connections;
     admit.advanced_convergence &= two_d && two_d_only && diffusion;
+    admit.wind &= two_d && two_d_only;
     admit
 }
 
@@ -751,7 +762,8 @@ fn fd(b: &Bundle, options: Options, features: &mut Vec<Feature>) -> Result<(), S
                     features.push(ok(INLINE_CULVERT_KEY, detail));
                 }
                 if model.uses_bare_inline_weir() {
-                    let detail = "inline weir without gates (opt-in, not compared with HEC-RAS)";
+                    let detail = "inline weir without gates (L2 against HEC-RAS 7.0.2, derived \
+                                  ContExp fixtures)";
                     features.push(ok(INLINE_WEIR_KEY, detail));
                 }
                 // The FD engine applies the cross section minor loss: the advisory refusal the
@@ -1382,6 +1394,7 @@ mod tests {
             Route::Fv1d { crossings: true },
             Route::TwoD(route::Engine::DiffusionWave),
             Route::TwoD(route::Engine::SweElm),
+            Route::TwoD(route::Engine::SweLia),
             Route::TwoD(route::Engine::CoupledDiffusionWave),
             Route::TwoD(route::Engine::CoupledSweElm),
             Route::TwoD(route::Engine::CoupledFv1dDiffusionWave),
@@ -1398,6 +1411,7 @@ mod tests {
                 "fv1d_crossings",
                 "2d_diffusion_wave",
                 "2d_swe_elm",
+                "2d_swe_lia",
                 "1d_2d_coupled_diffusion_wave",
                 "1d_2d_coupled_swe_elm",
                 "fv1d_2d_coupled_diffusion_wave",
@@ -1699,18 +1713,19 @@ mod tests {
                 "geometry.2d_multiple_areas",
                 "geometry.2d_infiltration_green_ampt",
                 "ic.prior_ws",
+                "geometry.coupled_2d_multiple_areas",
                 "geometry.pool_network",
                 "geometry.lateral_gate_and_culvert",
                 "bc.pump_rules",
                 "geometry.pump_ramps",
                 "geometry.reach_pump",
+                "plan.encroachments",
                 "native_iteration_cap",
                 "dw.native_partial_structure_seeds",
                 "geometry.modified_puls_experimental",
                 "structure.bridge_curve_memory",
                 "structure.inline_ic_native",
                 "structure.inline_culvert",
-                "structure.inline_weir_only",
                 "structure.inline_gate_regimes",
                 "geometry.2d_ic_points",
                 "plan.2d_adaptive_time_step.short_step",
@@ -1723,8 +1738,21 @@ mod tests {
                 "solver.multirate_screening",
                 "run.slab_checkpoint",
                 "plan.2d_advanced_convergence",
+                "event.wind",
             ]
         );
+        // The wind opt-in acts at the route precheck, through `Admissions::wind`; it waives no
+        // refusal by key, so the out-of-form wind refusals (`event.meteorology`) stay.
+        let wind = Options {
+            admissions: Admissions {
+                wind: true,
+                ..Admissions::default()
+            },
+            ..Default::default()
+        };
+        assert!(!wind.admits_unqualified(fast_unsteady_2d::wind::WIND_KEY));
+        assert!(!wind.admits_unqualified("event.meteorology"));
+        assert!(super::MARKED_UNQUALIFIED_FEATURE_KEYS.contains(&fast_unsteady_2d::wind::WIND_KEY));
         // The advanced convergence opt-in admits only its own key.
         let advanced = Options {
             admissions: Admissions {
@@ -1806,6 +1834,7 @@ mod tests {
             Route::Fd1d,
             Route::Fv1d { crossings: false },
             Route::TwoD(route::Engine::SweElm),
+            Route::TwoD(route::Engine::SweLia),
             Route::TwoD(route::Engine::CoupledSweElm),
         ] {
             assert!(!other.steps_diffusion_wave(), "{other:?}");

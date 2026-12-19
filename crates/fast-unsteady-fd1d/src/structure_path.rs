@@ -257,12 +257,21 @@ impl InlineOverflow {
                  elevation controls, navigation or observed operation",
             ));
         }
-        // No gate groups: a plain weir, with or without culverts.
-        let bare = plain
-            && (opt_ins.weir_only || !culverts.is_empty())
-            && h.compound_number(STRUCTURES, "Gate Groups")?
-                .get(structure_id)
-                == Some(&0.0);
+        // No gate groups: a plain weir, with or without culverts. A plain weir alone is admitted
+        // (L2 against HEC-RAS 7.0.2 on derived ContExp p01 fixtures with the gate removed); one
+        // under rules, elevation controls, navigation or observed operation is not.
+        let gateless = h
+            .compound_number(STRUCTURES, "Gate Groups")?
+            .get(structure_id)
+            == Some(&0.0);
+        if gateless && culverts.is_empty() && !plain {
+            return Err(Refusal::unsupported(
+                "structure.inline_weir_only",
+                format!("{label}: an operated inline weir without gate groups or culverts"),
+                "P2",
+            ));
+        }
+        let bare = plain && gateless;
         let all_names = if bare {
             Vec::new()
         } else {
@@ -481,9 +490,12 @@ impl InlineOverflow {
                         "centerline head requires a prescribed broad-crested sluice",
                     ));
                 }
+                // Prescribed openings; openings set by an operation rule set (the rule set only
+                // moves the opening, the sluice law is the same) are read under the unqualified
+                // regime opt-in, since no rule-operated sluice of this form has been graded.
                 0.0 if name[1] == "Broad Crested"
                     && method == SharpCrestCoefficient::Specified
-                    && rules.is_none()
+                    && (rules.is_none() || opt_ins.gate_regimes)
                     && controls.is_none()
                     && navigation.is_none()
                     && observed.is_none() =>
@@ -1642,6 +1654,14 @@ impl InlineOverflow {
         let mut downstream_slope = 0.0;
         let mut total_gate = 0.0;
         for (group, (&(gate, _, mode), opening)) in self.gates.iter().zip(openings).enumerate() {
+            // A rule set may target an opening above the gate height (PumpRule RS 2.5 asks for
+            // 10 ft of a 5 ft gate); the gate then passes flow through its full height. The
+            // HEC-RAS 7.0.2 first-row gate flow there is the orifice flow of the full gate.
+            let opening = if self.rules.is_some() {
+                opening.min(gate.height)
+            } else {
+                opening
+            };
             if opening > gate.height {
                 return None;
             }
@@ -1826,7 +1846,22 @@ fn weir_profile(
             return Err(invalid());
         }
     }
-    let control = lines.next().ok_or_else(invalid)?;
+    // A structure without gate groups keeps the empty gate section header before its crest.
+    if groups == 0 {
+        lines
+            .by_ref()
+            .find(|line| line.trim_end() == "Section - Gate Data")
+            .ok_or_else(invalid)?;
+    }
+    let mut control = lines.next().ok_or_else(invalid)?;
+    // Culvert groups (read from the geometry HDF) come before the crest control line; the crest
+    // records that follow are checked field by field below.
+    if control.trim_end() == "Inline Structure Culverts" {
+        control = lines
+            .by_ref()
+            .find(|line| line.split_whitespace().eq(["1", "F"]))
+            .ok_or_else(invalid)?;
+    }
     if control.split_whitespace().collect::<Vec<_>>() != ["1", "F"] {
         return Err(unsupported(
             "inline weir profiles other than one fixed crest",
@@ -2167,6 +2202,40 @@ mod tests {
         );
         assert!(flow.is_some());
         assert!(stop.take().is_none());
+    }
+
+    /// An execution sidecar NODE 5 block for one inline weir, laid out as HEC-RAS 7.0.2 writes
+    /// it; `gates` is the text between the structure's two option lines and the crest control.
+    fn weir_sidecar(gates: &str) -> String {
+        format!(
+            "NODE{:>4}{:<16}{:<13}\r\n       F    3.82     .95       T\r\n       F       0     \
+             322\r\n{gates}       1       F\r\n       2\r\n       0     657     100     657\r\n\
+             Section - XS Manning\r\n       1\r\n       0     .04\r\n       0       0      10      \
+             90\r\nNODE{:>4}\r\n",
+            5, "Reach", "81500", 1
+        )
+    }
+
+    /// A weir without gate groups keeps the empty gate section header before its crest; culvert
+    /// groups, when present, sit between the two.
+    #[test]
+    fn a_gateless_weir_reads_its_crest_after_the_empty_gate_header() {
+        let text = weir_sidecar("Section - Gate Data\r\n");
+        let profile = weir_profile(&text, "Reach", "81500", 0).expect("the crest is read");
+        assert_eq!(profile.points, vec![[0.0, 657.0], [100.0, 657.0]]);
+        assert_eq!(profile.banks, [10.0, 90.0]);
+        let culverts = weir_sidecar(
+            "Section - Gate Data\r\nInline Structure Culverts\r\n       1       F       F\r\n       \
+             2       2Culvert #1             F       0       0       F    .013\r\n       8       \
+             1      20       0\r\n    .013      .5       1      10      10      80     590     \
+             589     .01    .001     322       F\r\n    3860    3860    3880    3880\r\n",
+        );
+        let with = weir_profile(&culverts, "Reach", "81500", 0).expect("crest after culverts");
+        assert_eq!(with.points, profile.points);
+        // Without the gate section header the block is not one HEC-RAS writes.
+        assert!(weir_profile(&weir_sidecar(""), "Reach", "81500", 0).is_err());
+        // A gated structure needs its gate centerline sections.
+        assert!(weir_profile(&text, "Reach", "81500", 1).is_err());
     }
 
     #[test]

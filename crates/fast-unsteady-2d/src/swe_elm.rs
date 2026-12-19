@@ -1,5 +1,8 @@
 //! SWE-ELM face arithmetic. Mesh tracing, hydraulic state selection and the
 //! pressure iteration provide the inputs to these kernels.
+//!
+//! The same engine runs SWE-LIA ([`local_inertia`]): each face's momentum step starts from that
+//! face's own velocity instead of the traced departure velocity.
 
 pub mod advection;
 pub mod boundary;
@@ -33,6 +36,25 @@ pub fn face_velocity_components(velocity: [f64; 2], normal: [f64; 2]) -> [f64; 2
     let [u, v] = velocity;
     let [nx, ny] = normal;
     [nx * u + ny * v, -(ny * u) + nx * v]
+}
+
+/// Plan text of the advecting equation set (Eulerian-Lagrangian shallow water).
+pub const SWE_ELM: &str = "SWE-ELM";
+/// Plan text of the local inertia approximation.
+pub const SWE_LIA: &str = "SWE-LIA";
+
+/// Whether `Plan Data/Plan Parameters` selects the local inertia approximation for every area.
+/// It keeps the local acceleration, the water-surface gradient, bed friction and Coriolis, and
+/// drops the advection and eddy-viscosity terms.
+pub fn local_inertia(
+    parameters: &std::collections::BTreeMap<String, fast_unsteady_bundle::hdf::Value>,
+) -> bool {
+    use fast_unsteady_bundle::hdf::Value;
+    match parameters.get("2D Equation Set") {
+        Some(Value::Text(set)) => set == SWE_LIA,
+        Some(Value::Texts(sets)) => !sets.is_empty() && sets.iter().all(|set| set == SWE_LIA),
+        _ => false,
+    }
 }
 
 /// Angular speed of the Earth's rotation, rad/s.
@@ -220,6 +242,32 @@ mod tests {
         assert_eq!(coriolis_normal_velocity([4.0, -3.0], 0.6, 10.0, 0.0), 4.0);
         assert_eq!(coriolis_normal_velocity([4.0, -3.0], 1.0, 8.0, 0.125), 0.5);
         assert!(coriolis_normal_velocity([4.0, -3.0], 0.5, 8.0, 0.125).abs() < 1e-15);
+    }
+
+    #[test]
+    fn only_a_plan_wholly_on_swe_lia_selects_local_inertia() {
+        use fast_unsteady_bundle::hdf::Value;
+        let set = |value: Option<Value>| {
+            local_inertia(
+                &value
+                    .into_iter()
+                    .map(|v| ("2D Equation Set".to_owned(), v))
+                    .collect(),
+            )
+        };
+        let texts = |names: &[&str]| Value::Texts(names.iter().map(|s| (*s).to_owned()).collect());
+        assert!(set(Some(Value::Text("SWE-LIA".into()))));
+        assert!(set(Some(texts(&["SWE-LIA", "SWE-LIA"]))));
+        for other in [
+            None,
+            Some(Value::Text("SWE-ELM".into())),
+            Some(texts(&[])),
+            Some(texts(&["SWE-LIA", "SWE-ELM"])),
+            Some(texts(&["SWE-EM"])),
+            Some(Value::Int(3)),
+        ] {
+            assert!(!set(other.clone()), "{other:?}");
+        }
     }
 
     #[test]

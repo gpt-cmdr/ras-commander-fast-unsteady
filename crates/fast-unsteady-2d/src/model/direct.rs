@@ -5,6 +5,7 @@ pub use upstream::{
     DIRECT_NATIVE_HANDOVER_ENV, DirectShape, DirectUpstreamModel, DirectUpstreamOutput,
     direct_native_handover_from_env,
 };
+pub(crate) use upstream::{schematic_nodes, write_pool_laterals};
 
 use fast_unsteady_bundle::{
     Bundle,
@@ -53,6 +54,22 @@ pub(crate) fn refusal(hdf: &H5) -> Result<Option<String>, String> {
             attachments.join("; ")
         )
     }))
+}
+
+/// The end ("upstream" or "downstream") of the first reach attached to a 2D flow area. A
+/// reach with both ends attached, or none, is refused.
+pub(crate) fn attached_end(hdf: &H5) -> Result<&'static str, String> {
+    let centerlines = hdf.compound_strings(CENTERLINES, &["US Type", "DS Type"])?;
+    let [row] = centerlines.as_slice() else {
+        return Err("direct DW/FD exchange requires a single reach".into());
+    };
+    match (row[0] == "2D Flow Area", row[1] == "2D Flow Area") {
+        (true, false) => Ok("upstream"),
+        (false, true) => Ok("downstream"),
+        _ => {
+            Err("direct DW/FD exchange requires exactly one reach end attached to a 2D area".into())
+        }
+    }
 }
 
 fn read_faces(

@@ -3,6 +3,7 @@
 use crate::dw::Step;
 use crate::forcing::FaceForcing;
 use crate::geometry::{FlowArea, Geometry};
+use crate::mesh::Mesh;
 use crate::model::AreaOutput;
 use fast_unsteady_bundle::hdf::H5;
 use fast_unsteady_results::twod::{
@@ -21,6 +22,9 @@ const LINE_FACES: &str = "Geometry/Reference Lines/Internal Faces";
 pub(crate) struct Locations {
     pub lines: Vec<Line>,
     pub points: Vec<Point>,
+    /// The area's authored initial elevation, where the route does not start from it (SWE-ELM).
+    /// Only the first row of a reference line reads it.
+    pub initial_elevation: Option<f32>,
 }
 
 impl Locations {
@@ -260,8 +264,12 @@ impl Point {
         &self,
         area: &FlowArea,
         stage: f64,
+        starting: Option<f64>,
         face_values: impl Fn(usize) -> (f64, f64),
     ) -> [f32; 3] {
+        if let Some(stage) = starting {
+            return [stage as f32, 0.0, 0.0];
+        }
         let cell = &area.mesh.cells[self.cell];
         if stage <= f64::from(cell.minimum_elevation) {
             return [stage as f32, 0.0, 0.0];
@@ -274,11 +282,14 @@ impl Point {
             }),
             f64::from(cell.surface_area),
         );
-        [
-            stage as f32,
-            vx.hypot(vy) as f32,
-            vy.atan2(vx).to_degrees() as f32,
-        ]
+        // Native directions run from 0 to 360 degrees, counter-clockwise from the x axis.
+        let degrees = vy.atan2(vx).to_degrees();
+        let direction = if degrees < 0.0 {
+            degrees + 360.0
+        } else {
+            degrees
+        };
+        [stage as f32, vx.hypot(vy) as f32, direction as f32]
     }
 }
 
@@ -373,7 +384,10 @@ pub(crate) enum Resample<'a> {
 pub(crate) struct Samples {
     lines: Vec<Series<2>>,
     points: Vec<Series<3>>,
-    initial_elevation: Option<f64>,
+    /// The water surface each line and point reports on the starting row, where the plan authors
+    /// an initial elevation.
+    starting_lines: Vec<Option<f64>>,
+    starting_points: Vec<Option<f64>>,
 }
 
 impl Samples {
@@ -387,11 +401,39 @@ impl Samples {
         Ok(())
     }
 
-    pub fn new(locations: &Locations, initial_elevation: Option<f32>) -> Self {
+    /// The starting row has every cell at the authored initial elevation or its own minimum,
+    /// whichever is higher, and no motion. A point reports its cell and a line its lowest face
+    /// stage (HEC-RAS 7.0.2 Chippewa_2D p02, diffusion wave and SWE-ELM: 679 ft across the
+    /// channel, the dry face stage on a line above that level).
+    pub fn new(locations: &Locations, mesh: &Mesh, initial_elevation: Option<f32>) -> Self {
+        let invert = |cell: usize| f64::from(mesh.cells[cell].minimum_elevation);
+        let line_stage = |line: &Line, elevation: f64| {
+            line.face_indices()
+                .map(|index| {
+                    let face = &mesh.faces[index];
+                    let inverts = face.cells.map(invert);
+                    crate::forcing::swe_interior_face_stage(
+                        inverts.map(|invert| invert.max(elevation)),
+                        inverts,
+                        f64::from(face.minimum_elevation),
+                    )
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let elevation = initial_elevation.map(f64::from);
         Self {
             lines: locations.lines.iter().map(|_| Series::empty()).collect(),
             points: locations.points.iter().map(|_| Series::empty()).collect(),
-            initial_elevation: initial_elevation.map(f64::from),
+            starting_lines: locations
+                .lines
+                .iter()
+                .map(|line| elevation.map(|level| line_stage(line, level)))
+                .collect(),
+            starting_points: locations
+                .points
+                .iter()
+                .map(|point| elevation.map(|level| invert(point.cell).max(level)))
+                .collect(),
         }
     }
 
@@ -405,17 +447,28 @@ impl Samples {
         hydrograph: bool,
     ) {
         let stage = &engine.state().stage;
-        for (line, series) in locations.lines.iter().zip(&mut self.lines) {
+        for ((line, series), &starting) in locations
+            .lines
+            .iter()
+            .zip(&mut self.lines)
+            .zip(&self.starting_lines)
+        {
             let sample = line.sample(
                 engine.output_discharge(),
                 |face| engine.reference_stage(face),
                 initial,
-                self.initial_elevation,
+                starting,
             );
             series.push(sample, base, hydrograph);
         }
-        for (point, series) in locations.points.iter().zip(&mut self.points) {
-            let sample = point.sample(area, stage[point.cell], |face| {
+        for ((point, series), &starting) in locations
+            .points
+            .iter()
+            .zip(&mut self.points)
+            .zip(&self.starting_points)
+        {
+            let starting = starting.filter(|_| initial);
+            let sample = point.sample(area, stage[point.cell], starting, |face| {
                 (
                     engine.output_velocity()[face],
                     engine.output_sections()[face],
@@ -432,17 +485,28 @@ impl Samples {
         base: bool,
         hydrograph: bool,
     ) {
-        for (line, series) in locations.lines.iter().zip(&mut self.lines) {
+        for ((line, series), &starting) in locations
+            .lines
+            .iter()
+            .zip(&mut self.lines)
+            .zip(&self.starting_lines)
+        {
             let sample = line.sample(
                 &row.state.discharge,
                 |face| row.forcing.output_face_stage_exact(face),
                 row.initial,
-                self.initial_elevation,
+                starting,
             );
             series.push(sample, base, hydrograph);
         }
-        for (point, series) in locations.points.iter().zip(&mut self.points) {
-            let sample = point.sample(row.area, row.state.stage[point.cell], |face| {
+        for ((point, series), &starting) in locations
+            .points
+            .iter()
+            .zip(&mut self.points)
+            .zip(&self.starting_points)
+        {
+            let starting = starting.filter(|_| row.initial);
+            let sample = point.sample(row.area, row.state.stage[point.cell], starting, |face| {
                 (
                     row.forcing.output_velocity_exact(
                         face,
@@ -549,7 +613,7 @@ pub(crate) fn write(
 mod tests {
     use super::*;
     use crate::htab::{FaceMemo, HydraulicTables, Tables};
-    use crate::mesh::{Cell, Mesh};
+    use crate::mesh::{Cell, Face};
 
     #[test]
     fn adaptive_snap_and_interpolation_precede_filtering() {
@@ -603,6 +667,59 @@ mod tests {
     }
 
     #[test]
+    fn locations_start_from_the_authored_level() {
+        let cell = |minimum_elevation| Cell {
+            center: [0.0, 0.0],
+            minimum_elevation,
+            surface_area: 16.0,
+            faces: 0..0,
+        };
+        let face = |cells, minimum_elevation| Face {
+            cells,
+            points: [0, 0],
+            unit_normal: [1.0, 0.0],
+            length: 1.0,
+            minimum_elevation,
+        };
+        let mesh = Mesh::with_edge_vectors(
+            vec![cell(10.0), cell(12.0), cell(20.0), cell(21.0)],
+            vec![face([0, 1], 12.0), face([2, 3], 21.5)],
+            Vec::new(),
+            4,
+            Vec::new(),
+        );
+        let line = |faces: &[usize]| Line {
+            ordinal: 0,
+            name: "Line".into(),
+            faces: faces
+                .iter()
+                .map(|&index| LineFace {
+                    index,
+                    direction: 1.0,
+                })
+                .collect(),
+        };
+        let point = |cell| Point {
+            ordinal: 0,
+            name: "Point".into(),
+            cell,
+        };
+        let locations = Locations {
+            lines: vec![line(&[0, 1]), line(&[1])],
+            points: vec![point(0), point(2)],
+            initial_elevation: None,
+        };
+        // Across the channel the line starts at the level; wholly above it, at the dry face
+        // stage, which is the higher cell's minimum and not the face's.
+        let samples = Samples::new(&locations, &mesh, Some(15.0));
+        assert_eq!(samples.starting_lines, [Some(15.0), Some(21.0)]);
+        assert_eq!(samples.starting_points, [Some(15.0), Some(20.0)]);
+        let samples = Samples::new(&locations, &mesh, None);
+        assert_eq!(samples.starting_lines, [None; 2]);
+        assert_eq!(samples.starting_points, [None; 2]);
+    }
+
+    #[test]
     fn reversing_one_face_changes_total_flow_without_cancelling_stage_weights() {
         let line = Line {
             ordinal: 0,
@@ -629,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_point_has_no_speed_or_direction() {
+    fn a_dry_or_starting_point_has_no_speed_or_direction() {
         let area = FlowArea {
             name: "Area".into(),
             mesh: Mesh::with_edge_vectors(
@@ -662,8 +779,12 @@ mod tests {
             cell: 0,
         };
         assert_eq!(
-            point.sample(&area, 14.0, |_| unreachable!()),
+            point.sample(&area, 14.0, None, |_| unreachable!()),
             [14.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            point.sample(&area, 18.0, Some(16.0), |_| unreachable!()),
+            [16.0, 0.0, 0.0]
         );
     }
 }

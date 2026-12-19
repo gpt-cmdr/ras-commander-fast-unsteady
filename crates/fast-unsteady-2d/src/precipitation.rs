@@ -260,6 +260,10 @@ impl Record {
     /// Read the native solver's US customary period-accumulation rainfall product.
     fn read(h5: &H5, origin: Instant) -> Result<Option<Self>, String> {
         let (groups, datasets) = h5.members(METEOROLOGY)?;
+        // A wind record alone carries no rain; the wind reader and the route check it.
+        if crate::wind::is_wind_only(h5)? {
+            return Ok(None);
+        }
         if groups.iter().any(|g| g != "Precipitation") || datasets.iter().any(|d| d != "Attributes")
         {
             return Err(format!("unsupported meteorology: {groups:?}, {datasets:?}"));
@@ -863,10 +867,13 @@ fn strictly_inside(time: f64, begin: f64, end: f64) -> bool {
 }
 
 fn timestamps(h5: &H5, origin: Instant) -> Result<Vec<f64>, String> {
-    let path = format!("{ROOT}/Timestamp");
-    let d = h5
-        .dataset(&path)?
-        .ok_or_else(|| format!("missing {path}"))?;
+    timestamps_at(h5, &format!("{ROOT}/Timestamp"), origin)
+}
+
+/// Seconds from `origin` of a meteorology `Timestamp` dataset (`DDMonYYYY HH:MM:SS.mmm`),
+/// strictly increasing.
+pub(crate) fn timestamps_at(h5: &H5, path: &str, origin: Instant) -> Result<Vec<f64>, String> {
+    let d = h5.dataset(path)?.ok_or_else(|| format!("missing {path}"))?;
     let dt = d.raw_datatype().map_err(|e| e.to_string())?;
     if dt.len() < 8 || dt[0] & 0x0f != 3 {
         return Err(format!("{path}: expected fixed strings"));

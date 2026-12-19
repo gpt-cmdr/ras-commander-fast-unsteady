@@ -17,11 +17,17 @@ by default only inside one form (`route::QUALIFIED_FORM`):
 - no structures (`Geometry/Structures/Attributes` has no rows) and no storage areas.
 
 A standalone SWE-ELM area is inside a second form (`route::SWE_QUALIFIED_FORM`) under Courant
-stepping only: the same conditions with the SWE-ELM equation set in place of diffusion wave,
-no reference lines or points, and no infiltration layer. Its switches are `SWE_COURANT` (no
-rain) and `SWE_RAIN_COURANT` (gridded rain), with the evidence in
-[swe-elm-parity.md](swe-elm-parity.md#courant-stepping). SWE-ELM rain on a fixed step stays
-refused.
+stepping only: the same conditions with the SWE-ELM equation set in place of diffusion wave. Its
+switches are `SWE_COURANT` (no rain), `SWE_RAIN_COURANT` (gridded rain) and
+`SWE_RAIN_COURANT_CURVE_NUMBER` (gridded rain with a curve-number layer, no percent-impervious
+layer, and a run shorter than the layer's reset time), with the evidence in
+[swe-elm-parity.md](swe-elm-parity.md#courant-stepping). SWE-ELM rain on a fixed step keeps its
+opt-in (`event.2d_rainfall`).
+
+A standalone SWE-LIA area is inside a third form (`route::lia::QUALIFIED_FORM`), which covers
+fixed and Courant steps with and without gridded rainfall. Its switches are in
+`route::lia::admitted`, its refusals carry `plan.2d_equation_set`, and its evidence is in
+[swe-elm-parity.md](swe-elm-parity.md#swe-lia).
 
 Inside the form, each feature combination has its own switch in `route::admitted`:
 

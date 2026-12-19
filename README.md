@@ -25,6 +25,7 @@ bundle and writes a `Results/Unsteady` tree in the HEC-RAS plan HDF layout, so R
 | 1D finite volume | Qualified plan classes, L1 or L2 (see [equivalence](equivalence/README.md)) |
 | 2D diffusion wave | Qualified plans, including one-area meshes and two areas joined by the qualified SA/2D Dam connection |
 | 2D SWE-ELM | Qualified structure-free and level-pool plans |
+| 2D SWE-LIA | Qualified one-area, structure-free plans with flow and stage boundaries (L2) |
 | 1D finite difference coupled to 2D diffusion wave | Lateral weirs to one 2D area |
 
 Everything else is **refused before any output is written**, with a named reason such as
@@ -190,7 +191,7 @@ library search path.
 | `ras-commander-fast-unsteady-bundle` | Pre-solve bundle reader, validation and the refusal framework. |
 | `ras-commander-fast-unsteady-fd1d` | 1D finite-difference engine. |
 | `ras-commander-fast-unsteady-fv1d` | 1D finite-volume engine. |
-| `ras-commander-fast-unsteady-2d` | 2D diffusion-wave and SWE-ELM engines. |
+| `ras-commander-fast-unsteady-2d` | 2D diffusion-wave, SWE-ELM and SWE-LIA engines. |
 | `ras-commander-fast-unsteady-linalg` | Linear-solver backends (skyline, oneMKL PARDISO, faer). |
 | `ras-commander-fast-unsteady-results` | Results writer in the HEC-RAS plan HDF layout. |
 | `ras-commander-fast-unsteady-h5` | Pure-Rust HDF5 image reading and writing. |

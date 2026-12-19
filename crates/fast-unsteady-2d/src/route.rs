@@ -9,6 +9,7 @@
 //! |---|---|---|
 //! | 2D diffusion wave | `dw_trial`, `pool_connection_oracle` | [`Model::read`], fixed-step outputs, [`Model::fixed_step_result_tree`] (placeholder reach included) |
 //! | 2D SWE-ELM | `swe_trial`, `p19_swe_oracle` | [`swe_elm::model::fixed_step_results`] |
+//! | 2D SWE-LIA | none; graded by whole-plan comparison ([`lia`]) | the SWE-ELM engine without advection |
 //! | 1D finite difference + 2D diffusion wave | `lateral_coupling_oracle` | [`LateralCoupledModel::read`], `run`, `fixed_step_result_tree` |
 //!
 //! Backends: MKL uses [`dw::mkl_solver`] (PARDISO `NativeSpd::Direct`, fixed pattern) for DW
@@ -34,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod admission;
 mod coupled;
 mod direct;
+pub mod lia;
 
 pub use crate::restart_output::RestartOutput;
 use admission::{BuildOptions, Gate, RouteCounts};
@@ -56,6 +58,8 @@ pub enum Engine {
     DiffusionWave,
     /// 2D-only plan, SWE-ELM, optionally one gated storage-area connection.
     SweElm,
+    /// 2D-only plan, SWE-LIA (local inertia approximation), one area without structures.
+    SweLia,
     /// One classic finite-difference reach linked to one DW mesh by lateral structures.
     CoupledDiffusionWave,
     /// One classic finite-difference reach linked to one SWE-ELM mesh by lateral structures.
@@ -73,6 +77,7 @@ impl Engine {
         match self {
             Self::DiffusionWave => "2d_diffusion_wave",
             Self::SweElm => "2d_swe_elm",
+            Self::SweLia => "2d_swe_lia",
             Self::CoupledDiffusionWave => "1d_2d_coupled_diffusion_wave",
             Self::CoupledSweElm => "1d_2d_coupled_swe_elm",
             Self::CoupledFv1dDiffusionWave => "fv1d_2d_coupled_diffusion_wave",
@@ -282,7 +287,13 @@ pub const HDF_OUTPUT_FLAG: &str = "plan.hdf_output_flag";
 /// additional output variables (`HDF Additional Output Variables`) does not refuse either: the
 /// engine writes the names it has writers for, and the omitted-outputs record reports any other
 /// as `hdf_additional_output` (exit 4).
-const HDF_OUTPUT_FLAGS: [&str; 2] = ["HDF Write Warmup", "HDF Face Node Velocities"];
+///
+/// HEC-RAS 7.0.2 neither stores `HDF Face Node Velocities` in the plan HDF nor changes its result
+/// when the plan text sets it (Chippewa_2D p02, diffusion wave, all 84 result datasets bitwise),
+/// so the attribute appears only in a file written by another release and stays refused there.
+const HDF_OUTPUT_FLAGS: [&str; 2] = [HDF_WRITE_WARMUP, "HDF Face Node Velocities"];
+
+const HDF_WRITE_WARMUP: &str = "HDF Write Warmup";
 
 /// Refuses a 2D plan that switches on a plan HDF output flag.
 ///
@@ -290,7 +301,17 @@ const HDF_OUTPUT_FLAGS: [&str; 2] = ["HDF Write Warmup", "HDF Face Node Velociti
 /// value refuses, including one that cannot be read, so an unfamiliar storage form fails closed.
 /// The layout flags (`HDF Chunk Size`, `HDF Compression`, `HDF Fixed Rows`, `HDF Flush`,
 /// `HDF Spatial Parts`, `HDF Use Max Rows`) change storage, not content, and do not refuse.
+///
+/// `HDF Write Warmup = True` is admitted when `1D-2D Number of Warmup Steps` is 0 or absent:
+/// HEC-RAS 7.0.2 writes warm-up rows only for those steps, so the result is the standard set
+/// (Chippewa_2D p02, diffusion wave and SWE-ELM: every result dataset bitwise against the
+/// flag-off native). With warm-up steps it prepends one Base Output row per step, which the 2D
+/// writer does not produce (BaldEagle p18: 20 rows, the rest bitwise), so that form still refuses.
 pub(crate) fn hdf_output_flag_refusals(parameters: &BTreeMap<String, Value>) -> Vec<Refusal> {
+    let warmup_steps = match parameters.get("1D-2D Number of Warmup Steps") {
+        None => Some(0),
+        Some(value) => value.as_i64(),
+    };
     HDF_OUTPUT_FLAGS
         .iter()
         .filter_map(|&name| {
@@ -299,18 +320,74 @@ pub(crate) fn hdf_output_flag_refusals(parameters: &BTreeMap<String, Value>) -> 
                     return None;
                 }
                 Value::Int(0) => return None,
+                Value::Text(s)
+                    if name == HDF_WRITE_WARMUP
+                        && warmup_steps == Some(0)
+                        && s.trim().eq_ignore_ascii_case("True") =>
+                {
+                    return None;
+                }
                 Value::Text(s) => s.trim().to_owned(),
                 other => format!("{other:?}"),
             };
+            let why = match (name == HDF_WRITE_WARMUP, warmup_steps) {
+                (true, Some(n)) if n != 0 => format!(
+                    "the plan has {n} warm-up step(s), whose rows HEC-RAS prepends to Base Output; the 2D result writer does not produce them"
+                ),
+                (true, None) => "the warm-up step count cannot be read".to_owned(),
+                _ => "the 2D result writer produces the standard result set only".to_owned(),
+            };
             Some(refusal(
                 HDF_OUTPUT_FLAG,
-                format!(
-                    "{name} = {shown}; the 2D result writer produces the standard result set only"
-                ),
+                format!("{name} = {shown}; {why}"),
                 "P4b",
             ))
         })
         .collect()
+}
+
+/// Refusal for a wind record. Outside the experimental form (one 2D-only SWE-ELM area without
+/// structures, a uniform record, the Eulerian frame and a known drag law,
+/// [`crate::wind::Wind::read`]) it refuses under `event.meteorology`, which no opt-in waives.
+/// Inside it, it refuses under [`crate::wind::WIND_KEY`] unless the caller opted in: the stress
+/// rule is not at L2 against HEC-RAS 7.0.2 for every wind speed. Nothing when the plan has no
+/// wind record.
+fn wind_refusal(
+    bundle: &Bundle,
+    equations: &[String],
+    two_d_only: bool,
+    areas: u64,
+    admitted: bool,
+) -> Result<Option<Refusal>, String> {
+    if !bundle.h5.exists("Event Conditions/Meteorology/Wind")? {
+        return Ok(None);
+    }
+    let shown = |why: &str| {
+        Some(refusal(
+            "event.meteorology",
+            format!("2D wind: {why}"),
+            "P4",
+        ))
+    };
+    if !matches!(equations, [e] if e == "SWE-ELM") {
+        return Ok(shown(
+            "wind on a diffusion-wave area is not graded against HEC-RAS",
+        ));
+    }
+    if !two_d_only || areas != 1 || rows(bundle, STRUCTURES)? != 0 {
+        return Ok(shown(
+            "wind is supported on one 2D-only SWE-ELM area without structures",
+        ));
+    }
+    Ok(match crate::wind::Wind::read(&bundle.h5) {
+        Ok(_) if admitted => None,
+        Ok(_) => Some(refusal(
+            crate::wind::WIND_KEY,
+            "2D wind forcing is experimental (L2 against HEC-RAS 7.0.2 at 10 ft/s, not at 30 ft/s); --allow-unqualified-feature event.wind runs it",
+            "P4",
+        )),
+        Err(why) => shown(&why),
+    })
 }
 
 /// Refusal for "2D Advanced Convergence" turned on for any 2D area: HEC-RAS then also ends
@@ -436,8 +513,9 @@ mod output_flag_tests {
 
     #[test]
     fn output_flags_that_are_on_refuse_and_name_the_flag() {
+        let warm = ("1D-2D Number of Warmup Steps", Value::Int(20));
         for name in ["HDF Write Warmup", "HDF Face Node Velocities"] {
-            let details = flag_details(&[(name, flag_text("True"))]);
+            let details = flag_details(&[(name, flag_text("True")), warm.clone()]);
             assert_eq!(details.len(), 1, "{name}");
             assert!(
                 details[0].starts_with(&format!("{name} = True")),
@@ -447,8 +525,37 @@ mod output_flag_tests {
         let two = flag_details(&[
             ("HDF Write Warmup", flag_text("True")),
             ("HDF Face Node Velocities", Value::Int(-1)),
+            warm,
         ]);
         assert_eq!(two.len(), 2);
+        assert!(two[0].contains("20 warm-up step(s)"), "{two:?}");
+    }
+
+    #[test]
+    fn write_warmup_without_warmup_steps_is_the_standard_result() {
+        for steps in [None, Some(Value::Int(0))] {
+            let mut entries = vec![("HDF Write Warmup", flag_text("True"))];
+            entries.extend(steps.map(|v| ("1D-2D Number of Warmup Steps", v)));
+            assert!(flag_details(&entries).is_empty(), "{entries:?}");
+        }
+        // The node-velocity flag still refuses on its own.
+        assert_eq!(
+            flag_details(&[
+                ("HDF Write Warmup", flag_text("True")),
+                ("HDF Face Node Velocities", flag_text("True")),
+            ])
+            .len(),
+            1
+        );
+        // An unreadable step count fails closed.
+        assert_eq!(
+            flag_details(&[
+                ("HDF Write Warmup", flag_text("True")),
+                ("1D-2D Number of Warmup Steps", Value::Other("short".into())),
+            ])
+            .len(),
+            1
+        );
     }
 
     #[test]
@@ -512,13 +619,31 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         ));
     }
     if areas != 1 && !two_mesh {
-        if !two_d_only && coupled_multi_area_candidate(bundle, areas)? {
-            out.push(refusal(
+        let lateral_dw = !two_d_only
+            && !attached
+            && !finite_volume
+            && texts(parameters.get("2D Equation Set"))
+                .iter()
+                .all(|e| e == "Diffusion Wave");
+        if lateral_dw && coupled_multi_area_candidate(bundle, areas)? {
+            // The opt-in builds the lateral-coupled route; the reader still refuses the
+            // 2D-to-storage connection of the stock topology.
+            out.push(refusal_gated(
                 COUPLED_MULTI_AREA,
                 format!(
                     "{areas} coupled diffusion-wave areas with river laterals and a 2D-to-storage connection; mixed FD operators, connection exchange and combined results require qualification"
                 ),
                 "P4",
+                Gate::CoupledMultipleAreas,
+            ));
+        } else if lateral_dw && areas > 1 {
+            out.push(refusal_gated(
+                COUPLED_MULTI_AREA,
+                format!(
+                    "one finite-difference reach and {areas} diffusion-wave areas reached by lateral weirs; the multi-area exchange is opt-in until graded"
+                ),
+                "P4",
+                Gate::CoupledMultipleAreas,
             ));
         } else {
             out.push(refusal(
@@ -553,11 +678,10 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
                 ));
             }
         }
-        [e] if e == "SWE-LIA" => out.push(refusal(
-            "plan.2d_equation_set",
-            "2D Equation Set = SWE-LIA",
-            "unowned",
-        )),
+        [e] if e == "SWE-LIA" => {
+            out.extend(swe_coriolis_refusals(parameters, !two_d_only));
+            out.extend(lia::refusal_of(bundle)?);
+        }
         [e] => out.push(refusal(
             "plan.2d_equation_set",
             format!("2D Equation Set = {e}"),
@@ -585,6 +709,9 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
             ));
         }
     }
+    out.extend(wind_refusal(
+        bundle, &equations, two_d_only, areas, admit.wind,
+    )?);
     let rain = has_gridded_rain(bundle)?;
     if normal_depth_under_ungridded_rain(&bundle.h5, rain)? {
         out.push(refusal(
@@ -614,7 +741,8 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         &equations,
         (rain, courant, infiltration),
     )?;
-    let gap = scope.gap();
+    // A SWE-LIA plan gets one refusal for its rain and Courant form, from `lia::refusal_of`.
+    let gap = scope.gap().filter(|_| equations != ["SWE-LIA"]);
     if courant && let Some(gap) = gap {
         out.push(refusal(
             UNQUALIFIED_ADAPTIVE,
@@ -665,8 +793,12 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     let hecras70 = bundle.summary.ruleset == Some(RuleSet::Hecras70);
     if equations == ["SWE-ELM"] && hecras70 {
         tag_swe_curve_number(&infiltration_layers, &context, &mut losses);
+        if swe_courant_curve_number(bundle, &scope, &infiltration_layers)? {
+            losses.retain(|loss| loss.gate != Some(Gate::SweCurveNumber));
+        }
     }
     admit_deficit_constant(&mut losses, &context, hecras70, equations == ["SWE-ELM"]);
+    admit_green_ampt(&mut losses, &context, hecras70, equations == ["SWE-ELM"]);
     out.extend(losses);
     out.extend(courant_reset_refusals(
         bundle,
@@ -1023,16 +1155,26 @@ fn infiltration_refusals_with(
     for entry in areas {
         let area = &entry.area;
         if let Some(members) = &entry.impervious {
-            let issue = if !members
+            let native = members
                 .iter()
                 .map(String::as_str)
-                .eq(PERCENT_IMPERVIOUS_DATASETS)
-            {
+                .eq(PERCENT_IMPERVIOUS_DATASETS);
+            let issue = if !native {
                 Some(format!(
                     "layer {members:?} (qualified: {PERCENT_IMPERVIOUS_DATASETS:?})"
                 ))
+            } else if entry.is_qualified_deficit_constant() {
+                (!deficit_constant_context(context)).then(|| {
+                    "beside deficit-and-constant infiltration outside the fixed-step one-area \
+                     2D-only diffusion-wave rain context"
+                        .into()
+                })
             } else if !entry.is_qualified_curve_number() {
-                Some("without a qualified curve-number layer (qualified beside SCS curve number only)".into())
+                Some(
+                    "without a qualified curve-number or deficit-and-constant layer (qualified \
+                     beside SCS curve number or deficit and constant only)"
+                        .into(),
+                )
             } else {
                 None
             };
@@ -1041,6 +1183,19 @@ fn infiltration_refusals_with(
                     PERCENT_IMPERVIOUS,
                     format!("{area}: percent impervious {issue}"),
                     "P4",
+                ));
+            } else if entry.is_qualified_deficit_constant() {
+                // Beside a qualified deficit-and-constant layer the layer runs through the same
+                // loss routing and takes the deficit-and-constant gate in its qualified context;
+                // [`admit_deficit_constant`] drops it under its switch.
+                out.push(refusal_gated(
+                    PERCENT_IMPERVIOUS,
+                    format!(
+                        "{area}: percent impervious beside deficit-and-constant infiltration \
+                         requires its experimental opt-in"
+                    ),
+                    "P4",
+                    Gate::DeficitConstant,
                 ));
             } else if courant_gates && context.courant && !admitted::RAIN_COURANT_PERCENT_IMPERVIOUS
             {
@@ -1097,13 +1252,8 @@ fn infiltration_refusals_with(
                 ),
                 "P4",
             );
-            if context.two_d_only
-                && context.diffusion_wave
-                && context.areas == 1
-                && !context.courant
-                && context.rain
-                && entry.impervious.is_none()
-            {
+            // A percent-impervious layer beside it carries its own refusal (gated when native).
+            if deficit_constant_context(context) {
                 blocked.gate = Some(Gate::DeficitConstant);
                 blocked.detail = format!(
                     "{area}: deficit-and-constant infiltration requires its experimental opt-in"
@@ -1184,6 +1334,17 @@ fn infiltration_refusals_with(
     out
 }
 
+/// The plan context in which a qualified deficit-and-constant layer (with or without a native
+/// percent-impervious layer beside it) takes [`Gate::DeficitConstant`]: 2D-only diffusion wave,
+/// one area, a fixed step and gridded rainfall.
+fn deficit_constant_context(context: &InfiltrationContext) -> bool {
+    context.two_d_only
+        && context.diffusion_wave
+        && context.areas == 1
+        && !context.courant
+        && context.rain
+}
+
 /// Only the equation-set refusal is experimental. Malformed layers and missing rain
 /// must still refuse, even with every opt-in enabled.
 fn tag_swe_curve_number(
@@ -1191,16 +1352,22 @@ fn tag_swe_curve_number(
     context: &InfiltrationContext,
     losses: &mut [Refusal],
 ) {
-    let fixed_step_rain =
-        context.two_d_only && context.areas == 1 && !context.courant && context.rain;
-    if fixed_step_rain
+    let rain = context.two_d_only && context.areas == 1 && context.rain;
+    let fixed_step_rain = rain && !context.courant;
+    if rain
         && matches!(areas, [area] if area.is_qualified_curve_number())
         && let [loss] = losses
         && loss.key == INFILTRATION
     {
         loss.gate = Some(Gate::SweCurveNumber);
-        loss.detail =
-            "fixed-step SWE-ELM curve-number infiltration requires its experimental opt-in".into();
+        loss.detail = format!(
+            "{} SWE-ELM curve-number infiltration requires its experimental opt-in",
+            if context.courant {
+                "Courant-stepped"
+            } else {
+                "fixed-step"
+            }
+        );
     }
     // A qualified Green-Ampt layer without percent impervious takes its own opt-in under
     // SWE-ELM, as on the diffusion-wave route.
@@ -1219,8 +1386,8 @@ fn tag_swe_curve_number(
     }
     // A qualified deficit-and-constant layer, with or without a native percent-impervious
     // layer, runs through the same loss routing as on the diffusion-wave route; under SWE-ELM it
-    // takes the deficit-and-constant opt-in. No HEC-RAS SWE-ELM run of this form has been
-    // compared yet.
+    // takes the deficit-and-constant gate, which `admitted::DEFICIT_CONSTANT_SWE_ELM` and
+    // `admitted::DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_SWE_ELM` drop on a 7.0 plan (L2).
     if fixed_step_rain
         && let [area] = areas
         && area.is_qualified_deficit_constant()
@@ -1270,6 +1437,15 @@ fn courant_reset_refusals(
     if !courant_reset_applies(context, switches) {
         return Ok(Vec::new());
     }
+    Ok(areas
+        .iter()
+        .filter(|entry| entry.is_qualified_curve_number())
+        .filter_map(|entry| layer_reset_refusal(bundle, entry))
+        .collect())
+}
+
+/// [`courant_reset_refusal`] for one curve-number layer and the plan's simulation window.
+fn layer_reset_refusal(bundle: &Bundle, entry: &AreaInfiltration) -> Option<Refusal> {
     let plan = &bundle.summary.plan;
     let run_seconds = match (
         fast_unsteady_results::time::parse_datetime(&plan.simulation_start),
@@ -1278,16 +1454,34 @@ fn courant_reset_refusals(
         (Ok(start), Ok(end)) => (end - start) as f64,
         _ => f64::INFINITY,
     };
-    Ok(areas
-        .iter()
-        .filter(|entry| entry.is_qualified_curve_number())
-        .filter_map(|entry| {
-            let layer = format!("Geometry/2D Flow Areas/{}/Infiltration", entry.area);
-            let reset_seconds = crate::infiltration::reset_hours(&bundle.h5, &layer)
-                .map_or(0.0, |hours| f64::from(hours) * 3600.0);
-            courant_reset_refusal(&entry.area, run_seconds, reset_seconds)
-        })
-        .collect())
+    let layer = format!("Geometry/2D Flow Areas/{}/Infiltration", entry.area);
+    let reset_seconds = crate::infiltration::reset_hours(&bundle.h5, &layer)
+        .map_or(0.0, |hours| f64::from(hours) * 3600.0);
+    courant_reset_refusal(&entry.area, run_seconds, reset_seconds)
+}
+
+/// Whether a curve-number layer runs by default on this SWE-ELM plan
+/// ([`admitted::SWE_RAIN_COURANT_CURVE_NUMBER`]): inside [`SWE_QUALIFIED_FORM`] with gridded
+/// rainfall, the qualified layer without percent impervious, and a run shorter than the layer's
+/// reset time, which no SWE-ELM reference reaches.
+fn swe_courant_curve_number(
+    bundle: &Bundle,
+    scope: &RainCourantScope,
+    layers: &[AreaInfiltration],
+) -> Result<bool, String> {
+    let [area] = layers else {
+        return Ok(false);
+    };
+    Ok(admitted::SWE_RAIN_COURANT_CURVE_NUMBER
+        && (scope.swe && scope.rain && scope.courant && scope.gap().is_none())
+        && area.is_qualified_curve_number()
+        && area.impervious.is_none()
+        && layer_reset_refusal(bundle, area).is_none())
+}
+
+/// [`swe_courant_curve_number`] for the SWE-ELM driver, which checks its own preconditions.
+pub(crate) fn swe_courant_curve_number_admitted(bundle: &Bundle) -> Result<bool, String> {
+    swe_courant_curve_number(bundle, &plan_scope(bundle)?, &area_infiltration(bundle)?)
 }
 
 /// Whether [`courant_reset_refusals`] has anything to check: a curve-number plan whose only
@@ -1596,7 +1790,7 @@ pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only diffusio
 
 /// The SWE-ELM part of the default scope: Courant-controlled stepping of one standalone SWE-ELM
 /// area, with or without gridded rainfall (`docs/swe-elm-parity.md`).
-pub const SWE_QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only SWE-ELM plans under Courant stepping with one 2D area, no structures, no storage areas and no infiltration";
+pub const SWE_QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only SWE-ELM plans under Courant stepping with one 2D area, no structures and no storage areas";
 
 /// Default admission of each form inside [`QUALIFIED_FORM`]. A form set to `false` keeps its
 /// refusal; `--allow-unqualified-feature` still admits it for qualification runs.
@@ -1630,6 +1824,11 @@ pub mod admitted {
     pub const SWE_COURANT: bool = true;
     /// [`SWE_COURANT`] with gridded rainfall and no infiltration layer.
     pub const SWE_RAIN_COURANT: bool = true;
+    /// [`SWE_RAIN_COURANT`] with the qualified SCS curve-number layer, without percent
+    /// impervious and for a run shorter than the layer's reset time. L2 against 7.0.2 one-core
+    /// references of Chippewa p02 with every cell water surface bitwise
+    /// (equivalence/evidence.json).
+    pub const SWE_RAIN_COURANT_CURVE_NUMBER: bool = true;
     /// The qualified deficit-and-constant layer without percent impervious, on a HEC-RAS 7.0
     /// 2D-only diffusion-wave plan with one area, a fixed step and gridded rainfall: the refusal
     /// [`super::infiltration_refusals`] tags with [`super::Gate::DeficitConstant`] there is
@@ -1638,45 +1837,112 @@ pub mod admitted {
     pub const DEFICIT_CONSTANT_DIFFUSION_WAVE: bool = true;
     /// [`DEFICIT_CONSTANT_DIFFUSION_WAVE`] on the fixed-step SWE-ELM route (whose gridded rain
     /// keeps its own opt-in): L2 against a 7.0.2 one-core reference with bitwise loss series.
-    /// Percent impervious beside it keeps the opt-in.
     pub const DEFICIT_CONSTANT_SWE_ELM: bool = true;
+    /// A native percent-impervious layer beside the qualified deficit-and-constant layer, in the
+    /// context of [`DEFICIT_CONSTANT_DIFFUSION_WAVE`]: the percent-impervious refusal tagged
+    /// with [`super::Gate::DeficitConstant`] is dropped with the layer's own. Two 7.0.2
+    /// one-core references (impervious fractions set per land-cover class, and varied) match
+    /// with zero WSE and flow differences and bitwise loss series (equivalence/evidence.json).
+    pub const DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_DIFFUSION_WAVE: bool = true;
+    /// [`DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_DIFFUSION_WAVE`] on the fixed-step SWE-ELM route:
+    /// L2 against a 7.0.2 one-core reference with bitwise loss series.
+    pub const DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_SWE_ELM: bool = true;
+    /// The qualified Green-Ampt layer without percent impervious, on a HEC-RAS 7.0 2D-only
+    /// diffusion-wave plan with one area, a fixed step and gridded rainfall: the refusal
+    /// [`super::infiltration_refusals`] tags with [`super::Gate::GreenAmpt`] there is dropped.
+    /// Off: under continuous rain every 7.0.2 reference is L2, but after a dry gap native
+    /// infiltration recovers by a rule not yet established (docs/2d-infiltration.md).
+    pub const GREEN_AMPT_DIFFUSION_WAVE: bool = false;
+    /// [`GREEN_AMPT_DIFFUSION_WAVE`] on the fixed-step SWE-ELM route (whose gridded rain keeps
+    /// its own opt-in).
+    pub const GREEN_AMPT_SWE_ELM: bool = false;
     /// A `Prior WS` startup on one standalone fixed-step diffusion-wave area of a HEC-RAS 7.0
     /// plan: the cells start from the preprocessed prior water surface. L2 against a 7.0.2
     /// one-core reference (Chippewa p02 from a p01 prior, equivalence/evidence.json). Off: the
     /// refusal carries [`super::Gate::PriorWaterSurface`].
     pub const PRIOR_WATER_SURFACE_DIFFUSION_WAVE: bool = true;
     /// [`PRIOR_WATER_SURFACE_DIFFUSION_WAVE`] on the fixed-step SWE-ELM route (faces start from
-    /// the prior velocities). Off: its reference is bitwise for 17 output rows and then drifts to
-    /// 0.049 ft, outside L2.
-    pub const PRIOR_WATER_SURFACE_SWE_ELM: bool = false;
+    /// the prior velocities). L2 against a 7.0.2 one-core reference with bitwise water surface
+    /// and flow (equivalence/evidence.json). Gridded rain beside it keeps its own opt-in.
+    pub const PRIOR_WATER_SURFACE_SWE_ELM: bool = true;
 }
 
 /// Drop the deficit-and-constant refusals that [`admitted::DEFICIT_CONSTANT_DIFFUSION_WAVE`] and
 /// [`admitted::DEFICIT_CONSTANT_SWE_ELM`] admit: on a HEC-RAS 7.0 plan of that equation set,
 /// the refusal tagged with [`Gate::DeficitConstant`] (only the qualified layer in the qualified
-/// context carries it), unless a percent-impervious refusal stands beside it.
+/// context carries it), unless a percent-impervious refusal stands beside it that
+/// [`admitted::DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_DIFFUSION_WAVE`] or
+/// [`admitted::DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_SWE_ELM`] does not admit (only one tagged with
+/// the same gate can be).
 fn admit_deficit_constant(
     losses: &mut Vec<Refusal>,
     context: &InfiltrationContext,
     hecras70: bool,
     swe: bool,
 ) {
-    let switch = if swe {
-        admitted::DEFICIT_CONSTANT_SWE_ELM
+    let (switch, impervious) = if swe {
+        (
+            admitted::DEFICIT_CONSTANT_SWE_ELM,
+            admitted::DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_SWE_ELM,
+        )
     } else {
-        admitted::DEFICIT_CONSTANT_DIFFUSION_WAVE && context.diffusion_wave
+        (
+            admitted::DEFICIT_CONSTANT_DIFFUSION_WAVE && context.diffusion_wave,
+            admitted::DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_DIFFUSION_WAVE,
+        )
     };
-    if switch && hecras70 && !losses.iter().any(|loss| loss.key == PERCENT_IMPERVIOUS) {
+    admit_deficit_constant_with(losses, switch && hecras70, impervious);
+}
+
+/// [`admit_deficit_constant`] with its switches read: `switch` for the layer, `impervious` for a
+/// percent-impervious layer beside it.
+fn admit_deficit_constant_with(losses: &mut Vec<Refusal>, switch: bool, impervious: bool) {
+    let gated = |loss: &Refusal| loss.gate == Some(Gate::DeficitConstant);
+    let blocked = losses
+        .iter()
+        .any(|loss| loss.key == PERCENT_IMPERVIOUS && !(impervious && gated(loss)));
+    if switch && !blocked {
         losses.retain(|loss| {
-            !(loss.key == INFILTRATION_DEFICIT_CONSTANT && loss.gate == Some(Gate::DeficitConstant))
+            !((loss.key == INFILTRATION_DEFICIT_CONSTANT || loss.key == PERCENT_IMPERVIOUS)
+                && gated(loss))
         });
     }
 }
 
+/// Drop the Green-Ampt refusal that [`admitted::GREEN_AMPT_DIFFUSION_WAVE`] and
+/// [`admitted::GREEN_AMPT_SWE_ELM`] admit: on a HEC-RAS 7.0 plan of that equation set, the refusal
+/// tagged with [`Gate::GreenAmpt`] (only the qualified layer without percent impervious, in the
+/// fixed-step one-area rain context, carries it).
+fn admit_green_ampt(
+    losses: &mut Vec<Refusal>,
+    context: &InfiltrationContext,
+    hecras70: bool,
+    swe: bool,
+) {
+    let switch = if swe {
+        admitted::GREEN_AMPT_SWE_ELM
+    } else {
+        admitted::GREEN_AMPT_DIFFUSION_WAVE && context.diffusion_wave
+    };
+    if switch && hecras70 {
+        losses.retain(|loss| {
+            !(loss.key == INFILTRATION_GREEN_AMPT && loss.gate == Some(Gate::GreenAmpt))
+        });
+    }
+}
+
+/// Whether a fixed-step SWE-ELM Green-Ampt layer runs without its opt-in
+/// ([`admitted::GREEN_AMPT_SWE_ELM`]; the route refuses it beside percent impervious).
+pub(crate) fn swe_green_ampt_admitted() -> bool {
+    admitted::GREEN_AMPT_SWE_ELM
+}
+
 /// Whether a fixed-step SWE-ELM loss layer runs without the opt-in of its method:
-/// deficit and constant without percent impervious, under [`admitted::DEFICIT_CONSTANT_SWE_ELM`].
+/// deficit and constant under [`admitted::DEFICIT_CONSTANT_SWE_ELM`], and with an impervious part
+/// only under [`admitted::DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_SWE_ELM`] too.
 pub(crate) fn swe_deficit_constant_admitted(impervious: bool) -> bool {
-    admitted::DEFICIT_CONSTANT_SWE_ELM && !impervious
+    admitted::DEFICIT_CONSTANT_SWE_ELM
+        && (!impervious || admitted::DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_SWE_ELM)
 }
 
 /// Where a plan sits relative to [`QUALIFIED_FORM`] and the [`admitted`] forms.
@@ -1699,7 +1965,7 @@ impl RainCourantScope {
         }
         if self.swe {
             // `rain_courant_scope` leaves a SWE-ELM plan inside the form only under Courant
-            // stepping; infiltration stays refused by `infiltration_refusals`.
+            // stepping; an infiltration layer has its own check (`swe_courant_curve_number`).
             let (admitted, form) = if self.rain {
                 (
                     admitted::SWE_RAIN_COURANT,
@@ -1741,6 +2007,9 @@ impl RainCourantScope {
             return None;
         }
         let (switch, evidence) = match (self.rain, self.courant, self.infiltration) {
+            (true, true, true) if self.swe && admitted::SWE_RAIN_COURANT_CURVE_NUMBER => {
+                (SWE_CURVE_NUMBER_SWITCH, SWE_COURANT_CURVE_NUMBER_EVIDENCE)
+            }
             (true, true, false) if self.swe => ("SWE_RAIN_COURANT", SWE_COURANT_EVIDENCE),
             (false, true, _) if self.swe => ("SWE_COURANT", SWE_COURANT_EVIDENCE),
             _ if self.swe => return None,
@@ -1778,6 +2047,10 @@ pub const RAIN_COURANT_CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02 curve-numb
 /// Qualification evidence behind [`admitted::SWE_COURANT`] and [`admitted::SWE_RAIN_COURANT`].
 pub const SWE_COURANT_EVIDENCE: &str = "Chippewa_2D p02 with SWE-ELM, Courant stepping without and with rain (dry, tight-bound and rain fixtures), L2 against HEC-RAS 7.0.2 with the native step count (docs/swe-elm-parity.md)";
 
+const SWE_CURVE_NUMBER_SWITCH: &str = "SWE_RAIN_COURANT_CURVE_NUMBER";
+/// Qualification evidence behind [`admitted::SWE_RAIN_COURANT_CURVE_NUMBER`].
+pub const SWE_COURANT_CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02 with SWE-ELM, rain, Courant stepping and a curve-number layer, L2 against HEC-RAS 7.0.2 (docs/swe-elm-parity.md)";
+
 /// Provenance of a plan admitted by default through [`QUALIFIED_FORM`], reported by `solve`.
 /// It names the admission only; it changes nothing in the computed results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1812,14 +2085,18 @@ fn plan_scope(bundle: &Bundle) -> Result<RainCourantScope, String> {
 /// The default admission through [`QUALIFIED_FORM`] that this plan receives, if any. A plan
 /// run outside the form with `--allow-unqualified-feature` has none.
 pub fn qualified_admission(bundle: &Bundle) -> Result<Option<QualifiedAdmission>, String> {
+    if lia::selected(bundle) {
+        return lia::admission(bundle);
+    }
     let admission = plan_scope(bundle)?.admission();
     // A curve-number plan under Courant stepping carries this provenance only when the precheck
     // leaves no infiltration refusal (the reset and percent-impervious guards): a run admitted
     // through a gate has none.
-    if admission.is_some_and(|a| a.switch == "RAIN_COURANT_CURVE_NUMBER")
-        && precheck(bundle)?
-            .iter()
-            .any(|r| r.key == INFILTRATION || r.key == PERCENT_IMPERVIOUS)
+    if admission.is_some_and(|a| {
+        a.switch == "RAIN_COURANT_CURVE_NUMBER" || a.switch == SWE_CURVE_NUMBER_SWITCH
+    }) && precheck(bundle)?
+        .iter()
+        .any(|r| r.key == INFILTRATION || r.key == PERCENT_IMPERVIOUS)
     {
         return Ok(None);
     }
@@ -1844,12 +2121,6 @@ fn rain_courant_scope(
         // A standalone SWE-ELM area is inside the form only under Courant stepping, which is
         // graded with and without rain; SWE-ELM rain on a fixed step is not.
         Some("outside the diffusion-wave equation set")
-    } else if swe
-        && (bundle.h5.exists("Geometry/Reference Lines/Attributes")?
-            || bundle.h5.exists("Geometry/Reference Points/Attributes")?)
-    {
-        // The SWE-ELM Courant loop writes no reference output (`swe_elm::courant`).
-        Some("with SWE-ELM reference lines or points")
     } else if let Some(gap) = admission::structures_gap(bundle, (rain, courant, infiltration))? {
         Some(gap)
     } else if rows(bundle, STORAGE)? != 0 {
@@ -1870,7 +2141,11 @@ fn rain_courant_scope(
 /// `(rain_admitted, courant_admitted)`. Reported by the CLI as supported features.
 pub fn rain_courant_admitted(bundle: &Bundle) -> Result<(bool, bool), String> {
     let scope = plan_scope(bundle)?;
-    let inside = scope.gap().is_none();
+    let inside = if lia::selected(bundle) {
+        lia::admission(bundle)?.is_some()
+    } else {
+        scope.gap().is_none()
+    };
     Ok((scope.rain && inside, scope.courant && inside))
 }
 
@@ -2069,9 +2344,11 @@ fn build_with_startup(
     let allow_breach = options.allow_breach;
     let parameters = &bundle.summary.plan_parameters;
     let two_d_only = parameters.get("2D Only").and_then(Value::as_text) == Some("True");
-    let swe = texts(parameters.get("2D Equation Set"))
-        .first()
-        .is_some_and(|e| e == "SWE-ELM");
+    let local_inertia = lia::selected(bundle);
+    let swe = local_inertia
+        || texts(parameters.get("2D Equation Set"))
+            .first()
+            .is_some_and(|e| e == "SWE-ELM");
     let structures = rows(bundle, STRUCTURES)?;
     let storage = rows(bundle, STORAGE)?;
     // The restart reader prefixes its errors with the key they belong to.
@@ -2082,15 +2359,25 @@ fn build_with_startup(
         Ok(Err(model_rejection(engine, e)))
     };
     if two_d_only {
-        let engine = if swe {
-            Engine::SweElm
+        let (engine, equation) = if local_inertia {
+            (Engine::SweLia, "SWE-LIA")
+        } else if swe {
+            (Engine::SweElm, "SWE-ELM")
         } else {
-            Engine::DiffusionWave
+            (Engine::DiffusionWave, "Diffusion Wave")
         };
-        let equation = if swe { "SWE-ELM" } else { "Diffusion Wave" };
-        if swe
-            && let Some(found) = swe_rain_refusal(has_gridded_rain(bundle)?, options.allow_swe_rain)
-        {
+        let found = if local_inertia {
+            lia::refusal_of(bundle)?
+                .filter(|found| !found.gate.is_some_and(|g| options.gates.contains(g)))
+        } else if swe {
+            swe_rain_refusal(
+                has_gridded_rain(bundle)?,
+                options.allow_swe_rain || rain_courant_admitted(bundle)?.0,
+            )
+        } else {
+            None
+        };
+        if let Some(found) = found {
             return Ok(Err(found));
         }
         let admit = Admissions {
@@ -2099,6 +2386,8 @@ fn build_with_startup(
             same_mesh_connections: options.same_mesh_connections,
             same_mesh_above_last_knot: options.same_mesh_above_last_knot,
             advanced_convergence: options.advanced_convergence,
+            // Wind is admitted at the precheck; the model read does not consult it.
+            wind: false,
         };
         let mut model = match Model::read_admitting(
             bundle,
@@ -2144,6 +2433,11 @@ fn build_with_startup(
             stash_model(bundle, model);
         }
         outcome
+    } else if local_inertia {
+        // Coupled SWE-LIA has no engine path; its refusal carries no gate.
+        Ok(Err(lia::refusal_of(bundle)?.unwrap_or_else(|| {
+            refusal(Gate::CoupledSweElm.name(), "SWE-LIA with 1D reaches", "P4b")
+        })))
     } else if swe && options.gates.contains(Gate::CoupledSweElm) {
         if lateral_swe_shape(
             bundle,
@@ -2222,16 +2516,10 @@ pub fn planned_restart_write(
         let built = std::mem::replace(&mut model.rules, rules);
         let report = crate::restart_output::Writer::planned(bundle, model);
         model.rules = built;
-        Ok(report.map(|mut report| {
-            if backend == Some(Backend::GpuAmgVram) && report.refusal.is_none() {
-                report.written = Default::default();
-                report.refusal = Some(fast_unsteady_bundle::restart_write::WriteRefusal::new(
-                    "restart.write_2d_backend",
-                    "the VRAM-resident backend does not capture restart checkpoints",
-                ));
-            }
-            report
-        }))
+        // Every backend captures the planned checkpoints (the VRAM-resident drivers read the
+        // state back at each save), so the plan does not depend on it.
+        let _ = backend;
+        Ok(report)
     })
 }
 
@@ -2476,6 +2764,10 @@ pub struct Switches {
     pub swe_gates: admission::GateSet,
     /// Read an opted-in area-wide precipitation record in the SWE driver.
     pub allow_swe_area_rain: bool,
+    /// Route an opted-in storage-connection breach in the SWE driver.
+    pub allow_swe_breach: bool,
+    /// Read stepped same-mesh crest faces above their last knot in the SWE driver.
+    pub allow_swe_crest_extension: bool,
     /// Allow the calibration-region writer on supported 2D-only diffusion-wave plans.
     pub allow_calibration_regions_2d: bool,
     /// Opt-in conservative multirate screening engine (`FluxReg-IMR-DW`), strictly `None` by
@@ -2542,7 +2834,12 @@ pub fn solve_with(
     }
     // Refused rather than ignored elsewhere, so no full run is mistaken for a short one.
     let stop_after = crate::bench_window::stop_after_hours_from_env()?;
-    if stop_after.is_some() && !matches!(engine, Engine::DiffusionWave | Engine::SweElm) {
+    if stop_after.is_some()
+        && !matches!(
+            engine,
+            Engine::DiffusionWave | Engine::SweElm | Engine::SweLia
+        )
+    {
         return Err(format!(
             "{}: {} applies only to standalone 2D engines",
             engine.name(),
@@ -2628,15 +2925,8 @@ pub fn solve_with(
                 // never substituted.
                 #[cfg(feature = "gpu-amg")]
                 {
-                    // The resident engine does not capture checkpoints: the write is omitted
-                    // and reported.
-                    model.restart_targets.clear();
-                    let restart_output = writer.map(|writer| {
-                        writer.refuse(fast_unsteady_bundle::restart_write::WriteRefusal::new(
-                            "restart.write_2d_backend",
-                            "the VRAM-resident backend does not capture restart checkpoints",
-                        ))
-                    });
+                    // The resident drivers read the state back at each planned save and
+                    // capture the host checkpoint from it.
                     if model.native_courant.is_some() {
                         let dss = DssIntervals::read(bundle, 1)?;
                         let output = model
@@ -2646,10 +2936,9 @@ pub fn solve_with(
                                 switches.allow_short_step,
                             )?
                             .ok_or_else(|| {
-                                "solver.vram_resident_unavailable: the plan or the plugin does not \
-                                 qualify for the VRAM-resident diffusion-wave path (one standalone \
-                                 7.0 area, no connections or structures, resident plugin \
-                                 entry points required)"
+                                "solver.vram_resident_unavailable: the loaded CUDA plugin lacks \
+                                 an entry point this plan needs on the VRAM-resident \
+                                 diffusion-wave path"
                                     .to_owned()
                             })?;
                         if output.short_steps > 0 {
@@ -2657,6 +2946,9 @@ pub fn solve_with(
                         }
                         unqualified_used.push(UNQUALIFIED_GPU_DW_VRAM);
                         let run_s = start.elapsed().as_secs_f64();
+                        let restart_output = writer.map(|writer| {
+                            writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
+                        });
                         let warnings = line_stage_warnings(&output.areas);
                         (
                             run_s,
@@ -2669,15 +2961,16 @@ pub fn solve_with(
                         let output = model
                             .try_run_fixed_step_vram(dss.hydrograph_seconds)?
                             .ok_or_else(|| {
-                                "solver.vram_resident_unavailable: the plan or the plugin does not \
-                                 qualify for the VRAM-resident diffusion-wave path (one fixed-step \
-                                 7.0 area, no structures, other areas or connections besides \
-                                 same-mesh connections without a gate, culvert or weir equation, \
-                                 resident plugin entry points required)"
+                                "solver.vram_resident_unavailable: the loaded CUDA plugin lacks \
+                                 an entry point this plan needs on the VRAM-resident \
+                                 diffusion-wave path (internal connections or iteration cap)"
                                     .to_owned()
                             })?;
                         unqualified_used.push(UNQUALIFIED_GPU_DW_VRAM);
                         let run_s = start.elapsed().as_secs_f64();
+                        let restart_output = writer.map(|writer| {
+                            writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
+                        });
                         let warnings = line_stage_warnings(&output.areas);
                         (
                             run_s,
@@ -2763,7 +3056,7 @@ pub fn solve_with(
                 multirate_stats,
             })
         }
-        Engine::SweElm | Engine::CoupledSweElm => {
+        Engine::SweElm | Engine::SweLia | Engine::CoupledSweElm => {
             if !backend.available() {
                 return Err(format!(
                     "2D backend {} is unavailable in this build",
@@ -2793,12 +3086,13 @@ pub fn solve_with(
             };
             let mut truncated_hours = None;
             let mut short_steps = 0;
+            let mut same_mesh_cap_rows = None;
             let tree = if engine == Engine::CoupledSweElm {
                 let model = LateralCoupledModel::read_swe(bundle)?;
                 let output = model.run_swe(bundle, make, threads)?;
                 model.fixed_step_result_tree(bundle, &output, start.elapsed().as_secs_f64())?
             } else {
-                let (tree, short) = crate::swe_elm::model::results_with_options(
+                let run = crate::swe_elm::model::results_with_options(
                     bundle,
                     make,
                     threads,
@@ -2806,8 +3100,9 @@ pub fn solve_with(
                     stop_after,
                     &mut truncated_hours,
                 )?;
-                short_steps = short;
-                tree
+                short_steps = run.short_steps;
+                same_mesh_cap_rows = run.same_mesh_cap_rows;
+                run.tree
             };
             Ok(Solved {
                 tree,
@@ -2823,7 +3118,7 @@ pub fn solve_with(
                 corrections: Vec::new(),
                 warnings: Vec::new(),
                 assumption_switches: Vec::new(),
-                same_mesh_cap_rows: None,
+                same_mesh_cap_rows,
                 unqualified_used: (engine == Engine::CoupledSweElm)
                     .then_some(Gate::CoupledSweElm.name())
                     .into_iter()
@@ -3109,6 +3404,7 @@ mod tests {
         for engine in [
             Engine::DiffusionWave,
             Engine::SweElm,
+            Engine::SweLia,
             Engine::CoupledDiffusionWave,
         ] {
             let typed = model_rejection(
@@ -3142,7 +3438,7 @@ mod tests {
                     courant: true,
                     ..swe
                 },
-                false,
+                true,
             ),
             (
                 curve_number(),
@@ -3302,13 +3598,38 @@ mod tests {
             keys(std::slice::from_ref(&impervious), &QUALIFIED),
             [PERCENT_IMPERVIOUS, INFILTRATION_DEFICIT_CONSTANT]
         );
-        for unsupported in [properties, extra, impervious] {
+        // A native percent-impervious layer beside it takes the same gate as the layer.
+        assert!(
+            infiltration_refusals(std::slice::from_ref(&impervious), &QUALIFIED)
+                .iter()
+                .all(|r| r.gate == Some(super::Gate::DeficitConstant))
+        );
+        let mut bad_impervious = impervious.clone();
+        bad_impervious
+            .impervious
+            .as_mut()
+            .unwrap()
+            .push("Calibration".into());
+        for unsupported in [properties, extra] {
             assert!(
                 infiltration_refusals(&[unsupported], &QUALIFIED)
                     .iter()
                     .all(|r| r.gate.is_none())
             );
         }
+        let refusals = infiltration_refusals(&[bad_impervious], &QUALIFIED);
+        assert_eq!(refusals[0].key, PERCENT_IMPERVIOUS);
+        assert_eq!(refusals[0].gate, None);
+        // Outside the fixed-step diffusion-wave rain context the impervious refusal is untagged.
+        let courant = InfiltrationContext {
+            courant: true,
+            ..QUALIFIED
+        };
+        assert!(
+            infiltration_refusals(&[impervious], &courant)
+                .iter()
+                .all(|r| r.gate.is_none())
+        );
         for context in [
             InfiltrationContext {
                 two_d_only: false,
@@ -3336,6 +3657,39 @@ mod tests {
             assert_eq!(refusals[0].key, INFILTRATION_DEFICIT_CONSTANT);
             assert_eq!(refusals[0].gate, None, "{context:?}");
         }
+    }
+
+    /// The layer switch drops the gated deficit-and-constant refusal; a percent-impervious
+    /// refusal beside it blocks that unless the impervious switch admits it (and only a gated
+    /// one can be).
+    #[test]
+    fn deficit_constant_admission_drops_impervious_only_under_its_switch() {
+        let mut impervious = deficit_constant();
+        impervious.impervious = percent_impervious();
+        let gated = infiltration_refusals(std::slice::from_ref(&impervious), &QUALIFIED);
+        let alone = infiltration_refusals(&[deficit_constant()], &QUALIFIED);
+        let run = |losses: &[super::Refusal], switch, pi| {
+            let mut losses = losses.to_vec();
+            super::admit_deficit_constant_with(&mut losses, switch, pi);
+            losses.iter().map(|r| r.key).collect::<Vec<_>>()
+        };
+        assert!(run(&alone, true, false).is_empty());
+        assert_eq!(run(&alone, false, true), [INFILTRATION_DEFICIT_CONSTANT]);
+        assert_eq!(
+            run(&gated, true, false),
+            [PERCENT_IMPERVIOUS, INFILTRATION_DEFICIT_CONSTANT]
+        );
+        assert!(run(&gated, true, true).is_empty());
+        assert_eq!(
+            run(&gated, false, true),
+            [PERCENT_IMPERVIOUS, INFILTRATION_DEFICIT_CONSTANT]
+        );
+        let mut untagged = gated.clone();
+        untagged[0].gate = None;
+        assert_eq!(
+            run(&untagged, true, true),
+            [PERCENT_IMPERVIOUS, INFILTRATION_DEFICIT_CONSTANT]
+        );
     }
 
     #[test]
@@ -3602,8 +3956,16 @@ mod tests {
                     .is_none()
             );
         }
-        // Infiltration under SWE-ELM is refused by `infiltration_refusals`, never admitted here.
-        assert_eq!(scope(None, true, true, true).admission(), None);
+        // Rain with a curve-number layer under Courant stepping has its own switch; the layer
+        // itself is checked by `swe_courant_curve_number`.
+        let curve_number = scope(None, true, true, true).admission();
+        assert_eq!(
+            curve_number.map(|a| (a.switch, a.evidence)),
+            admitted::SWE_RAIN_COURANT_CURVE_NUMBER.then_some((
+                super::SWE_CURVE_NUMBER_SWITCH,
+                super::SWE_COURANT_CURVE_NUMBER_EVIDENCE
+            ))
+        );
         assert!(SWE_QUALIFIED_FORM.contains("SWE-ELM"));
     }
 }

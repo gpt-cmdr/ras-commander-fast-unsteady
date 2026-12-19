@@ -541,8 +541,8 @@ impl<'m> Engine<'m> {
 
     /// Advances one time step of size `dt` with boundary values at the float32 hour clock `t_bc`.
     pub fn step(&mut self, dt: f32, theta: f32, t_bc: f32) -> Result<StepReport, Refusal> {
-        if self.m.net.upstream_mesh {
-            return Err(Refusal::invalid("direct mesh inflow is required"));
+        if self.m.net.mesh_end() {
+            return Err(Refusal::invalid("direct mesh flow is required"));
         }
         if !self.m.mesh_laterals.is_empty() {
             return Err(Refusal::invalid("coupled mesh tailwaters are required"));
@@ -565,6 +565,24 @@ impl<'m> Engine<'m> {
             clock.boundary_hour,
             None,
             Some(discharge),
+        )
+    }
+
+    /// Advance a 1D trial with the water surface of the downstream mesh at the reach end, in ft.
+    pub fn step_with_direct_mesh_stage(
+        &mut self,
+        clock: CoupledStep,
+        stage: f32,
+    ) -> Result<StepReport, Refusal> {
+        if !self.m.net.downstream_mesh || !stage.is_finite() {
+            return Err(Refusal::invalid("invalid direct mesh stage or model"));
+        }
+        self.step_inner(
+            clock.seconds,
+            clock.theta,
+            clock.boundary_hour,
+            None,
+            Some(stage),
         )
     }
 
@@ -1071,8 +1089,8 @@ impl<'m> Engine<'m> {
 
     /// Runs the warm-up and the whole simulation window.
     pub fn run(&mut self) -> Result<Output, Refusal> {
-        if self.m.net.upstream_mesh {
-            return Err(Refusal::invalid("direct mesh inflow is required"));
+        if self.m.net.mesh_end() {
+            return Err(Refusal::invalid("direct mesh flow is required"));
         }
         self.run_using(|engine, clock| engine.step(clock.seconds, clock.theta, clock.boundary_hour))
     }
@@ -1082,8 +1100,8 @@ impl<'m> Engine<'m> {
         &mut self,
         advance: impl FnMut(&mut Self, CoupledStep) -> Result<StepReport, Refusal>,
     ) -> Result<Output, Refusal> {
-        if !self.m.net.upstream_mesh {
-            return Err(Refusal::invalid("no direct upstream mesh connection"));
+        if !self.m.net.mesh_end() {
+            return Err(Refusal::invalid("no direct mesh connection"));
         }
         self.run_using(advance)
     }

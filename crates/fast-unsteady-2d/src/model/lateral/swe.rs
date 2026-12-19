@@ -30,6 +30,9 @@ use std::collections::BTreeSet;
 impl LateralCoupledModel {
     pub(crate) fn read_swe(bundle: &Bundle) -> Result<Self, String> {
         let model = Self::read_equation(bundle, "SWE-ELM")?;
+        if model.mesh.geometry.areas.len() != 1 || model.river.pool_count() != 0 {
+            return Err("coupled SWE-ELM requires one 2D area and no storage areas".into());
+        }
         fixed_step_controls(bundle, &model.mesh)?;
         if model.mesh.areas[0].warm_seconds != 0 || !model.river.supports_mesh_retries() {
             return Err(

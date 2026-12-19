@@ -8,12 +8,13 @@
 //! (`SameMeshLink::check_crest_reads`), unless the caller opted in to the section's extension
 //! there (`SameMeshLink::extend_above_last_knot`).
 //! Gate openings move water between the headwater and tailwater cells of the face interval that
-//! holds their station. A gate is evaluated once per outer iteration of the DW step, at the stage
-//! entering it; inside the iteration it is that value plus the upstream cell's tangent
-//! (`dw::InteriorFlux`). Each structure's flow is relaxed from one outer iteration to the next and
-//! a moving flow takes another one (`gate_coupling`). The law (`Gate::law`) covers weir flow
-//! through the opening, free and submerged sluice flow and reverse flow. Its pieces beyond free
-//! flow are assumptions, so a run stops when it would take a submerged state
+//! holds their station, beside the face's own crest flux. A gate is evaluated once per outer
+//! iteration of the DW step, at the stage entering it; inside the iteration sluice and orifice
+//! flow are that value plus the upstream cell's tangent, and flow below 1.25 openings is that
+//! value alone (`dw::InteriorFlux`, `held_explicit`). Each structure's flow is relaxed from one
+//! outer iteration to the next and a moving flow takes another one (`gate_coupling`). The law
+//! (`Gate::law`) covers weir flow through the opening, free and submerged sluice flow and reverse
+//! flow. A run stops when it would take a submerged state outside the graded band
 //! (`SameMeshLink::check_gate_state`).
 
 use crate::coupling::Series;
@@ -295,7 +296,14 @@ impl SameMeshLink {
                     reversed: flow < 0.0,
                 })
             } else {
-                gate.law(opening, head, tail)
+                gate.law(opening, head, tail).map(|flow| GateFlow {
+                    slope: if held_explicit(opening, head, tail) {
+                        0.0
+                    } else {
+                        flow.slope
+                    },
+                    ..flow
+                })
             };
             let Some(flow) = evaluated else {
                 let name = &self.layout.name;
@@ -321,7 +329,14 @@ impl SameMeshLink {
                 slope: f64::from(flow.slope),
                 toward: if first_is_headwater { 1.0 } else { -1.0 },
                 group: 0,
-                mode: TransferMode::ReplaceFace,
+                // The gate face keeps its own crest flux: once the water tops the crest there,
+                // the overflow passes that face as on the others, and the opening adds the gate
+                // flow between the two cells. Derived BaldEagle p03 with raised downstream
+                // roughness (HEC-RAS 7.0.2): the gate segment reports the gate flow plus 588 cfs
+                // of overflow 9.9 ft above the crest, and the gate face a velocity.
+                mode: TransferMode::AddBetweenCells {
+                    downstream_slope: 0.0,
+                },
             });
         }
         if let Some(weir) = &self.equation_overflow {
@@ -330,9 +345,16 @@ impl SameMeshLink {
         Ok(transfers)
     }
 
-    /// Stop the run on a submerged state it takes: the lower water at 0.67 of the higher above
-    /// the invert or more, with the gate open. No HEC-RAS result on this connection has been
-    /// compared there. A stage the solver only passes through is not checked.
+    /// Stop the run on a submerged state outside the graded band: the lower water at 0.67 of the
+    /// higher above the invert or more, with the gate open, and either the tail water above the
+    /// head water or the submergence at [`SUBMERGED_GRADED_BELOW`] or more. A stage the solver
+    /// only passes through is not checked.
+    ///
+    /// The graded band (submergence from 0.67 below 0.9, flow from head water to tail water) runs.
+    /// Derived BaldEagle p03 with raised downstream roughness (HEC-RAS 7.0.2, one core) takes it
+    /// through weir flow at 0.71, the band at 0.88, orifice flow alone from 0.80 to 0.85 and the
+    /// submerged sluice blend down to 0.67: the engine's Gate Flow is within 0.45 cfs of native's
+    /// on those rows and every cell water surface within 0.0094 ft until the crest overtops.
     pub(crate) fn check_gate_state(&self, stage: &[f64], hour: f32) -> Result<(), String> {
         if self.user_curve.is_some() {
             return Ok(());
@@ -346,7 +368,12 @@ impl SameMeshLink {
             let head = stage[o.headwater_cell] as f32 - gate.invert;
             let tail = stage[o.tailwater_cell] as f32 - gate.invert;
             let high = head.max(tail);
-            if opening > 0.0 && high > 0.0 && head.min(tail).max(0.0) / high >= SUBMERGED_FROM {
+            if !(opening > 0.0 && high > 0.0) {
+                continue;
+            }
+            let submergence = head.min(tail).max(0.0) / high;
+            let graded = tail <= head && submergence < SUBMERGED_GRADED_BELOW;
+            if submergence >= SUBMERGED_FROM && !graded {
                 let name = &self.layout.name;
                 return Err(submerged_state_stop(
                     name, group, gate, opening, head, tail, hour,
@@ -455,15 +482,11 @@ impl SameMeshLink {
             && self.gate.is_none()
             && self.equation_overflow.is_none()
             && hour == 0.0;
-        // A gate face carries the gate transfer as its flux: report the gate there instead.
-        // Weir Flow is the sum over the faces without a gate opening. BaldEagle p06 matches it on
-        // all 257 rows with overflow (to 7.3e-4 cfs), but its gate face never overtops, so p06
-        // cannot tell it from the sum over all faces minus the gate flow.
-        let gate_faces: Vec<usize> = self
-            .gate
-            .iter()
-            .flat_map(|g| g.openings.iter().map(|o| o.face))
-            .collect();
+        // Weir Flow is the crest flux summed over every face, a gate face's included; the gate
+        // flow is added to its face's segment below. BaldEagle p06 matches it on all 257 rows
+        // with overflow (to 7.3e-4 cfs) with a gate face that never overtops; on derived p03 with
+        // raised downstream roughness the gate face overtops and native's Weir Flow is the
+        // segment total less the gate flow (rows 400 and 432 to 0.013 cfs).
         if let Some(equation) = &self.equation_overflow {
             weir = if let Some(held) = taken.last() {
                 held.headwater_flow()
@@ -480,7 +503,7 @@ impl SameMeshLink {
             segment_flows[0] = initial;
         } else {
             for (k, &face) in l.faces.iter().enumerate() {
-                if zero_start || gate_faces.contains(&face) {
+                if zero_start {
                     continue;
                 }
                 let sign = if mesh.faces[face].cells[0] == l.headwater_cells[k] {
@@ -596,8 +619,8 @@ impl SameMeshLink {
     /// Stop the run when a step starting at `stage` would read a stepped crest face's table
     /// above its last knot, unless the caller opted in ([`Self::extend_above_last_knot`]): the
     /// section there is unqualified, so by default the run does not solve on it. A flat face
-    /// keeps the cap row and a gate face carries the gate transfer instead; neither stops the
-    /// run. The stop opens with [`CREST_ABOVE_LAST_KNOT_KEY`].
+    /// keeps the cap row and does not stop the run. The stop opens with
+    /// [`CREST_ABOVE_LAST_KNOT_KEY`].
     pub(crate) fn check_crest_reads(
         &self,
         area: &FlowArea,
@@ -627,22 +650,15 @@ impl SameMeshLink {
 
     /// The height of each face's table read above its last knot at `stage`, the state
     /// the next step reads the tables at (`interior_face_stage`, as `forcing` does), in
-    /// `layout.faces` order. Gate faces carry the gate transfer instead and are NaN.
+    /// `layout.faces` order. A gate face keeps its crest table beside the gate transfer and is
+    /// read like the others.
     fn heights_over_last_knot(&self, area: &FlowArea, stage: &[f64]) -> Vec<f64> {
         let mesh = &area.mesh;
-        let gated = |face: usize| {
-            self.gate
-                .iter()
-                .any(|g| g.openings.iter().any(|o| o.face == face))
-        };
         self.layout
             .faces
             .iter()
             .zip(&self.crest)
             .map(|(&face, range)| {
-                if gated(face) {
-                    return f64::NAN;
-                }
                 let f = &mesh.faces[face];
                 let read = crate::forcing::interior_face_stage(
                     f.cells.map(|cell| stage[cell]),
@@ -909,15 +925,32 @@ pub(crate) struct GateFlow {
 
 /// Submergence (lower over higher water above the invert) from which the sluice flow is no longer
 /// the free one: the sluice head becomes 3 times the head difference, and above it orifice flow
-/// enters. Assumption.
+/// enters. Compared with HEC-RAS 7.0.2 on derived BaldEagle p03 rows from 0.67 to 0.78.
 const SUBMERGED_FROM: f32 = 0.67;
-/// Submergence from which the flow above the opening is orifice flow alone. Assumption.
+/// Submergence from which the flow above the opening is orifice flow alone. Compared with
+/// HEC-RAS 7.0.2 on derived BaldEagle p03 rows from 0.80 to 0.85.
 const ORIFICE_ALONE: f32 = 0.8;
 /// Submergence up to which the weir reduction factor is 1. From here up only the broad-crested
-/// curve is applied. Assumption.
+/// curve is applied. A derived BaldEagle p03 weir row at 0.71 agrees; above 0.76, an assumption.
 const WEIR_KNOWN_BELOW: f32 = 0.76;
+/// The run stops on a submerged gate state from this submergence up (`check_gate_state`): no
+/// HEC-RAS row on a same-mesh connection reaches it. The level-pool connection uses the same
+/// bound.
+const SUBMERGED_GRADED_BELOW: f32 = 0.9;
 /// A head or head difference at or below this gives no flow (ft). Assumption.
 const LEAST_HEAD: f32 = 0.001;
+
+/// Whether a same-mesh gate opening holds its flow without a tangent inside an outer iteration:
+/// weir flow through the opening and the band up to 1.25 openings (the higher water above the
+/// invert below that). There the outer iteration carries the flow evaluated at the stage
+/// entering it, and the next outer iteration takes the change. Derived BaldEagle p03 (HEC-RAS
+/// 7.0.2, one core): with the tangent the engine ended these steps in one outer iteration where
+/// native takes three, and missed L2 by 0.405 ft on a shallow tail-water cell; without it the
+/// outer counts agree on all 22 weir rows with three and 6 of 8 band rows, and the run grades L2
+/// (0.0088 ft). Sluice and orifice flow keep the tangent (392 of 392 free-sluice rows agree).
+fn held_explicit(opening: f32, head: f32, tail: f32) -> bool {
+    head.max(tail) < 1.25 * opening
+}
 
 /// What the gate law reads from a gate group, for every kind of connection.
 #[derive(Debug, Clone, Copy)]
@@ -1017,8 +1050,8 @@ impl GateCoefficients {
         // Between the opening and 1.25 times it: the weir flow at the full head moved toward the
         // sluice side at that head in proportion to the head's way through the band (native p03
         // DSS rows 251, 260 and 299 to 1e-3 cfs). The slope is the two slopes by the same weight,
-        // without the weight's own rise; the relaxation of the flows damps the outer iterations.
-        // Which slope to hold here is an assumption.
+        // without the weight's own rise. A same-mesh gate holds no tangent here or in weir flow
+        // through the opening (`held_explicit`).
         let (sluice, sluice_slope) = self.sluice_side(opening, high, difference, submergence);
         let fraction = (high - opening) / (full - opening);
         let slope = weir_slope + fraction * (sluice_slope - weir_slope);
@@ -1143,9 +1176,10 @@ fn submerged_state_stop(
     format!(
         "{GATE_RANGE_KEY}: {connection}: gate group {group:?} is submerged {hour:.4} h after the \
          simulation start (head water {head:.3} ft and tail water {tail:.3} ft above the {invert} \
-         ft invert, opening {opening} ft; the lower water is at or above 0.67 of the higher). \
-         Submerged gate flow has not been compared with HEC-RAS on this connection, so the run \
-         stops here and writes no results.",
+         ft invert, opening {opening} ft; the lower water is at or above 0.67 of the higher, \
+         and the tail water is above the head water or at or above 0.9 of it). Submerged gate \
+         flow has been compared with HEC-RAS only below 0.9 with the head water higher, so the \
+         run stops here and writes no results.",
         invert = gate.invert,
     )
 }
@@ -1860,14 +1894,15 @@ mod same_mesh_form_tests {
     fn the_gate_stops_carry_the_key_and_plain_messages() {
         let gate = sayers_gate();
         let text =
-            super::submerged_state_stop("Sayers Dam", "Gate #1", &gate, 2.0, 10.0, 7.0, 12.5);
+            super::submerged_state_stop("Sayers Dam", "Gate #1", &gate, 2.0, 10.0, 9.5, 12.5);
         assert_eq!(
             text,
             "geometry.same_mesh_gate_range: Sayers Dam: gate group \"Gate #1\" is submerged \
-             12.5000 h after the simulation start (head water 10.000 ft and tail water 7.000 ft \
+             12.5000 h after the simulation start (head water 10.000 ft and tail water 9.500 ft \
              above the 593 ft invert, opening 2 ft; the lower water is at or above 0.67 of the \
-             higher). Submerged gate flow has not been compared with HEC-RAS on this connection, \
-             so the run stops here and writes no results."
+             higher, and the tail water is above the head water or at or above 0.9 of it). \
+             Submerged gate flow has been compared with HEC-RAS only below 0.9 with the head \
+             water higher, so the run stops here and writes no results."
         );
         let none = super::no_flow_law_stop("Dam", "G", &gate, 2.0, 2.2, 1.76, 0.0);
         assert!(

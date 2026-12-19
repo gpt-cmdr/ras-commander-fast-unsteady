@@ -281,7 +281,26 @@ impl LateralCoupledModel {
         output: &LateralCoupledOutput,
         wall_seconds: f64,
     ) -> Result<ResultsTree, String> {
-        let river = report::values(&self.river, &output.river, wall_seconds);
+        let mut river = report::values(&self.river, &output.river, wall_seconds);
+        let compiled_nodes = self.area_count() != 1 || self.river.pool_count() != 0;
+        if compiled_nodes {
+            // The compiled node labels replace the reach's Node Info below, so the crossings'
+            // provisional labels go first; their schematic numbers count the interleaved pools
+            // and areas that the reach's own list lacks.
+            let first = river.storage.len()
+                + river.storage_connections.len()
+                + usize::from(river.pump.is_some());
+            for crossing in &mut river.crossings {
+                crossing.schematic_node = first;
+            }
+            for weir in river
+                .lateral_weir
+                .iter_mut()
+                .chain(&mut river.additional_lateral_weirs)
+            {
+                weir.schematic_node = first;
+            }
+        }
         let mut tree = computed_1d(&bundle.summary, &self.river.xs, &river)?;
         let laterals = LateralOutputs {
             xs: &self.river.xs,
@@ -290,10 +309,34 @@ impl LateralCoupledModel {
             maps: &self.lateral_maps,
             series: &output.lateral_series,
         };
-        laterals.write_schematic_nodes(bundle, &mut tree, &self.river.crossing_nodes())?;
+        // One area without pools keeps the qualified labelling; with several areas or pools
+        // the labels come from the compiled node attributes.
+        if !compiled_nodes {
+            laterals.write_schematic_nodes(bundle, &mut tree, &self.river.crossing_nodes())?;
+        } else {
+            let nodes = crate::model::direct::schematic_nodes(bundle)?;
+            let path = format!("{UNSTEADY}/Geometry Info/Node Info");
+            tree.datasets.retain(|dataset| dataset.name != path);
+            tree.datasets
+                .push(string_dataset(&path, 132, &nodes, false));
+            crate::model::direct::write_pool_laterals(bundle, &river, &mut tree)?;
+        }
         let mesh = self.mesh.fixed_step_result_tree(bundle, &output.mesh)?;
         append_mesh_outputs(&mut tree, mesh);
-        let mesh_volume = output.mesh.areas[0].volume_accounting;
+        // The areas' accounting in float32, summed in area order.
+        let mesh_volume = output
+            .mesh
+            .areas
+            .iter()
+            .map(|area| area.volume_accounting)
+            .reduce(|mut total, next| {
+                total.volume_start += next.volume_start;
+                total.volume_end += next.volume_end;
+                total.flux_in += next.flux_in;
+                total.flux_out += next.flux_out;
+                total
+            })
+            .ok_or("coupled result without a 2D area")?;
         let internal = (output.internal_inflow_ft3 / 43_560.0) as f32;
         let start = river.volume.volume_start + mesh_volume.volume_start;
         let end = river.volume.volume_end + mesh_volume.volume_end;

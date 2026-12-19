@@ -24,15 +24,38 @@ under `engine_report.gpu_amg.vram_dw` (`vram_resident_path: "resident"`).
 
 ## Admitted form
 
-One 2D area, 7.0 rules, diffusion wave, computed initial conditions,
-flow/stage/normal-depth boundary lines, on either a fixed computation step or the
-native Courant (adaptive) clock. Anything else is refused at solve time under the same
-key: more areas, a storage pool, two-mesh links, same-mesh connections other than the
-outlet-free form below (and any same-mesh connection on the Courant clock), bridges, a
-restart start or restart output, calibration regions, additional or reference outputs,
-the DW rule opt-ins, a native-defect correction, an assumed rule, or a plugin without
-the resident entry points. The hybrid solver's `min_n` cutoff does not apply: the
-backend was explicitly selected, so every qualifying mesh steps on the device.
+One 2D area, 7.0 rules, diffusion wave, flow/stage/normal-depth boundary lines, on
+either a fixed computation step or the native Courant (adaptive) clock, starting from
+computed initial conditions, a prior water surface (`Startup Mode = Prior WS`) or a
+restart file (see below). Anything else is refused at solve time under the same key,
+and the message names the first form that fails, for example `solver.vram_resident_unavailable:
+the plan does not qualify for the VRAM-resident diffusion-wave path: more than one 2D area`:
+more areas, a storage pool, two-mesh links (a multi-area plan such as BaldEagle p18),
+same-mesh connections other than the outlet-free form below (and any same-mesh
+connection on the Courant clock), bridges, a restart that carries an infiltration loss
+state, additional or reference outputs, a native-defect correction, local-grid structure
+seeds, or a plugin without the resident entry points. Of the assumed rules
+(`FAST_UNSTEADY_2D_*`), the Courant ladder switches are honoured on the Courant clock
+and ignored on a fixed step, where they act nowhere on the host either; the two rain
+switches are refused, as they change arithmetic the device step does not carry. The
+hybrid solver's `min_n` cutoff does not apply: the backend was explicitly selected, so
+every qualifying mesh steps on the device.
+
+## Prior water surface and restart files
+
+- **Prior WS**: the device starts from the prior water surface (raised to each cell's
+  minimum elevation), skips the area warm-up, and the first output row reports the ghost
+  cells at their prior value raised to the face invert and the imposed-flow faces at
+  their inverts raised to the area's initial elevation, as the host does.
+- **Restart start**: the device starts from the saved stage with zero face discharge,
+  skips the area warm-up, and the first output row reports the saved stage (ghost cells
+  included) with a signed zero velocity on every face. A fixed-step window that ends
+  between output intervals runs its tail to the end, as the host driver does.
+- **Restart output**: at each planned save the driver reads the state back, rebuilds the
+  boundary forcing of the step just taken and captures the checkpoint with the host
+  function and the host clock words (fixed step: the base step after the save; Courant:
+  the ladder's next step, none at the window's end). The written file is the one the
+  host would write from the same state.
 
 Warm-up steps run on the device on the warm-up step. The fixed-step `Time Step` series
 records the modeled (base) step from event time zero on and event times advance on the
@@ -85,6 +108,22 @@ needs no host coupling and every cell stays resident. The host keeps only what i
   row reports the boundary flows the warm-up left on the faces.
 - The unmasked outer-2 skip is switched off once connections are registered, as the host
   step never applies it with interior structures.
+
+**Krylov cap.** Set `FAST_UNSTEADY_GPU_AMG_MAX_ITERS` above the largest solve a plan needs.
+A 138k-cell rain-on-mesh plan with two outlet-free same-mesh connections needs up to 2,026
+iterations per solve. With the cap at 5000 it runs the whole 88 h window. Against native HEC-RAS
+7.0.2, the Maximum Water Surface envelope differs by at most 0.0004 ft, with 0 wet/dry
+disagreements over 12.3 M cell-times. The connection flows differ by at most 6.3e-6 of peak.
+
+Leaked switches do not change a fixed-step plan. With
+`FAST_UNSTEADY_2D_COURANT_LADDER_EDGES=1` and `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1` set, the same
+plan's results are bitwise identical to the run without them (207 of 207 datasets):
+
+- the fixed-step driver ignores the Courant ladder switches;
+- the curve-number rounding switch acts only on a curve-number loss, which this plan does not
+  have.
+
+Before this, the driver refused any assumed-rule switch with a generic reason.
 
 Still refused: gated, culverted or equation connections (their transfers are evaluated
 once per outer iteration on the host), an area warm-up followed by a combined warm-up

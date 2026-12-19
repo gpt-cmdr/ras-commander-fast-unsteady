@@ -1660,18 +1660,15 @@ impl Model {
                 )?;
             }
             // Curve-number losses: the accepted state of each Courant step, sampled at the base
-            // rows as on a fixed step (nothing without an infiltration layer). Written only under
-            // the switch that lets a gate admit a layer under Courant stepping.
-            if crate::infiltration::cn_rounding_native_from_env()? {
-                add_cumulative_losses(
-                    &mut tree,
-                    area.name,
-                    output.base_times.len(),
-                    values.cell_count,
-                    &values.cumulative_infiltration_inches,
-                    &values.cumulative_excess_inches,
-                )?;
-            }
+            // rows as on a fixed step (nothing without an infiltration layer).
+            add_cumulative_losses(
+                &mut tree,
+                area.name,
+                output.base_times.len(),
+                values.cell_count,
+                &values.cumulative_infiltration_inches,
+                &values.cumulative_excess_inches,
+            )?;
         }
         match (&self.calibration, &output.calibration_regions) {
             (None, None) => {}

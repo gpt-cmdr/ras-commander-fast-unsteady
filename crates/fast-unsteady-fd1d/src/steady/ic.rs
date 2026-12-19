@@ -39,6 +39,12 @@ pub enum IcBoundary {
     RatingCurve {
         idx: usize,
     },
+    /// A downstream end drained directly into a 2D area, before the area has warmed up with the
+    /// reach-end flow. The sidecar holds no card for it; this provisional profile starts from
+    /// the section's critical depth. The coupled run replaces it with the warmed area's
+    /// interface stage (HEC-RAS 7.0.2 BaldEagle p15: the first reach-end stage is the
+    /// conveyance-weighted stage of the wet interface cells, not critical depth).
+    MeshEnd,
 }
 
 /// A steady rating curve: flows ascending, with the water surface of each flow.
@@ -106,6 +112,16 @@ pub fn read_ic_boundaries(
     b_text: &str,
     reaches: usize,
 ) -> Result<(Vec<IcBoundary>, Vec<IcRating>), Refusal> {
+    read_ic_cards(b_text, reaches, true)
+}
+
+/// [`read_ic_boundaries`]; `dummy_junction` skips the single-reach dummy junction record. A reach
+/// drained into a 2D area keeps that record as its upstream card (it has no downstream card).
+fn read_ic_cards(
+    b_text: &str,
+    reaches: usize,
+    dummy_junction: bool,
+) -> Result<(Vec<IcBoundary>, Vec<IcRating>), Refusal> {
     let lines: Vec<&str> = b_text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let at = lines
         .iter()
@@ -123,7 +139,8 @@ pub fn read_ic_boundaries(
         cur += 1 + 2 * crate::structure_rules::prescribed_stages(b_text)?.len();
     }
     // The single-reach sidecar includes a dummy junction record before the downstream closure.
-    if reaches == 1
+    if dummy_junction
+        && reaches == 1
         && lines
             .get(cur)
             .is_some_and(|l| l.split_whitespace().eq(["2", "0", "0"]))
@@ -212,7 +229,8 @@ pub(crate) fn read_network_boundaries_with_pools(
         .flat_map(|reach| [&reach.upstream, &reach.downstream])
         .filter(|&end| *end == EndKind::External)
         .count();
-    let (cards, ratings) = read_ic_boundaries(text, count - usize::from(net.upstream_mesh))?;
+    let mesh_ends = usize::from(net.upstream_mesh) + usize::from(net.downstream_mesh);
+    let (cards, ratings) = read_ic_cards(text, count - mesh_ends, !net.downstream_mesh)?;
     let mut cards = cards.into_iter();
     let mut downstream = Vec::with_capacity(net.reaches.len());
     for (r, reach) in net.reaches.iter().enumerate() {
@@ -230,6 +248,11 @@ pub(crate) fn read_network_boundaries_with_pools(
             ));
         }
         let boundary = match reach.downstream {
+            // The warmed area's interface stage closes the profile like a known water surface.
+            EndKind::External if r == 0 && net.downstream_mesh => match net.mesh_end_stage {
+                Some(ws) => IcBoundary::KnownWs { ws },
+                None => IcBoundary::MeshEnd,
+            },
             EndKind::External => cards
                 .next()
                 .ok_or_else(|| Refusal::invalid("missing downstream steady boundary"))?,
@@ -444,6 +467,14 @@ pub(crate) fn compute_pass(
                 hyd[b] = Some(h);
                 if let Some(controls) = &mut controls {
                     controls[b] = h.ws == crit;
+                }
+            }
+            (EndKind::External, IcBoundary::MeshEnd) => {
+                let (_, critical_hyd, _) = ctx.critical(&mut st, &xs[b], q[b])?;
+                z[b] = critical_hyd.ws;
+                hyd[b] = Some(critical_hyd);
+                if let Some(controls) = &mut controls {
+                    controls[b] = true;
                 }
             }
             (EndKind::External, IcBoundary::RatingCurve { idx }) => {

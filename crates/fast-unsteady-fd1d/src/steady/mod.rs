@@ -39,6 +39,10 @@ use crate::network::{EndKind, Network};
 use crate::params::{FrictionMethod, Params};
 use junction::EnergyJunction;
 
+/// Height of the encroachment walls above a section's highest ground point: above any stage a
+/// solve reaches, so the blocked area stays blocked.
+const ENCROACHMENT_WALL: f32 = 1000.0;
+
 /// Everything the steady routines need, read once with the model.
 #[derive(Debug, Clone)]
 pub struct SteadyModel {
@@ -125,6 +129,49 @@ impl SteadyModel {
             friction,
             lateral,
         )
+    }
+
+    /// Blocks the ground outside each cross section's encroachment stations (`[left, right]` per
+    /// node, in node order), as a blocked obstruction whose top is above the whole section, and
+    /// rebuilds the steady sections from it. The transient solve reads the encroached property
+    /// tables; the steady initial profile integrates the section geometry, so it takes the same
+    /// stations here.
+    pub(crate) fn encroach(&mut self, stations: &[[f32; 2]]) -> Result<(), Refusal> {
+        if stations.len() != self.geom.nodes.len() {
+            return Err(Refusal::invalid(format!(
+                "{} encroachment station pairs for {} cross sections",
+                stations.len(),
+                self.geom.nodes.len()
+            )));
+        }
+        for (k, &[left, right]) in stations.iter().enumerate() {
+            let node = &mut self.geom.nodes[k];
+            if !left.is_finite() || !right.is_finite() || left >= right {
+                return Err(Refusal::invalid(format!(
+                    "node {}: encroachment stations {left} and {right}",
+                    node.station
+                )));
+            }
+            let (Some(&first), Some(&last)) = (node.x.first(), node.x.last()) else {
+                return Err(Refusal::invalid("cross section without stations"));
+            };
+            let top = node.y.iter().copied().fold(f32::NEG_INFINITY, f32::max) + ENCROACHMENT_WALL;
+            if first < left {
+                obstruction::apply(&mut node.x, &mut node.y, [first, left, top]);
+            }
+            if right < last {
+                obstruction::apply(&mut node.x, &mut node.y, [right, last, top]);
+            }
+            self.xs[k] = XsSteady::new(node);
+        }
+        for junction in &mut self.energy {
+            for x in &mut junction.up_xs {
+                let len = x.len;
+                *x = self.xs[junction.up].clone();
+                x.len = len;
+            }
+        }
+        Ok(())
     }
 
     fn from_geometry(

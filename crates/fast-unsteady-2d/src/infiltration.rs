@@ -29,12 +29,13 @@
 //! reported infiltration depth is `(f x 12) x depth`. With `f = 1` every product is exact, so a
 //! layer without percent impervious is unchanged.
 //!
-//! Green-Ampt (docs/2d-infiltration.md): with `S = psi x (theta_s - theta_i)` (ft) and the
-//! saturated conductivity `K` (ft/s), a wet step solves the ponded form
-//! `F1 - F0 - S ln((S + F1) / (S + F0)) = K dt` from the cumulative infiltration `F0` and
-//! infiltrates `min(F1 - F0, P)`; a dry step infiltrates nothing. The residual water content and
-//! the pore-size index are read and checked only. This matches HEC-RAS 7.0.2 to the binary32
-//! output on the soils graded; a soil near saturation is not (see the documentation).
+//! Green-Ampt (docs/2d-infiltration.md): with `S = psi x (theta_s - theta_i)` (ft), the
+//! saturated conductivity `K` (ft/s) and the Brooks-Corey conductivity of the initial water
+//! content `Ki = K Se^((2 + 3 lambda) / lambda)`, `Se = (theta_i - theta_r) / (theta_s -
+//! theta_r)`, a wet step solves the ponded form `F1 - F0 - S ln((S + F1) / (S + F0)) = K dt`
+//! from the water held above the wetting front `F0 = F - D` (the cumulative infiltration `F` less
+//! the initial soil water `D` drained below the front, which grows by `Ki dt` after each wet step)
+//! and infiltrates `min(F1 - F0, P)`; a dry step infiltrates nothing.
 //!
 //! [`CN_ROUNDING_NATIVE_ENV`], off by default, takes alternative rounding forms instead, which are
 //! our own assumptions: `S = (1 / CN) x (1000 / 12) + (-10 / 12)` with two assumed binary64
@@ -155,6 +156,9 @@ struct GreenAmptParameters {
     suction_deficit: f64,
     /// Saturated hydraulic conductivity, ft/s.
     conductivity: f64,
+    /// Brooks-Corey conductivity of the initial water content, ft/s: the rate at which the
+    /// initial soil water drains below the wetting front once infiltration has started.
+    drainage: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -186,6 +190,13 @@ struct CellState {
     deficit: f64,
     /// Deficit and constant: running sum of percolation rate x dt, ft.
     percolated: f64,
+    /// Green-Ampt: the initial soil water drained below the wetting front since infiltration
+    /// started, ft.
+    drained: f64,
+    /// The infiltration rate of the last step, ft/s (a restart file records it).
+    rate: f64,
+    /// The surface excess rate of the last step, ft/s (a restart file records it).
+    excess_rate: f64,
 }
 
 /// Per-cell curve-number parameters for a device evaluation of the loss (depths in ft, rates
@@ -245,19 +256,37 @@ impl DeficitParameters {
 }
 
 impl GreenAmptParameters {
-    /// The suction head (inches) times the deficit `saturated - initial` water content, and
-    /// the conductivity (in/hr), each widened from binary32 and converted by the unit factors
-    /// of the deficit-and-constant layer.
+    /// The suction head (inches) times the deficit `saturated - initial` water content, the
+    /// conductivity (in/hr), and the Brooks-Corey conductivity of the initial water content
+    /// `K Se^((2 + 3 lambda) / lambda)` with `Se = (initial - residual) / (saturated - residual)`
+    /// and the pore-size index `lambda`; each widened from binary32 and converted by the unit
+    /// factors of the deficit-and-constant layer.
     fn new(
         suction_inches: f32,
         conductivity_in_per_hour: f32,
         initial: f32,
         saturated: f32,
+        residual: f32,
+        pore_size: f32,
     ) -> Self {
-        let deficit = f64::from(saturated) - f64::from(initial);
+        let (initial, saturated, residual) = (
+            f64::from(initial),
+            f64::from(saturated),
+            f64::from(residual),
+        );
+        let deficit = saturated - initial;
+        let conductivity = f64::from(conductivity_in_per_hour) * INCHES_PER_HOUR_TO_FEET_PER_SECOND;
+        let range = saturated - residual;
+        let effective = if range > 0.0 {
+            ((initial - residual) / range).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let lambda = f64::from(pore_size);
         Self {
             suction_deficit: f64::from(suction_inches) * INCHES_TO_FEET * deficit,
-            conductivity: f64::from(conductivity_in_per_hour) * INCHES_PER_HOUR_TO_FEET_PER_SECOND,
+            conductivity,
+            drainage: conductivity * effective.powf((2.0 + 3.0 * lambda) / lambda),
         }
     }
 
@@ -488,7 +517,7 @@ fn read_curve_number(
 
 /// Read a Green-Ampt layer: suction (inches), saturated conductivity (in/hr) and the initial,
 /// saturated and residual water contents and pore-size index per cell. The residual content and
-/// the pore-size index are checked but not used by the qualified rule.
+/// the pore-size index set the drainage of the initial soil water below the wetting front.
 fn read_green_ampt(h5: &H5, path: &str, cells: usize) -> Result<Method, String> {
     let suction = cell_values(h5, path, "Wetting Front Suction", cells)?;
     let conductivity = cell_values(h5, path, "Saturated Hydraulic Conductivity", cells)?;
@@ -514,7 +543,14 @@ fn read_green_ampt(h5: &H5, path: &str, cells: usize) -> Result<Method, String> 
                 pore_size[index]
             ));
         }
-        params.push(GreenAmptParameters::new(psi, ks, ti, ts));
+        params.push(GreenAmptParameters::new(
+            psi,
+            ks,
+            ti,
+            ts,
+            tr,
+            pore_size[index],
+        ));
     }
     Ok(Method::GreenAmpt { cells: params })
 }
@@ -705,9 +741,12 @@ impl CellState {
 
     /// One Green-Ampt step at gross rain rate `rain_rate` (ft/s) over `dt` seconds; returns the
     /// infiltration rate (ft/s). Only rain infiltrates: a dry step infiltrates nothing and leaves
-    /// the state as it is. A wet step takes the ponded capacity from the cumulative depth `F`
-    /// ([`GreenAmptParameters::ponded_depth`]) and infiltrates the lesser of it and the step's
-    /// rain, so the capacity grows only with what actually infiltrated.
+    /// the state as it is. A wet step takes the ponded capacity from the water held above the
+    /// wetting front, the cumulative depth `F` less the initial soil water drained below it
+    /// ([`GreenAmptParameters::ponded_depth`]), and infiltrates the lesser of it and the step's
+    /// rain, so the capacity grows only with what actually infiltrated. After each wet step the
+    /// drained depth grows by the initial-content conductivity times the step. With nothing
+    /// held above the front the capacity is unbounded and the step's rain infiltrates.
     fn green_ampt_step(
         &mut self,
         p: &GreenAmptParameters,
@@ -719,13 +758,21 @@ impl CellState {
         let infiltration = if rain < DRY_DEPTH {
             0.0
         } else {
-            let capacity = p.ponded_depth(self.infiltrated, dt) - self.infiltrated;
+            let held = self.infiltrated - self.drained;
+            let capacity = if held > 0.0 || self.drained == 0.0 {
+                p.ponded_depth(held, dt) - held
+            } else {
+                f64::INFINITY
+            };
             if capacity >= rain {
                 rain_rate
             } else {
                 capacity / dt
             }
         };
+        if rain >= DRY_DEPTH {
+            self.drained += p.drainage * dt;
+        }
         self.infiltrated += infiltration * dt;
         self.excess_total += excess_rate(rain_rate, pervious, infiltration) * dt;
         infiltration
@@ -752,6 +799,9 @@ impl LossState<'_> {
                 s.excess_total,
                 s.deficit,
                 s.percolated,
+                s.drained,
+                s.rate,
+                s.excess_rate,
             ] {
                 out.f64(value);
             }
@@ -771,6 +821,9 @@ impl LossState<'_> {
             s.excess_total = input.f64()?;
             s.deficit = input.f64()?;
             s.percolated = input.f64()?;
+            s.drained = input.f64()?;
+            s.rate = input.f64()?;
+            s.excess_rate = input.f64()?;
         }
         Ok(())
     }
@@ -802,10 +855,54 @@ impl LossState<'_> {
                     state.green_ampt_step(&cells[index], pervious, *rain, seconds)
                 }
             };
+            let excess = excess_rate(*rain, pervious, loss);
+            state.rate = loss;
+            state.excess_rate = excess;
             self.trial[index] = state;
-            *rain = excess_rate(*rain, pervious, loss);
+            *rain = excess;
         }
         Ok(())
+    }
+
+    /// The curve-number loss record a native 7.0.2 DW restart carries for the accepted state, or
+    /// `None` for another method. Per physical cell: the first record (last infiltration rate,
+    /// infiltrated depth, rainfall less infiltration and rainfall since the last reset, dry-period
+    /// seconds) and the second, whose nonzero values are `average_depth` (the cell's water volume
+    /// over its surface area at the start of the last step), the last excess rate, the running
+    /// excess total and the excess rate times `surface_area` (ft², the cell's excess inflow).
+    pub fn curve_number_restart(
+        &self,
+        average_depth: &[f64],
+        surface_area: &[f64],
+    ) -> Option<fast_unsteady_bundle::restart::CurveNumberRestart> {
+        use fast_unsteady_bundle::restart::CurveNumberRestart;
+        if !matches!(self.loss.method, Method::CurveNumber { .. })
+            || average_depth.len() < self.accepted.len()
+            || surface_area.len() < self.accepted.len()
+        {
+            return None;
+        }
+        let field = |f: fn(&CellState) -> f64| self.accepted.iter().map(f).collect();
+        Some(CurveNumberRestart {
+            infiltration_rate: field(|c| c.rate),
+            infiltrated: field(|c| c.infiltrated),
+            excess: field(|c| c.excess),
+            rainfall: field(|c| c.rainfall),
+            dry_seconds: field(|c| c.dry_seconds),
+            surface: self
+                .accepted
+                .iter()
+                .enumerate()
+                .map(|(cell, c)| {
+                    let mut values = [0.0; 10];
+                    values[CurveNumberRestart::AVERAGE_DEPTH] = average_depth[cell];
+                    values[CurveNumberRestart::EXCESS_RATE] = c.excess_rate;
+                    values[CurveNumberRestart::EXCESS_TOTAL] = c.excess_total;
+                    values[CurveNumberRestart::EXCESS_FLOW] = c.excess_rate * surface_area[cell];
+                    values
+                })
+                .collect(),
+        })
     }
 
     /// The reported `Cell Cumulative Infiltration Depth` per physical cell, inches: native
@@ -850,10 +947,11 @@ impl LossState<'_> {
                 self.accepted.len()
             ));
         }
-        for (i, (state, total)) in self
+        for (i, ((state, total), excess_rate)) in self
             .accepted
             .iter_mut()
             .zip(saved.excess_total())
+            .zip(saved.excess_rate())
             .enumerate()
         {
             state.rainfall = saved.rainfall[i];
@@ -861,6 +959,8 @@ impl LossState<'_> {
             state.excess = saved.excess[i];
             state.dry_seconds = saved.dry_seconds[i];
             state.excess_total = total;
+            state.rate = saved.infiltration_rate[i];
+            state.excess_rate = excess_rate;
         }
         Ok(())
     }
@@ -918,11 +1018,21 @@ impl LossState<'_> {
         self.accepted.iter().map(|state| state.percolated)
     }
 
-    /// Deficit-and-constant percolation as reported at the base output interval.
+    /// Deficit-and-constant percolation as reported at the base output interval, inches: scaled
+    /// by the pervious fraction as the infiltration depth is ([`Self::cumulative_infiltration_inches`]).
+    /// With `f = 1` this is `12 x depth` exactly.
     pub(crate) fn cumulative_percolation_inches(&self) -> Option<impl Iterator<Item = f32> + '_> {
+        let native_rounding = self.loss.native_rounding;
         self.loss.is_deficit_constant().then(|| {
             self.cumulative_percolation_ft()
-                .map(|depth| (12.0 * depth) as f32)
+                .zip(&self.loss.pervious)
+                .map(move |(depth, &pervious)| {
+                    if native_rounding {
+                        ((depth * 12.0) * pervious) as f32
+                    } else {
+                        ((pervious * 12.0) * depth) as f32
+                    }
+                })
         })
     }
 }
@@ -1059,6 +1169,77 @@ mod tests {
             native_rounding: true,
         };
         assert!(deficit.state().restore_curve_number(&record).is_err());
+    }
+
+    /// The written record carries the last step's rates beside the restored state, and reads
+    /// back into a state that continues bitwise; another method writes none.
+    #[test]
+    fn the_curve_number_restart_record_carries_the_last_step() {
+        use fast_unsteady_bundle::restart::CurveNumberRestart;
+        let layer = InfiltrationLoss {
+            method: Method::CurveNumber {
+                cells: [75.0, 92.0]
+                    .iter()
+                    .map(|&cn| Parameters::native(cn, 0.2, 0.05))
+                    .collect(),
+                reset_seconds: 3600.0,
+            },
+            pervious: vec![1.0, 0.6],
+            native_rounding: true,
+        };
+        let mut state = layer.state();
+        let rain = 2.0 / 12.0 / 3600.0;
+        let mut excess = Vec::new();
+        for _ in 0..20 {
+            excess = advance(&mut state, rain, 120.0);
+        }
+        let depth = [1.5, 0.25];
+        let area = [6.0e4, 2.5e4];
+        let record = state.curve_number_restart(&depth, &area).unwrap();
+        for cell in 0..2 {
+            let s = state.accepted[cell];
+            assert!(s.rate > 0.0 && excess[cell] > 0.0);
+            assert_eq!(record.infiltration_rate[cell], s.rate);
+            assert_eq!(
+                record.surface[cell][CurveNumberRestart::AVERAGE_DEPTH],
+                depth[cell]
+            );
+            assert_eq!(
+                record.surface[cell][CurveNumberRestart::EXCESS_RATE],
+                excess[cell]
+            );
+            assert_eq!(
+                record.surface[cell][CurveNumberRestart::EXCESS_TOTAL],
+                s.excess_total
+            );
+            assert_eq!(
+                record.surface[cell][CurveNumberRestart::EXCESS_FLOW],
+                excess[cell] * area[cell]
+            );
+            for unused in [0, 1, 2, 4, 5, 6] {
+                assert_eq!(record.surface[cell][unused], 0.0);
+            }
+        }
+        let mut resumed = layer.state();
+        resumed.restore_curve_number(&record).unwrap();
+        assert_eq!(resumed.accepted, state.accepted);
+        assert_eq!(
+            advance(&mut resumed, rain, 120.0),
+            advance(&mut state, rain, 120.0)
+        );
+        let deficit = InfiltrationLoss {
+            method: Method::DeficitConstant {
+                cells: vec![DeficitParameters::new(1.0, 2.0, 0.1); 2],
+            },
+            pervious: vec![1.0; 2],
+            native_rounding: true,
+        };
+        assert!(
+            deficit
+                .state()
+                .curve_number_restart(&depth, &area)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1266,7 +1447,7 @@ mod tests {
 
     #[test]
     fn green_ampt_ponded_depth_solves_the_implicit_form() {
-        let p = GreenAmptParameters::new(6.0, 0.3, 0.2, 0.46);
+        let p = GreenAmptParameters::new(6.0, 0.3, 0.2, 0.46, 0.05, 0.25);
         assert_eq!(
             p.suction_deficit,
             f64::from(6.0_f32) * INCHES_TO_FEET * (f64::from(0.46_f32) - f64::from(0.2_f32))
@@ -1280,7 +1461,9 @@ mod tests {
             assert!(f1 >= f0 + k, "{f0}");
         }
         // No suction deficit: the conductivity alone.
-        let saturated = GreenAmptParameters::new(6.0, 0.3, 0.46, 0.46);
+        let saturated = GreenAmptParameters::new(6.0, 0.3, 0.46, 0.46, 0.05, 0.25);
+        // At saturation the initial water drains at the saturated conductivity.
+        assert_eq!(saturated.drainage, saturated.conductivity);
         assert_eq!(
             saturated.ponded_depth(0.25, DT),
             0.25 + saturated.conductivity * DT
@@ -1298,6 +1481,8 @@ mod tests {
             f32::from_bits(0x3e99_9c92),
             f32::from_bits(0x3e4c_ca4b),
             f32::from_bits(0x3eeb_81e6),
+            f32::from_bits(0x3d4c_ca4b),
+            0.25,
         );
         let steps = green_ampt_run(&p, &[TWO_IN_PER_HOUR; 6]);
         let inches: Vec<f64> = steps.iter().map(|(rate, _)| rate * DT * 12.0).collect();
@@ -1312,9 +1497,39 @@ mod tests {
         }
     }
 
+    /// Cell 0 of the near-saturation fixture (initial water content 0.44 of 0.46, residual 0.05,
+    /// pore-size index 0.25) under 2 in/hr of rain: the native 7.0.2 cumulative-depth increments
+    /// (binary32 differences, inches). The ponded form alone falls short from the second step
+    /// (0.0273471 in against 0.0287318 in); the drainage below the front closes it.
+    #[test]
+    fn green_ampt_near_saturation_follows_the_native_increments() {
+        let p = GreenAmptParameters::new(
+            6.0,
+            f32::from_bits(0x3e99_9c92),
+            0.439_960_3,
+            f32::from_bits(0x3eeb_81e6),
+            f32::from_bits(0x3d4c_ca4b),
+            0.25,
+        );
+        let native = [
+            0.0558921, 0.0287318, 0.0241426, 0.0217560, 0.0202284, 0.0191430, 0.0183209, 0.0176705,
+            0.0171395, 0.0166955, 0.0163171, 0.0159898, 0.0157031, 0.0154492, 0.0152224,
+        ];
+        let steps = green_ampt_run(&p, &[TWO_IN_PER_HOUR; 15]);
+        for (n, ((rate, _), expected)) in steps.iter().zip(native).enumerate() {
+            let inches = rate * DT * 12.0;
+            assert!(
+                (inches - expected).abs() < 3e-7,
+                "step {n}: {inches} vs {expected}"
+            );
+        }
+        let drained = steps[14].1.drained;
+        assert!((drained - 15.0 * p.drainage * DT).abs() < 1e-15);
+    }
+
     #[test]
     fn green_ampt_dry_steps_infiltrate_nothing() {
-        let p = GreenAmptParameters::new(10.5, 0.03, 0.28, 0.43);
+        let p = GreenAmptParameters::new(10.5, 0.03, 0.28, 0.43, 0.09, 0.15);
         let steps = green_ampt_run(&p, &[TWO_IN_PER_HOUR, 0.0, 0.0, TWO_IN_PER_HOUR]);
         for (rate, state) in &steps[1..3] {
             assert_eq!(*rate, 0.0);
@@ -1386,6 +1601,9 @@ mod tests {
             let rate = reference.step(&p, 86400.0, 1.0, rain, DT);
             let excess = rain - rate;
             let expected = if excess > 0.0 { excess } else { 0.0 };
+            // The routed state also records the step's rates for a restart file.
+            reference.rate = rate;
+            reference.excess_rate = expected;
             let mut rates = [rain];
             state.route_trial(DT, &mut rates).unwrap();
             state.accept_trial();

@@ -46,7 +46,10 @@ water-surface group without `Startup Mode = Prior WS` is refused the same way.
 | Equation set | Admission |
 |---|---|
 | Diffusion wave | by default (`route::admitted::PRIOR_WATER_SURFACE_DIFFUSION_WAVE`) |
-| SWE-ELM | `--allow-unqualified-feature ic.prior_ws` (`route::admitted::PRIOR_WATER_SURFACE_SWE_ELM` is off) |
+| SWE-ELM | by default (`route::admitted::PRIOR_WATER_SURFACE_SWE_ELM`) |
+
+Gridded rain on a fixed-step SWE-ELM plan keeps its own opt-in, `event.2d_rainfall`, so the
+reference plan below still needs that key on SWE-ELM.
 
 A run given `--allow-unqualified-feature ic.prior_ws` records the key in its unqualified
 features, on diffusion wave too.
@@ -60,7 +63,7 @@ result of the same geometry; four hours, 2-minute output. One core, oneMKL, Linu
 | Equation set | Max WSE diff (ft) | Max rel flow diff | Volume gap (% inflow) | Wet/dry | Bitwise datasets | Level |
 |---|---:|---:|---:|---:|---:|---|
 | Diffusion wave | 0.00915527 | 1.77e-5 | 8.80e-8 | 0 | 52/85 | L2 |
-| SWE-ELM | 0.0491333 | 6.50e-6 | 3.89e-6 | 0 | 41/85 | fails |
+| SWE-ELM | 0 | 0 | 5.7e-11 | 0 | 67/85 | L2 |
 
 On diffusion wave the first output row is bitwise. The water-surface difference is largest on
 the first rows after it (0.00916 ft at minute 2, 0.0064 ft at minute 30) and falls below
@@ -68,16 +71,23 @@ the first rows after it (0.00916 ft at minute 2, 0.0064 ft at minute 30) and fal
 is on closed boundary faces whose cell starts at or just above its invert beside a wet ghost
 cell: HEC-RAS reports a small velocity there, the engine zero.
 
-On SWE-ELM the first 17 output rows are bitwise (the first row except `Percent Active Cells`),
-then the water surface drifts by up to 0.049 ft. The cause is not established, so the SWE-ELM
-start stays behind its opt-in.
+On SWE-ELM every water surface and flow is bitwise; the other 18 datasets are face velocities
+within 1.2e-7 ft/s, residual and iteration diagnostics, and the first row's
+`Percent Active Cells`.
+
+An earlier form drifted by up to 0.049 ft from the eighteenth output row. The start was not the
+cause: that row is the first with rain. The engine solved every sweep of a raining step on the
+full grid, and a deficit-and-constant or Green-Ampt plan without a prior start drifted the same
+way. A raining step opens on the full grid, but its later sweeps now narrow to the cells still
+changing, as on a dry step. That rule is our assumption, checked against the HEC-RAS results here
+and in [2d-infiltration.md](2d-infiltration.md).
 
 The reference results are recorded in `equivalence/evidence.json` and
 `equivalence/native-results.json`.
 
 ## Still to establish
 
-* The SWE-ELM drift from the eighteenth output row and its first-row `Percent Active Cells`.
+* The SWE-ELM first-row `Percent Active Cells`.
 * A prior start with more than one area, with structures or storage areas, under Courant
   stepping, or with IC points.
 * The reported velocity of a closed boundary face whose cell starts near its invert beside a

@@ -257,9 +257,11 @@ and it shrinks with an impervious part.
 ### Scope
 
 Admitted: exactly the three native members, beside a qualified curve-number layer, in the
-qualified curve-number plan context. Refused with `geometry.2d_percent_impervious`: other
-members, no infiltration layer, or a deficit-and-constant layer. The plan context refuses
-through the curve-number key. Under Courant-controlled stepping, with
+qualified curve-number plan context, or beside a qualified deficit-and-constant layer in its
+admitted context ([below](#beside-percent-impervious)). Refused with
+`geometry.2d_percent_impervious`: other members, no infiltration layer, or beside
+deficit and constant outside its admitted context. The plan context refuses through the
+curve-number key. Under Courant-controlled stepping, with
 `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1`, the qualified layer is refused with
 `geometry.2d_percent_impervious` as well, until
 `route::admitted::RAIN_COURANT_PERCENT_IMPERVIOUS` (see [Courant stepping](#courant-stepping)).
@@ -303,56 +305,141 @@ the default admission (no opt-in), the base variant is unchanged: L2, 72/88 data
 zero water-surface and flow differences, and bitwise loss series.
 
 **Fixed-step SWE-ELM.** The base inputs on the same plan with the SWE-ELM equation set (one
-core, oneMKL, Linux) are L2: maximum water-surface difference 0.00152588 ft, maximum relative
-flow difference 2.49e-5, volume gap 3.47e-6% of inflow, no wet/dry disagreement, 58/88 datasets
-bitwise. The precipitation, infiltration, excess and percolation series are bitwise. The layer is
+core, oneMKL, Linux) are L2: water surface and flow are bitwise, volume gap 1.5e-11% of inflow,
+no wet/dry disagreement, 77/88 datasets bitwise. The precipitation, infiltration, excess and percolation series are bitwise. The layer is
 admitted by default there as well (`route::admitted::DEFICIT_CONSTANT_SWE_ELM`); the SWE-ELM
-gridded rain keeps its own opt-in (`event.2d_rainfall`). Beside a percent-impervious layer,
-deficit and constant keeps its opt-in on both equation sets: no native reference of that form
-was produced (the public RAS Commander API sets no land-cover percent impervious).
+gridded rain keeps its own opt-in (`event.2d_rainfall`).
+
+### Beside percent impervious
+
+The percent-impervious layer applies to deficit and constant as to the curve number: the loss
+runs on the gross rain rate where the pervious fraction `f = 1 - PI / 100` is positive, the
+surface excess is `max(rain rate - f x infiltration rate, +0)`, and the reported infiltration
+**and percolation** depths are `(f x 12) x depth` (the percolation scaling is the one new rule;
+unscaled, percolation differed by up to 0.037 in). The references are the base deficit-and-constant
+inputs with the percent-impervious values patched into the compiled bundle (the public RAS
+Commander API sets no land-cover percent impervious), then run by HEC-RAS 7.0.2 (one core, Linux):
+
+| Variant | Percent impervious | Equation set | Max WSE diff (ft) | Max rel flow diff | Volume gap (% inflow) | Loss series | Bitwise datasets | Level |
+|---|---|---|---:|---:|---:|---|---:|---|
+| by class | 0, 100 or 40 by land-cover class | DW | 0 | 0 | 2.99e-10 | bitwise | 72/88 | L2 |
+| varied | varied per cell | DW | 0 | 0 | 5.13e-10 | bitwise | 71/88 | L2 |
+| varied, SWE-ELM | varied per cell | SWE-ELM | 5.49e-4 | 5.5e-6 | 2.22e-6 | bitwise | 55/88 | L2 |
+
+No wet/dry disagreement. The pair is admitted by default on both equation sets
+(`route::admitted::DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_DIFFUSION_WAVE` and
+`DEFICIT_CONSTANT_PERCENT_IMPERVIOUS_SWE_ELM`), in the deficit-and-constant context; a
+percent-impervious layer with other members, or beside deficit and constant elsewhere, stays
+refused with `geometry.2d_percent_impervious`.
 
 ## Green-Ampt
 
 **Rule (fitted to HEC-RAS 7.0.2 output, our own form).** Per cell, with the suction head `psi`
 (in), the saturated and initial water contents and the saturated conductivity `K` (in/hr), all
 widened from binary32 and converted to feet and ft/s by the deficit-and-constant unit factors,
-`S = psi x (theta_s - theta_i)`. A step with rain solves the ponded Green-Ampt form
+`S = psi x (theta_s - theta_i)`. The initial water content drains below the wetting front at
+the Brooks-Corey conductivity
+
+    Ki = K x Se^((2 + 3 lambda) / lambda),   Se = (theta_i - theta_r) / (theta_s - theta_r)
+
+with the residual water content `theta_r` and the pore-size index `lambda`. A step with rain
+solves the ponded Green-Ampt form
 
     F1 - F0 - S ln((S + F1) / (S + F0)) = K dt
 
-from the cumulative infiltration `F0` (Newton from an upper bound, which decreases
-monotonically to the root) and infiltrates `min(F1 - F0, P)`, the rest of the step's rain `P`
-being excess. Only rain infiltrates: a dry step infiltrates nothing and keeps the state, and
-ponded water is not infiltrated (the native cumulative depth stays flat after the rain on cells
-13 ft deep). The residual water content and the pore-size index are read and checked
-(`theta_r <= theta_i <= theta_s <= 1`, index > 0) but not used. Outputs are the curve-number
-pair, `Cell Cumulative Infiltration Depth` and `Cell Cumulative Excess Depth` (inches,
-binary32). Note that the compiled layer stores per-cell binary32 values that differ from the
-authored ones in the last digits (0.30002266 in/hr for an authored 0.3).
+from the water held above the front, `F0 = F - D`: the cumulative infiltration `F` less the
+drained depth `D`, which grows by `Ki dt` after each step with rain (Newton from an upper bound,
+which decreases monotonically to the root). The step infiltrates `min(F1 - F0, P)`, the rest of
+the step's rain `P` being excess; with nothing held above the front (`F0 <= 0` once drainage has
+started) the whole step's rain infiltrates. Only rain infiltrates: a dry step infiltrates
+nothing and keeps the state, and ponded water is not infiltrated (the native cumulative depth
+stays flat after the rain on cells 13 ft deep). The parameters are checked
+(`theta_r <= theta_i <= theta_s <= 1`, `lambda > 0`). Outputs are the curve-number pair,
+`Cell Cumulative Infiltration Depth` and `Cell Cumulative Excess Depth` (inches, binary32). Note
+that the compiled layer stores per-cell binary32 values that differ from the authored ones in
+the last digits (0.30002266 in/hr for an authored 0.3).
+
+Far from saturation `Ki` is below 1e-4 in/hr and the drainage term is invisible; it is what
+closes the near-saturation gap of the earlier rule (0.0777 ft there). Back-solving `D` from each
+native step of a near-saturation storm with `K` = 1 in/hr gives `D / (Ki dt)` = 2.000, 3.000,
+..., 14.000 on successive wet steps: the drained depth after `n` wet steps is exactly `n Ki dt`.
 
 **References.** Chippewa_2D p02 with a Green-Ampt layer on every land-cover class, the same
 four-hour plan and 1 in storm as the deficit-and-constant references, 2-minute mapping output,
 one core, oneMKL, Linux, `--allow-unqualified-feature geometry.2d_infiltration_green_ampt`:
 
+Graded with the drainage rule (residual 0.05 and index 0.25 unless the variant sets them):
+
 | Variant | psi (in) | K (in/hr) | theta_i | theta_s | Max WSE diff (ft) | Max rel flow diff | Volume gap (% inflow) | Max loss diff (in) | Bitwise datasets | Level |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| loam | 6.0 | 0.30 | 0.20 | 0.46 | 6.10e-5 | 1.07e-7 | 6.04e-9 | 7.2e-7 | 56/87 | L2 |
-| clay | 10.5 | 0.03 | 0.28 | 0.43 | 6.10e-5 | 1.08e-7 | 2.76e-9 | 3.6e-7 | 58/87 | L2 |
-| sand | 2.5 | 1.80 | 0.10 | 0.41 | 0 | 0 | 2.70e-10 | 0 | 72/87 | L2 |
-| loam, SWE-ELM | 6.0 | 0.30 | 0.20 | 0.46 | 6.65e-3 | 6.04e-6 | 3.16e-7 | 7.2e-7 | 43/87 | L2 |
-| near saturation | 6.0 | 0.30 | 0.44 | 0.46 | 0.0777 | 2.21e-2 | 1.77e-5 | 1.79e-2 | 41/87 | fails |
+| loam | 6.0 | 0.30 | 0.20 | 0.46 | 0 | 0 | 2.69e-11 | 6.0e-8 | 67/87 | L2 |
+| clay | 10.5 | 0.03 | 0.28 | 0.43 | 0 | 0 | 3.6e-10 | 6.0e-8 | 67/87 | L2 |
+| sand | 2.5 | 1.80 | 0.10 | 0.41 | 0 | 0 | 2.7e-10 | 0 | 72/87 | L2 |
+| near saturation | 6.0 | 0.30 | 0.44 | 0.46 | 0 | 0 | 1.91e-10 | 6.0e-8 | 68/87 | L2 |
+| near saturation, residual 0.25 | 6.0 | 0.30 | 0.44 | 0.46 | 0 | 0 | 3.91e-10 | 6.0e-8 | 68/87 | L2 |
+| near saturation, index 0.5 | 6.0 | 0.30 | 0.44 | 0.46 | 0 | 0 | 7.66e-10 | 6.0e-8 | 68/87 | L2 |
+| near saturation, index 1.0 | 6.0 | 0.30 | 0.44 | 0.46 | 0 | 0 | 1.61e-10 | 6.0e-8 | 67/87 | L2 |
+| near saturation, K 1.0 | 6.0 | 1.0 | 0.44 | 0.46 | 0 | 0 | 1.77e-10 | 7.5e-9 | 69/87 | L2 |
+| near saturation, psi 12 | 12.0 | 0.30 | 0.44 | 0.46 | 0 | 0 | 1.23e-10 | 6.0e-8 | 67/87 | L2 |
+| theta_i 0.38 | 6.0 | 0.30 | 0.38 | 0.46 | 0 | 0 | 7.28e-11 | 3.0e-8 | 68/87 | L2 |
+| loam, SWE-ELM | 6.0 | 0.30 | 0.20 | 0.46 | 6.65e-3 | 6.1e-6 | 3.05e-7 | 6.0e-8 | 43/87 | L2 |
+| near saturation, SWE-ELM | 6.0 | 0.30 | 0.44 | 0.46 | 0.0107 | 4.3e-6 | 4.82e-7 | 6.0e-8 | 49/87 | fails (WSE) |
 
-**Gap: a soil near saturation.** With a moisture deficit of 0.02, native infiltrates more than
-the ponded form from the second wet step on (cell 0: 0.0287318 in against 0.0273471 in, then
-about 1.4e-3 to 1.6e-3 in more per step; 0.0179 in more after 15 steps). The first step matches
-to the binary32 output. Back-fitting the step to the form gives a suction-deficit product that
-grows from 0.120 in to 0.162 in over the storm; a constant `S` and `K` do not fit (residual
-3.2e-4 in). The extra infiltration appears only where the Brooks-Corey conductivity of the
-initial water content is large (here 0.17 in/hr against under 1e-4 in/hr in the other three
-soils), so it is likely a redistribution of the initial soil water that uses the residual
-content and the pore-size index; the exact rule is not established. Until it is, Green-Ampt
-stays behind `--allow-unqualified-feature geometry.2d_infiltration_green_ampt`, and a run near
-saturation is not expected to be within L2.
+Every loss difference is the binary32 output rounding. The SWE-ELM near-saturation case misses
+the 0.01 ft bar by 0.0007 ft with bitwise-equivalent loss series: the difference is the SWE-ELM
+hydraulics', not the loss rule's. The two SWE-ELM rows were graded before the SWE-ELM row-0 and
+starting-stage changes described in [swe-elm-parity.md](swe-elm-parity.md); with those changes
+and the earlier, ponded-only loss rule, loam on SWE-ELM was L2 at 6.10e-5 ft (59/87 datasets
+bitwise). Neither SWE-ELM row has been re-graded with both changes.
+
+**Gap: rain after a dry spell.** The rule above is exact while rain is continuous. With the
+rain zeroed for some steps and then resumed (the gridded record's increments zeroed and
+re-accumulated), native infiltration recovers after the dry spell by a rule not established:
+
+| Variant (rain frames zeroed) | Max WSE diff (ft) | Max rel flow diff | Max loss diff (in) | Wet/dry disagreements |
+|---|---:|---:|---:|---:|
+| near saturation (36-54) | 0.197 | 4.1e-3 | 0.0112 | 0 |
+| loam (40-50) | 0.335 | 0.0376 | 0.0304 | 9 |
+| near saturation, K 1.0 (36-54) | 0.383 | 0.0382 | 0.0297 | 469 |
+
+Letting `D` grow on dry steps as well fits the first case to 3e-8 in but leaves the K 1.0 case
+at 5.4e-3 in; back-solved, its drained depth after the gap is 12.5 `Ki dt` against 6 (wet steps
+only) and 14 (every step). The loam case recovers its full rain-limited capacity on the first
+wet step and then needs a drained depth that falls from 0.134 in to -0.044 in over four steps,
+which no single drained depth fits; a SWMM-style recovery (`sqrt(K) / 75` per hour) is too slow
+for it. Until a rule fits all three, Green-Ampt stays behind
+`--allow-unqualified-feature geometry.2d_infiltration_green_ampt`
+(`route::admitted::GREEN_AMPT_DIFFUSION_WAVE` and `GREEN_AMPT_SWE_ELM` are off): a storm with a
+dry spell is not expected to be within L2.
+
+## Evapotranspiration
+
+Not modeled; refused with `event.meteorology`. HEC-RAS 7.0.2 references (Chippewa_2D p02 with
+the deficit-and-constant base inputs and a constant evapotranspiration added through the
+unsteady flow file's `Met BC=Evapotranspiration` keys; one core, Linux) establish the storage
+and the size of the effect, not the rule:
+
+- **Input.** `Mode=Constant` with `Constant Value` and `Constant Units` runs. In 7.0.2
+  `Mode=Point Gage` stops with "Error processing event conditions" and `Mode=Point` with an
+  error loading the meteorological stations, so no time-varying form has a native run.
+- **Storage.** The plan HDF gains `Event Conditions/Meteorology/Evapotranspiration` (attributes
+  `Mode`, `Constant Value` binary32, `Constant Units`, `Units`, `Data Type` `inst-val`, and a 1 x 1
+  raster with sentinel extents; `Values` (1, 1), `Timestamp` `01Jan0001 00:00:00.000`, and per area
+  `Cell Info`, `Cell Indexes`, `Cell Weights`, `Face Info`, `Face Indexes`, `Face Weights`), and
+  `Event Conditions/Meteorology/Attributes` lists it beside the precipitation. The results gain
+  `Cell Cumulative Evapotranspiration Depth` (rows by cells, ghost cells included).
+- **Rate.** The cumulative depth grows by the constant value times the elapsed hours in every
+  cell, wet or dry: 0.1 in/hr gives 0.00333 per 2-minute row (0.4 after 4 hours). A value of
+  4.8 with `Constant Units=mm/day` grows by 0.16 per row as well, the value per hour, so the unit
+  is not applied as labeled (reading it as mm/day would give 0.00667 mm per row).
+- **Effect.** ET draws down ponded water (13 ft deep cells fall about 0.011 ft per row at the
+  4.8 value against a rising reference) and raises the deficit of the loss layer: over the
+  4-hour run, deficit-and-constant infiltration rises by 0.0145 in on average at 0.1 in/hr and
+  by 0.227 in at the 4.8 value, with excess lower by the same amount and percolation lower by
+  0.0008 in and 0.012 in. Water surfaces differ by up to 0.96 ft and 1.59 ft.
+
+Admission waits for a rule that splits the withdrawal between ponded water and the soil, says
+what happens on a dry cell, and settles the unit, each graded against these references.
 
 ## Scope guard
 
@@ -360,10 +447,11 @@ The 2D precheck reads each area's infiltration members and `Properties` names an
 
 | Key | When |
 |---|---|
-| `geometry.2d_infiltration_deficit_constant` | a deficit-and-constant layer outside its admitted form: the expected cell datasets and no `Properties`, without a percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall (admitted by default; results include base-output cumulative percolation depth in inches). Beside a native percent-impervious layer on SWE-ELM, `--allow-unqualified-feature geometry.2d_infiltration_deficit_constant` admits it for qualification. |
+| `geometry.2d_infiltration_deficit_constant` | a deficit-and-constant layer outside its admitted form: the expected cell datasets and no `Properties`, with or without a native percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall (admitted by default; results include base-output cumulative percolation depth in inches). |
 | `geometry.2d_infiltration_green_ampt` | a Green-Ampt layer. Pass `--allow-unqualified-feature geometry.2d_infiltration_green_ampt` for exactly the eight native members (no `Properties`) without a percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall. Any other layer or context stays refused. |
-| `geometry.2d_percent_impervious` | a percent-impervious layer (area or top level) other than exactly its three native members beside a qualified curve-number layer; with the rounding switch on, the qualified layer under Courant-controlled stepping |
-| `geometry.2d_infiltration` | any other layer; a curve-number layer whose members are not exactly the five per-cell datasets plus `Properties`, or whose only property is not `SCS Initial Loss Reset Time`; a curve-number layer on a plan with 1D reaches, another equation set, more than one 2D area, Courant-controlled stepping, or without gridded rainfall. A top-level group with an active area layer also refuses (see below). |
+| `geometry.2d_percent_impervious` | a percent-impervious layer (area or top level) other than exactly its three native members beside a qualified curve-number layer, or beside a qualified deficit-and-constant layer in its admitted context; with the rounding switch on, the qualified layer under Courant-controlled stepping |
+| `event.meteorology` | an `Event Conditions/Meteorology/Evapotranspiration` group, in any mode ([Evapotranspiration](#evapotranspiration)) |
+| `geometry.2d_infiltration` | any other layer; a curve-number layer whose members are not exactly the five per-cell datasets plus `Properties`, or whose only property is not `SCS Initial Loss Reset Time`; a curve-number layer on a plan with 1D reaches, more than one 2D area, or without gridded rainfall; on diffusion wave, Courant-controlled stepping; on SWE-ELM, a fixed step (opt-in `geometry.2d_infiltration.swe_elm`), or Courant-controlled stepping that reaches the reset time or has a percent-impervious layer. A top-level group with an active area layer also refuses (see below). |
 
 ### Courant stepping
 
@@ -372,11 +460,16 @@ HEC-RAS 7.0.2 results (see [2d-rain-adaptive.md](2d-rain-adaptive.md), "No step 
 the controller only sets the size of the *next* step from the observed Courant number, and the
 observed step stays accepted (`adaptive::NativeStepController::accept`). So the loss state needs no rollback. The adaptive run
 routes each step's rain through `LossState::route_trial` once and commits it with `accept_trial`
-after the step, exactly as on a fixed step. With `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1` the Courant
-result tree writes `Cell Cumulative Infiltration Depth` and `Cell Cumulative Excess Depth` at the
-base output rows, as the fixed-step tree does.
+after the step, exactly as on a fixed step. The Courant result tree writes
+`Cell Cumulative Infiltration Depth` and `Cell Cumulative Excess Depth` at the base output rows, as
+the fixed-step tree does.
 
-Admission is held by three switches in `route::admitted`, all `false`:
+On **SWE-ELM** the curve-number layer is admitted by default under Courant stepping
+(`route::admitted::SWE_RAIN_COURANT_CURVE_NUMBER`), without a percent-impervious layer and for a
+run shorter than the layer's reset time. The Chippewa_2D p02 reference is L2 with bitwise water
+surface and flow ([swe-elm-parity.md](swe-elm-parity.md#courant-stepping)).
+
+On **diffusion wave**, admission is held by three switches in `route::admitted`, all `false`:
 
 - `RAIN_COURANT_CURVE_NUMBER`: the curve-number layer under Courant stepping, until a native
   reference with this form is L2 or better. The basis is the disclosed Courant derivations of
@@ -410,11 +503,13 @@ carries infiltration or impervious parameters, the capability report lists the g
 
 ## Still to establish
 
-- Deficit and constant with Courant stepping, evapotranspiration, or a percent-impervious
-  layer.
-- Green-Ampt near saturation (the rule above), with a percent-impervious layer, or under
-  Courant stepping.
-- A native reference for Courant stepping with curve-number infiltration.
+- Deficit and constant with Courant stepping or evapotranspiration.
+- Green-Ampt after a dry spell (the recovery rule above), with a percent-impervious layer, or
+  under Courant stepping.
+- Evapotranspiration: the split between ponded water and the soil of the loss layer, the
+  dry-cell rule, and the meaning of `Constant Units` (see below).
+- A native reference for diffusion-wave Courant stepping with curve-number infiltration, and for a
+  curve-number reset under Courant stepping on either equation set.
 - A curve-number layer in a plan with no meteorology and no precipitation hydrographs
   (BaldEagleCrkMulti2D p03): native never solves it; admission waits for a native comparison.
 - 6.6 rule set: the same rules are expected (the 6.6 code is the same); no 6.6 references yet.

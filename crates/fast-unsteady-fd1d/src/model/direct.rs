@@ -1,7 +1,17 @@
-//! FD-side binding for a single reach fed by an upstream 2D area.
+//! FD-side binding for a single reach whose upstream or downstream end is attached directly to
+//! a 2D area.
 
 use crate::Refusal;
 use fast_unsteady_bundle::hdf::H5;
+
+/// The reach end that a 2D area is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectEnd {
+    /// The area feeds the reach's first section (compiled end type 5).
+    Upstream,
+    /// The reach's last section drains into the area (compiled end type 7).
+    Downstream,
+}
 
 const STRUCTURES: &str = "Geometry/Structures/Attributes";
 const AREAS: &str = "Geometry/2D Flow Areas/Attributes";
@@ -16,7 +26,11 @@ pub(super) struct DirectUpstream<'a> {
 }
 
 impl<'a> DirectUpstream<'a> {
-    pub(super) fn read(hdf: &H5, rows: &'a [i32]) -> Result<Self, Refusal> {
+    pub(super) fn read(hdf: &H5, rows: &'a [i32], end: DirectEnd) -> Result<Self, Refusal> {
+        let key = match end {
+            DirectEnd::Upstream => "network.direct_upstream_mesh",
+            DirectEnd::Downstream => "network.direct_downstream_mesh",
+        };
         if hdf.exists("Plan Data/Breach Data")? {
             return Err(Refusal::unsupported(
                 "plan.breach",
@@ -24,8 +38,7 @@ impl<'a> DirectUpstream<'a> {
                 "P4C",
             ));
         }
-        let unsupported =
-            |detail| Refusal::unsupported("network.direct_upstream_mesh", detail, "P4C");
+        let unsupported = |detail| Refusal::unsupported(key, detail, "P4C");
         let areas = hdf.compound_strings(AREAS, &["Name"])?;
         let pools = if hdf.exists(POOLS)? {
             hdf.compound_strings(POOLS, &["Name"])?
@@ -34,10 +47,10 @@ impl<'a> DirectUpstream<'a> {
         };
         let centerlines = hdf.compound_strings(
             "Geometry/River Centerlines/Attributes",
-            &["US Type", "US Name", "DS Type"],
+            &["US Type", "US Name", "DS Type", "DS Name"],
         )?;
         let [area] = areas.as_slice() else {
-            return Err(unsupported("expected one upstream 2D flow area"));
+            return Err(unsupported("expected one attached 2D flow area"));
         };
         let [reach] = centerlines.as_slice() else {
             return Err(unsupported("expected one finite-difference reach"));
@@ -48,16 +61,35 @@ impl<'a> DirectUpstream<'a> {
             hdf.i32_array(&format!("{REACHES}/{name}"))
                 .map(|(_, data)| data)
         };
-        if reach != &["2D Flow Area", area[0].as_str(), "External"]
-            || ints("IUSTYP")? != [5]
-            || ints("IDSTYP")? != [0]
-            || ints("NNUCON")? != [1]
-            || ints("IRUCON")?.first() != Some(&-area_id)
-            || ints("NUCON")?.first() != Some(&area_id)
-        {
-            return Err(unsupported(
-                "expected a type-5 upstream mesh and external downstream end",
-            ));
+        let attached = match end {
+            DirectEnd::Upstream => {
+                reach[..3] == ["2D Flow Area", area[0].as_str(), "External"]
+                    && ints("IUSTYP")? == [5]
+                    && ints("IDSTYP")? == [0]
+                    && ints("NNUCON")? == [1]
+                    && ints("IRUCON")?.first() == Some(&-area_id)
+                    && ints("NUCON")?.first() == Some(&area_id)
+            }
+            DirectEnd::Downstream => {
+                reach[0] == "External"
+                    && reach[2..] == ["2D Flow Area", area[0].as_str()]
+                    && ints("IUSTYP")? == [0]
+                    && ints("IDSTYP")? == [7]
+                    && ints("NNDCON")? == [1]
+                    && ints("NNUCON")? == [0]
+                    && ints("IRDCON")?.first() == Some(&-area_id)
+                    && ints("NDCON")?.first() == Some(&area_id)
+            }
+        };
+        if !attached {
+            return Err(unsupported(match end {
+                DirectEnd::Upstream => {
+                    "expected a type-5 upstream mesh and external downstream end"
+                }
+                DirectEnd::Downstream => {
+                    "expected an external upstream end and a type-7 downstream mesh"
+                }
+            }));
         }
         let [pool_rows @ .., 0] = rows else {
             return Err(unsupported("mesh element must have a zero skyline row"));

@@ -44,6 +44,7 @@ mod structure_velocity;
 pub mod swe_elm;
 pub mod tuning;
 mod weir_connectivity;
+pub mod wind;
 
 /// The storage-connection gate switch outside free sluice flow, for callers that report it.
 pub use coupling::{

@@ -258,16 +258,20 @@ pub struct CurveNumberRestart {
     pub excess: Vec<f64>,
     pub rainfall: Vec<f64>,
     pub dry_seconds: Vec<f64>,
-    /// The second record, ten values per cell in file order. Value 7 is the surface excess rate
-    /// of the last step and value 8 the running excess total (bitwise the reported cumulative
-    /// excess depth). Values 3 and 9 are nonzero on wet cells and are not identified; the
-    /// others were zero in every sample. All of it is kept so the record is never approximated.
+    /// The second record, ten values per cell in file order. Value 3 is the cell's water volume
+    /// over its surface area at the start of the last step (ft), value 7 the surface excess rate
+    /// of the last step, value 8 the running excess total (bitwise the reported cumulative
+    /// excess depth) and value 9 the excess rate times the cell's surface area (ft³/s, bitwise in
+    /// every native sample). The others were zero in every sample. All of it is kept so the record
+    /// is never approximated.
     pub surface: Vec<[f64; CN_SECOND_FIELDS]>,
 }
 
 impl CurveNumberRestart {
+    pub const AVERAGE_DEPTH: usize = 3;
     pub const EXCESS_RATE: usize = 7;
     pub const EXCESS_TOTAL: usize = 8;
+    pub const EXCESS_FLOW: usize = 9;
 
     pub fn cells(&self) -> usize {
         self.rainfall.len()

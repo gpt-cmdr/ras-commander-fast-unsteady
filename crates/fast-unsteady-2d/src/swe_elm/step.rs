@@ -93,6 +93,10 @@ pub struct SweElm<'a> {
     gravity: f64,
     /// Coriolis parameter `2 Omega sin(latitude)`, 1/s; zero when the plan switches it off.
     coriolis: f64,
+    /// SWE-LIA: the momentum step starts from the face's own velocity, without advection.
+    local_inertia: bool,
+    /// Uniform wind forcing of the plan, if any ([`crate::wind`]).
+    wind: Option<crate::wind::Wind>,
     inverse_distance: Vec<f64>,
     node_fit: NodeVelocityFit,
     terminal_fit: TerminalVelocityFit,
@@ -200,6 +204,8 @@ impl<'a> SweElm<'a> {
             reference_stages: Default::default(),
             gravity: f64::from(gravity),
             coriolis,
+            local_inertia: super::local_inertia(&parameters),
+            wind: crate::wind::Wind::read(h5)?,
             inverse_distance: projected_inverse_distances(mesh)?,
             node_fit: NodeVelocityFit::read(h5, area)?,
             terminal_fit,
@@ -473,8 +479,8 @@ impl<'a> SweElm<'a> {
         let mut iterate = self.state.clone();
         iterate.normal_velocity.clone_from(&self.carry_velocity);
         set_ghost_stages(self.area, &mut iterate.stage, boundary, true);
-        // A rainfall source can wet cells outside the prior wet grid and halo. Use the
-        // full continuity system throughout a step that supplies rain to any cell.
+        // A rainfall source can wet cells outside the prior wet grid and halo, so a step that
+        // supplies rain opens on the full grid. Later sweeps select from it as a dry step does.
         let mut grid = if rain_volume.is_empty() {
             PartialGrid::from_previous_stage(
                 mesh,
@@ -521,6 +527,13 @@ impl<'a> SweElm<'a> {
         };
         let mut stage_faces = Vec::new();
         let seconds = controls.seconds;
+        // Kinematic wind stress at the end of this step (ft²/s²); the initial-condition warm-up
+        // takes none.
+        let wind = self
+            .wind
+            .as_ref()
+            .filter(|_| warmup_ramp.is_none())
+            .map(|w| w.kinematic_stress(sample_seconds));
         let gravity_step = self.gravity * seconds;
         let pressure_scale = self.gravity * (seconds * seconds);
         let all_faces: Vec<_> = (0..mesh.faces.len()).collect();
@@ -551,14 +564,18 @@ impl<'a> SweElm<'a> {
                     prescribed[face.index] = Some(*face);
                 }
             }
-            for (face, velocity) in trace_velocity.iter_mut().enumerate() {
-                *velocity = 0.5 * self.carry_velocity[face] + 0.5 * iterate.normal_velocity[face];
+            // Only the characteristic trace reads the node velocities.
+            if !self.local_inertia {
+                for (face, velocity) in trace_velocity.iter_mut().enumerate() {
+                    *velocity =
+                        0.5 * self.carry_velocity[face] + 0.5 * iterate.normal_velocity[face];
+                }
+                self.node_fit.refresh(
+                    &trace_velocity,
+                    &mut nodes,
+                    requested.map(|grid| grid.nodes.as_slice()),
+                )?;
             }
-            self.node_fit.refresh(
-                &trace_velocity,
-                &mut nodes,
-                requested.map(|grid| grid.nodes.as_slice()),
-            )?;
 
             drop(p_nodes);
             let p_faces = crate::prof::phase("swe.faces");
@@ -623,6 +640,19 @@ impl<'a> SweElm<'a> {
                 // or not the structure is passing flow through the face.
                 let b = if no_advection {
                     0.0
+                } else if self.local_inertia {
+                    let start = self.carry_velocity[face];
+                    if self.coriolis == 0.0 {
+                        start
+                    } else {
+                        super::coriolis_normal_velocity(
+                            self.terminal_fit
+                                .local_components(&previous.terminal, face, start),
+                            1.0,
+                            seconds,
+                            self.coriolis,
+                        )
+                    }
                 } else {
                     self.terminal_fit
                         .trace_departure(
@@ -700,6 +730,16 @@ impl<'a> SweElm<'a> {
                 } else {
                     0.0
                 };
+                // Wind adds its stress over the step to the departure velocity, spread over the
+                // face section's area over its wetted perimeter.
+                let b = match wind {
+                    Some(stress) if !no_advection => {
+                        let normal = mesh.swe_normal(&mesh.faces[face]);
+                        let depth = section.area / section.perimeter;
+                        b + crate::wind::face_acceleration(stress, normal, depth, seconds)
+                    }
+                    _ => b,
+                };
                 let momentum = FrozenFaceMomentum {
                     b,
                     inverse_distance: self.inverse_distance[face],
@@ -769,8 +809,8 @@ impl<'a> SweElm<'a> {
                 };
                 targets[row] = face.add_to_target(targets[row], seconds, pressure);
             }
-            for (target, &volume) in targets.iter_mut().zip(rain_volume) {
-                *target += volume;
+            if !rain_volume.is_empty() {
+                add_rain(&mut targets, cells, rain_volume);
             }
             let mut rows: Vec<_> = cells
                 .iter()
@@ -995,15 +1035,13 @@ impl<'a> SweElm<'a> {
             }
             drop(p_accept);
             let _p_grid = crate::prof::phase("swe.partial_grid");
-            if rain_volume.is_empty()
-                && let Some(subset) = PartialGrid::after_sweep(
-                    mesh,
-                    &before,
-                    &iterate.stage,
-                    controls.stage_tolerance,
-                    requested,
-                )?
-            {
+            if let Some(subset) = PartialGrid::after_sweep(
+                mesh,
+                &before,
+                &iterate.stage,
+                controls.stage_tolerance,
+                requested,
+            )? {
                 for (&i, term) in faces.iter().zip(&pressure_faces) {
                     if !subset.face_mask[i] {
                         let stage = mesh.faces[i].cells.map(|cell| iterate.stage[cell]);
@@ -1142,9 +1180,30 @@ fn set_ghost_stages(
     }
 }
 
+/// Add each selected cell's rainfall volume (ft³) to its continuity target. `targets` holds one
+/// row per entry of `cells`; `rain_volume` holds one value per physical cell of the mesh.
+fn add_rain(targets: &mut [f64], cells: &[usize], rain_volume: &[f64]) {
+    for (target, &cell) in targets.iter_mut().zip(cells) {
+        *target += rain_volume[cell];
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::legacy_boundary_face_stage;
+    use super::{add_rain, legacy_boundary_face_stage};
+
+    /// A raining step's later sweeps solve the selected cells only, so the rain of a row is the
+    /// rain of its cell, not of its position.
+    #[test]
+    fn rain_follows_the_selected_cells() {
+        let rain = [1.0, 2.0, 4.0, 8.0];
+        let mut partial = [10.0, 20.0];
+        add_rain(&mut partial, &[1, 3], &rain);
+        assert_eq!(partial, [12.0, 28.0]);
+        let mut full = [0.0; 4];
+        add_rain(&mut full, &[0, 1, 2, 3], &rain);
+        assert_eq!(full, rain);
+    }
 
     #[test]
     fn legacy_boundary_stage_keeps_the_upper_stage_outside_the_limiter() {

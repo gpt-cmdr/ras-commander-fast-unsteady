@@ -15,6 +15,7 @@ use serde::Serialize;
 use std::path::Path;
 
 mod accounts;
+mod coupled_pools;
 mod direct;
 
 pub use accounts::CrossingNode;
@@ -135,6 +136,10 @@ enum Layout {
     River,
     MeshLaterals,
     DirectUpstreamMesh,
+    /// The bits of the warmed area's interface stage that closes the initial profile, once known.
+    DirectDownstreamMesh {
+        stage_bits: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -148,8 +153,6 @@ pub(crate) struct RestartStages {
 pub struct InlineOptIns {
     /// Culvert groups through an inline structure.
     pub culverts: bool,
-    /// An inline weir with neither gate groups nor culverts.
-    pub weir_only: bool,
     /// The critical-stage and gates-only starting trials, with standard gravity in the gate
     /// law, for an inline structure whose only outlets are free broad-crested sluice gates.
     pub gate_trials: bool,
@@ -344,6 +347,66 @@ impl Model {
         )
     }
 
+    /// Read the FD side of a downstream direct 2D interface for qualification runs: the reach's
+    /// last section drains into the attached area.
+    ///
+    /// The caller must pass each trial's interface stage of the attached area to the FD engine;
+    /// the area takes the reach-end flow. Until the area has warmed up, the initial profile
+    /// starts provisionally from critical depth at the reach end ([`Self::from_direct_downstream_mesh_bundle_at`]
+    /// replaces it). The normal capability route refuses the attachment.
+    pub fn from_direct_downstream_mesh_bundle(b: &Bundle) -> Result<Self, Refusal> {
+        Self::read(
+            b,
+            None,
+            Layout::DirectDownstreamMesh { stage_bits: None },
+            false,
+            Forms::default(),
+            InlineOptIns::default(),
+        )
+    }
+
+    /// [`Self::from_direct_downstream_mesh_bundle`] with the initial profile closed at the warmed
+    /// area's interface stage `stage` (ft) instead of critical depth.
+    pub fn from_direct_downstream_mesh_bundle_at(b: &Bundle, stage: f32) -> Result<Self, Refusal> {
+        if !stage.is_finite() {
+            return Err(Refusal::invalid(
+                "non-finite downstream mesh starting stage",
+            ));
+        }
+        Self::read(
+            b,
+            None,
+            Layout::DirectDownstreamMesh {
+                stage_bits: Some(stage.to_bits()),
+            },
+            false,
+            Forms::default(),
+            InlineOptIns::default(),
+        )
+    }
+
+    /// Whether the reach's downstream end drains into a directly attached 2D area.
+    pub fn has_downstream_mesh(&self) -> bool {
+        self.net.downstream_mesh
+    }
+
+    /// The number of storage-area pools the reach solves.
+    pub fn pool_count(&self) -> usize {
+        self.storage.len()
+    }
+
+    /// The node at the reach end attached to a 2D area, or `None` without a direct attachment.
+    pub fn direct_mesh_node(&self) -> Option<usize> {
+        let reach = self.net.reaches.first()?;
+        if self.net.upstream_mesh {
+            Some(reach.first)
+        } else if self.net.downstream_mesh {
+            Some(reach.last)
+        } else {
+            None
+        }
+    }
+
     fn read(
         b: &Bundle,
         ic_oracle: Option<&Path>,
@@ -353,7 +416,15 @@ impl Model {
         inline_opt_ins: InlineOptIns,
     ) -> Result<Self, Refusal> {
         let coupled = layout == Layout::MeshLaterals;
-        let direct_mesh_inflow = layout == Layout::DirectUpstreamMesh;
+        let direct_end = match layout {
+            Layout::DirectUpstreamMesh => Some(direct::DirectEnd::Upstream),
+            Layout::DirectDownstreamMesh { .. } => Some(direct::DirectEnd::Downstream),
+            Layout::River | Layout::MeshLaterals => None,
+        };
+        // Either end of the reach takes its flow from an attached 2D area at each trial.
+        let direct_mesh_inflow = direct_end.is_some();
+        let upstream_mesh = direct_end == Some(direct::DirectEnd::Upstream);
+        let downstream_mesh = direct_end == Some(direct::DirectEnd::Downstream);
         let s = &b.summary;
         // The 1D engine and the 1D + 2D coupling are qualified under the 7.0 rule set only. The
         // CLI refuses other rule sets first; this keeps direct library callers from solving them.
@@ -373,11 +444,18 @@ impl Model {
         }
         let h = &b.h5;
         // The solver reads the preprocessed property tables as they are and never reads
-        // `Plan Data/Encroachments`. Refuse encroachment inputs here too, so a direct library
-        // caller cannot solve tables whose construction the engine does not know.
-        if let Some(feature) = fast_unsteady_bundle::capability::encroachment_features(h)?
-            .into_iter()
-            .next()
+        // `Plan Data/Encroachments`. Refuse encroachment inputs here too, unless the caller
+        // admitted them (the plan group with its encroached tables), so a direct library caller
+        // cannot solve tables whose construction the engine does not know.
+        if let Some(feature) =
+            fast_unsteady_bundle::capability::encroachment_features_with(h, forms.encroachments)?
+                .into_iter()
+                .find(|f| {
+                    !matches!(
+                        f.support,
+                        fast_unsteady_bundle::capability::Support::Supported
+                    )
+                })
         {
             return Err(Refusal::unsupported(
                 &feature.key,
@@ -393,7 +471,11 @@ impl Model {
             initial_attrs.get("Startup Mode").and_then(|v| v.as_text()) == Some("Restart File");
         if direct_mesh_inflow && (restart_start || params.warmup_steps != 0) {
             return Err(Refusal::unsupported(
-                "network.direct_upstream_mesh",
+                if downstream_mesh {
+                    "network.direct_downstream_mesh"
+                } else {
+                    "network.direct_upstream_mesh"
+                },
                 "expected a computed start and zero combined warmup steps",
                 "P4C",
             ));
@@ -446,23 +528,42 @@ impl Model {
         let (ushape, nucon) = h.i32_array(&format!("{RC}/NUCON"))?;
         let width = *ushape.get(1).unwrap_or(&1) as usize;
         let native_storage_rows = i32s(&format!("{SK}/IROWZSA"))?;
-        let direct = direct_mesh_inflow
-            .then(|| direct::DirectUpstream::read(h, &native_storage_rows))
+        let direct = direct_end
+            .map(|end| direct::DirectUpstream::read(h, &native_storage_rows, end))
             .transpose()?;
+        // Pools beside the mesh laterals of a lateral-coupled layout.
+        let coupled_pools = if coupled {
+            coupled_pools::read(h, &native_storage_rows)?
+        } else {
+            None
+        };
         let storage_rows = direct
             .as_ref()
-            .map_or(native_storage_rows.as_slice(), |direct| direct.pool_rows);
-        // The 1D schematic and steady profile still use an ordinary upstream endpoint. The
-        // transient equation at that endpoint takes its flow from the caller for every trial.
-        let upstream_type = if direct_mesh_inflow {
+            .map(|direct| direct.pool_rows)
+            .or(coupled_pools
+                .as_ref()
+                .map(|pools| pools.pool_rows.as_slice()))
+            .unwrap_or(native_storage_rows.as_slice());
+        // Pools bound by a direct or coupled reader: their skyline rows come from it and no
+        // reach end attaches to them.
+        let bound_pools = direct_mesh_inflow || coupled_pools.is_some();
+        // The 1D schematic and steady profile still use an ordinary external endpoint at the
+        // attached end. The transient equation at that endpoint takes its flow from the caller
+        // for every trial.
+        let upstream_type = if upstream_mesh {
             vec![0]
         } else {
             i32s(&format!("{RC}/IUSTYP"))?
         };
+        let downstream_type = if downstream_mesh {
+            vec![0]
+        } else {
+            i32s(&format!("{RC}/IDSTYP"))?
+        };
         let compound =
             fast_unsteady_bundle::storage_connection::compound_river_storage_supported(h)?;
         let sa = "Geometry/GeomPreprocess/Storage Areas";
-        let nsac = if direct_mesh_inflow {
+        let nsac = if bound_pools {
             vec![0; storage_rows.len()]
         } else if compound {
             i32s(&format!("{sa}/NSAC"))?
@@ -481,7 +582,7 @@ impl Model {
             &i32s(&format!("{RC}/ICSU"))?,
             &i32s(&format!("{RC}/ICSD"))?,
             &upstream_type,
-            &i32s(&format!("{RC}/IDSTYP"))?,
+            &downstream_type,
             &nucon,
             &i32s(&format!("{RC}/NDCON"))?,
             &i32s(&format!("{RC}/NNUCON"))?,
@@ -489,7 +590,7 @@ impl Model {
             &f32s(&format!("{RC}/QSIGNU"))?,
             &f32s(&format!("{RC}/QSIGND"))?,
             width,
-            if compound || direct_mesh_inflow {
+            if compound || bound_pools {
                 storage_rows
             } else {
                 &[]
@@ -497,7 +598,15 @@ impl Model {
             &nsac,
             &nsacon,
         )?;
-        net.upstream_mesh = direct_mesh_inflow;
+        net.upstream_mesh = upstream_mesh;
+        net.downstream_mesh = downstream_mesh;
+        if let Layout::DirectDownstreamMesh {
+            stage_bits: Some(bits),
+        } = layout
+        {
+            net.mesh_end_stage = Some(f32::from_bits(bits));
+        }
+        net.mesh_pools = coupled_pools.is_some();
         let profile = SkylineProfile::from_preprocessor(
             nrow,
             &i32s(&format!("{SK}/IDIA"))?,
@@ -519,10 +628,13 @@ impl Model {
         } else {
             None
         };
-        // The direct mesh layout and the pool network both list their lateral rows.
+        // The direct and coupled mesh layouts and the pool network all list their lateral rows.
         let listed_laterals = direct
             .as_ref()
             .map(|direct| direct.laterals.as_slice())
+            .or(coupled_pools
+                .as_ref()
+                .map(|pools| pools.laterals.as_slice()))
             .or(pool_network.as_deref());
         let mut additional_lateral_weirs = Vec::new();
         let lateral_weir = if let Some(ids) = listed_laterals {
@@ -595,7 +707,7 @@ impl Model {
                     .iter()
                     .map(|&r| r as usize)
                     .eq(2 * nodes + 1..=nrow))
-            || (!direct_mesh_inflow && !storage_weir_family && pool_rows.len() != lateral_pool_rows)
+            || (!bound_pools && !storage_weir_family && pool_rows.len() != lateral_pool_rows)
         {
             return Err(Refusal::unsupported(
                 "network.extra_unknowns",
@@ -610,10 +722,12 @@ impl Model {
             .cross_sections()
             .map_err(|e| Refusal::invalid(e.to_string()))?;
         let mesh_laterals = if coupled {
+            // Pool laterals and pool rows are admitted only as the coupled pool reader bound them.
+            let pools_bound = coupled_pools.is_some();
             if net.reaches.len() != 1
-                || lateral_weir.is_some()
+                || (lateral_weir.is_some() && !pools_bound)
                 || storage_weir_family
-                || !pool_rows.is_empty()
+                || (!pool_rows.is_empty() && !pools_bound)
             {
                 return Err(Refusal::unsupported(
                     "network.mesh_coupling",
@@ -831,14 +945,20 @@ impl Model {
                 "P2",
             ));
         }
-        // The preprocessor includes placeholders for DW areas in IROWZSA.
-        let active_storage_rows = if coupled { &[][..] } else { storage_rows };
+        // The preprocessor includes placeholders for DW areas in IROWZSA; bound coupled pools
+        // keep only their own rows.
+        let active_storage_rows = if coupled && coupled_pools.is_none() {
+            &[][..]
+        } else {
+            storage_rows
+        };
         let storage = crate::storage::read(
             b,
             active_storage_rows,
             pool_inflows,
             pump.is_some() || gated_pool_pair,
-            direct_mesh_inflow,
+            // Pools bound beside a mesh may be unauthored; they start empty at their minimum.
+            direct_mesh_inflow || coupled_pools.is_some(),
         )?;
         let pump = pump
             .map(|station| station.bind(&storage, lateral_pool, &net))
@@ -937,54 +1057,57 @@ impl Model {
         let mut bc_up = Vec::new();
         let mut bc_down = Vec::new();
         for (r, reach) in net.reaches.iter().enumerate() {
-            bc_up.push(
-                if reach.upstream == EndKind::External && !direct_mesh_inflow {
-                    let k = bc
-                        .flow
-                        .iter()
-                        .position(|f| f.node == reach.first)
-                        .ok_or_else(|| {
-                            Refusal::unsupported(
-                                "bc.upstream_type",
-                                format!(
-                                    "reach {} upstream end has no flow hydrograph (other upstream \
+            bc_up.push(if reach.upstream == EndKind::External && !upstream_mesh {
+                let k = bc
+                    .flow
+                    .iter()
+                    .position(|f| f.node == reach.first)
+                    .ok_or_else(|| {
+                        Refusal::unsupported(
+                            "bc.upstream_type",
+                            format!(
+                                "reach {} upstream end has no flow hydrograph (other upstream \
                                  types are spec gap 2)",
-                                    r + 1
-                                ),
-                                "P1",
-                            )
-                        })?;
-                    used_flow[k] = true;
-                    Some(ExternalBc::Flow(k))
+                                r + 1
+                            ),
+                            "P1",
+                        )
+                    })?;
+                used_flow[k] = true;
+                Some(ExternalBc::Flow(k))
+            } else {
+                None
+            });
+            bc_down.push(
+                if reach.downstream == EndKind::External && downstream_mesh {
+                    // The attached area closes this end with the flow it takes at each trial.
+                    None
+                } else if reach.downstream == EndKind::External {
+                    let at = reach.last;
+                    if let Some(k) = bc.normal_depth.iter().position(|f| f.node == at) {
+                        used_nd[k] = true;
+                        Some(ExternalBc::NormalDepth(k))
+                    } else if let Some(k) = bc.stage.iter().position(|f| f.node == at) {
+                        used_sh[k] = true;
+                        Some(ExternalBc::StageHydrograph(k))
+                    } else if let Some(k) = bc.rating.iter().position(|f| f.node == at) {
+                        used_rc[k] = true;
+                        Some(ExternalBc::RatingCurve(k))
+                    } else {
+                        return Err(Refusal::unsupported(
+                            "bc.downstream_type",
+                            format!(
+                                "reach {} downstream end has no normal-depth, stage-hydrograph or \
+                             rating-curve boundary",
+                                r + 1
+                            ),
+                            "P1",
+                        ));
+                    }
                 } else {
                     None
                 },
             );
-            bc_down.push(if reach.downstream == EndKind::External {
-                let at = reach.last;
-                if let Some(k) = bc.normal_depth.iter().position(|f| f.node == at) {
-                    used_nd[k] = true;
-                    Some(ExternalBc::NormalDepth(k))
-                } else if let Some(k) = bc.stage.iter().position(|f| f.node == at) {
-                    used_sh[k] = true;
-                    Some(ExternalBc::StageHydrograph(k))
-                } else if let Some(k) = bc.rating.iter().position(|f| f.node == at) {
-                    used_rc[k] = true;
-                    Some(ExternalBc::RatingCurve(k))
-                } else {
-                    return Err(Refusal::unsupported(
-                        "bc.downstream_type",
-                        format!(
-                            "reach {} downstream end has no normal-depth, stage-hydrograph or \
-                             rating-curve boundary",
-                            r + 1
-                        ),
-                        "P1",
-                    ));
-                }
-            } else {
-                None
-            });
         }
         if used_flow
             .iter()
@@ -1027,6 +1150,17 @@ impl Model {
             SteadyModel::build(sidecar, &net, &stations, &params).map(Some)
         } else {
             Ok(None)
+        };
+        // An admitted encroachment plan: the steady initial profile takes the encroachment
+        // stations the encroached property tables were built with.
+        let steady = match steady {
+            Ok(Some(mut model)) if forms.encroachments => {
+                if let Some(stations) = encroachment_stations(h, xs.len())? {
+                    model.encroach(&stations)?;
+                }
+                Ok(Some(model))
+            }
+            other => other,
         };
         let stage = lateral_pool.map(|i| storage[i].initial);
         // Pump-connected pools take their prescribed reach profile before lateral and pump
@@ -1259,6 +1393,30 @@ fn check_pump_rules(
         ));
     }
     Ok(())
+}
+
+/// Reads the encroachment stations the property tables were built with: the `Encroachment_L_R`
+/// dataset, left stations in its first row and right stations in its second, one column per
+/// cross section in geometry order. `None` when the dataset is absent.
+fn encroachment_stations(
+    h: &fast_unsteady_bundle::hdf::H5,
+    nodes: usize,
+) -> Result<Option<Vec<[f32; 2]>>, Refusal> {
+    use fast_unsteady_bundle::capability::ENCROACHMENT_TABLE_MARKER;
+    if !h.exists(ENCROACHMENT_TABLE_MARKER)? {
+        return Ok(None);
+    }
+    let (shape, values) = h
+        .f32_array(ENCROACHMENT_TABLE_MARKER)
+        .map_err(|e| Refusal::invalid(format!("encroachment stations: {e}")))?;
+    if shape != [2, nodes as u64] || values.len() != 2 * nodes {
+        return Err(Refusal::invalid(format!(
+            "encroachment stations of shape {shape:?} for {nodes} cross sections"
+        )));
+    }
+    Ok(Some(
+        (0..nodes).map(|k| [values[k], values[nodes + k]]).collect(),
+    ))
 }
 
 /// Reads the cross section minor loss coefficients in geometry order. Unset (NaN) is no loss;

@@ -22,12 +22,15 @@ takes precedence over the warning.
 ## 2D reference locations
 
 Set `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT=1` for experimental output on supported 2D-only
-7.0 plans in US Customary units. Diffusion wave supports fixed and Courant steps. SWE-ELM
-supports fixed steps. The writer uses the compiled face and cell assignments in the input
-bundle. A line without face assignments is rejected when this switch is on.
+7.0 plans in US Customary units, with fixed or Courant steps on either equation set. The
+writer uses the compiled face and cell assignments in the input bundle. A line
+without face assignments is rejected when this switch is on.
 
 Line flow sums oriented face discharges. Water surface uses absolute discharge as the
-weight and the lowest face stage at zero flow, subject to the initial water level.
+weight and the lowest face stage at zero flow. A point reports its cell's water surface, speed
+and direction (0 to 360 degrees, counter-clockwise from the x axis). The row at time zero is the
+state before warm-up: every cell at the authored initial elevation or its own minimum, whichever
+is higher, with no flow. A point reports its cell there, and a line its lowest face stage.
 The writer emits the base and DSS hydrographs, including adaptive DSS rows where requested.
 Adaptive rows follow the boundary hydrograph's sampling, interpolation and filtering.
 The solve receipt removes fulfilled omissions and records `output.2d_reference`.
@@ -42,6 +45,15 @@ Graded against HEC-RAS 7.0.2 on Linux, with Chippewa_2D p02:
   481 adaptive DSS rows. Water Surface
   was bitwise in all 6 datasets. Flow differed in 685 of 2,601 values, by at most 0.0039 cfs
   (relative to peak, 1.9e-7, about 2 binary32 ulps).
+- **Courant steps, SWE-ELM, two lines and three points, 121 base and 25 adaptive DSS rows:** with
+  gridded rain and a curve-number layer, line and point water surface and point velocity were
+  bitwise, line flow was within 0.0039 cfs (2.1e-7 relative) and direction within 3.1e-5 degrees,
+  one binary32 step. Without rain the two lines were within 0.000061 ft and 0.37 cfs (3.2e-5), the
+  warm-up difference of that run.
+- **Courant steps, diffusion wave, the same lines and points, no rain:** water surface and point
+  velocity were bitwise, line flow was within 0.0020 cfs (1.1e-7) and direction within 3.1e-5
+  degrees.
+- **Prior water surface and restart starts** have not been graded with reference locations.
 - **Name:** the values match native, but native stores them space-padded at the longest name's
   width. The writer stores them NUL-terminated, one byte wider.
 - **Not written:** native's other line and point series, such as Area, Velocity, Top Width and
@@ -58,14 +70,15 @@ experimental feature. The reference switch alone never enables these features.
 | `geometry.calibration_region_output.2d_swe_elm` | Standalone calibration-region series |
 | `bc.2d_normal_depth.swe_elm` | Standalone normal-depth boundary |
 | `geometry.2d_infiltration_green_ampt` | Green-Ampt loss (also needs `event.2d_rainfall`) |
-| `ic.prior_ws` | Start from a prior water surface (`Startup Mode = Prior WS`) |
 
-Deficit-and-constant loss without a percent-impervious layer needs no opt-in of its own; the
-rainfall it acts on still needs `event.2d_rainfall`.
+Deficit-and-constant loss without a percent-impervious layer and a prior water-surface start need
+no opt-in of their own; the rainfall of a fixed-step plan still needs `event.2d_rainfall`.
 
 The shared curve-number reader retains its `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1` switch
 for native rounding and no-data handling. SWE-ELM still requires a single unit-theta area
-and standard convergence. These opt-ins do not enable Courant stepping for SWE-ELM.
+and standard convergence. These opt-ins do not enable Courant stepping for SWE-ELM; its own
+default form, with rain, curve-number loss and reference locations, is in
+[swe-elm-parity.md](swe-elm-parity.md#courant-stepping).
 
 ## Parity scope
 
@@ -135,6 +148,13 @@ Rules:
   `value`. The datasets the file does hold are unaffected, and the warning line says so. See
   [known gaps](known-gaps.md#additional-2d-outputs) for which routes write which names.
 - A key whose value cannot be understood is listed in `unchecked`, not guessed.
+- `HDF Write Warmup` and `HDF Face Node Velocities` are not omissions. With no warm-up steps,
+  HEC-RAS 7.0.2 writes nothing extra for `HDF Write Warmup = True` (every `Results` dataset
+  bitwise equal to the flag-off result on six Chippewa_2D derivations), so the standard result
+  set is complete and no entry is made. With warm-up steps the warm-up rows would be missing
+  from Base Output, so the plan refuses under `plan.hdf_output_flag` rather than solve with an
+  omission. HEC-RAS 7.0.2 neither stores nor honours `HDF Face Node Velocities`. See
+  [known gaps](known-gaps.md#major-gaps).
 
 ### Evidence for the key names
 
