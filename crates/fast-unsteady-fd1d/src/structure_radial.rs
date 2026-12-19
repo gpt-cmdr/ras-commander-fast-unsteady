@@ -223,6 +223,22 @@ pub(crate) struct SluiceBroad {
     pub(crate) free_coefficient: f32,
     /// Take [`STANDARD_GRAVITY`] in the gate law in place of the plan gravity.
     pub(crate) standard_gravity: bool,
+    /// Orifice (fully submerged) coefficient of the gate group.
+    pub(crate) orifice_coefficient: f32,
+    /// Opt-in (`structure.inline_gate_regimes`): evaluate the closed, sill, blended and
+    /// submerged regimes with [`SluiceBroad::evaluate_regimes`] instead of stopping the solve.
+    pub(crate) regimes: bool,
+}
+
+/// Qualification switch for the regime law of an opted-in broad-crested sluice: `centerline`
+/// (default; the centerline sluice law with the head referenced to the gate invert) or `mesh`
+/// (the 2D gate law: a `3 (HW - TW)` sluice head blended toward the orifice from a tailwater
+/// fraction of 0.67 to 0.8).
+pub const GATE_REGIME_LAW_ENV: &str = "FAST_UNSTEADY_GATE_REGIME_LAW";
+
+fn mesh_regime_law() -> bool {
+    static MESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MESH.get_or_init(|| std::env::var(GATE_REGIME_LAW_ENV).as_deref() == Ok("mesh"))
 }
 
 /// Standard gravity, 9.80665 m/s^2, in ft/s^2.
@@ -283,6 +299,8 @@ impl SluiceBroad {
         let fraction = (tailwater - gate.invert).max(0.0) / head;
         if opening.is_nan() || head.is_nan() {
             Some(FreeFlowTest::NotANumber)
+        } else if self.regimes {
+            None
         } else if opening <= 0.0 {
             Some(FreeFlowTest::ClosedGate)
         } else if head <= 0.001 {
@@ -323,6 +341,113 @@ impl SluiceBroad {
             downstream_slope: count * 0.0,
             needs_difference: false,
         })
+    }
+
+    /// Every regime of an opted-in gate (see [`Self::regimes`]): a closed gate or a head of
+    /// 0.001 ft or less passes nothing; at 1.25 openings of head or more the sluice law
+    /// (free, blended toward the submerged equation from a tailwater fraction of 0.67, fully
+    /// submerged from 0.8); at one opening or less the broad-crested weir over the gate sill
+    /// with its submergence factor; between them the weir blended into the sluice law.
+    pub(crate) fn evaluate_regimes(
+        self,
+        gate: OpenAirOverflow,
+        opening: f32,
+        headwater: f32,
+        tailwater: f32,
+        tail_energy: f32,
+        gravity: f32,
+    ) -> RadialFlow {
+        const START_SUBMERGENCE: f32 = 0.67;
+        const FULL_SUBMERGENCE: f32 = 0.8;
+        const LEAST_HEAD: f32 = 0.001;
+        let head = headwater - gate.invert;
+        if head.is_nan() || head <= LEAST_HEAD || opening.is_nan() || opening <= 0.0 {
+            return RadialFlow::default();
+        }
+        let root = if self.standard_gravity {
+            standard_gravity_root()
+        } else {
+            powf(gravity + gravity, 0.5)
+        };
+        let area_root = root * gate.width * opening;
+        let fraction = (tailwater - gate.invert).max(0.0) / head;
+        let difference = headwater - tailwater;
+        let free = || {
+            // Grouped as in `evaluate`, so free flow is the same to the bit.
+            let scale = root * self.free_coefficient * gate.width;
+            let discharge = scale * opening * powf(head, 0.5);
+            RadialFlow {
+                discharge,
+                upstream_slope: (0.5 * discharge) / head,
+                ..RadialFlow::default()
+            }
+        };
+        // `coefficient * area_root * sqrt(scale * difference)`, with its stage slopes.
+        let submerged = |coefficient: f32, scale: f32| {
+            if difference > LEAST_HEAD {
+                let discharge = coefficient * area_root * powf(scale * difference, 0.5);
+                let slope = (0.5 * discharge) / difference;
+                RadialFlow {
+                    discharge,
+                    upstream_slope: slope,
+                    downstream_slope: -slope,
+                    ..RadialFlow::default()
+                }
+            } else {
+                RadialFlow::default()
+            }
+        };
+        let sluice = if head > opening {
+            if fraction < START_SUBMERGENCE {
+                free()
+            } else if fraction >= FULL_SUBMERGENCE {
+                submerged(self.orifice_coefficient, 1.0)
+            } else {
+                let partial = if mesh_regime_law() {
+                    submerged(self.free_coefficient, 3.0)
+                } else {
+                    free()
+                };
+                let orifice = submerged(self.orifice_coefficient, 1.0);
+                let mut flow =
+                    partial.blend(orifice, START_SUBMERGENCE, FULL_SUBMERGENCE, fraction);
+                flow.downstream_slope = -flow.upstream_slope;
+                flow
+            }
+        } else {
+            RadialFlow::default()
+        };
+        let flow = if head < 1.25 * opening {
+            let ratio = if mesh_regime_law() {
+                fraction
+            } else {
+                crate::weir_submergence::blended_ratio(gate.invert, head, tailwater, tail_energy)
+            };
+            let discharge = gate.coefficient
+                * crate::weir_submergence::broad_crest_factor(ratio)
+                * gate.width
+                * powf(head, 1.5);
+            let weir = RadialFlow {
+                discharge,
+                upstream_slope: (1.5 * discharge) / head,
+                needs_difference: fraction > 0.75,
+                ..RadialFlow::default()
+            };
+            if head > opening && sluice.discharge > 0.0 {
+                weir.blend(sluice, 1.0, 1.25, head / opening)
+            } else {
+                weir
+            }
+        } else {
+            sluice
+        };
+        let count = gate.count as f32;
+        RadialFlow {
+            discharge: count * flow.discharge,
+            upstream_slope: count * flow.upstream_slope,
+            downstream_slope: count * flow.downstream_slope,
+            needs_difference: flow.needs_difference,
+        }
     }
 }
 
@@ -503,7 +628,44 @@ mod tests {
     const BROAD: SluiceBroad = SluiceBroad {
         free_coefficient: 0.65,
         standard_gravity: false,
+        orifice_coefficient: 0.8,
+        regimes: false,
     };
+
+    #[test]
+    fn opted_in_regimes_match_free_flow_and_cover_the_stopped_states() {
+        let regimes = SluiceBroad {
+            regimes: true,
+            ..BROAD
+        };
+        let gate = OpenAirOverflow {
+            width: 7.0,
+            height: 15.0,
+            invert: 590.0,
+            count: 2,
+            coefficient: 3.0,
+        };
+        // Free flow is the qualified law, bit for bit.
+        let free = BROAD.evaluate(gate, 4.0, 610.0, 595.0, GRAVITY).unwrap();
+        let same = regimes.evaluate_regimes(gate, 4.0, 610.0, 595.0, 595.0, GRAVITY);
+        assert_eq!(free.discharge.to_bits(), same.discharge.to_bits());
+        // The stopped states now have a flow instead of a stop.
+        assert!(BROAD.failed_test(gate, 0.0, 610.0, 595.0).is_some());
+        assert_eq!(regimes.failed_test(gate, 0.0, 610.0, 595.0), None);
+        let closed = regimes.evaluate_regimes(gate, 0.0, 610.0, 595.0, 595.0, GRAVITY);
+        assert_eq!(closed.discharge, 0.0);
+        let sill = regimes.evaluate_regimes(gate, 15.0, 600.0, 591.0, 591.0, GRAVITY);
+        let weir = 2.0 * 3.0 * 7.0 * 10.0_f32.powf(1.5);
+        assert!((sill.discharge - weir).abs() < 1e-2, "{}", sill.discharge);
+        let drowned = regimes.evaluate_regimes(gate, 2.0, 610.0, 608.0, 608.0, GRAVITY);
+        let orifice = 2.0 * 0.8 * 7.0 * 2.0 * (2.0 * GRAVITY * 2.0).sqrt();
+        assert!(
+            (drowned.discharge - orifice).abs() < 1e-2,
+            "{}",
+            drowned.discharge
+        );
+        assert!(drowned.downstream_slope < 0.0);
+    }
 
     #[test]
     fn standard_gravity_or_a_plan_gravity_of_32_17405_gives_the_retained_gate_flow() {

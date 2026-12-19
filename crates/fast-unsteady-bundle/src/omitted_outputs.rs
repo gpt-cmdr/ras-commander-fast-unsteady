@@ -99,9 +99,9 @@ const REASON_WRITE_DETAILED: &str = "fast-unsteady does not produce the detailed
 output this plan requests. The results HDF is not affected.";
 const REASON_COMPUTATION_LEVEL_OUTPUT: &str = "fast-unsteady does not produce the \
 computation-level output this plan requests. The results HDF is not affected.";
-const REASON_HDF_ADDITIONAL_OUTPUT: &str = "fast-unsteady writes the standard result set only \
-and does not write the additional output variables this plan requests. The datasets the results \
-HDF does contain are not affected.";
+const REASON_HDF_ADDITIONAL_OUTPUT: &str = "fast-unsteady does not write the additional output \
+variables listed for this plan: the name has no writer, or this plan's route does not write it. \
+The datasets the results HDF does contain are not affected.";
 // HEC-RAS 7.0.2 writes four columns for a connection without gates (BaldEagle N1), with stages
 // at the low point of the centerline profile; a connection without a profile has no such point.
 const REASON_CONNECTION_OUTPUT: &str = "fast-unsteady does not write `Structure Variables` or \
@@ -612,6 +612,32 @@ pub fn add_plan_hdf(record: &mut OmittedOutputs, file: &str, params: &BTreeMap<S
         detail: Vec::new(),
         reason: REASON_HDF_ADDITIONAL_OUTPUT,
     });
+}
+
+/// Narrows the `hdf_additional_output` entry of `record` to the names `written` rejects, and drops
+/// the entry once every name was written. Returns the names cleared.
+pub fn clear_written_additional_outputs(
+    record: &mut OmittedOutputs,
+    written: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut cleared = Vec::new();
+    record.entries.retain_mut(|entry| {
+        if entry.family != FAMILY_HDF_ADDITIONAL_OUTPUT {
+            return true;
+        }
+        let Some(first) = entry.requests.first_mut() else {
+            return true;
+        };
+        let (done, left): (Vec<String>, Vec<String>) = first
+            .value
+            .split(", ")
+            .map(str::to_owned)
+            .partition(|name| written(name));
+        cleared.extend(done);
+        first.value = left.join(", ");
+        !left.is_empty()
+    });
+    cleared
 }
 
 /// One `Geometry/Structures/Attributes` row, as [`add_connection_outputs`] reads it.
@@ -1313,6 +1339,21 @@ mod tests {
 
     fn p06_params() -> BTreeMap<String, Value> {
         hdf_params(Value::Texts(P06_VARIABLES.map(String::from).to_vec()))
+    }
+
+    #[test]
+    fn written_additional_outputs_leave_the_record() {
+        let mut r = OmittedOutputs::empty();
+        add_plan_hdf(&mut r, "BaldEagle.p06.hdf", &p06_params());
+        let cleared = clear_written_additional_outputs(&mut r, |name| name.starts_with("Face"));
+        assert_eq!(cleared.len(), 4);
+        assert_eq!(r.entries[0].requests[0].value, "Cell Velocity");
+        assert_eq!(r.exit_code(), WARNING_EXIT_CODE);
+        let cleared = clear_written_additional_outputs(&mut r, |_| true);
+        assert_eq!(cleared, ["Cell Velocity"]);
+        assert!(r.entries.is_empty());
+        assert!(!r.affects_exit_code());
+        assert!(clear_written_additional_outputs(&mut r, |_| true).is_empty());
     }
 
     #[test]

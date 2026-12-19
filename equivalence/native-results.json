@@ -1399,6 +1399,136 @@
     }
    ],
    "note": "One-core finite-volume and diffusion-wave reference with 289 saved rows. The coupled comparison names the retained result hash."
+  },
+  {
+   "row": 92,
+   "project": "3ReachUnsteady (derived: cross section Minor Loss)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "30827d2322d576156c64c578f69f6afc721b540aeef9cfe12cbbcb1046f7b0af",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "8badd4b1a3558f1f420aa8c40b7155332ea9134935ece062bf67d20bd19c8dbe",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "faaa24af4671d69580753df994fb22e7a50fca4d72b421822724a8dcdf213be7",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "cfc23f8c5ad1a46b5b3f8bc538ae61c172b7d22bdf15fc6d8af6fa43f43f1dc1",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Wine executor references for Minor Loss 0.3 at RS 10, 0.6 at RS 10, 0.3 at RS 10 and 9.9, and the loss-free platform baseline; the compare.py reports name the same hashes."
+  },
+  {
+   "row": 93,
+   "project": "ContExp (Wine reference)",
+   "plan": "p04",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "88e9c59df5dd054b2a3536e3dc36f0900b7dc126f1e9ef3f6f2bb76e171aa034",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Wine executor reference; the compare.py report names the same hash."
+  },
+  {
+   "row": 94,
+   "project": "Chippewa_2D (derived: 2D WS max/RMS/stalling tolerances)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "b1a052f6d00c93b451716e2e2e1fa3fb24153aeb5e9b47deb1bc49bd3872f10b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f3bce7f472a418bcc62a40164713bd3f23fc370d3ca5c6546f0968cf4ebc8b49",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "28f079df6102f03eb294137b265e09e25f6a98e491615f41ea47c0140f023089",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Wine executor references with the advanced convergence test off, on, and the stock plan; the compare.py reports name the same hashes."
+  },
+  {
+   "row": 95,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant, SWE-ELM)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5f861a8c8d8bfd4faed2151c9c77c44a53a2c1ab3a13a5875741e17a59da1123",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core SWE-ELM native result for the base deficit-and-constant inputs."
+  },
+  {
+   "row": 96,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, Green-Ampt)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "664cde7d03d57b9c016b1f6b65391a9c02526b9686004bbda55dec68203d2677",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "181b2407588919a0586c0ba3f1b2d9a93d2db58aab641b0443966a80ede0fbe6",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b7e0b240412657220dc58c92934c3ea69fa61c131df8edbe187b1c4a6be804e8",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b3702daab3c0d839b5cde299dd3fd0ae6ce5ed7cf30292951f46432e2f7d5c58",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f34124d8ddf63de80fbc099cfad267f6bcc0936c482c3fc527f8ae87d0c7a5af",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results for loam, clay, sand, loam on SWE-ELM and the near-saturated soil, in that order."
+  },
+  {
+   "row": 97,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, Prior WS from a p01 result)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "0d690480c2038bd8fed573ecc47950e46c0ec0843439b8948745856334095f0e",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c740671643eccd1a5566785dc40e0cfcca797da64d6e266b4cc3eeaf6ad02f87",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results of the Prior WS start on diffusion wave and on SWE-ELM, in that order."
   }
  ]
 }

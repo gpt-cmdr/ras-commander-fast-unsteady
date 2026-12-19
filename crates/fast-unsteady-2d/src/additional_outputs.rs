@@ -1,16 +1,17 @@
 //! Optional 2D result variables a plan names in `HDF Additional Output Variables`.
 //!
-//! The engine writes none of them by default. [`WRITE_ADDITIONAL_OUTPUTS`] is the switch, and it
-//! is off: a plan that names `Face Flow` still gets the omitted-outputs record and exit code 4.
-//! Opening the switch needs its own native comparison (the BE-p18v native carries the reference
-//! datasets). The writers behind it are ready so the comparison can run inside the engine.
+//! The fixed-step and Courant routes of a standalone diffusion-wave or SWE-ELM area write the
+//! five named below; they were graded against HEC-RAS 7.0.2 natives of both solvers. A route
+//! that does not write a name (a SWE-ELM area laterally coupled to a 1D river) leaves it in the
+//! omitted-outputs record, as does a name without a writer: the CLI drops a name from that record
+//! only once the results tree holds its datasets in every 2D area.
 
 use fast_unsteady_bundle::hdf::Value;
 use fast_unsteady_bundle::omitted_outputs::requested_additional_outputs;
 use std::collections::BTreeMap;
 
-/// INTEGRATION switch for writing the additional 2D outputs below. Off.
-pub const WRITE_ADDITIONAL_OUTPUTS: bool = false;
+/// Switch for writing the additional 2D outputs below. On.
+pub const WRITE_ADDITIONAL_OUTPUTS: bool = true;
 
 /// Which additional outputs the engine writes for this run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -22,8 +23,8 @@ pub struct AdditionalOutputs {
     /// `Face Eddy Viscosity` and `Cell Eddy Viscosity - X/Y`: zeros, written only for a plan
     /// whose turbulence formulation is `None` (see `Model::read`).
     pub face_eddy_viscosity: bool,
-    /// Summary `Maximum Face Shear Stress`: HEC-RAS 7.0.2 writes zeros for every face; the
-    /// engine reproduces that. The `Face Shear Stress` time series is not written.
+    /// `Face Shear Stress` (lb/ft², see [`face_shear`]) and the summary `Maximum Face Shear
+    /// Stress`, which HEC-RAS 7.0.2 writes as zeros for every face.
     pub summary_face_shear: bool,
     /// `Cell Velocity - Velocity X` / `- Y` (ft/s): the weighted least-squares fit of the face
     /// velocities, only where [`crate::cell_velocity::refusal`] finds none.
@@ -75,12 +76,12 @@ const WATER_DENSITY: f64 = 1.94;
 /// Hydraulic radius at or below which a face has no shear, ft.
 const SHEAR_DRY_RADIUS: f64 = 1e-6;
 
-/// `Face Shear Stress` of one diffusion-wave face, lb/ft². Opt-in: no writer calls it, so no run
-/// writes the series. `gravity` is the plan's float32 `Gravity` attribute, widened here, not the
-/// double of the same decimal. `radius`, `conveyance` (R^(2/3) / (n / 1.486)) and `speed` belong
-/// to the stage that entered the step's last outer iteration; `velocity` is the solved face
-/// velocity. Static-confirmed, ungraded.
-#[cfg_attr(not(test), allow(dead_code))]
+/// `Face Shear Stress` of one face, lb/ft²: water density times the friction slope
+/// `R g / K^2` times `speed` times the signed face `velocity`. `gravity` is the plan's float32
+/// `Gravity` attribute, widened here, not the double of the same decimal. `radius`, `conveyance`
+/// `K` (R^(2/3) / (n / 1.486)) and `speed` are the solver's friction terms of the step (diffusion
+/// wave: the face section and water-surface gradient the step's face terms were formed from;
+/// SWE-ELM: those of the accepted sweep). Graded against HEC-RAS 7.0.2 on both solvers.
 pub(crate) fn face_shear(
     gravity: f32,
     radius: f64,
@@ -112,8 +113,8 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off() {
-        const { assert!(!WRITE_ADDITIONAL_OUTPUTS) };
+    fn the_switch_is_on() {
+        const { assert!(WRITE_ADDITIONAL_OUTPUTS) };
     }
 
     #[test]
@@ -130,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_that_names_face_flow_writes_nothing_while_the_switch_is_off() {
+    fn a_plan_writes_the_outputs_it_names() {
         let mut params = BTreeMap::new();
         params.insert(
             "HDF Additional Output Variables".to_owned(),
@@ -141,9 +142,9 @@ mod tests {
                 "Face Shear Stress".to_owned(),
             ]),
         );
-        assert_eq!(
-            AdditionalOutputs::from_plan_parameters(&params),
-            AdditionalOutputs::default()
-        );
+        let written = AdditionalOutputs::from_plan_parameters(&params);
+        assert!(written.face_flow && written.face_water_surface);
+        assert!(written.face_eddy_viscosity && written.summary_face_shear);
+        assert!(!written.cell_velocity);
     }
 }

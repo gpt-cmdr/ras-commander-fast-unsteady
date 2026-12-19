@@ -67,6 +67,11 @@ pub(crate) struct StepCheckpoint<'a> {
 struct SweepFace {
     area: f64,
     momentum: FrozenFaceMomentum,
+    /// The stage the face section was taken at in this sweep, ft.
+    stage: f64,
+    /// Friction radius (ft), roughness (Manning n / 1.486) and speed (ft/s) of this sweep's
+    /// friction factor; zeros where the face carries no friction.
+    friction: [f64; 3],
 }
 
 pub struct SweElm<'a> {
@@ -79,9 +84,15 @@ pub struct SweElm<'a> {
     outer_reference_stage: Vec<f64>,
     /// Accepted section areas, retained only for reference and region output.
     output_sections: Option<Vec<f64>>,
+    /// Accepted face section stages and friction inputs (see [`SweepFace`]), retained only for
+    /// the additional face outputs.
+    output_face_stage: Option<Vec<f64>>,
+    output_friction: Option<Vec<[f64; 3]>>,
     /// Section elevations for just the faces crossed by reference lines.
     reference_stages: std::collections::BTreeMap<usize, f64>,
     gravity: f64,
+    /// Coriolis parameter `2 Omega sin(latitude)`, 1/s; zero when the plan switches it off.
+    coriolis: f64,
     inverse_distance: Vec<f64>,
     node_fit: NodeVelocityFit,
     terminal_fit: TerminalVelocityFit,
@@ -99,6 +110,7 @@ pub struct SweElm<'a> {
 /// Stage bits and the `storage` result for that stage. The initial key is a NaN pattern,
 /// for which `storage` returns the initial (0, 0) anyway.
 type StorageMemo = (u64, f64, f64);
+
 const EMPTY_STORAGE_MEMO: StorageMemo = (u64::MAX, 0.0, 0.0);
 
 #[inline]
@@ -117,16 +129,37 @@ impl<'a> SweElm<'a> {
         h5: &H5,
         area: &'a FlowArea,
         lines: &'a [BoundaryLine],
-        mut full_solver: Box<dyn LinearSolver>,
+        full_solver: Box<dyn LinearSolver>,
         partial_solver: Box<dyn LinearSolver>,
     ) -> Result<Self, String> {
-        let gravity = h5
-            .attrs("Plan Data/Plan Parameters")?
+        Self::new_from(h5, area, lines, full_solver, partial_solver, None)
+    }
+
+    /// [`Self::new`] from a given starting state: the physical cells' water surface and every
+    /// face's normal velocity (a `Prior WS` startup). The ghost cells and boundaries are set
+    /// from the stage as at a computed start.
+    pub(crate) fn new_from(
+        h5: &H5,
+        area: &'a FlowArea,
+        lines: &'a [BoundaryLine],
+        mut full_solver: Box<dyn LinearSolver>,
+        partial_solver: Box<dyn LinearSolver>,
+        start: Option<(Vec<f64>, Vec<f64>)>,
+    ) -> Result<Self, String> {
+        let parameters = h5.attrs("Plan Data/Plan Parameters")?;
+        let gravity = parameters
             .get("Gravity")
             .and_then(Value::as_f64)
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value > 0.0)
             .ok_or("SWE-ELM requires positive plan gravity")?;
+        let coriolis = match super::coriolis_setting(&parameters) {
+            super::CoriolisSetting::Off => 0.0,
+            super::CoriolisSetting::On { latitude } => super::coriolis_parameter(latitude),
+            super::CoriolisSetting::Unusable(why) => {
+                return Err(format!("SWE-ELM Coriolis: {why}"));
+            }
+        };
         let mesh = &area.mesh;
         let full_rows: Vec<_> = (0..mesh.physical_cell_count).collect();
         let full_pressure = ActivePressure::new(mesh, &full_rows).map_err(|e| e.to_string())?;
@@ -135,27 +168,38 @@ impl<'a> SweElm<'a> {
             .map_err(|e| e.to_string())?;
 
         let terminal_fit = TerminalVelocityFit::read(h5, area)?;
-        let mut stage = initial_stage(mesh, lines);
+        let (mut stage, velocity) = match start {
+            Some((stage, velocity)) => {
+                if stage.len() != mesh.physical_cell_count || velocity.len() != mesh.faces.len() {
+                    return Err("SWE-ELM starting state disagrees with the mesh".into());
+                }
+                (stage, velocity)
+            }
+            None => (initial_stage(mesh, lines), vec![0.0; mesh.faces.len()]),
+        };
         stage.resize(mesh.cells.len(), 0.0);
         let mut boundaries = PrescribedBoundaries::new_with_state(area, lines, &stage)?;
         let initial = boundaries.update_with_state(0.0, None, &stage, &[])?;
         set_ghost_stages(area, &mut stage, initial, true);
         let state = State {
             stage,
-            normal_velocity: vec![0.0; mesh.faces.len()],
+            normal_velocity: velocity.clone(),
             terminal: terminal_fit.empty_fields(),
         };
         Ok(Self {
             area,
             boundaries,
             state,
-            carry_velocity: vec![0.0; mesh.faces.len()],
-            reported_velocity: vec![0.0; mesh.faces.len()],
+            carry_velocity: velocity.clone(),
+            reported_velocity: velocity,
             output_discharge: vec![0.0; mesh.faces.len()],
             outer_reference_stage: Vec::new(),
             output_sections: None,
+            output_face_stage: None,
+            output_friction: None,
             reference_stages: Default::default(),
             gravity: f64::from(gravity),
+            coriolis,
             inverse_distance: projected_inverse_distances(mesh)?,
             node_fit: NodeVelocityFit::read(h5, area)?,
             terminal_fit,
@@ -272,6 +316,50 @@ impl<'a> SweElm<'a> {
             self.reference_stages.insert(face, elevation);
         }
         self.output_sections = Some(vec![0.0; self.area.mesh.faces.len()]);
+    }
+
+    /// Keep the accepted face discharge, section stage and friction inputs of every face for the
+    /// additional face outputs. The hydraulics do not depend on it.
+    pub(crate) fn track_face_outputs(&mut self) {
+        let faces = self.area.mesh.faces.len();
+        if self.output_sections.is_none() {
+            self.output_sections = Some(vec![0.0; faces]);
+        }
+        self.output_face_stage = Some(vec![0.0; faces]);
+        self.output_friction = Some(vec![[0.0; 3]; faces]);
+    }
+
+    /// The accepted face section stages (ft), when [`Self::track_face_outputs`] is on.
+    pub(crate) fn output_face_stage(&self) -> Option<&[f64]> {
+        self.output_face_stage.as_deref()
+    }
+
+    /// `Face Shear Stress` of every face, lb/ft², from the friction inputs of the accepted
+    /// sweep and the reported face velocity; `None` unless [`Self::track_face_outputs`] is on.
+    /// `section` replaces a face's hydraulic radius and roughness where it returns them.
+    pub(crate) fn output_shear_stress(
+        &self,
+        section: impl Fn(usize) -> Option<(f64, f64)>,
+    ) -> Option<Vec<f32>> {
+        let friction = self.output_friction.as_ref()?;
+        let gravity = self.gravity as f32;
+        Some(
+            friction
+                .iter()
+                .zip(&self.reported_velocity)
+                .enumerate()
+                .map(|(face, (&[radius, roughness, speed], &velocity))| {
+                    let (radius, roughness) = section(face).unwrap_or((radius, roughness));
+                    if roughness <= 0.0 {
+                        return 0.0;
+                    }
+                    let conveyance = crate::native_pow::pow(radius, 2.0 / 3.0) / roughness;
+                    crate::additional_outputs::face_shear(
+                        gravity, radius, conveyance, speed, velocity,
+                    )
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn reference_stage(&self, face: usize) -> f64 {
@@ -420,6 +508,17 @@ impl<'a> SweElm<'a> {
         let mut trace_velocity = vec![0.0; mesh.faces.len()];
         let mut known = vec![0.0; mesh.faces.len()];
         let mut weights = vec![0.0; mesh.faces.len()];
+        let track_faces = self.output_face_stage.is_some();
+        let mut face_stage = if track_faces {
+            vec![0.0; mesh.faces.len()]
+        } else {
+            Vec::new()
+        };
+        let mut friction = if track_faces {
+            vec![[0.0; 3]; mesh.faces.len()]
+        } else {
+            Vec::new()
+        };
         let mut stage_faces = Vec::new();
         let seconds = controls.seconds;
         let gravity_step = self.gravity * seconds;
@@ -501,6 +600,13 @@ impl<'a> SweElm<'a> {
                         *area = face_section(face).1.area;
                     }
                 });
+                if track_faces {
+                    for (face, stage) in face_stage.iter_mut().enumerate() {
+                        if !grid.face_mask[face] {
+                            *stage = face_section(face).0;
+                        }
+                    }
+                }
             }
 
             // Each face's momentum depends only on the frozen sweep state. Faces are
@@ -511,7 +617,7 @@ impl<'a> SweElm<'a> {
                 let no_advection = mesh.boundary_cell(face).is_some()
                     && prescribed[face].is_none()
                     && !structure_face[face];
-                let (_, section, radius) = face_section(face);
+                let (section_stage, section, radius) = face_section(face);
                 // Native traces the perimeter faces of a structure connection
                 // and applies friction to them wherever they are wet, whether
                 // or not the structure is passing flow through the face.
@@ -530,12 +636,24 @@ impl<'a> SweElm<'a> {
                         )
                         .map_err(|e| format!("face {face}: characteristic trace {e:?}"))?
                         .map_or(0.0, |path| {
-                            self.terminal_fit.departure_components(
+                            let components = self.terminal_fit.departure_components(
                                 mesh,
                                 &previous.terminal,
                                 face,
                                 path,
-                            )[0]
+                            );
+                            // Coriolis off leaves the departure normal velocity untouched,
+                            // signed zeros included.
+                            if self.coriolis == 0.0 {
+                                components[0]
+                            } else {
+                                super::coriolis_normal_velocity(
+                                    components,
+                                    1.0,
+                                    seconds,
+                                    self.coriolis,
+                                )
+                            }
                         })
                 };
                 let (friction_section, friction_radius) = if mesh.legacy_swe
@@ -569,6 +687,7 @@ impl<'a> SweElm<'a> {
                 } else {
                     (section, radius)
                 };
+                let mut friction = [0.0; 3];
                 let gamma = if !no_advection && friction_radius > MINIMUM_RADIUS {
                     let power = crate::native_pow::pow(friction_radius, 4.0 / 3.0);
                     let speed = if sweep == 1 {
@@ -576,6 +695,7 @@ impl<'a> SweElm<'a> {
                     } else {
                         previous.terminal.friction_speed(&iterate.terminal, face)
                     };
+                    friction = [friction_radius, friction_section.manning_n, speed];
                     manning_gamma(power, friction_section.manning_n, speed, gravity_step)
                 } else {
                     0.0
@@ -590,6 +710,8 @@ impl<'a> SweElm<'a> {
                     SweepFace {
                         area: section.area,
                         momentum,
+                        stage: section_stage,
+                        friction,
                     },
                 ))
             };
@@ -599,6 +721,10 @@ impl<'a> SweElm<'a> {
             for (&face, result) in faces.iter().zip(evaluated) {
                 let (section_area, sweep_face) = result?;
                 area[face] = section_area;
+                if track_faces {
+                    face_stage[face] = sweep_face.stage;
+                    friction[face] = sweep_face.friction;
+                }
                 known[face] = sweep_face.momentum.known_volume(section_area, seconds);
                 weights[face] = sweep_face
                     .momentum
@@ -809,6 +935,12 @@ impl<'a> SweElm<'a> {
                     for (face, &section) in area.iter().enumerate() {
                         self.output_discharge[face] = iterate.normal_velocity[face] * section;
                     }
+                }
+                if let Some(stages) = &mut self.output_face_stage {
+                    stages.copy_from_slice(&face_stage);
+                }
+                if let Some(inputs) = &mut self.output_friction {
+                    inputs.copy_from_slice(&friction);
                 }
                 for face in boundary.iter() {
                     let section = match face.prescription {

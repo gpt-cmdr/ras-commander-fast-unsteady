@@ -1,9 +1,8 @@
 //! `Cell Velocity - Velocity X` and `- Velocity Y`: the cell velocity vector HEC-RAS 7.0.2 reports
 //! for a 2D cell, as a weighted least-squares fit of the face normal velocities.
 //!
-//! The rule is a hypothesis until a native confirms it; the p06 native reproduces it
-//! for all but 3 to 12 cells per row. For each cell, in the stored face order, with the face unit
-//! normal `n`, the face velocity `V`, the face flow area `A` and the cell plan area `P`:
+//! For each cell, in the stored face order, with the face unit normal `n`, the face velocity `V`,
+//! the face flow area `A` and the cell plan area `P`:
 //!
 //! ```text
 //! w   = max(A / P, 0.001)
@@ -17,8 +16,12 @@
 //! area is under 0.1% of the plan area, keep the floor weight with their own (usually zero)
 //! velocity, so a cell of all-floor faces reduces to the unweighted fit.
 //!
-//! The writer is dormant: it runs only while [`crate::additional_outputs::WRITE_ADDITIONAL_OUTPUTS`]
-//! is on, and never for the cases listed in [`Refusal`], where the rule has not been read.
+//! `A` is the area the reported face flow and velocity imply (`Face Flow / Face Velocity`, zero
+//! where the velocity is zero). With the native face values as inputs the rule reproduces every
+//! cell of every row of HEC-RAS 7.0.2 diffusion-wave and SWE-ELM natives to binary32 rounding; a
+//! cell that differs between the engine and a native differs in its face velocities. The writer
+//! runs only while [`crate::additional_outputs::WRITE_ADDITIONAL_OUTPUTS`] is on, and never for
+//! the cases listed in [`Refusal`], where the rule has not been read.
 
 use crate::forcing::table_section;
 use crate::geometry::FlowArea;
@@ -41,8 +44,6 @@ pub enum Refusal {
     PerotUhKeyword,
     /// A `CELL_VELOCITY_WLS` / `WLS` keyword (same reason).
     WlsKeyword,
-    /// SWE-ELM: the rule was read for the diffusion-wave solver type only.
-    SweElm,
 }
 
 impl Refusal {
@@ -60,9 +61,6 @@ impl Refusal {
             Self::WlsKeyword => {
                 "Cell Velocity is not written when the plan carries a WLS keyword: no native shows the output ignores it"
             }
-            Self::SweElm => {
-                "Cell Velocity is not written for SWE-ELM: the rule was read for the diffusion-wave solver type"
-            }
         }
     }
 }
@@ -75,12 +73,9 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 
 /// The reason Cell Velocity must stay omitted for this plan, or `None` when the rule applies.
 /// `texts` are the plan text and sidecars that could carry a velocity keyword.
-pub fn refusal<S: AsRef<str>>(units_system: &str, equation: &str, texts: &[S]) -> Option<Refusal> {
+pub fn refusal<S: AsRef<str>>(units_system: &str, texts: &[S]) -> Option<Refusal> {
     if units_system != "US Customary" {
         return Some(Refusal::SiUnits);
-    }
-    if equation != "Diffusion Wave" {
-        return Some(Refusal::SweElm);
     }
     for text in texts {
         for word in words(text.as_ref()) {
@@ -217,30 +212,16 @@ mod tests {
     #[test]
     fn refusals_are_typed() {
         let none: [&str; 0] = [];
-        assert_eq!(refusal("US Customary", "Diffusion Wave", &none), None);
-        assert_eq!(
-            refusal("SI Units", "Diffusion Wave", &none),
-            Some(Refusal::SiUnits)
-        );
-        assert_eq!(
-            refusal("US Customary", "SWE-ELM", &none),
-            Some(Refusal::SweElm)
-        );
+        assert_eq!(refusal("US Customary", &none), None);
+        assert_eq!(refusal("SI Units", &none), Some(Refusal::SiUnits));
         for (text, kind) in [
             ("Run HTab= 1\nCELL_VELOCITY_PEROT=1", Refusal::PerotKeyword),
             ("cell_velocity_perot_uh = -1", Refusal::PerotUhKeyword),
             ("x\nWLS=1", Refusal::WlsKeyword),
         ] {
-            assert_eq!(
-                refusal("US Customary", "Diffusion Wave", &[text]),
-                Some(kind),
-                "{text}"
-            );
+            assert_eq!(refusal("US Customary", &[text]), Some(kind), "{text}");
         }
         // A word that merely contains a keyword is not a keyword.
-        assert_eq!(
-            refusal("US Customary", "Diffusion Wave", &["SHOWLS=1 PEROTS"]),
-            None
-        );
+        assert_eq!(refusal("US Customary", &["SHOWLS=1 PEROTS"]), None);
     }
 }

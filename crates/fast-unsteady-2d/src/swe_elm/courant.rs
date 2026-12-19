@@ -89,10 +89,12 @@ fn record_adaptive(
         output,
         &model.geometry.areas[0],
         engine,
+        model.additional,
         step_seconds,
         false,
         true,
         initial,
+        None,
     );
     move_hydrograph_row_to_adaptive(output, courant)
 }
@@ -161,6 +163,9 @@ pub(crate) fn run(
         make_solver(true),
     )?;
     engine.set_workers(workers);
+    if model.additional.any() {
+        engine.track_face_outputs();
+    }
     let mut output = AreaOutput::new(&area.mesh, boundaries, times.len(), true);
     let controls = |seconds: f64| StepControls {
         seconds,
@@ -450,10 +455,12 @@ pub(crate) fn run(
             &mut output,
             area,
             &engine,
+            model.additional,
             accepted_step,
             true,
             false,
             row == 0,
+            None,
         );
         if let Some(last) = output.computations.last_mut() {
             last.courant = Some(area_courant);

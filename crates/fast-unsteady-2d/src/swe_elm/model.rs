@@ -2,12 +2,14 @@
 
 use super::boundary::Prescription;
 use super::step::{StepControls, SweElm};
+use crate::additional_outputs::AdditionalOutputs;
 use crate::boundary::{BoundaryKind, BoundaryLine};
 use crate::coupling::{PoolConnection, warmup_outflow_fraction};
+use crate::forcing::starting_perimeter_section;
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage;
 use crate::infiltration::{InfiltrationLoss, LossState};
-use crate::model::{AreaOutput, Model, Output, RegionRun};
+use crate::model::{AreaOutput, Model, Output, PriorState, RegionRun};
 use crate::precipitation::{GriddedRain, RainState};
 use crate::reference_output::Samples;
 use crate::route::{
@@ -150,8 +152,16 @@ pub(crate) fn preconditions(
         );
     }
     for loss in model.infiltration.iter().flatten() {
+        if loss.is_deficit_constant()
+            && crate::route::swe_deficit_constant_admitted(loss.has_impervious())
+            && model.ruleset == fast_unsteady_bundle::ruleset::RuleSet::Hecras70
+        {
+            continue;
+        }
         let (gate, what) = if loss.is_deficit_constant() {
             (Gate::DeficitConstant, "deficit-and-constant")
+        } else if loss.is_green_ampt() {
+            (Gate::GreenAmpt, "Green-Ampt")
         } else {
             (Gate::SweCurveNumber, "curve-number")
         };
@@ -254,14 +264,22 @@ fn run_fixed_step(
     let dt = model.base_step_seconds;
     let times = axis(model.start, model.end, model.output_seconds)?;
     let end = model.end - model.start;
-    let mut engine = SweElm::new(
+    let start = model
+        .prior
+        .as_ref()
+        .map(|prior| (prior.stage(&area.mesh), prior.velocity()));
+    let mut engine = SweElm::new_from(
         &bundle.h5,
         area,
         boundaries,
         make_solver(false),
         make_solver(true),
+        start,
     )?;
     engine.set_workers(workers);
+    if model.additional.any() {
+        engine.track_face_outputs();
+    }
     let mut output = AreaOutput::new(&area.mesh, boundaries, times.len(), true);
     let locations = model.reference_locations.first().filter(|l| !l.is_empty());
     output.reference = locations.map(|l| Samples::new(l, None));
@@ -290,7 +308,10 @@ fn run_fixed_step(
         .as_ref()
         .map_or(&[][..], |pool| pool.segment_faces.as_slice());
     let mut pool = model.pool_connection.as_ref().map(PoolConnection::start);
-    let area_warmup = if pool.is_some() {
+    // A prior water surface starts the run as it is, without the area warm-up.
+    let area_warmup = if model.prior.is_some() {
+        0
+    } else if pool.is_some() {
         (setup.warm_seconds as f64 / 3600.0 / f64::from(step_hours)) as usize
     } else {
         (setup.warm_seconds as f64 / warm.seconds).round() as usize
@@ -458,10 +479,12 @@ fn run_fixed_step(
                 &mut output,
                 area,
                 &engine,
+                model.additional,
                 seconds as f32,
                 base,
                 dss,
                 k == 0,
+                model.prior.as_ref(),
             );
         }
     }
@@ -500,20 +523,114 @@ fn run_fixed_step(
     })
 }
 
+/// The additional series of one base-output row, all from the last accepted sweep (on the
+/// starting row, the last warmup sweep): `Face Flow` (the face discharge), `Face Water Surface`
+/// (the stage of the face section, floored at the invert on a perimeter face), `Face Shear
+/// Stress` and `Cell Velocity`. On the starting row a perimeter face reports its stage and shear
+/// through [`starting_perimeter_section`]. Before any sweep the stage, flow and shear are zero.
+fn record_face_outputs(
+    output: &mut AreaOutput,
+    area: &FlowArea,
+    engine: &SweElm<'_>,
+    additional: AdditionalOutputs,
+    initial: bool,
+) {
+    let mesh = &area.mesh;
+    let velocity = engine.output_velocity();
+    let faces = velocity.len();
+    let starting: Vec<_> = (0..faces)
+        .map(|face| {
+            initial
+                .then(|| starting_perimeter_section(area, face, &engine.state().stage))
+                .flatten()
+        })
+        .collect();
+    let flow = engine.output_discharge();
+    if additional.face_flow {
+        output.face_flow.extend(flow.iter().map(|&q| q as f32));
+    }
+    if additional.face_water_surface {
+        match engine.output_face_stage() {
+            Some(stages) => output
+                .face_water_surface
+                .extend(stages.iter().enumerate().map(|(face, &stage)| {
+                    let invert = f64::from(mesh.faces[face].minimum_elevation);
+                    let stage = match (&starting[face], mesh.boundary_cell(face)) {
+                        (Some((stage, _, _)), _) => *stage,
+                        (None, Some(_)) => stage.max(invert),
+                        (None, None) => stage,
+                    };
+                    stage as f32
+                })),
+            None => output
+                .face_water_surface
+                .extend(std::iter::repeat_n(0.0, faces)),
+        }
+    }
+    if additional.summary_face_shear {
+        let sections = |face: usize| {
+            starting[face]
+                .as_ref()
+                .map(|start| (start.2, start.1.manning_n))
+        };
+        match engine.output_shear_stress(sections) {
+            Some(shear) => output.face_shear_stress.extend(shear),
+            None => output
+                .face_shear_stress
+                .extend(std::iter::repeat_n(0.0, faces)),
+        }
+    }
+    if additional.cell_velocity {
+        // The fit weighs each face by the area its reported flow and velocity imply.
+        let weights: Vec<f64> = (0..faces)
+            .map(|face| {
+                let v = velocity[face];
+                if v == 0.0 {
+                    0.0
+                } else {
+                    (flow[face] / v).abs()
+                }
+            })
+            .collect();
+        crate::cell_velocity::append_cell_velocities(
+            mesh,
+            velocity,
+            &weights,
+            &mut output.cell_velocity_x,
+            &mut output.cell_velocity_y,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     output: &mut AreaOutput,
     area: &FlowArea,
     engine: &SweElm<'_>,
+    additional: AdditionalOutputs,
     step_seconds: f32,
     base: bool,
     dss: bool,
     initial: bool,
+    prior: Option<&PriorState>,
 ) {
     let stage = &engine.state().stage;
     let velocities = engine.output_velocity();
     let discharge = engine.output_discharge();
+    let mesh = &area.mesh;
+    // The first row of a prior-water-surface start reports each imposed-flow face with the
+    // start value split over the line, at the face invert raised to the area's initial
+    // elevation, and the line at its lowest face stage (as the diffusion-wave writer does).
+    let prior_start = prior.filter(|_| initial);
     for (line, (flow_stage, faces)) in output.boundaries.iter_mut().zip(engine.boundary_samples()) {
         let sample = |face: &super::boundary::PrescribedFace| {
+            if let Some(prior) = prior_start
+                && let Prescription::Flow(prescribed) = face.prescription
+            {
+                let outward = f64::from(face.outward_sign) * prescribed;
+                let flow = if outward == 0.0 { 0.0 } else { -outward };
+                return [prior.first_row_flow_face(mesh, face.index), flow as f32];
+            }
             let outward = f64::from(face.outward_sign) * discharge[face.index];
             let flow = match face.prescription {
                 Prescription::Flow(_) if initial => 0.0,
@@ -530,6 +647,10 @@ pub(crate) fn record(
         let samples: Vec<_> = faces.iter().map(sample).collect();
         let stage = match faces[0].prescription {
             Prescription::NormalDepth(_) => normal_depth_line_stage(&samples),
+            Prescription::Flow(_) if prior_start.is_some() => samples
+                .iter()
+                .map(|row| row[0])
+                .fold(f32::INFINITY, f32::min),
             Prescription::Flow(_) => crate::forcing::flow_line_stage(&samples),
             _ => flow_stage.unwrap_or(samples[0][0]),
         };
@@ -558,9 +679,24 @@ pub(crate) fn record(
         }
     }
     if base {
+        let start = output.water_surface.len();
         output.water_surface.extend(stage.iter().map(|&z| z as f32));
+        // The first row of a prior-water-surface start reports the ghost cells at their prior
+        // values, raised to the face inverts.
+        if let Some(prior) = prior_start {
+            for (face, f) in mesh.faces.iter().enumerate() {
+                if let Some((cell, _)) = mesh.boundary_cell(face) {
+                    let ghost = if f.cells[0] == cell {
+                        f.cells[1]
+                    } else {
+                        f.cells[0]
+                    };
+                    output.water_surface[start + ghost] = prior.first_row_ghost(mesh, ghost, face);
+                }
+            }
+        }
+        record_face_outputs(output, area, engine, additional, initial);
     }
-    let mesh = &area.mesh;
     let mut volume = 0.0;
     let mut maximum = (f64::NEG_INFINITY, -1);
     let mut minimum = (f64::INFINITY, -1);

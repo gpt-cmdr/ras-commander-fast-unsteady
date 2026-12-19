@@ -542,6 +542,9 @@ pub struct Admissions {
     /// Read stepped same-mesh crest faces above their last table knot
     /// (`geometry.same_mesh_crest_above_last_knot`; needs the form above).
     pub same_mesh_above_last_knot: bool,
+    /// Solve a plan with "2D Advanced Convergence" on with the standard water-surface test only
+    /// (`plan.2d_advanced_convergence`; 2D-only diffusion wave).
+    pub advanced_convergence: bool,
 }
 
 /// Feature key of the `Geometry/Connections` authoring lines of opted-in same-mesh connections.
@@ -1217,6 +1220,13 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
             )),
             Err(e) => f.push(refuse("ic.restart_file", e, "P5")),
         },
+        // The 2D routes take the prior-run water surface (and SWE-ELM face velocities) that the
+        // preprocessor stores per area; this report has no 2D route, so it refuses by its key.
+        Some(PRIOR_WS_MODE) => f.push(refuse(
+            PRIOR_WS_KEY,
+            "Startup Mode = Prior WS (per-cell water surface from a prior run)",
+            "P5",
+        )),
         Some(m) => f.push(refuse(
             "ic.startup_mode",
             format!("Startup Mode = {m}"),
@@ -1313,6 +1323,12 @@ const IC_STORAGE_AREA_DATASETS: [&str; 3] = [
     "Storage Area Names",
 ];
 const IC_POINT_DATASETS: [&str; 2] = ["IC Point Elevations", "IC Point Names"];
+/// Refusal key of `Startup Mode = Prior WS` outside a route that applies it.
+pub const PRIOR_WS_KEY: &str = "ic.prior_ws";
+/// The `Startup Mode` of a prior-run water surface.
+pub const PRIOR_WS_MODE: &str = "Prior WS";
+/// Members of `Initial Conditions/2D Flow Areas/<area>` in the prior water-surface form.
+pub const PRIOR_WS_DATASETS: [&str; 2] = ["Face Velocity", "Water Surface"];
 
 /// What `Event Conditions/Unsteady/Initial Conditions` holds beyond its attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1330,6 +1346,9 @@ pub struct InitialConditionsMembers {
     pub ic_points: bool,
     /// The caller opted in to applying IC point levels ([`Admissions::ic_point_levels`]).
     pub levels_admitted: bool,
+    /// `2D Flow Areas/<area>` groups holding exactly [`PRIOR_WS_DATASETS`]: the prior-run water
+    /// surface a `Prior WS` startup applies.
+    pub prior_areas: Vec<String>,
 }
 
 /// Stored beside the point datasets in 7.x plan files. A nonzero value is refused (assumption: it
@@ -1355,6 +1374,15 @@ impl InitialConditionsMembers {
             }
         }
         m
+    }
+
+    /// The prior water-surface form: the `2D Flow Areas` group holds only per-area groups of
+    /// [`PRIOR_WS_DATASETS`] (whether a route applies them is the route's decision).
+    pub fn prior_form(&self) -> bool {
+        self.area_group
+            && !self.prior_areas.is_empty()
+            && self.finite_cells.is_empty()
+            && self.unreadable_areas.is_empty()
     }
 
     /// The admitted IC point form: the caller opted in, and the plan holds both the point
@@ -1403,7 +1431,7 @@ impl InitialConditionsMembers {
             return None;
         }
         let mut parts = Vec::new();
-        if self.area_group {
+        if self.area_group && !self.prior_form() {
             parts.push(format!(
                 "Initial Conditions/{IC_AREAS_GROUP} is present (every value NaN); the 2D routes require computed initial conditions without per-cell data"
             ));
@@ -1428,11 +1456,15 @@ pub fn initial_conditions_members(h: &H5) -> Result<InitialConditionsMembers> {
     if m.area_group {
         let path = format!("{INITIAL_CONDITIONS}/{IC_AREAS_GROUP}");
         let (sub_groups, areas) = h.members(&path)?;
-        m.unknown.extend(
-            sub_groups
-                .into_iter()
-                .map(|g| format!("{IC_AREAS_GROUP}/{g}")),
-        );
+        for g in sub_groups {
+            let (inner_groups, mut sets) = h.members(&format!("{path}/{g}"))?;
+            sets.sort();
+            if inner_groups.is_empty() && sets.iter().map(String::as_str).eq(PRIOR_WS_DATASETS) {
+                m.prior_areas.push(g);
+            } else {
+                m.unknown.push(format!("{IC_AREAS_GROUP}/{g}"));
+            }
+        }
         for area in areas {
             let dataset = format!("{path}/{area}");
             let counts = h
@@ -1450,6 +1482,36 @@ pub fn initial_conditions_members(h: &H5) -> Result<InitialConditionsMembers> {
         }
     }
     Ok(m)
+}
+
+#[cfg(test)]
+mod prior_form_tests {
+    use super::InitialConditionsMembers;
+
+    #[test]
+    fn prior_water_surface_groups_are_known_and_left_to_the_route() {
+        let prior = InitialConditionsMembers {
+            area_group: true,
+            prior_areas: vec!["Perimeter 1".into()],
+            ..Default::default()
+        };
+        assert!(prior.prior_form());
+        assert_eq!(prior.shared_refusal(), None);
+        assert_eq!(prior.two_d_refusal(), None);
+        // Beside finite per-cell values, or without the group, it is not the prior form.
+        let mixed = InitialConditionsMembers {
+            finite_cells: vec![("Perimeter 1".into(), 3, 4)],
+            ..prior.clone()
+        };
+        assert!(!mixed.prior_form());
+        assert!(mixed.shared_refusal().is_some());
+        let empty = InitialConditionsMembers {
+            area_group: true,
+            ..Default::default()
+        };
+        assert!(!empty.prior_form());
+        assert!(empty.two_d_refusal().is_some());
+    }
 }
 
 /// Numbers held by a plan-parameter attribute, whether it is a scalar or a per-area array.
@@ -1551,11 +1613,23 @@ pub(crate) fn unread_plan_key_refusals(pp: &BTreeMap<String, Value>) -> Vec<Feat
         f.push(refuse("plan.time_slicing", slicing.join("; "), "unknown"));
     }
 
-    for key in [
-        "2D WS Max Tolerance",
-        "2D WS RMS Tolerance",
-        "2D WS Stalling Tolerance",
-    ] {
+    // The WS max, RMS and stalling tolerances are read only by the advanced convergence test:
+    // with "2D Advanced Convergence" off (or absent) HEC-RAS 7.0.2 writes the same result
+    // whatever they hold (bitwise on a derived 2D fixture), so only an enabled test refuses them.
+    let advanced_on = pp.get("2D Advanced Convergence").is_some_and(|value| {
+        let flags = attribute_numbers(value);
+        flags.is_empty() || flags.iter().any(|&flag| flag != 0.0)
+    });
+    let tolerance_keys: &[&str] = if advanced_on {
+        &[
+            "2D WS Max Tolerance",
+            "2D WS RMS Tolerance",
+            "2D WS Stalling Tolerance",
+        ]
+    } else {
+        &[]
+    };
+    for &key in tolerance_keys {
         let set: Vec<f64> = pp
             .get(key)
             .map(attribute_numbers)
@@ -2043,6 +2117,8 @@ mod tests {
         ];
         for (name, value, key) in cases {
             let mut pp = default_plan_parameters();
+            // The WS tolerances are read only with the advanced convergence test on.
+            pp.insert("2D Advanced Convergence".to_owned(), Value::Ints(vec![-1]));
             pp.insert(name.to_owned(), value);
             let features = unread_plan_key_refusals(&pp);
             assert_eq!(keys(&features), [key], "{name}");
@@ -2055,6 +2131,31 @@ mod tests {
                     .detail
                     .contains(name.split(" (").next().unwrap()),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn ws_tolerances_are_admitted_while_advanced_convergence_is_off() {
+        for advanced in [None, Some(Value::Ints(vec![0])), Some(Value::Int(0))] {
+            let mut pp = default_plan_parameters();
+            if let Some(flag) = advanced.clone() {
+                pp.insert("2D Advanced Convergence".to_owned(), flag);
+            }
+            pp.insert("2D WS Max Tolerance".into(), Value::Floats(vec![0.15]));
+            pp.insert("2D WS RMS Tolerance".into(), Value::Floats(vec![0.002]));
+            pp.insert("2D WS Stalling Tolerance".into(), Value::Floats(vec![1.0]));
+            assert!(unread_plan_key_refusals(&pp).is_empty(), "{advanced:?}");
+        }
+        // Any other flag, or one in an unknown form, keeps the refusal.
+        for flag in [Value::Ints(vec![0, -1]), Value::Text("on".into())] {
+            let mut pp = default_plan_parameters();
+            pp.insert("2D Advanced Convergence".to_owned(), flag.clone());
+            pp.insert("2D WS Max Tolerance".into(), Value::Floats(vec![0.15]));
+            assert_eq!(
+                keys(&unread_plan_key_refusals(&pp)),
+                ["plan.2d_ws_convergence_tolerance"],
+                "{flag:?}"
             );
         }
     }
@@ -2369,6 +2470,7 @@ Extra Commands
         precipitation_hydrograph: false,
         same_mesh_connections: false,
         same_mesh_above_last_knot: false,
+        advanced_convergence: false,
     };
 
     /// A two-connection geometry with authoring lines. `rows` are (US area, DS area, name);

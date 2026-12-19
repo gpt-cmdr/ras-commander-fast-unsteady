@@ -1667,6 +1667,7 @@ impl Model {
             || !self.vram_same_mesh_form()
             || !self.bridges.is_empty()
             || self.restart.is_some()
+            || self.prior.is_some()
             || self.additional.any()
             || self
                 .reference_locations
@@ -2307,6 +2308,7 @@ impl Model {
             || !self.same_mesh_links.is_empty()
             || !self.bridges.is_empty()
             || self.restart.is_some()
+            || self.prior.is_some()
             || self.additional.any()
             || self
                 .reference_locations

@@ -678,6 +678,11 @@ impl<'a> FaceForcing<'a> {
         }
     }
 
+    /// The flow area these terms belong to.
+    pub(crate) fn area(&self) -> &'a FlowArea {
+        self.area
+    }
+
     pub fn ghost_stage_at_face(&self, face: usize, physical_stage: f64) -> f64 {
         let elevation = match self.terms[face] {
             FaceTerm::Stage { elevation, .. } => elevation,
@@ -805,7 +810,7 @@ impl<'a> FaceForcing<'a> {
             return self.previous_stage[cell].max(invert);
         }
         match (self.terms[face], boundary) {
-            (FaceTerm::Stage { elevation, .. }, _) => elevation,
+            (FaceTerm::Stage { elevation, .. }, _) => elevation.max(invert),
             (FaceTerm::Flux { .. }, Some((cell, _))) => {
                 if self.normal_depth_flow(face).is_some() {
                     self.previous_stage[cell].max(invert)
@@ -825,6 +830,46 @@ impl<'a> FaceForcing<'a> {
                 )
             }
         }
+    }
+
+    /// `Face Shear Stress` of every face, lb/ft², from the solver's own friction terms of the
+    /// step: the face section at the `Face Water Surface` stage, its conveyance factor
+    /// R^(2/3) / n' and the friction speed (that factor times the root of the face's water-surface
+    /// gradient magnitude, floored as the solver floors it), with `velocity` the reported face
+    /// velocity. A face whose section is dry, or has no roughness, has no shear. `starting` is the
+    /// cell stage on the starting row, where a perimeter face takes
+    /// [`starting_perimeter_section`].
+    pub(crate) fn shear_stresses(
+        &self,
+        velocity: &[f64],
+        gravity: f32,
+        starting: Option<&[f64]>,
+    ) -> Vec<f32> {
+        (0..self.area.mesh.faces.len())
+            .map(|face| {
+                let (h, radius) = starting
+                    .and_then(|stage| starting_perimeter_section(self.area, face, stage))
+                    .map_or_else(
+                        || table_section(self.area, face, self.output_face_stage_exact(face)),
+                        |(_, section, radius)| (section, radius),
+                    );
+                if h.area <= 0.0 || radius <= MINIMUM_FACE_RADIUS_FT || h.manning_n <= 0.0 {
+                    return 0.0;
+                }
+                let conveyance = crate::native_pow::pow(radius, 2.0 / 3.0) / h.manning_n;
+                let speed = conveyance
+                    * self.gradients[face]
+                        .gradient_root(&self.normal_gradient, face)
+                        .max(GRADIENT_ROOT_FLOOR);
+                crate::additional_outputs::face_shear(
+                    gravity,
+                    radius,
+                    conveyance,
+                    speed,
+                    velocity[face],
+                )
+            })
+            .collect()
     }
 
     fn normal_depth_flow(&self, face: usize) -> Option<f64> {
@@ -994,6 +1039,31 @@ impl<'a> FaceForcing<'a> {
         for (row, entry) in samples.iter_mut().zip(&line.faces) {
             let (cell, _) = self.area.mesh.boundary_cell(entry.index).unwrap();
             row[0] = stage[cell] as f32;
+        }
+        Some(
+            samples
+                .iter()
+                .map(|row| row[0])
+                .fold(f32::INFINITY, f32::min),
+        )
+    }
+
+    /// The stages of a flow-hydrograph line on the first output row of a prior-water-surface
+    /// start: each face at `face_stage` of its index (written into `samples`), and the line at
+    /// its lowest face stage (returned). `None`, leaving `samples` alone, for any other line kind
+    /// and for a withdrawing line.
+    pub(crate) fn flow_line_stages_at(
+        &self,
+        line_index: usize,
+        samples: &mut [[f32; 2]],
+        face_stage: impl Fn(usize) -> f32,
+    ) -> Option<f32> {
+        let line = &self.boundaries[line_index];
+        if !matches!(&line.kind, BoundaryKind::Flow { .. }) || self.withdrawing[line_index] {
+            return None;
+        }
+        for (row, entry) in samples.iter_mut().zip(&line.faces) {
+            row[0] = face_stage(entry.index);
         }
         Some(
             samples
@@ -1513,6 +1583,23 @@ pub(crate) fn line_stage_rests_on_assumption(samples: &[[f32; 2]], precipitation
         .map(|&[stage, discharge]| f64::from(stage) * f64::from(discharge.abs()))
         .sum::<f64>();
     (weighted / flow) as f32 != lowest
+}
+
+/// The additional outputs' section of a perimeter face on the starting row: HEC-RAS 7.0.2 reports
+/// `Face Water Surface` at the stage of the face's own cell floored at the face invert, whatever
+/// the boundary, and takes `Face Shear Stress` from that section. Graded on flow and stage
+/// boundaries; a normal-depth face takes the same rule by assumption. `Face Flow` keeps the
+/// boundary flow. Returns the stage and its section and hydraulic radius; `None` for an interior
+/// face.
+pub(crate) fn starting_perimeter_section(
+    area: &FlowArea,
+    face: usize,
+    stage: &[f64],
+) -> Option<(f64, FaceHydraulics, f64)> {
+    let (cell, _) = area.mesh.boundary_cell(face)?;
+    let stage = stage[cell].max(f64::from(area.mesh.faces[face].minimum_elevation));
+    let (section, radius) = table_section(area, face, stage);
+    Some((stage, section, radius))
 }
 
 pub(crate) fn table_section(area: &FlowArea, face: usize, stage: f64) -> (FaceHydraulics, f64) {

@@ -155,7 +155,8 @@ USAGE:
       unqualified_features_used when admitted. A gate key (geometry.coupled_bridges,
       geometry.direct_1d_2d_interface, plan.2d_with_fv1d, geometry.2d_infiltration.courant,
        geometry.2d_percent_impervious.courant, event.2d_rainfall.straddling_step or
-       geometry.2d_infiltration_deficit_constant) waives only the refusals tagged with it, and
+       geometry.2d_infiltration_deficit_constant or geometry.2d_infiltration_green_ampt) waives
+       only the refusals tagged with it, and
        only once the route behind it is built; until then it is accepted and changes nothing.
        The two .courant gate keys act only with FAST_UNSTEADY_CN_ROUNDING_NATIVE=1, which also
        takes the HEC-RAS 7.0.2 rounding forms of the 2D curve-number loss (docs/2d-infiltration.md).
@@ -377,6 +378,7 @@ impl Args {
             allow_unqualified_inline_ic: has(dispatch::INLINE_IC_KEY),
             allow_unqualified_inline_culvert: has(dispatch::INLINE_CULVERT_KEY),
             allow_unqualified_inline_weir: has(dispatch::INLINE_WEIR_KEY),
+            allow_unqualified_gate_regimes: has(dispatch::GATE_REGIMES_KEY),
             allow_unqualified_crest_extension: has(
                 fast_unsteady_2d::same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
             ),
@@ -384,6 +386,7 @@ impl Args {
             admissions: Admissions {
                 ic_point_levels: has(capability::IC_POINTS),
                 precipitation_hydrograph: has(fast_unsteady_bundle::precipitation_hydrograph::KEY),
+                advanced_convergence: has(fast_unsteady_2d::route::ADVANCED_CONVERGENCE),
                 ..Admissions::default()
             },
             allow_unqualified_short_step: has(fast_unsteady_2d::route::UNQUALIFIED_SHORT_STEP),
@@ -693,6 +696,9 @@ fn drop_written_restarts(omitted: &mut OmittedOutputs, written: RestartWritten) 
 
 /// What `capabilities` and `inspect` know about the restart write before any solve.
 ///
+/// A standalone 2D diffusion-wave plan is planned on the model the router read, as `solve`
+/// plans it (`fast_unsteady_2d::route::planned_restart_write`).
+///
 /// A plan on the FD 1D route whose omitted-output record lists a restart is run through the same
 /// request and refusal logic the solve uses (`Model::from_bundle` builds the plan; the typed
 /// refusal, if any, is the one `solve` reports in its `restart_write` block). When the writer will
@@ -713,7 +719,24 @@ fn plan_restart(
         .entries
         .iter()
         .any(|e| e.family == omitted_outputs::FAMILY_RESTART_WRITE);
-    if route != Some(Route::Fd1d) || !requested {
+    if !requested {
+        return serde_json::Value::Null;
+    }
+    // A standalone diffusion-wave plan: planned on the model the router read.
+    if let Some(Route::TwoD(engine)) = route {
+        let Ok(Some(planned)) =
+            fast_unsteady_2d::route::planned_restart_write(b, engine, options.solver.backend())
+        else {
+            return serde_json::Value::Null;
+        };
+        drop_written_restarts(&mut caps.omitted_outputs, planned.written);
+        return json!({
+            "request": planned.request,
+            "refusal": planned.refusal,
+            "planned_outputs": planned.written,
+        });
+    }
+    if route != Some(Route::Fd1d) {
         return serde_json::Value::Null;
     }
     let Ok(model) = dispatch::read_fd_model(b, ic_oracle, options) else {
@@ -1565,9 +1588,6 @@ fn run(argv: &[String]) -> ExitCode {
                         restart_written = restart.written;
                         restart_files = restart.files;
                         dw_restart_files = !restart_files.is_empty();
-                        if dw_restart_files {
-                            caps.unqualified_features_used.push("restart.2d_write");
-                        }
                     }
                     let omitted_before = caps.omitted_outputs.entries.len();
                     caps.omitted_outputs.entries.retain(|entry| {
@@ -1580,6 +1600,12 @@ fn run(argv: &[String]) -> ExitCode {
                     if caps.omitted_outputs.entries.len() != omitted_before {
                         caps.unqualified_features_used.push("output.2d_reference");
                     }
+                    omitted_outputs::clear_written_additional_outputs(
+                        &mut caps.omitted_outputs,
+                        |name| {
+                            fast_unsteady_results::twod::wrote_additional_output(&solved.tree, name)
+                        },
+                    );
                     let cap_rows = solved.same_mesh_cap_rows.as_ref();
                     if let Some(warning) = cap_rows.and_then(|c| c.warning()) {
                         eprintln!("Warning: {warning}");

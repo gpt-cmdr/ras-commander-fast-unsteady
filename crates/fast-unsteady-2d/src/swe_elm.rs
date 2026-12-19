@@ -35,6 +35,65 @@ pub fn face_velocity_components(velocity: [f64; 2], normal: [f64; 2]) -> [f64; 2
     [nx * u + ny * v, -(ny * u) + nx * v]
 }
 
+/// Angular speed of the Earth's rotation, rad/s.
+pub const EARTH_ROTATION: f64 = 7.2921e-5;
+
+/// Latitudes at or above this magnitude are the float32 maximum HEC-RAS 7.0.2 stores when
+/// `2D Latitude for Coriolis` is unset.
+const LATITUDE_UNSET: f64 = 3.0e38;
+
+/// How the plan sets the SWE-ELM Coriolis term.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CoriolisSetting {
+    /// `2D Coriolis` absent or `False`.
+    Off,
+    /// `2D Coriolis` on with a latitude in degrees for every area.
+    On { latitude: f64 },
+    /// `2D Coriolis` on without a usable latitude, or a value that cannot be read.
+    Unusable(&'static str),
+}
+
+/// Read `2D Coriolis` and `2D Latitude for Coriolis` from `Plan Data/Plan Parameters`.
+/// A missing `2D Coriolis` means off. When it is on, every area must carry the same latitude
+/// within [-90, 90] degrees.
+pub fn coriolis_setting(
+    parameters: &std::collections::BTreeMap<String, fast_unsteady_bundle::hdf::Value>,
+) -> CoriolisSetting {
+    use fast_unsteady_bundle::hdf::Value;
+    match parameters.get("2D Coriolis") {
+        None => return CoriolisSetting::Off,
+        Some(Value::Text(s)) if s.trim().eq_ignore_ascii_case("False") => {
+            return CoriolisSetting::Off;
+        }
+        Some(Value::Text(s)) if s.trim().eq_ignore_ascii_case("True") => {}
+        Some(_) => return CoriolisSetting::Unusable("2D Coriolis has an unreadable value"),
+    }
+    let latitudes = match parameters.get("2D Latitude for Coriolis") {
+        Some(Value::Float(v)) => vec![*v],
+        Some(Value::Floats(v)) => v.clone(),
+        None => return CoriolisSetting::Unusable("2D Latitude for Coriolis is absent"),
+        Some(_) => return CoriolisSetting::Unusable("2D Latitude for Coriolis is unreadable"),
+    };
+    let Some(&latitude) = latitudes.first() else {
+        return CoriolisSetting::Unusable("2D Latitude for Coriolis is empty");
+    };
+    if latitudes.iter().any(|v| v.abs() >= LATITUDE_UNSET) {
+        return CoriolisSetting::Unusable("2D Latitude for Coriolis is unset");
+    }
+    if latitudes.iter().any(|v| !v.is_finite() || v.abs() > 90.0) {
+        return CoriolisSetting::Unusable("2D Latitude for Coriolis is outside -90 to 90 degrees");
+    }
+    if latitudes.iter().any(|&v| v != latitude) {
+        return CoriolisSetting::Unusable("2D Latitude for Coriolis differs between areas");
+    }
+    CoriolisSetting::On { latitude }
+}
+
+/// Coriolis parameter `f = 2 Omega sin(latitude)`, 1/s, of a latitude in degrees.
+pub fn coriolis_parameter(latitude: f64) -> f64 {
+    2.0 * EARTH_ROTATION * latitude.to_radians().sin()
+}
+
 /// Face-normal velocity after the acceleration and Coriolis fractional step.
 /// Velocities are in ft/s, the timestep is in seconds and Coriolis is in 1/s.
 /// The tangent follows [face_velocity_components].
@@ -161,6 +220,65 @@ mod tests {
         assert_eq!(coriolis_normal_velocity([4.0, -3.0], 0.6, 10.0, 0.0), 4.0);
         assert_eq!(coriolis_normal_velocity([4.0, -3.0], 1.0, 8.0, 0.125), 0.5);
         assert!(coriolis_normal_velocity([4.0, -3.0], 0.5, 8.0, 0.125).abs() < 1e-15);
+    }
+
+    #[test]
+    fn coriolis_setting_reads_the_plan_parameters() {
+        use fast_unsteady_bundle::hdf::Value;
+        use std::collections::BTreeMap;
+        let params = |entries: &[(&str, Value)]| -> BTreeMap<String, Value> {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect()
+        };
+        let text = |s: &str| Value::Text(s.to_owned());
+        assert_eq!(coriolis_setting(&params(&[])), CoriolisSetting::Off);
+        assert_eq!(
+            coriolis_setting(&params(&[
+                ("2D Coriolis", text("False")),
+                ("2D Latitude for Coriolis", Value::Floats(vec![30.0])),
+            ])),
+            CoriolisSetting::Off
+        );
+        assert_eq!(
+            coriolis_setting(&params(&[
+                ("2D Coriolis", text("True")),
+                ("2D Latitude for Coriolis", Value::Floats(vec![45.0])),
+            ])),
+            CoriolisSetting::On { latitude: 45.0 }
+        );
+        for unusable in [
+            vec![
+                ("2D Coriolis", text("True")),
+                (
+                    "2D Latitude for Coriolis",
+                    Value::Floats(vec![f64::from(f32::MAX)]),
+                ),
+            ],
+            vec![("2D Coriolis", text("True"))],
+            vec![
+                ("2D Coriolis", text("True")),
+                ("2D Latitude for Coriolis", Value::Floats(vec![91.0])),
+            ],
+            vec![
+                ("2D Coriolis", text("True")),
+                ("2D Latitude for Coriolis", Value::Floats(vec![30.0, 45.0])),
+            ],
+            vec![("2D Coriolis", Value::Int(1))],
+            vec![("2D Coriolis", text("-1"))],
+        ] {
+            assert!(
+                matches!(
+                    coriolis_setting(&params(&unusable)),
+                    CoriolisSetting::Unusable(_)
+                ),
+                "{unusable:?}"
+            );
+        }
+        let f = coriolis_parameter(30.0);
+        assert!((f - EARTH_ROTATION).abs() < 1e-18, "{f}");
+        assert_eq!(coriolis_parameter(0.0), 0.0);
     }
 
     #[test]

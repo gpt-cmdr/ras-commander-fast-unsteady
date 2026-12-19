@@ -525,12 +525,18 @@ impl Assembler {
         let (loss, dloss_i, dloss_j) = m.unsteady_losses.as_ref().map_or((0.0, 0.0, 0.0), |c| {
             contraction_expansion(c[j], ni.v, nj.v, g, dx)
         });
-        let sfb = if m.unsteady_losses.is_some() {
-            sfb + loss
-        } else {
-            sfb
+        // The minor loss of the node that ends the segment joins the same slope, with that
+        // node's velocity (the unsteady equations place it as the contraction/expansion loss).
+        let (loss, dloss_i, dloss_j) = match m.minor_losses.as_deref() {
+            Some(k) if k[j] != 0.0 => {
+                let (s, di, dj) = crate::minor_loss::slope(k[j], nj.v, g, dx);
+                (loss + s, dloss_i + di, dloss_j + dj)
+            }
+            _ => (loss, dloss_i, dloss_j),
         };
-        let (fr_i, fr_j) = if m.unsteady_losses.is_some() {
+        let losses = m.unsteady_losses.is_some() || m.minor_losses.is_some();
+        let sfb = if losses { sfb + loss } else { sfb };
+        let (fr_i, fr_j) = if losses {
             (
                 ((1.0 / qi) * sfi + dloss_i / qi) * tgab,
                 ((1.0 / qj) * sfj + dloss_j / qj) * tgab,

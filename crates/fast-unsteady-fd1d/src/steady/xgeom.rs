@@ -64,6 +64,9 @@ pub struct XsNode {
     pub bank_right: f32,
     pub contraction: f32,
     pub expansion: f32,
+    /// Minor loss coefficient `K` (head loss `K V^2/2g` over the reach to the next node
+    /// downstream); zero when none is entered.
+    pub minor_loss: f32,
     pub ineffective: Vec<Ineffective>,
     pub(super) pilot_channel: bool,
     pub(super) levees: Levees,
@@ -167,9 +170,24 @@ impl XGeometry {
         let lines: Vec<&str> = text.split(['\r', '\n']).filter(|l| !l.is_empty()).collect();
         let mut junctions = Vec::new();
         let mut nodes = Vec::new();
+        // File-order ordinal among the cross-section NODE blocks (skipped ones included) of each
+        // kept node, and the per-section minor loss coefficients when the section is present.
+        let mut ordinals = Vec::new();
+        let mut node_count = 0usize;
+        let mut minor: Option<Vec<f32>> = None;
         let mut i = 0;
         while i < lines.len() {
             let l = lines[i];
+            if l.starts_with("Section - Minor Loss Coefficients") {
+                let (values, next) = Self::minor_losses(&lines, i + 1)?;
+                minor = Some(values);
+                i = next;
+                continue;
+            }
+            // The minor loss section lists cross sections (NODE type 1) only.
+            if l.starts_with("NODE") && l.get(4..8).map(str::trim) == Some("1") {
+                node_count += 1;
+            }
             if l.starts_with("Section - Junction Information") {
                 i += 1;
                 while i < lines.len() && !lines[i].starts_with("Section") {
@@ -239,6 +257,7 @@ impl XGeometry {
                 }
                 let (node, next) = Self::node(&lines, i, allow_zero_pilot)?;
                 nodes.push(node);
+                ordinals.push(node_count - 1);
                 i = next;
                 continue;
             }
@@ -247,7 +266,55 @@ impl XGeometry {
         if nodes.is_empty() {
             return Err(bad("no NODE blocks"));
         }
+        if let Some(minor) = minor.filter(|m| m.iter().any(|&k| k != 0.0)) {
+            if minor.len() != node_count {
+                return Err(Refusal::unsupported(
+                    "geometry.xs_minor_loss",
+                    format!(
+                        "execution sidecar: {} minor loss coefficients for {node_count} nodes",
+                        minor.len()
+                    ),
+                    "P2",
+                ));
+            }
+            if minor.iter().any(|k| !k.is_finite() || *k < 0.0) {
+                return Err(bad("negative or non-finite minor loss coefficient"));
+            }
+            for (node, &ordinal) in nodes.iter_mut().zip(&ordinals) {
+                node.minor_loss = minor[ordinal];
+            }
+        }
         Ok(Self { nodes, junctions })
+    }
+
+    /// The `Minor Loss Coefficients` section from its count line at `at`: one 8-column field
+    /// per cross-section NODE in file order, ten to a line, a blank field being no loss.
+    /// Returns the values and the next line.
+    fn minor_losses(lines: &[&str], at: usize) -> Result<(Vec<f32>, usize), Refusal> {
+        let count: usize = lines
+            .get(at)
+            .and_then(|l| l.trim().parse().ok())
+            .ok_or_else(|| bad("minor loss count"))?;
+        let mut values = Vec::with_capacity(count);
+        let mut i = at + 1;
+        while values.len() < count {
+            let line = lines
+                .get(i)
+                .ok_or_else(|| bad("minor loss values truncated"))?;
+            if line.starts_with("Section") {
+                return Err(bad("minor loss values truncated"));
+            }
+            for k in 0..(count - values.len()).min(10) {
+                let field = line.get(k * 8..(k * 8 + 8).min(line.len())).unwrap_or("");
+                values.push(if field.trim().is_empty() {
+                    0.0
+                } else {
+                    f32_field(field)?
+                });
+            }
+            i += 1;
+        }
+        Ok((values, i))
     }
 
     fn node(lines: &[&str], at: usize, allow_zero_pilot: bool) -> Result<(XsNode, usize), Refusal> {
@@ -472,6 +539,7 @@ impl XGeometry {
                 bank_right,
                 contraction,
                 expansion,
+                minor_loss: 0.0,
                 ineffective,
                 pilot_channel,
                 levees,
@@ -484,6 +552,28 @@ impl XGeometry {
 #[cfg(test)]
 mod tests {
     use super::{Ineffective, XGeometry};
+
+    #[test]
+    fn minor_loss_fields_are_positional_with_blank_as_zero() {
+        let blank = " ".repeat(80);
+        let second = format!("{:>16}{:>8}{}", ".3", ".25", " ".repeat(56));
+        let lines = [
+            "      12",
+            blank.as_str(),
+            second.as_str(),
+            "Section - Job Control",
+        ];
+        let (values, next) = XGeometry::minor_losses(&lines, 0).unwrap();
+        let mut expected = [0.0f32; 12];
+        expected[11] = 0.3;
+        assert_eq!(next, 3);
+        assert_eq!(values.len(), 12);
+        assert_eq!(values[..10], expected[..10]);
+        // The second line holds nodes 10 and 11: a blank field, then .3.
+        assert_eq!(values[10], 0.0);
+        assert_eq!(values[11], 0.3);
+        assert!(XGeometry::minor_losses(&lines[..2], 0).is_err());
+    }
 
     #[test]
     fn ineffective_area_reads_adjacent_eight_column_values() {

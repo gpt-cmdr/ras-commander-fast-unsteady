@@ -44,8 +44,9 @@ use crate::start_row::{FlowRow, StartFlows, StartRow};
 use fast_unsteady_bundle::capability::{Admissions, INITIAL_CONDITIONS_KEY};
 use fast_unsteady_bundle::hdf::{H5, Value};
 use fast_unsteady_bundle::precipitation_hydrograph;
+use fast_unsteady_bundle::restart::{DwPlanFields, DwRestart};
 use fast_unsteady_bundle::restart_write::{WriteRefusal, WriteRequest};
-use fast_unsteady_bundle::{Bundle, restart::DwRestart, ruleset::RuleSet};
+use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::{Instant, axis, parse_datetime, parse_interval};
 use fast_unsteady_results::twod::{
@@ -75,6 +76,16 @@ pub struct AreaControls {
     pub ramp_fraction: f64,
 }
 
+/// The plan's `Gravity` attribute narrowed to float32, NaN when absent, unreadable or not positive.
+pub(crate) fn plan_gravity(parameters: &BTreeMap<String, Value>) -> f32 {
+    parameters
+        .get("Gravity")
+        .and_then(Value::as_f64)
+        .map(|value| value as f32)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(f32::NAN)
+}
+
 #[derive(Debug)]
 pub struct Model {
     pub geometry: Geometry,
@@ -83,6 +94,8 @@ pub struct Model {
     pub(crate) additional: crate::additional_outputs::AdditionalOutputs,
     /// Why a requested Cell Velocity stays omitted, when the rule has not been read for the plan.
     pub cell_velocity_omitted: Option<crate::cell_velocity::Refusal>,
+    /// The plan's float32 `Gravity` (ft/s²), for `Face Shear Stress`; NaN when unreadable.
+    pub(crate) gravity: f32,
     pub precipitation: Option<GriddedRain>,
     /// Native's per-area precipitation flag: the plan HDF holds the `Precipitation` group,
     /// whatever its mode or amount. The router refuses a normal-depth line when the group exists
@@ -109,6 +122,9 @@ pub struct Model {
     /// Per-cell IC point levels of each area; empty unless the caller opted in.
     point_levels: Vec<Vec<f32>>,
     restart: Option<DwRestart>,
+    /// A `Prior WS` startup of the only area: its starting state, read from the preprocessed
+    /// `Initial Conditions/2D Flow Areas/<area>` group.
+    pub(crate) prior: Option<PriorState>,
     pub(crate) restart_targets: Vec<restart_output::Target>,
     pub(crate) connection_warmup_steps: usize,
     /// The plan's `1D-2D Number of Warmup Steps` for every plan, 0 when absent; the first
@@ -305,6 +321,9 @@ pub struct AreaOutput {
     /// `Face Water Surface` per base-output row and face, ft (empty unless the switch is on and
     /// the plan names it).
     pub face_water_surface: Vec<f32>,
+    /// `Face Shear Stress` per base-output row and face, lb/ft² (empty unless the plan names it
+    /// and the route writes it).
+    pub face_shear_stress: Vec<f32>,
     /// `Cell Velocity - Velocity X` / `- Y` per base-output row and cell, ft/s (empty unless the
     /// switch is on, the plan names it and the rule applies).
     pub cell_velocity_x: Vec<f32>,
@@ -356,6 +375,7 @@ impl AreaOutput {
             face_velocity: Vec::with_capacity(rows * mesh.faces.len()),
             face_flow: Vec::new(),
             face_water_surface: Vec::new(),
+            face_shear_stress: Vec::new(),
             cell_velocity_x: Vec::new(),
             cell_velocity_y: Vec::new(),
             cell_count: mesh.cells.len(),
@@ -416,16 +436,16 @@ pub struct Output {
 }
 
 impl Model {
-    pub(crate) fn plan_restart_write(
-        &mut self,
+    /// The writes `request` asks for and the plan fields their files record, or why they cannot
+    /// be written exactly.
+    pub(crate) fn restart_write_plan(
+        &self,
         bundle: &Bundle,
         request: WriteRequest,
-    ) -> Result<(), WriteRefusal> {
-        if !bundle
-            .summary
-            .file_version
-            .starts_with(fast_unsteady_bundle::restart_write::RELEASE_PREFIX)
+    ) -> Result<(DwPlanFields, Vec<restart_output::Target>), WriteRefusal> {
+        if bundle.summary.file_version != fast_unsteady_bundle::restart::RELEASE_DW
             || bundle.summary.units_system != "US Customary"
+            || self.ruleset != RuleSet::Hecras70
         {
             return Err(WriteRefusal::new(
                 "restart.write_2d_version",
@@ -453,24 +473,77 @@ impl Model {
                 area.name
             ))
             .map_err(|error| WriteRefusal::new("restart.write_2d_scope", error))?;
-        if let Some(reason) = restart_refusal(
+        if let Some(reason) = restart_write_refusal(
             self.areas[0].step.theta == 1.0,
-            self.native_courant.is_some(),
-            self.precipitation.is_some(),
             infiltration,
             self.additional.any(),
+            self.screening.is_some(),
         ) {
             return Err(WriteRefusal::new("restart.write_2d_scope", reason));
         }
-        self.restart_targets = restart_output::targets(
-            request,
-            self.start,
-            self.end,
-            self.base_step_seconds,
-            &bundle.summary.project_stem,
-            &bundle.summary.plan_number,
-        )?;
-        Ok(())
+        let project = &bundle.summary.project_stem;
+        let plan = &bundle.summary.plan_number;
+        let (step_hours, targets) = match self.native_courant {
+            None => {
+                let targets = restart_output::targets(
+                    request,
+                    self.start,
+                    self.end,
+                    self.base_step_seconds,
+                    project,
+                    plan,
+                )?;
+                (self.base_step_seconds as f64 / 3600.0, targets)
+            }
+            Some(settings) => {
+                let accept_native = crate::adaptive::courant_accept_native_from_env()
+                    .map_err(|error| WriteRefusal::new("restart.write_2d_scope", error))?;
+                let clock = crate::adaptive::NativeStepController::with_ladder(
+                    settings,
+                    self.base_step_seconds,
+                    self.output_seconds,
+                    self.rules,
+                    accept_native,
+                )
+                .map_err(|error| WriteRefusal::new("restart.write_2d_scope", error))?;
+                // A write time takes a whole number of seconds; the Courant steps always end on
+                // it only when it is a multiple of the largest step on the ladder.
+                let targets =
+                    restart_output::targets(request, self.start, self.end, 1, project, plan)?;
+                for target in &targets {
+                    let on_ladder = clock
+                        .ticks(target.elapsed_seconds)
+                        .is_some_and(|ticks| ticks % clock.largest_ticks() == 0);
+                    if !on_ladder && target.elapsed_seconds != self.end - self.start {
+                        return Err(WriteRefusal::new(
+                            "restart.write_time_unaligned",
+                            format!(
+                                "{} s after the start is not on the largest Courant step",
+                                target.elapsed_seconds
+                            ),
+                        ));
+                    }
+                }
+                // The record holds the starting step of the ladder.
+                (clock.next_hours(), targets)
+            }
+        };
+        let fields = DwPlanFields {
+            initial_elevation: self.initial_elevations[0],
+            step_hours,
+        };
+        Ok((fields, targets))
+    }
+
+    /// [`Self::restart_write_plan`], keeping the write times for the solve to capture.
+    pub(crate) fn plan_restart_write(
+        &mut self,
+        bundle: &Bundle,
+        request: WriteRequest,
+    ) -> Result<DwPlanFields, WriteRefusal> {
+        let (fields, targets) = self.restart_write_plan(bundle, request)?;
+        self.restart_targets = targets;
+        Ok(fields)
     }
 
     /// Enable experimental output at the plan's compiled reference locations.
@@ -592,6 +665,15 @@ impl Model {
                     output.times.len(),
                     values.face_count,
                     &values.face_water_surface,
+                )?;
+            }
+            if !values.face_shear_stress.is_empty() {
+                fast_unsteady_results::twod::add_face_shear_stress(
+                    &mut tree,
+                    area.name,
+                    output.times.len(),
+                    values.face_count,
+                    &values.face_shear_stress,
                 )?;
             }
             if self.additional.face_eddy_viscosity {
@@ -1036,9 +1118,30 @@ impl Model {
         } else {
             None
         };
+        let prior = if startup == Some(fast_unsteady_bundle::capability::PRIOR_WS_MODE) {
+            if direct
+                || coupled
+                || bridge_trial
+                || authored_breach
+                || pool_connection.is_some()
+                || geometry.areas.len() != 1
+                || !mesh_links.is_empty()
+                || !same_mesh_links.is_empty()
+            {
+                return Err(format!(
+                    "{}: Startup Mode = Prior WS requires one standalone 2D area",
+                    fast_unsteady_bundle::capability::PRIOR_WS_KEY
+                ));
+            }
+            let mut prior = PriorState::read(h, &geometry.areas[0])?;
+            prior.initial_elevation = area_initial_elevations(bundle, 1)?[0];
+            Some(prior)
+        } else {
+            None
+        };
         let initial_elevations = if direct {
             direct::initial_elevations(bundle, geometry.areas.len())?
-        } else if !dw_only || restart.is_some() {
+        } else if !dw_only || restart.is_some() || prior.is_some() {
             vec![None; geometry.areas.len()]
         } else {
             area_initial_elevations(bundle, geometry.areas.len())?
@@ -1059,7 +1162,7 @@ impl Model {
         // Otherwise per-cell groups and IC point or unknown datasets are never applied.
         // `route::precheck` refuses them by key before a model is built; the error repeats that
         // key for any caller that reads the model directly.
-        if (!initial_groups.is_empty() && !point_data)
+        if (!initial_groups.is_empty() && !point_data && prior.is_none())
             || initial_sets.iter().any(|name| {
                 !matches!(
                     name.as_str(),
@@ -1073,7 +1176,7 @@ impl Model {
             ));
         }
         if (!initial_sets.is_empty() && pool_connection.is_none() && !direct)
-            || (startup != Some("Computed") && restart.is_none())
+            || (startup != Some("Computed") && restart.is_none() && prior.is_none())
         {
             return Err(
                 "prototype requires computed initial conditions without point or restart data"
@@ -1097,7 +1200,6 @@ impl Model {
         let cell_velocity_omitted = if requested.cell_velocity {
             crate::cell_velocity::refusal(
                 &bundle.summary.units_system,
-                equation,
                 &fast_unsteady_bundle::omitted_outputs::run_texts(bundle),
             )
         } else {
@@ -1237,8 +1339,6 @@ impl Model {
             }
             if let Some(reason) = restart_refusal(
                 theta.first().copied() == Some(1.0),
-                native_courant.is_some(),
-                precipitation.is_some(),
                 infiltrated,
                 additional.any(),
             ) {
@@ -1252,6 +1352,15 @@ impl Model {
             if window < 0 || window % base_step_seconds != 0 {
                 return Err(
                     "ic.restart_file: restart window must end on a fixed computation step".into(),
+                );
+            }
+            // A Courant-stepped run ends each base output interval on a step; a window that
+            // ends between them is not graded.
+            if native_courant.is_some() && window % output_seconds != 0 {
+                return Err(
+                    "ic.restart_file: a Courant-stepped restart window must be a whole number of \
+                     base output intervals"
+                        .into(),
                 );
             }
         }
@@ -1298,7 +1407,7 @@ impl Model {
                 || !warm[i].is_finite()
                 || warm[i] < 0.0
                 || iterations[i] <= 0
-                || advanced.is_some_and(|flags| flags[i] != 0)
+                || (!inputs.advanced_convergence && advanced.is_some_and(|flags| flags[i] != 0))
             {
                 return Err(format!(
                     "unsupported controls for {:?}: method {:?}, solver {:?}, turbulence {:?}, slices {}",
@@ -1358,6 +1467,7 @@ impl Model {
             geometry,
             additional,
             cell_velocity_omitted,
+            gravity: plan_gravity(parameters),
             precipitation,
             // An area-wide record is precipitation too for the line-stage rule.
             precipitation_group: precipitation_group || area_hydrograph,
@@ -1372,6 +1482,7 @@ impl Model {
             initial_elevations,
             point_levels,
             restart,
+            prior,
             restart_targets: Vec::new(),
             reference_locations: Vec::new(),
             connection_warmup_steps,
@@ -1403,6 +1514,9 @@ impl Model {
     /// pool level and then to its IC point levels.
     fn starting_stage(&self, i: usize) -> Result<Vec<f64>, String> {
         let mesh = &self.geometry.areas[i].mesh;
+        if let Some(prior) = &self.prior {
+            return Ok(prior.stage(mesh));
+        }
         let mut stage = boundary::initial_stage(mesh, &self.boundaries[i]);
         if let Some(elevation) = self.initial_elevations[i] {
             // Cells below the authored pool level start at that level.
@@ -1552,6 +1666,7 @@ impl Model {
         let mut time = 0;
         // Native's fixed-step clock in hours (the rain interpolation time).
         let mut rain_hours = 0.0_f64;
+        let mut day_clock = restart_output::DayClock::new(self.start);
         let mut proposed = base;
         let mut accepted_step = base;
         let mut step_seconds = Vec::with_capacity(times.len());
@@ -1674,16 +1789,26 @@ impl Model {
                     connections.accepted(&runs, next)?;
                     time = next;
                     rain_hours += step as f64 / 3600.0;
+                    day_clock.advance(step as f64 / 3600.0);
                     computation_times.push(self.start + time);
                     accepted_step = step;
                     progress.step(time as f64 / 3600.0, step as f64);
-                    if self
-                        .restart_targets
-                        .iter()
-                        .any(|target| target.elapsed_seconds == time)
+                    // The prototype Courant driver does not record the native clock: its
+                    // checkpoints are missing and the write refuses.
+                    if options.courant.is_none()
+                        && self
+                            .restart_targets
+                            .iter()
+                            .any(|target| target.elapsed_seconds == time)
                     {
+                        // A fixed-step file records the base step after the save, at the
+                        // window's end as well.
                         let run = &mut runs[0];
-                        let checkpoint = run.checkpoint(rain_hours);
+                        let checkpoint = run.checkpoint(restart_output::CheckpointClock {
+                            elapsed_hours: rain_hours,
+                            following_hours: rain_hours + base as f64 / 3600.0,
+                            clock_hours: day_clock.hours(),
+                        });
                         run.output.restart_checkpoints.push(checkpoint);
                     }
                     if let Some(regions) = &mut region_run {
@@ -1839,6 +1964,7 @@ impl Model {
             },
             output,
             additional: self.additional,
+            gravity: self.gravity,
             cell_velocity_input: Default::default(),
             precipitation_flag: self.precipitation_group,
             loss: self.infiltration[i]
@@ -1878,18 +2004,24 @@ impl Model {
                         .iter()
                         .any(|link| link.layout.area == i))
                     && self.connection_warmup_steps > 0),
-            start_row: StartRow::of_run(
-                self.plan_warmup_count,
-                setup.warm_seconds,
-                pool.is_some()
-                    || self.bridge_trial
-                    || !self.mesh_links.is_empty()
-                    || self
-                        .same_mesh_links
-                        .iter()
-                        .any(|link| link.layout.area == i),
-                self.unverified_first_row,
-            ),
+            // A prior-water-surface start reports the unramped start value on its first row
+            // (Chippewa_2D p02, Prior WS, 7.0.2).
+            start_row: if self.prior.is_some() {
+                StartRow::prior_start()
+            } else {
+                StartRow::of_run(
+                    self.plan_warmup_count,
+                    setup.warm_seconds,
+                    pool.is_some()
+                        || self.bridge_trial
+                        || !self.mesh_links.is_empty()
+                        || self
+                            .same_mesh_links
+                            .iter()
+                            .any(|link| link.layout.area == i),
+                    self.unverified_first_row,
+                )
+            },
             same_mesh: self
                 .same_mesh_links
                 .iter()
@@ -1901,6 +2033,7 @@ impl Model {
             step_start_stage: Vec::new(),
             stepped: false,
             unramped_start: self.plan_warmup_count == 0 && setup.warm_seconds == 0,
+            prior: self.prior.as_ref(),
         };
         run.engine.set_rain_last(self.rules.rain_last);
         if let Some(rain) = &mut run.rain {
@@ -1960,8 +2093,9 @@ impl Model {
         structures.sort_unstable();
         structures.dedup();
         run.engine.set_active_structure_cells(structures);
-        // A native restart reads the saved state and skips the area warm-up.
-        let area_steps = if self.restart.is_some() {
+        // A native restart reads the saved state and skips the area warm-up; so does a prior
+        // water surface (HEC-RAS 7.0.2 reports it unchanged as the first row).
+        let area_steps = if self.restart.is_some() || self.prior.is_some() {
             0
         } else {
             area_warmup_steps(setup.warm_seconds, warm_step_seconds)
@@ -2135,6 +2269,86 @@ fn apply_point_levels(mesh: &Mesh, stage: &mut [f64], levels: &[f32]) -> Result<
     Ok(())
 }
 
+/// The starting state of a `Prior WS` startup: the water surface per cell (ghost cells
+/// included, `NaN` where the prior run had none) and the normal velocity per face, binary32 as
+/// the preprocessor stores them from the prior result at its profile time.
+#[derive(Debug, Clone)]
+pub(crate) struct PriorState {
+    pub water_surface: Vec<f32>,
+    pub face_velocity: Vec<f32>,
+    /// The area's authored initial elevation (`Initial Storage Elev`), if any. It does not set
+    /// the start; the first output row reports the imposed-flow faces at it.
+    pub initial_elevation: Option<f32>,
+}
+
+impl PriorState {
+    fn read(h: &H5, area: &FlowArea) -> Result<Self, String> {
+        let group = format!("{INITIAL}/2D Flow Areas/{}", area.name);
+        let read = |name: &str, len: usize| -> Result<Vec<f32>, String> {
+            let path = format!("{group}/{name}");
+            let (shape, values) = h.f32_array(&path)?;
+            if shape != [len as u64] {
+                return Err(format!(
+                    "{}: {path} has shape {shape:?}, expected [{len}]",
+                    fast_unsteady_bundle::capability::PRIOR_WS_KEY
+                ));
+            }
+            Ok(values)
+        };
+        let water_surface = read("Water Surface", area.mesh.cells.len())?;
+        let face_velocity = read("Face Velocity", area.mesh.faces.len())?;
+        // A prior run that left a cell without a value marks it NaN; any other non-finite
+        // value is not a water surface. Face velocities are all finite.
+        if water_surface.iter().any(|v| v.is_infinite())
+            || face_velocity.iter().any(|v| !v.is_finite())
+        {
+            return Err(format!(
+                "{}: {group} holds non-finite values",
+                fast_unsteady_bundle::capability::PRIOR_WS_KEY
+            ));
+        }
+        Ok(Self {
+            water_surface,
+            face_velocity,
+            initial_elevation: None,
+        })
+    }
+
+    /// The first output row's water surface of ghost cell `ghost` behind boundary face `face`:
+    /// the prior value, raised to the face invert (HEC-RAS 7.0.2 Chippewa_2D p02, all 79 ghost
+    /// cells; a `NaN` prior value reports the invert).
+    pub(crate) fn first_row_ghost(&self, mesh: &Mesh, ghost: usize, face: usize) -> f32 {
+        self.water_surface[ghost].max(mesh.faces[face].minimum_elevation)
+    }
+
+    /// The first output row's stage of imposed-flow face `face`: the face invert, raised to
+    /// the area's initial elevation (the same 7.0.2 result).
+    pub(crate) fn first_row_flow_face(&self, mesh: &Mesh, face: usize) -> f32 {
+        let invert = mesh.faces[face].minimum_elevation;
+        self.initial_elevation
+            .map_or(invert, |level| invert.max(level))
+    }
+
+    /// The starting water surface of the physical cells: the prior value, raised to the cell's
+    /// minimum elevation (HEC-RAS 7.0.2 starts a cell whose prior value lies below it, or is
+    /// `NaN`, dry at that elevation).
+    pub(crate) fn stage(&self, mesh: &Mesh) -> Vec<f64> {
+        mesh.cells[..mesh.physical_cell_count]
+            .iter()
+            .zip(&self.water_surface)
+            .map(|(cell, &ws)| {
+                let (ws, floor) = (f64::from(ws), f64::from(cell.minimum_elevation));
+                if ws > floor { ws } else { floor }
+            })
+            .collect()
+    }
+
+    /// The starting normal velocity per face, ft/s (or m/s).
+    pub(crate) fn velocity(&self) -> Vec<f64> {
+        self.face_velocity.iter().map(|&v| f64::from(v)).collect()
+    }
+}
+
 /// Per-area initial water surfaces from the execution sidecar. After the steady boundary cards
 /// of the placeholder reach, native writes one value per storage or 2D area in geometry order;
 /// 3.1E+38 means unset.
@@ -2238,6 +2452,8 @@ struct AreaRun<'a> {
     /// connection (BaldEagle p03); with no warmup steps it stays off (Chippewa_2D p02).
     boundary_flows_at_start: bool,
     additional: crate::additional_outputs::AdditionalOutputs,
+    /// [`Model::gravity`], for `Face Shear Stress`.
+    gravity: f32,
     /// Per-face velocity and flow area of the row being recorded (Cell Velocity input).
     cell_velocity_input: (Vec<f64>, Vec<f64>),
     /// How the first output row reports an imposed-flow boundary line (`start_row`).
@@ -2259,10 +2475,13 @@ struct AreaRun<'a> {
     /// No warm-up steps and no initial-conditions ramp: the area starts on the first output row
     /// without having taken a step.
     unramped_start: bool,
+    /// The starting state of a `Prior WS` start: it sets how the first output row reports the
+    /// ghost cells and the imposed-flow faces.
+    prior: Option<&'a PriorState>,
 }
 
 impl AreaRun<'_> {
-    fn checkpoint(&self, elapsed_hours: f64) -> restart_output::Checkpoint {
+    fn checkpoint(&self, clock: restart_output::CheckpointClock) -> restart_output::Checkpoint {
         let mesh = &self.geometry.mesh;
         let mut stage = self.state.stage.clone();
         stage.resize(mesh.cells.len(), 0.0);
@@ -2290,7 +2509,7 @@ impl AreaRun<'_> {
             })
             .collect();
         restart_output::Checkpoint {
-            elapsed_hours,
+            clock,
             state: DwRestart {
                 stage,
                 face_velocity,
@@ -2802,6 +3021,16 @@ impl AreaRun<'_> {
             {
                 stage = lowest;
             }
+            if initial
+                && let Some(prior) = self.prior
+                && let Some(lowest) =
+                    self.forcing
+                        .flow_line_stages_at(index, &mut samples, |face| {
+                            prior.first_row_flow_face(mesh, face)
+                        })
+            {
+                stage = lowest;
+            }
             let flow = crate::forcing::line_total(samples.iter().map(|row| row[1]));
             for block in [
                 base.then_some(&mut line.base),
@@ -2861,6 +3090,7 @@ impl AreaRun<'_> {
         }
 
         let mut maximum_velocity = (0.0_f32, -1);
+        let mut shear_velocity = Vec::new();
         for (face, f) in mesh.faces.iter().enumerate() {
             if base
                 && saved.is_none()
@@ -2871,10 +3101,15 @@ impl AreaRun<'_> {
                 } else {
                     f.cells[0]
                 };
-                self.output.water_surface[start + ghost] = self
-                    .forcing
-                    .ghost_stage_at_face(face, self.state.stage[cell])
-                    as f32;
+                // The first row of a prior-water-surface start reports the prior value, raised
+                // to the face invert.
+                self.output.water_surface[start + ghost] = match self.prior {
+                    Some(prior) if initial => prior.first_row_ghost(mesh, ghost, face),
+                    _ => self
+                        .forcing
+                        .ghost_stage_at_face(face, self.state.stage[cell])
+                        as f32,
+                };
             }
             let exact = saved.map_or_else(
                 || {
@@ -2896,13 +3131,7 @@ impl AreaRun<'_> {
             let velocity = exact as f32;
             if base {
                 self.output.face_velocity.push(velocity);
-                if self.additional.cell_velocity {
-                    self.cell_velocity_input.0.push(exact);
-                    self.cell_velocity_input
-                        .1
-                        .push(self.forcing.output_face_area(face));
-                }
-                if self.additional.face_flow {
+                if self.additional.cell_velocity || self.additional.face_flow {
                     let flow = self.forcing.output_flow(
                         face,
                         self.state.discharge[face],
@@ -2910,16 +3139,53 @@ impl AreaRun<'_> {
                         initial,
                         velocity,
                     );
-                    self.output.face_flow.push(flow);
+                    if self.additional.cell_velocity {
+                        // The fit weighs each face by the area its flow and velocity imply.
+                        let area = if exact == 0.0 {
+                            0.0
+                        } else {
+                            (f64::from(flow) / exact).abs()
+                        };
+                        self.cell_velocity_input.0.push(exact);
+                        self.cell_velocity_input.1.push(area);
+                    }
+                    if self.additional.face_flow {
+                        self.output.face_flow.push(flow);
+                    }
                 }
                 if self.additional.face_water_surface {
-                    let stage = self.forcing.output_face_stage(face);
+                    // The starting row reports a perimeter face at its own cell's section
+                    // (`crate::forcing::starting_perimeter_section`).
+                    let starting = initial
+                        .then(|| {
+                            crate::forcing::starting_perimeter_section(
+                                self.forcing.area(),
+                                face,
+                                &self.state.stage,
+                            )
+                        })
+                        .flatten();
+                    let stage = match starting {
+                        Some((stage, _, _)) => stage as f32,
+                        None => self.forcing.output_face_stage(face),
+                    };
                     self.output.face_water_surface.push(stage);
+                }
+                if self.additional.summary_face_shear {
+                    shear_velocity.push(exact);
                 }
             }
             if maximum_velocity.1 < 0 || velocity.abs() > maximum_velocity.0 {
                 maximum_velocity = (velocity.abs(), face as i32);
             }
+        }
+        if base && self.additional.summary_face_shear {
+            let shear = self.forcing.shear_stresses(
+                &shear_velocity,
+                self.gravity,
+                initial.then_some(self.state.stage.as_slice()),
+            );
+            self.output.face_shear_stress.extend(shear);
         }
         if base && self.additional.cell_velocity {
             crate::cell_velocity::append_cell_velocities(
@@ -3279,16 +3545,16 @@ fn restart_loss_mismatch(saved_loss: bool, infiltration: bool) -> Option<&'stati
 
 /// Why a 2D restart start is refused for this plan's controls, if it is. The reader decodes cell
 /// stages, face velocities, the next step and a curve-number loss state; a run restores the
-/// first two and the loss state.
+/// stages, the loss state and, for Courant stepping, the step ladder at the saved next step.
+/// Fixed and Courant stepping, with or without precipitation, were graded against native
+/// restarts (`docs/restart-write.md`).
 fn restart_refusal(
     fully_implicit: bool,
-    courant_stepping: bool,
-    precipitation: bool,
     infiltration: bool,
     additional_outputs: bool,
 ) -> Option<&'static str> {
-    if !fully_implicit || courant_stepping || precipitation {
-        Some("restart requires a fixed time step, theta = 1, and no precipitation")
+    if !fully_implicit {
+        Some("restart requires theta = 1")
     } else if infiltration {
         Some(
             "restart with 2D infiltration: the saved curve-number state is decoded and restored, \
@@ -3296,6 +3562,29 @@ fn restart_refusal(
         )
     } else if additional_outputs {
         Some("restart with additional output variables is unqualified")
+    } else {
+        None
+    }
+}
+
+/// Why a 2D restart write is refused for this plan's controls, if it is. The writer encodes the
+/// stages, face velocities and clock of a standalone area under fixed or Courant stepping, with
+/// or without precipitation. A curve-number plan's second loss record holds two values that are
+/// not identified, so its file is not written.
+fn restart_write_refusal(
+    fully_implicit: bool,
+    infiltration: bool,
+    additional_outputs: bool,
+    multirate: bool,
+) -> Option<&'static str> {
+    if !fully_implicit {
+        Some("2D restart output requires theta = 1")
+    } else if infiltration {
+        Some("2D restart output with an infiltration layer: two saved loss values are unidentified")
+    } else if additional_outputs {
+        Some("2D restart output with additional output variables is unqualified")
+    } else if multirate {
+        Some("2D restart output is not captured by multirate screening")
     } else {
         None
     }
@@ -3310,19 +3599,28 @@ mod tests {
     /// A restart file holds more than this reader restores: each of these refuses by name.
     #[test]
     fn a_restart_start_refuses_state_and_controls_it_does_not_restore() {
-        assert_eq!(restart_refusal(true, false, false, false, false), None);
-        for (implicit, courant, rain) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            let reason = restart_refusal(implicit, courant, rain, false, false).unwrap();
-            assert!(reason.contains("fixed time step"), "{reason}");
-        }
-        let reason = restart_refusal(true, false, false, true, false).unwrap();
+        assert_eq!(restart_refusal(true, false, false), None);
+        let reason = restart_refusal(false, false, false).unwrap();
+        assert!(reason.contains("theta"), "{reason}");
+        let reason = restart_refusal(true, true, false).unwrap();
         assert!(reason.contains("infiltration"), "{reason}");
-        let reason = restart_refusal(true, false, false, false, true).unwrap();
+        let reason = restart_refusal(true, false, true).unwrap();
         assert!(reason.contains("additional output"), "{reason}");
+    }
+
+    /// The writer refuses what it cannot encode exactly, each by name.
+    #[test]
+    fn a_restart_write_refuses_state_it_cannot_encode() {
+        assert_eq!(restart_write_refusal(true, false, false, false), None);
+        for (args, word) in [
+            ((false, false, false, false), "theta"),
+            ((true, true, false, false), "infiltration"),
+            ((true, false, true, false), "additional output"),
+            ((true, false, false, true), "multirate"),
+        ] {
+            let reason = restart_write_refusal(args.0, args.1, args.2, args.3).unwrap();
+            assert!(reason.contains(word), "{reason}");
+        }
     }
 
     /// A file's loss state must match the plan's loss layer, both ways.
@@ -3382,6 +3680,7 @@ mod tests {
             },
             additional: Default::default(),
             cell_velocity_omitted: None,
+            gravity: 32.174,
             precipitation: None,
             precipitation_group: false,
             infiltration: vec![None],
@@ -3395,6 +3694,7 @@ mod tests {
             initial_elevations: vec![None],
             point_levels: Vec::new(),
             restart: None,
+            prior: None,
             restart_targets: Vec::new(),
             reference_locations: Vec::new(),
             connection_warmup_steps: 0,
@@ -3492,6 +3792,7 @@ mod tests {
             initial_elevations: vec![None],
             point_levels: Vec::new(),
             restart: None,
+            prior: None,
             restart_targets: Vec::new(),
             reference_locations: Vec::new(),
             connection_warmup_steps: 0,
@@ -3504,6 +3805,7 @@ mod tests {
             ruleset: RuleSet::Hecras70,
             additional: Default::default(),
             cell_velocity_omitted: None,
+            gravity: 32.174,
             corrections: Default::default(),
             rules: Default::default(),
             gate_flow_tolerance: None,

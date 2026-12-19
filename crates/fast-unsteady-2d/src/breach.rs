@@ -338,7 +338,9 @@ impl Input {
                 self.submergence_exponent,
             )
         };
-        let pipe_weir = coefficient * opening.width * power * correction;
+        // The coefficient is corrected first, then scaled by width and head: with this order
+        // all 38 piping rows of BaldEagle p19 match the HEC-RAS 7.0.2 Breach Flow bit for bit.
+        let pipe_weir = ((coefficient * correction) * opening.width) * power;
         (
             pipe_weir + blend * (orifice - pipe_weir),
             area,
@@ -348,22 +350,31 @@ impl Input {
 
     /// Integrate the clipped open-breach crest over one half-face. The tailwater
     /// line is defined by the receiving cell center and its adjacent face point.
+    ///
+    /// The trapezoid is cut into the structure crest at elevation `top`: each side slope runs
+    /// from the crest down to the breach bottom, and its dry part above the water surface is
+    /// clipped away. `running` keeps native's running float32 totals of discharge and flow
+    /// area over every piece of the connection, in station order.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_piece(
         self,
         opening: Opening,
         stage: f32,
+        top: f32,
         design_head: f32,
         face: [f32; 2],
         tail: [f32; 2],
+        running: &mut [f32; 2],
     ) -> OpenTransfer {
-        let depth = (stage - opening.bottom).max(0.0);
         let half = 0.5 * opening.width;
-        let wing = opening.side_slope * depth;
+        // The cut reaches the crest; when the water is above it the side ends at the water.
+        let rim = top.min(stage).max(opening.bottom);
+        let wing = opening.side_slope * (rim - opening.bottom);
         let points = [
-            (self.station - half - wing, stage),
+            (self.station - (half + wing), rim),
             (self.station - half, opening.bottom),
             (self.station + half, opening.bottom),
-            (self.station + half + wing, stage),
+            (self.station + (half + wing), rim),
         ];
         let mut transfer = OpenTransfer::default();
         let coefficient = self.weir_coefficient;
@@ -371,15 +382,29 @@ impl Input {
         let tail_intercept = tail[0] - face[0] * tail_grade;
         for pair in points.windows(2) {
             let [(lo, low), (hi, high)] = [pair[0], pair[1]];
-            let left = lo.max(face[0]);
-            let right = hi.min(face[1]);
+            let mut left = lo.max(face[0]);
+            let mut right = hi.min(face[1]);
+            if right - left <= 0.0 {
+                continue;
+            }
+            let crest_grade = (high - low) / (hi - lo);
+            let mut left_crest = low + (left - lo) * crest_grade;
+            let mut right_crest = low + (right - lo) * crest_grade;
+            // Clip a side slope where it rises out of the water.
+            if crest_grade != 0.0 && (left_crest > stage || right_crest > stage) {
+                let wet_edge = lo + (stage - low) / crest_grade;
+                if left_crest > stage {
+                    left = left.max(wet_edge);
+                    left_crest = stage;
+                } else {
+                    right = right.min(wet_edge);
+                    right_crest = stage;
+                }
+            }
             let length = right - left;
             if length <= 0.0 {
                 continue;
             }
-            let crest_grade = (high - low) / (hi - lo);
-            let left_crest = low + (left - lo) * crest_grade;
-            let right_crest = low + (right - lo) * crest_grade;
             let left_depth = (stage - left_crest).max(0.0);
             let right_depth = (stage - right_crest).max(0.0);
             let mean_crest = 0.5 * (left_crest + right_crest);
@@ -412,8 +437,11 @@ impl Input {
             };
             let discharge =
                 free * drowned * crate::mesh_connection::ogee_ratio(mean_depth / design_head);
+            let piece_area = (0.5 * length) * (left_depth + right_depth);
+            running[0] += discharge;
+            running[1] += piece_area;
             transfer.discharge += discharge;
-            transfer.area += (0.5 * length) * (left_depth + right_depth);
+            transfer.area += piece_area;
             transfer.derivative += slope;
             transfer.maximum_head = transfer
                 .maximum_head
@@ -590,31 +618,74 @@ mod tests {
             side_slope: 0.0,
             top: None,
         };
-        let result = input.open_piece(opening, 615.0, 20.0, [493.0, 520.0], [605.0; 2]);
+        let mut running = [0.0; 2];
+        let result = input.open_piece(
+            opening,
+            615.0,
+            683.0,
+            20.0,
+            [493.0, 520.0],
+            [605.0; 2],
+            &mut running,
+        );
         let free = (super::pow32(20.0, 1.5) * 10.0) * input.weir_coefficient();
         let submerged = free * crate::mesh_connection::ogee_submergence(0.5);
         assert_eq!(result.discharge, submerged);
         assert_eq!(result.area, 200.0);
+        assert_eq!(running, [result.discharge, result.area]);
         // The plan's weir decay exponent raises the submergence factor only.
         let decayed = input.with_submergence_exponent(3.0).open_piece(
             opening,
             615.0,
+            683.0,
             20.0,
             [493.0, 520.0],
             [605.0; 2],
+            &mut running,
         );
         let factor = crate::mesh_connection::ogee_submergence(0.5);
         assert!(factor < 1.0);
         assert_eq!(decayed.discharge, free * super::pow32(factor, 3.0));
         assert_eq!(decayed.area, result.area);
+        assert_eq!(running[1], 400.0);
         let free_flow = input.with_submergence_exponent(3.0).open_piece(
             opening,
             615.0,
+            683.0,
             20.0,
             [493.0, 520.0],
             [590.0; 2],
+            &mut [0.0; 2],
         );
         assert_eq!(free_flow.discharge, free);
+    }
+
+    #[test]
+    fn open_side_slopes_are_cut_from_the_crest_and_clipped_at_the_water() {
+        let input = read(&record(), TWO_G).unwrap().unwrap();
+        let opening = Opening {
+            width: 10.0,
+            bottom: 600.0,
+            side_slope: 1.0,
+            top: None,
+        };
+        // Station 500: the cut runs from 412 to 588 at the 683 ft crest; water at 610
+        // wets 485..515, a trapezoid of (10 + 30) / 2 * 10 = 200 ft2.
+        let mut running = [0.0; 2];
+        let mut area = 0.0;
+        for face in [[440.0, 490.0], [490.0, 510.0], [510.0, 560.0]] {
+            area += input
+                .open_piece(opening, 610.0, 683.0, 20.0, face, [590.0; 2], &mut running)
+                .area;
+        }
+        assert_eq!(area, 200.0);
+        assert_eq!(running[1], 200.0);
+        // The wetted wings are the same whether cut from the crest or the water surface.
+        let mut flat = [0.0; 2];
+        for face in [[440.0, 490.0], [490.0, 510.0], [510.0, 560.0]] {
+            input.open_piece(opening, 610.0, 610.0, 20.0, face, [590.0; 2], &mut flat);
+        }
+        assert_eq!(flat[1], 200.0);
     }
 
     #[test]

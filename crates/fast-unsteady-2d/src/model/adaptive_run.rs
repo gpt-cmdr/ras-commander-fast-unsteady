@@ -147,10 +147,21 @@ impl Model {
             self.rules,
             accept_native,
         )?;
+        // A restart starts the ladder at its starting step, as HEC-RAS 7.0.2 does: started from
+        // a file that records a following step of 20.45 s (225/11 s), the Chippewa_2D rain plan
+        // takes 10.227 s (225/22 s) steps, not 20.45 s ones. The saved step is not read.
         let span = self.end - self.start;
         let end_ticks = clock
             .ticks(span)
             .ok_or("the simulation window is off the Courant step grid")?;
+        // Restart writes, at ticks on the largest step (`Model::plan_restart_write`).
+        let restart_ticks = self
+            .restart_targets
+            .iter()
+            .map(|target| clock.ticks(target.elapsed_seconds))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("a restart write time is off the Courant step grid")?;
+        let mut day_clock = crate::restart_output::DayClock::new(self.start);
         if hydrograph_seconds <= 0 || span % hydrograph_seconds != 0 {
             return Err("the hydrograph interval must divide the simulation window".into());
         }
@@ -394,10 +405,26 @@ impl Model {
                 }
                 ticks = next;
                 hours = next_hours;
+                day_clock.advance(step.hours);
                 accepted_step = step_seconds as f32;
                 taken_hours = Some(step.hours);
                 row += 1;
                 progress.step(hours, step_seconds);
+                if restart_ticks.contains(&ticks) {
+                    // A Courant file records the step the ladder takes next; the window's last
+                    // file records none.
+                    let following_hours = if ticks == end_ticks {
+                        hours
+                    } else {
+                        hours + clock.next_hours()
+                    };
+                    let checkpoint = runs[0].checkpoint(crate::restart_output::CheckpointClock {
+                        elapsed_hours: hours,
+                        following_hours,
+                        clock_hours: day_clock.hours(),
+                    });
+                    runs[0].output.restart_checkpoints.push(checkpoint);
+                }
                 if let Some(at) = dumps.iter().position(|(tick, _)| *tick == ticks) {
                     let (_, path) = dumps.remove(at);
                     let state = Snapshot::capture(&runs, &clock, ticks, hours)?;
@@ -617,6 +644,9 @@ impl Model {
         let settings = self
             .native_courant
             .ok_or("multirate screening requires a Courant-stepping plan")?;
+        if self.restart.is_some() {
+            return Err("ic.restart_file: multirate screening does not resume a restart".into());
+        }
         self.courant_connection_refusal()?;
         let accept_native = crate::adaptive::courant_accept_native_from_env()?;
         let courant_scale = match self.ruleset {
@@ -1494,7 +1524,7 @@ impl Model {
             add_area_summary, add_base_computations, add_block_computations, add_boundary_lines,
             add_coupled_run_summary, add_courant, add_cumulative_losses,
             add_cumulative_precipitation, add_face_courant_summary, add_iterations_at,
-            courant_step_series,
+            add_restarted_area_summary, courant_step_series,
         };
         let areas: Vec<_> = self
             .geometry
@@ -1548,7 +1578,11 @@ impl Model {
                 .summary
                 .as_ref()
                 .ok_or("Courant result tree requires recorded summaries")?;
-            add_area_summary(&mut tree, area.name, summary)?;
+            if self.restart.is_some() {
+                add_restarted_area_summary(&mut tree, area.name, summary)?;
+            } else {
+                add_area_summary(&mut tree, area.name, summary)?;
+            }
             add_block_computations(
                 &mut tree,
                 DSS_HYDROGRAPH,
@@ -1579,6 +1613,15 @@ impl Model {
                     output.base_times.len(),
                     values.face_count,
                     &values.face_water_surface,
+                )?;
+            }
+            if !values.face_shear_stress.is_empty() {
+                fast_unsteady_results::twod::add_face_shear_stress(
+                    &mut tree,
+                    area.name,
+                    output.base_times.len(),
+                    values.face_count,
+                    &values.face_shear_stress,
                 )?;
             }
             if self.additional.face_eddy_viscosity {
@@ -1787,6 +1830,25 @@ mod default_row_rule_tests {
             Some(20.0 / H),
             (20.0 / H) as f32
         ));
+    }
+
+    /// The step a restart file records as the ladder's start (`DwPlanFields::step_hours`): the
+    /// 20 s base, 30 min mapping, three-doubling ladder starts at 225/22 s, the hours bits of
+    /// HEC-RAS 7.0.2's file (0x3f6745d1745d1746).
+    #[test]
+    fn the_ladder_starting_step_in_hours_has_the_native_bits() {
+        use crate::adaptive::{NativeCourantControls, NativeStepController};
+        let settings = NativeCourantControls {
+            minimum: 0.45,
+            maximum: 1.0,
+            count_to_double: 4,
+            max_doublings: 3,
+            max_halvings: 4,
+        };
+        let clock = NativeStepController::new(settings, 20, 1800).unwrap();
+        assert_eq!(clock.next_seconds(), 225.0 / 22.0);
+        assert_eq!(clock.next_hours().to_bits(), 0x3f67_45d1_745d_1746);
+        assert_eq!(clock.save_state(), (0, 0));
     }
 
     /// With no start row the fixed row lies between the earlier adaptive row and the step end.

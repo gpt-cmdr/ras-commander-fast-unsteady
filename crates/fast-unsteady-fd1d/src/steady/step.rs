@@ -392,6 +392,10 @@ impl SteadyCtx {
                 xs.contraction
             };
             self.head_loss(coef, dn, &h, len, opts.junction_ratio, &mut it);
+            if xs.minor_loss != 0.0 {
+                // The section's minor loss `K V^2/2g` acts over the reach to `dn`.
+                it.hl += crate::minor_loss::steady_head(xs.minor_loss, &h);
+            }
             let projected_stage = (dn.ws + dn.vh) - h.vh;
             t.t1 = if subcritical {
                 projected_stage + it.hl

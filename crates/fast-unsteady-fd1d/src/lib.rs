@@ -32,6 +32,7 @@ pub use lateral_weir::{LateralWeirSwitches, per_segment_pool_balance_from_env};
 pub use structure_bridge::{LOW_TAILWATER_LOOKUP_ENV, low_tailwater_lookup_from_env};
 pub mod libm;
 mod lpi;
+mod minor_loss;
 pub mod model;
 pub mod network;
 pub mod outputs;

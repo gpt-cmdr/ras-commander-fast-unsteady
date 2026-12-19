@@ -9,7 +9,9 @@
 //! global nonlinear energy and collapse multi-bracket crossings in milliseconds instead of
 //! repeating full-mesh factorizations.
 
-use super::{RESIDUAL_AREA_FRACTION, StorageCache, storage_hinted};
+use super::StorageCache;
+#[cfg(feature = "faer")]
+use super::{RESIDUAL_AREA_FRACTION, storage_hinted};
 use crate::geometry::FlowArea;
 use fast_unsteady_linalg::CsrMatrix;
 use rayon::ThreadPool;
@@ -78,7 +80,9 @@ impl AspinConfig {
     }
 }
 
-/// Reusable workspace for local nonlinear pre-collapse.
+/// Reusable workspace for local nonlinear pre-collapse. Only the faer backend collapses, so
+/// without it the scratch fields are never read.
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) struct AspinWorkspace {
     config: AspinConfig,
     mark: Vec<u32>,
@@ -121,6 +125,7 @@ impl AspinWorkspace {
         self.config.enabled = enabled;
     }
 
+    #[cfg(feature = "faer")]
     fn next_epoch(&mut self) -> u32 {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
@@ -130,6 +135,7 @@ impl AspinWorkspace {
         self.epoch
     }
 
+    #[cfg(feature = "faer")]
     fn next_comp_epoch(&mut self) -> u32 {
         self.comp_epoch = self.comp_epoch.wrapping_add(1);
         if self.comp_epoch == 0 {

@@ -14,7 +14,8 @@ const SECTION_BYTES: usize = 70;
 
 const CROSSING_COUNT: usize = 36;
 const CROSSING_BYTES: usize = 84;
-const RELEASE_DW: &str = "HEC-RAS 7.0.2 October 2026";
+/// The release text of the only qualified DW restart form.
+pub const RELEASE_DW: &str = "HEC-RAS 7.0.2 October 2026";
 const DW_MIN_PREFIX: usize = 1465;
 const DW_DIMENSION_BYTES: usize = 3 * size_of::<u32>();
 const DW_SECTION_SEPARATOR: usize = size_of::<u32>();
@@ -41,6 +42,57 @@ const CN_FIRST_FIELDS: usize = 5;
 const CN_SECOND_FIELDS: usize = 10;
 const CN_DELIMITER: [u8; 4] = [0xff; 4];
 const CN_END: [u8; 5] = [0, 0, 0, 0, 0x44];
+
+/// The 52-word allocation table of a single-area DW restart: the 1D table sized for the
+/// placeholder reach (3 nodes, 8 station points, 2 roughness segments, theta 1). Identical in
+/// every retained native 7.0.2 DW file (fixed and Courant steps, with and without rain or a
+/// curve-number layer, meshes of 433 and 295,111 cells).
+const DW_TABLE: [u32; 52] = {
+    let mut t = [0_u32; 52];
+    t[0] = 3;
+    t[1] = 13;
+    t[2] = 1;
+    t[3] = 13;
+    t[4] = 208;
+    t[5] = 22;
+    let ones: [usize; 28] = [
+        6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        34, 36, 44, 45,
+    ];
+    let mut i = 0;
+    while i < ones.len() {
+        t[ones[i]] = 1;
+        i += 1;
+    }
+    t[49] = 0x3f80_0000;
+    t[50] = 0x3f80_0000;
+    t
+};
+const DW_TABLE_AT: usize = 73;
+/// The placeholder reach of a DW restart: station, stage (`f64` bits), stage at the start of the
+/// step (`f32` bits); both flows are 100 cfs.
+const DW_PLACEHOLDER: [(&str, u64, u32); 2] = [
+    ("100", 0x3ff8_d686_4000_0000, 0x3fc6_b432),
+    ("0", 0x3ff8_ad8d_0000_0000, 0x3fc5_6c68),
+];
+const DW_PLACEHOLDER_FLOW: f32 = 100.0;
+/// Constant words between the placeholder reach and the mesh state (offset, value).
+const DW_PREFIX_WORDS: [(usize, u32); 7] = [
+    (537, 1944),
+    (541, 848),
+    (557, 1504),
+    (577, 1),
+    (581, 200),
+    (1401, 0xc61c_3c00),
+    (1405, 0xc61c_3c00),
+];
+/// The 2D area's `Initial Storage Elev` (`f32`), or [`DW_NO_INITIAL_ELEVATION`].
+const DW_INITIAL_ELEVATION: usize = 1385;
+/// 3.1E+38 as `f32`: the plan sets no initial elevation for the area.
+const DW_NO_INITIAL_ELEVATION: u32 = 0x7f69_37d4;
+/// The step the plan starts with, in hours (`f64`): the base computation interval of a fixed-step
+/// plan, the starting step of the Courant ladder otherwise.
+const DW_BASE_STEP: usize = 1421;
 
 pub struct RestartState {
     pub stage: Vec<f64>,
@@ -182,9 +234,11 @@ fn crossing_stages(trailer: &[u8]) -> Result<BTreeMap<usize, [f32; 2]>, String> 
 pub struct DwRestart {
     pub stage: Vec<f64>,
     pub face_velocity: Vec<f64>,
-    /// The step the file records after its save time, in seconds: the step in force when it
-    /// was saved, which a Courant-stepped plan continues with. `None` for a state built here,
-    /// and for a file whose next-step time does not follow its save time.
+    /// The step the file records after its save time, in seconds: the base step of a fixed-step
+    /// plan, the ladder's step in force when a Courant-stepped plan saved it (zero at the end of
+    /// its window). HEC-RAS 7.0.2 does not continue with it: a restarted Courant plan starts its
+    /// ladder at the starting step. `None` for a state built here, and for a file whose
+    /// next-step time does not follow its save time.
     pub next_step_seconds: Option<f64>,
     /// The curve-number loss state of each physical cell, when the file carries it.
     pub loss: Option<CurveNumberRestart>,
@@ -582,35 +636,53 @@ fn check_dw_state<'a>(mut state: impl Iterator<Item = &'a f64>) -> Result<(), St
     Ok(())
 }
 
-/// Verify the opaque template before attempting a simulation that requests a checkpoint.
-pub fn validate_dw_template(
-    template: &[u8],
-    release: &str,
-    dimensions: [usize; 3],
-) -> Result<(), String> {
-    let clock = dw_word(template, DW_CLOCK).ok_or("truncated DW restart template clock")?;
-    dw_layout(template, release, dimensions, None, clock).map(|_| ())
+/// The plan values a DW restart records besides its clock and state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DwPlanFields {
+    /// The area's initial water surface (`Initial Storage Elev` of the unsteady flow file), when
+    /// the plan sets one.
+    pub initial_elevation: Option<f32>,
+    /// The step the plan starts with, hours: the base computation interval of a fixed-step plan
+    /// (`base / 3600`), the starting step of the Courant ladder
+    /// (`(sync / 3600) / divisor`) otherwise. Kept in hours, as recorded, so it round-trips.
+    pub step_hours: f64,
 }
 
-/// Write a checkpoint using the opaque format fields of a retained native checkpoint for the
-/// same mesh and release. Only the observed clock and hydraulic-state records are replaced.
+impl DwPlanFields {
+    /// The fields recorded in a DW restart file.
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        let elevation = bytes
+            .get(DW_INITIAL_ELEVATION..DW_INITIAL_ELEVATION + 4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .ok_or("truncated DW restart prefix")?;
+        let step_hours = dw_word(bytes, DW_BASE_STEP).ok_or("truncated DW restart prefix")?;
+        Ok(Self {
+            initial_elevation: (elevation != DW_NO_INITIAL_ELEVATION)
+                .then_some(f32::from_bits(elevation)),
+            step_hours,
+        })
+    }
+}
+
+/// Write a standalone single-area DW restart in the native Windows 7.0.2 form, without a
+/// template: the constant prefix of a single-area DW file (release, allocation table,
+/// placeholder reach and its trailer), the clock, the plan fields, the mesh state, and either the
+/// plain footer or, when the state carries one, the curve-number loss trailer.
 pub fn encode_dw(
-    template: &[u8],
     release: &str,
     dimensions: [usize; 3],
+    plan: &DwPlanFields,
     timing: &Timing,
     state: &DwRestart,
 ) -> Result<Vec<u8>, String> {
-    let template_clock =
-        dw_word(template, DW_CLOCK).ok_or("truncated DW restart template clock")?;
-    // The writer keeps only the plain form: a loss state is never written.
-    let layout = dw_layout(template, release, dimensions, None, template_clock)?;
-    let (stages, velocities) = (layout.stages, layout.velocities);
-    if state.stage.len() != dimensions[0] || state.face_velocity.len() != dimensions[2] {
-        return Err("DW checkpoint dimensions differ from the template".into());
+    if release != RELEASE_DW {
+        return Err(format!(
+            "{release:?} is not the qualified DW restart release"
+        ));
     }
-    if state.loss.is_some() {
-        return Err("a DW checkpoint with loss state cannot be written".into());
+    let [cells, _, faces] = dimensions;
+    if state.stage.len() != cells || state.face_velocity.len() != faces {
+        return Err("DW checkpoint dimensions differ from the mesh".into());
     }
     check_dw_state(state.stage.iter().chain(&state.face_velocity))?;
     if !timing.elapsed_hours.is_finite()
@@ -621,11 +693,115 @@ pub fn encode_dw(
     {
         return Err("invalid DW checkpoint clock".into());
     }
-    let mut bytes = template.to_vec();
+    if !(plan.step_hours.is_finite() && plan.step_hours > 0.0)
+        || plan
+            .initial_elevation
+            .is_some_and(|z| !z.is_finite() || z.to_bits() == DW_NO_INITIAL_ELEVATION)
+    {
+        return Err("invalid DW restart plan fields".into());
+    }
+    let dims = dimensions
+        .map(u32::try_from)
+        .into_iter()
+        .collect::<Result<Vec<u32>, _>>()
+        .map_err(|_| "DW restart mesh dimension exceeds u32")?;
+    let loss_cells = match &state.loss {
+        Some(loss) => {
+            let n = loss.cells();
+            if n == 0
+                || n > cells
+                || [
+                    loss.infiltration_rate.len(),
+                    loss.infiltrated.len(),
+                    loss.excess.len(),
+                    loss.dry_seconds.len(),
+                    loss.surface.len(),
+                ]
+                .iter()
+                .any(|&len| len != n)
+            {
+                return Err("DW restart loss state does not cover the physical cells".into());
+            }
+            let mut values = loss
+                .infiltration_rate
+                .iter()
+                .chain(&loss.infiltrated)
+                .chain(&loss.excess)
+                .chain(&loss.rainfall)
+                .chain(&loss.dry_seconds)
+                .chain(loss.surface.iter().flatten());
+            if values.any(|v| !v.is_finite()) || loss.dry_seconds.iter().any(|&v| v < 0.0) {
+                return Err("non-finite DW restart loss state".into());
+            }
+            Some(u32::try_from(n).map_err(|_| "DW restart loss cell count exceeds u32")?)
+        }
+        None => None,
+    };
+
+    let mut bytes = vec![0_u8; DW_MIN_PREFIX];
+    bytes[..64].fill(b' ');
+    bytes[..release.len()].copy_from_slice(release.as_bytes());
+    bytes[64..73].copy_from_slice(FORMAT_MARKER);
+    for (i, word) in DW_TABLE.iter().enumerate() {
+        bytes[DW_TABLE_AT + 4 * i..][..4].copy_from_slice(&word.to_le_bytes());
+    }
     write_timing(&mut bytes, timing);
-    for (range, values) in [(stages, &state.stage), (velocities, &state.face_velocity)] {
-        for (slot, value) in bytes[range].as_chunks_mut::<8>().0.iter_mut().zip(values) {
-            slot.copy_from_slice(&value.to_le_bytes());
+    bytes[SECTION_COUNT..][..4].copy_from_slice(&(DW_PLACEHOLDER.len() as u32).to_le_bytes());
+    for (i, (station, stage, start_stage)) in DW_PLACEHOLDER.into_iter().enumerate() {
+        let row = &mut bytes[SECTION_START + i * SECTION_BYTES..][..SECTION_BYTES];
+        row[..8].copy_from_slice(&stage.to_le_bytes());
+        row[8..12].copy_from_slice(&DW_PLACEHOLDER_FLOW.to_le_bytes());
+        row[12..16].copy_from_slice(&start_stage.to_le_bytes());
+        row[16..20].copy_from_slice(&DW_PLACEHOLDER_FLOW.to_le_bytes());
+        row[20..].fill(b' ');
+        row[20..20 + station.len()].copy_from_slice(station.as_bytes());
+        row[28..38].copy_from_slice(b"Fake River");
+        row[45..55].copy_from_slice(b"Fake Reach");
+        row[62..62 + station.len()].copy_from_slice(station.as_bytes());
+    }
+    for (at, word) in DW_PREFIX_WORDS {
+        bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let elevation = plan
+        .initial_elevation
+        .map_or(DW_NO_INITIAL_ELEVATION, f32::to_bits);
+    bytes[DW_INITIAL_ELEVATION..][..4].copy_from_slice(&elevation.to_le_bytes());
+    bytes[DW_BASE_STEP..][..8].copy_from_slice(&plan.step_hours.to_le_bytes());
+    bytes[DW_MIN_PREFIX - 4..].fill(0xff);
+
+    let mut size = DW_DIMENSION_BYTES + (cells + faces) * 8 + DW_SECTION_SEPARATOR;
+    size += match loss_cells {
+        None => DW_FOOTER_BYTES,
+        Some(n) => CN_LEAD.len() + 8 + n as usize * (CN_FIRST_FIELDS + CN_SECOND_FIELDS) * 8 + 9,
+    };
+    bytes.reserve_exact(size);
+    bytes.extend(dims.iter().flat_map(|n| n.to_le_bytes()));
+    bytes.extend(state.stage.iter().flat_map(|v| v.to_le_bytes()));
+    bytes.extend([0; DW_SECTION_SEPARATOR]);
+    bytes.extend(state.face_velocity.iter().flat_map(|v| v.to_le_bytes()));
+    match (&state.loss, loss_cells) {
+        (Some(loss), Some(n)) => {
+            bytes.extend(CN_LEAD);
+            bytes.extend(n.to_le_bytes());
+            for i in 0..n as usize {
+                for value in [
+                    loss.infiltration_rate[i],
+                    loss.infiltrated[i],
+                    loss.excess[i],
+                    loss.rainfall[i],
+                    loss.dry_seconds[i],
+                ] {
+                    bytes.extend(value.to_le_bytes());
+                }
+            }
+            bytes.extend(CN_DELIMITER);
+            bytes.extend(n.to_le_bytes());
+            bytes.extend(loss.surface.iter().flatten().flat_map(|v| v.to_le_bytes()));
+            bytes.extend(CN_END);
+        }
+        _ => {
+            bytes.extend([0; DW_FOOTER_BYTES - 1]);
+            bytes.push(0x44);
         }
     }
     Ok(bytes)
@@ -711,10 +887,14 @@ mod tests {
         let state = decode_plain(&bytes, release, dimensions, twenty_minutes).unwrap();
         assert_eq!(state.stage, [11.75]);
         assert_eq!(state.face_velocity, [-1.25]);
+        let plan = DwPlanFields {
+            initial_elevation: Some(679.0),
+            step_hours: 120.0 / 3600.0,
+        };
         let resaved = encode_dw(
-            &bytes,
             release,
             dimensions,
+            &plan,
             &Timing {
                 elapsed_hours: 0.5,
                 following_hours: 0.5 + 10.0 / 3600.0,
@@ -736,10 +916,8 @@ mod tests {
         assert!((resumed.next_step_seconds.unwrap() - 10.0).abs() < 1e-9);
         // The source has no later step recorded (zero), so it carries none.
         assert_eq!(state.next_step_seconds, None);
-        assert_eq!(
-            &resaved[SECTION_START..DW_MIN_PREFIX],
-            &bytes[SECTION_START..DW_MIN_PREFIX]
-        );
+        assert_eq!(DwPlanFields::read(&resaved).unwrap(), plan);
+        assert_eq!(resaved.len(), bytes.len());
         let mut expanded = bytes.clone();
         expanded.splice(DW_MIN_PREFIX - 4..DW_MIN_PREFIX - 4, [0; 20]);
         let expanded_state = decode_plain(&expanded, release, dimensions, twenty_minutes).unwrap();
@@ -956,30 +1134,161 @@ mod tests {
         let error = decode_dw(&negative, RELEASE_DW, dimensions, Some(2), clock[0]).unwrap_err();
         assert!(error.contains("dry-period"), "{error}");
 
-        // The writer keeps the plain form and refuses to drop a loss state.
-        let mut plain_footer = vec![0_u8; DW_FOOTER_BYTES];
-        plain_footer[DW_FOOTER_BYTES - 1] = 0x44;
-        let template = dw_file(dimensions, &stage, &velocity, clock, &plain_footer);
+        // The encoder writes the loss trailer back as read.
         let timing = Timing {
             elapsed_hours: 2.0,
             following_hours: clock[1],
             clock_hours: 2.0,
             date: [2020, 1, 1],
         };
-        let error = encode_dw(
-            &template,
-            RELEASE_DW,
-            dimensions,
-            &timing,
-            &DwRestart {
-                stage: stage.to_vec(),
-                face_velocity: velocity.to_vec(),
-                next_step_seconds: None,
-                loss: Some(loss),
-            },
-        )
-        .unwrap_err();
+        let plan = DwPlanFields {
+            initial_elevation: None,
+            step_hours: 120.0 / 3600.0,
+        };
+        let mut saved = DwRestart {
+            stage: stage.to_vec(),
+            face_velocity: velocity.to_vec(),
+            next_step_seconds: None,
+            loss: Some(loss.clone()),
+        };
+        let encoded = encode_dw(RELEASE_DW, dimensions, &plan, &timing, &saved).unwrap();
+        let reread = decode_dw(&encoded, RELEASE_DW, dimensions, Some(2), 2.0).unwrap();
+        assert_eq!(reread.loss.as_ref(), Some(&loss));
+        assert_eq!(&encoded[DW_MIN_PREFIX..], &bytes[DW_MIN_PREFIX..]);
+        // A loss state that does not cover every physical cell refuses.
+        saved.loss.as_mut().unwrap().surface.pop();
+        let error = encode_dw(RELEASE_DW, dimensions, &plan, &timing, &saved).unwrap_err();
         assert!(error.contains("loss state"), "{error}");
+    }
+
+    /// The prefix of a written file: constant words, clock, plan fields and delimiter.
+    #[test]
+    fn the_written_prefix_holds_the_native_constants_and_plan_fields() {
+        let dimensions = [2, 3, 1];
+        let timing = Timing {
+            elapsed_hours: 0.75,
+            following_hours: 0.75 + 20.0 / 3600.0,
+            clock_hours: 0.75,
+            date: [2019, 4, 1],
+        };
+        let state = DwRestart {
+            stage: vec![680.5, 679.25],
+            face_velocity: vec![1.5],
+            next_step_seconds: None,
+            loss: None,
+        };
+        let courant_start = (225.0 / 3600.0) / 22.0;
+        let plan = DwPlanFields {
+            initial_elevation: Some(679.0),
+            step_hours: courant_start,
+        };
+        let bytes = encode_dw(RELEASE_DW, dimensions, &plan, &timing, &state).unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(text(&bytes[..64]), RELEASE_DW);
+        assert_eq!(&bytes[64..73], FORMAT_MARKER);
+        assert_eq!(u32_at(DW_TABLE_AT), 3);
+        assert_eq!(u32_at(DW_TABLE_AT + 4 * 4), 208);
+        assert_eq!(u32_at(DW_TABLE_AT + 4 * 49), 0x3f80_0000);
+        assert_eq!(u32_at(1401), 0xc61c_3c00);
+        assert_eq!(u32_at(DW_INITIAL_ELEVATION), 0x4429_c000);
+        // The Courant ladder's starting step round-trips bitwise (0x3f6745d1745d1746).
+        assert_eq!(
+            dw_word(&bytes, DW_BASE_STEP).unwrap().to_bits(),
+            0x3f67_45d1_745d_1746
+        );
+        assert_eq!(u32_at(1461), u32::MAX);
+        assert_eq!(u32_at(293), 2019);
+        assert_eq!(&bytes[bytes.len() - DW_FOOTER_BYTES..][..16], &[0; 16]);
+        assert_eq!(bytes[bytes.len() - 1], 0x44);
+        let read = decode_dw(&bytes, RELEASE_DW, dimensions, Some(2), 0.75).unwrap();
+        assert_eq!(read.stage, state.stage);
+        assert!((read.next_step_seconds.unwrap() - 20.0).abs() < 1e-9);
+        let unset = DwPlanFields {
+            initial_elevation: None,
+            ..plan
+        };
+        let bytes = encode_dw(RELEASE_DW, dimensions, &unset, &timing, &state).unwrap();
+        assert_eq!(
+            u32_at_of(&bytes, DW_INITIAL_ELEVATION),
+            DW_NO_INITIAL_ELEVATION
+        );
+        assert_eq!(DwPlanFields::read(&bytes).unwrap(), unset);
+        // Another release, a step of zero or a clock past midnight refuses.
+        assert!(encode_dw("HEC-RAS 6.6", dimensions, &plan, &timing, &state).is_err());
+        let zero = DwPlanFields {
+            step_hours: 0.0,
+            ..plan
+        };
+        assert!(encode_dw(RELEASE_DW, dimensions, &zero, &timing, &state).is_err());
+        let late = Timing {
+            clock_hours: 24.0,
+            ..timing
+        };
+        assert!(encode_dw(RELEASE_DW, dimensions, &plan, &late, &state).is_err());
+    }
+
+    fn u32_at_of(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    /// Re-encode retained native DW restarts and compare every byte. `FAST_UNSTEADY_DW_RESTARTS`
+    /// holds `;`-separated groups `<cells>x<face points>x<faces>;<physical cells or 0>;<file>...`
+    /// joined by `|`; each file is named with its save time (`... DDMMMYYYY HHMM.rst`). A
+    /// physical cell count of 0 reads the plain form only.
+    #[test]
+    #[ignore = "requires retained native DW restart files"]
+    fn retained_native_dw_restarts_reencode_byte_for_byte() {
+        let spec = std::env::var("FAST_UNSTEADY_DW_RESTARTS").unwrap();
+        let mut files = 0;
+        for group in spec.split('|') {
+            let mut parts = group.split(';');
+            let dimensions: [usize; 3] = parts
+                .next()
+                .unwrap()
+                .split('x')
+                .map(|n| n.trim().parse().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let physical: usize = parts.next().unwrap().trim().parse().unwrap();
+            for file in parts {
+                let path = Path::new(file);
+                let token = name_clock_token(path).unwrap();
+                let hours = f64::from(token[10..12].parse::<u32>().unwrap())
+                    + f64::from(token[12..].parse::<u32>().unwrap()) / 60.0;
+                let bytes = std::fs::read(path).unwrap();
+                let state = decode_dw(
+                    &bytes,
+                    RELEASE_DW,
+                    dimensions,
+                    (physical > 0).then_some(physical),
+                    hours,
+                )
+                .unwrap_or_else(|e| panic!("{file}: {e}"));
+                let word = |at: usize| dw_word(&bytes, at).unwrap();
+                let timing = Timing {
+                    elapsed_hours: word(DW_COUNTER),
+                    following_hours: word(DW_FOLLOWING),
+                    clock_hours: word(DW_CLOCK),
+                    date: [0, 1, 2].map(|i| {
+                        i32::from_le_bytes(bytes[293 + 4 * i..297 + 4 * i].try_into().unwrap())
+                    }),
+                };
+                let plan = DwPlanFields::read(&bytes).unwrap();
+                let encoded = encode_dw(RELEASE_DW, dimensions, &plan, &timing, &state)
+                    .unwrap_or_else(|e| panic!("{file}: {e}"));
+                let first = encoded.iter().zip(&bytes).position(|(a, b)| a != b);
+                assert!(
+                    encoded.len() == bytes.len() && first.is_none(),
+                    "{file}: {} bytes written, {} native, first difference at {first:?}",
+                    encoded.len(),
+                    bytes.len()
+                );
+                eprintln!("{file}: {} bytes identical", bytes.len());
+                files += 1;
+            }
+        }
+        assert!(files > 0);
     }
 
     /// The decoder on retained native curve-number restarts. `FAST_UNSTEADY_CN_RESTARTS` holds

@@ -79,6 +79,15 @@ impl StartRow {
         Self::of(count, ramp_seconds, connected)
     }
 
+    /// The rule of a run that starts from a prior water surface: the start value, unramped,
+    /// with +0.0 on a dry face (a retained 7.0.2 result, one area without connections).
+    pub(crate) fn prior_start() -> Self {
+        Self {
+            flows: StartFlows::Unramped,
+            dry_face_positive: true,
+        }
+    }
+
     /// The way the boundary-line writer reports the first row.
     pub(crate) fn first_row(self) -> FlowRow {
         match self.flows {
@@ -152,6 +161,17 @@ mod tests {
                 assert_eq!(row, StartRow::of(count, ramp, connected), "{count} {ramp}");
             }
         }
+    }
+
+    #[test]
+    fn a_prior_start_reports_the_start_value_with_positive_dry_faces() {
+        assert_eq!(
+            StartRow::prior_start().first_row(),
+            FlowRow::Start {
+                dry_face_positive: true
+            }
+        );
+        assert_eq!(StartRow::prior_start().flows, StartFlows::Unramped);
     }
 
     #[test]

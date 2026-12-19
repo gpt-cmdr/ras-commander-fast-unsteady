@@ -110,6 +110,8 @@ pub struct XsSteady {
     pub bank_right: f32,
     pub contraction: f32,
     pub expansion: f32,
+    /// Minor loss coefficient for the reach to the next section downstream.
+    pub minor_loss: f32,
     pub len: [f32; 3],
     pub ineffective: Vec<Ineffective>,
     pub(super) pilot_channel: bool,
@@ -268,6 +270,7 @@ impl XsSteady {
             bank_right: n.bank_right,
             contraction: n.contraction,
             expansion: n.expansion,
+            minor_loss: n.minor_loss,
             len: n.len,
             ineffective: n.ineffective.clone(),
             pilot_channel: n.pilot_channel,

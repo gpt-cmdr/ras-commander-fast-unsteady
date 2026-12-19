@@ -599,6 +599,60 @@ pub fn add_face_water_surface(
     )
 }
 
+/// Append the `Face Shear Stress` series (lb/ft², base-output rows by faces); attribute `Name`
+/// `Shear Stress`, normal orientation (signed with the face velocity), NaN
+/// `Maximum Value of Data Set`, as HEC-RAS 7.0.2 writes it.
+pub fn add_face_shear_stress(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    faces: usize,
+    shear: &[f32],
+) -> Result<(), String> {
+    add_face_series(
+        tree,
+        area,
+        "Face Shear Stress",
+        "Shear Stress",
+        "Normal",
+        "lb/ft^2",
+        rows,
+        faces,
+        shear,
+    )
+}
+
+/// Whether `tree` answers the additional-output request `name` (any case) in every 2D area of the
+/// base output block. A name without a writer is never written.
+pub fn wrote_additional_output(tree: &ResultsTree, name: &str) -> bool {
+    let wanted: &[&str] = match name.to_ascii_lowercase().as_str() {
+        "face flow" => &["Face Flow"],
+        "face water surface" => &["Face Water Surface"],
+        "face shear stress" => &["Face Shear Stress"],
+        "face eddy viscosity" => &[
+            "Face Eddy Viscosity",
+            "Cell Eddy Viscosity - Eddy Viscosity X",
+            "Cell Eddy Viscosity - Eddy Viscosity Y",
+        ],
+        "cell velocity" => &["Cell Velocity - Velocity X", "Cell Velocity - Velocity Y"],
+        _ => return false,
+    };
+    let prefix = format!("{BASE_TS}/2D Flow Areas/");
+    let areas: Vec<&str> = tree
+        .datasets
+        .iter()
+        .filter_map(|d| d.name.strip_prefix(&prefix)?.strip_suffix("/Water Surface"))
+        .filter(|area| !area.contains('/'))
+        .collect();
+    let has = |path: String| tree.datasets.iter().any(|d| d.name == path);
+    !areas.is_empty()
+        && areas.iter().all(|area| {
+            wanted
+                .iter()
+                .all(|dataset| has(format!("{prefix}{area}/{dataset}")))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_face_series(
     tree: &mut ResultsTree,

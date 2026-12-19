@@ -6,6 +6,8 @@ use super::results::LateralSeries;
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 use super::{LateralCoupledOutput, Output};
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
+use crate::additional_outputs::AdditionalOutputs;
+#[cfg(any(feature = "faer", feature = "mkl-link"))]
 use crate::model::AreaOutput;
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 use crate::model::exchange::{
@@ -154,10 +156,12 @@ impl LateralCoupledModel {
                         &mut output,
                         area,
                         &swe,
+                        AdditionalOutputs::default(),
                         controls.seconds as f32,
                         true,
                         true,
                         true,
+                        None,
                     );
                     computation_times.push(model.start);
                     transfers.push(flow_by_piece.clone());
@@ -337,10 +341,12 @@ impl LateralCoupledModel {
                             &mut output,
                             area,
                             &swe,
+                            AdditionalOutputs::default(),
                             seconds as f32,
                             base,
                             hydrograph,
                             false,
+                            None,
                         );
                     }
                     if base {

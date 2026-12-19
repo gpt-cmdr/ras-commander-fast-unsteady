@@ -315,21 +315,20 @@ fn per_cell_initial_conditions_are_refused_by_key_in_both_commands() {
     }
 }
 
-/// A non-zero cross section `Minor Loss` is applied by no engine. On a plan that is otherwise
-/// admitted it is the only refusal, in both commands; a zero or NaN column changes nothing.
+/// A non-zero cross section `Minor Loss` is applied by the FD engine: on an FD plan that is
+/// otherwise admitted both commands admit it; a zero or NaN column changes nothing.
 #[test]
 #[ignore = "requires derived bundles: set FAST_UNSTEADY_MINOR_LOSS_BUNDLES to a path list"]
-fn xs_minor_loss_is_the_only_refusal_in_both_commands() {
+fn xs_minor_loss_is_admitted_on_the_fd_path_in_both_commands() {
     for (bundle, supported, refused) in agree_on_all("FAST_UNSTEADY_MINOR_LOSS_BUNDLES")
         .into_iter()
         .flatten()
     {
-        assert!(!supported, "{bundle:?}: a non-zero Minor Loss was admitted");
-        assert_eq!(
-            refused,
-            BTreeSet::from(["geometry.xs_minor_loss".to_owned()]),
-            "{bundle:?}: the minor loss must be the only refusal"
+        assert!(
+            supported,
+            "{bundle:?}: a non-zero Minor Loss on an FD plan was refused: {refused:?}"
         );
+        assert!(!refused.contains("geometry.xs_minor_loss"), "{bundle:?}");
     }
     if std::env::var_os("FAST_UNSTEADY_MINOR_LOSS_ZERO_BUNDLES").is_some() {
         for (bundle, supported, refused) in agree_on_all("FAST_UNSTEADY_MINOR_LOSS_ZERO_BUNDLES")

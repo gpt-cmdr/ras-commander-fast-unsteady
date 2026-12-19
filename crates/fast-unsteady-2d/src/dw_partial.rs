@@ -8,6 +8,7 @@ use crate::mesh::Mesh;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
+#[cfg(feature = "faer")]
 use std::sync::OnceLock;
 
 const FRINGE: u8 = 5;
@@ -19,8 +20,10 @@ const OUTSIDE: u8 = u8::MAX;
 pub const IMPOSED_GHOSTS_DO_NOT_SEED_ENV: &str = "FAST_UNSTEADY_IMPOSED_GHOSTS_DO_NOT_SEED";
 /// Opt-out switch for the one-shot component-split faer local-grid solver (`0` uses the default
 /// variable-pattern solver).
+#[cfg(feature = "faer")]
 const PARTIAL_ONESHOT_ENV: &str = "FAST_UNSTEADY_PARTIAL_ONESHOT";
 
+#[cfg(feature = "faer")]
 fn oneshot_partial_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| match std::env::var(PARTIAL_ONESHOT_ENV) {

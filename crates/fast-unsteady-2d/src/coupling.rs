@@ -75,6 +75,8 @@ pub(crate) struct PoolConnection {
     breach: Option<breach::Input>,
     breach_pool_iterations: Option<(f32, usize)>,
     breach_stage_faces: Vec<Option<BreachStageFace>>,
+    /// Elevation of the level crest span the breach is cut into.
+    breach_top: f32,
 }
 
 #[derive(Debug)]
@@ -483,6 +485,27 @@ impl PoolConnection {
         {
             return Err("unsupported breach structure binding or centerline extent".into());
         }
+        // The open breach is cut into one level crest span: its full top width must lie on it.
+        let breach_top = match breach {
+            Some(input) => {
+                let span = profile_spans.iter().find(|([start, _], [end, _])| {
+                    *start <= input.station && input.station <= *end
+                });
+                let Some(&([start, top], [end, _])) = span else {
+                    return Err("breach station is off the structure crest".into());
+                };
+                let half_top =
+                    input.final_width * 0.5 + input.side_slope * (top - input.final_invert);
+                if top <= input.final_invert
+                    || input.station - half_top < start
+                    || input.station + half_top > end
+                {
+                    return Err("breach cut must lie within one level crest span".into());
+                }
+                top
+            }
+            None => f32::NAN,
+        };
         let breach_pool_iterations = if breach.is_some() {
             breach::check_binding(bundle, &item[7])?;
             let params = &bundle.summary.plan_parameters;
@@ -585,6 +608,7 @@ impl PoolConnection {
             breach,
             breach_pool_iterations,
             breach_stage_faces,
+            breach_top,
         }))
     }
 
@@ -824,6 +848,7 @@ impl PoolConnection {
         let (progress, opening) = input.trial(previous, elapsed, step_start, stage);
         let mut sample = breach::Sample::dry(progress, stage, tailwater);
         let mut derivative = 0.0;
+        let base_len = step.face_flows.len();
         if let Some(opening) = opening {
             if tailwater > stage {
                 return Err("reverse flow through a pool breach is unsupported".into());
@@ -867,6 +892,8 @@ impl PoolConnection {
                         *point = *hydraulic;
                     }
                 }
+                // Native keeps one running float32 discharge and area over every piece.
+                let mut running = [0.0_f32; 2];
                 for (i, &face) in self.segment_faces.iter().enumerate() {
                     let lo = stations[i];
                     let hi = stations[i + 1];
@@ -874,16 +901,20 @@ impl PoolConnection {
                     let mut segment = input.open_piece(
                         opening,
                         stage,
+                        self.breach_top,
                         self.crest.design_head,
                         [lo, mid],
                         [points[i], cells[i]],
+                        &mut running,
                     );
                     segment.add(input.open_piece(
                         opening,
                         stage,
+                        self.breach_top,
                         self.crest.design_head,
                         [mid, hi],
                         [cells[i], points[i + 1]],
+                        &mut running,
                     ));
                     if segment.area > 0.0 {
                         step.add_breach_transfer(face, segment.discharge, segment.area);
@@ -892,7 +923,7 @@ impl PoolConnection {
                 }
                 sample.maximum_weir_head = transfer.maximum_head;
                 sample.weighted_submergence = transfer.weighted_submergence;
-                (transfer.discharge, transfer.area, transfer.derivative)
+                (running[0], running[1], transfer.derivative)
             };
             let side_slope = opening.top.map_or(opening.side_slope, |_| f32::NAN);
             sample.values[2..].copy_from_slice(&[
@@ -915,11 +946,48 @@ impl PoolConnection {
                 step.sample.weir_cfs += flow;
             }
             derivative = slope;
+            self.merge_breach_faces(step, base_len);
             // Native totals the float32 transfer of each segment in station order.
             step.breach_outflow = Some(self.segment_flows(&step.face_flows).into_iter().sum());
         }
         step.breach = Some(sample);
         Ok(derivative)
+    }
+
+    /// Join the breach transfer of each receiving face with the face's other transfers into
+    /// one float32 total: breach first, then gate openings, then crest spans. On BaldEagle p19
+    /// the HEC-RAS 7.0.2 segment flow of the breach face (which also holds two gate openings)
+    /// is this total; the transfers applied separately in double precision are not.
+    fn merge_breach_faces(&self, step: &mut ConnectionStep, base_len: usize) {
+        let gate_count = self.gate.face_cells.len().min(base_len);
+        let mut faces: Vec<usize> = step.face_flows[base_len..]
+            .iter()
+            .map(|&(face, _)| face)
+            .collect();
+        faces.dedup();
+        for face in faces {
+            let on_face = |range: std::ops::Range<usize>| {
+                step.face_flows[range]
+                    .iter()
+                    .filter(move |&&(f, _)| f == face)
+                    .map(|&(_, q)| q as f32)
+            };
+            let total = on_face(base_len..step.face_flows.len())
+                .chain(on_face(0..gate_count))
+                .chain(on_face(gate_count..base_len))
+                .fold(0.0_f32, |total, q| total + q);
+            let first = step
+                .face_flows
+                .iter()
+                .position(|&(f, _)| f == face)
+                .expect("the breach face holds a transfer");
+            let mut index = 0;
+            step.face_flows.retain(|&(f, _)| {
+                index += 1;
+                f != face || index - 1 == first
+            });
+            step.face_flows[first].1 = f64::from(total);
+        }
     }
 
     fn segment_flows(&self, transfers: &[(usize, f64)]) -> Vec<f32> {

@@ -48,11 +48,20 @@ pub enum Gate {
     SweRegions,
     /// Use the existing SWE normal-depth boundary on a structure-free area.
     SweNormalDepth,
+    /// Three or more diffusion-wave 2D flow areas joined only by qualified SA/2D connections.
+    /// Two such areas are admitted by default; no HEC-RAS result with three or more has been
+    /// compared.
+    MultipleAreas,
+    /// Green-Ampt infiltration on the fixed-step one-area 2D-only route (diffusion wave or
+    /// SWE-ELM).
+    GreenAmpt,
+    /// A `Prior WS` startup on one standalone diffusion-wave or SWE-ELM area.
+    PriorWaterSurface,
 }
 
 impl Gate {
     /// Every gate, in declaration order.
-    pub const ALL: [Gate; 12] = [
+    pub const ALL: [Gate; 15] = [
         Self::CoupledBridges,
         Self::DirectInterface,
         Self::CoupledSweElm,
@@ -65,6 +74,9 @@ impl Gate {
         Self::SweCurveNumber,
         Self::SweRegions,
         Self::SweNormalDepth,
+        Self::MultipleAreas,
+        Self::GreenAmpt,
+        Self::PriorWaterSurface,
     ];
 
     /// The key `--allow-unqualified-feature` accepts and the capability report names.
@@ -82,6 +94,9 @@ impl Gate {
             Self::SweCurveNumber => "geometry.2d_infiltration.swe_elm",
             Self::SweRegions => "geometry.calibration_region_output.2d_swe_elm",
             Self::SweNormalDepth => "bc.2d_normal_depth.swe_elm",
+            Self::MultipleAreas => "geometry.2d_multiple_areas",
+            Self::GreenAmpt => super::INFILTRATION_GREEN_AMPT,
+            Self::PriorWaterSurface => super::PRIOR_WS_KEY,
         }
     }
 
@@ -136,6 +151,8 @@ pub struct BuildOptions {
     pub same_mesh_connections: bool,
     /// Read stepped same-mesh crest faces above their last table knot.
     pub same_mesh_above_last_knot: bool,
+    /// Solve "2D Advanced Convergence" with the standard water-surface test only.
+    pub advanced_convergence: bool,
 }
 
 /// The kind of one `Geometry/Structures` row, as far as the rain and Courant scope needs.
@@ -316,12 +333,12 @@ pub fn structures_gap(
 }
 
 /// Why the plan's 2D flow area count keeps rain or Courant stepping refused, or `None` for one
-/// area, or for two areas when the mesh-link cell of the plan's combination is `true`.
+/// area, or for two or more areas when the mesh-link cell of the plan's combination is `true`.
 pub fn areas_gap(areas: u64, features: (bool, bool, bool)) -> Option<&'static str> {
     if areas == 1 {
         return None;
     }
-    if areas == 2
+    if areas >= 2
         && let Some(combo) = FeatureCombo::of(features)
         && cell(StructureForm::MeshLink, combo)
     {

@@ -41,9 +41,6 @@ use admission::{BuildOptions, Gate, RouteCounts};
 /// Default-off switch for experimental 2D reference-location output.
 pub const REFERENCE_OUTPUT_ENV: &str = crate::reference_output::SWITCH;
 
-/// Opt-in path to the native layout template for 2D restart writes.
-pub const RESTART_TEMPLATE_ENV: &str = crate::restart_output::TEMPLATE_ENV;
-
 const AREAS: &str = "Geometry/2D Flow Areas/Attributes";
 const STRUCTURES: &str = "Geometry/Structures/Attributes";
 const STORAGE: &str = "Geometry/Storage Areas/Attributes";
@@ -209,41 +206,50 @@ fn latitude_text(value: Option<&Value>) -> String {
     }
 }
 
-/// Refuses a SWE-ELM plan that switches the Coriolis term on.
+/// Refuses a SWE-ELM plan whose Coriolis setting the engine cannot apply.
 ///
-/// The SWE-ELM engine has no Coriolis term (`coriolis_normal_velocity` is not wired into the
-/// face step). HEC-RAS 7.0.2 applies `2D Coriolis` to the shallow-water momentum equations, so a
-/// plan that sets it would get a result that reports L1 for a run that dropped the term.
 /// `2D Coriolis` is a plan-wide `Plan Data/Plan Parameters` attribute, and a missing attribute
-/// means off. A present value that is not the plain off form (`False`) refuses, including a value
-/// that cannot be read. `2D Latitude for Coriolis` alone never refuses: with Coriolis off the
+/// means off. With `True` and one latitude in [-90, 90] degrees, the standalone SWE-ELM engine
+/// applies the Coriolis term `f = 2 Omega sin(latitude)` in the face momentum step
+/// ([`crate::swe_elm::coriolis_normal_velocity`]), graded against HEC-RAS 7.0.2 Chippewa_2D
+/// natives at 30 and 45 degrees. Refused: `True` with the unset latitude sentinel (float32
+/// maximum) or an out-of-range latitude, any value other than `True` or `False` (including one
+/// that cannot be read), and Coriolis on a SWE-ELM area coupled to 1D reaches (`coupled`), which
+/// no native grades. `2D Latitude for Coriolis` alone never refuses: with Coriolis off the
 /// latitude has no effect, and the qualified Chippewa p02 and BaldEagle p19 bundles store the
 /// unset sentinel.
 ///
 /// A request for `HDF Additional Output Variables` does not refuse here: the omitted-outputs
-/// record reports it as `hdf_additional_output` on every route, and the run exits 4.
-pub(crate) fn swe_coriolis_refusals(parameters: &BTreeMap<String, Value>) -> Vec<Refusal> {
-    match parameters.get("2D Coriolis") {
-        None => Vec::new(),
-        Some(Value::Text(s)) if s.trim().eq_ignore_ascii_case("False") => Vec::new(),
-        Some(Value::Text(s)) => vec![refusal(
+/// record reports any name the engine did not write as `hdf_additional_output`.
+pub(crate) fn swe_coriolis_refusals(
+    parameters: &BTreeMap<String, Value>,
+    coupled: bool,
+) -> Vec<Refusal> {
+    let shown = || {
+        let value = match parameters.get("2D Coriolis") {
+            Some(Value::Text(s)) => s.trim().to_owned(),
+            Some(other) => format!("{other:?}"),
+            None => "absent".to_owned(),
+        };
+        format!(
+            "2D Coriolis = {value} (2D Latitude for Coriolis = {})",
+            latitude_text(parameters.get("2D Latitude for Coriolis"))
+        )
+    };
+    match crate::swe_elm::coriolis_setting(parameters) {
+        crate::swe_elm::CoriolisSetting::Off => Vec::new(),
+        crate::swe_elm::CoriolisSetting::On { .. } if !coupled => Vec::new(),
+        crate::swe_elm::CoriolisSetting::On { .. } => vec![refusal(
             SWE_CORIOLIS,
             format!(
-                "2D Coriolis = {} (2D Latitude for Coriolis = {}); \
-                 the SWE-ELM engine has no Coriolis term",
-                s.trim(),
-                latitude_text(parameters.get("2D Latitude for Coriolis"))
+                "{}; Coriolis on a SWE-ELM area coupled to 1D reaches is not graded",
+                shown()
             ),
             "P4b",
         )],
-        Some(other) => vec![refusal(
-            SWE_CORIOLIS,
-            format!(
-                "2D Coriolis has an unreadable value {other:?}; \
-                 the SWE-ELM engine has no Coriolis term"
-            ),
-            "P4b",
-        )],
+        crate::swe_elm::CoriolisSetting::Unusable(why) => {
+            vec![refusal(SWE_CORIOLIS, format!("{}; {why}", shown()), "P4b")]
+        }
     }
 }
 
@@ -274,7 +280,8 @@ pub const HDF_OUTPUT_FLAG: &str = "plan.hdf_output_flag";
 ///
 /// `HDF Write Time Slices` is not listed: `plan.time_slicing` refuses it. A request for
 /// additional output variables (`HDF Additional Output Variables`) does not refuse either: the
-/// omitted-outputs record reports it as `hdf_additional_output` and the run exits 4.
+/// engine writes the names it has writers for, and the omitted-outputs record reports any other
+/// as `hdf_additional_output` (exit 4).
 const HDF_OUTPUT_FLAGS: [&str; 2] = ["HDF Write Warmup", "HDF Face Node Velocities"];
 
 /// Refuses a 2D plan that switches on a plan HDF output flag.
@@ -493,7 +500,18 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         });
     }
     let areas = rows(bundle, AREAS)?;
-    if areas != 1 && !two_mesh_candidate(bundle, areas, two_d_only)? {
+    let two_mesh = areas != 1 && two_mesh_candidate(bundle, areas, two_d_only)?;
+    if two_mesh && areas > 2 {
+        out.push(refusal_gated(
+            Gate::MultipleAreas.name(),
+            format!(
+                "{areas} diffusion-wave 2D flow areas joined only by SA/2D connections; two areas are qualified, three or more have no HEC-RAS comparison"
+            ),
+            "P4",
+            Gate::MultipleAreas,
+        ));
+    }
+    if areas != 1 && !two_mesh {
         if !two_d_only && coupled_multi_area_candidate(bundle, areas)? {
             out.push(refusal(
                 COUPLED_MULTI_AREA,
@@ -505,7 +523,9 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         } else {
             out.push(refusal(
                 "geometry.2d_multiple_areas",
-                format!("{areas} 2D flow areas (one is qualified)"),
+                format!(
+                    "{areas} 2D flow areas (qualified: one, or diffusion-wave areas joined only by SA/2D connections)"
+                ),
                 "P4",
             ));
         }
@@ -522,7 +542,7 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
                 let fixed_lateral_shape = lateral_swe_shape(bundle, areas, attached);
                 out.push(coupled_swe_refusal(fixed_lateral_shape));
             }
-            out.extend(swe_coriolis_refusals(parameters));
+            out.extend(swe_coriolis_refusals(parameters, !two_d_only));
             if two_d_only && rows(bundle, STRUCTURES)? == 0 && has_2d_normal_depth_line(&bundle.h5)?
             {
                 out.push(refusal_gated(
@@ -642,9 +662,11 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         &context,
         crate::infiltration::cn_rounding_native_from_env()?,
     );
-    if equations == ["SWE-ELM"] && bundle.summary.ruleset == Some(RuleSet::Hecras70) {
+    let hecras70 = bundle.summary.ruleset == Some(RuleSet::Hecras70);
+    if equations == ["SWE-ELM"] && hecras70 {
         tag_swe_curve_number(&infiltration_layers, &context, &mut losses);
     }
+    admit_deficit_constant(&mut losses, &context, hecras70, equations == ["SWE-ELM"]);
     out.extend(losses);
     out.extend(courant_reset_refusals(
         bundle,
@@ -657,7 +679,8 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         .get("Startup Mode")
         .and_then(Value::as_text)
         .map(str::to_owned);
-    if startup.as_deref() != Some("Computed") {
+    let prior_mode = startup.as_deref() == Some(PRIOR_WS_MODE);
+    if startup.as_deref() != Some("Computed") && !prior_mode {
         out.push(refusal(
             UNQUALIFIED_DW_RESTART,
             format!("Startup Mode = {startup:?} with 2D flow areas"),
@@ -669,6 +692,42 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     // they are refused here, by the same key, instead of surfacing as a model rejection.
     let mut members = initial_conditions_members(&bundle.h5)?;
     members.levels_admitted = admit.ic_point_levels;
+    if prior_mode || members.prior_form() {
+        let single_area = bundle.h5.members("Geometry/2D Flow Areas")?.0;
+        let storage_rows = bundle
+            .h5
+            .shape("Geometry/Storage Areas/Attributes")?
+            .and_then(|shape| shape.first().copied())
+            .unwrap_or(0);
+        let issue = prior_ws_issue(PriorWsPlan {
+            prior_mode,
+            prior_form: members.prior_form(),
+            prior_areas: &members.prior_areas,
+            areas: &single_area,
+            two_d_only,
+            equations: &equations,
+            structures: rows(bundle, STRUCTURES)?,
+            storage_areas: storage_rows,
+            ic_points: members.ic_points,
+            courant,
+        });
+        let switch = if equations == ["SWE-ELM"] {
+            admitted::PRIOR_WATER_SURFACE_SWE_ELM
+        } else {
+            admitted::PRIOR_WATER_SURFACE_DIFFUSION_WAVE
+        };
+        if let Some(issue) = issue {
+            out.push(refusal(PRIOR_WS_KEY, issue, "P5"));
+        } else if !(switch && hecras70) {
+            out.push(refusal_gated(
+                PRIOR_WS_KEY,
+                "Startup Mode = Prior WS: per-cell prior water surface requires its experimental \
+                 opt-in",
+                "P5",
+                Gate::PriorWaterSurface,
+            ));
+        }
+    }
     if members.shared_refusal().is_none()
         && let Some(detail) = members.two_d_refusal()
     {
@@ -680,6 +739,133 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
 /// Refusal key for `Initial Conditions` content no 2D route applies (per-cell prior water
 /// surface, IC points, unknown members).
 pub const INITIAL_CONDITIONS: &str = fast_unsteady_bundle::capability::INITIAL_CONDITIONS_KEY;
+/// Refusal key of a `Prior WS` startup outside the applied form.
+pub const PRIOR_WS_KEY: &str = fast_unsteady_bundle::capability::PRIOR_WS_KEY;
+const PRIOR_WS_MODE: &str = fast_unsteady_bundle::capability::PRIOR_WS_MODE;
+
+/// What [`prior_ws_issue`] reads of a plan.
+struct PriorWsPlan<'a> {
+    prior_mode: bool,
+    prior_form: bool,
+    prior_areas: &'a [String],
+    areas: &'a [String],
+    two_d_only: bool,
+    equations: &'a [String],
+    structures: u64,
+    storage_areas: u64,
+    ic_points: bool,
+    courant: bool,
+}
+
+/// Why a `Prior WS` startup (or a prior water surface without it) is outside the applied form,
+/// or `None` inside it: a 2D-only plan with one area, no structures or storage areas, the
+/// diffusion-wave or SWE-ELM equation set, and that area's prior water-surface group only.
+fn prior_ws_issue(plan: PriorWsPlan<'_>) -> Option<String> {
+    let equation_ok = matches!(plan.equations, [e] if e == "Diffusion Wave" || e == "SWE-ELM");
+    if !plan.prior_mode {
+        Some("a prior water-surface group without Startup Mode = Prior WS".into())
+    } else if !plan.prior_form || plan.ic_points {
+        Some(
+            "Startup Mode = Prior WS without the per-area Water Surface and Face Velocity \
+             datasets alone (re-run the preprocessor with the prior result HDF)"
+                .into(),
+        )
+    } else if !plan.two_d_only
+        || plan.areas.len() != 1
+        || plan.structures != 0
+        || plan.storage_areas != 0
+        || !equation_ok
+        || plan.courant
+    {
+        Some(
+            "Startup Mode = Prior WS is applied only to one standalone 2D area (2D-only, no \
+             structures or storage areas, diffusion wave or SWE-ELM, fixed step)"
+                .into(),
+        )
+    } else if plan.prior_areas != plan.areas {
+        Some(format!(
+            "Startup Mode = Prior WS for areas {:?} on a plan with area {:?}",
+            plan.prior_areas, plan.areas
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod prior_ws_tests {
+    use super::{PriorWsPlan, prior_ws_issue};
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn ok<'a>(equations: &'a [String], areas: &'a [String]) -> PriorWsPlan<'a> {
+        PriorWsPlan {
+            prior_mode: true,
+            prior_form: true,
+            prior_areas: areas,
+            areas,
+            two_d_only: true,
+            equations,
+            structures: 0,
+            storage_areas: 0,
+            ic_points: false,
+            courant: false,
+        }
+    }
+
+    #[test]
+    fn prior_ws_is_applied_only_to_one_standalone_fixed_step_area() {
+        let area = names(&["Perimeter 1"]);
+        let two = names(&["A", "B"]);
+        let dw_set = names(&["Diffusion Wave"]);
+        let swe_set = names(&["SWE-ELM"]);
+        let lia = names(&["SWE-LIA"]);
+        let dw = || ok(&dw_set, &area);
+        let swe = || ok(&swe_set, &area);
+        assert_eq!(prior_ws_issue(dw()), None);
+        assert_eq!(prior_ws_issue(swe()), None);
+        for issue in [
+            PriorWsPlan {
+                prior_mode: false,
+                ..dw()
+            },
+            PriorWsPlan {
+                prior_form: false,
+                ..dw()
+            },
+            PriorWsPlan {
+                ic_points: true,
+                ..dw()
+            },
+            PriorWsPlan {
+                two_d_only: false,
+                ..dw()
+            },
+            PriorWsPlan {
+                structures: 1,
+                ..swe()
+            },
+            PriorWsPlan {
+                storage_areas: 1,
+                ..dw()
+            },
+            PriorWsPlan {
+                courant: true,
+                ..dw()
+            },
+            PriorWsPlan {
+                prior_areas: &[],
+                ..dw()
+            },
+            ok(&dw_set, &two),
+            ok(&lia, &area),
+        ] {
+            assert!(prior_ws_issue(issue).is_some());
+        }
+    }
+}
 
 /// A model-read error as a refusal. The reader's `Initial Conditions` error and the two-mesh
 /// crest refusal carry their keys as a prefix and keep them; every other error is a
@@ -742,6 +928,16 @@ impl AreaInfiltration {
                 .iter()
                 .map(String::as_str)
                 .eq(crate::infiltration::DEFICIT_CONSTANT_DATASETS)
+        }) && self.properties.is_empty()
+    }
+
+    /// The qualified Green-Ampt form: exactly the native per-cell datasets and no `Properties`.
+    fn is_qualified_green_ampt(&self) -> bool {
+        self.layer.as_ref().is_some_and(|members| {
+            members
+                .iter()
+                .map(String::as_str)
+                .eq(crate::infiltration::GREEN_AMPT_DATASETS)
         }) && self.properties.is_empty()
     }
 }
@@ -819,8 +1015,8 @@ fn infiltration_refusals_with(
     courant_gates: bool,
 ) -> Vec<Refusal> {
     use crate::infiltration::{
-        CURVE_NUMBER_DATASETS, DEFICIT_CONSTANT_DATASETS, PERCENT_IMPERVIOUS_DATASETS,
-        RESET_PROPERTY,
+        CURVE_NUMBER_DATASETS, DEFICIT_CONSTANT_DATASETS, GREEN_AMPT_DATASETS,
+        PERCENT_IMPERVIOUS_DATASETS, RESET_PROPERTY,
     };
     const COURANT_STEPPING: &str = "with Courant-controlled stepping";
     let mut out = Vec::new();
@@ -915,15 +1111,45 @@ fn infiltration_refusals_with(
             }
             out.push(blocked);
             continue;
+        } else if named(&["Suction", "Conductivity", "Soil Water"]) {
+            if !entry.is_qualified_green_ampt() {
+                out.push(refusal(
+                    INFILTRATION_GREEN_AMPT,
+                    format!(
+                        "{area}: Green-Ampt infiltration layer {members:?} (qualified: \
+                         {GREEN_AMPT_DATASETS:?} with no Properties)"
+                    ),
+                    "P4",
+                ));
+                continue;
+            }
+            // The engine rule matches 7.0.2 on the soils graded but not near saturation, so the
+            // layer is admitted only by its opt-in, and only in the fixed-step rain context.
+            let mut blocked = refusal(
+                INFILTRATION_GREEN_AMPT,
+                format!(
+                    "{area}: Green-Ampt infiltration outside the fixed-step one-area 2D-only \
+                     rain context, or beside percent impervious (not qualified)"
+                ),
+                "P4",
+            );
+            if context.two_d_only
+                && context.diffusion_wave
+                && context.areas == 1
+                && !context.courant
+                && context.rain
+                && entry.impervious.is_none()
+            {
+                blocked.gate = Some(Gate::GreenAmpt);
+                blocked.detail =
+                    format!("{area}: Green-Ampt infiltration requires its experimental opt-in");
+            }
+            out.push(blocked);
+            continue;
         } else {
-            let (key, method) = if named(&["Suction", "Conductivity", "Soil Water"]) {
-                (INFILTRATION_GREEN_AMPT, "Green-Ampt")
-            } else {
-                (INFILTRATION, "unrecognized")
-            };
             out.push(refusal(
-                key,
-                format!("{area}: {method} infiltration layer {members:?}"),
+                INFILTRATION,
+                format!("{area}: unrecognized infiltration layer {members:?}"),
                 "P4",
             ));
             continue;
@@ -975,6 +1201,21 @@ fn tag_swe_curve_number(
         loss.gate = Some(Gate::SweCurveNumber);
         loss.detail =
             "fixed-step SWE-ELM curve-number infiltration requires its experimental opt-in".into();
+    }
+    // A qualified Green-Ampt layer without percent impervious takes its own opt-in under
+    // SWE-ELM, as on the diffusion-wave route.
+    if fixed_step_rain
+        && let [area] = areas
+        && area.is_qualified_green_ampt()
+        && area.impervious.is_none()
+        && let [loss] = losses
+        && loss.key == INFILTRATION_GREEN_AMPT
+    {
+        loss.gate = Some(Gate::GreenAmpt);
+        loss.detail = format!(
+            "{}: fixed-step SWE-ELM Green-Ampt infiltration requires its experimental opt-in",
+            area.area
+        );
     }
     // A qualified deficit-and-constant layer, with or without a native percent-impervious
     // layer, runs through the same loss routing as on the diffusion-wave route; under SWE-ELM it
@@ -1389,6 +1630,53 @@ pub mod admitted {
     pub const SWE_COURANT: bool = true;
     /// [`SWE_COURANT`] with gridded rainfall and no infiltration layer.
     pub const SWE_RAIN_COURANT: bool = true;
+    /// The qualified deficit-and-constant layer without percent impervious, on a HEC-RAS 7.0
+    /// 2D-only diffusion-wave plan with one area, a fixed step and gridded rainfall: the refusal
+    /// [`super::infiltration_refusals`] tags with [`super::Gate::DeficitConstant`] there is
+    /// dropped. Six 7.0.2 one-core references (Chippewa p02 variants) match with zero WSE and
+    /// flow differences and bitwise loss series (equivalence/evidence.json).
+    pub const DEFICIT_CONSTANT_DIFFUSION_WAVE: bool = true;
+    /// [`DEFICIT_CONSTANT_DIFFUSION_WAVE`] on the fixed-step SWE-ELM route (whose gridded rain
+    /// keeps its own opt-in): L2 against a 7.0.2 one-core reference with bitwise loss series.
+    /// Percent impervious beside it keeps the opt-in.
+    pub const DEFICIT_CONSTANT_SWE_ELM: bool = true;
+    /// A `Prior WS` startup on one standalone fixed-step diffusion-wave area of a HEC-RAS 7.0
+    /// plan: the cells start from the preprocessed prior water surface. L2 against a 7.0.2
+    /// one-core reference (Chippewa p02 from a p01 prior, equivalence/evidence.json). Off: the
+    /// refusal carries [`super::Gate::PriorWaterSurface`].
+    pub const PRIOR_WATER_SURFACE_DIFFUSION_WAVE: bool = true;
+    /// [`PRIOR_WATER_SURFACE_DIFFUSION_WAVE`] on the fixed-step SWE-ELM route (faces start from
+    /// the prior velocities). Off: its reference is bitwise for 17 output rows and then drifts to
+    /// 0.049 ft, outside L2.
+    pub const PRIOR_WATER_SURFACE_SWE_ELM: bool = false;
+}
+
+/// Drop the deficit-and-constant refusals that [`admitted::DEFICIT_CONSTANT_DIFFUSION_WAVE`] and
+/// [`admitted::DEFICIT_CONSTANT_SWE_ELM`] admit: on a HEC-RAS 7.0 plan of that equation set,
+/// the refusal tagged with [`Gate::DeficitConstant`] (only the qualified layer in the qualified
+/// context carries it), unless a percent-impervious refusal stands beside it.
+fn admit_deficit_constant(
+    losses: &mut Vec<Refusal>,
+    context: &InfiltrationContext,
+    hecras70: bool,
+    swe: bool,
+) {
+    let switch = if swe {
+        admitted::DEFICIT_CONSTANT_SWE_ELM
+    } else {
+        admitted::DEFICIT_CONSTANT_DIFFUSION_WAVE && context.diffusion_wave
+    };
+    if switch && hecras70 && !losses.iter().any(|loss| loss.key == PERCENT_IMPERVIOUS) {
+        losses.retain(|loss| {
+            !(loss.key == INFILTRATION_DEFICIT_CONSTANT && loss.gate == Some(Gate::DeficitConstant))
+        });
+    }
+}
+
+/// Whether a fixed-step SWE-ELM loss layer runs without the opt-in of its method:
+/// deficit and constant without percent impervious, under [`admitted::DEFICIT_CONSTANT_SWE_ELM`].
+pub(crate) fn swe_deficit_constant_admitted(impervious: bool) -> bool {
+    admitted::DEFICIT_CONSTANT_SWE_ELM && !impervious
 }
 
 /// Where a plan sits relative to [`QUALIFIED_FORM`] and the [`admitted`] forms.
@@ -1586,15 +1874,16 @@ pub fn rain_courant_admitted(bundle: &Bundle) -> Result<(bool, bool), String> {
     Ok((scope.rain && inside, scope.courant && inside))
 }
 
-/// Two 2D areas joined only by SA/2D connections between different areas, in a 2D-only
-/// diffusion-wave plan. Such a plan goes on to [`build`], where `MeshLink::read_all` admits
-/// only the qualified Dam form (BaldEagle p18). Any other multi-area plan keeps the
+/// Two or more 2D areas joined only by SA/2D connections between different areas, in a
+/// 2D-only diffusion-wave plan. Such a plan goes on to [`build`], where `MeshLink::read_all`
+/// admits only the qualified connection forms; the model steps any number of areas and links
+/// (each link moves water between its own two areas). Any other multi-area plan keeps the
 /// `geometry.2d_multiple_areas` refusal; same-mesh connections (BaldEagle p03/p04) are refused
 /// by [`crate::same_mesh`] with `geometry.same_mesh_connection`.
 fn two_mesh_candidate(bundle: &Bundle, areas: u64, two_d_only: bool) -> Result<bool, String> {
     let mut equations = texts(bundle.summary.plan_parameters.get("2D Equation Set"));
     equations.dedup();
-    if areas != 2 || !two_d_only || equations != ["Diffusion Wave"] {
+    if areas < 2 || !two_d_only || equations != ["Diffusion Wave"] {
         return Ok(false);
     }
     if rows(bundle, STRUCTURES)? == 0 {
@@ -1809,6 +2098,7 @@ fn build_with_startup(
             precipitation_hydrograph: options.precipitation_hydrograph,
             same_mesh_connections: options.same_mesh_connections,
             same_mesh_above_last_knot: options.same_mesh_above_last_knot,
+            advanced_convergence: options.advanced_convergence,
         };
         let mut model = match Model::read_admitting(
             bundle,
@@ -1906,6 +2196,45 @@ fn stash_model(bundle: &Bundle, model: Model) {
     ROUTED_MODEL.with(|m| *m.borrow_mut() = Some((bundle.instance(), model)));
 }
 
+/// The restart output `solve` will report for a standalone diffusion-wave plan that `build`
+/// routed, planned on the model `build` read (left in place for `solve`): the request, the
+/// refusal if any, and the outputs it will write. `None` for another engine, a plan without a
+/// restart request, or a bundle `build` did not read. A refusal only the run can find (a
+/// multirate screening run, a missing checkpoint) is reported by `solve`.
+pub fn planned_restart_write(
+    bundle: &Bundle,
+    engine: Engine,
+    backend: Option<Backend>,
+) -> Result<Option<RestartOutput>, String> {
+    if engine != Engine::DiffusionWave {
+        return Ok(None);
+    }
+    let rules = crate::assumed_rules::AssumedRules::from_env()?;
+    ROUTED_MODEL.with(|m| {
+        let mut slot = m.borrow_mut();
+        let Some((instance, model)) = slot.as_mut() else {
+            return Ok(None);
+        };
+        if *instance != bundle.instance() {
+            return Ok(None);
+        }
+        // The rules `solve` applies; the stashed model is restored as `build` left it.
+        let built = std::mem::replace(&mut model.rules, rules);
+        let report = crate::restart_output::Writer::planned(bundle, model);
+        model.rules = built;
+        Ok(report.map(|mut report| {
+            if backend == Some(Backend::GpuAmgVram) && report.refusal.is_none() {
+                report.written = Default::default();
+                report.refusal = Some(fast_unsteady_bundle::restart_write::WriteRefusal::new(
+                    "restart.write_2d_backend",
+                    "the VRAM-resident backend does not capture restart checkpoints",
+                ));
+            }
+            report
+        }))
+    })
+}
+
 /// The model `build` read for this bundle, if any (taken: each is used once).
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 fn take_model(bundle: &Bundle) -> Option<Model> {
@@ -1935,14 +2264,16 @@ fn two_d_route(
         return rejected(engine, e);
     }
     let links = model.mesh_link_count() as u64;
-    if rows(bundle, AREAS)? == 2 {
-        // `precheck` passed only DW plans whose structures all join the two areas; the
-        // reader has refused every connection other than the qualified Dam form.
+    let areas = rows(bundle, AREAS)?;
+    if areas >= 2 {
+        // `precheck` passed only DW plans whose structures all join two different areas; the
+        // reader has refused every connection other than the qualified forms.
         if swe || links == 0 || links != structures {
             return rejected(
                 engine,
                 format!(
-                    "two 2D flow areas need every structure to be a qualified SA/2D Dam                          connection ({links} of {structures} admitted)"
+                    "{areas} 2D flow areas need every structure to be a qualified SA/2D \
+                     connection between two of them ({links} of {structures} admitted)"
                 ),
             );
         }
@@ -1957,11 +2288,16 @@ fn two_d_route(
                 mesh_links: links,
                 ..RouteCounts::default()
             },
-            detail: "two 2D flow areas joined by the qualified SA/2D Dam connection".into(),
+            detail: format!(
+                "{areas} 2D flow areas joined by {links} qualified SA/2D connection(s)"
+            ),
         }));
     }
     if links != 0 {
-        return rejected(engine, "SA/2D two-mesh links need two 2D flow areas".into());
+        return rejected(
+            engine,
+            "SA/2D two-mesh links need two or more 2D flow areas".into(),
+        );
     }
     let connection = model.pool_connection.is_some();
     let same_mesh = model.same_mesh_count() as u64;
@@ -2261,15 +2597,7 @@ pub fn solve_with(
                 model.end = end;
                 truncated_hours = Some(hours);
             }
-            let writer = std::env::var_os(RESTART_TEMPLATE_ENV)
-                .filter(|name| !name.is_empty())
-                .and_then(|name| {
-                    crate::restart_output::Writer::prepare(
-                        bundle,
-                        &mut model,
-                        std::path::Path::new(&name),
-                    )
-                });
+            let writer = crate::restart_output::Writer::prepare(bundle, &mut model);
             if crate::env_switch(REFERENCE_OUTPUT_ENV)? {
                 model.enable_reference_output(bundle)?;
             }
@@ -2300,13 +2628,15 @@ pub fn solve_with(
                 // never substituted.
                 #[cfg(feature = "gpu-amg")]
                 {
-                    if writer.is_some() {
-                        return Err(
-                            "solver.vram_resident_unavailable: restart output is outside the \
-                             VRAM-resident form"
-                                .into(),
-                        );
-                    }
+                    // The resident engine does not capture checkpoints: the write is omitted
+                    // and reported.
+                    model.restart_targets.clear();
+                    let restart_output = writer.map(|writer| {
+                        writer.refuse(fast_unsteady_bundle::restart_write::WriteRefusal::new(
+                            "restart.write_2d_backend",
+                            "the VRAM-resident backend does not capture restart checkpoints",
+                        ))
+                    });
                     if model.native_courant.is_some() {
                         let dss = DssIntervals::read(bundle, 1)?;
                         let output = model
@@ -2332,7 +2662,7 @@ pub fn solve_with(
                             run_s,
                             model.courant_result_tree(bundle, &output)?,
                             warnings,
-                            None,
+                            restart_output,
                         )
                     } else {
                         let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
@@ -2353,7 +2683,7 @@ pub fn solve_with(
                             run_s,
                             model.fixed_step_result_tree(bundle, &output)?,
                             warnings,
-                            None,
+                            restart_output,
                         )
                     }
                 }
@@ -2365,7 +2695,6 @@ pub fn solve_with(
                     ));
                 }
             } else if model.native_courant.is_some() {
-                let restart_output = writer.map(|writer| writer.refused());
                 // Courant steps need not divide the DSS interval; the tick clock checks the rest.
                 let dss = DssIntervals::read(bundle, 1)?;
                 let Some(output) = model.run_native_courant_with(
@@ -2388,6 +2717,9 @@ pub fn solve_with(
                     multirate_stats = output.multirate_stats.clone();
                 }
                 let run_s = start.elapsed().as_secs_f64();
+                let restart_output = writer.map(|writer| {
+                    writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
+                });
                 let warnings = line_stage_warnings(&output.areas);
                 (
                     run_s,
@@ -2403,7 +2735,9 @@ pub fn solve_with(
                     threads,
                 )?;
                 let run_s = start.elapsed().as_secs_f64();
-                let restart_output = writer.map(|writer| writer.finish(bundle, &model, &output));
+                let restart_output = writer.map(|writer| {
+                    writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
+                });
                 let warnings = line_stage_warnings(&output.areas);
                 (
                     run_s,
@@ -2616,7 +2950,7 @@ mod tests {
     }
 
     fn swe_keys(entries: &[(&str, Value)]) -> Vec<&'static str> {
-        swe_coriolis_refusals(&parameters(entries))
+        swe_coriolis_refusals(&parameters(entries), false)
             .into_iter()
             .map(|r| r.key)
             .collect()
@@ -2635,26 +2969,32 @@ mod tests {
     }
 
     #[test]
-    fn coriolis_on_refuses_with_sentinel_or_real_latitude() {
+    fn coriolis_on_runs_with_a_latitude_and_refuses_the_unset_sentinel() {
         let sentinel = [
             ("2D Coriolis", text("True")),
             ("2D Latitude for Coriolis", Value::Floats(vec![FLOAT32_MAX])),
         ];
         assert_eq!(swe_keys(&sentinel), [SWE_CORIOLIS]);
-        let detail = &swe_coriolis_refusals(&parameters(&sentinel))[0].detail;
+        let detail = &swe_coriolis_refusals(&parameters(&sentinel), false)[0].detail;
         assert!(detail.contains("2D Coriolis = True"), "{detail}");
         assert!(detail.contains("Latitude for Coriolis = unset"), "{detail}");
 
-        let latitude_30 = [
-            ("2D Coriolis", text("True")),
-            ("2D Latitude for Coriolis", Value::Floats(vec![30.0])),
-        ];
-        assert_eq!(swe_keys(&latitude_30), [SWE_CORIOLIS]);
-        assert!(
-            swe_coriolis_refusals(&parameters(&latitude_30))[0]
-                .detail
-                .contains("Latitude for Coriolis = 30")
-        );
+        for latitude in [30.0, 45.0, -12.5] {
+            let on = [
+                ("2D Coriolis", text("True")),
+                ("2D Latitude for Coriolis", Value::Floats(vec![latitude])),
+            ];
+            assert!(swe_keys(&on).is_empty(), "{latitude}");
+            // A SWE-ELM area coupled to 1D reaches has no graded Coriolis native.
+            let coupled = swe_coriolis_refusals(&parameters(&on), true);
+            assert_eq!(coupled.len(), 1);
+            assert_eq!(coupled[0].key, SWE_CORIOLIS);
+            assert!(
+                coupled[0].detail.contains("coupled"),
+                "{}",
+                coupled[0].detail
+            );
+        }
     }
 
     #[test]
@@ -2668,8 +3008,16 @@ mod tests {
 
     #[test]
     fn coriolis_in_any_unrecognised_form_fails_closed() {
+        // On without a latitude cannot be applied.
         assert_eq!(swe_keys(&[("2D Coriolis", text("true"))]), [SWE_CORIOLIS]);
         assert_eq!(swe_keys(&[("2D Coriolis", text("-1"))]), [SWE_CORIOLIS]);
+        assert_eq!(
+            swe_keys(&[
+                ("2D Coriolis", text("True")),
+                ("2D Latitude for Coriolis", Value::Floats(vec![90.5])),
+            ]),
+            [SWE_CORIOLIS]
+        );
         assert_eq!(swe_keys(&[("2D Coriolis", Value::Int(1))]), [SWE_CORIOLIS]);
         assert_eq!(
             swe_keys(&[("2D Coriolis", Value::Other("short payload".into()))]),
@@ -2680,7 +3028,8 @@ mod tests {
 
     /// `HDF Additional Output Variables` is a fixed-width string array in HEC-RAS 7.0.2 (BaldEagle
     /// p06 stores five names). The omitted-outputs record reports it on every route, so the SWE-ELM
-    /// precheck neither refuses it nor adds a key beside a Coriolis refusal.
+    /// precheck neither refuses it nor adds a key beside a Coriolis refusal (here the unset
+    /// latitude).
     #[test]
     fn additional_output_variables_are_not_a_swe_refusal() {
         let p06 = Value::Texts(

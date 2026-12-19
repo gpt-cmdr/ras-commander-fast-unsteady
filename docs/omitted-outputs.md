@@ -57,6 +57,11 @@ experimental feature. The reference switch alone never enables these features.
 | `geometry.2d_infiltration.swe_elm` | Curve-number loss using the shared loss reader and accumulator |
 | `geometry.calibration_region_output.2d_swe_elm` | Standalone calibration-region series |
 | `bc.2d_normal_depth.swe_elm` | Standalone normal-depth boundary |
+| `geometry.2d_infiltration_green_ampt` | Green-Ampt loss (also needs `event.2d_rainfall`) |
+| `ic.prior_ws` | Start from a prior water surface (`Startup Mode = Prior WS`) |
+
+Deficit-and-constant loss without a percent-impervious layer needs no opt-in of its own; the
+rainfall it acts on still needs `event.2d_rainfall`.
 
 The shared curve-number reader retains its `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1` switch
 for native rounding and no-data handling. SWE-ELM still requires a single unit-theta area
@@ -115,12 +120,20 @@ Rules:
 - The plan HDF is read for one attribute, `HDF Additional Output Variables`: text or a list of
   text, with blank names ignored. An absent attribute requests nothing. One request lists every
   name in `value`, joined by `, `. A value of another type is listed in `unchecked`. The
-  attribute is the only HDF content the record reads, and the record never changes the results HDF.
+  attribute is the only plan HDF content the record reads, and the record never changes the
+  results HDF.
   The read does not depend on the route: a diffusion-wave and a SWE-ELM plan are reported alike.
-- This family is the one whose output lives inside the results HDF. The requested variables are
-  not in it. The datasets it does hold are unaffected, and the warning line says so. A comparison
-  against a native result of the same plan finds those datasets missing from the fast-unsteady
-  file, so such a plan has no L1 claim.
+- This family is the one whose output lives inside the results HDF. `capabilities` lists every
+  requested name, because it runs before the solve. After the solve, `solve` removes each name
+  whose datasets are in the results tree for every 2D area:
+  - `Face Flow`, `Face Water Surface` and `Face Shear Stress` (the time series of that name).
+  - `Face Eddy Viscosity` (that series plus `Cell Eddy Viscosity - Eddy Viscosity X` and `- Y`).
+  - `Cell Velocity` (`- Velocity X` and `- Velocity Y`).
+
+  When every name is written, the entry goes, and so does its share of exit code 4. A name
+  left over (one without a writer, or one this plan's route does not write) stays in the entry's
+  `value`. The datasets the file does hold are unaffected, and the warning line says so. See
+  [known gaps](known-gaps.md#additional-2d-outputs) for which routes write which names.
 - A key whose value cannot be understood is listed in `unchecked`, not guessed.
 
 ### Evidence for the key names
@@ -228,6 +241,8 @@ find it. Exit 3 and exit 2 are failures with no results.
   SWE) and detailed or computation-level output are separate work items.
 - Plan text that is not beside the plan HDF. The two plan-text families and the fixed-date-time and
   recurring restart requests are then listed in `unchecked`.
-- Writing the additional output variables. The 2D result writer produces the standard result set.
+- Additional output variables other than the five in
+  [known gaps](known-gaps.md#additional-2d-outputs), and those five on a SWE-ELM area coupled
+  laterally to a 1D river.
 - Other plan keys that are silently ignored (`Run RASMapper`, `Stage Flow Hydrograph`, HDF flags and
   others). Auditing those is a separate item.

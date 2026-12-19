@@ -57,6 +57,11 @@ pub struct Model {
     /// `Expan (USF)`, for the segment that ends at the node. `None` when all are zero.
     #[serde(skip)]
     pub(crate) unsteady_losses: Option<Vec<[f32; 2]>>,
+    /// Per node: cross section `Minor Loss` coefficient, for the segment that ends at the node
+    /// (the steady initial profile applies it to the reach below the node). `None` when all are
+    /// zero or unset.
+    #[serde(skip)]
+    pub(crate) minor_losses: Option<Vec<f32>>,
     #[serde(skip)]
     pub bc: Boundaries,
     #[serde(skip)]
@@ -148,6 +153,9 @@ pub struct InlineOptIns {
     /// The critical-stage and gates-only starting trials, with standard gravity in the gate
     /// law, for an inline structure whose only outlets are free broad-crested sluice gates.
     pub gate_trials: bool,
+    /// The closed, sill, blended and submerged regimes of a broad-crested sluice gate, which
+    /// otherwise stop the solve (`structure.gate_regime_unqualified`).
+    pub gate_regimes: bool,
 }
 
 impl Model {
@@ -785,6 +793,7 @@ impl Model {
         let lc = xp("SLGCH")?;
         let len_ob = xp("SLGV")?;
         let unsteady_losses = unsteady_loss_coefficients(h, nodes)?;
+        let minor_losses = minor_loss_coefficients(h, nodes)?;
 
         // Boundaries.
         let bc = if direct_mesh_inflow {
@@ -1174,6 +1183,7 @@ impl Model {
             len_ch: lc,
             len_ob,
             unsteady_losses,
+            minor_losses,
             bc,
             lateral_inflow,
             storage,
@@ -1249,6 +1259,47 @@ fn check_pump_rules(
         ));
     }
     Ok(())
+}
+
+/// Reads the cross section minor loss coefficients in geometry order. Unset (NaN) is no loss;
+/// `None` when the column is absent or every value is zero.
+fn minor_loss_coefficients(
+    h: &fast_unsteady_bundle::hdf::H5,
+    nodes: usize,
+) -> Result<Option<Vec<f32>>, Refusal> {
+    const XS: &str = "Geometry/Cross Sections/Attributes";
+    if !h.has_compound_member(XS, "Minor Loss").unwrap_or(false) {
+        return Ok(None);
+    }
+    let values: Vec<f32> = h
+        .compound_f32(XS, "Minor Loss")
+        .map_err(|e| Refusal::invalid(format!("cross section Minor Loss: {e}")))?
+        .into_iter()
+        .map(|k| if k.is_nan() { 0.0 } else { k })
+        .collect();
+    if values.iter().all(|&k| k == 0.0) {
+        return Ok(None);
+    }
+    if values.len() != nodes {
+        return Err(Refusal::unsupported(
+            "geometry.xs_minor_loss",
+            "cross section minor loss coefficients do not map one-to-one onto nodes",
+            "P2",
+        ));
+    }
+    if values.iter().any(|k| k.is_infinite() || *k < 0.0) {
+        return Err(Refusal::invalid(
+            "invalid cross section minor loss coefficient",
+        ));
+    }
+    Ok(Some(values))
+}
+
+impl Model {
+    /// The model applies a cross section minor loss.
+    pub fn applies_minor_loss(&self) -> bool {
+        self.minor_losses.is_some()
+    }
 }
 
 /// Reads the unsteady contraction and expansion coefficients in geometry order.

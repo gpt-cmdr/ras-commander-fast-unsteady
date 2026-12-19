@@ -1181,5 +1181,83 @@
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md#muncie-finite-volume-with-diffusion-wave",
   "as_of": "2026-12-14"
+ },
+ {
+  "source": "HEC",
+  "project": "3ReachUnsteady (derived: cross section Minor Loss)",
+  "prj": "3ReachUnsteady",
+  "plan": "p02",
+  "geom": "g02",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "1D FD cross section minor loss (default rule). Three derived geometries: Minor Loss 0.3 at RS 10, 0.6 at RS 10, 0.3 at RS 10 and 9.9. harness/compare.py L1 on all three (32/32 datasets bitwise, maximum WSE and flow difference 0) and on the loss-free plan (platform baseline). References are one-core HEC-RAS 7.0.2 runs of the Linux Wine executor image; they count as design evidence, not L1 credit, until the Wine qualification sweep covers this 1D FD family. Release Linux build with oneMKL, one thread. Native compute under 1 s per plan.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-19"
+ },
+ {
+  "source": "HEC",
+  "project": "ContExp (Wine reference)",
+  "prj": "ContExp",
+  "plan": "p04",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "1D FD with 26 cross sections carrying Minor Loss (largest 0.3) and the free broad-crested sluice gate: harness/compare.py L2 (9/38 datasets bitwise), maximum WSE difference 0.00262 ft (the inline gate initialization residual the loss-free p01 shows too), maximum relative flow difference 1.9e-4. Reference: one-core HEC-RAS 7.0.2 run of the Linux Wine executor image (design evidence until the Wine qualification sweep covers this family). Release Linux build with oneMKL, one thread. Native compute 3 s.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-19"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (derived: 2D WS max/RMS/stalling tolerances)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D-only diffusion wave with 2D WS Max/RMS/Stalling Tolerance 0.15/0.002/1. With 2D Advanced Convergence off the native result is bitwise the stock plan's and the plan is admitted by default: harness/compare.py L2, maximum WSE difference 0 ft, 54/76 datasets bitwise, as on the stock plan. With the test on (the plan.2d_advanced_convergence opt-in, solved with the standard test): L2 against each of three advanced-on natives (0 ft; those natives are bitwise the stock result), and with a 0.0001 ft tolerance and a 3-iteration cap L2 at 0.00006 ft against three advanced-on natives, as against the test-off native of that variant. References: one-core HEC-RAS 7.0.2 runs of the Linux Wine executor image (design evidence). Native compute 14 s.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-19"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant, SWE-ELM)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Deficit and constant without percent impervious on fixed 120 s 2D-only SWE-ELM with gridded rain in one area, admitted by default (route::admitted::DEFICIT_CONSTANT_SWE_ELM; the SWE-ELM rain keeps event.2d_rainfall). Base inputs (0.25 in initial, 1.0 in maximum deficit, 0.10 in/hr). harness/compare.py L2: 0.00152588 ft WSE, 2.49019e-05 relative flow, 3.46766e-06% of inflow, 0 wet/dry disagreements, 58/88 datasets bitwise; precipitation, infiltration, excess and percolation bitwise. One core, oneMKL, Linux, Slurm, 2026-12-19.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-infiltration.md#deficit-and-constant-qualification",
+  "as_of": "2026-12-19"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, gridded rain, Green-Ampt)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Green-Ampt behind --allow-unqualified-feature geometry.2d_infiltration_green_ampt, fixed 120 s 2D-only one-area plan with gridded rain. harness/compare.py, one core, oneMKL, Linux, Slurm, 2026-12-19. Diffusion wave: loam L2 (6.10352e-05 ft, 1.07121e-07 relative flow, 6.03904e-09% of inflow, 56/87 bitwise), clay L2 (6.10352e-05 ft, 1.08444e-07, 2.75584e-09%, 58/87), sand L2 (0 ft, 0, 2.70364e-10%, 72/87, loss series bitwise); SWE-ELM loam L2 (0.00665283 ft, 6.03753e-06, 3.16194e-07%, 43/87). Infiltration and excess within 7.2e-7 in. Near saturation (initial 0.44, saturated 0.46) is not at parity: 0.0776978 ft, 2.20842e-02 relative flow, 1.76965e-05%, 41/87, cumulative infiltration 0.0179 in under native.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-infiltration.md#green-ampt",
+  "as_of": "2026-12-19"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, gridded rain, Prior WS from a p01 result)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Startup Mode = Prior WS on a fixed 120 s 2D-only one-area plan, admitted by default on diffusion wave (route::admitted::PRIOR_WATER_SURFACE_DIFFUSION_WAVE). harness/compare.py, one core, oneMKL, Linux, Slurm, 2026-12-19. Diffusion wave L2: 0.00915527 ft WSE (largest on the first output rows, at most 0.00055 ft from minute 32 to the end), 1.77283e-05 relative flow, 8.80068e-08% of inflow, 0 wet/dry disagreements, 52/85 datasets bitwise; the first output row is bitwise. SWE-ELM behind --allow-unqualified-feature ic.prior_ws is not at parity: bitwise for 17 output rows, then 0.0491333 ft WSE, 6.50252e-06 relative flow, 3.89111e-06% of inflow, 41/85.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-prior-ws.md",
+  "as_of": "2026-12-19"
  }
 ]

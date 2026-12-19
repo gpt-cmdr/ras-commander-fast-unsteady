@@ -3,8 +3,11 @@
 Stage b of [2d-rain-adaptive.md](2d-rain-adaptive.md). The default infiltration form is an
 **SCS curve-number** layer, optionally with its **percent-impervious** layer
 ([Percent impervious](#percent-impervious)), on a 2D-only diffusion-wave plan with one 2D flow
-area, a fixed time step and gridded rainfall. **Deficit and constant** can be enabled for
-qualification with the [infiltration opt-in](#scope-guard).
+area, a fixed time step and gridded rainfall. **Deficit and constant** without a
+percent-impervious layer is admitted by default in the same form, on diffusion wave and on
+fixed-step SWE-ELM ([qualification](#deficit-and-constant-qualification)). **Green-Ampt** can be
+enabled for qualification with its [opt-in](#scope-guard): it matches HEC-RAS 7.0.2 on the soils
+graded, but not on a soil near saturation ([Green-Ampt](#green-ampt)).
 
 Gridded rainfall is admitted by default inside its qualified form (HEC-RAS 7.0 rule set, 2D-only
 diffusion wave, one 2D area, no structures, no storage areas; see
@@ -22,10 +25,10 @@ A scan of the public models available to this project:
 |---|---|---|
 | SCS curve number | Curve Number, Abstraction Ratio, Minimum Infiltration Rate; property `SCS Initial Loss Reset Time` | BaldEagleCrkMulti2D p06 (the only HEC example; refused, see [Admission basis](#admission-basis-hec-example-projects)), a large regional benchmark watershed (2D diffusion wave, 24 h reset) |
 | Deficit and constant | Initial Deficit, Maximum Deficit, Potential Percolation Rate | regional benchmark corpus models, all SWE-LIA, SWE-ELM or mixed |
-| Green-Ampt | Wetting Front Suction, Saturated Hydraulic Conductivity, soil water contents | none found |
+| Green-Ampt | Wetting Front Suction, Saturated Hydraulic Conductivity, Initial, Saturated and Residual Soil Water Content, Pore Size Distribution Index (no `Properties`) | none found |
 
-The curve-number method was qualified first on diffusion wave. The deficit-and-constant
-opt-in supports the tested diffusion-wave configuration.
+The curve-number method was qualified first on diffusion wave. Deficit and constant followed
+on diffusion wave and fixed-step SWE-ELM. Green-Ampt is behind its opt-in.
 
 ## Rules
 
@@ -294,14 +297,71 @@ rounding in surface excess. Percolation can restore deficit while water infiltra
 The three-hour dry tail contains no evapotranspiration, and the cumulative percolation
 values hold steady over it.
 
+These references admit the layer by default (`route::admitted::DEFICIT_CONSTANT_DIFFUSION_WAVE`)
+on a HEC-RAS 7.0 plan in that form without a percent-impervious layer. Re-graded on Linux with
+the default admission (no opt-in), the base variant is unchanged: L2, 72/88 datasets bitwise,
+zero water-surface and flow differences, and bitwise loss series.
+
+**Fixed-step SWE-ELM.** The base inputs on the same plan with the SWE-ELM equation set (one
+core, oneMKL, Linux) are L2: maximum water-surface difference 0.00152588 ft, maximum relative
+flow difference 2.49e-5, volume gap 3.47e-6% of inflow, no wet/dry disagreement, 58/88 datasets
+bitwise. The precipitation, infiltration, excess and percolation series are bitwise. The layer is
+admitted by default there as well (`route::admitted::DEFICIT_CONSTANT_SWE_ELM`); the SWE-ELM
+gridded rain keeps its own opt-in (`event.2d_rainfall`). Beside a percent-impervious layer,
+deficit and constant keeps its opt-in on both equation sets: no native reference of that form
+was produced (the public RAS Commander API sets no land-cover percent impervious).
+
+## Green-Ampt
+
+**Rule (fitted to HEC-RAS 7.0.2 output, our own form).** Per cell, with the suction head `psi`
+(in), the saturated and initial water contents and the saturated conductivity `K` (in/hr), all
+widened from binary32 and converted to feet and ft/s by the deficit-and-constant unit factors,
+`S = psi x (theta_s - theta_i)`. A step with rain solves the ponded Green-Ampt form
+
+    F1 - F0 - S ln((S + F1) / (S + F0)) = K dt
+
+from the cumulative infiltration `F0` (Newton from an upper bound, which decreases
+monotonically to the root) and infiltrates `min(F1 - F0, P)`, the rest of the step's rain `P`
+being excess. Only rain infiltrates: a dry step infiltrates nothing and keeps the state, and
+ponded water is not infiltrated (the native cumulative depth stays flat after the rain on cells
+13 ft deep). The residual water content and the pore-size index are read and checked
+(`theta_r <= theta_i <= theta_s <= 1`, index > 0) but not used. Outputs are the curve-number
+pair, `Cell Cumulative Infiltration Depth` and `Cell Cumulative Excess Depth` (inches,
+binary32). Note that the compiled layer stores per-cell binary32 values that differ from the
+authored ones in the last digits (0.30002266 in/hr for an authored 0.3).
+
+**References.** Chippewa_2D p02 with a Green-Ampt layer on every land-cover class, the same
+four-hour plan and 1 in storm as the deficit-and-constant references, 2-minute mapping output,
+one core, oneMKL, Linux, `--allow-unqualified-feature geometry.2d_infiltration_green_ampt`:
+
+| Variant | psi (in) | K (in/hr) | theta_i | theta_s | Max WSE diff (ft) | Max rel flow diff | Volume gap (% inflow) | Max loss diff (in) | Bitwise datasets | Level |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| loam | 6.0 | 0.30 | 0.20 | 0.46 | 6.10e-5 | 1.07e-7 | 6.04e-9 | 7.2e-7 | 56/87 | L2 |
+| clay | 10.5 | 0.03 | 0.28 | 0.43 | 6.10e-5 | 1.08e-7 | 2.76e-9 | 3.6e-7 | 58/87 | L2 |
+| sand | 2.5 | 1.80 | 0.10 | 0.41 | 0 | 0 | 2.70e-10 | 0 | 72/87 | L2 |
+| loam, SWE-ELM | 6.0 | 0.30 | 0.20 | 0.46 | 6.65e-3 | 6.04e-6 | 3.16e-7 | 7.2e-7 | 43/87 | L2 |
+| near saturation | 6.0 | 0.30 | 0.44 | 0.46 | 0.0777 | 2.21e-2 | 1.77e-5 | 1.79e-2 | 41/87 | fails |
+
+**Gap: a soil near saturation.** With a moisture deficit of 0.02, native infiltrates more than
+the ponded form from the second wet step on (cell 0: 0.0287318 in against 0.0273471 in, then
+about 1.4e-3 to 1.6e-3 in more per step; 0.0179 in more after 15 steps). The first step matches
+to the binary32 output. Back-fitting the step to the form gives a suction-deficit product that
+grows from 0.120 in to 0.162 in over the storm; a constant `S` and `K` do not fit (residual
+3.2e-4 in). The extra infiltration appears only where the Brooks-Corey conductivity of the
+initial water content is large (here 0.17 in/hr against under 1e-4 in/hr in the other three
+soils), so it is likely a redistribution of the initial soil water that uses the residual
+content and the pore-size index; the exact rule is not established. Until it is, Green-Ampt
+stays behind `--allow-unqualified-feature geometry.2d_infiltration_green_ampt`, and a run near
+saturation is not expected to be within L2.
+
 ## Scope guard
 
 The 2D precheck reads each area's infiltration members and `Properties` names and refuses:
 
 | Key | When |
 |---|---|
-| `geometry.2d_infiltration_deficit_constant` | a deficit-and-constant layer. Pass `--allow-unqualified-feature geometry.2d_infiltration_deficit_constant` for the fixed-step 7.0 single-area diffusion-wave form with gridded rainfall and no percent-impervious layer. Results include base-output cumulative percolation depth in inches. |
-| `geometry.2d_infiltration_green_ampt` | a Green-Ampt layer |
+| `geometry.2d_infiltration_deficit_constant` | a deficit-and-constant layer outside its admitted form: the expected cell datasets and no `Properties`, without a percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall (admitted by default; results include base-output cumulative percolation depth in inches). Beside a native percent-impervious layer on SWE-ELM, `--allow-unqualified-feature geometry.2d_infiltration_deficit_constant` admits it for qualification. |
+| `geometry.2d_infiltration_green_ampt` | a Green-Ampt layer. Pass `--allow-unqualified-feature geometry.2d_infiltration_green_ampt` for exactly the eight native members (no `Properties`) without a percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall. Any other layer or context stays refused. |
 | `geometry.2d_percent_impervious` | a percent-impervious layer (area or top level) other than exactly its three native members beside a qualified curve-number layer; with the rounding switch on, the qualified layer under Courant-controlled stepping |
 | `geometry.2d_infiltration` | any other layer; a curve-number layer whose members are not exactly the five per-cell datasets plus `Properties`, or whose only property is not `SCS Initial Loss Reset Time`; a curve-number layer on a plan with 1D reaches, another equation set, more than one 2D area, Courant-controlled stepping, or without gridded rainfall. A top-level group with an active area layer also refuses (see below). |
 
@@ -350,8 +410,10 @@ carries infiltration or impervious parameters, the capability report lists the g
 
 ## Still to establish
 
-- Deficit and constant with shallow-water equations, Courant stepping, evapotranspiration,
-  or a percent-impervious layer.
+- Deficit and constant with Courant stepping, evapotranspiration, or a percent-impervious
+  layer.
+- Green-Ampt near saturation (the rule above), with a percent-impervious layer, or under
+  Courant stepping.
 - A native reference for Courant stepping with curve-number infiltration.
 - A curve-number layer in a plan with no meteorology and no precipitation hydrographs
   (BaldEagleCrkMulti2D p03): native never solves it; admission waits for a native comparison.

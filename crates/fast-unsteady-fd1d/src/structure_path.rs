@@ -491,9 +491,23 @@ impl InlineOverflow {
                     if !sluice[i].is_finite() || sluice[i] <= 0.0 {
                         return Err(Refusal::invalid("invalid broad sluice coefficient"));
                     }
+                    // The regime opt-in also takes the orifice coefficient of the group.
+                    let orifice_coefficient = if opt_ins.gate_regimes {
+                        let orifice = floats("Orifice Coef")?[i];
+                        if !orifice.is_finite() || orifice <= 0.0 {
+                            return Err(Refusal::invalid(
+                                "invalid broad sluice orifice coefficient",
+                            ));
+                        }
+                        orifice
+                    } else {
+                        0.0
+                    };
                     GateMode::SluiceBroad(SluiceBroad {
                         free_coefficient: sluice[i],
                         standard_gravity: false,
+                        orifice_coefficient,
+                        regimes: opt_ins.gate_regimes,
                     })
                 }
                 0.0 if name[1] == "Ogee"
@@ -1674,7 +1688,18 @@ impl InlineOverflow {
                     stop.set(Some(self.unqualified_detail(group, state, reason)));
                     return None;
                 }
-                let flow = sluice.evaluate(gate, opening, headwater, tailwater, gravity)?;
+                let flow = if sluice.regimes {
+                    sluice.evaluate_regimes(
+                        gate,
+                        opening,
+                        headwater,
+                        tailwater,
+                        tail_energy,
+                        gravity,
+                    )
+                } else {
+                    sluice.evaluate(gate, opening, headwater, tailwater, gravity)?
+                };
                 downstream_slope += flow.downstream_slope;
                 needs_difference |= flow.needs_difference;
                 if flow.discharge > 0.0 {
@@ -1943,6 +1968,8 @@ mod tests {
                 GateMode::SluiceBroad(SluiceBroad {
                     free_coefficient: 0.65,
                     standard_gravity: false,
+                    orifice_coefficient: 0.8,
+                    regimes: false,
                 }),
             )],
             user_curves: Vec::new(),

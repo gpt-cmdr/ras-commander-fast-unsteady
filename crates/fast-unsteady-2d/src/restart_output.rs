@@ -1,15 +1,14 @@
-//! Fixed-step checkpoint scheduling and capture for standalone diffusion wave.
+//! Checkpoint scheduling and capture for a standalone diffusion-wave area, written as native
+//! Windows 7.0.2 DW restart files without a template.
 
-use crate::model::{Model, Output};
+use crate::model::Model;
 use fast_unsteady_bundle::Bundle;
-use fast_unsteady_bundle::restart::{DwRestart, encode_dw, validate_dw_template};
+use fast_unsteady_bundle::restart::{DwPlanFields, DwRestart, encode_dw};
 use fast_unsteady_bundle::restart_write::{
     RestartWritten, Timing, WriteRefusal, WriteRequest, file_name,
 };
 use fast_unsteady_results::time::{Instant, civil_from_days, stamp};
-use std::path::Path;
 
-pub(crate) const TEMPLATE_ENV: &str = "FAST_UNSTEADY_2D_RESTART_TEMPLATE";
 // The compiled request carries decimal hours rounded to the writer's precision.
 const TIME_TOLERANCE_SECONDS: f64 = 0.01;
 
@@ -20,10 +19,48 @@ pub(crate) struct Target {
     pub outputs: RestartWritten,
 }
 
+/// The clock words of a checkpoint, as the solver keeps them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CheckpointClock {
+    /// Running sum of the accepted steps, hours.
+    pub elapsed_hours: f64,
+    /// The elapsed hours after the step that follows the save.
+    pub following_hours: f64,
+    /// Hour of the day ([`DayClock`]).
+    pub clock_hours: f64,
+}
+
 #[derive(Debug)]
 pub(crate) struct Checkpoint {
-    pub elapsed_hours: f64,
+    pub clock: CheckpointClock,
     pub state: DwRestart,
+}
+
+/// Hour of the day as native keeps it: hours since midnight of the start (24 for a start at
+/// midnight), advanced by each accepted step and wrapped once it reaches 24.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DayClock(f64);
+
+impl DayClock {
+    pub fn new(start: Instant) -> Self {
+        let seconds = start.rem_euclid(86_400);
+        Self(if seconds == 0 {
+            24.0
+        } else {
+            seconds as f64 / 3600.0
+        })
+    }
+
+    pub fn advance(&mut self, hours: f64) {
+        self.0 += hours;
+        if self.0 >= 24.0 {
+            self.0 -= 24.0;
+        }
+    }
+
+    pub fn hours(self) -> f64 {
+        self.0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -34,19 +71,17 @@ pub struct RestartOutput {
     pub written: RestartWritten,
 }
 
-/// Plans and writes output using a verified layout template.
+/// Plans the writes a plan requests and encodes the captured checkpoints.
 pub struct Writer {
     report: RestartOutput,
-    template: Vec<u8>,
+    plan: Option<DwPlanFields>,
     dimensions: [usize; 3],
 }
 
 impl Writer {
-    pub fn refused(self) -> RestartOutput {
-        self.report
-    }
-
-    pub fn prepare(bundle: &Bundle, model: &mut Model, path: &Path) -> Option<Self> {
+    /// `None` when the plan requests no restart output. A request this run cannot honour is kept
+    /// as a refusal with no targets, so the solve runs unchanged and reports the omission.
+    pub fn prepare(bundle: &Bundle, model: &mut Model) -> Option<Self> {
         let mut report = RestartOutput::default();
         let result = match WriteRequest::read(bundle) {
             Ok(None) => return None,
@@ -56,39 +91,65 @@ impl Writer {
             }
             Err(refusal) => Err(refusal),
         };
-        let ready = result.and_then(|()| {
-            let mesh = &model.geometry.areas[0].mesh;
-            let dimensions = [mesh.cells.len(), mesh.face_points.len(), mesh.faces.len()];
-            let template = std::fs::read(path).map_err(|error| {
-                WriteRefusal::new(
-                    "restart.write_2d_template",
-                    format!("{}: {error}", path.display()),
-                )
-            })?;
-            validate_dw_template(&template, &bundle.summary.file_version, dimensions)
-                .map_err(|error| WriteRefusal::new("restart.write_2d_template", error))?;
-            Ok((template, dimensions))
-        });
-        let (template, dimensions) = match ready {
-            Ok(ready) => ready,
+        let mesh = &model.geometry.areas[0].mesh;
+        let dimensions = [mesh.cells.len(), mesh.face_points.len(), mesh.faces.len()];
+        let plan = match result {
+            Ok(plan) => Some(plan),
             Err(refusal) => {
                 model.restart_targets.clear();
                 report.refusal = Some(refusal);
-                (Vec::new(), [0; 3])
+                None
             }
         };
         Some(Self {
             report,
-            template,
+            plan,
             dimensions,
         })
     }
 
-    pub fn finish(mut self, bundle: &Bundle, model: &Model, output: &Output) -> RestartOutput {
-        if self.report.refusal.is_some() {
-            return self.report;
+    /// What [`Self::prepare`] and a completed solve would report, without solving: the request,
+    /// the refusal if any, and in `written` the outputs the writer will produce. `None` when the
+    /// plan requests no restart output.
+    pub fn planned(bundle: &Bundle, model: &Model) -> Option<RestartOutput> {
+        let mut report = RestartOutput::default();
+        match WriteRequest::read(bundle) {
+            Ok(None) => return None,
+            Ok(Some(request)) => {
+                report.request = Some(request);
+                match model.restart_write_plan(bundle, request) {
+                    Ok((_, targets)) => {
+                        for target in &targets {
+                            report.written.at_time |= target.outputs.at_time;
+                            report.written.at_end |= target.outputs.at_end;
+                        }
+                    }
+                    Err(refusal) => report.refusal = Some(refusal),
+                }
+            }
+            Err(refusal) => report.refusal = Some(refusal),
         }
-        let checkpoints = &output.areas[0].restart_checkpoints;
+        Some(report)
+    }
+
+    /// Give up the planned writes: the driver that runs the plan cannot capture them.
+    pub fn refuse(mut self, refusal: WriteRefusal) -> RestartOutput {
+        if self.report.refusal.is_none() {
+            self.report.refusal = Some(refusal);
+        }
+        self.report
+    }
+
+    /// Encode the checkpoints the solve captured, one per planned write.
+    pub(crate) fn finish(
+        mut self,
+        bundle: &Bundle,
+        model: &Model,
+        checkpoints: &[Checkpoint],
+    ) -> RestartOutput {
+        let Some(plan) = self.plan else {
+            return self.report;
+        };
         if checkpoints.len() != model.restart_targets.len() {
             self.report.refusal = Some(WriteRefusal::new(
                 "restart.write_2d_missing_step",
@@ -99,34 +160,31 @@ impl Writer {
         let start_day = model.start.div_euclid(86400);
         let start_midnight = model.start.rem_euclid(86400) == 0;
         let (year, month, day) = civil_from_days(start_day - i64::from(start_midnight));
+        let mut files = Vec::with_capacity(checkpoints.len());
         for (target, checkpoint) in model.restart_targets.iter().zip(checkpoints) {
-            let absolute = model.start + target.elapsed_seconds;
             let timing = Timing {
-                elapsed_hours: checkpoint.elapsed_hours,
-                following_hours: checkpoint.elapsed_hours + model.base_step_seconds as f64 / 3600.0,
-                clock_hours: absolute.rem_euclid(86400) as f64 / 3600.0,
+                elapsed_hours: checkpoint.clock.elapsed_hours,
+                following_hours: checkpoint.clock.following_hours,
+                clock_hours: checkpoint.clock.clock_hours,
                 date: [year as i32, month as i32, day as i32],
             };
-            let file = match encode_dw(
-                &self.template,
+            match encode_dw(
                 &bundle.summary.file_version,
                 self.dimensions,
+                &plan,
                 &timing,
                 &checkpoint.state,
             ) {
-                Ok(file) => file,
+                Ok(file) => files.push((target.name.clone(), file)),
                 Err(error) => {
-                    return RestartOutput {
-                        request: self.report.request,
-                        refusal: Some(WriteRefusal::new("restart.write_2d_state", error)),
-                        ..RestartOutput::default()
-                    };
+                    self.report.refusal = Some(WriteRefusal::new("restart.write_2d_state", error));
+                    return self.report;
                 }
-            };
-            self.report.files.push((target.name.clone(), file));
+            }
             self.report.written.at_time |= target.outputs.at_time;
             self.report.written.at_end |= target.outputs.at_end;
         }
+        self.report.files = files;
         self.report
     }
 }
@@ -137,7 +195,7 @@ fn step_seconds(hours: f64, step: i64, span: i64) -> Result<i64, WriteRefusal> {
     if !aligned.is_finite() || (seconds - aligned).abs() > TIME_TOLERANCE_SECONDS {
         return Err(WriteRefusal::new(
             "restart.write_time_unaligned",
-            format!("{hours} h is not on a {step} s computation step"),
+            format!("{hours} h is not on a {step} s step boundary"),
         ));
     }
     if aligned < step as f64 || aligned > span as f64 {
@@ -149,6 +207,9 @@ fn step_seconds(hours: f64, step: i64, span: i64) -> Result<i64, WriteRefusal> {
     Ok(aligned as i64)
 }
 
+/// The writes of `request` in a run from `start` to `end`. `step` is the interval every write
+/// time must fall on: the base computation interval of a fixed-step plan, the output interval of
+/// a Courant-stepped plan (whose steps always end on it).
 pub(crate) fn targets(
     request: WriteRequest,
     start: Instant,
@@ -161,7 +222,7 @@ pub(crate) fn targets(
     if step <= 0 || span < step || span % step != 0 {
         return Err(WriteRefusal::new(
             "restart.write_time_range",
-            "the run window needs complete fixed computation steps",
+            "the run window needs complete computation steps",
         ));
     }
     let timed = request
@@ -233,5 +294,29 @@ mod tests {
                 "restart.write_time_range"
             );
         }
+    }
+
+    #[test]
+    fn the_day_clock_starts_at_24_for_midnight_and_wraps() {
+        let midnight = parse_datetime("02APR2019 00:00:00").unwrap();
+        let mut clock = DayClock::new(midnight);
+        assert_eq!(clock.hours(), 24.0);
+        let step = 120.0 / 3600.0;
+        clock.advance(step);
+        // Native's words: (24 + h) - 24, not h.
+        assert_eq!(
+            clock.hours().to_bits(),
+            ((24.0 + step) - 24.0_f64).to_bits()
+        );
+        for _ in 0..9 {
+            clock.advance(step);
+        }
+        assert!((clock.hours() - 1200.0 / 3600.0).abs() < 1e-12);
+
+        let late = parse_datetime("02APR2019 23:50:00").unwrap();
+        let mut clock = DayClock::new(late);
+        assert!((clock.hours() - (23.0 + 50.0 / 60.0)).abs() < 1e-12);
+        clock.advance(1200.0 / 3600.0);
+        assert!((clock.hours() - 10.0 / 60.0).abs() < 1e-12);
     }
 }

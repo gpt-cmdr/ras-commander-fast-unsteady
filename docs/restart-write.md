@@ -5,17 +5,123 @@ a plan requests, in the native Windows form. A restart written at time T starts 
 (see `ic.restart_file` in [known-gaps.md](known-gaps.md)), which makes late-simulation behaviour of a
 large model reproducible without repeating the earlier part of the run.
 
-## Experimental 2D restart output
+## 2D diffusion-wave restart output
 
-Set `FAST_UNSTEADY_2D_RESTART_TEMPLATE` to a retained native checkpoint for the same mesh and
-release. The fixed-step diffusion-wave writer uses the template's layout fields and writes the
-clock, cell elevations and face velocities from the accepted computation step. The supported
-form is one standalone US Customary area starting from computed initial conditions.
+The standalone diffusion-wave engine writes the restart a 2D plan requests, in the native Windows
+HEC-RAS 7.0.2 form, without a template. The qualified form is one US Customary area under the 7.0
+rule set, theta 1, starting from computed initial conditions, with fixed or Courant stepping and
+with or without precipitation. The plan requests timed and end writes through its compiled
+boundary file (see Request below). Each file is written beside the result HDF and is never
+overwritten: an existing file of the same name stops the solve before anything is written.
 
-The plan requests timed and end writes through its compiled boundary file. The writer checks
-each time against the run window and computation interval and writes beside the result HDF.
-For replay, stage the checkpoint beside the continuation bundle, align the continuation start
-with the checkpoint, and pass `--allow-unqualified-feature ic.2d_startup_mode`.
+| Key | Reason |
+|---|---|
+| `restart.write_2d_version` | a release other than `HEC-RAS 7.0.2 October 2026`, other units, or the 6.6 rule set |
+| `restart.write_2d_scope` | more than one area, a storage pool, a mesh link, a same-mesh connection, a bridge, a run started from a restart, theta other than 1, an infiltration layer, additional output variables, or multirate screening |
+| `restart.write_time_unaligned` | a fixed-step write time off the computation grid, or a Courant write time that is not a whole multiple of the ladder's largest step (the window's end is always written) |
+| `restart.write_time_range`, `restart.write_recurrence`, `restart.write_time_name` | as for the 1D writer |
+| `restart.write_2d_backend` | the VRAM-resident backend (`--solver gpu-amg-vram`), which does not capture checkpoints |
+| `restart.write_2d_missing_step` | the run did not reach a planned write (the prototype Courant driver, a shortened benchmark window) |
+| `restart.write_2d_state` | non-finite saved state |
+
+A plan with a curve-number infiltration layer is refused because two values of the saved loss
+record are not identified ([known gaps](known-gaps.md)); the decoder reads such files and the
+encoder writes them back byte for byte, but no file is built from engine state.
+`capabilities` plans the write on the model it routed and reports it as for the 1D route.
+
+### Layout of a single-area DW restart
+
+| Bytes | Content |
+|---|---|
+| 0..64 | release text, space padded |
+| 64..73 | marker `21May2021` |
+| 73..281 | 52 `u32` table of the placeholder reach (constant) |
+| 281..321 | clock record, as for the 1D form; below |
+| 321..361 | five zero volumes |
+| 361..369 | section count 2 and four zero bytes |
+| 369..509 | two placeholder sections (`Fake River`/`Fake Reach`, stations `100` and `0`) |
+| 537, 541, 557, 577, 581 | `u32` 1944, 848, 1504, 1, 200 |
+| 1385..1389 | the area's `Initial Storage Elev` (`f32`), or 3.1E+38 when the plan sets none |
+| 1401, 1405 | -9999 (`f32`) |
+| 1421..1429 | the starting step, hours (`f64`): the base interval of a fixed-step plan, the ladder's starting step `(sync / 3600) / k` of a Courant plan |
+| 1461..1465 | delimiter `ff ff ff ff` |
+| 1465.. | cell, face-point and face counts (`u32`); stage per cell, ghost cells included (`f64`); four zero bytes; velocity per face (`f64`) |
+| then | 16 zero bytes and `0x44`, or the curve-number loss trailer |
+
+Every other byte of the prefix is zero. The prefix was identical in every retained 7.0.2 DW file:
+fixed and Courant stepping, with and without rain or a curve-number layer, meshes of 433 and
+295,111 cells.
+
+Clock record:
+
+- elapsed hours: the running sum of the accepted steps in hours (`f64`), and the same as `f32`;
+- clock hour: 24 at a midnight start (else the start's hour of day), plus each accepted step,
+  less 24 once it reaches 24;
+- start date: the window's start, a midnight start being hour 24 of the day before;
+- following hours: elapsed hours plus the base interval in a fixed-step file, the end of the next
+  ladder step in a Courant file, and equal to elapsed hours in a Courant file at the window's end.
+
+### Measured against HEC-RAS 7.0.2
+
+Chippewa_2D p02 derivations: fixed 2 min steps; a gridded-rain plan with Courant stepping (20 s
+base, 30 min mapping, three doublings); the same rain plan with fixed 20 s steps.
+
+- The writer's files have the native bytes everywhere outside the mesh state:
+  - the 1465-byte prefix, the clock words and the starting step are bitwise;
+  - the separator and the footer match;
+  - files compared: chip 00:20 and 01:00; rain Courant 00:45 and 02:00; rain fixed 00:45 and 02:00.
+- The mesh state differs only by the engine's own difference from native at that time:
+  - stage at most 2.6E-11 ft (chip), 5.5E-12 ft (rain Courant), 7.6E-4 ft (rain fixed);
+  - face velocity at most 1.1E-7 ft/s (chip, rain Courant), 2.5E-3 ft/s (rain fixed).
+- Decoding and re-encoding 26 retained native DW restarts returns every byte (an ignored test,
+  `retained_native_dw_restarts_reencode_byte_for_byte`). The files are 22 Chippewa files (fixed,
+  Courant, rain) and four curve-number files of a 295k-cell plan.
+- HEC-RAS 7.0.2 started from a written file, compared with HEC-RAS 7.0.2 started from its own
+  file at the same time:
+
+| Plan, start | Hydraulic datasets bitwise | Largest difference |
+|---|---|---|
+| fixed 2 min, 00:20 | 26/26 | none; only solver diagnostics differ |
+| rain, Courant, 00:45 | 27/27 | none; only solver diagnostics differ |
+| rain, fixed 20 s, 00:45 | 21/27 | water surface 7.9E-4 ft, flow 1.1E-6 of peak (L2) |
+
+  The rain fixed-step file carries the engine's own difference from HEC-RAS on that plan
+  (7.6E-4 ft at 00:45). HEC-RAS carries it forward without amplifying it.
+
+### Starting a 2D plan from a restart file
+
+Stage the file beside the bundle, set the plan's start to the file's time, and pass
+`--allow-unqualified-feature ic.2d_startup_mode`. A Courant-stepped restart starts its ladder at
+the starting step, as HEC-RAS 7.0.2 does; the step the file records after its save is decoded but
+not used. Started from a file that records a following step of 20.45 s, HEC-RAS takes 10.23 s
+steps for the whole window. A Courant restart window must be a whole number of base output
+intervals.
+
+A HEC-RAS 7.0.2 restart is not the continuous run:
+
+- The restart's first output row reports zero boundary flows.
+- Hydrographs without a fixed start time run from the restarted plan's own start. Pin them with
+  `Use Fixed Start Time` to keep the boundary series of the continuous run.
+- With them pinned, the HEC-RAS restart still differs from the continuous HEC-RAS run:
+  - fixed stepping: 3.5E-5 of peak flow;
+  - Courant stepping: up to 4.8E-3 ft and 0.85 % of peak flow, because the ladder starts over.
+
+The engine reproduces the HEC-RAS restart, not the continuous run. Here the engine is started from a
+HEC-RAS file and compared with HEC-RAS started from the same file:
+
+| Plan, start | Hydraulic datasets bitwise | Largest hydraulic difference | Level |
+|---|---|---|---|
+| fixed 2 min, 00:20 | 14/14 | none | L2 (diagnostics within 1.2E-10) |
+| rain, Courant, 01:00 | 14/15 | face velocity 1.5E-11 ft/s | L2 |
+| rain, fixed 20 s, 00:45 | 12/15 | face velocity 3.0E-8 ft/s, flow 1.1E-7 of peak | L2 |
+| rain, fixed 20 s, 01:00 | 14/15 | face velocity 1.5E-11 ft/s | L2 |
+
+No grade has a wet/dry flip, and the remaining differences are solver diagnostics within 1.2E-7.
+Compared with the continuous HEC-RAS run, the Courant restart repeats HEC-RAS's own restart
+difference to the bit, up to 4.76E-3 ft. Starting the ladder from the saved following step
+instead moves the result away from HEC-RAS. Reading a file is still behind the opt-in above.
+A curve-number plan is refused on read (`ic.restart_file`): its soil state is decoded but not
+restored, and no HEC-RAS 7.0.2 restart of a curve-number plan on a graded mesh is held.
 
 ## Request
 

@@ -139,6 +139,9 @@ pub struct Options {
     /// Admit an inline weir with no gate groups
     /// (`--allow-unqualified-feature structure.inline_weir_only`; FD 1D plans).
     pub allow_unqualified_inline_weir: bool,
+    /// Evaluate the closed, sill, blended and submerged regimes of a broad-crested sluice gate
+    /// (`--allow-unqualified-feature structure.inline_gate_regimes`; FD 1D plans).
+    pub allow_unqualified_gate_regimes: bool,
     /// Let a Courant run take a step of 0.288 s or less
     /// (`--allow-unqualified-feature plan.2d_adaptive_time_step.short_step`). `solve` checks it
     /// at run time; no capability refusal carries the key.
@@ -174,6 +177,7 @@ impl Options {
             culverts: self.allow_unqualified_inline_culvert,
             weir_only: self.allow_unqualified_inline_weir,
             gate_trials: self.allow_unqualified_inline_ic,
+            gate_regimes: self.allow_unqualified_gate_regimes,
         }
     }
 
@@ -186,6 +190,7 @@ impl Options {
             || (key == BRIDGE_CURVE_MEMORY_KEY && self.allow_unqualified_bridge_curve_memory)
             || (key == route::UNQUALIFIED_SHORT_STEP && self.allow_unqualified_short_step)
             || (key == route::UNQUALIFIED_DW_RESTART && self.allow_unqualified_dw_restart)
+            || (key == route::ADVANCED_CONVERGENCE && self.admissions.advanced_convergence)
     }
 
     /// The gate that waives this refusal, if the caller opted in to it. The refusal carries its
@@ -218,6 +223,9 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::SweCurveNumber.name(),
     Gate::SweRegions.name(),
     Gate::SweNormalDepth.name(),
+    Gate::MultipleAreas.name(),
+    Gate::GreenAmpt.name(),
+    Gate::PriorWaterSurface.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
     PUMP_RULES_KEY,
@@ -230,6 +238,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     INLINE_IC_KEY,
     INLINE_CULVERT_KEY,
     INLINE_WEIR_KEY,
+    GATE_REGIMES_KEY,
     IC_POINTS,
     route::UNQUALIFIED_SHORT_STEP,
     AREA_PRECIPITATION,
@@ -240,6 +249,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     route::UNQUALIFIED_GPU_DW_VRAM,
     route::UNQUALIFIED_MULTIRATE_SCREENING,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
+    route::ADVANCED_CONVERGENCE,
 ];
 
 /// Keep each rated crossing's submerged curve index across lookups (assumption, FD 1D).
@@ -252,6 +262,10 @@ pub const INLINE_IC_KEY: &str = "structure.inline_ic_native";
 pub const INLINE_CULVERT_KEY: &str = "structure.inline_culvert";
 /// The opt-in for an inline weir with no gate groups.
 pub const INLINE_WEIR_KEY: &str = "structure.inline_weir_only";
+/// The opt-in for the non-free regimes of a broad-crested sluice gate.
+pub const GATE_REGIMES_KEY: &str = "structure.inline_gate_regimes";
+/// The refusal of WS tolerances that only an enabled advanced convergence test reads.
+const WS_CONVERGENCE_TOLERANCE: &str = "plan.2d_ws_convergence_tolerance";
 
 /// The opt-in that names a restart written at midnight `2400` (assumption for 7.0.2).
 pub const MIDNIGHT_RESTART_NAME: &str = "restart.write_time_name";
@@ -272,6 +286,9 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::SweCurveNumber.name(),
     Gate::SweRegions.name(),
     Gate::SweNormalDepth.name(),
+    Gate::MultipleAreas.name(),
+    Gate::GreenAmpt.name(),
+    Gate::PriorWaterSurface.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
     PUMP_RULES_KEY,
@@ -284,6 +301,7 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     INLINE_IC_KEY,
     INLINE_CULVERT_KEY,
     INLINE_WEIR_KEY,
+    GATE_REGIMES_KEY,
     IC_POINTS,
     route::UNQUALIFIED_SHORT_STEP,
     AREA_PRECIPITATION,
@@ -294,6 +312,7 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     route::UNQUALIFIED_GPU_DW_VRAM,
     route::UNQUALIFIED_MULTIRATE_SCREENING,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
+    route::ADVANCED_CONVERGENCE,
 ];
 
 /// The supported feature an FD 1D plan reports when an inline gate uses the free-flow
@@ -531,6 +550,7 @@ fn plan_admissions(b: &Bundle, mut admit: Admissions, two_d: bool) -> Admissions
             ));
     admit.same_mesh_connections &= two_d && two_d_only && diffusion;
     admit.same_mesh_above_last_knot &= admit.same_mesh_connections;
+    admit.advanced_convergence &= two_d && two_d_only && diffusion;
     admit
 }
 
@@ -606,6 +626,13 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
     if route.is_some() {
         for &key in MARKED_UNQUALIFIED_FEATURE_KEYS {
             if key == route::UNQUALIFIED_WEIR_DECAY && !options.allow_unqualified_weir_decay {
+                continue;
+            }
+            // The key also names the capability feature of every prior water-surface start,
+            // which the diffusion-wave route admits by default: recorded only under the opt-in.
+            if key == Gate::PriorWaterSurface.name()
+                && !options.gates.contains(Gate::PriorWaterSurface)
+            {
                 continue;
             }
             if report.features.iter().any(|f| f.key == key) {
@@ -713,6 +740,11 @@ fn fd(b: &Bundle, options: Options, features: &mut Vec<Feature>) -> Result<(), S
                         let detail = "gate starting trials and standard gravity (opt-in, ungraded)";
                         features.push(ok(INLINE_IC_KEY, detail));
                     }
+                    if options.allow_unqualified_gate_regimes {
+                        let detail = "broad-crested sluice closed, sill, blended and submerged \
+                                      regimes (opt-in, not qualified)";
+                        features.push(ok(GATE_REGIMES_KEY, detail));
+                    }
                 }
                 if model.uses_inline_culvert() {
                     let detail = "inline culvert groups (opt-in, not compared with HEC-RAS)";
@@ -721,6 +753,17 @@ fn fd(b: &Bundle, options: Options, features: &mut Vec<Feature>) -> Result<(), S
                 if model.uses_bare_inline_weir() {
                     let detail = "inline weir without gates (opt-in, not compared with HEC-RAS)";
                     features.push(ok(INLINE_WEIR_KEY, detail));
+                }
+                // The FD engine applies the cross section minor loss: the advisory refusal the
+                // bundle report raised becomes a supported feature on this route.
+                if model.applies_minor_loss() {
+                    for f in features.iter_mut().filter(|f| f.key == XS_MINOR_LOSS_KEY) {
+                        f.support = Support::Supported;
+                        f.detail = f.detail.replace(
+                            "; the engine does not apply cross section minor loss",
+                            "; applied on the FD path",
+                        );
+                    }
                 }
                 // Listed only where the plan has a rated crossing for the choice to act on.
                 if model.bridge_curve_memory && !model.crossing_nodes().is_empty() {
@@ -917,6 +960,8 @@ fn two_d(
         "geometry.structures",
         "geometry.storage_areas",
         "geometry.calibration_region_output",
+        // The 2D precheck refuses every prior water surface it does not apply.
+        fast_unsteady_bundle::capability::PRIOR_WS_KEY,
     ];
     let mut admitted = Vec::new();
     let mut pre: Vec<Feature> = Vec::new();
@@ -930,7 +975,10 @@ fn two_d(
                 ),
             ));
         } else if let Some(gate) = options.admitting_gate(&r, two_d_only)
-            && (gate != Gate::DeficitConstant || b.summary.ruleset == Some(RuleSet::Hecras70))
+            && (!matches!(
+                gate,
+                Gate::DeficitConstant | Gate::GreenAmpt | Gate::PriorWaterSurface
+            ) || b.summary.ruleset == Some(RuleSet::Hecras70))
         {
             admitted.push(ok(
                 gate.name(),
@@ -985,6 +1033,11 @@ fn two_d(
             "build",
         ));
     }
+    // The WS tolerances are read only by the advanced convergence test; the opt-in that solves
+    // it with the standard test (and is itself recorded as admitted unqualified) admits them.
+    if options.admissions.advanced_convergence {
+        features.retain(|f| f.key != WS_CONVERGENCE_TOLERANCE);
+    }
     // Build the model only when nothing else refuses the plan. A refused rule set does not
     // stop the build on a 2D-only plan, so the report still lists every other refusal.
     let blocking = features.iter().any(|f| {
@@ -1022,6 +1075,7 @@ fn two_d(
                 precipitation_hydrograph: options.admissions.precipitation_hydrograph,
                 same_mesh_connections: options.admissions.same_mesh_connections,
                 same_mesh_above_last_knot: options.admissions.same_mesh_above_last_knot,
+                advanced_convergence: options.admissions.advanced_convergence,
             },
         )?)
     } else {
@@ -1104,7 +1158,14 @@ fn two_d(
                     f.detail = "every gate runs the free sluice law, which has no submergence factor (a run that leaves it stops); HEC-RAS 7.0.2 BaldEagle p18 and p19 with the gate exponent at 3 are bitwise identical to their default runs".into();
                     continue;
                 }
+                // Built only when the 2D precheck admitted the prior water surface (one
+                // standalone area on the diffusion-wave or SWE-ELM engine).
                 let accounted = converts.contains(&f.key.as_str())
+                    || (f.key == fast_unsteady_bundle::capability::PRIOR_WS_KEY
+                        && matches!(
+                            r.engine,
+                            route::Engine::DiffusionWave | route::Engine::SweElm
+                        ))
                     || (f.key == route::UNQUALIFIED_BREACH && r.accounts_breach)
                     || (f.key == "geometry.structures" && r.accounts_structures)
                     || (f.key == "geometry.storage_areas" && r.accounts_storage_areas)
@@ -1171,6 +1232,14 @@ fn two_d(
             }
             if r.accounts_calibration_regions {
                 allowed.push("geometry.calibration_region_output");
+            }
+            // The 2D precheck builds these routes on a prior water surface only inside its
+            // applied form, admitted by default or under its opt-in.
+            if matches!(
+                r.engine,
+                route::Engine::DiffusionWave | route::Engine::SweElm
+            ) {
+                allowed.push(fast_unsteady_bundle::capability::PRIOR_WS_KEY);
             }
             deny_unqualified(features, &allowed, path);
             features.push(ok(&format!("engine.{path}"), r.detail));
@@ -1570,15 +1639,19 @@ mod tests {
             allow_unqualified_dw_restart: true,
             ..Options::default()
         };
-        for key in [
-            route::INFILTRATION,
-            route::INFILTRATION_GREEN_AMPT,
-            route::PERCENT_IMPERVIOUS,
-        ] {
+        for key in [route::INFILTRATION, route::PERCENT_IMPERVIOUS] {
             assert!(!every.admits_unqualified(key), "{key}");
             assert!(!UNQUALIFIED_FEATURE_KEYS.contains(&key), "{key}");
         }
-        assert!(!every.admits_unqualified(route::INFILTRATION_DEFICIT_CONSTANT));
+        // Green-Ampt and deficit-and-constant are opt-in gates: their keys are accepted but waive
+        // only refusals tagged with the gate, never by key.
+        for key in [
+            route::INFILTRATION_GREEN_AMPT,
+            route::INFILTRATION_DEFICIT_CONSTANT,
+        ] {
+            assert!(!every.admits_unqualified(key), "{key}");
+            assert!(UNQUALIFIED_FEATURE_KEYS.contains(&key), "{key}");
+        }
         assert!(!rain.admits_unqualified(same_mesh::UNQUALIFIED_KEY));
         assert!(!rain.admits_unqualified(route::UNQUALIFIED_BREACH));
         let breach = Options {
@@ -1623,6 +1696,9 @@ mod tests {
                 "geometry.2d_infiltration.swe_elm",
                 "geometry.calibration_region_output.2d_swe_elm",
                 "bc.2d_normal_depth.swe_elm",
+                "geometry.2d_multiple_areas",
+                "geometry.2d_infiltration_green_ampt",
+                "ic.prior_ws",
                 "geometry.pool_network",
                 "geometry.lateral_gate_and_culvert",
                 "bc.pump_rules",
@@ -1635,6 +1711,7 @@ mod tests {
                 "structure.inline_ic_native",
                 "structure.inline_culvert",
                 "structure.inline_weir_only",
+                "structure.inline_gate_regimes",
                 "geometry.2d_ic_points",
                 "plan.2d_adaptive_time_step.short_step",
                 "bc.2d_precipitation_hydrograph",
@@ -1645,8 +1722,20 @@ mod tests {
                 "solver.gpu_dw_vram",
                 "solver.multirate_screening",
                 "run.slab_checkpoint",
+                "plan.2d_advanced_convergence",
             ]
         );
+        // The advanced convergence opt-in admits only its own key.
+        let advanced = Options {
+            admissions: Admissions {
+                advanced_convergence: true,
+                ..Admissions::default()
+            },
+            ..Default::default()
+        };
+        assert!(advanced.admits_unqualified(route::ADVANCED_CONVERGENCE));
+        assert!(!advanced.admits_unqualified(route::UNQUALIFIED_RAIN));
+        assert!(!none.admits_unqualified(route::ADVANCED_CONVERGENCE));
     }
 
     /// The above-last-knot read is off by default, waives no route-precheck refusal and acts

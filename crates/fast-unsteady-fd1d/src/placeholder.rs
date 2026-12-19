@@ -273,6 +273,7 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
         len_ob: xprop("SLGV")?,
         // The placeholder reach was qualified without unsteady contraction/expansion terms.
         unsteady_losses: None,
+        minor_losses: None,
         bc,
         lateral_inflow: Vec::new(),
         storage: Vec::new(),
