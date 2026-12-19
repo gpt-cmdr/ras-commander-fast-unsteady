@@ -223,8 +223,9 @@ __device__ __forceinline__ double scaled_roughness(double raw_n, double manning_
     return static_cast<double>(static_cast<float>(raw_n * manning_scale));
 }
 
-// Exact equivalent of `face_section` (`htab.rs:366-427`) using AoSoA-32 + u8 seg_hint.
-__device__ __forceinline__ void eval_face_section_aosoa32(
+// Exact equivalent of `face_section` (`htab.rs:366-427`) using AoSoA-32 + u8 seg_hint, with an
+// explicit hint pointer.
+__device__ __forceinline__ void eval_face_section_aosoa32_hint(
     int face,
     double length,
     double elevation,
@@ -235,7 +236,7 @@ __device__ __forceinline__ void eval_face_section_aosoa32(
     const float* __restrict__ a_arr,
     const float* __restrict__ p_arr,
     const float* __restrict__ n_arr,
-    uint8_t* __restrict__ hints,
+    uint8_t* __restrict__ hint_ptr,
     double& out_area,
     double& out_manning_n,
     double& out_radius) {
@@ -258,7 +259,7 @@ __device__ __forceinline__ void eval_face_section_aosoa32(
         out_radius = hydraulic_radius_f32(a0, p0);
         return;
     }
-    int upper = aosoa32_elev_lookup_hinted(z_arr, gbase, len, lane, elevation, &hints[face]);
+    int upper = aosoa32_elev_lookup_hinted(z_arr, gbase, len, lane, elevation, hint_ptr);
     int lo_idx = (upper > 0) ? (upper - 1) : 0;
     float lz = aosoa32_load(z_arr, gbase, lo_idx, lane);
     float la = aosoa32_load(a_arr, gbase, lo_idx, lane);
@@ -289,6 +290,27 @@ __device__ __forceinline__ void eval_face_section_aosoa32(
     out_area = area;
     out_manning_n = scaled_roughness(static_cast<double>(ln), manning_scale);
     out_radius = radius;
+}
+
+// Exact equivalent of `face_section` (`htab.rs:366-427`) using AoSoA-32 + u8 seg_hint.
+__device__ __forceinline__ void eval_face_section_aosoa32(
+    int face,
+    double length,
+    double elevation,
+    double manning_scale,
+    const uint32_t* __restrict__ group_base_arr,
+    const uint16_t* __restrict__ len_arr,
+    const float* __restrict__ z_arr,
+    const float* __restrict__ a_arr,
+    const float* __restrict__ p_arr,
+    const float* __restrict__ n_arr,
+    uint8_t* __restrict__ hints,
+    double& out_area,
+    double& out_manning_n,
+    double& out_radius) {
+    eval_face_section_aosoa32_hint(
+        face, length, elevation, manning_scale, group_base_arr, len_arr, z_arr, a_arr, p_arr,
+        n_arr, &hints[face], out_area, out_manning_n, out_radius);
 }
 
 // Exact equivalent of `interior_face_stage` / `bed_limited_face_stage` (`forcing.rs:910-941`).
@@ -528,7 +550,9 @@ __global__ void dw_apply_nd_bc_kernel(
     double* __restrict__ face_bc_val,
     uint8_t* __restrict__ face_type_step,
     double* __restrict__ face_flow_area,
-    uint8_t* __restrict__ face_is_nd) {
+    uint8_t* __restrict__ face_is_nd,
+    double min_face_radius_ft,
+    double* __restrict__ face_nd_report) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
 
@@ -557,6 +581,13 @@ __global__ void dw_apply_nd_bc_kernel(
     face_bc_val[f] = discharge;
     face_flow_area[f] = area;
     face_is_nd[f] = 1u;
+    if (face_nd_report) {
+        // The flow the host output reports on a normal-depth face (its velocity numerator): the
+        // slope over its root taken first, and zero below the face radius or slope floors.
+        face_nd_report[f] = (radius > min_face_radius_ft && bc.energy_slope >= MINIMUM_NORMAL_SLOPE)
+            ? (sign * (conv * (bc.energy_slope / sqrt(bc.energy_slope))))
+            : 0.0;
+    }
 }
 
 __global__ void dw_forcing_stage2_kernel(
@@ -2101,6 +2132,281 @@ __global__ void dw_envelope_update_kernel(int num_cells,
     }
 }
 
+// Gather the watched cells' accepted and step-start stages and the watched faces' discharges
+// into `out`, laid out [stage (cells) | start stage (cells) | discharge (faces)].
+__global__ void dw_watch_gather_kernel(int cells,
+                                       int faces,
+                                       const int32_t* __restrict__ cell_idx,
+                                       const int32_t* __restrict__ face_idx,
+                                       const double* __restrict__ stage,
+                                       const double* __restrict__ start_stage,
+                                       const double* __restrict__ discharge,
+                                       double* __restrict__ out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cells) {
+        const int32_t c = cell_idx[i];
+        out[i] = stage[c];
+        out[cells + i] = start_stage[c];
+    }
+    if (i < faces) {
+        out[2 * cells + i] = discharge[face_idx[i]];
+    }
+}
+
+// ============================================================================
+// Per-step face-velocity envelope. The velocity of the step just accepted is formed as the
+// host output forms it from that step's forcing (`FaceForcing::output_velocity`), with every
+// multiply and add rounded separately (no contraction), so a face's binary32 value is the
+// host's for the same step state.
+// ============================================================================
+
+__device__ __forceinline__ float dw_output_face_velocity(
+    int f,
+    int num_cells,
+    double manning_scale,
+    double min_face_radius_ft,
+    double gradient_root_floor,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const int8_t* __restrict__ face_boundary_sign,
+    const uint8_t* __restrict__ face_is_boundary,
+    const float* __restrict__ face_length,
+    const float* __restrict__ face_min_elev,
+    const double* __restrict__ face_inv_dist,
+    const double* __restrict__ face_output_inv_dist,
+    const int32_t* __restrict__ grad_row_ptr,
+    const int32_t* __restrict__ grad_nbr_face,
+    const double* __restrict__ grad_weight,
+    const uint32_t* __restrict__ fhtab_group_base,
+    const uint16_t* __restrict__ fhtab_len,
+    const float* __restrict__ fhtab_z,
+    const float* __restrict__ fhtab_a,
+    const float* __restrict__ fhtab_p,
+    const float* __restrict__ fhtab_n,
+    const uint8_t* __restrict__ face_seg_hints,
+    const uint8_t* __restrict__ face_type_step,
+    const uint8_t* __restrict__ face_is_nd,
+    const double* __restrict__ face_flow_area,
+    const double* __restrict__ face_conductance,
+    const double* __restrict__ face_pressure_factor,
+    const double* __restrict__ face_bc_val,
+    const double* __restrict__ face_normal_grad,
+    const double* __restrict__ face_nd_report,
+    const double* __restrict__ stage,
+    const double* __restrict__ prev_stage,
+    const double* __restrict__ discharge) {
+    const uint8_t ftype = face_type_step[f];
+    const double area = face_flow_area[f];
+    const double q = discharge[f];
+    // `FaceForcing::velocity`: the discharge over the flow area, zero without an area.
+    const float plain = static_cast<float>((area > 0.0) ? __ddiv_rn(q, area) : 0.0);
+    if (ftype == FU_GPU_DW_FACE_INTERIOR) {
+        if (face_conductance[f] > 0.0 && q == 0.0) return -0.0f;
+        return plain;
+    }
+    const int32_t a = face_cell_a[f];
+    const int32_t b = face_cell_b[f];
+    const int32_t cell = (a < num_cells) ? a : b;
+    const double sign = static_cast<double>(face_boundary_sign[f]);
+    if (ftype == FU_GPU_DW_FACE_STAGE) {
+        if (!(area > 0.0)) return plain;
+        // Binary32 stage-line flow over the binary32 area.
+        const double inv_out = face_output_inv_dist[f];
+        const double line = __dmul_rn(
+            face_pressure_factor[f],
+            __dsub_rn(__dmul_rn(stage[cell], inv_out), __dmul_rn(face_bc_val[f], inv_out)));
+        return __fdiv_rn(static_cast<float>(__dmul_rn(sign, line)), static_cast<float>(area));
+    }
+    if (ftype == FU_GPU_DW_FACE_FLUX) {
+        if (face_is_nd[f] != 0u && face_nd_report) {
+            return __fdiv_rn(static_cast<float>(face_nd_report[f]),
+                             static_cast<float>(fmax(area, 1e-10)));
+        }
+        if (q == 0.0) return static_cast<float>(q);
+        return plain;
+    }
+    // A closed face: an interior face below the radius floor reports zero; a closed perimeter
+    // face reports the velocity of the step its cell drains below the face invert.
+    if (face_is_boundary[f] == 0u) return 0.0f;
+    const double invert = static_cast<double>(face_min_elev[f]);
+    const double previous = prev_stage[cell];
+    if (previous <= invert) return 0.0f;
+    uint8_t hint = face_seg_hints[f];
+    double sec_area = 0.0, manning_n = 0.0, radius = 0.0;
+    eval_face_section_aosoa32_hint(
+        f, static_cast<double>(face_length[f]), previous, manning_scale,
+        fhtab_group_base, fhtab_len, fhtab_z, fhtab_a, fhtab_p, fhtab_n, &hint,
+        sec_area, manning_n, radius);
+    if (sec_area <= 0.0 || radius <= min_face_radius_ft) return 0.0f;
+    double conveyance = 0.0;
+    if (manning_n > 0.0) {
+        const double c = cbrt(radius);
+        conveyance = __dmul_rn(__ddiv_rn(__dmul_rn(c, c), manning_n), sec_area);
+    }
+    const double current = stage[cell];
+    const double ghost = fmax(current, invert);
+    const double difference = (sign > 0.0) ? __dsub_rn(ghost, current) : __dsub_rn(current, ghost);
+    const int gs = grad_row_ptr[f];
+    const int ge = grad_row_ptr[f + 1];
+    const int tail = gs + ((ge - gs) / 4) * 4;
+    double parallel = 0.0;
+    for (int k = gs; k < tail; k += 4) {
+        const double p0 = __dmul_rn(grad_weight[k], face_normal_grad[grad_nbr_face[k]]);
+        const double p1 = __dmul_rn(grad_weight[k + 1], face_normal_grad[grad_nbr_face[k + 1]]);
+        const double p2 = __dmul_rn(grad_weight[k + 2], face_normal_grad[grad_nbr_face[k + 2]]);
+        const double p3 = __dmul_rn(grad_weight[k + 3], face_normal_grad[grad_nbr_face[k + 3]]);
+        parallel = __dadd_rn(parallel, __dadd_rn(__dadd_rn(p0, p2), __dadd_rn(p1, p3)));
+    }
+    for (int k = ge - 1; k >= tail; --k) {
+        parallel = __dadd_rn(parallel, __dmul_rn(grad_weight[k], face_normal_grad[grad_nbr_face[k]]));
+    }
+    const double perp = face_normal_grad[f];
+    const double root = fmax(
+        sqrt(sqrt(__dadd_rn(__dmul_rn(perp, perp), __dmul_rn(parallel, parallel)))),
+        gradient_root_floor);
+    const double flow =
+        __dmul_rn(__dmul_rn(-__ddiv_rn(conveyance, root), face_inv_dist[f]), difference);
+    return static_cast<float>(__ddiv_rn(flow, sec_area));
+}
+
+__global__ void dw_velocity_envelope_start_kernel(int num_faces,
+                                                  float days,
+                                                  float* __restrict__ maximum,
+                                                  float* __restrict__ maximum_days,
+                                                  float* __restrict__ minimum,
+                                                  float* __restrict__ minimum_days,
+                                                  uint8_t* __restrict__ started) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f < num_faces) {
+        maximum[f] = 0.0f;
+        maximum_days[f] = days;
+        minimum[f] = 3.4e38f;
+        minimum_days[f] = days;
+        started[f] = 0u;
+    }
+}
+
+__global__ void dw_velocity_envelope_update_kernel(
+    int num_faces,
+    int num_cells,
+    float days,
+    int solved,
+    double manning_scale,
+    double min_face_radius_ft,
+    double gradient_root_floor,
+    const int32_t* __restrict__ face_cell_a,
+    const int32_t* __restrict__ face_cell_b,
+    const int8_t* __restrict__ face_boundary_sign,
+    const uint8_t* __restrict__ face_is_boundary,
+    const float* __restrict__ face_length,
+    const float* __restrict__ face_min_elev,
+    const double* __restrict__ face_inv_dist,
+    const double* __restrict__ face_output_inv_dist,
+    const int32_t* __restrict__ grad_row_ptr,
+    const int32_t* __restrict__ grad_nbr_face,
+    const double* __restrict__ grad_weight,
+    const uint32_t* __restrict__ fhtab_group_base,
+    const uint16_t* __restrict__ fhtab_len,
+    const float* __restrict__ fhtab_z,
+    const float* __restrict__ fhtab_a,
+    const float* __restrict__ fhtab_p,
+    const float* __restrict__ fhtab_n,
+    const uint8_t* __restrict__ face_seg_hints,
+    const uint8_t* __restrict__ face_type_step,
+    const uint8_t* __restrict__ face_is_nd,
+    const double* __restrict__ face_flow_area,
+    const double* __restrict__ face_conductance,
+    const double* __restrict__ face_pressure_factor,
+    const double* __restrict__ face_bc_val,
+    const double* __restrict__ face_normal_grad,
+    const double* __restrict__ face_nd_report,
+    const double* __restrict__ stage,
+    const double* __restrict__ prev_stage,
+    const double* __restrict__ discharge,
+    float* __restrict__ maximum,
+    float* __restrict__ maximum_days,
+    float* __restrict__ minimum,
+    float* __restrict__ minimum_days,
+    uint8_t* __restrict__ started) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= num_faces) return;
+    const float v = dw_output_face_velocity(
+        f, num_cells, manning_scale, min_face_radius_ft, gradient_root_floor,
+        face_cell_a, face_cell_b, face_boundary_sign, face_is_boundary, face_length,
+        face_min_elev, face_inv_dist, face_output_inv_dist, grad_row_ptr, grad_nbr_face,
+        grad_weight, fhtab_group_base, fhtab_len, fhtab_z, fhtab_a, fhtab_p, fhtab_n,
+        face_seg_hints, face_type_step, face_is_nd, face_flow_area, face_conductance,
+        face_pressure_factor, face_bc_val, face_normal_grad, face_nd_report, stage,
+        prev_stage, discharge);
+    if (v != 0.0f) {
+        // The first nonzero velocity only starts the record (the native maximum starts at zero).
+        if (started[f] != 0u) {
+            if (fabsf(v) > fabsf(maximum[f])) {
+                maximum[f] = v;
+                maximum_days[f] = days;
+            }
+        } else {
+            started[f] = 1u;
+        }
+    }
+    if (solved != 0 && fabsf(v) < fabsf(minimum[f])) {
+        minimum[f] = v;
+        minimum_days[f] = days;
+    }
+}
+
+// ============================================================================
+// Dry-step rule: a step that starts with every cell at or below its minimum elevation, with no
+// cell source, no prescribed flow into a cell and no conducting stage face above its cell, is
+// not solved (`dw.rs::dry_and_unfed`). Any violation writes 1 to `wet` (cleared beforehand).
+// ============================================================================
+__global__ void dw_dry_check_kernel(int num_cells,
+                                    int num_faces,
+                                    const float* __restrict__ cell_min_elev,
+                                    const double* __restrict__ stage,
+                                    const double* __restrict__ source_rates,
+                                    const int32_t* __restrict__ face_cell_a,
+                                    const int32_t* __restrict__ face_cell_b,
+                                    const int8_t* __restrict__ face_boundary_sign,
+                                    const uint8_t* __restrict__ face_type_step,
+                                    const double* __restrict__ face_conductance,
+                                    const double* __restrict__ face_bc_val,
+                                    int32_t* __restrict__ wet) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    bool fed = false;
+    if (i < num_cells) {
+        fed = !(stage[i] <= static_cast<double>(cell_min_elev[i])) ||
+              (source_rates && source_rates[i] != 0.0);
+    }
+    if (!fed && i < num_faces) {
+        const uint8_t ftype = face_type_step[i];
+        if (ftype == FU_GPU_DW_FACE_FLUX || ftype == FU_GPU_DW_FACE_STAGE) {
+            const int32_t a = face_cell_a[i];
+            const int32_t b = face_cell_b[i];
+            const bool boundary = (a >= num_cells) || (b >= num_cells);
+            const int32_t cell = (a < num_cells) ? a : b;
+            if (ftype == FU_GPU_DW_FACE_FLUX) {
+                const double q = face_bc_val[i];
+                fed = boundary ? (static_cast<double>(face_boundary_sign[i]) * q < 0.0) : (q != 0.0);
+            } else {
+                fed = boundary && face_conductance[i] > 0.0 && face_bc_val[i] > stage[cell];
+            }
+        }
+    }
+    if (fed) *wet = 1;
+}
+
+// The discharge of a dry step that is not solved: the prescribed flows, zero elsewhere.
+__global__ void dw_dry_discharge_kernel(int num_faces,
+                                        const uint8_t* __restrict__ face_type_step,
+                                        const double* __restrict__ face_bc_val,
+                                        double* __restrict__ discharge) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f < num_faces) {
+        discharge[f] = (face_type_step[f] == FU_GPU_DW_FACE_FLUX) ? face_bc_val[f] : 0.0;
+    }
+}
+
 // ============================================================================
 // Per-step report: largest face Courant number over every face and the theta-weighted
 // boundary volumes of the stage and normal-depth faces, matching the host forcing
@@ -2771,6 +3077,35 @@ struct FuGpuDwHandle {
     double* d_env_minimum = nullptr;
     float* d_env_minimum_days = nullptr;
 
+    // Per-step face-velocity envelope (allocated by fu_gpu_dw_velocity_envelope_start), and the
+    // reported normal-depth flow of each normal-depth face, which the step writes once the
+    // envelope runs.
+    float* d_venv_maximum = nullptr;
+    float* d_venv_maximum_days = nullptr;
+    float* d_venv_minimum = nullptr;
+    float* d_venv_minimum_days = nullptr;
+    uint8_t* d_venv_started = nullptr;
+    double* d_face_nd_report = nullptr;
+
+    // Dry-step rule (fu_gpu_dw_set_dry_step_skip) and its 4-byte flag.
+    bool dry_step_skip = false;
+    int32_t* d_dry_flag = nullptr;
+    int32_t* h_dry_flag_pinned = nullptr;
+
+    // Native iteration cap (fu_gpu_dw_set_iteration_cap): an outer iteration also ends after
+    // max_iterations + 1 solves, and the step ends once all of its solves reach that count.
+    bool iteration_cap = false;
+
+    // Watched cells and faces (fu_gpu_dw_set_watch): after every step the accepted stage and
+    // the step-start stage of each watched cell and the discharge of each watched face are
+    // gathered into one small pinned buffer, laid out [stage | start stage | discharge].
+    int32_t watch_cells = 0;
+    int32_t watch_faces = 0;
+    int32_t* d_watch_cell_idx = nullptr;
+    int32_t* d_watch_face_idx = nullptr;
+    double* d_watch_values = nullptr;
+    double* h_watch_pinned = nullptr;
+
     // In-VRAM PartialGrid buffers (fixed selection arrays + lazily grown compact work arrays).
     uint8_t* d_pg_levels = nullptr;
     int32_t* d_pg_pos = nullptr;
@@ -2904,6 +3239,18 @@ struct FuGpuDwHandle {
         cf(d_env_maximum_days);
         cf(d_env_minimum);
         cf(d_env_minimum_days);
+        cf(d_venv_maximum);
+        cf(d_venv_maximum_days);
+        cf(d_venv_minimum);
+        cf(d_venv_minimum_days);
+        cf(d_venv_started);
+        cf(d_face_nd_report);
+        cf(d_dry_flag);
+        cfh(h_dry_flag_pinned);
+        cf(d_watch_cell_idx);
+        cf(d_watch_face_idx);
+        cf(d_watch_values);
+        cfh(h_watch_pinned);
         cf(d_pg_levels);
         cf(d_pg_pos);
         cf(d_pg_block_counts);
@@ -3258,11 +3605,16 @@ struct FuGpuDwHandle {
     // Attempt exact PartialGrid selection + local correction loop in VRAM.
     // Sets `accepted_out = true` and updates `d_stage` / `d_volume_stage` / metrics if settled;
     // leaves `d_stage` untouched and sets `accepted_out = false` to fall back to full mesh.
+    // Under the native iteration cap the local solves count toward the step's limit
+    // (`solves_before` full solves already taken) and the local grid keeps its state there,
+    // reported capped when its correction is nonzero (`dw_partial.rs`, `after_local_solve`).
     int32_t try_partial_correction(
         const FuGpuDwStepInput* in,
         const double* d_src_ptr,
         int32_t outer_iterations,
+        int32_t solves_before,
         bool& accepted_out,
+        bool& capped_out,
         int32_t& pg_solves_out,
         double& max_vol_res_out,
         double& reported_res_depth_out,
@@ -3273,6 +3625,7 @@ struct FuGpuDwHandle {
         double& refresh_ms_io,
         double& solve_ms_io) {
         accepted_out = false;
+        capped_out = false;
         pg_solves_out = 0;
         const int32_t n = num_cells;
         const int32_t n_tot = num_total_cells;
@@ -3400,7 +3753,10 @@ struct FuGpuDwHandle {
                 return FU_GPU_AGMG_ERR_NOT_CONVERGED;
             }
             bool settled = (pg_sum._pad0 == 0);
-            if (settled) {
+            const bool step_at_limit =
+                iteration_cap && solves_before + pg_inner > in->max_iterations;
+            if (settled || step_at_limit) {
+                capped_out = !settled && iteration_cap && pg_sum.max_correction != 0.0;
                 if (d_volume_stage) {
                     DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_volume_stage, d_stage,
                                                              static_cast<size_t>(n) * sizeof(double),
@@ -3428,7 +3784,7 @@ struct FuGpuDwHandle {
                 cleanup_pg();
                 return FU_GPU_AGMG_OK;
             }
-            if (pg_inner >= in->max_iterations) {
+            if (!iteration_cap && pg_inner >= in->max_iterations) {
                 cleanup_pg();
                 return FU_GPU_AGMG_OK; // accepted_out stays false -> full mesh continues from prior stage
             }
@@ -3839,6 +4195,19 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
     }
 
     FuGpuAgmgConfig agmg_cfg = cfg->agmg;
+    // Preconditioner CUDA-graph capture ablation: unset/1/on keeps the configured capture;
+    // 0/off replays the cycle as individual launches. Anything else is refused.
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DW_GRAPH")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "0" || v == "off" || v == "false" || v == "no") {
+            agmg_cfg.use_cuda_graph = 0;
+        } else if (!(v.empty() || v == "1" || v == "on" || v == "true" || v == "yes")) {
+            set_dw_error(nullptr, "FAST_UNSTEADY_GPU_DW_GRAPH must be 0, 1, off or on");
+            delete h;
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
+    }
     if (agmg_cfg.max_vram_bytes > dw_bytes) {
         agmg_cfg.max_vram_bytes -= dw_bytes;
     }
@@ -4016,6 +4385,77 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
     return FU_GPU_AGMG_OK;
 }
 
+// Finish a step the dry-step rule leaves unsolved: the stages stay, only the prescribed flows
+// carry a discharge, and the per-step report (Courant number, boundary volumes, region flows)
+// is formed as for a solved step. Records no iteration and no residual or correction cell.
+static int32_t dw_finish_dry_step(FuGpuDwHandle* h,
+                                  const FuGpuDwStepInput* in,
+                                  FuGpuDwStepOutput* out,
+                                  bool device_rain) {
+    const int32_t n = h->num_cells;
+    const int32_t nf = h->num_faces;
+    const int blk = 256;
+    const int grd_faces = (nf + blk - 1) / blk;
+    const double dt = in->dt;
+    dw_dry_discharge_kernel<<<grd_faces, blk, 0, h->stream>>>(
+        nf, h->d_face_type_step, h->d_face_bc_val, h->d_discharge);
+    dw_report_kernel<<<grd_faces, blk, 0, h->stream>>>(
+        nf, n, dt, in->theta,
+        h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign,
+        h->d_face_inv_dist, h->d_face_output_inv_dist,
+        h->d_face_type_step, h->d_face_is_nd,
+        h->d_face_flow_area, h->d_face_pressure_factor, h->d_face_bc_val,
+        h->d_stage, h->d_discharge, h->d_prev_discharge, h->d_block_report);
+    dw_report_finalize_kernel<<<1, blk, 0, h->stream>>>(
+        h->num_face_blocks, h->d_block_report, h->d_final_report);
+    if (h->region_count > 0) {
+        dw_region_flow_kernel<<<(h->region_count + blk - 1) / blk, blk, 0, h->stream>>>(
+            h->region_count, h->d_region_faces, h->d_face_cell_a, h->d_face_cell_b,
+            h->d_face_type_step, h->d_face_pressure_factor, h->d_face_inv_dist,
+            h->d_stage, h->d_discharge, h->d_region_flow);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(
+                        h->h_region_flow_pinned, h->d_region_flow,
+                        static_cast<size_t>(h->region_count) * sizeof(double),
+                        cudaMemcpyDeviceToHost, h->stream));
+    }
+    // The watched connection entries of the unsolved step, as a solved step gathers them (the
+    // step-start stage was copied before the dry check, so it equals the kept stage).
+    if (h->watch_cells > 0 || h->watch_faces > 0) {
+        const int32_t count = std::max(h->watch_cells, h->watch_faces);
+        dw_watch_gather_kernel<<<(count + blk - 1) / blk, blk, 0, h->stream>>>(
+            h->watch_cells, h->watch_faces, h->d_watch_cell_idx, h->d_watch_face_idx,
+            h->d_stage, h->d_prev_stage, h->d_discharge, h->d_watch_values);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(
+                        h->h_watch_pinned, h->d_watch_values,
+                        static_cast<size_t>(2 * h->watch_cells + h->watch_faces) * sizeof(double),
+                        cudaMemcpyDeviceToHost, h->stream));
+    }
+    DW_CUDA_TRY(&h->last_error, cudaGetLastError());
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_report_pinned, h->d_final_report,
+                                                sizeof(DwReportSummary),
+                                                cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    const DwReportSummary report = *h->h_report_pinned;
+    if (out) {
+        std::memset(out, 0, sizeof(*out));
+        out->converged = 1;
+        out->iterations = 0;
+        out->outer_iterations = 1;
+        out->inner_iterations = 0;
+        out->max_res_cell = -1;
+        out->max_corr_cell = -1;
+        out->total_krylov_iters = 0;
+        out->refresh_kind = -1;  // a dry step, not solved
+        out->vram_used_bytes = h->dw_vram_bytes + fu_agmg_internal::vram_used_bytes(h->agmg);
+        out->max_courant = report.max_courant;
+        out->max_courant_face = report.max_courant_face;
+        out->boundary_vol_in = report.vol_in;
+        out->boundary_vol_out = report.vol_out;
+        out->source_vol = device_rain ? (*h->h_rain_sum_pinned * dt) : 0.0;
+    }
+    return FU_GPU_AGMG_OK;
+}
+
 FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
                                        const FuGpuDwStepInput* in,
                                        FuGpuDwStepOutput* out) {
@@ -4171,7 +4611,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
             h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign, h->d_face_length, h->d_stage,
             h->d_fhtab_group_base, h->d_fhtab_len, h->d_fhtab_z, h->d_fhtab_a, h->d_fhtab_p, h->d_fhtab_n,
             h->d_face_seg_hints, h->d_face_bc_val, h->d_face_type_step,
-            h->d_face_flow_area, h->d_face_is_nd);
+            h->d_face_flow_area, h->d_face_is_nd, h->cfg.min_face_radius_ft, h->d_face_nd_report);
     }
 
     dw_forcing_stage2_kernel<<<grd_faces, blk, 0, h->stream>>>(
@@ -4180,6 +4620,25 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
         h->d_face_normal_grad, h->d_face_conveyance, h->d_face_corr_conv, h->d_face_override_k,
         h->d_face_type_step, h->d_face_conductance, h->d_face_weight, h->d_face_outer_stage_weight,
         h->d_face_pressure_factor);
+
+    // Dry-step rule: a dry, unfed step keeps its stages and is not solved. The 4-byte flag is
+    // the only extra transfer, made only while the rule is on.
+    if (h->dry_step_skip && h->d_dry_flag) {
+        DW_CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_dry_flag, 0, sizeof(int32_t), h->stream));
+        const int span = std::max(n, nf);
+        dw_dry_check_kernel<<<(span + blk - 1) / blk, blk, 0, h->stream>>>(
+            n, nf, h->d_cell_min_elev, h->d_stage, d_src_ptr, h->d_face_cell_a, h->d_face_cell_b,
+            h->d_face_boundary_sign, h->d_face_type_step, h->d_face_conductance, h->d_face_bc_val,
+            h->d_dry_flag);
+        DW_CUDA_TRY(&h->last_error, cudaGetLastError());
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_dry_flag_pinned, h->d_dry_flag,
+                                                    sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                                    h->stream));
+        DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+        if (*h->h_dry_flag_pinned == 0) {
+            return dw_finish_dry_step(h, in, out, device_rain);
+        }
+    }
 
     // ------------------------------------------------------------------------
     // Phase 2: Atomic-Free Cell-Row Matrix & Target Assembly in VRAM
@@ -4212,6 +4671,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
     int32_t outer_iterations = 1;
     int32_t inner_iterations = 0;
     int32_t iterations = 0;
+    const bool cap = h->iteration_cap;
+    const int32_t solve_limit = in->max_iterations + 1;
     int32_t total_krylov_iters = 0;
     int32_t step_refresh_kind = 1;
     bool step_matrix_refreshed = false;
@@ -4286,9 +4747,15 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
         reported_res_depth = accepted_before ? accepted_before_depth : summary.max_res_depth;
         reported_res_cell = accepted_before ? accepted_before_cell : summary.max_res_cell;
 
+        // Under the native iteration cap an outer iteration also ends when its own solve count
+        // reaches the limit, and the step ends when all of its solves reach it. The total is
+        // tested only here, at the end of an outer iteration (`dw.rs`, `native_iteration_cap`).
+        const bool inner_at_limit = cap && inner_iterations >= solve_limit;
+        const bool step_at_limit = cap && iterations >= solve_limit;
         const bool volume_ok =
-            accepted_before || ((inner_iterations > 0 || summary.max_vol_res == 0.0) &&
-                                summary.max_res_depth < in->volume_tolerance);
+            accepted_before || inner_at_limit ||
+            ((inner_iterations > 0 || summary.max_vol_res == 0.0) &&
+             summary.max_res_depth < in->volume_tolerance);
         // After a local collapse the outer iteration may end without another full solve only
         // when every cell, wet or dry, balances within `aspin_polish_tol` (0 = always polish).
         bool aspin_blocks_exit = false;
@@ -4306,9 +4773,12 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
             if (h->diag.enabled && outer_iterations == 1) {
                 h->diag.o1_newton_hist[std::min(inner_iterations, 4)] += 1;
             }
-            if (summary.max_correction < in->stage_tolerance ||
-                outer_iterations == in->max_iterations) {
-                step_converged = (summary.max_correction < in->stage_tolerance);
+            if (summary.max_correction < in->stage_tolerance || step_at_limit ||
+                (!cap && outer_iterations == in->max_iterations)) {
+                // A zero correction is reported first, then the limit, then a correction
+                // within tolerance.
+                step_converged = (summary.max_correction < in->stage_tolerance && !step_at_limit) ||
+                                 summary.max_correction == 0.0;
                 if (h->diag.enabled && outer_iterations == 1 && step_converged) {
                     h->diag.o1_stage_converged += 1;
                 }
@@ -4327,13 +4797,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
             }
             if (h->enable_partial_grid && in->theta == 1.0) {
                 bool pg_accepted = false;
+                bool pg_capped = false;
                 int32_t pg_solves = 0;
                 double pg_max_vol = 0.0, pg_res_depth = 0.0, pg_max_corr = 0.0;
                 int32_t pg_res_cell = -1, pg_corr_cell = -1;
                 const auto pg_t0 = std::chrono::steady_clock::now();
                 int32_t pg_rc = h->try_partial_correction(
-                    in, d_src_ptr, outer_iterations, pg_accepted, pg_solves,
-                    pg_max_vol, pg_res_depth, pg_res_cell, pg_max_corr, pg_corr_cell,
+                    in, d_src_ptr, outer_iterations, iterations, pg_accepted, pg_capped,
+                    pg_solves, pg_max_vol, pg_res_depth, pg_res_cell, pg_max_corr, pg_corr_cell,
                     total_krylov_iters, refresh_ms, solve_ms);
                 if (pg_rc != FU_GPU_AGMG_OK) return pg_rc;
                 if (h->diag.enabled) {
@@ -4355,7 +4826,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
                     reported_res_cell = pg_res_cell;
                     summary.max_correction = pg_max_corr;
                     summary.max_corr_cell = pg_corr_cell;
-                    step_converged = true;
+                    step_converged = !pg_capped;
                     break;
                 }
             }
@@ -4364,7 +4835,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
             // dry, of the outer-2 system (which differs from outer 1 only in its stage-face
             // weights) within the threshold, so a full outer 2 would end after one unconditional
             // correction of that size. The step ends here instead.
-            if (h->outer2_skip_mode != 0 && outer_iterations == 1 && inner_iterations > 0) {
+            if (h->outer2_skip_mode != 0 && outer_iterations == 1 && inner_iterations > 0 &&
+                !inner_at_limit) {
                 double unmasked = summary.max_res_depth_unmasked;
                 if (in->num_stage_faces > 0) {
                     // Re-evaluate the residual with the outer-2 stage weights at this stage.
@@ -4413,7 +4885,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
             continue;
         }
 
-        if (inner_iterations == in->max_iterations) {
+        // Without the cap, an outer iteration that runs out of solves stops the run.
+        if (!cap && inner_iterations == in->max_iterations) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                           "VRAM DW volume balance did not converge: max_vol_res=%.3e ft^3, "
@@ -4556,6 +5029,16 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
         DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(
                         h->h_region_flow_pinned, h->d_region_flow,
                         static_cast<size_t>(h->region_count) * sizeof(double),
+                        cudaMemcpyDeviceToHost, h->stream));
+    }
+    if (h->watch_cells > 0 || h->watch_faces > 0) {
+        const int32_t count = std::max(h->watch_cells, h->watch_faces);
+        dw_watch_gather_kernel<<<(count + blk - 1) / blk, blk, 0, h->stream>>>(
+            h->watch_cells, h->watch_faces, h->d_watch_cell_idx, h->d_watch_face_idx,
+            h->d_stage, h->d_prev_stage, h->d_discharge, h->d_watch_values);
+        DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(
+                        h->h_watch_pinned, h->d_watch_values,
+                        static_cast<size_t>(2 * h->watch_cells + h->watch_faces) * sizeof(double),
                         cudaMemcpyDeviceToHost, h->stream));
     }
     DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_report_pinned, h->d_final_report,
@@ -4824,6 +5307,215 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_read_envelope(FuGpuDwHandle* h,
     DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_minimum_days, h->d_env_minimum_days,
                                                 nc * sizeof(float), cudaMemcpyDeviceToHost, h->stream));
     DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_velocity_envelope_start(FuGpuDwHandle* h, float days) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_velocity_envelope_start: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(days)) {
+        set_dw_error(&h->last_error, "fu_gpu_dw_velocity_envelope_start: non-finite day");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const int32_t nf = h->num_faces;
+    const size_t nfs = static_cast<size_t>(nf);
+    if (!h->d_venv_maximum) {
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_venv_maximum, nfs * sizeof(float)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_venv_maximum_days, nfs * sizeof(float)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_venv_minimum, nfs * sizeof(float)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_venv_minimum_days, nfs * sizeof(float)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_venv_started, nfs * sizeof(uint8_t)));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_face_nd_report, nfs * sizeof(double)));
+        DW_CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_face_nd_report, 0, nfs * sizeof(double),
+                                                    h->stream));
+        h->dw_vram_bytes += nfs * (4 * sizeof(float) + sizeof(uint8_t) + sizeof(double));
+    }
+    const int blk = 256;
+    dw_velocity_envelope_start_kernel<<<(nf + blk - 1) / blk, blk, 0, h->stream>>>(
+        nf, days, h->d_venv_maximum, h->d_venv_maximum_days, h->d_venv_minimum,
+        h->d_venv_minimum_days, h->d_venv_started);
+    DW_CUDA_TRY(&h->last_error, cudaGetLastError());
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_iteration_cap(FuGpuDwHandle* h, int32_t on) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_set_iteration_cap: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    h->iteration_cap = on != 0;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_watch(FuGpuDwHandle* h,
+                                            int32_t cells,
+                                            const int32_t* cell_idx,
+                                            int32_t faces,
+                                            const int32_t* face_idx) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_set_watch: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (cells < 0 || faces < 0 || (cells > 0 && !cell_idx) || (faces > 0 && !face_idx) ||
+        h->d_watch_values) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_set_watch: needs cell and face lists, registered once");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    for (int32_t i = 0; i < cells; ++i) {
+        if (cell_idx[i] < 0 || cell_idx[i] >= h->num_cells) {
+            set_dw_error(&h->last_error, "fu_gpu_dw_set_watch: cell index out of range");
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
+    }
+    for (int32_t i = 0; i < faces; ++i) {
+        if (face_idx[i] < 0 || face_idx[i] >= h->num_faces) {
+            set_dw_error(&h->last_error, "fu_gpu_dw_set_watch: face index out of range");
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
+    }
+    // A run with internal connections takes every outer iteration: the host DW step never
+    // applies the unmasked outer-2 skip when the area has interior structures (`dw.rs`).
+    h->outer2_skip_mode = 0;
+    if (cells == 0 && faces == 0) return FU_GPU_AGMG_OK;
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const size_t values = static_cast<size_t>(2 * cells + faces);
+    DW_CUDA_TRY(&h->last_error,
+                cudaMalloc(&h->d_watch_cell_idx, std::max<size_t>(1, cells) * sizeof(int32_t)));
+    DW_CUDA_TRY(&h->last_error,
+                cudaMalloc(&h->d_watch_face_idx, std::max<size_t>(1, faces) * sizeof(int32_t)));
+    DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_watch_values, values * sizeof(double)));
+    DW_CUDA_TRY(&h->last_error, cudaMallocHost(&h->h_watch_pinned, values * sizeof(double)));
+    if (cells > 0) {
+        DW_CUDA_TRY(&h->last_error, cudaMemcpy(h->d_watch_cell_idx, cell_idx,
+                                               static_cast<size_t>(cells) * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice));
+    }
+    if (faces > 0) {
+        DW_CUDA_TRY(&h->last_error, cudaMemcpy(h->d_watch_face_idx, face_idx,
+                                               static_cast<size_t>(faces) * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice));
+    }
+    h->dw_vram_bytes += static_cast<size_t>(cells + faces) * sizeof(int32_t) + values * sizeof(double);
+    h->watch_cells = cells;
+    h->watch_faces = faces;
+    // Seed the buffer from the current state; before any step the start stage is the stage.
+    const int blk = 256;
+    const int32_t count = std::max(cells, faces);
+    dw_watch_gather_kernel<<<(count + blk - 1) / blk, blk, 0, h->stream>>>(
+        cells, faces, h->d_watch_cell_idx, h->d_watch_face_idx, h->d_stage, h->d_stage,
+        h->d_discharge, h->d_watch_values);
+    DW_CUDA_TRY(&h->last_error, cudaGetLastError());
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_watch_pinned, h->d_watch_values,
+                                                values * sizeof(double), cudaMemcpyDeviceToHost,
+                                                h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_velocity_envelope_update(FuGpuDwHandle* h,
+                                                           float days,
+                                                           int32_t solved) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_velocity_envelope_update: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->d_venv_maximum || !std::isfinite(days)) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_velocity_envelope_update: envelope not started or non-finite day");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const int32_t nf = h->num_faces;
+    const int blk = 256;
+    // Stream-ordered after the step whose forcing and state it reads; the next step or readback
+    // synchronizes the stream, so no host wait is needed here.
+    dw_velocity_envelope_update_kernel<<<(nf + blk - 1) / blk, blk, 0, h->stream>>>(
+        nf, h->num_cells, days, solved != 0 ? 1 : 0, h->cfg.manning_scale,
+        h->cfg.min_face_radius_ft, h->cfg.gradient_root_floor,
+        h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign, h->d_face_is_boundary,
+        h->d_face_length, h->d_face_min_elev, h->d_face_inv_dist, h->d_face_output_inv_dist,
+        h->d_grad_row_ptr, h->d_grad_nbr_face, h->d_grad_weight,
+        h->d_fhtab_group_base, h->d_fhtab_len, h->d_fhtab_z, h->d_fhtab_a, h->d_fhtab_p,
+        h->d_fhtab_n, h->d_face_seg_hints, h->d_face_type_step, h->d_face_is_nd,
+        h->d_face_flow_area, h->d_face_conductance, h->d_face_pressure_factor, h->d_face_bc_val,
+        h->d_face_normal_grad, h->d_face_nd_report, h->d_stage, h->d_prev_stage, h->d_discharge,
+        h->d_venv_maximum, h->d_venv_maximum_days, h->d_venv_minimum, h->d_venv_minimum_days,
+        h->d_venv_started);
+    DW_CUDA_TRY(&h->last_error, cudaGetLastError());
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_velocity_envelope(FuGpuDwHandle* h,
+                                                         float* out_maximum,
+                                                         float* out_maximum_days,
+                                                         float* out_minimum,
+                                                         float* out_minimum_days,
+                                                         uint8_t* out_started) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_read_velocity_envelope: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (!h->d_venv_maximum || !out_maximum || !out_maximum_days || !out_minimum ||
+        !out_minimum_days || !out_started) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_read_velocity_envelope: envelope not started or null output");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const size_t nfs = static_cast<size_t>(h->num_faces);
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_maximum, h->d_venv_maximum, nfs * sizeof(float),
+                                                cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_maximum_days, h->d_venv_maximum_days,
+                                                nfs * sizeof(float), cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_minimum, h->d_venv_minimum, nfs * sizeof(float),
+                                                cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_minimum_days, h->d_venv_minimum_days,
+                                                nfs * sizeof(float), cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(out_started, h->d_venv_started,
+                                                nfs * sizeof(uint8_t), cudaMemcpyDeviceToHost, h->stream));
+    DW_CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_dry_step_skip(FuGpuDwHandle* h, int32_t on) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_set_dry_step_skip: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (on != 0 && !h->d_dry_flag) {
+        DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_dry_flag, sizeof(int32_t)));
+        DW_CUDA_TRY(&h->last_error, cudaMallocHost(&h->h_dry_flag_pinned, sizeof(int32_t)));
+        h->dw_vram_bytes += sizeof(int32_t);
+    }
+    h->dry_step_skip = on != 0;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_watch(FuGpuDwHandle* h,
+                                             double* out_stage,
+                                             double* out_start_stage,
+                                             double* out_discharge) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_read_watch: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    const size_t cells = static_cast<size_t>(h->watch_cells);
+    const size_t faces = static_cast<size_t>(h->watch_faces);
+    if ((cells > 0 && (!out_stage || !out_start_stage)) || (faces > 0 && !out_discharge)) {
+        set_dw_error(&h->last_error, "fu_gpu_dw_read_watch: null output");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (cells == 0 && faces == 0) return FU_GPU_AGMG_OK;
+    // The step (or the registration) that wrote the pinned values synchronized the stream.
+    std::memcpy(out_stage, h->h_watch_pinned, cells * sizeof(double));
+    std::memcpy(out_start_stage, h->h_watch_pinned + cells, cells * sizeof(double));
+    std::memcpy(out_discharge, h->h_watch_pinned + 2 * cells, faces * sizeof(double));
     return FU_GPU_AGMG_OK;
 }
 

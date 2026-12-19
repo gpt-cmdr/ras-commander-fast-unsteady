@@ -1,0 +1,496 @@
+//! Courant-controlled stepping of a standalone SWE-ELM area.
+//!
+//! The step ladder, the tick clock and the output-row rules are the diffusion-wave ones
+//! (`model::adaptive_run`, docs/2d-rain-adaptive.md): HEC-RAS 7.0.2 runs of Chippewa_2D p02 with
+//! the SWE-ELM equation set take the same steps as the diffusion-wave runs of the same plan
+//! (15 s ×6, 30 s ×5, then 60 s with Min/Max Courant 1.5/4; 15 s throughout with 0.45/1; two
+//! halvings from 15 s with a Max Courant of 0.1). Only the hydraulic step and the face Courant
+//! number belong to SWE-ELM: the number is the face velocity times the step over the face's
+//! projected cell-center distance, the representative length of the pressure stencil.
+//!
+//! The form is the fixed-step SWE-ELM form with the Courant clock: one area, no connections, no
+//! calibration regions, no reference lines and no infiltration layer.
+
+use super::model::{RainRun, VolumeTally, record, record_summary_at, total_storage};
+use super::step::{StepControls, SweElm};
+use crate::adaptive::NativeStepController;
+use crate::model::adaptive_run::{
+    AdaptiveSchedule, CourantOutput, FixedSource, HYDROGRAPH_SNAP_SECONDS, StepCourant, clock_step,
+    copy_adaptive_row_to_fixed, fixed_source, instants_in_step, interpolate_adaptive_rows_to_fixed,
+    keep_written_rows, move_hydrograph_row_to_adaptive, push_adaptive_row, push_profile_row,
+    short_step_check, writes_start_row,
+};
+use crate::model::{AreaOutput, Model};
+use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::ruleset::RuleSet;
+use fast_unsteady_linalg::LinearSolver;
+use fast_unsteady_results::time::axis;
+use fast_unsteady_results::twod::{AreaIteration, DssIntervals};
+use rayon::ThreadPool;
+use std::sync::Arc;
+
+/// Refuse the forms the Courant loop does not run.
+pub(crate) fn preconditions(model: &Model) -> Result<(), String> {
+    if model.pool_connection.is_some() {
+        return Err(
+            "SWE-ELM Courant stepping is qualified for one area without connections".into(),
+        );
+    }
+    if model.calibration.is_some() {
+        return Err("SWE-ELM calibration regions are not written under Courant stepping".into());
+    }
+    if model.reference_locations.iter().any(|l| !l.is_empty()) {
+        return Err("SWE-ELM reference lines are not written under Courant stepping".into());
+    }
+    if model.infiltration.iter().flatten().next().is_some() {
+        return Err("SWE-ELM infiltration is not run under Courant stepping".into());
+    }
+    if model
+        .precipitation
+        .as_ref()
+        .is_some_and(|rain| rain.warmup_rate().is_some_and(|rate| rate != 0.0))
+        && model.areas[0].warm_seconds > 0
+    {
+        return Err("SWE-ELM area precipitation during warmup is unsupported".into());
+    }
+    Ok(())
+}
+
+/// The face Courant numbers of the accepted state: each face's `|velocity| · step / distance`,
+/// scaled by `scale`, visited per face; returns the largest and its face.
+fn visit_face_courants(
+    velocity: &[f64],
+    inverse_distance: &[f64],
+    seconds: f64,
+    scale: f64,
+    mut visit: impl FnMut(usize, f64),
+) -> (f64, Option<usize>) {
+    let mut best = (0.0, None);
+    for (face, (&v, &inverse)) in velocity.iter().zip(inverse_distance).enumerate() {
+        let courant = v.abs() * seconds * inverse * scale;
+        visit(face, courant);
+        if courant > best.0 {
+            best = (courant, Some(face));
+        }
+    }
+    best
+}
+
+/// Record the engine state as a DSS Adaptive Hydrograph Output row.
+fn record_adaptive(
+    output: &mut AreaOutput,
+    model: &Model,
+    engine: &SweElm<'_>,
+    step_seconds: f32,
+    initial: bool,
+    courant: (f32, i32),
+) -> Result<(), String> {
+    record(
+        output,
+        &model.geometry.areas[0],
+        engine,
+        step_seconds,
+        false,
+        true,
+        initial,
+    );
+    move_hydrograph_row_to_adaptive(output, courant)
+}
+
+/// Run the plan's single SWE-ELM area on the native Courant clock.
+pub(crate) fn run(
+    bundle: &Bundle,
+    model: &Model,
+    intervals: &DssIntervals,
+    make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
+    workers: Option<Arc<ThreadPool>>,
+    allow_short_step: bool,
+) -> Result<CourantOutput, String> {
+    let settings = model
+        .native_courant
+        .ok_or("the plan does not select Courant stepping")?;
+    preconditions(model)?;
+    let accept_native = crate::adaptive::courant_accept_native_from_env()?;
+    // As on the diffusion-wave route: the 6.6 rule set halves the reported face number.
+    let courant_scale = match model.ruleset {
+        RuleSet::Hecras66 => 0.5,
+        RuleSet::Hecras70 => 1.0,
+    };
+    let mut clock = NativeStepController::with_ladder(
+        settings,
+        model.base_step_seconds,
+        model.output_seconds,
+        model.rules,
+        accept_native,
+    )?;
+    let span = model.end - model.start;
+    let end_ticks = clock
+        .ticks(span)
+        .ok_or("the simulation window is off the Courant step grid")?;
+    let hydrograph_seconds = intervals.hydrograph_seconds;
+    let profile_interval = intervals.profile_seconds;
+    if hydrograph_seconds <= 0 || span % hydrograph_seconds != 0 {
+        return Err("the hydrograph interval must divide the simulation window".into());
+    }
+    if profile_interval <= 0 || span % profile_interval != 0 {
+        return Err("the instantaneous profile interval must divide the simulation window".into());
+    }
+    let times = axis(model.start, model.end, model.output_seconds)?;
+    let base_ticks = times
+        .iter()
+        .map(|&t| clock.ticks(t - model.start))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("base output instants are off the Courant step grid")?;
+    let instants: Vec<i64> = (0..=span / hydrograph_seconds)
+        .map(|k| k * hydrograph_seconds)
+        .collect();
+    let profile_instants: Vec<i64> = (0..=span / profile_interval)
+        .map(|k| k * profile_interval)
+        .collect();
+    let mut hydrograph_rows = AdaptiveSchedule::new(hydrograph_seconds);
+    let mut profile_rows = AdaptiveSchedule::new(profile_interval);
+
+    let area = &model.geometry.areas[0];
+    let boundaries = &model.boundaries[0];
+    let setup = &model.areas[0];
+    let mut engine = SweElm::new(
+        &bundle.h5,
+        area,
+        boundaries,
+        make_solver(false),
+        make_solver(true),
+    )?;
+    engine.set_workers(workers);
+    let mut output = AreaOutput::new(&area.mesh, boundaries, times.len(), true);
+    let controls = |seconds: f64| StepControls {
+        seconds,
+        stage_tolerance: setup.step.stage_tolerance,
+        volume_tolerance: setup.step.volume_tolerance,
+        maximum_sweeps: setup.step.max_iterations + 1,
+    };
+
+    // Warmup, as on a fixed step. Rule (assumption, the diffusion-wave one): the warmup step is
+    // capped at the starting step.
+    let warm = controls(setup.warm_step_seconds.min(clock.next_seconds()));
+    let warm_steps = (setup.warm_seconds as f64 / warm.seconds).round() as usize;
+    let step_hours = (warm.seconds / 3600.0) as f32;
+    let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
+    let mut diagnostic = AreaIteration::default();
+    for step in 1..=warm_steps {
+        let weight = if ramp_hours > 0.0 {
+            (step as f32 * step_hours / ramp_hours).min(1.0)
+        } else {
+            1.0
+        };
+        diagnostic = engine.step(0.0, Some(weight), warm)?.diagnostic;
+    }
+
+    let mut rain = model
+        .precipitation
+        .as_ref()
+        .map(|forcing| RainRun::new(area, forcing, None));
+    let mut volume = VolumeTally {
+        start: total_storage(area, &engine.state().stage),
+        rain_area: rain.as_ref().map(|rain| rain.cell_areas.iter().sum()),
+        ..VolumeTally::default()
+    };
+    let mut velocity_started = vec![false; area.mesh.faces.len()];
+    let faces = area.mesh.faces.len();
+    let start_day = model.start_day();
+    let mut out = CourantOutput {
+        base_times: Vec::with_capacity(times.len()),
+        base_rows: Vec::with_capacity(times.len()),
+        base_steps: Vec::with_capacity(times.len()),
+        computation_seconds: vec![0.0],
+        computation_days: vec![start_day],
+        courant: vec![(0.0, 0, -1)],
+        hydrograph_times: Vec::with_capacity(instants.len()),
+        hydrograph_rows: Vec::with_capacity(instants.len()),
+        adaptive_rows: Vec::new(),
+        adaptive_seconds: Vec::new(),
+        adaptive_days: Vec::new(),
+        adaptive_steps: Vec::new(),
+        profile_seconds: Vec::new(),
+        profile_days: Vec::new(),
+        profile_steps: Vec::new(),
+        short_steps: 0,
+        face_courant: vec![(vec![0.0; faces], vec![0.0; faces])],
+        areas: Vec::new(),
+        calibration_regions: None,
+        multirate_stats: None,
+    };
+    let mut area_courant = (0.0_f32, 0_i32);
+    let mut ticks = 0_i64;
+    let mut hours = 0.0_f64;
+    let mut row = 0_usize;
+    // The step written beside a row: the warmup step on the first rows of a run that warms up,
+    // else the starting step; then the step just taken.
+    let mut accepted_step = if warm_steps > 0 {
+        warm.seconds as f32
+    } else {
+        clock.next_seconds() as f32
+    };
+    let mut next_instant = 0_usize;
+    let mut next_profile = 0_usize;
+    let mut adaptive_written = vec![true];
+    let mut recorded_at = 0_i64;
+    let mut last_adaptive = (0.0_f64, 0_usize);
+    let mut taken_hours: Option<f64> = None;
+
+    // Time zero: the initial state is the first computation, adaptive and fixed row.
+    output.iterations.push(diagnostic);
+    record_summary_at(
+        output.summary.as_mut().expect("requested area summary"),
+        area,
+        &engine,
+        0.0,
+        diagnostic,
+        &mut velocity_started,
+    );
+    record_adaptive(
+        &mut output,
+        model,
+        &engine,
+        accepted_step,
+        true,
+        area_courant,
+    )?;
+    copy_adaptive_row_to_fixed(&mut output, 0)?;
+    push_adaptive_row(&mut out, 0, 0.0, start_day, clock.next_seconds() as f32);
+    push_profile_row(&mut out, 0.0, start_day, clock.next_seconds() as f32);
+    out.hydrograph_times.push(model.start);
+    out.hydrograph_rows.push(0);
+    next_instant += 1;
+    next_profile += 1;
+
+    for (&output_time, &target) in times.iter().zip(&base_ticks) {
+        while ticks < target {
+            if accept_native && let Err(stop) = short_step_check(hours, clock.next_seconds()) {
+                if !allow_short_step {
+                    return Err(stop);
+                }
+                out.short_steps += 1;
+            }
+            let predicted = clock.predicted_hours();
+            let step = clock_step(&clock, ticks, hours, target, end_ticks, span);
+            let next = step.end;
+            if next > target {
+                return Err("a Courant step crosses a base-output instant".into());
+            }
+            let t0 = hours * 3600.0;
+            let t1 = step.end_hours * 3600.0;
+            let (inside, on_end) = instants_in_step(&clock, &instants, &mut next_instant, next);
+            let (profile_inside, profile_on_end) =
+                instants_in_step(&clock, &profile_instants, &mut next_profile, next);
+            if accept_native {
+                let needs_start = inside.iter().any(|&instant| {
+                    let at = instant as f64;
+                    at - t0 <= HYDROGRAPH_SNAP_SECONDS || t1 - at > HYDROGRAPH_SNAP_SECONDS
+                });
+                if needs_start && recorded_at != ticks {
+                    record_adaptive(
+                        &mut output,
+                        model,
+                        &engine,
+                        accepted_step,
+                        row == 0,
+                        area_courant,
+                    )?;
+                    adaptive_written.push(false);
+                    recorded_at = ticks;
+                }
+            } else {
+                let writes_start = |instant: &i64| {
+                    writes_start_row(*instant as f64, t0, t1, taken_hours, predicted)
+                };
+                if inside.iter().any(writes_start) {
+                    record_adaptive(
+                        &mut output,
+                        model,
+                        &engine,
+                        accepted_step,
+                        row == 0,
+                        area_courant,
+                    )?;
+                    push_adaptive_row(&mut out, row, t0, hours / 24.0, accepted_step);
+                    last_adaptive = (t0, row);
+                }
+                if profile_inside.iter().any(writes_start) {
+                    push_profile_row(&mut out, t0, hours / 24.0, accepted_step);
+                }
+            }
+            let (lower, lower_row) = if accept_native {
+                (t0, row)
+            } else {
+                last_adaptive
+            };
+
+            // The hydraulic step.
+            let step_controls = controls(step.seconds);
+            let result = if let Some(rain) = &mut rain {
+                rain.sample_to(step.end_hours, step.seconds)
+                    .map_err(|e| format!("SWE-ELM rainfall at t={t1} s: {e}"))?;
+                let result = engine
+                    .step_with_rain(t1, step_controls, &rain.volumes)
+                    .map_err(|e| format!("SWE-ELM at t={t1} s: {e}"))?;
+                volume.rain += rain.accept();
+                result
+            } else {
+                engine
+                    .step(t1, None, step_controls)
+                    .map_err(|e| format!("SWE-ELM at t={t1} s: {e}"))?
+            };
+            diagnostic = result.diagnostic;
+            volume.accept(area, boundaries, &engine, t1, step.seconds);
+
+            // The face Courant numbers of the accepted state, the summary record and the ladder.
+            let day = (step.end_hours as f32) / 24.0;
+            let (values, days) = &mut out.face_courant[0];
+            let (value, face) = visit_face_courants(
+                engine.output_velocity(),
+                engine.courant_inverse_distance(),
+                step.seconds,
+                courant_scale,
+                |face, courant| {
+                    crate::corrections::update_face_courant(
+                        &mut values[face],
+                        &mut days[face],
+                        courant as f32,
+                        day,
+                        model.corrections,
+                    );
+                },
+            );
+            area_courant = (value as f32, face.map_or(0, |f| f as i32));
+            let step_courant: StepCourant = match face {
+                Some(face) => (value as f32, 1, face as i32),
+                None => (0.0, 0, -1),
+            };
+            clock.accept(step.end, f64::from(step_courant.0));
+            output.iterations.push(diagnostic);
+            record_summary_at(
+                output.summary.as_mut().expect("requested area summary"),
+                area,
+                &engine,
+                t1,
+                diagnostic,
+                &mut velocity_started,
+            );
+            ticks = next;
+            hours = step.end_hours;
+            accepted_step = step.seconds as f32;
+            taken_hours = Some(step.hours);
+            row += 1;
+            out.computation_seconds.push(t1);
+            out.computation_days.push(hours / 24.0);
+            out.courant.push(step_courant);
+
+            if accept_native {
+                let writes_row = hydrograph_rows.writes_row(hours, step.hours, predicted);
+                if writes_row || !inside.is_empty() || on_end.is_some() {
+                    record_adaptive(
+                        &mut output,
+                        model,
+                        &engine,
+                        accepted_step,
+                        false,
+                        area_courant,
+                    )?;
+                    adaptive_written.push(writes_row);
+                    recorded_at = ticks;
+                    if writes_row {
+                        push_adaptive_row(&mut out, row, t1, hours / 24.0, accepted_step);
+                    }
+                }
+                if profile_rows.writes_row(hours, step.hours, predicted) {
+                    push_profile_row(&mut out, t1, hours / 24.0, accepted_step);
+                }
+            } else {
+                if !inside.is_empty() || on_end.is_some() {
+                    record_adaptive(
+                        &mut output,
+                        model,
+                        &engine,
+                        accepted_step,
+                        false,
+                        area_courant,
+                    )?;
+                    push_adaptive_row(&mut out, row, t1, hours / 24.0, accepted_step);
+                    last_adaptive = (t1, row);
+                }
+                if !profile_inside.is_empty() || profile_on_end.is_some() {
+                    push_profile_row(&mut out, t1, hours / 24.0, accepted_step);
+                }
+            }
+            for &instant in &inside {
+                let source_row = match fixed_source(instant as f64, lower, t1) {
+                    FixedSource::Lower => {
+                        copy_adaptive_row_to_fixed(&mut output, 1)?;
+                        lower_row
+                    }
+                    FixedSource::End => {
+                        copy_adaptive_row_to_fixed(&mut output, 0)?;
+                        row
+                    }
+                    FixedSource::Between(weight) => {
+                        interpolate_adaptive_rows_to_fixed(&mut output, weight)?;
+                        if weight < 0.5 { lower_row } else { row }
+                    }
+                };
+                out.hydrograph_times.push(model.start + instant);
+                out.hydrograph_rows.push(source_row);
+            }
+            if let Some(instant) = on_end {
+                copy_adaptive_row_to_fixed(&mut output, 0)?;
+                out.hydrograph_times.push(model.start + instant);
+                out.hydrograph_rows.push(row);
+            }
+        }
+        record(
+            &mut output,
+            area,
+            &engine,
+            accepted_step,
+            true,
+            false,
+            row == 0,
+        );
+        if let Some(last) = output.computations.last_mut() {
+            last.courant = Some(area_courant);
+        }
+        if let Some(rain) = &rain {
+            rain.record(&mut output);
+        }
+        out.base_times.push(output_time);
+        out.base_rows.push(row);
+        out.base_steps.push(accepted_step);
+    }
+    if adaptive_written.contains(&false) {
+        keep_written_rows(&mut output, &adaptive_written)?;
+    }
+    output.volume_accounting = volume.finish(total_storage(area, &engine.state().stage));
+    out.areas = vec![output];
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visit_face_courants;
+
+    #[test]
+    fn the_face_courant_number_is_speed_times_step_over_distance() {
+        let velocity = [4.0, -6.0, 0.0];
+        let inverse = [0.01, 0.005, 0.1];
+        let mut seen = Vec::new();
+        let best = visit_face_courants(&velocity, &inverse, 15.0, 1.0, |f, c| seen.push((f, c)));
+        assert_eq!(seen, [(0, 0.6), (1, 0.45), (2, 0.0)]);
+        assert_eq!(best, (0.6, Some(0)));
+        // The 6.6 rule-set scale halves every number; a still mesh has no face.
+        let half = visit_face_courants(&velocity, &inverse, 15.0, 0.5, |_, _| {});
+        assert_eq!(half, (0.3, Some(0)));
+        assert_eq!(
+            visit_face_courants(&[0.0; 3], &inverse, 15.0, 1.0, |_, _| {}),
+            (0.0, None)
+        );
+    }
+}

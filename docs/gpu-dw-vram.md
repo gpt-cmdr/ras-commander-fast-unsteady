@@ -27,7 +27,8 @@ under `engine_report.gpu_amg.vram_dw` (`vram_resident_path: "resident"`).
 One 2D area, 7.0 rules, diffusion wave, computed initial conditions,
 flow/stage/normal-depth boundary lines, on either a fixed computation step or the
 native Courant (adaptive) clock. Anything else is refused at solve time under the same
-key: more areas, a storage pool, two-mesh links, same-mesh connections, bridges, a
+key: more areas, a storage pool, two-mesh links, same-mesh connections other than the
+outlet-free form below (and any same-mesh connection on the Courant clock), bridges, a
 restart start or restart output, calibration regions, additional or reference outputs,
 the DW rule opt-ins, a native-defect correction, an assumed rule, or a plugin without
 the resident entry points. The hybrid solver's `min_n` cutoff does not apply: the
@@ -62,6 +63,34 @@ output row rebuilds the last step's host forcing from those stages and the flow-
 snapshot taken before that step, so boundary-line hydrographs report the step's own
 forcing rather than a forcing refreshed at the read-back stage.
 
+## Same-mesh connections without outlets (fixed step)
+
+A fixed-step plan whose only connections are same-mesh connections in its one area, none
+with a gate, culvert or weir equation, runs on the device. Such a connection's overflow
+crosses its own mesh faces through the crest tables the reader installed, so the solve
+needs no host coupling and every cell stays resident. The host keeps only what it reports:
+
+- **Connection watch** (`fu_gpu_dw_set_watch` / `fu_gpu_dw_read_watch`): every accepted
+  step gathers the accepted and step-start stages of the connection cells (headwater,
+  tailwater and both cells of each connection face) and the connection face discharges,
+  one small device-to-host copy per step. The host connection rows, the crest-read stop
+  and the crest cap-row tally run unchanged on those entries.
+- **Iteration cap** (`fu_gpu_dw_set_iteration_cap`): the dispatcher turns the native
+  iteration cap on by default for these plans; the device step then follows the host cap
+  rules (solves count toward `max_iterations + 1`, the state at the limit is kept, and a
+  local re-solve grid counts its solves toward the same limit).
+- **Combined warm-up**: the area warm-up is followed by the plan's combined warm-up steps,
+  the ramp weight continuing by step index and an area-wide rain record falling at its
+  first period's rate when there is no loss layer, as on the host start. The first output
+  row reports the boundary flows the warm-up left on the faces.
+- The unmasked outer-2 skip is switched off once connections are registered, as the host
+  step never applies it with interior structures.
+
+Still refused: gated, culverted or equation connections (their transfers are evaluated
+once per outer iteration on the host), an area warm-up followed by a combined warm-up
+(that start records its starting state mid-warm-up), and same-mesh connections on the
+Courant clock. A plugin without the connection entry points refuses such a plan.
+
 ## Courant stepping
 
 A Courant plan runs the host Courant driver's contract for one area on the device: the
@@ -78,8 +107,10 @@ corrections stay refused on this path, so the Courant number is the unscaled 7.0
 
 For a 292k-cell watershed plan (about 292k cells, gridded rain with curve-number loss):
 
-- **Structures are the blocker when the plan has them.** Same-mesh connections, bridges,
-  pool and two-mesh links are refused; the device step has no structure transfers.
+- **Structures are the blocker when the plan has them.** Outlet-free same-mesh
+  connections run on the device (above); gated, culverted or equation connections,
+  bridges, pool and two-mesh links are refused, as the device step has no structure
+  transfers.
 - **Device memory is measured per run.** Indices are 32-bit and 292k cells is far
   inside them, and the AGMG memory budget is enforced at session creation; the step
   output reports `vram_used_bytes` for the mesh, property tables and hierarchy.

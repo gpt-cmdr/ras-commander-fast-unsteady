@@ -337,7 +337,63 @@ impl Record {
     }
 }
 
+thread_local! {
+    /// The storm multiplier of the rain read on this thread ([`RainScale`]); 1 when unset.
+    static RAIN_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+/// An opt-in storm multiplier on every rain depth and rate read on this thread while the guard
+/// lives (a multi-storm ensemble on one mesh). Without a guard, or at 1, the rain is read
+/// unchanged, bit for bit. Dropping the guard restores the previous multiplier.
+#[must_use = "the multiplier is withdrawn when the guard is dropped"]
+pub struct RainScale {
+    previous: f64,
+}
+
+impl RainScale {
+    /// Sets `factor` (finite and positive) as this thread's rain multiplier.
+    pub fn set(factor: f64) -> Result<Self, String> {
+        if !(factor.is_finite() && factor > 0.0) {
+            return Err(format!(
+                "the rain scale must be a finite positive number, got {factor}"
+            ));
+        }
+        Ok(Self {
+            previous: RAIN_SCALE.with(|s| s.replace(factor)),
+        })
+    }
+
+    /// This thread's rain multiplier.
+    pub fn current() -> f64 {
+        RAIN_SCALE.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for RainScale {
+    fn drop(&mut self) {
+        RAIN_SCALE.with(|s| s.set(self.previous));
+    }
+}
+
 impl GriddedRain {
+    /// Multiplies every rain depth and rate by `factor`; 1 leaves the rain untouched.
+    pub(crate) fn scale_depths(&mut self, factor: f64) {
+        if factor == 1.0 {
+            return;
+        }
+        for depth in &mut self.cumulative_ft {
+            *depth = (f64::from(*depth) * factor) as f32;
+        }
+        if let Some(rates) = self.period_rates.as_mut() {
+            for rate in &mut rates.feet_per_second {
+                *rate *= factor;
+            }
+        }
+        if let Some(rate) = self.warmup_rate.as_mut() {
+            *rate *= factor;
+        }
+    }
+
     /// Use the cell-source interpolation path with one depth column for the whole flow area.
     pub(crate) fn read_area_hydrograph(
         record: fast_unsteady_bundle::precipitation_hydrograph::AreaPrecipitation,
@@ -1062,6 +1118,44 @@ mod tests {
         rain.step_rates(0, &mut state, hours, end, step, &mut rate)
             .unwrap();
         assert_eq!(rate, [0.0]);
+    }
+
+    #[test]
+    fn a_storm_scale_multiplies_the_depth_and_the_guard_restores_it() {
+        assert_eq!(RainScale::current(), 1.0);
+        assert!(RainScale::set(0.0).is_err());
+        assert!(RainScale::set(f64::NAN).is_err());
+        {
+            let _outer = RainScale::set(2.0).unwrap();
+            assert_eq!(RainScale::current(), 2.0);
+            {
+                let _inner = RainScale::set(0.5).unwrap();
+                assert_eq!(RainScale::current(), 0.5);
+            }
+            assert_eq!(RainScale::current(), 2.0);
+        }
+        assert_eq!(RainScale::current(), 1.0);
+
+        let depth_of = |rain: &GriddedRain| {
+            let mut state = rain.state(0);
+            let (mut rate, mut depth, mut hours) = ([0.0], 0.0, 0.0);
+            for _ in 0..12 {
+                let end = hours + 30.0 / 3600.0;
+                rain.step_rates(0, &mut state, hours, end, 30.0, &mut rate)
+                    .unwrap();
+                depth += rate[0] * ((end - hours) * 3600.0);
+                hours = end;
+            }
+            depth
+        };
+        let unscaled = rain();
+        let mut same = rain();
+        same.scale_depths(1.0);
+        assert_eq!(depth_of(&same).to_bits(), depth_of(&unscaled).to_bits());
+        let mut doubled = rain();
+        doubled.scale_depths(2.0);
+        let ratio = depth_of(&doubled) / depth_of(&unscaled);
+        assert!((ratio - 2.0).abs() < 1e-6, "{ratio}");
     }
 
     /// Chippewa_2D cell 13's stencil: the four-lane order differs from a sequential sum in

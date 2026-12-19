@@ -39,7 +39,7 @@ pub fn two_mesh_crest_laws_from_env() -> Result<bool, String> {
 }
 
 /// An environment switch: unset, empty or `0` is off and `1` is on; anything else is an error.
-fn env_switch(name: &str) -> Result<bool, String> {
+pub(crate) fn env_switch(name: &str) -> Result<bool, String> {
     let value = std::env::var_os(name);
     match value.as_deref().map(std::ffi::OsStr::to_str) {
         None | Some(Some("" | "0")) => Ok(false),
@@ -131,6 +131,9 @@ pub struct MeshConnection {
     pub weir_shape: String,
     pub design_head: f32,
     pub maximum_submergence: f32,
+    /// The plan's 1D-2D weir submergence decay exponent, applied to the crest's submergence
+    /// factor.
+    pub weir_decay_exponent: f32,
     /// Saved `HW TW Segments/HW TW Station`.
     pub segment_stations: Vec<f32>,
     /// Headwater and tailwater cell of each saved segment.
@@ -235,6 +238,7 @@ impl MeshConnection {
             real("Weir Design EG Head")?,
         );
         let nodes = number("SNN ID")?;
+        let weir_decay_exponent = weir_decay_exponent(bundle)?;
         let mut result = Vec::new();
         for (id, item) in fields.iter().enumerate() {
             if item[0] != "Connection"
@@ -350,6 +354,7 @@ impl MeshConnection {
                 weir_shape: item[6].clone(),
                 design_head: design_heads[id],
                 maximum_submergence: submergence[id],
+                weir_decay_exponent,
                 segment_stations,
                 segment_cells,
                 gates,
@@ -872,6 +877,7 @@ impl MeshConnection {
                 self.weir_coefficient,
                 self.crest_law(),
                 self.crest_laws,
+                self.weir_decay_exponent,
                 water,
                 tail,
             )
@@ -1228,6 +1234,34 @@ pub(crate) fn ogee_submergence(relative_head: f32) -> f32 {
     (100.0 - loss) * 0.01
 }
 
+/// Plan key of the 1D-2D weir submergence decay exponent.
+const WEIR_DECAY_EXPONENT: &str = "1D-2D Weir Flow Submergence Decay Exponent";
+
+/// The plan's 1D-2D weir submergence decay exponent: 1 (the HEC-RAS default) when the plan
+/// does not carry it, an error when it is not a positive finite number.
+pub(crate) fn weir_decay_exponent(bundle: &Bundle) -> Result<f32, String> {
+    match bundle.summary.plan_parameters.get(WEIR_DECAY_EXPONENT) {
+        None => Ok(1.0),
+        Some(value) => value
+            .as_f64()
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| format!("invalid {WEIR_DECAY_EXPONENT}")),
+    }
+}
+
+/// A weir submergence factor raised to the plan's decay exponent. HEC-RAS 7.0.2 applies the
+/// exponent to the two-mesh connection crest and to a breach opening: BaldEagle p18 and p19
+/// with the exponent at 3 part from their default runs exactly when the factor first falls
+/// below 1. The default exponent keeps the factor bit for bit.
+pub(crate) fn decayed(factor: f32, exponent: f32) -> f32 {
+    if exponent == 1.0 {
+        factor
+    } else {
+        crate::native_pow::pow32(factor, exponent)
+    }
+}
+
 fn interpolate([left, right]: [f32; 2], x: f32, [low, high]: [f32; 2]) -> f32 {
     (high - low) * (right - x) / (left - right) + high
 }
@@ -1253,6 +1287,7 @@ pub fn ogee_piece_discharge(
         coefficient,
         CrestLaw::Ogee { design_head },
         false,
+        1.0,
         water_line,
         tail_line,
     )
@@ -1307,13 +1342,16 @@ const LEAST_DESIGN_HEAD_FT: f32 = 0.01;
 ///
 /// A partly wet piece is first clipped at the station where its water line meets the crest.
 /// The discharge then uses the head at the clipped start, so a piece wetted only
-/// towards its end carries no flow, as native reports.
+/// towards its end carries no flow, as native reports. The submergence factor is raised to
+/// `decay`, the plan's weir submergence decay exponent.
+#[allow(clippy::too_many_arguments)]
 fn ogee_piece(
     [start, end]: [f32; 2],
     [left, right]: [f32; 2],
     coefficient: f32,
     law: CrestLaw,
     native_ties: bool,
+    decay: f32,
     [water_slope, water_intercept]: [f32; 2],
     [tail_slope, tail_intercept]: [f32; 2],
 ) -> Option<OgeeFlow> {
@@ -1372,11 +1410,14 @@ fn ogee_piece(
                 // Behind the switch, a high submergence ratio gives the relative head from
                 // the ratio.
                 let ratio = ((mean_tail - crest) / mean_head).min(1.0);
-                discharge *= ogee_submergence(if native_ties && ratio > RATIO_HEAD_ABOVE {
-                    1.0 - ratio
-                } else {
-                    (mean_water - mean_tail) / mean_head
-                });
+                discharge *= decayed(
+                    ogee_submergence(if native_ties && ratio > RATIO_HEAD_ABOVE {
+                        1.0 - ratio
+                    } else {
+                        (mean_water - mean_tail) / mean_head
+                    }),
+                    decay,
+                );
             }
             // Behind the switch a very small design head takes no correction.
             if !native_ties || design_head >= LEAST_DESIGN_HEAD_FT {
@@ -1384,8 +1425,11 @@ fn ogee_piece(
             }
         }
         CrestLaw::BroadCrested => {
-            discharge *= fast_unsteady_fd1d::weir_submergence::broad_crest_factor(
-                ((mean_tail - crest) / mean_head).min(1.0),
+            discharge *= decayed(
+                fast_unsteady_fd1d::weir_submergence::broad_crest_factor(
+                    ((mean_tail - crest) / mean_head).min(1.0),
+                ),
+                decay,
             );
         }
     }
@@ -1437,6 +1481,7 @@ mod tests {
             weir_shape: "Ogee".into(),
             design_head: 5.0,
             maximum_submergence: 0.95,
+            weir_decay_exponent: 1.0,
             segment_stations: (0..=n).map(|i| 100.0 * i as f32).collect(),
             segment_cells: (0..n).map(|i| [i, i]).collect(),
             gates: Vec::new(),
@@ -1460,6 +1505,48 @@ mod tests {
         // Both under the crest, or the head water alone over it, are not stopped.
         assert_eq!(run(&link, 18.0, 19.0).unwrap().weir_cfs, 0.0);
         assert!(run(&link, 22.0, 19.0).unwrap().weir_cfs > 0.0);
+    }
+
+    #[test]
+    fn the_weir_decay_exponent_raises_only_the_submergence_factor() {
+        use super::{CrestLaw, decayed, ogee_piece, ogee_submergence};
+        let piece = |law, decay, tail: f32| {
+            ogee_piece(
+                [0.0, 100.0],
+                [20.0, 20.0],
+                3.0,
+                law,
+                false,
+                decay,
+                [0.0, 25.0],
+                [0.0, tail],
+            )
+            .unwrap()
+            .discharge
+        };
+        let ogee = CrestLaw::Ogee { design_head: 5.0 };
+        // Free flow: no factor, so the exponent has nothing to act on.
+        assert_eq!(
+            piece(ogee, 3.0, 10.0).to_bits(),
+            piece(ogee, 1.0, 10.0).to_bits()
+        );
+        // Submerged: relative head (25 - 24) / 5 takes the Small Dams factor, cubed at 3.
+        let free = piece(ogee, 1.0, 10.0);
+        let factor = ogee_submergence(0.2);
+        assert!(factor < 1.0);
+        let relative = |q: f32, expected: f32| ((q / free) / expected - 1.0).abs();
+        assert!(relative(piece(ogee, 1.0, 24.0), factor) < 1e-6);
+        assert!(relative(piece(ogee, 3.0, 24.0), factor.powi(3)) < 1e-5);
+        // A broad-crested crest decays the same way.
+        let broad = |decay| piece(CrestLaw::BroadCrested, decay, 24.5);
+        let free_broad = piece(CrestLaw::BroadCrested, 1.0, 10.0);
+        let f = broad(1.0) / free_broad;
+        assert!(f < 1.0);
+        assert!(((broad(3.0) / free_broad) / f.powi(3) - 1.0).abs() < 1e-5);
+        // The default exponent keeps the factor bit for bit.
+        for x in [0.0_f32, 0.37, 0.999_9, 1.0] {
+            assert_eq!(decayed(x, 1.0).to_bits(), x.to_bits());
+        }
     }
 
     #[test]

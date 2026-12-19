@@ -11,16 +11,22 @@
 //! | `FAST_UNSTEADY_FAER_SUBTREE` | on | with more than one thread, factor and solve disjoint elimination-tree subtrees of a supernodal factor in parallel (`faer_subtree`; bitwise the serial factor and solve). `0` leaves only faer's threading of the dense kernels. |
 //! | `FAST_UNSTEADY_FAER_FLUSH_SUBNORMALS` | on | run each factorization and solve with x86 subnormals flushed to zero on the threads involved (`fp_mode`). A mesh with nearly dry cells puts a few tenths of a percent subnormal entries in the factor, and the factorization then takes over twice as long. The solutions matched bit for bit in the runs checked; `0` keeps subnormal arithmetic. |
 //! | `FAST_UNSTEADY_FAER_TOP_PARALLEL` | on | with subtree parallelism, also thread the dense kernels of the supernodes above the subtree cut (bitwise the serial factor; those supernodes carry most of the work of a large mesh). `0` runs them on one thread. |
-//! | `FAST_UNSTEADY_FAER_ZERO_PRUNE` | off | skip the supernodes, panels and update columns of a supernodal factor whose inputs are exactly zero (`faer_subtree`; no re-analysis). The factor is bitwise the unpruned one, and the solution is the same at every thread count, but the pruned solve can differ from the serial solve in the last bits (up to 3e-13 relative on the subtree test grids), so it is not the default. |
-//! | `FAST_UNSTEADY_FAER_PAR_TOP_SOLVE` | off | thread the dense matrix-vector products of the supernodes above the subtree cut in the solve, with 32x32 tile masks. The partial sums are added in a different order, so the solution is not bitwise the serial solve's (the factor is unchanged). |
+//! | `FAST_UNSTEADY_FAER_ZERO_PRUNE` | on | skip the supernodes, zero 32x32 tiles, panels and update columns of a supernodal factor whose inputs are exactly zero (`faer_subtree`; no re-analysis). The factor is bitwise the unpruned one, and the solution is the same at every thread count, but the pruned solve can differ from the serial solve in the last bits (up to 3e-13 relative on the subtree test grids). `0` disables pruning. |
+//! | `FAST_UNSTEADY_FAER_PAR_TOP_SOLVE` | on | thread the dense matrix-vector products of the supernodes above the subtree cut in the solve, with 32x32 tile masks, and run the elimination-tree top backsolve by parallel level sets. The partial sums are added in a different order, so the solution is not bitwise the serial solve's (the factor is unchanged). `0` keeps the serial top solve. |
+//! | `FAST_UNSTEADY_FAER_COMP_SPLIT` | `oneshot` | exact connected-component splitting (`off`, `oneshot` for one-shot local-grid solves, `1`/`all` for all solves with `components >= 2` and `largest < 0.85 * coupled`). |
+//! | `FAST_UNSTEADY_FAER_STRIP_DIAG` | off | strip zero-coupling (diagonal-only) rows before sparse factorization and solve them directly via `x_i = b_i / d_i` (exact algebraic reduction; optional `FAST_UNSTEADY_FAER_STRIP_HALO=N`). |
+//! | `FAST_UNSTEADY_FAER_BLOCK_SPARSE` | off | column-tile block-sparse Schur GEMMs skipping exact-zero 32x32 tiles during exact Cholesky (always enabled when `FAST_UNSTEADY_FAER_TILE_IC_DELTA > 0`). |
+//! | `FAST_UNSTEADY_FAER_TILE_IC_DELTA` | `0` | opt-in storage-scaled 32x32 supernodal Tile-IC drop budget (e.g. `1e-10`, `1e-6`, `0.05`, `0.10`), polished by FP64 PCG (`FAST_UNSTEADY_FAER_TILE_IC_TOL`, default `1e-10`) with automatic exact Cholesky fallback after `FAST_UNSTEADY_FAER_TILE_IC_MAX_ITERS` (default `8`). |
 //! | `FAST_UNSTEADY_FAER_TOP_CHUNKED` | off | with top parallelism, apply all descendant updates of a top supernode of at least 64 columns in one parallel region split by target-column ranges, each range running serial GEMMs, instead of one threaded GEMM per descendant (one fork-join per supernode instead of per update). Same updates in the same order per entry; last bits may differ. |
 //! | `FAST_UNSTEADY_FAER_SMALL_UPDATE` | `0` | with subtree parallelism, apply serial descendant updates of at most this many multiply-adds (`rows x cols x k`; `1024` measured best on the 980k-row DW system) with a direct scatter loop instead of the GEMM kernel, whose fixed call cost dominates the hundreds of thousands of tiny updates of a 2D mesh. `0` keeps the GEMM kernel; last bits may differ. |
+//! | `FAST_UNSTEADY_FAER_WOODBURY` | off | Path-Woodbury Newton solves (`woodbury`): when a solve the caller marks as a later Newton iterate of the same step differs from the last factored matrix only in at most this many diagonal entries (`on` or `1` = 128), keep the factor and apply the exact low-rank update along the elimination-tree paths of those rows instead of refactoring. Exact up to rounding; a true-residual guard (`FAST_UNSTEADY_FAER_WOODBURY_TOL`, default `1e-8` of the right-hand side's infinity norm, `0` = off) refactors on a miss. |
 //!
 //! A numeric factorization never re-analyses: the symbolic analysis and numeric plan belong to
 //! the sparsity pattern, so new values (a new time step `dt`, new conductances) reuse them.
 
 pub mod oneshot;
 mod pcg;
+mod woodbury;
 
 use crate::faer_subtree::{self, FactorConfig, SubtreePlan};
 use crate::fp_mode;
@@ -188,6 +194,58 @@ impl ReuseOptions {
     }
 }
 
+/// Path-Woodbury Newton solves (`FAST_UNSTEADY_FAER_WOODBURY`; see the module table).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WoodburyOptions {
+    /// Largest number of changed diagonal entries solved by the update (`0` = off).
+    pub max_rank: usize,
+    /// Minimum matrix dimension (smaller systems refactor in a few milliseconds).
+    pub min_rows: usize,
+    /// True-residual guard: refactor when `|A x - b|_inf > guard_tol * |b|_inf` (`0` = off).
+    pub guard_tol: f64,
+}
+
+/// Rank of `FAST_UNSTEADY_FAER_WOODBURY=on`.
+pub const DEFAULT_WOODBURY_RANK: usize = 128;
+
+impl Default for WoodburyOptions {
+    fn default() -> Self {
+        Self {
+            max_rank: 0,
+            min_rows: 20_000,
+            guard_tol: 1e-8,
+        }
+    }
+}
+
+impl WoodburyOptions {
+    pub fn from_env() -> Self {
+        let d = Self::default();
+        let max_rank = std::env::var("FAST_UNSTEADY_FAER_WOODBURY").map_or(d.max_rank, |v| {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("on") || v == "1" {
+                DEFAULT_WOODBURY_RANK
+            } else {
+                v.parse::<usize>().unwrap_or(0)
+            }
+        });
+        let guard_tol = std::env::var("FAST_UNSTEADY_FAER_WOODBURY_TOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(d.guard_tol);
+        Self {
+            max_rank,
+            guard_tol,
+            ..d
+        }
+    }
+
+    fn applies(&self, rows: usize) -> bool {
+        self.max_rank > 0 && rows >= self.min_rows
+    }
+}
+
 /// The faer backend options.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaerOptions {
@@ -236,6 +294,9 @@ pub struct FaerOptions {
     /// Exact zero-supernode, zero-panel, and active-column/row supernodal pruning in
     /// `faer_subtree` (zero symbolic re-analysis, exact arithmetic).
     pub zero_prune: bool,
+    /// Column-tile block-sparse Schur complement GEMMs (`C -= sum_ct A[:,ct] B[:,ct]^T`) skipping
+    /// exact-zero 32x32 tiles in `faer_subtree` (zero symbolic re-analysis, exact Cholesky).
+    pub block_sparse: bool,
     /// Thread dense top-supernode matvecs in `SubtreePlan::solve` using 32x32 tile masks.
     pub par_top_solve: bool,
     /// Split disconnected coupled islands into independent parallel solves when
@@ -252,6 +313,8 @@ pub struct FaerOptions {
     pub diag: bool,
     /// Guarded cross-step and within-step factor reuse options.
     pub reuse: ReuseOptions,
+    /// Path-Woodbury Newton solves.
+    pub woodbury: WoodburyOptions,
 }
 
 impl Default for FaerOptions {
@@ -275,14 +338,16 @@ impl Default for FaerOptions {
             strip_max_frac: 0.85,
             strip_halo: 0,
             strip_induced: false,
-            zero_prune: false,
-            par_top_solve: false,
-            comp_split: CompSplitMode::Off,
+            zero_prune: true,
+            block_sparse: false,
+            par_top_solve: true,
+            comp_split: CompSplitMode::OneShot,
             tile_ic_delta: 0.0,
             tile_ic_tol: 1e-10,
             tile_ic_max_iters: 8,
             diag: false,
             reuse: ReuseOptions::default(),
+            woodbury: WoodburyOptions::default(),
         }
     }
 }
@@ -394,6 +459,7 @@ impl FaerOptions {
             strip_halo,
             strip_induced: on("FAST_UNSTEADY_FAER_STRIP_INDUCED", d.strip_induced),
             zero_prune: on("FAST_UNSTEADY_FAER_ZERO_PRUNE", d.zero_prune),
+            block_sparse: on("FAST_UNSTEADY_FAER_BLOCK_SPARSE", d.block_sparse),
             par_top_solve: on("FAST_UNSTEADY_FAER_PAR_TOP_SOLVE", d.par_top_solve),
             comp_split,
             tile_ic_delta,
@@ -401,6 +467,7 @@ impl FaerOptions {
             tile_ic_max_iters,
             diag: on("FAST_UNSTEADY_FAER_DIAG", d.diag),
             reuse: ReuseOptions::from_env(),
+            woodbury: WoodburyOptions::from_env(),
         }
     }
 
@@ -527,6 +594,9 @@ pub struct FaerSpdSolver {
     /// Options of this solver instead of the process's (benchmarks and tests). Such a solver
     /// does not use the pattern cache, whose entries are built with the process options.
     own_options: Option<FaerOptions>,
+    /// The caller's [`LinearSolver::hint_next_solve`] for the next solve: the matrix is the
+    /// last one with new diagonal entries only (a later Newton iterate of the same step).
+    diag_only_hint: bool,
 }
 
 enum OneShotComp {
@@ -708,6 +778,12 @@ struct Analysis {
     reuse_chain: usize,
     reuse_active: bool,
     current_values: Vec<f64>,
+    /// Path-Woodbury update of the factor for the matrix of the last solve, when
+    /// `woodbury_active` (then `input` still holds the factored matrix).
+    woodbury: woodbury::PathWoodbury,
+    woodbury_active: bool,
+    woodbury_changes: Vec<(u32, f64)>,
+    woodbury_residual: Vec<f64>,
 }
 
 impl Analysis {
@@ -731,6 +807,9 @@ impl Analysis {
             + self.subtree.as_ref().map_or(0, SubtreePlan::bytes)
             + self.transpose.as_ref().map_or(0, pcg::SymTranspose::bytes)
             + self.pcg_scratch.bytes()
+            + self.woodbury.bytes()
+            + 16 * self.woodbury_changes.capacity()
+            + 8 * self.woodbury_residual.capacity()
     }
 }
 
@@ -781,6 +860,7 @@ impl FaerSpdSolver {
             analysis: None,
             one_shot_comp: None,
             own_options: Some(options),
+            diag_only_hint: false,
         }
     }
 
@@ -961,12 +1041,15 @@ impl FaerSpdSolver {
                 "values or pattern differ from analysis".into(),
             ));
         }
+        // The new factor replaces any low-rank update of the old one.
+        a.woodbury_active = false;
         let options = spd_reuse::options();
         let need_input_for_tile_ic = a.base_options.tile_ic_delta > 0.0;
         let track = options.skip_equal
             || spd_reuse::STATS
             || need_input_for_tile_ic
-            || (a.reuse.enabled && a.pattern.n >= a.reuse.min_rows);
+            || (a.reuse.enabled && a.pattern.n >= a.reuse.min_rows)
+            || a.base_options.woodbury.applies(a.pattern.n);
         if !a.reuse_active && track && a.factored && spd_reuse::bitwise_equal(&a.input, values) {
             spd_reuse::count("faer.values_equal_last_factor");
             if options.skip_equal {
@@ -1038,7 +1121,8 @@ impl FaerSpdSolver {
                 top_threads: a.top_threads,
                 top_chunked: a.base_options.top_chunked,
                 small_update: a.base_options.small_update,
-                zero_prune: a.base_options.zero_prune || delta > 0.0,
+                zero_prune: a.base_options.zero_prune || a.base_options.block_sparse || delta > 0.0,
+                block_sparse: a.base_options.block_sparse,
                 tile_ic_delta: delta,
                 inv_sqrt_d: if delta > 0.0 { &a.pcg.inv_sqrt_d } else { &[] },
             };
@@ -1288,6 +1372,359 @@ impl FaerSpdSolver {
             }
         }
     }
+
+    /// Path-Woodbury solve of `A x = rhs` with the factor of the last factored matrix `A₀`,
+    /// when the caller hinted a diagonal-only change and `A` differs from `A₀` in at most
+    /// `max_rank` diagonal entries (`woodbury`). `Ok(false)` to refactor.
+    fn try_woodbury_solve(
+        &mut self,
+        values: &[f64],
+        rhs: &[f64],
+        x: &mut [f64],
+    ) -> Result<bool, SolverError> {
+        let hinted = std::mem::take(&mut self.diag_only_hint);
+        let Some(a) = self.analysis.as_mut() else {
+            return Ok(false);
+        };
+        let options = a.base_options.woodbury;
+        let n = a.pattern.n;
+        if !hinted
+            || !options.applies(n)
+            || !a.factored
+            || a.reuse_active
+            || a.strip_mode != StripMode::Full
+            || a.tile_ic_dropped > 0
+            || a.input.len() != a.pattern.nnz()
+            || values.len() != a.pattern.nnz()
+            || rhs.len() != n
+            || x.len() != n
+        {
+            return Ok(false);
+        }
+        let Symbolic::Direct { symbolic, .. } = &a.symbolic else {
+            return Ok(false);
+        };
+        let SymbolicCholeskyRaw::Supernodal(sym) = symbolic.raw() else {
+            return Ok(false);
+        };
+        let threads = a.factor_threads;
+        let scan = {
+            let _timer = spd_reuse::timer("faer.woodbury.scan");
+            diagonal_changes(
+                &a.pattern,
+                &a.input,
+                values,
+                options.max_rank,
+                threads,
+                &mut a.woodbury_changes,
+            )
+        };
+        match scan {
+            DiagScan::OffDiagonal => {
+                spd_reuse::count("faer.woodbury.skip_offdiag");
+                return Ok(false);
+            }
+            DiagScan::TooMany => {
+                spd_reuse::count("faer.woodbury.skip_rank");
+                return Ok(false);
+            }
+            DiagScan::Changes => {}
+        }
+        let _timer = spd_reuse::timer("faer.woodbury");
+        let _flush = fp_mode::Scope::new(a.flush, threads > 1);
+        if let Some(perm) = symbolic.perm() {
+            let inv = perm.arrays().1;
+            for change in a.woodbury_changes.iter_mut() {
+                change.0 = inv[change.0 as usize];
+            }
+        }
+        let built = {
+            let _timer = spd_reuse::timer("faer.woodbury.paths");
+            let (wb, changes, l) = (&mut a.woodbury, &a.woodbury_changes, &a.values);
+            with_par(threads, |par| wb.build(sym, n, l, changes, par))
+        };
+        if !built {
+            spd_reuse::count("faer.woodbury.build_fail");
+            return Ok(false);
+        }
+        let par_top_solve = if a.base_options.par_top_solve {
+            a.top_threads
+        } else {
+            1
+        };
+        let solved = {
+            let _timer = spd_reuse::timer("faer.woodbury.solve");
+            let wb = &mut a.woodbury;
+            solve_supernodal_split(
+                symbolic,
+                sym,
+                &a.values,
+                rhs,
+                x,
+                &mut a.solve_x_perm,
+                &mut a.solve_tmp,
+                a.subtree.as_mut(),
+                par_top_solve,
+                |f| wb.apply(sym, f),
+            )
+        };
+        if !solved {
+            spd_reuse::count("faer.woodbury.apply_fail");
+            return Ok(false);
+        }
+        if options.guard_tol > 0.0 {
+            let _timer = spd_reuse::timer("faer.woodbury.guard");
+            let sym_csr = a
+                .sym_csr
+                .get_or_insert_with(|| SymCsr::from_upper(&a.pattern));
+            a.woodbury_residual.resize(n, 0.0);
+            let r_inf = sym_csr.spmv_residual(values, x, rhs, &mut a.woodbury_residual, threads);
+            // The scale of `|A| |x|` on a diagonally dominant row is that of `A_ii x_i`.
+            let scale = a
+                .pattern
+                .row_ptr
+                .iter()
+                .take(n)
+                .zip(x.iter())
+                .map(|(&d, &xi)| (values[d] * xi).abs())
+                .chain(rhs.iter().map(|v| v.abs()))
+                .fold(0.0_f64, f64::max);
+            // A residual that is not a number fails too.
+            let within = r_inf <= options.guard_tol * scale;
+            if !within {
+                spd_reuse::count("faer.woodbury.guard_fail");
+                return Ok(false);
+            }
+        }
+        a.woodbury_active = true;
+        let rank = a.woodbury.rank();
+        spd_reuse::count("faer.woodbury.hit");
+        spd_reuse::count(match rank {
+            0 => "faer.woodbury.rank_0",
+            1..=8 => "faer.woodbury.rank_1_8",
+            9..=32 => "faer.woodbury.rank_9_32",
+            33..=128 => "faer.woodbury.rank_33_128",
+            _ => "faer.woodbury.rank_gt128",
+        });
+        spd_reuse::count_by("faer.woodbury.rank_sum", rank as u64);
+        spd_reuse::count_by("faer.woodbury.path_cols", a.woodbury.path_cols() as u64);
+        spd_reuse::note_skipped_factorization();
+        Ok(true)
+    }
+
+    /// [`LinearSolver::solve`] while the last solve used the Path-Woodbury update: the same
+    /// matrix, a new right-hand side.
+    fn woodbury_resolve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolverError> {
+        let a = self
+            .analysis
+            .as_mut()
+            .filter(|a| a.factored && a.woodbury_active)
+            .ok_or(SolverError::OutOfOrder("solve before factor"))?;
+        let n = a.pattern.n;
+        if rhs.len() != n || x.len() != n {
+            return Err(SolverError::DimensionMismatch("vector length".into()));
+        }
+        let Symbolic::Direct { symbolic, .. } = &a.symbolic else {
+            return Err(SolverError::OutOfOrder(
+                "Path-Woodbury without a direct factor",
+            ));
+        };
+        let SymbolicCholeskyRaw::Supernodal(sym) = symbolic.raw() else {
+            return Err(SolverError::OutOfOrder(
+                "Path-Woodbury without a supernodal factor",
+            ));
+        };
+        let _timer = spd_reuse::timer("faer.woodbury.solve");
+        let _flush = fp_mode::Scope::new(a.flush, a.factor_threads > 1);
+        let par_top_solve = if a.base_options.par_top_solve {
+            a.top_threads
+        } else {
+            1
+        };
+        let wb = &mut a.woodbury;
+        if solve_supernodal_split(
+            symbolic,
+            sym,
+            &a.values,
+            rhs,
+            x,
+            &mut a.solve_x_perm,
+            &mut a.solve_tmp,
+            a.subtree.as_mut(),
+            par_top_solve,
+            |f| wb.apply(sym, f),
+        ) {
+            Ok(())
+        } else {
+            Err(SolverError::Backend(
+                "Path-Woodbury solve produced a non-finite update".into(),
+            ))
+        }
+    }
+}
+
+/// Outcome of [`diagonal_changes`].
+enum DiagScan {
+    /// An off-diagonal entry differs (or a row does not start with its diagonal).
+    OffDiagonal,
+    /// More diagonal entries differ than the update takes.
+    TooMany,
+    /// Only the listed diagonal entries differ.
+    Changes,
+}
+
+/// The rows whose diagonal entry of `values` differs bitwise from `anchor`, with the change,
+/// when every off-diagonal entry is bitwise equal and at most `max_rank` diagonals differ.
+fn diagonal_changes(
+    pattern: &CsrPattern,
+    anchor: &[f64],
+    values: &[f64],
+    max_rank: usize,
+    threads: usize,
+    out: &mut Vec<(u32, f64)>,
+) -> DiagScan {
+    out.clear();
+    let n = pattern.n;
+    let scan = |rows: std::ops::Range<usize>, out: &mut Vec<(u32, f64)>| -> Option<DiagScan> {
+        for i in rows {
+            let d = pattern.row_ptr[i];
+            if pattern.col_idx[d] != i {
+                return Some(DiagScan::OffDiagonal);
+            }
+            for k in d + 1..pattern.row_ptr[i + 1] {
+                if values[k].to_bits() != anchor[k].to_bits() {
+                    return Some(DiagScan::OffDiagonal);
+                }
+            }
+            if values[d].to_bits() != anchor[d].to_bits() {
+                if out.len() >= max_rank {
+                    return Some(DiagScan::TooMany);
+                }
+                out.push((i as u32, values[d] - anchor[d]));
+            }
+        }
+        None
+    };
+    #[cfg(feature = "faer-parallel")]
+    if threads > 1 && n >= 100_000 {
+        use rayon::prelude::*;
+        const CHUNK: usize = 16_384;
+        let parts: Vec<Result<Vec<(u32, f64)>, DiagScan>> = (0..n.div_ceil(CHUNK))
+            .into_par_iter()
+            .map(|c| {
+                let mut v = Vec::new();
+                match scan(c * CHUNK..((c + 1) * CHUNK).min(n), &mut v) {
+                    Some(e) => Err(e),
+                    None => Ok(v),
+                }
+            })
+            .collect();
+        for part in parts {
+            match part {
+                Err(e) => return e,
+                Ok(v) => {
+                    if out.len() + v.len() > max_rank {
+                        return DiagScan::TooMany;
+                    }
+                    out.extend(v);
+                }
+            }
+        }
+        return DiagScan::Changes;
+    }
+    let _ = threads;
+    scan(0..n, out).unwrap_or(DiagScan::Changes)
+}
+
+/// Run `run` with faer's threaded kernels on `threads` threads (`Par::Seq` for one).
+fn with_par<R: Send>(threads: usize, run: impl Send + FnOnce(Par) -> R) -> R {
+    #[cfg(feature = "faer-parallel")]
+    if threads > 1 {
+        return spindle::with_lock(threads, move || run(Par::rayon(threads)));
+    }
+    let _ = threads;
+    run(Par::Seq)
+}
+
+/// One-right-hand-side solve of a supernodal factor with `between` applied between its
+/// halves: `x = Pᵀ L⁻ᵀ between(L⁻¹ P rhs)`. Each half runs the same kernels as the full
+/// solve. `false` (with `x` unspecified) when `between` refuses.
+#[allow(clippy::too_many_arguments)]
+fn solve_supernodal_split(
+    symbolic: &SymbolicCholesky<u32>,
+    sym: &supernodal::SymbolicSupernodalCholesky<u32>,
+    values: &[f64],
+    rhs: &[f64],
+    x_out: &mut [f64],
+    x_perm: &mut Vec<f64>,
+    tmp: &mut Vec<f64>,
+    mut subtree: Option<&mut SubtreePlan>,
+    par_top_threads: usize,
+    between: impl FnOnce(&mut [f64]) -> bool,
+) -> bool {
+    let n = rhs.len();
+    if x_perm.len() < n {
+        x_perm.resize(n, 0.0);
+    }
+    if tmp.len() < n {
+        tmp.resize(n, 0.0);
+    }
+    let xp = &mut x_perm[..n];
+    match symbolic.perm() {
+        Some(perm) => {
+            for (dst, &f) in xp.iter_mut().zip(perm.arrays().0) {
+                *dst = rhs[f as usize];
+            }
+        }
+        None => xp.copy_from_slice(rhs),
+    }
+    let llt = supernodal::SupernodalLltRef::new(sym, values);
+    let nsup = sym.n_supernodes();
+    if let Some(plan) = subtree.as_deref_mut() {
+        plan.solve_forward(sym, values, xp, tmp, par_top_threads);
+    } else {
+        let x = xp.as_mut_ptr();
+        for s in 0..nsup {
+            let sup = llt.supernode(s);
+            let pat = sup.pattern();
+            // SAFETY: exclusive access to `x`, which holds every row of the pattern.
+            unsafe {
+                faer_subtree::forward_supernode(
+                    sup.val(),
+                    sup.start(),
+                    pat,
+                    pat.len(),
+                    x,
+                    std::ptr::null_mut(),
+                    tmp,
+                );
+            }
+        }
+    }
+    if !between(xp) {
+        return false;
+    }
+    if let Some(plan) = subtree {
+        plan.solve_backward(sym, values, xp, tmp, par_top_threads);
+    } else {
+        let x = xp.as_mut_ptr();
+        for s in (0..nsup).rev() {
+            let sup = llt.supernode(s);
+            // SAFETY: as above.
+            unsafe {
+                faer_subtree::backward_supernode(sup.val(), sup.start(), sup.pattern(), x, tmp);
+            }
+        }
+    }
+    match symbolic.perm() {
+        Some(perm) => {
+            for (dst, &i) in x_out.iter_mut().zip(perm.arrays().1) {
+                *dst = xp[i as usize];
+            }
+        }
+        None => x_out.copy_from_slice(xp),
+    }
+    true
 }
 
 /// Keep the factored values for the factor skip.
@@ -2403,7 +2840,8 @@ fn solve_tile_ic_pcg(
             top_threads: a.top_threads,
             top_chunked: a.base_options.top_chunked,
             small_update: a.base_options.small_update,
-            zero_prune: a.base_options.zero_prune,
+            zero_prune: a.base_options.zero_prune || a.base_options.block_sparse,
+            block_sparse: a.base_options.block_sparse,
             tile_ic_delta: 0.0,
             inv_sqrt_d: &[],
         };
@@ -2770,6 +3208,10 @@ impl LinearSolver for FaerSpdSolver {
             reuse_chain: 0,
             reuse_active: false,
             current_values: Vec::new(),
+            woodbury: woodbury::PathWoodbury::default(),
+            woodbury_active: false,
+            woodbury_changes: Vec::new(),
+            woodbury_residual: Vec::new(),
         });
         Ok(())
     }
@@ -2817,6 +3259,9 @@ impl LinearSolver for FaerSpdSolver {
         x: &mut [f64],
     ) -> Result<(), SolverError> {
         self.one_shot_comp = None;
+        if self.try_woodbury_solve(&matrix.values, rhs, x)? {
+            return Ok(());
+        }
         if self.try_reused_solve(&matrix.values, rhs, x)? {
             return Ok(());
         }
@@ -2824,6 +3269,11 @@ impl LinearSolver for FaerSpdSolver {
         self.solve(rhs, x)
     }
 
+    fn hint_next_solve(&mut self, diag_only: bool, _tol_scale: f64) {
+        self.diag_only_hint = diag_only;
+    }
+
+    #[allow(clippy::needless_range_loop)]
     fn analyze_and_factor_solve(
         &mut self,
         matrix: &CsrMatrix,
@@ -2912,6 +3362,13 @@ impl LinearSolver for FaerSpdSolver {
                 }
             }
             return Ok(());
+        }
+        if self
+            .analysis
+            .as_ref()
+            .is_some_and(|a| a.factored && a.woodbury_active)
+        {
+            return self.woodbury_resolve(rhs, x);
         }
         let reuse_active = self
             .analysis
@@ -3168,9 +3625,14 @@ mod tests {
                 reuse_chain: 0,
                 reuse_active: false,
                 current_values: Vec::new(),
+                woodbury: woodbury::PathWoodbury::default(),
+                woodbury_active: false,
+                woodbury_changes: Vec::new(),
+                woodbury_residual: Vec::new(),
             }),
             one_shot_comp: None,
             own_options: None,
+            diag_only_hint: false,
         };
         let rhs: Vec<f64> = (0..matrix.pattern.n)
             .map(|i| (i % 7) as f64 - 3.0)
@@ -3253,9 +3715,14 @@ mod tests {
                 reuse_chain: 0,
                 reuse_active: false,
                 current_values: Vec::new(),
+                woodbury: woodbury::PathWoodbury::default(),
+                woodbury_active: false,
+                woodbury_changes: Vec::new(),
+                woodbury_residual: Vec::new(),
             }),
             one_shot_comp: None,
             own_options: None,
+            diag_only_hint: false,
         };
         let result = solver.factor(matrix);
         solver.analysis = None;
@@ -3328,7 +3795,118 @@ mod tests {
             threads,
             par_min_rows: 0,
             subtree,
+            zero_prune: false,
+            par_top_solve: false,
+            comp_split: CompSplitMode::Off,
             ..FaerOptions::default()
+        }
+    }
+
+    /// A later Newton iterate that changes a few diagonal entries is solved by the Path-Woodbury
+    /// update of the kept factor to rounding of a fresh factorization's solution, on the serial
+    /// and the subtree-parallel solve, with or without nested dissection; `solve` keeps the
+    /// updated matrix, and an update over the rank limit refactors.
+    #[test]
+    fn path_woodbury_matches_a_fresh_factorization() {
+        let _guard = FAST_PATH.lock().unwrap();
+        for (side, ordering, threads, subtree) in [
+            (60, Ordering::Amd, 1, false),
+            (150, Ordering::NestedDissection { min_rows: 0 }, 1, false),
+            (150, Ordering::NestedDissection { min_rows: 0 }, 4, true),
+        ] {
+            let base = grid(side, 23);
+            let n = base.pattern.n;
+            let options = FaerOptions {
+                ordering,
+                woodbury: WoodburyOptions {
+                    max_rank: 24,
+                    min_rows: 0,
+                    guard_tol: 1e-8,
+                },
+                ..supernodal_options(threads, subtree)
+            };
+            let mut held = FaerSpdSolver::with_options(options);
+            held.analyze(&base.pattern).unwrap();
+            let rhs: Vec<f64> = (0..n).map(|i| (i % 13) as f64 - 6.0).collect();
+            let mut x = vec![0.0; n];
+            held.factor_solve_analyzed(&base, &rhs, &mut x).unwrap();
+            // The storage part of a diagonal entry grows (up to a thousandfold), shrinks and
+            // comes back to the factored value, across iterates.
+            let mut matrix = base.clone();
+            for (iterate, rows) in [
+                vec![3, n / 2, n - 1],
+                vec![7, n / 3, n / 2 + side, n - side],
+                vec![n / 2, 11, 2 * n / 3],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (j, &row) in rows.iter().enumerate() {
+                    let entry = matrix.pattern.row_ptr[row];
+                    let storage = [25.0, 0.0, 3.5, 0.2][(iterate + j) % 4];
+                    matrix.values[entry] = base.values[entry] + storage;
+                }
+                held.hint_next_solve(true, 1.0);
+                held.factor_solve_analyzed(&matrix, &rhs, &mut x).unwrap();
+                assert!(
+                    held.analysis.as_ref().unwrap().woodbury_active,
+                    "update {side} {threads} {iterate}"
+                );
+                let mut fresh = FaerSpdSolver::with_options(FaerOptions {
+                    woodbury: WoodburyOptions::default(),
+                    ..options
+                });
+                fresh.analyze(&matrix.pattern).unwrap();
+                let mut x_ref = vec![0.0; n];
+                fresh
+                    .factor_solve_analyzed(&matrix, &rhs, &mut x_ref)
+                    .unwrap();
+                let scale = x_ref.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let err = x
+                    .iter()
+                    .zip(&x_ref)
+                    .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+                assert!(
+                    err <= 1e-11 * scale,
+                    "x {side} {threads} {iterate}: {err:e}"
+                );
+                // The same matrix with a new right-hand side.
+                let rhs2: Vec<f64> = rhs.iter().map(|v| 0.5 * v + 1.0).collect();
+                let (mut y, mut y_ref) = (vec![0.0; n], vec![0.0; n]);
+                held.solve(&rhs2, &mut y).unwrap();
+                fresh.solve(&rhs2, &mut y_ref).unwrap();
+                let err = y
+                    .iter()
+                    .zip(&y_ref)
+                    .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+                assert!(
+                    err <= 1e-11 * scale.max(1.0),
+                    "y {side} {threads} {iterate}"
+                );
+                fresh.analysis = None;
+            }
+            // Over the rank limit: a fresh factorization, bitwise.
+            for row in (0..n).step_by(n / 40) {
+                let entry = matrix.pattern.row_ptr[row];
+                matrix.values[entry] *= 1.25;
+            }
+            held.hint_next_solve(true, 1.0);
+            held.factor_solve_analyzed(&matrix, &rhs, &mut x).unwrap();
+            assert!(!held.analysis.as_ref().unwrap().woodbury_active);
+            let mut fresh = FaerSpdSolver::with_options(options);
+            fresh.analyze(&matrix.pattern).unwrap();
+            let mut x_ref = vec![0.0; n];
+            fresh
+                .factor_solve_analyzed(&matrix, &rhs, &mut x_ref)
+                .unwrap();
+            assert!(spd_reuse::bitwise_equal(&x, &x_ref), "refactor {side}");
+            // Without the hint (a new time step) the solver refactors.
+            let entry = matrix.pattern.row_ptr[5];
+            matrix.values[entry] *= 2.0;
+            held.factor_solve_analyzed(&matrix, &rhs, &mut x).unwrap();
+            assert!(!held.analysis.as_ref().unwrap().woodbury_active);
+            held.analysis = None;
+            fresh.analysis = None;
         }
     }
 
@@ -3614,42 +4192,49 @@ mod tests {
             }
         }
 
-        for mat in [&base, &partial] {
-            let mut ref_s = FaerSpdSolver::with_options(FaerOptions {
-                supernodal: Supernodal::Supernodal,
-                threads: 4,
-                par_min_rows: 0,
-                zero_prune: false,
-                par_top_solve: false,
-                ..FaerOptions::default()
-            });
-            let mut pruned_s = FaerSpdSolver::with_options(FaerOptions {
-                supernodal: Supernodal::Supernodal,
-                threads: 4,
-                par_min_rows: 0,
-                zero_prune: true,
-                par_top_solve: true,
-                ..FaerOptions::default()
-            });
-            ref_s.analyze(&mat.pattern).unwrap();
-            pruned_s.analyze(&mat.pattern).unwrap();
-            let mut x_ref = vec![0.0; n];
-            let mut x_pruned = vec![0.0; n];
-            for pass in 0..2 {
-                let mut m = mat.clone();
-                for i in 0..n {
-                    m.values[m.pattern.row_ptr[i]] += 0.25 * f64::from(pass);
+        for block_sparse in [false, true] {
+            for mat in [&base, &partial] {
+                let mut ref_s = FaerSpdSolver::with_options(FaerOptions {
+                    supernodal: Supernodal::Supernodal,
+                    threads: 4,
+                    par_min_rows: 0,
+                    zero_prune: false,
+                    block_sparse: false,
+                    par_top_solve: false,
+                    ..FaerOptions::default()
+                });
+                let mut pruned_s = FaerSpdSolver::with_options(FaerOptions {
+                    supernodal: Supernodal::Supernodal,
+                    threads: 4,
+                    par_min_rows: 0,
+                    zero_prune: true,
+                    block_sparse,
+                    par_top_solve: true,
+                    ..FaerOptions::default()
+                });
+                ref_s.analyze(&mat.pattern).unwrap();
+                pruned_s.analyze(&mat.pattern).unwrap();
+                let mut x_ref = vec![0.0; n];
+                let mut x_pruned = vec![0.0; n];
+                for pass in 0..2 {
+                    let mut m = mat.clone();
+                    for i in 0..n {
+                        m.values[m.pattern.row_ptr[i]] += 0.25 * f64::from(pass);
+                    }
+                    ref_s.factor(&m).unwrap();
+                    ref_s.solve(&rhs, &mut x_ref).unwrap();
+                    pruned_s.factor(&m).unwrap();
+                    pruned_s.solve(&rhs, &mut x_pruned).unwrap();
+                    let scale = x_ref.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+                    let worst = x_ref
+                        .iter()
+                        .zip(&x_pruned)
+                        .fold(0.0_f64, |a, (p, q)| a.max((p - q).abs()));
+                    assert!(
+                        worst <= 1e-12 * scale,
+                        "block_sparse={block_sparse} pass={pass} worst={worst:.3e}"
+                    );
                 }
-                ref_s.factor(&m).unwrap();
-                ref_s.solve(&rhs, &mut x_ref).unwrap();
-                pruned_s.factor(&m).unwrap();
-                pruned_s.solve(&rhs, &mut x_pruned).unwrap();
-                let scale = x_ref.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
-                let worst = x_ref
-                    .iter()
-                    .zip(&x_pruned)
-                    .fold(0.0_f64, |a, (p, q)| a.max((p - q).abs()));
-                assert!(worst <= 1e-12 * scale, "pass={pass} worst={worst:.3e}");
             }
         }
     }

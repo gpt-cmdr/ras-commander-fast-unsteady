@@ -45,6 +45,10 @@ pub mod swe_elm;
 pub mod tuning;
 mod weir_connectivity;
 
+/// The storage-connection gate switch outside free sluice flow, for callers that report it.
+pub use coupling::{
+    POOL_GATE_SUBMERGED_ENV, POOL_GATE_SUBMERGED_FEATURE, pool_gate_submerged_from_env,
+};
 /// The default-off assumption switch for imposed-stage ghosts, for callers that report it
 /// before a solve.
 pub use dw_partial::{IMPOSED_GHOSTS_DO_NOT_SEED_ENV, imposed_ghosts_do_not_seed_from_env};
@@ -52,7 +56,10 @@ pub use rule_switches::RuleSwitches;
 
 /// Rule switches of the diffusion-wave step (default on) and of the direct reach-end exchange
 /// (default off), for callers that report them before a solve.
-pub use dw::{DISCHARGE_AFTER_FLOOR_ENV, discharge_after_floor_from_env};
+pub use dw::{
+    DISCHARGE_AFTER_FLOOR_ENV, DRY_STEP_SKIP_ENV, discharge_after_floor_from_env,
+    dry_step_skip_from_env,
+};
 pub use model::{DIRECT_NATIVE_HANDOVER_ENV, direct_native_handover_from_env};
 
 /// A rule switch read from `name`: unset, empty or `0` is off and `1` is on.

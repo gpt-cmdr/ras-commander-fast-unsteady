@@ -86,7 +86,7 @@ computation-level output. Those requests are visible in two other files:
 | `write_detailed` | `detailed_output` | `Write Detailed` not 0 | plan text |
 | `computation_level_output` | `computation_level_output` | any `Computation Level Output *` key that is `True` | plan text |
 | `hdf_additional_output` | `additional_output_variables` | `HDF Additional Output Variables` names at least one variable (BaldEagle p06 names five) | plan HDF `Plan Parameters` |
-| `connection_output` | `structure_variables` | a same-mesh SA/2D connection (`Type` `Connection`, both sides the same 2D flow area) that no `Gate Groups/Attributes` row names; the request is `Connection = <name>` | plan HDF `Geometry/Structures/Attributes` and `Gate Groups/Attributes` |
+| `connection_output` | `structure_variables` | a same-mesh SA/2D connection (`Type` `Connection`, both sides the same 2D flow area) that no `Gate Groups/Attributes` row names and that has no centerline profile (`Table Info` `Centerline Profile (Count)` 0 or absent); the request is `Connection = <name>` | plan HDF `Geometry/Structures/Attributes`, `Gate Groups/Attributes` and `Table Info` |
 
 Rules:
 
@@ -103,11 +103,12 @@ Rules:
   `Write IC File at Sim End=-1`) is one entry with two `requests`.
 - The first occurrence of a key in a file wins.
 - `connection_output` is not a plan request. HEC-RAS 7.0.2 always writes `Structure Variables`
-  for a connection. For a same-mesh connection without gates its four columns report stages
-  whose rule is not yet reproduced, so the engine leaves the dataset and its station attributes
-  out of both `2D Hyd Conn/<name>` and `SA 2D Area Conn/<area> <name>` rather than writing
-  NaN or guessed values. It writes no gate datasets either, as native does not. Each such
-  connection is one entry, named in its request. The rest of the results HDF is written as usual.
+  for a connection. For a same-mesh connection without gates its four columns report the stages
+  of the cells either side of the low point of the centerline profile. Without a profile there is
+  no such point, so the engine leaves the dataset and its station attributes out of both
+  `2D Hyd Conn/<name>` and `SA 2D Area Conn/<area> <name>` rather than writing NaN or guessed
+  values. It writes no gate datasets either, as native does not. Each such connection is one
+  entry, named in its request. The rest of the results HDF is written as usual.
   The test is the writer's own: no `Geometry/Structures/Gate Groups/Attributes` row carries the
   connection's `Structure ID`. The `Gate Groups` column (`Gate Groups: 0`), or its absence, is
   reported as detail, so a table without that column still gives an entry and exit code 4.

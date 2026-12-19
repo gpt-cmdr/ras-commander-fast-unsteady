@@ -286,6 +286,9 @@ pub(crate) unsafe fn backward_supernode(
 pub(crate) struct FactorConfig<'a> {
     pub top_threads: usize,
     pub zero_prune: bool,
+    /// Enable column-tile block-sparse Schur complement GEMMs (`C -= sum_ct A[:,ct] B[:,ct]^T`)
+    /// skipping exact-zero 32x32 tiles even when `tile_ic_delta == 0.0`.
+    pub block_sparse: bool,
     /// Storage-scaled supernodal 32x32 Tile-IC drop budget (`0.0` = exact Cholesky).
     pub tile_ic_delta: f64,
     /// `1.0 / sqrt(D[fwd[p]])` in permuted order (`+inf` when `D <= 0.0`), length `n` when
@@ -341,6 +344,28 @@ impl SubtreePlan {
     }
 
     pub(crate) fn solve(
+        &mut self,
+        _: &faer::sparse::linalg::cholesky::supernodal::SymbolicSupernodalCholesky<u32>,
+        _: &[f64],
+        _: &mut [f64],
+        _: &mut Vec<f64>,
+        _: usize,
+    ) {
+        match *self {}
+    }
+
+    pub(crate) fn solve_forward(
+        &mut self,
+        _: &faer::sparse::linalg::cholesky::supernodal::SymbolicSupernodalCholesky<u32>,
+        _: &[f64],
+        _: &mut [f64],
+        _: &mut Vec<f64>,
+        _: usize,
+    ) {
+        match *self {}
+    }
+
+    pub(crate) fn solve_backward(
         &mut self,
         _: &faer::sparse::linalg::cholesky::supernodal::SymbolicSupernodalCholesky<u32>,
         _: &[f64],
@@ -653,6 +678,17 @@ mod plan {
     const BOT_NONZERO: u8 = 0;
     const BOT_ZERO: u8 = 1;
     const DIAG_ONLY: u8 = 2;
+    const BOT_SPARSE: u8 = 3;
+
+    #[inline]
+    fn is_bot_active(st: u8) -> bool {
+        st == BOT_NONZERO || st == BOT_SPARSE
+    }
+
+    /// Controls of the descendant updates of one supernode: (prune, smallest panel work worth
+    /// an active-column scan, Tile-IC on, direct scatter-loop cutoff, column-tile block-sparse
+    /// Schur GEMMs).
+    type UpdControls = (bool, usize, bool, usize, bool);
 
     const TILE: usize = 32;
 
@@ -691,8 +727,6 @@ mod plan {
         w_col: Vec<f64>,
         w_col_max: Vec<f64>,
         s_col_drop: Vec<f64>,
-        row_add: Vec<f64>,
-        row_cbound: Vec<f64>,
         mem: MemBuffer,
     }
 
@@ -710,6 +744,10 @@ mod plan {
         top: Vec<u32>,
         /// Elimination-tree depth (0 = a root) of each `top` supernode.
         top_level: Vec<u32>,
+        /// Elimination-tree level sets of `top` (leaf-most level first, heaviest-first within
+        /// each level): supernodes in the same level are independent for both factorization and
+        /// backward solve.
+        top_levels: Vec<Vec<u32>>,
         /// Pattern rows of each task supernode that stay inside its subtree.
         inside: Vec<u32>,
         /// Start of each task supernode's deferred forward-solve updates.
@@ -932,7 +970,7 @@ mod plan {
             for s in 0..n_sup {
                 let s_ncols = ncols(s);
                 let pat = pattern(s);
-                let n_tiles = if dense(s_ncols, pat.len()) {
+                let n_tiles = if s_ncols >= TILE && pat.len() >= TILE {
                     pat.len().div_ceil(TILE) * s_ncols.div_ceil(TILE)
                 } else {
                     0
@@ -961,6 +999,28 @@ mod plan {
                 .into_iter()
                 .map(|t| std::mem::take(&mut tasks[t]))
                 .collect();
+            // Partition `top` into elimination-tree level sets so independent top branches factor
+            // and backsolve in parallel without spin-lock barriers.
+            let mut top_depth = vec![0usize; n_sup];
+            let mut max_depth = 0usize;
+            for &s in &top {
+                let s = s as usize;
+                let d = top_depth[s];
+                if d > max_depth {
+                    max_depth = d;
+                }
+                let p = parent[s];
+                if p != NONE && is_top[p] && top_depth[p] <= d {
+                    top_depth[p] = d + 1;
+                }
+            }
+            let mut top_levels = vec![Vec::new(); if top.is_empty() { 0 } else { max_depth + 1 }];
+            for &s in &top {
+                top_levels[top_depth[s as usize]].push(s);
+            }
+            for level in &mut top_levels {
+                level.sort_by(|&a, &b| own[b as usize].total_cmp(&own[a as usize]).then(a.cmp(&b)));
+            }
             let top_share = top.iter().map(|&s| own[s as usize]).sum::<f64>() / total.max(1.0);
             let max_ncols = (0..n_sup).map(ncols).max().unwrap_or(0);
             let max_pat = (0..n_sup).map(|s| pattern(s).len()).max().unwrap_or(0);
@@ -974,6 +1034,7 @@ mod plan {
                 tasks,
                 top,
                 top_level,
+                top_levels,
                 inside,
                 deferred_ptr,
                 deferred: vec![0.0; deferred_total],
@@ -1003,7 +1064,7 @@ mod plan {
                 + self.defect.len())
                 + 4 * (self.desc.len()
                     + 2 * self.inside.len()
-                    + self.top_level.len()
+                    + 2 * self.top_level.len()
                     + self.replay_ops.len())
                 + self.bot_state.len()
                 + self.tile_nz.len()
@@ -1030,8 +1091,6 @@ mod plan {
                 w_col: vec![0.0; self.max_ncols],
                 w_col_max: vec![0.0; self.max_ncols],
                 s_col_drop: vec![0.0; self.max_ncols],
-                row_add: vec![0.0; self.max_pat],
-                row_cbound: vec![0.0; self.max_pat],
                 mem: MemBuffer::new(linalg::cholesky::llt::factor::cholesky_in_place_scratch::<
                     f64,
                 >(
@@ -1099,15 +1158,15 @@ mod plan {
             s_nrows: usize,
             s_pat_len: usize,
             block: &[f64],
-        ) -> bool {
+        ) -> u8 {
             let t0 = self.tile_ptr[s];
             let t1 = self.tile_ptr[s + 1];
             if t0 == t1 {
-                return true;
+                return BOT_NONZERO;
             }
             let n_rt = s_pat_len.div_ceil(TILE);
             let n_ct = s_ncols.div_ceil(TILE);
-            let mut any = false;
+            let mut nz_tiles = 0usize;
             for rt in 0..n_rt {
                 let r0 = rt * TILE;
                 let r1 = (r0 + TILE).min(s_pat_len);
@@ -1125,16 +1184,25 @@ mod plan {
                         }
                     }
                     self.tile_nz[t0 + rt * n_ct + ct].store(u8::from(nz), Ordering::Relaxed);
-                    any |= nz;
+                    if nz {
+                        nz_tiles += 1;
+                    }
                 }
             }
-            any
+            if nz_tiles == 0 {
+                BOT_ZERO
+            } else if nz_tiles * 2 <= n_rt * n_ct {
+                BOT_SPARSE
+            } else {
+                BOT_NONZERO
+            }
         }
 
-        /// Storage-scaled 32x32 supernodal Tile-IC dropping on `bot` of supernode `s`
-        /// (Theorems N2.1 & N2.2): drops any 32x32 tile whose exact symmetric error contribution
-        /// `|L_bot[r,j] * L_top[m,j]| / sqrt(D_i D_c)` keeps per-row defect `<= delta`,
-        /// protecting zero-storage and breakline-sliver rows automatically.
+        /// Storage-scaled 32x32 supernodal Tile-IC dropping on `bot` of supernode `s`: drops any
+        /// 32x32 tile (or individual weak row within a kept tile) whose exact symmetric error
+        /// contribution `|L_bot[r,j] * L_top[m,j]| / sqrt(D_i D_c)` keeps per-row storage-scaled
+        /// M-matrix defect `<= delta`, protecting zero-storage and narrow breakline cells
+        /// automatically.
         #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
         fn drop_bot_tiles(
             &self,
@@ -1147,7 +1215,7 @@ mod plan {
             delta: f64,
             inv_sqrt_d: &[f64],
             w: &mut Worker,
-        ) -> (usize, bool) {
+        ) -> (usize, u8) {
             let s_pat_len = s_pattern.len();
             // w_col[j] = sum_{m=j..s_ncols} |L_top[m, j]| * inv_sqrt_d[s_start + m]
             // w_col_max[j] = max_{m=j..s_ncols} (|L_top[m, j]| * inv_sqrt_d[s_start + m])
@@ -1217,7 +1285,7 @@ mod plan {
             let n_rt = s_pat_len.div_ceil(TILE);
             let n_ct = s_ncols.div_ceil(TILE);
             let mut dropped = 0usize;
-            let mut any_bot_nz = false;
+            let mut nz_tiles = 0usize;
 
             for rt in 0..n_rt {
                 let r0 = rt * TILE;
@@ -1266,7 +1334,7 @@ mod plan {
                         if tiled {
                             self.tile_nz[t0 + rt * n_ct + ct].store(1, Ordering::Relaxed);
                         }
-                        any_bot_nz = true;
+                        nz_tiles += 1;
                         continue;
                     }
 
@@ -1409,6 +1477,7 @@ mod plan {
                             }
                             let mut row_cb = 0.0_f64;
                             let mut row_prot = false;
+                            let mut r_scol = [0.0_f64; TILE];
                             for lj in 0..clen {
                                 let j = c0 + lj;
                                 let v = block[j * s_nrows + s_ncols + r0 + lr];
@@ -1418,20 +1487,30 @@ mod plan {
                                         row_prot = true;
                                         break;
                                     }
-                                    row_cb += v.abs() * isd_r * wm;
+                                    let sr = v.abs() * isd_r;
+                                    r_scol[lj] = sr;
+                                    row_cb += sr * wm;
                                 }
                             }
-                            if !row_prot
-                                && max_top_defect + row_cb <= delta
-                                && self.atomic_try_add_defect(row, add, delta)
-                            {
+                            if row_prot {
+                                tile_still_nz = true;
+                                continue;
+                            }
+                            let mut row_fast = max_top_defect + row_cb <= delta;
+                            if !row_fast && top_defect_dirty {
+                                flush_top_defects(
+                                    block,
+                                    &mut w.s_col_drop[..s_ncols],
+                                    &mut max_top_defect,
+                                );
+                                top_defect_dirty = false;
+                                row_fast = max_top_defect + row_cb <= delta;
+                            }
+                            if row_fast && self.atomic_try_add_defect(row, add, delta) {
                                 for lj in 0..clen {
                                     let j = c0 + lj;
-                                    let slot = &mut block[j * s_nrows + s_ncols + r0 + lr];
-                                    if *slot != 0.0 {
-                                        w.s_col_drop[j] += slot.abs() * isd_r;
-                                        *slot = 0.0;
-                                    }
+                                    block[j * s_nrows + s_ncols + r0 + lr] = 0.0;
+                                    w.s_col_drop[j] += r_scol[lj];
                                 }
                                 max_top_defect += row_cb;
                                 top_defect_dirty = true;
@@ -1444,144 +1523,43 @@ mod plan {
                             self.tile_nz[t0 + rt * n_ct + ct]
                                 .store(u8::from(tile_still_nz), Ordering::Relaxed);
                         }
-                        any_bot_nz |= tile_still_nz;
+                        if tile_still_nz {
+                            nz_tiles += 1;
+                        }
                     }
                 }
             }
             if top_defect_dirty {
                 flush_top_defects(block, &mut w.s_col_drop[..s_ncols], &mut max_top_defect);
             }
-            (dropped, any_bot_nz)
-        }
-
-        /// Fast column-major row-level storage-scaled dropping for small/medium subtree
-        /// supernodes (`s_ncols < TILE || s_pat_len < TILE`), eliminating near-zero far-field
-        /// fill-in rows before they propagate up the elimination tree.
-        #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-        fn drop_bot_rows(
-            &self,
-            s_start: usize,
-            s_ncols: usize,
-            s_nrows: usize,
-            s_pattern: &[u32],
-            block: &mut [f64],
-            delta: f64,
-            inv_sqrt_d: &[f64],
-            w: &mut Worker,
-        ) -> (usize, bool) {
-            let s_pat_len = s_pattern.len();
-            for j in 0..s_ncols {
-                let col = &block[j * s_nrows..j * s_nrows + s_ncols];
-                let mut acc = 0.0_f64;
-                let mut cmax = 0.0_f64;
-                for m in j..s_ncols {
-                    let v = col[m];
-                    if v != 0.0 {
-                        let isd = inv_sqrt_d[s_start + m];
-                        if !isd.is_finite() {
-                            acc = f64::INFINITY;
-                            cmax = f64::INFINITY;
-                            break;
-                        }
-                        let term = v.abs() * isd;
-                        acc += term;
-                        if term > cmax {
-                            cmax = term;
-                        }
-                    }
-                }
-                w.w_col[j] = acc;
-                w.w_col_max[j] = cmax;
-            }
-            w.row_add[..s_pat_len].fill(0.0);
-            w.row_cbound[..s_pat_len].fill(0.0);
-            for j in 0..s_ncols {
-                let wc = w.w_col[j];
-                let wm = w.w_col_max[j];
-                let col = &block[j * s_nrows + s_ncols..j * s_nrows + s_nrows];
-                for r in 0..s_pat_len {
-                    let v = col[r];
-                    if v != 0.0 {
-                        let av = v.abs();
-                        w.row_add[r] += av * wc;
-                        w.row_cbound[r] += av * wm;
-                    }
-                }
-            }
-            let mut max_top_defect = 0.0_f64;
-            for m in 0..s_ncols {
-                let d = f64::from_bits(self.defect[s_start + m].load(Ordering::Relaxed));
-                if d > max_top_defect {
-                    max_top_defect = d;
-                }
-            }
-            w.s_col_drop[..s_ncols].fill(0.0);
-            let mut dropped = 0usize;
-            let mut any_bot_nz = false;
-            let mut dirty = false;
-            for r in 0..s_pat_len {
-                let raw_add = w.row_add[r];
-                if raw_add == 0.0 {
-                    continue;
-                }
-                let row = s_pattern[r] as usize;
-                let isd_r = inv_sqrt_d[row];
-                if !isd_r.is_finite() || !raw_add.is_finite() {
-                    any_bot_nz = true;
-                    continue;
-                }
-                let add = raw_add * isd_r;
-                let cb = w.row_cbound[r] * isd_r;
-                if add <= delta
-                    && max_top_defect + cb <= delta
-                    && self.atomic_try_add_defect(row, add, delta)
-                {
-                    for j in 0..s_ncols {
-                        let slot = &mut block[j * s_nrows + s_ncols + r];
-                        if *slot != 0.0 {
-                            w.s_col_drop[j] += slot.abs() * isd_r;
-                            *slot = 0.0;
-                        }
-                    }
-                    max_top_defect += cb;
-                    dirty = true;
-                    dropped += 1;
-                } else {
-                    any_bot_nz = true;
-                }
-            }
-            if dirty {
-                for j in 0..s_ncols {
-                    let sj = w.s_col_drop[j];
-                    if sj <= 0.0 {
-                        continue;
-                    }
-                    let col = &block[j * s_nrows..j * s_nrows + s_ncols];
-                    for m in j..s_ncols {
-                        let ltmj = col[m];
-                        if ltmj != 0.0 {
-                            let add = inv_sqrt_d[s_start + m] * ltmj.abs() * sj;
-                            let atom = &self.defect[s_start + m];
-                            let next = f64::from_bits(atom.load(Ordering::Relaxed)) + add;
-                            atom.store(next.to_bits(), Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-            (dropped, any_bot_nz)
+            let state = if nz_tiles == 0 {
+                BOT_ZERO
+            } else if tiled && nz_tiles * 2 <= n_rt * n_ct {
+                BOT_SPARSE
+            } else {
+                BOT_NONZERO
+            };
+            (dropped, state)
         }
 
         /// Subtract descendant `d`'s outer product from the block of supernode `s` (at `c_ptr`,
         /// `s_nrows` rows): rows `d_pattern[off..off + nrows]` times columns
         /// `d_pattern[off..off + mid]`. Rows below `s_end` map to `row - s_start`, the others
-        /// through `g2l`. With `prune`, large panels pack their nonzero columns and rows first.
-        /// Returns whether the update touched off-diagonal entries of the top block, and rows
-        /// below it.
+        /// through `g2l`. With `prune`, a descendant whose 32x32 tile mask shows no nonzero tile
+        /// in the target columns is skipped, and (with `tile_schur`) a tile-sparse panel is
+        /// applied one column tile at a time over its nonzero tiles only; otherwise large
+        /// panels of a tile-sparse (or `BOT_SPARSE`) descendant pack their nonzero columns and
+        /// rows first. Returns whether the update touched off-diagonal entries of the top block,
+        /// rows below it, and rows below it through the dense unpacked path.
         ///
         /// # Safety
         /// `d` must be a finished descendant of `s`, and nothing else may access the target
         /// entries during the call.
-        #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+        #[allow(
+            clippy::too_many_arguments,
+            clippy::needless_range_loop,
+            clippy::too_many_lines
+        )]
         unsafe fn desc_update(
             &self,
             symbolic: &SymbolicSupernodalCholesky<u32>,
@@ -1593,9 +1571,9 @@ mod plan {
             g2l: &[u32],
             w: &mut Worker,
             par: Par,
-            (prune, min_scan_work, tile_ic, small_update): (bool, usize, bool, usize),
+            (prune, min_scan_work, tile_ic, small_update, tile_schur): UpdControls,
             rec: *mut StageTimes,
-        ) -> (bool, bool) {
+        ) -> (bool, bool, bool) {
             let feat = match instr_set().expect("checked when the plan was built") {
                 InstrSet::Avx512 => InstrSet::Avx512,
                 _ => InstrSet::Avx256,
@@ -1603,7 +1581,8 @@ mod plan {
             let val_ptr = symbolic.col_ptr_for_val();
             let d_pattern = symbolic.supernode(d).pattern();
             let d_ncols = (symbolic.supernode_end()[d] - symbolic.supernode_begin()[d]) as usize;
-            let d_nrows = d_pattern.len() + d_ncols;
+            let d_pat_len = d_pattern.len();
+            let d_nrows = d_pat_len + d_ncols;
             let d_base = val_ptr[d] as usize + d_ncols + off;
             let raw_work = nrows.saturating_mul(mid).saturating_mul(d_ncols);
             let _upd = UpdGuard::new(rec, raw_work > 32 * 32 * 32);
@@ -1618,9 +1597,210 @@ mod plan {
             let inside = rows.partition_point(|&row| (row as usize) < s_end);
             let alpha = -1.0f64;
 
-            // Active-column + active-row packing on medium/large panels (avoids scan overhead
-            // on tiny dense subtree updates where O(1) bot_state skipping already dominates).
-            if prune && raw_work >= min_scan_work {
+            // O(tiles) zero-B skip (bitwise exact) and column-tile block-sparse Schur GEMMs
+            // (`C -= sum_ct A[:,ct] B[:,ct]^T`) over the 32x32 tile mask recorded when `d` was
+            // factored: 2D separator bands often have 50%-98% zero tiles although whole-column
+            // and whole-row packing sees every row and column active.
+            let d_t0 = self.tile_ptr[d];
+            let d_t1 = self.tile_ptr[d + 1];
+            let tiled = prune && d_t1 > d_t0;
+            let mut tile_known_dense = false;
+            if tiled {
+                let d_n_ct = d_ncols.div_ceil(TILE);
+                let rt_start = off / TILE;
+                let rt_mid_end = (off + mid).div_ceil(TILE);
+                let rt_end = d_pat_len.div_ceil(TILE);
+                let d_tiles = &self.tile_nz[d_t0..d_t1];
+                let mut tile_work = 0usize;
+                for ct in 0..d_n_ct {
+                    let clen = ((ct + 1) * TILE).min(d_ncols) - ct * TILE;
+                    let mut b_rows = 0usize;
+                    for rt in rt_start..rt_mid_end {
+                        if d_tiles[rt * d_n_ct + ct].load(Ordering::Relaxed) != 0 {
+                            let p0 = (rt * TILE).max(off);
+                            let p1 = ((rt + 1) * TILE).min(off + mid);
+                            b_rows += p1 - p0;
+                        }
+                    }
+                    if b_rows == 0 {
+                        continue;
+                    }
+                    let mut a_rows = b_rows;
+                    let rt_mid_last = rt_mid_end - 1;
+                    if d_tiles[rt_mid_last * d_n_ct + ct].load(Ordering::Relaxed) != 0 {
+                        let p_end = ((rt_mid_last + 1) * TILE).min(d_pat_len);
+                        if p_end > off + mid {
+                            a_rows += p_end - (off + mid);
+                        }
+                    }
+                    for rt in rt_mid_end..rt_end {
+                        if d_tiles[rt * d_n_ct + ct].load(Ordering::Relaxed) != 0 {
+                            let p0 = rt * TILE;
+                            let p1 = ((rt + 1) * TILE).min(d_pat_len);
+                            a_rows += p1 - p0;
+                        }
+                    }
+                    tile_work = tile_work
+                        .saturating_add(a_rows.saturating_mul(b_rows).saturating_mul(clen));
+                }
+                if tile_work == 0 {
+                    return (false, false, false);
+                }
+                tile_known_dense = tile_work * 3 > raw_work * 2;
+                if tile_schur && raw_work >= 1024 && !tile_known_dense {
+                    let mut flags = (false, false);
+                    for ct in 0..d_n_ct {
+                        let has_b_tile = (rt_start..rt_mid_end)
+                            .any(|rt| d_tiles[rt * d_n_ct + ct].load(Ordering::Relaxed) != 0);
+                        if !has_b_tile {
+                            continue;
+                        }
+                        let c0 = ct * TILE;
+                        let c1 = (c0 + TILE).min(d_ncols);
+                        w.active_cols.clear();
+                        for j in c0..c1 {
+                            // SAFETY: `d` is finished and the slice lies within column `j`.
+                            let col = unsafe {
+                                std::slice::from_raw_parts(l.get().add(d_base + j * d_nrows), mid)
+                            };
+                            let mut col_nz = false;
+                            for rt in rt_start..rt_mid_end {
+                                if d_tiles[rt * d_n_ct + ct].load(Ordering::Relaxed) != 0 {
+                                    let r0 = (rt * TILE).saturating_sub(off);
+                                    let r1 = ((rt + 1) * TILE - off).min(mid);
+                                    if col[r0..r1].iter().any(|&v| v != 0.0) {
+                                        col_nz = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if col_nz {
+                                w.active_cols.push(j as u32);
+                            }
+                        }
+                        let k_ct = w.active_cols.len();
+                        if k_ct == 0 {
+                            continue;
+                        }
+                        w.active_rows.clear();
+                        let mut mid_ct = 0usize;
+                        let mut inside_ct = 0usize;
+                        for rt in rt_start..rt_end {
+                            if d_tiles[rt * d_n_ct + ct].load(Ordering::Relaxed) == 0 {
+                                continue;
+                            }
+                            let r0 = (rt * TILE).saturating_sub(off);
+                            let r1 = ((rt + 1) * TILE - off).min(nrows);
+                            let rlen = r1 - r0;
+                            w.row_nz[..rlen].fill(0);
+                            for &j in &w.active_cols {
+                                // SAFETY: within the finished block of `d`.
+                                let acol = unsafe {
+                                    std::slice::from_raw_parts(
+                                        l.get().add(d_base + j as usize * d_nrows + r0),
+                                        rlen,
+                                    )
+                                };
+                                for lr in 0..rlen {
+                                    if acol[lr] != 0.0 {
+                                        w.row_nz[lr] = 1;
+                                    }
+                                }
+                            }
+                            for lr in 0..rlen {
+                                if w.row_nz[lr] != 0 {
+                                    let r = r0 + lr;
+                                    if r < mid {
+                                        mid_ct += 1;
+                                    }
+                                    if r < inside {
+                                        inside_ct += 1;
+                                    }
+                                    w.active_rows.push(r as u32);
+                                }
+                            }
+                        }
+                        let nrows_ct = w.active_rows.len();
+                        if mid_ct == 0 {
+                            continue;
+                        }
+                        let need = nrows_ct * k_ct;
+                        if w.pack_a.len() < need {
+                            w.pack_a.resize(need, 0.0);
+                        }
+                        for (pj, &j) in w.active_cols.iter().enumerate() {
+                            // SAFETY: within the finished block of `d`.
+                            let acol = unsafe {
+                                std::slice::from_raw_parts(
+                                    l.get().add(d_base + j as usize * d_nrows),
+                                    nrows,
+                                )
+                            };
+                            let dst = &mut w.pack_a[pj * nrows_ct..(pj + 1) * nrows_ct];
+                            for (pr, &r) in w.active_rows.iter().enumerate() {
+                                dst[pr] = acol[r as usize];
+                            }
+                        }
+                        for (pr, &r) in w.active_rows.iter().enumerate() {
+                            w.row_idx[pr] = map(rows[r as usize]);
+                        }
+                        w.col_idx[..mid_ct].copy_from_slice(&w.row_idx[..mid_ct]);
+                        let ct_work = nrows_ct.saturating_mul(mid_ct).saturating_mul(k_ct);
+                        let gpar = if ct_work > 32 * 32 * 32 {
+                            par
+                        } else {
+                            Par::Seq
+                        };
+                        // SAFETY: `pack_a` holds column-major `nrows_ct x k_ct` with
+                        // `B = pack_a[0..mid_ct, :]^T`.
+                        unsafe {
+                            let a = w.pack_a.as_ptr();
+                            private_gemm_x86::gemm(
+                                DType::F64,
+                                IType::U32,
+                                feat,
+                                nrows_ct,
+                                mid_ct,
+                                k_ct,
+                                c_ptr as _,
+                                1,
+                                s_nrows as isize,
+                                w.row_idx.as_ptr() as _,
+                                w.col_idx.as_ptr() as _,
+                                DstKind::Lower,
+                                Accum::Add,
+                                a as _,
+                                1,
+                                nrows_ct as isize,
+                                false,
+                                core::ptr::null(),
+                                0,
+                                a as _,
+                                nrows_ct as isize,
+                                1,
+                                false,
+                                &raw const alpha as _,
+                                gpar.degree(),
+                            );
+                        }
+                        flags.0 |= inside_ct > 1;
+                        flags.1 |= nrows_ct > inside_ct;
+                    }
+                    return (flags.0, flags.1, false);
+                }
+            }
+
+            // Active-column + active-row packing only when the descendant is known to be sparse
+            // (a tile mask that is not mostly full, or `BOT_SPARSE`): a scan of a dense panel on
+            // a wet mesh costs more than it saves.
+            let worth_col_scan = prune
+                && raw_work >= min_scan_work
+                && if tiled {
+                    !tile_known_dense
+                } else {
+                    self.bot_state[d].load(Ordering::Relaxed) == BOT_SPARSE
+                };
+            if worth_col_scan {
                 w.active_cols.clear();
                 for j in 0..d_ncols {
                     // SAFETY: `d` is finished and `d_base + j * d_nrows + mid <= val_ptr[d+1]`.
@@ -1632,7 +1812,7 @@ mod plan {
                     }
                 }
                 if w.active_cols.is_empty() {
-                    return (false, false);
+                    return (false, false, false);
                 }
                 let k_nz = w.active_cols.len();
                 let worth_row_scan = tile_ic || k_nz * 2 <= d_ncols;
@@ -1668,7 +1848,7 @@ mod plan {
                     }
                     let nrows_nz = w.active_rows.len();
                     if mid_nz == 0 {
-                        return (false, false);
+                        return (false, false, false);
                     }
                     let packed_work = nrows_nz.saturating_mul(mid_nz).saturating_mul(k_nz);
                     if packed_work * 2 <= raw_work {
@@ -1730,7 +1910,7 @@ mod plan {
                                 gpar.degree(),
                             );
                         }
-                        return (inside_nz > 1, nrows_nz > inside_nz);
+                        return (inside_nz > 1, nrows_nz > inside_nz, false);
                     }
                 }
             }
@@ -1762,7 +1942,7 @@ mod plan {
                         }
                     }
                 }
-                return (inside > 1, nrows > inside);
+                return (inside > 1, nrows > inside, nrows > inside);
             }
             // SAFETY: `d` is a finished descendant.
             unsafe {
@@ -1795,7 +1975,7 @@ mod plan {
                     gpar.degree(),
                 );
             }
-            (inside > 1, nrows > inside)
+            (inside > 1, nrows > inside, nrows > inside)
         }
 
         /// Run every descendant update of supernode `s` (columns `s_start..s_end`) either as
@@ -1816,10 +1996,10 @@ mod plan {
             l: Shared,
             w: &mut Worker,
             par: Par,
-            pr: (bool, usize, bool, usize),
+            pr: UpdControls,
             chunks: usize,
             rec: *mut StageTimes,
-        ) -> (bool, bool) {
+        ) -> (bool, bool, bool) {
             let prune = pr.0;
             let ranges = |d: usize| {
                 let d_pattern = symbolic.supernode(d).pattern();
@@ -1827,9 +2007,10 @@ mod plan {
                 let mid = d_pattern[start..].partition_point(|&row| (row as usize) < s_end);
                 (start, mid, d_pattern.len() - start)
             };
-            let skip = |d: usize| prune && self.bot_state[d].load(Ordering::Relaxed) != BOT_NONZERO;
+            let skip =
+                |d: usize| prune && !is_bot_active(self.bot_state[d].load(Ordering::Relaxed));
             let g2l = std::mem::take(&mut w.global_to_local);
-            let mut flags = (false, false);
+            let mut flags = (false, false, false);
             if chunks <= 1 {
                 for &d in desc_slice {
                     let d = d as usize;
@@ -1858,6 +2039,7 @@ mod plan {
                     };
                     flags.0 |= f.0;
                     flags.1 |= f.1;
+                    flags.2 |= f.2;
                 }
             } else {
                 // Column boundaries balancing the lower-trapezoid area `sum_c (s_nrows - c)`.
@@ -1878,12 +2060,13 @@ mod plan {
                 let n_jobs = bounds.len() - 1;
                 let top_off = AtomicBool::new(false);
                 let bot_nz = AtomicBool::new(false);
+                let bot_dense = AtomicBool::new(false);
                 let c_shared = Shared(c_ptr);
                 let g2l_ref: &[u32] = &g2l;
                 spindle::for_each_raw(n_jobs, |job| {
                     let (c0, c1) = (bounds[job], bounds[job + 1]);
                     let mut cw = self.worker();
-                    let mut f = (false, false);
+                    let mut f = (false, false, false);
                     for &d in desc_slice {
                         let d = d as usize;
                         if skip(d) {
@@ -1917,6 +2100,7 @@ mod plan {
                         };
                         f.0 |= r.0;
                         f.1 |= r.1;
+                        f.2 |= r.2;
                     }
                     self.release(cw);
                     if f.0 {
@@ -1925,8 +2109,15 @@ mod plan {
                     if f.1 {
                         bot_nz.store(true, Ordering::Relaxed);
                     }
+                    if f.2 {
+                        bot_dense.store(true, Ordering::Relaxed);
+                    }
                 });
-                flags = (top_off.into_inner(), bot_nz.into_inner());
+                flags = (
+                    top_off.into_inner(),
+                    bot_nz.into_inner(),
+                    bot_dense.into_inner(),
+                );
             }
             w.global_to_local = g2l;
             flags
@@ -1994,7 +2185,7 @@ mod plan {
                         l,
                         w,
                         par,
-                        (false, usize::MAX, false, cfg.small_update),
+                        (false, usize::MAX, false, cfg.small_update, false),
                         chunks,
                         rec,
                     );
@@ -2026,7 +2217,7 @@ mod plan {
             // Rung 2B / Rung 3 zero-pruned fast path.
             let has_active_desc = desc_slice
                 .iter()
-                .any(|&d| self.bot_state[d as usize].load(Ordering::Relaxed) == BOT_NONZERO);
+                .any(|&d| is_bot_active(self.bot_state[d as usize].load(Ordering::Relaxed)));
             let mut has_top_off = false;
             let mut has_bot_nz = false;
             if !has_active_desc {
@@ -2083,6 +2274,7 @@ mod plan {
             }
             lap.mark(Stage::Asm);
 
+            let mut bot_touched_dense = false;
             if has_active_desc {
                 for (i, &row) in s_pattern.iter().enumerate() {
                     w.global_to_local[row as usize] = (i + s_ncols) as u32;
@@ -2090,7 +2282,7 @@ mod plan {
                 let c_ptr = block.as_mut_ptr();
                 let min_scan_work = if cfg.tile_ic_delta > 0.0 { 512 } else { 4096 };
                 // SAFETY: descendants are finished; this call owns the block of `s`.
-                let (a, b) = unsafe {
+                let (a, b, dense_bot) = unsafe {
                     self.desc_updates(
                         symbolic,
                         desc_slice,
@@ -2104,6 +2296,7 @@ mod plan {
                             min_scan_work,
                             cfg.tile_ic_delta > 0.0,
                             cfg.small_update,
+                            cfg.tile_ic_delta > 0.0 || cfg.block_sparse,
                         ),
                         chunks,
                         rec,
@@ -2111,6 +2304,7 @@ mod plan {
                 };
                 has_top_off |= a;
                 has_bot_nz |= b;
+                bot_touched_dense |= dense_bot;
             }
             lap.mark(Stage::Upd);
 
@@ -2145,9 +2339,13 @@ mod plan {
                     self.bot_state[s].store(BOT_ZERO, Ordering::Relaxed);
                     return Ok(0);
                 }
-                // Active-row packing for TRSM on large sparse supernode panels.
+                // Active-row packing for TRSM on large sparse supernode panels (skip scan when a
+                // dense descendant already populated `bot` in exact-Cholesky mode).
                 let mut trsm_done = false;
-                if s_ncols >= 32 && s_pat_len >= 64 {
+                if s_ncols >= 32
+                    && s_pat_len >= 64
+                    && (!bot_touched_dense || cfg.tile_ic_delta > 0.0)
+                {
                     w.row_nz[..s_pat_len].fill(0);
                     for j in 0..s_ncols {
                         let col = bot.rb().col(j).try_as_col_major().unwrap().as_slice();
@@ -2215,44 +2413,28 @@ mod plan {
             }
             lap.mark(Stage::Trsm);
 
-            if cfg.tile_ic_delta > 0.0 && s_pat_len >= 4 && s_ncols * s_pat_len >= 32 {
-                let (dropped, any_nz) = if s_ncols >= TILE && s_pat_len >= TILE {
-                    self.drop_bot_tiles(
-                        s,
-                        s_start,
-                        s_ncols,
-                        s_nrows,
-                        s_pattern,
-                        block,
-                        cfg.tile_ic_delta,
-                        cfg.inv_sqrt_d,
-                        w,
-                    )
-                } else {
-                    self.drop_bot_rows(
-                        s_start,
-                        s_ncols,
-                        s_nrows,
-                        s_pattern,
-                        block,
-                        cfg.tile_ic_delta,
-                        cfg.inv_sqrt_d,
-                        w,
-                    )
-                };
-                self.bot_state[s].store(
-                    if any_nz { BOT_NONZERO } else { BOT_ZERO },
-                    Ordering::Relaxed,
+            // Only apply Tile-IC dropping on tiled supernodes (`s_ncols >= 32 && s_pat_len >= 32`)
+            // where far-field separator fill-in dominates; avoids atomic defect overhead on tiny
+            // leaf supernodes whose entries are local strong couplings.
+            if cfg.tile_ic_delta > 0.0 && s_ncols >= TILE && s_pat_len >= TILE {
+                let (dropped, state) = self.drop_bot_tiles(
+                    s,
+                    s_start,
+                    s_ncols,
+                    s_nrows,
+                    s_pattern,
+                    block,
+                    cfg.tile_ic_delta,
+                    cfg.inv_sqrt_d,
+                    w,
                 );
+                self.bot_state[s].store(state, Ordering::Relaxed);
                 lap.mark(Stage::Post);
                 return Ok(dropped);
             }
 
-            let any_nz = self.record_tile_mask(s, s_ncols, s_nrows, s_pat_len, block);
-            self.bot_state[s].store(
-                if any_nz { BOT_NONZERO } else { BOT_ZERO },
-                Ordering::Relaxed,
-            );
+            let state = self.record_tile_mask(s, s_ncols, s_nrows, s_pat_len, block);
+            self.bot_state[s].store(state, Ordering::Relaxed);
             lap.mark(Stage::Post);
             Ok(0)
         }
@@ -2340,42 +2522,113 @@ mod plan {
             let leaf_wall = leaf_t0.elapsed().as_secs_f64();
             let top_t0 = Instant::now();
             let _timer = spd_reuse::timer("faer.numeric.top");
-            let mut w = self.worker();
-            let par = if cfg.top_threads > 1 {
-                Par::rayon(cfg.top_threads)
-            } else {
-                Par::Seq
-            };
             let begin = symbolic.supernode_begin();
             let mut top_recs =
                 vec![StageTimes::default(); if prof_on { self.top.len() } else { 0 }];
-            let mut run = || -> Result<usize, usize> {
-                let mut local_dropped = 0usize;
-                for (i, &s) in self.top.iter().enumerate() {
-                    // A supernode that starts past a failed column is never reached serially.
-                    if begin[s as usize] as usize > leaf_failure {
-                        break;
-                    }
-                    let rec: *mut StageTimes = if prof_on {
-                        &raw mut top_recs[i]
-                    } else {
-                        std::ptr::null_mut()
-                    };
-                    // SAFETY: every descendant is a finished task or an earlier top supernode.
-                    local_dropped += unsafe {
-                        self.factor_supernode(
-                            symbolic, s as usize, values, l, &mut w, par, cfg, prev_valid, rec,
-                        )
-                    }?;
+            // The profile record of top supernode `s` (null without the profile). `top` is
+            // ascending, so its position is a binary search; each supernode is factored once, so
+            // no two calls share a record. The address crosses into the parallel levels as an
+            // integer.
+            let recs_addr = top_recs.as_mut_ptr() as usize;
+            let top = &self.top;
+            let rec_of = move |s: u32| -> *mut StageTimes {
+                if prof_on {
+                    let i = top.binary_search(&s).expect("a top supernode");
+                    // SAFETY: `i < top.len() == top_recs.len()`.
+                    unsafe { (recs_addr as *mut StageTimes).add(i) }
+                } else {
+                    std::ptr::null_mut()
                 }
-                Ok(local_dropped)
             };
-            let top = if cfg.top_threads > 1 {
-                spindle::with_lock(cfg.top_threads, run)
-            } else {
-                run()
-            };
-            self.release(w);
+            // Elimination-tree level sets, leaf-most first: a level with at least `top_threads`
+            // supernodes factors them in parallel, one thread each; a narrower level factors its
+            // supernodes in turn with threaded dense kernels. A supernode that starts past a
+            // failed column is skipped (it is never reached serially).
+            let mut top_failure = leaf_failure;
+            let mut top_dropped = 0usize;
+            for level in &self.top_levels {
+                if cfg.top_threads > 1 && level.len() >= cfg.top_threads {
+                    let level_dropped = AtomicUsize::new(0);
+                    let level_fail = level
+                        .par_iter()
+                        .with_max_len(1)
+                        .map(|&s| {
+                            let s = s as usize;
+                            if begin[s] as usize > top_failure {
+                                return usize::MAX;
+                            }
+                            let mut w = self.worker();
+                            // SAFETY: every descendant is in `tasks` or an earlier level.
+                            let r = unsafe {
+                                self.factor_supernode(
+                                    symbolic,
+                                    s,
+                                    values,
+                                    l,
+                                    &mut w,
+                                    Par::Seq,
+                                    cfg,
+                                    prev_valid,
+                                    rec_of(s as u32),
+                                )
+                            };
+                            self.release(w);
+                            match r {
+                                Ok(d) => {
+                                    if d > 0 {
+                                        level_dropped.fetch_add(d, Ordering::Relaxed);
+                                    }
+                                    usize::MAX
+                                }
+                                Err(column) => column,
+                            }
+                        })
+                        .min()
+                        .unwrap_or(usize::MAX);
+                    top_dropped += level_dropped.into_inner();
+                    top_failure = top_failure.min(level_fail);
+                } else {
+                    let mut w = self.worker();
+                    let par = if cfg.top_threads > 1 {
+                        Par::rayon(cfg.top_threads)
+                    } else {
+                        Par::Seq
+                    };
+                    let mut run = || -> Result<usize, usize> {
+                        let mut local_dropped = 0usize;
+                        for &s in level {
+                            if begin[s as usize] as usize > top_failure {
+                                continue;
+                            }
+                            // SAFETY: every descendant is a finished task or an earlier level.
+                            local_dropped += unsafe {
+                                self.factor_supernode(
+                                    symbolic,
+                                    s as usize,
+                                    values,
+                                    l,
+                                    &mut w,
+                                    par,
+                                    cfg,
+                                    prev_valid,
+                                    rec_of(s),
+                                )
+                            }?;
+                        }
+                        Ok(local_dropped)
+                    };
+                    let res = if cfg.top_threads > 1 {
+                        spindle::with_lock(cfg.top_threads, run)
+                    } else {
+                        run()
+                    };
+                    self.release(w);
+                    match res {
+                        Ok(d) => top_dropped += d,
+                        Err(column) => top_failure = top_failure.min(column),
+                    }
+                }
+            }
             if prof_on {
                 let top_wall = top_t0.elapsed().as_secs_f64();
                 let (task_sum, task_max, sub_st) = *task_prof.lock().unwrap();
@@ -2408,21 +2661,32 @@ mod plan {
                     r.times.add(t);
                 }
             }
-            match (top, leaf_failure) {
-                (Err(column), leaf) => Err(column.min(leaf)),
-                (Ok(top_dropped), usize::MAX) => {
-                    if prune {
-                        self.bot_state_valid.store(true, Ordering::Relaxed);
-                    }
-                    Ok(dropped_total.into_inner() + top_dropped)
+            if top_failure != usize::MAX {
+                Err(top_failure)
+            } else {
+                if prune {
+                    self.bot_state_valid.store(true, Ordering::Relaxed);
                 }
-                (Ok(_), column) => Err(column),
+                Ok(dropped_total.into_inner() + top_dropped)
             }
         }
 
         /// Solve `L Lᵀ x = x` in place (in the factorization's ordering).
-        #[allow(clippy::needless_range_loop)]
         pub(crate) fn solve(
+            &mut self,
+            symbolic: &SymbolicSupernodalCholesky<u32>,
+            l: &[f64],
+            x: &mut [f64],
+            tmp: &mut Vec<f64>,
+            par_top_threads: usize,
+        ) {
+            self.solve_forward(symbolic, l, x, tmp, par_top_threads);
+            self.solve_backward(symbolic, l, x, tmp, par_top_threads);
+        }
+
+        /// The forward half of [`Self::solve`]: `L y = x` in place.
+        #[allow(clippy::needless_range_loop)]
+        pub(crate) fn solve_forward(
             &mut self,
             symbolic: &SymbolicSupernodalCholesky<u32>,
             l: &[f64],
@@ -2470,6 +2734,27 @@ mod plan {
                             // SAFETY: task owns its columns; bot is identically zero.
                             unsafe { forward_top_only(ls, start, x.get()) };
                             continue;
+                        } else if st == BOT_SPARSE {
+                            let t0 = this.tile_ptr[s];
+                            let t1 = this.tile_ptr[s + 1];
+                            if t1 > t0 {
+                                // SAFETY: task owns its subtree's columns and deferred range.
+                                unsafe {
+                                    forward_supernode_tiled(
+                                        &l[val_ptr[s] as usize..val_ptr[s + 1] as usize],
+                                        ls,
+                                        start,
+                                        pat,
+                                        this.inside[s] as usize,
+                                        &this.tile_nz[t0..t1],
+                                        x.get(),
+                                        deferred.get().add(this.deferred_ptr[s]),
+                                        &mut w.tmp,
+                                        1,
+                                    );
+                                }
+                                continue;
+                            }
                         }
                     }
                     // SAFETY: the task owns its subtree's columns and its own deferred range.
@@ -2508,7 +2793,8 @@ mod plan {
                             }
                             let t0 = this.tile_ptr[s];
                             let t1 = this.tile_ptr[s + 1];
-                            if t1 > t0 {
+                            let is_dense = dense(ls.ncols(), pat.len());
+                            if t1 > t0 && (st == BOT_SPARSE || is_dense) {
                                 // SAFETY: exclusive, serial.
                                 unsafe {
                                     forward_supernode_tiled(
@@ -2521,7 +2807,7 @@ mod plan {
                                         x.get(),
                                         std::ptr::null_mut(),
                                         tmp,
-                                        par_top_threads,
+                                        if is_dense { par_top_threads } else { 1 },
                                     );
                                 }
                                 continue;
@@ -2542,7 +2828,7 @@ mod plan {
                     }
                     ReplayOp::Deferred(s) => {
                         let s = s as usize;
-                        if use_sparse && this.bot_state[s].load(Ordering::Relaxed) != BOT_NONZERO {
+                        if use_sparse && !is_bot_active(this.bot_state[s].load(Ordering::Relaxed)) {
                             continue;
                         }
                         let pat = symbolic.supernode(s).pattern();
@@ -2561,43 +2847,125 @@ mod plan {
                 }
             }
             drop(t_fwd_top);
-            // Backward: the top first, then the subtrees in parallel.
+        }
+
+        /// The backward half of [`Self::solve`]: `Lᵀ x = y` in place.
+        #[allow(clippy::needless_range_loop)]
+        pub(crate) fn solve_backward(
+            &mut self,
+            symbolic: &SymbolicSupernodalCholesky<u32>,
+            l: &[f64],
+            x: &mut [f64],
+            tmp: &mut Vec<f64>,
+            par_top_threads: usize,
+        ) {
+            assert_eq!(l.len(), symbolic.len_val());
+            assert_eq!(x.len(), self.n);
+            if tmp.len() < self.max_pat {
+                tmp.resize(self.max_pat, 0.0);
+            }
+            let val_ptr = symbolic.col_ptr_for_val();
+            let begin = symbolic.supernode_begin();
+            let end = symbolic.supernode_end();
+            let block = |s: usize| {
+                let pat = symbolic.supernode(s).pattern();
+                let ncols = (end[s] - begin[s]) as usize;
+                let ls = MatRef::from_column_major_slice(
+                    &l[val_ptr[s] as usize..val_ptr[s + 1] as usize],
+                    ncols + pat.len(),
+                    ncols,
+                );
+                (ls, begin[s] as usize, pat)
+            };
+            let x = Shared(x.as_mut_ptr());
+            let this = &*self;
+            let use_sparse = this.bot_state_valid.load(Ordering::Relaxed);
+            // Backward: top elimination-tree level sets in reverse (independent branches at each
+            // level solve in parallel), then subtrees in parallel.
             let t_bwd_top = spd_reuse::timer("faer.solve.bwd_top");
-            for &s in this.top.iter().rev() {
-                let s = s as usize;
-                let (ls, start, pat) = block(s);
-                if use_sparse {
-                    let st = this.bot_state[s].load(Ordering::Relaxed);
-                    if st == DIAG_ONLY {
-                        // SAFETY: exclusive, serial.
-                        unsafe { solve_diag_only(ls, start, x.get()) };
-                        continue;
-                    } else if st == BOT_ZERO {
-                        // SAFETY: exclusive, serial.
-                        unsafe { backward_top_only(ls, start, x.get()) };
-                        continue;
-                    }
-                    let t0 = this.tile_ptr[s];
-                    let t1 = this.tile_ptr[s + 1];
-                    if t1 > t0 {
-                        // SAFETY: exclusive, serial.
-                        unsafe {
-                            backward_supernode_tiled(
-                                &l[val_ptr[s] as usize..val_ptr[s + 1] as usize],
-                                ls,
-                                start,
-                                pat,
-                                &this.tile_nz[t0..t1],
-                                x.get(),
-                                tmp,
-                                par_top_threads,
-                            );
+            for level in this.top_levels.iter().rev() {
+                if par_top_threads > 1 && level.len() >= 2 {
+                    level.par_iter().with_max_len(1).for_each(|&s| {
+                        let s = s as usize;
+                        let mut w = this.worker();
+                        let (ls, start, pat) = block(s);
+                        if use_sparse {
+                            let st = this.bot_state[s].load(Ordering::Relaxed);
+                            if st == DIAG_ONLY {
+                                // SAFETY: supernodes within a level own disjoint columns.
+                                unsafe { solve_diag_only(ls, start, x.get()) };
+                                this.release(w);
+                                return;
+                            } else if st == BOT_ZERO {
+                                // SAFETY: supernodes within a level own disjoint columns.
+                                unsafe { backward_top_only(ls, start, x.get()) };
+                                this.release(w);
+                                return;
+                            }
+                            let t0 = this.tile_ptr[s];
+                            let t1 = this.tile_ptr[s + 1];
+                            let is_dense = dense(ls.ncols(), pat.len());
+                            if t1 > t0 && (st == BOT_SPARSE || is_dense) {
+                                // SAFETY: reads solved higher-level ancestors; writes own columns.
+                                unsafe {
+                                    backward_supernode_tiled(
+                                        &l[val_ptr[s] as usize..val_ptr[s + 1] as usize],
+                                        ls,
+                                        start,
+                                        pat,
+                                        &this.tile_nz[t0..t1],
+                                        x.get(),
+                                        &mut w.tmp,
+                                        1,
+                                    );
+                                }
+                                this.release(w);
+                                return;
+                            }
                         }
-                        continue;
+                        // SAFETY: reads solved higher-level ancestors; writes own columns.
+                        unsafe { backward_supernode(ls, start, pat, x.get(), &mut w.tmp) };
+                        this.release(w);
+                    });
+                } else {
+                    for &s in level {
+                        let s = s as usize;
+                        let (ls, start, pat) = block(s);
+                        if use_sparse {
+                            let st = this.bot_state[s].load(Ordering::Relaxed);
+                            if st == DIAG_ONLY {
+                                // SAFETY: exclusive, serial.
+                                unsafe { solve_diag_only(ls, start, x.get()) };
+                                continue;
+                            } else if st == BOT_ZERO {
+                                // SAFETY: exclusive, serial.
+                                unsafe { backward_top_only(ls, start, x.get()) };
+                                continue;
+                            }
+                            let t0 = this.tile_ptr[s];
+                            let t1 = this.tile_ptr[s + 1];
+                            let is_dense = dense(ls.ncols(), pat.len());
+                            if t1 > t0 && (st == BOT_SPARSE || is_dense) {
+                                // SAFETY: exclusive, serial.
+                                unsafe {
+                                    backward_supernode_tiled(
+                                        &l[val_ptr[s] as usize..val_ptr[s + 1] as usize],
+                                        ls,
+                                        start,
+                                        pat,
+                                        &this.tile_nz[t0..t1],
+                                        x.get(),
+                                        tmp,
+                                        if is_dense { par_top_threads } else { 1 },
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        // SAFETY: exclusive, serial.
+                        unsafe { backward_supernode(ls, start, pat, x.get(), tmp) };
                     }
                 }
-                // SAFETY: exclusive, serial.
-                unsafe { backward_supernode(ls, start, pat, x.get(), tmp) };
             }
             drop(t_bwd_top);
             let t_bwd_sub = spd_reuse::timer("faer.solve.bwd_sub");
@@ -2616,6 +2984,25 @@ mod plan {
                             // SAFETY: task owns its columns; bot is identically zero.
                             unsafe { backward_top_only(ls, start, x.get()) };
                             continue;
+                        } else if st == BOT_SPARSE {
+                            let t0 = this.tile_ptr[s];
+                            let t1 = this.tile_ptr[s + 1];
+                            if t1 > t0 {
+                                // SAFETY: reads solved ancestors, writes only this subtree's columns.
+                                unsafe {
+                                    backward_supernode_tiled(
+                                        &l[val_ptr[s] as usize..val_ptr[s + 1] as usize],
+                                        ls,
+                                        start,
+                                        pat,
+                                        &this.tile_nz[t0..t1],
+                                        x.get(),
+                                        &mut w.tmp,
+                                        1,
+                                    );
+                                }
+                                continue;
+                            }
                         }
                     }
                     // SAFETY: reads solved ancestors, writes only this subtree's columns.

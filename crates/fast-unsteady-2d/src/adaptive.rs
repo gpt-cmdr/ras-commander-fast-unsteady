@@ -80,9 +80,10 @@ impl NativeCourantControls {
 /// Native 7.0.2 Courant stepping (docs/2d-rain-adaptive.md, "Courant stepping rules").
 ///
 /// Steps are `S / divisor`, where `S` is the mapping interval over 2^(maximum doublings) and the
-/// divisor is the starting divisor `k` scaled by a power of two. Time runs on integer ticks of the
-/// starting step over 2^(maximum halvings), so every accepted step and every mapping instant is an
-/// exact tick count.
+/// divisor is the starting divisor `k` scaled by a power of two. A base step of at least `2S`
+/// starts on the highest rung `S · 2^m` at or below it ([`start_level`]). Time runs on integer
+/// ticks of the starting step over 2^(maximum halvings), so every accepted step and every mapping
+/// instant is an exact tick count.
 ///
 /// The ladder stops at the set doublings. Our assumption is a largest step equal to a ladder
 /// period `D`: when the mapping interval is not a whole multiple of the base step times
@@ -99,8 +100,12 @@ pub struct NativeStepController {
     sync_seconds: f64,
     /// Starting divisor: the starting step is `sync_seconds / start_divisor`.
     start_divisor: u64,
-    /// Power-of-two level relative to the starting step (negative: halved).
+    /// Power-of-two level relative to `sync_seconds / start_divisor` (negative: halved).
     level: i32,
+    /// The level the ladder starts on: 0, or, when the base step is at least twice
+    /// `sync_seconds`, the highest rung `sync_seconds * 2^m` at or below the base step
+    /// ([`start_level`]).
+    start_level: i32,
     /// The highest level: the set doublings, or under [`COURANT_ACCEPT_NATIVE_ENV`] the level
     /// whose step is the ladder period `D`.
     top_level: i32,
@@ -172,6 +177,7 @@ impl NativeStepController {
                 2 * whole
             }
         };
+        let start_level = start_level(base_seconds, mapping_seconds, settings.max_doublings);
         let top_level = if accept_native {
             top_level(
                 base_seconds,
@@ -181,13 +187,15 @@ impl NativeStepController {
             )
         } else {
             settings.max_doublings as i32
-        };
+        }
+        .max(start_level);
         Ok(Self {
             settings,
             mapping_seconds,
             sync_seconds,
             start_divisor,
-            level: 0,
+            level: start_level,
+            start_level,
             top_level,
             low_courant_steps: 0,
             rules,
@@ -201,25 +209,42 @@ impl NativeStepController {
     }
 
     pub(crate) fn restore_state(&mut self, level: i32, low_courant_steps: u32) {
-        self.level = level.clamp(-(self.settings.max_halvings as i32), self.top_level);
+        self.level = level.clamp(self.floor_level(), self.top_level);
         self.low_courant_steps = low_courant_steps;
+    }
+
+    /// The lowest level: the starting level less the maximum halvings. HEC-RAS 7.0.2 counts the
+    /// halvings from the step it starts on (the Chippewa_2D p02 SWE-ELM run with Max Courant
+    /// 0.1 starts at 15 s and halves to 3.75 s, not to the 1.875 s below its 7.5 s rung).
+    fn floor_level(&self) -> i32 {
+        self.start_level - self.settings.max_halvings as i32
     }
 
     /// Ticks of the largest step the ladder can take.
     pub(crate) fn largest_ticks(&self) -> i64 {
-        1_i64 << (self.settings.max_halvings as i32 + self.top_level)
+        1_i64 << (self.top_level - self.floor_level())
     }
 
-    /// Seconds per tick.
+    /// Seconds per tick: the step of the lowest level.
     pub fn tick_seconds(&self) -> f64 {
-        self.sync_seconds
-            / (self.start_divisor as f64 * f64::from(1_u32 << self.settings.max_halvings))
+        let floor = self.floor_level();
+        if floor <= 0 {
+            self.sync_seconds / (self.start_divisor as f64 * 2_f64.powi(-floor))
+        } else {
+            self.sync_seconds / self.start_divisor as f64 * 2_f64.powi(floor)
+        }
+    }
+
+    /// Ticks per mapping interval over `k`: 2^(d - floor). The starting level never exceeds the
+    /// set doublings, so the shift is not negative.
+    fn tick_shift(&self) -> u32 {
+        (self.settings.max_doublings as i32 - self.floor_level()) as u32
     }
 
     /// Whole ticks in `seconds`, when it is an exact multiple of the tick.
     pub fn ticks(&self, seconds: i64) -> Option<i64> {
-        // seconds / tick = seconds * k * 2^(h + d) / mapping, exact in integers.
-        let shift = self.settings.max_halvings + self.settings.max_doublings;
+        // seconds / tick = seconds * k * 2^(d - floor) / mapping, exact in integers.
+        let shift = self.tick_shift();
         let numerator = i128::from(seconds) * i128::from(self.start_divisor) * (1_i128 << shift);
         let mapping = i128::from(self.mapping_seconds);
         (numerator % mapping == 0).then(|| (numerator / mapping) as i64)
@@ -227,7 +252,7 @@ impl NativeStepController {
 
     /// The tick at or before `seconds` and whether `seconds` falls exactly on it.
     pub fn position(&self, seconds: i64) -> (i64, bool) {
-        let shift = self.settings.max_halvings + self.settings.max_doublings;
+        let shift = self.tick_shift();
         let numerator = i128::from(seconds) * i128::from(self.start_divisor) * (1_i128 << shift);
         let mapping = i128::from(self.mapping_seconds);
         (
@@ -243,7 +268,7 @@ impl NativeStepController {
 
     /// The next step in ticks.
     pub fn next_ticks(&self) -> i64 {
-        1_i64 << (self.settings.max_halvings as i32 + self.level)
+        1_i64 << (self.level - self.floor_level())
     }
 
     /// The next step in seconds. Under
@@ -300,7 +325,7 @@ impl NativeStepController {
 
     /// The largest step on the controller's ladder, in ticks.
     pub fn max_ladder_ticks(&self) -> i64 {
-        1_i64 << (self.settings.max_halvings as i32 + self.top_level)
+        self.largest_ticks()
     }
 
     /// Apply the Courant limits after an opt-in multirate macro-step covering `substeps`
@@ -328,9 +353,7 @@ impl NativeStepController {
             }
         } else {
             self.low_courant_steps = 0;
-            if fine_courant > self.settings.maximum
-                && self.level > -(self.settings.max_halvings as i32)
-            {
+            if fine_courant > self.settings.maximum && self.level > self.floor_level() {
                 self.level -= 1;
             }
         }
@@ -357,12 +380,29 @@ impl NativeStepController {
             }
         } else {
             self.low_courant_steps = 0;
-            if courant > self.settings.maximum && self.level > -(self.settings.max_halvings as i32)
-            {
+            if courant > self.settings.maximum && self.level > self.floor_level() {
                 self.level -= 1;
             }
         }
     }
+}
+
+/// The level the ladder starts on, relative to the rung `mapping / 2^doublings`: the largest `m`
+/// in `0..=doublings` with `mapping · 2^m ≤ base · 2^doublings`, that is the highest rung
+/// `(mapping / 2^doublings) · 2^m` at or below the base step. 0 when the base step is below twice
+/// that rung, where the starting step is the rung itself or the divisor rule below it.
+///
+/// HEC-RAS 7.0.2 runs of Chippewa_2D p02 (2 min mapping interval, four doublings, rung 7.5 s):
+/// with a 20 s base step both the SWE-ELM and the diffusion-wave runs start at 15 s, and with a
+/// 1 min base step both start at 60 s.
+fn start_level(base_seconds: i64, mapping_seconds: i64, doublings: u32) -> i32 {
+    let base = i128::from(base_seconds) << doublings;
+    let mapping = i128::from(mapping_seconds);
+    let mut level = 0;
+    while level < doublings && mapping << (level + 1) <= base {
+        level += 1;
+    }
+    level as i32
 }
 
 /// The highest level the ladder reaches above a starting step of `mapping / (2^doublings · k)`
@@ -433,6 +473,72 @@ mod tests {
                 "base {base} mapping {mapping} doublings {doublings}"
             );
         }
+    }
+
+    /// Chippewa_2D p02 Courant controls: 2 min mapping, four doublings, two halvings, count to
+    /// double 5.
+    fn chippewa(minimum: f64, maximum: f64) -> NativeCourantControls {
+        NativeCourantControls {
+            minimum,
+            maximum,
+            count_to_double: 5,
+            max_doublings: 4,
+            max_halvings: 2,
+        }
+    }
+
+    /// A base step of at least twice the rung starts on the highest rung at or below it. HEC-RAS
+    /// 7.0.2, Chippewa_2D p02 with Courant stepping: 20 s starts at 15 s (SWE-ELM and diffusion
+    /// wave), 60 s at 60 s; the rung is 120 s / 16 = 7.5 s.
+    #[test]
+    fn a_base_step_above_twice_the_rung_starts_on_the_highest_rung_below_it() {
+        for (base, start) in [(20, 15.0), (60, 60.0), (10, 7.5), (15, 15.0), (120, 120.0)] {
+            let c = NativeStepController::new(chippewa(1.5, 4.0), base, 120).unwrap();
+            assert_eq!(c.next_seconds(), start, "base {base}");
+            assert_eq!(
+                c.ticks(120),
+                Some((120.0 / c.tick_seconds()) as i64),
+                "base {base}"
+            );
+        }
+        assert_eq!(start_level(20, 120, 4), 1);
+        assert_eq!(start_level(60, 120, 4), 3);
+        assert_eq!(start_level(600, 120, 4), 4, "never above the set doublings");
+        assert_eq!(start_level(120, 1800, 2), 0);
+        assert_eq!(start_level(600, 1800, 2), 0, "below twice the rung");
+    }
+
+    /// The native ladders of the Chippewa_2D p02 Courant runs, replayed with their reported
+    /// Courant numbers: Min 1.5 / Max 4 takes 15 s ×6, 30 s ×5, then 60 s; Min 0.45 / Max 1
+    /// stays at 15 s; Max 0.1 halves twice from 15 s and stops at 3.75 s.
+    #[test]
+    fn chippewa_native_ladders_replay() {
+        let ladder = |controls, courant_per_second: f64, steps: usize| {
+            let mut c = NativeStepController::new(controls, 20, 120).unwrap();
+            let mut ticks = 0;
+            let mut out: Vec<(f64, usize)> = Vec::new();
+            for _ in 0..steps {
+                let dt = c.next_seconds();
+                match out.last_mut() {
+                    Some((s, n)) if *s == dt => *n += 1,
+                    _ => out.push((dt, 1)),
+                }
+                ticks += c.next_ticks();
+                c.accept(ticks, courant_per_second * dt);
+            }
+            out
+        };
+        // 0.6358 at 15 s: 0.04239 per second on the inflow face.
+        let rate = 0.6358 / 15.0;
+        assert_eq!(
+            ladder(chippewa(1.5, 4.0), rate, 247),
+            [(15.0, 6), (30.0, 5), (60.0, 236)]
+        );
+        assert_eq!(ladder(chippewa(0.45, 1.0), rate, 960), [(15.0, 960)]);
+        assert_eq!(
+            ladder(chippewa(0.04, 0.1), rate, 3836),
+            [(15.0, 1), (7.5, 1), (3.75, 3834)]
+        );
     }
 
     #[test]

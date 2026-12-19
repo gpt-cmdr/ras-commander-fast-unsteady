@@ -74,6 +74,19 @@ pub(crate) struct Input {
     pipe_center: f32,
     /// Twice the plan's gravity, in float32 (`plan_gravity`).
     two_g: f32,
+    /// The plan's 1D-2D weir submergence decay exponent, applied to the opening's
+    /// submergence factor.
+    submergence_exponent: f32,
+}
+
+impl Input {
+    /// The breach with the plan's 1D-2D weir submergence decay exponent.
+    pub(crate) fn with_submergence_exponent(self, submergence_exponent: f32) -> Self {
+        Self {
+            submergence_exponent,
+            ..self
+        }
+    }
 }
 
 /// Parse the executable sidecar record, whose node is the hydraulic structure identity.
@@ -130,6 +143,7 @@ pub(crate) fn read(sidecar: &str, two_g: f32) -> Result<Option<Input>, String> {
         formation_seconds: 3600.0 * f64::from(number(timing[2])?),
         pipe_center: number(timing[3])?,
         two_g,
+        submergence_exponent: 1.0,
     };
     if input.node == 0
         || input.station < 0.0
@@ -319,7 +333,10 @@ impl Input {
         let correction = if tail_depth == 0.0 {
             ogee
         } else {
-            ogee * crate::mesh_connection::ogee_submergence((hw - tw) / depth)
+            ogee * crate::mesh_connection::decayed(
+                crate::mesh_connection::ogee_submergence((hw - tw) / depth),
+                self.submergence_exponent,
+            )
         };
         let pipe_weir = coefficient * opening.width * power * correction;
         (
@@ -388,7 +405,10 @@ impl Input {
             let drowned = if ratio >= 1.0 {
                 1.0
             } else {
-                crate::mesh_connection::ogee_submergence(ratio)
+                crate::mesh_connection::decayed(
+                    crate::mesh_connection::ogee_submergence(ratio),
+                    self.submergence_exponent,
+                )
             };
             let discharge =
                 free * drowned * crate::mesh_connection::ogee_ratio(mean_depth / design_head);
@@ -575,6 +595,26 @@ mod tests {
         let submerged = free * crate::mesh_connection::ogee_submergence(0.5);
         assert_eq!(result.discharge, submerged);
         assert_eq!(result.area, 200.0);
+        // The plan's weir decay exponent raises the submergence factor only.
+        let decayed = input.with_submergence_exponent(3.0).open_piece(
+            opening,
+            615.0,
+            20.0,
+            [493.0, 520.0],
+            [605.0; 2],
+        );
+        let factor = crate::mesh_connection::ogee_submergence(0.5);
+        assert!(factor < 1.0);
+        assert_eq!(decayed.discharge, free * super::pow32(factor, 3.0));
+        assert_eq!(decayed.area, result.area);
+        let free_flow = input.with_submergence_exponent(3.0).open_piece(
+            opening,
+            615.0,
+            20.0,
+            [493.0, 520.0],
+            [590.0; 2],
+        );
+        assert_eq!(free_flow.discharge, free);
     }
 
     #[test]

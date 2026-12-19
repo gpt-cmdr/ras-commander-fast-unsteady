@@ -182,6 +182,25 @@ pub fn discharge_after_floor_from_env() -> Result<bool, String> {
     crate::env_switch_default_on(DISCHARGE_AFTER_FLOOR_ENV)
 }
 
+/// Switch for a rule, on by default: a step that starts with every cell at its minimum
+/// elevation, with no cell source and no face term that brings water into a cell, keeps its
+/// stages and solves nothing. It reports the record of a step without a solve (no iteration,
+/// no residual or correction cell, status 0, the full domain active) and a zero discharge on
+/// every face but the prescribed fluxes. `0` restores the solve.
+///
+/// Graded against HEC-RAS 7.0.2 on a same-mesh rain plan whose rain starts after 30 minutes on
+/// a dry mesh: native reports that record and a zero velocity on every face for each step
+/// before the rain, and its cells stay dry. The solve instead moves water between dry cells
+/// over connection faces whose crest lies below both cells, so one tail-water cell held
+/// 0.149 ft before any rain fell (0.064 ft still at one hour), and the connection beside it
+/// started from that water.
+pub const DRY_STEP_SKIP_ENV: &str = "FAST_UNSTEADY_DW_SKIP_DRY_STEP";
+
+/// Whether [`DRY_STEP_SKIP_ENV`] leaves the rule on (the default).
+pub fn dry_step_skip_from_env() -> Result<bool, String> {
+    crate::env_switch_default_on(DRY_STEP_SKIP_ENV)
+}
+
 /// Environment variable controlling the unmasked outer-iteration skip (`DD.6`).
 /// - Unset, empty, `"0"`, or `"off"`: disabled (exact baseline outer-iteration control).
 /// - `"1"`, `"on"`, or `"vol"`: skip redundant outer iteration 2 when outer iteration 1
@@ -342,6 +361,8 @@ pub struct DiffusionWave<'a> {
     /// Rule switch, on by default ([`DISCHARGE_AFTER_FLOOR_ENV`]): the face discharges see the
     /// stages floored at the cell minimum.
     discharge_after_floor: bool,
+    /// Rule switch, on by default ([`DRY_STEP_SKIP_ENV`]): a dry, unfed step solves nothing.
+    dry_step_skip: bool,
     /// [`crate::assumed_rules::RAIN_LAST_ENV`], off by default: a cell's source joins its
     /// balance after every boundary term.
     rain_last: bool,
@@ -549,6 +570,7 @@ impl<'a> DiffusionWave<'a> {
             last_solve_seconds: None,
             imposed_ghosts_do_not_seed: imposed_ghosts_do_not_seed_from_env()?,
             discharge_after_floor: discharge_after_floor_from_env()?,
+            dry_step_skip: dry_step_skip_from_env()?,
             rain_last: false,
             outer2_skip: outer2_skip_from_env()?,
             diag: DwDiag::from_env(),
@@ -700,6 +722,11 @@ impl<'a> DiffusionWave<'a> {
             {
                 return Err(format!("cell {i}: invalid initial stage or source rate"));
             }
+        }
+        if self.dry_step_skip
+            && dry_and_unfed(mesh, previous_stage, face_terms, source_rates, interior)?
+        {
+            return Ok(self.skip_dry_step(previous_stage, face_terms));
         }
         let flow_area = self.area;
         let workers = self.workers.clone();
@@ -983,20 +1010,17 @@ impl<'a> DiffusionWave<'a> {
             }
             drop(p_product);
             let p_scan = crate::prof::phase("dw.residual_scan");
-            let maximum_volume_residual = rhs.iter().map(|x| x.abs()).fold(0.0, f64::max);
-            let mut residual_depth = (0.0, -1);
-            let mut unmasked_residual_depth = 0.0_f64;
-            correction = (0.0, -1);
-            for (i, (&current, &outer)) in stage.iter().zip(outer_stage.iter()).enumerate() {
-                let depth_res = rhs[i].abs() / residual_area[i];
-                if depth_res > unmasked_residual_depth {
-                    unmasked_residual_depth = depth_res;
-                }
-                if current > f64::from(mesh.cells[i].minimum_elevation) {
-                    update_maximum(&mut residual_depth, depth_res, i);
-                    update_maximum(&mut correction, (current - outer).abs(), i);
-                }
-            }
+            let (maximum_volume_residual, unmasked_residual_depth, residual_depth, scanned) =
+                residual_scan(
+                    parallel.map(|(pool, _)| pool),
+                    mesh,
+                    rhs,
+                    residual_area,
+                    &stage,
+                    outer_stage,
+                    None,
+                );
+            correction = scanned;
             // Native tests the residual evaluated before each solve. When the
             // unconditional first solve of an outer iteration starts within tolerance,
             // the inner loop ends after that solve without a new residual test.
@@ -1708,27 +1732,16 @@ impl<'a> DiffusionWave<'a> {
             drop(p_product);
 
             let p_scan = crate::prof::phase("dw.residual_scan");
-            let mut maximum_volume_residual = 0.0_f64;
-            let mut residual_depth = (0.0, -1);
-            correction = (0.0, -1);
-            for (i, ((&current, &outer), &active)) in stage
-                .iter()
-                .zip(outer_stage.iter())
-                .zip(is_active.iter())
-                .enumerate()
-            {
-                if active {
-                    continue;
-                }
-                let abs_r = rhs[i].abs();
-                if abs_r > maximum_volume_residual {
-                    maximum_volume_residual = abs_r;
-                }
-                if current > f64::from(mesh.cells[i].minimum_elevation) {
-                    update_maximum(&mut residual_depth, abs_r / residual_area[i], i);
-                    update_maximum(&mut correction, (current - outer).abs(), i);
-                }
-            }
+            let (maximum_volume_residual, _, residual_depth, scanned) = residual_scan(
+                parallel.map(|(pool, _)| pool),
+                mesh,
+                rhs,
+                residual_area,
+                &stage,
+                outer_stage,
+                Some(is_active),
+            );
+            correction = scanned;
             drop(p_scan);
 
             let converged_inner = (inner_iterations > 0 || maximum_volume_residual == 0.0)
@@ -1924,6 +1937,26 @@ impl<'a> DiffusionWave<'a> {
         ))
     }
 
+    /// The step [`DRY_STEP_SKIP_ENV`] leaves unsolved: the stages stay, the record is that of a
+    /// step without a solve, and only the prescribed fluxes carry a discharge.
+    fn skip_dry_step(&mut self, previous_stage: &[f64], terms: &[FaceTerm]) -> Step {
+        self.outer_reference.copy_from_slice(previous_stage);
+        self.diagnostics = dw_iteration_record(0, 0, (0.0, -1), (0.0, -1), true, 100.0);
+        let discharge = terms
+            .iter()
+            .map(|&term| match term {
+                FaceTerm::Flux { discharge } => discharge,
+                _ => 0.0,
+            })
+            .collect();
+        Step {
+            stage: previous_stage.to_vec(),
+            discharge,
+            iterations: 0,
+            maximum_volume_residual: 0.0,
+        }
+    }
+
     fn finish_step(
         &self,
         mut stage: Vec<f64>,
@@ -2030,6 +2063,52 @@ fn row_product(
     sum
 }
 
+/// Whether a step starts dry and unfed ([`DRY_STEP_SKIP_ENV`]): every cell at its minimum
+/// elevation and without a source, no prescribed flux into a cell, no imposed stage above its
+/// cell, and no interior transfer with a discharge.
+fn dry_and_unfed(
+    mesh: &crate::mesh::Mesh,
+    stage: &[f64],
+    terms: &[FaceTerm],
+    source_rates: &[f64],
+    interior: Option<&dyn InteriorFlux>,
+) -> Result<bool, String> {
+    let dry = stage
+        .iter()
+        .zip(source_rates)
+        .zip(&mesh.cells)
+        .all(|((&z, &rate), cell)| z <= f64::from(cell.minimum_elevation) && rate == 0.0);
+    if !dry {
+        return Ok(false);
+    }
+    for (face, &term) in terms.iter().enumerate() {
+        let fed = match (term, mesh.boundary_cell(face)) {
+            (FaceTerm::Flux { discharge }, Some((_, sign))) => f64::from(sign) * discharge < 0.0,
+            (FaceTerm::Flux { discharge }, None) => discharge != 0.0,
+            (
+                FaceTerm::Stage {
+                    conductance,
+                    elevation,
+                },
+                Some((cell, _)),
+            ) => conductance > 0.0 && elevation > stage[cell],
+            _ => false,
+        };
+        if fed {
+            return Ok(false);
+        }
+    }
+    let Some(interior) = interior else {
+        return Ok(true);
+    };
+    let transfers = interior.evaluate(stage)?;
+    if transfers.iter().any(|t| t.discharge != 0.0) {
+        return Ok(false);
+    }
+    interior.applied(&transfers);
+    Ok(true)
+}
+
 /// The discharge of one face term at `stage`.
 #[inline]
 pub(crate) fn face_discharge(
@@ -2057,6 +2136,150 @@ pub(crate) fn update_maximum(maximum: &mut (f64, i32), value: f64, cell: usize) 
     if maximum.1 < 0 || value > maximum.0 {
         *maximum = (value, cell as i32);
     }
+}
+
+/// `update_maximum` over a run of values, split so that runs can be scanned apart and
+/// joined in order with the serial result: the first candidate, and the first largest
+/// of the candidates that are numbers. The serial scan keeps a first candidate that is
+/// not a number (no later value compares greater), and otherwise the first largest.
+#[derive(Clone, Copy)]
+struct MaxPick {
+    first: (f64, i32),
+    best: (f64, i32),
+}
+
+impl MaxPick {
+    const NONE: Self = Self {
+        first: (0.0, -1),
+        best: (0.0, -1),
+    };
+
+    #[inline]
+    fn offer(&mut self, value: f64, cell: usize) {
+        if self.first.1 < 0 {
+            self.first = (value, cell as i32);
+        }
+        if !value.is_nan() && (self.best.1 < 0 || value > self.best.0) {
+            self.best = (value, cell as i32);
+        }
+    }
+
+    /// `self` covers the cells before `later`.
+    fn join(self, later: Self) -> Self {
+        Self {
+            first: if self.first.1 < 0 {
+                later.first
+            } else {
+                self.first
+            },
+            best: if later.best.1 >= 0 && (self.best.1 < 0 || later.best.0 > self.best.0) {
+                later.best
+            } else {
+                self.best
+            },
+        }
+    }
+
+    fn result(self) -> (f64, i32) {
+        if self.first.1 < 0 || self.first.0.is_nan() {
+            self.first
+        } else {
+            self.best
+        }
+    }
+}
+
+/// The residual scan of one Newton iteration, equal to the serial loop at any split.
+#[derive(Clone, Copy)]
+struct ResidualScan {
+    /// Largest |volume residual| over the scanned (not skipped) cells.
+    volume: f64,
+    /// Largest depth residual over the scanned cells, wet or dry.
+    unmasked: f64,
+    /// Depth residual over the wet scanned cells.
+    depth: MaxPick,
+    /// |stage - outer stage| over the wet scanned cells.
+    correction: MaxPick,
+}
+
+impl ResidualScan {
+    fn join(self, later: Self) -> Self {
+        Self {
+            volume: self.volume.max(later.volume),
+            unmasked: self.unmasked.max(later.unmasked),
+            depth: self.depth.join(later.depth),
+            correction: self.correction.join(later.correction),
+        }
+    }
+}
+
+/// Cells per task of the parallel residual scan: fixed, so the split does not depend
+/// on the thread count (the join is exact at any split in any case).
+const SCAN_CHUNK: usize = 16_384;
+
+/// Scan `rhs` (volume residuals), the depth residuals `|rhs| / residual_area` and the
+/// stage corrections, skipping the cells marked in `skip`. A cell is wet when its stage is
+/// above its minimum elevation. Returns `(max |rhs|, max depth residual, (depth residual,
+/// cell), (correction, cell))`; the cell indices are the serial loop's.
+#[allow(clippy::too_many_arguments)]
+fn residual_scan(
+    pool: Option<&ThreadPool>,
+    mesh: &crate::mesh::Mesh,
+    rhs: &[f64],
+    residual_area: &[f64],
+    stage: &[f64],
+    outer_stage: &[f64],
+    skip: Option<&[bool]>,
+) -> (f64, f64, (f64, i32), (f64, i32)) {
+    let n = stage.len();
+    let scan = |range: std::ops::Range<usize>| {
+        let mut out = ResidualScan {
+            volume: 0.0,
+            unmasked: 0.0,
+            depth: MaxPick::NONE,
+            correction: MaxPick::NONE,
+        };
+        for i in range {
+            if skip.is_some_and(|skip| skip[i]) {
+                continue;
+            }
+            let abs_r = rhs[i].abs();
+            if abs_r > out.volume {
+                out.volume = abs_r;
+            }
+            let depth_res = abs_r / residual_area[i];
+            if depth_res > out.unmasked {
+                out.unmasked = depth_res;
+            }
+            let current = stage[i];
+            if current > f64::from(mesh.cells[i].minimum_elevation) {
+                out.depth.offer(depth_res, i);
+                out.correction.offer((current - outer_stage[i]).abs(), i);
+            }
+        }
+        out
+    };
+    let total = match pool.filter(|_| n > SCAN_CHUNK) {
+        Some(pool) => {
+            use rayon::prelude::*;
+            let parts: Vec<ResidualScan> = pool.install(|| {
+                (0..n.div_ceil(SCAN_CHUNK))
+                    .into_par_iter()
+                    .map(|c| scan(c * SCAN_CHUNK..n.min((c + 1) * SCAN_CHUNK)))
+                    .collect()
+            });
+            let mut parts = parts.into_iter();
+            let first = parts.next().expect("at least one chunk");
+            parts.fold(first, ResidualScan::join)
+        }
+        None => scan(0..n),
+    };
+    (
+        total.volume,
+        total.unmasked,
+        total.depth.result(),
+        total.correction.result(),
+    )
 }
 
 pub(crate) fn iteration_record(
@@ -2168,6 +2391,99 @@ mod tests {
         // The returned stage is floored either way.
         assert_eq!(off.stage, [101.0, 100.5]);
         assert_eq!(on.stage, [101.0, 100.5]);
+    }
+}
+
+#[cfg(test)]
+mod dry_step_tests {
+    use super::*;
+    use crate::forcing::tests::two_cell_area;
+    use fast_unsteady_linalg::skyline::SkylineSolver;
+
+    fn controls() -> StepControls {
+        StepControls {
+            seconds: 30.0,
+            theta: 1.0,
+            stage_tolerance: 1e-10,
+            volume_tolerance: 1e-10,
+            max_iterations: 40,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        }
+    }
+
+    #[test]
+    fn a_dry_unfed_step_keeps_its_stages_and_reports_no_solve() {
+        let area = two_cell_area();
+        let mut engine = DiffusionWave::new(&area, Box::new(SkylineSolver::new())).unwrap();
+        let (_, sign) = area.mesh.boundary_cell(0).unwrap();
+        let outflow = f64::from(sign) * 0.25;
+        // Both cells at their minimum, an outflow from cell 0 and an open face between them.
+        let terms = [
+            FaceTerm::Flux { discharge: outflow },
+            FaceTerm::Closed,
+            FaceTerm::Interior { conductance: 5.0 },
+        ];
+        let stage = [100.0, 100.5];
+        let step = engine
+            .step(&stage, &terms, &[0.0, 0.0], controls())
+            .unwrap();
+        assert_eq!(step.stage, stage);
+        assert_eq!(step.iterations, 0);
+        assert_eq!(step.discharge, [outflow, 0.0, 0.0]);
+        let record = engine.diagnostics();
+        assert_eq!(
+            (record.inner, record.outer, record.status),
+            (0, 0, 0),
+            "{record:?}"
+        );
+        assert_eq!((record.residual.1, record.correction.1), (-1, -1));
+        assert_eq!(record.percent_active, 100.0);
+        engine.dry_step_skip = false;
+        let solved = engine
+            .step(&stage, &terms, &[0.0, 0.0], controls())
+            .unwrap();
+        assert!(solved.iterations > 0);
+    }
+
+    #[test]
+    fn a_source_a_wet_cell_an_inflow_or_a_higher_stage_is_solved() {
+        let area = two_cell_area();
+        let mesh = &area.mesh;
+        let (_, sign) = mesh.boundary_cell(0).unwrap();
+        let sign = f64::from(sign);
+        let skip = |stage: &[f64], terms: &[FaceTerm], rain: &[f64]| {
+            dry_and_unfed(mesh, stage, terms, rain, None).unwrap()
+        };
+        let dry = [100.0, 100.5];
+        let open = FaceTerm::Interior { conductance: 5.0 };
+        let closed = [FaceTerm::Closed, FaceTerm::Closed, open];
+        let with = |first: FaceTerm| [first, FaceTerm::Closed, open];
+        assert!(skip(&dry, &closed, &[0.0, 0.0]));
+        assert!(!skip(&[100.01, 100.5], &closed, &[0.0, 0.0]));
+        assert!(!skip(&dry, &closed, &[0.0, 1e-9]));
+        assert!(!skip(
+            &dry,
+            &with(FaceTerm::Flux { discharge: -sign }),
+            &[0.0, 0.0]
+        ));
+        assert!(skip(
+            &dry,
+            &with(FaceTerm::Flux { discharge: sign }),
+            &[0.0, 0.0]
+        ));
+        let stage_at = |elevation| FaceTerm::Stage {
+            conductance: 1.0,
+            elevation,
+        };
+        assert!(!skip(&dry, &with(stage_at(100.2)), &[0.0, 0.0]));
+        assert!(skip(&dry, &with(stage_at(99.0)), &[0.0, 0.0]));
+        let transfer = [
+            FaceTerm::Closed,
+            FaceTerm::Closed,
+            FaceTerm::Flux { discharge: 0.5 },
+        ];
+        assert!(!skip(&dry, &transfer, &[0.0, 0.0]));
     }
 }
 

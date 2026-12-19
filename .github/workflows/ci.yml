@@ -241,8 +241,8 @@ jobs:
         if: matrix.features == 'default'
         run: python -I scripts/third-party-crates.py --check THIRD_PARTY_NOTICES.md
 
-      # faer's nightly (AVX-512) and rayon features would break bit equality; private-gemm-x86
-      # stays at the baselines' 0.1.22.
+      # faer's nightly (AVX-512) feature would break bit equality; rayon ships with faer-parallel
+      # in release (Par::Seq at one thread); private-gemm-x86 stays at the baselines' 0.1.22.
       - name: faer features and pins
         if: matrix.features == 'default'
         run: python -I scripts/check-faer-features.py

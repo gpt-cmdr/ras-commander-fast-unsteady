@@ -10,6 +10,7 @@
 
 mod accuracy_tier;
 mod dispatch;
+mod ensemble;
 mod solver_env;
 
 use dispatch::Route;
@@ -136,7 +137,8 @@ USAGE:
       geometry.same_mesh_experimental (experimental same-mesh SA/2D routing) or plan.breach.
       plan.weir_submergence_decay_exponent admits a non-default 1D-2D weir submergence decay
       exponent on a 2D-only diffusion-wave plan whose SA/2D connections all route overflow
-      through mesh faces (Use 2D for Overflow).
+      through mesh faces (Use 2D for Overflow) or join a storage area to a 2D area by the
+      level-pool coupling; crest and breach submergence factors are raised to the exponent.
       With geometry.same_mesh_experimental, the Geometry/Connections names and polylines of the
       admitted connections are accepted, and an area precipitation record may run beside them.
       geometry.same_mesh_crest_above_last_knot also reads a stepped same-mesh crest face above
@@ -214,8 +216,9 @@ USAGE:
       the CPU AMG solver. A GPU failure, a solve that misses the tolerance included, ends the
       run; nothing falls back. gpu-amg needs a build with the gpu-amg feature and is otherwise
       refused (route.backend_unavailable). Settings come from FAST_UNSTEADY_AMG_{TOL,MAX_ITERS,
-      THREADS} and FAST_UNSTEADY_GPU_AMG_{TOL,MAX_ITERS,MIN_N,DEVICE,CYCLE,FP64,V_FP32,PRECISION,FREEZE_STEPS,
-      MAX_VRAM_MB} plus FAST_UNSTEADY_GPU_POD_K and FAST_UNSTEADY_GPU_VRAM_ACTIVE; a value that cannot be used is refused (solver.setting_invalid) and never
+      THREADS,PAR_MIN_N,SMOOTHER,V_FP32,CHEB_DEGREE,CHEB_RATIO} and FAST_UNSTEADY_GPU_AMG_{TOL,MAX_ITERS,
+      MIN_N,DEVICE,CYCLE,FP64,V_FP32,PRECISION,FREEZE_STEPS,MAX_VRAM_MB} plus FAST_UNSTEADY_GPU_POD_K
+      and FAST_UNSTEADY_GPU_VRAM_ACTIVE; a value that cannot be used is refused (solver.setting_invalid) and never
       replaced by a default. The GPU solver accepts a solve when its squared residual is within
       1.05 times the squared tolerance, a residual up to 1.0247 times the tolerance. The
       VRAM-resident diffusion-wave path is experimental and unqualified: it runs only as
@@ -261,6 +264,17 @@ USAGE:
       fast-unsteady-omitted-outputs/v1), stderr carries one warning line per omission, and the
       exit code is 4 instead of 0, for every omitted output including the DSS file. Parity
       covers the results HDF only (docs/omitted-outputs.md).
+      --rain-scale X (opt-in, experimental, unqualified) multiplies every rain depth and rate
+      the 2D plan reads by X (finite, positive): one storm of a multi-storm ensemble on the same
+      mesh. Without it the rain is read unchanged, bit for bit.
+  fast-unsteady solve-ensemble <PLAN_HDF> --rain-scales X1,X2,... --out-dir <DIR>
+        [--ensemble-mode concurrent|sequential] [solve flags...]
+      Opt-in, experimental: run one solve per rain scale (each as solve --rain-scale Xk --out
+      <DIR>/storm-k.hdf with the remaining solve flags). concurrent (the default) advances all
+      storms at once in one process, each in its own thread and, with --solver gpu-amg-vram, its
+      own VRAM-resident session and CUDA stream on the shared device; sequential runs them one
+      after another. Prints a JSON summary (wall time, storms per hour, per-storm exit and wall
+      time). Exit 0 when every storm exits 0 or 4, else 1.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --placeholder [--x XNN]
       As P0: write a schema-only placeholder (every hydraulic value NaN, marked).
   fast-unsteady time <PLAN_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--repeat N] [--x XNN]
@@ -323,6 +337,8 @@ struct Args {
     require_intel_libm: bool,
     screening_ratio: Option<usize>,
     screening_macro_dt: Option<f64>,
+    /// `--rain-scale`: the opt-in storm multiplier on the 2D rain.
+    rain_scale: Option<f64>,
 }
 
 impl Args {
@@ -445,6 +461,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         require_intel_libm: false,
         screening_ratio: None,
         screening_macro_dt: None,
+        rain_scale: None,
     };
     let mut it = args.iter();
     while let Some(s) = it.next() {
@@ -569,6 +586,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("--screening-macro-dt must be finite and positive".into());
                 }
                 a.screening_macro_dt = Some(dt);
+            }
+            "--rain-scale" => {
+                let x: f64 = it
+                    .next()
+                    .ok_or("--rain-scale needs a positive number")?
+                    .parse()
+                    .map_err(|_| "--rain-scale needs a finite positive number")?;
+                if !x.is_finite() || x <= 0.0 {
+                    return Err("--rain-scale must be finite and positive".into());
+                }
+                a.rain_scale = Some(x);
             }
             "--repeat" => {
                 a.repeat = it
@@ -866,6 +894,13 @@ fn amg_report(backend: Backend) -> serde_json::Value {
         "max_iters": o.max_iters,
         "threads": o.threads,
         "threads_note": "0 means all available cores",
+        "par_min_n": o.par_min_n,
+        "smoother": o.effective_smoother().name(),
+        "v_fp32": o.v_fp32,
+        "chebyshev_degree": o.cheb_degree,
+        "chebyshev_ratio": o.cheb_ratio,
+        "fp32_cycles": s.fp32_cycles,
+        "fp32_cycle_fallbacks": s.fp32_cycle_fallback,
         "solves": s.solves,
         "dense_direct_solves": s.dense_direct_solves,
         "iterations": s.iterations,
@@ -972,6 +1007,9 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
             "newton_solves": s.vram_dw.newton_solves,
             "outer_iterations": s.vram_dw.outer_iterations,
             "krylov_iters_total": s.vram_dw.krylov_iters_total,
+            "dry_step_skip": s.vram_dw.dry_step_skip,
+            "dry_steps_skipped": s.vram_dw.dry_steps_skipped,
+            "face_velocity_envelope": s.vram_dw.face_velocity_envelope,
         },
     })
 }
@@ -1005,6 +1043,13 @@ fn gpu_amg_notice(s: &fast_unsteady_gpu_dw_cuda::GpuAmgStats, min_n: usize) -> O
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("solve-ensemble") {
+        return ensemble::run(
+            &argv[1..],
+            run,
+            ExitCode::from(omitted_outputs::WARNING_EXIT_CODE),
+        );
+    }
     // Profiling aid: FAST_UNSTEADY_PROFILE_REPEAT=N repeats a `solve` N times in one process
     // (the output is removed between runs) so a sampling profiler sees enough samples.
     let repeat: usize = std::env::var("FAST_UNSTEADY_PROFILE_REPEAT")
@@ -1084,6 +1129,18 @@ fn run(argv: &[String]) -> ExitCode {
             Err(refusal) => return setting_refused(cmd, &refusal),
         }
     }
+    // The opt-in storm multiplier holds for the rest of this command, on this thread only, so
+    // concurrent ensemble storms each read their own rain.
+    let _rain_scale = match args.rain_scale {
+        Some(x) => match fast_unsteady_2d::precipitation::RainScale::set(x) {
+            Ok(guard) => {
+                eprintln!("fast-unsteady: note: opt-in storm rain scale {x} (unqualified)");
+                Some(guard)
+            }
+            Err(e) => return fail(2, e),
+        },
+        None => None,
+    };
     let screening_multirate = match fast_unsteady_2d::multirate::screening_config_from_env(
         args.screening_ratio,
         args.screening_macro_dt,
@@ -1162,9 +1219,20 @@ fn run(argv: &[String]) -> ExitCode {
             fast_unsteady_2d::DISCHARGE_AFTER_FLOOR_ENV
         );
     }
+    let dw_skip_dry_step = match fast_unsteady_2d::dry_step_skip_from_env() {
+        Ok(on) => on,
+        Err(e) => return fail(2, e),
+    };
+    if !dw_skip_dry_step {
+        eprintln!(
+            "fast-unsteady: note: {}=0 (the earlier rule: a dry, unfed step is solved).",
+            fast_unsteady_2d::DRY_STEP_SKIP_ENV
+        );
+    }
     let direct_rule_switches = [
         ("direct_native_handover", direct_native_handover),
         ("dw_discharge_after_floor", dw_discharge_after_floor),
+        ("dw_skip_dry_step", dw_skip_dry_step),
     ];
     let cn_rounding_native = match fast_unsteady_2d::infiltration::cn_rounding_native_from_env() {
         Ok(on) => on,
@@ -1374,6 +1442,19 @@ fn run(argv: &[String]) -> ExitCode {
                         );
                         caps.unqualified_features_used
                             .push(fast_unsteady_2d::mesh_connection::TWO_MESH_CREST_LAWS_FEATURE);
+                    }
+                    Ok(false) => {}
+                    Err(e) => return fail(1, e),
+                }
+                match fast_unsteady_2d::pool_gate_submerged_from_env() {
+                    Ok(true) => {
+                        eprintln!(
+                            "fast-unsteady: note: {} is on: storage-connection gate states \
+                             outside free sluice flow take the same-mesh gate law",
+                            fast_unsteady_2d::POOL_GATE_SUBMERGED_ENV
+                        );
+                        caps.unqualified_features_used
+                            .push(fast_unsteady_2d::POOL_GATE_SUBMERGED_FEATURE);
                     }
                     Ok(false) => {}
                     Err(e) => return fail(1, e),
@@ -1642,7 +1723,7 @@ fn run(argv: &[String]) -> ExitCode {
                                     "libm": libm, "error": r, "refusals": [r]});
                                 record_pool_balance(&mut receipt, per_segment_pool_balance);
                                 record_lateral_weir_switches(&mut receipt, lateral_weir_switches);
-                                record_direct_rule_switches(&mut receipt, direct_rule_switches);
+                                record_direct_rule_switches(&mut receipt, &direct_rule_switches);
                                 record_core_switches(&mut receipt, core_switches);
                                 record_low_tailwater(&mut receipt, low_tailwater_lookup);
                                 print(&receipt);
@@ -1804,7 +1885,7 @@ fn run(argv: &[String]) -> ExitCode {
             record_pool_balance(&mut receipt, per_segment_pool_balance);
             record_lateral_weir_switches(&mut receipt, lateral_weir_switches);
             record_rule_switches(&mut receipt, rule_switches);
-            record_direct_rule_switches(&mut receipt, direct_rule_switches);
+            record_direct_rule_switches(&mut receipt, &direct_rule_switches);
             record_core_switches(&mut receipt, core_switches);
             receipt["cn_rounding_native"] = json!(cn_rounding_native);
             receipt["courant_accept_native"] = json!(courant_accept_native);
@@ -2015,9 +2096,9 @@ fn record_rule_switches(receipt: &mut serde_json::Value, switches: RuleSwitches)
     receipt["same_mesh_user_gate"] = json!(switches.same_mesh_user_gate);
 }
 
-/// Records in a solve receipt whether each default-off rule switch was on, by its field name.
-fn record_direct_rule_switches(receipt: &mut serde_json::Value, switches: [(&str, bool); 2]) {
-    for (name, on) in switches {
+/// Records in a solve receipt whether each rule switch was on, by its field name.
+fn record_direct_rule_switches(receipt: &mut serde_json::Value, switches: &[(&str, bool)]) {
+    for &(name, on) in switches {
         receipt[name] = json!(on);
     }
 }
@@ -2372,7 +2453,10 @@ mod tests {
     #[test]
     fn solve_receipt_records_each_direct_rule_switch() {
         let mut receipt = json!({"verdict": "written"});
-        record_direct_rule_switches(&mut receipt, [("first_rule", true), ("second_rule", false)]);
+        record_direct_rule_switches(
+            &mut receipt,
+            &[("first_rule", true), ("second_rule", false)],
+        );
         assert_eq!(receipt["first_rule"], json!(true));
         assert_eq!(receipt["second_rule"], json!(false));
         assert_eq!(receipt["verdict"], "written");

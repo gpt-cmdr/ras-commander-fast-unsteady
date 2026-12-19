@@ -168,6 +168,10 @@ impl<'a> FaceForcing<'a> {
         self.workers = workers;
     }
 
+    pub(crate) fn workers(&self) -> Option<&ThreadPool> {
+        self.workers.as_deref()
+    }
+
     pub(crate) fn set_mapped_stage(
         &mut self,
         stage: Option<MappedStage<'a>>,

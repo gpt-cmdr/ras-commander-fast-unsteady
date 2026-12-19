@@ -4,9 +4,10 @@
 Usage: python -I scripts/check-faer-features.py [--allow-rayon]
 
 `nightly` enables faer's AVX-512 kernels, which break bit equality across hosts and must stay
-off. `rayon` is forbidden in the default `release` build, and permitted only when `--allow-rayon`
-is passed to check the opt-in `release,faer-parallel` feature set (where `Par::Seq` remains the
-1-thread default and is bitwise identical to building without `rayon`).
+off. The `release` feature set includes `faer-parallel`, so faer's `rayon` feature is part of the
+shipped build and must be present: with one thread `Par::Seq` remains the default and is bitwise
+identical to building without `rayon`. `--allow-rayon` is kept for older callers and checks the
+same configuration.
 """
 import argparse
 import re
@@ -27,10 +28,10 @@ def tree(target: str, features: str) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--allow-rayon", action="store_true",
-                    help="check the opt-in `release,faer-parallel` configuration (permits `rayon`)")
-    args = ap.parse_args()
-    features = "release,faer-parallel" if args.allow_rayon else "release"
-    forbidden = ("nightly",) if args.allow_rayon else ("nightly", "rayon")
+                    help="accepted for older callers; `release` already includes `faer-parallel`")
+    ap.parse_args()
+    features = "release"
+    forbidden = ("nightly",)
     bad = []
     for target in TARGETS:
         out = tree(target, features)
@@ -40,8 +41,8 @@ def main() -> None:
         if not enabled:
             bad.append(f"{target}: no faer-fast features found in `cargo tree` output")
         bad += [f"{target}: {f}" for f in enabled if f in forbidden]
-        # The opt-in check must see the feature it exists to admit.
-        if args.allow_rayon and "rayon" not in enabled:
+        # `release` ships `faer-parallel`: a build without faer's `rayon` is not the shipped one.
+        if "rayon" not in enabled:
             bad.append(f"{target}: `rayon` is not enabled by {features}")
     lock = open("Cargo.lock", encoding="utf-8").read()
     gemm = re.search(r'name = "private-gemm-x86"\nversion = "([^"]+)"', lock)

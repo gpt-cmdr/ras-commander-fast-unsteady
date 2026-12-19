@@ -119,6 +119,7 @@ fn sayers() -> (SameMeshLink, FlowArea) {
             stepped: false,
         }],
         zero_initial_weir_flow: false,
+        weir_low_station: f32::NAN,
         extends_above_last_knot: false,
         reads: Mutex::default(),
     };

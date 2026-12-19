@@ -59,6 +59,28 @@ pub(crate) fn fixed_step_results_with_rain_option(
     stop_after: Option<f64>,
     truncated_hours: &mut Option<f64>,
 ) -> Result<ResultsTree, String> {
+    results_with_options(
+        bundle,
+        make_solver,
+        threads,
+        switches,
+        stop_after,
+        truncated_hours,
+    )
+    .map(|(tree, _)| tree)
+}
+
+/// The SWE-ELM run of a standalone plan: fixed steps, or Courant stepping when the plan selects
+/// it. Returns the result tree and the number of Courant steps of 0.288 s or less the run took
+/// (nonzero only under the short-step opt-in).
+pub(crate) fn results_with_options(
+    bundle: &Bundle,
+    make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
+    threads: usize,
+    switches: Switches,
+    stop_after: Option<f64>,
+    truncated_hours: &mut Option<f64>,
+) -> Result<(ResultsTree, u64), String> {
     if let Some(refusal) = swe_rain_refusal(has_gridded_rain(bundle)?, switches.allow_swe_rain) {
         return Err(format!("{}: {}", refusal.key, refusal.detail));
     }
@@ -98,8 +120,20 @@ pub(crate) fn fixed_step_results_with_rain_option(
         *truncated_hours = Some(hours);
     }
     let intervals = preconditions(bundle, &model, switches.swe_gates)?;
+    if model.native_courant.is_some() {
+        let output = super::courant::run(
+            bundle,
+            &model,
+            &intervals,
+            make_solver,
+            workers,
+            switches.allow_short_step,
+        )?;
+        let short_steps = output.short_steps;
+        return Ok((model.courant_result_tree(bundle, &output)?, short_steps));
+    }
     let output = run_fixed_step(bundle, &model, &intervals, make_solver, workers)?;
-    model.fixed_step_result_tree(bundle, &output)
+    Ok((model.fixed_step_result_tree(bundle, &output)?, 0))
 }
 
 /// Validate the fixed-step driver before the route is advertised or the solve starts.
@@ -115,15 +149,18 @@ pub(crate) fn preconditions(
             "SWE-ELM calibration regions require the standalone region output opt-in".into(),
         );
     }
-    if model.has_infiltration()
-        && (!gates.contains(Gate::SweCurveNumber)
-            || model
-                .infiltration
-                .iter()
-                .flatten()
-                .any(InfiltrationLoss::is_deficit_constant))
-    {
-        return Err("SWE-ELM infiltration requires the fixed-step curve-number opt-in".into());
+    for loss in model.infiltration.iter().flatten() {
+        let (gate, what) = if loss.is_deficit_constant() {
+            (Gate::DeficitConstant, "deficit-and-constant")
+        } else {
+            (Gate::SweCurveNumber, "curve-number")
+        };
+        if !gates.contains(gate) {
+            return Err(format!(
+                "SWE-ELM infiltration requires the fixed-step {what} opt-in ({})",
+                gate.name()
+            ));
+        }
     }
     let parameters = &bundle.summary.plan_parameters;
     if model.pool_connection.is_none()
@@ -147,12 +184,15 @@ pub(crate) fn preconditions(
         return Err("SWE-ELM connection momentum transfer is unsupported".into());
     }
     if model.geometry.areas.len() != 1
-        || model.native_courant.is_some()
         || model.areas[0].step.theta != 1.0
         || !matches!(parameters.get("2D Advanced Convergence"), Some(Value::Ints(a)) if a == &[0])
         || !matches!(parameters.get("2D Boundary Condition Volume Check"), Some(Value::Texts(a)) if a == &["False"])
     {
         return Err("SWE-ELM output requires one unit-theta area with fixed steps, prescribed boundaries and standard convergence".into());
+    }
+    let courant = model.native_courant.is_some();
+    if courant {
+        super::courant::preconditions(model)?;
     }
     if let Some(rain) = &model.precipitation {
         if rain.warmup_rate().is_some_and(|rate| rate != 0.0) && model.areas[0].warm_seconds > 0 {
@@ -167,12 +207,13 @@ pub(crate) fn preconditions(
             return Err("SWE-ELM gridded rainfall requires the 7.0 ruleset and a plan without structures or storage areas".into());
         }
     }
-    let intervals = DssIntervals::read(bundle, model.base_step_seconds)?;
+    // Courant steps need not divide the DSS intervals; the tick clock checks the rest.
+    let intervals = DssIntervals::read(bundle, if courant { 1 } else { model.base_step_seconds })?;
     let span = model.end - model.start;
     if span % model.output_seconds != 0 || span % intervals.hydrograph_seconds != 0 {
         return Err("SWE-ELM output intervals must divide the simulation span".into());
     }
-    if model.precipitation.is_some() && span % model.base_step_seconds != 0 {
+    if !courant && model.precipitation.is_some() && span % model.base_step_seconds != 0 {
         return Err(
             "SWE-ELM gridded rainfall requires whole fixed steps through the simulation end".into(),
         );
@@ -593,13 +634,32 @@ pub(crate) fn record_summary(
     diagnostic: AreaIteration,
     velocity_started: &mut [bool],
 ) {
-    let initial = elapsed == 0;
+    record_summary_at(
+        summary,
+        area,
+        engine,
+        elapsed as f64,
+        diagnostic,
+        velocity_started,
+    );
+}
+
+/// [`record_summary`] at an elapsed time in seconds that need not be whole (Courant steps).
+pub(crate) fn record_summary_at(
+    summary: &mut AreaSummary,
+    area: &FlowArea,
+    engine: &SweElm<'_>,
+    elapsed: f64,
+    diagnostic: AreaIteration,
+    velocity_started: &mut [bool],
+) {
+    let initial = elapsed == 0.0;
     let starting = if initial {
         Some(0)
     } else {
         summary.starting_stage[1].is_empty().then_some(1)
     };
-    let days = ((elapsed as f64 / 3600.0) as f32) / 24.0;
+    let days = ((elapsed / 3600.0) as f32) / 24.0;
     let stages = &engine.state().stage;
     let velocities = engine.output_velocity();
     if let Some(index) = starting {
@@ -669,19 +729,23 @@ pub(crate) fn total_storage(area: &FlowArea, stages: &[f64]) -> f64 {
 }
 
 /// Step depths and volumes share one source so the solve and accounting book the same water.
-struct RainRun<'a> {
+pub(super) struct RainRun<'a> {
     forcing: &'a GriddedRain,
     state: RainState,
     loss: Option<LossState<'a>>,
     hours: f64,
-    cell_areas: Vec<f64>,
+    pub(super) cell_areas: Vec<f64>,
     depths: Vec<f64>,
     totals: Vec<f64>,
-    volumes: Vec<f64>,
+    pub(super) volumes: Vec<f64>,
 }
 
 impl<'a> RainRun<'a> {
-    fn new(area: &FlowArea, forcing: &'a GriddedRain, loss: Option<&'a InfiltrationLoss>) -> Self {
+    pub(super) fn new(
+        area: &FlowArea,
+        forcing: &'a GriddedRain,
+        loss: Option<&'a InfiltrationLoss>,
+    ) -> Self {
         let count = area.mesh.physical_cell_count;
         Self {
             forcing,
@@ -699,7 +763,12 @@ impl<'a> RainRun<'a> {
     }
 
     fn sample(&mut self, seconds: f64) -> Result<(), String> {
-        let end = self.hours + seconds / 3600.0;
+        self.sample_to(self.hours + seconds / 3600.0, seconds)
+    }
+
+    /// Sample the step from the last sampled hour to `end` hours, `seconds` long. A Courant step
+    /// ends on the clock's own hour, which a running sum of step lengths need not reproduce.
+    pub(super) fn sample_to(&mut self, end: f64, seconds: f64) -> Result<(), String> {
         self.forcing.step_rates(
             0,
             &mut self.state,
@@ -727,7 +796,7 @@ impl<'a> RainRun<'a> {
         Ok(())
     }
 
-    fn accept(&mut self) -> f64 {
+    pub(super) fn accept(&mut self) -> f64 {
         if let Some(loss) = &mut self.loss {
             loss.accept_trial();
         }
@@ -737,7 +806,7 @@ impl<'a> RainRun<'a> {
         self.volumes.iter().sum()
     }
 
-    fn record(&self, output: &mut AreaOutput) {
+    pub(super) fn record(&self, output: &mut AreaOutput) {
         let values = &mut output.cumulative_precipitation_inches;
         let end = values.len() + output.cell_count;
         values.extend(self.totals.iter().map(|&depth| depth as f32 * 12.0));
@@ -751,6 +820,12 @@ impl<'a> RainRun<'a> {
                 .cumulative_excess_inches
                 .extend(loss.cumulative_excess_ft().map(|d| (12.0 * d) as f32));
             output.cumulative_excess_inches.resize(end, 0.0);
+            // A deficit-and-constant layer also writes its cumulative percolation, as the
+            // diffusion-wave route does.
+            if let Some(percolation) = loss.cumulative_percolation_inches() {
+                output.cumulative_percolation_inches.extend(percolation);
+                output.cumulative_percolation_inches.resize(end, 0.0);
+            }
         }
     }
 }
@@ -761,8 +836,8 @@ pub(crate) struct VolumeTally {
     pub(crate) inflow: f64,
     pub(crate) internal_inflow: f64,
     pub(crate) outflow: f64,
-    rain: f64,
-    rain_area: Option<f64>,
+    pub(super) rain: f64,
+    pub(super) rain_area: Option<f64>,
 }
 
 impl VolumeTally {
@@ -863,6 +938,49 @@ mod tests {
         assert!((output.cumulative_infiltration_inches[4] - 2.).abs() <= f32::EPSILON);
         assert_eq!(&output.cumulative_infiltration_inches[5..], &[0., 0., 0.]);
         assert!((output.cumulative_excess_inches[5] - 2.).abs() < 1e-5);
+    }
+
+    /// A deficit-and-constant layer under SWE-ELM: while the deficit takes the rain, nothing
+    /// reaches the surface; the cumulative infiltration, excess and percolation are written for
+    /// the physical cells and padded over the ghost cells.
+    #[test]
+    fn deficit_constant_routes_only_excess_and_writes_percolation() {
+        let geometry = crate::geometry::Geometry {
+            areas: vec![crate::forcing::tests::two_cell_area()],
+        };
+        let area = &geometry.areas[0];
+        let date = "01Jan2000 00:00:00";
+        let rain = GriddedRain::read_area_hydrograph(
+            fast_unsteady_bundle::precipitation_hydrograph::AreaPrecipitation {
+                area: area.name.clone(),
+                start_date: date.into(),
+                ordinates: vec![[0., 0.], [0.125, 2.]],
+            },
+            &geometry,
+            fast_unsteady_results::time::parse_datetime(date).unwrap(),
+        )
+        .unwrap();
+        // Cell 0 has room for all of the rain; cell 1 has no deficit and no percolation.
+        let loss = InfiltrationLoss::fully_pervious_deficit_constant(&[
+            [10.0, 10.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ]);
+        assert!(loss.is_deficit_constant());
+        let mut run = RainRun::new(area, &rain, Some(&loss));
+        let mut output = AreaOutput::new(&area.mesh, &[], 2, true);
+        run.record(&mut output);
+        assert_eq!(output.cumulative_percolation_inches, [0.; 4]);
+        run.sample(10800.).unwrap();
+        assert!(run.volumes[0].abs() < 1e-10, "{}", run.volumes[0]);
+        assert!(run.volumes[1] > 0.0);
+        run.accept();
+        run.record(&mut output);
+        assert!((output.cumulative_infiltration_inches[4] - 2.).abs() < 1e-5);
+        assert!(output.cumulative_infiltration_inches[5].abs() < 1e-5);
+        assert!(output.cumulative_excess_inches[4].abs() < 1e-5);
+        assert!((output.cumulative_excess_inches[5] - 2.).abs() < 1e-5);
+        assert_eq!(output.cumulative_percolation_inches.len(), 8);
+        assert_eq!(&output.cumulative_percolation_inches[6..], &[0., 0.]);
     }
 
     #[test]

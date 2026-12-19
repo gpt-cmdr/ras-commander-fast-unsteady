@@ -1215,18 +1215,23 @@ pub(crate) fn fixed_source(at: f64, lower: f64, t1: f64) -> FixedSource {
 /// Drop the adaptive states recorded only for the fixed hydrograph rows: native writes no
 /// adaptive row there. `written` holds one flag per recorded state.
 fn keep_written_adaptive(run: &mut AreaRun<'_>, written: &[bool]) -> Result<(), String> {
+    keep_written_rows(&mut run.output, written)
+}
+
+/// [`keep_written_adaptive`] on one area's output, shared with the SWE-ELM Courant loop.
+pub(crate) fn keep_written_rows(output: &mut AreaOutput, written: &[bool]) -> Result<(), String> {
     const MISMATCH: &str = "adaptive states and their row flags differ in count";
-    if let Some(samples) = &mut run.output.reference {
+    if let Some(samples) = &mut output.reference {
         samples.resample(Resample::Keep(written))?;
     }
-    if run.output.adaptive_computations.len() != written.len() {
+    if output.adaptive_computations.len() != written.len() {
         return Err(MISMATCH.into());
     }
     let mut flags = written.iter();
-    run.output
+    output
         .adaptive_computations
         .retain(|_| flags.next().copied().unwrap_or(true));
-    for line in &mut run.output.boundaries {
+    for line in &mut output.boundaries {
         let faces = line.face_ids.len();
         let samples = &mut line.adaptive;
         if samples.total.len() != written.len()
@@ -1336,17 +1341,25 @@ pub(crate) fn push_adaptive_row(
 /// Record the current state as a DSS Adaptive Hydrograph Output row.
 fn record_adaptive(run: &mut AreaRun<'_>, courant: (f32, i32)) -> Result<(), String> {
     run.record(false, true)?;
-    if let Some(samples) = &mut run.output.reference {
+    move_hydrograph_row_to_adaptive(&mut run.output, courant)
+}
+
+/// Move the hydrograph row just recorded into the DSS Adaptive Hydrograph Output rows, with its
+/// Courant number. Shared with the SWE-ELM Courant loop.
+pub(crate) fn move_hydrograph_row_to_adaptive(
+    output: &mut AreaOutput,
+    courant: (f32, i32),
+) -> Result<(), String> {
+    if let Some(samples) = &mut output.reference {
         samples.resample(Resample::Move)?;
     }
-    let mut computation = run
-        .output
+    let mut computation = output
         .hydrograph_computations
         .pop()
         .expect("record pushed a hydrograph row");
     computation.courant = Some(courant);
-    run.output.adaptive_computations.push(computation);
-    for line in &mut run.output.boundaries {
+    output.adaptive_computations.push(computation);
+    for line in &mut output.boundaries {
         let faces = line.face_ids.len();
         let total = line
             .hydrograph
@@ -1377,14 +1390,22 @@ pub(crate) const ADAPTIVE_START_SKIP_SECONDS: f64 = 6.12;
 /// The fixed hydrograph row taken unchanged from a recorded state: the last (`back` 0) or the
 /// one before it (`back` 1), the step end and the step start.
 fn copy_adaptive_to_fixed(run: &mut AreaRun<'_>, back: usize) -> Result<(), String> {
-    if let Some(samples) = &mut run.output.reference {
+    copy_adaptive_row_to_fixed(&mut run.output, back)
+}
+
+/// [`copy_adaptive_to_fixed`] on one area's output, shared with the SWE-ELM Courant loop.
+pub(crate) fn copy_adaptive_row_to_fixed(
+    output: &mut AreaOutput,
+    back: usize,
+) -> Result<(), String> {
+    if let Some(samples) = &mut output.reference {
         samples.resample(Resample::Copy(back))?;
     }
-    let rows = run.output.adaptive_computations.len();
+    let rows = output.adaptive_computations.len();
     assert!(rows > back, "an adaptive row precedes the fixed row");
-    let computation = run.output.adaptive_computations[rows - 1 - back];
-    run.output.hydrograph_computations.push(computation);
-    for line in &mut run.output.boundaries {
+    let computation = output.adaptive_computations[rows - 1 - back];
+    output.hydrograph_computations.push(computation);
+    for line in &mut output.boundaries {
         let faces = line.face_ids.len();
         let total = line.adaptive.total[line.adaptive.total.len() - 1 - back];
         let end = line.adaptive.stages.len() - back * faces;
@@ -1403,15 +1424,23 @@ fn copy_adaptive_to_fixed(run: &mut AreaRun<'_>, back: usize) -> Result<(), Stri
 /// The fixed hydrograph row inside a step: boundary series interpolated linearly between the
 /// last two adaptive rows (double-precision weight, binary32 result), diagnostics of the nearer.
 fn interpolate_adaptive_to_fixed(run: &mut AreaRun<'_>, weight: f64) -> Result<(), String> {
-    if let Some(samples) = &mut run.output.reference {
+    interpolate_adaptive_rows_to_fixed(&mut run.output, weight)
+}
+
+/// [`interpolate_adaptive_to_fixed`] on one area's output, shared with the SWE-ELM Courant loop.
+pub(crate) fn interpolate_adaptive_rows_to_fixed(
+    output: &mut AreaOutput,
+    weight: f64,
+) -> Result<(), String> {
+    if let Some(samples) = &mut output.reference {
         samples.resample(Resample::Between(weight))?;
     }
     let lerp = |lo: f32, hi: f32| ((1.0 - weight) * f64::from(lo) + weight * f64::from(hi)) as f32;
-    let rows = run.output.adaptive_computations.len();
+    let rows = output.adaptive_computations.len();
     let computation: AreaComputation =
-        run.output.adaptive_computations[if weight < 0.5 { rows - 2 } else { rows - 1 }];
-    run.output.hydrograph_computations.push(computation);
-    for line in &mut run.output.boundaries {
+        output.adaptive_computations[if weight < 0.5 { rows - 2 } else { rows - 1 }];
+    output.hydrograph_computations.push(computation);
+    for line in &mut output.boundaries {
         let faces = line.face_ids.len();
         let rows = line.adaptive.total.len();
         let [lo, hi] = [line.adaptive.total[rows - 2], line.adaptive.total[rows - 1]];

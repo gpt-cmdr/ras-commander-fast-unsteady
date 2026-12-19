@@ -26,7 +26,10 @@ mkl-link = ["mkl"]
 # Pure-Rust sparse LU/Cholesky backend (faer).
 faer = ["dep:faer"]
 # Opt-in multi-threaded faer supernodal Cholesky and nested dissection (Par::Seq remains the default).
-faer-parallel = ["faer", "faer/rayon", "dep:rayon", "dep:spindle", "dep:private-gemm-x86"]
+faer-parallel = ["faer", "faer/rayon", "dep:rayon", "dep:spindle", "dep:private-gemm-x86", "amg-parallel"]
+# Persistent rayon worker pool for the CPU AMG kernels (`FAST_UNSTEADY_AMG_THREADS > 1`) in place of
+# per-kernel OS thread spawns, and a lower default parallel row threshold (8,192 instead of 65,536).
+amg-parallel = ["dep:rayon"]
 # Prototype counters for backend calls, patterns and value reuse (`spd_reuse::report`).
 solver-stats = []
 

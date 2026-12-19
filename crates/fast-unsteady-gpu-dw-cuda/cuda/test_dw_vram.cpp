@@ -8,6 +8,9 @@
 //      - Compares VRAM-resident `fu_gpu_dw_step` against exact FP64 CPU 7.0.2 DW reference:
 //        verifies max |WSE_vram - WSE_cpu| < 1e-5 ft and relative volume conservation < 1e-12.
 //   1c. Per-step device water-surface envelope equals a host envelope sampled every step.
+//   1d. Per-step device face-velocity envelope: refusal before start, the solved-flag rule,
+//       inflow faces recorded, finite records, restart.
+//   1e. Device dry-step rule: dry and unfed steps left unsolved, fed steps solved, rule off.
 //   2. `MemoryBudget` enforcement on `fu_gpu_dw_create`.
 //   3. Full 500,000-cell (800x625, 1,001,425 faces) 10-Step Wetting-Front 2D DW Benchmark
 //      with 30-knot AoSoA-32 HTABs, 2-3 Casulli inner Newton iters/step, tol=1e-6 and tol=1e-9.
@@ -1227,6 +1230,279 @@ static int run_envelope_test() {
     return 0;
 }
 
+// The device face-velocity envelope folds every accepted step: use before start is refused;
+// the Maximum record does not depend on the `solved` flag while the Minimum is set only by
+// solved steps; the inflow faces start and record a nonzero maximum after their first nonzero
+// sample; every record is finite; and a restart clears the records. (The exact per-step parity
+// with the host output velocity is graded end to end by the VRAM drivers' envelope check.)
+static int run_velocity_envelope_test() {
+    std::printf("\n--- Test 1d: Per-Step Device Face-Velocity Envelope (30x30 flood pulse) ---\n");
+    DwTestMesh mesh = build_synthetic_dw_mesh(30, 30, 50.0, 12, false);
+    for (int32_t y = 13; y < 17; ++y) mesh.initial_stage[y * 30] += 2.5;
+    const int32_t nf = mesh.num_faces;
+
+    FuGpuDwMeshDesc mdesc = mesh.desc();
+    FuGpuDwConfig cfg = default_dw_cfg(1e-11);
+    FuGpuDwHandle* ha = nullptr;  // solved flag from each step's correction cell
+    FuGpuDwHandle* hb = nullptr;  // solved flag always 0
+    auto fail = [&](const char* what, FuGpuDwHandle* h) -> int {
+        std::fprintf(stderr, "  [FAIL] %s: %s\n", what, fu_gpu_dw_last_error(h));
+        fu_gpu_dw_destroy(ha);
+        fu_gpu_dw_destroy(hb);
+        return 1;
+    };
+    if (fu_gpu_dw_create(&mdesc, &cfg, &ha) != FU_GPU_AGMG_OK) return fail("create", nullptr);
+    if (fu_gpu_dw_create(&mdesc, &cfg, &hb) != FU_GPU_AGMG_OK) return fail("create", nullptr);
+
+    std::vector<float> amax(nf), amax_days(nf), amin(nf), amin_days(nf);
+    std::vector<float> bmax(nf), bmax_days(nf), bmin(nf), bmin_days(nf);
+    std::vector<uint8_t> astarted(nf), bstarted(nf);
+    if (fu_gpu_dw_velocity_envelope_update(ha, 0.0f, 1) != FU_GPU_AGMG_ERR_INVALID_ARG ||
+        fu_gpu_dw_read_velocity_envelope(ha, amax.data(), amax_days.data(), amin.data(),
+                                         amin_days.data(), astarted.data()) !=
+            FU_GPU_AGMG_ERR_INVALID_ARG) {
+        return fail("velocity envelope use before start was not refused", ha);
+    }
+    if (fu_gpu_dw_velocity_envelope_start(ha, 0.0f) != FU_GPU_AGMG_OK) return fail("start", ha);
+    if (fu_gpu_dw_velocity_envelope_start(hb, 0.0f) != FU_GPU_AGMG_OK) return fail("start", hb);
+
+    const int steps = 16;
+    const double dt = 15.0;
+    int32_t solved_steps = 0;
+    for (int step = 0; step < steps; ++step) {
+        std::vector<FuGpuDwFluxBc> flux_bcs;
+        const double inflow_q = step < 6 ? 1500.0 : 0.0;
+        for (int32_t y = 13; y < 17; ++y) {
+            int32_t f = mesh.west_faces[y];
+            // The face flow area the host forcing distributes with: the output velocity of an
+            // imposed-flow face is its discharge over this area.
+            flux_bcs.push_back(
+                {f, 0, -inflow_q, static_cast<double>(mesh.face_min_elev[f]) + 2.0, 40.0});
+        }
+        std::vector<FuGpuDwStageBc> stage_bcs;
+        for (int32_t y = 10; y < 20; ++y) {
+            int32_t f = mesh.east_faces[y];
+            stage_bcs.push_back({f, 0, static_cast<double>(mesh.face_min_elev[f]) + 0.3, -1.0});
+        }
+        FuGpuDwStepInput in{};
+        in.uniform_rain_rate = -1.0;
+        in.dt = dt;
+        in.theta = 1.0;
+        in.stage_tolerance = 0.005;
+        in.volume_tolerance = 0.005;
+        in.max_iterations = 20;
+        in.num_stage_faces = static_cast<int32_t>(stage_bcs.size());
+        in.num_flux_faces = static_cast<int32_t>(flux_bcs.size());
+        in.stage_faces = stage_bcs.data();
+        in.flux_faces = flux_bcs.data();
+        FuGpuDwStepOutput oa{}, ob{};
+        if (fu_gpu_dw_step(ha, &in, &oa) != FU_GPU_AGMG_OK) return fail("step", ha);
+        if (fu_gpu_dw_step(hb, &in, &ob) != FU_GPU_AGMG_OK) return fail("step", hb);
+        const float days = static_cast<float>(((step + 1) * dt) / 3600.0) / 24.0f;
+        const int32_t solved = oa.max_corr_cell >= 0 ? 1 : 0;
+        solved_steps += solved;
+        if (fu_gpu_dw_velocity_envelope_update(ha, days, solved) != FU_GPU_AGMG_OK) {
+            return fail("update", ha);
+        }
+        if (fu_gpu_dw_velocity_envelope_update(hb, days, 0) != FU_GPU_AGMG_OK) {
+            return fail("update", hb);
+        }
+    }
+    if (fu_gpu_dw_read_velocity_envelope(ha, amax.data(), amax_days.data(), amin.data(),
+                                         amin_days.data(), astarted.data()) != FU_GPU_AGMG_OK) {
+        return fail("read", ha);
+    }
+    if (fu_gpu_dw_read_velocity_envelope(hb, bmax.data(), bmax_days.data(), bmin.data(),
+                                         bmin_days.data(), bstarted.data()) != FU_GPU_AGMG_OK) {
+        return fail("read", hb);
+    }
+    const float first_day = static_cast<float>(dt / 3600.0) / 24.0f;
+    const float last_day = static_cast<float>((steps * dt) / 3600.0) / 24.0f;
+    int32_t max_differ = 0, b_min_touched = 0, a_min_set = 0, not_finite = 0, bad_day = 0;
+    int32_t moving = 0;
+    for (int32_t f = 0; f < nf; ++f) {
+        if (amax[f] != bmax[f] || amax_days[f] != bmax_days[f] || astarted[f] != bstarted[f]) {
+            ++max_differ;
+        }
+        if (bmin[f] != 3.4e38f || bmin_days[f] != 0.0f) ++b_min_touched;
+        if (amin[f] != 3.4e38f) ++a_min_set;
+        if (!std::isfinite(amax[f]) || !std::isfinite(amin[f])) ++not_finite;
+        if (amax[f] != 0.0f) {
+            ++moving;
+            if (!(amax_days[f] > first_day && amax_days[f] <= last_day)) ++bad_day;
+        }
+    }
+    int32_t inflow_missing = 0;
+    for (int32_t y = 13; y < 17; ++y) {
+        const int32_t f = mesh.west_faces[y];
+        if (!astarted[f] || amax[f] == 0.0f) ++inflow_missing;
+    }
+    // A restart clears the records.
+    if (fu_gpu_dw_velocity_envelope_start(ha, 1.0f) != FU_GPU_AGMG_OK) return fail("restart", ha);
+    if (fu_gpu_dw_read_velocity_envelope(ha, amax.data(), amax_days.data(), amin.data(),
+                                         amin_days.data(), astarted.data()) != FU_GPU_AGMG_OK) {
+        return fail("read after restart", ha);
+    }
+    bool restarted = true;
+    for (int32_t f = 0; f < nf; ++f) {
+        if (amax[f] != 0.0f || amax_days[f] != 1.0f || amin[f] != 3.4e38f || amin_days[f] != 1.0f ||
+            astarted[f] != 0) {
+            restarted = false;
+        }
+    }
+    fu_gpu_dw_destroy(ha);
+    fu_gpu_dw_destroy(hb);
+    std::printf("  faces=%d moving=%d solved_steps=%d/%d; maximum differs with the solved flag on "
+                "%d faces; unsolved minimum touched on %d faces; solved minimum set on %d faces; "
+                "non-finite %d; maximum day outside (first, last] %d; inflow faces unrecorded %d\n",
+                nf, moving, solved_steps, steps, max_differ, b_min_touched, a_min_set, not_finite,
+                bad_day, inflow_missing);
+    if (max_differ != 0 || b_min_touched != 0 || (solved_steps > 0 && a_min_set == 0) ||
+        not_finite != 0 || bad_day != 0 || inflow_missing != 0 || moving == 0 || !restarted) {
+        std::fprintf(stderr, "  [FAIL] face-velocity envelope gate failed\n");
+        return 1;
+    }
+    std::printf("  [PASS] per-step device face-velocity envelope\n");
+    return 0;
+}
+
+// The dry-step rule on the device: a step that starts with every cell at its minimum elevation,
+// no source, no prescribed inflow and no imposed stage above its cell is left unsolved (refresh
+// kind -1, no iteration, no correction cell, the stages kept, only the prescribed flows on their
+// faces); inflow, an imposed stage above the cell or rain makes the step solved; with the rule
+// off a dry step is solved.
+static int run_dry_step_test() {
+    std::printf("\n--- Test 1e: Device Dry-Step Rule (10x10 dry mesh) ---\n");
+    DwTestMesh mesh = build_synthetic_dw_mesh(10, 10, 50.0, 12, false);
+    const int32_t n = mesh.num_cells;
+    const int32_t nf = mesh.num_faces;
+    for (int32_t i = 0; i < n; ++i) mesh.initial_stage[i] = static_cast<double>(mesh.cell_min_elev[i]);
+
+    FuGpuDwMeshDesc mdesc = mesh.desc();
+    FuGpuDwConfig cfg = default_dw_cfg(1e-11);
+    FuGpuDwHandle* h = nullptr;
+    auto fail = [&](const char* what) -> int {
+        std::fprintf(stderr, "  [FAIL] %s: %s\n", what, fu_gpu_dw_last_error(h));
+        fu_gpu_dw_destroy(h);
+        return 1;
+    };
+    if (fu_gpu_dw_create(&mdesc, &cfg, &h) != FU_GPU_AGMG_OK) return fail("create");
+    if (fu_gpu_dw_set_dry_step_skip(h, 1) != FU_GPU_AGMG_OK) return fail("set_dry_step_skip");
+
+    std::vector<double> stage(n), q(nf);
+    auto base_input = [&]() {
+        FuGpuDwStepInput in{};
+        in.uniform_rain_rate = -1.0;
+        in.dt = 15.0;
+        in.theta = 1.0;
+        in.stage_tolerance = 0.005;
+        in.volume_tolerance = 0.005;
+        in.max_iterations = 20;
+        return in;
+    };
+    auto skipped = [](const FuGpuDwStepOutput& o) {
+        return o.refresh_kind == -1 && o.iterations == 0 && o.max_corr_cell == -1 &&
+               o.max_res_cell == -1 && o.converged == 1;
+    };
+    auto stages_kept = [&]() {
+        for (int32_t i = 0; i < n; ++i) {
+            if (stage[i] != mesh.initial_stage[i]) return false;
+        }
+        return true;
+    };
+    int32_t failures = 0;
+
+    // 1. Nothing feeds the dry mesh: skipped, stages kept, no discharge.
+    FuGpuDwStepInput in = base_input();
+    FuGpuDwStepOutput out{};
+    if (fu_gpu_dw_step(h, &in, &out) != FU_GPU_AGMG_OK) return fail("dry step");
+    if (fu_gpu_dw_read_state(h, stage.data(), q.data()) != FU_GPU_AGMG_OK) return fail("read_state");
+    bool zero_q = std::all_of(q.begin(), q.end(), [](double v) { return v == 0.0; });
+    std::printf("  unfed dry step: skipped=%d stages kept=%d zero discharge=%d\n", skipped(out),
+                stages_kept(), zero_q);
+    if (!skipped(out) || !stages_kept() || !zero_q) ++failures;
+
+    // 2. A withdrawal on the west line does not feed the mesh: skipped, the prescribed flow kept.
+    std::vector<FuGpuDwFluxBc> withdraw;
+    for (int32_t y = 3; y < 7; ++y) {
+        const int32_t f = mesh.west_faces[y];
+        withdraw.push_back({f, 0, 25.0, std::nan("")});
+    }
+    in = base_input();
+    in.num_flux_faces = static_cast<int32_t>(withdraw.size());
+    in.flux_faces = withdraw.data();
+    if (fu_gpu_dw_step(h, &in, &out) != FU_GPU_AGMG_OK) return fail("withdrawal step");
+    if (fu_gpu_dw_read_state(h, stage.data(), q.data()) != FU_GPU_AGMG_OK) return fail("read_state");
+    bool prescribed = true;
+    for (const auto& bc : withdraw) prescribed = prescribed && q[bc.face] == bc.discharge;
+    std::printf("  withdrawal-only dry step: skipped=%d stages kept=%d prescribed flow kept=%d\n",
+                skipped(out), stages_kept(), prescribed);
+    if (!skipped(out) || !stages_kept() || !prescribed) ++failures;
+
+    // 3. An imposed stage above its cell feeds the mesh: solved.
+    std::vector<FuGpuDwStageBc> high;
+    for (int32_t y = 3; y < 7; ++y) {
+        const int32_t f = mesh.east_faces[y];
+        high.push_back({f, 0, static_cast<double>(mesh.face_min_elev[f]) + 1.0, -1.0});
+    }
+    FuGpuDwHandle* hs = nullptr;
+    if (fu_gpu_dw_create(&mdesc, &cfg, &hs) != FU_GPU_AGMG_OK) return fail("create stage");
+    if (fu_gpu_dw_set_dry_step_skip(hs, 1) != FU_GPU_AGMG_OK) return fail("set_dry_step_skip");
+    in = base_input();
+    in.num_stage_faces = static_cast<int32_t>(high.size());
+    in.stage_faces = high.data();
+    FuGpuDwStepOutput os{};
+    const int32_t rc_stage = fu_gpu_dw_step(hs, &in, &os);
+    fu_gpu_dw_destroy(hs);
+    std::printf("  imposed stage above the cell: rc=%d solved=%d\n", rc_stage, !skipped(os));
+    if (rc_stage != FU_GPU_AGMG_OK || skipped(os)) ++failures;
+
+    // 4. Rain feeds the mesh: solved.
+    FuGpuDwHandle* hr = nullptr;
+    if (fu_gpu_dw_create(&mdesc, &cfg, &hr) != FU_GPU_AGMG_OK) return fail("create rain");
+    if (fu_gpu_dw_set_dry_step_skip(hr, 1) != FU_GPU_AGMG_OK) return fail("set_dry_step_skip");
+    in = base_input();
+    in.uniform_rain_rate = 1.0e-4;
+    FuGpuDwStepOutput orain{};
+    const int32_t rc_rain = fu_gpu_dw_step(hr, &in, &orain);
+    fu_gpu_dw_destroy(hr);
+    std::printf("  rain on the dry mesh: rc=%d solved=%d source_vol=%.3e\n", rc_rain,
+                !skipped(orain), orain.source_vol);
+    if (rc_rain != FU_GPU_AGMG_OK || skipped(orain) || !(orain.source_vol > 0.0)) ++failures;
+
+    // 5. Inflow on the west line feeds the mesh: solved, and the mesh wets.
+    std::vector<FuGpuDwFluxBc> inflow;
+    for (int32_t y = 3; y < 7; ++y) {
+        const int32_t f = mesh.west_faces[y];
+        inflow.push_back({f, 0, -200.0, static_cast<double>(mesh.face_min_elev[f]) + 1.0});
+    }
+    in = base_input();
+    in.num_flux_faces = static_cast<int32_t>(inflow.size());
+    in.flux_faces = inflow.data();
+    if (fu_gpu_dw_step(h, &in, &out) != FU_GPU_AGMG_OK) return fail("inflow step");
+    if (fu_gpu_dw_read_state(h, stage.data(), q.data()) != FU_GPU_AGMG_OK) return fail("read_state");
+    std::printf("  inflow on the dry mesh: solved=%d wetted=%d\n", !skipped(out), !stages_kept());
+    if (skipped(out) || stages_kept()) ++failures;
+    fu_gpu_dw_destroy(h);
+    h = nullptr;
+
+    // 6. The rule off: a dry, unfed step is solved.
+    if (fu_gpu_dw_create(&mdesc, &cfg, &h) != FU_GPU_AGMG_OK) return fail("create off");
+    if (fu_gpu_dw_set_dry_step_skip(h, 0) != FU_GPU_AGMG_OK) return fail("set_dry_step_skip off");
+    in = base_input();
+    const int32_t rc_off = fu_gpu_dw_step(h, &in, &out);
+    std::printf("  rule off: rc=%d solved=%d\n", rc_off, out.refresh_kind != -1);
+    if (rc_off != FU_GPU_AGMG_OK || out.refresh_kind == -1) ++failures;
+    fu_gpu_dw_destroy(h);
+
+    if (failures != 0) {
+        std::fprintf(stderr, "  [FAIL] dry-step rule gate failed (%d checks)\n", failures);
+        return 1;
+    }
+    std::printf("  [PASS] device dry-step rule\n");
+    return 0;
+}
+
 static int run_500k_benchmark(double agmg_tol, const DwTestMesh& mesh) {
     FuGpuDwMeshDesc mdesc = mesh.desc();
     FuGpuDwConfig cfg = default_dw_cfg(agmg_tol);
@@ -1511,6 +1787,8 @@ int main() {
     failures += run_parity_test_30x30();
     failures += run_device_rain_region_test();
     failures += run_envelope_test();
+    failures += run_velocity_envelope_test();
+    failures += run_dry_step_test();
 
     // 2. Build 500,000-cell (800x625 = 500,000 cells, 1,001,425 faces) 30-knot wetting-front mesh
     std::printf("\n--- Building 500,000-cell (800x625) 30-knot 7.0.2 DW Mesh ---\n");

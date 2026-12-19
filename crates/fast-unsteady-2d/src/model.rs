@@ -1,6 +1,6 @@
 //! Standalone DW prototype. The production capability gate still refuses 2D solves.
 
-mod adaptive_run;
+pub(crate) mod adaptive_run;
 mod connections;
 pub(crate) mod direct;
 pub(crate) mod exchange;
@@ -774,10 +774,6 @@ impl Model {
         self.mesh_links.len()
     }
 
-    pub(crate) fn has_infiltration(&self) -> bool {
-        self.infiltration.iter().any(Option::is_some)
-    }
-
     /// Number of admitted same-mesh connections (design C qualified form).
     pub fn same_mesh_count(&self) -> usize {
         self.same_mesh_links.len()
@@ -1032,6 +1028,7 @@ impl Model {
                     &path,
                     &bundle.summary.file_version,
                     [area.mesh.cells.len(), points, area.mesh.faces.len()],
+                    area.mesh.physical_cell_count,
                     &bundle.summary.plan.simulation_start,
                 )
             };
@@ -1184,13 +1181,17 @@ impl Model {
         // Courant steps end anywhere inside a record period, so an area record under Courant
         // stepping takes the constant rate of the period that holds the step end; a fixed step
         // keeps the interval-depth evaluation.
-        let precipitation = match area_rain {
+        let mut precipitation = match area_rain {
             Some(record) if native_courant.is_some() => Some(
                 GriddedRain::read_area_hydrograph_constant_rate(record, &geometry, start)?,
             ),
             Some(record) => Some(GriddedRain::read_area_hydrograph(record, &geometry, start)?),
             None => GriddedRain::read(h, &geometry, start)?,
         };
+        // An opt-in ensemble storm multiplier; unset (1) leaves the rain read unchanged.
+        if let Some(rain) = precipitation.as_mut() {
+            rain.scale_depths(crate::precipitation::RainScale::current());
+        }
         let precipitation_group = h.exists(crate::precipitation::ROOT)?;
         let infiltration = geometry
             .areas
@@ -1223,13 +1224,16 @@ impl Model {
         let end = parse_datetime(&bundle.summary.plan.simulation_end)?;
         let output_seconds = parse_interval(&bundle.summary.plan.output_interval)?;
         let base_step_seconds = parse_interval(&bundle.summary.plan.computation_interval)?;
-        if restart.is_some() {
+        if let Some(saved) = &restart {
             let mut infiltrated = false;
             for area in &geometry.areas {
                 infiltrated |= h.exists(&format!(
                     "Geometry/2D Flow Areas/{}/Infiltration",
                     area.name
                 ))?;
+            }
+            if let Some(reason) = restart_loss_mismatch(saved.loss.is_some(), infiltrated) {
+                return Err(format!("ic.restart_file: {reason}"));
             }
             if let Some(reason) = restart_refusal(
                 theta.first().copied() == Some(1.0),
@@ -1837,7 +1841,18 @@ impl Model {
             additional: self.additional,
             cell_velocity_input: Default::default(),
             precipitation_flag: self.precipitation_group,
-            loss: self.infiltration[i].as_ref().map(InfiltrationLoss::state),
+            loss: self.infiltration[i]
+                .as_ref()
+                .map(|layer| {
+                    let mut loss = layer.state();
+                    // A restart continues the saved storm: the loss state it carries replaces
+                    // the dry start (the plan's layer and the file were matched when read).
+                    if let Some(saved) = restart.and_then(|state| state.loss.as_ref()) {
+                        loss.restore_curve_number(saved)?;
+                    }
+                    Ok::<_, String>(loss)
+                })
+                .transpose()?,
             rain: self.precipitation.as_ref().map(|rain| RainDepths {
                 step: vec![0.0; mesh.physical_cell_count],
                 total: vec![0.0; mesh.physical_cell_count],
@@ -2279,6 +2294,8 @@ impl AreaRun<'_> {
             state: DwRestart {
                 stage,
                 face_velocity,
+                next_step_seconds: None,
+                loss: None,
             },
         }
     }
@@ -2572,46 +2589,115 @@ impl AreaRun<'_> {
                 days,
             });
         }
-        for (cell, &stage) in self.state.stage.iter().enumerate() {
+        // Every cell and every face updates only its own extrema, so the loops run in
+        // parallel (on the forcing's worker pool) with the serial result bit for bit.
+        let workers = self.forcing.workers();
+        let stages = &self.state.stage;
+        let outer_reference = self.engine.outer_reference();
+        let cell_body = |cell: usize,
+                         maximum_stage: &mut Extremum,
+                         minimum_stage: &mut Extremum,
+                         maximum_error: &mut Extremum| {
+            let stage = stages[cell];
             let value = f64::from(stage as f32);
-            if initial || value > summary.maximum_stage[cell].value {
-                summary.maximum_stage[cell] = Extremum { value, days };
+            if initial || value > maximum_stage.value {
+                *maximum_stage = Extremum { value, days };
             }
-            if !initial && (first_main_step || value < summary.minimum_stage[cell].value) {
-                summary.minimum_stage[cell] = Extremum { value, days };
+            if !initial && (first_main_step || value < minimum_stage.value) {
+                *minimum_stage = Extremum { value, days };
             }
             if !initial && stage > f64::from(mesh.cells[cell].minimum_elevation) {
-                let error = f64::from((stage - self.engine.outer_reference()[cell]).abs() as f32);
-                if error > summary.maximum_error[cell].value {
-                    summary.maximum_error[cell] = Extremum { value: error, days };
+                let error = f64::from((stage - outer_reference[cell]).abs() as f32);
+                if error > maximum_error.value {
+                    *maximum_error = Extremum { value: error, days };
+                }
+            }
+        };
+        let cells = stages.len();
+        match crate::par::pool_for(workers, cells, crate::par::Cost::Light) {
+            Some(pool) => {
+                use rayon::prelude::*;
+                let (maximum, minimum, error) = (
+                    &mut summary.maximum_stage[..cells],
+                    &mut summary.minimum_stage[..cells],
+                    &mut summary.maximum_error[..cells],
+                );
+                pool.install(|| {
+                    maximum
+                        .par_iter_mut()
+                        .zip(minimum.par_iter_mut())
+                        .zip(error.par_iter_mut())
+                        .with_min_len(crate::par::GRAIN)
+                        .enumerate()
+                        .for_each(|(cell, ((maximum, minimum), error))| {
+                            cell_body(cell, maximum, minimum, error);
+                        });
+                });
+            }
+            None => {
+                for cell in 0..cells {
+                    cell_body(
+                        cell,
+                        &mut summary.maximum_stage[cell],
+                        &mut summary.minimum_stage[cell],
+                        &mut summary.maximum_error[cell],
+                    );
                 }
             }
         }
 
-        for face in 0..mesh.faces.len() {
-            let velocity = self.forcing.output_velocity(
-                face,
-                self.state.discharge[face],
-                &self.state.stage,
-                initial,
-            );
-            let value = f64::from(velocity);
-            if !initial && value != 0.0 {
-                // The first nonzero sample initializes the native maximum to zero.
-                if self.velocity_envelope_started[face] {
-                    if value.abs() > summary.maximum_velocity[face].value.abs() {
-                        summary.maximum_velocity[face] = Extremum { value, days };
+        let forcing = &self.forcing;
+        let discharge = &self.state.discharge;
+        let wet_solve = diagnostic.correction.1 >= 0;
+        let face_body =
+            |face: usize, started: &mut bool, maximum: &mut Extremum, minimum: &mut Extremum| {
+                let velocity = forcing.output_velocity(face, discharge[face], stages, initial);
+                let value = f64::from(velocity);
+                if !initial && value != 0.0 {
+                    // The first nonzero sample initializes the native maximum to zero.
+                    if *started {
+                        if value.abs() > maximum.value.abs() {
+                            *maximum = Extremum { value, days };
+                        }
+                    } else {
+                        *started = true;
                     }
-                } else {
-                    self.velocity_envelope_started[face] = true;
                 }
+                // A dry area retains the native uninitialized minimum until its first solve with a wet cell.
+                if !initial && wet_solve && value.abs() < minimum.value.abs() {
+                    *minimum = Extremum { value, days };
+                }
+            };
+        let faces = mesh.faces.len();
+        match crate::par::pool_for(workers, faces, crate::par::Cost::Light) {
+            Some(pool) => {
+                use rayon::prelude::*;
+                let (started, maximum, minimum) = (
+                    &mut self.velocity_envelope_started[..faces],
+                    &mut summary.maximum_velocity[..faces],
+                    &mut summary.minimum_velocity[..faces],
+                );
+                pool.install(|| {
+                    started
+                        .par_iter_mut()
+                        .zip(maximum.par_iter_mut())
+                        .zip(minimum.par_iter_mut())
+                        .with_min_len(crate::par::GRAIN)
+                        .enumerate()
+                        .for_each(|(face, ((started, maximum), minimum))| {
+                            face_body(face, started, maximum, minimum);
+                        });
+                });
             }
-            // A dry area retains the native uninitialized minimum until its first solve with a wet cell.
-            if !initial
-                && diagnostic.correction.1 >= 0
-                && value.abs() < summary.minimum_velocity[face].value.abs()
-            {
-                summary.minimum_velocity[face] = Extremum { value, days };
+            None => {
+                for face in 0..faces {
+                    face_body(
+                        face,
+                        &mut self.velocity_envelope_started[face],
+                        &mut summary.maximum_velocity[face],
+                        &mut summary.minimum_velocity[face],
+                    );
+                }
             }
         }
         if !initial && let Ok(cell) = usize::try_from(diagnostic.correction.1) {
@@ -3177,8 +3263,23 @@ fn reader_options_admitted(
     Ok(())
 }
 
-/// Why a 2D restart start is refused for this plan's controls, if it is. The reader restores cell
-/// stages and face velocities only.
+/// Why a restart file does not fit the plan's loss layer, if it does not: a file saved with a
+/// curve-number layer carries its loss state, and one saved without carries none.
+fn restart_loss_mismatch(saved_loss: bool, infiltration: bool) -> Option<&'static str> {
+    match (saved_loss, infiltration) {
+        (true, false) => Some(
+            "the restart carries curve-number loss state but the plan has no infiltration layer",
+        ),
+        (false, true) => {
+            Some("the plan has an infiltration layer but the restart carries no loss state")
+        }
+        _ => None,
+    }
+}
+
+/// Why a 2D restart start is refused for this plan's controls, if it is. The reader decodes cell
+/// stages, face velocities, the next step and a curve-number loss state; a run restores the
+/// first two and the loss state.
 fn restart_refusal(
     fully_implicit: bool,
     courant_stepping: bool,
@@ -3189,8 +3290,10 @@ fn restart_refusal(
     if !fully_implicit || courant_stepping || precipitation {
         Some("restart requires a fixed time step, theta = 1, and no precipitation")
     } else if infiltration {
-        // A HEC-RAS 7.0.2 restart also carries the soil state (static-confirmed, ungraded).
-        Some("restart with 2D infiltration: the saved soil state is not restored")
+        Some(
+            "restart with 2D infiltration: the saved curve-number state is decoded and restored, \
+             but no restarted storm has been graded",
+        )
     } else if additional_outputs {
         Some("restart with additional output variables is unqualified")
     } else {
@@ -3220,6 +3323,23 @@ mod tests {
         assert!(reason.contains("infiltration"), "{reason}");
         let reason = restart_refusal(true, false, false, false, true).unwrap();
         assert!(reason.contains("additional output"), "{reason}");
+    }
+
+    /// A file's loss state must match the plan's loss layer, both ways.
+    #[test]
+    fn a_restart_loss_state_must_match_the_plans_infiltration_layer() {
+        assert_eq!(restart_loss_mismatch(false, false), None);
+        assert_eq!(restart_loss_mismatch(true, true), None);
+        assert!(
+            restart_loss_mismatch(true, false)
+                .unwrap()
+                .contains("no infiltration")
+        );
+        assert!(
+            restart_loss_mismatch(false, true)
+                .unwrap()
+                .contains("no loss state")
+        );
     }
 
     #[test]

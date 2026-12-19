@@ -7,7 +7,9 @@
 //! counts heap allocations of a warm factor + solve, and compares the factor and the solution
 //! bit for bit with the 1-thread default.
 
-use fast_unsteady_linalg::faer_spd::{self, FaerOptions, FaerSpdSolver, Ordering, Supernodal};
+use fast_unsteady_linalg::faer_spd::{
+    self, CompSplitMode, FaerOptions, FaerSpdSolver, Ordering, Supernodal,
+};
 use fast_unsteady_linalg::spd_reuse::bitwise_equal;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -409,7 +411,9 @@ fn main() {
             top_parallel: true,
             flush_subnormals: true,
             zero_prune: false,
+            block_sparse: false,
             par_top_solve: false,
+            comp_split: CompSplitMode::Off,
             ..FaerOptions::default()
         };
         let mut reference = None;
@@ -420,32 +424,42 @@ fn main() {
             par_top_solve: true,
             ..base_par
         };
-        variant("Nt zero_prune+par_top", zp, &matrix, &rhs, r);
-        for delta in [1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 0.05, 0.10] {
+        variant("Nt zp+par_top", zp, &matrix, &rhs, r);
+        let bsp = FaerOptions {
+            zero_prune: true,
+            block_sparse: true,
+            par_top_solve: true,
+            ..base_par
+        };
+        variant("Nt block_sparse+pt", bsp, &matrix, &rhs, r);
+        for (delta, tol) in [
+            (1e-10, 1e-10),
+            (1e-8, 1e-10),
+            (1e-6, 1e-8),
+            (1e-5, 1e-7),
+            (1e-4, 1e-6),
+            (1e-3, 1e-8),
+            (1e-2, 1e-8),
+            (0.05, 1e-10),
+            (0.05, 1e-8),
+            (0.10, 1e-10),
+            (0.10, 1e-8),
+        ] {
             let ic = FaerOptions {
                 zero_prune: true,
+                block_sparse: true,
                 par_top_solve: true,
                 tile_ic_delta: delta,
-                tile_ic_tol: 1e-10,
+                tile_ic_tol: tol,
                 ..base_par
             };
             variant(
-                &format!("Nt ic d={delta:.0e} t=1e-10"),
+                &format!("Nt ic d={delta:.0e} t={tol:.0e}"),
                 ic,
                 &matrix,
                 &rhs,
                 r,
             );
-        }
-        for delta in [1e-6, 1e-4, 1e-2, 0.05, 0.10] {
-            let ic = FaerOptions {
-                zero_prune: true,
-                par_top_solve: true,
-                tile_ic_delta: delta,
-                tile_ic_tol: 1e-8,
-                ..base_par
-            };
-            variant(&format!("Nt ic d={delta:.0e} t=1e-8"), ic, &matrix, &rhs, r);
         }
         return;
     }
@@ -454,6 +468,10 @@ fn main() {
     let base = FaerOptions {
         top_parallel: false,
         flush_subnormals: false,
+        zero_prune: false,
+        block_sparse: false,
+        par_top_solve: false,
+        comp_split: CompSplitMode::Off,
         ..FaerOptions::default()
     };
     let par = FaerOptions { threads, ..base };

@@ -10,7 +10,8 @@ use fast_unsteady_h5::build::{
 pub struct MeshLinkGeometry {
     pub connection_name: String,
     /// The connection's gate group, empty for a connection without gates: then no gate
-    /// datasets are written, and no `Structure Variables` either (see `add_connection`).
+    /// datasets are written, and `Structure Variables` only with a finite `reference_station`
+    /// (see `add_connection`).
     pub gate_name: String,
     /// Optional culvert group name and its endpoint cells.
     pub culvert: Option<(String, [i32; 2])>,
@@ -154,8 +155,9 @@ fn add_connection(
         ));
     }
     // Native writes no gate datasets for a connection without gates (BaldEagle N1). Its
-    // `Structure Variables` then has four columns whose stages are reported at a weir station
-    // not yet traced, so the dataset is omitted and the CLI reports the omission.
+    // `Structure Variables` then has four columns, with stages reported at the low point of the
+    // weir profile (`reference_station`); without that station the dataset is omitted and the
+    // CLI reports the omission.
     let gated = !g.gate_name.is_empty();
     let sides = ["Headwater", "Tailwater"];
     for (index, &block) in blocks.blocks().iter().enumerate() {
@@ -275,7 +277,7 @@ fn add_connection(
                 ])],
             );
         }
-        if gated || g.culvert.is_some() || g.equation_weir {
+        if gated || g.culvert.is_some() || g.equation_weir || g.reference_station.is_finite() {
             let mut structure_columns = vec![
                 ("Total Flow", "cfs"),
                 ("Weir Flow", "cfs"),
@@ -569,7 +571,8 @@ mod same_mesh_layout_tests {
     }
 
     /// BaldEagle N1 (Sayers Dam without its gate group): native writes no `Gates and Culverts`
-    /// and no `Gate Groups`; `Structure Variables` is omitted until its stage rule is traced.
+    /// and no `Gate Groups`. `Structure Variables` has the four weir columns and the station
+    /// attributes at the reference station; without a reference station it is left out.
     #[test]
     fn connection_without_gates_writes_no_gate_datasets() {
         let tree = same_mesh("");
@@ -579,28 +582,50 @@ mod same_mesh_layout_tests {
                 "empty path component in {:?}",
                 d.name
             );
-            for word in ["Gates and Culverts", "Gate Groups", "Structure Variables"] {
+            for word in ["Gates and Culverts", "Gate Groups"] {
                 assert!(!d.name.contains(word), "{word} written: {}", d.name);
             }
         }
         let conn = format!("{BASE}/2D Flow Areas/Area/2D Hyd Conn/Dam");
         let expected: Vec<_> = gated_layout(false)
             .into_iter()
-            .map(|(n, _)| n)
-            .filter(|n| {
-                !n.contains("Gates and Culverts")
-                    && !n.starts_with("Gate Groups")
-                    && *n != "Structure Variables"
+            .filter(|(n, _)| !n.contains("Gates and Culverts") && !n.starts_with("Gate Groups"))
+            .map(|(n, shape)| {
+                let shape = if n == "Structure Variables" {
+                    vec![1, 4]
+                } else {
+                    shape
+                };
+                (n.to_owned(), shape)
             })
             .collect();
-        assert_eq!(names(&under(&tree, &conn)), expected);
+        assert_eq!(under(&tree, &conn), expected);
+        let structure = tree
+            .datasets
+            .iter()
+            .find(|d| d.name == format!("{conn}/Structure Variables"))
+            .unwrap();
+        assert_eq!(structure.data.len(), 4 * 4);
         // The DSS blocks follow the base block.
+        let expected_names: Vec<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
         for block in ["DSS Hydrograph Output", "DSS Profile Output"] {
             let root = format!(
                 "Results/Unsteady/Output/Output Blocks/{block}/Unsteady Time Series/SA 2D Area Conn/Area Dam"
             );
-            assert_eq!(names(&under(&tree, &root)), expected, "{block}");
+            assert_eq!(names(&under(&tree, &root)), expected_names, "{block}");
         }
+
+        // No reference station: the dataset is left out.
+        let mut unplaced = geometry("");
+        unplaced.reference_station = f32::NAN;
+        let mut tree = ResultsTree::default();
+        add_same_mesh_connection(&mut tree, "Area", &unplaced, &[row()], ONE).unwrap();
+        assert!(
+            !tree
+                .datasets
+                .iter()
+                .any(|d| d.name.contains("Structure Variables"))
+        );
     }
 
     /// BaldEagle N1, p03 and p06 natives: in the base block, `SA 2D Area Conn/<area> <name>`

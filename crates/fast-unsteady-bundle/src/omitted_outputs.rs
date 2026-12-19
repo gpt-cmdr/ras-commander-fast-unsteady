@@ -12,7 +12,7 @@
 //! | `write_detailed` | detailed computation output | plan text `Write Detailed` |
 //! | `computation_level_output` | computation-level output | plan text `Computation Level Output *` |
 //! | `hdf_additional_output` | extra 2D result variables | plan HDF `Plan Parameters` `HDF Additional Output Variables` |
-//! | `connection_output` | `Structure Variables` of a same-mesh connection without gates | plan HDF `Geometry/Structures/Attributes` |
+//! | `connection_output` | `Structure Variables` of a same-mesh connection without gates or centerline profile | plan HDF `Geometry/Structures/Attributes` |
 //!
 //! The plan HDF carries only the last of these keys: its `Plan Parameters` and `Plan Information`
 //! attributes otherwise hold solver and identity settings. The `.b##` Job Control block is part of
@@ -71,6 +71,8 @@ const HDF_ADDITIONAL_OUTPUT_KEY: &str = "HDF Additional Output Variables";
 /// The plan HDF structure table read for same-mesh connections without gates.
 const STRUCTURES: &str = "Geometry/Structures/Attributes";
 const GATE_GROUPS: &str = "Geometry/Structures/Gate Groups/Attributes";
+const TABLES: &str = "Geometry/Structures/Table Info";
+const PROFILE_COUNT: &str = "Centerline Profile (Count)";
 
 const REASON_RESTART_WRITE: &str = "fast-unsteady did not write the restart or initial-conditions \
 file this plan requests (only the qualified 1D finite-difference form has a writer; the \
@@ -100,12 +102,13 @@ computation-level output this plan requests. The results HDF is not affected.";
 const REASON_HDF_ADDITIONAL_OUTPUT: &str = "fast-unsteady writes the standard result set only \
 and does not write the additional output variables this plan requests. The datasets the results \
 HDF does contain are not affected.";
-// HEC-RAS 7.0.2 writes four columns for a connection without gates (BaldEagle N1); the weir
-// station its stages are reported at is not yet traced.
+// HEC-RAS 7.0.2 writes four columns for a connection without gates (BaldEagle N1), with stages
+// at the low point of the centerline profile; a connection without a profile has no such point.
 const REASON_CONNECTION_OUTPUT: &str = "fast-unsteady does not write `Structure Variables` or \
-its station attributes for a same-mesh SA/2D connection without gates: the stages HEC-RAS \
-reports in that dataset are not yet reproduced. The dataset is left out rather than filled. The \
-connection's other datasets and the rest of the results HDF are not affected.";
+its station attributes for a same-mesh SA/2D connection without gates and without a centerline \
+profile: the station HEC-RAS reports its stages at is the low point of that profile. The dataset \
+is left out rather than filled. The connection's other datasets and the rest of the results HDF \
+are not affected.";
 
 /// One place a request was read from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -627,6 +630,10 @@ pub struct StructureRow {
     /// these rows, so they, not the `Gate Groups` column, decide whether it writes
     /// `Structure Variables`.
     pub gate_rows: usize,
+    /// Points of the row's centerline profile (`Table Info` `Centerline Profile (Count)`, 0
+    /// without that table). A connection without gates reports its stages at the profile's low
+    /// point, so the writer needs at least one.
+    pub profile_points: usize,
 }
 
 impl StructureRow {
@@ -673,6 +680,11 @@ pub fn structure_rows(h5: &crate::hdf::H5) -> crate::hdf::Result<Vec<StructureRo
     } else {
         Vec::new()
     };
+    let profile_counts = if h5.exists(TABLES)? && h5.has_compound_member(TABLES, PROFILE_COUNT)? {
+        h5.compound_number(TABLES, PROFILE_COUNT)?
+    } else {
+        Vec::new()
+    };
     Ok(fields
         .into_iter()
         .enumerate()
@@ -688,22 +700,32 @@ pub fn structure_rows(h5: &crate::hdf::H5) -> crate::hdf::Result<Vec<StructureRo
                 name,
                 gate_groups: gates.as_ref().and_then(|g| g.get(i).copied()),
                 gate_rows: gate_ids.iter().filter(|&&id| id == i as f64).count(),
+                profile_points: profile_counts
+                    .get(i)
+                    .filter(|&&n| n >= 1.0)
+                    .map_or(0, |&n| n as usize),
             }
         })
         .collect())
 }
 
-/// Adds one `connection_output` entry per same-mesh SA/2D connection without gates.
+/// Adds one `connection_output` entry per same-mesh SA/2D connection without gates and without a
+/// centerline profile.
 ///
-/// The results writer leaves out `Structure Variables` and its station attributes for such a
-/// connection (`fast-unsteady-results` `mesh_link.rs` `add_connection`), so each one is named
-/// here. A same-mesh row is `Type` `Connection` with `US Type` and `DS Type` `2D` and the same
-/// `US SA/2D` and `DS SA/2D`. It has no gate when no `Gate Groups/Attributes` row names it
-/// ([`StructureRow::gate_rows`]), the test the writer applies; the `Gate Groups` column, or its
-/// absence, is reported as detail. So every omitted `Structure Variables` is an entry (exit 4),
-/// with or without that column. `inspected.plan_hdf` names the file when an entry is added.
+/// The results writer reports such a connection's `Structure Variables` stages at the low point
+/// of its centerline profile. Without a profile there is no such station, so the writer leaves
+/// out `Structure Variables` and its station attributes (`fast-unsteady-results` `mesh_link.rs`
+/// `add_connection`), and each such connection is named here. A same-mesh row is `Type`
+/// `Connection` with `US Type` and `DS Type` `2D` and the same `US SA/2D` and `DS SA/2D`. It has
+/// no gate when no `Gate Groups/Attributes` row names it ([`StructureRow::gate_rows`]), the test
+/// the writer applies; the `Gate Groups` column, or its absence, is reported as detail. So every
+/// omitted `Structure Variables` is an entry (exit 4), with or without that column.
+/// `inspected.plan_hdf` names the file when an entry is added.
 pub fn add_connection_outputs(record: &mut OmittedOutputs, file: &str, rows: &[StructureRow]) {
-    for row in rows.iter().filter(|r| r.is_same_mesh() && r.gate_rows == 0) {
+    for row in rows
+        .iter()
+        .filter(|r| r.is_same_mesh() && r.gate_rows == 0 && r.profile_points == 0)
+    {
         let column = match row.gate_groups {
             Some(n) => format!("Gate Groups: {n}"),
             None => "no 'Gate Groups' column; no gate group row".to_owned(),
@@ -1451,7 +1473,18 @@ mod same_mesh_omission_tests {
             name: name.into(),
             gate_groups,
             gate_rows: gate_groups.map_or(0, |n| n as usize),
+            profile_points: 0,
         }
+    }
+
+    #[test]
+    fn connection_with_a_centerline_profile_adds_nothing() {
+        let mut with_profile = row("Sayers Dam", "BaldEagleCr", "BaldEagleCr", Some(0.0));
+        with_profile.profile_points = 60;
+        let mut r = OmittedOutputs::empty();
+        add_connection_outputs(&mut r, "P.p03.hdf", &[with_profile]);
+        assert_eq!(r, OmittedOutputs::empty());
+        assert_eq!(r.exit_code(), 0);
     }
 
     #[test]

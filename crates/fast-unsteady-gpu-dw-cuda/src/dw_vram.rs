@@ -19,7 +19,10 @@ use crate::loader::{
 use crate::solver::{GpuAmgOptions, record_device_meta};
 use fast_unsteady_accel_abi::{ABI_VERSION, AccelError, DeviceCapabilities, UnsteadyAccelBackend};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+/// The `refresh_kind` of a step the device left unsolved under the dry-step rule.
+pub const DRY_STEP_REFRESH_KIND: i32 = -1;
 
 /// Process-wide telemetry for the Full VRAM-Resident 2D DW engine (exposed in `engine_report.gpu_amg.vram_dw`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -47,6 +50,15 @@ pub struct GpuVramDwStats {
     pub outer_iterations: u64,
     /// Krylov iterations summed over all steps.
     pub krylov_iters_total: u64,
+    /// The dry-step rule of the last session: `device` (applied on the device), `off` (turned
+    /// off), `unsupported` (on, but the plugin lacks the switch, so dry steps were solved), or
+    /// empty before any session.
+    pub dry_step_skip: &'static str,
+    /// Steps the device left unsolved under the dry-step rule.
+    pub dry_steps_skipped: u64,
+    /// How the summary face-velocity extremes were formed: `device` (every accepted step, on the
+    /// device), `readback` (only at the steps read back, an older plugin), or empty.
+    pub face_velocity_envelope: &'static str,
 }
 
 static STAT_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -60,6 +72,11 @@ static STAT_READBACKS: AtomicU64 = AtomicU64::new(0);
 static STAT_SOLVES: AtomicU64 = AtomicU64::new(0);
 static STAT_OUTER: AtomicU64 = AtomicU64::new(0);
 static STAT_KRYLOV: AtomicU64 = AtomicU64::new(0);
+static STAT_DRY_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// [`DryStepMode`] of the last session, as its code (0 = none yet).
+static STAT_DRY_MODE: AtomicU8 = AtomicU8::new(0);
+/// [`VelocityEnvelopeMode`] of the last run, as its code (0 = none yet).
+static STAT_VELOCITY_ENVELOPE: AtomicU8 = AtomicU8::new(0);
 /// (levels, coarsest dimension, operator complexity, median, p95, max iterations).
 static STAT_HIERARCHY: Mutex<(i32, i32, f64, i32, i32, i32)> = Mutex::new((0, 0, 0.0, 0, 0, 0));
 
@@ -90,7 +107,90 @@ pub fn vram_dw_stats() -> GpuVramDwStats {
         newton_solves: STAT_SOLVES.load(Ordering::Relaxed),
         outer_iterations: STAT_OUTER.load(Ordering::Relaxed),
         krylov_iters_total: STAT_KRYLOV.load(Ordering::Relaxed),
+        dry_step_skip: DryStepMode::from_code(STAT_DRY_MODE.load(Ordering::Relaxed))
+            .map_or("", DryStepMode::name),
+        dry_steps_skipped: STAT_DRY_SKIPPED.load(Ordering::Relaxed),
+        face_velocity_envelope: VelocityEnvelopeMode::from_code(
+            STAT_VELOCITY_ENVELOPE.load(Ordering::Relaxed),
+        )
+        .map_or("", VelocityEnvelopeMode::name),
     }
+}
+
+/// How a session applies the dry-step rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DryStepMode {
+    /// The device leaves a dry, unfed step unsolved.
+    Device,
+    /// The rule is off: every step is solved.
+    Off,
+    /// The rule is on but the plugin lacks the switch: every step is solved.
+    Unsupported,
+}
+
+impl DryStepMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Off => "off",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Device => 1,
+            Self::Off => 2,
+            Self::Unsupported => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Device),
+            2 => Some(Self::Off),
+            3 => Some(Self::Unsupported),
+            _ => None,
+        }
+    }
+}
+
+/// How a run formed its summary face-velocity extremes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VelocityEnvelopeMode {
+    /// Every accepted step, folded on the device.
+    Device,
+    /// Only the steps read back to the host (a plugin without the envelope exports).
+    Readback,
+}
+
+impl VelocityEnvelopeMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Readback => "readback",
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Device => 1,
+            Self::Readback => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Device),
+            2 => Some(Self::Readback),
+            _ => None,
+        }
+    }
+}
+
+/// Record how the current run forms its summary face-velocity extremes (for the receipt).
+pub fn record_velocity_envelope_mode(mode: VelocityEnvelopeMode) {
+    STAT_VELOCITY_ENVELOPE.store(mode.code(), Ordering::Relaxed);
 }
 
 /// Whether `FAST_UNSTEADY_GPU_DW_VRAM` leaves an explicit VRAM-resident selection in force:
@@ -194,6 +294,8 @@ pub struct GpuVramDwSession {
     has_curve_number: bool,
     /// Registered calibration-region face count (0 = none).
     region_faces: usize,
+    /// Registered watched cell and face counts (`set_watch`).
+    watch: (usize, usize),
 }
 
 impl GpuVramDwSession {
@@ -317,6 +419,7 @@ impl GpuVramDwSession {
                 cycle_mode: opts.cycle_mode,
                 precision_mode: opts.precision_mode(),
                 freeze_steps: opts.freeze_steps.min(i32::MAX as usize) as i32,
+                use_cuda_graph: crate::loader::cuda_graph_flag(),
                 ..crate::loader::CudaSolveConfig::default()
             },
             ..CudaDwConfig::default()
@@ -382,7 +485,57 @@ impl GpuVramDwSession {
             device,
             has_curve_number,
             region_faces: 0,
+            watch: (0, 0),
         })
+    }
+
+    /// Whether the loaded plugin exports the internal-connection entry points: the native
+    /// iteration cap and the per-step watch of connection cells and faces.
+    pub fn has_connections(&self) -> bool {
+        self.handle.has_connections()
+    }
+
+    /// Turn the native iteration cap on or off for later steps: an outer iteration also ends
+    /// after `max_iterations + 1` solves, and the step is accepted once all of its solves reach
+    /// that count.
+    pub fn set_iteration_cap(&mut self, on: bool) -> Result<(), AccelError> {
+        self.handle.set_iteration_cap(on).map_err(map_dw_err)
+    }
+
+    /// Register the cells and faces whose state every later step gathers (once): the accepted
+    /// and step-start stage of each cell and the discharge of each face.
+    pub fn set_watch(&mut self, cells: &[i32], faces: &[i32]) -> Result<(), AccelError> {
+        let out_of_range = |list: &[i32], len: usize| {
+            list.iter()
+                .any(|&i| usize::try_from(i).map_or(true, |i| i >= len))
+        };
+        if out_of_range(cells, self.num_cells) || out_of_range(faces, self.num_faces) {
+            return Err(AccelError::Backend(
+                "VRAM DW watch lists must hold cell and face indices".into(),
+            ));
+        }
+        self.handle.set_watch(cells, faces).map_err(map_dw_err)?;
+        self.watch = (cells.len(), faces.len());
+        Ok(())
+    }
+
+    /// The last step's watched values, in registration order: accepted stage and step-start
+    /// stage per watched cell, discharge per watched face. No device synchronization.
+    pub fn read_watch(
+        &mut self,
+        stage: &mut [f64],
+        start_stage: &mut [f64],
+        discharge: &mut [f64],
+    ) -> Result<(), AccelError> {
+        let (cells, faces) = self.watch;
+        if stage.len() != cells || start_stage.len() != cells || discharge.len() != faces {
+            return Err(AccelError::Backend(
+                "VRAM DW watch slices disagree with the registered lists".into(),
+            ));
+        }
+        self.handle
+            .read_watch(stage, start_stage, discharge)
+            .map_err(map_dw_err)
     }
 
     /// Read back the device curve-number state (each slice `len == num_cells`): cumulative
@@ -480,6 +633,9 @@ impl GpuVramDwSession {
         // SAFETY: all input slices remain valid for the duration of `handle.step`.
         let out = unsafe { self.handle.step(&c_in) }.map_err(map_dw_err)?;
         STAT_STEPS.fetch_add(1, Ordering::Relaxed);
+        if out.refresh_kind == DRY_STEP_REFRESH_KIND {
+            STAT_DRY_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
         STAT_SOLVES.fetch_add(
             u64::try_from(out.iterations).unwrap_or(0),
             Ordering::Relaxed,
@@ -621,6 +777,78 @@ impl GpuVramDwSession {
             .map_err(map_dw_err)?;
         STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether the loaded plugin tracks the per-step face-velocity envelope on the device.
+    pub fn has_velocity_envelope(&self) -> bool {
+        self.handle.has_velocity_envelope()
+    }
+
+    /// Clear the device face-velocity envelope at `days` (elapsed days in binary32). Later
+    /// [`Self::velocity_envelope_update`] calls fold each accepted step in without a readback.
+    pub fn velocity_envelope_start(&mut self, days: f32) -> Result<(), AccelError> {
+        self.handle
+            .velocity_envelope_start(days)
+            .map_err(map_dw_err)
+    }
+
+    /// Fold the face velocity of the step just accepted (ending at `days`) into the envelope;
+    /// `solved` says whether that step's solve had a correction cell.
+    pub fn velocity_envelope_update(&mut self, days: f32, solved: bool) -> Result<(), AccelError> {
+        self.handle
+            .velocity_envelope_update(days, solved)
+            .map_err(map_dw_err)
+    }
+
+    /// Read back the device face-velocity envelope (each slice `len == num_faces`): the signed
+    /// binary32 maximum and minimum of every folded step, the day each was first reached, and
+    /// whether the face's maximum record started (its first nonzero velocity).
+    pub fn read_velocity_envelope(
+        &mut self,
+        maximum: &mut [f32],
+        maximum_days: &mut [f32],
+        minimum: &mut [f32],
+        minimum_days: &mut [f32],
+        started: &mut [u8],
+    ) -> Result<(), AccelError> {
+        let nf = self.num_faces;
+        if [
+            maximum.len(),
+            maximum_days.len(),
+            minimum.len(),
+            minimum_days.len(),
+            started.len(),
+        ]
+        .iter()
+        .any(|&len| len != nf)
+        {
+            return Err(AccelError::Backend(
+                "VRAM DW read_velocity_envelope slice disagrees with num_faces".into(),
+            ));
+        }
+        self.handle
+            .read_velocity_envelope(maximum, maximum_days, minimum, minimum_days, started)
+            .map_err(map_dw_err)?;
+        STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Apply the dry-step rule on the device when `on` and the plugin can; report the mode
+    /// that holds. A plugin without the switch solves every step.
+    pub fn set_dry_step_skip(&mut self, on: bool) -> Result<DryStepMode, AccelError> {
+        let mode = if !on {
+            if self.handle.has_dry_step_skip() {
+                self.handle.set_dry_step_skip(false).map_err(map_dw_err)?;
+            }
+            DryStepMode::Off
+        } else if self.handle.has_dry_step_skip() {
+            self.handle.set_dry_step_skip(true).map_err(map_dw_err)?;
+            DryStepMode::Device
+        } else {
+            DryStepMode::Unsupported
+        };
+        STAT_DRY_MODE.store(mode.code(), Ordering::Relaxed);
+        Ok(mode)
     }
 
     /// Read back the cell stages the last accepted step started from (`len == num_cells`).

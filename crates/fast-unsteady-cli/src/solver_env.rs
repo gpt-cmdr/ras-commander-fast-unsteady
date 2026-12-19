@@ -19,7 +19,7 @@
 //! existed, environment included. (The GPU solver crate also refuses a request, inside
 //! `analyze`, for any caller that skips the CLI.)
 
-use fast_unsteady_linalg::amg::AmgOptions;
+use fast_unsteady_linalg::amg::{AmgOptions, AmgSmoother, parse_flag};
 
 /// Refusal key for any request for the VRAM-resident path.
 pub const VRAM_RESIDENT_UNAVAILABLE: &str = "solver.vram_resident_unavailable";
@@ -89,7 +89,8 @@ fn flag(s: &str) -> Option<bool> {
     }
 }
 
-/// The CPU AMG settings: defaults, overridden by `FAST_UNSTEADY_AMG_{TOL,MAX_ITERS,THREADS}`.
+/// The CPU AMG settings: defaults, overridden by
+/// `FAST_UNSTEADY_AMG_{TOL,MAX_ITERS,THREADS,PAR_MIN_N,SMOOTHER,V_FP32,CHEB_DEGREE,CHEB_RATIO}`.
 pub fn amg_options(get: Env) -> Result<AmgOptions, SettingRefusal> {
     let d = AmgOptions::default();
     Ok(AmgOptions {
@@ -114,6 +115,41 @@ pub fn amg_options(get: Env) -> Result<AmgOptions, SettingRefusal> {
             any_usize,
         )?
         .unwrap_or(d.threads),
+        par_min_n: read(
+            get,
+            "FAST_UNSTEADY_AMG_PAR_MIN_N",
+            "an integer (the smallest level dimension that uses the worker threads)",
+            any_usize,
+        )?
+        .unwrap_or(d.par_min_n),
+        smoother: read(
+            get,
+            "FAST_UNSTEADY_AMG_SMOOTHER",
+            "sgs or chebyshev",
+            AmgSmoother::parse,
+        )?
+        .unwrap_or(d.smoother),
+        v_fp32: read(
+            get,
+            "FAST_UNSTEADY_AMG_V_FP32",
+            "1, 0, true, false, on, off, yes or no",
+            parse_flag,
+        )?
+        .unwrap_or(d.v_fp32),
+        cheb_degree: read(
+            get,
+            "FAST_UNSTEADY_AMG_CHEB_DEGREE",
+            "an integer from 1 to 16",
+            |s| s.parse::<usize>().ok().filter(|v| (1..=16).contains(v)),
+        )?
+        .unwrap_or(d.cheb_degree),
+        cheb_ratio: read(
+            get,
+            "FAST_UNSTEADY_AMG_CHEB_RATIO",
+            "a finite number above 1",
+            |s| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 1.0),
+        )?
+        .unwrap_or(d.cheb_ratio),
         ..d
     })
 }
@@ -374,11 +410,27 @@ mod tests {
         assert_eq!((o.tol, o.max_iters, o.threads), (1e-8, 250, 0));
     }
 
+    #[test]
+    fn the_smoother_precision_and_threshold_settings_are_read() {
+        let set = env(&[
+            ("FAST_UNSTEADY_AMG_PAR_MIN_N", " 4096 "),
+            ("FAST_UNSTEADY_AMG_SMOOTHER", "Chebyshev"),
+            ("FAST_UNSTEADY_AMG_V_FP32", "1"),
+            ("FAST_UNSTEADY_AMG_CHEB_DEGREE", "3"),
+            ("FAST_UNSTEADY_AMG_CHEB_RATIO", "6.5"),
+        ]);
+        let o = amg_options(&set).unwrap();
+        assert_eq!(o.par_min_n, 4096);
+        assert_eq!(o.smoother, AmgSmoother::Chebyshev);
+        assert!(o.v_fp32);
+        assert_eq!((o.cheb_degree, o.cheb_ratio), (3, 6.5));
+    }
+
     /// One case per CPU AMG variable: unparsable text, an out-of-range number and an empty value
     /// are each refused with the variable's name, never replaced by the default.
     #[test]
     fn every_cpu_amg_variable_refuses_what_it_cannot_use() {
-        let cases: [(&str, &[&str]); 3] = [
+        let cases: [(&str, &[&str]); 8] = [
             (
                 "FAST_UNSTEADY_AMG_TOL",
                 &["tight", "0", "-1e-10", "nan", "inf", "", "  "],
@@ -388,6 +440,17 @@ mod tests {
                 &["many", "0", "-3", "1.5", "", "1e3"],
             ),
             ("FAST_UNSTEADY_AMG_THREADS", &["two", "-1", "1.5", ""]),
+            ("FAST_UNSTEADY_AMG_PAR_MIN_N", &["many", "-1", "1.5", ""]),
+            ("FAST_UNSTEADY_AMG_SMOOTHER", &["jacobi", "gs2", ""]),
+            ("FAST_UNSTEADY_AMG_V_FP32", &["maybe", "2", "fp32", ""]),
+            (
+                "FAST_UNSTEADY_AMG_CHEB_DEGREE",
+                &["0", "17", "two", "1.5", ""],
+            ),
+            (
+                "FAST_UNSTEADY_AMG_CHEB_RATIO",
+                &["1", "0.5", "nan", "inf", "x", ""],
+            ),
         ];
         for (variable, values) in cases {
             for value in values {

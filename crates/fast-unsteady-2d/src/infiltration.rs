@@ -250,6 +250,22 @@ impl InfiltrationLoss {
         }
     }
 
+    /// A fully pervious deficit-and-constant layer: per cell the initial and maximum deficits
+    /// (inches) and the potential percolation rate (in/hr).
+    #[cfg(test)]
+    pub(crate) fn fully_pervious_deficit_constant(cells: &[[f32; 3]]) -> Self {
+        Self {
+            method: Method::DeficitConstant {
+                cells: cells
+                    .iter()
+                    .map(|&[initial, maximum, rate]| DeficitParameters::new(initial, maximum, rate))
+                    .collect(),
+            },
+            pervious: vec![1.0; cells.len()],
+            native_rounding: false,
+        }
+    }
+
     /// Read the infiltration layer of one 2D area: an SCS curve-number layer (curve numbers,
     /// abstraction ratios, minimum rates in in/hr and the reset time) or a deficit-and-constant
     /// layer (initial and maximum deficits in inches, potential percolation rates in in/hr).
@@ -658,6 +674,42 @@ impl LossState<'_> {
         std::mem::swap(&mut self.accepted, &mut self.trial);
     }
 
+    /// Replace the accepted curve-number state with a restart's, per physical cell: rainfall,
+    /// infiltrated depth and excess since the last reset, the dry-period time and the running
+    /// excess total. The trial state is rebuilt by the next step.
+    pub fn restore_curve_number(
+        &mut self,
+        saved: &fast_unsteady_bundle::restart::CurveNumberRestart,
+    ) -> Result<(), String> {
+        if !matches!(self.loss.method, Method::CurveNumber { .. }) {
+            return Err(
+                "the restart carries curve-number loss state but the area's layer is not curve \
+                 number"
+                    .into(),
+            );
+        }
+        if saved.cells() != self.accepted.len() {
+            return Err(format!(
+                "the restart carries loss state for {} cells, the area has {}",
+                saved.cells(),
+                self.accepted.len()
+            ));
+        }
+        for (i, (state, total)) in self
+            .accepted
+            .iter_mut()
+            .zip(saved.excess_total())
+            .enumerate()
+        {
+            state.rainfall = saved.rainfall[i];
+            state.infiltrated = saved.infiltrated[i];
+            state.excess = saved.excess[i];
+            state.dry_seconds = saved.dry_seconds[i];
+            state.excess_total = total;
+        }
+        Ok(())
+    }
+
     /// Replace the accepted curve-number state with a device evaluation's, per physical cell.
     #[cfg(feature = "gpu-amg")]
     pub(crate) fn set_accepted_curve_number(
@@ -735,6 +787,123 @@ mod tests {
                 (rate * DT, state)
             })
             .collect()
+    }
+
+    /// One accepted loss step of `rain` ft/s on every cell; returns the excess rates.
+    fn advance(state: &mut LossState<'_>, rain: f64, seconds: f64) -> Vec<f64> {
+        let mut rates = vec![rain; state.accepted.len()];
+        state.route_trial(seconds, &mut rates).unwrap();
+        state.accept_trial();
+        rates
+    }
+
+    /// The curve-number record a restart file carries for `state` (the last step's rate is not
+    /// part of the restored state).
+    fn restart_record(state: &LossState<'_>) -> fast_unsteady_bundle::restart::CurveNumberRestart {
+        use fast_unsteady_bundle::restart::CurveNumberRestart;
+        let field = |f: fn(&CellState) -> f64| state.accepted.iter().map(f).collect();
+        CurveNumberRestart {
+            infiltration_rate: vec![0.0; state.accepted.len()],
+            infiltrated: field(|c| c.infiltrated),
+            excess: field(|c| c.excess),
+            rainfall: field(|c| c.rainfall),
+            dry_seconds: field(|c| c.dry_seconds),
+            surface: state
+                .accepted
+                .iter()
+                .map(|c| {
+                    let mut values = [0.0; 10];
+                    values[CurveNumberRestart::EXCESS_TOTAL] = c.excess_total;
+                    values
+                })
+                .collect(),
+        }
+    }
+
+    /// A storm saved mid-pause and continued from the restart record gives the continuous run's
+    /// losses bitwise, through a reset the saved dry-period time brings forward.
+    #[test]
+    fn a_mid_storm_restart_continues_the_curve_number_loss_bitwise() {
+        let layer = || InfiltrationLoss {
+            method: Method::CurveNumber {
+                cells: [75.0, 92.0, 60.0]
+                    .iter()
+                    .map(|&cn| Parameters::native(cn, 0.2, 0.05))
+                    .collect(),
+                reset_seconds: 1800.0,
+            },
+            // A pervious, a partly pervious and an impervious cell.
+            pervious: vec![1.0, 0.6, 0.0],
+            native_rounding: true,
+        };
+        let seconds = 600.0;
+        // Rain on steps 0-4 and 9-13, a pause on steps 5-8: the reset (more than 1800 s dry)
+        // falls on step 8.
+        let rain = |step: usize| {
+            if (5..9).contains(&step) {
+                0.0
+            } else {
+                (1.0 + step as f64 * 0.25) / 12.0 / 3600.0
+            }
+        };
+        let steps = 14;
+        let continuous_layer = layer();
+        let mut continuous = continuous_layer.state();
+        let mut states = Vec::new();
+        let expected: Vec<_> = (0..steps)
+            .map(|step| {
+                let rates = advance(&mut continuous, rain(step), seconds);
+                states.push(continuous.accepted.clone());
+                rates
+            })
+            .collect();
+        assert!(states[7][0].rainfall > 0.0 && states[8][0].rainfall == 0.0);
+
+        // Saved after step 6, 1200 s into the pause.
+        let saved_at = 7;
+        let first_layer = layer();
+        let mut first = first_layer.state();
+        for step in 0..saved_at {
+            advance(&mut first, rain(step), seconds);
+        }
+        let record = restart_record(&first);
+        assert_eq!(record.dry_seconds[..2], [1200.0; 2]);
+
+        let continued = |record: &fast_unsteady_bundle::restart::CurveNumberRestart| {
+            let resumed_layer = layer();
+            let mut resumed = resumed_layer.state();
+            resumed.restore_curve_number(record).unwrap();
+            let rates: Vec<_> = (saved_at..steps)
+                .map(|step| advance(&mut resumed, rain(step), seconds))
+                .collect();
+            (rates, resumed.accepted.clone())
+        };
+        let (rates, last) = continued(&record);
+        assert_eq!(rates, expected[saved_at..]);
+        assert_eq!(last, continuous.accepted);
+
+        // Each restored quantity matters: a record without its dry-period time misses the
+        // reset, and one without its rainfall misses the excess.
+        let mut no_timer = record.clone();
+        no_timer.dry_seconds.fill(0.0);
+        assert_ne!(continued(&no_timer).0, expected[saved_at..]);
+        let mut no_rain = record.clone();
+        no_rain.rainfall.fill(0.0);
+        no_rain.dry_seconds.fill(0.0);
+        assert_ne!(continued(&no_rain).1, continuous.accepted);
+
+        // A record for another cell count, or for a layer that is not curve number, refuses.
+        let mut short = record.clone();
+        short.rainfall.pop();
+        assert!(layer().state().restore_curve_number(&short).is_err());
+        let deficit = InfiltrationLoss {
+            method: Method::DeficitConstant {
+                cells: vec![DeficitParameters::new(1.0, 2.0, 0.1); 3],
+            },
+            pervious: vec![1.0; 3],
+            native_rounding: true,
+        };
+        assert!(deficit.state().restore_curve_number(&record).is_err());
     }
 
     #[test]

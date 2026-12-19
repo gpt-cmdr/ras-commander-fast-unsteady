@@ -3,6 +3,7 @@
 
 pub mod advection;
 pub mod boundary;
+pub(crate) mod courant;
 pub mod model;
 pub mod partial;
 pub mod pressure;

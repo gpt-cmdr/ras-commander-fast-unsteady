@@ -1,11 +1,12 @@
-//! The default-off rule switches of the direct reach-end exchange and of the diffusion-wave
-//! step, at the command line.
+//! The rule switches of the direct reach-end exchange and of the diffusion-wave step, at the
+//! command line.
 
 mod common;
 
-const SWITCHES: [&str; 2] = [
+const SWITCHES: [&str; 3] = [
     "FAST_UNSTEADY_DIRECT_NATIVE_HANDOVER",
     "FAST_UNSTEADY_DW_DISCHARGE_AFTER_FLOOR",
+    "FAST_UNSTEADY_DW_SKIP_DRY_STEP",
 ];
 
 /// Invalid input exits 2, in every command that takes a plan.

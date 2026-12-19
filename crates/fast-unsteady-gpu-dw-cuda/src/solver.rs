@@ -6,7 +6,7 @@
 //! | Variable | Default | Effect |
 //! |---|---|---|
 //! | `FAST_UNSTEADY_GPU_AMG_TOL` | `1e-9` | Relative residual stopping tolerance `||r||_2 / ||b||_2 <= tol`. |
-//! | `FAST_UNSTEADY_GPU_AMG_MAX_ITERS` | `100` | Maximum outer Krylov iterations per solve. |
+//! | `FAST_UNSTEADY_GPU_AMG_MAX_ITERS` | `100` | Maximum outer Krylov iterations per solve. Under the `adaptive` cycle it also sets the V-PCG probe budget, `min(160, max(16, max_iters / 2))`, which selects the escalation regime (a probe under 100 iterations latches the K-cycle after one missed probe; 100 or more waits for two). Raising it can therefore change which tolerance-satisfying Krylov path a solve takes, and results may move by up to the solve tolerance; it is not a pure accuracy knob. |
 //! | `FAST_UNSTEADY_GPU_AMG_MIN_N` | `4096` | Problems with `n < min_n` delegate to CPU `AmgSpdSolver`. |
 //! | `FAST_UNSTEADY_GPU_AMG_DEVICE` | `0` | CUDA device ordinal. |
 //! | `FAST_UNSTEADY_GPU_AMG_CYCLE` | `adaptive` | `adaptive` (`V-PCG` -> `K-top2 FCG(4)`), `v`, `ktop2`, or `relaxed-w` (dot-product-free relaxed W-cycle + FCG(4)). |
@@ -641,6 +641,7 @@ impl LinearSolver for GpuAmgSpdSolver {
                     cycle_mode: self.opts.cycle_mode,
                     precision_mode: self.opts.precision_mode(),
                     freeze_steps: self.opts.freeze_steps.min(i32::MAX as usize) as i32,
+                    use_cuda_graph: crate::loader::cuda_graph_flag(),
                     ..CudaSolveConfig::default()
                 };
                 Box::new(

@@ -25,16 +25,19 @@ use crate::forcing::{
 };
 use crate::geometry::FlowArea;
 use crate::infiltration::{CurveNumberArrays, InfiltrationLoss, LossState};
+use crate::mesh::Mesh;
 use crate::precipitation::{GriddedRain, RainState};
+use crate::same_mesh_link::SameMeshLink;
 use crate::start_row::{FlowRow, StartFlows, StartRow};
 use fast_unsteady_bundle::ruleset::RuleSet;
 use fast_unsteady_gpu_dw_cuda::{
-    CudaDwFluxBc, CudaDwNormalDepthBc, CudaDwStageBc, CudaDwStepOutput, DwVramCurveNumber,
-    DwVramMeshInput, DwVramStepInput, GpuAmgOptions, GpuVramDwSession, options as gpu_amg_options,
+    CudaDwFluxBc, CudaDwNormalDepthBc, CudaDwStageBc, CudaDwStepOutput, DryStepMode,
+    DwVramCurveNumber, DwVramMeshInput, DwVramStepInput, GpuAmgOptions, GpuVramDwSession,
+    VelocityEnvelopeMode, options as gpu_amg_options, record_velocity_envelope_mode,
     vram_dw_available, vram_dw_env_enabled, vram_dw_stats,
 };
 use fast_unsteady_results::time::axis;
-use fast_unsteady_results::twod::{AreaComputation, AreaIteration, Extremum};
+use fast_unsteady_results::twod::{AreaComputation, AreaIteration, Extremum, MeshLinkSample};
 
 /// Uniform rainfall evaluated on the device: the host keeps the step's scalar rate and the
 /// running gross depth, and reads the loss state back for base output rows.
@@ -289,8 +292,12 @@ pub(crate) struct VramSession {
     face_tmp: Vec<f64>,
     /// Physical (device) cell count.
     cells: usize,
+    /// Face count.
+    faces: usize,
     /// Whether the per-step device water-surface envelope is running.
     envelope: bool,
+    /// Whether the per-step device face-velocity envelope is running.
+    velocity_envelope: bool,
 }
 
 impl VramSession {
@@ -459,6 +466,43 @@ impl VramSession {
         self.inner.read_region_flows(out).map_err(|e| e.to_string())
     }
 
+    /// Whether the plugin carries the iteration cap and the connection watch.
+    fn has_connections(&self) -> bool {
+        self.inner.has_connections()
+    }
+
+    fn set_iteration_cap(&mut self, on: bool) -> Result<(), String> {
+        self.inner.set_iteration_cap(on).map_err(|e| e.to_string())
+    }
+
+    /// Register the cells and faces (host numbering) the device gathers after every step.
+    /// Values come back in registration order, so only the indices are permuted.
+    fn set_watch(&mut self, cells: &[usize], faces: &[usize]) -> Result<(), String> {
+        let h = self.hilbert.as_ref();
+        let cells: Vec<i32> = cells
+            .iter()
+            .map(|&c| h.map_or(c, |h| h.cell_perm[c]) as i32)
+            .collect();
+        let faces: Vec<i32> = faces
+            .iter()
+            .map(|&f| h.map_or(f, |h| h.face_perm[f]) as i32)
+            .collect();
+        self.inner
+            .set_watch(&cells, &faces)
+            .map_err(|e| e.to_string())
+    }
+
+    fn read_watch(
+        &mut self,
+        stage: &mut [f64],
+        start_stage: &mut [f64],
+        discharge: &mut [f64],
+    ) -> Result<(), String> {
+        self.inner
+            .read_watch(stage, start_stage, discharge)
+            .map_err(|e| e.to_string())
+    }
+
     fn read_volume_stage(&mut self, out_stage: &mut [f64]) -> Result<(), String> {
         let Some(h) = &self.hilbert else {
             return self
@@ -483,36 +527,107 @@ impl VramSession {
     /// envelope exports keeps the readback-sampled envelope.
     fn start_envelope(&mut self, summary: bool, seconds: f64) -> Result<(), String> {
         self.envelope = false;
+        self.velocity_envelope = false;
         if !summary {
             return Ok(());
         }
-        if !self.inner.has_envelope() {
+        if self.inner.has_envelope() {
+            self.inner
+                .envelope_start(summary_days(seconds))
+                .map_err(|e| e.to_string())?;
+            self.envelope = true;
+        } else {
             eprintln!(
                 "[gpu-amg-vram] the loaded CUDA plugin has no water-surface envelope export: \
                  summary maxima and minima are sampled only at output readbacks"
             );
-            return Ok(());
         }
-        self.inner
-            .envelope_start(summary_days(seconds))
-            .map_err(|e| e.to_string())?;
-        self.envelope = true;
+        if self.inner.has_velocity_envelope() {
+            self.inner
+                .velocity_envelope_start(summary_days(seconds))
+                .map_err(|e| e.to_string())?;
+            self.velocity_envelope = true;
+            record_velocity_envelope_mode(VelocityEnvelopeMode::Device);
+        } else {
+            eprintln!(
+                "[gpu-amg-vram] the loaded CUDA plugin has no face-velocity envelope export: \
+                 summary face-velocity maxima and minima are sampled only at output readbacks"
+            );
+            record_velocity_envelope_mode(VelocityEnvelopeMode::Readback);
+        }
         Ok(())
     }
 
-    /// Fold the stage of the step just accepted (ending at elapsed `seconds`) into the device
-    /// envelope. No readback; a no-op when the envelope is off.
-    fn update_envelope(&mut self, seconds: f64) -> Result<(), String> {
-        if !self.envelope {
-            return Ok(());
+    /// Fold the step just accepted (ending at elapsed `seconds`) into the device envelopes:
+    /// its stage, and its face velocities (`solved`: the step's iteration record names a
+    /// correction cell, the condition for a Minimum Face Velocity record). No readback; a
+    /// no-op for an envelope that is off.
+    fn update_envelope(&mut self, seconds: f64, solved: bool) -> Result<(), String> {
+        if self.envelope {
+            self.inner
+                .envelope_update(summary_days(seconds))
+                .map_err(|e| e.to_string())?;
         }
-        self.inner
-            .envelope_update(summary_days(seconds))
-            .map_err(|e| e.to_string())
+        if self.velocity_envelope {
+            self.inner
+                .velocity_envelope_update(summary_days(seconds), solved)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
-    /// Read the device envelope back and merge it into the summary's water-surface extremes.
+    /// Read the device face-velocity envelope back in host face order: maxima and minima
+    /// (binary32 widened) with their days. `None` when that envelope is off.
+    fn read_velocity_envelope(&mut self) -> Result<Option<VelocityEnvelope>, String> {
+        if !self.velocity_envelope {
+            return Ok(None);
+        }
+        let nf = self.faces;
+        let mut maximum = vec![0.0_f32; nf];
+        let mut maximum_days = vec![0.0_f32; nf];
+        let mut minimum = vec![0.0_f32; nf];
+        let mut minimum_days = vec![0.0_f32; nf];
+        let mut started = vec![0_u8; nf];
+        self.inner
+            .read_velocity_envelope(
+                &mut maximum,
+                &mut maximum_days,
+                &mut minimum,
+                &mut minimum_days,
+                &mut started,
+            )
+            .map_err(|e| e.to_string())?;
+        let face_of = |dev_f: usize| self.hilbert.as_ref().map_or(dev_f, |h| h.face_inv[dev_f]);
+        let mut envelope = VelocityEnvelope {
+            maximum: vec![Extremum::default(); nf],
+            minimum: vec![Extremum::default(); nf],
+        };
+        for dev_f in 0..nf {
+            let face = face_of(dev_f);
+            envelope.maximum[face] = Extremum {
+                value: f64::from(maximum[dev_f]),
+                days: maximum_days[dev_f],
+            };
+            envelope.minimum[face] = Extremum {
+                value: f64::from(minimum[dev_f]),
+                days: minimum_days[dev_f],
+            };
+        }
+        Ok(Some(envelope))
+    }
+
+    /// Read the device envelopes back and merge them into the summary's water-surface and
+    /// face-velocity extremes.
     fn merge_envelope(&mut self, output: &mut AreaOutput) -> Result<(), String> {
+        if let Some(velocity) = self.read_velocity_envelope()?
+            && let Some(summary) = output.summary.as_mut()
+        {
+            merge_velocity_envelope(
+                &mut summary.maximum_velocity,
+                &mut summary.minimum_velocity,
+                &velocity,
+            );
+        }
         let Some(summary) = output.summary.as_mut().filter(|_| self.envelope) else {
             return Ok(());
         };
@@ -584,6 +699,393 @@ fn merge_stage_envelope(
         if value < f64::MAX && (value < host.value || (value == host.value && days < host.days)) {
             *host = Extremum { value, days };
         }
+    }
+}
+
+/// A per-step face-velocity envelope in host face order.
+struct VelocityEnvelope {
+    maximum: Vec<Extremum>,
+    minimum: Vec<Extremum>,
+}
+
+/// The untouched Minimum Face Velocity record (binary32 `3.4e38`, as the summary fills it).
+fn untouched_minimum_velocity() -> f64 {
+    f64::from(3.4e38_f32)
+}
+
+/// Fold one non-initial step's output velocity of a face into its summary records, as the
+/// host drivers do every step: the first nonzero velocity only starts the Maximum Face
+/// Velocity record, a later one of larger magnitude replaces it; a step whose iteration
+/// record names a correction cell (`solved`) records a smaller-magnitude Minimum.
+fn fold_face_velocity(
+    value: f64,
+    days: f32,
+    solved: bool,
+    started: &mut bool,
+    maximum: &mut Extremum,
+    minimum: &mut Extremum,
+) {
+    if value != 0.0 {
+        if *started {
+            if value.abs() > maximum.value.abs() {
+                *maximum = Extremum { value, days };
+            }
+        } else {
+            *started = true;
+        }
+    }
+    if solved && value.abs() < minimum.value.abs() {
+        *minimum = Extremum { value, days };
+    }
+}
+
+/// Merge a per-step face-velocity envelope into the summary face-velocity records sampled at
+/// readbacks. The envelope folds every accepted step and the sampled records a subset of them,
+/// so their union is the per-step summary: the larger-magnitude maximum (smaller-magnitude
+/// minimum) wins and a tie keeps the earlier day. An envelope maximum of zero was never
+/// recorded; an envelope minimum still at the fill value was never reached.
+fn merge_velocity_envelope(
+    maximum_velocity: &mut [Extremum],
+    minimum_velocity: &mut [Extremum],
+    envelope: &VelocityEnvelope,
+) {
+    for (host, device) in maximum_velocity.iter_mut().zip(&envelope.maximum) {
+        let (d, h) = (device.value.abs(), host.value.abs());
+        if device.value != 0.0 && (d > h || (d == h && device.days < host.days)) {
+            *host = *device;
+        }
+    }
+    let untouched = untouched_minimum_velocity();
+    for (host, device) in minimum_velocity.iter_mut().zip(&envelope.minimum) {
+        let (d, h) = (device.value.abs(), host.value.abs());
+        if d < untouched && (d < h || (d == h && device.days < host.days)) {
+            *host = *device;
+        }
+    }
+}
+
+/// The opt-in per-step face-velocity check (`FAST_UNSTEADY_GPU_VRAM_ENVELOPE_CHECK=1`): it
+/// reads the device state back after every accepted step into its own buffers, rebuilds that
+/// step's host forcing on its own forcing, and folds the host output velocities per step, as
+/// the host drivers' summary does. At the end it grades the readback-sampled summary records
+/// (before the device envelope merge) and the merged records against that per-step result.
+/// Diagnostic only: the run's own state, forcing and records are untouched, so the stepping
+/// is the same as without it.
+struct VelocityEnvelopeCheck<'a> {
+    forcing: FaceForcing<'a>,
+    state: Step,
+    prev_stage: Vec<f64>,
+    started: Vec<bool>,
+    maximum: Vec<Extremum>,
+    minimum: Vec<Extremum>,
+    steps: u64,
+}
+
+/// Whether `FAST_UNSTEADY_GPU_VRAM_ENVELOPE_CHECK` asks for the per-step face-velocity check.
+fn velocity_envelope_check_enabled() -> bool {
+    std::env::var("FAST_UNSTEADY_GPU_VRAM_ENVELOPE_CHECK")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on"))
+}
+
+impl<'a> VelocityEnvelopeCheck<'a> {
+    /// Start the check from the time-zero state, when it is asked for and the run writes a
+    /// summary.
+    fn start(
+        area: &'a FlowArea,
+        bc: &'a [BoundaryLine],
+        state: &Step,
+        summary: bool,
+    ) -> Result<Option<Self>, String> {
+        if !summary || !velocity_envelope_check_enabled() {
+            return Ok(None);
+        }
+        let mut forcing = FaceForcing::new(area, bc)?;
+        forcing.update(&state.stage, 0.0, 1.0)?;
+        let faces = area.mesh.faces.len();
+        eprintln!(
+            "[gpu-amg-vram] face-velocity envelope check: host per-step readback of {faces} faces"
+        );
+        Ok(Some(Self {
+            forcing,
+            state: Step {
+                stage: state.stage.clone(),
+                discharge: state.discharge.clone(),
+                iterations: 0,
+                maximum_volume_residual: 0.0,
+            },
+            prev_stage: vec![0.0; area.mesh.physical_cell_count],
+            started: vec![false; faces],
+            maximum: vec![Extremum::default(); faces],
+            minimum: vec![
+                Extremum {
+                    value: untouched_minimum_velocity(),
+                    days: 0.0,
+                };
+                faces
+            ],
+            steps: 0,
+        }))
+    }
+
+    /// Fold the step just accepted (ending at elapsed `seconds`) from a device readback.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        session: &mut VramSession,
+        line_stages_before: &[Option<f32>],
+        face_stages_before: &[f32],
+        seconds: f64,
+        step_seconds: f64,
+        implicit_seconds: f64,
+        prev_discharge_for_withdrawal: Option<&[f64]>,
+        solved: bool,
+        area_name: &str,
+    ) -> Result<(), String> {
+        session
+            .read_state(Some(&mut self.state.stage), Some(&mut self.state.discharge))
+            .map_err(|e| format!("{area_name:?} envelope-check readback at t={seconds} s: {e}"))?;
+        replay_last_step_forcing(
+            session,
+            &mut self.forcing,
+            &mut self.prev_stage,
+            line_stages_before,
+            face_stages_before,
+            seconds,
+            step_seconds,
+            implicit_seconds,
+            prev_discharge_for_withdrawal,
+            area_name,
+        )?;
+        let days = summary_days(seconds);
+        for face in 0..self.started.len() {
+            let velocity = self.forcing.output_velocity(
+                face,
+                self.state.discharge[face],
+                &self.state.stage,
+                false,
+            );
+            fold_face_velocity(
+                f64::from(velocity),
+                days,
+                solved,
+                &mut self.started[face],
+                &mut self.maximum[face],
+                &mut self.minimum[face],
+            );
+        }
+        self.steps += 1;
+        Ok(())
+    }
+
+    /// Grade summary face-velocity records against the host per-step result: the faces whose
+    /// record differs in value or day, and the largest value difference.
+    fn grade(&self, maximum: &[Extremum], minimum: &[Extremum]) -> String {
+        let grade = |reference: &[Extremum], record: &[Extremum]| {
+            let mut differ = 0_usize;
+            let mut largest = 0.0_f64;
+            for (expected, got) in reference.iter().zip(record) {
+                if expected.value != got.value || expected.days != got.days {
+                    differ += 1;
+                }
+                let gap = (expected.value - got.value).abs();
+                if gap.is_finite() && gap > largest {
+                    largest = gap;
+                }
+            }
+            format!("{differ} faces differ, max |diff| {largest:.6e} ft/s")
+        };
+        format!(
+            "maximum: {}; minimum: {}",
+            grade(&self.maximum, maximum),
+            grade(&self.minimum, minimum)
+        )
+    }
+}
+
+/// Merge the device envelopes into the summary, grading the face-velocity records before and
+/// after the merge when the per-step check runs.
+fn merge_envelopes_checked(
+    session: &mut VramSession,
+    check: Option<&VelocityEnvelopeCheck<'_>>,
+    output: &mut AreaOutput,
+) -> Result<(), String> {
+    let before = match (check, output.summary.as_ref()) {
+        (Some(check), Some(summary)) => {
+            Some(check.grade(&summary.maximum_velocity, &summary.minimum_velocity))
+        }
+        _ => None,
+    };
+    session.merge_envelope(output)?;
+    if let (Some(check), Some(before), Some(summary)) = (check, before, output.summary.as_ref()) {
+        let after = check.grade(&summary.maximum_velocity, &summary.minimum_velocity);
+        eprintln!(
+            "[gpu-amg-vram] face-velocity envelope check over {} steps ({} faces, mode {}): \
+             readback-sampled vs host per-step: {before}",
+            check.steps,
+            check.started.len(),
+            vram_dw_stats().face_velocity_envelope,
+        );
+        eprintln!(
+            "[gpu-amg-vram] face-velocity envelope check: merged summary vs host per-step: {after}"
+        );
+    }
+    Ok(())
+}
+
+/// The same-mesh connections of a resident run, in the form the resident driver admits: every
+/// connection without an outlet (no gate, culvert or weir equation), so its overflow crosses the
+/// connection's own faces through their crest tables and the device solves it with the rest of
+/// the mesh. The connection cells and faces are watched on the device: every step gathers their
+/// accepted and step-start stages and face discharges (a few hundred bytes), and the host keeps
+/// those entries of full-size state vectors, so the host connection code (the crest-read check
+/// and the connection rows) runs unchanged on them. Every other entry of the vectors is stale
+/// and is never read by that code.
+struct VramConnections<'a> {
+    links: Vec<&'a SameMeshLink>,
+    cells: Vec<usize>,
+    faces: Vec<usize>,
+    stage: Vec<f64>,
+    start: Vec<f64>,
+    discharge: Vec<f64>,
+    buffers: [Vec<f64>; 3],
+    /// Rows of every connection at the start and after each accepted step.
+    rows: Vec<Vec<MeshLinkSample>>,
+}
+
+impl<'a> VramConnections<'a> {
+    /// The connections of `links` in `area`, starting from `state`.
+    fn new(links: Vec<&'a SameMeshLink>, area: &FlowArea, state: &Step) -> Self {
+        let (cells, faces) = watched_entries(
+            &area.mesh,
+            links.iter().map(|link| {
+                let layout = &link.layout;
+                (
+                    &layout.headwater_cells[..],
+                    &layout.tailwater_cells[..],
+                    &layout.faces[..],
+                )
+            }),
+        );
+        let buffers = [
+            vec![0.0; cells.len()],
+            vec![0.0; cells.len()],
+            vec![0.0; faces.len()],
+        ];
+        Self {
+            links,
+            cells,
+            faces,
+            stage: state.stage.clone(),
+            start: state.stage.clone(),
+            discharge: state.discharge.clone(),
+            buffers,
+            rows: Vec::new(),
+        }
+    }
+
+    fn register(&self, session: &mut VramSession) -> Result<(), String> {
+        session
+            .set_watch(&self.cells, &self.faces)
+            .map_err(|e| format!("same-mesh connection watch: {e}"))
+    }
+
+    /// Take the watched values of the last device step (or of the registration).
+    fn refresh(&mut self, session: &mut VramSession) -> Result<(), String> {
+        let [stage, start, discharge] = &mut self.buffers;
+        session
+            .read_watch(stage, start, discharge)
+            .map_err(|e| format!("same-mesh connection watch: {e}"))?;
+        scatter_watched(
+            &self.cells,
+            &self.faces,
+            &self.buffers,
+            [&mut self.stage, &mut self.start, &mut self.discharge],
+        );
+        Ok(())
+    }
+
+    /// Before a step that starts at the last accepted stage: stop where the host stops
+    /// (`SameMeshLink::check_crest_reads`). `hour` is the step's sample time.
+    fn check_reads(&self, area: &FlowArea, hour: f32) -> Result<(), String> {
+        for link in &self.links {
+            link.check_crest_reads(area, &self.stage, hour)?;
+        }
+        Ok(())
+    }
+
+    /// The connection rows at the last accepted state, as the host driver takes them after each
+    /// step: a connection without a gate reports the stage its last step started from.
+    fn record(&mut self, area: &FlowArea, hour: f32) -> Result<(), String> {
+        let rows = self
+            .links
+            .iter()
+            .map(|link| {
+                let report = if link.reports_step_start() {
+                    &self.start
+                } else {
+                    &self.stage
+                };
+                link.result_sample(
+                    area,
+                    &self.stage,
+                    &self.stage,
+                    report,
+                    &self.discharge,
+                    hour,
+                    &[],
+                )
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.rows.push(rows);
+        Ok(())
+    }
+}
+
+/// The physical cells and faces a connection's host code reads, sorted and without repeats:
+/// per connection (headwater cells, tailwater cells, faces), the listed cells and both cells of
+/// each face. Ghost cells are never read by the connection code and are left out.
+fn watched_entries<'s>(
+    mesh: &Mesh,
+    connections: impl Iterator<Item = (&'s [usize], &'s [usize], &'s [usize])> + Clone,
+) -> (Vec<usize>, Vec<usize>) {
+    let n = mesh.physical_cell_count;
+    let mut cells: Vec<usize> = connections
+        .clone()
+        .flat_map(|(headwater, tailwater, faces)| {
+            headwater
+                .iter()
+                .chain(tailwater)
+                .copied()
+                .chain(faces.iter().flat_map(|&f| mesh.faces[f].cells))
+        })
+        .filter(|&cell| cell < n)
+        .collect();
+    cells.sort_unstable();
+    cells.dedup();
+    let mut faces: Vec<usize> = connections
+        .flat_map(|(_, _, faces)| faces.iter().copied())
+        .collect();
+    faces.sort_unstable();
+    faces.dedup();
+    (cells, faces)
+}
+
+/// Write the watched values (`values`: accepted stage and step-start stage per watched cell,
+/// discharge per watched face) into their entries of the full-size host vectors `into`
+/// (stage, start stage, discharge); every other entry keeps its value.
+fn scatter_watched(
+    cells: &[usize],
+    faces: &[usize],
+    values: &[Vec<f64>; 3],
+    into: [&mut Vec<f64>; 3],
+) {
+    let [stage, start, discharge] = into;
+    for (k, &cell) in cells.iter().enumerate() {
+        stage[cell] = values[0][k];
+        start[cell] = values[1][k];
+    }
+    for (k, &face) in faces.iter().enumerate() {
+        discharge[face] = values[2][k];
     }
 }
 
@@ -821,7 +1323,20 @@ pub(crate) fn build_vram_session(
         }),
     };
 
-    let inner = GpuVramDwSession::new(&input, opts).map_err(|e| e.to_string())?;
+    let mut inner = GpuVramDwSession::new(&input, opts).map_err(|e| e.to_string())?;
+    // The dry-step rule of the host DW engine (`FAST_UNSTEADY_DW_SKIP_DRY_STEP`, on by
+    // default): a step that starts dry and unfed is left unsolved on the device too.
+    let skip_dry = crate::dw::dry_step_skip_from_env()?;
+    if inner
+        .set_dry_step_skip(skip_dry)
+        .map_err(|e| e.to_string())?
+        == DryStepMode::Unsupported
+    {
+        eprintln!(
+            "[gpu-amg-vram] the loaded CUDA plugin has no dry-step export: a dry, unfed step \
+             is solved on the device (the host engine leaves it unsolved)"
+        );
+    }
     Ok(VramSession {
         inner,
         hilbert,
@@ -832,7 +1347,9 @@ pub(crate) fn build_vram_session(
         cell_tmp: Vec::new(),
         face_tmp: Vec::new(),
         cells: n,
+        faces: nf,
         envelope: false,
+        velocity_envelope: false,
     })
 }
 
@@ -1000,11 +1517,48 @@ fn replay_last_step_forcing(
     prev_discharge_for_withdrawal: Option<&[f64]>,
     area_name: &str,
 ) -> Result<(), String> {
+    replay_step_forcing_with_ramp(
+        session,
+        forcing,
+        prev_stage,
+        line_stages_before,
+        face_stages_before,
+        time_seconds,
+        None,
+        step_seconds,
+        implicit_seconds,
+        prev_discharge_for_withdrawal,
+        area_name,
+    )
+}
+
+/// [`replay_last_step_forcing`] for a step taken under the warm-up ramp `warmup_ramp`.
+#[allow(clippy::too_many_arguments)]
+fn replay_step_forcing_with_ramp(
+    session: &mut VramSession,
+    forcing: &mut FaceForcing<'_>,
+    prev_stage: &mut [f64],
+    line_stages_before: &[Option<f32>],
+    face_stages_before: &[f32],
+    time_seconds: f64,
+    warmup_ramp: Option<f32>,
+    step_seconds: f64,
+    implicit_seconds: f64,
+    prev_discharge_for_withdrawal: Option<&[f64]>,
+    area_name: &str,
+) -> Result<(), String> {
     session
         .read_prev_stage(prev_stage)
         .map_err(|e| format!("{area_name:?} prev-stage readback at t={time_seconds} s: {e}"))?;
     forcing.sync_flow_stage_state(line_stages_before, face_stages_before);
-    forcing.update_with_ramp(prev_stage, time_seconds, 1.0, None, implicit_seconds, &[])?;
+    forcing.update_with_ramp(
+        prev_stage,
+        time_seconds,
+        1.0,
+        warmup_ramp,
+        implicit_seconds,
+        &[],
+    )?;
     if let Some(prev_q) = prev_discharge_for_withdrawal {
         forcing.limit_withdrawals(prev_q, step_seconds);
     }
@@ -1074,15 +1628,35 @@ impl Model {
         ))
     }
 
+    /// Whether the same-mesh connections (if any) are in the form the fixed-step resident driver
+    /// runs: in the single area, none with an outlet (gate, culvert or weir equation), and no
+    /// area warm-up ahead of the combined connection warm-up (that start records its starting
+    /// state mid-warm-up, which the resident driver does not read back).
+    fn vram_same_mesh_form(&self) -> bool {
+        self.same_mesh_links.is_empty()
+            || (self
+                .same_mesh_links
+                .iter()
+                .all(|link| link.layout.area == 0 && !link.has_outlets())
+                && !(self.areas[0].warm_seconds > 0 && self.connection_warmup_steps > 0))
+    }
+
     /// Attempt to run a standalone single-area fixed-step 2D DW plan 100% in GPU VRAM.
     ///
     /// Returns `Ok(None)` when the plan or the build does not qualify: anything but one
-    /// standalone fixed-step 7.0 diffusion-wave area (connections, structures, bridges, a
-    /// restart start, additional or reference outputs, a Courant clock,
-    /// the DW rule opt-ins, a native-defect correction or an assumed rule),
-    /// `FAST_UNSTEADY_GPU_DW_VRAM` set to an off value, or a plugin without the resident
-    /// entry points. The caller (the explicit VRAM-resident backend) refuses then; nothing
-    /// falls back to the hybrid path.
+    /// fixed-step 7.0 diffusion-wave area (other connections, gated or culverted same-mesh
+    /// connections, structures, bridges, a restart start, additional or reference outputs, a
+    /// Courant clock, local-grid structure seeds, a native-defect correction or an assumed
+    /// rule), `FAST_UNSTEADY_GPU_DW_VRAM` set to an off value, or a plugin without the resident
+    /// entry points (and, for same-mesh connections or the iteration cap, without the
+    /// connection entry points). The caller (the explicit VRAM-resident backend) refuses then;
+    /// nothing falls back to the hybrid path.
+    ///
+    /// Same-mesh connections without outlets run on the device with the rest of the mesh:
+    /// their overflow crosses the connection faces through the crest tables the reader
+    /// installed, so no host coupling enters the solve. The host keeps only what it reports:
+    /// the connection cells and faces are watched every step ([`VramConnections`]), and the
+    /// start runs the combined connection warm-up, rain included, as the host driver does.
     pub(crate) fn try_run_fixed_step_vram(
         &self,
         hydrograph_seconds: i64,
@@ -1090,7 +1664,7 @@ impl Model {
         if self.geometry.areas.len() != 1
             || self.pool_connection.is_some()
             || !self.mesh_links.is_empty()
-            || !self.same_mesh_links.is_empty()
+            || !self.vram_same_mesh_form()
             || !self.bridges.is_empty()
             || self.restart.is_some()
             || self.additional.any()
@@ -1103,7 +1677,6 @@ impl Model {
             || self.corrections.face_courant_record
             || self.corrections.bc_withdrawal_volume
             || !self.rules.on().is_empty()
-            || self.areas[0].step.native_iteration_cap
             || self.areas[0].step.native_partial_structure_seeds
             || !vram_dw_env_enabled()
             || !vram_dw_available()
@@ -1132,6 +1705,18 @@ impl Model {
             None => (None, None),
         };
         let mut session = build_vram_session(area, &initial_stage, curve_number.as_ref(), opts)?;
+        let same_mesh = !self.same_mesh_links.is_empty();
+        let iteration_cap = setup.step.native_iteration_cap;
+        if (same_mesh || iteration_cap) && !session.has_connections() {
+            eprintln!(
+                "[gpu-amg-vram] the loaded CUDA plugin has no internal-connection entry points \
+                 (iteration cap, connection watch)"
+            );
+            return Ok(None);
+        }
+        if iteration_cap {
+            session.set_iteration_cap(true)?;
+        }
 
         let times = axis(self.start, self.end, self.output_seconds)?;
         let hydrograph_due = |time: i64| time % hydrograph_seconds == 0;
@@ -1157,7 +1742,7 @@ impl Model {
         let start_row = StartRow::of_run(
             self.plan_warmup_count,
             setup.warm_seconds,
-            false,
+            same_mesh,
             self.unverified_first_row,
         );
 
@@ -1166,6 +1751,14 @@ impl Model {
             discharge: vec![0.0; mesh.faces.len()],
             iterations: 0,
             maximum_volume_residual: 0.0,
+        };
+        // Watched from before the warm-up, so its last step leaves its start stage behind.
+        let mut connections = if same_mesh {
+            let links = VramConnections::new(self.same_mesh_links.iter().collect(), area, &state);
+            links.register(&mut session)?;
+            Some(links)
+        } else {
+            None
         };
         let mut output = AreaOutput::new(mesh, bc, times.len(), true);
         let mut velocity_envelope_started = vec![false; mesh.faces.len()];
@@ -1192,6 +1785,18 @@ impl Model {
         let warm_steps = (setup.warm_seconds as f64 / 3600.0 / f64::from(step_hours)) as usize;
         let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
         let mut last_step_seconds = setup.step.seconds;
+        // Same-mesh connections follow the area warm-up with the plan's combined warm-up
+        // (`Model::connection_warmup_steps`), as the host start does; the ramp weight runs on
+        // across both.
+        let area_steps = warm_steps;
+        let connection_steps = if same_mesh {
+            self.connection_warmup_steps
+        } else {
+            0
+        };
+        let warm_steps = area_steps + connection_steps;
+        let mut last_weight = 1.0_f32;
+        let mut warm_withdrew = false;
 
         for step in 1..=warm_steps {
             last_step_seconds = setup.warm_step_seconds;
@@ -1201,6 +1806,24 @@ impl Model {
             } else {
                 1.0
             };
+            last_weight = weight;
+            if let Some(links) = &connections {
+                links.check_reads(area, 0.0)?;
+            }
+            // An area-wide rain record also falls through the connection warm-up, at its first
+            // period's rate; with a loss layer the warm-up takes no rain (as on the host).
+            let warm_rain = self
+                .precipitation
+                .as_ref()
+                .and_then(GriddedRain::warmup_rate)
+                .filter(|_| step > area_steps && loss.is_none());
+            if let Some(rate) = warm_rain {
+                for (source, cell) in sources.iter_mut().zip(&mesh.cells) {
+                    *source = rate * f64::from(cell.surface_area);
+                }
+            }
+            last_line_stages_before.clone_from(&flow_stages);
+            last_face_stages_before.clone_from(&flow_face_stages);
             collect_step_bcs(
                 area,
                 bc,
@@ -1213,7 +1836,8 @@ impl Model {
                 &mut flux_bcs,
                 &mut nd_bcs,
             )?;
-            if has_withdrawing_flow(bc, 0.0, Some(weight)) {
+            warm_withdrew = has_withdrawing_flow(bc, 0.0, Some(weight));
+            if warm_withdrew {
                 apply_withdrawal_limits(
                     area,
                     bc,
@@ -1234,13 +1858,27 @@ impl Model {
                 stage_faces: &stage_bcs,
                 flux_faces: &flux_bcs,
                 normal_depth_faces: &nd_bcs,
-                source_rates: None,
+                source_rates: warm_rain.is_some().then_some(sources.as_slice()),
                 uniform_rain_rate: None,
             };
             let step_out = session
                 .step(&step_in)
                 .map_err(|e| format!("{:?} warmup step {step}: {e}", area.name))?;
             last_diag = iteration_from_vram(&step_out);
+            if let Some(rate) = warm_rain {
+                // The warm-up depth joins the cumulative rain total, not the volume tally.
+                let depth = rate * setup.warm_step_seconds;
+                match device_rain.as_mut() {
+                    Some(device) => device.total_depth += depth,
+                    None => rain_total_depth
+                        .iter_mut()
+                        .for_each(|total| *total += depth),
+                }
+                sources.fill(0.0);
+            }
+            if let Some(links) = &mut connections {
+                links.refresh(&mut session)?;
+            }
         }
 
         if warm_steps > 0 {
@@ -1248,7 +1886,25 @@ impl Model {
                 .read_state(Some(&mut state.stage), Some(&mut state.discharge))
                 .map_err(|e| format!("{:?} post-warmup readback: {e}", area.name))?;
         }
-        forcing.update(&state.stage, 0.0, 1.0)?;
+        if same_mesh && warm_steps > 0 && !warm_withdrew {
+            // The host forcing after the combined warm-up is the last warm step's own: rebuild
+            // it at that step's start stage and ramp weight.
+            replay_step_forcing_with_ramp(
+                &mut session,
+                &mut forcing,
+                &mut prev_stage_buf,
+                &last_line_stages_before,
+                &last_face_stages_before,
+                0.0,
+                Some(last_weight),
+                setup.warm_step_seconds,
+                setup.step.theta * setup.warm_step_seconds,
+                None,
+                &area.name,
+            )?;
+        } else {
+            forcing.update(&state.stage, 0.0, 1.0)?;
+        }
         output.iterations.push(last_diag);
         volume.initial_storage = storage_of(area, &state.stage);
         record_summary_snapshot(
@@ -1261,6 +1917,12 @@ impl Model {
             0.0,
         );
         session.start_envelope(output.summary.is_some(), 0.0)?;
+        let mut velocity_check =
+            VelocityEnvelopeCheck::start(area, bc, &state, output.summary.is_some())?;
+        if let Some(links) = &mut connections {
+            links.refresh(&mut session)?;
+            links.record(area, 0.0)?;
+        }
 
         let mut regions = match &self.calibration {
             Some(calibration) => Some(VramRegions::start(
@@ -1271,11 +1933,14 @@ impl Model {
             None => None,
         };
 
+        // The host's `AreaRun::boundary_flows_at_start`: a combined connection warm-up leaves
+        // the boundary flows on the faces when the first row is written.
+        let boundary_flows_at_start = same_mesh && connection_steps > 0;
         let unstepped_first_row = super::first_row_at_cell_stages(
             true,
-            false,
+            boundary_flows_at_start,
             warm_steps > 0,
-            false,
+            same_mesh,
             self.plan_warmup_count == 0 && setup.warm_seconds == 0,
         );
         let mut progress = Progress::start(self.end - self.start)?;
@@ -1385,6 +2050,9 @@ impl Model {
                     source_rates: has_sources.then_some(sources.as_slice()),
                     uniform_rain_rate: uniform_rate,
                 };
+                if let Some(links) = &connections {
+                    links.check_reads(area, (next as f64 / 3600.0) as f32)?;
+                }
                 let step_out = session
                     .step(&step_in)
                     .map_err(|e| format!("{:?} at t={next} s: {e}", area.name))?;
@@ -1430,7 +2098,25 @@ impl Model {
                 }
 
                 time = next;
-                session.update_envelope(time as f64)?;
+                let solved = last_diag.correction.1 >= 0;
+                session.update_envelope(time as f64, solved)?;
+                if let Some(check) = &mut velocity_check {
+                    check.step(
+                        &mut session,
+                        &last_line_stages_before,
+                        &last_face_stages_before,
+                        time as f64,
+                        step as f64,
+                        setup.step.theta * step as f64,
+                        last_step_withdrew.then_some(prev_discharge_for_withdrawal.as_slice()),
+                        solved,
+                        &area.name,
+                    )?;
+                }
+                if let Some(links) = &mut connections {
+                    links.refresh(&mut session)?;
+                    links.record(area, (time as f64 / 3600.0) as f32)?;
+                }
                 rain_hours += step as f64 / 3600.0;
                 last_step_seconds = step as f64;
                 accepted_step_seconds = step as f64;
@@ -1482,6 +2168,7 @@ impl Model {
                             self.precipitation_group,
                             start_row,
                             false,
+                            boundary_flows_at_start,
                             last_step_seconds,
                             &mut output,
                             false,
@@ -1543,6 +2230,7 @@ impl Model {
                 self.precipitation_group,
                 start_row,
                 unstepped_first_row && time == 0,
+                boundary_flows_at_start,
                 last_step_seconds,
                 &mut output,
                 true,
@@ -1558,7 +2246,7 @@ impl Model {
         }
 
         progress.finish();
-        session.merge_envelope(&mut output)?;
+        merge_envelopes_checked(&mut session, velocity_check.as_ref(), &mut output)?;
         print_vram_hierarchy_summary();
         let end_storage = storage_of(area, &state.stage);
         output.volume_accounting = volume.finish(end_storage);
@@ -1583,7 +2271,7 @@ impl Model {
             storage_connection: Vec::new(),
             mesh_links: Vec::new(),
             mesh_link_steps: Vec::new(),
-            same_mesh_steps: Vec::new(),
+            same_mesh_steps: connections.map(|links| links.rows).unwrap_or_default(),
             pool_results: None,
             areas: vec![output],
             calibration_regions: regions.map(|regions| regions.run.finish()),
@@ -1598,10 +2286,10 @@ impl Model {
     /// record needs it (output, hydrograph and adaptive rows, plus the first modeled
     /// step), as the fixed-step driver does: the readback replays the last step's
     /// boundary forcing on the host, volume accounting books the device boundary
-    /// volumes plus the prescribed flow ordinates, and the summary velocity and per-face
-    /// Courant envelopes are sampled at those readbacks (the step's own maximum face
-    /// is still recorded from the device scalar every step, and the water-surface
-    /// envelope is folded on the device every step). Returns `Ok(None)` for
+    /// volumes plus the prescribed flow ordinates, and the per-face Courant envelope is
+    /// sampled at those readbacks (the step's own maximum face is still recorded from the
+    /// device scalar every step; the water-surface and face-velocity envelopes are folded on
+    /// the device every step). Returns `Ok(None)` for
     /// the same non-qualifying forms as
     /// [`Self::try_run_fixed_step_vram`], with a Courant clock required instead of refused.
     // The `ensure_fresh` macro's freshness assignment is not read before the next
@@ -1839,6 +2527,8 @@ impl Model {
             0.0,
         );
         session.start_envelope(output.summary.is_some(), 0.0)?;
+        let mut velocity_check =
+            VelocityEnvelopeCheck::start(area, bc, &state, output.summary.is_some())?;
 
         let mut out = CourantOutput {
             base_times: Vec::with_capacity(times.len()),
@@ -2155,7 +2845,23 @@ impl Model {
                     .map_err(|e| format!("{:?} at t={t1} s: {e}", area.name))?;
                 state_fresh = false;
                 last_step_end_seconds = t1;
-                session.update_envelope(t1)?;
+                // A step whose iteration record names a correction cell (see
+                // `iteration_from_vram`) can set a Minimum Face Velocity record.
+                let solved = step_out.max_corr_cell >= 0;
+                session.update_envelope(t1, solved)?;
+                if let Some(check) = &mut velocity_check {
+                    check.step(
+                        &mut session,
+                        &last_line_stages_before,
+                        &last_face_stages_before,
+                        t1,
+                        step_seconds,
+                        setup.step.theta * step_seconds,
+                        withdrawing.then_some(prev_discharge_for_withdrawal.as_slice()),
+                        solved,
+                        &area.name,
+                    )?;
+                }
 
                 // The ladder and the reported step Courant take the device maximum;
                 // that face's Courant record is updated from the device scalar now,
@@ -2340,6 +3046,7 @@ impl Model {
                 self.precipitation_group,
                 start_row,
                 unstepped_first_row && row == 0,
+                false,
                 last_step_seconds,
                 &mut output,
                 true,
@@ -2360,7 +3067,7 @@ impl Model {
         }
         output.volume_accounting = volume.finish(storage_of(area, &state.stage));
         progress.finish();
-        session.merge_envelope(&mut output)?;
+        merge_envelopes_checked(&mut session, velocity_check.as_ref(), &mut output)?;
         out.calibration_regions = regions.map(|regions| regions.run.finish());
         if let Some(regions) = &out.calibration_regions {
             check_region_rows(regions, [out.base_times.len(), out.adaptive_days.len()])?;
@@ -2396,6 +3103,7 @@ fn record_adaptive_vram(
         precipitation,
         start_row,
         unstepped,
+        false,
         last_step_seconds,
         output,
         false,
@@ -2571,28 +3279,24 @@ fn record_summary_snapshot(
             summary.minimum_stage[cell] = Extremum { value, days };
         }
     }
+    if initial {
+        return;
+    }
+    let solved = diagnostic.correction.1 >= 0;
     for (face, started) in velocity_envelope_started
         .iter_mut()
         .enumerate()
         .take(mesh.faces.len())
     {
-        let velocity = forcing.output_velocity(face, state.discharge[face], &state.stage, initial);
-        let value = f64::from(velocity);
-        if !initial && value != 0.0 {
-            if *started {
-                if value.abs() > summary.maximum_velocity[face].value.abs() {
-                    summary.maximum_velocity[face] = Extremum { value, days };
-                }
-            } else {
-                *started = true;
-            }
-        }
-        if !initial
-            && diagnostic.correction.1 >= 0
-            && value.abs() < summary.minimum_velocity[face].value.abs()
-        {
-            summary.minimum_velocity[face] = Extremum { value, days };
-        }
+        let velocity = forcing.output_velocity(face, state.discharge[face], &state.stage, false);
+        fold_face_velocity(
+            f64::from(velocity),
+            days,
+            solved,
+            started,
+            &mut summary.maximum_velocity[face],
+            &mut summary.minimum_velocity[face],
+        );
     }
 }
 
@@ -2606,6 +3310,7 @@ fn record_output_row(
     precipitation: bool,
     start_row: StartRow,
     unstepped: bool,
+    boundary_flows_at_start: bool,
     last_step_seconds: f64,
     output: &mut AreaOutput,
     base: bool,
@@ -2632,11 +3337,13 @@ fn record_output_row(
     };
     let discharge = unramped.as_deref().unwrap_or(&state.discharge);
     for (index, line) in output.boundaries.iter_mut().enumerate() {
+        // A combined connection warm-up leaves the boundary flows on the faces at the start
+        // (`AreaRun::boundary_flows_at_start` on the host).
         let (mut stage, mut samples) = forcing.boundary_output(
             index,
             &state.stage,
             discharge,
-            initial,
+            initial && !boundary_flows_at_start,
             precipitation,
             flow_row,
         );
@@ -2790,6 +3497,41 @@ mod tests {
     use crate::boundary::{BoundaryFace, Hydrograph};
     use crate::forcing::tests::two_cell_area;
 
+    /// The device watches the physical cells and faces a connection reads, each once: the
+    /// listed headwater and tailwater cells and both cells of each connection face, ghost
+    /// cells left out, across connections that share cells and faces.
+    #[test]
+    fn connection_watch_lists_each_physical_cell_and_face_once() {
+        let area = two_cell_area();
+        // Faces: 0 = cells [0, 2 (ghost)], 1 = [1, 3 (ghost)], 2 = [0, 1].
+        let first = (&[0][..], &[1][..], &[2, 0][..]);
+        let second = (&[1][..], &[][..], &[2][..]);
+        let (cells, faces) = watched_entries(&area.mesh, [first, second].into_iter());
+        assert_eq!(cells, vec![0, 1]);
+        assert_eq!(faces, vec![0, 2]);
+        let (cells, faces) = watched_entries(&area.mesh, std::iter::empty());
+        assert!(cells.is_empty() && faces.is_empty());
+    }
+
+    /// A watch read writes only the watched entries of the full-size host vectors: the
+    /// connection code reads those, and every other entry keeps its last value.
+    #[test]
+    fn a_watch_read_updates_only_the_watched_entries() {
+        let mut stage = vec![1.0, 2.0, 3.0, 4.0];
+        let mut start = vec![1.5, 2.5, 3.5, 4.5];
+        let mut discharge = vec![10.0, 20.0, 30.0];
+        let values = [vec![11.0, 13.0], vec![11.5, 13.5], vec![-7.0]];
+        scatter_watched(
+            &[0, 2],
+            &[1],
+            &values,
+            [&mut stage, &mut start, &mut discharge],
+        );
+        assert_eq!(stage, vec![11.0, 2.0, 13.0, 4.0]);
+        assert_eq!(start, vec![11.5, 2.5, 13.5, 4.5]);
+        assert_eq!(discharge, vec![10.0, -7.0, 30.0]);
+    }
+
     /// The summary keeps the per-step extremes when the host samples the state only at sparse
     /// readbacks: merging the device per-step envelope (seeded at time zero, minimum empty) into
     /// the readback-sampled summary reproduces the summary a per-step record builds, days
@@ -2891,6 +3633,111 @@ mod tests {
             &[0.0],
         );
         assert_eq!((untouched[0].value, untouched[0].days), (7.0, 0.5));
+    }
+
+    /// The face-velocity summary keeps the per-step records when the host samples the state
+    /// only at sparse readbacks: merging the device per-step envelope (which folds every step
+    /// by the host rule, `fold_face_velocity`) into the readback-sampled records reproduces the
+    /// records a per-step fold builds, days included: the first nonzero velocity only starts
+    /// the maximum, magnitude ties keep the earliest day, and a step that leaves no correction
+    /// cell (a dry step) sets no minimum.
+    #[test]
+    fn the_device_velocity_envelope_restores_per_step_records() {
+        // Output velocity per step (step 0 is the time-zero state, never folded) for five faces.
+        let trajectories: [[f64; 6]; 5] = [
+            [0.0, 0.5, 2.0, -3.0, 1.0, 0.25], // peak between readbacks, negative
+            [0.0, 0.0, 0.0, 1.5, 1.5, 1.5],   // starts between readbacks
+            [0.0, -1.0, 1.0, -1.0, 2.0, -2.0], // magnitude ties keep the earliest day
+            [0.0; 6],                         // never moves
+            [0.0, 2.0, 0.1, 0.5, 1.0, 3.0],   // unsolved trough, solved trough between readbacks
+        ];
+        let solved = [false, true, false, true, true, true];
+        let readback = |step: usize| step == 0 || step == 1 || step == 5;
+        let days = |step: usize| summary_days(step as f64 * 600.0);
+        let faces = trajectories.len();
+        let filled = Extremum {
+            value: untouched_minimum_velocity(),
+            days: days(0),
+        };
+        let fresh = || {
+            (
+                vec![false; faces],
+                vec![Extremum::default(); faces],
+                vec![filled; faces],
+            )
+        };
+        let (mut per_step, mut sampled, mut device) = (fresh(), fresh(), fresh());
+        for (face, velocities) in trajectories.iter().enumerate() {
+            for (step, &value) in velocities.iter().enumerate().skip(1) {
+                for (record, folds) in [
+                    (&mut per_step, true),
+                    (&mut sampled, readback(step)),
+                    (&mut device, true),
+                ] {
+                    if folds {
+                        fold_face_velocity(
+                            value,
+                            days(step),
+                            solved[step],
+                            &mut record.0[face],
+                            &mut record.1[face],
+                            &mut record.2[face],
+                        );
+                    }
+                }
+            }
+        }
+        assert_ne!(
+            sampled.1[0].value, per_step.1[0].value,
+            "the readbacks miss the peak"
+        );
+        assert_ne!(
+            sampled.1[1].value, per_step.1[1].value,
+            "the readbacks miss the late start"
+        );
+        assert_ne!(
+            sampled.2[4].value, per_step.2[4].value,
+            "the readbacks miss the trough"
+        );
+        assert_eq!(per_step.2[4].value, 0.5, "an unsolved step sets no minimum");
+        assert_eq!(
+            (per_step.1[2].value, per_step.1[2].days),
+            (2.0, days(4)),
+            "a magnitude tie keeps the earliest day"
+        );
+
+        let envelope = VelocityEnvelope {
+            maximum: device.1,
+            minimum: device.2,
+        };
+        let (_, mut maximum, mut minimum) = sampled;
+        merge_velocity_envelope(&mut maximum, &mut minimum, &envelope);
+        for face in 0..faces {
+            for (got, want) in [
+                (maximum[face], per_step.1[face]),
+                (minimum[face], per_step.2[face]),
+            ] {
+                assert_eq!(got.value, want.value, "face {face}");
+                assert_eq!(got.days, want.days, "face {face}");
+            }
+        }
+
+        // An envelope no step reached leaves the records alone.
+        let mut maximum = vec![Extremum {
+            value: -4.0,
+            days: 0.5,
+        }];
+        let mut minimum = maximum.clone();
+        let untouched = VelocityEnvelope {
+            maximum: vec![Extremum {
+                value: 0.0,
+                days: 0.0,
+            }],
+            minimum: vec![filled],
+        };
+        merge_velocity_envelope(&mut maximum, &mut minimum, &untouched);
+        assert_eq!((maximum[0].value, maximum[0].days), (-4.0, 0.5));
+        assert_eq!((minimum[0].value, minimum[0].days), (-4.0, 0.5));
     }
 
     #[test]

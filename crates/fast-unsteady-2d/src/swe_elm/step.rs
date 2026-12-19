@@ -207,6 +207,12 @@ impl<'a> SweElm<'a> {
         &self.reported_velocity
     }
 
+    /// Inverse of each face's projected cell-center distance, 1/ft: the representative length
+    /// of the face Courant number under Courant stepping.
+    pub(crate) fn courant_inverse_distance(&self) -> &[f64] {
+        &self.inverse_distance
+    }
+
     pub(super) fn record_connection_velocities(&mut self, connection: &ConnectionStep) {
         self.record_connection_group(&connection.wetted_gates, false);
         self.record_connection_group(&connection.wetted_crests, true);

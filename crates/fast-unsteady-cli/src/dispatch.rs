@@ -22,7 +22,7 @@
 
 use fast_unsteady_2d::dw::DwOptIns;
 use fast_unsteady_2d::route::admission::{BuildOptions, Gate, GateSet};
-use fast_unsteady_2d::{route, same_mesh};
+use fast_unsteady_2d::{mesh_connection, route, same_mesh};
 use fast_unsteady_bundle::capability::{
     Admissions, CapabilityReport, Feature, Forms, GATE_AND_CULVERT_KEY, IC_POINTS,
     INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, PUMP_RAMPS_KEY, PUMP_RULES_KEY,
@@ -120,7 +120,8 @@ pub struct Options {
     pub allow_unqualified_same_mesh: bool,
     /// Admit a non-default 1D-2D weir submergence decay exponent
     /// (`--allow-unqualified-feature plan.weir_submergence_decay_exponent`). [`assess`] narrows it
-    /// to 2D-only diffusion-wave plans whose connections all overflow through mesh faces.
+    /// to 2D-only diffusion-wave plans whose connections all overflow through mesh faces or join
+    /// a storage area to a 2D area by the level-pool coupling.
     pub allow_unqualified_weir_decay: bool,
     /// Read stepped same-mesh crest faces above their last table knot
     /// (`--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot`; with the
@@ -545,7 +546,7 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
         admissions: plan_admissions(b, requested, areas_2d),
         allow_unqualified_weir_decay: options.allow_unqualified_weir_decay
             && areas_2d
-            && route::mesh_overflow_connections_only(b)?,
+            && route::weir_decay_connections(b)?.is_some(),
         ..options
     };
     let options = Options {
@@ -944,6 +945,12 @@ fn two_d(
         }
     }
     let (rain_in_form, courant_in_form) = route::rain_courant_admitted(b)?;
+    // The SWE-ELM Courant form names its own scope.
+    let form = if rain_in_form || courant_in_form {
+        route::qualified_admission(b)?.map_or(route::QUALIFIED_FORM, |a| a.form)
+    } else {
+        route::QUALIFIED_FORM
+    };
     for (inside, key, what) in [
         (rain_in_form, route::UNQUALIFIED_RAIN, "2D gridded rainfall"),
         (
@@ -953,7 +960,7 @@ fn two_d(
         ),
     ] {
         if inside {
-            admitted.push(ok(key, format!("{what} ({})", route::QUALIFIED_FORM)));
+            admitted.push(ok(key, format!("{what} ({form})")));
         }
     }
     const WEIR_DECAY_EXPONENT: &str = route::UNQUALIFIED_WEIR_DECAY;
@@ -988,6 +995,9 @@ fn two_d(
             && !((same_mesh_admitted || options.allow_unqualified_weir_decay)
                 && f.key == WEIR_DECAY_EXPONENT)
             && !(gate_decay_inactive && f.key == GATE_DECAY_EXPONENT)
+            // Built so the route can show its gates run only the free sluice law; the refusal
+            // stays when it cannot.
+            && !(two_d_only && f.key == GATE_DECAY_EXPONENT)
             && !(two_d_only && f.key == RULESET_66)
             && !(two_d_only
                 && options.allow_unqualified_breach
@@ -1042,8 +1052,15 @@ fn two_d(
                     "build",
                 ));
             }
-            let weir_decay_accounted = options.allow_unqualified_weir_decay
-                || (same_mesh_admitted && r.counts.same_mesh != 0);
+            // A storage-area connection honours the exponent only on the level-pool path.
+            let weir_decay_opted = options.allow_unqualified_weir_decay
+                && (r.accounts_storage_areas
+                    || route::weir_decay_connections(b)?
+                        != Some(route::WeirDecayConnections::WithPool));
+            let weir_decay_accounted =
+                weir_decay_opted || (same_mesh_admitted && r.counts.same_mesh != 0);
+            let gate_decay_free_sluice = two_d_only
+                && free_sluice_gates_only(&r, mesh_connection::two_mesh_crest_laws_from_env()?);
             let experimental_regions = two_d_only && r.accounts_calibration_regions;
             if options.admissions.same_mesh_above_last_knot && r.counts.same_mesh != 0 {
                 admitted.push(ok(
@@ -1066,9 +1083,9 @@ fn two_d(
             for f in features.iter_mut().filter(|f| is_refused(f)) {
                 if weir_decay_accounted && f.key == WEIR_DECAY_EXPONENT {
                     f.support = Support::Supported;
-                    f.detail = if options.allow_unqualified_weir_decay {
+                    f.detail = if weir_decay_opted {
                         format!(
-                            "every connection routes overflow through mesh faces; the 1D–2D weir decay exponent is inactive (admitted unqualified by --allow-unqualified-feature {WEIR_DECAY_EXPONENT}; results are for qualification only)"
+                            "the two-mesh crest, same-mesh weir and breach opening raise their submergence factor to the plan's 1D–2D weir decay exponent; pool crests and gates run free (admitted unqualified by --allow-unqualified-feature {WEIR_DECAY_EXPONENT}; results are for qualification only)"
                         )
                     } else if switches.same_mesh_weir_equation {
                         "the same-mesh weir-equation route uses the plan's weir submergence exponent".into()
@@ -1080,6 +1097,11 @@ fn two_d(
                 if gate_decay_inactive && f.key == GATE_DECAY_EXPONENT {
                     f.support = Support::Supported;
                     f.detail = "the admitted method-4 gate uses a discharge table without a gate submergence exponent".into();
+                    continue;
+                }
+                if gate_decay_free_sluice && f.key == GATE_DECAY_EXPONENT {
+                    f.support = Support::Supported;
+                    f.detail = "every gate runs the free sluice law, which has no submergence factor (a run that leaves it stops); HEC-RAS 7.0.2 BaldEagle p18 and p19 with the gate exponent at 3 are bitwise identical to their default runs".into();
                     continue;
                 }
                 let accounted = converts.contains(&f.key.as_str())
@@ -1124,7 +1146,7 @@ fn two_d(
             if weir_decay_accounted {
                 allowed.push(WEIR_DECAY_EXPONENT);
             }
-            if gate_decay_inactive {
+            if gate_decay_inactive || gate_decay_free_sluice {
                 allowed.push(GATE_DECAY_EXPONENT);
             }
             if r.accounts_storage_areas {
@@ -1178,9 +1200,65 @@ fn two_d(
     Ok(result)
 }
 
+/// Whether every structure of a built 2D-only diffusion-wave route is a gated connection whose
+/// gates run only the free sluice law: the level-pool storage connection always, a two-mesh
+/// connection with the crest-law switch off. That law has no submergence factor, and a run
+/// whose gate leaves it stops, so the 1D-2D gate submergence decay exponent cannot change it.
+/// A level-pool gate computes submerged states only under an exponent of 1 and stops on them
+/// otherwise, so the same holds for it.
+fn free_sluice_gates_only(r: &route::Route, crest_laws: bool) -> bool {
+    let c = r.counts;
+    r.engine == route::Engine::DiffusionWave
+        && r.accounts_structures
+        && c.laterals == 0
+        && c.bridges == 0
+        && c.same_mesh == 0
+        && (c.pools != 0 || (c.mesh_links != 0 && !crest_laws))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gate_decay_exponent_is_accepted_only_where_every_gate_runs_free_sluice_flow() {
+        let route = |counts: route::admission::RouteCounts| route::Route {
+            engine: route::Engine::DiffusionWave,
+            accounts_structures: true,
+            accounts_storage_areas: counts.pools != 0,
+            accounts_lateral_inflows: false,
+            accounts_calibration_regions: false,
+            accounts_breach: false,
+            counts,
+            detail: String::new(),
+        };
+        let with = |set: fn(&mut route::admission::RouteCounts)| {
+            let mut counts = route::admission::RouteCounts::default();
+            set(&mut counts);
+            route(counts)
+        };
+        let pool = with(|c| c.pools = 1);
+        let links = with(|c| c.mesh_links = 1);
+        assert!(free_sluice_gates_only(&pool, false));
+        assert!(free_sluice_gates_only(&pool, true));
+        assert!(free_sluice_gates_only(&links, false));
+        // Behind the crest-law switch a two-mesh gate takes a submerged law.
+        assert!(!free_sluice_gates_only(&links, true));
+        // Same-mesh connections, laterals and no counted structure keep the refusal.
+        for other in [
+            with(|c| c.same_mesh = 2),
+            with(|c| c.laterals = 1),
+            with(|_| {}),
+        ] {
+            assert!(!free_sluice_gates_only(&other, false), "{other:?}");
+        }
+        let mut unaccounted = pool.clone();
+        unaccounted.accounts_structures = false;
+        assert!(!free_sluice_gates_only(&unaccounted, false));
+        let mut swe = pool;
+        swe.engine = route::Engine::SweElm;
+        assert!(!free_sluice_gates_only(&swe, false));
+    }
 
     #[test]
     fn an_explicit_coupled_swe_gate_only_waives_a_tagged_refusal() {

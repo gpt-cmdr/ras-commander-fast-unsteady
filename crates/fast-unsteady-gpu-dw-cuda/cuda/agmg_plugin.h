@@ -76,10 +76,13 @@ typedef struct FuGpuAgmgConfig {
     int32_t device_id;
     uint64_t max_vram_bytes;        /* 0 = no explicit cap beyond device free memory */
     double tol;                     /* Relative residual tolerance ||r||_2 / ||b||_2 (default 1e-9) */
-    int32_t max_iters;              /* Maximum outer Krylov iterations (default 100) */
+    int32_t max_iters;              /* Maximum outer Krylov iterations (default 100). In ADAPTIVE
+                                       mode it also bounds the V-PCG probe to
+                                       min(adaptive_switch_iters, max(16, max_iters / 2)), which
+                                       selects the escalation regime (see run_krylov_solve). */
     int32_t cycle_mode;             /* FU_GPU_AGMG_CYCLE_* */
     int32_t precision_mode;         /* FU_GPU_AGMG_PREC_* */
-    int32_t adaptive_switch_iters;  /* V-cycle iters before switching to K-top2 (default 16) */
+    int32_t adaptive_switch_iters;  /* V-cycle iters before switching to K-top2 (<= 0: 160) */
     int32_t use_cuda_graph;         /* 1 = capture CUDA graphs for preconditioner cycles */
     int32_t coarsest_max;           /* Direct dense Cholesky cutoff dimension (default 64) */
     int32_t fuse_threshold;         /* Single-block coarse sub-cycle cutoff (default 512) */
@@ -307,7 +310,8 @@ typedef struct FuGpuDwStepOutput {
     int32_t max_res_cell;           /* Cell index of max_res_depth (-1 if all dry) */
     int32_t max_corr_cell;          /* Cell index of max_correction (-1 if all dry) */
     int32_t total_krylov_iters;     /* Total AGMG Krylov iterations across all Newton solves */
-    int32_t refresh_kind;           /* 0=full rebuild, 1=diag refresh, 3=in-VRAM Galerkin refresh */
+    int32_t refresh_kind;           /* 0=full rebuild, 1=diag refresh, 3=in-VRAM Galerkin refresh,
+                                       -1=dry step left unsolved (fu_gpu_dw_set_dry_step_skip) */
     uint64_t vram_used_bytes;       /* Total VRAM used by DW engine + embedded AGMG */
     double max_vol_res;             /* Max |rhs[i]| (ft^3) */
     double max_res_depth;           /* Max residual depth (ft), reported for diagnostics */
@@ -399,6 +403,65 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_read_envelope(FuGpuDwHandle *h,
                                                 float *out_maximum_days,
                                                 double *out_minimum,
                                                 float *out_minimum_days);
+
+/* Per-step face-velocity envelope, kept in VRAM so the summary Maximum and Minimum Face Velocity
+ * see every accepted step. Each step's face velocity is formed on the device as the host output
+ * forms it from the step's own forcing: discharge over the step-start flow area (an interior
+ * face, a prescribed flow), the binary32 stage-line flow over the binary32 area (a stage face),
+ * the reported normal-depth flow over the area (a normal-depth face), and the drying velocity of
+ * a closed perimeter face. Values are binary32. The maximum follows the host summary rule: the
+ * first nonzero velocity of a face only starts its record, and a later velocity of strictly larger
+ * magnitude replaces it, so ties keep the earliest day. The minimum takes a strictly smaller
+ * magnitude, only on steps whose solve had a correction cell (`solved` != 0).
+ * fu_gpu_dw_velocity_envelope_start clears the record (maximum 0, not started; minimum 3.4e38)
+ * at `days`; it may be called again to restart. Optional exports (all or none). */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_velocity_envelope_start(FuGpuDwHandle *h, float days);
+
+/* Fold the velocity of the step just accepted into the envelope at `days`. Enqueued on the engine
+ * stream with no host synchronization. Call once after each accepted fu_gpu_dw_step, before the
+ * next step. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_velocity_envelope_update(FuGpuDwHandle *h,
+                                                           float days,
+                                                           int32_t solved);
+
+/* Read back the face-velocity envelope (each length num_faces; none may be NULL): the signed
+ * maximum and its day, the signed minimum and its day, and whether the face's maximum started. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_velocity_envelope(FuGpuDwHandle *h,
+                                                         float *out_maximum,
+                                                         float *out_maximum_days,
+                                                         float *out_minimum,
+                                                         float *out_minimum_days,
+                                                         uint8_t *out_started);
+
+/* Dry-step rule (off until set). When on, a step that starts with every cell at or below its
+ * minimum elevation, with no cell source, no prescribed flow into a cell and no conducting stage
+ * face whose elevation is above its cell's stage, keeps its stages and solves nothing: discharge only on the
+ * prescribed-flow faces, no iteration, no residual or correction cell, converged. The host
+ * diffusion-wave step applies the same rule. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_dry_step_skip(FuGpuDwHandle *h, int32_t on);
+
+/* Native iteration cap (`on` nonzero; off by default): an outer iteration of a step also ends
+ * after max_iterations + 1 solves of its own, and the step ends at the end of an outer iteration
+ * once all of its solves (local-grid solves included) reach that count, accepted there instead of
+ * failing. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_iteration_cap(FuGpuDwHandle *h, int32_t on);
+
+/* Register watched cells and faces (once). After every fu_gpu_dw_step the accepted stage and the
+ * step-start stage of each watched cell and the discharge of each watched face are gathered into
+ * a small pinned buffer with no extra synchronization; registration seeds it from the current
+ * state. Optional export (with fu_gpu_dw_read_watch). */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_watch(FuGpuDwHandle *h,
+                                            int32_t cells,
+                                            const int32_t *cell_idx,
+                                            int32_t faces,
+                                            const int32_t *face_idx);
+
+/* Copy the last gathered watch values: `out_stage` and `out_start_stage` hold one value per
+ * watched cell and `out_discharge` one per watched face, in registration order. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_read_watch(FuGpuDwHandle *h,
+                                             double *out_stage,
+                                             double *out_start_stage,
+                                             double *out_discharge);
 
 /* Fill cumulative hierarchy / Krylov telemetry of the embedded AGMG solver. Optional export. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_hierarchy_stats(const FuGpuDwHandle *h,

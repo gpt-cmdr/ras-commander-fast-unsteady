@@ -23,7 +23,8 @@ pub mod vram;
 
 pub use backend::{CudaAgmgBackend, PLUGIN_DESCRIPTOR, estimate_vram_bytes};
 pub use dw_vram::{
-    DwVramCurveNumber, DwVramMeshInput, DwVramStepInput, GpuVramDwSession, GpuVramDwStats,
+    DRY_STEP_REFRESH_KIND, DryStepMode, DwVramCurveNumber, DwVramMeshInput, DwVramStepInput,
+    GpuVramDwSession, GpuVramDwStats, VelocityEnvelopeMode, record_velocity_envelope_mode,
     vram_dw_available, vram_dw_env_enabled, vram_dw_env_forced, vram_dw_stats,
 };
 pub use ensemble::{
@@ -33,7 +34,7 @@ pub use ensemble::{
 pub use loader::{
     AgmgLibrary, CudaDeviceInfo, CudaDwConfig, CudaDwFluxBc, CudaDwMeshDesc, CudaDwNormalDepthBc,
     CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, CudaHierarchyStats, CudaSolveConfig,
-    CudaSolveInfo, FfiStatus, LIBRARY_STEM,
+    CudaSolveInfo, FfiStatus, LIBRARY_STEM, concurrent_sessions, set_concurrent_sessions,
 };
 pub use solver::{GpuAmgOptions, GpuAmgSpdSolver, GpuAmgStats, configure, options, stats};
 pub use vram::{VRAM_RESIDENT_ENV, vram_resident_request, vram_resident_request_in};

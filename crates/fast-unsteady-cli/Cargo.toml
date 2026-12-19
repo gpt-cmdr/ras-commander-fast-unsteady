@@ -24,6 +24,8 @@ faer = ["fast-unsteady-fd1d/faer", "fast-unsteady-fv1d/faer", "fast-unsteady-2d/
 # Opt-in multi-threaded faer Cholesky & nested dissection (--faer-threads N or
 # FAST_UNSTEADY_FAER_THREADS; default 1 = Par::Seq).
 faer-parallel = ["faer", "fast-unsteady-2d/faer-parallel", "fast-unsteady-linalg/faer-parallel"]
+# Persistent rayon pool and a lower parallel threshold for the CPU AMG solver (--solver amg).
+amg-parallel = ["fast-unsteady-linalg/amg-parallel"]
 # The opt-in CUDA AGMG hybrid solver (`--solver gpu-amg`) and the CLI's reading of its settings.
 # Off by default and not part of `release`. The CUDA plugin is a separate shared library loaded
 # at run time, so this adds no CUDA build-time dependency; without the plugin a gpu-amg run

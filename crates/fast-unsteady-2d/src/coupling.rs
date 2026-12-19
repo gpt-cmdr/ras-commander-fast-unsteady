@@ -1,4 +1,4 @@
-//! One level pool connected to a 2D area by scheduled free-flow sluice gates and an ogee crest.
+//! One level pool connected to a 2D area by scheduled sluice gates and an ogee crest.
 
 mod mesh_links;
 mod series;
@@ -10,6 +10,7 @@ use crate::breach;
 use crate::geometry::{Geometry, rows};
 use crate::native_pow::{half_power32, pow32};
 use crate::plan_gravity::plan_two_g;
+use crate::same_mesh_link::GateCoefficients;
 use crate::weir_connectivity::WeirConnectivityTable;
 use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_results::twod::{PoolGeometry, PoolSample};
@@ -20,6 +21,41 @@ const GATE: &str = "Geometry/Structures/Gate Groups/Attributes";
 const OPENINGS: &str = "Geometry/Structures/Gate Groups/Openings/Attributes";
 const INITIAL: &str = "Event Conditions/Unsteady/Initial Conditions";
 const FT2_PER_ACRE: f64 = 43_560.0;
+
+/// Switch for the storage connection's gate states outside free sluice flow that no HEC-RAS
+/// result has graded: weir flow through the opening, the weir-to-sluice band and submergence
+/// from [`SUBMERGED_GRADED_BELOW`], by the gate law of the same-mesh connections
+/// (`same_mesh_link::GateCoefficients::law`). Off by default: a run that reaches such a state
+/// stops. The graded submerged band runs without it.
+pub const POOL_GATE_SUBMERGED_ENV: &str = "FAST_UNSTEADY_POOL_GATE_SUBMERGED";
+
+/// The graded submerged band of a storage-connection gate: submergence (tail water over head
+/// water above the invert) from 0.67 up to this value, with the head above 1.25 openings: the
+/// sluice law with 3 (H - T) for H, blended toward orifice flow up to 0.8, and orifice flow from
+/// there. Graded against HEC-RAS 7.0.2 on derived BaldEagleDamBrk p19 runs at output-row
+/// submergence from 0.67 to 0.863 (docs/known-gaps.md); the bound leaves the computation steps
+/// between rows that margin within the orifice equation.
+const SUBMERGED_GRADED_BELOW: f32 = 0.9;
+
+/// Which gate states outside free sluice flow the storage connection computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BeyondFree {
+    /// None: the plan's gate submergence decay exponent is not 1, or the coefficients the law
+    /// needs are missing.
+    Stop,
+    /// The graded submerged band (default).
+    Graded,
+    /// Every state the law covers ([`POOL_GATE_SUBMERGED_ENV`]).
+    All,
+}
+
+/// Recorded as an unqualified feature by a 2D solve with [`POOL_GATE_SUBMERGED_ENV`] on.
+pub const POOL_GATE_SUBMERGED_FEATURE: &str = "structure.storage_gate_submerged_unverified";
+
+/// Whether [`POOL_GATE_SUBMERGED_ENV`] is on.
+pub fn pool_gate_submerged_from_env() -> Result<bool, String> {
+    crate::mesh_connection::env_switch(POOL_GATE_SUBMERGED_ENV)
+}
 
 #[derive(Debug)]
 pub(crate) struct PoolConnection {
@@ -57,6 +93,54 @@ struct Gate {
     /// Twice the plan's gravity, in float32 (`plan_gravity`).
     two_g: f32,
     face_cells: Vec<(usize, usize)>,
+    /// The law outside free sluice flow.
+    law: GateCoefficients,
+    beyond_free: BeyondFree,
+}
+
+impl Gate {
+    /// Flow from the pool through one opening and its slope in the pool stage. `head` and
+    /// `tail` are the pool and tailwater stages above the invert.
+    fn opening_flow(&self, opening: f32, head: f32, tail: f32) -> Result<(f32, f32), String> {
+        let free = !(opening > 0.0 && (head <= 1.25 * opening || tail >= 0.67 * head));
+        if free {
+            let discharge = pow32(self.two_g, 0.5)
+                * self.coefficient
+                * self.width
+                * opening
+                * pow32(head.max(0.0), 0.5);
+            let slope = if head > 0.0 {
+                (discharge * 0.5) / head
+            } else {
+                0.0
+            };
+            return Ok((discharge, slope));
+        }
+        let graded = head > 1.25 * opening && tail < SUBMERGED_GRADED_BELOW * head;
+        let computed = match self.beyond_free {
+            BeyondFree::Stop => false,
+            BeyondFree::Graded => graded,
+            BeyondFree::All => true,
+        };
+        if !computed {
+            return Err(format!(
+                "storage connection left the free sluice range: head {head} ft, tail {tail} ft \
+                 above the gate invert, opening {opening} ft"
+            ));
+        }
+        let law = self.law;
+        let flow = law.law(opening, head, tail).ok_or_else(|| {
+            format!(
+                "storage gate law has no value: head {head} ft, tail {tail} ft, opening {opening} ft"
+            )
+        })?;
+        if flow.reversed && flow.flow != 0.0 {
+            return Err(format!(
+                "reverse flow through a storage gate is unsupported: head {head} ft, tail {tail} ft"
+            ));
+        }
+        Ok((flow.flow, flow.slope))
+    }
 }
 
 #[derive(Debug)]
@@ -256,13 +340,60 @@ impl PoolConnection {
         {
             return Err("storage connection requires conventional sluice gates".into());
         }
+        let two_g = plan_two_g(h)?;
+        let switch = pool_gate_submerged_from_env()?;
+        // The law needs the orifice and weir coefficients; without the switch a geometry that
+        // lacks them still reads, and its gate stops outside free sluice flow.
+        let coefficient = |field| {
+            let value = gate_field(field);
+            if switch {
+                value
+            } else {
+                Ok(value.unwrap_or(f32::NAN))
+            }
+        };
+        let law = GateCoefficients {
+            width: gate_field("Width")?,
+            sluice_coefficient: gate_field("Sluice Coef")?,
+            orifice_coefficient: coefficient("Orifice Coef")?,
+            weir_coefficient: coefficient("Weir Coef")?,
+            broad_crested: h
+                .compound_strings(GATE, &["Spillway Shape"])
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .is_some_and(|row| row[0] == "Broad Crested"),
+            two_g,
+        };
+        let usable = [law.orifice_coefficient, law.weir_coefficient]
+            .iter()
+            .all(|c| c.is_finite() && *c > 0.0);
+        if switch && !usable {
+            return Err("invalid storage gate orifice or weir coefficient".into());
+        }
+        // Whether HEC-RAS applies the plan's gate submergence decay exponent to these states is
+        // not graded, so any exponent but 1 keeps the stop.
+        let exponent = bundle
+            .summary
+            .plan_parameters
+            .get("1D-2D Gate Flow Submergence Decay Exponent")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(1.0);
+        let beyond_free = if exponent != 1.0 || !usable {
+            BeyondFree::Stop
+        } else if switch {
+            BeyondFree::All
+        } else {
+            BeyondFree::Graded
+        };
         let gate = Gate {
             width: gate_field("Width")?,
             maximum_opening: gate_field("Height")?,
             invert: gate_field("Invert")?,
             coefficient: gate_field("Sluice Coef")?,
-            two_g: plan_two_g(h)?,
+            two_g,
             face_cells,
+            law,
+            beyond_free,
         };
         if !gate.width.is_finite()
             || gate.width <= 0.0
@@ -338,7 +469,12 @@ impl PoolConnection {
         let sidecar = String::from_utf8_lossy(&sidecar);
         let node = h.compound_number(&id_key, "SNN ID")?[0] as usize;
         let ruleset = bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70);
-        let breach = breach::read(&sidecar, gate.two_g)?;
+        let breach = breach::read(&sidecar, gate.two_g)?
+            .map(|input| {
+                crate::mesh_connection::weir_decay_exponent(bundle)
+                    .map(|exponent| input.with_submergence_exponent(exponent))
+            })
+            .transpose()?;
         if let Some(input) = breach
             && (input.node != node
                 || ruleset != RuleSet::Hecras70
@@ -549,17 +685,9 @@ impl PoolConnection {
         let mut wetted_gates = Vec::<(usize, f32)>::new();
         for &(face, cell) in &self.gate.face_cells {
             let tw = tailwater[cell] as f32;
-            if opening > 0.0
-                && (gate_head <= 1.25 * opening || tw - self.gate.invert >= 0.67 * gate_head)
-            {
-                return Err("storage connection left the free sluice range".into());
-            }
-            let gravity_root = pow32(self.gate.two_g, 0.5);
-            let discharge = gravity_root
-                * self.gate.coefficient
-                * self.gate.width
-                * opening
-                * pow32(gate_head.max(0.0), 0.5);
+            let (discharge, slope) =
+                self.gate
+                    .opening_flow(opening, gate_head, tw - self.gate.invert)?;
             gate_cfs += discharge;
             face_flows.push((face, f64::from(discharge)));
             if let Some((_, area)) = gate_areas.iter_mut().find(|(id, _)| *id == face) {
@@ -573,9 +701,7 @@ impl PoolConnection {
             } else {
                 wetted_gates.push((face, wetted_area));
             }
-            if gate_head > 0.0 {
-                gate_slope += (discharge * 0.5) / gate_head;
-            }
+            gate_slope += slope;
         }
         let mut crest_flows = Vec::<(usize, f32)>::new();
         let mut wetted_crests = Vec::<(usize, f32)>::new();
@@ -1200,5 +1326,83 @@ mod tests {
         for col in [1, 2, 3, 5, 6, 7, 8] {
             assert!(v70[col].is_nan(), "7.0 col {col} must be NaN");
         }
+    }
+
+    /// A gate group with the coefficients of the BaldEagle example dam (7 ft wide, sluice 0.65,
+    /// orifice 0.8, broad-crested, weir 3), computing `beyond_free` outside free sluice flow.
+    fn dam_gate(beyond_free: super::BeyondFree) -> super::Gate {
+        let two_g = 2.0 * 32.174_05_f32;
+        super::Gate {
+            width: 7.0,
+            maximum_opening: 15.0,
+            invert: 590.0,
+            coefficient: 0.65,
+            two_g,
+            face_cells: Vec::new(),
+            law: super::GateCoefficients {
+                width: 7.0,
+                sluice_coefficient: 0.65,
+                orifice_coefficient: 0.8,
+                weir_coefficient: 3.0,
+                broad_crested: true,
+                two_g,
+            },
+            beyond_free,
+        }
+    }
+
+    /// Free sluice flow is the same in every mode. Outside it the graded submerged-sluice band
+    /// takes the gate law by default, the other states only behind the switch, and a plan whose
+    /// decay exponent is not 1 stops on all of them.
+    #[test]
+    fn the_storage_gate_takes_the_gate_law_in_the_graded_band_and_elsewhere_behind_the_switch() {
+        use super::BeyondFree::{All, Graded, Stop};
+        use crate::native_pow::pow32;
+        let [stop, graded, all] = [dam_gate(Stop), dam_gate(Graded), dam_gate(All)];
+        // Free sluice: 40 ft of head, 4 ft open, tailwater below the invert.
+        let free = stop.opening_flow(4.0, 40.0, -2.0).unwrap();
+        assert_eq!(free, graded.opening_flow(4.0, 40.0, -2.0).unwrap());
+        assert_eq!(free, all.opening_flow(4.0, 40.0, -2.0).unwrap());
+        let expected = pow32(all.two_g, 0.5) * 0.65 * 7.0 * 4.0 * pow32(40.0, 0.5);
+        assert_eq!(free.0.to_bits(), expected.to_bits());
+        assert_eq!(free.1, 0.5 * expected / 40.0);
+        // A closed gate moves nothing under any tailwater.
+        assert_eq!(stop.opening_flow(0.0, 40.0, 39.0).unwrap(), (0.0, 0.0));
+        // (head, tail, inside the graded band)
+        for (head, tail, in_band) in [
+            (40.0, 27.0, true),
+            (40.0, 30.0, true),
+            (40.0, 35.0, true),
+            (40.0, 37.0, false),
+            (4.5, -1.0, false),
+        ] {
+            let stopped = stop.opening_flow(4.0, head, tail).unwrap_err();
+            assert!(stopped.contains("left the free sluice range"), "{stopped}");
+            let law = all.law.law(4.0, head, tail).unwrap();
+            let (flow, slope) = all.opening_flow(4.0, head, tail).unwrap();
+            assert_eq!((flow, slope), (law.flow, law.slope));
+            assert!(flow > 0.0 && flow < free.0, "{head} {tail}: {flow}");
+            match graded.opening_flow(4.0, head, tail) {
+                Ok(by_default) => {
+                    assert!(in_band, "{head} {tail}");
+                    assert_eq!(by_default, (flow, slope));
+                }
+                Err(e) => {
+                    assert!(!in_band, "{head} {tail}: {e}");
+                    assert!(e.contains("left the free sluice range"), "{e}");
+                }
+            }
+        }
+        // Submerged sluice at S = 0.75 uses 3 (H - T) for H, moved part of the way toward the
+        // orifice flow.
+        let on = &all;
+        let (flow, _) = on.opening_flow(4.0, 40.0, 30.0).unwrap();
+        let sluice = pow32(on.two_g, 0.5) * 0.65 * 7.0 * 4.0 * pow32(30.0, 0.5);
+        let orifice = 0.8 * 7.0 * 4.0 * pow32(on.two_g * 10.0, 0.5);
+        let weight = (0.75 - 0.67) / (0.8 - 0.67);
+        assert!((flow - (sluice + weight * (orifice - sluice))).abs() < 1e-2);
+        // A tailwater above the pool would reverse the flow: refused.
+        let reverse = on.opening_flow(4.0, 20.0, 25.0).unwrap_err();
+        assert!(reverse.contains("reverse flow"), "{reverse}");
     }
 }

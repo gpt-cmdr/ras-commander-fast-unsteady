@@ -32,6 +32,8 @@ use fast_unsteady_results::twod::{MeshLinkGeometry, MeshLinkSample};
 use std::sync::Mutex;
 
 const GATES: &str = "Geometry/Structures/Gate Groups/Attributes";
+const TABLES: &str = "Geometry/Structures/Table Info";
+const PROFILES: &str = "Geometry/Structures/Profile Data";
 
 /// One gate opening: its interval face and the cells on each side.
 #[derive(Debug, Clone)]
@@ -68,6 +70,10 @@ pub(crate) struct SameMeshLink {
     /// Each connection face's crest table, in `layout.faces` order.
     crest: Vec<CrestRange>,
     zero_initial_weir_flow: bool,
+    /// Station of the lowest point of the structure's centerline profile (weir axis), NaN
+    /// without a profile. A connection without an outlet reports its `Structure Variables`
+    /// stages at the face interval that holds it.
+    weir_low_station: f32,
     /// The caller opted in to reading stepped faces above their last knot.
     extends_above_last_knot: bool,
     reads: Mutex<CapRowTally>,
@@ -133,6 +139,7 @@ impl SameMeshLink {
         } else {
             Vec::new()
         };
+        let low_stations = weir_low_stations(bundle)?;
         let (methods, curve_sets) = if switches.same_mesh_user_gate && !structures.is_empty() {
             (
                 h.compound_number(GATES, "Method")?,
@@ -207,6 +214,10 @@ impl SameMeshLink {
             };
             let prepared = prepare_crest(&layout.crest, &layout.stations);
             let crest = install_crest_sections(geometry, &layout, &prepared)?;
+            let weir_low_station = low_stations
+                .get(layout.structure)
+                .copied()
+                .unwrap_or(f32::NAN);
             links.push(Self {
                 layout,
                 gate,
@@ -215,6 +226,7 @@ impl SameMeshLink {
                 user_curve,
                 crest,
                 zero_initial_weir_flow,
+                weir_low_station,
                 extends_above_last_knot: false,
                 reads: Mutex::default(),
             });
@@ -370,6 +382,9 @@ impl SameMeshLink {
             culvert.reference_station
         } else if self.equation_overflow.is_some() && openings.is_empty() {
             (l.stations[0] + l.stations[l.stations.len() - 1]) * 0.5
+        } else if openings.is_empty() {
+            // No outlet: the low point of the weir profile.
+            self.weir_low_station
         } else {
             reference_station(openings)
         };
@@ -486,6 +501,13 @@ impl SameMeshLink {
         if self.equation_overflow.is_some() {
             head_stage = report[l.headwater_cells[0]] as f32;
             tail_stage = report[l.tailwater_cells[0]] as f32;
+        } else if !self.has_outlets() && self.weir_low_station.is_finite() {
+            // A connection without an outlet reports the accepted stages of the cells either side
+            // of the face interval that holds the weir's low point (two benchmark plans, 19 of 19
+            // connections, every row exact).
+            let k = l.interval(self.weir_low_station);
+            head_stage = stage[l.headwater_cells[k]] as f32;
+            tail_stage = stage[l.tailwater_cells[k]] as f32;
         }
         if let Some(gate) = &self.gate {
             let opening = gate.schedule.at(hour);
@@ -877,12 +899,12 @@ impl crate::dw::InteriorFlux for StructureFlux<'_> {
 
 /// The flow of one opening out of its upstream side.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct GateFlow {
-    flow: f32,
+pub(crate) struct GateFlow {
+    pub(crate) flow: f32,
     /// d flow / d upstream stage.
-    slope: f32,
+    pub(crate) slope: f32,
     /// The tail water is above the head water, which is then the downstream side.
-    reversed: bool,
+    pub(crate) reversed: bool,
 }
 
 /// Submergence (lower over higher water above the invert) from which the sluice flow is no longer
@@ -953,7 +975,7 @@ impl GateCoefficients {
     /// invert in weir flow with a reduction factor of 1 below 0.76; a sluice head of 3 times the
     /// head difference from 0.67; orifice flow above 0.67, blended with the sluice flow up to 0.8
     /// and alone from there; and a tail water above the head water swapping the two sides.
-    fn law(&self, opening: f32, head: f32, tail: f32) -> Option<GateFlow> {
+    pub(crate) fn law(&self, opening: f32, head: f32, tail: f32) -> Option<GateFlow> {
         use crate::native_pow::pow32;
         let reversed = tail > head;
         let (high, low) = if reversed { (tail, head) } else { (head, tail) };
@@ -1063,6 +1085,48 @@ fn reference_station(openings: &[crate::same_mesh_layout::SameMeshOpening]) -> f
     };
     let (low, high) = stations.fold((first, first), |(low, high), s| (low.min(s), high.max(s)));
     0.5 * (low + high)
+}
+
+/// The station of the lowest point of each structure's centerline profile, by structure row
+/// (`Table Info` `Centerline Profile` into `Profile Data`): the first such point on a tie, NaN
+/// for a structure without a profile. A plan without the tables gives an empty list. A
+/// connection without an outlet reports this station as `Weir Sta for WS HW` and `TW`.
+fn weir_low_stations(bundle: &Bundle) -> Result<Vec<f32>, String> {
+    let h = &bundle.h5;
+    if !h.exists(TABLES)? || !h.exists(PROFILES)? {
+        return Ok(Vec::new());
+    }
+    let (shape, profile) = h.f32_array(PROFILES)?;
+    if !matches!(shape.as_slice(), [_, 2]) {
+        return Err(format!("{PROFILES}: expected station-elevation rows"));
+    }
+    let profile = profile.as_chunks::<2>().0;
+    let starts = h.compound_number(TABLES, "Centerline Profile (Index)")?;
+    let counts = h.compound_number(TABLES, "Centerline Profile (Count)")?;
+    Ok(starts
+        .iter()
+        .zip(&counts)
+        .map(|(&start, &count)| {
+            if !(start >= 0.0 && count >= 1.0) {
+                return f32::NAN;
+            }
+            let start = start as usize;
+            profile
+                .get(start..start.saturating_add(count as usize))
+                .map_or(f32::NAN, lowest_station)
+        })
+        .collect())
+}
+
+/// The station of the first lowest (station, elevation) point, NaN without a finite elevation.
+fn lowest_station(points: &[[f32; 2]]) -> f32 {
+    let mut low: Option<[f32; 2]> = None;
+    for &point in points {
+        if point[1].is_finite() && low.is_none_or(|l| point[1] < l[1]) {
+            low = Some(point);
+        }
+    }
+    low.map_or(f32::NAN, |point| point[0])
 }
 
 /// The run-time stop on a submerged state the run would take. Whether a run reaches one depends
@@ -1702,6 +1766,16 @@ mod same_mesh_form_tests {
         let uneven = [opening(0.0), opening(10.0), opening(40.0)];
         assert_eq!(super::reference_station(&uneven), 20.0);
         assert!(super::reference_station(&[]).is_nan());
+    }
+
+    /// The first lowest profile point gives the station; no finite elevation gives NaN.
+    #[test]
+    fn weir_low_station_is_the_first_lowest_profile_point() {
+        let profile = [[0.0, 90.0], [12.5, 84.0], [30.0, 84.0], [44.0, 88.0]];
+        assert_eq!(super::lowest_station(&profile), 12.5);
+        assert_eq!(super::lowest_station(&profile[2..]), 30.0);
+        assert!(super::lowest_station(&[]).is_nan());
+        assert!(super::lowest_station(&[[3.0, f32::NAN]]).is_nan());
     }
 
     /// The submerged pieces at p06's gate, at stages a solver passed through (an independent

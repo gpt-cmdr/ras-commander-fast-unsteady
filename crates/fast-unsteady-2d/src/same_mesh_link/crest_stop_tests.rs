@@ -46,6 +46,7 @@ fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, FlowArea) {
         user_curve: None,
         crest: vec![CrestRange { last, stepped }],
         zero_initial_weir_flow: false,
+        weir_low_station: f32::NAN,
         extends_above_last_knot: false,
         reads: Mutex::default(),
     };

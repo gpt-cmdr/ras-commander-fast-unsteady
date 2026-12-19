@@ -266,9 +266,13 @@ recorded as unqualified; no HEC-RAS comparison covers it.
   the starting stages (an assumption; with the headwater below the gate invert every opening reads
   0 cfs, as on BaldEagle p06).
   A connection without gates gets no gate datasets
-  or groups, as native writes none. Its `Structure Variables` (four columns in native) is left out
-  and reported as an [omitted output](omitted-outputs.md) (`connection_output`, exit 4) until
-  the stage those columns report is reproduced.
+  or groups, as native writes none. Its `Structure Variables` has four columns: Total Flow and
+  Weir Flow (both the sum of the segment flows) and Stage HW and Stage TW, the accepted stages of
+  the headwater and tailwater cells of the face interval that holds the low point of the
+  centerline profile (the first one on a tie). `Weir Sta for WS HW` and `TW` are that station.
+  On two benchmark plans this matched all 19 such connections on every row. A connection
+  without a centerline profile has no such station: the dataset is left out and reported as an
+  [omitted output](omitted-outputs.md) (`connection_output`, exit 4).
 - **Gated outputs.** `Structure Variables` holds Total Flow (weir plus gate, in float32), Weir
   Flow, Stage HW, Stage TW and Total Gate Flow; the stages are the accepted stages of the first
   opening's cells.

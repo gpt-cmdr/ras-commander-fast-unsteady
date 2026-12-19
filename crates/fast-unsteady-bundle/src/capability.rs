@@ -1650,11 +1650,18 @@ pub(crate) fn changed_decay_exponent(pp: &BTreeMap<String, Value>, key: &str) ->
 ///   Exponent`. In the 381 distinct pre-solve bundles of the retained corpus the value is 3.0 in
 ///   eight. The four admitted ones (Chippewa_2D p02) have no structures; the others are already
 ///   refused. Of the 123 bundles that carry a gate group, 122 hold the default exponent (76
-///   admitted) and the one that does not (OrleansEx p02) is already refused.
-/// - Weir flow: only the direct-coupled lateral weir reads `1D-2D Weir Flow Submergence Decay
-///   Exponent` (`fd1d/src/lateral_weir.rs`). The SA, 2D and pool `Connection` weirs ignore it.
-///   Every corpus plan with a `Connection` and a value of 3.0 is already refused; all 44
-///   admitted plans with a `Connection` carry the default.
+///   admitted) and the one that does not (OrleansEx p02) is already refused. The 2D dispatcher
+///   accepts the refusal when every gate runs only the free sluice law (the level-pool storage
+///   connection, or a two-mesh connection without its crest-law switch): BaldEagle p18 and p19
+///   with the gate exponent at 3 are bitwise identical to their default HEC-RAS 7.0.2 runs.
+/// - Weir flow: HEC-RAS 7.0.2 applies `1D-2D Weir Flow Submergence Decay Exponent` to
+///   `Connection` crests and breach openings too. BaldEagle p18 (2D to 2D) and p19 (storage
+///   area to 2D) run with it at 3 part from their default runs once the crest or breach
+///   submergence factor falls below 1, while the gate exponent at 3 leaves both bitwise
+///   unchanged. The direct-coupled lateral weir, the same-mesh weir, the two-mesh crest and the
+///   level-pool breach opening read it; the refusal stays, and the 2D dispatcher admits it
+///   under its opt-in. Every corpus plan with a `Connection` and a value of 3.0 is already
+///   refused; all 44 admitted plans with a `Connection` carry the default.
 ///
 /// `gate_groups` is the `Gate Groups` count and `types` the `Type` of each structure row.
 pub(crate) fn decay_exponent_refusals(
@@ -1681,7 +1688,7 @@ pub(crate) fn decay_exponent_refusals(
             f.push(refuse(
                 "plan.weir_submergence_decay_exponent",
                 format!(
-                    "{WEIR_DECAY_EXPONENT} = {value} with {connections} connection structure(s); only direct-coupled lateral weirs read it"
+                    "{WEIR_DECAY_EXPONENT} = {value} with {connections} connection structure(s); not every connection weir law reads it"
                 ),
                 "unknown",
             ));

@@ -60,6 +60,22 @@ struct DiagDrift {
     active_changed_sum: u64,
 }
 
+/// Diagonal change at one within-step solve index (the 2nd, 3rd, 4th or a later solve of a
+/// step). A coupled row has a nonzero off-diagonal entry in the solved matrix; an uncoupled
+/// row is a scalar equation that never needs a low-rank update.
+#[derive(Default)]
+struct IndexDrift {
+    solves: u64,
+    prev_sum: u64,
+    prev_coupled_sum: u64,
+    prev_coupled_max: usize,
+    prev_coupled_le64: u64,
+    prev_coupled_le300: u64,
+    step0_coupled_sum: u64,
+    step0_coupled_max: usize,
+    step0_coupled_le300: u64,
+}
+
 #[derive(Default)]
 struct CrossStepDrift {
     pairs: u64,
@@ -104,6 +120,10 @@ pub(super) struct NewtonDiag {
     vs_prev: DiagDrift,
     /// Cross-step matrix drift between solve 0 of consecutive full steps.
     cross_step: CrossStepDrift,
+    /// Diagonal change by within-step solve index: solve 2, 3, 4, 5+.
+    by_index: [IndexDrift; 4],
+    solve_in_step: usize,
+    coupled: Vec<bool>,
     // Per-step / per-iteration scratch
     step_start_wet: Vec<bool>,
     step_start_has_wet_nbr: Vec<bool>,
@@ -229,6 +249,9 @@ impl NewtonDiag {
             vs_step0: Default::default(),
             vs_prev: Default::default(),
             cross_step: Default::default(),
+            by_index: Default::default(),
+            solve_in_step: 0,
+            coupled: vec![false; n],
             step_start_wet: vec![false; n],
             step_start_has_wet_nbr: vec![false; n],
             is_boundary_cell,
@@ -250,6 +273,7 @@ impl NewtonDiag {
     pub(super) fn begin_step(&mut self, mesh: &Mesh, previous_stage: &[f64]) {
         self.steps += 1;
         self.step_has_solve0 = false;
+        self.solve_in_step = 0;
         for (wet, (&stage, cell)) in self
             .step_start_wet
             .iter_mut()
@@ -510,6 +534,7 @@ impl NewtonDiag {
             self.has_prev_step_values = true;
             self.step_has_solve0 = true;
         } else {
+            self.record_by_index(matrix);
             Self::record_drift(
                 &mut self.vs_step0,
                 &self.step0_diag,
@@ -526,6 +551,7 @@ impl NewtonDiag {
             );
         }
 
+        self.solve_in_step += 1;
         for (i, &p) in diag_ptr.iter().enumerate() {
             self.prev_solve_diag[i] = matrix.values[p];
         }
@@ -534,6 +560,48 @@ impl NewtonDiag {
             self.iter_start_area[i] = val.1;
             self.iter_start_bracket[i] = brk;
         }
+    }
+
+    /// Changed diagonal entries of this solve against the previous solve and solve 0 of the
+    /// step, all rows and coupled rows, by the solve's index within the step.
+    fn record_by_index(&mut self, matrix: &CsrMatrix) {
+        let n = self.n;
+        let row_ptr = &matrix.pattern.row_ptr;
+        self.coupled.fill(false);
+        for row in 0..n {
+            for k in row_ptr[row] + 1..row_ptr[row + 1] {
+                if matrix.values[k] != 0.0 {
+                    self.coupled[row] = true;
+                    let col = matrix.pattern.col_idx[k];
+                    if col < n {
+                        self.coupled[col] = true;
+                    }
+                }
+            }
+        }
+        let (mut prev, mut prev_coupled, mut step0_coupled) = (0u64, 0usize, 0usize);
+        for (i, &p) in row_ptr[..n].iter().enumerate() {
+            let d = matrix.values[p].to_bits();
+            if d != self.prev_solve_diag[i].to_bits() {
+                prev += 1;
+                if self.coupled[i] {
+                    prev_coupled += 1;
+                }
+            }
+            if self.coupled[i] && d != self.step0_diag[i].to_bits() {
+                step0_coupled += 1;
+            }
+        }
+        let b = &mut self.by_index[self.solve_in_step.saturating_sub(1).min(3)];
+        b.solves += 1;
+        b.prev_sum += prev;
+        b.prev_coupled_sum += prev_coupled as u64;
+        b.prev_coupled_max = b.prev_coupled_max.max(prev_coupled);
+        b.prev_coupled_le64 += u64::from(prev_coupled <= 64);
+        b.prev_coupled_le300 += u64::from(prev_coupled <= 300);
+        b.step0_coupled_sum += step0_coupled as u64;
+        b.step0_coupled_max = b.step0_coupled_max.max(step0_coupled);
+        b.step0_coupled_le300 += u64::from(step0_coupled <= 300);
     }
 
     fn record_drift(
@@ -772,6 +840,27 @@ impl NewtonDiag {
                 d.gt_100_sum as f64 / e,
                 d.rmax_hist,
                 d.rmax_max,
+            );
+        }
+        for (label, b) in ["solve2", "solve3", "solve4", "solve5+"]
+            .iter()
+            .zip(&self.by_index)
+        {
+            if b.solves == 0 {
+                continue;
+            }
+            let e = b.solves as f64;
+            eprintln!(
+                "NEWTON_DIAG_BY_INDEX {label} solves={} prev_mean={:.1} prev_coupled_mean={:.1} prev_coupled_max={} prev_coupled_le64={} prev_coupled_le300={} step0_coupled_mean={:.1} step0_coupled_max={} step0_coupled_le300={}",
+                b.solves,
+                b.prev_sum as f64 / e,
+                b.prev_coupled_sum as f64 / e,
+                b.prev_coupled_max,
+                b.prev_coupled_le64,
+                b.prev_coupled_le300,
+                b.step0_coupled_sum as f64 / e,
+                b.step0_coupled_max,
+                b.step0_coupled_le300,
             );
         }
         if self.cross_step.pairs > 0 {

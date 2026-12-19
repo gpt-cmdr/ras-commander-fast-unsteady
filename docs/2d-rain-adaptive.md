@@ -16,6 +16,13 @@ by default only inside one form (`route::QUALIFIED_FORM`):
 - the diffusion-wave equation set;
 - no structures (`Geometry/Structures/Attributes` has no rows) and no storage areas.
 
+A standalone SWE-ELM area is inside a second form (`route::SWE_QUALIFIED_FORM`) under Courant
+stepping only: the same conditions with the SWE-ELM equation set in place of diffusion wave,
+no reference lines or points, and no infiltration layer. Its switches are `SWE_COURANT` (no
+rain) and `SWE_RAIN_COURANT` (gridded rain), with the evidence in
+[swe-elm-parity.md](swe-elm-parity.md#courant-stepping). SWE-ELM rain on a fixed step stays
+refused.
+
 Inside the form, each feature combination has its own switch in `route::admitted`:
 
 | Form | Switch | Evidence (Chippewa_2D p02, HEC-RAS 7.0.2) |
@@ -240,7 +247,12 @@ repository).
 **Starting step.** Let S = mapping interval / 2^(maximum doublings). With base step b:
 
 - b divides S: the run starts at b (15 s and 30 s with S = 450 s; 120 s with S = 1800 s);
-- b > S: it starts at S (10 min with S = 450 s);
+- b > S: it starts at the largest S x 2^m not above b, with m at most the maximum doublings
+  (10 min with S = 450 s starts at S; Chippewa p02 with a 2 min mapping interval and four
+  doublings, S = 7.5 s, starts a 20 s base step at 15 s and a 1 min base step at 60 s, under both
+  the diffusion-wave and the SWE-ELM equation sets: native 7.0.2 runs of that plan, with every
+  step of the run in the reproduced ladder). Halvings count down from that starting rung, so a
+  maximum Courant of 0.1 takes the 20 s run to 15, 7.5 and then 3.75 s;
 - otherwise it starts at S / floor(S / b), halved once (60 s -> 450/7 -> 32.14 s; 120 s -> 150 s
   -> 75 s; 300 s -> 450 s -> 225 s; 20 s -> 20.45 s -> 10.23 s).
 

@@ -31,6 +31,29 @@ pub const PREC_RTZ_Q16_V32: i32 = 4;
 /// C ABI version for the full VRAM-resident 2D DW engine (`fu_gpu_dw_*`).
 pub const DW_ABI_VERSION: u32 = 3;
 
+static CONCURRENT_SESSIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Declares that several solver sessions run at once on one device in this process (an opt-in
+/// concurrent storm ensemble). Every handle the solvers create afterwards then replays its
+/// preconditioner cycle as individual launches instead of capturing it as a CUDA graph: a
+/// capturing blocking stream forbids the legacy-stream copies another session makes when it
+/// rebuilds its hierarchy, so concurrent capture fails. The graph is a launch-overhead
+/// optimisation only; the solution of a session is the same either way. Off by default.
+pub fn set_concurrent_sessions(on: bool) {
+    CONCURRENT_SESSIONS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether [`set_concurrent_sessions`] is on.
+pub fn concurrent_sessions() -> bool {
+    CONCURRENT_SESSIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The `use_cuda_graph` value of a new solver handle: on unless sessions run concurrently.
+pub(crate) fn cuda_graph_flag() -> i32 {
+    i32::from(!concurrent_sessions())
+}
+
 /// Opaque C handle type (`FuGpuDwHandle`).
 #[repr(C)]
 pub struct FuGpuDwHandle {
@@ -446,6 +469,41 @@ struct DwEnvelopeSymbols {
     fn_read: DwReadEnvelopeFn,
 }
 
+type DwVelocityEnvelopeStartFn = unsafe extern "C" fn(*mut FuGpuDwHandle, f32) -> i32;
+type DwVelocityEnvelopeUpdateFn = unsafe extern "C" fn(*mut FuGpuDwHandle, f32, i32) -> i32;
+type DwReadVelocityEnvelopeFn = unsafe extern "C" fn(
+    *mut FuGpuDwHandle,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut u8,
+) -> i32;
+
+/// Per-step face-velocity envelope entry points (all present or none).
+#[derive(Clone, Copy)]
+struct DwVelocityEnvelopeSymbols {
+    fn_start: DwVelocityEnvelopeStartFn,
+    fn_update: DwVelocityEnvelopeUpdateFn,
+    fn_read: DwReadVelocityEnvelopeFn,
+}
+
+type DwSetDryStepSkipFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
+
+type DwSetIterationCapFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
+type DwSetWatchFn =
+    unsafe extern "C" fn(*mut FuGpuDwHandle, i32, *const i32, i32, *const i32) -> i32;
+type DwReadWatchFn = unsafe extern "C" fn(*mut FuGpuDwHandle, *mut f64, *mut f64, *mut f64) -> i32;
+
+/// Internal-connection entry points: the native iteration cap and the per-step watch of the
+/// connection cells and faces (all present or none).
+#[derive(Clone, Copy)]
+struct DwConnectionSymbols {
+    fn_set_iteration_cap: DwSetIterationCapFn,
+    fn_set_watch: DwSetWatchFn,
+    fn_read_watch: DwReadWatchFn,
+}
+
 /// Platform dynamic library handle.
 struct RawLib {
     handle: *mut c_void,
@@ -486,6 +544,9 @@ pub struct AgmgLibrary {
     dw_region_syms: Option<DwRegionSymbols>,
     ens_syms: Option<EnsSymbols>,
     dw_envelope_syms: Option<DwEnvelopeSymbols>,
+    dw_velocity_envelope_syms: Option<DwVelocityEnvelopeSymbols>,
+    fn_dw_set_dry_step_skip: Option<DwSetDryStepSkipFn>,
+    dw_connection_syms: Option<DwConnectionSymbols>,
 }
 
 // SAFETY: All function pointers reside in `_lib` which lives as long as `AgmgLibrary`.
@@ -725,6 +786,54 @@ impl AgmgLibrary {
             }
         };
 
+        // SAFETY: signatures match the `fu_gpu_dw_*velocity_envelope*` exports in the header.
+        let dw_velocity_envelope_syms = unsafe {
+            match (
+                load_sym_opt::<DwVelocityEnvelopeStartFn>(
+                    lib.handle,
+                    "fu_gpu_dw_velocity_envelope_start",
+                ),
+                load_sym_opt::<DwVelocityEnvelopeUpdateFn>(
+                    lib.handle,
+                    "fu_gpu_dw_velocity_envelope_update",
+                ),
+                load_sym_opt::<DwReadVelocityEnvelopeFn>(
+                    lib.handle,
+                    "fu_gpu_dw_read_velocity_envelope",
+                ),
+            ) {
+                (Some(fn_start), Some(fn_update), Some(fn_read)) => {
+                    Some(DwVelocityEnvelopeSymbols {
+                        fn_start,
+                        fn_update,
+                        fn_read,
+                    })
+                }
+                _ => None,
+            }
+        };
+        // SAFETY: signature matches `fu_gpu_dw_set_dry_step_skip` in the header.
+        let fn_dw_set_dry_step_skip = unsafe {
+            load_sym_opt::<DwSetDryStepSkipFn>(lib.handle, "fu_gpu_dw_set_dry_step_skip")
+        };
+        // SAFETY: signatures match the iteration-cap and watch exports in the header.
+        let dw_connection_syms = unsafe {
+            match (
+                load_sym_opt::<DwSetIterationCapFn>(lib.handle, "fu_gpu_dw_set_iteration_cap"),
+                load_sym_opt::<DwSetWatchFn>(lib.handle, "fu_gpu_dw_set_watch"),
+                load_sym_opt::<DwReadWatchFn>(lib.handle, "fu_gpu_dw_read_watch"),
+            ) {
+                (Some(fn_set_iteration_cap), Some(fn_set_watch), Some(fn_read_watch)) => {
+                    Some(DwConnectionSymbols {
+                        fn_set_iteration_cap,
+                        fn_set_watch,
+                        fn_read_watch,
+                    })
+                }
+                _ => None,
+            }
+        };
+
         Ok(Self {
             _lib: lib,
             loaded_path,
@@ -743,6 +852,9 @@ impl AgmgLibrary {
             dw_region_syms,
             ens_syms,
             dw_envelope_syms,
+            dw_velocity_envelope_syms,
+            fn_dw_set_dry_step_skip,
+            dw_connection_syms,
         })
     }
 
@@ -1070,6 +1182,146 @@ impl GpuDwHandle {
                 maximum_days.as_mut_ptr(),
                 minimum.as_mut_ptr(),
                 minimum_days.as_mut_ptr(),
+            )
+        };
+        self.check(rc)
+    }
+
+    /// Whether the plugin exports the per-step face-velocity envelope.
+    pub fn has_velocity_envelope(&self) -> bool {
+        self.lib.dw_velocity_envelope_syms.is_some()
+    }
+
+    fn velocity_envelope_syms(&self) -> Result<DwVelocityEnvelopeSymbols, (FfiStatus, String)> {
+        self.lib.dw_velocity_envelope_syms.ok_or_else(|| {
+            (
+                FfiStatus::NoDevice,
+                "loaded CUDA plugin does not export the face-velocity envelope entry points".into(),
+            )
+        })
+    }
+
+    /// Whether the plugin exports the internal-connection entry points (iteration cap, watch).
+    pub fn has_connections(&self) -> bool {
+        self.lib.dw_connection_syms.is_some()
+    }
+
+    fn connection_syms(&self) -> Result<DwConnectionSymbols, (FfiStatus, String)> {
+        self.lib.dw_connection_syms.ok_or_else(|| {
+            (
+                FfiStatus::NoDevice,
+                "loaded CUDA plugin does not export the internal-connection entry points".into(),
+            )
+        })
+    }
+
+    /// Clear the device face-velocity envelope at `days`: maximum zero and not started, minimum
+    /// 3.4e38.
+    pub fn velocity_envelope_start(&mut self, days: f32) -> Result<(), (FfiStatus, String)> {
+        let syms = self.velocity_envelope_syms()?;
+        // SAFETY: `self.raw` is a live DW handle.
+        let rc = unsafe { (syms.fn_start)(self.raw, days) };
+        self.check(rc)
+    }
+
+    /// Fold the face velocity of the step just accepted into the envelope at `days`; `solved`
+    /// says whether that step's solve had a correction cell (the minimum's condition).
+    pub fn velocity_envelope_update(
+        &mut self,
+        days: f32,
+        solved: bool,
+    ) -> Result<(), (FfiStatus, String)> {
+        let syms = self.velocity_envelope_syms()?;
+        // SAFETY: `self.raw` is a live DW handle.
+        let rc = unsafe { (syms.fn_update)(self.raw, days, i32::from(solved)) };
+        self.check(rc)
+    }
+
+    /// Read back the face-velocity envelope: per face the signed maximum and its day, the signed
+    /// minimum and its day, and whether the maximum started. Each slice holds `num_faces` values.
+    pub fn read_velocity_envelope(
+        &mut self,
+        maximum: &mut [f32],
+        maximum_days: &mut [f32],
+        minimum: &mut [f32],
+        minimum_days: &mut [f32],
+        started: &mut [u8],
+    ) -> Result<(), (FfiStatus, String)> {
+        let syms = self.velocity_envelope_syms()?;
+        // SAFETY: every slice is a writable buffer of num_faces length (checked by the caller session).
+        let rc = unsafe {
+            (syms.fn_read)(
+                self.raw,
+                maximum.as_mut_ptr(),
+                maximum_days.as_mut_ptr(),
+                minimum.as_mut_ptr(),
+                minimum_days.as_mut_ptr(),
+                started.as_mut_ptr(),
+            )
+        };
+        self.check(rc)
+    }
+
+    /// Turn the native iteration cap on or off for later steps.
+    pub fn set_iteration_cap(&mut self, on: bool) -> Result<(), (FfiStatus, String)> {
+        let syms = self.connection_syms()?;
+        // SAFETY: `self.raw` is a live DW handle.
+        let rc = unsafe { (syms.fn_set_iteration_cap)(self.raw, i32::from(on)) };
+        self.check(rc)
+    }
+
+    /// Register the watched cells and faces (once).
+    pub fn set_watch(&mut self, cells: &[i32], faces: &[i32]) -> Result<(), (FfiStatus, String)> {
+        let syms = self.connection_syms()?;
+        let too_many = || (FfiStatus::InvalidArg, "watch list exceeds i32".to_owned());
+        let cell_count = i32::try_from(cells.len()).map_err(|_| too_many())?;
+        let face_count = i32::try_from(faces.len()).map_err(|_| too_many())?;
+        // SAFETY: each slice holds its count of indices; the plugin range-checks them.
+        let rc = unsafe {
+            (syms.fn_set_watch)(
+                self.raw,
+                cell_count,
+                cells.as_ptr(),
+                face_count,
+                faces.as_ptr(),
+            )
+        };
+        self.check(rc)
+    }
+
+    /// Whether the plugin exports the dry-step rule switch.
+    pub fn has_dry_step_skip(&self) -> bool {
+        self.lib.fn_dw_set_dry_step_skip.is_some()
+    }
+
+    /// Turn the device dry-step rule on or off.
+    pub fn set_dry_step_skip(&mut self, on: bool) -> Result<(), (FfiStatus, String)> {
+        let f = self.lib.fn_dw_set_dry_step_skip.ok_or_else(|| {
+            (
+                FfiStatus::NoDevice,
+                "loaded CUDA plugin does not export fu_gpu_dw_set_dry_step_skip".into(),
+            )
+        })?;
+        // SAFETY: `self.raw` is a live DW handle.
+        let rc = unsafe { f(self.raw, i32::from(on)) };
+        self.check(rc)
+    }
+
+    /// Copy the last gathered watch values (slices sized to the registered lists).
+    pub fn read_watch(
+        &mut self,
+        stage: &mut [f64],
+        start_stage: &mut [f64],
+        discharge: &mut [f64],
+    ) -> Result<(), (FfiStatus, String)> {
+        let syms = self.connection_syms()?;
+        // SAFETY: the caller session sizes every slice to the registered lists.
+        let rc = unsafe {
+            (syms.fn_read_watch)(
+                self.raw,
+                stage.as_mut_ptr(),
+                start_stage.as_mut_ptr(),
+                discharge.as_mut_ptr(),
             )
         };
         self.check(rc)
