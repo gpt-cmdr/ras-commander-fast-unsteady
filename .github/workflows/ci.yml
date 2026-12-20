@@ -136,10 +136,11 @@ jobs:
 
       - name: Harness syntax and tests
         run: |
-          python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py harness/tree_compare.py harness/test_tree_compare.py harness/test_compare_volume.py harness/test_compare_argmin_threshold.py harness/caps/*.py harness/test_caps_sweep.py scripts/*.py
+          python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py harness/tree_compare.py harness/test_tree_compare.py harness/test_compare_volume.py harness/test_compare_argmin_threshold.py harness/test_compare_wse_bulk.py harness/caps/*.py harness/test_caps_sweep.py scripts/*.py
           python3 -I harness/test_tree_compare.py
           python3 -I harness/test_compare_volume.py
           python3 -I harness/test_compare_argmin_threshold.py
+          python3 -I harness/test_compare_wse_bulk.py
           python3 -I harness/test_rain_courant_summary.py
           python3 -I harness/test_caps_sweep.py
           python3 -I scripts/test_github_release.py

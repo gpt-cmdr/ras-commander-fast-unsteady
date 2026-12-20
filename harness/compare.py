@@ -8,7 +8,9 @@ Levels (README "Parity ladder"; ASSESSMENT section 3):
 - L2 engineering: max |dWSE| <= --wse-tol (default 0.01 ft) on every water-surface time series,
   max |dQ| <= --flow-rel-tol x max |Q_baseline| on every flow time series, no NaN mismatches in
   either, and |candidate - baseline| volume-accounting error no more than --volume-rel-tol
-  (default 0.001, i.e. 0.1%) of the baseline's volume basis. The basis is the native run's total
+  (default 0.001, i.e. 0.1%) of the baseline's volume basis. For 2D areas, bulk physical-cell WSE
+  agreement (% of cells within --wse-tol, p99.99, and outlier-cell count) is reported alongside
+  the strict L-infinity maximum so isolated cycling micro-slivers are visible without weakening L2. The basis is the native run's total
   boundary inflow; when the run has no inflow, or its starting volume exceeds its inflow, the
   basis is "Volume Starting" + inflow. Both terms come from the native's Volume Accounting, where
   Error = (Volume Ending + outflow) - (Volume Starting + inflow).
@@ -262,6 +264,136 @@ def wet_dry_extent(fa: h5py.File, fb: h5py.File, wet_tol: float, wse_tol: float)
               f"{sum(r['cell_times'] for r in areas)} cell-times in {len(areas)} area(s)")
     return {"status": status, "disagreements": total, "unexplained": bad, "areas": areas,
             "skipped": skipped, "wet_depth_ft": wet_tol}
+
+
+def _physical_2d_cell_counts(f: h5py.File) -> dict[str, int]:
+    """Return {area: physical_cell_count} from Geometry/2D Flow Areas/Attributes when present."""
+    attrs_ds = f.get(f"{AREAS}/Attributes")
+    if attrs_ds is None or attrs_ds.dtype.names is None:
+        return {}
+    if "Name" not in attrs_ds.dtype.names or "Cell Count" not in attrs_ds.dtype.names:
+        return {}
+    out = {}
+    for row in attrs_ds[()]:
+        raw = row["Name"]
+        name = raw.decode("utf-8").rstrip("\x00 ") if isinstance(raw, (bytes, np.bytes_)) else str(raw).strip()
+        count = int(row["Cell Count"])
+        if count > 0:
+            out[name] = count
+    return out
+
+
+def wse_2d_bulk_summary(fa: h5py.File, fb: h5py.File, wse_tol: float,
+                        top_k: int = 5) -> dict:
+    """Summarize 2D physical-cell WSE agreement alongside raw L-infinity outliers.
+
+    Isolated degenerate micro-slivers can exhibit unphysical wet/dry limit cycles whose phase
+    differs across solver orderings; reporting bulk cell agreement (% of physical cells within
+    ``wse_tol`` and high quantiles) next to the raw outlier-cell count exposes whether a 2D
+    difference is bulk or confined to isolated cycling cells without relaxing the strict L2 gate.
+    """
+    group = fa.get(TS + "/2D Flow Areas")
+    if not isinstance(group, h5py.Group):
+        return {"status": "n/a (no 2D areas)", "areas": [], "skipped": []}
+    phys_counts = _physical_2d_cell_counts(fa)
+    areas, skipped = [], []
+    all_diffs = []
+    for name in sorted(group.keys()):
+        path = f"{TS}/2D Flow Areas/{name}/Water Surface"
+        if path not in fa or path not in fb:
+            skipped.append(name)
+            continue
+        da, db = fa[path], fb[path]
+        if da.ndim != 2 or da.shape != db.shape or da.shape[0] == 0 or da.shape[1] == 0:
+            skipped.append(name)
+            continue
+        n_cells = min(phys_counts.get(name, da.shape[1]), da.shape[1])
+        a = da[:, :n_cells].astype(np.float64)
+        b = db[:, :n_cells].astype(np.float64)
+        fin = np.isfinite(a) & np.isfinite(b)
+        nan_mis = np.isnan(a) != np.isnan(b)
+        d = np.where(fin, np.abs(a - b), 0.0)
+        # Per-cell worst absolute diff across saved rows; any NaN mismatch counts as over-tol.
+        cell_max = d.max(axis=0)
+        cell_bad = (cell_max > wse_tol) | nan_mis.any(axis=0)
+        cells_over = int(cell_bad.sum())
+        cells_within = int(n_cells - cells_over)
+        ct_valid = fin | nan_mis
+        ct_total = int(ct_valid.sum())
+        ct_over = int(((d > wse_tol) | nan_mis).sum())
+        ct_within = int(ct_total - ct_over)
+        fin_diffs = d[fin]
+        if fin_diffs.size:
+            p99, p999, p9999 = np.quantile(fin_diffs, [0.99, 0.999, 0.9999])
+            max_abs = float(fin_diffs.max())
+            all_diffs.append(fin_diffs)
+        else:
+            p99 = p999 = p9999 = max_abs = 0.0
+        outliers = []
+        if cells_over > 0:
+            over_idx = np.flatnonzero(cell_bad)
+            order = np.argsort(-cell_max[over_idx])[:top_k]
+            for idx in over_idx[order]:
+                outliers.append({"cell": int(idx), "max_abs_ft": float(cell_max[idx])})
+        areas.append({
+            "area": name,
+            "total_cells": int(n_cells),
+            "cells_within_tol": cells_within,
+            "cells_over_tol": cells_over,
+            "pct_cells_within_tol": 100.0 * cells_within / n_cells if n_cells else 100.0,
+            "cell_times_total": ct_total,
+            "cell_times_within_tol": ct_within,
+            "cell_times_over_tol": ct_over,
+            "pct_cell_times_within_tol": 100.0 * ct_within / ct_total if ct_total else 100.0,
+            "p99_abs_ft": float(p99),
+            "p99_9_abs_ft": float(p999),
+            "p99_99_abs_ft": float(p9999),
+            "max_abs_ft": max_abs,
+            "top_outlier_cells": outliers,
+        })
+    if not areas:
+        return {"status": "n/a (no comparable 2D water-surface series)", "areas": [],
+                "skipped": skipped}
+    total_cells = sum(r["total_cells"] for r in areas)
+    cells_within = sum(r["cells_within_tol"] for r in areas)
+    cells_over = sum(r["cells_over_tol"] for r in areas)
+    pct_cells = 100.0 * cells_within / total_cells if total_cells else 100.0
+    ct_total = sum(r["cell_times_total"] for r in areas)
+    ct_within = sum(r["cell_times_within_tol"] for r in areas)
+    ct_over = sum(r["cell_times_over_tol"] for r in areas)
+    pct_ct = 100.0 * ct_within / ct_total if ct_total else 100.0
+    if len(all_diffs) == 1:
+        p99 = areas[0]["p99_abs_ft"]
+        p999 = areas[0]["p99_9_abs_ft"]
+        p9999 = areas[0]["p99_99_abs_ft"]
+        max_abs = areas[0]["max_abs_ft"]
+    elif all_diffs:
+        cat_d = np.concatenate(all_diffs)
+        p99, p999, p9999 = (float(v) for v in np.quantile(cat_d, [0.99, 0.999, 0.9999]))
+        max_abs = float(cat_d.max())
+    else:
+        p99 = p999 = p9999 = max_abs = 0.0
+    status = (f"{pct_cells:.4f}% of cells within {wse_tol} ft "
+              f"({cells_within}/{total_cells}; {cells_over} > {wse_tol} ft), "
+              f"p99.99 {p9999:.6g} ft, max {max_abs:.6g} ft")
+    return {
+        "status": status,
+        "wse_tol_ft": wse_tol,
+        "total_cells": total_cells,
+        "cells_within_tol": cells_within,
+        "cells_over_tol": cells_over,
+        "pct_cells_within_tol": pct_cells,
+        "cell_times_total": ct_total,
+        "cell_times_within_tol": ct_within,
+        "cell_times_over_tol": ct_over,
+        "pct_cell_times_within_tol": pct_ct,
+        "p99_abs_ft": p99,
+        "p99_9_abs_ft": p999,
+        "p99_99_abs_ft": p9999,
+        "max_abs_ft": max_abs,
+        "areas": areas,
+        "skipped": skipped,
+    }
 
 
 def compare_2d_wet_dry(fa: h5py.File, fb: h5py.File) -> dict[str, int]:
@@ -617,6 +749,7 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             ds.append(r)
         attrs = cmp_attrs(fa, fb)
         extent = wet_dry_extent(fa, fb, wet_tol, wse_tol)
+        wse_bulk = wse_2d_bulk_summary(fa, fb, wse_tol)
         argmin_rule = argmin_threshold_rule(fa, fb, wse_tol)
         for d in ds:
             if "l2_max_abs" in argmin_rule.get(d["path"], {}):
@@ -733,6 +866,7 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
                            f"> {100.0 * volume_rel_tol:g}%")
     metrics["wet_dry_extent"] = extent["status"]
     metrics["wet_dry"] = extent
+    metrics["wse_2d_bulk"] = wse_bulk
     if extent.get("unexplained"):
         l2_fail.append(f"2D wet/dry extent: {extent['unexplained']} disagreement(s) with "
                        f"|dWSE| > {wse_tol} ft")
@@ -821,10 +955,32 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         f"| Volume basis / value (acre-ft) | {m['volume']['basis'] or 'n/a'} / {fmt(m['volume']['basis_volume_acre_ft'])} |",
         f"| Native initial volume / boundary inflow (acre-ft) | {fmt(m['volume'].get('initial_volume_acre_ft'))} / {fmt(m['volume'].get('inflow_acre_ft'))} |",
         f"| Wet/dry extent | {m['wet_dry_extent']} |",
+    ]
+    bulk = m.get("wse_2d_bulk") or {}
+    if bulk.get("areas"):
+        tol_s = f"{bulk.get('wse_tol_ft', rep['tolerances']['wse_ft']):g}"
+        lines.append(
+            f"| 2D bulk WSE (<= {tol_s} ft) / p99.99 / max | "
+            f"{bulk['pct_cells_within_tol']:.4f}% of cells "
+            f"({bulk['cells_within_tol']}/{bulk['total_cells']}, "
+            f"{bulk['cells_over_tol']} > {tol_s} ft) / "
+            f"{fmt(bulk['p99_99_abs_ft'])} ft / {fmt(bulk['max_abs_ft'])} ft |"
+        )
+    lines += [
         "",
         f"{'Pass' if rep['l2']['pass'] else 'Fail'}.",
         "",
     ] + [f"- {r}" for r in rep["l2"]["reasons"]]
+    if (not rep["l2"]["pass"] and bulk.get("areas") and bulk.get("cells_over_tol", 0) > 0
+            and bulk.get("pct_cells_within_tol", 0.0) >= 99.99):
+        tol_s = f"{bulk.get('wse_tol_ft', rep['tolerances']['wse_ft']):g}"
+        lines += [
+            "",
+            f"Isolated outlier cells: {bulk['cells_over_tol']} of {bulk['total_cells']} physical "
+            f"2D cells ({100.0 - bulk['pct_cells_within_tol']:.4f}%) exceed {tol_s} ft while "
+            f"{bulk['pct_cells_within_tol']:.4f}% stay within tolerance "
+            "(see docs/known-gaps.md on isolated cycling slivers).",
+        ]
     rule = m.get("argmin_threshold", {})
     if rule.get("graded"):
         lines += ["", "### Argmin-threshold rule", "",
