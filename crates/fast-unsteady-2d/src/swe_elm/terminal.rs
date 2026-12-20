@@ -25,6 +25,28 @@ struct NodeFan {
 
 type TangentTerms = [(usize, f64); 3];
 
+/// The flat node-sector array, shared by the tasks of a partial refresh that write the
+/// disjoint ranges of distinct nodes.
+#[derive(Clone, Copy)]
+struct NodeSectors(*mut [f64; 2]);
+
+// SAFETY: every task writes only the sector range of its own node (see `refresh_with`).
+unsafe impl Send for NodeSectors {}
+// SAFETY: as above.
+unsafe impl Sync for NodeSectors {}
+
+impl NodeSectors {
+    /// Pointer to sector value `index`.
+    ///
+    /// # Safety
+    /// `index` must lie inside the array this was made from.
+    #[inline]
+    unsafe fn at(self, index: usize) -> *mut [f64; 2] {
+        // SAFETY: per the contract.
+        unsafe { self.0.add(index) }
+    }
+}
+
 struct DoubleC {
     normal: [f64; 2],
     legacy_swe: bool,
@@ -202,6 +224,40 @@ impl TerminalVelocityFit {
                 || active.nodes.iter().any(|&id| id >= self.fans.len())
             {
                 return Err("a partial interpolation stencil ID is outside the mesh".into());
+            }
+            let cost = crate::par::Cost::Heavy;
+            let items = active.faces.len().max(active.nodes.len());
+            // Distinct node IDs (a partial grid lists them ascending) own disjoint sector ranges.
+            if crate::par::pool_for(workers, items, cost).is_some()
+                && active.nodes.windows(2).all(|pair| pair[0] < pair[1])
+            {
+                let midpoints = crate::par::map_collect(workers, cost, active.faces, |&face| {
+                    self.faces[face].velocity(normal_velocity, face, area[face])
+                });
+                for (&face, midpoint) in active.faces.iter().zip(midpoints) {
+                    fields.face_midpoints[face] = midpoint;
+                }
+                let TerminalVelocities {
+                    face_midpoints,
+                    node_values,
+                    node_offsets,
+                } = fields;
+                let (midpoints, offsets) = (&*face_midpoints, &**node_offsets);
+                let length = node_values.len();
+                let values = NodeSectors(node_values.as_mut_ptr());
+                crate::par::for_each(workers, cost, active.nodes, |&node| {
+                    let (start, end) = (offsets[node], offsets[node + 1]);
+                    assert!(
+                        start <= end && end <= length,
+                        "node sector offsets out of order"
+                    );
+                    // SAFETY: the node IDs are distinct, so this is the only task that touches
+                    // the node's sector range, which lies inside `node_values`.
+                    let sectors =
+                        unsafe { std::slice::from_raw_parts_mut(values.at(start), end - start) };
+                    self.fans[node].refresh(midpoints, area, &self.inverse_length, sectors);
+                });
+                return Ok(());
             }
             self.refresh_selected(
                 normal_velocity,

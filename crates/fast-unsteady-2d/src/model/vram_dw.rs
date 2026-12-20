@@ -17,8 +17,9 @@ use crate::adaptive::NativeStepController;
 use crate::assumed_rules::AssumedRules;
 use crate::bench_window::Progress;
 use crate::boundary::{BoundaryKind, BoundaryLine};
+use crate::cell_beds::CellBeds;
 use crate::dw::{Step, dw_iteration_record};
-use crate::dw_gradient::FaceGradient;
+use crate::dw_gradient::FaceGradients;
 use crate::forcing::{
     FaceForcing, FlowFace, distribute_flow, limited_withdrawal, other_face_inflow, sampled_flow,
     sampled_stage,
@@ -28,6 +29,7 @@ use crate::infiltration::{CurveNumberArrays, InfiltrationLoss, LossState};
 use crate::mesh::Mesh;
 use crate::precipitation::{GriddedRain, RainState};
 use crate::restart_output::{CheckpointClock, DayClock};
+use crate::same_mesh_breach::BreachState;
 use crate::same_mesh_link::SameMeshLink;
 use crate::start_row::{FlowRow, StartFlows, StartRow};
 use fast_unsteady_bundle::restart::DwRestart;
@@ -944,6 +946,7 @@ fn merge_envelopes_checked(
 /// and is never read by that code.
 struct VramConnections<'a> {
     links: Vec<&'a SameMeshLink>,
+    beds: CellBeds,
     cells: Vec<usize>,
     faces: Vec<usize>,
     stage: Vec<f64>,
@@ -975,6 +978,7 @@ impl<'a> VramConnections<'a> {
         ];
         Self {
             links,
+            beds: CellBeds::of(&area.mesh),
             cells,
             faces,
             stage: state.stage.clone(),
@@ -1010,7 +1014,8 @@ impl<'a> VramConnections<'a> {
     /// (`SameMeshLink::check_crest_reads`). `hour` is the step's sample time.
     fn check_reads(&self, area: &FlowArea, hour: f32) -> Result<(), String> {
         for link in &self.links {
-            link.check_crest_reads(area, &self.stage, hour)?;
+            let water = (area, &self.beds);
+            link.check_crest_reads(water, &self.stage, hour, &BreachState::default())?;
         }
         Ok(())
     }
@@ -1028,13 +1033,16 @@ impl<'a> VramConnections<'a> {
                     &self.stage
                 };
                 link.result_sample(
-                    area,
+                    (area, &self.beds),
                     &self.stage,
                     &self.stage,
                     report,
                     &self.discharge,
                     hour,
                     &[],
+                    // The resident driver takes no breached connection.
+                    &BreachState::default(),
+                    &|_| f64::NAN,
                 )
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -1157,7 +1165,7 @@ pub(crate) fn build_vram_session(
         );
     }
 
-    let gradients = FaceGradient::build(mesh)?;
+    let gradients = FaceGradients::build(mesh)?;
     let mut face_inv_dist = Vec::with_capacity(nf);
     let mut face_output_inv_dist = Vec::with_capacity(nf);
     let mut grad_row_ptr = Vec::with_capacity(nf + 1);
@@ -1165,10 +1173,11 @@ pub(crate) fn build_vram_session(
     let mut grad_weight = Vec::with_capacity(nf * 4);
     grad_row_ptr.push(0i32);
     for dev_f in 0..nf {
-        let g = &gradients[dev_to_face(dev_f)];
+        let face = dev_to_face(dev_f);
+        let g = &gradients[face];
         face_inv_dist.push(g.inverse_distance);
         face_output_inv_dist.push(g.output_inverse_distance);
-        for &(nbr, w) in g.tangent() {
+        for (nbr, w) in gradients.tangent(face) {
             grad_nbr_face.push(face_to_dev(nbr) as i32);
             grad_weight.push(w);
         }
@@ -1587,6 +1596,20 @@ fn print_vram_hierarchy_summary() {
         s.outer_iterations,
         s.krylov_iters_total,
     );
+    if !s.cert_mode.is_empty() {
+        eprintln!(
+            "[gpu-amg-vram] cert_mode={} a12 norm_only={} cert_only={} both={} none={} sliver_cells={} rebuilds wet={} dt={} iters={}",
+            s.cert_mode,
+            s.cert_accept_norm_only,
+            s.cert_accept_cert_only,
+            s.cert_accept_both,
+            s.cert_accept_none,
+            s.cert_sliver_cells,
+            s.rebuilds_wet,
+            s.rebuilds_dt,
+            s.rebuilds_iters,
+        );
+    }
 }
 
 fn iteration_from_vram(out: &CudaDwStepOutput) -> AreaIteration {
@@ -1730,16 +1753,14 @@ impl Model {
     }
 
     /// Whether the same-mesh connections (if any) are in the form the fixed-step resident driver
-    /// runs: in the single area, none with an outlet (gate, culvert or weir equation), and no
-    /// area warm-up ahead of the combined connection warm-up (that start records its starting
-    /// state mid-warm-up, which the resident driver does not read back).
+    /// runs: in the single area, none with an outlet (gate, culvert, weir equation) or a breach,
+    /// and no area warm-up ahead of the combined connection warm-up (that start records its
+    /// starting state mid-warm-up, which the resident driver does not read back).
     fn vram_same_mesh_form(&self) -> bool {
         self.same_mesh_links.is_empty()
-            || (self
-                .same_mesh_links
-                .iter()
-                .all(|link| link.layout.area == 0 && !link.has_outlets())
-                && !(self.areas[0].warm_seconds > 0 && self.connection_warmup_steps > 0))
+            || (self.same_mesh_links.iter().all(|link| {
+                link.layout.area == 0 && !link.has_outlets() && link.breach_identity().is_none()
+            }) && !(self.areas[0].warm_seconds > 0 && self.connection_warmup_steps > 0))
     }
 
     /// Attempt to run a standalone single-area fixed-step 2D DW plan 100% in GPU VRAM.

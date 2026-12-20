@@ -76,10 +76,8 @@ typedef struct FuGpuAgmgConfig {
     int32_t device_id;
     uint64_t max_vram_bytes;        /* 0 = no explicit cap beyond device free memory */
     double tol;                     /* Relative residual tolerance ||r||_2 / ||b||_2 (default 1e-9) */
-    int32_t max_iters;              /* Maximum outer Krylov iterations (default 100). In ADAPTIVE
-                                       mode it also bounds the V-PCG probe to
-                                       min(adaptive_switch_iters, max(16, max_iters / 2)), which
-                                       selects the escalation regime (see run_krylov_solve). */
+    int32_t max_iters;              /* Maximum outer Krylov iterations (default 100). A cap only:
+                                       solves that never reach it do not depend on it. */
     int32_t cycle_mode;             /* FU_GPU_AGMG_CYCLE_* */
     int32_t precision_mode;         /* FU_GPU_AGMG_PREC_* */
     int32_t adaptive_switch_iters;  /* V-cycle iters before switching to K-top2 (<= 0: 160) */
@@ -466,6 +464,49 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_read_watch(FuGpuDwHandle *h,
 /* Fill cumulative hierarchy / Krylov telemetry of the embedded AGMG solver. Optional export. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_hierarchy_stats(const FuGpuDwHandle *h,
                                                   FuGpuAgmgHierarchyStats *out);
+
+/* Declare that several DW sessions run at once on one device in this process (`on` nonzero; off
+ * by default; set before the first fu_gpu_dw_create). Sessions created afterwards hold one device
+ * copy of every static mesh, stencil and table array whose bytes are equal, and a session that
+ * does not fit in free device memory waits for a live one to end instead of failing. A session's
+ * results do not depend on the setting. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_shared_sessions(int32_t on);
+
+/* Bytes of shared static buffers resident on the device, and the bytes sharing them avoided
+ * (either may be NULL). Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_shared_stats(uint64_t *resident_bytes, uint64_t *saved_bytes);
+
+/* The highest values of both counters since the plugin was loaded. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_shared_peak(uint64_t *resident_bytes, uint64_t *saved_bytes);
+
+/* Certified-stop bound forms (FAST_UNSTEADY_GPU_DW_CERT_MODE = legacy-floor | row-sum |
+ * schur-collatz). Unset: schur-collatz with FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1, else
+ * legacy-floor. */
+#define FU_GPU_DW_CERT_LEGACY_FLOOR  0 /* max |r_i| / max(A_i, 0.1 |Omega_i|): not a proven bound */
+#define FU_GPU_DW_CERT_ROW_SUM       1 /* max |r_i| / s_i, s_i = (A 1)_i (Fix 1) */
+#define FU_GPU_DW_CERT_SCHUR_COLLATZ 2 /* 1-ring Schur-Collatz sliver/dry barrier (Fix 2) */
+
+/* Cumulative solver-policy telemetry of the embedded AGMG solver (all solves since create). */
+typedef struct FuGpuDwSolverStats {
+    int32_t cert_mode;              /* FU_GPU_DW_CERT_*, or -1 when the certified stop is off */
+    int32_t adaptive_switch_iters;  /* V-PCG iterations before K-top2 escalation */
+    /* A12: final acceptance of certified solves by the 2-norm test only, the certificate
+     * only, both, or neither (not converged). */
+    uint64_t accept_norm_only;
+    uint64_t accept_cert_only;
+    uint64_t accept_both;
+    uint64_t accept_none;
+    uint64_t sliver_selections;     /* Independent sliver sets picked (one per certified solve) */
+    uint64_t sliver_cells;          /* Cells in those sets, summed */
+    /* Frozen-P rebuilds forced by the wetting, time-step and iteration guards. */
+    uint64_t rebuilds_wet;
+    uint64_t rebuilds_dt;
+    uint64_t rebuilds_iters;
+    uint64_t galerkin_refreshes;
+} FuGpuDwSolverStats;
+
+/* Fill the solver-policy telemetry (synchronizes the engine stream). Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_solver_stats(const FuGpuDwHandle *h, FuGpuDwSolverStats *out);
 
 /* Release all GPU and host resources held by the DW engine handle. Safe to call with NULL. */
 FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle *h);

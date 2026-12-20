@@ -4,13 +4,14 @@
 //! merges both maps' interior stations inside the centerline profile, and each segment and gate
 //! opening reports the perimeter cell that holds its start on each side.
 
+use crate::breach::{Input, Opening, Progress};
 use crate::coupling::dry_weir_variables;
 use crate::geometry::{FlowArea, Geometry};
 use crate::plan_gravity::plan_two_g;
 use crate::same_mesh_link::GateCoefficients;
 use crate::weir_connectivity::WeirConnectivityTable;
 use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
-use fast_unsteady_results::twod::{MeshLinkGeometry, MeshLinkSample};
+use fast_unsteady_results::twod::{BreachRow, MeshLinkGeometry, MeshLinkSample};
 
 const STRUCTURES: &str = "Geometry/Structures";
 const PROFILE: &str = "Geometry/Structures/Profile Data";
@@ -61,11 +62,12 @@ pub struct ConnectionSide {
     /// Minimum elevation of each of those cells.
     pub cell_inverts: Vec<f32>,
     /// Mesh face that sets each face-point stage: the interior face between the two perimeter
-    /// cells, or at a map end the perimeter face outside the map.
-    pub point_faces: Vec<usize>,
+    /// cells, or at a map end the perimeter face outside the map. `None` where the mesh has no
+    /// such face, which only [`read_side_with_gaps`] admits.
+    pub point_faces: Vec<Option<usize>>,
     /// Physical cells of each point face.
     pub point_face_cells: Vec<Vec<usize>>,
-    /// Minimum elevation of each point face.
+    /// Minimum elevation of each point face; infinite without one.
     pub point_face_inverts: Vec<f32>,
     /// Minimum elevation of the physical cells of each point face.
     pub point_face_cell_inverts: Vec<Vec<f32>>,
@@ -78,6 +80,17 @@ impl ConnectionSide {
             .partition_point(|&value| value <= station)
             .clamp(1, self.stations.len() - 1)
             - 1
+    }
+
+    /// Every face point and face-interval midpoint, in order.
+    fn breaks(&self) -> Vec<f32> {
+        let mut breaks = Vec::new();
+        for pair in self.stations.windows(2) {
+            breaks.push(pair[0]);
+            breaks.push((pair[0] + pair[1]) * 0.5);
+        }
+        breaks.push(self.stations[self.stations.len() - 1]);
+        breaks
     }
 }
 
@@ -382,6 +395,8 @@ pub struct CrestPiece {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WetPiece {
     pub piece: CrestPiece,
+    /// Weir coefficient: the crest's, or the breach's in an open breach.
+    pub coefficient: f32,
     pub discharge: f32,
     /// Wetted start and end stations.
     pub stations: [f32; 2],
@@ -421,9 +436,78 @@ pub struct MeshExchange {
     /// Start-of-step stages of the headwater and tailwater perimeter cells.
     pub headwater_cells: Vec<f64>,
     pub tailwater_cells: Vec<f64>,
+    /// The breach of a connection that has one, started or not.
+    pub(crate) breach: Option<ExchangeBreach>,
+}
+
+/// The breach of a two-mesh connection.
+#[derive(Debug)]
+pub(crate) struct MeshBreach {
+    pub(crate) input: Input,
+    /// Elevation of the level crest the breach is cut into.
+    top: f32,
+    /// [`MeshConnection::breaks`].
+    breaks: Vec<f32>,
+}
+
+impl MeshBreach {
+    /// Refuses a breach whose full cut does not lie on one level part of an ogee crest.
+    pub(crate) fn new(input: Input, connection: &MeshConnection) -> Result<Self, String> {
+        let crest = &connection.crest;
+        let invalid = || {
+            format!(
+                "{}: a two-mesh breach requires an ogee crest that is level over the full cut",
+                connection.name
+            )
+        };
+        let top = crest
+            .windows(2)
+            .find(|span| span[0][0] < input.station && input.station <= span[1][0])
+            .ok_or_else(invalid)?[0][1];
+        let input = input.with_crest(top);
+        let last = input.growth;
+        let reach = 0.5 * last.final_width + last.side_slope * (top - last.final_invert);
+        let [lo, hi] = [input.station - reach, input.station + reach];
+        let level = crest
+            .windows(2)
+            .filter(|span| span[0][0] < hi && span[1][0] > lo)
+            .all(|span| span[0][1] == top && span[1][1] == top);
+        if connection.weir_shape != "Ogee"
+            || top <= input.pipe_center()
+            || lo < crest[0][0]
+            || hi > crest[crest.len() - 1][0]
+            || !level
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            input,
+            top,
+            breaks: connection.breaks(),
+        })
+    }
+}
+
+/// What one exchange does through the breach.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExchangeBreach {
+    pub(crate) progress: Progress,
+    station: f32,
+    opening: Option<Opening>,
+    /// Head and tail water at the breach station.
+    heads: [f32; 2],
+    discharge: f32,
+    area: f32,
 }
 
 impl MeshExchange {
+    /// Flow of a piping breach. The flow of an open one is in `weir_cfs`.
+    pub(crate) fn pipe_cfs(&self) -> f32 {
+        self.breach
+            .filter(|breach| breach.opening.is_some_and(|opening| opening.top.is_some()))
+            .map_or(0.0, |breach| breach.discharge)
+    }
+
     /// Add one face-pair transfer, summed in single precision with the previous transfer
     /// when both use the same face pair.
     fn push(groups: &mut Vec<(usize, usize, f32, f32)>, hw: usize, tw: usize, q: f32, area: f32) {
@@ -551,32 +635,9 @@ impl MeshConnection {
                 self.name
             ));
         }
-        let [first, last] = [crest[0][0], crest[crest.len() - 1][0]];
-        let breaks_of = |side: &ConnectionSide| {
-            let mut breaks = Vec::new();
-            for pair in side.stations.windows(2) {
-                breaks.push(pair[0]);
-                breaks.push((pair[0] + pair[1]) * 0.5);
-            }
-            breaks.push(side.stations[side.stations.len() - 1]);
-            breaks
-        };
-        let headwater_breaks = breaks_of(&self.headwater);
-        let mut breaks: Vec<f32> = headwater_breaks
-            .iter()
-            .chain(&breaks_of(&self.tailwater))
-            .copied()
-            .filter(|&x| first < x && x < last)
-            .collect();
-        breaks.sort_unstable_by(f32::total_cmp);
-        breaks.dedup();
-        let piece = |start: f32, end: f32, level: [f32; 2]| CrestPiece {
-            start,
-            end,
-            crest: level,
-            headwater: self.headwater.interval(start),
-            tailwater: self.tailwater.interval(start),
-        };
+        let headwater_breaks = self.headwater.breaks();
+        let breaks = self.breaks();
+        let piece = |start, end, level| self.piece(start, end, level);
         let mut pieces = Vec::new();
         let mut after_step = false;
         for pair in crest.windows(2) {
@@ -630,6 +691,72 @@ impl MeshConnection {
         Ok(pieces)
     }
 
+    /// The stations inside the crest where a crest piece ends: every face point and
+    /// face-interval midpoint of both sides, in order.
+    fn breaks(&self) -> Vec<f32> {
+        let [first, last] = [self.crest[0][0], self.crest[self.crest.len() - 1][0]];
+        let mut breaks: Vec<f32> = [&self.headwater, &self.tailwater]
+            .into_iter()
+            .flat_map(ConnectionSide::breaks)
+            .filter(|&x| first < x && x < last)
+            .collect();
+        breaks.sort_unstable_by(f32::total_cmp);
+        breaks.dedup();
+        breaks
+    }
+
+    fn piece(&self, start: f32, end: f32, crest: [f32; 2]) -> CrestPiece {
+        CrestPiece {
+            start,
+            end,
+            crest,
+            headwater: self.headwater.interval(start),
+            tailwater: self.tailwater.interval(start),
+        }
+    }
+
+    /// The crest pieces of an open breach: its sides from the crest down and its bottom, cut
+    /// where the crest is.
+    fn breach_pieces(&self, breach: &MeshBreach, opening: Opening) -> Vec<CrestPiece> {
+        let half = 0.5 * opening.width;
+        let wing = opening.side_slope * (breach.top - opening.bottom);
+        let station = breach.input.station;
+        let outline = [
+            [station - (half + wing), breach.top],
+            [station - half, opening.bottom],
+            [station + half, opening.bottom],
+            [station + (half + wing), breach.top],
+        ];
+        let mut pieces = Vec::new();
+        for span in outline.windows(2) {
+            let [[x0, z0], [x1, z1]] = [span[0], span[1]];
+            let z = |x: f32| {
+                if x == x1 {
+                    z1
+                } else {
+                    z0 + ((z1 - z0) * (x - x0)) / (x1 - x0)
+                }
+            };
+            let mut x = x0;
+            let inside = breach.breaks.iter().filter(|&&b| x0 < b && b < x1);
+            for &b in inside.chain([&x1]) {
+                if b > x {
+                    pieces.push(self.piece(x, b, [z(x), z(b)]));
+                }
+                x = b;
+            }
+        }
+        pieces
+    }
+
+    /// Index of the saved segment that holds `station`.
+    fn segment(&self, station: f32) -> usize {
+        self.segment_stations
+            .partition_point(|&start| start <= station)
+            .clamp(1, self.segment_stations.len())
+            - 1
+    }
+
     /// Face-point stages `[left, right]` of one side.
     ///
     /// A point whose face was wet at the start of the previous step (its diffusion-wave face
@@ -667,7 +794,11 @@ impl MeshConnection {
     /// Headwater or tailwater half lines `[slope, intercept]` of each face interval: from the
     /// face-point stage at its start to the cell stage at its midpoint, and from there to the
     /// face-point stage at its end. A dry cell gives level lines.
-    fn half_lines(side: &ConnectionSide, stage: &[f64], previous: &[f64]) -> Vec<[[f32; 2]; 2]> {
+    pub(crate) fn half_lines(
+        side: &ConnectionSide,
+        stage: &[f64],
+        previous: &[f64],
+    ) -> Vec<[[f32; 2]; 2]> {
         let points = Self::face_point_stages(side, stage, previous);
         (0..side.cells.len())
             .map(|i| {
@@ -700,12 +831,7 @@ impl MeshConnection {
         piece: &CrestPiece,
         interval: usize,
     ) -> [f32; 2] {
-        let k = self
-            .segment_stations
-            .partition_point(|&station| station <= piece.start)
-            .clamp(1, self.segment_stations.len())
-            - 1;
-        let key = self.segment_stations[k];
+        let key = self.segment_stations[self.segment(piece.start)];
         let split = side
             .stations
             .windows(2)
@@ -727,14 +853,18 @@ impl MeshConnection {
 
     /// Explicit exchange from the start-of-step stages of both meshes: free sluice openings
     /// and wetted ogee crest pieces. Each transfer leaves the headwater perimeter face and
-    /// enters the tailwater perimeter face that hold its station.
-    pub fn exchange(
+    /// enters the tailwater perimeter face that hold its station. `breach` is the connection's
+    /// breach with its accepted progress and the start and end of the step in seconds: the pipe
+    /// adds its flow beside the gates, and an open breach adds its sides and bottom as crest
+    /// pieces with the breach's weir coefficient.
+    pub(crate) fn exchange(
         &self,
         pieces: &[CrestPiece],
         opening: f32,
         headwater_stage: &[f64],
         tailwater_stage: &[f64],
         previous: [&[f64]; 2],
+        breach: Option<(&MeshBreach, Progress, [f64; 2])>,
     ) -> Result<MeshExchange, String> {
         let hw_lines = Self::half_lines(&self.headwater, headwater_stage, previous[0]);
         let tw_lines = Self::half_lines(&self.tailwater, tailwater_stage, previous[1]);
@@ -755,6 +885,54 @@ impl MeshConnection {
             ..MeshExchange::default()
         };
         let mut gate_flows = Vec::new();
+        let mut breach_pieces = Vec::new();
+        let [mut breach_coefficient, mut breach_top] = [f32::NAN; 2];
+        if let Some((breach, progress, [step_start, elapsed])) = breach {
+            let input = &breach.input;
+            let heads = [
+                (&self.headwater, &result.headwater_cells),
+                (&self.tailwater, &result.tailwater_cells),
+            ]
+            .map(|(side, cells)| {
+                side_stage(
+                    side,
+                    &Self::reported_point_stages(side, cells),
+                    input.station,
+                )
+            });
+            // The trigger reads the perimeter cell, as on a connection inside one mesh. On derived
+            // BaldEagle p18 the cell and the station reach it in the same step.
+            let pool = result.headwater_cells[self.headwater.interval(input.station)] as f32;
+            let (progress, cut) = input.trial(progress, elapsed, step_start, pool);
+            let mut row = ExchangeBreach {
+                progress,
+                station: input.station,
+                opening: cut,
+                heads,
+                discharge: 0.0,
+                area: 0.0,
+            };
+            if let Some(cut) = cut {
+                if heads[1] > heads[0] {
+                    return Err(format!(
+                        "{}: reverse flow through a breach is unsupported",
+                        self.name
+                    ));
+                }
+                if let Some(top) = cut.top {
+                    (row.discharge, row.area, _) =
+                        input.pipe_discharge(cut, top, heads[0], heads[1], self.design_head);
+                    let hw = self.headwater.faces[self.headwater.interval(input.station)];
+                    let tw = self.tailwater.faces[self.tailwater.interval(input.station)];
+                    MeshExchange::push(&mut gate_flows, hw, tw, row.discharge, row.area);
+                } else {
+                    breach_pieces = self.breach_pieces(breach, cut);
+                    breach_coefficient = input.weir_coefficient();
+                    breach_top = breach.top;
+                }
+            }
+            result.breach = Some(row);
+        }
         for group in &self.gates {
             if opening > group.height {
                 return Err(format!(
@@ -765,7 +943,7 @@ impl MeshConnection {
             for gate in &group.openings {
                 let head = headwater_stage[gate.headwater_cell] as f32 - group.invert;
                 let tail = tailwater_stage[gate.tailwater_cell] as f32;
-                if gate_flows.is_empty() {
+                if result.openings.is_empty() {
                     result.gate_stages = [headwater_stage[gate.headwater_cell] as f32, tail];
                 }
                 let q = if self.crest_laws {
@@ -823,7 +1001,9 @@ impl MeshConnection {
         // Segment index and the running area total where each segment starts.
         let mut crest_segments: Vec<(usize, f32)> = Vec::new();
         let mut total_area = 0.0_f32;
-        for piece in pieces {
+        let crest = pieces.iter().map(|piece| (piece, false));
+        let cut = breach_pieces.iter().map(|piece| (piece, true));
+        for (piece, in_breach) in crest.chain(cut) {
             if piece.end <= piece.start {
                 continue;
             }
@@ -835,7 +1015,8 @@ impl MeshConnection {
             // piece, whichever mesh it belongs to; flow out of the tail-water mesh is negative
             // (an assumption until a HEC-RAS result with reverse flow is compared).
             let mean = |line: [f32; 2]| (at(line, piece.start) + at(line, piece.end)) * 0.5;
-            let reversed = self.crest_laws && mean(tailwater) > mean(headwater);
+            let crest_laws = self.crest_laws && !in_breach;
+            let reversed = crest_laws && mean(tailwater) > mean(headwater);
             let (water, tail) = if reversed {
                 (tailwater, headwater)
             } else {
@@ -849,7 +1030,7 @@ impl MeshConnection {
                 let wet =
                     tailwater_stage[cell] > f64::from(self.tailwater.cell_inverts[piece.tailwater]);
                 if self.dry_head_stop
-                    && !self.crest_laws
+                    && !crest_laws
                     && wet
                     && (at(tail, piece.start) > left || at(tail, piece.end) > right)
                 {
@@ -857,12 +1038,23 @@ impl MeshConnection {
                 }
                 continue;
             }
-            if !self.crest_laws
+            if !crest_laws
                 && (at(tail, piece.start) > at(water, piece.start)
                     || at(tail, piece.end) > at(water, piece.end))
             {
                 return Err(refused());
             }
+            if in_breach && at(water, piece.start).max(at(water, piece.end)) > breach_top {
+                return Err(format!(
+                    "{}: flow over the crest beside an open breach is unsupported",
+                    self.name
+                ));
+            }
+            let coefficient = if in_breach {
+                breach_coefficient
+            } else {
+                self.weir_coefficient
+            };
             let OgeeFlow {
                 discharge: q,
                 stations: wet,
@@ -874,9 +1066,9 @@ impl MeshConnection {
             } = ogee_piece(
                 [piece.start, piece.end],
                 piece.crest,
-                self.weir_coefficient,
+                coefficient,
                 self.crest_law(),
-                self.crest_laws,
+                crest_laws,
                 self.weir_decay_exponent,
                 water,
                 tail,
@@ -893,6 +1085,7 @@ impl MeshConnection {
             result.weir_cfs += q;
             result.pieces.push(WetPiece {
                 piece: *piece,
+                coefficient,
                 discharge: q,
                 stations: wet,
                 water: wet_water,
@@ -903,13 +1096,14 @@ impl MeshConnection {
             });
             // The connection area averages the two end heads, as the reported flow area does.
             let before = total_area;
-            total_area += (wet[1] - wet[0])
+            let area = (wet[1] - wet[0])
                 * (((wet_water[0] - sill[0]) + (wet_water[1] - sill[1])) * 0.5).max(0.0);
-            let segment = self
-                .segment_stations
-                .partition_point(|&station| station <= piece.start)
-                .clamp(1, self.segment_stations.len())
-                - 1;
+            total_area += area;
+            if let Some(row) = result.breach.as_mut().filter(|_| in_breach) {
+                row.discharge += q;
+                row.area += area;
+            }
+            let segment = self.segment(piece.start);
             match (crest_flows.last_mut(), crest_segments.last()) {
                 (Some(last), Some(&(current, start))) if current == segment => {
                     if (last.0, last.1) != (hw, tw) {
@@ -927,12 +1121,12 @@ impl MeshConnection {
                 }
             }
         }
-        result.headwater_cfs = result.flush(crest_flows) + result.gate_cfs;
+        result.headwater_cfs = result.flush(crest_flows) + result.gate_cfs + result.pipe_cfs();
         Ok(result)
     }
 
-    /// Native `SA 2D Area Conn` geometry of this connection.
-    pub fn output_geometry(&self) -> Result<MeshLinkGeometry, String> {
+    /// Native `SA 2D Area Conn` geometry of this connection, with the station of its breach.
+    pub fn output_geometry(&self, breach_station: Option<f32>) -> Result<MeshLinkGeometry, String> {
         let [group] = self.gates.as_slice() else {
             return Err(format!("{}: output requires one gate group", self.name));
         };
@@ -949,7 +1143,9 @@ impl MeshConnection {
             equation_weir: false,
             node_pointer: self.node_pointer,
             starting_station: self.segment_stations[0],
-            reference_station: stations.iter().sum::<f32>() / stations.len() as f32,
+            reference_station: breach_station
+                .unwrap_or(stations.iter().sum::<f32>() / stations.len() as f32),
+            breach_station,
             face_points: sides.map(|side| ids(&side.face_points)),
             face_point_stations: sides.map(|side| side.stations.clone()),
             cells: sides.map(|side| ids(&side.cells)),
@@ -1005,12 +1201,7 @@ impl MeshConnection {
         let points = Self::reported_point_stages(side, cells);
         self.segment_stations
             .iter()
-            .map(|&x| {
-                let i = side.interval(x);
-                let [x0, x1] = [side.stations[i], side.stations[i + 1]];
-                let [z0, z1] = [points[i], points[i + 1]];
-                z1 + ((x1 - x) * (z1 - z0)) / (x0 - x1)
-            })
+            .map(|&x| side_stage(side, &points, x))
             .collect()
     }
 
@@ -1039,7 +1230,7 @@ impl MeshConnection {
                 // Native forms the flow area from the two end heads, not the mean stage.
                 area +=
                     length * (((wet.water[0] - wet.sill[0]) + (wet.water[1] - wet.sill[1])) * 0.5);
-                weighted += wet.discharge * self.weir_coefficient;
+                weighted += wet.discharge * wet.coefficient;
                 // Native's maximum depth is the headwater above the higher of the crest and the
                 // tailwater line, at either wetted end (qualified on p18 rows 375-431, where the
                 // tailwater line rises over the crest at a piece start).
@@ -1065,17 +1256,25 @@ impl MeshConnection {
             ];
         }
         let mut segment_flows = vec![0.0_f32; self.segment_stations.len()];
-        let segment = |x: f32| {
-            self.segment_stations
-                .partition_point(|&station| station <= x)
-                .clamp(1, self.segment_stations.len())
-                - 1
-        };
+        let pipe = exchange.pipe_cfs();
+        // A connection with a breach reports the stages of the perimeter cells at the breach.
+        let mut structure_stages = [stage, tail];
+        let breach = exchange.breach.map(|breach| {
+            segment_flows[self.segment(breach.station)] += pipe;
+            structure_stages = [
+                exchange.headwater_cells[self.headwater.interval(breach.station)] as f32,
+                exchange.tailwater_cells[self.tailwater.interval(breach.station)] as f32,
+            ];
+            BreachRow {
+                values: breach.row(),
+                started_at: breach.progress.started_at,
+            }
+        });
         for &(station, q) in &exchange.openings {
-            segment_flows[segment(station)] += q;
+            segment_flows[self.segment(station)] += q;
         }
         for wet in &exchange.pieces {
-            segment_flows[segment(wet.piece.start)] += wet.discharge;
+            segment_flows[self.segment(wet.piece.start)] += wet.discharge;
         }
         let cells = [&exchange.headwater_cells, &exchange.tailwater_cells]
             .map(|v| v.iter().map(|&z| z as f32).collect());
@@ -1090,12 +1289,13 @@ impl MeshConnection {
                 gate_submergence,
             ],
             structure: [
-                exchange.gate_cfs + exchange.weir_cfs,
+                exchange.gate_cfs + exchange.weir_cfs + pipe,
                 exchange.weir_cfs,
-                stage,
-                tail,
+                structure_stages[0],
+                structure_stages[1],
                 exchange.gate_cfs,
             ],
+            breach,
             weir,
             segment_flows,
             cells,
@@ -1107,7 +1307,59 @@ impl MeshConnection {
     }
 }
 
+impl ExchangeBreach {
+    /// The ten `Breaching Variables`.
+    fn row(&self) -> [f32; 10] {
+        let mut values = [f32::NAN; 10];
+        values[..2].copy_from_slice(&self.heads);
+        if let Some(opening) = self.opening {
+            let side_slope = opening.top.map_or(opening.side_slope, |_| f32::NAN);
+            values[2..].copy_from_slice(&[
+                opening.width,
+                opening.bottom,
+                side_slope,
+                side_slope,
+                self.discharge,
+                if self.area > 0.0 {
+                    self.discharge / self.area
+                } else {
+                    0.0
+                },
+                self.area,
+                opening.top.unwrap_or(f32::NAN),
+            ]);
+        }
+        values
+    }
+}
+
+/// Water surface of one side at station `x` between its reported face-point stages,
+/// interpolated in single precision from the upper face point of the interval holding it.
+fn side_stage(side: &ConnectionSide, points: &[f32], x: f32) -> f32 {
+    let i = side.interval(x);
+    let [x0, x1] = [side.stations[i], side.stations[i + 1]];
+    let [z0, z1] = [points[i], points[i + 1]];
+    z1 + ((x1 - x) * (z1 - z0)) / (x0 - x1)
+}
+
+/// One side of a connection whose every face point has a stage face.
 fn read_side(
+    name: &str,
+    tag: &str,
+    index: usize,
+    area: &FlowArea,
+    rows: &[(usize, f32)],
+) -> Result<ConnectionSide, String> {
+    let side = read_side_with_gaps(name, tag, index, area, rows)?;
+    match side.point_faces.iter().position(Option::is_none) {
+        Some(j) => Err(format!("{name}: {tag} face point {j} has no stage face")),
+        None => Ok(side),
+    }
+}
+
+/// One side of a connection. A face point whose two perimeter cells share no face (a third cell
+/// lies between them) has no stage face; its two sides then take their own cells' stages.
+pub(crate) fn read_side_with_gaps(
     name: &str,
     tag: &str,
     index: usize,
@@ -1166,23 +1418,20 @@ fn read_side(
                         && (face.cells == pair || face.cells == [pair[1], pair[0]])
                 })
             }
-            .ok_or_else(|| format!("{name}: {tag} face point {j} has no stage face"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<Option<usize>>>();
     let point_face_cells: Vec<Vec<usize>> = point_faces
         .iter()
-        .map(|&face| {
-            mesh.faces[face]
-                .cells
-                .iter()
-                .copied()
+        .map(|face| {
+            face.iter()
+                .flat_map(|&face| mesh.faces[face].cells)
                 .filter(|&cell| mesh.is_physical_cell(cell))
                 .collect()
         })
         .collect();
     let point_face_inverts = point_faces
         .iter()
-        .map(|&face| mesh.faces[face].minimum_elevation)
+        .map(|face| face.map_or(f32::INFINITY, |face| mesh.faces[face].minimum_elevation))
         .collect();
     let point_face_cell_inverts = point_face_cells
         .iter()
@@ -1292,6 +1541,49 @@ pub fn ogee_piece_discharge(
         tail_line,
     )
     .map(|flow| flow.discharge)
+}
+
+/// Flow over one level crest span out of the mesh into a storage area at `pool` ft, where the
+/// mean of the mesh's water line over the span is above the pool.
+pub(crate) struct CrestFlowBack {
+    /// Positive toward the storage area (cfs).
+    pub discharge: f32,
+    /// Wetted area of the span (ft2).
+    pub area: f32,
+    /// Pool depth over the crest to the mean head; zero when the crest is not submerged.
+    pub submergence: f32,
+}
+
+/// [`CrestFlowBack`] of an ogee span by the law of a two-mesh crest piece, with the mesh's
+/// `water_line` as head water and the pool as tail water; `None` where the span discharges from
+/// the pool.
+pub(crate) fn crest_flow_back(
+    stations: [f32; 2],
+    crest: f32,
+    [coefficient, design_head, decay]: [f32; 3],
+    water_line: [f32; 2],
+    pool: f32,
+) -> Option<CrestFlowBack> {
+    let water = stations.map(|x| water_line[0] * x + water_line[1]);
+    if (water[0] + water[1]) * 0.5 <= pool {
+        return None;
+    }
+    let flow = ogee_piece(
+        stations,
+        [crest; 2],
+        coefficient,
+        CrestLaw::Ogee { design_head },
+        false,
+        decay,
+        water_line,
+        [0.0, pool],
+    )?;
+    let heads = [0, 1].map(|k| flow.water[k] - flow.sill[k]);
+    Some(CrestFlowBack {
+        discharge: flow.discharge,
+        area: (flow.stations[1] - flow.stations[0]) * ((heads[0] + heads[1]) * 0.5).max(0.0),
+        submergence: ((pool - crest) / flow.mean_head).max(0.0),
+    })
 }
 
 /// Where the water line meets the crest line.
@@ -1460,7 +1752,7 @@ mod tests {
             faces: (0..n).collect(),
             cells: (0..n).collect(),
             cell_inverts: inverts.to_vec(),
-            point_faces: (0..=n).collect(),
+            point_faces: (0..=n).map(Some).collect(),
             point_face_cells: (0..=n).map(|j| vec![cell(j)]).collect(),
             point_face_inverts: (0..=n).map(|j| inverts[cell(j)]).collect(),
             point_face_cell_inverts: (0..=n).map(|j| vec![inverts[cell(j)]]).collect(),
@@ -1495,7 +1787,7 @@ mod tests {
         let mut link = connection(&[10.0], &[10.0]);
         let pieces = link.crest_pieces().unwrap();
         let run = |link: &MeshConnection, head: f64, tail: f64| {
-            link.exchange(&pieces, 0.0, &[head], &[tail], [&[head], &[tail]])
+            link.exchange(&pieces, 0.0, &[head], &[tail], [&[head], &[tail]], None)
         };
         // Head water under the crest, tail water over it: zero flow by default.
         assert_eq!(run(&link, 18.0, 22.0).unwrap().weir_cfs, 0.0);
@@ -1563,6 +1855,94 @@ mod tests {
             link.raised_crest(),
             [[0.0, 20.0], [100.0, 20.0], [100.0, 20.5], [200.0, 20.5]]
         );
+    }
+
+    /// The breach record of a structure at `station`: 40 ft wide at the bottom, down to 12 ft,
+    /// with a pipe centre at 14 ft and a trigger at 18 ft, formed in an hour.
+    fn breach_input(station: &str) -> crate::breach::Input {
+        let row = |fields: &[&str]| fields.iter().map(|f| format!("{f:>8}")).collect::<String>();
+        let lines = [
+            "Breach Data".to_owned(),
+            row(&["1"]),
+            row(&[
+                "1", station, ".5", "T", "F", "", "", "", "2.6", "0", "T", "T", "", "0",
+            ]),
+            row(&["40", "12", "", ".5", ".5", "T", "T", "1"]),
+            row(&["18", "0.", "1", "14", "T", "F", "F", "", "", "F", "F"]),
+            row(&["2"]),
+            row(&["0", "0", "1", "1"]),
+            "Hydrograph Data".to_owned(),
+        ];
+        crate::breach::read(&lines.join("\n"), 64.3481)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn a_breach_moves_water_as_a_pipe_and_then_over_its_cut() {
+        use super::MeshBreach;
+        use crate::breach::Progress;
+        let link = connection(&[10.0; 3], &[10.0; 3]);
+        let pieces = link.crest_pieces().unwrap();
+        let breach = MeshBreach::new(breach_input("150"), &link).unwrap();
+        // Head water over the trigger and under the 20 ft crest, tail water under the opening.
+        let (head, tail) = ([19.0; 3], [11.0; 3]);
+        let step = |progress, start: f64| {
+            let span = [start, start + 20.0];
+            link.exchange(
+                &pieces,
+                0.0,
+                &head,
+                &tail,
+                [&head, &tail],
+                Some((&breach, progress, span)),
+            )
+            .unwrap()
+        };
+        let first = step(Progress::default(), 0.0);
+        let pipe = first.pipe_cfs();
+        assert!(pipe > 0.0);
+        assert_eq!(first.weir_cfs, 0.0);
+        assert_eq!(first.headwater, [(1, -f64::from(pipe))]);
+        assert_eq!(first.tailwater, [(1, f64::from(pipe))]);
+        assert_eq!(first.headwater_cfs, pipe);
+        // The pipe grows until its top reaches the head water; then the cut carries the flow.
+        let mut progress = first.breach.unwrap().progress;
+        let mut start = 20.0;
+        let open = loop {
+            let next = step(progress, start);
+            progress = next.breach.unwrap().progress;
+            start += 20.0;
+            if next.breach.unwrap().opening.unwrap().top.is_none() {
+                break next;
+            }
+        };
+        let cut = open.breach.unwrap();
+        assert_eq!(open.pipe_cfs(), 0.0);
+        assert!(open.weir_cfs > 0.0);
+        assert_eq!(open.weir_cfs, cut.discharge);
+        assert!(open.pieces.iter().all(|wet| wet.coefficient == 2.6));
+        let opening = cut.opening.unwrap();
+        let expected = opening.width * (19.0 - opening.bottom);
+        assert!((cut.area - expected).abs() < 1e-3, "{cut:?}");
+        // Water over the crest beside the open breach, or flow back through it, stops.
+        let refused = |head: f64, tail: f64| {
+            let (head, tail) = ([head; 3], [tail; 3]);
+            link.exchange(
+                &pieces,
+                0.0,
+                &head,
+                &tail,
+                [&head, &tail],
+                Some((&breach, progress, [start, start + 20.0])),
+            )
+            .unwrap_err()
+        };
+        assert!(refused(21.0, 11.0).contains("beside an open breach"));
+        assert!(refused(18.0, 19.0).contains("reverse flow through a breach"));
+        // The full cut is 40 + 2 x 4 ft wide: it needs 24 ft of level crest on both sides.
+        assert!(MeshBreach::new(breach_input("24"), &link).is_ok());
+        assert!(MeshBreach::new(breach_input("23"), &link).is_err());
     }
 
     #[test]

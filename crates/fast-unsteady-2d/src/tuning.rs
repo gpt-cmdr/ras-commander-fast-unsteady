@@ -10,6 +10,7 @@
 //! | `trace_edges` | SWE characteristic trace reads precomputed oriented edge vectors |
 //! | `active_reuse` | DW keeps the active domain's structure while the wet set is unchanged |
 //! | `storage_cache` | DW keeps each cell's `cell_storage`, keyed by stage bits, across iterations and steps |
+//! | `fused_rows` | multi-thread DW takes each iteration's rows, pressure product and residual scan in one row pass |
 
 use std::sync::OnceLock;
 
@@ -19,6 +20,7 @@ pub struct Switches {
     pub trace_edges: bool,
     pub active_reuse: bool,
     pub storage_cache: bool,
+    pub fused_rows: bool,
 }
 
 impl Switches {
@@ -31,6 +33,7 @@ impl Switches {
             trace_edges: on("trace_edges"),
             active_reuse: on("active_reuse"),
             storage_cache: on("storage_cache"),
+            fused_rows: on("fused_rows"),
         }
     }
 }

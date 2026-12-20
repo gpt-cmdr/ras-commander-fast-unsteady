@@ -2,6 +2,7 @@
 
 use super::BlockRows;
 use crate::{BASE_SUMMARY, ResultsTree, UNSTEADY, variable_unit};
+use fast_unsteady_h5::Attr;
 use fast_unsteady_h5::build::{
     attr_f32, attr_i32, attr_str, attr_str_array, f32_dataset, i32_dataset, string_dataset,
 };
@@ -56,6 +57,41 @@ pub struct PoolResult {
     pub samples: Vec<PoolSample>,
     pub volume: PoolVolume,
     pub extremes: [[f32; 2]; 2],
+}
+
+/// Attributes of a connection's `Breaching Variables`: the breach station, the ten columns and,
+/// once the breach has started, when it did (`started_at`, seconds after `start`).
+pub(super) fn breaching_attributes(
+    station: f32,
+    started_at: Option<f64>,
+    start: crate::time::Instant,
+) -> Vec<Attr> {
+    let mut attrs = vec![
+        attr_f32("Centerline Breach", station),
+        variable_unit(&[
+            ("Stage HW", "ft"),
+            ("Stage TW", "ft"),
+            ("Bottom-Width", "ft"),
+            ("Bottom-Elevation", "ft"),
+            ("Left Side Slope", "feet/feet"),
+            ("Right Side Slope", "feet/feet"),
+            ("Breach Flow", "cfs"),
+            ("Breach Velocity", "ft/s"),
+            ("Breach Flow Area", "ft^2"),
+            ("Top-Elevation", "ft"),
+        ]),
+    ];
+    if let Some(seconds) = started_at {
+        attrs.push(attr_f32(
+            "Breach at Time (Days)",
+            (seconds / 86_400.0) as f32,
+        ));
+        attrs.push(attr_str(
+            "Breach at",
+            &crate::time::stamp(start + seconds as i64),
+        ));
+    }
+    attrs
 }
 
 /// Write ordinary storage and connection datasets on the three fixed-step output clocks.
@@ -246,36 +282,12 @@ pub fn add_pool_connection(
             ])],
         );
         if let Some(station) = g.breach_station {
-            let mut attrs = vec![
-                attr_f32("Centerline Breach", station),
-                variable_unit(&[
-                    ("Stage HW", "ft"),
-                    ("Stage TW", "ft"),
-                    ("Bottom-Width", "ft"),
-                    ("Bottom-Elevation", "ft"),
-                    ("Left Side Slope", "feet/feet"),
-                    ("Right Side Slope", "feet/feet"),
-                    ("Breach Flow", "cfs"),
-                    ("Breach Velocity", "ft/s"),
-                    ("Breach Flow Area", "ft^2"),
-                    ("Top-Elevation", "ft"),
-                ]),
-            ];
-            if let Some(seconds) = result.samples.last().and_then(|s| s.breach_started_at) {
-                attrs.push(attr_f32(
-                    "Breach at Time (Days)",
-                    (seconds / 86_400.0) as f32,
-                ));
-                attrs.push(attr_str(
-                    "Breach at",
-                    &crate::time::stamp(start + seconds as i64),
-                ));
-            }
+            let started_at = result.samples.last().and_then(|s| s.breach_started_at);
             add(
                 format!("{conn}/Breaching Variables"),
                 10,
                 rows.iter().flat_map(|s| s.breach.unwrap()).collect(),
-                attrs,
+                breaching_attributes(station, started_at, start),
             );
         }
         add(

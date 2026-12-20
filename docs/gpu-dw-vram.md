@@ -102,6 +102,11 @@ needs no host coupling and every cell stays resident. The host keeps only what i
   iteration cap on by default for these plans; the device step then follows the host cap
   rules (solves count toward `max_iterations + 1`, the state at the limit is kept, and a
   local re-solve grid counts its solves toward the same limit).
+- **Local grid, difference from the host**: the device keeps one local re-solve grid, with the
+  matrix of its first solve, for the rest of the step. The host chooses a smaller grid when
+  only a few cells still move, and takes the storage slopes of the stages reached. The two
+  agree on steps with one local solve. They have not been compared on the others since the
+  host changed.
 - **Combined warm-up**: the area warm-up is followed by the plan's combined warm-up steps,
   the ramp weight continuing by step index and an area-wide rain record falling at its
   first period's rate when there is no loss layer, as on the host start. The first output
@@ -141,6 +146,133 @@ summary envelopes and the per-face Courant summary follow the host formulas. The
 edge rules (`FAST_UNSTEADY_2D_COURANT_LADDER_EDGES=1`) act only in the host step
 controller and are honoured here; every other assumed rule and the native-defect
 corrections stay refused on this path, so the Courant number is the unscaled 7.0 one.
+
+## Several storms at once (`solve-ensemble`)
+
+`fast-unsteady solve-ensemble` runs one complete `solve` per rain scale, all at once by
+default. Every storm has its own session, CUDA stream, matrix values and solver hierarchy,
+and steps on its own clock, so its result is the result of the same storm run alone.
+
+- **Shared static arrays.** While storms run at once, mesh, property-table and fine-level
+  matrix index arrays with the same content are held once on the device and counted by
+  reference. A match is confirmed byte for byte against the device copy before it is
+  shared. Matrix values, state and the coarse solver levels are never shared: how cells
+  are grouped into coarse levels depends on each storm's matrix. The ensemble summary
+  reports the shared bytes and the bytes sharing avoided as `gpu_shared_static`. The
+  `vram_used_bytes` of a storm still counts the shared arrays in full.
+- **Admission.** A storm that does not fit in the free device memory waits for a running
+  one to finish instead of failing. The check uses the memory estimate made when the
+  session is created; a storm that does not fit on an empty device is refused as before.
+- **Host threads of a hierarchy rebuild.** The host part of a rebuild runs on up to 8
+  threads, divided among the storms rebuilding at that moment
+  (`FAST_UNSTEADY_GPU_AMG_HOST_THREADS` sets the count). The hierarchy does not depend on
+  the number of threads. `FAST_UNSTEADY_GPU_REBUILD_STATS` prints the rebuild count and the
+  time of each stage when a session ends.
+- **Local solves.** A step's small local systems each need their own solver hierarchy. A
+  session passes the device buffers, pinned host buffers and stream of one on to the next
+  (at most 32 MiB of each kept); no solver state is passed on.
+- **Not shared: kernel launches.** Storms step on their own clocks and have different coarse
+  levels, so only the fine-level smoother, residual and matrix product could run for several
+  storms in one kernel. A test of that (GTX 1660 Ti, separate arrays per storm, one read of
+  the shared index) made the smoother and residual 1.3 to 1.6 times faster for 2 to 4 storms,
+  but slower for 8, and the matrix product slower in most cases. Storing the storms' values
+  interleaved (`x[cell * storms + storm]`) was up to 4.5 times slower at 8 storms. With the
+  measured share of those kernels the best case is under 10 % of a run, before any storm
+  waits for another, so launches are not grouped.
+
+Measured on a GTX 1660 Ti (6 GB) with 8 host CPUs, one run per entry, before and after the
+shared arrays, the threaded rebuild and the reused buffers. Storms per hour counts the whole
+command; every storm is bitwise identical to the same storm run alone.
+
+| Mesh, window | Storms at once | Storms/h before | after | Device MiB before | after |
+|---|---|---|---|---|---|
+| 292k cells, 6 h | 1 | 88.9 | 105.0 | 930 | 988 |
+| 292k cells, 6 h | 2 | 137.0 | 163.5 | 1,770 | 1,346 |
+| 292k cells, 6 h | 4 | 130.3 | 157.9 | 3,476 | 2,050 |
+| 292k cells, 6 h | 8 | 3 of 8 failed | 148.6 | 5,456 | 3,358 |
+| 980k cells, 3 h | 1 | 18.2 | 19.1 | 1,984 | 2,018 |
+| 980k cells, 3 h | 2 | 19.3 | 20.0 | 3,796 | 3,002 |
+| 980k cells, 3 h | 4 | 3 of 4 failed | 21.5 | 5,760 | 4,874 |
+
+With the hierarchy rebuild guards described below added, the same card gives 103.5 storms per hour
+for one storm (34.8 s) and 156.1 for four at once (92.3 s) on the 292k mesh, and 19.4 for one storm
+(185.3 s) on the 980k mesh. Four storms at once are again bitwise the same storms run alone.
+
+The rain scales differ between rows, and wetter storms take more steps, so compare before with
+after in one row. On the 980k mesh one storm already keeps the card 89 % busy, and two keep it
+98 % busy: running storms together saves little time there. Host memory is not shared (about
+2.1 GB per storm on the 292k mesh and 4 GB on the 980k mesh).
+
+## Linear solve stop and solver policy
+
+Each inner solve of `A z = b` (A an M-matrix: off-diagonals `-conductance`, row sums
+`s_i = storage surface + stage-boundary diagonal >= 0`) stops when the relative residual
+norm meets the AGMG tolerance or, with `FAST_UNSTEADY_GPU_DW_CERT_TOL` (ft, default 1e-6,
+`0`/`off` disables), when an estimate of the stage error `max_i |e_i|` of the solve,
+`e = A^{-1} r`, is at most `min(CERT_TOL, 1e-3 x the step's volume tolerance)`. The outer
+volume-balance test is not changed by any of this.
+
+`FAST_UNSTEADY_GPU_AMG_CERT_STRICT` (default `0`) chooses between speed and a proven bound:
+
+- `0`: the stop uses the `legacy-floor` estimate below, and the smoother weights use the stored
+  reciprocal of the diagonal. This is the setting of the published timings.
+- `1`: the stop uses the `schur-collatz` bound, and the smoother weights are rounded down exactly
+  (last item of this section). It takes more iterations per solve: on a GTX 1660 Ti the 292k-cell
+  6 h window takes 44.7 s instead of 35.3 s, and Chippewa_2D 26.3 s instead of 25.7 s.
+
+`FAST_UNSTEADY_GPU_DW_CERT_MODE` names the stop's estimate by itself and wins over the switch:
+
+- `legacy-floor` (default): `max_i |r_i| / max(surf_i, 0.1 |Omega_i|)`. It is fast and **not a
+  bound** on the stage error at sliver and dry rows: a coupled dry cell can carry an error many
+  times larger.
+- `schur-collatz` (strict): the 1-ring Schur-Collatz barrier. The row evaluation writes, per
+  row, `1 / s_i` (rounded up after a margin of a few ulps of the diagonal, `-1` for a row
+  without margin) and flags sliver and dry candidates (`s_i < 0.1 |Omega_i|`, `A_ii > 0`).
+  Each solve picks from them an independent set `S` (no two joined by a coupling, the
+  smallest row sum winning, ties to the lower index). With `delta_j = |r_j| / A_jj` on `S`
+  and `rho = max_{k not in S} (|r_k| + sum_{j in S} (-A_kj) delta_j) / s_k`, the bound is
+  `(rho + max_j delta_j) (1 + 1e-12)`: `A b >= |r|` for the barrier `b`, so `|e| <= b`
+  everywhere, also on a dry row coupled to wet ones (`s_j = 0`). A row outside `S` without
+  margin is accepted only at an exact zero residual and transfer, so two touching dry rows
+  give no bound (the solve then stops on the residual norm alone). A positive off-diagonal
+  or a non-finite term gives no bound either.
+- `row-sum`: the same bound with `S` empty (no bound once any dry row carries a residual).
+
+The receipt reports the mode and how the solves ended in
+`engine_report.gpu_amg.vram_dw`: `cert_mode`, `cert_accept.{norm_only, cert_only, both,
+none}` (the final decision of each armed solve: only the residual norm passed, only the
+estimate, both, neither) and `cert_sliver_cells` (cells placed in `S`, summed over solves);
+the run's `[gpu-amg-vram] cert_mode=...` stderr line repeats them.
+
+The embedded AGMG solver's policy no longer depends on the iteration cap
+(`FAST_UNSTEADY_GPU_AMG_MAX_ITERS`, a cap only):
+
+- **Escalation.** The adaptive cycle probes V-PCG for `min(max_iters, 160)` iterations
+  (`adaptive_switch_iters`, `FAST_UNSTEADY_GPU_AMG_SWITCH_ITERS`; formerly 160 clamped to
+  `max(16, max_iters / 2)`, so caps 100 and 1000 escalated at 50 and 160), then escalates to
+  K-top2 FCG. 160 keeps the path the release benchmarks took at cap 1000: an earlier switch
+  (48) cut the iterations of the stiffest solves but moved them into the costlier K-top2
+  cycle, and every 1660 Ti benchmark ran slower with it (292k cells 6 h tight 2.1x, 980k
+  cells 3 h tight 1.28x, 2M cells 3 h tight 1.08x). It latches K-top2 after two
+  escalations in a row (formerly after one whenever the probe was under 100), and a latched
+  solver probes V-PCG again after `FAST_UNSTEADY_GPU_AMG_K_REPROBE` (20) K-solves or after
+  one K-solve of 12 iterations or fewer. A solve that ends at least one 8-iteration Krylov
+  check below both caps therefore takes the same path, bit for bit, under any cap.
+- **Frozen hierarchy staleness.** Between full rebuilds the hierarchy is refreshed by a
+  device Galerkin product over the frozen aggregation. It is now also rebuilt when more
+  than `FAST_UNSTEADY_GPU_AMG_REBUILD_WET_FRAC` (2 %) of the level-0 off-diagonals that were
+  zero at the build became nonzero (a wetting front), when the step `dt` leaves
+  `[dt_build / 4, 4 dt_build]` (`FAST_UNSTEADY_GPU_AMG_REBUILD_DT_RATIO`), or when the
+  iterations grow past `max(32, 1.5 x base)` for a full solve or `max(48, 2 x base)` for any
+  solve (`FAST_UNSTEADY_GPU_AMG_LEGACY_DEGRADE=1` restores `max(60, 2 x base)` /
+  `max(80, 3 x base)`). The operator itself is always the current one; staleness only
+  weakens the preconditioner. `rebuilds.{wet, dt, iters}` in the receipt count the reasons.
+- **Q0.16 smoother weights.** The packed weights are `floor(65536 |a_ij| / a_ii)`. With
+  `FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1` they are formed with a round-down division
+  (`__ddiv_rd`), so a stored weight never exceeds the exact quotient. The default multiplies by
+  the stored, rounded `1 / a_ii`, which can round up across a step (`a_ii = 5`,
+  `|a_ij| = 3.75 - 2^-51` stores 49152 instead of 49151). The weights only shape the
+  preconditioner; the matrix and the residual the solve is judged by are FP64 either way.
 
 ## What a large rain-on-mesh plan still needs
 

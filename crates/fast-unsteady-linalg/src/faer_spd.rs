@@ -7,6 +7,8 @@
 //! |---|---|---|
 //! | `FAST_UNSTEADY_FAER_DIRECT` | on | u32 indices and the fork's pre-permuted numeric plan (`llt_numeric_plan`): each refactorization gathers the values into the permuted structure built once at analysis, instead of permuting the matrix again. Bitwise identical factors. `0` restores the usize path that permutes on every factorization. |
 //! | `FAST_UNSTEADY_FAER_SUPERNODAL` | `auto` | faer's simplicial/supernodal choice: `auto` (faer's flop-ratio threshold 1.0), `simplicial`, `supernodal`, a ratio multiplier such as `0.4`, or `rows:N` (supernodal from N rows). Changes the factorization, so it is a validated-level change, not a bitwise one. |
+//! | `FAST_UNSTEADY_FAER_ORDERING` | `auto` | fill-reducing ordering of the direct path: `auto` (multilevel nested dissection, `nd_order`, from 20,000 rows; faer's AMD below), `amd`, `nd` / `nd:ROWS` (nested dissection from ROWS rows), and `nd1` / `nd1:ROWS` or `nd2` / `nd2:ROWS` for nested dissection with the legacy (`NdParams::legacy`) or current (`NdParams::default`) parameters. A different ordering is a different factorization: a validated-level change, not a bitwise one. The ordering never depends on the thread count. |
+//! | `FAST_UNSTEADY_FAER_ND` | unset | comma-separated overrides of the nested dissection parameters (`NdParams::with_overrides`), e.g. `v1` or `seps=3,passes=6`. |
 //! | `FAST_UNSTEADY_FAER_SMALL_RHS` | off | solve through faer-fast with `set_small_rhs_fast_path(true)`, its scalar one-RHS path for supernodes of at most 16 columns, instead of this module's own one-RHS loops (supernodal factors only; last bits may differ). |
 //! | `FAST_UNSTEADY_FAER_SUBTREE` | on | with more than one thread, factor and solve disjoint elimination-tree subtrees of a supernodal factor in parallel (`faer_subtree`; bitwise the serial factor and solve). `0` leaves only faer's threading of the dense kernels. |
 //! | `FAST_UNSTEADY_FAER_FLUSH_SUBNORMALS` | on | run each factorization and solve with x86 subnormals flushed to zero on the threads involved (`fp_mode`). A mesh with nearly dry cells puts a few tenths of a percent subnormal entries in the factor, and the factorization then takes over twice as long. The solutions matched bit for bit in the runs checked; `0` keeps subnormal arithmetic. |
@@ -33,7 +35,8 @@ mod woodbury;
 
 use crate::faer_subtree::{self, FactorConfig, SubtreePlan};
 use crate::fp_mode;
-use crate::nd_order::{self, NdParams};
+use crate::nd_order;
+pub use crate::nd_order::NdParams;
 use crate::spd_reuse::{self, Lru};
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
@@ -280,10 +283,13 @@ pub struct FaerOptions {
     pub direct: bool,
     pub supernodal: Supernodal,
     pub small_rhs: bool,
-    /// Fill-reducing ordering (`Auto` uses MLND for `n >= 20_000`, AMD below). Applies to the
+    /// Fill-reducing ordering (`Auto` uses MLND with [`Self::nd`] for `n >= 20_000`, AMD
+    /// below). Applies to the
     /// direct path only (`direct`, the default); the library path (`direct = false`,
     /// `FAST_UNSTEADY_FAER_DIRECT=0`) always uses faer's default ordering.
     pub ordering: Ordering,
+    /// Multilevel nested dissection parameters (`threads` is taken from [`Self::threads`]).
+    pub nd: NdParams,
     /// Use tuned supernodal relaxation thresholds (`SUPERNODAL_RELAX`) for supernodal factors.
     pub tuned_relax: bool,
     /// Use the direct zero-copy-permute single-RHS solve path (`true` by default).
@@ -359,6 +365,7 @@ impl Default for FaerOptions {
             supernodal: Supernodal::Auto,
             small_rhs: false,
             ordering: Ordering::Auto,
+            nd: NdParams::default(),
             tuned_relax: true,
             fast_1rhs_solve: true,
             threads: 1,
@@ -408,18 +415,51 @@ impl FaerOptions {
                 },
             })
             .unwrap_or(d.supernodal);
-        let ordering = std::env::var("FAST_UNSTEADY_FAER_ORDERING")
-            .ok()
-            .and_then(|v| match v.as_str() {
-                "auto" => Some(Ordering::Auto),
-                "amd" => Some(Ordering::Amd),
-                "nd" => Some(Ordering::NestedDissection { min_rows: 0 }),
-                text => text
-                    .strip_prefix("nd:")
-                    .and_then(|rows| rows.parse().ok())
-                    .map(|min_rows| Ordering::NestedDissection { min_rows }),
-            })
-            .unwrap_or(d.ordering);
+        // `nd1[:ROWS]` / `nd2[:ROWS]`: MLND with the legacy / current parameters
+        // (`NdParams::legacy` / `NdParams::default`), as `auto` / `nd:ROWS`.
+        let ordering_env = std::env::var("FAST_UNSTEADY_FAER_ORDERING").ok();
+        let versioned = ordering_env.as_deref().and_then(|text| {
+            text.strip_prefix("nd1")
+                .map(|rest| (NdParams::legacy(), rest))
+                .or_else(|| {
+                    text.strip_prefix("nd2")
+                        .map(|rest| (NdParams::default(), rest))
+                })
+        });
+        let (ordering_text, nd_base) = match (versioned, ordering_env.as_deref()) {
+            (Some((base, rest)), _) => {
+                let ordering = match rest.strip_prefix(':') {
+                    Some(rows) => rows
+                        .parse()
+                        .ok()
+                        .map(|min_rows| Ordering::NestedDissection { min_rows }),
+                    None if rest.is_empty() => Some(Ordering::Auto),
+                    None => None,
+                };
+                (ordering, base)
+            }
+            (None, Some(text)) => (
+                match text {
+                    "auto" => Some(Ordering::Auto),
+                    "amd" => Some(Ordering::Amd),
+                    "nd" => Some(Ordering::NestedDissection { min_rows: 0 }),
+                    text => text
+                        .strip_prefix("nd:")
+                        .and_then(|rows| rows.parse().ok())
+                        .map(|min_rows| Ordering::NestedDissection { min_rows }),
+                },
+                d.nd,
+            ),
+            (None, None) => (None, d.nd),
+        };
+        let ordering = ordering_text.unwrap_or(d.ordering);
+        let nd = match std::env::var("FAST_UNSTEADY_FAER_ND") {
+            Ok(text) => nd_base.with_overrides(&text).unwrap_or_else(|| {
+                eprintln!("FAST_UNSTEADY_FAER_ND: ignoring unrecognized value {text:?}");
+                nd_base
+            }),
+            Err(_) => nd_base,
+        };
         let threads = std::env::var("FAST_UNSTEADY_FAER_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -480,6 +520,7 @@ impl FaerOptions {
             supernodal,
             small_rhs: on("FAST_UNSTEADY_FAER_SMALL_RHS", d.small_rhs),
             ordering,
+            nd,
             tuned_relax: on("FAST_UNSTEADY_FAER_TUNED_RELAX", d.tuned_relax),
             fast_1rhs_solve: on("FAST_UNSTEADY_FAER_FAST_1RHS", d.fast_1rhs_solve),
             threads,
@@ -898,6 +939,148 @@ fn as_lower_csc(pattern: &CsrPattern) -> SymbolicSparseColMatRef<'_, usize> {
     )
 }
 
+/// The nested dissection permutation `(fwd, inv)` when `faer_options` selects it for this
+/// pattern; `None` for faer's AMD.
+fn fill_ordering(pattern: &CsrPattern, faer_options: &FaerOptions) -> Option<(Vec<u32>, Vec<u32>)> {
+    if !faer_options.use_nd(pattern.n) {
+        return None;
+    }
+    let _timer = spd_reuse::timer("faer.ordering");
+    Some(nd_order::nested_dissection_order(
+        pattern.n,
+        &pattern.row_ptr,
+        &pattern.col_idx,
+        NdParams {
+            threads: faer_options.threads,
+            ..faer_options.nd
+        },
+    ))
+}
+
+/// Symbolic statistics of one fill-reducing ordering (diagnostics, see [`ordering_stats`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrderingStats {
+    /// Seconds computing the permutation (`0` for a supplied one; faer's AMD runs inside the
+    /// symbolic analysis).
+    pub ordering_s: f64,
+    /// Seconds of faer's symbolic Cholesky analysis.
+    pub symbolic_s: f64,
+    /// Stored values of the factor (relaxed supernodes included).
+    pub nnz_l: usize,
+    pub supernodal: bool,
+    pub supernodes: usize,
+    /// Dense factorization flops of the supernode blocks (`k^3/3 + k^2 m + k m^2`).
+    pub flops: f64,
+    /// Columns of the last (root) supernode: the top separator plus relaxed merges.
+    pub root_cols: usize,
+    /// Largest supernode column count.
+    pub max_cols: usize,
+    /// Exact structural nonzeros of `L` (no supernode relaxation).
+    pub nnz_l_exact: usize,
+    /// Exact Cholesky flops `sum_j c_j^2` over the column counts `c_j` of `L`.
+    pub flops_exact: f64,
+}
+
+/// The elimination-tree postorder of a permutation (`fwd[new] = old`) of `pattern`, so that
+/// supernodes are contiguous: returns `(fwd, inv)` (diagnostics for supplied orderings).
+pub fn postordered(pattern: &CsrPattern, fwd: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    nd_order::postordered(pattern.n, &pattern.row_ptr, &pattern.col_idx, fwd)
+}
+
+/// Order and symbolically analyse `pattern` with `options` (or with the supplied permutation
+/// `custom = (fwd, inv)`, `fwd[new] = old`) without any numeric work.
+pub fn ordering_stats(
+    pattern: &CsrPattern,
+    options: &FaerOptions,
+    custom: Option<(&[u32], &[u32])>,
+) -> Result<OrderingStats, SolverError> {
+    let mut params = CholeskySymbolicParams {
+        supernodal_flop_ratio_threshold: options.threshold(pattern.n),
+        ..Default::default()
+    };
+    if options.tuned_relax {
+        params.supernodal_params = SymbolicSupernodalParams {
+            relax: Some(SUPERNODAL_RELAX),
+        };
+    }
+    let (col_ptr, row_idx) = (narrow(&pattern.row_ptr)?, narrow(&pattern.col_idx)?);
+    let lower =
+        SymbolicSparseColMatRef::new_checked(pattern.n, pattern.n, &col_ptr, None, &row_idx);
+    let t = std::time::Instant::now();
+    let own = match custom {
+        Some(_) => None,
+        None => fill_ordering(pattern, options),
+    };
+    let ordering_s = t.elapsed().as_secs_f64();
+    let perm = custom.or(own.as_ref().map(|(f, i)| (f.as_slice(), i.as_slice())));
+    if perm.is_some_and(|(f, i)| f.len() != pattern.n || i.len() != pattern.n) {
+        return Err(SolverError::DimensionMismatch("permutation length".into()));
+    }
+    let ordering = || match perm {
+        None => SymmetricOrdering::Amd,
+        Some((fwd, inv)) => SymmetricOrdering::Custom(PermRef::new_checked(fwd, inv, pattern.n)),
+    };
+    let symbolic_error = |e| SolverError::Backend(format!("faer symbolic LLT: {e:?}"));
+    let t = std::time::Instant::now();
+    let symbolic = factorize_symbolic_cholesky(lower, Side::Lower, ordering(), params)
+        .map_err(symbolic_error)?;
+    let symbolic_s = t.elapsed().as_secs_f64();
+    // The exact fill of the ordering: a simplicial analysis has no relaxed supernodes.
+    let exact = factorize_symbolic_cholesky(
+        lower,
+        Side::Lower,
+        ordering(),
+        CholeskySymbolicParams {
+            supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
+            ..Default::default()
+        },
+    )
+    .map_err(symbolic_error)?;
+    let (nnz_l_exact, flops_exact) = match exact.raw() {
+        SymbolicCholeskyRaw::Simplicial(s) => {
+            let cp = s.col_ptr();
+            let flops = cp
+                .windows(2)
+                .map(|w| {
+                    let c = (w[1] - w[0]) as f64;
+                    c * c
+                })
+                .sum();
+            (exact.len_val(), flops)
+        }
+        SymbolicCholeskyRaw::Supernodal(_) => (exact.len_val(), 0.0),
+    };
+    let (supernodal, supernodes, flops, root_cols, max_cols) = match symbolic.raw() {
+        SymbolicCholeskyRaw::Simplicial(_) => (false, 0, 0.0, 0, 0),
+        SymbolicCholeskyRaw::Supernodal(s) => {
+            let ns = s.n_supernodes();
+            let cols = |i: usize| (s.supernode_end()[i] - s.supernode_begin()[i]) as usize;
+            let flops = (0..ns)
+                .map(|i| {
+                    let k = cols(i) as f64;
+                    let m = s.supernode(i).pattern().len() as f64;
+                    k * k * k / 3.0 + k * k * m + k * m * m
+                })
+                .sum();
+            let root = if ns == 0 { 0 } else { cols(ns - 1) };
+            let max_cols = (0..ns).map(cols).max().unwrap_or(0);
+            (true, ns, flops, root, max_cols)
+        }
+    };
+    Ok(OrderingStats {
+        ordering_s,
+        symbolic_s,
+        nnz_l: symbolic.len_val(),
+        supernodal,
+        supernodes,
+        flops,
+        root_cols,
+        max_cols,
+        nnz_l_exact,
+        flops_exact,
+    })
+}
+
 fn narrow(values: &[usize]) -> Result<Vec<u32>, SolverError> {
     values
         .iter()
@@ -1042,20 +1225,7 @@ impl FaerSpdSolver {
             let lower = SymbolicSparseColMatRef::new_checked(
                 pattern.n, pattern.n, &col_ptr, None, &row_idx,
             );
-            let custom_perm = if faer_options.use_nd(pattern.n) {
-                let _timer = spd_reuse::timer("faer.ordering");
-                Some(nd_order::nested_dissection_order(
-                    pattern.n,
-                    &pattern.row_ptr,
-                    &pattern.col_idx,
-                    NdParams {
-                        threads: faer_options.threads,
-                        ..Default::default()
-                    },
-                ))
-            } else {
-                None
-            };
+            let custom_perm = fill_ordering(pattern, faer_options);
             let ordering = match &custom_perm {
                 None => SymmetricOrdering::Amd,
                 Some((fwd, inv)) => {

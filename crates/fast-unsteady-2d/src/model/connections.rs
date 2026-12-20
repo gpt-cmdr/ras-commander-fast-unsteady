@@ -7,9 +7,8 @@
 //! fixed-step loop calls these methods at the places the code stood, in the same order.
 
 use super::{AreaFlows, AreaRun, Model, link_flows};
-use crate::coupling::{
-    ConnectionSample, ConnectionStep, PoolConnection, PoolRun, warmup_outflow_fraction,
-};
+use crate::breach::Progress;
+use crate::coupling::{ConnectionSample, ConnectionStep, PoolRun, warmup_outflow_fraction};
 use crate::dw::Step;
 use crate::mesh_connection::MeshExchange;
 use fast_unsteady_results::twod::{MeshLinkSample, PoolResult, PoolVolume};
@@ -59,9 +58,11 @@ pub(crate) struct ConnectionStepper<'m> {
     pool: Option<PoolRun<'m>>,
     pool_area: Option<usize>,
     /// Each area's stages at the start of the previous step (empty without mesh links or a
-    /// breach).
+    /// storage connection).
     previous_stages: Vec<Vec<f64>>,
     last_exchanges: Vec<(MeshExchange, f32)>,
+    /// The breach of every mesh link after the last accepted step.
+    breaches: Vec<Progress>,
     link_steps: Vec<Vec<MeshExchange>>,
     same_mesh_steps: Vec<Vec<MeshLinkSample>>,
     pool_results: Option<PoolResult>,
@@ -78,21 +79,19 @@ impl<'m> ConnectionStepper<'m> {
         runs: &[AreaRun<'_>],
         rows: usize,
     ) -> Self {
-        let has_breach = model
-            .pool_connection
-            .as_ref()
-            .is_some_and(PoolConnection::has_breach);
-        let previous_stages: Vec<Vec<f64>> = if model.mesh_links.is_empty() && !has_breach {
-            Vec::new()
-        } else {
-            runs.iter().map(|run| run.state.stage.clone()).collect()
-        };
+        let previous_stages: Vec<Vec<f64>> =
+            if model.mesh_links.is_empty() && model.pool_connection.is_none() {
+                Vec::new()
+            } else {
+                runs.iter().map(|run| run.state.stage.clone()).collect()
+            };
         Self {
             model,
             pool,
             pool_area: model.pool_connection.as_ref().map(|m| m.area),
             previous_stages,
             last_exchanges: Vec::new(),
+            breaches: vec![Progress::default(); model.mesh_links.len()],
             link_steps: Vec::new(),
             same_mesh_steps: Vec::new(),
             pool_results: None,
@@ -122,7 +121,9 @@ impl<'m> ConnectionStepper<'m> {
                 &model.mesh_links,
                 runs,
                 &self.previous_stages,
-                0.0,
+                // The warm-up takes place at time zero, where no breach starts.
+                [0.0; 2],
+                &self.breaches,
                 fraction,
             )?;
             for (stage, run) in self.previous_stages.iter_mut().zip(runs.iter()) {
@@ -219,7 +220,8 @@ impl<'m> ConnectionStepper<'m> {
                 &self.model.mesh_links,
                 runs,
                 &self.previous_stages,
-                (next as f64 / 3600.0) as f32,
+                [(next - step) as f64, next as f64],
+                &self.breaches,
                 1.0,
             )?
         };
@@ -254,9 +256,15 @@ impl<'m> ConnectionStepper<'m> {
                 .map(|(link, e)| (e.clone(), link.schedule.at(hour)))
                 .collect();
             let discharge: Vec<_> = accepted.iter().map(|s| s.discharge.as_slice()).collect();
+            for (state, exchange) in self.breaches.iter_mut().zip(&exchanges) {
+                if let Some(breach) = exchange.breach {
+                    *state = breach.progress;
+                }
+            }
             for (link, exchange) in model.mesh_links.iter().zip(&exchanges) {
                 link.record_velocities(runs, &discharge, exchange);
-                let transfer = f64::from(exchange.gate_cfs + exchange.weir_cfs) * step as f64;
+                let total = exchange.gate_cfs + exchange.weir_cfs + exchange.pipe_cfs();
+                let transfer = f64::from(total) * step as f64;
                 runs[link.connection.tailwater.area].volume.internal_inflow += transfer;
                 // The headwater side books its own float32 total (crest faces, then the gate),
                 // which can differ from the tailwater's by one ulp.

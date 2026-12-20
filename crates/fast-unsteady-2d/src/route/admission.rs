@@ -148,7 +148,7 @@ impl GateSet {
 /// What [`super::build_with`] needs besides the bundle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuildOptions {
-    /// Build the experimental storage-to-2D breach route.
+    /// Build the experimental breach route of the SA/2D connections.
     pub allow_breach: bool,
     /// Admit experimental gridded rainfall on the SWE-ELM route.
     pub allow_swe_rain: bool,

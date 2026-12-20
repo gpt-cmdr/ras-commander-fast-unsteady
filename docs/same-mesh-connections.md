@@ -49,9 +49,12 @@ With the opt-in, on a 2D-only diffusion-wave plan:
 - with a gate group, the water surface as the weir reference (`Use WS for Weir Reference = 1`).
   With it off the plan is taken to ask for energy-grade heads (assumption), which are not
   implemented;
-- no breach, override HW/TW connectivity, or velocity transfer into 2D;
-- a 2D-only plan under the HEC-RAS 7.0 rule set. SWE-ELM takes only the mesh overflow, without a
-  gate group or culvert, on a fixed step.
+- no override HW/TW connectivity, or velocity transfer into 2D;
+- a breach only with the further opt-in `plan.breach`, on a diffusion-wave plan, and not beside a
+  culvert or weir-equation overflow ([breaches](2d-breach.md#same-mesh));
+- a 2D-only plan under the HEC-RAS 7.0 rule set. On diffusion wave one storage area with one
+  storage-to-2D connection may stand beside the same-mesh connections. SWE-ELM takes only the mesh
+  overflow, without a gate group, culvert or storage connection, on a fixed step.
 
 The original form uses mesh overflow. The crest tables below apply to that method. The plan HDF's
 `Use 2D for Overflow` (`Geometry/Structures/Attributes`) is the setting of the geometry card
@@ -147,6 +150,10 @@ recorded as unqualified; no HEC-RAS comparison covers it.
   (see the gate group below). In the retained 7.0.2 results of BaldEagle N1 and p06 the highest
   headwater or tailwater cell report is 670.63 ft and 667.07 ft, against the stepped faces' last
   knot of 683.00098 ft, so neither plan reaches the stop.
+
+  A face that an open breach has cut is not stopped, because HEC-RAS results do cover it:
+  [breaches of same-mesh connections](2d-breach.md#parity) read such faces up to 39 ft above the
+  last knot of the cut table and stay within L2. The faces beside the cut keep the stop.
 
   `--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot` (with the same-mesh
   opt-in) lifts the stop and reads the row above the crest top there: the exact section, so the

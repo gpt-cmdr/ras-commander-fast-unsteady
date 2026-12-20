@@ -1735,7 +1735,7 @@ mod weir_decay_tests {
 pub const UNQUALIFIED_DW_RESTART: &str = "ic.2d_startup_mode";
 /// Refusal key for 2D gridded rainfall until it is qualified.
 pub const UNQUALIFIED_RAIN: &str = "event.2d_rainfall";
-/// Diagnostic-only 7.0 diffusion-wave breach on a storage-to-2D connection.
+/// Experimental 7.0 diffusion-wave breach of a storage-to-2D, same-mesh or two-mesh connection.
 pub const UNQUALIFIED_BREACH: &str = crate::breach::CAPABILITY_KEY;
 /// Refusal key for a 2D normal-depth line in a plan that holds a `Precipitation` group without
 /// gridded rain. The line's written stage rule follows the group, not the rain; no HEC-RAS run
@@ -2634,7 +2634,7 @@ fn two_d_route(
             accounts_storage_areas: false,
             accounts_lateral_inflows: false,
             accounts_calibration_regions: model.writes_calibration_regions(),
-            accounts_breach: false,
+            accounts_breach: model.has_breach(),
             counts: RouteCounts {
                 mesh_links: links,
                 ..RouteCounts::default()
@@ -2652,11 +2652,13 @@ fn two_d_route(
     }
     let connection = model.pool_connection.is_some();
     let same_mesh = model.same_mesh_count() as u64;
-    if same_mesh != 0 && (connection || same_mesh != structures) {
+    let admitted = same_mesh + u64::from(connection);
+    if same_mesh != 0 && admitted != structures {
         return rejected(
             engine,
             format!(
-                "same-mesh connections need every structure to be one ({same_mesh} of                  {structures} admitted)"
+                "same-mesh connections need every structure to be one or the storage-area \
+                 connection ({admitted} of {structures} admitted)"
             ),
         );
     }
@@ -2672,21 +2674,23 @@ fn two_d_route(
     };
     Ok(Ok(Route {
         engine,
-        accounts_structures: (connection && structures == 1) || same_mesh != 0,
+        accounts_structures: admitted != 0 && admitted == structures,
         accounts_storage_areas: pool.is_some(),
         accounts_lateral_inflows: pool.is_some_and(|pool| inflows_enter_pool(bundle, &pool)),
         accounts_calibration_regions: allow_calibration_regions
             && model.writes_calibration_regions(),
-        accounts_breach: model
-            .pool_connection
-            .as_ref()
-            .is_some_and(crate::coupling::PoolConnection::has_breach),
+        accounts_breach: model.has_breach(),
         counts: RouteCounts {
             same_mesh,
             pools: u64::from(connection),
             ..RouteCounts::default()
         },
-        detail: if connection {
+        detail: if connection && same_mesh != 0 {
+            format!(
+                "one 2D flow area with one gated storage-area connection and {same_mesh} \
+                 same-mesh SA/2D connection(s)"
+            )
+        } else if connection {
             "one 2D flow area with one gated storage-area connection".into()
         } else if same_mesh != 0 {
             format!("one 2D flow area with {same_mesh} same-mesh SA/2D connection(s)")

@@ -4,6 +4,7 @@ use crate::dw::{
     FaceTerm, PreparedFaces, RESIDUAL_AREA_FRACTION, StageFace, StepControls, add_late_source,
     update_maximum,
 };
+use crate::forcing::VolumeLimit;
 use crate::mesh::Mesh;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use std::collections::VecDeque;
@@ -64,6 +65,9 @@ pub(crate) struct PartialWorkspace {
     ghost_faces: Vec<GhostFace>,
     levels: Vec<u8>,
     visited: Vec<usize>,
+    /// Clean level array and empty list for choosing the next grid while this one is in use.
+    next_levels: Vec<u8>,
+    next_visited: Vec<usize>,
     queue: VecDeque<usize>,
     positions: Vec<usize>,
     local_stage: Vec<f64>,
@@ -99,6 +103,8 @@ impl PartialWorkspace {
             ghost_faces,
             levels: vec![OUTSIDE; total],
             visited: Vec::new(),
+            next_levels: vec![OUTSIDE; total],
+            next_visited: Vec::new(),
             queue: VecDeque::new(),
             positions: vec![usize::MAX; n],
             local_stage: Vec::new(),
@@ -229,6 +235,8 @@ impl LocalSolver {
 
 pub(crate) struct PartialStep<'a> {
     pub mesh: &'a Mesh,
+    /// The bed of each physical cell.
+    pub beds: &'a [f64],
     pub face_slots: &'a [Option<usize>],
     pub full: &'a CsrMatrix,
     pub stage_faces: &'a [StageFace],
@@ -240,6 +248,11 @@ pub(crate) struct PartialStep<'a> {
     /// ([`crate::assumed_rules::RAIN_LAST_ENV`]).
     pub late_sources: Option<&'a [f64]>,
     pub face_terms: &'a [FaceTerm],
+    /// Withdrawals limited by the volume of their cell, set again after every local solve.
+    pub limits: &'a [VolumeLimit],
+    /// Stage faces whose ghosts do not seed a grid, and structure cells that do, as for `select`.
+    pub imposed: &'a [StageFace],
+    pub structures: &'a [usize],
     pub controls: StepControls,
     /// Solves the step has already made. Each local solve adds one to this total, which the
     /// opt-in `native_iteration_cap` limits.
@@ -248,11 +261,14 @@ pub(crate) struct PartialStep<'a> {
 
 pub(crate) struct PartialCorrection {
     pub stage: Vec<f64>,
-    /// Stage before the last local solve: native counts each local solve as an outer
-    /// iteration, and the last one starts here.
+    /// The limited withdrawals the last local solve took: face and discharge.
+    pub limited: Vec<(usize, f64)>,
+    /// Stage at the start of the last local outer iteration.
     pub reference: Vec<f64>,
-    /// Local solves, one per native outer iteration.
+    /// Local solves.
     pub solves: usize,
+    /// Local outer iterations: each has one solve or more.
+    pub outers: usize,
     pub maximum_volume_residual: f64,
     pub residual: (f64, i32),
     pub correction: (f64, i32),
@@ -261,7 +277,27 @@ pub(crate) struct PartialCorrection {
     pub capped: bool,
 }
 
-/// What the local grid does after one of its solves.
+/// What the solves on one local grid lead to.
+enum LocalRun {
+    Done(PartialCorrection),
+    /// A smaller grid around the cells that still move takes over, at these stages.
+    Next(Vec<usize>),
+    /// The full mesh continues from the stages before the local solves.
+    FullMesh,
+}
+
+/// The local iteration as it passes from one grid to the next.
+struct LocalState {
+    stage: Vec<f64>,
+    /// The flow each limited withdrawal takes in the next solve.
+    limited: Vec<(usize, f64)>,
+    /// The flow through each cut face of the grid in use, sorted by face.
+    edges: Vec<(usize, f64)>,
+    solves: usize,
+    outers: usize,
+}
+
+/// What the local grid does after one of its outer iterations.
 #[derive(Debug, PartialEq, Eq)]
 enum AfterLocalSolve {
     /// Solve again on the local grid.
@@ -272,8 +308,8 @@ enum AfterLocalSolve {
     Accept,
 }
 
-/// `settled`: every wet cell of the local grid is within both tolerances. `local_solves` counts
-/// this grid's solves and `step_solves` all of the step's solves.
+/// `settled`: the correction of every wet cell of the local grid is in tolerance. `local_outers`
+/// counts this grid's outer iterations and `step_solves` all of the step's solves.
 ///
 /// Under `native_iteration_cap` local solves count toward the step's limit, and the local grid
 /// keeps its state there. Without it the local grid has its own limit and then gives the step
@@ -281,13 +317,13 @@ enum AfterLocalSolve {
 fn after_local_solve(
     controls: &StepControls,
     settled: bool,
-    local_solves: usize,
+    local_outers: usize,
     step_solves: usize,
 ) -> AfterLocalSolve {
     let at_limit = if controls.native_iteration_cap {
         step_solves > controls.max_iterations
     } else {
-        local_solves == controls.max_iterations
+        local_outers == controls.max_iterations
     };
     match (settled, at_limit, controls.native_iteration_cap) {
         (true, _, _) | (false, true, true) => AfterLocalSolve::Accept,
@@ -334,6 +370,36 @@ impl PartialWorkspace {
         imposed: &[StageFace],
         structures: &[usize],
     ) -> Option<Vec<usize>> {
+        self.grow(
+            mesh,
+            stage,
+            outer_stage,
+            previous_stage,
+            first_outer,
+            tolerance,
+            current,
+            imposed,
+            structures,
+            false,
+        )
+    }
+
+    /// [`Self::select`], where `inside` lets the grid grow only through the faces that the grid
+    /// in `next_levels` solves for.
+    #[allow(clippy::too_many_arguments)]
+    fn grow(
+        &mut self,
+        mesh: &Mesh,
+        stage: &[f64],
+        outer_stage: &[f64],
+        previous_stage: &[f64],
+        first_outer: bool,
+        tolerance: f64,
+        current: &CurrentGrid<'_>,
+        imposed: &[StageFace],
+        structures: &[usize],
+        inside: bool,
+    ) -> Option<Vec<usize>> {
         let n = mesh.physical_cell_count;
         let total = mesh.cells.len();
         self.visited.clear();
@@ -347,7 +413,7 @@ impl PartialWorkspace {
             }
         }
         for &cell in structures {
-            if self.levels[cell] == OUTSIDE {
+            if self.levels[cell] == OUTSIDE && (!inside || self.next_levels[cell] != OUTSIDE) {
                 self.levels[cell] = 0;
                 self.visited.push(cell);
                 self.queue.push_back(cell);
@@ -394,7 +460,9 @@ impl PartialWorkspace {
             for entry in mesh.cell_faces(cell) {
                 let [a, b] = mesh.faces[entry.face].cells;
                 let other = if a == cell { b } else { a };
-                if self.levels[other] == OUTSIDE {
+                if self.levels[other] == OUTSIDE
+                    && (!inside || keeps_level(&self.next_levels, cell, other))
+                {
                     self.levels[other] = level + 1;
                     self.visited.push(other);
                     self.queue.push_back(other);
@@ -414,7 +482,10 @@ impl PartialWorkspace {
                 for entry in mesh.cell_faces(cell) {
                     let [a, b] = mesh.faces[entry.face].cells;
                     let other = if a == cell { b } else { a };
-                    if other >= n && self.levels[other] == OUTSIDE {
+                    if other >= n
+                        && self.levels[other] == OUTSIDE
+                        && (!inside || self.next_levels[other] != OUTSIDE)
+                    {
                         self.levels[other] = FRINGE;
                         self.visited.push(other);
                         count += 1;
@@ -448,22 +519,96 @@ impl PartialWorkspace {
         storage_at: impl Fn(usize, f64) -> (f64, f64),
         backend: &str,
     ) -> Result<Option<PartialCorrection>, String> {
-        let result = self.try_correction_inner(cells, step, stage, storage_at, backend);
-        for &cell in cells {
-            self.positions[cell] = usize::MAX;
-        }
+        let mut state = LocalState {
+            stage: stage.to_vec(),
+            limited: step
+                .limits
+                .iter()
+                .filter_map(|limit| match step.face_terms[limit.face] {
+                    FaceTerm::Flux { discharge } => Some((limit.face, discharge)),
+                    _ => None,
+                })
+                .collect(),
+            edges: Vec::new(),
+            solves: 0,
+            outers: 0,
+        };
+        let mut next = None;
+        let result = loop {
+            let grid = next.as_deref().unwrap_or(cells);
+            let run = self.solve_grid(grid, &step, &mut state, &storage_at, backend);
+            for &cell in grid {
+                self.positions[cell] = usize::MAX;
+            }
+            match run {
+                Ok(LocalRun::Next(grid)) => next = Some(grid),
+                Ok(LocalRun::Done(correction)) => break Ok(Some(correction)),
+                Ok(LocalRun::FullMesh) => break Ok(None),
+                Err(error) => break Err(error),
+            }
+        };
         self.reset_levels();
         result
     }
 
-    fn try_correction_inner(
+    /// Choose a grid for the next local outer iteration from the cells of this one that moved by
+    /// more than the tolerance, by the rule of [`Self::select`] with this grid as the current
+    /// one. Without one that qualifies the levels stay those of this grid.
+    ///
+    /// The new grid grows only through faces this one solves for, so a cut face stays cut and
+    /// keeps its flow. Growing past the edge would set a moved cell against a neighbour the
+    /// local solves never moved: on derived BaldEagle p02 that left residuals of 0.005 ft where
+    /// HEC-RAS 7.0.2 has 1e-11, and face velocities above 1,000 ft/s.
+    ///
+    /// On the same plan, where a step can take 18 local outer iterations on one cell, HEC-RAS
+    /// shows the edge of such a smaller grid five cells from it.
+    ///
+    /// When the first change of grid happens is an approximation. From the third local outer
+    /// iteration on this rule gives the HEC-RAS grid on every step tested. At the second one
+    /// HEC-RAS keeps its first grid on some steps where this rule already leaves it.
+    fn select_next(
+        &mut self,
+        step: &PartialStep<'_>,
+        stage: &[f64],
+        before: &[f64],
+    ) -> Option<Vec<usize>> {
+        let mut current = self.visited.clone();
+        current.sort_unstable();
+        std::mem::swap(&mut self.levels, &mut self.next_levels);
+        std::mem::swap(&mut self.visited, &mut self.next_visited);
+        let grid = self.grow(
+            step.mesh,
+            stage,
+            before,
+            before,
+            false,
+            step.controls.stage_tolerance,
+            &CurrentGrid {
+                cells: Some(&current),
+            },
+            step.imposed,
+            step.structures,
+            true,
+        );
+        if grid.is_none() {
+            std::mem::swap(&mut self.levels, &mut self.next_levels);
+            std::mem::swap(&mut self.visited, &mut self.next_visited);
+        } else {
+            for cell in self.next_visited.drain(..) {
+                self.next_levels[cell] = OUTSIDE;
+            }
+        }
+        grid
+    }
+
+    fn solve_grid(
         &mut self,
         cells: &[usize],
-        step: PartialStep<'_>,
-        stage: &[f64],
-        storage_at: impl Fn(usize, f64) -> (f64, f64),
+        step: &PartialStep<'_>,
+        state: &mut LocalState,
+        storage_at: &impl Fn(usize, f64) -> (f64, f64),
         backend: &str,
-    ) -> Result<Option<PartialCorrection>, String> {
+    ) -> Result<LocalRun, String> {
         // Early out if the backend has no variable-pattern solver.
         #[cfg(feature = "faer")]
         let has_oneshot = backend == "faer-sparse-cholesky" && oneshot_partial_enabled();
@@ -475,11 +620,13 @@ impl PartialWorkspace {
                 "mkl-pardiso" | "faer-sparse-cholesky" | "amg-spd" | "gpu-amg-spd"
             )
         {
-            return Ok(None);
+            return Ok(LocalRun::FullMesh);
         }
 
         let mesh = step.mesh;
+        let stage = &state.stage;
         let len = cells.len();
+        let held = std::mem::take(&mut state.edges);
         for (position, &cell) in cells.iter().enumerate() {
             self.positions[cell] = position;
         }
@@ -529,6 +676,11 @@ impl PartialWorkspace {
             for entry in mesh.cell_faces(cell) {
                 let face = entry.face;
                 if let FaceTerm::Flux { discharge } = step.face_terms[face] {
+                    let discharge = state
+                        .limited
+                        .iter()
+                        .find_map(|&(limited, flow)| (limited == face).then_some(flow))
+                        .unwrap_or(discharge);
                     if discharge.is_finite() {
                         let sign = match mesh.boundary_cell(face) {
                             Some((_, sign)) => f64::from(sign),
@@ -546,7 +698,12 @@ impl PartialWorkspace {
                 if keeps_level(levels, a, b) {
                     weights -= full.values[slot];
                 } else if full.values[slot] != 0.0 {
-                    let discharge = step.prepared.pressure[face].cut_discharge(stage[a], stage[b]);
+                    // A face the grid before this one already cut keeps its flow.
+                    let discharge = match held.binary_search_by_key(&face, |&(face, _)| face) {
+                        Ok(index) => held[index].1,
+                        Err(_) => step.prepared.pressure[face].cut_discharge(stage[a], stage[b]),
+                    };
+                    state.edges.push((face, discharge));
                     balance -= (discharge * step.controls.seconds) * f64::from(entry.orientation);
                 }
             }
@@ -605,7 +762,7 @@ impl PartialWorkspace {
         let mut first_residual = (0.0, -1);
         for (pos, (balance, &cell)) in self.rhs.iter_mut().zip(cells).enumerate() {
             *balance -= self.local_pressure[pos];
-            if self.local_stage[pos] > f64::from(mesh.cells[cell].minimum_elevation) {
+            if self.local_stage[pos] > step.beds[cell] {
                 let area = storage_at(cell, self.local_stage[pos])
                     .1
                     .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[cell].surface_area));
@@ -613,104 +770,183 @@ impl PartialWorkspace {
             }
         }
 
+        // Each local outer iteration runs as one on the full mesh does: solves with the storage
+        // slopes of the stages reached until the volume residual is in tolerance, where the first
+        // solve is unconditional and ends the iteration if the residual was in tolerance before
+        // it. The flow through the edge of the grid stays fixed.
         self.delta.clear();
         self.delta.resize(len, 0.0);
-        let Some(mut solver) =
-            LocalSolver::factor_solve(backend, &matrix, &self.rhs, &mut self.delta)?
-        else {
-            return Ok(None);
-        };
-
-        // Iterate on the local grid with the matrix of its first solve: each further solve takes
-        // the residual at the corrected stage.
         self.local_before.resize(len, 0.0);
-        let mut inner = 1;
-        let mut before_last = first_residual;
-        let (maximum_volume_residual, maximum_depth, maximum_correction) = loop {
+        let tolerance = step.controls.volume_tolerance;
+        let inner_limit =
+            step.controls.max_iterations + usize::from(step.controls.native_iteration_cap);
+        let mut solver: Option<LocalSolver> = None;
+        let mut entry_residual = first_residual;
+        // The stages at the start of this outer iteration, over the whole mesh.
+        let mut before: Option<Vec<f64>> = None;
+        let (maximum_volume_residual, residual, correction) = loop {
             self.local_before.copy_from_slice(&self.local_stage);
-            for (pos, (&cell, &correction)) in cells.iter().zip(&self.delta).enumerate() {
-                if !correction.is_finite() {
-                    return Err(format!(
-                        "cell {cell}: non-finite partial DW stage correction"
-                    ));
-                }
-                self.local_stage[pos] += correction;
-            }
-            local_pressure_product(
-                full,
-                &matrix,
-                cells,
-                positions,
-                levels,
-                &self.local_pressure_diag,
-                stage,
-                &self.local_stage,
-                &mut self.local_pressure,
-            );
-            let mut maximum_volume_residual: f64 = 0.0;
-            let mut maximum_depth = (0.0, -1);
-            let mut maximum_correction = (0.0, -1);
-            let mut settled = true;
-            for (pos, ((&cell, &balance), next)) in cells
-                .iter()
-                .zip(&self.target)
-                .zip(&mut self.rhs)
-                .enumerate()
-            {
-                let geometry = &mesh.cells[cell];
-                let elevation = self.local_stage[pos];
-                let (volume, area) = storage_at(cell, elevation);
-                *next = (balance - volume) - self.local_pressure[pos];
-                let residual = next.abs();
-                maximum_volume_residual = maximum_volume_residual.max(residual);
-                if elevation > f64::from(geometry.minimum_elevation) {
-                    let area = area.max(RESIDUAL_AREA_FRACTION * f64::from(geometry.surface_area));
-                    let increment = (elevation - self.local_before[pos]).abs();
-                    update_maximum(&mut maximum_depth, residual / area, cell);
-                    update_maximum(&mut maximum_correction, increment, cell);
-                    if increment >= step.controls.stage_tolerance
-                        || residual / area >= step.controls.volume_tolerance
-                    {
-                        settled = false;
+            let mut inner = 0;
+            let (maximum_volume_residual, residual) = loop {
+                match solver.as_mut() {
+                    Some(solver) => solver.solve(&self.rhs, &mut self.delta)?,
+                    None => {
+                        solver = LocalSolver::factor_solve(
+                            backend,
+                            &matrix,
+                            &self.rhs,
+                            &mut self.delta,
+                        )?;
+                        if solver.is_none() {
+                            return Ok(LocalRun::FullMesh);
+                        }
                     }
                 }
-            }
-            match after_local_solve(&step.controls, settled, inner, step.solves_before + inner) {
-                AfterLocalSolve::Accept => {
-                    break (maximum_volume_residual, maximum_depth, maximum_correction);
+                inner += 1;
+                state.solves += 1;
+                for (pos, (&cell, &correction)) in cells.iter().zip(&self.delta).enumerate() {
+                    if !correction.is_finite() {
+                        return Err(format!(
+                            "cell {cell}: non-finite partial DW stage correction"
+                        ));
+                    }
+                    self.local_stage[pos] += correction;
                 }
-                // The full mesh continues from the prior stage.
-                AfterLocalSolve::FullMesh => return Ok(None),
+                local_pressure_product(
+                    full,
+                    &matrix,
+                    cells,
+                    &self.positions,
+                    &self.levels,
+                    &self.local_pressure_diag,
+                    &state.stage,
+                    &self.local_stage,
+                    &mut self.local_pressure,
+                );
+                let mut maximum_volume_residual: f64 = 0.0;
+                let mut maximum_depth = (0.0, -1);
+                let mut refreshed = false;
+                for (pos, ((&cell, &balance), next)) in cells
+                    .iter()
+                    .zip(&self.target)
+                    .zip(&mut self.rhs)
+                    .enumerate()
+                {
+                    let surface = f64::from(mesh.cells[cell].surface_area);
+                    let elevation = self.local_stage[pos];
+                    let (volume, area) = storage_at(cell, elevation);
+                    *next = (balance - volume) - self.local_pressure[pos];
+                    let residual = next.abs();
+                    maximum_volume_residual = maximum_volume_residual.max(residual);
+                    if elevation > step.beds[cell] {
+                        let area = area.max(RESIDUAL_AREA_FRACTION * surface);
+                        update_maximum(&mut maximum_depth, residual / area, cell);
+                    }
+                    let diagonal = self.local_pressure_diag[pos] + area;
+                    let diagonal = if diagonal == 0.0 { surface } else { diagonal };
+                    let slot = matrix.pattern.row_ptr[pos];
+                    if matrix.values[slot] != diagonal {
+                        matrix.values[slot] = diagonal;
+                        refreshed = true;
+                    }
+                }
+                if refreshed {
+                    solver = None;
+                }
+                if inner == 1 && entry_residual.0 < tolerance {
+                    break (maximum_volume_residual, entry_residual);
+                }
+                if maximum_depth.0 < tolerance {
+                    break (maximum_volume_residual, maximum_depth);
+                }
+                if inner >= inner_limit {
+                    if !step.controls.native_iteration_cap {
+                        return Ok(LocalRun::FullMesh);
+                    }
+                    break (maximum_volume_residual, maximum_depth);
+                }
+            };
+            state.outers += 1;
+            let mut correction = (0.0, -1);
+            for (pos, &cell) in cells.iter().enumerate() {
+                let elevation = self.local_stage[pos];
+                if elevation > step.beds[cell] {
+                    let increment = (elevation - self.local_before[pos]).abs();
+                    update_maximum(&mut correction, increment, cell);
+                }
+            }
+            let settled = correction.0 < step.controls.stage_tolerance;
+            match after_local_solve(
+                &step.controls,
+                settled,
+                state.outers,
+                step.solves_before + state.solves,
+            ) {
+                AfterLocalSolve::Accept => break (maximum_volume_residual, residual, correction),
+                AfterLocalSolve::FullMesh => return Ok(LocalRun::FullMesh),
                 AfterLocalSolve::Solve => {}
             }
-            inner += 1;
-            before_last = maximum_depth;
-            solver.solve(&self.rhs, &mut self.delta)?;
+
+            let before = before.get_or_insert_with(|| state.stage.clone());
+            for (pos, &cell) in cells.iter().enumerate() {
+                before[cell] = self.local_before[pos];
+                state.stage[cell] = self.local_stage[pos];
+            }
+            let mut changes = Vec::new();
+            for (face, flow) in &mut state.limited {
+                let Some(limit) = step.limits.iter().find(|limit| limit.face == *face) else {
+                    continue;
+                };
+                let pos = self.positions[limit.cell];
+                if pos == usize::MAX {
+                    continue;
+                }
+                let reached = &state.stage;
+                let fresh = limit.discharge(mesh, step.face_terms, |cell| {
+                    reached[cell].max(step.beds[cell])
+                });
+                changes.push((pos, step.controls.seconds * limit.sign * (fresh - *flow)));
+                *flow = fresh;
+            }
+            if let Some(grid) = self.select_next(step, &state.stage, before) {
+                state.edges.sort_unstable_by_key(|&(face, _)| face);
+                return Ok(LocalRun::Next(grid));
+            }
+            for (pos, change) in changes {
+                self.target[pos] -= change;
+                self.rhs[pos] -= change;
+            }
+            entry_residual = (0.0, -1);
+            for (pos, (&cell, &balance)) in cells.iter().zip(&self.rhs).enumerate() {
+                let elevation = self.local_stage[pos];
+                if elevation > step.beds[cell] {
+                    let area = storage_at(cell, elevation)
+                        .1
+                        .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[cell].surface_area));
+                    update_maximum(&mut entry_residual, balance.abs() / area, cell);
+                }
+            }
         };
 
-        let mut corrected = stage.to_vec();
-        let mut reference = stage.to_vec();
+        let mut reference = before.unwrap_or_else(|| state.stage.clone());
+        let mut corrected = std::mem::take(&mut state.stage);
         for (pos, &cell) in cells.iter().enumerate() {
             corrected[cell] = self.local_stage[pos];
             reference[cell] = self.local_before[pos];
         }
-        Ok(Some(PartialCorrection {
+        Ok(LocalRun::Done(PartialCorrection {
             stage: corrected,
+            limited: std::mem::take(&mut state.limited),
             reference,
-            solves: inner,
+            solves: state.solves,
+            outers: state.outers,
             maximum_volume_residual,
-            residual: if inner > 1 {
-                before_last
-            } else if first_residual.0 < step.controls.volume_tolerance {
-                first_residual
-            } else {
-                maximum_depth
-            },
-            correction: maximum_correction,
+            residual,
+            correction,
             capped: local_step_capped(
                 &step.controls,
-                step.solves_before + inner,
-                maximum_correction.0,
+                step.solves_before + state.solves,
+                correction.0,
             ),
         }))
     }
@@ -769,7 +1005,10 @@ mod tests {
     /// Forty unit cells in a row with a ghost at each end. Face 0, on the first ghost, has its
     /// invert 1 ft above the cell stages.
     fn strip() -> Mesh {
-        let n = 40;
+        strip_of(40)
+    }
+
+    fn strip_of(n: usize) -> Mesh {
         let faces = (0..=n)
             .map(|i| Face {
                 cells: [
@@ -864,6 +1103,198 @@ mod tests {
         assert_eq!(select(&[20]), Some((15..26).collect()));
         // Seeds beyond the fraction cap (12 of 42 cells) leave the step to the full mesh.
         assert_eq!(select(&[10, 30]), None);
+    }
+
+    /// Each cell stores 1 ft³ per foot and trades 0.5 ft³ per foot with its neighbours. Cell 60
+    /// gets 1 ft³, which the first solve balances and the second one confirms.
+    #[test]
+    fn local_outer_iterations_close_the_balance_and_leave_the_workspace_clean() {
+        let n = 200;
+        let mesh = strip_of(n);
+        let mut pattern = CsrPattern {
+            n,
+            row_ptr: vec![0],
+            col_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        let mut face_slots = vec![None; n + 1];
+        for cell in 0..n {
+            pattern.col_idx.push(cell);
+            values.push(2.0);
+            if cell + 1 < n {
+                face_slots[cell + 1] = Some(values.len());
+                pattern.col_idx.push(cell + 1);
+                values.push(-0.5);
+            }
+            pattern.row_ptr.push(values.len());
+        }
+        let full = CsrMatrix { pattern, values };
+        let mut face_terms = vec![FaceTerm::Interior { conductance: 0.5 }; n + 1];
+        face_terms[0] = FaceTerm::Closed;
+        face_terms[n] = FaceTerm::Closed;
+        let pressure = vec![
+            crate::dw::FacePressure {
+                factor: 0.5,
+                inverse_distance: 1.0,
+            };
+            n + 1
+        ];
+        let weights = vec![0.5; n + 1];
+        let mut workspace = PartialWorkspace::new(&mesh);
+        let (before, mut stage) = (vec![0.0; n], vec![0.0; n]);
+        for cell in [30, 60, 90, 120] {
+            stage[cell] = 0.02;
+        }
+        let mut choose = |current: Option<&[usize]>, stage: &[f64]| {
+            let current = CurrentGrid { cells: current };
+            workspace.select(
+                &mesh,
+                stage,
+                &before,
+                &before,
+                false,
+                0.01,
+                &current,
+                &[],
+                &[],
+            )
+        };
+        let cells = choose(None, &stage).unwrap();
+        assert_eq!(cells.len(), 44);
+        let mut base_target = vec![0.0; n];
+        base_target[60] = 1.0;
+        let beds = vec![-10.0; n];
+        let step = PartialStep {
+            mesh: &mesh,
+            beds: &beds,
+            face_slots: &face_slots,
+            full: &full,
+            stage_faces: &[],
+            prepared: PreparedFaces {
+                weights: &weights,
+                outer_stage_weights: &weights,
+                pressure: &pressure,
+            },
+            base_target: &base_target,
+            late_sources: None,
+            face_terms: &face_terms,
+            limits: &[],
+            imposed: &[],
+            structures: &[],
+            controls: capped_controls(false),
+            solves_before: 0,
+        };
+        let done = workspace
+            .try_correction(&cells, step, &stage, |_, z| (z, 1.0), "amg-spd")
+            .unwrap()
+            .unwrap();
+        assert_eq!((done.outers, done.solves), (2, 2));
+        let z = &done.stage;
+        let left_over = 1.0 - z[60] - 0.5 * (z[60] - z[61]) - 0.5 * (z[60] - z[59]);
+        assert!(z[60] > 0.5 && left_over.abs() < 1e-6, "{left_over}");
+        assert!(workspace.levels.iter().all(|&level| level == OUTSIDE));
+        assert!(workspace.next_levels.iter().all(|&level| level == OUTSIDE));
+        assert!(workspace.positions.iter().all(|&pos| pos == usize::MAX));
+    }
+
+    #[test]
+    fn the_next_grid_must_be_under_the_fraction_of_the_one_in_use() {
+        let mesh = strip_of(200);
+        let mut workspace = PartialWorkspace::new(&mesh);
+        let before = vec![0.0; 200];
+        let moved = |cells: &[usize]| {
+            let mut stage = before.clone();
+            for &cell in cells {
+                stage[cell] = 0.02;
+            }
+            stage
+        };
+        let (weights, terms) = (vec![0.5; 201], vec![FaceTerm::Closed; 201]);
+        let pattern = CsrPattern {
+            n: 0,
+            row_ptr: vec![0],
+            col_idx: Vec::new(),
+        };
+        let full = CsrMatrix {
+            pattern,
+            values: Vec::new(),
+        };
+        let step = PartialStep {
+            mesh: &mesh,
+            beds: &before,
+            face_slots: &[],
+            full: &full,
+            stage_faces: &[],
+            prepared: PreparedFaces {
+                weights: &weights,
+                outer_stage_weights: &weights,
+                pressure: &[],
+            },
+            base_target: &before,
+            late_sources: None,
+            face_terms: &terms,
+            limits: &[],
+            imposed: &[],
+            structures: &[],
+            controls: capped_controls(false),
+            solves_before: 0,
+        };
+        let current = CurrentGrid { cells: None };
+        let seeds = moved(&[30, 60, 90, 120]);
+        let first = workspace.select(
+            &mesh,
+            &seeds,
+            &before,
+            &before,
+            false,
+            0.01,
+            &current,
+            &[],
+            &[],
+        );
+        assert_eq!(first.unwrap().len(), 44);
+        // Eleven cells of 44 are under 30 percent; two groups of eleven are not.
+        assert_eq!(
+            workspace.select_next(&step, &moved(&[60, 90]), &before),
+            None
+        );
+        assert_eq!(workspace.visited.len(), 44);
+        assert_eq!(
+            workspace.select_next(&step, &moved(&[60]), &before),
+            Some((55..66).collect())
+        );
+        assert_eq!(workspace.visited.len(), 11);
+        // A cell outside the grid in use does not seed the next one.
+        assert_eq!(workspace.select_next(&step, &moved(&[120]), &before), None);
+    }
+
+    /// The grid in use ends at cell 125. One around cell 124 would reach 129 on the whole mesh.
+    #[test]
+    fn the_next_grid_does_not_grow_past_the_edge_of_the_one_in_use() {
+        let mesh = strip_of(200);
+        let mut workspace = PartialWorkspace::new(&mesh);
+        let before = vec![0.0; 200];
+        let mut stage = before.clone();
+        stage[124] = 0.02;
+        for cell in 81..=125 {
+            workspace.next_levels[cell] = if cell == 125 { FRINGE } else { 0 };
+        }
+        let current: Vec<usize> = (81..=125).collect();
+        let grid = workspace.grow(
+            &mesh,
+            &stage,
+            &before,
+            &before,
+            false,
+            0.01,
+            &CurrentGrid {
+                cells: Some(&current),
+            },
+            &[],
+            &[],
+            true,
+        );
+        assert_eq!(grid, Some((119..126).collect()));
     }
 
     fn capped_controls(native_iteration_cap: bool) -> StepControls {

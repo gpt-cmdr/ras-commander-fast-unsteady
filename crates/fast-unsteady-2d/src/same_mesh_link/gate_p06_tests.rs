@@ -122,6 +122,7 @@ fn sayers() -> (SameMeshLink, FlowArea) {
         weir_low_station: f32::NAN,
         extends_above_last_knot: false,
         reads: Mutex::default(),
+        breach: None,
     };
     (link, two_cell_area())
 }
@@ -130,9 +131,20 @@ fn sayers() -> (SameMeshLink, FlowArea) {
 /// Gate Flow, Gate Opening, Stage HW, Stage TW, Gate Area, Gate Submergence.
 fn gate_row(link: &SameMeshLink, area: &FlowArea, hw: f32, tw: f32) -> [f32; 6] {
     let stage = [hw, tw, hw, tw].map(f64::from);
-    link.result_sample(area, &stage, &stage, &stage, &[0.0; 3], 0.0, &[])
-        .unwrap()
-        .gate
+    let breach = BreachState::default();
+    link.result_sample(
+        (area, &crate::cell_beds::CellBeds::of(&area.mesh)),
+        &stage,
+        &stage,
+        &stage,
+        &[0.0; 3],
+        0.0,
+        &[],
+        &breach,
+        &|_| 0.0,
+    )
+    .unwrap()
+    .gate
 }
 
 /// Gate Flow of the two openings is the free-sluice law at the reported stages.

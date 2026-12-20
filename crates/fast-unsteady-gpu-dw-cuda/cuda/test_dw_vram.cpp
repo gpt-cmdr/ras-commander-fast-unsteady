@@ -30,6 +30,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1767,6 +1768,139 @@ static int run_lever_regression(const DwTestMesh& mesh) {
     return failures;
 }
 
+// One storm on `mesh`: ten steps with the inflow scaled by `scale`. The freeze length of 4 makes
+// the hierarchy rebuild several times. Returns false, with the message in `error`, on any failure.
+static bool run_storm(const DwTestMesh& mesh, double scale, std::vector<double>& state,
+                      std::string& error) {
+    FuGpuDwMeshDesc mdesc = mesh.desc();
+    FuGpuDwConfig cfg = default_dw_cfg(1e-9);
+    cfg.agmg.freeze_steps = 4;
+    cfg.agmg.use_cuda_graph = 0;
+    FuGpuDwHandle* h = nullptr;
+    if (fu_gpu_dw_create(&mdesc, &cfg, &h) != FU_GPU_AGMG_OK) {
+        error = fu_gpu_dw_last_error(nullptr);
+        return false;
+    }
+    std::vector<FuGpuDwFluxBc> flux_bcs;
+    std::vector<FuGpuDwNormalDepthBc> nd_bcs;
+    for (int32_t y = 260; y < 365; ++y) {
+        const int32_t fw = mesh.west_faces[y];
+        flux_bcs.push_back({fw, 0, 0.0, static_cast<double>(mesh.face_min_elev[fw]) + 4.0});
+        nd_bcs.push_back({mesh.east_faces[y], 0, 0.0015});
+    }
+    bool ok = true;
+    for (int step = 0; step < 10 && ok; ++step) {
+        for (auto& fb : flux_bcs) fb.discharge = -scale * (1800.0 + 350.0 * step);
+        FuGpuDwStepInput in{};
+        in.uniform_rain_rate = -1.0;
+        in.dt = 10.0;
+        in.theta = 1.0;
+        in.stage_tolerance = 0.005;
+        in.volume_tolerance = 0.005;
+        in.max_iterations = 20;
+        in.num_flux_faces = static_cast<int32_t>(flux_bcs.size());
+        in.num_normal_depth_faces = static_cast<int32_t>(nd_bcs.size());
+        in.flux_faces = flux_bcs.data();
+        in.normal_depth_faces = nd_bcs.data();
+        FuGpuDwStepOutput out{};
+        ok = fu_gpu_dw_step(h, &in, &out) == FU_GPU_AGMG_OK;
+    }
+    const size_t n = static_cast<size_t>(mesh.num_cells);
+    state.assign(n + static_cast<size_t>(mesh.num_faces), 0.0);
+    ok = ok && fu_gpu_dw_read_state(h, state.data(), state.data() + n) == FU_GPU_AGMG_OK;
+    if (!ok) error = fu_gpu_dw_last_error(h);
+    fu_gpu_dw_destroy(h);
+    return ok;
+}
+
+// Storms that run at the same time and share the static arrays must end bit for bit as they do
+// alone, for any number of rebuild threads, and the pool must be empty afterwards.
+static int run_shared_session_test(const DwTestMesh& mesh) {
+    std::printf("\n--- Test 5: Concurrent storms on shared static arrays ---\n");
+    const std::vector<double> scales = {1.0, 0.8, 1.25};
+    auto same = [](const std::vector<double>& a, const std::vector<double>& b) {
+        return a.size() == b.size() && !a.empty() &&
+               std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+    };
+    int failures = 0;
+    auto check = [&](bool pass, const char* what) {
+        std::printf("  [%s] %s\n", pass ? "PASS" : "FAIL", what);
+        if (!pass) failures++;
+    };
+
+    std::vector<std::vector<double>> solo(scales.size()), shared(scales.size());
+    std::vector<std::string> errors(scales.size());
+    fu_gpu_dw_set_shared_sessions(0);
+    set_env_var("FAST_UNSTEADY_GPU_AMG_HOST_THREADS", "1");
+    for (size_t s = 0; s < scales.size(); ++s) {
+        if (!run_storm(mesh, scales[s], solo[s], errors[s])) {
+            std::fprintf(stderr, "  [FAIL] solo storm %zu: %s\n", s, errors[s].c_str());
+            return failures + 1;
+        }
+    }
+    check(!same(solo[0], solo[1]) && !same(solo[0], solo[2]), "the storms differ from each other");
+    set_env_var("FAST_UNSTEADY_GPU_AMG_HOST_THREADS", "5");
+    std::vector<double> threaded;
+    check(run_storm(mesh, scales[0], threaded, errors[0]) && same(solo[0], threaded),
+          "five rebuild threads reproduce one thread bit for bit");
+    set_env_var("FAST_UNSTEADY_GPU_AMG_HOST_THREADS", nullptr);
+
+    // Another mesh: same patterns, other bed elevations. It must not receive this mesh's arrays.
+    DwTestMesh other = mesh;
+    for (float& z : other.cell_min_elev) z -= 0.125f;
+    std::vector<double> other_solo, other_shared;
+    if (!run_storm(other, 1.0, other_solo, errors[0])) {
+        std::fprintf(stderr, "  [FAIL] other mesh: %s\n", errors[0].c_str());
+        return failures + 1;
+    }
+
+    fu_gpu_dw_set_shared_sessions(1);
+    // A session that outlives the storms shows how much the pool saves.
+    FuGpuDwMeshDesc mdesc = mesh.desc();
+    FuGpuDwConfig cfg = default_dw_cfg(1e-9);
+    cfg.agmg.use_cuda_graph = 0;
+    FuGpuDwHandle *first = nullptr, *second = nullptr;
+    uint64_t resident = 0, saved = 0;
+    check(fu_gpu_dw_create(&mdesc, &cfg, &first) == FU_GPU_AGMG_OK, "create the first session");
+    fu_gpu_dw_shared_stats(&resident, &saved);
+    const uint64_t one = resident;
+    check(resident > 0, "the first session fills the pool");
+    check(fu_gpu_dw_create(&mdesc, &cfg, &second) == FU_GPU_AGMG_OK, "create the second session");
+    fu_gpu_dw_shared_stats(&resident, &saved);
+    std::printf("  pool: %.1f MiB resident, %.1f MiB saved by the second session\n",
+                static_cast<double>(resident) / (1024.0 * 1024.0),
+                static_cast<double>(saved) / (1024.0 * 1024.0));
+    check(resident == one && saved >= one, "the second session adds no static array");
+    fu_gpu_dw_destroy(first);
+    fu_gpu_dw_destroy(second);
+
+    bool other_ok = false;
+    std::vector<uint8_t> ok(scales.size(), 0);
+    {
+        std::vector<std::thread> threads;
+        for (size_t s = 0; s < scales.size(); ++s) {
+            threads.emplace_back(
+                [&, s] { ok[s] = run_storm(mesh, scales[s], shared[s], errors[s]) ? 1 : 0; });
+        }
+        std::string other_error;
+        threads.emplace_back([&] { other_ok = run_storm(other, 1.0, other_shared, other_error); });
+        for (auto& t : threads) t.join();
+    }
+    for (size_t s = 0; s < scales.size(); ++s) {
+        if (!ok[s]) std::fprintf(stderr, "  storm %zu: %s\n", s, errors[s].c_str());
+        check(ok[s] && same(solo[s], shared[s]), "concurrent storm is bitwise identical to solo");
+    }
+    check(other_ok && same(other_solo, other_shared),
+          "a storm on another mesh at the same time is bitwise identical to solo");
+    fu_gpu_dw_shared_stats(&resident, &saved);
+    check(resident == 0 && saved == 0, "the pool is empty after the last session");
+    uint64_t resident_peak = 0, saved_peak = 0;
+    fu_gpu_dw_shared_peak(&resident_peak, &saved_peak);
+    check(resident_peak >= one && saved_peak >= one, "the pool peaks outlive the sessions");
+    fu_gpu_dw_set_shared_sessions(0);
+    return failures;
+}
+
 int main() {
     std::printf("=== Full VRAM-Resident P06 2D Diffusion Wave Live Verification ===\n");
     FuGpuAgmgDeviceInfo dev{};
@@ -1835,6 +1969,7 @@ int main() {
     failures += run_500k_benchmark(1e-6, mesh500k);
     failures += run_500k_benchmark(1e-9, mesh500k);
     failures += run_lever_regression(mesh500k);
+    failures += run_shared_session_test(mesh500k);
 
     std::printf("\n=== Summary: %s (failures=%d) ===\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
     return failures == 0 ? 0 : 1;

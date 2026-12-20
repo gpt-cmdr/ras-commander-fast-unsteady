@@ -224,7 +224,7 @@ USAGE:
       run; nothing falls back. gpu-amg needs a build with the gpu-amg feature and is otherwise
       refused (route.backend_unavailable). Settings come from FAST_UNSTEADY_AMG_{TOL,MAX_ITERS,
       THREADS,PAR_MIN_N,SMOOTHER,V_FP32,CHEB_DEGREE,CHEB_RATIO} and FAST_UNSTEADY_GPU_AMG_{TOL,MAX_ITERS,
-      MIN_N,DEVICE,CYCLE,FP64,V_FP32,PRECISION,FREEZE_STEPS,MAX_VRAM_MB} plus FAST_UNSTEADY_GPU_POD_K
+      MIN_N,DEVICE,CYCLE,FP64,V_FP32,PRECISION,FREEZE_STEPS,MAX_VRAM_MB,HOST_THREADS} plus FAST_UNSTEADY_GPU_POD_K
       and FAST_UNSTEADY_GPU_VRAM_ACTIVE; a value that cannot be used is refused (solver.setting_invalid) and never
       replaced by a default. The GPU solver accepts a solve when its squared residual is within
       1.05 times the squared tolerance, a residual up to 1.0247 times the tolerance. The
@@ -1043,6 +1043,19 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
             "dry_step_skip": s.vram_dw.dry_step_skip,
             "dry_steps_skipped": s.vram_dw.dry_steps_skipped,
             "face_velocity_envelope": s.vram_dw.face_velocity_envelope,
+            "cert_mode": s.vram_dw.cert_mode,
+            "cert_accept": {
+                "norm_only": s.vram_dw.cert_accept_norm_only,
+                "cert_only": s.vram_dw.cert_accept_cert_only,
+                "both": s.vram_dw.cert_accept_both,
+                "none": s.vram_dw.cert_accept_none,
+            },
+            "cert_sliver_cells": s.vram_dw.cert_sliver_cells,
+            "rebuilds": {
+                "wet": s.vram_dw.rebuilds_wet,
+                "dt": s.vram_dw.rebuilds_dt,
+                "iters": s.vram_dw.rebuilds_iters,
+            },
         },
     })
 }

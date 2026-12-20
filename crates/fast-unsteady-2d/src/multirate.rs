@@ -444,7 +444,7 @@ pub(crate) fn select_partition(
     let mut grad_faces = Vec::with_capacity(eval_faces.len() * 4);
     for &face in &eval_faces {
         grad_faces.push(face);
-        for &(neighbor, _) in gradients[face].tangent() {
+        for (neighbor, _) in gradients.tangent(face) {
             grad_faces.push(neighbor);
         }
     }

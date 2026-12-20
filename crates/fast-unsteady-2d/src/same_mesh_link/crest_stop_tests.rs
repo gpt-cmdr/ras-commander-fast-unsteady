@@ -8,7 +8,7 @@ use crate::forcing::tests::two_cell_area;
 
 /// A one-face connection on the interior face 2 of the two-cell test area (head water in cell 0,
 /// tail water in cell 1) whose table ends at the knot `last`.
-fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, FlowArea) {
+pub(super) fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, FlowArea) {
     let layout = SameMeshLayout {
         name: "BaldEagleCr Sayers Dam".into(),
         structure: 0,
@@ -49,6 +49,7 @@ fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, FlowArea) {
         weir_low_station: f32::NAN,
         extends_above_last_knot: false,
         reads: Mutex::default(),
+        breach: None,
     };
     (link, two_cell_area())
 }
@@ -84,7 +85,8 @@ fn the_section_above_the_crest_top_grows_by_the_face_width() {
 
 /// Both cells at `stage`: the face reads that stage.
 fn check(link: &SameMeshLink, area: &FlowArea, stage: f64, hour: f32) -> Result<(), String> {
-    link.check_crest_reads(area, &[stage; 4], hour)
+    let water = (area, &CellBeds::of(&area.mesh));
+    link.check_crest_reads(water, &[stage; 4], hour, &BreachState::default())
 }
 
 #[test]
@@ -117,7 +119,10 @@ fn a_stepped_face_read_above_its_last_knot_stops_with_the_key() {
     );
     // Unequal stages: the face reads the upper cell's stage.
     let stages = [101.5, 100.9, 101.5, 100.9];
-    let stop = link.check_crest_reads(&area, &stages, 0.0).unwrap_err();
+    let water = (&area, &CellBeds::of(&area.mesh));
+    let stop = link
+        .check_crest_reads(water, &stages, 0.0, &BreachState::default())
+        .unwrap_err();
     assert!(stop.contains("would be read 0.5000 ft above"), "{stop}");
 }
 
@@ -160,9 +165,21 @@ fn the_opt_in_zeros_only_the_initial_ungated_segment_flow() {
     let (mut link, area) = link(101.0, false, false);
     let sample = |link: &SameMeshLink, hour| {
         let stage = [104.0, 103.0, 104.0, 103.0];
-        link.result_sample(&area, &stage, &stage, &stage, &[0.0, 0.0, 6.0], hour, &[])
-            .unwrap()
-            .segment_flows
+        let breach = BreachState::default();
+        let flow = [0.0, 0.0, 6.0];
+        link.result_sample(
+            (&area, &CellBeds::of(&area.mesh)),
+            &stage,
+            &stage,
+            &stage,
+            &flow,
+            hour,
+            &[],
+            &breach,
+            &|_| 0.0,
+        )
+        .unwrap()
+        .segment_flows
     };
     let reference = sample(&link, 0.0);
     assert_eq!(reference[0].abs(), 6.0);

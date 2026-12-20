@@ -1,4 +1,7 @@
-//! User-entered breach on a level-pool connection to 2D perimeter faces.
+//! User-entered breach of an SA/2D connection: the sidecar records, the opening over time, the
+//! piping law and the weir form of an open breach of a level-pool connection. The open breach of
+//! a connection inside one mesh is in `same_mesh_breach`, that of a two-mesh connection in
+//! `mesh_connection`.
 
 use crate::native_pow::pow32;
 use fast_unsteady_bundle::Bundle;
@@ -22,9 +25,13 @@ pub(crate) fn present(bundle: &Bundle) -> Result<bool, String> {
     Ok(sidecar_has_breach(&String::from_utf8_lossy(&sidecar)))
 }
 
-/// Check that optional HDF breach metadata names only the bound connection or
-/// unresolved river records in a 2D-only plan.
-pub(crate) fn check_binding(bundle: &Bundle, name: &str) -> Result<(), String> {
+/// Check the optional HDF breach metadata against the connections `names` whose breach the run
+/// models. The boundary sidecar decides which connections breach: HEC-RAS 7.0.2 breaches a
+/// connection that has a sidecar record without an HDF name (BaldEagle p18 with the p19 Dam
+/// record), and leaves one with an HDF name but no sidecar record alone (BaldEagle p04 with one
+/// levee record). So an HDF name without a record is inert here, and a bound name may be absent
+/// but not repeated. Any other identity is refused when the plan has cross sections.
+pub(crate) fn check_binding(bundle: &Bundle, names: &[&str]) -> Result<(), String> {
     if !bundle.h5.exists(PLAN_GROUP)? {
         return Ok(());
     }
@@ -44,31 +51,44 @@ pub(crate) fn check_binding(bundle: &Bundle, name: &str) -> Result<(), String> {
     if width == 0 || (*count as usize).checked_mul(width) != Some(raw.len()) {
         return Err("invalid breach names dataset size".into());
     }
-    let exact_name = format!("Connection|{name}");
-    let mut bindings = 0;
-    for bytes in raw.chunks_exact(width) {
-        let row = std::str::from_utf8(bytes)
-            .map_err(|error| error.to_string())?
-            .trim_matches(['\0', ' ']);
-        if row == exact_name {
-            bindings += 1;
-        } else if bundle.summary.cross_sections != 0 || !row.starts_with("UnknownType|") {
+    let rows = raw
+        .chunks_exact(width)
+        .map(|bytes| {
+            std::str::from_utf8(bytes)
+                .map(|row| row.trim_matches(['\0', ' ']))
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    check_names(&rows, names, bundle.summary.cross_sections != 0)
+}
+
+/// [`check_binding`] on the trimmed `Names` rows; `river` when the plan has cross sections.
+fn check_names(rows: &[&str], names: &[&str], river: bool) -> Result<(), String> {
+    let mut bound = vec![false; names.len()];
+    for row in rows {
+        let connection = row.strip_prefix("Connection|").map(str::trim);
+        if let Some(i) = names.iter().position(|&name| connection == Some(name)) {
+            if std::mem::replace(&mut bound[i], true) {
+                return Err(format!(
+                    "breach identity {row:?} is repeated in the plan HDF"
+                ));
+            }
+        } else if river || !(connection.is_some() || row.starts_with("UnknownType|")) {
             return Err(format!("unsupported active breach identity {row:?}"));
         }
-    }
-    if bindings != 1 {
-        return Err("breach HDF identity does not bind uniquely to the pool connection".into());
     }
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Input {
     pub node: usize,
     pub station: f32,
     pub growth: Growth,
     pipe_coefficient: f32,
     weir_coefficient: f32,
+    /// Elevation the pipe starts at.
+    pipe_center: f32,
     /// Twice the plan's gravity, in float32 (`plan_gravity`).
     two_g: f32,
     /// The plan's 1D-2D weir submergence decay exponent, applied to the opening's
@@ -95,32 +115,50 @@ impl Input {
     }
 }
 
-/// Parse the executable sidecar record, whose node is the hydraulic structure identity. This
-/// route takes one piping breach with the linear two-point progression table.
-pub(crate) fn read(sidecar: &str, two_g: f32) -> Result<Option<Input>, String> {
-    let records = fast_unsteady_fd1d::breach::read_records(sidecar)?;
-    let record = match records.as_slice() {
-        [] => return Ok(None),
-        [record] => record,
-        _ => return Err("expected one executable breach record".into()),
-    };
-    if record.pipe_center.is_none()
-        || !record.second_flag
-        || record.lateral
-        || !record.table.is_linear()
-    {
-        return Err("unsupported breach controls or progression".into());
+/// Parse the executable sidecar records, whose nodes are the hydraulic structure identities. A
+/// connection takes a piping breach; its progression table may have any admitted form. Empty when
+/// the plan has no executable breach.
+pub(crate) fn read(sidecar: &str, two_g: f32) -> Result<Vec<Input>, String> {
+    let mut inputs: Vec<Input> = Vec::new();
+    for record in fast_unsteady_fd1d::breach::read_records(sidecar)? {
+        let Some(pipe_center) = record
+            .pipe_center
+            .filter(|_| record.second_flag && !record.lateral)
+        else {
+            return Err("unsupported breach controls or progression".into());
+        };
+        if inputs.iter().any(|other| other.node == record.node) {
+            return Err(format!(
+                "more than one breach record for structure node {}",
+                record.node
+            ));
+        }
+        inputs.push(Input {
+            node: record.node,
+            station: record.station,
+            // A piping breach starts at the pipe, not at the crest.
+            growth: record.growth(f32::NAN),
+            pipe_coefficient: record.pipe_coefficient,
+            weir_coefficient: record.weir_coefficient,
+            pipe_center,
+            two_g,
+            submergence_exponent: 1.0,
+        });
     }
-    Ok(Some(Input {
-        node: record.node,
-        station: record.station,
-        // A piping breach starts at the pipe, not at the crest.
-        growth: record.growth(f32::NAN),
-        pipe_coefficient: record.pipe_coefficient,
-        weir_coefficient: record.weir_coefficient,
-        two_g,
-        submergence_exponent: 1.0,
-    }))
+    Ok(inputs)
+}
+
+/// The record of structure node `node`, with the plan's weir submergence decay exponent.
+pub(crate) fn for_node(
+    bundle: &Bundle,
+    records: &[Input],
+    node: usize,
+) -> Result<Option<Input>, String> {
+    let Some(input) = records.iter().find(|input| input.node == node) else {
+        return Ok(None);
+    };
+    let exponent = crate::mesh_connection::weir_decay_exponent(bundle)?;
+    Ok(Some(input.clone().with_submergence_exponent(exponent)))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -143,13 +181,17 @@ impl OpenTransfer {
 }
 
 impl Input {
-    pub(crate) fn weir_coefficient(self) -> f32 {
+    pub(crate) fn weir_coefficient(&self) -> f32 {
         self.weir_coefficient
+    }
+
+    pub(crate) fn pipe_center(&self) -> f32 {
+        self.pipe_center
     }
 
     /// Advance a copy of accepted state. A rejected time step cannot trigger a breach.
     pub(crate) fn trial(
-        self,
+        &self,
         previous: Progress,
         elapsed: f64,
         step_start: f64,
@@ -158,15 +200,19 @@ impl Input {
         self.growth.trial(previous, elapsed, step_start, headwater)
     }
 
-    /// Positive discharge moves water from the pool into the receiving face.
+    /// Positive discharge moves water from the head water to the tail water. A design head that is
+    /// not positive (NaN on a broad crest) takes no ogee correction (derived BaldEagle p04, a
+    /// levee breach slowed to 40 hours: the free factor is 1 to 1e-4). The tail water then reduces
+    /// the weir part by the broad-crested factor, an assumption: the tail water was dry there.
     pub(crate) fn pipe_discharge(
-        self,
+        &self,
         opening: Opening,
         top: f32,
         hw: f32,
         tw: f32,
         design_head: f32,
     ) -> (f32, f32, f32) {
+        let ogee = design_head > 0.0;
         let (flow, area, [slope, _]) = fast_unsteady_fd1d::breach::pipe_discharge(
             opening,
             top,
@@ -176,18 +222,30 @@ impl Input {
             self.two_g,
             pow32,
             |depth, tail_depth| {
-                let ogee = crate::mesh_connection::ogee_ratio(depth / design_head);
-                if tail_depth == 0.0 {
-                    ogee
+                let free = if ogee {
+                    crate::mesh_connection::ogee_ratio(depth / design_head)
                 } else {
-                    ogee * crate::mesh_connection::decayed(
-                        crate::mesh_connection::ogee_submergence((hw - tw) / depth),
-                        self.submergence_exponent,
-                    )
+                    1.0
+                };
+                if tail_depth == 0.0 {
+                    return free;
                 }
+                let drowned = if ogee {
+                    crate::mesh_connection::ogee_submergence((hw - tw) / depth)
+                } else {
+                    fast_unsteady_fd1d::weir_submergence::broad_crest_factor(tail_depth / depth)
+                };
+                free * crate::mesh_connection::decayed(drowned, self.submergence_exponent)
             },
         );
         (flow, area, slope)
+    }
+
+    /// Wetted area of the piping breach, between its end stations on the centerline.
+    pub(crate) fn wetted_pipe(&self, opening: Opening, top: f32, stage: f32) -> f32 {
+        let half = 0.5 * opening.width;
+        let width = (self.station + half) - (self.station - half);
+        width * (top.min(stage) - opening.bottom).max(0.0)
     }
 
     /// Integrate the clipped open-breach crest over one half-face. The tailwater
@@ -199,7 +257,7 @@ impl Input {
     /// area over every piece of the connection, in station order.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_piece(
-        self,
+        &self,
         opening: Opening,
         stage: f32,
         top: f32,
@@ -320,67 +378,143 @@ impl Sample {
     }
 }
 
-/// Project the actively wetted opening onto intervals of the structure centerline.
-pub(crate) fn wetted_interval(
-    opening: Opening,
-    center: f32,
-    stage: f32,
-    [lo, hi]: [f32; 2],
-) -> [f32; 2] {
-    let half_width = 0.5 * opening.width;
-    let bottom_left = center - half_width;
-    let bottom_right = center + half_width;
-    let top = opening.top.unwrap_or(stage).min(stage);
-    let height = (top - opening.bottom).max(0.0);
-    let flat = (hi.min(bottom_right) - lo.max(bottom_left)).max(0.0);
-    let mut area = flat * height;
-    let mut conveyance = flat * pow32(height, 1.5);
-    if opening.side_slope == 0.0 {
-        return [area, conveyance];
-    }
-    let wing = height * opening.side_slope;
-    for (near, far) in [
-        (bottom_left - hi, bottom_left - lo),
-        (lo - bottom_right, hi - bottom_right),
-    ] {
-        let a = near.clamp(0.0, wing);
-        let b = far.clamp(0.0, wing);
-        if b > a {
-            let depth_a = (height - a / opening.side_slope).max(0.0);
-            let depth_b = (height - b / opening.side_slope).max(0.0);
-            area += (b - a) * 0.5 * (depth_a + depth_b);
-            conveyance += 0.4 * opening.side_slope * (pow32(depth_a, 2.5) - pow32(depth_b, 2.5));
-        }
-    }
-    [area, conveyance]
-}
-
 #[cfg(test)]
-mod tests {
-    use super::{Input, Opening, Progress, read, sidecar_has_breach, wetted_interval};
+pub(crate) mod tests {
+    use super::{Input, Opening, Progress, check_names, sidecar_has_breach};
 
     /// 2 x 32.17405: the plan gravity of the BaldEagle plans with a breach.
     const TWO_G: f32 = 2.0 * 32.17405;
 
-    fn record() -> String {
-        let rows: [&[&str]; 5] = [
-            &[
-                "3", "500", ".5", "T", "F", "", "", "", "2.6", "0", "T", "T", "", "0",
-            ],
-            &["200", "595", "", ".5", ".5", "T", "T", "1"],
-            &["661", "0.", "2", "630", "T", "F", "F", "", "", "F", "F"],
-            &["2"],
-            &["0", "0", "1", "1"],
+    /// A breach at station 5, 4 ft wide from 99 ft up with vertical sides, that starts at 105 ft
+    /// as a pipe around 101 ft and forms in an hour.
+    pub(crate) fn small_breach() -> Input {
+        let lines = [
+            row(&[
+                "1", "5", ".5", "T", "F", "", "", "", "2.6", "0", "T", "T", "", "0",
+            ]),
+            row(&["4", "99", "", "0", "0", "T", "T", "1"]),
+            row(&["105", "0.", "1", "101", "T", "F", "F", "", "", "F", "F"]),
+            row(&["2"]),
+            row(&["0", "0", "1", "1"]),
         ];
-        let fields = rows.map(|row| {
-            row.iter()
-                .map(|field| format!("{field:>8}"))
-                .collect::<String>()
-        });
+        read(&sidecar(&[lines.join("\n")]), TWO_G).unwrap().unwrap()
+    }
+
+    fn row(fields: &[&str]) -> String {
+        fields.iter().map(|field| format!("{field:>8}")).collect()
+    }
+
+    /// One record of structure node `node` with the formation table `table`.
+    fn rows(node: &str, table: &[&str]) -> String {
+        let points = (table.len() / 2).to_string();
+        let mut lines = vec![
+            row(&[
+                node, "500", ".5", "T", "F", "", "", "", "2.6", "0", "T", "T", "", "0",
+            ]),
+            row(&["200", "595", "", ".5", ".5", "T", "T", "1"]),
+            row(&["661", "0.", "2", "630", "T", "F", "F", "", "", "F", "F"]),
+            row(&[&points]),
+        ];
+        lines.extend(table.chunks(10).map(row));
+        lines.join("\n")
+    }
+
+    fn sidecar(records: &[String]) -> String {
         format!(
-            "Breach Data\n       1\n{}\nHydrograph Data\n",
-            fields.join("\n")
+            "Breach Data\n{:>8}\n{}\nHydrograph Data\n",
+            records.len(),
+            records.join("\n")
         )
+    }
+
+    fn record() -> String {
+        sidecar(&[rows("3", &["0", "0", "1", "1"])])
+    }
+
+    /// The only record of `sidecar`.
+    fn read(sidecar: &str, two_g: f32) -> Result<Option<Input>, String> {
+        super::read(sidecar, two_g).map(|mut records| {
+            assert!(records.len() < 2);
+            records.pop()
+        })
+    }
+
+    #[test]
+    fn every_record_and_its_whole_formation_table_is_read() {
+        let curve = [
+            "0", "0", ".05", ".006", ".1", ".024", ".5", ".5", ".9", ".976", "1", "1",
+        ];
+        let text = sidecar(&[rows("3", &curve), rows("6", &["0", "0", "1", "1"])]);
+        let records = super::read(&text, TWO_G).unwrap();
+        assert_eq!(
+            records.iter().map(|r| r.node).collect::<Vec<_>>(),
+            [3, 6],
+            "records in sidecar order"
+        );
+        // The fraction of the 200 ft width reached `hours` into the two-hour formation time.
+        let reached = |input: &Input, hours: f64| {
+            let (_, opening) = input.trial(Progress::default(), hours * 3600.0, 0.0, 900.0);
+            opening.unwrap().width / 200.0
+        };
+        // Linear between knots, exact at them.
+        assert_eq!(reached(&records[0], 1.0), 0.5);
+        assert!((reached(&records[0], 0.6) - 0.262).abs() < 1e-6);
+        assert!((reached(&records[0], 0.05) - 0.003).abs() < 1e-7);
+        assert_eq!(reached(&records[1], 0.5), 0.25);
+        for (bad, why) in [
+            (
+                sidecar(&[
+                    rows("3", &["0", "0", "1", "1"]),
+                    rows("3", &["0", "0", "1", "1"]),
+                ]),
+                "one node twice",
+            ),
+            (
+                sidecar(&[rows("3", &["0", "0", ".5", ".6", ".4", ".7", "1", "1"])]),
+                "time goes back",
+            ),
+            (
+                sidecar(&[rows("3", &["0", "0", ".4", ".7", ".5", ".6", "1", "1"])]),
+                "progress goes back",
+            ),
+            (sidecar(&[rows("3", &["0", "0", "1", ".9"])]), "never full"),
+        ] {
+            assert!(super::read(&bad, TWO_G).is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn breach_names_bind_at_most_once_and_the_sidecar_governs_the_rest() {
+        let names = ["Dam", "Upper Levee"];
+        let check = |rows: &[&str], river| check_names(rows, &names, river);
+        check(&["Connection|Dam", "Connection|Upper Levee"], false).unwrap();
+        // A record without a name, a name without a record, and unresolved river rows.
+        check(&["Connection|Other", "UnknownType|River|Reach|100"], false).unwrap();
+        assert!(check(&["Connection|Dam", "Connection|Dam"], false).is_err());
+        assert!(check(&["Inline Structure|River|Reach|100"], false).is_err());
+        assert!(check(&["UnknownType|River|Reach|100"], true).is_err());
+    }
+
+    /// Derived BaldEagle p03 (HEC-RAS 7.0.2): once the pipe bottom is at the final invert the
+    /// pipe keeps growing upward as a square.
+    #[test]
+    fn a_pipe_at_its_final_invert_keeps_growing_upward_as_a_square() {
+        let deep = record().replace("     630       T", "     605       T");
+        let input = read(&deep, TWO_G).unwrap().unwrap();
+        let mut progress = Progress::default();
+        for step in 0..240 {
+            let start = f64::from(step * 20);
+            let (next, opening) = input.trial(progress, start + 20.0, start, 900.0);
+            progress = next;
+            let opening = opening.unwrap();
+            let top = opening.top.unwrap();
+            assert!(
+                (top - opening.bottom - opening.width).abs() < 1e-3,
+                "{opening:?}"
+            );
+        }
+        assert_eq!(progress.opening().unwrap().bottom, 595.0);
+        assert!(progress.opening().unwrap().top.unwrap() > 700.0);
     }
 
     #[test]
@@ -479,7 +613,7 @@ mod tests {
         assert_eq!(result.area, 200.0);
         assert_eq!(running, [result.discharge, result.area]);
         // The plan's weir decay exponent raises the submergence factor only.
-        let decayed = input.with_submergence_exponent(3.0).open_piece(
+        let decayed = input.clone().with_submergence_exponent(3.0).open_piece(
             opening,
             615.0,
             683.0,
@@ -493,7 +627,7 @@ mod tests {
         assert_eq!(decayed.discharge, free * super::pow32(factor, 3.0));
         assert_eq!(decayed.area, result.area);
         assert_eq!(running[1], 400.0);
-        let free_flow = input.with_submergence_exponent(3.0).open_piece(
+        let free_flow = input.clone().with_submergence_exponent(3.0).open_piece(
             opening,
             615.0,
             683.0,
@@ -534,17 +668,15 @@ mod tests {
     }
 
     #[test]
-    fn wetted_area_is_conserved_across_face_intervals() {
+    fn the_wetted_pipe_ends_at_the_water_surface() {
         let opening = Opening {
             width: 12.0,
-            bottom: 10.0,
-            side_slope: 0.5,
-            top: None,
+            bottom: 100.0,
+            side_slope: 0.0,
+            top: Some(112.0),
         };
-        let [left, left_weight] = wetted_interval(opening, 15.0, 14.0, [0.0, 12.0]);
-        let [right, right_weight] = wetted_interval(opening, 15.0, 14.0, [12.0, 30.0]);
-        assert_eq!(left + right, (12.0 + 0.5 * 4.0) * 4.0);
-        assert!((left_weight + right_weight - (12.0 + 0.8 * 0.5 * 4.0) * 8.0).abs() < 1e-5);
+        let area = |stage| small_breach().wetted_pipe(opening, 112.0, stage);
+        assert_eq!([area(99.0), area(104.0), area(120.0)], [0.0, 48.0, 144.0]);
     }
 
     #[test]

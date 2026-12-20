@@ -602,15 +602,17 @@ impl Model {
             let day = (next_hours as f32) / 24.0;
             let (values, days) = &mut face_courant[i];
             let corrections = self.corrections;
-            let (value, face) = area.forcing.visit_face_courants(
+            let (value, face) = area.forcing.update_face_courants(
                 step_seconds,
                 &state.discharge,
                 self.rules.courant_velocity.then_some(&state.stage[..]),
                 courant_scale,
-                |face, courant| {
+                values,
+                days,
+                |value, face_day, courant| {
                     crate::corrections::update_face_courant(
-                        &mut values[face],
-                        &mut days[face],
+                        value,
+                        face_day,
                         courant as f32,
                         day,
                         corrections,
@@ -1826,6 +1828,7 @@ impl Model {
                 &link.output_geometry(),
                 &samples,
                 &blocks,
+                self.start,
             )?;
         }
         Ok(())

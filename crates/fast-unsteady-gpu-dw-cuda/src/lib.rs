@@ -33,8 +33,9 @@ pub use ensemble::{
 };
 pub use loader::{
     AgmgLibrary, CudaDeviceInfo, CudaDwConfig, CudaDwFluxBc, CudaDwMeshDesc, CudaDwNormalDepthBc,
-    CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, CudaHierarchyStats, CudaSolveConfig,
-    CudaSolveInfo, FfiStatus, LIBRARY_STEM, concurrent_sessions, set_concurrent_sessions,
+    CudaDwSolverStats, CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, CudaHierarchyStats,
+    CudaSolveConfig, CudaSolveInfo, FfiStatus, LIBRARY_STEM, concurrent_sessions,
+    set_concurrent_sessions,
 };
 pub use solver::{GpuAmgOptions, GpuAmgSpdSolver, GpuAmgStats, configure, options, stats};
 pub use vram::{VRAM_RESIDENT_ENV, vram_resident_request, vram_resident_request_in};

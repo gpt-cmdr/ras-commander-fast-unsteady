@@ -832,6 +832,18 @@ impl LossState<'_> {
     /// reach the surface. The accepted state is unchanged until
     /// [`accept_trial`](Self::accept_trial).
     pub fn route_trial(&mut self, seconds: f64, rates: &mut [f64]) -> Result<(), String> {
+        self.route_trial_in(None, seconds, rates)
+    }
+
+    /// [`route_trial`](Self::route_trial) on `workers`: every cell routes on its own, so the
+    /// result is the serial result bit for bit.
+    #[inline(never)]
+    pub fn route_trial_in(
+        &mut self,
+        workers: Option<&rayon::ThreadPool>,
+        seconds: f64,
+        rates: &mut [f64],
+    ) -> Result<(), String> {
         if !seconds.is_finite()
             || seconds <= 0.0
             || rates.len() != self.accepted.len()
@@ -839,27 +851,46 @@ impl LossState<'_> {
         {
             return Err("invalid infiltration time step or rainfall rates".into());
         }
-        for (index, rain) in rates.iter_mut().enumerate() {
-            let mut state = self.accepted[index];
-            let pervious = self.loss.pervious[index];
-            let loss = match &self.loss.method {
-                _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
-                Method::CurveNumber {
-                    cells,
-                    reset_seconds,
-                } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
-                Method::DeficitConstant { cells } => {
-                    state.deficit_step(&cells[index], pervious, *rain, seconds)
-                }
-                Method::GreenAmpt { cells } => {
-                    state.green_ampt_step(&cells[index], pervious, *rain, seconds)
-                }
-            };
-            let excess = excess_rate(*rain, pervious, loss);
-            state.rate = loss;
-            state.excess_rate = excess;
-            self.trial[index] = state;
-            *rain = excess;
+        let loss = self.loss;
+        let accepted = &self.accepted;
+        let route = |first: usize, rates: &mut [f64], trial: &mut [CellState]| {
+            for (offset, (rain, trial)) in rates.iter_mut().zip(trial).enumerate() {
+                let index = first + offset;
+                let mut state = accepted[index];
+                let pervious = loss.pervious[index];
+                let infiltration = match &loss.method {
+                    _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
+                    Method::CurveNumber {
+                        cells,
+                        reset_seconds,
+                    } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
+                    Method::DeficitConstant { cells } => {
+                        state.deficit_step(&cells[index], pervious, *rain, seconds)
+                    }
+                    Method::GreenAmpt { cells } => {
+                        state.green_ampt_step(&cells[index], pervious, *rain, seconds)
+                    }
+                };
+                let excess = excess_rate(*rain, pervious, infiltration);
+                state.rate = infiltration;
+                state.excess_rate = excess;
+                *trial = state;
+                *rain = excess;
+            }
+        };
+        match crate::par::pool_for(workers, rates.len(), crate::par::Cost::Light) {
+            Some(pool) => {
+                let run = crate::par::run_length(pool, rates.len());
+                let parts: Vec<_> = rates
+                    .chunks_mut(run)
+                    .zip(self.trial.chunks_mut(run))
+                    .enumerate()
+                    .collect();
+                crate::par::run_parts(pool, parts, |(part, (rates, trial))| {
+                    route(part * run, rates, trial)
+                });
+            }
+            None => route(0, rates, &mut self.trial),
         }
         Ok(())
     }

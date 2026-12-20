@@ -98,6 +98,18 @@ impl NodeVelocityFit {
         nodes: &mut [[f64; 2]],
         active: Option<&[usize]>,
     ) -> Result<(), String> {
+        self.refresh_with(None, face_velocity, nodes, active)
+    }
+
+    /// `refresh` with a worker pool: every node is predicted alone from the face field, so the
+    /// vectors are the serial ones bit for bit.
+    pub(crate) fn refresh_with(
+        &self,
+        workers: Option<&rayon::ThreadPool>,
+        face_velocity: &[f64],
+        nodes: &mut [[f64; 2]],
+        active: Option<&[usize]>,
+    ) -> Result<(), String> {
         if face_velocity.len() != self.face_count || nodes.len() != self.rows.len() {
             return Err("node fit needs the mesh's full face and node fields".into());
         }
@@ -111,17 +123,27 @@ impl NodeVelocityFit {
                 }
             })
         };
+        let cost = crate::par::Cost::Heavy;
         if let Some(active) = active {
             if active.iter().any(|&node| node >= nodes.len()) {
                 return Err("a partial node ID is outside the mesh".into());
             }
-            for &node in active {
-                nodes[node] = predict(&self.rows[node]);
+            if crate::par::pool_for(workers, active.len(), cost).is_some() {
+                let values = crate::par::map_collect(workers, cost, active, |&node| {
+                    predict(&self.rows[node])
+                });
+                for (&node, value) in active.iter().zip(values) {
+                    nodes[node] = value;
+                }
+            } else {
+                for &node in active {
+                    nodes[node] = predict(&self.rows[node]);
+                }
             }
         } else {
-            for (node, row) in nodes.iter_mut().zip(&self.rows) {
-                *node = predict(row);
-            }
+            crate::par::each_mut(workers, cost, nodes, |node, value| {
+                *value = predict(&self.rows[node]);
+            });
         }
         Ok(())
     }

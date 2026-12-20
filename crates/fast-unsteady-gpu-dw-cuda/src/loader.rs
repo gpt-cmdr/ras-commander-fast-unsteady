@@ -342,6 +342,8 @@ impl Default for CudaSolveConfig {
             max_iters: 100,
             cycle_mode: CYCLE_ADAPTIVE,
             precision_mode: PREC_RTZ_Q16_V32,
+            // V-PCG iterations before K-top2 escalation; independent of `max_iters`, which the
+            // plugin treats as a cap only.
             adaptive_switch_iters: 160,
             use_cuda_graph: 1,
             coarsest_max: 64,
@@ -368,6 +370,47 @@ pub struct CudaHierarchyStats {
     pub operator_complexity: f64,
     pub setup_ms_total: f64,
     pub solve_ms_total: f64,
+}
+
+/// Certified-stop mode reported in [`CudaDwSolverStats::cert_mode`]: certificate not armed.
+pub const CERT_MODE_OFF: i32 = -1;
+/// `0.1 * cell_area` row-sum floor (default; not a sound bound on sliver and dry cells).
+pub const CERT_MODE_LEGACY_FLOOR: i32 = 0;
+/// Exact row-sum (Collatz) bound without sliver elimination.
+pub const CERT_MODE_ROW_SUM: i32 = 1;
+/// 1-ring Schur–Collatz barrier certificate (`FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1`).
+pub const CERT_MODE_SCHUR_COLLATZ: i32 = 2;
+
+/// C ABI solver-policy telemetry matching `FuGpuDwSolverStats` (optional export
+/// `fu_gpu_dw_solver_stats`): certified-stop mode, A12 three-way acceptance counts and
+/// hierarchy-refresh rebuild reasons.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CudaDwSolverStats {
+    pub cert_mode: i32,
+    pub adaptive_switch_iters: i32,
+    pub accept_norm_only: u64,
+    pub accept_cert_only: u64,
+    pub accept_both: u64,
+    pub accept_none: u64,
+    pub sliver_selections: u64,
+    pub sliver_cells: u64,
+    pub rebuilds_wet: u64,
+    pub rebuilds_dt: u64,
+    pub rebuilds_iters: u64,
+    pub galerkin_refreshes: u64,
+}
+
+impl CudaDwSolverStats {
+    /// Stable name of [`Self::cert_mode`] for receipts.
+    pub fn cert_mode_name(&self) -> &'static str {
+        match self.cert_mode {
+            CERT_MODE_LEGACY_FLOOR => "legacy-floor",
+            CERT_MODE_ROW_SUM => "row-sum",
+            CERT_MODE_SCHUR_COLLATZ => "schur-collatz",
+            _ => "off",
+        }
+    }
 }
 
 /// C ABI per-solve telemetry struct matching `FuGpuAgmgSolveInfo`.
@@ -410,6 +453,7 @@ type HierarchyStatsFn =
     unsafe extern "C" fn(*const FuGpuAgmgHandle, *mut CudaHierarchyStats) -> i32;
 type DwHierarchyStatsFn =
     unsafe extern "C" fn(*const FuGpuDwHandle, *mut CudaHierarchyStats) -> i32;
+type DwSolverStatsFn = unsafe extern "C" fn(*const FuGpuDwHandle, *mut CudaDwSolverStats) -> i32;
 type SetWarmScaleFn = unsafe extern "C" fn(*mut FuGpuAgmgHandle, f64) -> i32;
 type DwReadCnStateFn = unsafe extern "C" fn(
     *mut FuGpuDwHandle,
@@ -489,6 +533,8 @@ struct DwVelocityEnvelopeSymbols {
 }
 
 type DwSetDryStepSkipFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
+type DwSetSharedSessionsFn = unsafe extern "C" fn(i32) -> i32;
+type DwSharedPeakFn = unsafe extern "C" fn(*mut u64, *mut u64) -> i32;
 
 type DwSetIterationCapFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
 type DwSetWatchFn =
@@ -539,6 +585,7 @@ pub struct AgmgLibrary {
     fn_last_error: LastErrorFn,
     dw_syms: Option<DwSymbols>,
     fn_dw_hierarchy_stats: Option<DwHierarchyStatsFn>,
+    fn_dw_solver_stats: Option<DwSolverStatsFn>,
     fn_set_warm_scale: Option<SetWarmScaleFn>,
     fn_dw_read_cn_state: Option<DwReadCnStateFn>,
     dw_region_syms: Option<DwRegionSymbols>,
@@ -547,6 +594,8 @@ pub struct AgmgLibrary {
     dw_velocity_envelope_syms: Option<DwVelocityEnvelopeSymbols>,
     fn_dw_set_dry_step_skip: Option<DwSetDryStepSkipFn>,
     dw_connection_syms: Option<DwConnectionSymbols>,
+    fn_dw_set_shared_sessions: Option<DwSetSharedSessionsFn>,
+    fn_dw_shared_peak: Option<DwSharedPeakFn>,
 }
 
 // SAFETY: All function pointers reside in `_lib` which lives as long as `AgmgLibrary`.
@@ -710,6 +759,7 @@ impl AgmgLibrary {
             fn_factor_solve_hinted,
             fn_hierarchy_stats,
             fn_dw_hierarchy_stats,
+            fn_dw_solver_stats,
             fn_set_warm_scale,
             fn_dw_read_cn_state,
         ) = unsafe {
@@ -717,6 +767,7 @@ impl AgmgLibrary {
                 load_sym_opt::<FactorSolveHintedFn>(lib.handle, "fu_gpu_agmg_factor_solve_hinted"),
                 load_sym_opt::<HierarchyStatsFn>(lib.handle, "fu_gpu_agmg_hierarchy_stats"),
                 load_sym_opt::<DwHierarchyStatsFn>(lib.handle, "fu_gpu_dw_hierarchy_stats"),
+                load_sym_opt::<DwSolverStatsFn>(lib.handle, "fu_gpu_dw_solver_stats"),
                 load_sym_opt::<SetWarmScaleFn>(lib.handle, "fu_gpu_agmg_set_warm_scale"),
                 load_sym_opt::<DwReadCnStateFn>(lib.handle, "fu_gpu_dw_read_cn_state"),
             )
@@ -834,7 +885,17 @@ impl AgmgLibrary {
             }
         };
 
+        // SAFETY: signatures match the shared-session exports in the header.
+        let (fn_dw_set_shared_sessions, fn_dw_shared_peak) = unsafe {
+            (
+                load_sym_opt::<DwSetSharedSessionsFn>(lib.handle, "fu_gpu_dw_set_shared_sessions"),
+                load_sym_opt::<DwSharedPeakFn>(lib.handle, "fu_gpu_dw_shared_peak"),
+            )
+        };
+
         Ok(Self {
+            fn_dw_set_shared_sessions,
+            fn_dw_shared_peak,
             _lib: lib,
             loaded_path,
             fn_probe,
@@ -849,6 +910,7 @@ impl AgmgLibrary {
             fn_set_warm_scale,
             fn_dw_read_cn_state,
             fn_dw_hierarchy_stats,
+            fn_dw_solver_stats,
             dw_region_syms,
             ens_syms,
             dw_envelope_syms,
@@ -929,6 +991,16 @@ impl AgmgLibrary {
         self.dw_syms.is_some()
     }
 
+    /// Shared static device buffers of concurrent sessions: the most bytes resident at once, and
+    /// the most bytes sharing avoided at once. `None` when the plugin does not export them.
+    pub fn dw_shared_peak(&self) -> Option<(u64, u64)> {
+        let stats = self.fn_dw_shared_peak?;
+        let (mut resident, mut saved) = (0_u64, 0_u64);
+        // SAFETY: both pointers are valid for one write each.
+        let rc = unsafe { stats(&mut resident, &mut saved) };
+        (FfiStatus::from_code(rc) == FfiStatus::Ok).then_some((resident, saved))
+    }
+
     pub(crate) fn dw_last_error(&self, handle: *const FuGpuDwHandle) -> String {
         let Some(syms) = self.dw_syms else {
             return "loaded CUDA plugin does not export fu_gpu_dw_*".into();
@@ -960,6 +1032,12 @@ impl AgmgLibrary {
                 "loaded CUDA plugin does not export fu_gpu_dw_*".into(),
             ));
         };
+        // Concurrent storm sessions hold one device copy of their equal static arrays. An older
+        // plugin without the export gives every session its own copy.
+        if let Some(set_shared) = self.fn_dw_set_shared_sessions {
+            // SAFETY: the export takes a plain flag.
+            unsafe { set_shared(i32::from(concurrent_sessions())) };
+        }
         let mut raw: *mut FuGpuDwHandle = std::ptr::null_mut();
         // SAFETY: caller guarantees `mesh` pointers are valid for the duration of this FFI call.
         let rc = unsafe { (syms.fn_create)(mesh, cfg, &mut raw) };
@@ -1029,6 +1107,16 @@ impl GpuDwHandle {
         let f = self.lib.fn_dw_hierarchy_stats?;
         let mut out = CudaHierarchyStats::default();
         // SAFETY: `out` is valid `#[repr(C)]` memory matching `FuGpuAgmgHierarchyStats`.
+        let rc = unsafe { f(self.raw, &mut out) };
+        (FfiStatus::from_code(rc) == FfiStatus::Ok).then_some(out)
+    }
+
+    /// Solver-policy telemetry (certified-stop mode, A12 acceptance counts, rebuild
+    /// reasons), when the plugin exports `fu_gpu_dw_solver_stats`.
+    pub fn solver_stats(&self) -> Option<CudaDwSolverStats> {
+        let f = self.lib.fn_dw_solver_stats?;
+        let mut out = CudaDwSolverStats::default();
+        // SAFETY: `out` is valid `#[repr(C)]` memory matching `FuGpuDwSolverStats`.
         let rc = unsafe { f(self.raw, &mut out) };
         (FfiStatus::from_code(rc) == FfiStatus::Ok).then_some(out)
     }
@@ -1563,6 +1651,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CudaSolveConfig>(), 72);
         assert_eq!(std::mem::size_of::<CudaSolveInfo>(), 64);
         assert_eq!(std::mem::size_of::<CudaHierarchyStats>(), 56);
+        assert_eq!(std::mem::size_of::<CudaDwSolverStats>(), 88);
         assert_eq!(std::mem::size_of::<CudaDwStageBc>(), 24);
         assert_eq!(std::mem::size_of::<CudaDwFluxBc>(), 32);
         assert_eq!(std::mem::size_of::<CudaDwNormalDepthBc>(), 16);

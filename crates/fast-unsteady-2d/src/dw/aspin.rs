@@ -12,6 +12,7 @@
 use super::StorageCache;
 #[cfg(feature = "faer")]
 use super::{RESIDUAL_AREA_FRACTION, storage_hinted};
+use crate::cell_beds::CellBeds;
 use crate::geometry::FlowArea;
 use fast_unsteady_linalg::CsrMatrix;
 use rayon::ThreadPool;
@@ -151,6 +152,7 @@ impl AspinWorkspace {
     pub(super) fn try_collapse(
         &mut self,
         area: &FlowArea,
+        beds: &CellBeds,
         face_slots: &[Option<usize>],
         matrix: &CsrMatrix,
         pressure_diag: &[f64],
@@ -166,6 +168,7 @@ impl AspinWorkspace {
         {
             let _ = (
                 area,
+                beds,
                 face_slots,
                 matrix,
                 pressure_diag,
@@ -195,7 +198,7 @@ impl AspinWorkspace {
 
             // Seed all failing wet cells (plus any below-invert cells with large residual).
             for i in 0..n {
-                let z_min = f64::from(mesh.cells[i].minimum_elevation);
+                let z_min = beds.levels()[i];
                 let z = stage[i];
                 if z > z_min && rhs[i].abs() / residual_area[i] >= volume_tolerance {
                     self.mark[i] = epoch;
@@ -287,6 +290,7 @@ impl AspinWorkspace {
             let solve_one = |comp: &[usize]| -> Option<Vec<f64>> {
                 solve_component(
                     area,
+                    beds,
                     matrix,
                     pressure_diag,
                     rhs,
@@ -317,7 +321,7 @@ impl AspinWorkspace {
                 for (&cell, &z) in comp.iter().zip(&z_new) {
                     if z.is_finite() {
                         stage[cell] = z;
-                        storage.refresh(area, cell, z);
+                        storage.refresh(area, beds, cell, z);
                         updated_any = true;
                     }
                 }
@@ -336,6 +340,7 @@ impl AspinWorkspace {
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn solve_component(
     area: &FlowArea,
+    beds: &CellBeds,
     matrix: &CsrMatrix,
     pressure_diag: &[f64],
     rhs: &[f64],
@@ -357,7 +362,7 @@ fn solve_component(
         let cell = comp[0];
         let p_diag = pressure_diag[cell];
         let surf = f64::from(mesh.cells[cell].surface_area);
-        let z_min = f64::from(mesh.cells[cell].minimum_elevation);
+        let z_min = beds.levels()[cell];
         let mut z = stage[cell];
         let mut brk = storage_brks[cell];
         let (mut vol, mut s_area) = storage_vals[cell];
@@ -377,7 +382,7 @@ fn solve_component(
                 return None;
             }
             z += dz;
-            (vol, s_area) = storage_hinted(area, cell, z, &mut brk);
+            (vol, s_area) = storage_hinted(area, beds, cell, z, &mut brk);
         }
         return Some(vec![z]);
     }
@@ -451,10 +456,7 @@ fn solve_component(
             f64::from(mesh.cells[comp[0]].surface_area),
             f64::from(mesh.cells[comp[1]].surface_area),
         ];
-        let z_min = [
-            f64::from(mesh.cells[comp[0]].minimum_elevation),
-            f64::from(mesh.cells[comp[1]].minimum_elevation),
-        ];
+        let z_min = [beds.levels()[comp[0]], beds.levels()[comp[1]]];
         for iter in 0..max_iters {
             if iter > 0 {
                 compute_pz(&z_loc, &mut p_z);
@@ -498,7 +500,7 @@ fn solve_component(
             z_loc[1] += dz1;
             for p in 0..2 {
                 (vol_loc[p], area_loc[p]) =
-                    storage_hinted(area, comp[p], z_loc[p], &mut brk_loc[p]);
+                    storage_hinted(area, beds, comp[p], z_loc[p], &mut brk_loc[p]);
             }
         }
         return Some(z_loc);
@@ -549,7 +551,7 @@ fn solve_component(
         for p in 0..m {
             let cell = comp[p];
             let surf = f64::from(mesh.cells[cell].surface_area);
-            let z_min = f64::from(mesh.cells[cell].minimum_elevation);
+            let z_min = beds.levels()[cell];
             res[p] = b_loc[p] - vol_loc[p] - p_z[p];
             if z_loc[p] > z_min {
                 let ra = area_loc[p].max(RESIDUAL_AREA_FRACTION * surf);
@@ -570,7 +572,8 @@ fn solve_component(
                 return None;
             }
             z_loc[p] += dz[p];
-            (vol_loc[p], area_loc[p]) = storage_hinted(area, comp[p], z_loc[p], &mut brk_loc[p]);
+            (vol_loc[p], area_loc[p]) =
+                storage_hinted(area, beds, comp[p], z_loc[p], &mut brk_loc[p]);
         }
     }
     Some(z_loc)

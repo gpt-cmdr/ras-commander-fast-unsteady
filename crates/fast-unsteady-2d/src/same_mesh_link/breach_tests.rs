@@ -1,0 +1,125 @@
+//! A breach of the one-face connection of `crest_stop_tests`, with and without a gate.
+
+use super::crest_stop_tests::link;
+use super::*;
+use crate::breach::tests::small_breach;
+use crate::dw::InteriorFlux;
+
+/// The connection under a level crest at 104 ft that `small_breach` opens.
+fn breached(gated: bool) -> (SameMeshLink, FlowArea) {
+    let (mut link, area) = link(104.0, false, gated);
+    link.layout.crest = vec![[0.0, 104.0], [10.0, 104.0]];
+    link.breach = Some(LinkBreach::new(small_breach(), &link.layout, f32::NAN).unwrap());
+    (link, area)
+}
+
+/// Head water above the trigger in cell 0, tail water in cell 1.
+const STAGE: [f64; 4] = [106.0, 101.5, 106.0, 101.5];
+
+/// The transfers of a piping step, and its output row.
+fn piping_step(gated: bool) -> (Vec<Transfer>, MeshLinkSample) {
+    let (link, area) = breached(gated);
+    let beds = CellBeds::of(&area.mesh);
+    let mut states = [BreachState::default()];
+    link.begin_breach_step(&mut states[0], (&area, &beds), &STAGE, [0.0, 3600.0])
+        .unwrap();
+    assert!(states[0].piping());
+    let transfers = StructureFlux {
+        links: &[&link],
+        breaches: &states,
+        area: &area,
+        beds: &beds,
+        hour: 1.0,
+        last: Default::default(),
+        tolerance: None,
+        applied: Default::default(),
+    }
+    .evaluate(&STAGE)
+    .unwrap();
+    let sample = link
+        .result_sample(
+            (&area, &beds),
+            &STAGE,
+            &STAGE,
+            &STAGE,
+            &[0.0; 3],
+            1.0,
+            &transfers,
+            &states[0],
+            &|_| 0.0,
+        )
+        .unwrap();
+    (transfers, sample)
+}
+
+#[test]
+fn the_pipe_beside_a_gate_moves_water_between_the_cells() {
+    let (transfers, sample) = piping_step(true);
+    let [gate, pipe] = transfers.as_slice() else {
+        panic!("{transfers:?}");
+    };
+    let breach_flow = sample.breach.unwrap().values[6];
+    assert!(breach_flow > 0.0);
+    assert_eq!(pipe.headwater_flow(), breach_flow);
+    assert_eq!(
+        sample.segment_flows[0],
+        gate.headwater_flow() + pipe.headwater_flow()
+    );
+}
+
+#[test]
+fn the_pipe_of_an_ungated_connection_is_reported_but_moves_no_water() {
+    let (transfers, sample) = piping_step(false);
+    assert!(transfers.is_empty(), "{transfers:?}");
+    let breach_flow = sample.breach.unwrap().values[6];
+    assert!(breach_flow > 0.0);
+    let [total, weir, ..] = sample.structure;
+    assert_eq!(
+        [total, weir, sample.segment_flows[0]],
+        [breach_flow, 0.0, breach_flow]
+    );
+}
+
+/// A face is read above its last knot without a stop once the breach has cut it, not before.
+#[test]
+fn a_face_the_breach_has_cut_does_not_stop_above_its_last_knot() {
+    let (mut link, area) = breached(false);
+    link.crest[0].stepped = true;
+    let beds = CellBeds::of(&area.mesh);
+    let mut state = BreachState::default();
+    let mut stops = [0.0, 3600.0, 7200.0].map(|start| {
+        link.begin_breach_step(&mut state, (&area, &beds), &STAGE, [start, start + 3600.0])
+            .unwrap();
+        link.check_crest_reads((&area, &beds), &STAGE, 1.0, &state)
+            .is_err()
+    });
+    assert_eq!(stops, [true, true, false]);
+    // A face beside the cut keeps the stop.
+    link.crest.push(link.crest[0]);
+    link.layout.faces.push(2);
+    stops[2] = link
+        .check_crest_reads((&area, &beds), &STAGE, 1.0, &state)
+        .is_err();
+    assert_eq!(stops, [true; 3]);
+}
+
+/// The opening a step ends with is cut into the crest for the next one, and is known before it
+/// so that the volume of the step's output counts the lowered beds.
+#[test]
+fn the_crest_is_cut_one_step_after_the_opening() {
+    let (link, area) = breached(false);
+    let beds = CellBeds::of(&area.mesh);
+    let mut state = BreachState::default();
+    let mut step = |hours: [f64; 2]| {
+        let seconds = hours.map(|h| h * 3600.0);
+        link.begin_breach_step(&mut state, (&area, &beds), &STAGE, seconds)
+            .unwrap();
+        let read = state.cut_faces().map(|cut| (cut.face, cut.invert()));
+        let next = state.new_cut().collect::<Vec<_>>();
+        (state.piping(), read.collect::<Vec<_>>(), next)
+    };
+    assert_eq!(step([0.0, 1.0]), (true, vec![], vec![]));
+    let opening = vec![(2, 99.0)];
+    assert_eq!(step([1.0, 2.0]), (false, vec![], opening.clone()));
+    assert_eq!(step([2.0, 3.0]), (false, opening, vec![]));
+}

@@ -4,11 +4,13 @@ use super::boundary::Prescription;
 use super::step::{StepControls, SweElm};
 use crate::additional_outputs::AdditionalOutputs;
 use crate::boundary::{BoundaryKind, BoundaryLine};
+use crate::cell_beds::CellBeds;
 use crate::coupling::{PoolConnection, warmup_outflow_fraction};
 use crate::forcing::starting_perimeter_section;
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage;
 use crate::infiltration::{InfiltrationLoss, LossState};
+use crate::mesh::Mesh;
 use crate::model::{AreaOutput, Model, Output, PriorState, RegionRun};
 use crate::precipitation::{GriddedRain, RainState};
 use crate::reference_output::Samples;
@@ -17,6 +19,7 @@ use crate::route::{
     admission::{Gate, GateSet},
 };
 use crate::route::{has_gridded_rain, swe_rain_refusal};
+use crate::same_mesh_breach::BreachState;
 use crate::same_mesh_link::SameMeshLink;
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_linalg::LinearSolver;
@@ -171,17 +174,20 @@ pub(crate) fn results_with_options(
 
 /// The mesh-overflow connections of a run. Their crest sections sit in the face tables, so the
 /// ordinary face equations carry the flow; this keeps the stage each step starts from, which the
-/// connection rows report, and samples the rows.
+/// connection rows report, and samples the rows. The reader takes no breach of these connections
+/// with SWE-ELM, so the beds stay the mesh's own and no face is cut.
 struct OverflowRows<'a> {
     links: &'a [SameMeshLink],
+    beds: CellBeds,
     step_start: Vec<f64>,
     rows: Vec<Vec<MeshLinkSample>>,
 }
 
 impl<'a> OverflowRows<'a> {
-    fn new(links: &'a [SameMeshLink]) -> Self {
+    fn new(links: &'a [SameMeshLink], mesh: &Mesh) -> Self {
         Self {
             links,
+            beds: CellBeds::of(mesh),
             step_start: Vec::new(),
             rows: Vec::new(),
         }
@@ -193,7 +199,7 @@ impl<'a> OverflowRows<'a> {
             return Ok(());
         }
         for link in self.links {
-            link.check_crest_reads(area, stage, hour)?;
+            link.check_crest_reads((area, &self.beds), stage, hour, &BreachState::default())?;
         }
         self.step_start.clear();
         self.step_start.extend_from_slice(stage);
@@ -215,7 +221,19 @@ impl<'a> OverflowRows<'a> {
         let row = self
             .links
             .iter()
-            .map(|link| link.result_sample(area, stage, stage, report, flow, hour, &[]))
+            .map(|link| {
+                link.result_sample(
+                    (area, &self.beds),
+                    stage,
+                    stage,
+                    report,
+                    flow,
+                    hour,
+                    &[],
+                    &BreachState::default(),
+                    &|_| f64::NAN,
+                )
+            })
             .collect::<Result<_, _>>()?;
         self.rows.push(row);
         Ok(())
@@ -385,7 +403,7 @@ fn run_fixed_step(
     let locations = model.reference_locations.first().filter(|l| !l.is_empty());
     output.reference = locations.map(|l| Samples::new(l, &area.mesh, l.initial_elevation));
     let mut regions = model.calibration.as_ref().map(RegionRun::start);
-    let mut overflow = OverflowRows::new(&model.same_mesh_links);
+    let mut overflow = OverflowRows::new(&model.same_mesh_links, &area.mesh);
     if regions.is_some() || locations.is_some() || !overflow.links.is_empty() {
         engine.track_sections(
             locations

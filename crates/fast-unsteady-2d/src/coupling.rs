@@ -8,6 +8,9 @@ pub(crate) use self::series::Series;
 use crate::boundary::BoundaryLine;
 use crate::breach;
 use crate::geometry::{Geometry, rows};
+use crate::mesh_connection::{
+    ConnectionSide, MeshConnection, crest_flow_back, decayed, ogee_submergence,
+};
 use crate::native_pow::{half_power32, pow32};
 use crate::plan_gravity::plan_two_g;
 use crate::same_mesh_link::GateCoefficients;
@@ -152,13 +155,56 @@ struct Crest {
     design_head: f32,
     /// The crest-law switch (`TWO_MESH_CREST_LAWS_ENV`) is on; it covers this pool path too.
     crest_laws: bool,
+    /// The perimeter the crest discharges to, for the tail water over a submerged crest. `None`
+    /// stops a run whose tail water rises above the crest.
+    tail_side: Option<ConnectionSide>,
+    /// The plan's 1D-2D weir submergence decay exponent.
+    decay: f32,
     spans: Vec<CrestSpan>,
+}
+
+impl Crest {
+    /// Whether the tail-water line over a span is established: the face point at its end of the
+    /// interval has a stage face. A span without one stops the run when its tail water rises above
+    /// the crest (BaldEagle p02 has one such point, 1,400 ft from the spillway).
+    fn has_tail_line(&self, span: &CrestSpan) -> bool {
+        self.tail_side
+            .as_ref()
+            .is_some_and(|side| side.point_faces[span.interval + span.half].is_some())
+    }
+
+    /// Submergence factor and tail-water to head-water depth ratio of one wetted span, from the
+    /// mean of the tail-water line over it. A span whose mean tail water is not above the crest
+    /// discharges freely.
+    ///
+    /// The line runs from the face-point stage to the cell stage at mid-face, as between two
+    /// meshes; the point takes the face water surface, not the reported mean of its two cells.
+    /// Fed the HEC-RAS 7.0.2 stages of derived BaldEagle p04 (breach off), this gives the
+    /// spillway's segment flows within 0.5 cfs of up to 39,000 cfs on all 3,254 overtopped
+    /// one-minute rows; the reported point stages miss by up to 600 cfs.
+    ///
+    /// Where the mean tail water is above the pool the span flows back ([`crest_flow_back`]).
+    fn submergence(&self, span: &CrestSpan, stage: f32, line: [f32; 2]) -> [f32; 2] {
+        let tail = [span.station_start, span.station_end].map(|x| line[0] * x + line[1]);
+        let mean_tail = (tail[0] + tail[1]) * 0.5;
+        if mean_tail <= span.elevation {
+            return [1.0, 0.0];
+        }
+        let head = stage - span.elevation;
+        [
+            decayed(ogee_submergence((stage - mean_tail) / head), self.decay),
+            ((mean_tail - span.elevation) / head).min(1.0),
+        ]
+    }
 }
 
 #[derive(Debug)]
 struct CrestSpan {
     face: usize,
     cell: usize,
+    /// Tail-water face interval holding the span, and which half of it.
+    interval: usize,
+    half: usize,
     /// Minimum elevation of the cell.
     floor: f32,
     elevation: f32,
@@ -186,6 +232,8 @@ pub(crate) struct ConnectionStep {
     pub(crate) wetted_crests: Vec<(usize, f32)>,
     stage_at_assembly: f32,
     weir_coefficient: f32,
+    /// Sum over the crest spans of discharge times tail-water to head-water depth.
+    weighted_submergence: f32,
     tailwater: Vec<f64>,
     level_ft: f64,
     breach: Option<breach::Sample>,
@@ -246,11 +294,9 @@ impl PoolConnection {
         if mesh_links::check(bundle, geometry, &attributes)? && pool_count == 0 {
             return Ok(None);
         }
-        if pool_count != 1 || conn_count != 1 {
-            return Err("DW coupling requires one storage area and one connection".into());
-        }
+        let row = storage_connection(pool_count, &attributes)?;
         let pool = &h.compound_strings(&format!("{STORAGE}/Attributes"), &["Name", "Mode"])?[0];
-        let item = &attributes[0];
+        let item = &attributes[row];
         if pool[1] != "Elev Vol RC"
             || item[0] != "Connection"
             || item[1] != "Weir/Gate/Culverts"
@@ -258,8 +304,8 @@ impl PoolConnection {
             || item[3] != pool[0]
             || item[4] != "2D"
             || item[6] != "Ogee"
-            || h.compound_number(&id_key, "Culvert Groups")?[0] != 0.0
-            || h.compound_number(&id_key, "Gate Groups")?[0] != 1.0
+            || h.compound_number(&id_key, "Culvert Groups")?[row] != 0.0
+            || h.compound_number(&id_key, "Gate Groups")?[row] != 1.0
         {
             return Err("unsupported storage-to-2D connection controls".into());
         }
@@ -289,10 +335,10 @@ impl PoolConnection {
         }
 
         let connectivity = WeirConnectivityTable::read(bundle)?;
-        if !connectivity.side(0, &item[7], "HW")?.is_empty() {
+        if !connectivity.side(row, &item[7], "HW")?.is_empty() {
             return Err("invalid storage tailwater face-point sequence".into());
         }
-        let tw_rows = connectivity.side(0, &item[7], "TW")?;
+        let tw_rows = connectivity.side(row, &item[7], "TW")?;
         if tw_rows.len() < 2 {
             return Err("storage connection has no ordered face-point stations".into());
         }
@@ -316,12 +362,28 @@ impl PoolConnection {
             sections.push((lo, hi, face, cell));
         }
 
-        if shape(GATE)? != 1 {
+        // Gate groups and openings of every structure share one table each. A plan with one
+        // connection has no other rows to tell apart.
+        let alone = conn_count == 1;
+        let rows_of = |path: &str, rows: usize| -> Result<Vec<usize>, String> {
+            if alone {
+                return Ok((0..rows).collect());
+            }
+            let ids = h.compound_number(path, "Structure ID")?;
+            Ok((0..rows).filter(|&i| ids[i] == row as f64).collect())
+        };
+        let group_count = shape(GATE)?;
+        let groups = rows_of(GATE, group_count as usize)?;
+        let &[group] = groups.as_slice() else {
             return Err("storage connection requires one gate group".into());
-        }
-        let gate_name = &h.compound_strings(GATE, &["Name"])?[0][0];
-        let gate_stations = h.compound_f32(OPENINGS, "Station")?;
-        let gate_field = |field| h.compound_f32(GATE, field).map(|v| v[0]);
+        };
+        let gate_name = &h.compound_strings(GATE, &["Name"])?[group][0];
+        let all_stations = h.compound_f32(OPENINGS, "Station")?;
+        let gate_stations: Vec<f32> = rows_of(OPENINGS, all_stations.len())?
+            .into_iter()
+            .map(|i| all_stations[i])
+            .collect();
+        let gate_field = |field| h.compound_f32(GATE, field).map(|v| v[group]);
         let mut face_cells = Vec::new();
         let reference_station = gate_stations.iter().sum::<f32>() / gate_stations.len() as f32;
         for &station in &gate_stations {
@@ -363,8 +425,8 @@ impl PoolConnection {
             broad_crested: h
                 .compound_strings(GATE, &["Spillway Shape"])
                 .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .is_some_and(|row| row[0] == "Broad Crested"),
+                .and_then(|rows| rows.into_iter().nth(group))
+                .is_some_and(|shape| shape[0] == "Broad Crested"),
             two_g,
         };
         let usable = [law.orifice_coefficient, law.weir_coefficient]
@@ -408,12 +470,31 @@ impl PoolConnection {
         {
             return Err("invalid storage sluice dimensions or coefficient".into());
         }
-        let profile = rows::<2, _>(
+        let mut profile = rows::<2, _>(
             h.f32_array(&format!("{STRUCTURES}/Profile Data"))?,
             STRUCTURES,
         )?;
-        let design_head = h.compound_f32(&id_key, "Weir Design EG Head")?[0];
-        let approach = h.compound_f32(&id_key, "Weir Design Spillway HT")?[0];
+        if !alone {
+            let table = format!("{STRUCTURES}/Table Info");
+            let field = |name: &str| {
+                h.compound_number(&table, name).and_then(|values| {
+                    values
+                        .get(row)
+                        .filter(|value| **value >= 0.0)
+                        .map(|&value| value as usize)
+                        .ok_or_else(|| format!("{table}: no {name} for the storage connection"))
+                })
+            };
+            let start = field("Centerline Profile (Index)")?;
+            let count = field("Centerline Profile (Count)")?;
+            profile = start
+                .checked_add(count)
+                .and_then(|end| profile.get(start..end))
+                .ok_or("invalid storage connection centerline profile range")?
+                .to_vec();
+        }
+        let design_head = h.compound_f32(&id_key, "Weir Design EG Head")?[row];
+        let approach = h.compound_f32(&id_key, "Weir Design Spillway HT")?[row];
         if !design_head.is_finite()
             || design_head <= 0.0
             || !approach.is_finite()
@@ -424,9 +505,18 @@ impl PoolConnection {
             return Err("unqualified ogee spillway approach/design-head ratio".into());
         }
         let mut crest = Crest {
-            coefficient: h.compound_f32(&id_key, "Weir Coef")?[0],
+            coefficient: h.compound_f32(&id_key, "Weir Coef")?[row],
             design_head,
             crest_laws: crate::mesh_connection::two_mesh_crest_laws_from_env()?,
+            tail_side: crate::mesh_connection::read_side_with_gaps(
+                &item[7],
+                "TW",
+                area,
+                &geometry.areas[area],
+                &tw_rows,
+            )
+            .ok(),
+            decay: crate::mesh_connection::weir_decay_exponent(bundle)?,
             spans: Vec::new(),
         };
         let profile_spans: Vec<_> = profile
@@ -440,11 +530,11 @@ impl PoolConnection {
         {
             return Err("storage connection requires horizontal crest spans".into());
         }
-        for &(lo, hi, face, cell) in &sections {
+        for (interval, &(lo, hi, face, cell)) in sections.iter().enumerate() {
             // The connection integrates each half-face separately before
             // accumulating its transfer in single precision.
             let mid = 0.5 * (lo + hi);
-            for (lo, hi) in [(lo, mid), (mid, hi)] {
+            for (half, (lo, hi)) in [(lo, mid), (mid, hi)].into_iter().enumerate() {
                 for &([start, elevation], [end, _]) in &profile_spans {
                     let station_start = start.max(lo);
                     let station_end = end.min(hi);
@@ -457,6 +547,8 @@ impl PoolConnection {
                         crest.spans.push(CrestSpan {
                             face,
                             cell,
+                            interval,
+                            half,
                             floor: geometry.areas[area].mesh.cells[cell].minimum_elevation,
                             elevation,
                             length: station_end - station_start,
@@ -470,24 +562,18 @@ impl PoolConnection {
         let sidecar =
             std::fs::read(&bundle.summary.boundary_sidecar.path).map_err(|e| e.to_string())?;
         let sidecar = String::from_utf8_lossy(&sidecar);
-        let node = h.compound_number(&id_key, "SNN ID")?[0] as usize;
+        let node = h.compound_number(&id_key, "SNN ID")?[row] as usize;
         let ruleset = bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70);
-        let breach = breach::read(&sidecar, gate.two_g)?
-            .map(|input| {
-                crate::mesh_connection::weir_decay_exponent(bundle)
-                    .map(|exponent| input.with_submergence_exponent(exponent))
-            })
-            .transpose()?;
-        if let Some(input) = breach
-            && (input.node != node
-                || ruleset != RuleSet::Hecras70
+        let breach = breach::for_node(bundle, &breach::read(&sidecar, gate.two_g)?, node)?;
+        if let Some(input) = &breach
+            && (ruleset != RuleSet::Hecras70
                 || input.station - input.growth.final_width * 0.5 < profile[0][0]
                 || input.station + input.growth.final_width * 0.5 > profile.last().unwrap()[0])
         {
             return Err("unsupported breach structure binding or centerline extent".into());
         }
         // The open breach is cut into one level crest span: its full top width must lie on it.
-        let breach_top = match breach {
+        let breach_top = match &breach {
             Some(input) => {
                 let span = profile_spans.iter().find(|([start, _], [end, _])| {
                     *start <= input.station && input.station <= *end
@@ -509,7 +595,6 @@ impl PoolConnection {
         };
         let breach = breach.map(|input| input.with_crest(breach_top));
         let breach_pool_iterations = if breach.is_some() {
-            breach::check_binding(bundle, &item[7])?;
             let params = &bundle.summary.plan_parameters;
             if params.get("1D Theta").and_then(|value| value.as_f64()) != Some(1.0) {
                 return Err("breach storage area iteration requires 1D Theta of 1".into());
@@ -577,7 +662,7 @@ impl PoolConnection {
             gate_name: gate_name.clone(),
             node_pointer: i32::try_from(node).map_err(|_| "storage node pointer exceeds int32")?,
             reference_station,
-            breach_station: breach.map(|input| input.station),
+            breach_station: breach.as_ref().map(|input| input.station),
             tailwater_face_points: face_points
                 .iter()
                 .map(|&fp| i32::try_from(fp).map_err(|e| e.to_string()))
@@ -625,6 +710,18 @@ impl PoolConnection {
             .iter()
             .flatten()
             .map(|face| face.face)
+    }
+
+    /// Stop where the tail water rises above the crest: the submerged crest was compared with
+    /// HEC-RAS on diffusion-wave plans only.
+    pub(crate) fn require_free_crest(&mut self) {
+        self.crest.tail_side = None;
+    }
+
+    /// Structure node and name of the breached connection.
+    pub(crate) fn breach_identity(&self) -> Option<(usize, &str)> {
+        let name = self.output_geometry.connection_name.as_str();
+        self.breach.as_ref().map(|input| (input.node, name))
     }
 
     pub(crate) fn check_boundaries(&self, lines: &[BoundaryLine]) -> Result<(), String> {
@@ -683,6 +780,7 @@ impl PoolConnection {
                 level_ft: f64::from(self.pool_initial),
                 stage_at_assembly: self.pool_initial,
                 weir_coefficient: f32::NAN,
+                weighted_submergence: 0.0,
                 tailwater: Vec::new(),
                 sample: ConnectionSample {
                     pool_stage_ft: self.pool_initial,
@@ -701,11 +799,14 @@ impl PoolConnection {
         }
     }
 
+    /// Gate and crest flow at pool stage `stage`, with the slope of their sum in the stage.
+    /// `previous` holds the mesh stages one step before `tailwater`, for the face-point stages.
     fn flows(
         &self,
         stage: f32,
         opening: f32,
         tailwater: &[f64],
+        previous: &[f64],
     ) -> Result<(ConnectionStep, f32), String> {
         let mut face_flows =
             Vec::with_capacity(self.gate.face_cells.len() + self.crest.spans.len());
@@ -745,6 +846,14 @@ impl PoolConnection {
         let mut crest_area = 0.0_f32;
         let mut face_start_area = 0.0_f32;
         let mut crest_slope = 0.0_f32;
+        let mut weighted_submergence = 0.0_f32;
+        let overtopped = self.crest.spans.iter().any(|span| stage > span.elevation);
+        let tail_lines = self
+            .crest
+            .tail_side
+            .as_ref()
+            .filter(|_| overtopped)
+            .map(|side| MeshConnection::half_lines(side, tailwater, previous));
         for span in &self.crest.spans {
             let head = stage - span.elevation;
             if head <= 0.0 {
@@ -762,15 +871,48 @@ impl PoolConnection {
                 }
                 continue;
             }
-            if tailwater[span.cell] >= f64::from(span.elevation) {
+            let line = tail_lines
+                .as_ref()
+                .filter(|_| self.crest.has_tail_line(span))
+                .map(|lines| lines[span.interval][span.half]);
+            if line.is_none() && tailwater[span.cell] >= f64::from(span.elevation) {
                 return Err(format!(
                     "storage connection left the free ogee range at cell {}: tailwater {} ft, crest {} ft",
                     span.cell, tailwater[span.cell], span.elevation
                 ));
             }
-            let ratio = ogee_ratio(head / self.crest.design_head, self.crest.crest_laws)?;
-            let free_flow = (self.crest.coefficient * span.length) * pow32(head, 1.5);
-            let discharge = free_flow * ratio;
+            let back = line.and_then(|line| {
+                crest_flow_back(
+                    [span.station_start, span.station_end],
+                    span.elevation,
+                    [
+                        self.crest.coefficient,
+                        self.crest.design_head,
+                        self.crest.decay,
+                    ],
+                    line,
+                    stage,
+                )
+            });
+            let (discharge, submergence, area, slope) = if let Some(back) = back {
+                // The mesh sets this flow, so it has no slope in the pool stage.
+                (-back.discharge, back.submergence, back.area, 0.0)
+            } else {
+                let [factor, submergence] =
+                    line.map_or([1.0, 0.0], |line| self.crest.submergence(span, stage, line));
+                let ratio = ogee_ratio(head / self.crest.design_head, self.crest.crest_laws)?;
+                let free_flow = (self.crest.coefficient * span.length) * pow32(head, 1.5);
+                // The submergence factor comes before the ogee correction, as between two
+                // meshes. The ogee design-head multiplier applies to discharge; the storage
+                // Jacobian uses the free-flow slope before that correction.
+                (
+                    free_flow * factor * ratio,
+                    submergence,
+                    span.length * head,
+                    (1.5 * free_flow) / head.max(0.001),
+                )
+            };
+            weighted_submergence += discharge * submergence;
             // Weight the reported coefficient before grouping the flows by mesh face.
             piece_discharge += discharge;
             weighted_coefficient += discharge * self.crest.coefficient;
@@ -790,11 +932,9 @@ impl PoolConnection {
                 face_start_area = crest_area;
                 wetted_crests.push((span.face, 0.0));
             }
-            crest_area += span.length * head;
+            crest_area += area;
             wetted_crests.last_mut().unwrap().1 = crest_area - face_start_area;
-            // The ogee design-head multiplier applies to discharge. The storage
-            // Jacobian uses the free-flow slope before that correction.
-            crest_slope += (1.5 * free_flow) / head.max(0.001);
+            crest_slope += slope;
         }
         let weir_cfs = crest_flows
             .iter()
@@ -816,6 +956,7 @@ impl PoolConnection {
             level_ft: f64::from(stage),
             stage_at_assembly: stage,
             weir_coefficient: weighted_coefficient / piece_discharge,
+            weighted_submergence,
             tailwater: self
                 .output_geometry
                 .tailwater_cells
@@ -847,7 +988,7 @@ impl PoolConnection {
         step_start: f64,
         hydraulic_tailwater: &[Option<f32>],
     ) -> Result<f32, String> {
-        let Some(input) = self.breach else {
+        let Some(input) = &self.breach else {
             return Ok(0.0);
         };
         let stage = step.stage_at_assembly;
@@ -867,32 +1008,13 @@ impl PoolConnection {
             let (flow, area, slope) = if let Some(top) = opening.top {
                 let (flow, area, slope) =
                     input.pipe_discharge(opening, top, stage, tailwater, self.crest.design_head);
-                let portions: Vec<_> = self
-                    .segment_faces
-                    .iter()
-                    .copied()
-                    .zip(stations.windows(2))
-                    .filter_map(|(face, ends)| {
-                        let [area, weight] = breach::wetted_interval(
-                            opening,
-                            input.station,
-                            stage,
-                            [ends[0], ends[1]],
-                        );
-                        (area > 0.0).then_some((face, area, weight))
-                    })
-                    .collect();
-                let total_weight = portions.iter().map(|&(_, _, weight)| weight).sum::<f32>();
-                let count = portions.len();
-                let mut remaining = flow;
-                for (i, (face, area_on_face, weight)) in portions.into_iter().enumerate() {
-                    let discharge = if i + 1 < count {
-                        flow * (weight / total_weight)
-                    } else {
-                        remaining
-                    };
-                    remaining -= discharge;
-                    step.add_breach_transfer(face, discharge, area_on_face);
+                // All of the pipe discharges to the face holding the breach station, also where
+                // the pipe is wider than that face: in HEC-RAS 7.0.2 (derived BaldEagle p04, dam
+                // breach at station 5700, 14 ft from a face point) the next face takes nothing
+                // until the pipe collapses, up to 69.9 ft of width.
+                let wetted = input.wetted_pipe(opening, top, stage);
+                if wetted > 0.0 {
+                    step.add_breach_transfer(self.segment_faces[i], flow, wetted);
                 }
                 (flow, area, slope)
             } else {
@@ -1041,6 +1163,32 @@ impl PoolConnection {
     }
 }
 
+/// The row of the one storage-to-2D connection in the structure table (`Type`, `Mode`, `US Type`,
+/// `US SA/2D`, `DS Type`, `DS SA/2D`, ..). Every other row must be a connection inside one 2D
+/// area, which the area's own diffusion-wave step routes beside the storage connection.
+fn storage_connection(pools: u64, attributes: &[Vec<String>]) -> Result<usize, String> {
+    let inside_one_mesh = |item: &Vec<String>| {
+        item[0] == "Connection" && item[2] == "2D" && item[4] == "2D" && item[3] == item[5]
+    };
+    let mut others = attributes
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !inside_one_mesh(item));
+    match (pools, others.next(), others.next()) {
+        (1, Some((row, _)), None) => Ok(row),
+        _ => Err(format!(
+            "DW coupling requires one storage area and one storage connection, beside which only \
+             connections inside one 2D area are admitted ({pools} storage areas, {} of {} \
+             connections not inside one 2D area)",
+            attributes
+                .iter()
+                .filter(|item| !inside_one_mesh(item))
+                .count(),
+            attributes.len()
+        )),
+    }
+}
+
 fn add_face_area(areas: &mut Vec<(usize, f32)>, face: usize, addition: f32) {
     if let Some((_, area)) = areas.iter_mut().find(|(id, _)| *id == face) {
         *area += addition;
@@ -1083,7 +1231,7 @@ impl PoolRun<'_> {
             let mut area = 0.0;
             let mut start = f32::INFINITY;
             let mut end = f32::NEG_INFINITY;
-            let mut submergence = 0.0;
+            let mut submergence = step.weighted_submergence / sample.weir_cfs;
             for span in model
                 .crest
                 .spans
@@ -1097,14 +1245,15 @@ impl PoolRun<'_> {
                 start = start.min(span.station_start);
                 end = end.max(span.station_end);
             }
-            if let Some((breach, input)) = step.breach.zip(model.breach)
+            if let Some((breach, input)) = step.breach.zip(model.breach.as_ref())
                 && breach.values[9].is_nan()
                 && breach.values[8].is_finite()
             {
                 let depth = stage - breach.values[3];
                 let half_width = 0.5 * breach.values[2] + breach.values[4] * depth;
                 weir[4] = weir[4].max(breach.maximum_weir_head);
-                submergence = breach.weighted_submergence / sample.weir_cfs;
+                submergence =
+                    (step.weighted_submergence + breach.weighted_submergence) / sample.weir_cfs;
                 width += 2.0 * half_width;
                 area += breach.values[8];
                 start = start.min(input.station - half_width);
@@ -1149,11 +1298,11 @@ impl PoolRun<'_> {
                 outflow,
                 sample.weir_cfs,
                 stage,
-                step.breach.map_or(tail, |_| {
+                model.breach.as_ref().map_or(tail, |input| {
                     let i = model
                         .output_geometry
                         .segment_stations
-                        .partition_point(|&s| s <= model.breach.unwrap().station)
+                        .partition_point(|&s| s <= input.station)
                         - 1;
                     tailwater_cells[i]
                 }),
@@ -1170,9 +1319,9 @@ impl PoolRun<'_> {
 
     pub(crate) fn initial_conditions(&self, tailwater: &[f64]) -> Result<ConnectionStep, String> {
         let opening = self.model.schedule.at(0.0);
-        let (mut step, _) = self
-            .model
-            .flows(self.model.pool_initial, opening, tailwater)?;
+        let (mut step, _) =
+            self.model
+                .flows(self.model.pool_initial, opening, tailwater, tailwater)?;
         step.sample.inflow_cfs = self.model.inflows.iter().map(|s| s.at(0.0)).sum();
         self.model
             .apply_breach(&mut step, breach::Progress::default(), 0.0, 0.0, &[])?;
@@ -1206,11 +1355,13 @@ impl PoolRun<'_> {
                 face.face_invert,
             )
         });
-        self.trial_at(elapsed, seconds, tailwater, &stages, outflow_fraction)
+        let water = [tailwater, previous];
+        self.trial_at(elapsed, seconds, water, &stages, outflow_fraction)
     }
 
     /// A SWE-ELM step: the same face points read the section stage `face_stage` gives for their
-    /// mesh face, the one of the last accepted sweep.
+    /// mesh face, the one of the last accepted sweep. The crest runs free here
+    /// (`PoolConnection::require_free_crest`), so no stage before `tailwater` is read.
     pub(crate) fn trial_with_sweep_stages(
         &self,
         elapsed: f64,
@@ -1219,7 +1370,7 @@ impl PoolRun<'_> {
         face_stage: impl Fn(usize) -> f64,
     ) -> Result<ConnectionStep, String> {
         let stages = self.wet_face_stages(|face| face_stage(face.face));
-        self.trial_at(elapsed, seconds, tailwater, &stages, 1.0)
+        self.trial_at(elapsed, seconds, [tailwater, tailwater], &stages, 1.0)
     }
 
     /// The stage at each breach face point whose mesh face is wet.
@@ -1235,11 +1386,12 @@ impl PoolRun<'_> {
             .collect()
     }
 
+    /// `tailwater` and `previous` are the mesh stages `PoolConnection::flows` reads.
     fn trial_at(
         &self,
         elapsed: f64,
         seconds: f64,
-        tailwater: &[f64],
+        [tailwater, previous]: [&[f64]; 2],
         face_stages: &[Option<f32>],
         outflow_fraction: f32,
     ) -> Result<ConnectionStep, String> {
@@ -1247,7 +1399,8 @@ impl PoolRun<'_> {
         let opening = self.model.schedule.at(hour);
         let inflow = self.model.inflows.iter().map(|s| s.at(hour)).sum::<f32>();
         let stage = self.accepted.level_ft as f32;
-        let (mut result, mut outflow_slope) = self.model.flows(stage, opening, tailwater)?;
+        let (mut result, mut outflow_slope) =
+            self.model.flows(stage, opening, tailwater, previous)?;
         if outflow_fraction != 1.0 {
             for (_, discharge) in &mut result.face_flows {
                 *discharge = f64::from(*discharge as f32 * outflow_fraction);
@@ -1290,7 +1443,8 @@ impl PoolRun<'_> {
                 // connection at the new pool iterate.
                 let iterated_stage = stage + total_correction;
                 let (mut next, ordinary_slope) =
-                    self.model.flows(iterated_stage, opening, tailwater)?;
+                    self.model
+                        .flows(iterated_stage, opening, tailwater, previous)?;
                 let breach_slope = self.model.apply_breach(
                     &mut next,
                     progress,
@@ -1402,8 +1556,269 @@ fn ogee_ratio(head_ratio: f32, extended: bool) -> Result<f32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dry_weir_variables, outflow_fraction};
+    use super::{dry_weir_variables, outflow_fraction, storage_connection};
     use fast_unsteady_bundle::ruleset::RuleSet;
+
+    #[test]
+    fn one_storage_connection_is_found_beside_connections_inside_a_mesh() {
+        let row = |up: [&str; 2], down: [&str; 2]| {
+            [
+                "Connection",
+                "Weir/Gate/Culverts",
+                up[0],
+                up[1],
+                down[0],
+                down[1],
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        };
+        let dam = row(["SA", "Pool"], ["2D", "Creek"]);
+        let levee = row(["2D", "Creek"], ["2D", "Creek"]);
+        let between = row(["2D", "Upper"], ["2D", "Creek"]);
+        let find = |pools, rows: &[&Vec<String>]| {
+            storage_connection(
+                pools,
+                &rows.iter().map(|r| (*r).clone()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(find(1, &[&dam]), Ok(0));
+        assert_eq!(find(1, &[&levee, &dam, &levee]), Ok(1));
+        assert!(find(1, &[&dam, &dam]).is_err());
+        assert!(find(1, &[&dam, &between]).is_err());
+        assert!(find(1, &[&levee]).is_err());
+        assert!(find(2, &[&dam]).is_err());
+    }
+
+    /// The crest takes the mean of the tail-water line over each span: free flow up to the
+    /// crest, the submergence factor with the plan's decay exponent above it, and flow back into
+    /// the pool where the mean is above the pool.
+    #[test]
+    fn a_storage_crest_span_is_submerged_by_the_mean_of_its_tailwater_line() {
+        use crate::mesh_connection::ogee_submergence;
+        let span = super::CrestSpan {
+            face: 0,
+            cell: 0,
+            interval: 0,
+            half: 0,
+            floor: 640.0,
+            elevation: 657.0,
+            length: 10.0,
+            station_start: 100.0,
+            station_end: 110.0,
+        };
+        let mut crest = super::Crest {
+            coefficient: 3.95,
+            design_head: 20.0,
+            crest_laws: false,
+            tail_side: None,
+            decay: 1.0,
+            spans: Vec::new(),
+        };
+        let level = |z: f32| [0.0, z];
+        assert_eq!(crest.submergence(&span, 667.0, level(650.0)), [1.0, 0.0]);
+        assert_eq!(crest.submergence(&span, 667.0, level(657.0)), [1.0, 0.0]);
+        // 5 ft of tail water over the crest under 10 ft of head.
+        let [factor, ratio] = crest.submergence(&span, 667.0, level(662.0));
+        assert_eq!((factor, ratio), (ogee_submergence(0.5), 0.5));
+        // A line from 660 to 664 ft over the span has the same mean.
+        let sloped = crest.submergence(&span, 667.0, [0.4, 620.0]);
+        assert!((sloped[0] - factor).abs() < 1e-4 && (sloped[1] - ratio).abs() < 1e-4);
+        // Tail water above the crest at one end only, with the mean below it, leaves it free.
+        assert_eq!(crest.submergence(&span, 667.0, [0.4, 614.5]), [1.0, 0.0]);
+        crest.decay = 3.0;
+        let [decayed, _] = crest.submergence(&span, 667.0, level(662.0));
+        assert!((decayed - factor.powi(3)).abs() < 1e-5);
+    }
+
+    /// HEC-RAS 7.0.2 rows of derived BaldEagle p02, spillway segment 2425.1 to 2524.0 ft (crest
+    /// 657 ft from 2450 ft): a tail-water cell above the pool sends water back into it. The
+    /// stages are the reported ones, so the flow agrees to their 0.00006 ft rounding.
+    #[test]
+    fn the_storage_crest_flows_back_under_a_higher_tail_water() {
+        use crate::mesh_connection::crest_flow_back;
+        let law = [3.82, 20.0, 1.0];
+        let flow = |pool: f32, tail: f32| {
+            crest_flow_back([2450.0, 2524.0], 657.0, law, [0.0, tail], pool)
+                .unwrap()
+                .discharge
+        };
+        // (row, pool, tail water, segment flow)
+        for (row, pool, tail, native) in [
+            (1081, 657.1942, 657.2929, 33.257),
+            (1085, 657.2502, 657.8068, 161.998),
+            (1091, 657.3348, 658.1393, 274.158),
+            (1100, 657.4633, 658.5898, 456.209),
+            (1125, 657.8284, 659.631, 989.879),
+        ] {
+            let q = flow(pool, tail);
+            assert!(
+                (q / native - 1.0).abs() < 2e-3,
+                "row {row}: {q} for {native}"
+            );
+        }
+        // A pool at or above the mean tail water discharges the other way.
+        assert!(crest_flow_back([0.0, 10.0], 657.0, law, [0.0, 660.0], 660.0).is_none());
+        assert!(crest_flow_back([0.0, 10.0], 657.0, law, [0.4, 657.9], 660.0).is_none());
+    }
+
+    /// Flow back over one span leaves its mesh face and counts against the forward spans.
+    #[test]
+    fn a_pool_takes_the_flow_back_over_its_crest() {
+        let mut pool = breached_pool();
+        let side = |point: usize| Some(point);
+        pool.crest.tail_side = Some(super::ConnectionSide {
+            area: 0,
+            face_points: vec![0, 1, 2, 3],
+            stations: vec![0.0, 4.0, 10.0, 20.0],
+            faces: vec![7, 8, 9],
+            cells: vec![0, 1, 2],
+            cell_inverts: vec![90.0; 3],
+            point_faces: (0..4).map(side).collect(),
+            // No point face is wet, so every point takes its own cell's stage.
+            point_face_cells: vec![Vec::new(); 4],
+            point_face_inverts: vec![f32::INFINITY; 4],
+            point_face_cell_inverts: vec![Vec::new(); 4],
+        });
+        let span = |face, interval, [start, end]: [f32; 2]| super::CrestSpan {
+            face,
+            cell: interval,
+            interval,
+            half: 0,
+            floor: 90.0,
+            elevation: 104.0,
+            length: end - start,
+            station_start: start,
+            station_end: end,
+        };
+        pool.crest.spans = vec![span(7, 0, [0.0, 2.0]), span(8, 1, [4.0, 7.0])];
+        let stage = [108.0, 95.0, 95.0];
+        let (step, slope) = pool.flows(106.0, 0.0, &stage, &stage).unwrap();
+        let [(7, back), (8, forward)] = step.face_flows[..] else {
+            panic!("{:?}", step.face_flows);
+        };
+        assert!(back < 0.0 && forward > 0.0, "{back} {forward}");
+        assert_eq!(step.sample.weir_cfs, back as f32 + forward as f32);
+        assert_eq!(step.connection_areas, [(7, 8.0), (8, 6.0)]);
+        assert!(slope > 0.0);
+    }
+
+    /// Two perimeter faces whose shared point has no stage face.
+    #[test]
+    fn a_crest_span_at_a_face_point_without_a_stage_face_has_no_tail_line() {
+        let span = |interval, half| super::CrestSpan {
+            face: 0,
+            cell: 0,
+            interval,
+            half,
+            floor: 640.0,
+            elevation: 657.0,
+            length: 10.0,
+            station_start: 0.0,
+            station_end: 10.0,
+        };
+        let spans = [span(0, 0), span(0, 1), span(1, 0), span(1, 1)];
+        let mut crest = super::Crest {
+            coefficient: 3.95,
+            design_head: 20.0,
+            crest_laws: false,
+            tail_side: Some(super::ConnectionSide {
+                area: 0,
+                face_points: vec![0, 1, 2],
+                stations: vec![0.0, 20.0, 40.0],
+                faces: vec![0, 1],
+                cells: vec![0, 1],
+                cell_inverts: vec![640.0; 2],
+                point_faces: vec![Some(2), None, Some(3)],
+                point_face_cells: vec![vec![0], vec![], vec![1]],
+                point_face_inverts: vec![640.0, f32::INFINITY, 640.0],
+                point_face_cell_inverts: vec![vec![640.0], vec![], vec![640.0]],
+            }),
+            decay: 1.0,
+            spans: Vec::new(),
+        };
+        let known = |crest: &super::Crest| [0, 1, 2, 3].map(|i| crest.has_tail_line(&spans[i]));
+        assert_eq!(known(&crest), [true, false, false, true]);
+        // Both sides of that point take their own cell's stage: level lines there.
+        let stage = [660.0, 662.0];
+        let side = crest.tail_side.as_ref().unwrap();
+        let lines = super::MeshConnection::half_lines(side, &stage, &stage);
+        assert_eq!([lines[0][1], lines[1][0]], [[0.0, 660.0], [0.0, 662.0]]);
+        crest.tail_side = None;
+        assert_eq!(known(&crest), [false; 4]);
+    }
+
+    /// A pool beside three perimeter faces, 7 to 9, with the breach of `small_breach` at station
+    /// 5, one foot from the point between faces 7 and 8.
+    fn breached_pool() -> super::PoolConnection {
+        let stations = vec![0.0, 4.0, 10.0, 20.0];
+        super::PoolConnection {
+            area: 0,
+            ruleset: RuleSet::Hecras70,
+            output_geometry: super::PoolGeometry {
+                pool_name: "Pool".into(),
+                connection_name: "Dam".into(),
+                gate_name: "Gate #1".into(),
+                node_pointer: 1,
+                reference_station: 1.0,
+                breach_station: Some(5.0),
+                tailwater_face_points: vec![0, 1, 2, 3],
+                tailwater_face_point_stations: stations.clone(),
+                segment_stations: stations,
+                tailwater_cells: vec![0, 1, 2],
+                gate_cells: Vec::new(),
+            },
+            tailwater_inverts: vec![90.0; 3],
+            segment_faces: vec![7, 8, 9],
+            gate_reference: 0,
+            pool_initial: 106.0,
+            curve: vec![[0.0, 90.0], [100.0, 120.0]],
+            inflows: Vec::new(),
+            schedule: super::Series::constant(0.0),
+            stability: 1.0,
+            gate: dam_gate(super::BeyondFree::Stop),
+            crest: super::Crest {
+                coefficient: 3.95,
+                design_head: 20.0,
+                crest_laws: false,
+                tail_side: None,
+                decay: 1.0,
+                spans: Vec::new(),
+            },
+            breach: Some(crate::breach::tests::small_breach()),
+            breach_pool_iterations: None,
+            breach_stage_faces: Vec::new(),
+            breach_top: 110.0,
+        }
+    }
+
+    /// The pipe discharges to the face that holds the breach station alone, however wide it is;
+    /// the open breach to every face it crosses.
+    #[test]
+    fn a_pipe_discharges_to_one_face_and_an_open_breach_to_all_it_crosses() {
+        let pool = breached_pool();
+        let tail = [98.0; 3];
+        let step = |previous, hour: f64| {
+            let (mut step, _) = pool.flows(106.0, 0.0, &tail, &tail).unwrap();
+            let seconds = [hour * 3600.0, (hour + 1.0) * 3600.0];
+            pool.apply_breach(&mut step, previous, seconds[1], seconds[0], &[None; 4])
+                .unwrap();
+            step
+        };
+        let pipe = step(Default::default(), 0.0);
+        let row = pipe.breach.unwrap();
+        // 4 ft wide about station 5, from 99 to 103 ft.
+        assert_eq!([row.values[2], row.values[9]], [4.0, 103.0]);
+        assert!(row.values[6] > 0.0);
+        assert_eq!(pipe.face_flows, [(8, f64::from(row.values[6]))]);
+        assert_eq!(pipe.connection_areas, [(8, 16.0)]);
+        let open = step(row.progress, 1.0);
+        let row = open.breach.unwrap();
+        assert!(row.values[9].is_nan());
+        let faces: Vec<_> = open.face_flows.iter().map(|&(face, _)| face).collect();
+        assert_eq!(faces, [7, 8]);
+        assert_eq!(open.connection_areas, [(7, 7.0), (8, 21.0)]);
+    }
 
     #[test]
     fn warmup_weight_library_powers_match_rust_without_the_library() {

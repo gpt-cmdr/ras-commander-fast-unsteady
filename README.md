@@ -150,6 +150,16 @@ is the largest `Maximum Water Surface` difference from HEC-RAS. With the stop of
 (`FAST_UNSTEADY_GPU_DW_CERT_TOL=off`) the GPU envelope is 0.0142 ft on the 980k-cell plan and
 0.00073 ft on the 292k-cell plan, at a higher wall time.
 
+The unreleased build on `main` is faster on the same plans, windows and machines (one or two runs
+per entry):
+
+| Plan | Configuration | Wall s | × HEC-RAS 1c / 8c |
+|---|---|---:|---:|
+| 980k cells, 3 h | `--solver faer --threads 8` | 372.8 | 11.9 / 2.83 |
+| 980k cells, 3 h | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | 185.3 | 23.9 / 5.70 |
+| 292k cells, 6 h | `--solver faer --threads 8` | 45.8 | 5.41 / 1.88 |
+| 292k cells, 6 h | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | 34.8 | 7.13 / 2.47 |
+
 Scope: the VRAM-resident GPU path refuses plans with same-mesh connections (they run on the CPU
 or the hybrid `gpu-amg` path); its summary face-velocity envelopes are sampled at output
 readbacks; SWE-ELM stays inside its qualified scope. Large-mesh rows are benchmarks, not

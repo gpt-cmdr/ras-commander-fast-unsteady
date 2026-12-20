@@ -114,8 +114,8 @@ pub struct Options {
     /// Admit Courant-controlled 2D stepping before it is qualified
     /// (`--allow-unqualified-feature plan.2d_adaptive_time_step`; 2D-only plans).
     pub allow_unqualified_adaptive: bool,
-    /// Allow the supported experimental storage-to-2D breach form. On FD 1D plans the same key
-    /// sets [`Forms::breach`].
+    /// Allow the supported experimental breach forms of SA/2D connections. On FD 1D plans the same
+    /// key sets [`Forms::breach`].
     pub allow_unqualified_breach: bool,
     /// Admit the experimental same-mesh SA/2D connection form
     /// (`--allow-unqualified-feature geometry.same_mesh_experimental`; 2D-only plans).

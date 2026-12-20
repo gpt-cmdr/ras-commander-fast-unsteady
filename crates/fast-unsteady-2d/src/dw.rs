@@ -3,10 +3,12 @@
 //! The caller supplies stages and the face conductances and source rates for a time step.
 //! The cell solve follows the documented volume balance and piecewise storage law.
 
+use crate::cell_beds::CellBeds;
 use crate::dw_active::{ActiveCache, ActiveDomain};
 use crate::dw_partial::{
     CurrentGrid, PartialStep, PartialWorkspace, imposed_ghosts_do_not_seed_from_env,
 };
+use crate::forcing::VolumeLimit;
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage_hinted;
 use crate::par::{Cost, pool_for};
@@ -17,6 +19,7 @@ use std::sync::Arc;
 
 mod aspin;
 mod diag;
+mod fused;
 mod parallel;
 
 pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
@@ -367,6 +370,8 @@ pub struct Step {
 
 pub struct DiffusionWave<'a> {
     area: &'a FlowArea,
+    /// The cell beds as a breach inside the mesh has left them.
+    beds: Arc<CellBeds>,
     solver: Box<dyn LinearSolver>,
     matrix: CsrMatrix,
     face_slots: Vec<Option<usize>>,
@@ -374,6 +379,8 @@ pub struct DiffusionWave<'a> {
     outer_reference: Vec<f64>,
     active_boundaries: Vec<usize>,
     active_structures: Vec<usize>,
+    /// Withdrawals of the next step that its solve limits by the volume of their cell.
+    volume_limits: Vec<VolumeLimit>,
     active_cache: ActiveCache,
     /// Per-step work buffers, reused across steps (refilled to their initial contents).
     scratch: DwScratch,
@@ -402,6 +409,10 @@ pub struct DiffusionWave<'a> {
     workers: Option<Arc<ThreadPool>>,
     /// Incidence lists of the parallel loops, built with `workers`.
     adjacency: Option<Arc<parallel::Adjacency>>,
+    /// The matrix pattern's off-diagonal entries in column order (the fused row pass).
+    columns: fused::Columns,
+    /// Cell minimum elevations and surface areas as contiguous doubles.
+    cells: fused::CellArrays,
     /// Opt-in forensic Newton diagnostics (`FAST_UNSTEADY_DW_NEWTON_DIAG=1`).
     newton_diag: Option<diag::NewtonDiag>,
     /// Reusable local partial-grid workspace.
@@ -450,10 +461,18 @@ fn zeroed(buffer: &mut Vec<f64>, len: usize) -> &mut Vec<f64> {
     buffer
 }
 
+/// `buffer` at length `len`, for a caller that writes every entry before reading it: the
+/// entries it already holds are kept rather than zeroed.
+fn sized(buffer: &mut Vec<f64>, len: usize) -> &mut Vec<f64> {
+    buffer.resize(len, 0.0);
+    buffer
+}
+
 /// Each physical cell's `cell_storage` at the last stage it was evaluated at, kept across
 /// iterations and steps (`tuning::storage_cache`). `cell_storage` is a pure function of the
-/// cell's fixed curve and surface area and the stage, so a cell whose stage bits are unchanged
-/// gets exactly the pair the call would return. Most cells keep their stage between iterations.
+/// cell's fixed curve and surface area, its bed and the stage, so a cell whose stage bits are
+/// unchanged gets exactly the pair the call would return ([`DiffusionWave::set_beds`] drops the
+/// entries of lowered cells). Most cells keep their stage between iterations.
 struct StorageCache {
     enabled: bool,
     /// Stage bits of each entry. The NaN sentinel never equals a stage the step accepts.
@@ -480,10 +499,11 @@ impl StorageCache {
 
     /// Make the entry of `cell` current for `stage` and return it.
     #[inline]
-    fn refresh(&mut self, area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+    fn refresh(&mut self, area: &FlowArea, beds: &CellBeds, cell: usize, stage: f64) -> (f64, f64) {
         Self::refresh_entry(
             self.enabled,
             area,
+            beds,
             cell,
             stage,
             &mut self.bits[cell],
@@ -500,6 +520,7 @@ impl StorageCache {
     fn refresh_entry(
         enabled: bool,
         area: &FlowArea,
+        beds: &CellBeds,
         cell: usize,
         stage: f64,
         bits: &mut u64,
@@ -512,7 +533,7 @@ impl StorageCache {
             if cfg!(feature = "phase-profile") {
                 *evaluations += 1;
             }
-            *value = storage_hinted(area, cell, stage, bracket);
+            *value = storage_hinted(area, beds, cell, stage, bracket);
             *bits = new_bits;
         }
         *value
@@ -520,22 +541,28 @@ impl StorageCache {
 
     /// The entry of `cell` if it is current for `stage`, else a fresh evaluation.
     #[inline]
-    fn get(&self, area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
+    fn get(&self, area: &FlowArea, beds: &CellBeds, cell: usize, stage: f64) -> (f64, f64) {
         if self.enabled && self.bits[cell] == stage.to_bits() {
             self.values[cell]
         } else {
             let mut bracket = self.brackets[cell];
-            storage_hinted(area, cell, stage, &mut bracket)
+            storage_hinted(area, beds, cell, stage, &mut bracket)
         }
     }
 }
 
 #[inline]
-fn storage_hinted(area: &FlowArea, cell: usize, stage: f64, bracket: &mut u32) -> (f64, f64) {
+fn storage_hinted(
+    area: &FlowArea,
+    beds: &CellBeds,
+    cell: usize,
+    stage: f64,
+    bracket: &mut u32,
+) -> (f64, f64) {
     cell_storage_hinted(
         area.tables.cell_volume.curve(cell),
         f64::from(area.mesh.cells[cell].surface_area),
-        stage,
+        beds.table_stage(cell, stage),
         bracket,
     )
 }
@@ -575,12 +602,14 @@ impl<'a> DiffusionWave<'a> {
             col_idx,
         };
         solver.analyze(&pattern).map_err(|e| e.to_string())?;
+        let columns = fused::Columns::new(&pattern)?;
         let matrix = CsrMatrix {
             values: vec![0.0; pattern.nnz()],
             pattern,
         };
         Ok(Self {
             area,
+            beds: Arc::new(CellBeds::of(mesh)),
             solver,
             matrix,
             face_slots,
@@ -590,6 +619,7 @@ impl<'a> DiffusionWave<'a> {
             outer_reference: vec![0.0; n],
             active_boundaries: Vec::new(),
             active_structures: Vec::new(),
+            volume_limits: Vec::new(),
             active_cache: ActiveCache::default(),
             scratch: DwScratch::default(),
             storage: StorageCache::new(n),
@@ -603,10 +633,25 @@ impl<'a> DiffusionWave<'a> {
             diag: DwDiag::from_env(),
             workers: None,
             adjacency: None,
+            columns,
+            cells: fused::CellArrays::new(mesh),
             newton_diag: diag::NewtonDiag::from_env(mesh)?,
             partial_work: PartialWorkspace::new(mesh),
             aspin_work: aspin::AspinWorkspace::new(n),
         })
+    }
+
+    /// The cell beds the next step reads.
+    pub(crate) fn beds(&self) -> &Arc<CellBeds> {
+        &self.beds
+    }
+
+    /// Read these cell beds from the next step on.
+    pub(crate) fn set_beds(&mut self, beds: Arc<CellBeds>) {
+        for cell in beds.lowered() {
+            self.storage.bits[cell] = StorageCache::EMPTY;
+        }
+        self.beds = beds;
     }
 
     /// Configure the unmasked outer-2 skip policy (`DD.6`) on this engine.
@@ -655,6 +700,11 @@ impl<'a> DiffusionWave<'a> {
     /// Headwater and tailwater cells of same-mesh connections: level-0 active-grid seeds.
     pub(crate) fn set_active_structure_cells(&mut self, cells: Vec<usize>) {
         self.active_structures = cells;
+    }
+
+    /// The limited withdrawals of the next step; that step takes them.
+    pub(crate) fn set_volume_limits(&mut self, limits: Vec<VolumeLimit>) {
+        self.volume_limits = limits;
     }
 
     pub(crate) fn diagnostics(&self) -> AreaIteration {
@@ -723,6 +773,7 @@ impl<'a> DiffusionWave<'a> {
         interior: Option<&dyn InteriorFlux>,
     ) -> Result<Step, String> {
         let _p = crate::prof::phase("dw.step");
+        let limits = std::mem::take(&mut self.volume_limits);
         let mesh = &self.area.mesh;
         let n = mesh.physical_cell_count;
         if previous_stage.len() != n
@@ -742,20 +793,30 @@ impl<'a> DiffusionWave<'a> {
         {
             return Err("invalid DW time-step or convergence controls".into());
         }
-        for (i, (&stage, &rate)) in previous_stage.iter().zip(source_rates).enumerate() {
-            if !stage.is_finite()
-                || stage < f64::from(mesh.cells[i].minimum_elevation)
-                || !rate.is_finite()
-            {
+        for (i, ((&stage, &rate), &bed)) in previous_stage
+            .iter()
+            .zip(source_rates)
+            .zip(self.beds.levels())
+            .enumerate()
+        {
+            if !stage.is_finite() || stage < bed || !rate.is_finite() {
                 return Err(format!("cell {i}: invalid initial stage or source rate"));
             }
         }
         if self.dry_step_skip
-            && dry_and_unfed(mesh, previous_stage, face_terms, source_rates, interior)?
+            && dry_and_unfed(
+                mesh,
+                self.beds.levels(),
+                previous_stage,
+                face_terms,
+                source_rates,
+                interior,
+            )?
         {
             return Ok(self.skip_dry_step(previous_stage, face_terms));
         }
         let flow_area = self.area;
+        let beds = &*Arc::clone(&self.beds);
         let workers = self.workers.clone();
         let adjacency = self.adjacency.clone();
         // The pool and its incidence lists, when this mesh is large enough to repay them.
@@ -781,16 +842,17 @@ impl<'a> DiffusionWave<'a> {
             outer_stage,
             face_volume,
         } = scratch;
-        target.clear();
         // The storage entries now match `previous_stage`, the starting `stage`. Only the stage
         // update below changes a cell's stage, and it refreshes the entry there.
         // Cell sources that join at the residual, after every boundary term. Without the
         // switch they are part of `target` from the start.
         let late_sources = self.rain_last.then_some(source_rates);
         match parallel {
+            // Writes every entry: `target` keeps its old values only until then.
             Some((pool, _)) => parallel::initial_target(
                 pool,
                 flow_area,
+                beds,
                 &mut self.storage,
                 previous_stage,
                 source_rates,
@@ -798,24 +860,31 @@ impl<'a> DiffusionWave<'a> {
                 dt,
                 target,
             ),
-            None => target.extend((0..n).map(|i| {
-                let stored = self.storage.refresh(flow_area, i, previous_stage[i]).0;
-                if late_sources.is_some() {
-                    stored
-                } else {
-                    stored + dt * source_rates[i]
-                }
-            })),
+            None => {
+                target.clear();
+                target.extend((0..n).map(|i| {
+                    let stored = self
+                        .storage
+                        .refresh(flow_area, beds, i, previous_stage[i])
+                        .0;
+                    if late_sources.is_some() {
+                        stored
+                    } else {
+                        stored + dt * source_rates[i]
+                    }
+                }));
+            }
         }
         base_target.clear();
         base_target.extend_from_slice(target);
-        let conductance_sum = zeroed(conductance_sum, n);
-        let face_weights = zeroed(face_weights, mesh.faces.len());
         stage_faces.clear();
-        self.matrix.values.fill(0.0);
         // Interior transfers re-evaluated at later outer iterations replace their flux terms.
         let mut terms = std::borrow::Cow::Borrowed(face_terms);
         if let Some((pool, adjacency)) = parallel {
+            // The parallel assembly writes every face weight, conductance sum and stored
+            // value itself (zeros first), so the buffers need no serial clearing.
+            let conductance_sum = sized(conductance_sum, n);
+            let face_weights = sized(face_weights, mesh.faces.len());
             parallel::assemble(
                 pool,
                 adjacency,
@@ -838,6 +907,9 @@ impl<'a> DiffusionWave<'a> {
                 stage_faces,
             )?;
         } else {
+            let conductance_sum = zeroed(conductance_sum, n);
+            let face_weights = zeroed(face_weights, mesh.faces.len());
+            self.matrix.values.fill(0.0);
             for (index, (&term, face)) in face_terms.iter().zip(&mesh.faces).enumerate() {
                 let [a, b] = face.cells;
                 match term {
@@ -893,14 +965,24 @@ impl<'a> DiffusionWave<'a> {
                     .sum();
             }
         }
+        // The off-diagonal values are final for the step: the parallel row pass reads the
+        // reflected entries from their column-order copy.
+        let fused_rows = crate::tuning::switches().fused_rows;
+        if let Some((pool, _)) = parallel
+            && fused_rows
+        {
+            self.columns.refresh(pool, &self.matrix.values);
+        }
         drop(p_assemble);
-        let pressure_diag = zeroed(pressure_diag, n);
-        let target_with_stage = zeroed(target_with_stage, n);
+        // Every iteration overwrites these five whole before it reads them (`pressure` holds
+        // the pressure products of the separate loops).
+        let pressure_diag = sized(pressure_diag, n);
+        let target_with_stage = sized(target_with_stage, n);
         let mut stage = previous_stage.to_vec();
-        let rhs = zeroed(rhs, n);
+        let rhs = sized(rhs, n);
         let delta = zeroed(delta, n);
-        let pressure = zeroed(pressure, n);
-        let residual_area = zeroed(residual_area, n);
+        let residual_area = sized(residual_area, n);
+        let pressure = sized(pressure, n);
         outer_stage.clear();
         outer_stage.extend_from_slice(previous_stage);
         let mut outer_iterations = 1;
@@ -918,6 +1000,7 @@ impl<'a> DiffusionWave<'a> {
         let mut active = ActiveDomain::select_cached(
             &mut self.active_cache,
             mesh,
+            beds.levels(),
             previous_stage,
             &self.active_boundaries,
             &self.active_structures,
@@ -985,32 +1068,91 @@ impl<'a> DiffusionWave<'a> {
                 pressure_diag[cell] += weight;
                 target_with_stage[cell] += weight * elevation;
             }
-            if let Some((pool, _)) = parallel {
-                parallel::rows(
-                    pool,
-                    mesh,
-                    &self.matrix.pattern.row_ptr,
-                    &self.storage.values,
+            drop(p_rows);
+            // On the pool, the rows, the pressure product and the residual scan in one pass
+            // (`fused`); on one thread, or with the switch off, as three loops.
+            let p_fused = crate::prof::phase("dw.rows_product_scan");
+            let scan = if let Some((pool, _)) = parallel
+                && fused_rows
+            {
+                let inputs = fused::RowInputs {
+                    pattern: &self.matrix.pattern,
+                    cells: &self.cells,
+                    beds: beds.levels(),
+                    storage: &self.storage.values,
                     target_with_stage,
                     pressure_diag,
                     late_sources,
                     dt,
+                    stage: &stage,
+                    outer_stage,
+                };
+                fused::rows_parallel(
+                    pool,
+                    &inputs,
+                    &self.columns,
                     &mut self.matrix.values,
                     rhs,
                     residual_area,
-                );
+                )
+                .totals()
             } else {
-                for (i, &(volume, area)) in self.storage.values.iter().enumerate() {
-                    rhs[i] = add_late_source(target_with_stage[i], late_sources, i, dt) - volume;
-                    self.matrix.values[diagonal[i]] = area + pressure_diag[i];
-                    residual_area[i] =
-                        area.max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[i].surface_area));
-                    // A zero-area, isolated dry cell has a zero residual. Keep its row positive.
-                    if self.matrix.values[diagonal[i]] == 0.0 {
-                        self.matrix.values[diagonal[i]] = f64::from(mesh.cells[i].surface_area);
+                match parallel {
+                    Some((pool, _)) => parallel::rows(
+                        pool,
+                        mesh,
+                        &self.matrix.pattern.row_ptr,
+                        &self.storage.values,
+                        target_with_stage,
+                        pressure_diag,
+                        late_sources,
+                        dt,
+                        &mut self.matrix.values,
+                        rhs,
+                        residual_area,
+                    ),
+                    None => {
+                        for (i, &(volume, area)) in self.storage.values.iter().enumerate() {
+                            let surface = self.cells.surface[i];
+                            rhs[i] =
+                                add_late_source(target_with_stage[i], late_sources, i, dt) - volume;
+                            let mut value = area + pressure_diag[i];
+                            residual_area[i] = area.max(RESIDUAL_AREA_FRACTION * surface);
+                            // A zero-area, isolated dry cell has a zero residual. Keep its row
+                            // positive.
+                            if value == 0.0 {
+                                value = surface;
+                            }
+                            self.matrix.values[diagonal[i]] = value;
+                        }
                     }
                 }
-            }
+                match parallel {
+                    Some((pool, adjacency)) => parallel::pressure_product(
+                        pool,
+                        adjacency,
+                        &self.matrix,
+                        pressure_diag,
+                        &stage,
+                        pressure,
+                    ),
+                    None => pressure_product(&self.matrix, pressure_diag, &stage, pressure),
+                }
+                for (b, p) in rhs.iter_mut().zip(pressure.iter()) {
+                    *b -= p;
+                }
+                residual_scan(
+                    parallel.map(|(pool, _)| pool),
+                    beds.levels(),
+                    rhs,
+                    residual_area,
+                    &stage,
+                    outer_stage,
+                    None,
+                )
+            };
+            // The transfer slopes join the diagonal after the row pass, as before; the
+            // pressure product reads the pressure diagonal, which they do not change.
             for transfer in &held {
                 self.matrix.values[diagonal[transfer.cell]] += dt * transfer.slope;
                 if let TransferMode::AddBetweenCells { downstream_slope } = transfer.mode {
@@ -1019,39 +1161,12 @@ impl<'a> DiffusionWave<'a> {
                     self.matrix.values[diagonal[downstream]] -= dt * downstream_slope;
                 }
             }
-            drop(p_rows);
-            let p_product = crate::prof::phase("dw.pressure_product");
-            match parallel {
-                Some((pool, adjacency)) => parallel::pressure_product(
-                    pool,
-                    adjacency,
-                    &self.matrix,
-                    pressure_diag,
-                    &stage,
-                    pressure,
-                ),
-                None => pressure_product(&self.matrix, pressure_diag, &stage, pressure),
-            }
-            for (b, p) in rhs.iter_mut().zip(pressure.iter()) {
-                *b -= p;
-            }
-            drop(p_product);
-            let p_scan = crate::prof::phase("dw.residual_scan");
-            let (maximum_volume_residual, unmasked_residual_depth, residual_depth, scanned) =
-                residual_scan(
-                    parallel.map(|(pool, _)| pool),
-                    mesh,
-                    rhs,
-                    residual_area,
-                    &stage,
-                    outer_stage,
-                    None,
-                );
+            let (maximum_volume_residual, unmasked_residual_depth, residual_depth, scanned) = scan;
             correction = scanned;
             // Native tests the residual evaluated before each solve. When the
             // unconditional first solve of an outer iteration starts within tolerance,
             // the inner loop ends after that solve without a new residual test.
-            drop(p_scan);
+            drop(p_fused);
             let accepted_before = accepted_before_correction.take();
             let reported_residual = accepted_before.unwrap_or(residual_depth);
             // Under `native_iteration_cap` an outer iteration also ends when its own solve
@@ -1130,6 +1245,7 @@ impl<'a> DiffusionWave<'a> {
                     && outer_iterations == 1
                     && inner_iterations > 0
                     && interior.is_none()
+                    && limits.is_empty()
                     && !gates_moving
                     && !inner_at_limit
                     && skip_tol.is_some_and(|tol| unmasked_outer2_depth < tol);
@@ -1219,6 +1335,18 @@ impl<'a> DiffusionWave<'a> {
                         mesh, dt, &held, &stage, &stage, &mut terms, target, &mut added,
                     )?;
                 }
+                // So are the withdrawals limited by the volume of their cell.
+                for limit in &limits {
+                    let FaceTerm::Flux { discharge: old } = terms[limit.face] else {
+                        return Err(format!("face {}: withdrawal without flux", limit.face));
+                    };
+                    let fresh =
+                        limit.discharge(mesh, &terms, |cell| stage[cell].max(beds.levels()[cell]));
+                    if fresh != old {
+                        target[limit.cell] -= dt * limit.sign * (fresh - old);
+                        terms.to_mut()[limit.face] = FaceTerm::Flux { discharge: fresh };
+                    }
+                }
                 // Native evaluates a local grid at the start of every later outer iteration.
                 // A local grid ends the step, so it waits while the flow test holds it open.
                 let p_partial = crate::prof::phase("dw.partial");
@@ -1229,6 +1357,16 @@ impl<'a> DiffusionWave<'a> {
                     if let Some(d) = self.newton_diag.as_mut() {
                         d.note_partial_attempt();
                     }
+                    let imposed = if self.imposed_ghosts_do_not_seed {
+                        stage_faces.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let structures = if controls.native_partial_structure_seeds {
+                        self.active_structures.as_slice()
+                    } else {
+                        &[]
+                    };
                     let selected = self.partial_work.select(
                         mesh,
                         &stage,
@@ -1239,16 +1377,8 @@ impl<'a> DiffusionWave<'a> {
                         &CurrentGrid {
                             cells: active.as_ref().map(ActiveDomain::grid_cells),
                         },
-                        if self.imposed_ghosts_do_not_seed {
-                            stage_faces.as_slice()
-                        } else {
-                            &[]
-                        },
-                        if controls.native_partial_structure_seeds {
-                            &self.active_structures
-                        } else {
-                            &[]
-                        },
+                        imposed,
+                        structures,
                     );
                     if selected.is_none()
                         && let Some(d) = self.newton_diag.as_mut()
@@ -1266,6 +1396,7 @@ impl<'a> DiffusionWave<'a> {
                             &cells,
                             PartialStep {
                                 mesh,
+                                beds: beds.levels(),
                                 face_slots: &self.face_slots,
                                 full: &self.matrix,
                                 stage_faces,
@@ -1273,11 +1404,14 @@ impl<'a> DiffusionWave<'a> {
                                 base_target: &partial_base,
                                 late_sources,
                                 face_terms: &terms,
+                                limits: &limits,
+                                imposed,
+                                structures,
                                 controls,
                                 solves_before: iterations,
                             },
                             &stage,
-                            |i, z| self.storage.get(flow_area, i, z),
+                            |i, z| self.storage.get(flow_area, beds, i, z),
                             self.solver.name(),
                         )?;
                         if maybe_partial.is_none()
@@ -1291,7 +1425,7 @@ impl<'a> DiffusionWave<'a> {
                                 d.end_step(
                                     iterations,
                                     partial.solves,
-                                    outer_iterations + partial.solves,
+                                    outer_iterations + partial.outers,
                                 );
                             }
                             crate::prof::count("dw.partial.applied", 1);
@@ -1314,7 +1448,7 @@ impl<'a> DiffusionWave<'a> {
                             }
                             self.diagnostics = dw_iteration_record(
                                 iterations + partial.solves,
-                                outer_iterations + partial.solves - 1,
+                                outer_iterations + partial.outers - 1,
                                 partial.residual,
                                 partial.correction,
                                 !partial.capped,
@@ -1322,6 +1456,9 @@ impl<'a> DiffusionWave<'a> {
                             );
                             self.active_cache.park(active.take());
                             self.report_storage(evaluations_before);
+                            for &(face, discharge) in &partial.limited {
+                                terms.to_mut()[face] = FaceTerm::Flux { discharge };
+                            }
                             return Ok(self.finish_step(
                                 partial.stage,
                                 &terms,
@@ -1368,6 +1505,7 @@ impl<'a> DiffusionWave<'a> {
                 && aspin_passes < self.aspin_work.max_passes()
                 && self.aspin_work.try_collapse(
                     flow_area,
+                    beds,
                     &self.face_slots,
                     &self.matrix,
                     pressure_diag,
@@ -1440,14 +1578,21 @@ impl<'a> DiffusionWave<'a> {
             drop(p_solve);
             let p_update = crate::prof::phase("dw.update_stage");
             if let Some((pool, _)) = parallel {
-                parallel::update_stage(pool, flow_area, &mut self.storage, &mut stage, delta)?;
+                parallel::update_stage(
+                    pool,
+                    flow_area,
+                    beds,
+                    &mut self.storage,
+                    &mut stage,
+                    delta,
+                )?;
             } else {
                 for (i, (z, &dz)) in stage.iter_mut().zip(delta.iter()).enumerate() {
                     if !dz.is_finite() {
                         return Err(format!("cell {i}: non-finite DW stage correction"));
                     }
                     *z += dz;
-                    self.storage.refresh(flow_area, i, *z);
+                    self.storage.refresh(flow_area, beds, i, *z);
                 }
             }
             drop(p_update);
@@ -1461,7 +1606,9 @@ impl<'a> DiffusionWave<'a> {
             .unwrap();
         Err(format!(
             "DW volume balance did not converge: cell {cell}, residual {residual} ft^3, stage {} ft, invert {} ft, max correction {} ft",
-            stage[cell], mesh.cells[cell].minimum_elevation, correction.0,
+            stage[cell],
+            beds.levels()[cell],
+            correction.0,
         ))
     }
     /// Phase-profile builds: the step's `cell_storage` evaluations.
@@ -1531,6 +1678,7 @@ impl<'a> DiffusionWave<'a> {
             return Err("DW coarse multirate input dimensions disagree with mesh".into());
         }
         let flow_area = self.area;
+        let beds = &*Arc::clone(&self.beds);
         let workers = self.workers.clone();
         let adjacency = self.adjacency.clone();
         let parallel = pool_for(workers.as_deref(), n, Cost::Light).zip(adjacency.as_deref());
@@ -1563,6 +1711,7 @@ impl<'a> DiffusionWave<'a> {
             Some((pool, _)) => parallel::initial_target(
                 pool,
                 flow_area,
+                beds,
                 &mut self.storage,
                 previous_stage,
                 source_rates,
@@ -1571,7 +1720,10 @@ impl<'a> DiffusionWave<'a> {
                 target,
             ),
             None => target.extend((0..n).map(|i| {
-                let stored = self.storage.refresh(flow_area, i, previous_stage[i]).0;
+                let stored = self
+                    .storage
+                    .refresh(flow_area, beds, i, previous_stage[i])
+                    .0;
                 if late_sources.is_some() {
                     stored
                 } else {
@@ -1662,7 +1814,7 @@ impl<'a> DiffusionWave<'a> {
         for (i, &active) in is_active.iter().enumerate() {
             if active {
                 stage[i] = fine_end_stage[i];
-                self.storage.refresh(flow_area, i, stage[i]);
+                self.storage.refresh(flow_area, beds, i, stage[i]);
             }
         }
         let rhs = zeroed(rhs, n);
@@ -1765,7 +1917,7 @@ impl<'a> DiffusionWave<'a> {
             let p_scan = crate::prof::phase("dw.residual_scan");
             let (maximum_volume_residual, _, residual_depth, scanned) = residual_scan(
                 parallel.map(|(pool, _)| pool),
-                mesh,
+                beds.levels(),
                 rhs,
                 residual_area,
                 &stage,
@@ -1940,7 +2092,14 @@ impl<'a> DiffusionWave<'a> {
                 }
             }
             if let Some((pool, _)) = parallel {
-                parallel::update_stage(pool, flow_area, &mut self.storage, &mut stage, delta)?;
+                parallel::update_stage(
+                    pool,
+                    flow_area,
+                    beds,
+                    &mut self.storage,
+                    &mut stage,
+                    delta,
+                )?;
             } else {
                 for (i, (z, &dz)) in stage.iter_mut().zip(delta.iter()).enumerate() {
                     if !dz.is_finite() {
@@ -1948,7 +2107,7 @@ impl<'a> DiffusionWave<'a> {
                     }
                     if !is_active[i] {
                         *z += dz;
-                        self.storage.refresh(flow_area, i, *z);
+                        self.storage.refresh(flow_area, beds, i, *z);
                     }
                 }
             }
@@ -1964,7 +2123,8 @@ impl<'a> DiffusionWave<'a> {
             .unwrap();
         Err(format!(
             "DW coarse multirate volume balance did not converge: cell {cell}, residual {residual} ft^3, stage {} ft, invert {} ft",
-            stage[cell], mesh.cells[cell].minimum_elevation,
+            stage[cell],
+            beds.levels()[cell],
         ))
     }
 
@@ -1997,9 +2157,21 @@ impl<'a> DiffusionWave<'a> {
     ) -> Step {
         let _p = crate::prof::phase("dw.finish");
         let mesh = &self.area.mesh;
+        let beds = self.beds.levels();
+        let workers = self.workers.as_deref();
         let floor = |stage: &mut [f64]| {
-            for (stage, cell) in stage.iter_mut().zip(&mesh.cells) {
-                *stage = stage.max(f64::from(cell.minimum_elevation));
+            let clamp = |stage: &mut [f64], beds: &[f64]| {
+                for (stage, &bed) in stage.iter_mut().zip(beds) {
+                    *stage = stage.max(bed);
+                }
+            };
+            match pool_for(workers, stage.len(), Cost::Light) {
+                Some(pool) if stage.len() == beds.len() => {
+                    let run = crate::par::run_length(pool, stage.len());
+                    let parts: Vec<_> = stage.chunks_mut(run).zip(beds.chunks(run)).collect();
+                    crate::par::run_parts(pool, parts, |(stage, beds)| clamp(stage, beds));
+                }
+                _ => clamp(stage, beds),
             }
         };
         if self.discharge_after_floor {
@@ -2065,10 +2237,24 @@ pub(crate) fn pressure_product_with(
 }
 
 /// The stored entries of one row times their stages.
-#[inline]
+#[inline(always)]
 fn row_product(
     pattern: &CsrPattern,
     values: &[f64],
+    diagonal: &[f64],
+    stage: &[f64],
+    row: usize,
+) -> f64 {
+    row_product_at(pattern, values, 0, diagonal, stage, row)
+}
+
+/// [`row_product`] with `values` holding the stored values from index `base` on. Always
+/// inlined, so a zero `base` folds away in the whole-matrix loops.
+#[inline(always)]
+fn row_product_at(
+    pattern: &CsrPattern,
+    values: &[f64],
+    base: usize,
     diagonal: &[f64],
     stage: &[f64],
     row: usize,
@@ -2079,7 +2265,7 @@ fn row_product(
         let coefficient = if index == start {
             diagonal[row]
         } else {
-            values[index]
+            values[index - base]
         };
         coefficient * stage[pattern.col_idx[index]]
     };
@@ -2099,6 +2285,7 @@ fn row_product(
 /// cell, and no interior transfer with a discharge.
 fn dry_and_unfed(
     mesh: &crate::mesh::Mesh,
+    beds: &[f64],
     stage: &[f64],
     terms: &[FaceTerm],
     source_rates: &[f64],
@@ -2107,8 +2294,8 @@ fn dry_and_unfed(
     let dry = stage
         .iter()
         .zip(source_rates)
-        .zip(&mesh.cells)
-        .all(|((&z, &rate), cell)| z <= f64::from(cell.minimum_elevation) && rate == 0.0);
+        .zip(beds)
+        .all(|((&z, &rate), &bed)| z <= bed && rate == 0.0);
     if !dry {
         return Ok(false);
     }
@@ -2148,16 +2335,27 @@ pub(crate) fn face_discharge(
     face: usize,
     term: FaceTerm,
 ) -> f64 {
+    face_discharge_at(mesh, |cell| stage[cell], face, term)
+}
+
+/// [`face_discharge`] with the stages from a function of the cell.
+#[inline]
+pub(crate) fn face_discharge_at(
+    mesh: &crate::mesh::Mesh,
+    stage: impl Fn(usize) -> f64,
+    face: usize,
+    term: FaceTerm,
+) -> f64 {
     let [a, b] = mesh.faces[face].cells;
     match term {
         FaceTerm::Closed => 0.0,
-        FaceTerm::Interior { conductance } => conductance * (stage[a] - stage[b]),
+        FaceTerm::Interior { conductance } => conductance * (stage(a) - stage(b)),
         FaceTerm::Stage {
             conductance,
             elevation,
         } => {
             let (cell, sign) = mesh.boundary_cell(face).unwrap();
-            let flow = conductance * (stage[cell] - elevation);
+            let flow = conductance * (stage(cell) - elevation);
             flow * f64::from(sign)
         }
         FaceTerm::Flux { discharge } => discharge,
@@ -2250,12 +2448,12 @@ const SCAN_CHUNK: usize = 16_384;
 
 /// Scan `rhs` (volume residuals), the depth residuals `|rhs| / residual_area` and the
 /// stage corrections, skipping the cells marked in `skip`. A cell is wet when its stage is
-/// above its minimum elevation. Returns `(max |rhs|, max depth residual, (depth residual,
+/// above its bed. Returns `(max |rhs|, max depth residual, (depth residual,
 /// cell), (correction, cell))`; the cell indices are the serial loop's.
 #[allow(clippy::too_many_arguments)]
 fn residual_scan(
     pool: Option<&ThreadPool>,
-    mesh: &crate::mesh::Mesh,
+    beds: &[f64],
     rhs: &[f64],
     residual_area: &[f64],
     stage: &[f64],
@@ -2283,7 +2481,7 @@ fn residual_scan(
                 out.unmasked = depth_res;
             }
             let current = stage[i];
-            if current > f64::from(mesh.cells[i].minimum_elevation) {
+            if current > beds[i] {
                 out.depth.offer(depth_res, i);
                 out.correction.offer((current - outer_stage[i]).abs(), i);
             }
@@ -2484,7 +2682,7 @@ mod dry_step_tests {
         let (_, sign) = mesh.boundary_cell(0).unwrap();
         let sign = f64::from(sign);
         let skip = |stage: &[f64], terms: &[FaceTerm], rain: &[f64]| {
-            dry_and_unfed(mesh, stage, terms, rain, None).unwrap()
+            dry_and_unfed(mesh, &[100.0, 100.5], stage, terms, rain, None).unwrap()
         };
         let dry = [100.0, 100.5];
         let open = FaceTerm::Interior { conductance: 5.0 };
@@ -2598,6 +2796,49 @@ mod native_iteration_cap_tests {
             ],
         };
         area
+    }
+
+    #[test]
+    fn a_limited_withdrawal_takes_the_inflow_of_its_own_step() {
+        let area = stepped_area();
+        // Cell 0 holds 204.8 ft³, all of it asked for in 10 s; cell 1 runs into it at 2 cfs per
+        // foot, and did not in the step before.
+        let (previous, volume_rate) = ([100.2, 102.0], (100.2 - 100.0) * 1024.0 / 10.0);
+        let terms = [
+            FaceTerm::Flux {
+                discharge: volume_rate,
+            },
+            FaceTerm::Closed,
+            FaceTerm::Interior { conductance: 2.0 },
+        ];
+        let controls = StepControls {
+            seconds: 10.0,
+            theta: 1.0,
+            stage_tolerance: 1e-4,
+            volume_tolerance: 1e-4,
+            max_iterations: 20,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let limit = VolumeLimit {
+            face: 0,
+            cell: 0,
+            sign: 1.0,
+            wanted: 1.0e6,
+            volume_rate,
+        };
+        let mut engine = DiffusionWave::new(&area, Box::new(SkylineSolver::new())).unwrap();
+        engine.set_volume_limits(vec![limit]);
+        let emptied = engine.step(&previous, &terms, &[0.0; 2], controls).unwrap();
+        // The limit holds for one step: the next one takes the flow it is given.
+        let kept = engine.step(&previous, &terms, &[0.0; 2], controls).unwrap();
+        assert_eq!(kept.discharge[0], volume_rate);
+        assert!(kept.stage[0] > 100.03, "{:?}", kept.stage);
+        assert!(emptied.stage[0] < 100.0001, "{:?}", emptied.stage);
+        // Face 2 runs from cell 0 to cell 1, so its flow into cell 0 is negative.
+        let taken = volume_rate - emptied.discharge[2];
+        assert!(emptied.discharge[2] < -3.0);
+        assert!((emptied.discharge[0] - taken).abs() < 1e-3);
     }
 
     /// One 1 s step with every face closed and `inflow` ft³/s into cell 0.

@@ -23,18 +23,30 @@
 #include <cctype>
 #include <cfloat>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
 
 thread_local std::string g_dw_last_error;
+
+// Admission of concurrent storm sessions (shared buffers on). Sessions are created one at a
+// time; each reserves the estimate of the hierarchy it has not uploaded yet, so a later session
+// is not admitted into memory an earlier one still needs. A session that does not fit waits for
+// a live one to end. All of it is guarded by `fu_agmg_internal::vram_mutex()`, which a hierarchy
+// rebuild also holds while it replaces its buffers.
+std::condition_variable g_admit_cv;
+uint64_t g_admit_reserved = 0;
+int32_t g_admit_live = 0;
 
 static void set_dw_error(std::string* slot, const std::string& msg) {
     g_dw_last_error = msg;
@@ -830,6 +842,8 @@ __global__ void dw_rows_spmv_reduce_kernel(
     double* __restrict__ upper_values,
     double* __restrict__ rhs,
     double* __restrict__ inv_res_area_out,
+    int cert_mode,
+    uint8_t* __restrict__ cert_cand_out,
     DwReduceSummary* __restrict__ block_out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -884,7 +898,27 @@ __global__ void dw_rows_spmv_reduce_kernel(
         rhs[i] = ri;
         double res_area = fmax(surf, residual_area_fraction * cell_area);
         if (inv_res_area_out) {
-            inv_res_area_out[i] = (res_area > 0.0) ? (1.0 / res_area) : 0.0;
+            if (cert_mode == 0) {
+                // Legacy floor: weight 1 / max(surf, 0.1 |Omega_i|). Not a sound bound on
+                // sliver and dry rows (kept only as a diagnostic A/B).
+                inv_res_area_out[i] = (res_area > 0.0) ? (1.0 / res_area) : 0.0;
+            } else {
+                // Row sum of this row of A: the off-diagonals are -conductance and their sum is
+                // `conductance_sum`, so s_i = surf + stage diagonal (cell_area on an empty row,
+                // matching the dry floor of `d`). The margin covers the rounding of the stored
+                // diagonal and of the conductance sum (a few ulps per entry), and __drcp_ru keeps
+                // 1 / inv <= s_safe, so the certificate never divides by more than the true row
+                // sum. A row without margin gets -1 (accepted only at exact zero residual).
+                double stage_pd = use_outer_stage_weights ? stage_pdiag_outer[i] : stage_pdiag_iter1[i];
+                double row_sum = (surf + pdiag == 0.0) ? cell_area : (surf + stage_pd);
+                int row_nnz = (ue - us) + (le - ls);
+                double margin = (2.0 * static_cast<double>(row_nnz) + 32.0) * DBL_EPSILON * fabs(d);
+                double s_safe = row_sum - margin;
+                inv_res_area_out[i] = (s_safe > 0.0 && isfinite(s_safe)) ? __drcp_ru(s_safe) : -1.0;
+                if (cert_cand_out) {
+                    cert_cand_out[i] = (row_sum < residual_area_fraction * cell_area && d > 0.0) ? 1u : 0u;
+                }
+            }
         }
 
         if (!isfinite(zi) || !isfinite(ri)) {
@@ -2862,6 +2896,9 @@ struct FuGpuDwHandle {
     int32_t num_reduce_blocks = 0;
     int32_t num_face_blocks = 0;
     uint64_t dw_vram_bytes = 0;
+    // Counted among the live concurrent sessions, and the hierarchy estimate still reserved.
+    bool admitted = false;
+    uint64_t admit_reserved = 0;
     // 32-cell active-tile mask & buffer dedup (default on; FAST_UNSTEADY_GPU_VRAM_ACTIVE=0 disables).
     bool vram_active = true;
     bool enable_partial_grid = true;
@@ -2873,13 +2910,19 @@ struct FuGpuDwHandle {
     int32_t outer2_skip_mode = 0;
     double outer2_skip_tol = 0.0;
     // Certified-inexact Krylov stop (FAST_UNSTEADY_GPU_DW_CERT_TOL, ft; default 1e-6, 0/off
-    // disables): the embedded solver also stops once max_i |r_i| / residual_area_i is at most
-    // min(cert_tol, 1e-3 x the step's volume tolerance), with the residual areas of the last
-    // row evaluation in `d_cert_inv_area`. Measured on the 292k and 980k meshes against native
-    // 1c: 0.0% volume, wet/dry unchanged, instantaneous and window-envelope WSE no worse.
+    // disables): the embedded solver also stops once an estimate of max_i |e_i| (ft) of the linear
+    // solve is at most min(cert_tol, 1e-3 x the step's volume tolerance). The estimate is
+    // `legacy-floor` (default: max_i |r_i| / max(surf_i, 0.1 |Omega_i|), fast, but not a bound on
+    // sliver and dry rows), `schur-collatz` (1-ring Schur-Collatz barrier, sound there too) or
+    // `row-sum` (Collatz row-sum bound). FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1 selects
+    // `schur-collatz`; FAST_UNSTEADY_GPU_DW_CERT_MODE names one directly. The last row evaluation
+    // writes the per-row weights to `d_cert_inv_area` and, for `schur-collatz`, the sliver
+    // candidates to `d_cert_cand`.
     double cert_tol = 1e-6;
     double cert_tol_active = -1.0; // tolerance last handed to the embedded solver
     double* d_cert_inv_area = nullptr;
+    int32_t cert_mode = fu_agmg_internal::default_cert_mode();
+    uint8_t* d_cert_cand = nullptr;
     // Front-local nonlinear pre-collapse (FAST_UNSTEADY_GPU_DW_ASPIN, default off): one pass
     // per outer iteration after an inner solve; the step may then end without another full
     // solve only when the unmasked residual depth is below `aspin_polish_tol` (ft). On the 980k
@@ -2934,6 +2977,8 @@ struct FuGpuDwHandle {
     } diag;
 
     FuGpuAgmgHandle* agmg = nullptr;
+    // Buffers the local solves' handles pass on to each other.
+    fu_agmg_internal::SolverParts* local_parts = nullptr;
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_forcing_start = nullptr;
     cudaEvent_t ev_assemble_start = nullptr;
@@ -2943,51 +2988,56 @@ struct FuGpuDwHandle {
     cudaEvent_t ev_finish_start = nullptr;
     cudaEvent_t ev_finish_end = nullptr;
 
+    // Static mesh, stencil and table arrays. They go through the shared-buffer pool, so
+    // concurrent storm sessions on one mesh hold one device copy between them; every field is
+    // pointer-to-const, so a kernel that could write one does not compile. The u8 segment
+    // hints are search state, written by the lookups, and stay private to the session.
+
     // Static cell geometry
-    float* d_cell_min_elev = nullptr;
-    float* d_cell_surface_area = nullptr;
+    const float* d_cell_min_elev = nullptr;
+    const float* d_cell_surface_area = nullptr;
 
     // Static upper + lower CSR patterns
-    int32_t* d_upper_row_ptr = nullptr;
-    int32_t* d_upper_col_idx = nullptr;
-    int32_t* d_lower_row_ptr = nullptr;
-    int32_t* d_lower_col_idx = nullptr;
-    int32_t* d_lower_val_slot = nullptr;
+    const int32_t* d_upper_row_ptr = nullptr;
+    const int32_t* d_upper_col_idx = nullptr;
+    const int32_t* d_lower_row_ptr = nullptr;
+    const int32_t* d_lower_col_idx = nullptr;
+    const int32_t* d_lower_val_slot = nullptr;
 
     // Static face geometry
-    int32_t* d_face_cell_a = nullptr;
-    int32_t* d_face_cell_b = nullptr;
-    float* d_face_length = nullptr;
-    float* d_face_min_elev = nullptr;
-    double* d_face_inv_dist = nullptr;
-    double* d_face_output_inv_dist = nullptr;
-    int32_t* d_face_upper_slot = nullptr;
-    uint8_t* d_face_is_boundary = nullptr;
-    int8_t* d_face_boundary_sign = nullptr;
+    const int32_t* d_face_cell_a = nullptr;
+    const int32_t* d_face_cell_b = nullptr;
+    const float* d_face_length = nullptr;
+    const float* d_face_min_elev = nullptr;
+    const double* d_face_inv_dist = nullptr;
+    const double* d_face_output_inv_dist = nullptr;
+    const int32_t* d_face_upper_slot = nullptr;
+    const uint8_t* d_face_is_boundary = nullptr;
+    const int8_t* d_face_boundary_sign = nullptr;
 
     // Static cell-face CSR adjacency
-    uint32_t* d_cell_face_offsets = nullptr;
-    uint32_t* d_cell_face_entries = nullptr;
+    const uint32_t* d_cell_face_offsets = nullptr;
+    const uint32_t* d_cell_face_entries = nullptr;
 
     // Static dw_gradient CSR stencil
-    int32_t* d_grad_row_ptr = nullptr;
-    int32_t* d_grad_nbr_face = nullptr;
-    double* d_grad_weight = nullptr;
+    const int32_t* d_grad_row_ptr = nullptr;
+    const int32_t* d_grad_nbr_face = nullptr;
+    const double* d_grad_weight = nullptr;
 
     // Warp-coalesced AoSoA-32 cell volume HTAB + u8 hints
-    uint32_t* d_chtab_group_base = nullptr;
-    uint16_t* d_chtab_len = nullptr;
-    float* d_chtab_z = nullptr;
-    float* d_chtab_v = nullptr;
+    const uint32_t* d_chtab_group_base = nullptr;
+    const uint16_t* d_chtab_len = nullptr;
+    const float* d_chtab_z = nullptr;
+    const float* d_chtab_v = nullptr;
     uint8_t* d_cell_seg_hints = nullptr;
 
     // Warp-coalesced AoSoA-32 face hydraulics HTAB + u8 hints
-    uint32_t* d_fhtab_group_base = nullptr;
-    uint16_t* d_fhtab_len = nullptr;
-    float* d_fhtab_z = nullptr;
-    float* d_fhtab_a = nullptr;
-    float* d_fhtab_p = nullptr;
-    float* d_fhtab_n = nullptr;
+    const uint32_t* d_fhtab_group_base = nullptr;
+    const uint16_t* d_fhtab_len = nullptr;
+    const float* d_fhtab_z = nullptr;
+    const float* d_fhtab_a = nullptr;
+    const float* d_fhtab_p = nullptr;
+    const float* d_fhtab_n = nullptr;
     uint8_t* d_face_seg_hints = nullptr;
 
     // Persistent state & per-step working buffers (100% VRAM resident)
@@ -3050,10 +3100,10 @@ struct FuGpuDwHandle {
     int has_cn = 0;
     double cn_reset_seconds = 0.0;
     int32_t cn_native_rounding = 0;
-    double* d_cn_retention = nullptr;
-    double* d_cn_abstraction = nullptr;
-    double* d_cn_minimum_rate = nullptr;
-    double* d_cn_pervious = nullptr;
+    const double* d_cn_retention = nullptr;
+    const double* d_cn_abstraction = nullptr;
+    const double* d_cn_minimum_rate = nullptr;
+    const double* d_cn_pervious = nullptr;
     double* d_cn_rainfall = nullptr;
     double* d_cn_infiltrated = nullptr;
     double* d_cn_excess = nullptr;
@@ -3144,41 +3194,48 @@ struct FuGpuDwHandle {
             fu_gpu_agmg_destroy(agmg);
             agmg = nullptr;
         }
-        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        fu_agmg_internal::destroy_parts(local_parts);
+        local_parts = nullptr;
+        auto cf= [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         auto cfh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+        // A static array: drops this session's reference to the shared buffer.
+        auto cfs = [](auto*& p) {
+            fu_agmg_internal::release_buffer(const_cast<void*>(static_cast<const void*>(p)));
+            p = nullptr;
+        };
         cf(d_tile_active);
-        cf(d_cell_min_elev);
-        cf(d_cell_surface_area);
-        cf(d_upper_row_ptr);
-        cf(d_upper_col_idx);
-        cf(d_lower_row_ptr);
-        cf(d_lower_col_idx);
-        cf(d_lower_val_slot);
-        cf(d_face_cell_a);
-        cf(d_face_cell_b);
-        cf(d_face_length);
-        cf(d_face_min_elev);
-        cf(d_face_inv_dist);
-        cf(d_face_output_inv_dist);
-        cf(d_face_upper_slot);
-        cf(d_face_is_boundary);
-        cf(d_face_boundary_sign);
-        cf(d_cell_face_offsets);
-        cf(d_cell_face_entries);
-        cf(d_grad_row_ptr);
-        cf(d_grad_nbr_face);
-        cf(d_grad_weight);
-        cf(d_chtab_group_base);
-        cf(d_chtab_len);
-        cf(d_chtab_z);
-        cf(d_chtab_v);
+        cfs(d_cell_min_elev);
+        cfs(d_cell_surface_area);
+        cfs(d_upper_row_ptr);
+        cfs(d_upper_col_idx);
+        cfs(d_lower_row_ptr);
+        cfs(d_lower_col_idx);
+        cfs(d_lower_val_slot);
+        cfs(d_face_cell_a);
+        cfs(d_face_cell_b);
+        cfs(d_face_length);
+        cfs(d_face_min_elev);
+        cfs(d_face_inv_dist);
+        cfs(d_face_output_inv_dist);
+        cfs(d_face_upper_slot);
+        cfs(d_face_is_boundary);
+        cfs(d_face_boundary_sign);
+        cfs(d_cell_face_offsets);
+        cfs(d_cell_face_entries);
+        cfs(d_grad_row_ptr);
+        cfs(d_grad_nbr_face);
+        cfs(d_grad_weight);
+        cfs(d_chtab_group_base);
+        cfs(d_chtab_len);
+        cfs(d_chtab_z);
+        cfs(d_chtab_v);
         cf(d_cell_seg_hints);
-        cf(d_fhtab_group_base);
-        cf(d_fhtab_len);
-        cf(d_fhtab_z);
-        cf(d_fhtab_a);
-        cf(d_fhtab_p);
-        cf(d_fhtab_n);
+        cfs(d_fhtab_group_base);
+        cfs(d_fhtab_len);
+        cfs(d_fhtab_z);
+        cfs(d_fhtab_a);
+        cfs(d_fhtab_p);
+        cfs(d_fhtab_n);
         cf(d_face_seg_hints);
         cf(d_stage);
         cf(d_outer_stage);
@@ -3218,10 +3275,10 @@ struct FuGpuDwHandle {
         cf(d_nd_bc);
         cfh(h_nd_bc_pinned);
         cf(d_source_rates);
-        cf(d_cn_retention);
-        cf(d_cn_abstraction);
-        cf(d_cn_minimum_rate);
-        cf(d_cn_pervious);
+        cfs(d_cn_retention);
+        cfs(d_cn_abstraction);
+        cfs(d_cn_minimum_rate);
+        cfs(d_cn_pervious);
         cf(d_cn_rainfall);
         cf(d_cn_infiltrated);
         cf(d_cn_excess);
@@ -3281,8 +3338,9 @@ struct FuGpuDwHandle {
         cf(d_pg_L_col);
         cf(d_pg_L_inv);
         cf(d_cert_inv_area);
+        cf(d_cert_cand);
 
-        auto de = [](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
+        auto de =[](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
         de(ev_forcing_start);
         de(ev_assemble_start);
         de(ev_assemble_end);
@@ -3296,7 +3354,26 @@ struct FuGpuDwHandle {
         }
     }
 
-    ~FuGpuDwHandle() { free_all(); }
+    // Give back the hierarchy reservation and let a waiting session look again.
+    void release_reservation() {
+        {
+            std::lock_guard<std::mutex> lock(fu_agmg_internal::vram_mutex());
+            g_admit_reserved -= admit_reserved;
+            admit_reserved = 0;
+        }
+        g_admit_cv.notify_all();
+    }
+
+    ~FuGpuDwHandle() {
+        free_all();
+        if (admitted) {
+            {
+                std::lock_guard<std::mutex> lock(fu_agmg_internal::vram_mutex());
+                --g_admit_live;
+            }
+            release_reservation();
+        }
+    }
 
     int32_t ensure_stage_bc_cap(int32_t need) {
         if (need <= cap_stage_bc) return FU_GPU_AGMG_OK;
@@ -3570,6 +3647,8 @@ struct FuGpuDwHandle {
                 set_dw_error(&last_error, fu_gpu_agmg_last_error(nullptr));
                 return rc;
             }
+            if (!local_parts) local_parts = fu_agmg_internal::create_parts();
+            fu_agmg_internal::lend_parts(pg_agmg, local_parts);
             rc = fu_gpu_agmg_analyze(pg_agmg, len, h_pg_u_rp.data(), h_pg_u_ci.data());
             if (rc != FU_GPU_AGMG_OK) {
                 set_dw_error(&last_error, fu_gpu_agmg_last_error(pg_agmg));
@@ -4062,8 +4141,44 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         set_dw_error(nullptr, buf);
         return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
     }
+    const bool pooled = fu_agmg_internal::shared_buffers();
+    std::unique_lock<std::mutex> admit(fu_agmg_internal::vram_mutex(), std::defer_lock);
+    if (pooled) admit.lock();
     size_t free_vram = 0, total_vram = 0;
-    DW_CUDA_TRY(nullptr, cudaMemGetInfo(&free_vram, &total_vram));
+    for (;;) {
+        DW_CUDA_TRY(nullptr, cudaMemGetInfo(&free_vram, &total_vram));
+        if (!pooled) break;
+        // Count only what this session adds: static arrays a live session already holds are
+        // shared, and memory reserved for another session's hierarchy is not free.
+        const size_t sn = static_cast<size_t>(n), sf = static_cast<size_t>(nf);
+        const fu_agmg_internal::SharedArray statics[] = {
+            {mesh->cell_min_elev, sn * 4}, {mesh->cell_surface_area, sn * 4},
+            {mesh->upper_row_ptr, (sn + 1) * 4}, {mesh->upper_col_idx, static_cast<size_t>(u_nnz) * 4},
+            {l_row_ptr.data(), (sn + 1) * 4}, {l_col_idx.data(), static_cast<size_t>(l_nnz) * 4},
+            {l_val_slot.data(), static_cast<size_t>(l_nnz) * 4},
+            {mesh->face_cell_a, sf * 4}, {mesh->face_cell_b, sf * 4}, {mesh->face_length, sf * 4},
+            {mesh->face_min_elev, sf * 4}, {mesh->face_inv_dist, sf * 8},
+            {mesh->face_output_inv_dist, sf * 8}, {mesh->face_upper_slot, sf * 4},
+            {mesh->cell_face_offsets, (sn + 1) * 4}, {mesh->cell_face_entries, static_cast<size_t>(cf_nnz) * 4},
+            {mesh->grad_row_ptr, (sf + 1) * 4}, {mesh->grad_nbr_face, static_cast<size_t>(grad_nnz) * 4},
+            {mesh->grad_weight, static_cast<size_t>(grad_nnz) * 8},
+            {packed_cell.elev.data(), packed_cell.elev.size() * 4},
+            {packed_cell.vol.data(), packed_cell.vol.size() * 4},
+            {packed_face.elev.data(), packed_face.elev.size() * 4},
+            {packed_face.area.data(), packed_face.area.size() * 4},
+            {packed_face.perim.data(), packed_face.perim.size() * 4},
+            {packed_face.manning_n.data(), packed_face.manning_n.size() * 4},
+        };
+        const uint64_t resident = fu_agmg_internal::shared_resident_bytes(
+            statics, sizeof(statics) / sizeof(statics[0]));
+        const uint64_t need = total_est - std::min(resident, total_est) + g_admit_reserved;
+        if (need <= free_vram) {
+            free_vram = std::max<size_t>(free_vram, static_cast<size_t>(total_est));
+            break;
+        }
+        if (g_admit_live == 0) break;
+        g_admit_cv.wait(admit);
+    }
     if (total_est > free_vram) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
@@ -4142,6 +4257,24 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
                 return FU_GPU_AGMG_ERR_INVALID_ARG;
             }
             h->cert_tol = t;
+        }
+    }
+    // Certified-stop bound (unset or empty = the form FAST_UNSTEADY_GPU_AMG_CERT_STRICT selects).
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DW_CERT_MODE")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.empty()) {
+            h->cert_mode = fu_agmg_internal::default_cert_mode();
+        } else if (v == "schur-collatz" || v == "schur" || v == "fix2") {
+            h->cert_mode = FU_GPU_DW_CERT_SCHUR_COLLATZ;
+        } else if (v == "row-sum" || v == "collatz" || v == "fix1") {
+            h->cert_mode = FU_GPU_DW_CERT_ROW_SUM;
+        } else if (v == "legacy-floor" || v == "legacy") {
+            h->cert_mode = FU_GPU_DW_CERT_LEGACY_FLOOR;
+        } else {
+            set_dw_error(nullptr, "FAST_UNSTEADY_GPU_DW_CERT_MODE must be schur-collatz, row-sum or legacy-floor");
+            delete h;
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
         }
     }
     if (const char* e = std::getenv("FAST_UNSTEADY_DW_DIAG")) {
@@ -4225,7 +4358,20 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         return rc;
     }
 
-    auto alloc_upload = [&](auto** d_ptr, const auto* src, size_t count_elems) -> int32_t {
+    // A static array, through the shared-buffer pool.
+    auto alloc_upload = [&](const auto** d_ptr, const auto* src, size_t count_elems) -> int32_t {
+        const size_t elem_size = sizeof(**d_ptr);
+        static const unsigned char kEmpty[16] = {0};
+        const bool have = count_elems > 0 && src != nullptr;
+        void* raw = nullptr;
+        DW_CUDA_TRY(&h->last_error, fu_agmg_internal::shared_upload(
+                                        &raw, have ? static_cast<const void*>(src) : kEmpty,
+                                        have ? count_elems * elem_size : elem_size));
+        *d_ptr = static_cast<std::remove_pointer_t<decltype(d_ptr)>>(raw);
+        return FU_GPU_AGMG_OK;
+    };
+    // Session state seeded from host values.
+    auto alloc_state = [&](auto** d_ptr, const auto* src, size_t count_elems) -> int32_t {
         size_t elem_size = sizeof(**d_ptr);
         size_t alloc_n = std::max<size_t>(count_elems, 1);
         DW_CUDA_TRY(&h->last_error, cudaMalloc(d_ptr, alloc_n * elem_size));
@@ -4268,7 +4414,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
     // Upload static mesh, CSRs, gradients, AoSoA-32 HTABs, and initial stage ONCE.
     if ((rc = alloc_upload(&h->d_cell_min_elev, mesh->cell_min_elev, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
         (rc = alloc_upload(&h->d_cell_surface_area, mesh->cell_surface_area, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
-        (rc = alloc_upload(&h->d_stage, mesh->initial_stage, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_state(&h->d_stage, mesh->initial_stage, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
         (rc = alloc_upload(&h->d_upper_row_ptr, mesh->upper_row_ptr, static_cast<size_t>(n) + 1)) != FU_GPU_AGMG_OK ||
         (rc = alloc_upload(&h->d_upper_col_idx, mesh->upper_col_idx, static_cast<size_t>(u_nnz))) != FU_GPU_AGMG_OK ||
         (rc = alloc_upload(&h->d_lower_row_ptr, l_row_ptr.data(), static_cast<size_t>(n) + 1)) != FU_GPU_AGMG_OK ||
@@ -4302,7 +4448,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         (rc = alloc_zero(&h->d_face_seg_hints, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
         (rc = alloc_zero(&h->d_outer_stage, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
         (rc = alloc_zero(&h->d_discharge, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
-        (rc = alloc_upload(&h->d_prev_stage, mesh->initial_stage, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
+        (rc = alloc_state(&h->d_prev_stage, mesh->initial_stage, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
         (rc = alloc_zero(&h->d_prev_discharge, static_cast<size_t>(nf))) != FU_GPU_AGMG_OK ||
         (rc = alloc_zero(&h->d_upper_values, static_cast<size_t>(u_nnz))) != FU_GPU_AGMG_OK ||
         (rc = alloc_zero(&h->d_rhs, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
@@ -4352,6 +4498,18 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
             return fail_cleanup(rc);
         }
         h->cert_tol_active = h->cert_tol;
+        if (h->cert_mode == FU_GPU_DW_CERT_SCHUR_COLLATZ) {
+            if ((rc = alloc_zero(&h->d_cert_cand, static_cast<size_t>(n))) != FU_GPU_AGMG_OK) {
+                return fail_cleanup(rc);
+            }
+            // Candidate flags plus the solver's sliver mask of the same length.
+            h->dw_vram_bytes += static_cast<uint64_t>(n) * 2ULL;
+        }
+        rc = fu_agmg_internal::set_certified_stop_mode(h->agmg, h->cert_mode, h->d_cert_cand, n);
+        if (rc != FU_GPU_AGMG_OK) {
+            h->last_error = fu_gpu_agmg_last_error(h->agmg);
+            return fail_cleanup(rc);
+        }
     }
 
     if (mesh->cn_retention) {
@@ -4381,6 +4539,12 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         return fail_cleanup(dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaMallocHost(pg_counts)", __LINE__));
     }
 
+    if (pooled) {
+        h->admitted = true;
+        h->admit_reserved = agmg_est;
+        g_admit_reserved += agmg_est;
+        ++g_admit_live;
+    }
     *out = h;
     return FU_GPU_AGMG_OK;
 }
@@ -4481,6 +4645,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
 
     DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
     const auto step_t0 = std::chrono::steady_clock::now();
+    // Time-step drift guard of the embedded hierarchy (REBUILD_DT_RATIO).
+    fu_agmg_internal::note_step_dt(h->agmg, in->dt);
     if (h->cert_tol > 0.0 && h->d_cert_inv_area) {
         // Keep the certified stop well inside this step's volume test, so a tight volume
         // tolerance is never held up by the linear stop.
@@ -4715,7 +4881,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
             h->d_stage_tgt_iter1, h->d_stage_tgt_outer,
             h->d_stage, h->d_outer_stage,
             h->d_chtab_group_base, h->d_chtab_len, h->d_chtab_z, h->d_chtab_v, h->d_cell_seg_hints,
-            h->d_upper_values, h->d_rhs, h->d_cert_inv_area, h->d_block_reduce);
+            h->d_upper_values, h->d_rhs, h->d_cert_inv_area, h->cert_mode, h->d_cert_cand,
+            h->d_block_reduce);
         dw_reduce_finalize_kernel<<<1, blk, 0, h->stream>>>(
             h->num_reduce_blocks, h->d_block_reduce, h->d_final_reduce);
         DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_rows_end, h->stream));
@@ -4850,7 +5017,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
                         h->d_stage_tgt_iter1, h->d_stage_tgt_outer,
                         h->d_stage, h->d_outer_stage,
                         h->d_chtab_group_base, h->d_chtab_len, h->d_chtab_z, h->d_chtab_v, h->d_cell_seg_hints,
-                        h->d_upper_values, h->d_rhs, h->d_cert_inv_area, h->d_block_reduce);
+                        h->d_upper_values, h->d_rhs, h->d_cert_inv_area, h->cert_mode,
+                        h->d_cert_cand, h->d_block_reduce);
                     dw_reduce_finalize_kernel<<<1, blk, 0, h->stream>>>(
                         h->num_reduce_blocks, h->d_block_reduce, h->d_final_reduce);
                     DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_summary_pinned, h->d_final_reduce,
@@ -4935,6 +5103,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
                 set_dw_error(&h->last_error, fu_gpu_agmg_last_error(h->agmg));
                 return rc;
             }
+            if (h->admit_reserved > 0) h->release_reservation();  // the hierarchy is on the device
             step_refresh_kind = iter_ref_kind;
             step_matrix_refreshed = true;
         } else {
@@ -5528,6 +5697,35 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_hierarchy_stats(const FuGpuDwHandle* h,
     return fu_agmg_internal::hierarchy_stats(h->agmg, out);
 }
 
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_shared_sessions(int32_t on) {
+    fu_agmg_internal::set_shared_buffers(on != 0);
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_shared_stats(uint64_t* resident_bytes, uint64_t* saved_bytes) {
+    const fu_agmg_internal::SharedPoolStats s = fu_agmg_internal::shared_pool_stats();
+    if (resident_bytes) *resident_bytes = s.resident;
+    if (saved_bytes) *saved_bytes = s.saved;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_shared_peak(uint64_t* resident_bytes, uint64_t* saved_bytes) {
+    const fu_agmg_internal::SharedPoolStats s = fu_agmg_internal::shared_pool_stats();
+    if (resident_bytes) *resident_bytes = s.resident_peak;
+    if (saved_bytes) *saved_bytes = s.saved_peak;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_solver_stats(const FuGpuDwHandle* h, FuGpuDwSolverStats* out) {
+    if (!h || !out) {
+        set_dw_error(nullptr, "fu_gpu_dw_solver_stats: null argument");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    fu_agmg_internal::policy_stats(h->agmg, out);
+    if (!(h->cert_tol > 0.0)) out->cert_mode = -1;
+    return FU_GPU_AGMG_OK;
+}
+
 FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
     if (h && h->diag.enabled && h->diag.steps > 0) {
         const auto& d = h->diag;
@@ -5567,6 +5765,29 @@ FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
                      static_cast<unsigned long long>(d.outer_ge3),
                      static_cast<unsigned long long>(fu_agmg_internal::certified_stops(h->agmg)),
                      d.step_ms, d.front_ms, d.rows_ms, d.refresh_ms, d.finish_ms);
+        {
+            FuGpuDwSolverStats ps;
+            fu_agmg_internal::policy_stats(h->agmg, &ps);
+            static const char* const kModes[] = {"legacy-floor", "row-sum", "schur-collatz"};
+            const char* mode = (h->cert_tol > 0.0 && ps.cert_mode >= 0 && ps.cert_mode <= 2)
+                                   ? kModes[ps.cert_mode] : "off";
+            std::fprintf(stderr,
+                         "[gpu-dw-diag] cert_mode=%s a12 norm_only=%llu cert_only=%llu both=%llu "
+                         "none=%llu sliver_arms=%llu sliver_cells=%llu switch_iters=%d "
+                         "galerkin_refreshes=%llu rebuilds wet=%llu dt=%llu iters=%llu\n",
+                         mode,
+                         static_cast<unsigned long long>(ps.accept_norm_only),
+                         static_cast<unsigned long long>(ps.accept_cert_only),
+                         static_cast<unsigned long long>(ps.accept_both),
+                         static_cast<unsigned long long>(ps.accept_none),
+                         static_cast<unsigned long long>(ps.sliver_selections),
+                         static_cast<unsigned long long>(ps.sliver_cells),
+                         ps.adaptive_switch_iters,
+                         static_cast<unsigned long long>(ps.galerkin_refreshes),
+                         static_cast<unsigned long long>(ps.rebuilds_wet),
+                         static_cast<unsigned long long>(ps.rebuilds_dt),
+                         static_cast<unsigned long long>(ps.rebuilds_iters));
+        }
         if (h->aspin_enabled) {
             std::fprintf(stderr,
                          "[gpu-dw-diag] aspin calls=%llu applied=%llu too_large=%llu cells=%llu "

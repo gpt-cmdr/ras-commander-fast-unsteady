@@ -399,7 +399,16 @@ impl<'a> RegionRun<'a> {
             let run = &runs[region.area];
             let stage = &run.state.stage;
             let volume_stage = run.engine.volume_stage().unwrap_or(stage);
-            statistics(region, tally, run.geometry, stage, volume_stage);
+            let beds = run.engine.beds();
+            let table_stage = |cell, z| beds.table_stage(cell, z);
+            statistics(
+                region,
+                tally,
+                run.geometry,
+                stage,
+                volume_stage,
+                table_stage,
+            );
         });
     }
 
@@ -415,14 +424,14 @@ impl<'a> RegionRun<'a> {
         volume_stage: &[f64],
     ) {
         self.write_rows(slot, hours, |region, tally| {
-            statistics(region, tally, area, stage, volume_stage);
+            statistics(region, tally, area, stage, volume_stage, |_, z| z);
         });
     }
 
     /// [`Self::write`] of a standalone SWE run: its accepted stage is also its volume stage.
     pub(crate) fn write_swe(&mut self, slot: usize, hours: f64, area: &FlowArea, stage: &[f64]) {
         self.write_rows(slot, hours, |region, tally| {
-            statistics(region, tally, area, stage, stage);
+            statistics(region, tally, area, stage, stage, |_, z| z);
         });
     }
 
@@ -569,13 +578,15 @@ fn series_row(
 }
 
 /// Storage (at native's last cell-volume evaluation) and water-surface statistics (at the
-/// accepted stage) of the region.
+/// accepted stage) of the region. `table_stage` gives the elevation a cell's volume table is read
+/// at (`CellBeds::table_stage`).
 fn statistics(
     region: &Region,
     tally: &mut Tally,
     area: &FlowArea,
     stage: &[f64],
     volume_stage: &[f64],
+    table_stage: impl Fn(usize, f64) -> f64,
 ) {
     let mesh = &area.mesh;
     let tables = &area.tables;
@@ -587,14 +598,14 @@ fn statistics(
         let curve = tables.cell_volume.curve(cell);
         let surface_area = f64::from(mesh.cells[cell].surface_area);
         let z = stage[cell];
-        volume += cell_storage(curve, surface_area, volume_stage[cell]).0;
+        volume += cell_storage(curve, surface_area, table_stage(cell, volume_stage[cell])).0;
         // Native tests the running region volume, not the cell's own: once any member holds
         // water, every later member enters the statistics.
         if volume > 0.0 {
             dry = false;
             maximum = if maximum > z { maximum } else { z };
             minimum = if minimum < z { minimum } else { z };
-            let area = wet_area(curve, surface_area, z);
+            let area = wet_area(curve, surface_area, table_stage(cell, z));
             weight += area;
             weighted += area * (z - reference);
         }

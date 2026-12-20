@@ -103,6 +103,66 @@ pub(crate) fn each_mut<T: Send>(
     }
 }
 
+/// Run `body(&keys[i])` for every key. Each body must write only data that no other key's
+/// body reads or writes.
+pub(crate) fn for_each<K: Sync>(
+    workers: Option<&ThreadPool>,
+    cost: Cost,
+    keys: &[K],
+    body: impl Fn(&K) + Sync + Send,
+) {
+    match pool_for(workers, keys.len(), cost) {
+        Some(pool) => pool.install(|| keys.par_iter().with_min_len(GRAIN).for_each(body)),
+        None => keys.iter().for_each(body),
+    }
+}
+
+/// A slice that the tasks of one loop write at distinct indices: each key owns its own
+/// element, as when keys are distinct cell or node IDs.
+pub(crate) struct DisjointSlice<'a, T> {
+    start: *mut T,
+    len: usize,
+    _slice: std::marker::PhantomData<&'a mut [T]>,
+}
+
+impl<T> Clone for DisjointSlice<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for DisjointSlice<'_, T> {}
+
+// SAFETY: tasks reach elements only through `element`, whose contract keeps them disjoint.
+unsafe impl<T: Send> Send for DisjointSlice<'_, T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for DisjointSlice<'_, T> {}
+
+impl<'a, T> DisjointSlice<'a, T> {
+    pub(crate) fn new(slice: &'a mut [T]) -> Self {
+        Self {
+            start: slice.as_mut_ptr(),
+            len: slice.len(),
+            _slice: std::marker::PhantomData,
+        }
+    }
+
+    /// Element `index`.
+    ///
+    /// # Safety
+    /// While the returned reference lives, no other call may use the same `index`.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn element(&self, index: usize) -> &'a mut T {
+        assert!(
+            index < self.len,
+            "disjoint slice index {index} out of {}",
+            self.len
+        );
+        // SAFETY: in bounds, and exclusive per the contract.
+        unsafe { &mut *self.start.add(index) }
+    }
+}
+
 /// Collect `map(keys[i])` in order.
 pub(crate) fn map_collect<K: Sync, T: Send>(
     workers: Option<&ThreadPool>,

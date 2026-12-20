@@ -17,19 +17,21 @@
 //! flow. A run stops when it would take a submerged state outside the graded band
 //! (`SameMeshLink::check_gate_state`).
 
+use crate::cell_beds::CellBeds;
 use crate::coupling::Series;
 use crate::dw::{Transfer, TransferMode};
 use crate::gate_coupling::FlowTolerance;
 use crate::geometry::{FlowArea, Geometry};
 use crate::plan_gravity::plan_two_g;
 use crate::same_mesh::{CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY};
+use crate::same_mesh_breach::{BreachState, LinkBreach};
 use crate::same_mesh_culvert::Culvert;
 use crate::same_mesh_layout::SameMeshLayout;
 use crate::same_mesh_weir::EquationOverflow;
 use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_fd1d::structure_user_gate::UserGateCurve;
 use fast_unsteady_fd1d::weir_submergence::broad_crest_factor;
-use fast_unsteady_results::twod::{MeshLinkGeometry, MeshLinkSample};
+use fast_unsteady_results::twod::{BreachRow, MeshLinkGeometry, MeshLinkSample};
 use std::sync::Mutex;
 
 const GATES: &str = "Geometry/Structures/Gate Groups/Attributes";
@@ -78,6 +80,7 @@ pub(crate) struct SameMeshLink {
     /// The caller opted in to reading stepped faces above their last knot.
     extends_above_last_knot: bool,
     reads: Mutex<CapRowTally>,
+    breach: Option<LinkBreach>,
 }
 
 impl SameMeshLink {
@@ -139,6 +142,12 @@ impl SameMeshLink {
             h.compound_number("Geometry/Structures/Attributes", "Use 2D for Overflow")?
         } else {
             Vec::new()
+        };
+        let breaches = crate::breach::read(&sidecar, two_g)?;
+        let design_heads = if breaches.is_empty() {
+            Vec::new()
+        } else {
+            h.compound_f32("Geometry/Structures/Attributes", "Weir Design EG Head")?
         };
         let low_stations = weir_low_stations(bundle)?;
         let (methods, curve_sets) = if switches.same_mesh_user_gate && !structures.is_empty() {
@@ -219,7 +228,25 @@ impl SameMeshLink {
                 .get(layout.structure)
                 .copied()
                 .unwrap_or(f32::NAN);
+            let record = match usize::try_from(layout.node_pointer) {
+                Ok(node) => crate::breach::for_node(bundle, &breaches, node)?,
+                Err(_) => None,
+            };
+            let breach = match record {
+                Some(_) if culvert.is_some() || equation_overflow.is_some() => {
+                    return Err(format!(
+                        "{}: a breach beside culverts or weir-equation overflow is unsupported",
+                        layout.name
+                    ));
+                }
+                Some(input) => {
+                    let design_head = design_heads[layout.structure];
+                    Some(LinkBreach::new(input, &layout, design_head)?)
+                }
+                None => None,
+            };
             links.push(Self {
+                breach,
                 layout,
                 gate,
                 culvert,
@@ -254,6 +281,40 @@ impl SameMeshLink {
     /// Whether the connection has a prescribed transfer between cells.
     pub(crate) fn has_outlets(&self) -> bool {
         self.gate.is_some() || self.culvert.is_some() || self.equation_overflow.is_some()
+    }
+
+    /// Structure node and name of the breached connection.
+    pub(crate) fn breach_identity(&self) -> Option<(usize, &str)> {
+        self.breach
+            .as_ref()
+            .map(|breach| (breach.input.node, self.layout.name.as_str()))
+    }
+
+    /// Take the breach through the step over `[start, end]` seconds that starts at `stage`.
+    pub(crate) fn begin_breach_step(
+        &self,
+        state: &mut BreachState,
+        water: (&FlowArea, &CellBeds),
+        stage: &[f64],
+        seconds: [f64; 2],
+    ) -> Result<(), String> {
+        match &self.breach {
+            Some(breach) => breach.begin_step(state, &self.layout, water, stage, seconds),
+            None => Ok(()),
+        }
+    }
+
+    /// Stop the run when a piping breach ended the step in reverse.
+    pub(crate) fn check_breach(
+        &self,
+        state: &BreachState,
+        beds: &CellBeds,
+        stage: &[f64],
+    ) -> Result<(), String> {
+        match &self.breach {
+            Some(breach) => breach.check_pipe(state, &self.layout, beds, stage),
+            None => Ok(()),
+        }
     }
 
     /// The transfer of each opening at a stage, in opening order. Refused where the gate law has
@@ -405,7 +466,10 @@ impl SameMeshLink {
             Some(group) => (group.name.clone(), group.openings.as_slice()),
             None => (String::new(), &[][..]),
         };
-        let reference = if let Some(culvert) = &self.culvert {
+        let breach_station = self.breach.as_ref().map(|breach| breach.input.station);
+        let reference = if let Some(station) = breach_station {
+            station
+        } else if let Some(culvert) = &self.culvert {
             culvert.reference_station
         } else if self.equation_overflow.is_some() && openings.is_empty() {
             (l.stations[0] + l.stations[l.stations.len() - 1]) * 0.5
@@ -433,6 +497,7 @@ impl SameMeshLink {
             segment_stations: stations,
             segment_cells: cells,
             truncate_tailwater_cells_to_headwater: false,
+            breach_station,
             gate_cells: [
                 openings.iter().map(|o| o.headwater_cell as i32).collect(),
                 openings.iter().map(|o| o.tailwater_cell as i32).collect(),
@@ -459,19 +524,22 @@ impl SameMeshLink {
     /// `stage` and `discharge` the accepted state, and `report` the stage the cell and segment
     /// water surfaces are written at (`reports_step_start`). Gate Flow is the relaxed flow in
     /// `taken` (the law at `used` when it is empty), without the tangent the step's volume balance
-    /// carries.
+    /// carries. `breach` and `beds` are the state after the step and `face_area` the flow area the
+    /// step used for a mesh face.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn result_sample(
         &self,
-        area: &FlowArea,
+        (area, beds): (&FlowArea, &CellBeds),
         used: &[f64],
         stage: &[f64],
         report: &[f64],
         discharge: &[f64],
         hour: f32,
         taken: &[Transfer],
+        breach: &BreachState,
+        face_area: &dyn Fn(usize) -> f64,
     ) -> Result<MeshLinkSample, String> {
-        self.record_cap_rows(area, stage, hour);
+        self.record_cap_rows((area, beds), stage, hour, breach);
         let l = &self.layout;
         let mesh = &area.mesh;
         let n = l.face_points.len();
@@ -599,18 +667,50 @@ impl SameMeshLink {
         } else {
             gate_flow
         };
+        let mut total = weir + gate_flow;
+        let breach_row = self.breach.as_ref().map(|model| {
+            let k = model.interval();
+            let [head, tail] = model.cells(l);
+            head_stage = stage[head] as f32;
+            tail_stage = stage[tail] as f32;
+            let reported = (report, self.gate.is_some() || breach.piping());
+            let (values, pipe_flow) = model.sample(breach, l, beds, reported, |k| {
+                let face = l.faces[k];
+                let toward = if mesh.faces[face].cells[0] == l.headwater_cells[k] {
+                    1.0
+                } else {
+                    -1.0
+                };
+                [toward * discharge[face], face_area(face)]
+            });
+            // The pipe's own flow is in the total. Its segment carries the relaxed transfer the
+            // step took beside a gate (derived BaldEagle p03, HEC-RAS 7.0.2) and the pipe's own
+            // flow without one, where the step took none (p04).
+            total += pipe_flow;
+            let gates = self.gate.as_ref().map_or(0, |gate| gate.openings.len());
+            if breach.piping() {
+                segment_flows[k] += taken
+                    .get(gates)
+                    .map_or(pipe_flow, |pipe| pipe.headwater_flow());
+            }
+            BreachRow {
+                values,
+                started_at: breach.started_at(),
+            }
+        });
         Ok(MeshLinkSample {
+            breach: breach_row,
             gate: gate_row,
             culvert,
-            structure: [weir + gate_flow, weir, head_stage, tail_stage, outlet_flow],
+            structure: [total, weir, head_stage, tail_stage, outlet_flow],
             weir: self
                 .equation_overflow
                 .as_ref()
                 .map_or([f32::NAN; 9], |equation| equation.sample(used, weir)),
             segment_flows,
             segment_stages: [
-                point_stages(report, &l.headwater_cells, mesh),
-                point_stages(report, &l.tailwater_cells, mesh),
+                point_stages(report, &l.headwater_cells, beds),
+                point_stages(report, &l.tailwater_cells, beds),
             ],
             cells,
         })
@@ -619,18 +719,21 @@ impl SameMeshLink {
     /// Stop the run when a step starting at `stage` would read a stepped crest face's table
     /// above its last knot, unless the caller opted in ([`Self::extend_above_last_knot`]): the
     /// section there is unqualified, so by default the run does not solve on it. A flat face
-    /// keeps the cap row and does not stop the run. The stop opens with
+    /// keeps the cap row and does not stop the run, nor does a face an open breach has cut: on
+    /// derived BaldEagle p03 and p04 such faces were read up to 39 ft above the last knot with
+    /// every stage within 0.01 ft of HEC-RAS 7.0.2 (`docs/2d-breach.md`). The stop opens with
     /// [`CREST_ABOVE_LAST_KNOT_KEY`].
     pub(crate) fn check_crest_reads(
         &self,
-        area: &FlowArea,
+        water: (&FlowArea, &CellBeds),
         stage: &[f64],
         hour: f32,
+        breach: &BreachState,
     ) -> Result<(), String> {
         if self.extends_above_last_knot {
             return Ok(());
         }
-        let heights = self.heights_over_last_knot(area, stage);
+        let heights = self.heights_over_last_knot(water, stage, breach);
         let above = heights
             .iter()
             .enumerate()
@@ -649,33 +752,45 @@ impl SameMeshLink {
     }
 
     /// The height of each face's table read above its last knot at `stage`, the state
-    /// the next step reads the tables at (`interior_face_stage`, as `forcing` does), in
+    /// the next step reads the tables at (`CellBeds::interior_face_stage`, as `forcing` does), in
     /// `layout.faces` order. A gate face keeps its crest table beside the gate transfer and is
-    /// read like the others.
-    fn heights_over_last_knot(&self, area: &FlowArea, stage: &[f64]) -> Vec<f64> {
+    /// read like the others. NaN for a face an open breach has cut, which is not checked.
+    fn heights_over_last_knot(
+        &self,
+        (area, beds): (&FlowArea, &CellBeds),
+        stage: &[f64],
+        breach: &BreachState,
+    ) -> Vec<f64> {
         let mesh = &area.mesh;
         self.layout
             .faces
             .iter()
             .zip(&self.crest)
-            .map(|(&face, range)| {
+            .enumerate()
+            .map(|(k, (&face, &crest))| {
+                if breach.is_cut(k) {
+                    return f64::NAN;
+                }
                 let f = &mesh.faces[face];
-                let read = crate::forcing::interior_face_stage(
-                    f.cells.map(|cell| stage[cell]),
-                    f.cells
-                        .map(|cell| f64::from(mesh.cells[cell].minimum_elevation)),
-                    f64::from(f.minimum_elevation),
-                );
-                read - f64::from(range.last)
+                let invert = f64::from(f.minimum_elevation);
+                let read =
+                    beds.interior_face_stage(f.cells, f.cells.map(|cell| stage[cell]), invert);
+                read - f64::from(crest.last)
             })
             .collect()
     }
 
     /// The height of each face's table read above its last knot at `stage`, joined to the tally
     /// of the accepted steps (`heights_over_last_knot`).
-    fn record_cap_rows(&self, area: &FlowArea, stage: &[f64], hour: f32) {
-        let heights = self.heights_over_last_knot(area, stage);
-        let stepped: Vec<bool> = self.crest.iter().map(|r| r.stepped).collect();
+    fn record_cap_rows(
+        &self,
+        water: (&FlowArea, &CellBeds),
+        stage: &[f64],
+        hour: f32,
+        breach: &BreachState,
+    ) {
+        let heights = self.heights_over_last_knot(water, stage, breach);
+        let stepped: Vec<bool> = self.crest.iter().map(|crest| crest.stepped).collect();
         self.reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -688,9 +803,19 @@ impl SameMeshLink {
 /// face is not read above its last knot (`check_crest_reads` stops the run first) without the
 /// opt-in.
 #[derive(Debug, Clone, Copy)]
-struct CrestRange {
+pub(crate) struct CrestRange {
     last: f32,
     stepped: bool,
+}
+
+impl CrestRange {
+    /// The range of a table with these elevation knots (one or more).
+    pub(crate) fn of(knots: &[f32]) -> Self {
+        Self {
+            last: knots[knots.len() - 1],
+            stepped: knots.len() > 1,
+        }
+    }
 }
 
 /// Table reads above the last knot over the accepted steps of one connection. A step
@@ -711,7 +836,7 @@ struct CapRowTally {
 }
 
 impl CapRowTally {
-    /// `heights`: per face, the read stage minus the last knot (NaN for a gate face). The first
+    /// `heights`: per face, the read stage minus the last knot (NaN for a breach-cut face). The first
     /// call of a run (hour 0) starts the tally again.
     fn observe(&mut self, stepped: &[bool], faces: &[usize], hour: f32, heights: Vec<f64>) {
         if hour == 0.0 {
@@ -820,10 +945,10 @@ fn gate_interval(faces: &[usize], face: usize) -> usize {
 
 /// Reported face-point water surfaces of one side, as on the two-mesh connection: the mean of
 /// two wet cells, else the lower stage, and the end cell at either end of the map.
-fn point_stages(stage: &[f64], cells: &[usize], mesh: &crate::mesh::Mesh) -> Vec<f32> {
+pub(crate) fn point_stages(stage: &[f64], cells: &[usize], beds: &CellBeds) -> Vec<f32> {
     let n = cells.len() + 1;
     let stages: Vec<f32> = cells.iter().map(|&c| stage[c] as f32).collect();
-    let wet = |i: usize| stage[cells[i]] > f64::from(mesh.cells[cells[i]].minimum_elevation);
+    let wet = |i: usize| stage[cells[i]] > beds.levels()[cells[i]];
     (0..n)
         .map(|j| {
             if j == 0 {
@@ -867,7 +992,11 @@ pub(crate) fn used_gate_stage<'a>(
 /// The gates of one area's same-mesh connections at one time, for the DW outer iterations.
 pub(crate) struct StructureFlux<'a> {
     pub(crate) links: &'a [&'a SameMeshLink],
+    /// The breach of each link in this step.
+    pub(crate) breaches: &'a [BreachState],
     pub(crate) area: &'a FlowArea,
+    /// The beds the step reads.
+    pub(crate) beds: &'a CellBeds,
     pub(crate) hour: f32,
     /// The stage of the latest evaluation: the one the last outer iteration was entered at.
     pub(crate) last: std::cell::RefCell<Vec<f64>>,
@@ -886,7 +1015,18 @@ impl crate::dw::InteriorFlux for StructureFlux<'_> {
         let mut all = Vec::new();
         for (group, link) in self.links.iter().enumerate() {
             let transfers = link.outlet_transfers(self.area, stage, self.hour)?;
-            all.extend(transfers.into_iter().map(|t| Transfer { group, ..t }));
+            // Without a gate the pipe's flow is reported but moves no water (`same_mesh_breach`).
+            let piped = link.breach.as_ref().filter(|_| link.gate.is_some());
+            let pipe = piped.and_then(|breach| {
+                let water = (self.area, self.beds);
+                breach.pipe_transfer(&self.breaches[group], &link.layout, water, stage)
+            });
+            all.extend(
+                transfers
+                    .into_iter()
+                    .chain(pipe)
+                    .map(|t| Transfer { group, ..t }),
+            );
         }
         Ok(all)
     }
@@ -1241,11 +1381,11 @@ fn opening_above_height_stop(
 
 /// A connection's crest profile and face-point stations as its crest tables use them.
 #[derive(Debug, PartialEq)]
-struct PreparedCrest {
+pub(crate) struct PreparedCrest {
     /// Face-point stations clamped to the ends of the profile (one more than the faces).
-    stations: Vec<f32>,
+    pub(crate) stations: Vec<f32>,
     /// (station, elevation), with every interior face station present.
-    profile: Vec<[f32; 2]>,
+    pub(crate) profile: Vec<[f32; 2]>,
 }
 
 /// Prepare a connection's crest profile for its face tables, all in float32. `stations` are the
@@ -1259,7 +1399,7 @@ struct PreparedCrest {
 /// reported face flow to the face velocity on the deepest of them (401.2 ft2 on six rows) is the
 /// printed crest's section at the bed-limited face stage (`forcing::interior_face_stage`) of the
 /// two dry cells (400.8 ft2), where a raised crest has no section at all.
-fn prepare_crest(profile: &[[f32; 2]], stations: &[f32]) -> PreparedCrest {
+pub(crate) fn prepare_crest(profile: &[[f32; 2]], stations: &[f32]) -> PreparedCrest {
     let mut profile = profile.to_vec();
     let mut stations = stations.to_vec();
     let (Some(&[first, _]), Some(&[last, _])) = (profile.first(), profile.last()) else {
@@ -1324,17 +1464,14 @@ fn install_crest_sections(
         area.tables.face_area.values.extend_from_slice(&curve);
         area.tables.face_area.ranges[face] = begin..area.tables.face_area.values.len();
         area.mesh.faces[face].minimum_elevation = curve[0][0];
-        ranges.push(CrestRange {
-            last: knots[knots.len() - 1],
-            stepped: knots.len() > 1,
-        });
+        ranges.push(CrestRange::of(&knots));
     }
     Ok(ranges)
 }
 
 /// The elevation knots and table rows of the face over `[start, end]` of a crest profile; `None`
 /// when no elevation there is set.
-fn face_crest_table(
+pub(crate) fn face_crest_table(
     profile: &[[f32; 2]],
     start: f32,
     end: f32,
@@ -1379,7 +1516,7 @@ fn crest_knots(crest: &[[f32; 2]], start: f32, end: f32) -> Option<Vec<f32>> {
 }
 
 /// Crest elevation just right of `station` (`right`) or just left of it.
-fn crest_at(profile: &[[f32; 2]], station: f32, right: bool) -> f32 {
+pub(crate) fn crest_at(profile: &[[f32; 2]], station: f32, right: bool) -> f32 {
     let index = if right {
         profile.partition_point(|p| p[0] <= station)
     } else {
@@ -1399,7 +1536,7 @@ fn crest_at(profile: &[[f32; 2]], station: f32, right: bool) -> f32 {
 }
 
 /// The crest profile over `[start, end]`, keeping interior vertical steps.
-fn clip_profile(profile: &[[f32; 2]], start: f32, end: f32) -> Vec<[f64; 2]> {
+pub(crate) fn clip_profile(profile: &[[f32; 2]], start: f32, end: f32) -> Vec<[f64; 2]> {
     let mut out = vec![[f64::from(start), f64::from(crest_at(profile, start, true))]];
     out.extend(
         profile
@@ -1412,7 +1549,7 @@ fn clip_profile(profile: &[[f32; 2]], start: f32, end: f32) -> Vec<[f64; 2]> {
 }
 
 /// Area and wetted perimeter of a station-elevation profile at a water surface.
-fn section(profile: &[[f64; 2]], water: f64) -> (f64, f64) {
+pub(crate) fn section(profile: &[[f64; 2]], water: f64) -> (f64, f64) {
     let (mut area, mut perimeter) = (0.0, 0.0);
     for pair in profile.windows(2) {
         let ([s0, z0], [s1, z1]) = (pair[0], pair[1]);
@@ -1929,6 +2066,9 @@ mod gate_p06_tests;
 
 #[cfg(test)]
 mod crest_stop_tests;
+
+#[cfg(test)]
+mod breach_tests;
 
 #[cfg(test)]
 mod crest_preparation_tests;

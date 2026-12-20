@@ -119,7 +119,11 @@ const EMPTY_STORAGE_MEMO: StorageMemo = (u64::MAX, 0.0, 0.0);
 
 #[inline]
 fn memo_storage(memo: &mut [StorageMemo], area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
-    let entry = &mut memo[cell];
+    memo_entry(&mut memo[cell], area, cell, stage)
+}
+
+/// [`memo_storage`] on the cell's own memo entry.
+fn memo_entry(entry: &mut StorageMemo, area: &FlowArea, cell: usize, stage: f64) -> (f64, f64) {
     if entry.0 == stage.to_bits() {
         return (entry.1, entry.2);
     }
@@ -570,7 +574,8 @@ impl<'a> SweElm<'a> {
                     *velocity =
                         0.5 * self.carry_velocity[face] + 0.5 * iterate.normal_velocity[face];
                 }
-                self.node_fit.refresh(
+                self.node_fit.refresh_with(
+                    workers,
                     &trace_velocity,
                     &mut nodes,
                     requested.map(|grid| grid.nodes.as_slice()),
@@ -779,19 +784,37 @@ impl<'a> SweElm<'a> {
                 frozen_discharge: &frozen_discharge,
                 seconds,
             });
-            let mut targets: Vec<_> = cells
-                .iter()
-                .map(|&cell| {
-                    let prior = memo_storage(
-                        &mut self.prior_storage_memo,
-                        self.area,
-                        cell,
-                        previous.stage[cell],
-                    )
-                    .0;
+            // Distinct cells own distinct storage-memo entries, so a threaded row update is an
+            // element map: the same memo states and values as the serial loop.
+            let (heavy, light) = (crate::par::Cost::Heavy, crate::par::Cost::Light);
+            let distinct = crate::par::pool_for(workers, cells.len(), heavy).is_some()
+                && cells.windows(2).all(|pair| pair[0] < pair[1]);
+            let rows_threaded =
+                distinct && crate::par::pool_for(workers, cells.len(), light).is_some();
+            let flow_area = self.area;
+            let mut targets: Vec<_> = if distinct {
+                let memo = crate::par::DisjointSlice::new(&mut self.prior_storage_memo);
+                crate::par::map_collect(workers, heavy, cells, |&cell| {
+                    // SAFETY: the cells are distinct.
+                    let entry = unsafe { memo.element(cell) };
+                    let prior = memo_entry(entry, flow_area, cell, previous.stage[cell]).0;
                     interior_continuity_target(mesh, cell, prior, &known, partial)
                 })
-                .collect();
+            } else {
+                cells
+                    .iter()
+                    .map(|&cell| {
+                        let prior = memo_storage(
+                            &mut self.prior_storage_memo,
+                            self.area,
+                            cell,
+                            previous.stage[cell],
+                        )
+                        .0;
+                        interior_continuity_target(mesh, cell, prior, &known, partial)
+                    })
+                    .collect()
+            };
             stage_faces.clear();
             for &face in boundary.iter() {
                 if requested.is_some_and(|grid| !grid.face_mask[face.index]) {
@@ -812,13 +835,15 @@ impl<'a> SweElm<'a> {
             if !rain_volume.is_empty() {
                 add_rain(&mut targets, cells, rain_volume);
             }
-            let mut rows: Vec<_> = cells
-                .iter()
-                .zip(targets)
-                .map(|(&cell, target)| {
-                    let stage = iterate.stage[cell];
-                    let (storage, storage_derivative) =
-                        memo_storage(&mut self.iterate_storage_memo, self.area, cell, stage);
+            let mut rows: Vec<_> = if rows_threaded {
+                let memo = crate::par::DisjointSlice::new(&mut self.iterate_storage_memo);
+                let stages = &iterate.stage;
+                let keyed: Vec<_> = cells.iter().copied().zip(targets).collect();
+                crate::par::map_collect(workers, light, &keyed, |&(cell, target)| {
+                    let stage = stages[cell];
+                    // SAFETY: the cells are distinct.
+                    let entry = unsafe { memo.element(cell) };
+                    let (storage, storage_derivative) = memo_entry(entry, flow_area, cell, stage);
                     FixedContinuityRow {
                         stage,
                         storage,
@@ -826,7 +851,23 @@ impl<'a> SweElm<'a> {
                         target,
                     }
                 })
-                .collect();
+            } else {
+                cells
+                    .iter()
+                    .zip(targets)
+                    .map(|(&cell, target)| {
+                        let stage = iterate.stage[cell];
+                        let (storage, storage_derivative) =
+                            memo_storage(&mut self.iterate_storage_memo, self.area, cell, stage);
+                        FixedContinuityRow {
+                            stage,
+                            storage,
+                            storage_derivative,
+                            target,
+                        }
+                    })
+                    .collect()
+            };
 
             drop(p_targets);
             let p_prepare = crate::prof::phase("swe.prepare");
@@ -888,10 +929,27 @@ impl<'a> SweElm<'a> {
                     break;
                 }
                 let _p = crate::prof::phase("swe.rows");
-                for (&cell, row) in cells.iter().zip(&mut rows) {
-                    row.stage = iterate.stage[cell];
-                    (row.storage, row.storage_derivative) =
-                        memo_storage(&mut self.iterate_storage_memo, self.area, cell, row.stage);
+                if rows_threaded {
+                    let memo = crate::par::DisjointSlice::new(&mut self.iterate_storage_memo);
+                    let stages = &iterate.stage;
+                    crate::par::each_mut(workers, light, &mut rows, |i, row| {
+                        let cell = cells[i];
+                        row.stage = stages[cell];
+                        // SAFETY: the cells are distinct.
+                        let entry = unsafe { memo.element(cell) };
+                        (row.storage, row.storage_derivative) =
+                            memo_entry(entry, flow_area, cell, row.stage);
+                    });
+                } else {
+                    for (&cell, row) in cells.iter().zip(&mut rows) {
+                        row.stage = iterate.stage[cell];
+                        (row.storage, row.storage_derivative) = memo_storage(
+                            &mut self.iterate_storage_memo,
+                            self.area,
+                            cell,
+                            row.stage,
+                        );
+                    }
                 }
             }
             let p_velocity = crate::prof::phase("swe.velocity");

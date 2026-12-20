@@ -22,16 +22,27 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 namespace {
 
@@ -165,10 +176,156 @@ static inline uint64_t f64_bits(double v) {
     return b;
 }
 
+// Wall time of each stage of the host hierarchy rebuilds of one handle. Printed when the handle is
+// destroyed if FAST_UNSTEADY_GPU_REBUILD_STATS is set.
+struct RebuildTimes {
+    enum Stage { READBACK, EXPAND, PAIRWISE, GALERKIN, LOCK, RELEASE, UPLOAD, FINISH, STAGES };
+    double ms[STAGES] = {};
+    uint64_t rebuilds = 0;
+
+    void add(const RebuildTimes& other) {
+        for (int s = 0; s < STAGES; ++s) ms[s] += other.ms[s];
+        rebuilds += other.rebuilds;
+    }
+
+    void print(const char* label) const {
+        if (rebuilds == 0 || !std::getenv("FAST_UNSTEADY_GPU_REBUILD_STATS")) return;
+        double total = 0.0;
+        for (double v : ms) total += v;
+        std::fprintf(stderr,
+                     "%s rebuilds: %llu, %.1f ms total; readback %.1f, expand %.1f, pairwise "
+                     "%.1f, galerkin %.1f, lock %.1f, release %.1f, upload %.1f, finish %.1f\n",
+                     label, static_cast<unsigned long long>(rebuilds), total, ms[READBACK], ms[EXPAND],
+                     ms[PAIRWISE], ms[GALERKIN], ms[LOCK], ms[RELEASE], ms[UPLOAD], ms[FINISH]);
+    }
+};
+
+// Charges the time since the previous mark to a stage; a null target costs nothing.
+struct RebuildClock {
+    RebuildTimes* times;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    explicit RebuildClock(RebuildTimes* t) : times(t) {}
+    void mark(RebuildTimes::Stage stage) {
+        if (!times) return;
+        const auto now = std::chrono::steady_clock::now();
+        times->ms[stage] += std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+    }
+};
+
 // ============================================================================
 // Host CSR & Unscaled FP64 Notay Double-Pairwise Aggregation
 // ============================================================================
 
+// CPUs this process may run on.
+static int host_cpus() {
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) return std::max(1, CPU_COUNT(&set));
+#endif
+    return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+}
+
+// Worker threads of one hierarchy rebuild. They live only as long as the rebuild, and concurrent
+// rebuilds (ensemble storms) split the CPUs. Every use below gives the same result for any number
+// of threads.
+class HostTeam {
+  public:
+    // Team for a matrix of `rows` rows; a small one is done before extra threads would start.
+    explicit HostTeam(int32_t rows) {
+        const int active = live().fetch_add(1) + 1;
+        int n = (rows < 16384) ? 1 : std::min(8, std::max(1, host_cpus() / active));
+        if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_HOST_THREADS")) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 1 && v <= 64) n = static_cast<int>(v);
+        }
+        size_ = n;
+        for (int w = 1; w < n; ++w) workers_.emplace_back([this, w] { work(w); });
+    }
+    ~HostTeam() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        for (auto& t : workers_) t.join();
+        live().fetch_sub(1);
+    }
+    HostTeam(const HostTeam&) = delete;
+    HostTeam& operator=(const HostTeam&) = delete;
+
+    int size() const { return size_; }
+
+    // Calls f(part, worker) once for every part in [0, parts), then returns.
+    void run(int parts, const std::function<void(int, int)>& f) {
+        if (size_ == 1 || parts <= 1) {
+            for (int p = 0; p < parts; ++p) f(p, 0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            job_ = &f;
+            parts_ = parts;
+            next_.store(0);
+            busy_ = size_ - 1;
+            ++round_;
+        }
+        wake_.notify_all();
+        for (int p = next_++; p < parts; p = next_++) f(p, 0);
+        std::unique_lock<std::mutex> lock(m_);
+        done_.wait(lock, [this] { return busy_ == 0; });
+    }
+
+    // Calls f(begin, end) over [0, n) in contiguous pieces.
+    template <class F>
+    void rows(int32_t n, const F& f) {
+        const int parts = split(n);
+        run(parts, [&](int p, int) { f(first(n, parts, p), first(n, parts, p + 1)); });
+    }
+
+    // Pieces for `n` rows: one when the work is too small to share.
+    int split(int32_t n) const {
+        return (size_ == 1 || n < 16384) ? 1 : std::min(4 * size_, n / 4096);
+    }
+    static int32_t first(int32_t n, int parts, int p) {
+        return static_cast<int32_t>(static_cast<int64_t>(n) * p / parts);
+    }
+
+  private:
+    static std::atomic<int>& live() {
+        static std::atomic<int> count{0};
+        return count;
+    }
+    void work(int worker) {
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lock(m_);
+        while (true) {
+            wake_.wait(lock, [&] { return stop_ || round_ != seen; });
+            if (stop_) return;
+            seen = round_;
+            const auto* f = job_;
+            const int parts = parts_;
+            lock.unlock();
+            for (int p = next_++; p < parts; p = next_++) (*f)(p, worker);
+            lock.lock();
+            if (--busy_ == 0) done_.notify_one();
+        }
+    }
+
+    int size_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex m_;
+    std::condition_variable wake_, done_;
+    const std::function<void(int, int)>* job_ = nullptr;
+    std::atomic<int> next_{0};
+    int parts_ = 0;
+    int busy_ = 0;
+    uint64_t round_ = 0;
+    bool stop_ = false;
+};
+
+// The smoother's inverse diagonals are computed on the device from the uploaded pattern.
 struct HostCsr {
     int32_t n = 0;
     int32_t nnz = 0;
@@ -177,8 +334,8 @@ struct HostCsr {
     std::vector<double> val;
     std::vector<double> diag;
     std::vector<int32_t> diag_pos;
-    std::vector<double> l1_inv_diag;
-    std::vector<double> jac_inv_diag;
+    // Every diagonal above 1e-300 and no positive off-diagonal.
+    bool m_matrix = false;
 };
 
 struct HostLevel {
@@ -193,29 +350,30 @@ struct HostLevel {
     int32_t n_coarse = 0;
 };
 
-static void populate_csr_diags(HostCsr& M) {
-    M.diag.assign(M.n, 1.0);
-    M.diag_pos.assign(M.n, -1);
-    M.l1_inv_diag.assign(M.n, 1.0);
-    M.jac_inv_diag.assign(M.n, 1.0);
-    for (int32_t i = 0; i < M.n; ++i) {
-        double off_abs = 0.0;
-        double d = 1.0;
-        int32_t dpos = M.row_ptr[i];
-        for (int32_t k = M.row_ptr[i]; k < M.row_ptr[i + 1]; ++k) {
-            if (M.col_idx[k] == i) {
-                d = M.val[k];
-                dpos = k;
-            } else {
-                off_abs += std::fabs(M.val[k]);
+static void populate_csr_diags(HostCsr& M, HostTeam& team) {
+    M.diag.resize(static_cast<size_t>(M.n));
+    M.diag_pos.resize(static_cast<size_t>(M.n));
+    std::atomic<bool> m_matrix{true};
+    team.rows(M.n, [&](int32_t begin, int32_t end) {
+        bool is_m = true;
+        for (int32_t i = begin; i < end; ++i) {
+            double d = 1.0;
+            int32_t dpos = M.row_ptr[i];
+            for (int32_t k = M.row_ptr[i]; k < M.row_ptr[i + 1]; ++k) {
+                if (M.col_idx[k] == i) {
+                    d = M.val[k];
+                    dpos = k;
+                } else if (M.val[k] > 0.0) {
+                    is_m = false;
+                }
             }
+            M.diag[i] = d;
+            M.diag_pos[i] = dpos;
+            if (!(d > 1e-300)) is_m = false;
         }
-        M.diag[i] = d;
-        M.diag_pos[i] = dpos;
-        M.jac_inv_diag[i] = (d > 1e-300) ? (1.0 / d) : 0.0;
-        double d_l1 = d + off_abs;
-        M.l1_inv_diag[i] = (d_l1 > 1e-300) ? (1.0 / d_l1) : 0.0;
-    }
+        if (!is_m) m_matrix.store(false);
+    });
+    M.m_matrix = m_matrix.load();
 }
 
 // Expand 0-based upper-triangle CSR (diagonal first per row) into full symmetric CSR,
@@ -229,6 +387,7 @@ static int32_t expand_upper_to_full_csr(int32_t n,
                                         HostCsr& out,
                                         std::vector<int32_t>& full_from_upper,
                                         std::vector<uint8_t>& upper_in_full,
+                                        HostTeam& team,
                                         std::string* err) {
     int32_t u_nnz = u_row_ptr[n];
     upper_in_full.assign(static_cast<size_t>(u_nnz), 0);
@@ -302,15 +461,47 @@ static int32_t expand_upper_to_full_csr(int32_t n,
             full_from_upper[pos_j] = k;
         }
     }
-    populate_csr_diags(out);
+    populate_csr_diags(out, team);
     return FU_GPU_AGMG_OK;
 }
 
+// New values on the pattern `expand_upper_to_full_csr` built: the pattern keeps every off-diagonal,
+// so it never changes. Returns false when a value would be refused; the caller then expands again
+// to get the error.
+static bool refill_full_csr(HostCsr& A,
+                            const std::vector<int32_t>& full_from_upper,
+                            const double* u_val,
+                            HostTeam& team) {
+    std::atomic<bool> valid{true}, m_matrix{true};
+    team.rows(A.n, [&](int32_t begin, int32_t end) {
+        bool ok = true, is_m = true;
+        for (int32_t i = begin; i < end; ++i) {
+            for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+                const double v = u_val[full_from_upper[k]];
+                A.val[k] = v;
+                if (!std::isfinite(v)) ok = false;
+                if (k != A.diag_pos[i] && v > 0.0) is_m = false;
+            }
+            const double d = A.val[A.diag_pos[i]];
+            A.diag[i] = d;
+            if (!(d > 0.0)) ok = false;
+            if (!(d > 1e-300)) is_m = false;
+        }
+        if (!ok) valid.store(false);
+        if (!is_m) m_matrix.store(false);
+    });
+    A.m_matrix = m_matrix.load();
+    return valid.load();
+}
+
+// Coarse matrix of the aggregation `agg`. Each coarse entry adds its fine entries in the order
+// "aggregate members, then row entries", which the device refresh repeats through the source map.
 static HostCsr build_galerkin_boolean(const HostCsr& A,
                                       const std::vector<int32_t>& agg,
                                       int32_t n_c,
                                       std::vector<int32_t>& agg_ptr,
                                       std::vector<int32_t>& agg_members,
+                                      HostTeam& team,
                                       std::vector<int32_t>* out_src_ptr = nullptr,
                                       std::vector<int32_t>* out_src_idx = nullptr) {
     agg_ptr.assign(static_cast<size_t>(n_c) + 1, 0);
@@ -328,154 +519,226 @@ static HostCsr build_galerkin_boolean(const HostCsr& A,
     HostCsr Ac;
     Ac.n = n_c;
     Ac.row_ptr.assign(static_cast<size_t>(n_c) + 1, 0);
-    Ac.col_idx.reserve(static_cast<size_t>(n_c) * 8);
-    Ac.val.reserve(static_cast<size_t>(n_c) * 8);
 
     const bool build_map = (out_src_ptr != nullptr && out_src_idx != nullptr);
-    if (build_map) {
-        out_src_ptr->clear();
-        out_src_ptr->reserve(static_cast<size_t>(n_c) * 8 + 1);
-        out_src_ptr->push_back(0);
-        out_src_idx->clear();
-        out_src_idx->reserve(static_cast<size_t>(A.nnz));
-    }
 
-    std::vector<int32_t> marker(n_c, -1);
-    std::vector<double> acc(n_c, 0.0);
-    std::vector<int32_t> cnt(build_map ? static_cast<size_t>(n_c) : 0, 0);
-    std::vector<int32_t> src_cursor(build_map ? static_cast<size_t>(n_c) : 0, 0);
-    std::vector<int32_t> row_cols;
-    row_cols.reserve(64);
-    std::vector<std::pair<int32_t, int32_t>> row_pairs;
-    if (build_map) row_pairs.reserve(128);
+    // Each piece is a run of coarse rows with its own output, joined in row order below. Offsets in
+    // `src_end` count from the start of the piece.
+    struct Piece {
+        std::vector<int32_t> col, src_end, src;
+        std::vector<double> val;
+    };
+    // Per-worker accumulator over coarse columns. `marker` holds the last coarse row that touched a
+    // column; rows are unique across pieces, so a worker can reuse it.
+    struct Accumulator {
+        std::vector<int32_t> marker, cnt, cursor, cols;
+        std::vector<double> acc;
+        std::vector<std::pair<int32_t, int32_t>> pairs;
+    };
+    const int parts = team.split(n_c);
+    std::vector<Piece> pieces(static_cast<size_t>(parts));
+    std::vector<Accumulator> accs(static_cast<size_t>(team.size()));
 
-    for (int32_t I = 0; I < n_c; ++I) {
-        row_cols.clear();
-        if (build_map) row_pairs.clear();
-        for (int32_t p = agg_ptr[I]; p < agg_ptr[I + 1]; ++p) {
-            int32_t i = agg_members[p];
-            for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
-                int32_t J = agg[A.col_idx[k]];
-                if (J < 0) continue;
-                if (marker[J] != I) {
-                    marker[J] = I;
-                    acc[J] = A.val[k];
-                    if (build_map) cnt[J] = 1;
-                    row_cols.push_back(J);
-                } else {
-                    acc[J] += A.val[k];
-                    if (build_map) cnt[J]++;
-                }
-                if (build_map) row_pairs.push_back({J, k});
+    team.run(parts, [&](int part, int worker) {
+        const int32_t begin = HostTeam::first(n_c, parts, part);
+        const int32_t end = HostTeam::first(n_c, parts, part + 1);
+        Piece& out = pieces[static_cast<size_t>(part)];
+        Accumulator& w = accs[static_cast<size_t>(worker)];
+        if (w.marker.empty()) {
+            w.marker.assign(static_cast<size_t>(n_c), -1);
+            w.acc.resize(static_cast<size_t>(n_c));
+            if (build_map) {
+                w.cnt.resize(static_cast<size_t>(n_c));
+                w.cursor.resize(static_cast<size_t>(n_c));
             }
         }
-        std::sort(row_cols.begin(), row_cols.end());
-        int32_t total_src = build_map ? out_src_ptr->back() : 0;
-        for (int32_t J : row_cols) {
-            double v = acc[J];
-            if (build_map || J == I || v != 0.0) {
-                Ac.col_idx.push_back(J);
-                Ac.val.push_back(v);
-                if (build_map) {
-                    src_cursor[J] = total_src;
-                    total_src += cnt[J];
-                    out_src_ptr->push_back(total_src);
-                }
-            }
-        }
+        const size_t guess = static_cast<size_t>(end - begin) * 8;
+        out.col.reserve(guess);
+        out.val.reserve(guess);
         if (build_map) {
-            out_src_idx->resize(static_cast<size_t>(total_src));
-            for (const auto& pr : row_pairs) {
-                (*out_src_idx)[static_cast<size_t>(src_cursor[pr.first]++)] = pr.second;
-            }
+            out.src_end.reserve(guess);
+            out.src.reserve(2 * guess);
         }
-        Ac.row_ptr[I + 1] = static_cast<int32_t>(Ac.col_idx.size());
+        for (int32_t I = begin; I < end; ++I) {
+            w.cols.clear();
+            w.pairs.clear();
+            for (int32_t p = agg_ptr[I]; p < agg_ptr[I + 1]; ++p) {
+                const int32_t i = agg_members[p];
+                for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+                    const int32_t J = agg[A.col_idx[k]];
+                    if (J < 0) continue;
+                    if (w.marker[J] != I) {
+                        w.marker[J] = I;
+                        w.acc[J] = A.val[k];
+                        if (build_map) w.cnt[J] = 1;
+                        w.cols.push_back(J);
+                    } else {
+                        w.acc[J] += A.val[k];
+                        if (build_map) w.cnt[J]++;
+                    }
+                    if (build_map) w.pairs.push_back({J, k});
+                }
+            }
+            std::sort(w.cols.begin(), w.cols.end());
+            int32_t total_src = static_cast<int32_t>(out.src.size());
+            int32_t kept = 0;
+            for (int32_t J : w.cols) {
+                const double v = w.acc[J];
+                if (build_map || J == I || v != 0.0) {
+                    out.col.push_back(J);
+                    out.val.push_back(v);
+                    ++kept;
+                    if (build_map) {
+                        w.cursor[J] = total_src;
+                        total_src += w.cnt[J];
+                        out.src_end.push_back(total_src);
+                    }
+                }
+            }
+            if (build_map) {
+                out.src.resize(static_cast<size_t>(total_src));
+                for (const auto& pr : w.pairs) {
+                    out.src[static_cast<size_t>(w.cursor[pr.first]++)] = pr.second;
+                }
+            }
+            Ac.row_ptr[I + 1] = kept;
+        }
+    });
+
+    for (int32_t I = 0; I < n_c; ++I) Ac.row_ptr[I + 1] += Ac.row_ptr[I];
+    Ac.nnz = Ac.row_ptr[n_c];
+    std::vector<size_t> src_at(static_cast<size_t>(parts) + 1, 0);
+    for (int p = 0; p < parts; ++p) src_at[p + 1] = src_at[p] + pieces[p].src.size();
+    Ac.col_idx.resize(static_cast<size_t>(Ac.nnz));
+    Ac.val.resize(static_cast<size_t>(Ac.nnz));
+    if (build_map) {
+        out_src_ptr->resize(static_cast<size_t>(Ac.nnz) + 1);
+        (*out_src_ptr)[0] = 0;
+        out_src_idx->resize(src_at[parts]);
     }
-    Ac.nnz = static_cast<int32_t>(Ac.col_idx.size());
-    populate_csr_diags(Ac);
+    team.run(parts, [&](int part, int) {
+        const Piece& in = pieces[static_cast<size_t>(part)];
+        const size_t at = static_cast<size_t>(Ac.row_ptr[HostTeam::first(n_c, parts, part)]);
+        std::copy(in.col.begin(), in.col.end(), Ac.col_idx.begin() + at);
+        std::copy(in.val.begin(), in.val.end(), Ac.val.begin() + at);
+        if (build_map) {
+            const int32_t base = static_cast<int32_t>(src_at[part]);
+            for (size_t k = 0; k < in.src_end.size(); ++k) {
+                (*out_src_ptr)[at + k + 1] = base + in.src_end[k];
+            }
+            std::copy(in.src.begin(), in.src.end(), out_src_idx->begin() + src_at[part]);
+        }
+    });
+    populate_csr_diags(Ac, team);
     return Ac;
 }
+
+// State of one row in the greedy pairing, kept together because the pairing visits rows in an
+// order that has little to do with their numbering.
+struct PairRow {
+    int32_t prev, next; // neighbors in the bucket of rows with this `deg`
+    int32_t deg;        // unpaired neighbors that couple strongly to this row
+    int32_t agg;        // -2 = unpaired, -1 = no negative off-diagonal, else the pair number
+    double strong;      // beta * largest negative off-diagonal magnitude
+    double row_sum;
+    double diag;
+};
 
 static int32_t single_pairwise_pass(const HostCsr& A,
                                     double beta,
                                     double mu_max,
-                                    std::vector<int32_t>& agg_out) {
+                                    std::vector<int32_t>& agg_out,
+                                    HostTeam& team) {
     const int32_t n = A.n;
-    agg_out.assign(n, -2);
+    std::vector<PairRow> rows(static_cast<size_t>(n));
+    std::vector<std::atomic<int32_t>> degrees(static_cast<size_t>(n));
 
-    std::vector<double> max_off(n, 0.0);
-    std::vector<double> row_sum(n, 0.0);
-    for (int32_t i = 0; i < n; ++i) {
-        double mo = 0.0, rs = 0.0;
-        for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
-            int32_t j = A.col_idx[k];
-            double v = A.val[k];
-            rs += v;
-            if (j != i && -v > mo) mo = -v;
+    team.rows(n, [&](int32_t begin, int32_t end) {
+        for (int32_t i = begin; i < end; ++i) {
+            double mo = 0.0, rs = 0.0;
+            for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+                int32_t j = A.col_idx[k];
+                double v = A.val[k];
+                rs += v;
+                if (j != i && -v > mo) mo = -v;
+            }
+            PairRow& r = rows[i];
+            r.prev = -1;
+            r.next = -1;
+            r.agg = (mo <= 0.0) ? -1 : -2;
+            r.strong = beta * mo;
+            r.row_sum = (rs > 0.0) ? rs : 0.0;
+            r.diag = A.diag[i];
+            degrees[i].store(0, std::memory_order_relaxed);
         }
-        max_off[i] = mo;
-        row_sum[i] = (rs > 0.0) ? rs : 0.0;
-        if (mo <= 0.0) agg_out[i] = -1;
-    }
+    });
 
-    auto quality_mu = [&](int32_t i, int32_t j, double w) -> double {
-        double ai = A.diag[i], aj = A.diag[j];
-        double si = row_sum[i], sj = row_sum[j];
+    auto quality_mu = [&](const PairRow& a, const PairRow& b, double w) -> double {
+        double ai = a.diag, aj = b.diag;
+        double si = a.row_sum, sj = b.row_sum;
         double s_harm = (si + sj > 0.0) ? (si * sj / (si + sj)) : 0.0;
         double a_harm = (ai + aj > 0.0) ? (ai * aj / (ai + aj)) : 0.0;
         double denom = w + s_harm;
         return (denom > 1e-300) ? (a_harm / denom) : 1e30;
     };
 
-    std::vector<int32_t> m_deg(n, 0);
-    int32_t max_m = 0;
-    for (int32_t i = 0; i < n; ++i) {
-        if (agg_out[i] == -1) continue;
-        double thresh_i = beta * max_off[i];
-        for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
-            int32_t j = A.col_idx[k];
-            if (j == i || agg_out[j] == -1) continue;
-            if (-A.val[k] >= thresh_i) {
-                m_deg[j]++;
-                if (m_deg[j] > max_m) max_m = m_deg[j];
+    // Integer counts, so the order of the increments does not matter.
+    const bool shared = team.split(n) > 1;
+    team.rows(n, [&](int32_t begin, int32_t end) {
+        for (int32_t i = begin; i < end; ++i) {
+            if (rows[i].agg == -1) continue;
+            const double strong = rows[i].strong;
+            for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+                int32_t j = A.col_idx[k];
+                if (j == i || !(-A.val[k] >= strong) || rows[j].agg == -1) continue;
+                if (shared) {
+                    degrees[j].fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    degrees[j].store(degrees[j].load(std::memory_order_relaxed) + 1,
+                                     std::memory_order_relaxed);
+                }
             }
         }
+    });
+    int32_t max_m = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        rows[i].deg = degrees[i].load(std::memory_order_relaxed);
+        max_m = std::max(max_m, rows[i].deg);
     }
 
     std::vector<int32_t> head(static_cast<size_t>(max_m) + 1, -1);
-    std::vector<int32_t> prev(n, -1), next(n, -1);
     auto bucket_insert = [&](int32_t u, int32_t d) {
         int32_t h = head[d];
-        prev[u] = -1;
-        next[u] = h;
-        if (h >= 0) prev[h] = u;
+        rows[u].prev = -1;
+        rows[u].next = h;
+        if (h >= 0) rows[h].prev = u;
         head[d] = u;
     };
     auto bucket_remove = [&](int32_t u, int32_t d) {
-        int32_t p = prev[u], nx = next[u];
-        if (p >= 0) next[p] = nx;
+        int32_t p = rows[u].prev, nx = rows[u].next;
+        if (p >= 0) rows[p].next = nx;
         else head[d] = nx;
-        if (nx >= 0) prev[nx] = p;
-        prev[u] = -1;
-        next[u] = -1;
+        if (nx >= 0) rows[nx].prev = p;
+        rows[u].prev = -1;
+        rows[u].next = -1;
     };
 
     for (int32_t i = n - 1; i >= 0; --i) {
-        if (agg_out[i] == -2) bucket_insert(i, m_deg[i]);
+        if (rows[i].agg == -2) bucket_insert(i, rows[i].deg);
     }
 
     int32_t n_agg = 0;
     int32_t cur_min_m = 0;
 
     auto decrement_neighbors = [&](int32_t u) {
-        double thresh_u = beta * max_off[u];
+        const double strong = rows[u].strong;
         for (int32_t k = A.row_ptr[u]; k < A.row_ptr[u + 1]; ++k) {
             int32_t v = A.col_idx[k];
-            if (v == u || agg_out[v] != -2) continue;
-            if (-A.val[k] >= thresh_u && m_deg[v] > 0) {
-                int32_t old_d = m_deg[v];
+            if (v == u || rows[v].agg != -2) continue;
+            if (-A.val[k] >= strong && rows[v].deg > 0) {
+                int32_t old_d = rows[v].deg;
                 bucket_remove(v, old_d);
-                m_deg[v] = old_d - 1;
+                rows[v].deg = old_d - 1;
                 bucket_insert(v, old_d - 1);
                 if (old_d - 1 < cur_min_m) cur_min_m = old_d - 1;
             }
@@ -491,15 +754,15 @@ static int32_t single_pairwise_pass(const HostCsr& A,
 
         int32_t best_j = -1, best_prio = 0;
         double best_mu = 1e30, best_w = -1.0;
-        double thresh_i = beta * max_off[i];
+        const PairRow& ri = rows[i];
         for (int32_t k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
             int32_t j = A.col_idx[k];
-            if (j == i || agg_out[j] != -2) continue;
+            if (j == i || rows[j].agg != -2) continue;
             double w = -A.val[k];
-            if (w < thresh_i) continue;
-            double mu = quality_mu(i, j, w);
+            if (w < ri.strong) continue;
+            double mu = quality_mu(ri, rows[j], w);
             if (mu > mu_max) continue;
-            int32_t prio = (w >= beta * max_off[j]) ? 2 : 1;
+            int32_t prio = (w >= rows[j].strong) ? 2 : 1;
             if (prio > best_prio ||
                 (prio == best_prio && (mu < best_mu - 1e-12 ||
                                        (std::fabs(mu - best_mu) <= 1e-12 && w > best_w)))) {
@@ -511,17 +774,19 @@ static int32_t single_pairwise_pass(const HostCsr& A,
         }
 
         if (best_j >= 0) {
-            bucket_remove(best_j, m_deg[best_j]);
-            agg_out[i] = n_agg;
-            agg_out[best_j] = n_agg;
+            bucket_remove(best_j, rows[best_j].deg);
+            rows[i].agg = n_agg;
+            rows[best_j].agg = n_agg;
             n_agg++;
             decrement_neighbors(i);
             decrement_neighbors(best_j);
         } else {
-            agg_out[i] = n_agg++;
+            rows[i].agg = n_agg++;
             decrement_neighbors(i);
         }
     }
+    agg_out.resize(static_cast<size_t>(n));
+    for (int32_t i = 0; i < n; ++i) agg_out[i] = rows[i].agg;
     return n_agg;
 }
 
@@ -532,7 +797,10 @@ static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
                                                    double beta,
                                                    double mu_max,
                                                    int32_t coarsest_max,
-                                                   int32_t max_levels = 16) {
+                                                   int32_t max_levels,
+                                                   HostTeam& team,
+                                                   RebuildTimes* times) {
+    RebuildClock clock(times);
     std::vector<HostLevel> levels;
     HostLevel lvl0;
     lvl0.A = std::move(fine_a);
@@ -543,20 +811,22 @@ static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
         if (Af.n <= coarsest_max) break;
 
         std::vector<int32_t> agg1;
-        int32_t n1 = single_pairwise_pass(Af, beta, mu_max, agg1);
+        int32_t n1 = single_pairwise_pass(Af, beta, mu_max, agg1, team);
         if (n1 <= 0 || n1 >= static_cast<int32_t>(0.90 * Af.n)) {
-            n1 = single_pairwise_pass(Af, 0.10, 10.0, agg1);
+            n1 = single_pairwise_pass(Af, 0.10, 10.0, agg1, team);
             if (n1 <= 0 || n1 >= static_cast<int32_t>(0.90 * Af.n)) break;
         }
+        clock.mark(RebuildTimes::PAIRWISE);
 
         std::vector<int32_t> dummy_ptr, dummy_mem;
-        HostCsr Ahalf = build_galerkin_boolean(Af, agg1, n1, dummy_ptr, dummy_mem);
+        HostCsr Ahalf = build_galerkin_boolean(Af, agg1, n1, dummy_ptr, dummy_mem, team);
+        clock.mark(RebuildTimes::GALERKIN);
 
         std::vector<int32_t> agg_final;
         int32_t n_coarse = n1;
         if (n1 > coarsest_max) {
             std::vector<int32_t> agg2;
-            int32_t n2 = single_pairwise_pass(Ahalf, beta, mu_max, agg2);
+            int32_t n2 = single_pairwise_pass(Ahalf, beta, mu_max, agg2, team);
             if (n2 > 0 && n2 < static_cast<int32_t>(0.85 * n1)) {
                 agg_final.resize(Af.n);
                 for (int32_t i = 0; i < Af.n; ++i) {
@@ -569,10 +839,12 @@ static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
         } else {
             agg_final = std::move(agg1);
         }
+        clock.mark(RebuildTimes::PAIRWISE);
 
         std::vector<int32_t> agg_ptr, agg_members, coarse_src_ptr, coarse_src_idx;
-        HostCsr Ac = build_galerkin_boolean(Af, agg_final, n_coarse, agg_ptr, agg_members,
+        HostCsr Ac = build_galerkin_boolean(Af, agg_final, n_coarse, agg_ptr, agg_members, team,
                                             &coarse_src_ptr, &coarse_src_idx);
+        clock.mark(RebuildTimes::GALERKIN);
 
         levels[l].agg = std::move(agg_final);
         levels[l].agg_ptr = std::move(agg_ptr);
@@ -936,6 +1208,155 @@ __global__ void cert_wmax_final_kernel(int num_blocks,
         __syncthreads();
     }
     if (threadIdx.x == 0) *out = s[0];
+}
+
+// ----------------------------------------------------------------------------
+// Certified stop, row-sum (Fix 1) and 1-ring Schur-Collatz (Fix 2) barriers.
+//
+// A is a nonsingular M-matrix (Z-matrix, inverse-positive) with row sums s_i = (A 1)_i >= 0,
+// and e = A^{-1} r is the error of the current iterate. The caller passes, per row,
+// `inv_s[i]` = 1 / s_i (a value rounded so that 1 / inv_s never exceeds s_i), or -1 when
+// s_i has no usable margin, and `cand[i]` = 1 for a sliver or dry cell (s_i < 0.1 |Omega_i|).
+//
+// Fix 2: S is an independent set of candidates (no two joined by a negative coupling), picked
+// deterministically as strict local minima of (s_i, i). With delta_j = |r_j| / A_jj on S and
+//   rho = max_{k not in S} (|r_k| + sum_{j in S} (-A_kj) delta_j) / s_k,
+// the barrier b = rho on the complement and rho + delta_j on S satisfies A b >= |r|, so
+// |e_i| <= rho + max_j delta_j for every i, also where s_j = 0 (machine-checked:
+// `schur_collatz_sliver_bound`). A row of the complement with no margin is accepted only when
+// its own residual and transfer are exactly zero (then (A b)_k >= 0 = |r_k| holds there).
+// Fix 1 is the same bound with S empty. Non-finite terms and a positive off-diagonal (A not
+// a Z-matrix) give 1e308, which no tolerance accepts.
+// ----------------------------------------------------------------------------
+
+// Larger key = smaller row sum (a row without margin has the smallest, key +inf).
+__device__ __forceinline__ double cert_slack_key(double inv_s) {
+    return (inv_s < 0.0) ? 1.0e308 : inv_s;
+}
+
+__global__ void cert_select_indep_slivers_kernel(int n,
+                                                 const int32_t* __restrict__ row_ptr,
+                                                 const int32_t* __restrict__ col_idx,
+                                                 const double* __restrict__ val,
+                                                 const double* __restrict__ diag,
+                                                 const double* __restrict__ inv_s,
+                                                 const uint8_t* __restrict__ cand,
+                                                 uint8_t* __restrict__ sliver_mask,
+                                                 unsigned long long* __restrict__ sliver_count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (!cand[i] || !(diag[i] > 0.0)) {
+        sliver_mask[i] = 0u;
+        return;
+    }
+    const double ki = cert_slack_key(inv_s[i]);
+    uint8_t keep = 1u;
+    for (int p = row_ptr[i]; p < row_ptr[i + 1]; ++p) {
+        int j = col_idx[p];
+        if (j == i || !(val[p] < 0.0) || !cand[j] || !(diag[j] > 0.0)) continue;
+        const double kj = cert_slack_key(inv_s[j]);
+        // j wins (and i leaves S) when j has the smaller row sum, ties to the lower index.
+        if (kj > ki || (kj == ki && j < i)) {
+            keep = 0u;
+            break;
+        }
+    }
+    sliver_mask[i] = keep;
+    if (keep && sliver_count) atomicAdd(sliver_count, 1ULL);
+}
+
+// Per-block max of the complement terms (rho) and of the sliver lifts (delta). `sliver_mask`
+// NULL means S is empty (Fix 1). 256 threads per block.
+__global__ void cert_schur_collatz_partial_kernel(int n,
+                                                  const int32_t* __restrict__ row_ptr,
+                                                  const int32_t* __restrict__ col_idx,
+                                                  const double* __restrict__ val,
+                                                  const double* __restrict__ diag,
+                                                  const double* __restrict__ inv_s,
+                                                  const uint8_t* __restrict__ sliver_mask,
+                                                  const double* __restrict__ r,
+                                                  double* __restrict__ out_rho,
+                                                  double* __restrict__ out_delta) {
+    __shared__ double s_rho[256];
+    __shared__ double s_del[256];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double v_rho = 0.0;
+    double v_del = 0.0;
+    if (i < n) {
+        const double ri = fabs(r[i]);
+        const bool in_s = sliver_mask && sliver_mask[i];
+        double transfer = 0.0;
+        bool z_ok = true;
+        for (int p = row_ptr[i]; p < row_ptr[i + 1]; ++p) {
+            const int j = col_idx[p];
+            if (j == i) continue;
+            const double a = val[p];
+            if (a > 0.0) z_ok = false;
+            if (!in_s && sliver_mask && sliver_mask[j] && a < 0.0) {
+                const double dj = diag[j];
+                transfer += (dj > 0.0) ? ((-a / dj) * fabs(r[j])) : 1.0e308;
+            }
+        }
+        if (!z_ok || !isfinite(ri)) {
+            v_rho = 1.0e308;
+        } else if (in_s) {
+            const double di = diag[i];
+            const double t = (di > 0.0) ? (ri / di) : ((ri == 0.0) ? 0.0 : 1.0e308);
+            v_del = isfinite(t) ? t : 1.0e308;
+        } else {
+            const double w = inv_s[i];
+            if (w < 0.0) {
+                v_rho = (ri == 0.0 && transfer == 0.0) ? 0.0 : 1.0e308;
+            } else {
+                const double t = (ri + transfer) * w;
+                v_rho = isfinite(t) ? t : 1.0e308;
+            }
+        }
+    }
+    s_rho[threadIdx.x] = v_rho;
+    s_del[threadIdx.x] = v_del;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (static_cast<int>(threadIdx.x) < stride) {
+            s_rho[threadIdx.x] = fmax(s_rho[threadIdx.x], s_rho[threadIdx.x + stride]);
+            s_del[threadIdx.x] = fmax(s_del[threadIdx.x], s_del[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out_rho[blockIdx.x] = s_rho[0];
+        out_delta[blockIdx.x] = s_del[0];
+    }
+}
+
+// out = (max rho + max delta) * (1 + 1e-12): the relative slack covers the FP64 rounding of
+// the transfer sums and quotients (each a few ulps, far below 1e-12). 256 threads.
+__global__ void cert_schur_collatz_final_kernel(int num_blocks,
+                                                const double* __restrict__ in_rho,
+                                                const double* __restrict__ in_delta,
+                                                double* __restrict__ out) {
+    __shared__ double s_rho[256];
+    __shared__ double s_del[256];
+    double a = 0.0, b = 0.0;
+    for (int k = threadIdx.x; k < num_blocks; k += blockDim.x) {
+        a = fmax(a, in_rho[k]);
+        b = fmax(b, in_delta[k]);
+    }
+    s_rho[threadIdx.x] = a;
+    s_del[threadIdx.x] = b;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (static_cast<int>(threadIdx.x) < stride) {
+            s_rho[threadIdx.x] = fmax(s_rho[threadIdx.x], s_rho[threadIdx.x + stride]);
+            s_del[threadIdx.x] = fmax(s_del[threadIdx.x], s_del[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const double rho = s_rho[0], del = s_del[0];
+        double c = (rho >= 1.0e308 || del >= 1.0e308) ? 1.0e308 : (rho + del) * (1.0 + 1e-12);
+        *out = isfinite(c) ? c : 1.0e308;
+    }
 }
 
 // Ping-pong FCG(1) orthogonalization: d_cur = w - (wq / gamma_prev) * d_prev
@@ -1390,30 +1811,71 @@ __global__ void smooth_pre_cheb2_q16_packed_kernel(int n, float w_sum, float w_p
     x_out[i] = w_sum * bi - w_prod * ab;
 }
 
+// RTZ Q0.16 magnitude floor(65536 * m / d) of one normalized off-diagonal weight w = m / d
+// (m = |a_ij| >= 0, d = a_ii), exact in IEEE-754 FP64: the quotient is rounded down in hardware
+// (`__ddiv_rd`), and scaling by 2^16 and `floor` are exact, so the stored magnitude never
+// exceeds the exact weight (0 <= w_hat <= w) and equals floor(65536 * w) exactly. Rows with
+// d <= 1e-300 store 0, as the zero Jacobi reciprocal did.
+__device__ __forceinline__ double q16_mag_rd(double m, double d) {
+    if (!(d > 1e-300) || !(m > 0.0)) return 0.0;
+    double mag = floor(__ddiv_rd(m, d) * 65536.0);
+    if (!(mag >= 0.0)) mag = 0.0;
+    if (mag > 65535.0) mag = 65535.0;
+    return mag;
+}
+
+// Host twin of `q16_mag_rd`, bit-identical without changing the FP rounding mode: start from the
+// round-to-nearest quotient and correct it with the exact sign of q * d - 65536 * m, which one
+// fused multiply-add delivers (a single rounding never changes the sign of a nonzero value, and
+// 65536 * m is exact). Returns floor(65536 * m / d) clamped to [0, 65535].
+static inline double q16_mag_exact_host(double m, double d) {
+    if (!(d > 1e-300) || !(m > 0.0) || !std::isfinite(d)) return 0.0;
+    const double x = m * 65536.0;
+    if (!std::isfinite(x)) return 65535.0;
+    double q = std::floor(x / d);
+    if (!(q >= 0.0)) q = 0.0;
+    if (q > 65536.0) return 65535.0;
+    while (q > 0.0 && std::fma(q, d, -x) > 0.0) q -= 1.0;
+    while (q < 65536.0 && std::fma(q + 1.0, d, -x) <= 0.0) q += 1.0;
+    return std::min(q, 65535.0);
+}
+
+// Q0.16 magnitude of one weight, m = |a_ij|, d = a_ii, inv = the stored Jacobi reciprocal of d.
+// `exact` (FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1) takes the round-down quotient of `q16_mag_rd`.
+// The default multiplies by the rounded reciprocal, which can store one step more than the exact
+// floor; that only touches the preconditioner, never the operator or the residual.
+__device__ __forceinline__ double q16_mag(double m, double d, double inv, bool exact) {
+    if (exact) return q16_mag_rd(m, d);
+    double mag = floor(m * inv * 65536.0);
+    if (!(mag >= 0.0)) mag = 0.0;
+    if (mag > 65535.0) mag = 65535.0;
+    return mag;
+}
+
 __global__ void build_packed_q16_m_kernel(int n,
                                           const int32_t* __restrict__ row_ptr,
                                           const int32_t* __restrict__ col_idx,
                                           const double* __restrict__ val,
+                                          const double* __restrict__ diag,
                                           const double* __restrict__ jac_inv_d,
+                                          bool exact,
                                           uint32_t* __restrict__ off_packed,
                                           int32_t* __restrict__ non_m_flag) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    double inv = jac_inv_d[i];
+    double di = diag[i];
     int start = row_ptr[i], end = row_ptr[i + 1];
     int p = start - i;
     for (int k = start; k < end; ++k) {
         int32_t col = col_idx[k];
         if (col == i) continue;
-        double w = val[k] * inv;
+        double a_ij = val[k];
         uint32_t mag_u = 0u;
-        if (w > 0.0) {
+        if (a_ij > 0.0 && di > 1e-300) {
             if (non_m_flag) *non_m_flag = 1;
         } else {
-            double mag = floor((-w) * 65536.0);
-            if (!(mag >= 0.0)) mag = 0.0;
-            if (mag > 65535.0) mag = 65535.0;
-            mag_u = static_cast<uint32_t>(static_cast<uint16_t>(mag));
+            mag_u = static_cast<uint32_t>(
+                static_cast<uint16_t>(q16_mag(-a_ij, di, jac_inv_d[i], exact)));
         }
         int32_t diff = col - i;
         int16_t d16 = (diff >= -32767 && diff <= 32767)
@@ -1424,58 +1886,73 @@ __global__ void build_packed_q16_m_kernel(int n,
 }
 
 // Atomic-free M-matrix RTZ Q0.16 rebuild: diagonal stored as 0 (implicit exact +1.0f),
-// non-positive off-diagonals quantized via floor(|w| * 65536). Flags any unexpected
-// positive off-diagonal in `non_m_flag` so Galerkin refresh safely rebuilds signed.
+// non-positive off-diagonals quantized by `q16_mag` (with `exact`, 0 <= w_hat <= w holds
+// unconditionally). Flags any unexpected positive off-diagonal in `non_m_flag` so Galerkin
+// refresh safely rebuilds signed.
 __global__ void build_q16_m_kernel(int n,
                                    const int32_t* __restrict__ row_ptr,
                                    const int32_t* __restrict__ col_idx,
                                    const double* __restrict__ val,
+                                   const double* __restrict__ diag,
                                    const double* __restrict__ jac_inv_d,
+                                   bool exact,
                                    uint16_t* __restrict__ val_q16,
                                    int32_t* __restrict__ non_m_flag) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    double inv = jac_inv_d[i];
+    double di = diag[i];
     int start = row_ptr[i], end = row_ptr[i + 1];
     for (int k = start; k < end; ++k) {
         if (col_idx[k] == i) {
             val_q16[k] = 0u;
         } else {
-            double w = val[k] * inv;
-            if (w > 0.0) {
+            double a_ij = val[k];
+            if (a_ij > 0.0 && di > 1e-300) {
                 if (non_m_flag) *non_m_flag = 1;
                 val_q16[k] = 0u;
             } else {
-                double mag = floor((-w) * 65536.0);
-                if (!(mag >= 0.0)) mag = 0.0;
-                if (mag > 65535.0) mag = 65535.0;
-                val_q16[k] = static_cast<uint16_t>(mag);
+                val_q16[k] = static_cast<uint16_t>(q16_mag(-a_ij, di, jac_inv_d[i], exact));
             }
         }
     }
 }
 
-// Rebuild RTZ Q0.16 values from the FP64 matrix: q = min(65535, floor(|w| * 65536))
-// with w = val * jac_inv computed in FP64, so quantization only ever shrinks |w|
-// (round toward zero) and row sums of |w| never grow. Sign bits must be zeroed first.
+// Rebuild RTZ Q0.16 values from the FP64 matrix: q = min(65535, floor(65536 * |a_ij| / a_ii))
+// by `q16_mag`; with `exact`, quantization only ever shrinks |w| (round toward zero) and row sums
+// of |w| never grow. Sign bits must be zeroed first.
 __global__ void build_q16_kernel(int n,
                                  const int32_t* __restrict__ row_ptr,
                                  const double* __restrict__ val,
+                                 const double* __restrict__ diag,
                                  const double* __restrict__ jac_inv_d,
+                                 bool exact,
                                  uint16_t* __restrict__ val_q16,
                                  uint32_t* __restrict__ sign_bits) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    double inv = jac_inv_d[i];
+    double di = diag[i];
     int start = row_ptr[i], end = row_ptr[i + 1];
     for (int k = start; k < end; ++k) {
-        double w = val[k] * inv;
-        double mag = floor(fabs(w) * 65536.0);
-        if (!(mag >= 0.0)) mag = 0.0;
-        if (mag > 65535.0) mag = 65535.0;
-        val_q16[k] = static_cast<uint16_t>(mag);
-        if (w < 0.0) atomicOr(&sign_bits[k >> 5], 1u << (k & 31));
+        double a = val[k];
+        val_q16[k] = static_cast<uint16_t>(q16_mag(fabs(a), di, jac_inv_d[i], exact));
+        if (a < 0.0 && di > 1e-300) atomicOr(&sign_bits[k >> 5], 1u << (k & 31));
     }
+}
+
+// Bit k of `zero_bits` = stored value k is exactly zero. One thread per 32-bit word, no atomics.
+__global__ void mark_zero_entries_kernel(int words,
+                                         int nnz,
+                                         const double* __restrict__ val,
+                                         uint32_t* __restrict__ zero_bits) {
+    int w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= words) return;
+    const int start = w * 32;
+    const int len = min(32, nnz - start);
+    uint32_t bits = 0u;
+    for (int b = 0; b < len; ++b) {
+        if (val[start + b] == 0.0) bits |= 1u << b;
+    }
+    zero_bits[w] = bits;
 }
 
 // One 32-row tile per word: nonzero when any row of the tile has a nonzero
@@ -1718,12 +2195,15 @@ __global__ void refresh_lvl0_from_upper_kernel(int n,
                                                double* __restrict__ jac_inv_d,
                                                double* __restrict__ l1_inv_d,
                                                float* __restrict__ val_norm_f32,
-                                               int32_t* __restrict__ newly_wet_count) {
+                                               int32_t* __restrict__ newly_wet_count,
+                                               const uint32_t* __restrict__ built_zero_bits,
+                                               int32_t* __restrict__ newly_nonzero_count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     int start = row_ptr[i], end = row_ptr[i + 1];
     double d = 0.0;
     double off_abs = 0.0;
+    int32_t newly_nonzero = 0;
     for (int k = start; k < end; ++k) {
         double v = __ldg(&upper_val[full_from_upper[k]]);
         val[k] = v;
@@ -1731,10 +2211,16 @@ __global__ void refresh_lvl0_from_upper_kernel(int n,
             d = v;
         } else {
             off_abs += fabs(v);
+            if (built_zero_bits && v != 0.0 && ((__ldg(&built_zero_bits[k >> 5]) >> (k & 31)) & 1u)) {
+                ++newly_nonzero;
+            }
         }
     }
     if (agg && newly_wet_count && agg[i] < 0 && off_abs > 0.0) {
         atomicAdd(newly_wet_count, 1);
+    }
+    if (newly_nonzero_count && newly_nonzero > 0) {
+        atomicAdd(newly_nonzero_count, newly_nonzero);
     }
     diag[i] = d;
     double jac_inv = (d > 1e-300) ? (1.0 / d) : 0.0;
@@ -2328,15 +2814,121 @@ __global__ void coarse_subcycle_single_block_kernel(CoarseSubcycleDesc desc,
 // Device Hierarchy State
 // ============================================================================
 
+// Device or pinned host buffers of one hierarchy, kept from one rebuild to the next. `cudaMalloc`
+// and `cudaFree` can wait for the work of every stream, so a storm that reallocates its hierarchy at
+// each rebuild holds up the others.
+class BufferPool {
+  public:
+    enum Space { DEVICE, PINNED };
+    explicit BufferPool(Space space) : space_(space) {}
+    ~BufferPool() { trim(); }
+    BufferPool(const BufferPool&) = delete;
+    BufferPool& operator=(const BufferPool&) = delete;
+
+    // Exchanges contents with a pool of the same space.
+    void swap(BufferPool& other) {
+        spare_.swap(other.spare_);
+        live_.swap(other.live_);
+        std::swap(mixed_sizes_, other.mixed_sizes_);
+    }
+
+    // For a pool that serves matrices of very different sizes: rounds up to powers of two (below
+    // 4 MiB), so that a spare of one matrix fits the next.
+    void set_mixed_sizes() { mixed_sizes_ = true; }
+
+    // A buffer for `count` elements (at least one), from the spares when one fits.
+    template <class T>
+    cudaError_t take(T** out, size_t count) {
+        const size_t bytes = rounded(std::max<size_t>(count, 1) * sizeof(T));
+        size_t best = spare_.size();
+        for (size_t s = 0; s < spare_.size(); ++s) {
+            if (spare_[s].bytes >= bytes && spare_[s].bytes <= bytes + bytes / 4 &&
+                (best == spare_.size() || spare_[s].bytes < spare_[best].bytes)) {
+                best = s;
+            }
+        }
+        Block b{nullptr, bytes};
+        if (best < spare_.size()) {
+            b = spare_[best];
+            spare_[best] = spare_.back();
+            spare_.pop_back();
+        } else {
+            cudaError_t err = allocate(&b.ptr, bytes);
+            if (err == cudaErrorMemoryAllocation && !spare_.empty()) {
+                trim();
+                err = allocate(&b.ptr, bytes);
+            }
+            if (err != cudaSuccess) return err;
+        }
+        live_[b.ptr] = b.bytes;
+        *out = static_cast<T*>(b.ptr);
+        return cudaSuccess;
+    }
+
+    // Moves a buffer to the spares and clears the pointer.
+    template <class T>
+    void give(T*& p) {
+        if (!p) return;
+        auto it = live_.find(const_cast<std::remove_const_t<T>*>(p));
+        spare_.push_back(Block{it->first, it->second});
+        live_.erase(it);
+        p = nullptr;
+    }
+
+    // Frees the spares.
+    void trim() {
+        for (const Block& b : spare_) {
+            if (space_ == PINNED) cudaFreeHost(b.ptr);
+            else cudaFree(b.ptr);
+        }
+        spare_.clear();
+    }
+
+    size_t spare_bytes() const {
+        size_t total = 0;
+        for (const Block& b : spare_) total += b.bytes;
+        return total;
+    }
+
+  private:
+    struct Block {
+        void* ptr;
+        size_t bytes;
+    };
+    cudaError_t allocate(void** p, size_t bytes) const {
+        return space_ == PINNED ? cudaMallocHost(p, bytes) : cudaMalloc(p, bytes);
+    }
+
+    // Coarse levels change size a little at each rebuild; rounding lets their buffers fit again.
+    // CUDA hands out large allocations in 2 MiB pages, so rounding those costs nothing.
+    size_t rounded(size_t bytes) const {
+        if (mixed_sizes_ && bytes <= (size_t{4} << 20)) {
+            size_t p = 256;
+            while (p < bytes) p *= 2;
+            return p;
+        }
+        const size_t unit = (bytes > (size_t{1} << 20)) ? (size_t{2} << 20)
+                            : (bytes > (size_t{64} << 10)) ? (size_t{64} << 10)
+                                                          : size_t{256};
+        return (bytes + unit - 1) / unit * unit;
+    }
+
+    const Space space_;
+    bool mixed_sizes_ = false;
+    std::vector<Block> spare_;
+    std::map<void*, size_t> live_;
+};
+
 struct DevLevel {
     int32_t n = 0;
     int32_t nnz = 0;
     int32_t n_coarse = 0;
-    int32_t* d_row_ptr = nullptr;
-    int32_t* d_col_idx = nullptr;
+    // Pointers to const: on level 0 these buffers may be shared with other sessions.
+    const int32_t* d_row_ptr = nullptr;
+    const int32_t* d_col_idx = nullptr;
     double* d_val = nullptr;
     double* d_diag = nullptr;
-    int32_t* d_diag_pos = nullptr;
+    const int32_t* d_diag_pos = nullptr;
     double* d_jac_inv_d = nullptr;
     double* d_l1_inv_d = nullptr;
     int32_t* d_agg = nullptr;
@@ -2414,6 +3006,33 @@ static SmootherParams make_cheb4k3() {
 
 } // namespace
 
+// See `agmg_internal.h`.
+struct fu_agmg_internal::SolverParts {
+    // Spare bytes kept between two handles, per memory space; beyond this they are freed.
+    static constexpr size_t KEEP_BYTES = size_t{32} << 20;
+
+    BufferPool device{BufferPool::DEVICE};
+    BufferPool pinned{BufferPool::PINNED};
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev_start = nullptr;
+    cudaEvent_t ev_stop = nullptr;
+    RebuildTimes times;
+
+    SolverParts() {
+        device.set_mixed_sizes();
+        pinned.set_mixed_sizes();
+    }
+    ~SolverParts() {
+        times.print("gpu-amg local-solve");
+        if (ev_start) cudaEventDestroy(ev_start);
+        if (ev_stop) cudaEventDestroy(ev_stop);
+        if (stream) {
+            cudaStreamSynchronize(stream);
+            cudaStreamDestroy(stream);
+        }
+    }
+};
+
 struct FuGpuAgmgHandle {
     FuGpuAgmgConfig cfg{};
     std::string last_error;
@@ -2430,6 +3049,10 @@ struct FuGpuAgmgHandle {
     std::vector<double> last_upper_values;
     std::vector<double> diag_scratch;
     std::vector<uint8_t> upper_in_full;
+    // Full fine matrix on the host. Its pattern is fixed by the analysis; a rebuild replaces the
+    // values.
+    HostCsr host_fine;
+    std::vector<int32_t> host_full_from_upper;
 
     // Adaptive frozen-P Galerkin refresh state
     int32_t steps_since_rebuild = 0;
@@ -2440,6 +3063,29 @@ struct FuGpuAgmgHandle {
     bool has_full_base_iters = false;
     bool force_rebuild_next = false;
     int32_t galerkin_refreshes = 0;
+    RebuildTimes rebuild_times;
+
+    // Frozen-P staleness guards of the device (VRAM) Galerkin refresh. The pairwise aggregates
+    // and their quality bound are built for one operator; a refresh reuses them only while the
+    // operator stays close to it:
+    //  - wetting: off-diagonal level-0 entries that were exactly zero at the build and are
+    //    nonzero now, as a fraction of the level-0 off-diagonals (`rebuild_wet_frac`, 0 = off);
+    //  - time step: dt outside [dt_build / r, dt_build * r] (`rebuild_dt_ratio` = r, <= 1 = off),
+    //    because the Napov-Notay pair quality is not invariant under the Fourier number;
+    //  - iterations: a full-tolerance solve above max(32, 1.5 base) or any solve above
+    //    max(48, 2 base) (`legacy_degrade` restores max(60, 2 base) / max(80, 3 base)).
+    double rebuild_wet_frac = 0.02;
+    double rebuild_dt_ratio = 4.0;
+    bool legacy_degrade = false;
+    // Exact round-down Q0.16 smoother weights (FAST_UNSTEADY_GPU_AMG_CERT_STRICT; see `q16_mag`).
+    bool rtz_exact = false;
+    double dt_current = 0.0;
+    double dt_at_rebuild = 0.0;
+    uint32_t* d_built_zero_bits = nullptr; // level-0 entries that were 0.0 at the last build
+    int32_t off_nnz0 = 0;
+    uint64_t rebuilds_wet = 0;
+    uint64_t rebuilds_dt = 0;
+    uint64_t rebuilds_iters = 0;
 
     // Cumulative Krylov telemetry for this handle (all solves since create, across
     // rebuilds): a histogram of iterations per solve plus setup/solve time sums.
@@ -2486,6 +3132,16 @@ struct FuGpuAgmgHandle {
     }
 
     // Device state
+    BufferPool buffers{BufferPool::DEVICE};
+    BufferPool pinned_buffers{BufferPool::PINNED};
+    // Where a short-lived handle takes its buffers, stream and events from (see `lend_parts`).
+    fu_agmg_internal::SolverParts* parts = nullptr;
+    bool holds_parts = false;
+    // Fine-level pattern, uploaded once per analysis (see `upload_fine_pattern`).
+    const int32_t* d_fine_row_ptr = nullptr;
+    const int32_t* d_fine_col_idx = nullptr;
+    const int32_t* d_fine_diag_pos = nullptr;
+    const int32_t* d_full_from_upper = nullptr;
     std::vector<DevLevel> levels;
     int num_levels = 0;
     int fuse_start_level = 0;
@@ -2493,6 +3149,12 @@ struct FuGpuAgmgHandle {
     bool use_diag_precond_only = false;
     bool sticky_k_cycle = false;
     int32_t v_fail_streak = 0;
+    // Sticky K-top2 solves since the latch; after `k_reprobe_interval` of them (or one that
+    // converges in at most `K_REPROBE_FAST_ITERS`), the next solve probes V-PCG again, so a
+    // transient wetting front cannot hold the K-cycle until the next rebuild. 0 = never.
+    int32_t k_sticky_solves = 0;
+    int32_t k_reprobe_interval = 20;
+    static constexpr int K_REPROBE_FAST_ITERS = 12;
     double operator_complexity = 1.0;
     uint64_t vram_used_bytes = 0;
 
@@ -2524,7 +3186,7 @@ struct FuGpuAgmgHandle {
     double* d_partials = nullptr; // max(3, hist_pairs + deflate_k) * ceil(n0 / 256) partials
     double* d_new_diag = nullptr;
     double* d_upper_val = nullptr;
-    int32_t* d_full_from_upper = nullptr;
+    static constexpr size_t BAD_DIAG_SLOTS = 4;
     int32_t* d_bad_diag = nullptr;
     double* h_scalars_pinned = nullptr;
     double* h_diag_pinned = nullptr;
@@ -2595,14 +3257,57 @@ struct FuGpuAgmgHandle {
     bool cert_armed = false; // true only inside `solve_device`
     int32_t cert_n = 0;
     uint64_t cert_stop_count = 0;
+    // Bound form (`fu_agmg_internal::FU_CERT_*`): legacy weights max |r_i| w_i, or the row-sum
+    // (Fix 1) / 1-ring Schur-Collatz (Fix 2) barriers, where `cert_w` holds 1 / s_i (or -1) and
+    // `cert_cand` the caller's sliver / dry candidate flags. The sliver mask and its counter
+    // live outside `free_gpu` with the other certificate buffers.
+    int32_t cert_mode = 0;
+    const uint8_t* cert_cand = nullptr;
+    uint8_t* d_sliver_mask = nullptr;
+    int32_t sliver_mask_n = 0;
+    unsigned long long* d_sliver_count = nullptr;
+    // Pinned mirror of `d_sliver_count`, copied asynchronously after each selection; valid
+    // once the solve's own stream syncs (no extra synchronization for telemetry).
+    unsigned long long* h_sliver_count_pinned = nullptr;
+    uint64_t sliver_selections = 0;
+    // A12 acceptance telemetry of certified device solves (final true-residual decision).
+    uint64_t accept_norm_only = 0;
+    uint64_t accept_cert_only = 0;
+    uint64_t accept_both = 0;
+    uint64_t accept_none = 0;
 
-    bool cert_enabled() const { return cert_w != nullptr && cert_tol > 0.0 && d_cert_max != nullptr; }
+    bool cert_enabled() const {
+        return cert_w != nullptr && cert_tol > 0.0 && d_cert_max != nullptr &&
+               (cert_mode == 0 || (levels.size() > 0 && (cert_mode == 1 || d_sliver_mask)));
+    }
 
-    // Enqueue max_i |d_r[i]| * cert_w[i] into `d_cert_max` and its async copy to the pinned
-    // mirror; the caller's next stream sync makes `*h_cert_pinned` valid.
+    // Pick this solve's independent sliver set from the current level-0 operator (Fix 2).
+    void select_cert_slivers(int n) {
+        if (cert_mode != 2 || !d_sliver_mask || !cert_cand || levels.empty() || n > sliver_mask_n) return;
+        const DevLevel& L = levels[0];
+        int blk = 256, grd = (n + blk - 1) / blk;
+        cert_select_indep_slivers_kernel<<<grd, blk, 0, stream>>>(
+            n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag, cert_w, cert_cand, d_sliver_mask,
+            d_sliver_count);
+        if (d_sliver_count && h_sliver_count_pinned) {
+            cudaMemcpyAsync(h_sliver_count_pinned, d_sliver_count, sizeof(unsigned long long),
+                            cudaMemcpyDeviceToHost, stream);
+        }
+        ++sliver_selections;
+    }
+
+    // Enqueue the certificate bound of the current `d_r` into `d_cert_max` and its async copy
+    // to the pinned mirror; the caller's next stream sync makes `*h_cert_pinned` valid.
     int32_t enqueue_cert_max(int n) {
         int blk = 256, grd = (n + blk - 1) / blk;
-        if (grd > 1) {
+        if (cert_mode != 0) {
+            const DevLevel& L = levels[0];
+            cert_schur_collatz_partial_kernel<<<grd, blk, 0, stream>>>(
+                n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag, cert_w,
+                (cert_mode == 2) ? d_sliver_mask : nullptr, d_r, d_partials, d_partials + grd);
+            cert_schur_collatz_final_kernel<<<1, blk, 0, stream>>>(grd, d_partials, d_partials + grd,
+                                                                   d_cert_max);
+        } else if (grd > 1) {
             cert_wmax_partial_kernel<<<grd, blk, 0, stream>>>(n, d_r, cert_w, d_partials);
             cert_wmax_final_kernel<<<1, blk, 0, stream>>>(grd, d_partials, d_cert_max);
         } else {
@@ -2634,6 +3339,39 @@ struct FuGpuAgmgHandle {
 
     bool use_relaxed_w() const {
         return cfg.cycle_mode == FU_GPU_AGMG_CYCLE_RELAXED_W;
+    }
+
+    // Adaptive-cycle escalation policy. `cfg.max_iters` is a cap and nothing else: none of
+    // these depends on it, so two caps that are never reached give bitwise identical solves.
+    int adaptive_probe_limit() const {
+        return (cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !use_diag_precond_only)
+                   ? std::min(cfg.max_iters, cfg.adaptive_switch_iters)
+                   : cfg.max_iters;
+    }
+
+    int adaptive_grace_iters() const {
+        return (v_grace_iters >= 0) ? v_grace_iters : 16;
+    }
+
+    // A V-PCG probe escalated to K-top2: latch after two in a row.
+    void note_v_escalation() {
+        if (++v_fail_streak >= 2) {
+            sticky_k_cycle = true;
+            k_sticky_solves = 0;
+        }
+    }
+
+    // A solve ran K-top2 from the start because of the latch: release it periodically.
+    void note_sticky_k_solve(bool conv, int iters) {
+        if (!sticky_k_cycle || sticky_k_persist || k_reprobe_interval <= 0 ||
+            cfg.cycle_mode != FU_GPU_AGMG_CYCLE_ADAPTIVE) {
+            return;
+        }
+        if (++k_sticky_solves >= k_reprobe_interval || (conv && iters <= K_REPROBE_FAST_ITERS)) {
+            sticky_k_cycle = false;
+            v_fail_streak = 0;
+            k_sticky_solves = 0;
+        }
     }
 
     bool uses_w_cycle() const {
@@ -2672,102 +3410,99 @@ struct FuGpuAgmgHandle {
         return std::max(fcg_m, (pod_k > 0 ? 4 : 1));
     }
 
-    void free_gpu() {
+    // Returns the hierarchy's device buffers to `buffers` and resets the solver state. The stream,
+    // the events, the pinned host buffers and the fine-level pattern stay for the next rebuild. The
+    // GPU must be done with the buffers before they are handed out again.
+    void recycle() {
         if (v_graph_exec) { cudaGraphExecDestroy(v_graph_exec); v_graph_exec = nullptr; }
         if (v_graph) { cudaGraphDestroy(v_graph); v_graph = nullptr; }
         if (k_graph_exec) { cudaGraphExecDestroy(k_graph_exec); k_graph_exec = nullptr; }
         if (k_graph) { cudaGraphDestroy(k_graph); k_graph = nullptr; }
-        for (auto& dl : levels) {
-            if (dl.d_row_ptr) cudaFree(dl.d_row_ptr);
-            if (dl.d_col_idx) cudaFree(dl.d_col_idx);
-            if (dl.d_val) cudaFree(dl.d_val);
-            if (dl.d_diag) cudaFree(dl.d_diag);
-            if (dl.d_diag_pos) cudaFree(dl.d_diag_pos);
-            if (dl.d_jac_inv_d) cudaFree(dl.d_jac_inv_d);
-            if (dl.d_l1_inv_d) cudaFree(dl.d_l1_inv_d);
-            if (dl.d_agg) cudaFree(dl.d_agg);
-            if (dl.d_agg_ptr) cudaFree(dl.d_agg_ptr);
-            if (dl.d_agg_members) cudaFree(dl.d_agg_members);
-            if (dl.d_src_ptr) cudaFree(dl.d_src_ptr);
-            if (dl.d_src_idx) cudaFree(dl.d_src_idx);
-            if (dl.d_val_norm_f32) cudaFree(dl.d_val_norm_f32);
-            if (dl.d_val_q16) cudaFree(dl.d_val_q16);
-            if (dl.d_val_sign) cudaFree(dl.d_val_sign);
-            if (dl.d_off_packed) cudaFree(dl.d_off_packed);
-            if (dl.d_tile_active) cudaFree(dl.d_tile_active);
-            if (dl.d_x_f32) cudaFree(dl.d_x_f32);
-            if (dl.d_tmp_f32) cudaFree(dl.d_tmp_f32);
-            if (dl.d_b_f32) cudaFree(dl.d_b_f32);
-            if (dl.d_r_f32) cudaFree(dl.d_r_f32);
-            if (dl.d_x) cudaFree(dl.d_x);
-            if (dl.d_tmp) cudaFree(dl.d_tmp);
-            if (dl.d_b) cudaFree(dl.d_b);
-            if (dl.d_r) cudaFree(dl.d_r);
-            if (dl.d_delta_d && dl.d_delta_d != dl.d_tmp) cudaFree(dl.d_delta_d);
-            if (dl.d_c1) cudaFree(dl.d_c1);
-            if (dl.d_v1) cudaFree(dl.d_v1);
-            if (dl.d_t) cudaFree(dl.d_t);
-            if (dl.d_c2) cudaFree(dl.d_c2);
-            if (dl.d_v2) cudaFree(dl.d_v2);
-            if (dl.d_dots1) cudaFree(dl.d_dots1);
-            if (dl.d_dots2) cudaFree(dl.d_dots2);
+        for (size_t l = 0; l < levels.size(); ++l) {
+            DevLevel& dl = levels[l];
+            if (l > 0) {
+                buffers.give(dl.d_row_ptr);
+                buffers.give(dl.d_col_idx);
+                buffers.give(dl.d_diag_pos);
+            }
+            if (dl.d_delta_d == dl.d_tmp) dl.d_delta_d = nullptr;
+            buffers.give(dl.d_val);
+            buffers.give(dl.d_diag);
+            buffers.give(dl.d_jac_inv_d);
+            buffers.give(dl.d_l1_inv_d);
+            buffers.give(dl.d_agg);
+            buffers.give(dl.d_agg_ptr);
+            buffers.give(dl.d_agg_members);
+            buffers.give(dl.d_src_ptr);
+            buffers.give(dl.d_src_idx);
+            buffers.give(dl.d_val_norm_f32);
+            buffers.give(dl.d_val_q16);
+            buffers.give(dl.d_val_sign);
+            buffers.give(dl.d_off_packed);
+            buffers.give(dl.d_tile_active);
+            buffers.give(dl.d_x_f32);
+            buffers.give(dl.d_tmp_f32);
+            buffers.give(dl.d_b_f32);
+            buffers.give(dl.d_r_f32);
+            buffers.give(dl.d_x);
+            buffers.give(dl.d_tmp);
+            buffers.give(dl.d_b);
+            buffers.give(dl.d_r);
+            buffers.give(dl.d_delta_d);
+            buffers.give(dl.d_c1);
+            buffers.give(dl.d_v1);
+            buffers.give(dl.d_t);
+            buffers.give(dl.d_c2);
+            buffers.give(dl.d_v2);
+            buffers.give(dl.d_dots1);
+            buffers.give(dl.d_dots2);
         }
         levels.clear();
         num_levels = 0;
-        if (d_L_row) { cudaFree(d_L_row); d_L_row = nullptr; }
-        if (d_L_col) { cudaFree(d_L_col); d_L_col = nullptr; }
-        if (d_L_inv_diag) { cudaFree(d_L_inv_diag); d_L_inv_diag = nullptr; }
-        if (d_x) { cudaFree(d_x); d_x = nullptr; }
-        if (d_b) { cudaFree(d_b); d_b = nullptr; }
-        if (d_r) { cudaFree(d_r); d_r = nullptr; }
-        if (d_new_diag && d_new_diag != d_w) { cudaFree(d_new_diag); }
-        d_new_diag = nullptr;
-        if (d_w) { cudaFree(d_w); d_w = nullptr; }
+        buffers.give(d_L_row);
+        buffers.give(d_L_col);
+        buffers.give(d_L_inv_diag);
+        buffers.give(d_x);
+        buffers.give(d_b);
+        buffers.give(d_r);
+        if (d_new_diag == d_w) d_new_diag = nullptr;
+        buffers.give(d_new_diag);
+        buffers.give(d_w);
         for (int j = 0; j < MAX_FCG_M; ++j) {
-            if (d_D_hist[j]) { cudaFree(d_D_hist[j]); d_D_hist[j] = nullptr; }
-            if (d_Q_hist[j]) { cudaFree(d_Q_hist[j]); d_Q_hist[j] = nullptr; }
+            buffers.give(d_D_hist[j]);
+            buffers.give(d_Q_hist[j]);
         }
-        if (d_wq) { cudaFree(d_wq); d_wq = nullptr; }
-        if (d_dots) { cudaFree(d_dots); d_dots = nullptr; }
-        if (d_rr) { cudaFree(d_rr); d_rr = nullptr; }
-        if (d_gamma_hist) { cudaFree(d_gamma_hist); d_gamma_hist = nullptr; }
-        if (d_rz_pair) { cudaFree(d_rz_pair); d_rz_pair = nullptr; }
-        if (d_ortho_num) { cudaFree(d_ortho_num); d_ortho_num = nullptr; }
-        if (d_scalars_hist) { cudaFree(d_scalars_hist); d_scalars_hist = nullptr; }
-        if (d_partials) { cudaFree(d_partials); d_partials = nullptr; }
+        buffers.give(d_wq);
+        buffers.give(d_dots);
+        buffers.give(d_rr);
+        buffers.give(d_gamma_hist);
+        buffers.give(d_rz_pair);
+        buffers.give(d_ortho_num);
+        buffers.give(d_scalars_hist);
+        buffers.give(d_partials);
         for (int j = 0; j < MAX_DEFLATE_K; ++j) {
-            if (d_def_U[j]) { cudaFree(d_def_U[j]); d_def_U[j] = nullptr; }
-            if (d_def_Q[j]) { cudaFree(d_def_Q[j]); d_def_Q[j] = nullptr; }
+            buffers.give(d_def_U[j]);
+            buffers.give(d_def_Q[j]);
         }
-        if (d_def_gram) { cudaFree(d_def_gram); d_def_gram = nullptr; }
-        if (d_def_T) { cudaFree(d_def_T); d_def_T = nullptr; }
-        if (d_def_alpha) { cudaFree(d_def_alpha); d_def_alpha = nullptr; }
-        if (h_def_pinned) { cudaFreeHost(h_def_pinned); h_def_pinned = nullptr; }
+        buffers.give(d_def_gram);
+        buffers.give(d_def_T);
+        buffers.give(d_def_alpha);
+        for (int j = 0; j < 4; ++j) buffers.give(d_pod_u[j]);
+        buffers.give(d_upper_val);
+        buffers.give(d_bad_diag);
         def_count = 0;
         def_active = 0;
         def_next = 0;
-        for (int j = 0; j < 4; ++j) {
-            if (d_pod_u[j]) { cudaFree(d_pod_u[j]); d_pod_u[j] = nullptr; }
-        }
         pod_count = 0;
         pod_next = 0;
-        if (d_upper_val) { cudaFree(d_upper_val); d_upper_val = nullptr; }
-        if (d_full_from_upper) { cudaFree(d_full_from_upper); d_full_from_upper = nullptr; }
-        if (d_bad_diag) { cudaFree(d_bad_diag); d_bad_diag = nullptr; }
-        if (h_scalars_pinned) { cudaFreeHost(h_scalars_pinned); h_scalars_pinned = nullptr; }
-        if (h_diag_pinned) { cudaFreeHost(h_diag_pinned); h_diag_pinned = nullptr; }
-        if (h_io_pinned) { cudaFreeHost(h_io_pinned); h_io_pinned = nullptr; }
-        if (h_upper_pinned) { cudaFreeHost(h_upper_pinned); h_upper_pinned = nullptr; }
-        if (h_bad_diag_pinned) { cudaFreeHost(h_bad_diag_pinned); h_bad_diag_pinned = nullptr; }
-        if (ev_start) { cudaEventDestroy(ev_start); ev_start = nullptr; }
-        if (ev_stop) { cudaEventDestroy(ev_stop); ev_stop = nullptr; }
-        if (stream && stream != external_stream) { cudaStreamDestroy(stream); }
-        stream = external_stream;
+        buffers.give(d_built_zero_bits);
+        off_nnz0 = 0;
         uploaded = false;
         has_prev_x = false;
         if (!sticky_k_persist) {
             sticky_k_cycle = false;
             v_fail_streak = 0;
+            k_sticky_solves = 0;
         }
         steps_since_rebuild = 0;
         has_base_iters = false;
@@ -2779,10 +3514,59 @@ struct FuGpuAgmgHandle {
         vram_used_bytes = 0;
     }
 
+    // Releases everything tied to the analyzed pattern.
+    void free_gpu() {
+        recycle();
+        auto release = [&](const int32_t*& p) {
+            if (holds_parts) buffers.give(p);
+            else fu_agmg_internal::release_buffer(const_cast<int32_t*>(p));
+            p = nullptr;
+        };
+        release(d_fine_row_ptr);
+        release(d_fine_col_idx);
+        release(d_fine_diag_pos);
+        release(d_full_from_upper);
+        pinned_buffers.give(h_def_pinned);
+        pinned_buffers.give(h_scalars_pinned);
+        pinned_buffers.give(h_diag_pinned);
+        pinned_buffers.give(h_io_pinned);
+        pinned_buffers.give(h_upper_pinned);
+        pinned_buffers.give(h_bad_diag_pinned);
+        if (holds_parts) {
+            for (BufferPool* pool : {&buffers, &pinned_buffers}) {
+                if (pool->spare_bytes() > fu_agmg_internal::SolverParts::KEEP_BYTES) pool->trim();
+            }
+            swap_parts();
+        }
+        buffers.trim();
+        pinned_buffers.trim();
+        if (ev_start) { cudaEventDestroy(ev_start); ev_start = nullptr; }
+        if (ev_stop) { cudaEventDestroy(ev_stop); ev_stop = nullptr; }
+        if (stream && stream != external_stream) { cudaStreamDestroy(stream); }
+        stream = external_stream;
+        host_fine = HostCsr();
+        host_full_from_upper.clear();
+    }
+
+    // Takes the lent parts, or hands them back.
+    void swap_parts() {
+        buffers.swap(parts->device);
+        pinned_buffers.swap(parts->pinned);
+        std::swap(stream, parts->stream);
+        std::swap(ev_start, parts->ev_start);
+        std::swap(ev_stop, parts->ev_stop);
+        holds_parts = !holds_parts;
+    }
+
     ~FuGpuAgmgHandle() {
+        if (parts) parts->times.add(rebuild_times);
+        else rebuild_times.print("gpu-amg");
         free_gpu();
         if (d_cert_max) { cudaFree(d_cert_max); d_cert_max = nullptr; }
         if (h_cert_pinned) { cudaFreeHost(h_cert_pinned); h_cert_pinned = nullptr; }
+        if (d_sliver_mask) { cudaFree(d_sliver_mask); d_sliver_mask = nullptr; }
+        if (d_sliver_count) { cudaFree(d_sliver_count); d_sliver_count = nullptr; }
+        if (h_sliver_count_pinned) { cudaFreeHost(h_sliver_count_pinned); h_sliver_count_pinned = nullptr; }
     }
 
     uint64_t compute_required_vram(const std::vector<HostLevel>& host_levels,
@@ -2856,13 +3640,77 @@ struct FuGpuAgmgHandle {
             uint64_t p_slots = static_cast<uint64_t>(std::max(3, alloc_hist_pairs() + deflate_k));
             bytes += ((n0 + 255) / 256) * p_slots * 8; // d_partials
         }
+        bytes += ((nnz0 + 31) / 32 + 1) * 4 + 4; // d_built_zero_bits + the 4th d_bad_diag slot
         return bytes;
     }
 
-    int32_t upload_hierarchy(const std::vector<HostLevel>& host_levels,
-                             const std::vector<int32_t>& full_from_upper) {
-        free_gpu();
+    // Full matrix of `u_val` in `host_fine`. The pattern is built once per analysis; later calls
+    // only replace values.
+    int32_t load_fine_matrix(const double* u_val, HostTeam& team) {
+        if (host_fine.n == upper_n && !host_full_from_upper.empty() &&
+            refill_full_csr(host_fine, host_full_from_upper, u_val, team)) {
+            return FU_GPU_AGMG_OK;
+        }
+        return expand_upper_to_full_csr(upper_n, upper_row_ptr, upper_col_idx, u_val, host_fine,
+                                        host_full_from_upper, upper_in_full, team, &last_error);
+    }
+
+    // Rebuilds the hierarchy for the upper-triangle values `u_val` and uploads it. `d_upper_src`
+    // holds the same values on the device, or is null when they exist only on the host.
+    int32_t rebuild(const double* u_val, const double* d_upper_src) {
+        RebuildClock clock(&rebuild_times);
+        HostTeam team(upper_n);
+        int32_t rc = load_fine_matrix(u_val, team);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        clock.mark(RebuildTimes::EXPAND);
+        std::vector<HostLevel> host_levels =
+            build_agmg_hierarchy(std::move(host_fine), cfg.beta, cfg.mu_max, cfg.coarsest_max,
+                                 MAX_LEVELS, team, &rebuild_times);
+        rc = upload_hierarchy(host_levels, u_val, d_upper_src);
+        host_fine = std::move(host_levels[0].A);
+        return rc;
+    }
+
+    // The fine-level pattern depends only on the mesh, so it is uploaded once and ensemble storms
+    // on one mesh share it.
+    int32_t upload_fine_pattern(const HostCsr& A) {
+        if (d_full_from_upper) return FU_GPU_AGMG_OK;
+        struct { const int32_t** d_ptr; const std::vector<int32_t>* src; } arrays[] = {
+            {&d_fine_row_ptr, &A.row_ptr},
+            {&d_fine_col_idx, &A.col_idx},
+            {&d_fine_diag_pos, &A.diag_pos},
+            {&d_full_from_upper, &host_full_from_upper},
+        };
+        for (const auto& a : arrays) {
+            if (*a.d_ptr) continue;
+            if (holds_parts) { // a local pattern, of no use to other sessions
+                CUDA_TRY(&last_error, buffers.take(a.d_ptr, a.src->size()));
+                CUDA_TRY(&last_error, cudaMemcpyAsync(const_cast<int32_t*>(*a.d_ptr), a.src->data(),
+                                                      a.src->size() * sizeof(int32_t),
+                                                      cudaMemcpyHostToDevice, stream));
+                continue;
+            }
+            void* d_ptr = nullptr;
+            CUDA_TRY(&last_error, fu_agmg_internal::shared_upload(
+                                      &d_ptr, a.src->data(), a.src->size() * sizeof(int32_t)));
+            *a.d_ptr = static_cast<const int32_t*>(d_ptr);
+        }
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Pinned host memory, allocated once and kept until `free_gpu`.
+    template <class T>
+    cudaError_t pinned(T** p, size_t count) {
+        return *p ? cudaSuccess : pinned_buffers.take(p, count);
+    }
+
+    int32_t upload_hierarchy(const std::vector<HostLevel>& host_levels, const double* u_val,
+                             const double* d_upper_src) {
+        RebuildClock clock(&rebuild_times);
         CUDA_TRY(&last_error, cudaSetDevice(cfg.device_id));
+        if (stream) CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        recycle();
+        clock.mark(RebuildTimes::RELEASE);
 
         int nl = static_cast<int>(host_levels.size());
         int f_start = nl - 1;
@@ -2894,14 +3742,24 @@ struct FuGpuAgmgHandle {
             set_error(&last_error, buf);
             return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
         }
+
+        // Concurrent storms check and allocate one at a time; the copies below run unlocked.
+        std::unique_lock<std::mutex> vram(fu_agmg_internal::vram_mutex(), std::defer_lock);
+        if (fu_agmg_internal::shared_buffers()) vram.lock();
+        clock.mark(RebuildTimes::LOCK);
+
+        const size_t n0 = static_cast<size_t>(host_levels[0].A.n);
+        const size_t nnz0 = static_cast<size_t>(host_levels[0].A.nnz);
+        const uint64_t held = buffers.spare_bytes() +
+                              (d_full_from_upper ? (2 * n0 + 1 + 2 * nnz0) * sizeof(int32_t) : 0);
         size_t free_vram = 0, total_vram = 0;
         CUDA_TRY(&last_error, cudaMemGetInfo(&free_vram, &total_vram));
-        if (req_bytes > free_vram) {
+        if (req_bytes > free_vram + held) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                           "insufficient free VRAM: required %.1f MiB > free %.1f MiB",
                           static_cast<double>(req_bytes) / (1024.0 * 1024.0),
-                          static_cast<double>(free_vram) / (1024.0 * 1024.0));
+                          static_cast<double>(free_vram + held) / (1024.0 * 1024.0));
             set_error(&last_error, buf);
             return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
         }
@@ -2920,63 +3778,50 @@ struct FuGpuAgmgHandle {
 
         if (external_stream) {
             stream = external_stream;
-        } else {
+        } else if (!stream) {
             CUDA_TRY(&last_error, cudaStreamCreate(&stream));
         }
-        levels.resize(num_levels);
+        {
+            int32_t rc = upload_fine_pattern(host_levels[0].A);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        }
 
+        levels.resize(num_levels);
         for (int l = 0; l < num_levels; ++l) {
             const HostLevel& hl = host_levels[l];
             DevLevel& dl = levels[l];
             dl.n = hl.A.n;
             dl.nnz = hl.A.nnz;
             dl.n_coarse = hl.n_coarse;
+            const size_t n = static_cast<size_t>(dl.n);
+            const size_t nnz = static_cast<size_t>(dl.nnz);
 
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_row_ptr, (dl.n + 1) * sizeof(int32_t)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_col_idx, dl.nnz * sizeof(int32_t)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_val, dl.nnz * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_diag, dl.n * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_diag_pos, dl.n * sizeof(int32_t)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_jac_inv_d, dl.n * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_l1_inv_d, dl.n * sizeof(double)));
-
-            CUDA_TRY(&last_error, cudaMemcpy(dl.d_row_ptr, hl.A.row_ptr.data(), (dl.n + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_TRY(&last_error, cudaMemcpy(dl.d_col_idx, hl.A.col_idx.data(), dl.nnz * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_TRY(&last_error, cudaMemcpy(dl.d_val, hl.A.val.data(), dl.nnz * sizeof(double), cudaMemcpyHostToDevice));
-            CUDA_TRY(&last_error, cudaMemcpy(dl.d_diag, hl.A.diag.data(), dl.n * sizeof(double), cudaMemcpyHostToDevice));
-            CUDA_TRY(&last_error, cudaMemcpy(dl.d_diag_pos, hl.A.diag_pos.data(), dl.n * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_TRY(&last_error, cudaMemcpy(dl.d_jac_inv_d, hl.A.jac_inv_diag.data(), dl.n * sizeof(double), cudaMemcpyHostToDevice));
-            CUDA_TRY(&last_error, cudaMemcpy(dl.d_l1_inv_d, hl.A.l1_inv_diag.data(), dl.n * sizeof(double), cudaMemcpyHostToDevice));
-
-            if (l + 1 < num_levels) {
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_agg, dl.n * sizeof(int32_t)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_agg_ptr, (dl.n_coarse + 1) * sizeof(int32_t)));
-                size_t mem_count = std::max<size_t>(hl.agg_members.size(), 1);
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_agg_members, mem_count * sizeof(int32_t)));
-                CUDA_TRY(&last_error, cudaMemcpy(dl.d_agg, hl.agg.data(), dl.n * sizeof(int32_t), cudaMemcpyHostToDevice));
-                CUDA_TRY(&last_error, cudaMemcpy(dl.d_agg_ptr, hl.agg_ptr.data(), (dl.n_coarse + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
-                if (!hl.agg_members.empty()) {
-                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_agg_members, hl.agg_members.data(), hl.agg_members.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-                }
-            }
-            if (l > 0) {
+            if (l == 0) {
+                dl.d_row_ptr = d_fine_row_ptr;
+                dl.d_col_idx = d_fine_col_idx;
+                dl.d_diag_pos = d_fine_diag_pos;
+            } else {
                 dl.src_idx_len = static_cast<int32_t>(hl.coarse_src_idx.size());
-                size_t sp_count = std::max<size_t>(hl.coarse_src_ptr.size(), 1);
-                size_t si_count = std::max<size_t>(hl.coarse_src_idx.size(), 1);
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_src_ptr, sp_count * sizeof(int32_t)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_src_idx, si_count * sizeof(int32_t)));
-                if (!hl.coarse_src_ptr.empty()) {
-                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_src_ptr, hl.coarse_src_ptr.data(), hl.coarse_src_ptr.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-                }
-                if (!hl.coarse_src_idx.empty()) {
-                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_src_idx, hl.coarse_src_idx.data(), hl.coarse_src_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-                }
+                CUDA_TRY(&last_error, buffers.take(&dl.d_row_ptr, n + 1));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_col_idx, nnz));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_diag_pos, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_src_ptr, hl.coarse_src_ptr.size()));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_src_idx, hl.coarse_src_idx.size()));
+            }
+            CUDA_TRY(&last_error, buffers.take(&dl.d_val, nnz));
+            CUDA_TRY(&last_error, buffers.take(&dl.d_diag, n));
+            CUDA_TRY(&last_error, buffers.take(&dl.d_jac_inv_d, n));
+            CUDA_TRY(&last_error, buffers.take(&dl.d_l1_inv_d, n));
+            if (l + 1 < num_levels) {
+                CUDA_TRY(&last_error, buffers.take(&dl.d_agg, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_agg_ptr, hl.agg_ptr.size()));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_agg_members, hl.agg_members.size()));
             }
 
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_x, dl.n * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_tmp, dl.n * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_b, dl.n * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&dl.d_r, dl.n * sizeof(double)));
+            CUDA_TRY(&last_error, buffers.take(&dl.d_x, n));
+            CUDA_TRY(&last_error, buffers.take(&dl.d_tmp, n));
+            CUDA_TRY(&last_error, buffers.take(&dl.d_b, n));
+            CUDA_TRY(&last_error, buffers.take(&dl.d_r, n));
             bool sep_delta = !vram_active ||
                              (uses_w_cycle() &&
                               (w_at_level(l, num_levels) ||
@@ -2986,127 +3831,47 @@ struct FuGpuAgmgHandle {
                 // without a bounded W-cycle; alias it to d_tmp instead of allocating.
                 dl.d_delta_d = dl.d_tmp;
             } else {
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_delta_d, dl.n * sizeof(double)));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_delta_d, n));
             }
 
             if (alloc_k_buffers_for(l)) {
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_c1, dl.n * sizeof(double)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_v1, dl.n * sizeof(double)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_t, dl.n * sizeof(double)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_c2, dl.n * sizeof(double)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_v2, dl.n * sizeof(double)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_dots1, 2 * sizeof(double)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_dots2, 3 * sizeof(double)));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_c1, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_v1, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_t, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_c2, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_v2, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_dots1, 2));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_dots2, 3));
             }
 
             if (level_uses_f32(l)) {
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_x_f32, dl.n * sizeof(float)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_tmp_f32, dl.n * sizeof(float)));
-                CUDA_TRY(&last_error, cudaMalloc(&dl.d_b_f32, dl.n * sizeof(float)));
-                if (use_v_fp32()) {
-                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_r_f32, dl.n * sizeof(float)));
-                }
+                CUDA_TRY(&last_error, buffers.take(&dl.d_x_f32, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_tmp_f32, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_b_f32, n));
+                if (use_v_fp32()) CUDA_TRY(&last_error, buffers.take(&dl.d_r_f32, n));
                 if (use_q16()) {
-                    bool is_m = true;
-                    for (int32_t i = 0; i < dl.n && is_m; ++i) {
-                        if (!(hl.A.diag[i] > 1e-300)) {
-                            is_m = false;
-                            break;
-                        }
-                        for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
-                            if (hl.A.col_idx[k] != i && hl.A.val[k] > 0.0) {
-                                is_m = false;
-                                break;
-                            }
-                        }
-                    }
-                    dl.q16_is_m_matrix = is_m;
-                    if (is_m && use_packed_q16) {
-                        size_t nnz_off = static_cast<size_t>(std::max<int32_t>(dl.nnz - dl.n, 0));
-                        std::vector<uint32_t> packed(std::max<size_t>(nnz_off, 1), 0u);
-                        for (int32_t i = 0; i < dl.n; ++i) {
-                            double inv = hl.A.jac_inv_diag[i];
-                            size_t p = static_cast<size_t>(hl.A.row_ptr[i] - i);
-                            for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
-                                int32_t col = hl.A.col_idx[k];
-                                if (col == i) continue;
-                                double w = -hl.A.val[k] * inv;
-                                double mag = std::floor(w * 65536.0);
-                                if (!(mag >= 0.0)) mag = 0.0;
-                                if (mag > 65535.0) mag = 65535.0;
-                                int32_t diff = col - i;
-                                int16_t d16 = (diff >= -32767 && diff <= 32767)
-                                                  ? static_cast<int16_t>(diff)
-                                                  : static_cast<int16_t>(-32768);
-                                packed[p++] =
-                                    (static_cast<uint32_t>(static_cast<uint16_t>(d16)) << 16) |
-                                    static_cast<uint32_t>(static_cast<uint16_t>(mag));
-                            }
-                        }
-                        CUDA_TRY(&last_error, cudaMalloc(&dl.d_off_packed, packed.size() * sizeof(uint32_t)));
-                        CUDA_TRY(&last_error, cudaMemcpy(dl.d_off_packed, packed.data(), packed.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                    } else if (is_m) {
-                        std::vector<uint16_t> q16(static_cast<size_t>(dl.nnz));
-                        for (int32_t i = 0; i < dl.n; ++i) {
-                            double inv = hl.A.jac_inv_diag[i];
-                            for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
-                                if (hl.A.col_idx[k] == i) {
-                                    q16[static_cast<size_t>(k)] = 0u;
-                                } else {
-                                    double w = -hl.A.val[k] * inv;
-                                    double mag = std::floor(w * 65536.0);
-                                    if (!(mag >= 0.0)) mag = 0.0;
-                                    if (mag > 65535.0) mag = 65535.0;
-                                    q16[static_cast<size_t>(k)] = static_cast<uint16_t>(mag);
-                                }
-                            }
-                        }
-                        CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_q16, dl.nnz * sizeof(uint16_t)));
-                        CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_q16, q16.data(), dl.nnz * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                    dl.q16_is_m_matrix = hl.A.m_matrix;
+                    if (dl.q16_is_m_matrix && use_packed_q16) {
+                        CUDA_TRY(&last_error, buffers.take(&dl.d_off_packed, nnz > n ? nnz - n : 1));
                     } else {
-                        std::vector<uint16_t> q16(static_cast<size_t>(dl.nnz));
-                        std::vector<uint32_t> signs(static_cast<size_t>((dl.nnz + 31) / 32), 0u);
-                        for (int32_t i = 0; i < dl.n; ++i) {
-                            double inv = hl.A.jac_inv_diag[i];
-                            for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
-                                double w = hl.A.val[k] * inv;
-                                double mag = std::floor(std::fabs(w) * 65536.0);
-                                if (!(mag >= 0.0)) mag = 0.0;
-                                if (mag > 65535.0) mag = 65535.0;
-                                q16[static_cast<size_t>(k)] = static_cast<uint16_t>(mag);
-                                if (w < 0.0) signs[static_cast<size_t>(k) >> 5] |= (1u << (k & 31));
-                            }
+                        CUDA_TRY(&last_error, buffers.take(&dl.d_val_q16, nnz));
+                        if (!dl.q16_is_m_matrix) {
+                            CUDA_TRY(&last_error, buffers.take(&dl.d_val_sign, (nnz + 31) / 32));
                         }
-                        CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_q16, dl.nnz * sizeof(uint16_t)));
-                        CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_sign, signs.size() * sizeof(uint32_t)));
-                        CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_q16, q16.data(), dl.nnz * sizeof(uint16_t), cudaMemcpyHostToDevice));
-                        CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_sign, signs.data(), signs.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
                     }
                 } else {
-                    std::vector<float> vn(dl.nnz);
-                    for (int32_t i = 0; i < dl.n; ++i) {
-                        double inv = hl.A.jac_inv_diag[i];
-                        for (int32_t k = hl.A.row_ptr[i]; k < hl.A.row_ptr[i + 1]; ++k) {
-                            vn[k] = static_cast<float>(hl.A.val[k] * inv);
-                        }
-                    }
-                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_val_norm_f32, dl.nnz * sizeof(float)));
-                    CUDA_TRY(&last_error, cudaMemcpy(dl.d_val_norm_f32, vn.data(), dl.nnz * sizeof(float), cudaMemcpyHostToDevice));
+                    CUDA_TRY(&last_error, buffers.take(&dl.d_val_norm_f32, nnz));
                 }
-                if (vram_active) {
-                    CUDA_TRY(&last_error, cudaMalloc(&dl.d_tile_active,
-                                                     static_cast<size_t>((dl.n + 31) / 32) * sizeof(uint32_t)));
-                }
+                if (vram_active) CUDA_TRY(&last_error, buffers.take(&dl.d_tile_active, (n + 31) / 32));
             }
         }
 
         if (coarsest_mode == 0) {
-            int nc = levels[num_levels - 1].n;
-            CUDA_TRY(&last_error, cudaMalloc(&d_L_row, static_cast<size_t>(nc) * nc * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&d_L_col, static_cast<size_t>(nc) * nc * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&d_L_inv_diag, nc * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMemset(d_L_inv_diag, 0, nc * sizeof(double)));
-            factor_coarsest();
+            const size_t nc = static_cast<size_t>(levels[num_levels - 1].n);
+            CUDA_TRY(&last_error, buffers.take(&d_L_row, nc * nc));
+            CUDA_TRY(&last_error, buffers.take(&d_L_col, nc * nc));
+            CUDA_TRY(&last_error, buffers.take(&d_L_inv_diag, nc));
+            CUDA_TRY(&last_error, cudaMemsetAsync(d_L_inv_diag, 0, nc * sizeof(double), stream));
         }
 
         auto fill_sb_desc = [&](CoarseSubcycleDesc& desc, uint32_t kmask, int wmode,
@@ -3143,88 +3908,130 @@ struct FuGpuAgmgHandle {
         fill_sb_desc(w_sb_desc, 0u, sb_w_mode ? 1 : 0, w_omega_c, v_sp);
         fill_sb_desc(k_sb_desc, 0x6u, 0, 1.0, make_cheb4k3());
 
-        int n0 = levels[0].n;
-        int nnz0 = levels[0].nnz;
-        CUDA_TRY(&last_error, cudaMalloc(&d_x, n0 * sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_b, n0 * sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_r, n0 * sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_w, n0 * sizeof(double)));
+        CUDA_TRY(&last_error, buffers.take(&d_x, n0));
+        CUDA_TRY(&last_error, buffers.take(&d_b, n0));
+        CUDA_TRY(&last_error, buffers.take(&d_r, n0));
+        CUDA_TRY(&last_error, buffers.take(&d_w, n0));
         if (vram_active) {
             // d_new_diag is used only by the host diagonal-refresh upload, before
             // any preconditioner application writes d_w.
             d_new_diag = d_w;
         } else {
-            CUDA_TRY(&last_error, cudaMalloc(&d_new_diag, n0 * sizeof(double)));
+            CUDA_TRY(&last_error, buffers.take(&d_new_diag, n0));
         }
         if (!(vram_active && external_stream)) {
-            CUDA_TRY(&last_error, cudaMalloc(&d_upper_val, static_cast<size_t>(upper_nnz) * sizeof(double)));
+            CUDA_TRY(&last_error, buffers.take(&d_upper_val, static_cast<size_t>(upper_nnz)));
         }
-        CUDA_TRY(&last_error, cudaMalloc(&d_full_from_upper, static_cast<size_t>(nnz0) * sizeof(int32_t)));
-        CUDA_TRY(&last_error, cudaMemcpy(d_full_from_upper, full_from_upper.data(),
-                                         static_cast<size_t>(nnz0) * sizeof(int32_t), cudaMemcpyHostToDevice));
-        // [0] = bad coarse diag, [1] = newly wet unaggregated L0 rows, [2] = non-M-matrix Q16 flag
-        CUDA_TRY(&last_error, cudaMalloc(&d_bad_diag, 3 * sizeof(int32_t)));
+        // [0] = bad coarse diag, [1] = newly wet unaggregated L0 rows, [2] = non-M-matrix Q16 flag,
+        // [3] = L0 off-diagonals nonzero now but exactly zero at this build
+        CUDA_TRY(&last_error, buffers.take(&d_bad_diag, BAD_DIAG_SLOTS));
+        CUDA_TRY(&last_error, buffers.take(&d_built_zero_bits, (nnz0 + 31) / 32));
+        off_nnz0 = static_cast<int32_t>(nnz0 - n0); // every row stores its diagonal once
+        dt_at_rebuild = dt_current;
         const int hist_pairs = alloc_hist_pairs();
         for (int j = 0; j < hist_pairs; ++j) {
-            CUDA_TRY(&last_error, cudaMalloc(&d_D_hist[j], n0 * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMalloc(&d_Q_hist[j], n0 * sizeof(double)));
+            CUDA_TRY(&last_error, buffers.take(&d_D_hist[j], n0));
+            CUDA_TRY(&last_error, buffers.take(&d_Q_hist[j], n0));
         }
         if (deflate_k > 0) {
             for (int j = 0; j < deflate_k; ++j) {
-                CUDA_TRY(&last_error, cudaMalloc(&d_def_U[j], n0 * sizeof(double)));
-                CUDA_TRY(&last_error, cudaMalloc(&d_def_Q[j], n0 * sizeof(double)));
+                CUDA_TRY(&last_error, buffers.take(&d_def_U[j], n0));
+                CUDA_TRY(&last_error, buffers.take(&d_def_Q[j], n0));
             }
+            const size_t gram = static_cast<size_t>(MAX_DEFLATE_K * (MAX_DEFLATE_K + 2));
+            CUDA_TRY(&last_error, buffers.take(&d_def_gram, gram));
             CUDA_TRY(&last_error,
-                     cudaMalloc(&d_def_gram,
-                                static_cast<size_t>(MAX_DEFLATE_K * (MAX_DEFLATE_K + 2)) *
-                                    sizeof(double)));
-            CUDA_TRY(&last_error,
-                     cudaMalloc(&d_def_T,
-                                static_cast<size_t>(MAX_DEFLATE_K * MAX_DEFLATE_K) *
-                                    sizeof(double)));
-            CUDA_TRY(&last_error,
-                     cudaMalloc(&d_def_alpha,
-                                static_cast<size_t>(MAX_DEFLATE_K) * sizeof(double)));
-            CUDA_TRY(&last_error,
-                     cudaMallocHost(&h_def_pinned,
-                                    static_cast<size_t>(MAX_DEFLATE_K * (MAX_DEFLATE_K + 2)) *
-                                        sizeof(double)));
+                     buffers.take(&d_def_T, static_cast<size_t>(MAX_DEFLATE_K * MAX_DEFLATE_K)));
+            CUDA_TRY(&last_error, buffers.take(&d_def_alpha, static_cast<size_t>(MAX_DEFLATE_K)));
+            CUDA_TRY(&last_error, pinned(&h_def_pinned, gram));
         }
         if (pod_k > 0) {
             for (int j = 0; j < 4; ++j) {
-                CUDA_TRY(&last_error, cudaMalloc(&d_pod_u[j], n0 * sizeof(double)));
+                CUDA_TRY(&last_error, buffers.take(&d_pod_u[j], n0));
                 // Zeroed so unused combine slots contribute exactly 0 * 0, never
                 // 0 * uninitialized memory.
-                CUDA_TRY(&last_error, cudaMemset(d_pod_u[j], 0, n0 * sizeof(double)));
+                CUDA_TRY(&last_error,
+                         cudaMemsetAsync(d_pod_u[j], 0, n0 * sizeof(double), stream));
             }
         }
-        CUDA_TRY(&last_error, cudaMalloc(&d_wq, sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_dots, 2 * sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_rr, sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_gamma_hist, static_cast<size_t>(hist_pairs) * sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_rz_pair, 2 * sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_ortho_num, static_cast<size_t>(MAX_ORTHO_PACK) * sizeof(double)));
-        CUDA_TRY(&last_error, cudaMalloc(&d_scalars_hist, 24 * sizeof(double)));
+        CUDA_TRY(&last_error, buffers.take(&d_wq, 1));
+        CUDA_TRY(&last_error, buffers.take(&d_dots, 2));
+        CUDA_TRY(&last_error, buffers.take(&d_rr, 1));
+        CUDA_TRY(&last_error, buffers.take(&d_gamma_hist, static_cast<size_t>(hist_pairs)));
+        CUDA_TRY(&last_error, buffers.take(&d_rz_pair, 2));
+        CUDA_TRY(&last_error, buffers.take(&d_ortho_num, static_cast<size_t>(MAX_ORTHO_PACK)));
+        CUDA_TRY(&last_error, buffers.take(&d_scalars_hist, 24));
         const int partial_slots = std::max(3, hist_pairs + deflate_k);
-        CUDA_TRY(&last_error,
-                 cudaMalloc(&d_partials,
-                            static_cast<size_t>(partial_slots) *
-                                static_cast<size_t>((n0 + 255) / 256) * sizeof(double)));
+        CUDA_TRY(&last_error, buffers.take(&d_partials,
+                                           static_cast<size_t>(partial_slots) * ((n0 + 255) / 256)));
+        // Spares no level of this hierarchy could use. Lent ones may fit the next local solve.
+        if (!holds_parts) buffers.trim();
+        if (vram.owns_lock()) vram.unlock();
+
         // 4 legacy scalar slots + the 24-double batched-check history readback.
-        CUDA_TRY(&last_error, cudaMallocHost(&h_scalars_pinned, 28 * sizeof(double)));
+        CUDA_TRY(&last_error, pinned(&h_scalars_pinned, 28));
         if (!(vram_active && external_stream)) {
             // An embedded handle only ever runs the device paths, which touch none
             // of these host staging buffers.
-            CUDA_TRY(&last_error, cudaMallocHost(&h_diag_pinned, n0 * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMallocHost(&h_io_pinned, n0 * sizeof(double)));
-            CUDA_TRY(&last_error, cudaMallocHost(&h_upper_pinned, static_cast<size_t>(upper_nnz) * sizeof(double)));
+            CUDA_TRY(&last_error, pinned(&h_diag_pinned, n0));
+            CUDA_TRY(&last_error, pinned(&h_io_pinned, n0));
+            CUDA_TRY(&last_error, pinned(&h_upper_pinned, static_cast<size_t>(upper_nnz)));
         }
-        CUDA_TRY(&last_error, cudaMallocHost(&h_bad_diag_pinned, 3 * sizeof(int32_t)));
-        CUDA_TRY(&last_error, cudaEventCreate(&ev_start));
-        CUDA_TRY(&last_error, cudaEventCreate(&ev_stop));
+        CUDA_TRY(&last_error, pinned(&h_bad_diag_pinned, BAD_DIAG_SLOTS));
+        if (!ev_start) CUDA_TRY(&last_error, cudaEventCreate(&ev_start));
+        if (!ev_stop) CUDA_TRY(&last_error, cudaEventCreate(&ev_stop));
 
-        refresh_q16_and_tiles();
+        // Patterns go up on this handle's own stream: a copy on the default stream would wait for
+        // the queued work of every other storm.
+        auto put = [&](const int32_t* d_dst, const std::vector<int32_t>& src) {
+            return src.empty() ? cudaSuccess
+                               : cudaMemcpyAsync(const_cast<int32_t*>(d_dst), src.data(),
+                                                 src.size() * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, stream);
+        };
+        for (int l = 0; l < num_levels; ++l) {
+            const HostLevel& hl = host_levels[l];
+            const DevLevel& dl = levels[l];
+            if (l > 0) {
+                CUDA_TRY(&last_error, put(dl.d_row_ptr, hl.A.row_ptr));
+                CUDA_TRY(&last_error, put(dl.d_col_idx, hl.A.col_idx));
+                CUDA_TRY(&last_error, put(dl.d_diag_pos, hl.A.diag_pos));
+                CUDA_TRY(&last_error, put(dl.d_src_ptr, hl.coarse_src_ptr));
+                CUDA_TRY(&last_error, put(dl.d_src_idx, hl.coarse_src_idx));
+            }
+            if (l + 1 < num_levels) {
+                CUDA_TRY(&last_error, put(dl.d_agg, hl.agg));
+                CUDA_TRY(&last_error, put(dl.d_agg_ptr, hl.agg_ptr));
+                CUDA_TRY(&last_error, put(dl.d_agg_members, hl.agg_members));
+            }
+        }
+        if (!d_upper_src) {
+            if (!d_upper_val) {
+                set_error(&last_error, "an embedded handle needs device matrix values");
+                return FU_GPU_AGMG_ERR_INVALID_ARG;
+            }
+            std::memcpy(h_upper_pinned, u_val, static_cast<size_t>(upper_nnz) * sizeof(double));
+            CUDA_TRY(&last_error, cudaMemcpyAsync(d_upper_val, h_upper_pinned,
+                                                  static_cast<size_t>(upper_nnz) * sizeof(double),
+                                                  cudaMemcpyHostToDevice, stream));
+            d_upper_src = d_upper_val;
+        }
+        clock.mark(RebuildTimes::UPLOAD);
+
+        // The device computes every level's values with the kernels of the Galerkin refresh, which
+        // add the same numbers in the same order as `build_galerkin_boolean`.
+        CUDA_TRY(&last_error,
+                 cudaMemsetAsync(d_bad_diag, 0, BAD_DIAG_SLOTS * sizeof(int32_t), stream));
+        launch_level_values(d_upper_src, false);
+        {
+            const int words = static_cast<int>((nnz0 + 31) / 32);
+            mark_zero_entries_kernel<<<(words + 255) / 256, 256, 0, stream>>>(
+                words, static_cast<int>(nnz0), levels[0].d_val, d_built_zero_bits);
+        }
+        factor_coarsest();
+        CUDA_TRY(&last_error, cudaGetLastError());
         CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        clock.mark(RebuildTimes::FINISH);
         if (cfg.use_cuda_graph && !use_diag_precond_only) {
             if (cfg.cycle_mode == FU_GPU_AGMG_CYCLE_KTOP2_FCG1 || use_relaxed_w()) {
                 int32_t rc = capture_graph(true);
@@ -3274,7 +4081,7 @@ struct FuGpuAgmgHandle {
     // Rebuild the RTZ Q0.16 smoother values and the 32-row active-tile masks from
     // the current FP64 level values. Every value-changing path (upload, diagonal
     // refresh, Galerkin refresh) funnels through `factor_coarsest`, which calls
-    // this first; upload also calls it directly for non-Cholesky coarsest modes.
+    // this first.
     void refresh_q16_and_tiles(int32_t* d_non_m_flag = nullptr) {
         if (!use_q16() && !vram_active) return;
         int blk = 256;
@@ -3285,19 +4092,19 @@ struct FuGpuAgmgHandle {
             if (use_q16() && (dl.d_off_packed || dl.d_val_q16)) {
                 if (dl.d_off_packed) {
                     build_packed_q16_m_kernel<<<grd, blk, 0, stream>>>(
-                        dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_jac_inv_d,
-                        dl.d_off_packed, d_non_m_flag);
+                        dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_diag, dl.d_jac_inv_d,
+                        rtz_exact, dl.d_off_packed, d_non_m_flag);
                 } else if (dl.q16_is_m_matrix) {
                     build_q16_m_kernel<<<grd, blk, 0, stream>>>(
-                        dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_jac_inv_d,
-                        dl.d_val_q16, d_non_m_flag);
+                        dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_diag, dl.d_jac_inv_d,
+                        rtz_exact, dl.d_val_q16, d_non_m_flag);
                 } else {
                     cudaMemsetAsync(dl.d_val_sign, 0,
                                     static_cast<size_t>((dl.nnz + 31) / 32) * sizeof(uint32_t),
                                     stream);
                     build_q16_kernel<<<grd, blk, 0, stream>>>(
-                        dl.n, dl.d_row_ptr, dl.d_val, dl.d_jac_inv_d, dl.d_val_q16,
-                        dl.d_val_sign);
+                        dl.n, dl.d_row_ptr, dl.d_val, dl.d_diag, dl.d_jac_inv_d, rtz_exact,
+                        dl.d_val_q16, dl.d_val_sign);
                 }
             }
             if (vram_active && dl.d_tile_active) {
@@ -3347,17 +4154,17 @@ struct FuGpuAgmgHandle {
         return FU_GPU_AGMG_OK;
     }
 
-    int32_t refresh_galerkin_device_only(const double* d_upper_src,
-                                         double& gpu_refresh_ms,
-                                         bool& bad_diag_out) {
+    // Values and inverse diagonals of every level, from the upper-triangle values `d_upper_src`.
+    // `count_new` adds up in `d_bad_diag[3]` the level-0 off-diagonals that are nonzero now and
+    // were exactly zero at the last build.
+    void launch_level_values(const double* d_upper_src, bool count_new) {
         int n0 = levels[0].n;
         int blk = 256;
-        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
-        CUDA_TRY(&last_error, cudaMemsetAsync(d_bad_diag, 0, 3 * sizeof(int32_t), stream));
         refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
             n0, levels[0].d_row_ptr, levels[0].d_col_idx, d_full_from_upper, d_upper_src,
             levels[0].d_agg, levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d,
-            levels[0].d_l1_inv_d, levels[0].d_val_norm_f32, &d_bad_diag[1]);
+            levels[0].d_l1_inv_d, levels[0].d_val_norm_f32, &d_bad_diag[1],
+            count_new ? d_built_zero_bits : nullptr, count_new ? &d_bad_diag[3] : nullptr);
         for (int l = 0; l + 1 < num_levels; ++l) {
             const DevLevel& fine = levels[l];
             DevLevel& coarse = levels[l + 1];
@@ -3367,8 +4174,22 @@ struct FuGpuAgmgHandle {
                 fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
                 coarse.d_val_norm_f32, &d_bad_diag[0]);
         }
+    }
+
+    // `newly_nonzero_out`: level-0 off-diagonals nonzero now that were exactly zero at the
+    // last build (the refresh is complete either way; the caller decides whether to rebuild).
+    int32_t refresh_galerkin_device_only(const double* d_upper_src,
+                                         double& gpu_refresh_ms,
+                                         bool& bad_diag_out,
+                                         int32_t& newly_nonzero_out) {
+        int n0 = levels[0].n;
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        CUDA_TRY(&last_error,
+                 cudaMemsetAsync(d_bad_diag, 0, BAD_DIAG_SLOTS * sizeof(int32_t), stream));
+        launch_level_values(d_upper_src, true);
         factor_coarsest(&d_bad_diag[2]);
-        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, 3 * sizeof(int32_t),
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag,
+                                              BAD_DIAG_SLOTS * sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, stream));
         CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
         CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
@@ -3379,6 +4200,7 @@ struct FuGpuAgmgHandle {
         bad_diag_out = (h_bad_diag_pinned[0] != 0) ||
                        (h_bad_diag_pinned[1] > wet_thresh) ||
                        (h_bad_diag_pinned[2] != 0);
+        newly_nonzero_out = h_bad_diag_pinned[3];
         return FU_GPU_AGMG_OK;
     }
 
@@ -3414,28 +4236,17 @@ struct FuGpuAgmgHandle {
                              double& gpu_refresh_ms,
                              bool& bad_diag_out) {
         int n0 = levels[0].n;
-        int blk = 256;
         std::memcpy(h_upper_pinned, upper_values_host, static_cast<size_t>(upper_nnz) * sizeof(double));
         CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
         CUDA_TRY(&last_error, cudaMemcpyAsync(d_upper_val, h_upper_pinned,
                                               static_cast<size_t>(upper_nnz) * sizeof(double),
                                               cudaMemcpyHostToDevice, stream));
-        CUDA_TRY(&last_error, cudaMemsetAsync(d_bad_diag, 0, 3 * sizeof(int32_t), stream));
-        refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
-            n0, levels[0].d_row_ptr, levels[0].d_col_idx, d_full_from_upper, d_upper_val,
-            levels[0].d_agg, levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d,
-            levels[0].d_l1_inv_d, levels[0].d_val_norm_f32, &d_bad_diag[1]);
-        for (int l = 0; l + 1 < num_levels; ++l) {
-            const DevLevel& fine = levels[l];
-            DevLevel& coarse = levels[l + 1];
-            int nc = coarse.n;
-            refresh_coarse_galerkin_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
-                nc, coarse.d_row_ptr, coarse.d_col_idx, coarse.d_src_ptr, coarse.d_src_idx,
-                fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
-                coarse.d_val_norm_f32, &d_bad_diag[0]);
-        }
+        CUDA_TRY(&last_error,
+                 cudaMemsetAsync(d_bad_diag, 0, BAD_DIAG_SLOTS * sizeof(int32_t), stream));
+        launch_level_values(d_upper_val, false);
         factor_coarsest(&d_bad_diag[2]);
-        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag, 3 * sizeof(int32_t),
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag,
+                                              BAD_DIAG_SLOTS * sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, stream));
         CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
         CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
@@ -4338,6 +5149,11 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmg
     h->cfg = *cfg;
     if (!std::isfinite(h->cfg.tol) || h->cfg.tol <= 0.0) h->cfg.tol = 1e-9;
     if (h->cfg.max_iters <= 0) h->cfg.max_iters = 100;
+    // V-PCG -> K-top2 escalation threshold, independent of `max_iters` (a cap only). It used
+    // to be 160 silently clamped to max(16, max_iters / 2), so max_iters = 100 and 1000 took
+    // different solver paths even where neither cap was reached. 160 keeps the trajectory the
+    // release benchmarks ran (max_iters = 1000); an earlier switch (48) moved stiff solves into
+    // the costlier K-top2 cycle and slowed every multi-hour 1660 Ti benchmark (1.07-2.1x).
     if (h->cfg.adaptive_switch_iters <= 0) h->cfg.adaptive_switch_iters = 160;
     if (h->cfg.coarsest_max <= 0) h->cfg.coarsest_max = 64;
     // Coarsening stops at or below this many rows. The upper bound is the largest
@@ -4413,6 +5229,24 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmg
         const long v = std::strtol(e, nullptr, 10);
         if (v >= 0 && v <= 1000) h->v_grace_iters = static_cast<int32_t>(v);
     }
+    h->rtz_exact = fu_agmg_internal::cert_strict();
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_K_REPROBE")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= 100000) h->k_reprobe_interval = static_cast<int32_t>(v);
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_REBUILD_WET_FRAC")) {
+        const double v = std::strtod(e, nullptr);
+        if (std::isfinite(v) && v >= 0.0 && v <= 1.0) h->rebuild_wet_frac = v;
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_REBUILD_DT_RATIO")) {
+        const double v = std::strtod(e, nullptr);
+        if (std::isfinite(v) && v >= 0.0) h->rebuild_dt_ratio = v;
+    }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_LEGACY_DEGRADE")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        h->legacy_degrade = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
     if (const char* e = std::getenv("FAST_UNSTEADY_GPU_FCG_M")) {
         const long v = std::strtol(e, nullptr, 10);
         if (v >= 1 && v <= MAX_FCG_M) h->fcg_m = static_cast<int32_t>(v);
@@ -4469,8 +5303,10 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_analyze(FuGpuAgmgHandle* h,
     }
 
     h->free_gpu();
+    if (h->parts) h->swap_parts();
     h->sticky_k_cycle = false;
     h->v_fail_streak = 0;
+    h->k_sticky_solves = 0;
     h->upper_n = n;
     h->upper_nnz = nnz;
     h->upper_row_ptr.assign(row_ptr, row_ptr + n + 1);
@@ -4508,18 +5344,9 @@ static int32_t factor_solve_impl(FuGpuAgmgHandle* h,
 
     auto do_full_rebuild = [&](double& out_setup_ms) -> int32_t {
         auto t0 = std::chrono::steady_clock::now();
-        HostCsr full_a;
-        std::vector<int32_t> full_from_upper;
-        std::vector<uint8_t> upper_in_full;
-        int32_t rc = expand_upper_to_full_csr(n, h->upper_row_ptr, h->upper_col_idx,
-                                              upper_values, full_a, full_from_upper,
-                                              upper_in_full, &h->last_error);
+        h->rebuild_times.rebuilds++;
+        int32_t rc = h->rebuild(upper_values, nullptr);
         if (rc != FU_GPU_AGMG_OK) return rc;
-        std::vector<HostLevel> host_levels = build_agmg_hierarchy(
-            std::move(full_a), h->cfg.beta, h->cfg.mu_max, h->cfg.coarsest_max, MAX_LEVELS);
-        rc = h->upload_hierarchy(host_levels, full_from_upper);
-        if (rc != FU_GPU_AGMG_OK) return rc;
-        h->upper_in_full = std::move(upper_in_full);
         h->last_upper_values.assign(upper_values, upper_values + nnz);
         h->steps_since_rebuild = 0;
         h->has_base_iters = false;
@@ -4717,12 +5544,10 @@ static int32_t factor_solve_impl(FuGpuAgmgHandle* h,
             int32_t rc = run_phase(true, h->cfg.max_iters, it_k, converged, rr);
             if (rc != FU_GPU_AGMG_OK) return rc;
             total_iters += it_k;
+            h->note_sticky_k_solve(converged, it_k);
         } else {
-            // The V-PCG probe never runs past `max_iters`: a caller's iteration cap is a cap.
-            int probe_limit = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !h->use_diag_precond_only)
-                                  ? std::min(h->cfg.max_iters,
-                                             std::min(h->cfg.adaptive_switch_iters, std::max(16, h->cfg.max_iters / 2)))
-                                  : h->cfg.max_iters;
+            // `max_iters` is only a cap: the escalation point is `adaptive_switch_iters`.
+            int probe_limit = h->adaptive_probe_limit();
             int it_v = 0;
             int32_t rc = run_phase(false, probe_limit, it_v, converged, rr);
             if (rc != FU_GPU_AGMG_OK) return rc;
@@ -4732,13 +5557,10 @@ static int32_t factor_solve_impl(FuGpuAgmgHandle* h,
                 h->v_fail_streak = 0;
             } else if (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
                        !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
-                // In the V-PCG-first regime (probe_limit >= 100), V-PCG already had ample budget;
-                // escalate straight to true-residual restart + FCG(m) without another V-PCG spin.
-                bool fast_v_progress =
-                    (probe_limit < 100) && std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
-                int grace = (h->v_grace_iters >= 0)
-                                ? h->v_grace_iters
-                                : (h->adaptive_use_w ? 16 : h->cfg.max_iters);
+                // A probe that already reached 1e-11 of ||b||^2 gets a short V-PCG grace
+                // before escalating to true-residual restart + K-top2 FCG(m).
+                bool fast_v_progress = std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
+                int grace = h->adaptive_grace_iters();
                 if (fast_v_progress && grace > 0) {
                     int it_v2 = 0;
                     int lim = std::min(grace, h->cfg.max_iters - total_iters);
@@ -4750,11 +5572,9 @@ static int32_t factor_solve_impl(FuGpuAgmgHandle* h,
                     h->v_fail_streak = 0;
                 } else if (total_iters < h->cfg.max_iters) {
                     used_k = true;
-                    // Only latch sticky K/W escalation after 2 consecutive V-PCG escalations
-                    // when probe_limit >= 100, so one isolated stiff step never poisons normal steps.
-                    if (probe_limit < 100 || ++h->v_fail_streak >= 2) {
-                        h->sticky_k_cycle = true;
-                    }
+                    // Latch sticky K escalation only after 2 consecutive V-PCG escalations, so
+                    // one isolated stiff solve never poisons normal solves.
+                    h->note_v_escalation();
                     double cur_true_rr = b_norm2;
                     rc = h->compute_true_residual_norm2(n, cur_true_rr);
                     if (rc != FU_GPU_AGMG_OK) return rc;
@@ -4933,12 +5753,180 @@ FU_GPU_AGMG_API const char* fu_gpu_agmg_last_error(const FuGpuAgmgHandle* h) {
 
 namespace fu_agmg_internal {
 
+namespace {
+
+struct SharedKey {
+    int device;
+    size_t bytes;
+    uint64_t lo, hi;
+    bool operator<(const SharedKey& o) const {
+        return std::tie(device, bytes, lo, hi) < std::tie(o.device, o.bytes, o.lo, o.hi);
+    }
+};
+struct SharedEntry {
+    void* ptr = nullptr;
+    uint64_t refs = 0;
+};
+
+// Guards the pool maps. Uploads and confirmations run under it, so a buffer is never handed out
+// before its bytes are on the device.
+std::mutex g_shared_mutex;
+std::map<SharedKey, SharedEntry> g_shared;
+std::map<void*, SharedKey> g_shared_by_ptr;
+uint64_t g_shared_resident = 0;
+uint64_t g_shared_saved = 0;
+uint64_t g_shared_resident_peak = 0;
+uint64_t g_shared_saved_peak = 0;
+std::atomic<bool> g_shared_on{false};
+
+// 128-bit content digest: four multiply-xorshift lanes over 32-byte blocks, folded twice.
+SharedKey shared_key(int device, const void* src, size_t bytes) {
+    auto mix = [](uint64_t x) {
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    };
+    static const uint64_t k[4] = {0x9e3779b97f4a7c15ULL, 0xc2b2ae3d27d4eb4fULL,
+                                  0x165667b19e3779f9ULL, 0xd6e8feb86659fd93ULL};
+    uint64_t lane[4] = {k[0] ^ bytes, k[1], k[2], k[3]};
+    const unsigned char* p = static_cast<const unsigned char*>(src);
+    size_t left = bytes;
+    while (left > 0) {
+        uint64_t w[4] = {0, 0, 0, 0};
+        const size_t take = std::min<size_t>(left, sizeof(w));
+        std::memcpy(w, p, take);
+        for (int j = 0; j < 4; ++j) {
+            lane[j] = (lane[j] ^ w[j]) * k[j];
+            lane[j] ^= lane[j] >> 29;
+        }
+        p += take;
+        left -= take;
+    }
+    const uint64_t a = mix(lane[0]) ^ lane[1], b = mix(lane[2]) ^ lane[3];
+    return SharedKey{device, bytes, mix(a + 3 * mix(b)), mix(b + 5 * mix(a ^ k[2]))};
+}
+
+// Whether the device buffer holds exactly the host bytes.
+cudaError_t shared_confirm(const void* d_ptr, const void* src, size_t bytes, bool& same) {
+    const size_t chunk = size_t{4} << 20;
+    std::vector<unsigned char> back(std::min(chunk, bytes));
+    same = true;
+    for (size_t at = 0; at < bytes && same; at += chunk) {
+        const size_t take = std::min(chunk, bytes - at);
+        cudaError_t err = cudaMemcpy(back.data(), static_cast<const unsigned char*>(d_ptr) + at,
+                                     take, cudaMemcpyDeviceToHost);
+        if (err != cudaSuccess) return err;
+        same = std::memcmp(back.data(), static_cast<const unsigned char*>(src) + at, take) == 0;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t plain_upload(void** d_ptr, const void* src, size_t bytes) {
+    cudaError_t err = cudaMalloc(d_ptr, bytes);
+    if (err != cudaSuccess) return err;
+    err = cudaMemcpy(*d_ptr, src, bytes, cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        cudaFree(*d_ptr);
+        *d_ptr = nullptr;
+    }
+    return err;
+}
+
+} // namespace
+
+std::mutex& vram_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+void set_shared_buffers(bool on) { g_shared_on.store(on); }
+bool shared_buffers() { return g_shared_on.load(); }
+
+cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes) {
+    *d_ptr = nullptr;
+    if (!shared_buffers() || bytes == 0) return plain_upload(d_ptr, src, bytes);
+    int device = 0;
+    cudaError_t err = cudaGetDevice(&device);
+    if (err != cudaSuccess) return err;
+    const SharedKey key = shared_key(device, src, bytes);
+    std::lock_guard<std::mutex> lock(g_shared_mutex);
+    auto it = g_shared.find(key);
+    if (it != g_shared.end()) {
+        bool same = false;
+        err = shared_confirm(it->second.ptr, src, bytes, same);
+        if (err != cudaSuccess) return err;
+        // Equal digests over different bytes: keep this array private.
+        if (!same) return plain_upload(d_ptr, src, bytes);
+        ++it->second.refs;
+        g_shared_saved += bytes;
+        g_shared_saved_peak = std::max(g_shared_saved_peak, g_shared_saved);
+        *d_ptr = it->second.ptr;
+        return cudaSuccess;
+    }
+    err = plain_upload(d_ptr, src, bytes);
+    if (err != cudaSuccess) return err;
+    g_shared[key] = SharedEntry{*d_ptr, 1};
+    g_shared_by_ptr[*d_ptr] = key;
+    g_shared_resident += bytes;
+    g_shared_resident_peak = std::max(g_shared_resident_peak, g_shared_resident);
+    return cudaSuccess;
+}
+
+uint64_t shared_resident_bytes(const SharedArray* arrays, size_t count) {
+    int device = 0;
+    if (!shared_buffers() || cudaGetDevice(&device) != cudaSuccess) return 0;
+    uint64_t found = 0;
+    std::lock_guard<std::mutex> lock(g_shared_mutex);
+    if (g_shared.empty()) return 0;
+    for (size_t k = 0; k < count; ++k) {
+        if (arrays[k].bytes > 0 &&
+            g_shared.count(shared_key(device, arrays[k].src, arrays[k].bytes)) != 0) {
+            found += arrays[k].bytes;
+        }
+    }
+    return found;
+}
+
+void release_buffer(void* d_ptr) {
+    if (!d_ptr) return;
+    {
+        std::lock_guard<std::mutex> lock(g_shared_mutex);
+        auto by_ptr = g_shared_by_ptr.find(d_ptr);
+        if (by_ptr != g_shared_by_ptr.end()) {
+            auto it = g_shared.find(by_ptr->second);
+            if (--it->second.refs > 0) {
+                g_shared_saved -= by_ptr->second.bytes;
+                return;
+            }
+            g_shared_resident -= by_ptr->second.bytes;
+            g_shared.erase(it);
+            g_shared_by_ptr.erase(by_ptr);
+        }
+    }
+    cudaFree(d_ptr);
+}
+
+SharedPoolStats shared_pool_stats() {
+    std::lock_guard<std::mutex> lock(g_shared_mutex);
+    return {g_shared_resident, g_shared_saved, g_shared_resident_peak, g_shared_saved_peak};
+}
+
 void bind_external_stream(FuGpuAgmgHandle* h, cudaStream_t stream) {
     if (!h) return;
     h->external_stream = stream;
     if (!h->stream) {
         h->stream = stream;
     }
+}
+
+SolverParts* create_parts() { return new SolverParts(); }
+
+void destroy_parts(SolverParts* parts) { delete parts; }
+
+void lend_parts(FuGpuAgmgHandle* h, SolverParts* parts) {
+    if (h && !h->analyzed) h->parts = parts;
 }
 
 void set_vram_active(FuGpuAgmgHandle* h, bool active) {
@@ -4965,6 +5953,65 @@ int32_t set_certified_stop(FuGpuAgmgHandle* h, const double* d_inv_weight, doubl
     return FU_GPU_AGMG_OK;
 }
 
+bool cert_strict() {
+    const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_CERT_STRICT");
+    if (!e) return false;
+    std::string v(e);
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+}
+
+int32_t set_certified_stop_mode(FuGpuAgmgHandle* h, int32_t mode, const uint8_t* d_cand, int32_t n) {
+    if (!h) return FU_GPU_AGMG_ERR_INVALID_ARG;
+    if (mode != FU_CERT_LEGACY_FLOOR && mode != FU_CERT_ROW_SUM && mode != FU_CERT_SCHUR_COLLATZ) {
+        set_error(&h->last_error, "set_certified_stop_mode: unknown mode");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (mode == FU_CERT_SCHUR_COLLATZ && (!d_cand || n <= 0)) {
+        set_error(&h->last_error, "set_certified_stop_mode: schur-collatz needs candidate flags");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    if (mode == FU_CERT_SCHUR_COLLATZ && n > h->sliver_mask_n) {
+        if (h->d_sliver_mask) { cudaFree(h->d_sliver_mask); h->d_sliver_mask = nullptr; }
+        h->sliver_mask_n = 0;
+        CUDA_TRY(&h->last_error, cudaMalloc(&h->d_sliver_mask, static_cast<size_t>(n)));
+        CUDA_TRY(&h->last_error, cudaMemset(h->d_sliver_mask, 0, static_cast<size_t>(n)));
+        h->sliver_mask_n = n;
+    }
+    if (mode == FU_CERT_SCHUR_COLLATZ && !h->d_sliver_count) {
+        CUDA_TRY(&h->last_error, cudaMalloc(&h->d_sliver_count, sizeof(unsigned long long)));
+        CUDA_TRY(&h->last_error, cudaMemset(h->d_sliver_count, 0, sizeof(unsigned long long)));
+    }
+    if (mode == FU_CERT_SCHUR_COLLATZ && !h->h_sliver_count_pinned) {
+        CUDA_TRY(&h->last_error, cudaMallocHost(&h->h_sliver_count_pinned, sizeof(unsigned long long)));
+        *h->h_sliver_count_pinned = 0ULL;
+    }
+    h->cert_mode = mode;
+    h->cert_cand = (mode == FU_CERT_SCHUR_COLLATZ) ? d_cand : nullptr;
+    return FU_GPU_AGMG_OK;
+}
+
+void policy_stats(const FuGpuAgmgHandle* h, FuGpuDwSolverStats* out) {
+    if (!out) return;
+    std::memset(out, 0, sizeof(*out));
+    if (!h) return;
+    out->cert_mode = h->cert_armed || h->cert_w ? h->cert_mode : -1;
+    out->adaptive_switch_iters = h->cfg.adaptive_switch_iters;
+    out->accept_norm_only = h->accept_norm_only;
+    out->accept_cert_only = h->accept_cert_only;
+    out->accept_both = h->accept_both;
+    out->accept_none = h->accept_none;
+    out->sliver_selections = h->sliver_selections;
+    // The pinned mirror is current after the last solve's stream sync (every device solve ends
+    // with one), so telemetry adds no synchronization.
+    if (h->h_sliver_count_pinned) out->sliver_cells = static_cast<uint64_t>(*h->h_sliver_count_pinned);
+    out->rebuilds_wet = h->rebuilds_wet;
+    out->rebuilds_dt = h->rebuilds_dt;
+    out->rebuilds_iters = h->rebuilds_iters;
+    out->galerkin_refreshes = static_cast<uint64_t>(h->galerkin_refreshes);
+}
+
 uint64_t certified_stops(const FuGpuAgmgHandle* h) {
     return h ? h->cert_stop_count : 0ULL;
 }
@@ -4977,6 +6024,12 @@ uint64_t estimate_vram_bytes(int32_t n, int32_t upper_nnz) {
     uint64_t nu = (n > 0) ? static_cast<uint64_t>(n) : 0ULL;
     uint64_t full_nnz = (upper_nnz > 0) ? (static_cast<uint64_t>(upper_nnz) * 2ULL) : 0ULL;
     return nu * 360ULL + full_nnz * 48ULL + (4ULL << 20);
+}
+
+void note_step_dt(FuGpuAgmgHandle* h, double dt) {
+    if (!h) return;
+    h->dt_current = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+    if (h->dt_at_rebuild <= 0.0 && h->uploaded) h->dt_at_rebuild = h->dt_current;
 }
 
 void set_warm_scale(FuGpuAgmgHandle* h, double scale) {
@@ -4995,8 +6048,9 @@ static int32_t rebuild_from_device_upper(FuGpuAgmgHandle* h,
                                          double& out_ms) {
     auto t0 = std::chrono::steady_clock::now();
     CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
-    const int32_t n = h->upper_n;
     const int32_t nnz = h->upper_nnz;
+    RebuildClock clock(&h->rebuild_times);
+    h->rebuild_times.rebuilds++;
     std::vector<double> host_upper(static_cast<size_t>(nnz));
     if (h->stream) {
         CUDA_TRY(&h->last_error, cudaMemcpyAsync(host_upper.data(), d_upper_values,
@@ -5008,18 +6062,9 @@ static int32_t rebuild_from_device_upper(FuGpuAgmgHandle* h,
                                             static_cast<size_t>(nnz) * sizeof(double),
                                             cudaMemcpyDeviceToHost));
     }
-    HostCsr full_a;
-    std::vector<int32_t> full_from_upper;
-    std::vector<uint8_t> upper_in_full;
-    int32_t rc = expand_upper_to_full_csr(n, h->upper_row_ptr, h->upper_col_idx,
-                                          host_upper.data(), full_a, full_from_upper,
-                                          upper_in_full, &h->last_error);
+    clock.mark(RebuildTimes::READBACK);
+    int32_t rc = h->rebuild(host_upper.data(), d_upper_values);
     if (rc != FU_GPU_AGMG_OK) return rc;
-    std::vector<HostLevel> host_levels = build_agmg_hierarchy(
-        std::move(full_a), h->cfg.beta, h->cfg.mu_max, h->cfg.coarsest_max, MAX_LEVELS);
-    rc = h->upload_hierarchy(host_levels, full_from_upper);
-    if (rc != FU_GPU_AGMG_OK) return rc;
-    h->upper_in_full = std::move(upper_in_full);
     h->steps_since_rebuild = 0;
     h->has_base_iters = false;
     h->has_full_base_iters = false;
@@ -5047,23 +6092,47 @@ int32_t refresh_galerkin_device(FuGpuAgmgHandle* h,
     }
     CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
 
+    // Frozen-P staleness guards (see `rebuild_wet_frac` on the handle).
+    const double r = h->rebuild_dt_ratio;
+    const bool dt_drifted = r > 1.0 && h->dt_at_rebuild > 0.0 && h->dt_current > 0.0 &&
+                            (h->dt_current > r * h->dt_at_rebuild ||
+                             h->dt_current * r < h->dt_at_rebuild);
+    const int32_t base = std::max(h->base_iters, 10);
     bool iter_degraded =
-        (h->has_full_base_iters &&
-         h->last_full_iters > std::max(60, 2 * std::max(h->base_iters, 10))) ||
-        (h->has_base_iters && h->last_iters > std::max(80, 3 * std::max(h->base_iters, 10)));
+        h->legacy_degrade
+            ? ((h->has_full_base_iters && h->last_full_iters > std::max(60, 2 * base)) ||
+               (h->has_base_iters && h->last_iters > std::max(80, 3 * base)))
+            : ((h->has_full_base_iters && h->last_full_iters > std::max(32, (3 * base) / 2)) ||
+               (h->has_base_iters && h->last_iters > std::max(48, 2 * base)));
     bool can_galerkin = h->uploaded &&
                         !force_rebuild &&
                         !h->force_rebuild_next &&
                         !h->use_diag_precond_only &&
                         (h->cfg.freeze_steps > 0) &&
                         (h->steps_since_rebuild < h->cfg.freeze_steps) &&
+                        !dt_drifted &&
                         !iter_degraded;
+    if (h->uploaded && !force_rebuild && !h->force_rebuild_next && !h->use_diag_precond_only &&
+        (h->cfg.freeze_steps > 0) && (h->steps_since_rebuild < h->cfg.freeze_steps)) {
+        if (dt_drifted) {
+            ++h->rebuilds_dt;
+        } else if (iter_degraded) {
+            ++h->rebuilds_iters;
+        }
+    }
 
     if (can_galerkin) {
         bool bad_diag = false;
-        int32_t rc = h->refresh_galerkin_device_only(d_upper_values, refresh_ms_out, bad_diag);
+        int32_t newly_nonzero = 0;
+        int32_t rc = h->refresh_galerkin_device_only(d_upper_values, refresh_ms_out, bad_diag,
+                                                     newly_nonzero);
         if (rc != FU_GPU_AGMG_OK) return rc;
-        if (!bad_diag) {
+        const bool wet_drifted =
+            h->rebuild_wet_frac > 0.0 && h->off_nnz0 > 0 &&
+            static_cast<double>(newly_nonzero) >
+                h->rebuild_wet_frac * static_cast<double>(h->off_nnz0);
+        if (!bad_diag && wet_drifted) ++h->rebuilds_wet;
+        if (!bad_diag && !wet_drifted) {
             refresh_kind_out = 3;
             h->steps_since_rebuild++;
             h->galerkin_refreshes++;
@@ -5160,6 +6229,7 @@ int32_t solve_device(FuGpuAgmgHandle* h,
         CertArm(FuGpuAgmgHandle* hh, int32_t nn) : h(hh) {
             h->cert_armed = h->cert_enabled();
             h->cert_n = nn;
+            if (h->cert_armed) h->select_cert_slivers(nn);
         }
         ~CertArm() { h->cert_armed = false; }
     } cert_arm(h, n);
@@ -5204,11 +6274,9 @@ int32_t solve_device(FuGpuAgmgHandle* h,
             int32_t rc = run_phase(true, h->cfg.max_iters, it_k, converged, rr);
             if (rc != FU_GPU_AGMG_OK) return rc;
             total_iters += it_k;
+            h->note_sticky_k_solve(converged, it_k);
         } else {
-            int probe_limit = (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !h->use_diag_precond_only)
-                                  ? std::min(h->cfg.max_iters,
-                                             std::min(h->cfg.adaptive_switch_iters, std::max(16, h->cfg.max_iters / 2)))
-                                  : h->cfg.max_iters;
+            int probe_limit = h->adaptive_probe_limit();
             int it_v = 0;
             int32_t rc = run_phase(false, probe_limit, it_v, converged, rr);
             if (rc != FU_GPU_AGMG_OK) return rc;
@@ -5218,11 +6286,8 @@ int32_t solve_device(FuGpuAgmgHandle* h,
                 h->v_fail_streak = 0;
             } else if (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
                        !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
-                bool fast_v_progress =
-                    (probe_limit < 100) && std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
-                int grace = (h->v_grace_iters >= 0)
-                                ? h->v_grace_iters
-                                : (h->adaptive_use_w ? 16 : h->cfg.max_iters);
+                bool fast_v_progress = std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
+                int grace = h->adaptive_grace_iters();
                 if (fast_v_progress && grace > 0) {
                     int it_v2 = 0;
                     int lim = std::min(grace, h->cfg.max_iters - total_iters);
@@ -5234,9 +6299,7 @@ int32_t solve_device(FuGpuAgmgHandle* h,
                     h->v_fail_streak = 0;
                 } else if (total_iters < h->cfg.max_iters) {
                     used_k = true;
-                    if (probe_limit < 100 || ++h->v_fail_streak >= 2) {
-                        h->sticky_k_cycle = true;
-                    }
+                    h->note_v_escalation();
                     double cur_true_rr = b_norm2;
                     rc = h->compute_true_residual_norm2_with_b(n, d_rhs, cur_true_rr);
                     if (rc != FU_GPU_AGMG_OK) return rc;
@@ -5289,6 +6352,18 @@ int32_t solve_device(FuGpuAgmgHandle* h,
             }
             const bool norm_ok = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
             if (cert_ok && !norm_ok) ++h->cert_stop_count;
+            // A12 three-way acceptance telemetry (certified solves only).
+            if (h->cert_armed) {
+                if (norm_ok && cert_ok) {
+                    ++h->accept_both;
+                } else if (norm_ok) {
+                    ++h->accept_norm_only;
+                } else if (cert_ok) {
+                    ++h->accept_cert_only;
+                } else {
+                    ++h->accept_none;
+                }
+            }
             converged = norm_ok || cert_ok;
         }
 

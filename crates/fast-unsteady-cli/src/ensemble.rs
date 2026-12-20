@@ -138,6 +138,18 @@ impl Request {
     }
 }
 
+/// The device memory of the static arrays concurrent GPU storms shared, or null when none did.
+fn shared_static() -> serde_json::Value {
+    #[cfg(feature = "gpu-amg")]
+    if fast_unsteady_gpu_dw_cuda::concurrent_sessions()
+        && let Ok(lib) = fast_unsteady_gpu_dw_cuda::AgmgLibrary::global()
+        && let Some((resident, saved)) = lib.dw_shared_peak()
+    {
+        return json!({"resident_bytes": resident, "saved_bytes": saved});
+    }
+    serde_json::Value::Null
+}
+
 /// Runs the ensemble with `solve` as the per-storm command and prints the JSON summary.
 pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode) -> ExitCode {
     let req = match parse(args) {
@@ -214,6 +226,7 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
                 "storms_per_hour": storms as f64 * 3600.0 / wall,
                 "all_ok": all_ok,
                 "gpu_graph_capture": !(req.concurrent && storms > 1),
+                "gpu_shared_static": shared_static(),
                 "per_storm": per_storm,
                 "unqualified": true,
             }

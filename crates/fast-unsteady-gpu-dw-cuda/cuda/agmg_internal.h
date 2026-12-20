@@ -11,12 +11,65 @@
 
 #include "agmg_plugin.h"
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace fu_agmg_internal {
 
+/* Serializes the free-memory check and the allocations that rely on it: session admission, and
+ * the buffers a hierarchy rebuild adds (its host work and copies run unlocked). Taken by those
+ * two only while shared buffers are on; it also guards the admission reservations. */
+std::mutex& vram_mutex();
+
+/*
+ * Shared read-only device buffers (concurrent storm sessions on one device).
+ *
+ * The pool is keyed by content: two sessions that upload the same bytes get the same device
+ * buffer, with a reference count. Only arrays no kernel writes may go through it. A matching key
+ * (length and a 128-bit digest) is confirmed byte for byte against the device copy before it is
+ * shared, so a session can never read another mesh's data. Off by default: `shared_upload` is
+ * then a plain allocate-and-copy and no digest is formed.
+ */
+void set_shared_buffers(bool on);
+bool shared_buffers();
+
+/* Allocate (or share) a device copy of `bytes` host bytes on the current device. */
+cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes);
+
+/* Bytes of the `count` host arrays that a live pool buffer already holds (digest match). */
+struct SharedArray {
+    const void* src;
+    size_t bytes;
+};
+uint64_t shared_resident_bytes(const SharedArray* arrays, size_t count);
+
+/* Release a device buffer: drop one reference of a pool buffer, or free any other. */
+void release_buffer(void* d_ptr);
+
+/* Pool telemetry: bytes resident on the device and bytes sharing avoided allocating, now and at
+ * their highest since the plugin was loaded. */
+struct SharedPoolStats {
+    uint64_t resident, saved, resident_peak, saved_peak;
+};
+SharedPoolStats shared_pool_stats();
+
 /* Bind an externally owned CUDA stream to `h` (preserved across internal rebuilds). */
 void bind_external_stream(FuGpuAgmgHandle* h, cudaStream_t stream);
+
+/*
+ * Device buffers, pinned host buffers, stream and events that short-lived handles pass on, one
+ * after the other. A step's local solves each need a handle of their own; creating and freeing all
+ * of it every time costs more than the solve, and the frees wait for the other storms' work.
+ *
+ * Only memory moves between handles, never solver state, so a handle with lent parts computes
+ * exactly what a fresh one computes. Lend right after `fu_gpu_agmg_create`, to one live handle at
+ * a time, and destroy the parts after the last handle.
+ */
+struct SolverParts;
+SolverParts* create_parts();
+void destroy_parts(SolverParts* parts);
+void lend_parts(FuGpuAgmgHandle* h, SolverParts* parts);
 
 /* Enable or disable VRAM-active buffer deduplication and 32-row active-tile masks on `h`. */
 void set_vram_active(FuGpuAgmgHandle* h, bool active);
@@ -94,6 +147,45 @@ int32_t hierarchy_stats(const FuGpuAgmgHandle* h, FuGpuAgmgHierarchyStats* out);
  * cell of the largest |e_k|).
  */
 int32_t set_certified_stop(FuGpuAgmgHandle* h, const double* d_inv_weight, double tol);
+
+/* Bound forms of the certified stop (`FU_GPU_DW_CERT_*` in the public header). */
+constexpr int32_t FU_CERT_LEGACY_FLOOR = FU_GPU_DW_CERT_LEGACY_FLOOR;
+constexpr int32_t FU_CERT_ROW_SUM = FU_GPU_DW_CERT_ROW_SUM;
+constexpr int32_t FU_CERT_SCHUR_COLLATZ = FU_GPU_DW_CERT_SCHUR_COLLATZ;
+
+/*
+ * Select the bound the certified stop evaluates (default FU_CERT_LEGACY_FLOOR):
+ *  - FU_CERT_LEGACY_FLOOR: max_i |r_i| * d_inv_weight[i] (any weights; the engine's
+ *    1 / max(A_i, 0.1 |Omega_i|) floor is not a proven bound on sliver and dry cells);
+ *  - FU_CERT_ROW_SUM (Fix 1): d_inv_weight[i] = 1 / s_i with s_i = (A 1)_i, or -1 where s_i has
+ *    no margin (then row i is accepted only when r_i == 0); bound max_i |r_i| / s_i;
+ *  - FU_CERT_SCHUR_COLLATZ (Fix 2): as Fix 1 plus `d_cand` (length n, 1 = sliver or dry cell);
+ *    each solve picks an independent set S of candidates on the level-0 operator and bounds
+ *    |e|_inf by rho + max_{j in S} |r_j| / A_jj with
+ *    rho = max_{k not in S} (|r_k| + sum_{j in S} (-A_kj) |r_j| / A_jj) / s_k,
+ *    finite on coupled dry cells (s_j = 0). See `cert_schur_collatz_partial_kernel`.
+ */
+int32_t set_certified_stop_mode(FuGpuAgmgHandle* h, int32_t mode, const uint8_t* d_cand, int32_t n);
+
+/*
+ * FAST_UNSTEADY_GPU_AMG_CERT_STRICT (read at handle creation; default off). On, the solver forms
+ * its Q0.16 smoother weights with a round-down division, and a DW session's certified stop uses
+ * the Schur-Collatz bound. Off, weights use the stored reciprocal and the stop uses the legacy
+ * floor, which is a fast heuristic and not a bound on sliver and dry cells.
+ * FAST_UNSTEADY_GPU_DW_CERT_MODE, when set, chooses the stop's bound by itself.
+ */
+bool cert_strict();
+
+/* The certified-stop form `cert_strict()` selects (FU_CERT_*). */
+inline int32_t default_cert_mode() {
+    return cert_strict() ? FU_CERT_SCHUR_COLLATZ : FU_CERT_LEGACY_FLOOR;
+}
+
+/* Record the time step of the coming refresh and solves (frozen-P dt-ratio guard). */
+void note_step_dt(FuGpuAgmgHandle* h, double dt);
+
+/* Escalation / certificate / rebuild-guard telemetry of `h` (host counters only; no sync). */
+void policy_stats(const FuGpuAgmgHandle* h, FuGpuDwSolverStats* out);
 
 /* Number of `solve_device` calls on `h` accepted by the certified test while the 2-norm test
  * alone would have continued. */

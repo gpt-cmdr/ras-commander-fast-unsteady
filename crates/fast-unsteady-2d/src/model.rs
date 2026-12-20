@@ -24,6 +24,8 @@ pub use regions::{RegionBlock, RegionOutput};
 use crate::adaptive::NativeCourantControls;
 use crate::bench_window::Progress;
 use crate::boundary::{self, BoundaryKind, BoundaryLine};
+use crate::breach::Progress as BreachProgress;
+use crate::cell_beds::CellBeds;
 pub use crate::coupling::ConnectionSample;
 use crate::coupling::{PoolConnection, PoolRun, Series, warmup_outflow_fraction};
 use crate::dw::InteriorFlux;
@@ -33,12 +35,15 @@ use crate::gate_coupling::FlowTolerance;
 use crate::geometry::{FlowArea, Geometry};
 use crate::infiltration::{InfiltrationLoss, LossState};
 use crate::mesh::Mesh;
-use crate::mesh_connection::{CREST_BELOW_CELLS_KEY, CrestPiece, MeshConnection, MeshExchange};
+use crate::mesh_connection::{
+    CREST_BELOW_CELLS_KEY, CrestPiece, MeshBreach, MeshConnection, MeshExchange,
+};
 use crate::precipitation::{GriddedRain, RainState};
 use crate::reference_output;
 use crate::restart_output;
 use crate::rule_switches::RuleSwitches;
 use crate::same_mesh::STOP_KEYS;
+use crate::same_mesh_breach::BreachState;
 use crate::same_mesh_link::{SameMeshLink, StructureFlux};
 use crate::start_row::{FlowRow, StartFlows, StartRow};
 use fast_unsteady_bundle::capability::{Admissions, INITIAL_CONDITIONS_KEY};
@@ -162,6 +167,7 @@ struct MeshLink {
     connection: MeshConnection,
     pieces: Vec<CrestPiece>,
     schedule: Series,
+    breach: Option<MeshBreach>,
 }
 
 impl MeshLink {
@@ -178,6 +184,7 @@ impl MeshLink {
         let sidecar =
             std::fs::read(&bundle.summary.boundary_sidecar.path).map_err(|e| e.to_string())?;
         let sidecar = String::from_utf8_lossy(&sidecar);
+        let breaches = crate::breach::read(&sidecar, crate::plan_gravity::plan_two_g(h)?)?;
         links
             .into_iter()
             .map(|mut connection| {
@@ -213,20 +220,32 @@ impl MeshLink {
                     // Behind the switch the run takes the raised crest.
                     connection.crest = connection.raised_crest();
                 }
+                let node = usize::try_from(connection.node_pointer)
+                    .map_err(|_| "invalid connection node pointer")?;
                 let schedule = Series::gate(
                     &sidecar,
-                    usize::try_from(connection.node_pointer)
-                        .map_err(|_| "invalid connection node pointer")?,
+                    node,
                     &connection.gates[0].name,
                     connection.ruleset,
                 )?;
+                let breach = crate::breach::for_node(bundle, &breaches, node)?
+                    .map(|input| MeshBreach::new(input, &connection))
+                    .transpose()?;
                 Ok(Self {
                     pieces: connection.crest_pieces()?,
                     connection,
                     schedule,
+                    breach,
                 })
             })
             .collect()
+    }
+
+    /// Structure node and name of the breached connection.
+    fn breach_identity(&self) -> Option<(usize, &str)> {
+        self.breach
+            .as_ref()
+            .map(|breach| (breach.input.node, self.connection.name.as_str()))
     }
 
     /// Record the connection-face velocities of both sides from the accepted discharges.
@@ -262,20 +281,23 @@ impl MeshLink {
     }
 
     /// `previous` holds each area's stages at the start of the previous step: native reads
-    /// the face water surfaces before this step updates them.
+    /// the face water surfaces before this step updates them. The step covers `span` seconds,
+    /// and `progress` is the breach before it.
     fn exchange(
         &self,
         runs: &[AreaRun<'_>],
         previous: &[Vec<f64>],
-        hour: f32,
+        span: [f64; 2],
+        progress: BreachProgress,
     ) -> Result<MeshExchange, String> {
         let [hw, tw] = [&self.connection.headwater, &self.connection.tailwater].map(|s| s.area);
         self.connection.exchange(
             &self.pieces,
-            self.schedule.at(hour),
+            self.schedule.at((span[1] / 3600.0) as f32),
             &runs[hw].state.stage,
             &runs[tw].state.stage,
             [&previous[hw], &previous[tw]],
+            self.breach.as_ref().map(|breach| (breach, progress, span)),
         )
     }
 }
@@ -283,18 +305,20 @@ impl MeshLink {
 /// Signed face transfers for each area.
 type AreaFlows = Vec<Vec<(usize, f64)>>;
 
-/// Per-area face transfers of every mesh link, scaled by the combined warmup fraction.
+/// Per-area face transfers of every mesh link in the step over `span` seconds, scaled by the
+/// combined warmup fraction. `breaches` holds each link's breach before the step.
 fn link_flows(
     links: &[MeshLink],
     runs: &[AreaRun<'_>],
     previous: &[Vec<f64>],
-    hour: f32,
+    span: [f64; 2],
+    breaches: &[BreachProgress],
     fraction: f32,
 ) -> Result<(AreaFlows, Vec<MeshExchange>), String> {
     let mut flows = vec![Vec::new(); runs.len()];
     let mut exchanges = Vec::with_capacity(links.len());
-    for link in links {
-        let exchange = link.exchange(runs, previous, hour)?;
+    for (link, &progress) in links.iter().zip(breaches) {
+        let exchange = link.exchange(runs, previous, span, progress)?;
         let scale = |&(face, q): &(usize, f64)| {
             if fraction == 1.0 {
                 (face, q)
@@ -846,9 +870,12 @@ impl Model {
                 .collect();
             add_mesh_link(
                 &mut tree,
-                &link.connection.output_geometry()?,
+                &link
+                    .connection
+                    .output_geometry(link.breach.as_ref().map(|breach| breach.input.station))?,
                 &samples,
                 &blocks,
+                self.start,
             )?;
         }
         // Same-mesh links are numbered in area order, as `same_mesh_steps` rows are.
@@ -866,6 +893,7 @@ impl Model {
                 &link.output_geometry(),
                 &samples,
                 &blocks,
+                self.start,
             )?;
         }
         Ok(tree)
@@ -879,6 +907,21 @@ impl Model {
     /// Number of admitted same-mesh connections (design C qualified form).
     pub fn same_mesh_count(&self) -> usize {
         self.same_mesh_links.len()
+    }
+
+    /// Whether any connection of the plan breaches.
+    pub(crate) fn has_breach(&self) -> bool {
+        self.pool_connection
+            .as_ref()
+            .is_some_and(PoolConnection::has_breach)
+            || self
+                .mesh_links
+                .iter()
+                .any(|link| link.breach_identity().is_some())
+            || self
+                .same_mesh_links
+                .iter()
+                .any(|link| link.breach_identity().is_some())
     }
 
     /// The same-mesh crest tables read above their last knot over the last run's
@@ -1050,26 +1093,15 @@ impl Model {
             ));
         }
         let mut geometry = Geometry::from_bundle(bundle)?;
-        let pool_connection = if coupled || bridge_trial {
+        let mut pool_connection = if coupled || bridge_trial {
             None
         } else {
             PoolConnection::read(bundle, &geometry)?
         };
-        let has_breach = pool_connection
-            .as_ref()
-            .is_some_and(PoolConnection::has_breach);
-        if (has_breach || authored_breach)
-            && (!allow_breach
-                || !has_breach
-                || geometry.areas.len() != 1
-                || !matches!(equation, "Diffusion Wave" | "SWE-ELM")
-                || NativeCourantControls::read(h)?.is_some()
-                || crate::route::has_gridded_rain(bundle)?)
+        if equation != "Diffusion Wave"
+            && let Some(pool) = &mut pool_connection
         {
-            return Err(
-                "breach requires one fixed-step pool connection on a diffusion-wave or SWE-ELM area"
-                    .into(),
-            );
+            pool.require_free_crest();
         }
         // Two-mesh links and authored area elevations are DW features (p4a); SWE-ELM plans keep
         // the reader they were qualified with.
@@ -1092,17 +1124,49 @@ impl Model {
                 .for_each(SameMeshLink::extend_above_last_knot);
         }
         // Without an outlet the crest sections are all a connection adds, and they sit in the
-        // face tables both equation sets read.
-        let swe_overflow = !coupled
-            && pool_connection.is_none()
+        // face tables both equation sets read. On diffusion wave a storage-area connection may
+        // stand beside them.
+        let swe_overflow = pool_connection.is_none()
             && equation == "SWE-ELM"
             && !same_mesh_links.iter().any(SameMeshLink::has_outlets);
-        if !dw_only && !swe_overflow && !same_mesh_links.is_empty() {
+        if (coupled || !(equation == "Diffusion Wave" || swe_overflow))
+            && !same_mesh_links.is_empty()
+        {
             return Err(
-                "same-mesh connections are admitted in 2D-only plans without storage connections: \
-                 diffusion wave, or SWE-ELM with mesh overflow only"
+                "same-mesh connections are admitted in 2D-only plans: diffusion wave, or SWE-ELM \
+                 with mesh overflow only and no storage connection"
                     .into(),
             );
+        }
+        if authored_breach {
+            let breached: Vec<(usize, &str)> = pool_connection
+                .iter()
+                .filter_map(PoolConnection::breach_identity)
+                .chain(mesh_links.iter().filter_map(MeshLink::breach_identity))
+                .chain(
+                    same_mesh_links
+                        .iter()
+                        .filter_map(SameMeshLink::breach_identity),
+                )
+                .collect();
+            check_breach_records(bundle, &breached)?;
+            // SWE-ELM takes only the breach of the storage-area connection of one area.
+            let swe_pool_breach = equation == "SWE-ELM"
+                && geometry.areas.len() == 1
+                && pool_connection
+                    .as_ref()
+                    .is_some_and(PoolConnection::has_breach);
+            if coupled
+                || !(equation == "Diffusion Wave" || swe_pool_breach)
+                || NativeCourantControls::read(h)?.is_some()
+                || crate::route::has_gridded_rain(bundle)?
+            {
+                return Err(
+                    "breach requires a fixed-step diffusion-wave plan, or one storage-area \
+                     connection on one SWE-ELM area, without gridded rain"
+                        .into(),
+                );
+            }
         }
         let initial_attrs = h.attrs(INITIAL)?;
         let startup = initial_attrs.get("Startup Mode").and_then(Value::as_text);
@@ -1299,7 +1363,7 @@ impl Model {
         };
         let gate_flow_tolerance = same_mesh_links
             .iter()
-            .any(SameMeshLink::has_outlets)
+            .any(|link| link.has_outlets() || link.breach_identity().is_some())
             .then(|| FlowTolerance::read(&bundle.summary.plan_parameters))
             .transpose()?;
         let start = parse_datetime(&bundle.summary.plan.simulation_start)?;
@@ -1662,6 +1726,10 @@ impl Model {
         // Native Courant stepping runs on its own clock (`run_native_courant`).
         if self.native_courant.is_some() && options.courant.is_none() {
             return Err("native Courant stepping requires the adaptive run".into());
+        }
+        // A rejected trial would advance a connection's breach twice.
+        if options.courant.is_some() && self.has_breach() {
+            return Err("a breach requires a fixed computation step".into());
         }
         let base = self.base_step_seconds;
         let duration = self.end - self.start;
@@ -2128,6 +2196,13 @@ impl Model {
                 .iter()
                 .filter(|link| link.layout.area == i)
                 .collect(),
+            storage_connected: pool.is_some(),
+            breaches: self
+                .same_mesh_links
+                .iter()
+                .filter(|link| link.layout.area == i)
+                .map(|_| BreachState::default())
+                .collect(),
             gate_stage: Vec::new(),
             gate_flow_tolerance: self.gate_flow_tolerance,
             gate_applied: Vec::new(),
@@ -2308,6 +2383,28 @@ impl Model {
         }
         Ok(run)
     }
+}
+
+/// Refuse a plan whose breach records do not each stand on a connection of `breached` (structure
+/// node and name), or whose HDF breach names do not bind to those connections.
+fn check_breach_records(bundle: &Bundle, breached: &[(usize, &str)]) -> Result<(), String> {
+    let sidecar =
+        std::fs::read(&bundle.summary.boundary_sidecar.path).map_err(|e| e.to_string())?;
+    let two_g = crate::plan_gravity::plan_two_g(&bundle.h5)?;
+    let records = crate::breach::read(&String::from_utf8_lossy(&sidecar), two_g)?;
+    if records.is_empty() {
+        return Err("the plan asks for a breach without a breach record".into());
+    }
+    for record in &records {
+        if !breached.iter().any(|&(node, _)| node == record.node) {
+            return Err(format!(
+                "the breach of structure node {} is not on a supported connection",
+                record.node
+            ));
+        }
+    }
+    let names: Vec<&str> = breached.iter().map(|&(_, name)| name).collect();
+    crate::breach::check_binding(bundle, &names)
 }
 
 /// Add an area's 2D bridge series. A plan without bridges writes none and skips the DSS profile
@@ -2596,6 +2693,11 @@ struct AreaRun<'a> {
     /// Same-mesh connections in this area (design C); their gates follow the DW outer
     /// iterations.
     same_mesh: Vec<&'a SameMeshLink>,
+    /// The storage connection ends in this area: the water it takes back is limited by the
+    /// volume of the cell it comes from.
+    storage_connected: bool,
+    /// The breach of each connection in `same_mesh`.
+    breaches: Vec<BreachState>,
     /// The stage of the last step's last gate evaluation.
     gate_stage: Vec<f64>,
     /// `Model::gate_flow_tolerance`, for this area's gates.
@@ -2722,7 +2824,7 @@ impl AreaRun<'_> {
         if let Some(loss) = &mut self.loss {
             // Native routes the step's gross rate through the loss model and discharges the
             // excess rate (rain rate less infiltration rate, floored at +0) over the same step.
-            loss.route_trial(step_seconds, &mut self.sources)?;
+            loss.route_trial_in(self.forcing.workers(), step_seconds, &mut self.sources)?;
         }
         Ok(())
     }
@@ -2740,7 +2842,29 @@ impl AreaRun<'_> {
         }
     }
 
+    /// Lower the beds of the cells beside a face that the last step's opening cuts below them.
+    /// The stored volume after that step counts them already.
+    fn lower_cut_beds(&mut self) {
+        let mesh = &self.geometry.mesh;
+        let cut: Vec<(usize, f64)> = self
+            .breaches
+            .iter()
+            .flat_map(BreachState::new_cut)
+            .flat_map(|(face, bed)| mesh.faces[face].cells.map(|cell| (cell, bed)))
+            .filter(|&(cell, bed)| self.engine.beds().above(cell, bed))
+            .collect();
+        if cut.is_empty() {
+            return;
+        }
+        let mut beds = CellBeds::clone(self.engine.beds());
+        for (cell, bed) in cut {
+            beds.lower(cell, bed);
+        }
+        self.engine.set_beds(Arc::new(beds));
+    }
+
     fn storage(&self) -> f64 {
+        let beds = self.engine.beds();
         self.state
             .stage
             .iter()
@@ -2749,7 +2873,7 @@ impl AreaRun<'_> {
                 crate::htab::cell_storage(
                     self.geometry.tables.cell_volume.curve(cell),
                     f64::from(self.geometry.mesh.cells[cell].surface_area),
-                    stage,
+                    beds.table_stage(cell, stage),
                 )
                 .0
             })
@@ -2767,10 +2891,18 @@ impl AreaRun<'_> {
         // The step reads the crest tables at this state: stop before a stepped face is read
         // above its last knot, or a step starts from a submerged gate.
         let hour = (sample_time / 3600.0) as f32;
-        for link in &self.same_mesh {
-            link.check_crest_reads(self.geometry, &self.state.stage, hour)?;
+        // A warm-up step ends at time zero, where no breach starts.
+        let span = [(sample_time - seconds).max(0.0), sample_time];
+        let beds = Arc::clone(self.engine.beds());
+        let water = (self.geometry, &*beds);
+        for (link, breach) in self.same_mesh.iter().zip(&mut self.breaches) {
+            link.begin_breach_step(breach, water, &self.state.stage, span)?;
+            link.check_crest_reads(water, &self.state.stage, hour, breach)?;
             link.check_gate_state(&self.state.stage, hour)?;
         }
+        let cut = self.breaches.iter().flat_map(BreachState::cut_faces);
+        self.forcing.set_cut_faces(cut.cloned().collect());
+        self.forcing.set_beds(&beds);
         let step = StepControls {
             seconds,
             ..self.controls
@@ -2796,7 +2928,9 @@ impl AreaRun<'_> {
         }
         let gates = StructureFlux {
             links: &self.same_mesh,
+            breaches: &self.breaches,
             area: self.geometry,
+            beds: &beds,
             hour: (sample_time / 3600.0) as f32,
             last: Default::default(),
             tolerance: self.gate_flow_tolerance,
@@ -2813,6 +2947,14 @@ impl AreaRun<'_> {
         }
         self.forcing
             .limit_withdrawals(&self.state.discharge, seconds);
+        if self.storage_connected {
+            let limits = self.forcing.limit_connection_withdrawals(
+                connection_flows,
+                &self.state.discharge,
+                seconds,
+            );
+            self.engine.set_volume_limits(limits);
+        }
         let (terms, prepared) = self.forcing.prepared_terms();
         let result = self
             .engine
@@ -2855,9 +2997,11 @@ impl AreaRun<'_> {
         }
         // The step ends at the accepted stage: a submerged gate there stops the run.
         if let Ok(step) = &result {
-            for link in &self.same_mesh {
+            for (link, breach) in self.same_mesh.iter().zip(&self.breaches) {
                 link.check_gate_state(&step.stage, hour)?;
+                link.check_breach(breach, &beds, &step.stage)?;
             }
+            self.lower_cut_beds();
         }
         result
     }
@@ -2883,21 +3027,27 @@ impl AreaRun<'_> {
                     .filter(|t| t.group == group)
                     .copied()
                     .collect();
-                // A connection without a gate reports the stage its last step started from;
-                // with no step at all (no warmup), the first row reports the initial state.
-                let report = if link.reports_step_start() && !self.step_start_stage.is_empty() {
+                // A connection without a gate reports the stage its last step started from, unless
+                // that step moved water through a breach pipe; with no step at all (no warmup),
+                // the first row reports the initial state.
+                let report = if link.reports_step_start()
+                    && !self.breaches[group].piping()
+                    && !self.step_start_stage.is_empty()
+                {
                     &self.step_start_stage
                 } else {
                     &self.state.stage
                 };
                 link.result_sample(
-                    self.geometry,
+                    (self.geometry, &**self.engine.beds()),
                     used,
                     &self.state.stage,
                     report,
                     &self.state.discharge,
                     hour,
                     &taken,
+                    &self.breaches[group],
+                    &|face| self.forcing.output_face_area(face),
                 )
             })
             .collect()
@@ -2980,6 +3130,7 @@ impl AreaRun<'_> {
         let workers = self.forcing.workers();
         let stages = &self.state.stage;
         let outer_reference = self.engine.outer_reference();
+        let beds = self.engine.beds().levels();
         let cell_body = |cell: usize,
                          maximum_stage: &mut Extremum,
                          minimum_stage: &mut Extremum,
@@ -2992,7 +3143,7 @@ impl AreaRun<'_> {
             if !initial && (first_main_step || value < minimum_stage.value) {
                 *minimum_stage = Extremum { value, days };
             }
-            if !initial && stage > f64::from(mesh.cells[cell].minimum_elevation) {
+            if !initial && stage > beds[cell] {
                 let error = f64::from((stage - outer_reference[cell]).abs() as f32);
                 if error > maximum_error.value {
                     *maximum_error = Extremum { value: error, days };
@@ -3368,9 +3519,10 @@ impl AreaRun<'_> {
         let mut volume = 0.0;
         let mut maximum = (f64::NEG_INFINITY, -1);
         let mut minimum = (f64::INFINITY, -1);
+        let beds = self.engine.beds();
         for (cell, &stage) in self.state.stage.iter().enumerate() {
             let geometry = &mesh.cells[cell];
-            if stage > f64::from(geometry.minimum_elevation) {
+            if stage > beds.levels()[cell] {
                 if stage > maximum.0 {
                     maximum = (stage, cell as i32);
                 }
@@ -3380,7 +3532,7 @@ impl AreaRun<'_> {
                 volume += crate::htab::cell_storage(
                     self.geometry.tables.cell_volume.curve(cell),
                     f64::from(geometry.surface_area),
-                    stage,
+                    beds.table_stage(cell, stage),
                 )
                 .0;
             }

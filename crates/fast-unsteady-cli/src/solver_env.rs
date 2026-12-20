@@ -183,6 +183,13 @@ pub fn gpu_amg_options(
     )?;
     let rtz_q16 = prec_choice.map_or(d.rtz_q16, |(q, _)| q);
     let v_fp32 = v_fp32_flag || prec_choice.is_some_and(|(_, v)| v);
+    // Read by the CUDA plugin itself, which ignores a value it cannot use: only checked here.
+    read(
+        get,
+        "FAST_UNSTEADY_GPU_AMG_HOST_THREADS",
+        "an integer from 1 to 64",
+        |s| s.parse::<usize>().ok().filter(|v| (1..=64).contains(v)),
+    )?;
     Ok(GpuAmgOptions {
         tol: read(
             get,
@@ -595,6 +602,7 @@ mod gpu_tests {
             ("FAST_UNSTEADY_GPU_VRAM_ACTIVE", "on"),
             ("FAST_UNSTEADY_GPU_AMG_FREEZE_STEPS", "0"),
             ("FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB", "2048"),
+            ("FAST_UNSTEADY_GPU_AMG_HOST_THREADS", "4"),
         ]))
         .unwrap();
         assert_eq!(o.tol, 1e-8);
@@ -627,7 +635,11 @@ mod gpu_tests {
     /// each refused with the variable's name; the solver crate would have used the default.
     #[test]
     fn every_gpu_variable_refuses_what_it_cannot_use() {
-        let cases: [(&str, &[&str]); 12] = [
+        let cases: [(&str, &[&str]); 13] = [
+            (
+                "FAST_UNSTEADY_GPU_AMG_HOST_THREADS",
+                &["all", "0", "65", "-1", "4x", ""],
+            ),
             (
                 "FAST_UNSTEADY_GPU_AMG_TOL",
                 &["tight", "0", "-1e-9", "nan", ""],

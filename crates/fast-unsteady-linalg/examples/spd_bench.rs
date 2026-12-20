@@ -8,7 +8,7 @@
 //! bit for bit with the 1-thread default.
 
 use fast_unsteady_linalg::faer_spd::{
-    self, CompSplitMode, FaerOptions, FaerSpdSolver, Ordering, Supernodal,
+    self, CompSplitMode, FaerOptions, FaerSpdSolver, NdParams, Ordering, Supernodal,
 };
 use fast_unsteady_linalg::spd_reuse::bitwise_equal;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
@@ -364,8 +364,135 @@ fn w4_chunked(matrix: &CsrMatrix, rhs: &[f64], threads: usize) {
     );
 }
 
+/// Read a little-endian `u32` permutation file of `n` entries and return `(fwd, inv)`;
+/// `inverse` means the file holds `inv` (`inv[old] = new`) instead of `fwd` (`fwd[new] = old`).
+fn read_perm(path: &str, n: usize, inverse: bool) -> (Vec<u32>, Vec<u32>) {
+    let bytes = std::fs::read(path).expect("permutation file");
+    let p: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    assert_eq!(p.len(), n, "permutation length");
+    let mut q = vec![u32::MAX; n];
+    for (i, &v) in p.iter().enumerate() {
+        assert!(
+            (v as usize) < n && q[v as usize] == u32::MAX,
+            "not a permutation"
+        );
+        q[v as usize] = i as u32;
+    }
+    if inverse { (q, p) } else { (p, q) }
+}
+
+/// Fill-reducing ordering sweep. Each spec is `amd`, `nd` (the default MLND parameters),
+/// `nd:<overrides>` (`NdParams::with_overrides`, e.g. `nd:v2,leaf=256`), or `perm:<file>` /
+/// `permi:<file>` / `permp:<file>` (a supplied `u32` forward / inverse / forward then
+/// elimination-tree postordered permutation, symbolic only). A `sym:`
+/// prefix skips the numeric timing. Prints the ordering and symbolic statistics (1- and N-thread
+/// ordering time), then for timed specs the 1- and N-thread medians of the production defaults.
+fn ordering_sweep(matrix: &CsrMatrix, rhs: &[f64], threads: usize, specs: &[String]) {
+    let n = matrix.pattern.n;
+    for spec in specs {
+        let (timed, body) = match spec.strip_prefix("sym:") {
+            Some(b) => (false, b),
+            None => (true, spec.as_str()),
+        };
+        let mut options = FaerOptions::default();
+        let mut custom = None;
+        if body == "amd" {
+            options.ordering = Ordering::Amd;
+        } else if body == "nd" {
+            options.ordering = Ordering::NestedDissection { min_rows: 0 };
+        } else if let Some(o) = body.strip_prefix("nd:") {
+            options.ordering = Ordering::NestedDissection { min_rows: 0 };
+            options.nd = NdParams::default()
+                .with_overrides(o)
+                .unwrap_or_else(|| panic!("bad nd spec {o:?}"));
+        } else if let Some(f) = body.strip_prefix("perm:") {
+            custom = Some(read_perm(f, n, false));
+        } else if let Some(f) = body.strip_prefix("permi:") {
+            custom = Some(read_perm(f, n, true));
+        } else if let Some(f) = body.strip_prefix("permp:") {
+            let (fwd, _) = read_perm(f, n, false);
+            custom = Some(faer_spd::postordered(&matrix.pattern, &fwd));
+        } else {
+            panic!("bad ordering spec {spec:?}");
+        }
+        let stats_at = |t: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(t)
+                .build()
+                .expect("pool");
+            pool.install(|| {
+                let o = FaerOptions {
+                    threads: t,
+                    ..options
+                };
+                let c = custom.as_ref().map(|(f, i)| (f.as_slice(), i.as_slice()));
+                faer_spd::ordering_stats(&matrix.pattern, &o, c).expect("ordering stats")
+            })
+        };
+        let s1 = stats_at(1);
+        let sn = stats_at(threads);
+        assert_eq!(
+            (s1.nnz_l, s1.supernodes, s1.root_cols),
+            (sn.nnz_l, sn.supernodes, sn.root_cols),
+            "ordering depends on the thread count"
+        );
+        println!(
+            "[ord] {spec:<44} ord {:6.3}/{:6.3} s sym {:6.3} s nnzL {:>11} ({:7.1} MB) sn {:>7} Gflop {:8.3} root {:>5} maxcols {:>5} | exact nnzL {:>11} Gflop {:8.3}",
+            s1.ordering_s,
+            sn.ordering_s,
+            s1.symbolic_s,
+            s1.nnz_l,
+            8.0 * s1.nnz_l as f64 / 1e6,
+            s1.supernodes,
+            s1.flops / 1e9,
+            s1.root_cols,
+            s1.max_cols,
+            s1.nnz_l_exact,
+            s1.flops_exact / 1e9,
+        );
+        if !timed || custom.is_some() {
+            continue;
+        }
+        let mut reference = None;
+        let one = FaerOptions {
+            threads: 1,
+            ..options
+        };
+        let par = FaerOptions { threads, ..options };
+        let (f1, v1) = variant(&format!("1t {spec}"), one, matrix, rhs, &mut reference);
+        let (fnt, vnt) = variant(
+            &format!("{threads}t {spec}"),
+            par,
+            matrix,
+            rhs,
+            &mut reference,
+        );
+        println!(
+            "[ordt] {spec:<44} 1t fac {f1:8.2} solve {v1:7.2} ms | {threads}t fac {fnt:8.2} solve {vnt:7.2} ms"
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let [_, path, threads, flag, specs @ ..] = args.as_slice()
+        && flag == "--ordering"
+    {
+        let (matrix, rhs) = read(path);
+        let threads = threads.parse::<usize>().expect("threads");
+        println!(
+            "system n {} nnz {} threads {threads}",
+            matrix.pattern.n,
+            matrix.pattern.nnz()
+        );
+        ordering_sweep(&matrix, &rhs, threads, specs);
+        return;
+    }
     let (path, threads, tile_ic_only) = match args.as_slice() {
         [_, path, threads] => (
             path.as_str(),

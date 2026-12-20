@@ -13,13 +13,14 @@
 
 use crate::backend::CudaAgmgBackend;
 use crate::loader::{
-    AgmgLibrary, CudaDwConfig, CudaDwFluxBc, CudaDwMeshDesc, CudaDwNormalDepthBc, CudaDwStageBc,
-    CudaDwStepInput, CudaDwStepOutput, DW_ABI_VERSION, FfiStatus, GpuDwHandle,
+    AgmgLibrary, CudaDwConfig, CudaDwFluxBc, CudaDwMeshDesc, CudaDwNormalDepthBc,
+    CudaDwSolverStats, CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, DW_ABI_VERSION, FfiStatus,
+    GpuDwHandle,
 };
 use crate::solver::{GpuAmgOptions, record_device_meta};
 use fast_unsteady_accel_abi::{ABI_VERSION, AccelError, DeviceCapabilities, UnsteadyAccelBackend};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 /// The `refresh_kind` of a step the device left unsolved under the dry-step rule.
 pub const DRY_STEP_REFRESH_KIND: i32 = -1;
@@ -59,7 +60,33 @@ pub struct GpuVramDwStats {
     /// How the summary face-velocity extremes were formed: `device` (every accepted step, on the
     /// device), `readback` (only at the steps read back, an older plugin), or empty.
     pub face_velocity_envelope: &'static str,
+    /// Certified-stop mode of the last session (`schur-collatz`, `row-sum`, `legacy-floor`,
+    /// `off`), or empty before any session or on a plugin without `fu_gpu_dw_solver_stats`.
+    pub cert_mode: &'static str,
+    /// A12 three-way acceptance of armed solve checks, summed over sessions: the residual
+    /// norm alone passed, the certificate alone passed, both passed, neither passed.
+    pub cert_accept_norm_only: u64,
+    pub cert_accept_cert_only: u64,
+    pub cert_accept_both: u64,
+    pub cert_accept_none: u64,
+    /// Cells eliminated as 1-ring Schur slivers, summed over certificate arms.
+    pub cert_sliver_cells: u64,
+    /// Full hierarchy rebuilds by reason: wet-front pattern change, time-step drift, and
+    /// iteration degradation.
+    pub rebuilds_wet: u64,
+    pub rebuilds_dt: u64,
+    pub rebuilds_iters: u64,
 }
+
+static STAT_CERT_MODE: AtomicI32 = AtomicI32::new(i32::MIN);
+static STAT_ACCEPT_NORM_ONLY: AtomicU64 = AtomicU64::new(0);
+static STAT_ACCEPT_CERT_ONLY: AtomicU64 = AtomicU64::new(0);
+static STAT_ACCEPT_BOTH: AtomicU64 = AtomicU64::new(0);
+static STAT_ACCEPT_NONE: AtomicU64 = AtomicU64::new(0);
+static STAT_SLIVER_CELLS: AtomicU64 = AtomicU64::new(0);
+static STAT_REBUILDS_WET: AtomicU64 = AtomicU64::new(0);
+static STAT_REBUILDS_DT: AtomicU64 = AtomicU64::new(0);
+static STAT_REBUILDS_ITERS: AtomicU64 = AtomicU64::new(0);
 
 static STAT_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
 static STAT_STEPS: AtomicU64 = AtomicU64::new(0);
@@ -114,7 +141,54 @@ pub fn vram_dw_stats() -> GpuVramDwStats {
             STAT_VELOCITY_ENVELOPE.load(Ordering::Relaxed),
         )
         .map_or("", VelocityEnvelopeMode::name),
+        cert_mode: match STAT_CERT_MODE.load(Ordering::Relaxed) {
+            i32::MIN => "",
+            mode => CudaDwSolverStats {
+                cert_mode: mode,
+                ..CudaDwSolverStats::default()
+            }
+            .cert_mode_name(),
+        },
+        cert_accept_norm_only: STAT_ACCEPT_NORM_ONLY.load(Ordering::Relaxed),
+        cert_accept_cert_only: STAT_ACCEPT_CERT_ONLY.load(Ordering::Relaxed),
+        cert_accept_both: STAT_ACCEPT_BOTH.load(Ordering::Relaxed),
+        cert_accept_none: STAT_ACCEPT_NONE.load(Ordering::Relaxed),
+        cert_sliver_cells: STAT_SLIVER_CELLS.load(Ordering::Relaxed),
+        rebuilds_wet: STAT_REBUILDS_WET.load(Ordering::Relaxed),
+        rebuilds_dt: STAT_REBUILDS_DT.load(Ordering::Relaxed),
+        rebuilds_iters: STAT_REBUILDS_ITERS.load(Ordering::Relaxed),
     }
+}
+
+/// Fold the growth of one session's cumulative solver-policy counters into the process totals.
+fn record_solver_policy(prev: &CudaDwSolverStats, now: &CudaDwSolverStats) {
+    let add = |counter: &AtomicU64, a: u64, b: u64| {
+        let d = b.saturating_sub(a);
+        if d > 0 {
+            counter.fetch_add(d, Ordering::Relaxed);
+        }
+    };
+    STAT_CERT_MODE.store(now.cert_mode, Ordering::Relaxed);
+    add(
+        &STAT_ACCEPT_NORM_ONLY,
+        prev.accept_norm_only,
+        now.accept_norm_only,
+    );
+    add(
+        &STAT_ACCEPT_CERT_ONLY,
+        prev.accept_cert_only,
+        now.accept_cert_only,
+    );
+    add(&STAT_ACCEPT_BOTH, prev.accept_both, now.accept_both);
+    add(&STAT_ACCEPT_NONE, prev.accept_none, now.accept_none);
+    add(&STAT_SLIVER_CELLS, prev.sliver_cells, now.sliver_cells);
+    add(&STAT_REBUILDS_WET, prev.rebuilds_wet, now.rebuilds_wet);
+    add(&STAT_REBUILDS_DT, prev.rebuilds_dt, now.rebuilds_dt);
+    add(
+        &STAT_REBUILDS_ITERS,
+        prev.rebuilds_iters,
+        now.rebuilds_iters,
+    );
 }
 
 /// How a session applies the dry-step rule.
@@ -288,6 +362,8 @@ pub struct DwVramStepInput<'a> {
 /// Safe RAII session owning a VRAM-resident 2D Diffusion Wave CUDA engine (`FuGpuDwHandle`).
 pub struct GpuVramDwSession {
     handle: GpuDwHandle,
+    /// Last cumulative solver-policy counters folded into the process totals.
+    policy_seen: CudaDwSolverStats,
     num_cells: usize,
     num_faces: usize,
     device: DeviceCapabilities,
@@ -480,6 +556,7 @@ impl GpuVramDwSession {
         }
         Ok(Self {
             handle,
+            policy_seen: CudaDwSolverStats::default(),
             num_cells: n,
             num_faces: nf,
             device,
@@ -663,6 +740,10 @@ impl GpuVramDwSession {
                 h.iters_p95,
                 h.iters_max,
             );
+        }
+        if let Some(p) = self.handle.solver_stats() {
+            record_solver_policy(&self.policy_seen, &p);
+            self.policy_seen = p;
         }
         Ok(out)
     }

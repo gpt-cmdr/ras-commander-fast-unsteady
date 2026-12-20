@@ -32,6 +32,59 @@ fn dense(size: usize, pat_len: usize) -> bool {
     size >= DENSE_THRESH && pat_len >= DENSE_THRESH
 }
 
+/// Run-time SIMD width of the hand-written supernode solve loops in this module (faer and
+/// `private-gemm-x86` dispatch their own kernels).
+///
+/// The loops are compiled three times: for the x86-64 baseline (SSE2), and inside
+/// `#[target_feature]` wrappers for AVX2 and AVX-512F. No wrapper enables or calls a fused
+/// multiply-add, and Rust never contracts `a * b - c`, so every value is the same separately
+/// rounded product and difference as in the baseline loop. Only element-wise loops (and the
+/// fixed four-accumulator dot product, whose lanes are those of the scalar code) widen, so the
+/// solves are bitwise the baseline ones at every width. `FAST_UNSTEADY_SUPERNODE_SIMD` (`base`,
+/// `avx2`, `avx512`) caps the width, for comparisons.
+#[cfg(target_arch = "x86_64")]
+mod simd_width {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    pub(super) const BASE: u8 = 1;
+    pub(super) const AVX2: u8 = 2;
+    pub(super) const AVX512: u8 = 3;
+
+    static WIDTH: AtomicU8 = AtomicU8::new(0);
+
+    /// The width for this host (detected once).
+    #[inline]
+    pub(super) fn get() -> u8 {
+        match WIDTH.load(Ordering::Relaxed) {
+            0 => detect(),
+            width => width,
+        }
+    }
+
+    #[cold]
+    fn detect() -> u8 {
+        let host = if std::arch::is_x86_feature_detected!("avx512f") {
+            AVX512
+        } else if std::arch::is_x86_feature_detected!("avx2") {
+            AVX2
+        } else {
+            BASE
+        };
+        let cap = match std::env::var("FAST_UNSTEADY_SUPERNODE_SIMD").as_deref() {
+            Ok("base" | "off" | "0") => BASE,
+            Ok("avx2") => AVX2,
+            _ => AVX512,
+        };
+        let width = host.min(cap);
+        WIDTH.store(width, Ordering::Relaxed);
+        width
+    }
+}
+
+/// Supernodes with less work than this skip the width dispatch (no loop is long enough).
+#[cfg(target_arch = "x86_64")]
+const SIMD_MIN_ROWS: usize = 16;
+
 /// Forward solve of one supernode. `ls` is the `(size + pat.len()) x size` supernode block.
 /// Updates of the rows `pat[..inside]` are applied to `x`; those of `pat[inside..]` are written
 /// to `out` (one value per row, or `size` rows of values when the supernode scatters column by
@@ -42,8 +95,71 @@ fn dense(size: usize, pat_len: usize) -> bool {
 /// supernode's columns or `pat[..inside]` during the call, and `out` must hold
 /// [`deferred_len`] values when `inside < pat.len()`.
 #[inline]
-#[allow(clippy::needless_range_loop)]
 pub(crate) unsafe fn forward_supernode(
+    ls: MatRef<'_, f64>,
+    start: usize,
+    pat: &[u32],
+    inside: usize,
+    x: *mut f64,
+    out: *mut f64,
+    tmp: &mut [f64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if ls.ncols().max(pat.len()) >= SIMD_MIN_ROWS {
+        match simd_width::get() {
+            // SAFETY: the width was detected on this host; the contract is the caller's.
+            simd_width::AVX512 => {
+                return unsafe { forward_supernode_avx512(ls, start, pat, inside, x, out, tmp) };
+            }
+            simd_width::AVX2 => {
+                return unsafe { forward_supernode_avx2(ls, start, pat, inside, x, out, tmp) };
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: as above.
+    unsafe { forward_supernode_body(ls, start, pat, inside, x, out, tmp) }
+}
+
+/// [`forward_supernode`] compiled for AVX2 (no FMA).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn forward_supernode_avx2(
+    ls: MatRef<'_, f64>,
+    start: usize,
+    pat: &[u32],
+    inside: usize,
+    x: *mut f64,
+    out: *mut f64,
+    tmp: &mut [f64],
+) {
+    // SAFETY: as [`forward_supernode`].
+    unsafe { forward_supernode_body(ls, start, pat, inside, x, out, tmp) }
+}
+
+/// [`forward_supernode`] compiled for AVX-512F (no FMA).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn forward_supernode_avx512(
+    ls: MatRef<'_, f64>,
+    start: usize,
+    pat: &[u32],
+    inside: usize,
+    x: *mut f64,
+    out: *mut f64,
+    tmp: &mut [f64],
+) {
+    // SAFETY: as [`forward_supernode`].
+    unsafe { forward_supernode_body(ls, start, pat, inside, x, out, tmp) }
+}
+
+/// The loops of [`forward_supernode`], inlined into each width's wrapper.
+///
+/// # Safety
+/// As [`forward_supernode`].
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn forward_supernode_body(
     ls: MatRef<'_, f64>,
     start: usize,
     pat: &[u32],
@@ -189,8 +305,63 @@ pub(crate) unsafe fn forward_replay(
 /// `x` must be valid for the supernode's columns and pattern rows; nothing may write the
 /// pattern rows or access the columns during the call.
 #[inline]
-#[allow(clippy::needless_range_loop)]
 pub(crate) unsafe fn backward_supernode(
+    ls: MatRef<'_, f64>,
+    start: usize,
+    pat: &[u32],
+    x: *mut f64,
+    tmp: &mut [f64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if ls.ncols().max(pat.len()) >= SIMD_MIN_ROWS {
+        match simd_width::get() {
+            // SAFETY: the width was detected on this host; the contract is the caller's.
+            simd_width::AVX512 => {
+                return unsafe { backward_supernode_avx512(ls, start, pat, x, tmp) };
+            }
+            simd_width::AVX2 => return unsafe { backward_supernode_avx2(ls, start, pat, x, tmp) },
+            _ => {}
+        }
+    }
+    // SAFETY: as above.
+    unsafe { backward_supernode_body(ls, start, pat, x, tmp) }
+}
+
+/// [`backward_supernode`] compiled for AVX2 (no FMA).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn backward_supernode_avx2(
+    ls: MatRef<'_, f64>,
+    start: usize,
+    pat: &[u32],
+    x: *mut f64,
+    tmp: &mut [f64],
+) {
+    // SAFETY: as [`backward_supernode`].
+    unsafe { backward_supernode_body(ls, start, pat, x, tmp) }
+}
+
+/// [`backward_supernode`] compiled for AVX-512F (no FMA).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn backward_supernode_avx512(
+    ls: MatRef<'_, f64>,
+    start: usize,
+    pat: &[u32],
+    x: *mut f64,
+    tmp: &mut [f64],
+) {
+    // SAFETY: as [`backward_supernode`].
+    unsafe { backward_supernode_body(ls, start, pat, x, tmp) }
+}
+
+/// The loops of [`backward_supernode`], inlined into each width's wrapper.
+///
+/// # Safety
+/// As [`backward_supernode`].
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn backward_supernode_body(
     ls: MatRef<'_, f64>,
     start: usize,
     pat: &[u32],
@@ -3817,6 +3988,125 @@ mod plan {
                 dense_flops: dense_total,
                 blr_flops: blr_total,
                 supernodes: audited,
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod simd_tests {
+    use super::*;
+
+    /// Deterministic values in `[-1, 1)`.
+    fn values(seed: u64, count: usize) -> Vec<f64> {
+        let mut state = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// One supernode block (`(size + pat_len) x size`, column-major, dominant diagonal), its
+    /// pattern rows after the supernode's columns, and a right-hand side.
+    fn supernode(size: usize, pat_len: usize, seed: u64) -> (Vec<f64>, Vec<u32>, Vec<f64>) {
+        let nrows = size + pat_len;
+        let mut block = values(seed, nrows * size);
+        for j in 0..size {
+            block[j * nrows + j] = 2.0 + block[j * nrows + j].abs();
+        }
+        let pat = (size..nrows).map(|row| row as u32).collect();
+        (block, pat, values(seed ^ 0x5eed, nrows))
+    }
+
+    type Forward = unsafe fn(MatRef<'_, f64>, usize, &[u32], usize, *mut f64, *mut f64, &mut [f64]);
+    type Backward = unsafe fn(MatRef<'_, f64>, usize, &[u32], *mut f64, &mut [f64]);
+
+    fn forward(run: Forward, size: usize, pat_len: usize, inside: usize) -> (Vec<u64>, Vec<u64>) {
+        let (block, pat, mut x) = supernode(size, pat_len, (size * 1000 + pat_len) as u64);
+        let ls = MatRef::from_column_major_slice(&block, size + pat_len, size);
+        let mut out = vec![0.0; deferred_len(size, pat_len, inside)];
+        let mut tmp = vec![0.0; pat_len];
+        // SAFETY: `x` holds every column and pattern row; `out` holds the deferred values.
+        unsafe {
+            run(
+                ls,
+                0,
+                &pat,
+                inside,
+                x.as_mut_ptr(),
+                out.as_mut_ptr(),
+                &mut tmp,
+            )
+        };
+        (
+            x.iter().map(|v| v.to_bits()).collect(),
+            out.iter().map(|v| v.to_bits()).collect(),
+        )
+    }
+
+    fn backward(run: Backward, size: usize, pat_len: usize) -> Vec<u64> {
+        let (block, pat, mut x) = supernode(size, pat_len, (size * 1000 + pat_len) as u64 + 7);
+        let ls = MatRef::from_column_major_slice(&block, size + pat_len, size);
+        let mut tmp = vec![0.0; pat_len];
+        // SAFETY: `x` holds every column and pattern row.
+        unsafe { run(ls, 0, &pat, x.as_mut_ptr(), &mut tmp) };
+        x.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// Per-column scatter, the general loop (with and without pattern rows), and faer's dense
+    /// kernels.
+    const SHAPES: [(usize, usize, usize); 6] = [
+        (6, 40, 25),
+        (8, 17, 17),
+        (20, 50, 30),
+        (40, 0, 0),
+        (97, 61, 3),
+        (130, 140, 100),
+    ];
+
+    #[test]
+    fn supernode_solves_are_bitwise_equal_at_every_simd_width() {
+        let mut widths: Vec<(&str, Forward, Backward)> = Vec::new();
+        if std::arch::is_x86_feature_detected!("avx2") {
+            widths.push(("avx2", forward_supernode_avx2, backward_supernode_avx2));
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            widths.push((
+                "avx512",
+                forward_supernode_avx512,
+                backward_supernode_avx512,
+            ));
+        }
+        for (size, pat_len, inside) in SHAPES {
+            let base_forward = forward(forward_supernode_body, size, pat_len, inside);
+            let base_backward = backward(backward_supernode_body, size, pat_len);
+            assert_eq!(
+                base_forward,
+                forward(forward_supernode, size, pat_len, inside),
+                "dispatch forward {size}x{pat_len}"
+            );
+            assert_eq!(
+                base_backward,
+                backward(backward_supernode, size, pat_len),
+                "dispatch backward {size}x{pat_len}"
+            );
+            for &(name, wide_forward, wide_backward) in &widths {
+                assert_eq!(
+                    base_forward,
+                    forward(wide_forward, size, pat_len, inside),
+                    "{name} forward {size}x{pat_len}"
+                );
+                assert_eq!(
+                    base_backward,
+                    backward(wide_backward, size, pat_len),
+                    "{name} backward {size}x{pat_len}"
+                );
             }
         }
     }

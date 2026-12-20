@@ -519,6 +519,81 @@ static int run_repeatability_test(const char* label, const UpperSystem& sys, int
     return 0;
 }
 
+// `max_iters` is a cap only: the same sequence of solves (cold, then perturbed Galerkin
+// refreshes on one handle) under caps 100 and 1000 must give bit-identical solutions,
+// residuals and iteration counts whenever no solve comes near the smaller cap. A
+// `switch_iters` of 0 takes the plugin default; a small one forces V-PCG -> K-top2
+// escalations, so the two-strike latch and its re-probe run on both handles too.
+static int run_max_iters_invariance_test(const char* label, const UpperSystem& sys,
+                                         int32_t precision_mode, int32_t switch_iters) {
+    const int steps = 12;
+    const int32_t caps[2] = {100, 1000};
+    std::vector<double> sol_by_cap[2];
+    std::vector<double> res_by_cap[2];
+    std::vector<int32_t> it_by_cap[2];
+    std::vector<int32_t> k_by_cap[2];
+    for (int c = 0; c < 2; ++c) {
+        FuGpuAgmgConfig cfg = default_cfg(1e-9, caps[c]);
+        cfg.precision_mode = precision_mode;
+        cfg.adaptive_switch_iters = switch_iters;
+        FuGpuAgmgHandle* h = nullptr;
+        int32_t rc = fu_gpu_agmg_create(&cfg, &h);
+        if (rc == FU_GPU_AGMG_OK) rc = fu_gpu_agmg_analyze(h, sys.n, sys.row_ptr.data(), sys.col_idx.data());
+        if (rc != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] %s cap %d: create/analyze rc=%d: %s\n", label, caps[c], rc,
+                         fu_gpu_agmg_last_error(h));
+            fu_gpu_agmg_destroy(h);
+            return 1;
+        }
+        std::vector<double> sol(sys.n, 0.0);
+        for (int step = 0; step < steps; ++step) {
+            std::vector<double> vals = (step == 0) ? sys.val : perturb_off_diags_upper(sys, step);
+            std::vector<double> rhs = upper_spmv(sys, vals, sys.x_true);
+            FuGpuAgmgSolveInfo info{};
+            rc = fu_gpu_agmg_factor_solve(h, vals.data(), rhs.data(), sol.data(), &info);
+            if (rc != FU_GPU_AGMG_OK || !info.converged) {
+                std::fprintf(stderr, "  [FAIL] %s cap %d step %d: rc=%d conv=%d: %s\n", label, caps[c],
+                             step, rc, info.converged, fu_gpu_agmg_last_error(h));
+                fu_gpu_agmg_destroy(h);
+                return 1;
+            }
+            sol_by_cap[c].insert(sol_by_cap[c].end(), sol.begin(), sol.end());
+            res_by_cap[c].push_back(info.rel_residual);
+            it_by_cap[c].push_back(info.iters);
+            k_by_cap[c].push_back(info.used_k_cycle);
+        }
+        fu_gpu_agmg_destroy(h);
+    }
+    int32_t max_it = 0, k_solves = 0;
+    for (size_t s = 0; s < it_by_cap[0].size(); ++s) {
+        max_it = std::max(max_it, it_by_cap[0][s]);
+        k_solves += k_by_cap[0][s] ? 1 : 0;
+    }
+    if (max_it > caps[0] - 16) {
+        std::fprintf(stderr, "  [FAIL] %s: a solve took %d iterations, too close to cap %d for the "
+                             "invariance claim\n", label, max_it, caps[0]);
+        return 1;
+    }
+    size_t diff = 0;
+    for (size_t i = 0; i < sol_by_cap[0].size(); ++i) {
+        if (std::memcmp(&sol_by_cap[0][i], &sol_by_cap[1][i], sizeof(double)) != 0) diff++;
+    }
+    const bool res_eq = std::memcmp(res_by_cap[0].data(), res_by_cap[1].data(),
+                                    res_by_cap[0].size() * sizeof(double)) == 0;
+    if (diff != 0 || !res_eq || it_by_cap[0] != it_by_cap[1] || k_by_cap[0] != k_by_cap[1]) {
+        std::fprintf(stderr, "  [FAIL] %s: cap 100 vs 1000 differ: %zu of %zu solution values, "
+                             "residuals %s, iterations %s, K-cycle use %s\n",
+                     label, diff, sol_by_cap[0].size(), res_eq ? "equal" : "differ",
+                     it_by_cap[0] == it_by_cap[1] ? "equal" : "differ",
+                     k_by_cap[0] == k_by_cap[1] ? "equal" : "differ");
+        return 1;
+    }
+    std::printf("  [PASS] %s: %d solves bit-identical under max_iters 100 and 1000 (N=%d, "
+                "max %d iterations, %d K-cycle solves)\n",
+                label, steps, sys.n, max_it, k_solves);
+    return 0;
+}
+
 static void set_env_var(const char* name, const char* value) {
 #ifdef _WIN32
     _putenv_s(name, value ? value : "");
@@ -755,6 +830,15 @@ int main(int argc, char** argv) {
                                        FU_GPU_AGMG_PREC_V_FP32);
     failures += run_repeatability_test("K-top2 V-FP32", dw100k, FU_GPU_AGMG_CYCLE_KTOP2_FCG1,
                                        FU_GPU_AGMG_PREC_V_FP32);
+
+    // Test 3c2: the iteration cap never steers the Krylov path (Patch 2 decoupling).
+    std::printf("\n--- MAX_ITERS Cap Invariance (100 vs 1000) ---\n");
+    failures += run_max_iters_invariance_test("adaptive RTZ-Q16-V32 default switch", dw100k,
+                                              FU_GPU_AGMG_PREC_RTZ_Q16_V32, 0);
+    failures += run_max_iters_invariance_test("adaptive RTZ-Q16-V32 switch=3 (latch + re-probe)",
+                                              dw100k, FU_GPU_AGMG_PREC_RTZ_Q16_V32, 3);
+    failures += run_max_iters_invariance_test("adaptive MP-SafeF32 switch=3", dw100k,
+                                              FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL, 3);
 
     // Test 3d: FP32 V-cycle inside the FP64 outer Krylov, true residual still in FP64.
     std::printf("\n--- FP32 V-Cycle Solve and Galerkin Refresh ---\n");

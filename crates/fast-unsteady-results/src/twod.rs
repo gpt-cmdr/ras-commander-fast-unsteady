@@ -28,7 +28,7 @@ pub use courant::{
 };
 pub use diagnostics::{AreaIteration, AreaIterations, add_iterations, add_iterations_at};
 pub use mesh_link::{
-    MeshLinkGeometry, MeshLinkSample, add_area_volume_attributes, add_mesh_link,
+    BreachRow, MeshLinkGeometry, MeshLinkSample, add_area_volume_attributes, add_mesh_link,
     add_same_mesh_connection,
 };
 pub use reference::{

@@ -87,6 +87,12 @@ if command -v g++ >/dev/null 2>&1 && [ -f test_c_abi.cpp ]; then
     echo "Built: ${SCRIPT_DIR}/test_c_abi"
 fi
 
+if [ -f test_cert_rtz.cu ]; then
+    # Includes agmg_plugin.cu to drive its RTZ and certificate kernels directly.
+    nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" test_cert_rtz.cu -o test_cert_rtz
+    echo "Built: ${SCRIPT_DIR}/test_cert_rtz"
+fi
+
 if command -v g++ >/dev/null 2>&1 && [ -f test_dw_vram.cpp ]; then
     g++ -O3 -std=c++17 test_dw_vram.cpp \
         -L"${SCRIPT_DIR}" -lfast_unsteady_gpu_agmg \

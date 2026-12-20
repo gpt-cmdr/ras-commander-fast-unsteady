@@ -5,35 +5,53 @@ use crate::mesh::{Face, Mesh};
 pub(crate) struct FaceGradient {
     pub(crate) inverse_distance: f64,
     pub(crate) output_inverse_distance: f64,
-    tangent: Vec<(usize, f64)>,
 }
 
-impl FaceGradient {
-    pub(crate) fn build(mesh: &Mesh) -> Result<Vec<Self>, String> {
+/// The gradient geometry of every face. The tangential fits are stored flat in face order:
+/// the entries of face `f` are `tangent_start[f]..tangent_start[f + 1]`, neighbouring faces
+/// ascending, so a sweep over the faces reads them in one contiguous run.
+pub(crate) struct FaceGradients {
+    faces: Vec<FaceGradient>,
+    tangent_start: Vec<u32>,
+    tangent_face: Vec<u32>,
+    tangent_weight: Vec<f64>,
+}
+
+impl std::ops::Index<usize> for FaceGradients {
+    type Output = FaceGradient;
+
+    #[inline]
+    fn index(&self, face: usize) -> &FaceGradient {
+        &self.faces[face]
+    }
+}
+
+impl FaceGradients {
+    pub(crate) fn build(mesh: &Mesh) -> Result<Self, String> {
         let normals: Vec<_> = mesh.faces.iter().map(Face::solver_normal).collect();
         let centers = mesh.hydraulic_cell_centers()?;
 
-        let mut gradients = Vec::with_capacity(mesh.faces.len());
+        let mut faces = Vec::with_capacity(mesh.faces.len());
         for (i, &[nx, ny]) in normals.iter().enumerate() {
             let distance = mesh.projected_distance(i, &centers, [nx, ny])?;
             let [[ax, ay], [bx, by]] = mesh.hydraulic_face_centers(&mesh.faces[i], &centers);
             let [dx, dy] = [bx - ax, by - ay];
-            gradients.push(Self {
+            faces.push(FaceGradient {
                 inverse_distance: 1.0 / distance,
                 // Boundary result gradients project the centroid displacement directly.
                 output_inverse_distance: 1.0 / (dx * nx + dy * ny).abs(),
-                tangent: Vec::with_capacity(5),
             });
         }
         // Each cell contributes a least-squares fit from the three consecutive faces
         // centered on the target face. The two cell contributions have equal weight.
+        let mut tangents: Vec<Vec<(usize, f64)>> = vec![Vec::new(); mesh.faces.len()];
         for cell in 0..mesh.physical_cell_count {
-            let faces = mesh.cell_faces(cell);
-            for (i, entry) in faces.iter().enumerate() {
+            let cell_faces = mesh.cell_faces(cell);
+            for (i, entry) in cell_faces.iter().enumerate() {
                 let neighbors = [
-                    faces[(i + faces.len() - 1) % faces.len()].face,
+                    cell_faces[(i + cell_faces.len() - 1) % cell_faces.len()].face,
                     entry.face,
-                    faces[(i + 1) % faces.len()].face,
+                    cell_faces[(i + 1) % cell_faces.len()].face,
                 ];
                 let n = neighbors.map(|index| normals[index]);
                 let [vx, vy] = normals[entry.face];
@@ -47,7 +65,7 @@ impl FaceGradient {
                 let inverse = 1.0 / determinant;
                 let x_coef = (-vx * xy - yy * vy) * inverse;
                 let y_coef = (xx * vx + xy * vy) * inverse;
-                let tangent = &mut gradients[entry.face].tangent;
+                let tangent = &mut tangents[entry.face];
                 for (neighbor, [nx, ny]) in neighbors.into_iter().zip(n) {
                     let coefficient = nx * x_coef + ny * y_coef;
                     if coefficient.abs() <= 1e-15 {
@@ -63,34 +81,73 @@ impl FaceGradient {
                 }
             }
         }
-        for gradient in &mut gradients {
-            gradient.tangent.sort_unstable_by_key(|&(face, _)| face);
+        let entries: usize = tangents.iter().map(Vec::len).sum();
+        if u32::try_from(entries).is_err() || u32::try_from(mesh.faces.len()).is_err() {
+            return Err("too many faces for the gradient tables".into());
         }
-        Ok(gradients)
+        let mut tangent_start = Vec::with_capacity(tangents.len() + 1);
+        let mut tangent_face = Vec::with_capacity(entries);
+        let mut tangent_weight = Vec::with_capacity(entries);
+        tangent_start.push(0);
+        for mut tangent in tangents {
+            tangent.sort_unstable_by_key(|&(face, _)| face);
+            for (face, weight) in tangent {
+                tangent_face.push(face as u32);
+                tangent_weight.push(weight);
+            }
+            tangent_start.push(tangent_face.len() as u32);
+        }
+        Ok(Self {
+            faces,
+            tangent_start,
+            tangent_face,
+            tangent_weight,
+        })
     }
 
-    pub(crate) fn normal(&self, stage_a: f64, stage_b: f64) -> f64 {
-        (stage_b - stage_a) * self.inverse_distance
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, FaceGradient> {
+        self.faces.iter()
     }
 
-    pub(crate) fn tangent(&self) -> &[(usize, f64)] {
-        &self.tangent
+    #[inline]
+    fn tangent_range(&self, face: usize) -> std::ops::Range<usize> {
+        self.tangent_start[face] as usize..self.tangent_start[face + 1] as usize
     }
 
+    /// The tangential fit of `face`: (neighbouring face, weight), faces ascending.
+    pub(crate) fn tangent(&self, face: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let range = self.tangent_range(face);
+        self.tangent_face[range.clone()]
+            .iter()
+            .zip(&self.tangent_weight[range])
+            .map(|(&neighbor, &weight)| (neighbor as usize, weight))
+    }
+
+    #[inline]
     pub(crate) fn gradient_root(&self, normal: &[f64], face: usize) -> f64 {
+        let range = self.tangent_range(face);
+        let neighbors = &self.tangent_face[range.clone()];
+        let weights = &self.tangent_weight[range];
         let mut parallel = 0.0;
-        let (entries, tail) = self.tangent.as_chunks::<4>();
-        let product = |(neighbor, weight): (usize, f64)| weight * normal[neighbor];
-        for chunk in entries {
-            parallel +=
-                (product(chunk[0]) + product(chunk[2])) + (product(chunk[1]) + product(chunk[3]));
+        let (neighbor_chunks, neighbor_tail) = neighbors.as_chunks::<4>();
+        let (weight_chunks, weight_tail) = weights.as_chunks::<4>();
+        let product = |neighbor: u32, weight: f64| weight * normal[neighbor as usize];
+        for (n, w) in neighbor_chunks.iter().zip(weight_chunks) {
+            parallel += (product(n[0], w[0]) + product(n[2], w[2]))
+                + (product(n[1], w[1]) + product(n[3], w[3]));
         }
-        for &entry in tail.iter().rev() {
-            parallel += product(entry);
+        for (&n, &w) in neighbor_tail.iter().zip(weight_tail).rev() {
+            parallel += product(n, w);
         }
         let perpendicular = normal[face];
         (perpendicular * perpendicular + parallel * parallel)
             .sqrt()
             .sqrt()
+    }
+}
+
+impl FaceGradient {
+    pub(crate) fn normal(&self, stage_a: f64, stage_b: f64) -> f64 {
+        (stage_b - stage_a) * self.inverse_distance
     }
 }

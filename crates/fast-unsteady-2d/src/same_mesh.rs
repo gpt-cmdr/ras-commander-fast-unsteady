@@ -12,9 +12,12 @@
 //!   momentum, Rehbok, Kindsvater-Carter or user-curve option, and a prescribed opening that stays
 //!   constant, open and within the gate height for the whole run ([`gate_disqualifiers`]);
 //! - with a gate, the water surface as the weir reference (`Use WS for Weir Reference = 1`);
-//! - no culverts, no breach, no override HW/TW connectivity, no velocity transfer into 2D;
+//! - no culverts, no override HW/TW connectivity, no velocity transfer into 2D;
 //! - a 2D-only diffusion-wave plan, or a 2D-only SWE-ELM plan whose connections have neither
 //!   gates nor culverts and overflow through the 2D equations.
+//!
+//! A breach of such a connection has its own refusal and opt-in, `plan.breach`
+//! (`same_mesh_breach`).
 //!
 //! Separate default-off switches extend this route to level culverts with mesh overflow,
 //! broad-crested weir-equation overflow, and prescribed user gate curves with that overflow.
@@ -112,8 +115,6 @@ pub struct PlanContext {
     /// Distinct `2D Equation Set` values of the plan.
     pub equation_sets: Vec<String>,
     pub two_d_only: bool,
-    /// The plan has active or unresolved breach data.
-    pub breach: bool,
     /// The plan's HEC-RAS rule set. The experimental route uses the 7.0 rule set.
     pub ruleset: RuleSet,
 }
@@ -424,9 +425,6 @@ fn connection_disqualifiers(
         "velocity transfer into 2D",
         &mut out,
     );
-    if plan.breach {
-        out.push("breach (Plan Data/Breach Data)".into());
-    }
     if !plan.two_d_only {
         out.push("1D reaches in the plan (2D-only plans only)".into());
     }
@@ -586,7 +584,6 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
     let plan = PlanContext {
         equation_sets,
         two_d_only: parameters.get("2D Only").and_then(Value::as_text) == Some("True"),
-        breach: fast_unsteady_bundle::breach::requires_routing(bundle),
         ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
     };
     let mut out = Vec::new();
@@ -706,7 +703,6 @@ mod tests {
         PlanContext {
             equation_sets: vec!["Diffusion Wave".into()],
             two_d_only: true,
-            breach: false,
             ruleset: RuleSet::Hecras70,
         }
     }
@@ -1002,15 +998,6 @@ mod tests {
                 qualified_row(),
                 vec![SLUICE],
                 PlanContext {
-                    breach: true,
-                    ..plan.clone()
-                },
-                "breach (Plan Data/Breach Data)",
-            ),
-            (
-                qualified_row(),
-                vec![SLUICE],
-                PlanContext {
                     two_d_only: false,
                     ..plan.clone()
                 },
@@ -1139,12 +1126,12 @@ mod tests {
             ..qualified_row()
         };
         let plan = PlanContext {
-            breach: true,
+            two_d_only: false,
             ..dw_plan()
         };
         assert_eq!(
             classified(&row, &[SLUICE], &plan).detail(),
-            "Sayers Dam (same-mesh in BaldEagleCr): weir-equation overflow (Use 2D for Overflow = 0; design C3); 1 culvert group(s); breach (Plan Data/Breach Data)"
+            "Sayers Dam (same-mesh in BaldEagleCr): weir-equation overflow (Use 2D for Overflow = 0; design C3); 1 culvert group(s); 1D reaches in the plan (2D-only plans only)"
         );
     }
 }

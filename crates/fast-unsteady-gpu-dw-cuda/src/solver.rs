@@ -6,7 +6,12 @@
 //! | Variable | Default | Effect |
 //! |---|---|---|
 //! | `FAST_UNSTEADY_GPU_AMG_TOL` | `1e-9` | Relative residual stopping tolerance `||r||_2 / ||b||_2 <= tol`. |
-//! | `FAST_UNSTEADY_GPU_AMG_MAX_ITERS` | `100` | Maximum outer Krylov iterations per solve. Under the `adaptive` cycle it also sets the V-PCG probe budget, `min(160, max(16, max_iters / 2))`, which selects the escalation regime (a probe under 100 iterations latches the K-cycle after one missed probe; 100 or more waits for two). Raising it can therefore change which tolerance-satisfying Krylov path a solve takes, and results may move by up to the solve tolerance; it is not a pure accuracy knob. |
+//! | `FAST_UNSTEADY_GPU_AMG_MAX_ITERS` | `100` | Maximum outer Krylov iterations per solve: a cap only. The `adaptive` V-PCG probe budget is `min(max_iters, 160)` (`FAST_UNSTEADY_GPU_AMG_SWITCH_ITERS`) and the K-cycle latches after two consecutive missed probes (re-probed every `FAST_UNSTEADY_GPU_AMG_K_REPROBE` = 20 K-solves), so a solve that ends below both caps takes the same path, bit for bit, at any `max_iters`. |
+//! | `FAST_UNSTEADY_GPU_AMG_K_REPROBE` | `20` | K-cycle solves after which a latched adaptive solver re-probes the V-cycle (`0` = never; a K-solve of 12 or fewer iterations also re-probes). Read by the plugin. |
+//! | `FAST_UNSTEADY_GPU_AMG_REBUILD_WET_FRAC` | `0.02` | Rebuild the frozen hierarchy when more than this fraction of level-0 off-diagonals that were zero at build time became nonzero (wet-front drift; `0` = off). Read by the plugin. |
+//! | `FAST_UNSTEADY_GPU_AMG_REBUILD_DT_RATIO` | `4.0` | Rebuild the frozen hierarchy when the step `dt` leaves `[dt_build / r, dt_build * r]` (`0` = off). Read by the plugin. |
+//! | `FAST_UNSTEADY_GPU_AMG_LEGACY_DEGRADE` | `0` | `1` restores the earlier iteration-degradation rebuild thresholds (`max(60, 2 x base)` / `max(80, 3 x base)`). Read by the plugin. |
+//! | `FAST_UNSTEADY_GPU_AMG_CERT_STRICT` | `0` | `1` forms the Q0.16 smoother weights with a round-down division instead of the stored reciprocal, and gives a VRAM-resident session the Schur-Collatz certified stop. Slower. Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_MIN_N` | `4096` | Problems with `n < min_n` delegate to CPU `AmgSpdSolver`. |
 //! | `FAST_UNSTEADY_GPU_AMG_DEVICE` | `0` | CUDA device ordinal. |
 //! | `FAST_UNSTEADY_GPU_AMG_CYCLE` | `adaptive` | `adaptive` (`V-PCG` -> `K-top2 FCG(4)`), `v`, `ktop2`, or `relaxed-w` (dot-product-free relaxed W-cycle + FCG(4)). |

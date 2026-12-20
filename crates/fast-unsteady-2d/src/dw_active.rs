@@ -41,11 +41,12 @@ struct Key {
 }
 
 impl Key {
-    fn new(mesh: &Mesh, stage: &[f64], boundaries: &[usize], structures: &[usize]) -> Self {
+    /// `beds` holds the bed of each physical cell.
+    fn new(beds: &[f64], stage: &[f64], boundaries: &[usize], structures: &[usize]) -> Self {
         let mut wet = vec![0u64; stage.len().div_ceil(64)];
-        for (cell, &elevation) in stage.iter().enumerate() {
-            if elevation > f64::from(mesh.cells[cell].minimum_elevation) {
-                wet[cell / 64] |= 1 << (cell % 64);
+        for ((word, stage), beds) in wet.iter_mut().zip(stage.chunks(64)).zip(beds.chunks(64)) {
+            for (bit, (&elevation, &bed)) in stage.iter().zip(beds).enumerate() {
+                *word |= u64::from(elevation > bed) << bit;
             }
         }
         Self {
@@ -94,9 +95,11 @@ impl ActiveCache {
 
 impl ActiveDomain {
     /// [`Self::select`], reusing the previous step's structure when its key is unchanged.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_cached(
         cache: &mut ActiveCache,
         mesh: &Mesh,
+        beds: &[f64],
         stage: &[f64],
         boundaries: &[usize],
         structures: &[usize],
@@ -104,9 +107,9 @@ impl ActiveDomain {
         backend: &str,
     ) -> Option<Self> {
         if !crate::tuning::switches().active_reuse {
-            return Self::select(mesh, stage, boundaries, structures, full, backend);
+            return Self::select(mesh, beds, stage, boundaries, structures, full, backend);
         }
-        let key = Key::new(mesh, stage, boundaries, structures);
+        let key = Key::new(beds, stage, boundaries, structures);
         match cache.last.take() {
             Some(Cached::None(last)) if last == key => {
                 cache.last = Some(Cached::None(last));
@@ -126,7 +129,9 @@ impl ActiveDomain {
             }
             _ => {}
         }
-        match Self::select_with_key(mesh, stage, boundaries, structures, full, backend, key) {
+        match Self::select_with_key(
+            mesh, beds, stage, boundaries, structures, full, backend, key,
+        ) {
             Ok(domain) => Some(domain),
             Err(key) => {
                 cache.last = Some(Cached::None(key));
@@ -135,8 +140,10 @@ impl ActiveDomain {
         }
     }
 
+    /// `beds` holds the bed of each physical cell: a cell is wet when its stage is above it.
     pub(crate) fn select(
         mesh: &Mesh,
+        beds: &[f64],
         stage: &[f64],
         boundaries: &[usize],
         structures: &[usize],
@@ -148,13 +155,17 @@ impl ActiveDomain {
             boundaries: Vec::new(),
             structures: Vec::new(),
         };
-        Self::select_with_key(mesh, stage, boundaries, structures, full, backend, key).ok()
+        Self::select_with_key(
+            mesh, beds, stage, boundaries, structures, full, backend, key,
+        )
+        .ok()
     }
 
     /// The selection; `Err` gives the key back when there is no domain.
     #[allow(clippy::too_many_arguments)]
     fn select_with_key(
         mesh: &Mesh,
+        beds: &[f64],
         stage: &[f64],
         boundaries: &[usize],
         structures: &[usize],
@@ -166,11 +177,17 @@ impl ActiveDomain {
         // The grid holds every cell the search reaches, and ghosts besides. A search that has
         // reached more cells than the size limit can only be refused, so it stops there.
         let limit = (mesh.cells.len() as f64 * MAX_INITIAL_ACTIVE_FRACTION) as usize;
+        // The wet cells alone are reached before the search moves; past the limit the search
+        // could only be refused.
+        let wet: usize = key.wet.iter().map(|word| word.count_ones() as usize).sum();
+        if wet > limit {
+            return Err(key);
+        }
         let mut levels = vec![u8::MAX; n];
         let mut queue = VecDeque::new();
         let mut reached = 0_usize;
         for (cell, &elevation) in stage.iter().enumerate() {
-            if elevation > f64::from(mesh.cells[cell].minimum_elevation) {
+            if elevation > beds[cell] {
                 levels[cell] = 0;
                 queue.push_back(cell);
                 reached += 1;
@@ -351,6 +368,8 @@ mod tests {
     use crate::mesh::{Cell, Face, OrientedFace};
 
     const BACKEND: &str = "faer-sparse-cholesky";
+    /// The level beds of the strip.
+    const BEDS: &[f64] = &[0.0; 100];
 
     /// A strip of `n` physical cells with one ghost cell at each end. Face `i` joins
     /// cell `i - 1` to cell `i`; ghost `n` sits before cell 0 and ghost `n + 1` after cell `n - 1`.
@@ -423,7 +442,8 @@ mod tests {
     #[test]
     fn wet_cells_seed_the_grid_without_boundary_cells() {
         let (mesh, full) = strip(100);
-        let domain = ActiveDomain::select(&mesh, &stage(100, [50]), &[], &[], &full, BACKEND)
+        let wet = stage(100, [50]);
+        let domain = ActiveDomain::select(&mesh, BEDS, &wet, &[], &[], &full, BACKEND)
             .expect("a small wet set is within the limit");
         assert_eq!(domain.structure.cells, (45..=55).collect::<Vec<_>>());
         assert_eq!(domain.percent(100), 11.0);
@@ -432,7 +452,8 @@ mod tests {
     #[test]
     fn boundary_cells_seed_a_dry_area_one_hop_out() {
         let (mesh, full) = strip(100);
-        let domain = ActiveDomain::select(&mesh, &stage(100, []), &[0], &[], &full, BACKEND)
+        let dry = stage(100, []);
+        let domain = ActiveDomain::select(&mesh, BEDS, &dry, &[0], &[], &full, BACKEND)
             .expect("boundary seeds are within the limit");
         assert_eq!(domain.structure.cells, (0..5).collect::<Vec<_>>());
         // The fringe ghost before cell 0 belongs to the grid and its size.
@@ -443,11 +464,12 @@ mod tests {
     fn structure_cells_seed_a_dry_area_like_wet_cells() {
         let (mesh, full) = strip(100);
         // A same-mesh connection cell is a level-0 seed: five hops each way, not four.
-        let domain = ActiveDomain::select(&mesh, &stage(100, []), &[], &[50], &full, BACKEND)
+        let dry = stage(100, []);
+        let domain = ActiveDomain::select(&mesh, BEDS, &dry, &[], &[50], &full, BACKEND)
             .expect("structure seeds are within the limit");
         assert_eq!(domain.structure.cells, (45..=55).collect::<Vec<_>>());
         // A cell that is both a boundary and a structure cell keeps level 0.
-        let both = ActiveDomain::select(&mesh, &stage(100, []), &[0], &[0], &full, BACKEND)
+        let both = ActiveDomain::select(&mesh, BEDS, &dry, &[0], &[0], &full, BACKEND)
             .expect("seeds are within the limit");
         assert_eq!(both.structure.cells, (0..=5).collect::<Vec<_>>());
     }
@@ -457,11 +479,29 @@ mod tests {
         let (mesh, full) = strip(100);
         let mut cache = ActiveCache::default();
         let stage = stage(100, []);
-        assert!(ActiveDomain::select(&mesh, &stage, &[], &[], &full, BACKEND).is_none());
-        assert!(
-            ActiveDomain::select_cached(&mut cache, &mesh, &stage, &[], &[], &full, BACKEND)
-                .is_none()
-        );
+        assert!(ActiveDomain::select(&mesh, BEDS, &stage, &[], &[], &full, BACKEND).is_none());
+        let cached =
+            ActiveDomain::select_cached(&mut cache, &mesh, BEDS, &stage, &[], &[], &full, BACKEND);
+        assert!(cached.is_none());
+    }
+
+    #[test]
+    fn a_wet_set_over_the_limit_is_refused_through_the_cache() {
+        // 102 cells including ghosts: the limit is 30, and 31 wet cells exceed it before the
+        // search moves.
+        let (mesh, full) = strip(100);
+        let mut cache = ActiveCache::default();
+        let mut cached = |wet: &[f64]| {
+            ActiveDomain::select_cached(&mut cache, &mesh, BEDS, wet, &[], &[], &full, BACKEND)
+        };
+        let wet = stage(100, 0..31);
+        assert!(ActiveDomain::select(&mesh, BEDS, &wet, &[], &[], &full, BACKEND).is_none());
+        assert!(cached(&wet).is_none());
+        // The same wet set again is the cached refusal.
+        assert!(cached(&wet).is_none());
+        // Twenty wet cells are within the limit through the cache as without it.
+        let within = cached(&stage(100, 0..20));
+        assert_eq!(within.map(|domain| domain.grid_cells().len()), Some(26));
     }
 
     #[test]
@@ -469,11 +509,12 @@ mod tests {
         // 102 cells including ghosts: the limit is trunc(0.3 * 102) = 30.
         let (mesh, full) = strip(100);
         // Cells 0..=24 plus the leading ghost: 26 grid cells, accepted.
-        let accepted = ActiveDomain::select(&mesh, &stage(100, 0..20), &[], &[], &full, BACKEND);
+        let select = |wet: std::ops::Range<usize>| {
+            ActiveDomain::select(&mesh, BEDS, &stage(100, wet), &[], &[], &full, BACKEND)
+        };
+        let accepted = select(0..20);
         assert_eq!(accepted.map(|domain| domain.grid_cells().len()), Some(26));
         // Cells 0..=29 plus the leading ghost: 31 grid cells, refused.
-        assert!(
-            ActiveDomain::select(&mesh, &stage(100, 0..25), &[], &[], &full, BACKEND).is_none()
-        );
+        assert!(select(0..25).is_none());
     }
 }

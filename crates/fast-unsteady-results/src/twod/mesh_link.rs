@@ -32,10 +32,22 @@ pub struct MeshLinkGeometry {
     /// `Tailwater Cells`, writing only the first `cells[0].len()` tailwater cells in that 1D
     /// dataset while keeping all tailwater cells in `HW TW Cells/Water Surface TW Cells`.
     pub truncate_tailwater_cells_to_headwater: bool,
+    /// Station of the connection's breach. Set, the connection writes `Breaching Variables`,
+    /// also while the breach has not started.
+    pub breach_station: Option<f32>,
+}
+
+/// One row of a connection's `Breaching Variables`, in column order.
+#[derive(Debug, Clone, Copy)]
+pub struct BreachRow {
+    pub values: [f32; 10],
+    /// When the breach started, seconds after the simulation start.
+    pub started_at: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct MeshLinkSample {
+    pub breach: Option<BreachRow>,
     pub gate: [f32; 6],
     pub culvert: Option<[f32; 5]>,
     pub structure: [f32; 5],
@@ -72,12 +84,14 @@ pub fn add_area_volume_attributes(
     );
 }
 
-/// Write the connection datasets on the three fixed-step output clocks.
+/// Write the connection datasets on the three fixed-step output clocks. `start` is the
+/// simulation start.
 pub fn add_mesh_link(
     tree: &mut ResultsTree,
     geometry: &MeshLinkGeometry,
     samples: &[MeshLinkSample],
     blocks: &BlockRows,
+    start: crate::time::Instant,
 ) -> Result<(), String> {
     let name = &geometry.connection_name;
     add_connection(
@@ -90,6 +104,7 @@ pub fn add_mesh_link(
             format!("SA 2D Area Conn/{name}"),
         ],
         true,
+        start,
     )
 }
 
@@ -104,6 +119,7 @@ pub fn add_same_mesh_connection(
     geometry: &MeshLinkGeometry,
     samples: &[MeshLinkSample],
     blocks: &BlockRows,
+    start: crate::time::Instant,
 ) -> Result<(), String> {
     let name = &geometry.connection_name;
     let own = format!("2D Flow Areas/{area}/2D Hyd Conn/{name}");
@@ -115,6 +131,7 @@ pub fn add_same_mesh_connection(
         blocks,
         [own.clone(), alias.clone()],
         geometry.equation_weir,
+        start,
     )?;
     let base = format!("{UNSTEADY}/Output/Output Blocks/Base Output/Unsteady Time Series");
     let parent = format!("{base}/SA 2D Area Conn");
@@ -134,6 +151,7 @@ fn add_connection(
     blocks: &BlockRows,
     paths: [String; 2],
     weir_variables: bool,
+    start: crate::time::Instant,
 ) -> Result<(), String> {
     let g = geometry;
     let n = g.segment_stations.len();
@@ -146,6 +164,7 @@ fn add_connection(
         || samples.iter().any(|s| {
             s.segment_flows.len() != n
                 || s.culvert.is_some() != g.culvert.is_some()
+                || s.breach.is_some() != g.breach_station.is_some()
                 || s.segment_stages.iter().any(|v| v.len() != n)
                 || (0..2).any(|k| s.cells[k].len() != g.cells[k].len())
         })
@@ -330,6 +349,22 @@ fn add_connection(
                 ])],
             );
         }
+        if let Some(station) = g.breach_station {
+            let started_at = samples
+                .last()
+                .and_then(|s| s.breach)
+                .and_then(|breach| breach.started_at);
+            add(
+                format!("{conn}/Breaching Variables"),
+                10,
+                values(&|s| {
+                    s.breach
+                        .as_ref()
+                        .map_or(&[][..], |breach| &breach.values[..])
+                }),
+                super::connection::breaching_attributes(station, started_at, start),
+            );
+        }
         for (k, tag) in ["HW", "TW"].into_iter().enumerate() {
             add(
                 format!("{conn}/HW TW Cells/Water Surface {tag} Cells"),
@@ -384,11 +419,13 @@ mod tests {
             segment_cells: [vec![100, 100], vec![200, 201]],
             gate_cells: [vec![100], vec![201]],
             truncate_tailwater_cells_to_headwater: truncate,
+            breach_station: None,
         }
     }
 
     fn sample_row() -> MeshLinkSample {
         MeshLinkSample {
+            breach: None,
             gate: [0.0; 6],
             culvert: None,
             structure: [0.0; 5],
@@ -407,6 +444,7 @@ mod tests {
             &sample_geometry(true),
             &[sample_row()],
             &BlockRows::Stride([1, 1, 1]),
+            0,
         )
         .unwrap();
         let tw_cells = t66
@@ -436,6 +474,7 @@ mod tests {
             &sample_geometry(false),
             &[sample_row()],
             &BlockRows::Stride([1, 1, 1]),
+            0,
         )
         .unwrap();
         let tw_cells_70 = t70
@@ -456,7 +495,8 @@ mod tests {
 #[cfg(test)]
 mod same_mesh_layout_tests {
     use super::{
-        BlockRows, MeshLinkGeometry, MeshLinkSample, add_mesh_link, add_same_mesh_connection,
+        BlockRows, BreachRow, MeshLinkGeometry, MeshLinkSample, add_mesh_link,
+        add_same_mesh_connection,
     };
     use crate::ResultsTree;
 
@@ -483,11 +523,13 @@ mod same_mesh_layout_tests {
                 [vec![100], vec![201]]
             },
             truncate_tailwater_cells_to_headwater: false,
+            breach_station: None,
         }
     }
 
     fn row() -> MeshLinkSample {
         MeshLinkSample {
+            breach: None,
             gate: [1.0; 6],
             culvert: None,
             structure: [2.0; 5],
@@ -511,8 +553,47 @@ mod same_mesh_layout_tests {
 
     fn same_mesh(gate_name: &str) -> ResultsTree {
         let mut tree = ResultsTree::default();
-        add_same_mesh_connection(&mut tree, "Area", &geometry(gate_name), &[row()], ONE).unwrap();
+        add_same_mesh_connection(&mut tree, "Area", &geometry(gate_name), &[row()], ONE, 0)
+            .unwrap();
         tree
+    }
+
+    /// Derived BaldEagle p03, p04 and p18 (HEC-RAS 7.0.2): an armed breach writes ten columns on
+    /// every block, with the two time attributes only once it has started.
+    #[test]
+    fn an_armed_breach_writes_its_variables_and_the_start_time_once_it_starts() {
+        let mut armed = geometry("Gate #1");
+        armed.breach_station = Some(50.0);
+        let written = |started_at| {
+            let mut sample = row();
+            sample.breach = Some(BreachRow {
+                values: [5.0; 10],
+                started_at,
+            });
+            let mut tree = ResultsTree::default();
+            add_mesh_link(&mut tree, &armed, &[sample], ONE, 0).unwrap();
+            let found: Vec<_> = tree
+                .datasets
+                .iter()
+                .filter(|d| d.name.ends_with("SA 2D Area Conn/Dam/Breaching Variables"))
+                .map(|d| {
+                    let names: Vec<String> = d.attrs.iter().map(|a| a.name.clone()).collect();
+                    (d.shape.clone(), names)
+                })
+                .collect();
+            assert_eq!(found.len(), 3, "base, hydrograph and profile blocks");
+            assert!(found.iter().all(|block| *block == found[0]));
+            assert_eq!(found[0].0, Some(vec![1, 10]));
+            found[0].1.clone()
+        };
+        assert_eq!(written(None), ["Centerline Breach", "Variable_Unit"]);
+        assert_eq!(
+            written(Some(3600.0))[2..],
+            ["Breach at Time (Days)", "Breach at"]
+        );
+        // A sample without the row does not fit an armed connection.
+        let mut tree = ResultsTree::default();
+        assert!(add_mesh_link(&mut tree, &armed, &[row()], ONE, 0).is_err());
     }
 
     fn names(list: &[(String, Vec<u64>)]) -> Vec<&str> {
@@ -575,7 +656,7 @@ mod same_mesh_layout_tests {
     #[test]
     fn two_mesh_layout_is_unchanged() {
         let mut tree = ResultsTree::default();
-        add_mesh_link(&mut tree, &geometry("Gate #1"), &[row()], ONE).unwrap();
+        add_mesh_link(&mut tree, &geometry("Gate #1"), &[row()], ONE, 0).unwrap();
         let conn = format!("{BASE}/SA 2D Area Conn/Dam");
         assert_eq!(under(&tree, &conn), owned(gated_layout(true)));
     }
@@ -629,7 +710,7 @@ mod same_mesh_layout_tests {
         let mut unplaced = geometry("");
         unplaced.reference_station = f32::NAN;
         let mut tree = ResultsTree::default();
-        add_same_mesh_connection(&mut tree, "Area", &unplaced, &[row()], ONE).unwrap();
+        add_same_mesh_connection(&mut tree, "Area", &unplaced, &[row()], ONE, 0).unwrap();
         assert!(
             !tree
                 .datasets
@@ -691,7 +772,7 @@ mod same_mesh_layout_tests {
     #[test]
     fn two_mesh_link_adds_no_hard_link() {
         let mut tree = ResultsTree::default();
-        add_mesh_link(&mut tree, &geometry("Gate #1"), &[row()], ONE).unwrap();
+        add_mesh_link(&mut tree, &geometry("Gate #1"), &[row()], ONE, 0).unwrap();
         assert!(tree.hard_links.is_empty());
     }
 }

@@ -8,6 +8,7 @@ use super::{
     FaceTerm, RESIDUAL_AREA_FRACTION, StageFace, StorageCache, add_late_source, face_discharge,
     row_product, valid_conductance,
 };
+use crate::cell_beds::CellBeds;
 use crate::geometry::FlowArea;
 use crate::mesh::Mesh;
 use crate::par::{run_length, run_parts};
@@ -78,7 +79,11 @@ fn grouped<T: Copy + Default, I: Iterator<Item = (usize, T)>>(
 }
 
 /// Split a matrix's stored values at the row boundaries of runs of `run` rows.
-fn split_rows<'v>(mut values: &'v mut [f64], row_ptr: &[usize], run: usize) -> Vec<&'v mut [f64]> {
+pub(super) fn split_rows<'v>(
+    mut values: &'v mut [f64],
+    row_ptr: &[usize],
+    run: usize,
+) -> Vec<&'v mut [f64]> {
     let rows = row_ptr.len() - 1;
     let mut parts = Vec::with_capacity(rows.div_ceil(run));
     for first in (0..rows).step_by(run) {
@@ -96,6 +101,7 @@ fn split_rows<'v>(mut values: &'v mut [f64], row_ptr: &[usize], run: usize) -> V
 pub(super) fn initial_target(
     pool: &ThreadPool,
     area: &FlowArea,
+    beds: &CellBeds,
     storage: &mut StorageCache,
     previous_stage: &[f64],
     source_rates: &[f64],
@@ -126,6 +132,7 @@ pub(super) fn initial_target(
                 let stored = StorageCache::refresh_entry(
                     enabled,
                     area,
+                    beds,
                     cell,
                     previous_stage[cell],
                     &mut bits[offset],
@@ -169,6 +176,8 @@ impl Faces<'_> {
         stage_faces: &mut Vec<StageFace>,
     ) -> Result<(), String> {
         let [a, b] = self.mesh.faces[index].cells;
+        // Closed and flux faces carry no matrix weight.
+        *weight = 0.0;
         let coefficient = |conductance: f64| {
             self.weights
                 .map_or_else(|| self.implicit * conductance, |w| w[index])
@@ -211,7 +220,9 @@ impl Faces<'_> {
 }
 
 /// The face loop and the conductance sums: per face first, then each cell gathers its
-/// faces in face order. `values` and `face_weights` start as zeros.
+/// faces in face order. Every entry of `face_weights`, `conductance_sum` and `values` is
+/// written here, each matrix row cleared to zeros before its faces subtract their weights,
+/// so the buffers may hold anything on entry.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assemble(
     pool: &ThreadPool,
@@ -268,6 +279,7 @@ pub(super) fn assemble(
         let base = row_ptr[first];
         for (offset, (target, sum)) in target.iter_mut().zip(sums).enumerate() {
             let cell = first + offset;
+            values[row_ptr[cell] - base..row_ptr[cell + 1] - base].fill(0.0);
             let range = adjacency.face_start[cell]..adjacency.face_start[cell + 1];
             for &(index, is_first) in &adjacency.faces[range] {
                 let index = index as usize;
@@ -384,6 +396,7 @@ pub(super) fn pressure_product(
 pub(super) fn update_stage(
     pool: &ThreadPool,
     area: &FlowArea,
+    beds: &CellBeds,
     storage: &mut StorageCache,
     stage: &mut [f64],
     delta: &[f64],
@@ -412,6 +425,7 @@ pub(super) fn update_stage(
                 StorageCache::refresh_entry(
                     enabled,
                     area,
+                    beds,
                     first + offset,
                     *z,
                     &mut bits[offset],
