@@ -288,7 +288,7 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
         additional_lateral_weirs: Vec::new(),
         lateral_rules: None,
         initial_pool_spill: 0.0,
-        initial_inline_gate_flow: None,
+        inline_starts: Vec::new(),
         mesh_laterals: Vec::new(),
         mesh_lateral_stability: 1.0,
         bc_up: vec![Some(ExternalBc::Flow(0))],

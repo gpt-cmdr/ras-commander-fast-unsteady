@@ -140,6 +140,7 @@ fn add_connection(
     if n < 2
         || samples.is_empty()
         || !blocks.is_valid()
+        || !blocks.fits(samples.len())
         || g.segment_cells.iter().any(|cells| cells.len() + 1 != n)
         || (0..2).any(|k| g.face_points[k].len() != g.face_point_stations[k].len())
         || samples.iter().any(|s| {
@@ -243,10 +244,19 @@ fn add_connection(
         let mut add = |name: String, width: usize, data: Vec<f32>, attrs| {
             tree.datasets.push(f32_dataset(
                 &name,
-                &[rows.len() as u64, width as u64],
+                &[(data.len() / width.max(1)) as u64, width as u64],
                 &data,
                 attrs,
             ));
+        };
+        // The segment series of a block that writes them as one row of zeros.
+        let zero_segments = blocks.zero_segment_row(index);
+        let segment_values = |get: &dyn Fn(&MeshLinkSample) -> &[f32]| {
+            if zero_segments {
+                vec![0.0; n]
+            } else {
+                values(get)
+            }
         };
         if gated {
             add(
@@ -330,7 +340,7 @@ fn add_connection(
             add(
                 format!("{segments}/Water Surface {tag}"),
                 n,
-                values(&|s| &s.segment_stages[k]),
+                segment_values(&|s| &s.segment_stages[k]),
                 vec![
                     attr_str("Units", "ft"),
                     attr_str(
@@ -343,7 +353,7 @@ fn add_connection(
         add(
             format!("{segments}/Flow"),
             n,
-            values(&|s| &s.segment_flows),
+            segment_values(&|s| &s.segment_flows),
             vec![
                 attr_str("Flow", "Flow Across the given Segment for the Time Step"),
                 attr_str("Units", "cfs"),

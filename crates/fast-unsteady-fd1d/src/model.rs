@@ -8,6 +8,7 @@ use crate::initial::InitialState;
 use crate::network::{EndKind, Network};
 use crate::params::Params;
 use crate::steady::{SteadyModel, SteadyState};
+use crate::storage::UnsetLevel;
 use fast_unsteady_bundle::{Bundle, capability::Forms, ruleset::RuleSet};
 use fast_unsteady_linalg::hec_skyline::{SkylineProfile, SkylineSystem};
 use fast_unsteady_results::time;
@@ -86,7 +87,8 @@ pub struct Model {
     pub(crate) lateral_rules: Option<crate::structure_rules::InlineRules>,
     #[serde(skip)]
     pub(crate) initial_pool_spill: f32,
-    pub(crate) initial_inline_gate_flow: Option<f32>,
+    #[serde(skip)]
+    pub(crate) inline_starts: Vec<crate::structure_path::InlineStart>,
     #[serde(skip)]
     pub mesh_laterals: Vec<crate::lateral_mesh::LateralMesh>,
     #[serde(skip)]
@@ -562,15 +564,27 @@ impl Model {
         };
         let compound =
             fast_unsteady_bundle::storage_connection::compound_river_storage_supported(h)?;
+        let gated_pool_pair = fast_unsteady_bundle::storage_connection::inline_with_gated_pair(h)?;
+        let storage_weir_family =
+            compound || gated_pool_pair || fast_unsteady_bundle::storage_connection::supported(h)?;
+        // Rated crossings beside several pool laterals, only when the caller opted in.
+        let pool_network = if forms.pool_network && layout == Layout::River && !storage_weir_family
+        {
+            fast_unsteady_bundle::lateral_weir::pool_network(h)?
+        } else {
+            None
+        };
+        // End type 5: a storage area heads the reach.
+        let pool_head = pool_network.is_some() && upstream_type.contains(&5);
         let sa = "Geometry/GeomPreprocess/Storage Areas";
         let nsac = if bound_pools {
             vec![0; storage_rows.len()]
-        } else if compound {
+        } else if compound || pool_head {
             i32s(&format!("{sa}/NSAC"))?
         } else {
             Vec::new()
         };
-        let nsacon = if compound {
+        let nsacon = if compound || pool_head {
             i32s(&format!("{sa}/NSACON"))?
         } else {
             Vec::new()
@@ -590,7 +604,7 @@ impl Model {
             &f32s(&format!("{RC}/QSIGNU"))?,
             &f32s(&format!("{RC}/QSIGND"))?,
             width,
-            if compound || bound_pools {
+            if compound || pool_head || bound_pools {
                 storage_rows
             } else {
                 &[]
@@ -598,6 +612,18 @@ impl Model {
             &nsac,
             &nsacon,
         )?;
+        if compound
+            && net
+                .reaches
+                .iter()
+                .any(|reach| matches!(reach.upstream, EndKind::StorageStage { .. }))
+        {
+            return Err(Refusal::unsupported(
+                "network.reach_end_type",
+                "a storage area heads a reach of the compound pool topology",
+                "P2",
+            ));
+        }
         net.upstream_mesh = upstream_mesh;
         net.downstream_mesh = downstream_mesh;
         if let Layout::DirectDownstreamMesh {
@@ -618,16 +644,6 @@ impl Model {
             &i32s(&format!("{SK}/ICSP"))?,
         )
         .map_err(|e| Refusal::invalid(e.to_string()))?;
-        let gated_pool_pair = fast_unsteady_bundle::storage_connection::inline_with_gated_pair(h)?;
-        let storage_weir_family =
-            compound || gated_pool_pair || fast_unsteady_bundle::storage_connection::supported(h)?;
-        // Rated crossings beside several pool laterals, only when the caller opted in.
-        let pool_network = if forms.pool_network && layout == Layout::River && !storage_weir_family
-        {
-            fast_unsteady_bundle::lateral_weir::pool_network(h)?
-        } else {
-            None
-        };
         // The direct and coupled mesh layouts and the pool network all list their lateral rows.
         let listed_laterals = direct
             .as_ref()
@@ -635,11 +651,23 @@ impl Model {
             .or(coupled_pools
                 .as_ref()
                 .map(|pools| pools.laterals.as_slice()))
-            .or(pool_network.as_deref());
+            .or(pool_network.as_ref().map(|net| net.laterals.as_slice()));
+        let pool_links = pool_network
+            .as_ref()
+            .map_or(&[][..], |net| net.links.as_slice());
         let mut additional_lateral_weirs = Vec::new();
-        let lateral_weir = if let Some(ids) = listed_laterals {
+        let mut lateral_weir = if let Some(ids) = listed_laterals {
+            let network = pool_network.is_some();
             let mut laterals = ids.iter().map(|&id| {
-                crate::lateral_weir::read_at(b, &net, &profile, storage_rows, params.gravity, id)
+                crate::lateral_weir::read_at(
+                    b,
+                    &net,
+                    &profile,
+                    storage_rows,
+                    params.gravity,
+                    id,
+                    network,
+                )
             });
             let first = laterals.next().transpose()?;
             additional_lateral_weirs.extend(laterals.collect::<Result<Vec<_>, _>>()?);
@@ -661,6 +689,7 @@ impl Model {
                 storage_rows,
                 params.gravity,
                 2,
+                false,
             )?);
             Some(crate::lateral_weir::read_at(
                 b,
@@ -669,6 +698,7 @@ impl Model {
                 storage_rows,
                 params.gravity,
                 1,
+                false,
             )?)
         } else if fast_unsteady_bundle::lateral_weir::supported(h)?
             || (forms.lateral_gate_and_culvert
@@ -685,16 +715,29 @@ impl Model {
         } else {
             None
         };
+        let mut served = std::collections::BTreeMap::new();
+        for weir in lateral_weir.iter_mut().chain(&mut additional_lateral_weirs) {
+            if let Some(pool) = weir.pool_index() {
+                let count = served.entry(pool).or_insert(0);
+                weir.pool_slot = *count;
+                *count += 1;
+            }
+        }
         let lateral_pool = lateral_weir.as_ref().and_then(|weir| weir.pool_index());
         // Pool rows that a lateral serves: one outside the pool network, where the pools of all
-        // the laterals count once each.
+        // the laterals, links and reach ends count once each.
         let lateral_pool_rows = if pool_network.is_some() {
-            lateral_weir
-                .iter()
-                .chain(&additional_lateral_weirs)
-                .filter_map(|weir| weir.pool_index())
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
+            for (pool, ends) in net.storage_attachments.iter().enumerate() {
+                if !ends.is_empty() {
+                    served.entry(pool).or_insert(0);
+                }
+            }
+            for &link in pool_links {
+                for pool in crate::storage_connection::link_pools(h, link)? {
+                    served.entry(pool).or_insert(0);
+                }
+            }
+            served.len()
         } else {
             usize::from(lateral_pool.is_some())
         };
@@ -757,7 +800,7 @@ impl Model {
             b,
             &net,
             &node_map,
-            allow_centerline_sluice,
+            allow_centerline_sluice || forms.centerline_gate,
             forms,
             rule_station,
             inline_opt_ins,
@@ -768,8 +811,48 @@ impl Model {
                 .iter_mut()
                 .for_each(crate::structure_path::InlineOverflow::use_gate_trials);
         }
+        if forms.breach && layout == Layout::River {
+            let refusal = |detail: String| Refusal::unsupported(crate::breach::KEY, detail, "P2");
+            let sidecar = std::fs::read(&s.boundary_sidecar.path)
+                .map_err(|err| Refusal::invalid(format!("boundary sidecar: {err}")))?;
+            let records =
+                crate::breach::read_records(&String::from_utf8_lossy(&sidecar)).map_err(refusal)?;
+            for record in &records {
+                let inline = inline_overflows
+                    .iter_mut()
+                    .find(|s| s.schematic_node + 1 == record.node);
+                let lateral = lateral_weir
+                    .iter_mut()
+                    .chain(&mut additional_lateral_weirs)
+                    .find(|w| w.schematic_node + 1 == record.node);
+                match (inline, lateral) {
+                    (Some(inline), None) => inline.bind_breach(record)?,
+                    (None, Some(lateral)) => lateral.bind_breach(record)?,
+                    _ => {
+                        return Err(refusal(format!(
+                            "the breach record of node {} matches no inline or lateral structure",
+                            record.node
+                        )));
+                    }
+                }
+            }
+        } else if layout == Layout::River
+            && !allow_centerline_sluice
+            && fast_unsteady_bundle::breach::requires_routing(b)
+        {
+            // The bundle report refuses the plan first; this keeps library callers from solving it
+            // without its breach. The centerline qualification reader is exempt.
+            return Err(Refusal::unsupported(
+                crate::breach::KEY,
+                "active or unresolved breach",
+                "P3",
+            ));
+        }
+        // In the pool network the inline structure and the laterals work independently: every
+        // lateral is an uncontrolled weir into a pool, so there is no lateral rule set to read.
         let lateral_rules = if let (Some(weir), Some(inline)) =
             (&lateral_weir, inline_overflows.first())
+            && pool_network.is_none()
         {
             let unqualified = || {
                 Refusal::unsupported(
@@ -825,11 +908,14 @@ impl Model {
         }
         // The lateral reader has accepted every internal boundary of a coupled layout, so its
         // lateral rows may sit beside the rated crossings, as in the direct mesh layout.
-        let bridges = crate::structure_bridge::Bridge::read_with_storage_laterals(
-            b,
-            &net,
-            coupled || direct_mesh_inflow || pool_network.is_some(),
-        )?;
+        let validated = if pool_network.is_some() {
+            crate::structure_bridge::VALIDATED_NETWORK
+        } else if coupled || direct_mesh_inflow {
+            crate::structure_bridge::VALIDATED_LATERALS
+        } else {
+            &[]
+        };
+        let bridges = crate::structure_bridge::Bridge::read_beside(b, &net, validated)?;
         if coupled {
             accounts::check_coupled_crossings(b, &bridges)?;
         }
@@ -927,7 +1013,11 @@ impl Model {
                 "P5",
             ));
         }
-        let lateral_inflow = crate::lateral_inflow::read(reach_inflows, &node_map, &net, &len_ob)?;
+        let structure = |segment: usize| {
+            bridges.contains_key(&segment) || inline_overflows.iter().any(|s| s.upstream == segment)
+        };
+        let lateral_inflow =
+            crate::lateral_inflow::read(reach_inflows, &node_map, &net, &len_ob, structure)?;
         if inline_overflows.iter().any(|s| s.navigation.is_some())
             && ((inline_overflows.len() == 1
                 && (params.warmup_steps != 0 || !lateral_inflow.is_empty()))
@@ -952,13 +1042,24 @@ impl Model {
         } else {
             storage_rows
         };
+        let levels;
+        let unset_level = if pool_head {
+            let text = std::fs::read_to_string(&s.boundary_sidecar.path)
+                .map_err(|err| Refusal::invalid(format!("boundary sidecar: {err}")))?;
+            levels = crate::steady::ic::read_pool_levels(&text, &net, storage_rows.len())?;
+            UnsetLevel::Listed(&levels)
+        } else if bound_pools {
+            // Pools bound beside a mesh may be unauthored; they start empty at their minimum.
+            UnsetLevel::Empty
+        } else {
+            UnsetLevel::Refuse
+        };
         let storage = crate::storage::read(
             b,
             active_storage_rows,
             pool_inflows,
-            pump.is_some() || gated_pool_pair,
-            // Pools bound beside a mesh may be unauthored; they start empty at their minimum.
-            direct_mesh_inflow || coupled_pools.is_some(),
+            pump.is_some() || gated_pool_pair || pool_network.is_some(),
+            unset_level,
         )?;
         let pump = pump
             .map(|station| station.bind(&storage, lateral_pool, &net))
@@ -1010,7 +1111,7 @@ impl Model {
             }
             weirs
         } else {
-            Vec::new()
+            crate::storage_connection::read_links(b, &storage, &profile, pool_links)?
         };
         let rules = inline_overflows
             .iter()
@@ -1181,105 +1282,102 @@ impl Model {
                 && lateral_rules.is_none()
         });
         let mut restart = None;
-        let (ic, steady, steady_state, initial_pool_spill, initial_inline_gate_flow) =
-            match ic_oracle {
-                None if restart_start => {
-                    if !storage.is_empty() || !inline_overflows.is_empty() || lateral_weir.is_some()
-                    {
-                        return Err(Refusal::unsupported(
-                            "ic.restart_structure",
-                            "restart state for storage, inline or lateral structures",
-                            "P5",
-                        ));
-                    }
-                    let path = fast_unsteady_bundle::restart::input_path(b, &initial_attrs)
-                        .map_err(|e| Refusal::unsupported("ic.restart_file", e, "P5"))?;
-                    let saved = fast_unsteady_bundle::restart::read(&path, &s.file_version, &xs)
-                        .map_err(|e| Refusal::unsupported("ic.restart_file", e, "P5"))?;
-                    if saved.crossing_stages.len() != bridges.len() {
-                        return Err(Refusal::invalid(
-                            "restart crossing count differs from geometry",
-                        ));
-                    }
-                    let crossings = bridges
-                        .values()
-                        .map(|bridge| {
-                            saved
-                                .crossing_stages
-                                .get(&(bridge.schematic_node + 1))
-                                .copied()
-                                .ok_or_else(|| {
-                                    Refusal::invalid(format!(
-                                        "restart is missing bridge {}",
-                                        bridge.label
-                                    ))
-                                })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let ic = InitialState {
-                        z: saved.stage.iter().map(|&z| z as f32).collect(),
-                        q: saved.flow,
-                        source: crate::initial::IcSource::RestartFile,
-                        flows_match_oracle: None,
-                    };
-                    restart = Some(RestartStages {
-                        sections: saved.stage,
-                        crossings,
-                    });
-                    (ic, steady?, Default::default(), 0.0, None)
+        let (ic, steady, steady_state, initial_pool_spill, inline_starts) = match ic_oracle {
+            None if restart_start => {
+                if !storage.is_empty() || !inline_overflows.is_empty() || lateral_weir.is_some() {
+                    return Err(Refusal::unsupported(
+                        "ic.restart_structure",
+                        "restart state for storage, inline or lateral structures",
+                        "P5",
+                    ));
                 }
-                Some(p) => {
-                    let ic = InitialState::from_oracle_with_flow(
-                        b,
-                        p,
-                        &reaches,
-                        nodes,
-                        lateral_weir.is_some(),
-                    )?;
-                    let steady = if has_crossings {
-                        steady?
-                    } else {
-                        steady.ok().flatten()
-                    };
-                    let (st, spill, gate_flow) = steady
-                        .as_ref()
-                        .filter(|_| !has_crossings || gated_pool_pair)
-                        .and_then(|s| {
-                            InitialState::computed_structures(
-                                b,
-                                s,
-                                &net,
-                                &bridges,
-                                &inline_overflows,
-                                startup_weir,
-                                stage,
-                            )
-                            .map(|(_, prof, spill)| (prof.state, spill, prof.inline_gate_flow))
-                            .or_else(|_| {
-                                InitialState::computed(b, s, &net)
-                                    .map(|(_, prof)| (prof.state, 0.0, None))
+                let path = fast_unsteady_bundle::restart::input_path(b, &initial_attrs)
+                    .map_err(|e| Refusal::unsupported("ic.restart_file", e, "P5"))?;
+                let saved = fast_unsteady_bundle::restart::read(&path, &s.file_version, &xs)
+                    .map_err(|e| Refusal::unsupported("ic.restart_file", e, "P5"))?;
+                if saved.crossing_stages.len() != bridges.len() {
+                    return Err(Refusal::invalid(
+                        "restart crossing count differs from geometry",
+                    ));
+                }
+                let crossings = bridges
+                    .values()
+                    .map(|bridge| {
+                        saved
+                            .crossing_stages
+                            .get(&(bridge.schematic_node + 1))
+                            .copied()
+                            .ok_or_else(|| {
+                                Refusal::invalid(format!(
+                                    "restart is missing bridge {}",
+                                    bridge.label
+                                ))
                             })
-                            .ok()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ic = InitialState {
+                    z: saved.stage.iter().map(|&z| z as f32).collect(),
+                    q: saved.flow,
+                    source: crate::initial::IcSource::RestartFile,
+                    flows_match_oracle: None,
+                };
+                restart = Some(RestartStages {
+                    sections: saved.stage,
+                    crossings,
+                });
+                (ic, steady?, Default::default(), 0.0, Vec::new())
+            }
+            Some(p) => {
+                let ic = InitialState::from_oracle_with_flow(
+                    b,
+                    p,
+                    &reaches,
+                    nodes,
+                    lateral_weir.is_some(),
+                )?;
+                let steady = if has_crossings {
+                    steady?
+                } else {
+                    steady.ok().flatten()
+                };
+                let (st, spill, inline_starts) = steady
+                    .as_ref()
+                    .filter(|_| !has_crossings || gated_pool_pair)
+                    .and_then(|s| {
+                        InitialState::computed_structures(
+                            b,
+                            s,
+                            &net,
+                            &bridges,
+                            &inline_overflows,
+                            startup_weir,
+                            stage,
+                        )
+                        .map(|(_, prof, spill)| (prof.state, spill, prof.inline_starts))
+                        .or_else(|_| {
+                            InitialState::computed(b, s, &net)
+                                .map(|(_, prof)| (prof.state, 0.0, Vec::new()))
                         })
-                        .unwrap_or_default();
-                    (ic, steady, st, spill, gate_flow)
-                }
-                None => {
-                    let steady =
-                        steady?.ok_or_else(|| Refusal::invalid("missing steady geometry"))?;
-                    let (ic, prof, spill) = InitialState::computed_structures_with_pools(
-                        b,
-                        &steady,
-                        &net,
-                        &bridges,
-                        &inline_overflows,
-                        startup_weir,
-                        stage,
-                        &storage,
-                    )?;
-                    (ic, Some(steady), prof.state, spill, prof.inline_gate_flow)
-                }
-            };
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                (ic, steady, st, spill, inline_starts)
+            }
+            None => {
+                let steady = steady?.ok_or_else(|| Refusal::invalid("missing steady geometry"))?;
+                let (ic, prof, spill) = InitialState::computed_structures_with_pools(
+                    b,
+                    &steady,
+                    &net,
+                    &bridges,
+                    &inline_overflows,
+                    startup_weir,
+                    stage,
+                    &storage,
+                )?;
+                (ic, Some(steady), prof.state, spill, prof.inline_starts)
+            }
+        };
         // The computed start checks only the first lateral weir for flow at time zero. In the
         // pool network, hold every further weir to the same test.
         if pool_network.is_some()
@@ -1329,7 +1427,7 @@ impl Model {
             additional_lateral_weirs,
             lateral_rules,
             initial_pool_spill,
-            initial_inline_gate_flow,
+            inline_starts,
             mesh_laterals,
             mesh_lateral_stability,
             bc_up,

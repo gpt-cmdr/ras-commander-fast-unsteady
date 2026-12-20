@@ -1,10 +1,11 @@
 //! Finite-difference inline results at the accepted solve and each output cadence.
 
 use crate::Refusal;
+use crate::breach::Opening;
 use crate::engine::Engine;
 use crate::lateral_culvert::InlineStages;
-use crate::structure_path::{InlineFlow, InlineOverflow};
-use fast_unsteady_results::InlineSeries;
+use crate::structure_path::{BreachFlow, InlineFlow, InlineOverflow};
+use fast_unsteady_results::{BreachStart, InlineBreachSeries, InlineSeries};
 
 #[derive(Debug, Clone)]
 pub struct InlineOutput {
@@ -18,6 +19,9 @@ pub struct InlineOutput {
     step_gates: Option<(f32, bool)>,
     sampled: [bool; 3],
     pending: [Option<usize>; 3],
+    breach: [Vec<f32>; 3],
+    /// Elapsed seconds at which the structure's breach started.
+    pub(crate) breach_started_at: Option<f64>,
 }
 
 impl InlineOutput {
@@ -31,6 +35,8 @@ impl InlineOutput {
             step_gates: None,
             sampled: [false; 3],
             pending: [None; 3],
+            breach: Default::default(),
+            breach_started_at: None,
             observed_openings: structure.observed.as_ref().map(|_| {
                 structure
                     .openings_at(0.0)
@@ -131,14 +137,26 @@ impl InlineOutput {
                         "P2",
                     )
                 })?;
-            if s.rule_initial_stage.is_some() {
-                flow.gate = m.initial_inline_gate_flow.ok_or_else(|| {
-                    Refusal::unsupported(
-                        "output.inline_start_gate",
-                        "rule structure's steady gate subtotal is outside the implemented regime",
-                        "P2",
-                    )
-                })?;
+            if s.prescribed_start_stage.is_some() {
+                let start = m
+                    .inline_starts
+                    .iter()
+                    .find(|start| start.upstream == i)
+                    .ok_or_else(|| {
+                        Refusal::unsupported(
+                            "output.inline_start_gate",
+                            "the structure's steady start is outside the implemented regime",
+                            "P2",
+                        )
+                    })?;
+                if s.rules.is_some() {
+                    flow.gate = start.flow.gate;
+                } else {
+                    // With scheduled gates the whole row is the steady solution, found before
+                    // the prescribed stage replaced its headwater.
+                    flow = start.flow;
+                    self.gate_sample.clone_from(&start.gates);
+                }
             }
             (flow, self.gate_sample.as_slice())
         } else {
@@ -162,8 +180,15 @@ impl InlineOutput {
             let closed = gate_sample.iter().all(|&[q, _]| q == 0.0);
             self.step_gates = Some((gates, closed));
         }
+        let breach = s.breach.as_ref().map(|data| {
+            let row = breach_row(e.asm.inline[index].breach.opening(), flow.breach);
+            (row, if data.is_piping() { 7 } else { 6 })
+        });
         for (block, on) in sample_at.into_iter().enumerate() {
             if on {
+                if let Some((row, width)) = &breach {
+                    self.breach[block].extend(&row[..*width]);
+                }
                 self.structure[block].extend([total, hw, tw, weir]);
                 if s.writes_total_gate() {
                     self.pending[block] = Some(self.structure[block].len());
@@ -177,7 +202,11 @@ impl InlineOutput {
         Ok(())
     }
 
-    pub(crate) fn series<'a>(&'a self, s: &'a InlineOverflow) -> InlineSeries<'a> {
+    pub(crate) fn series<'a>(
+        &'a self,
+        s: &'a InlineOverflow,
+        sim_start: fast_unsteady_results::time::Instant,
+    ) -> InlineSeries<'a> {
         let block_slices =
             |b: &'a [Vec<f32>; 3]| [b[0].as_slice(), b[1].as_slice(), b[2].as_slice()];
         InlineSeries {
@@ -198,8 +227,47 @@ impl InlineOutput {
                 .zip(&self.gates)
                 .map(|(name, g)| (name.as_str(), block_slices(g)))
                 .collect(),
+            breach: s.breach.as_ref().map(|data| InlineBreachSeries {
+                piping: data.is_piping(),
+                blocks: block_slices(&self.breach),
+                start: self
+                    .breach_started_at
+                    .map(|seconds| BreachStart::new(sim_start, seconds)),
+            }),
         }
     }
+}
+
+/// One `Breaching Variables` row: bottom width, bottom, side slopes, flow, velocity and pipe top.
+/// Nothing is known before the breach, a pipe has no side slopes and an open breach has no top.
+/// The last column is written for a piping failure only.
+fn breach_row(opening: Option<Opening>, flow: Option<BreachFlow>) -> [f32; 7] {
+    let Some((opening, flow)) = opening.zip(flow) else {
+        return [f32::NAN; 7];
+    };
+    let slope = if opening.top.is_some() {
+        f32::NAN
+    } else {
+        opening.side_slope
+    };
+    // An opening still above the water has neither flow nor velocity while the rest of the weir
+    // runs (BaldEagleDamBrk p11), and zeros while no part of the weir does (p05, overtopping).
+    let [discharge, velocity] = if flow.area > 0.0 {
+        [flow.discharge, flow.discharge / flow.area]
+    } else if flow.weir_runs {
+        [f32::NAN; 2]
+    } else {
+        [0.0; 2]
+    };
+    [
+        opening.width,
+        opening.bottom,
+        slope,
+        slope,
+        discharge,
+        velocity,
+        opening.top.unwrap_or(f32::NAN),
+    ]
 }
 
 /// Native writes the Base, DSS Profile and DSS Hydrograph blocks in that order, each over

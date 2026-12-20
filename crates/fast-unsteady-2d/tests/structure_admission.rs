@@ -15,7 +15,7 @@ fn retained_bald_eagle_mesh_link_gates() {
     // p03 (Sayers Dam, no breach) fits the experimental form: the reader builds it, and the route
     // precheck refuses its connection under the opt-in key. The stock
     // plan's other refusals (curve-number infiltration without rain, percent impervious) belong
-    // to other gates, and its calibration-region output is refused by the CLI capability layer.
+    // to other gates; its calibration-region output is written by the diffusion-wave route.
     let p03 = Bundle::open(&cases.join("BE03/pre/BaldEagleDamBrk.p03.tmp.hdf"), None).unwrap();
     assert_eq!(Model::read(&p03).unwrap().same_mesh_count(), 1);
     let refused: Vec<_> = route::precheck(&p03)

@@ -2,6 +2,7 @@
 
 use crate::Refusal;
 use crate::assemble::Iterate;
+use crate::breach::{Growth, Opening, Progress, Record, crest_at, cut_crest, pipe_discharge};
 use crate::htab::XsProps;
 use crate::lateral_culvert::{InlineCulvert, InlineStages};
 use crate::libm::powf;
@@ -43,7 +44,9 @@ pub(crate) struct InlineOverflow {
     user_curves: Vec<UserGateCurve>,
     elevation_controls: Option<Vec<ElevationControl>>,
     pub(crate) rules: Option<InlineRules>,
-    pub(crate) rule_initial_stage: Option<f32>,
+    /// The authored starting headwater of a structure with rules, or with scheduled gates in a
+    /// storage-area network. It replaces the steady headwater in the initial profile.
+    pub(crate) prescribed_start_stage: Option<f32>,
     pub(crate) navigation: Option<Navigation>,
     pub(crate) navigation_initial_stage: Option<f32>,
     embankment: Vec<[[f32; 2]; 2]>,
@@ -57,10 +60,27 @@ pub(crate) struct InlineOverflow {
     gate_trials: bool,
     #[serde(skip)]
     culverts: Vec<InlineCulvert>,
+    pub(crate) breach: Option<InlineBreach>,
+}
+
+/// A breach of the embankment beside the gates.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct InlineBreach {
+    growth: Growth,
+    station: f32,
+    pipe_coefficient: f32,
+    weir_coefficient: f32,
+}
+
+impl InlineBreach {
+    pub(crate) fn is_piping(&self) -> bool {
+        self.growth.is_piping()
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct InlineState {
+    pub(crate) breach: Progress,
     pub(crate) flow: Option<InlineFlow>,
     pub(crate) gates: Vec<[f32; 2]>,
     pub(crate) openings: Vec<f32>,
@@ -110,11 +130,15 @@ impl InlineOverflow {
         let compound = types.contains(&5) && types.iter().all(|&kind| matches!(kind, 2 | 5));
         // A pump between cross sections beside one inline structure, when the caller opted in.
         let with_pump = forms.reach_pump && types == [7, 2];
+        // Beside the crossings, pool laterals and pool links of an opted-in storage-area network.
+        let in_network =
+            forms.pool_network && fast_unsteady_bundle::lateral_weir::pool_network(h)?.is_some();
         if types.contains(&2)
             && types != [2]
             && !with_lateral
             && !with_pump
             && !compound
+            && !in_network
             && !fast_unsteady_bundle::storage_connection::inline_with_gated_pair(h)?
         {
             return Err(unsupported(
@@ -134,6 +158,7 @@ impl InlineOverflow {
                     ibc,
                     with_lateral,
                     with_pump,
+                    in_network,
                     allow_centerline_sluice,
                     pump_station,
                     opt_ins,
@@ -152,6 +177,7 @@ impl InlineOverflow {
         ibc: usize,
         with_lateral: bool,
         with_pump: bool,
+        in_network: bool,
         allow_centerline_sluice: bool,
         pump_station: Option<&str>,
         opt_ins: InlineOptIns,
@@ -664,10 +690,13 @@ impl InlineOverflow {
             .iter()
             .flat_map(|seg| seg.iter().map(|p| p[1]))
             .fold(f32::INFINITY, f32::min);
+        let controls_absent = controls.is_none();
         let elevation_controls =
             controls.map(|controls| names.iter().map(|name| controls[&name[0]]).collect());
         let gate_names: Vec<_> = names.into_iter().map(|n| n[0].clone()).collect();
-        let rule_initial_stage = if rules.is_some() {
+        let scheduled =
+            controls_absent && navigation.is_none() && observed.is_none() && rules.is_none();
+        let prescribed_start_stage = if rules.is_some() || (in_network && scheduled) {
             crate::structure_rules::initial_stage(&t, sections, upstream)?
         } else {
             None
@@ -706,7 +735,7 @@ impl InlineOverflow {
             user_curves,
             elevation_controls,
             rules,
-            rule_initial_stage,
+            prescribed_start_stage,
             navigation,
             navigation_initial_stage,
             embankment,
@@ -717,7 +746,59 @@ impl InlineOverflow {
             observed,
             gate_trials: false,
             culverts,
+            breach: None,
         })
+    }
+
+    /// Attach the breach of a sidecar record to this structure.
+    pub(crate) fn bind_breach(&mut self, record: &Record) -> Result<(), Refusal> {
+        let refusal = |detail: &str| {
+            Refusal::unsupported(
+                crate::breach::KEY,
+                format!("inline structure {}: {detail}", self.label),
+                "P2",
+            )
+        };
+        if self.breach.is_some() {
+            return Err(refusal("more than one breach record"));
+        }
+        if record.lateral || record.second_flag {
+            return Err(refusal("the record has the controls of another structure"));
+        }
+        if self.ogee.is_none()
+            || self.observed.is_some()
+            || self.rules.is_some()
+            || self.navigation.is_some()
+            || self.elevation_controls.is_some()
+            || !self.culverts.is_empty()
+            || !self.user_curves.is_empty()
+        {
+            return Err(refusal(
+                "a breach needs an ogee crest and gates with prescribed openings",
+            ));
+        }
+        let crest = crest_at(&self.embankment, record.station)
+            .filter(|&crest| crest > record.final_invert)
+            .filter(|&crest| record.pipe_center.is_none_or(|center| crest > center))
+            .ok_or_else(|| refusal("the breach does not cut the crest"))?;
+        let last = Opening {
+            width: record.final_width,
+            bottom: record.final_invert,
+            side_slope: record.side_slope,
+            top: None,
+        };
+        if cut_crest(&self.embankment, record.station, last).is_none() {
+            return Err(refusal(
+                "the final breach extends past the crest or over a gate bay",
+            ));
+        }
+        self.breach = Some(InlineBreach {
+            growth: record.growth(crest),
+            station: record.station,
+            pipe_coefficient: record.pipe_coefficient,
+            weir_coefficient: record.weir_coefficient,
+        });
+        Ok(())
     }
 
     /// Use the gate starting trials and standard gravity for this structure.
@@ -896,13 +977,10 @@ impl InlineOverflow {
             return true;
         }
         let energy = Self::energy(m, i, z[i], q[i], &props[i]);
-        // The all-user-curve form (TU05) takes the true downstream energy on forward rows
-        // (native solve 359, the first forward row where the 0.95 energy-ratio blend applies).
-        let tail_energy = if m.lateral_rules.is_some() || self.user_curve_only() {
-            Self::energy(m, j, z[j], q[j], &props[j])
-        } else {
-            z[j] + Self::velocity_head(m, i, z[i], q[j], &props[i])
-        };
+        // The tailwater energy uses the velocity head of the downstream section. It matters once the
+        // energy ratio passes 0.95: BaldEagleDamBrk p03 and p11 after the breach, and TU05 from
+        // native solve 359.
+        let tail_energy = Self::energy(m, j, z[j], q[j], &props[j]);
         if let Some(flow) = state.rules.fixed_flow() {
             if self.gates.len() != 1 || energy > self.crest_floor {
                 return false;
@@ -919,6 +997,7 @@ impl InlineOverflow {
                 gradient_head: 0.0,
                 weir: 0.0,
                 gate: flow,
+                breach: None,
             });
             sys.a[mq] = theta;
             sys.a[mz] = -0.0;
@@ -939,7 +1018,6 @@ impl InlineOverflow {
                     gate_groups: self.gates.len(),
                     stages: it.zold,
                     flows: it.qold,
-                    len_ob: &m.len_ob,
                 },
                 |opening| {
                     let maximum = navigation.maximum_opening();
@@ -980,8 +1058,14 @@ impl InlineOverflow {
             down_energy: tail_energy,
             down_stage: z[j],
         };
+        let opening = self.breach.as_ref().and_then(|breach| {
+            breach
+                .growth
+                .advance(&mut state.breach, it.t_bc, it.dt, z[i])
+        });
         let Some(mut result) = self
             .evaluate_openings_noting(
+                opening,
                 state.openings.iter().copied(),
                 energy,
                 z[j],
@@ -1015,6 +1099,7 @@ impl InlineOverflow {
                     tail_energy
                 };
                 let flow = self.evaluate_openings_noting(
+                    opening,
                     state.openings.iter().copied(),
                     up_energy,
                     down,
@@ -1227,7 +1312,7 @@ impl InlineOverflow {
         down: &crate::steady::Hyd,
     ) -> Option<crate::steady::Hyd> {
         if let Some(stage) = self
-            .rule_initial_stage
+            .prescribed_start_stage
             .or(self.navigation_initial_stage)
             .or_else(|| self.navigation.map(Navigation::initial_stage))
         {
@@ -1261,19 +1346,26 @@ impl InlineOverflow {
         )
     }
 
-    /// The steady inline calculation fills the gate subtotal before the prescribed
-    /// rule stage replaces the computed headwater in the initial profile.
-    pub(crate) fn initial_rule_gate_flow(
+    /// The steady inline calculation fills the structure's flows before the prescribed
+    /// stage replaces the computed headwater in the initial profile.
+    pub(crate) fn steady_start(
         &self,
         context: &crate::steady::SteadyCtx,
         mut state: crate::steady::SteadyState,
         xs: &crate::steady::XsSteady,
         initial_flow: f32,
         down: &crate::steady::Hyd,
-    ) -> Option<f32> {
+    ) -> Option<InlineStart> {
         let hw = self.initial_free_headwater(context, &mut state, xs, initial_flow, down, true)?;
-        self.evaluate(0.0, hw.eg, down.ws, down.eg, context.g, |_, _| {})
-            .map(|flow| flow.gate)
+        let mut gates = Vec::with_capacity(self.gates.len());
+        let flow = self.evaluate(0.0, hw.eg, down.ws, down.eg, context.g, |q, opening| {
+            gates.push([q, opening]);
+        })?;
+        Some(InlineStart {
+            upstream: self.upstream,
+            flow,
+            gates,
+        })
     }
 
     fn initial_free_headwater(
@@ -1529,6 +1621,7 @@ impl InlineOverflow {
         gate_output: impl FnMut(f32, f32),
     ) -> Option<InlineFlow> {
         self.evaluate_openings_noting(
+            None,
             openings,
             headwater,
             tailwater,
@@ -1541,9 +1634,12 @@ impl InlineOverflow {
 
     /// [`Self::evaluate_openings`] that also leaves in `stop` the reason a broad-crested sluice
     /// state fell outside the free-flow regime: the structure, gate, failed test and state.
+    /// `breach` is the breach opening of the current step. An open breach joins the weir flow; a
+    /// pipe adds to the total only.
     #[allow(clippy::too_many_arguments)]
     fn evaluate_openings_noting(
         &self,
+        breach: Option<Opening>,
         openings: impl Iterator<Item = f32>,
         headwater: f32,
         tailwater: f32,
@@ -1563,12 +1659,35 @@ impl InlineOverflow {
         let mut wet_area = 0.0;
         let mut weighted_submergence = 0.0;
         let mut weighted_head = 0.0;
-        let wet_crest = if headwater <= tailwater || headwater - self.crest_floor <= 0.01 {
+        let active = self.breach.as_ref().zip(breach);
+        let cut = match active {
+            Some((data, opening)) if opening.top.is_none() => {
+                let cut = cut_crest(&self.embankment, data.station, opening)?;
+                Some((cut, opening.bottom, data.weir_coefficient))
+            }
+            _ => None,
+        };
+        let (crest, crest_floor, in_breach, breach_coefficient) = match &cut {
+            Some((cut, bottom, coefficient)) => (
+                cut.spans.as_slice(),
+                self.crest_floor.min(*bottom),
+                cut.breach.clone(),
+                *coefficient,
+            ),
+            None => (self.embankment.as_slice(), self.crest_floor, 0..0, 0.0),
+        };
+        // The least head is added to the crest in float32: at BaldEagleDamBrk p04 step 173 a
+        // headwater of 657.01001 ft over a 657 ft crest is still dry in HEC-RAS 7.0.2.
+        let wet_crest = if headwater <= tailwater || headwater <= crest_floor + 0.01 {
             &[][..]
         } else {
-            self.embankment.as_slice()
+            crest
         };
-        for &[[x0, z0], [x1, z1]] in wet_crest {
+        let mut breach_flow = active.map(|_| BreachFlow {
+            weir_runs: !wet_crest.is_empty(),
+            ..BreachFlow::default()
+        });
+        for (piece, &[[x0, z0], [x1, z1]]) in wet_crest.iter().enumerate() {
             let invert = z0.min(z1);
             if headwater <= invert {
                 continue;
@@ -1608,8 +1727,16 @@ impl InlineOverflow {
                 let crest = (zl + zr) * 0.5;
                 let (submergence_factor, submergence) =
                     ogee.submergence(crest, head, headwater, tailwater, tail_energy);
-                let q =
-                    submergence_factor * self.weir_coefficient * ogee.correction(head) * w * power;
+                let coefficient = if in_breach.contains(&piece) {
+                    breach_coefficient
+                } else {
+                    self.weir_coefficient
+                };
+                let q = submergence_factor * coefficient * ogee.correction(head) * w * power;
+                if let Some(sum) = breach_flow.as_mut().filter(|_| in_breach.contains(&piece)) {
+                    sum.discharge += q;
+                    sum.area += w * head;
+                }
                 weighted_submergence += submergence * q;
                 weighted_head += head.min(headwater - tailwater) * q;
                 q
@@ -1782,9 +1909,40 @@ impl InlineOverflow {
             gate_output(q, opening);
             upstream_slope += dz;
         }
+        let mut discharge = q_weir + total_gate;
+        if let (Some((data, opening)), Some(ogee), Some(sum)) =
+            (active, self.ogee, breach_flow.as_mut())
+            && let Some(top) = opening.top
+        {
+            let (q, area, [dz, orifice_dz]) = pipe_discharge(
+                opening,
+                top,
+                headwater,
+                tailwater,
+                [data.pipe_coefficient, data.weir_coefficient],
+                gravity + gravity,
+                powf,
+                |depth, _| {
+                    let bottom = opening.bottom;
+                    ogee.correction(depth)
+                        * ogee
+                            .submergence(bottom, depth, headwater, tailwater, tail_energy)
+                            .0
+                },
+            );
+            discharge += q;
+            // A flowing pipe keeps analytic slopes, and its orifice part takes the opposite slope
+            // on the tailwater, even when it is free. The solved flows of BaldEagleDamBrk p02
+            // show it: at the steps HEC-RAS 7.0.2 solves without iteration for the orifice, and
+            // in the weir blend (steps 15 to 17).
+            upstream_slope += dz;
+            downstream_slope -= orifice_dz;
+            sum.discharge = q;
+            sum.area = area;
+        }
         Some(InlineFlow {
             total: GateFlow {
-                discharge: q_weir + total_gate,
+                discharge,
                 upstream_slope,
             },
             downstream_slope,
@@ -1792,11 +1950,21 @@ impl InlineOverflow {
             gradient_head,
             weir: q_weir,
             gate: total_gate,
+            breach: breach_flow,
         })
     }
 }
 
-#[derive(Clone, Copy)]
+/// The steady solution at an inline structure whose starting headwater is prescribed.
+#[derive(Debug, Clone)]
+pub(crate) struct InlineStart {
+    pub(crate) upstream: usize,
+    pub(crate) flow: InlineFlow,
+    /// Discharge and opening of each gate group.
+    pub(crate) gates: Vec<[f32; 2]>,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct InlineFlow {
     pub total: GateFlow,
     pub downstream_slope: f32,
@@ -1804,6 +1972,16 @@ pub(crate) struct InlineFlow {
     gradient_head: f32,
     pub weir: f32,
     pub gate: f32,
+    /// Flow through the breach. An open breach is also part of `weir`.
+    pub breach: Option<BreachFlow>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BreachFlow {
+    pub(crate) discharge: f32,
+    pub(crate) area: f32,
+    /// Whether the headwater stands above the lowest point of the crest or of the open breach.
+    pub(crate) weir_runs: bool,
 }
 
 struct WeirProfile {
@@ -2010,7 +2188,7 @@ mod tests {
             user_curves: Vec::new(),
             elevation_controls: None,
             rules: None,
-            rule_initial_stage: None,
+            prescribed_start_stage: None,
             navigation: None,
             navigation_initial_stage: None,
             embankment: Vec::new(),
@@ -2021,7 +2199,120 @@ mod tests {
             observed: None,
             gate_trials: false,
             culverts: Vec::new(),
+            breach: None,
         }
+    }
+
+    /// The sluice structure under a level ogee crest at 683 ft, with a piping breach at 5250.
+    fn breached_dam() -> InlineOverflow {
+        let mut inline = sluice_structure();
+        inline.ogee = Some(Ogee { design_head: 20.0 });
+        inline.weir_coefficient = 3.82;
+        inline.embankment = vec![[[0.0, 683.0], [6980.0, 683.0]]];
+        inline.crest_floor = 683.0;
+        inline.bind_breach(&breach_record(BREACH)).unwrap();
+        inline
+    }
+
+    fn breach_record(text: &str) -> Record {
+        crate::breach::read_records(text).unwrap()[0]
+    }
+
+    const BREACH: &str = "Breach Data\n       1\n\
+        \x20    100    5250      .5       T       F                             2.6       0       T       T               0\n\
+        \x20    446     585              .9      .9       T       F       1\n\
+        \x20    658      0.     3.2     620       T       F       F                       F       F\n\
+        \x20      2\n       0       0       1       1\nHydrograph Data\n";
+
+    fn breach_flow(inline: &InlineOverflow, opening: Option<Opening>, up: f32) -> InlineFlow {
+        inline
+            .evaluate_openings_noting(
+                opening,
+                [4.0].into_iter(),
+                up,
+                590.0,
+                590.0,
+                32.174,
+                |_, _| {},
+                &Cell::new(None),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_pipe_adds_to_the_total_and_an_open_breach_to_the_weir() {
+        let inline = breached_dam();
+        let closed = breach_flow(&inline, None, 660.0);
+        assert!(closed.breach.is_none() && closed.weir == 0.0);
+
+        let pipe = Opening {
+            width: 10.0,
+            bottom: 615.0,
+            side_slope: 0.0,
+            top: Some(625.0),
+        };
+        let flow = breach_flow(&inline, Some(pipe), 660.0);
+        let breach = flow.breach.unwrap();
+        // Full orifice flow at coefficient 0.5 under 40 ft of head over the pipe center.
+        let orifice = 0.5 * 100.0 * (64.348_f32 * 40.0).sqrt();
+        assert!((breach.discharge - orifice).abs() < 0.01);
+        assert_eq!((breach.area, flow.weir), (100.0, 0.0));
+        assert_eq!(flow.total.discharge, flow.gate + breach.discharge);
+        // Analytic slopes: half the flow over the head, with the opposite sign on the tailwater.
+        assert!(!flow.needs_difference);
+        assert!((flow.downstream_slope + orifice / 80.0).abs() < 1e-3);
+        let gates_alone = closed.total.upstream_slope;
+        assert!((flow.total.upstream_slope - gates_alone + flow.downstream_slope).abs() < 1e-3);
+
+        let open = Opening {
+            width: 40.0,
+            bottom: 640.0,
+            side_slope: 0.5,
+            top: None,
+        };
+        let flow = breach_flow(&inline, Some(open), 660.0);
+        let breach = flow.breach.unwrap();
+        // Bottom at the design head, each side at its mean head of 10 ft.
+        let bottom = 2.6 * 40.0 * 20.0_f32.powf(1.5);
+        let side = 2.6 * Ogee { design_head: 20.0 }.correction(10.0) * 10.0 * 10.0_f32.powf(1.5);
+        assert!((breach.discharge - (bottom + 2.0 * side)).abs() < 0.1);
+        assert!((breach.area - (800.0 + 200.0)).abs() < 1e-3);
+        assert_eq!(flow.weir, breach.discharge);
+        assert_eq!(flow.total.discharge, flow.weir + flow.gate);
+
+        // Over the crest the cut replaces its part of the embankment.
+        let over = breach_flow(&inline, Some(open), 684.0);
+        let whole = breach_flow(&inline, None, 684.0);
+        let replaced = whole.weir * (40.0 + 43.0) / 6980.0;
+        let rest = over.weir - over.breach.unwrap().discharge;
+        assert!((rest - (whole.weir - replaced)).abs() < 1.0);
+    }
+
+    #[test]
+    fn breaches_outside_the_inline_form_are_refused() {
+        let refused = |change: fn(&mut InlineOverflow), record: &str| {
+            let mut inline = breached_dam();
+            inline.breach = None;
+            change(&mut inline);
+            inline
+                .bind_breach(&breach_record(record))
+                .unwrap_err()
+                .feature
+        };
+        for change in [
+            (|s| s.ogee = None) as fn(&mut InlineOverflow),
+            |s| s.elevation_controls = Some(Vec::new()),
+            |s| s.embankment = vec![[[0.0, 683.0], [5300.0, 683.0]]],
+            |s| s.embankment = vec![[[0.0, 619.0], [6980.0, 619.0]]],
+        ] {
+            assert_eq!(refused(change, BREACH), "plan.breach");
+        }
+        let lateral = BREACH.replace("T       F       1\n", "T       T       1\n");
+        assert_ne!(lateral, BREACH);
+        assert_eq!(refused(|_| {}, &lateral), "plan.breach");
+        let mut twice = breached_dam();
+        let second = twice.bind_breach(&breach_record(BREACH));
+        assert_eq!(second.unwrap_err().feature, "plan.breach");
     }
 
     /// The switch is off on a structure as read, and turning it on marks every sluice group.
@@ -2063,6 +2354,7 @@ mod tests {
                     gradient_head: 0.0,
                     weir: 0.0,
                     gate: discharge,
+                    breach: None,
                 };
                 let hyd = Hyd {
                     ws: stage,
@@ -2119,6 +2411,7 @@ mod tests {
         let stop = Cell::new(None::<String>);
         // A head of 3 ft over the invert with a 4 ft opening is below 1.25 openings.
         let flow = inline.evaluate_openings_noting(
+            None,
             [4.0].into_iter(),
             593.0,
             589.0,
@@ -2151,6 +2444,7 @@ mod tests {
         let inline = sluice_structure();
         let stop = Cell::new(None::<String>);
         let flow = inline.evaluate_openings_noting(
+            None,
             [4.0].into_iter(),
             593.0,
             589.0,
@@ -2192,6 +2486,7 @@ mod tests {
         let inline = sluice_structure();
         let stop = Cell::new(None::<String>);
         let flow = inline.evaluate_openings_noting(
+            None,
             [4.0].into_iter(),
             610.0,
             589.0,

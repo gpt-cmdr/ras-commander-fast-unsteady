@@ -42,7 +42,8 @@ pub enum Gate {
     DeficitConstant,
     /// Fixed-step FV 1D and diffusion-wave 2D lateral exchange.
     CoupledFv1d,
-    /// Write land-cover calibration-region output on a supported 2D-only diffusion-wave plan.
+    /// Former opt-in for 2D-only diffusion-wave calibration-region output, now the default.
+    /// The key is still accepted and changes nothing.
     CalibrationRegions2d,
     /// Fixed-step SWE-ELM with an SCS curve-number loss layer.
     SweCurveNumber,

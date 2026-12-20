@@ -9,8 +9,12 @@ use fast_unsteady_bundle::lateral_inflow::LateralInflow;
 #[derive(Clone, Debug)]
 pub(crate) struct Inflow {
     segments: std::ops::Range<usize>,
-    /// Native uniform weighting uses Q / sum(SLGV), then multiplies by each segment length.
-    total_length: Option<f32>,
+    /// Native uniform weighting uses Q / sum(SLGV), then multiplies by each segment length. A
+    /// segment spanned by a bridge, culvert or inline structure has no length here: its rows take
+    /// no inflow, and the other segments share the whole hydrograph.
+    uniform: Option<(f32, Vec<f32>)>,
+    /// The spanned segments of a uniform inflow and their lengths, for [`reported`].
+    spanned: Vec<(usize, f32)>,
     ordinates: Vec<(f32, f32)>,
     /// Critical-boundary change threshold (cfs) for time slicing.
     critical: Option<f32>,
@@ -53,6 +57,7 @@ pub(crate) fn read(
     node_map: &SectionIndex,
     net: &Network,
     len_ob: &[f32],
+    structure: impl Fn(usize) -> bool,
 ) -> Result<Vec<Inflow>, Refusal> {
     let xs = |id: usize| node_map.section(id, "lateral inflow");
     inflows
@@ -73,21 +78,33 @@ pub(crate) fn read(
                     )));
                 }
                 let segments = i..stop;
-                let total_length = if end.is_some() {
-                    let lengths = &len_ob[segments.clone()];
+                let uniform = if end.is_some() {
+                    let lengths: Vec<_> = segments
+                        .clone()
+                        .map(|s| if structure(s) { 0.0 } else { len_ob[s] })
+                        .collect();
                     let sum: f32 = lengths.iter().copied().sum();
-                    if !sum.is_finite() || sum <= 0.0 || lengths.iter().any(|&l| l <= 0.0) {
+                    if !sum.is_finite()
+                        || sum <= 0.0
+                        || segments.clone().any(|s| !structure(s) && len_ob[s] <= 0.0)
+                    {
                         return Err(Refusal::invalid(
                             "uniform lateral inflow has invalid reach lengths",
                         ));
                     }
-                    Some(sum)
+                    Some((sum, lengths))
                 } else {
                     None
                 };
+                let spanned = segments
+                    .clone()
+                    .filter(|&s| uniform.is_some() && structure(s))
+                    .map(|s| (s, len_ob[s]))
+                    .collect();
                 Ok(Inflow {
                     segments,
-                    total_length,
+                    uniform,
+                    spanned,
                     ordinates,
                     critical,
                 })
@@ -142,16 +159,16 @@ pub(crate) fn flows(inflows: &[Inflow], t: f32) -> Vec<f32> {
 }
 
 /// Updates the continuity source at each segment and returns the unpartitioned inflow sum.
-pub(crate) fn evaluate(inflows: &[Inflow], len_ob: &[f32], t: f32, by_segment: &mut [f32]) -> f64 {
+pub(crate) fn evaluate(inflows: &[Inflow], t: f32, by_segment: &mut [f32]) -> f64 {
     by_segment.fill(0.0);
     let mut sum64 = 0.0;
     for inflow in inflows {
         let q = at_hours(&inflow.ordinates, t);
         sum64 += f64::from(q);
         let range = inflow.segments.clone();
-        if let Some(total) = inflow.total_length {
+        if let Some((total, lengths)) = &inflow.uniform {
             let rate = q / total;
-            for (segment, length) in by_segment[range.clone()].iter_mut().zip(&len_ob[range]) {
+            for (segment, length) in by_segment[range].iter_mut().zip(lengths) {
                 *segment += rate * length;
             }
         } else {
@@ -159,4 +176,46 @@ pub(crate) fn evaluate(inflows: &[Inflow], len_ob: &[f32], t: f32, by_segment: &
         }
     }
     sum64
+}
+
+/// The `Flow Lateral` row for the source `by_segment` of [`evaluate`]. HEC-RAS 7.0.2 also writes
+/// the uniform rate times the length at the section above a bridge, although that segment takes
+/// no inflow (all eight bridges of BaldEagleDamBrk p04).
+pub(crate) fn reported(inflows: &[Inflow], t: f32, by_segment: &[f32], row: &mut Vec<f32>) {
+    row.clear();
+    row.extend_from_slice(by_segment);
+    for inflow in inflows {
+        if let Some((total, _)) = &inflow.uniform {
+            let rate = at_hours(&inflow.ordinates, t) / total;
+            for &(segment, length) in &inflow.spanned {
+                row[segment] += rate * length;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A structure segment takes nothing, and the rest still receive the whole hydrograph.
+    #[test]
+    fn uniform_inflow_skips_structures_and_keeps_its_volume() {
+        let inflow = Inflow {
+            segments: 1..4,
+            uniform: Some((400.0, vec![100.0, 0.0, 300.0])),
+            spanned: vec![(2, 50.0)],
+            ordinates: vec![(0.0, 8.0), (1.0, 8.0)],
+            critical: None,
+        };
+        let inflows = [inflow];
+        let mut by_segment = [9.0; 5];
+        let total = evaluate(&inflows, 0.5, &mut by_segment);
+        assert_eq!(by_segment, [0.0, 2.0, 0.0, 6.0, 0.0]);
+        assert_eq!(total, 8.0);
+        // The output row still shows the structure segment's share.
+        let mut row = Vec::new();
+        reported(&inflows, 0.5, &by_segment, &mut row);
+        assert_eq!(row, [0.0, 2.0, 1.0, 6.0, 0.0]);
+    }
 }

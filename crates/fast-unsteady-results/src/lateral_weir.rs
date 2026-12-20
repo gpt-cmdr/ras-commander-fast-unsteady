@@ -12,6 +12,8 @@ pub struct LateralWeirSeries {
     pub gates: Vec<[f32; 6]>,
     pub gate_total: Vec<f32>,
     pub culvert: Vec<[f32; 5]>,
+    /// The `Breaching Variables` row of a weir with a breach.
+    pub breach: Vec<[f32; 9]>,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +29,9 @@ pub struct LateralWeirValues<'a> {
     pub report_station: f32,
     pub cadences: &'a [LateralWeirSeries; 3],
     pub rules: Option<crate::RuleSeries<'a>>,
+    /// Centerline station of the weir's breach.
+    pub breach_station: Option<f32>,
+    pub breach_start: Option<crate::BreachStart>,
 }
 
 impl LateralWeirValues<'_> {
@@ -151,6 +156,29 @@ impl LateralWeirValues<'_> {
                     attr_f32("Weir Sta for WS TW", self.report_station),
                 ],
             ));
+            if let Some(station) = self.breach_station {
+                let mut attrs = vec![
+                    attr_f32("Centerline Breach", station),
+                    variable_unit(&[
+                        ("Stage HW", "ft"),
+                        ("Stage TW", "ft"),
+                        ("Bottom-Width", "ft"),
+                        ("Bottom-Elevation", "ft"),
+                        ("Left Side Slope", "feet/feet"),
+                        ("Right Side Slope", "feet/feet"),
+                        ("Breach Flow", "cfs"),
+                        ("Breach Velocity", "ft/s"),
+                        ("Breach Flow Area", "ft^2"),
+                    ]),
+                ];
+                attrs.extend(self.breach_start.iter().flat_map(|start| start.attrs()));
+                tree.datasets.push(f32_dataset(
+                    &format!("{root}/Breaching Variables"),
+                    &[rows, 9],
+                    series.breach.as_flattened(),
+                    attrs,
+                ));
+            }
             if let Some(name) = self.culvert_name {
                 tree.datasets.push(f32_dataset(
                     &format!("{root}/Culvert Groups/{name}"),

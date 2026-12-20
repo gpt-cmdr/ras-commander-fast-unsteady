@@ -18,8 +18,8 @@ pub struct StorageValues<'a> {
     pub dry_gate_out: Option<usize>,
     pub connections: Vec<PoolConnectionValues<'a>>,
     pub reach_connections: Vec<ReachConnectionValues<'a>>,
-    pub lateral_connection: Option<String>,
-    pub lateral_flow: [&'a [f32]; 3],
+    /// The lateral structures that empty into the pool, in geometry order.
+    pub lateral_connections: Vec<ReachConnectionValues<'a>>,
     pub last_iteration: i32,
     pub max_iteration: i32,
 
@@ -30,10 +30,31 @@ pub struct StorageValues<'a> {
 #[derive(Debug, Clone)]
 pub struct PoolConnectionValues<'a> {
     pub name: String,
-    /// The direct transfer series and whether this is the geometry's upstream pool.
-    pub direct: Option<(ConnectionSamples<'a>, bool)>,
+    /// The direct transfer series and this pool's side of the connection.
+    pub direct: Option<(ConnectionSamples<'a>, PoolSide)>,
 }
 
+/// Which end of a connection a pool is at, and so the sign its column gives the flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolSide {
+    /// The geometry's upstream pool: the column holds the flow into it.
+    Upstream,
+    /// The geometry's upstream pool of a one-way connection: always an outflow.
+    UpstreamOneWay,
+    Downstream,
+}
+
+impl PoolSide {
+    fn into_pool(self, q: f32) -> f32 {
+        match self {
+            Self::Upstream => -q,
+            Self::UpstreamOneWay => -q.abs(),
+            Self::Downstream => q,
+        }
+    }
+}
+
+/// The flow into a pool from a reach end or a lateral structure.
 #[derive(Debug, Clone)]
 pub struct ReachConnectionValues<'a> {
     pub name: String,
@@ -266,10 +287,12 @@ fn write_series<'a>(
             names.push(name);
             names.len() - 1
         });
-        let lateral_col = p.lateral_connection.as_ref().map(|name| {
-            names.push(name);
-            names.len() - 1
-        });
+        let first_lateral = names.len();
+        names.extend(
+            p.lateral_connections
+                .iter()
+                .map(|connection| connection.name.as_str()),
+        );
         if p.has_inflow {
             names.push("Lateral Inflow Hydrograph");
         }
@@ -295,28 +318,21 @@ fn write_series<'a>(
             }
         }
         for (column, connection) in (1..).zip(&p.connections) {
-            if let Some((samples, upstream)) = connection.direct {
+            if let Some((samples, side)) = connection.direct {
                 for (row, sample) in station_flows.chunks_exact_mut(groups).zip(samples[index]) {
-                    let q = sample[0];
-                    // Native direct output always prints outflow at the geometry's upstream end.
-                    row[column] = if upstream { -q.abs() } else { q };
+                    row[column] = side.into_pool(sample[0]);
                 }
             }
         }
-        for (column, connection) in (1 + p.connections.len()..).zip(&p.reach_connections) {
+        for (column, connection) in (1 + p.connections.len()..)
+            .zip(&p.reach_connections)
+            .chain((first_lateral..).zip(&p.lateral_connections))
+        {
             for (row, &flow) in station_flows
                 .chunks_exact_mut(groups)
                 .zip(connection.samples[index])
             {
                 row[column] = flow;
-            }
-        }
-        if let Some(col) = lateral_col {
-            for (row, &flow) in station_flows
-                .chunks_exact_mut(groups)
-                .zip(p.lateral_flow[index])
-            {
-                row[col] = flow;
             }
         }
         tree.datasets.push(f32_dataset(
@@ -325,5 +341,28 @@ fn write_series<'a>(
             &station_flows,
             vec![attr_str_array("Connections", 64, &[groups as u64], &names)],
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PoolSide::{Downstream, Upstream, UpstreamOneWay};
+
+    #[test]
+    fn each_side_of_a_connection_signs_its_inflow() {
+        assert_eq!(
+            (Upstream.into_pool(5.0), Upstream.into_pool(-5.0)),
+            (-5.0, 5.0)
+        );
+        assert_eq!(
+            (Downstream.into_pool(5.0), Downstream.into_pool(-5.0)),
+            (5.0, -5.0)
+        );
+        // A one-way connection prints an outflow whatever the sign of its series.
+        assert_eq!(
+            UpstreamOneWay.into_pool(-5.0),
+            UpstreamOneWay.into_pool(5.0)
+        );
+        assert_eq!(UpstreamOneWay.into_pool(5.0), -5.0);
     }
 }

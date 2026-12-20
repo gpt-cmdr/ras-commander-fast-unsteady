@@ -369,6 +369,52 @@ connection result.
 
 Follow-up toward L1: private issue #24.
 
+## Courant stepping
+
+The diffusion-wave Courant loop steps same-mesh connections. Gates and crest faces run inside
+each accepted step at that step's own length, as on a fixed step, and an ungated connection
+reports the stage its step started from. The connection rows are taken at time zero and after
+every accepted step, and each output block picks its rows from them:
+
+| Block | Rows |
+|---|---|
+| Base Output | the computation rows at the base output instants |
+| DSS Adaptive Hydrograph Output | every accepted step |
+| DSS Hydrograph Output | the rows of the block's own instants; `HW TW Segments` `Flow`, `Water Surface HW` and `Water Surface TW` are one row of zeros (shape 1 x segments), as HEC-RAS 7.0.2 writes them under Courant stepping |
+| DSS Profile Output | the computation row at each profile instant |
+
+The plan needs `--allow-unqualified-feature plan.2d_adaptive_time_step` beside
+`geometry.same_mesh_experimental`. Two-mesh and storage-area connections are still refused under
+Courant stepping (`route.model_rejected`), and so is any connection under the multirate screen
+and the VRAM-resident driver.
+
+Graded against one-core HEC-RAS 7.0.2 (oneMKL, Linux, one thread) on derivations of
+BaldEagleCrkMulti2D, all with the calibration region removed. Each fixture has its own native.
+
+| Fixture | Plan | Step clock | Water surface, max | Flow, max rel | Level |
+|---|---|---|---:|---:|---|
+| p03, fixed step | breach off, Sayers Dam gate, no rain | - | 0.00879 ft | 1.9e-5 | L2 |
+| p03, Courant | the same with stock p06's Courant controls (Representative Length/Velocity, 20 s base, Max Courant 1, Min 0.45, 4 steps to double, 1 doubling, no halving) | 4321 of 4321 adaptive rows bitwise (Time and Time Step) | 2.33 ft, one cell | 1.9e-5 | fails |
+| p06, Courant | stock p06 (Sayers Dam gate, gridded rain, Courant), infiltration removed | 7500 of 7500 adaptive rows bitwise | 0.160 ft | 3.8e-3 | fails |
+| p06, fixed step | the same with the Courant controls removed (20 s) | - | 0.160 ft | 5.9e-3 | fails |
+
+Derived p03 under Courant stepping fails L2 on 8 of 19,597 cells. Each of them is a cell whose
+native water surface swings by 0.4 to 2.3 ft from one base row to the next (the gate's
+tail-water cell 17721 is the 2.33 ft one). The other 19,589 cells are within 0.0097 ft, the 99.9th
+percentile of all cell-times is 6.1e-5 ft, and the flows are within 1.9e-5 relative. Those
+cells amplify any difference. The fixed-step run of the same plan stays within 0.0088 ft on
+every cell.
+
+Derived p06 fails on a cluster of about 15 cells about 39,000 ft from the dam. They match
+native to 0.001 ft through the first 30 hours, then drain up to 0.16 ft slower during the
+recession of the rain event. On the base rows the connection's Total Flow is within 7.9e-5
+relative and its structure stages within 0.004 ft. The fixed-step run of the same plan fails at
+the same cells by the same amount (0.160 ft), so this residual is not a Courant-stepping one;
+the cluster is far from the connection, and the same gate on derived p03 without rain is L2.
+
+The form stays opt-in: `GATED_QUALIFIED` stays `false`, and Courant stepping with structures
+stays behind `plan.2d_adaptive_time_step`.
+
 ## SWE-ELM
 
 The mesh overflow needs no structure law of its own: the crest tables above replace the face tables
@@ -393,8 +439,8 @@ None is formally L2:
   flow of the accepted state. They are the same with diffusion wave and SWE-ELM. The engine
   reports the accepted state there. The rule behind the native row is not established, and the
   engine does not guess it.
-- **20 s step.** The first rows carry the warm-up difference of every fixed 20 s SWE-ELM run
-  ([swe-elm-parity.md](swe-elm-parity.md#coriolis)); it is absent on the 2 min step.
+- **20 s step.** The first rows carry the warm-up difference of every fixed 20 s SWE-ELM run;
+  it is absent on the 2 min step.
 - `Structure Variables` reports a tail-water stage up to 0.019 ft from native on plan A (both
   steps); the cells themselves are within the table's values.
 

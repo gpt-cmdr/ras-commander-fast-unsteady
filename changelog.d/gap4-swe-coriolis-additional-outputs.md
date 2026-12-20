@@ -8,7 +8,7 @@ Chippewa_2D p02 at 30 and 45 degrees, the Courant-stepped plans reach L2 (WSE 0.
 HEC-RAS's to a regression slope within 0.0003 of 1 on water surface, face velocity and boundary
 flow. A plan with
 Coriolis off is bitwise unchanged. An unusable latitude and Coriolis on a SWE-ELM area coupled to
-1D reaches still refuse. See [SWE-ELM parity](docs/swe-elm-parity.md#coriolis).
+1D reaches still refuse. See `plan.2d_coriolis` in [known gaps](docs/known-gaps.md#major-gaps).
 
 ### Additional 2D outputs written
 

@@ -384,6 +384,8 @@ impl HagerWeir {
             report_station: self.stations[self.stations.len() - 1],
             cadences,
             rules: None,
+            breach_station: None,
+            breach_start: None,
         }
     }
 

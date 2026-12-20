@@ -4,7 +4,7 @@ use crate::core_switches::CoreSwitches;
 use crate::engine::Output;
 use crate::initial::IcSource;
 use crate::model::Model;
-use fast_unsteady_results::{DssBlocks, PRODUCER, Values1d, VolumeAccounting};
+use fast_unsteady_results::{BreachStart, DssBlocks, PRODUCER, Values1d, VolumeAccounting};
 
 /// Time of an envelope extreme in days: the float32 running hour clock of its computation row
 /// divided by 24 in float32 (the results time axis instead divides the double clock; the two
@@ -23,6 +23,10 @@ pub fn values<'a>(m: &'a Model, out: &'a Output, wall_s: f64) -> Values1d<'a> {
         e.iter()
             .map(|&(v, z, q, s)| (v, z, q, envelope_days(out, s)))
             .collect()
+    };
+    let breach_start = |lateral: usize| {
+        let seconds = out.lateral_breach_starts.get(lateral).copied().flatten()?;
+        Some(BreachStart::new(m.sim_start, seconds))
     };
     let ic = match m.ic.source {
         IcSource::NativeOracle if m.lateral_weir.is_some() => {
@@ -101,10 +105,13 @@ pub fn values<'a>(m: &'a Model, out: &'a Output, wall_s: f64) -> Values1d<'a> {
                     .map(|(w, samples)| fast_unsteady_results::PoolConnectionValues {
                         name: format!(" SC{}", w.name),
                         direct: w.is_direct().then(|| {
-                            (
-                                std::array::from_fn(|j| samples.samples[j].as_slice()),
-                                w.pools[0] == i,
-                            )
+                            use fast_unsteady_results::PoolSide;
+                            let side = match (w.pools[0] == i, w.reports_reverse_flow()) {
+                                (false, _) => PoolSide::Downstream,
+                                (true, false) => PoolSide::UpstreamOneWay,
+                                (true, true) => PoolSide::Upstream,
+                            };
+                            (std::array::from_fn(|j| samples.samples[j].as_slice()), side)
                         }),
                     })
                     .collect(),
@@ -115,8 +122,8 @@ pub fn values<'a>(m: &'a Model, out: &'a Output, wall_s: f64) -> Values1d<'a> {
                     .into_iter()
                     .flatten()
                     .zip(&result.reach_flows)
-                    .map(|(&node, samples)| {
-                        let [river, reach, station, _] = &m.xs[node];
+                    .map(|(end, samples)| {
+                        let [river, reach, station, _] = &m.xs[end.node];
                         fast_unsteady_results::ReachConnectionValues {
                             name: format!(" XS {river} {reach} {station}"),
                             samples: std::array::from_fn(|j| samples[j].as_slice()),
@@ -125,11 +132,17 @@ pub fn values<'a>(m: &'a Model, out: &'a Output, wall_s: f64) -> Values1d<'a> {
                     .collect(),
                 last_iteration: out.pool_last_iteration[i],
                 max_iteration: out.pool_max_iteration[i],
-                lateral_connection: m
+                lateral_connections: m
                     .lateral_weirs()
-                    .find(|weir| weir.pool_index() == Some(i))
-                    .map(|weir| format!(" LS {}", weir.name)),
-                lateral_flow: std::array::from_fn(|index| result.lateral_flow[index].as_slice()),
+                    .filter(|weir| weir.pool_index() == Some(i))
+                    .zip(&result.lateral_flows)
+                    .map(
+                        |(weir, samples)| fast_unsteady_results::ReachConnectionValues {
+                            name: format!(" LS {}", weir.name),
+                            samples: std::array::from_fn(|j| samples[j].as_slice()),
+                        },
+                    )
+                    .collect(),
                 minimum: (result.minimum.0, envelope_days(out, result.minimum.1)),
                 maximum: (result.maximum.0, envelope_days(out, result.maximum.1)),
             })
@@ -151,6 +164,7 @@ pub fn values<'a>(m: &'a Model, out: &'a Output, wall_s: f64) -> Values1d<'a> {
             .collect(),
         lateral_weir: m.lateral_weir.as_ref().map(|w| {
             let mut series = w.result(&out.lateral_weirs[0]);
+            series.breach_start = breach_start(0);
             series.rules =
                 m.lateral_rules
                     .as_ref()
@@ -163,8 +177,12 @@ pub fn values<'a>(m: &'a Model, out: &'a Output, wall_s: f64) -> Values1d<'a> {
         additional_lateral_weirs: m
             .additional_lateral_weirs
             .iter()
-            .zip(out.lateral_weirs.iter().skip(1))
-            .map(|(weir, samples)| weir.result(samples))
+            .zip(out.lateral_weirs.iter().enumerate().skip(1))
+            .map(|(weir, (index, samples))| {
+                let mut series = weir.result(samples);
+                series.breach_start = breach_start(index);
+                series
+            })
             .collect(),
         pump: m
             .pump
@@ -211,7 +229,7 @@ pub fn values<'a>(m: &'a Model, out: &'a Output, wall_s: f64) -> Values1d<'a> {
             .inline_output
             .iter()
             .zip(&m.inline_overflows)
-            .map(|(out, s)| out.series(s))
+            .map(|(out, s)| out.series(s, m.sim_start))
             .collect(),
         warmup_steps: out.warmup_steps,
         restart_start: m.ic.source == crate::initial::IcSource::RestartFile,

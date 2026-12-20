@@ -19,8 +19,8 @@ use fast_unsteady_2d::dw::DwOptIns;
 use fast_unsteady_2d::route::admission::{Gate, GateSet};
 use fast_unsteady_2d::route::{Backend, Engine as Engine2d};
 use fast_unsteady_bundle::capability::{
-    self, Admissions, CapabilityReport, Forms, GATE_AND_CULVERT_KEY, POOL_NETWORK_KEY,
-    PUMP_RAMPS_KEY, PUMP_RULES_KEY, REACH_PUMP_KEY,
+    self, Admissions, CENTERLINE_GATE_KEY, CapabilityReport, Forms, GATE_AND_CULVERT_KEY,
+    POOL_NETWORK_KEY, PUMP_RAMPS_KEY, PUMP_RULES_KEY, REACH_PUMP_KEY,
 };
 use fast_unsteady_bundle::omitted_outputs::{self, OmittedOutputs, RestartWritten};
 use fast_unsteady_bundle::{Bundle, BundleError};
@@ -135,6 +135,9 @@ USAGE:
       --allow-unqualified-feature KEY admits one unqualified 2D-only feature for a
       qualification run: event.2d_rainfall, plan.2d_adaptive_time_step,
       geometry.same_mesh_experimental (experimental same-mesh SA/2D routing) or plan.breach.
+      On a finite-difference 1D plan, plan.breach admits breaches of inline structures (piping or
+      overtopping) and of lateral weirs into a storage area (overtopping), and
+      structure.inline_gate_centerline admits inline gates with opening-centerline head.
       plan.weir_submergence_decay_exponent admits a non-default 1D-2D weir submergence decay
       exponent on a 2D-only diffusion-wave plan whose SA/2D connections all route overflow
       through mesh faces (Use 2D for Overflow) or join a storage area to a 2D area by the
@@ -162,15 +165,18 @@ USAGE:
        takes the HEC-RAS 7.0.2 rounding forms of the 2D curve-number loss (docs/2d-infiltration.md).
       plan.2d_with_fv1d admits one fixed-step, theta-one finite-volume reach connected
       to one diffusion-wave area by plain broad-crested lateral weirs. The route is unqualified.
-      geometry.calibration_region_output.2d_diffusion_wave permits the calibration-region
-      writer on supported 2D-only diffusion-wave plans and marks the output unqualified.
+      The 2D-only diffusion-wave route writes calibration-region output by default;
+      geometry.calibration_region_output.2d_diffusion_wave is still accepted and changes nothing.
+      geometry.calibration_region_output.2d_swe_elm permits the standalone SWE-ELM writer and
+      marks the output unqualified.
       geometry.pool_network admits, for a qualification run, a finite-difference 1D plan with
-      river crossings beside several lateral weirs into storage areas. The capability report
-      lists it in unqualified_features_used when admitted. geometry.lateral_gate_and_culvert
-      does the same for one lateral structure that carries both gates and a culvert. bc.pump_rules
-      admits pump-station operation rules, geometry.pump_ramps the start-up and shut-down times
-      of a pump group, and geometry.reach_pump a pump from a cross section to a cross section
-      beside an inline structure.
+      river crossings beside several lateral weirs into storage areas, with any inline structures
+      and linear-routing connections between the storage areas. The capability report lists it in
+      unqualified_features_used when admitted. geometry.lateral_gate_and_culvert does the same
+      for one lateral structure that carries both gates and a culvert. bc.pump_rules admits
+      pump-station operation rules, geometry.pump_ramps the start-up and shut-down times of a pump
+      group, and geometry.reach_pump a pump from a cross section to a cross section beside an
+      inline structure.
       FAST_UNSTEADY_COURANT_ACCEPT_NATIVE=1 makes Courant runs climb one ladder rung higher and
       write output rows under our row rule (assumptions, checked against HEC-RAS 7.0.2 results),
       and refuses Courant bounds that HEC-RAS 7.0.2 did not run. Such a run then stops before a
@@ -193,7 +199,7 @@ USAGE:
       levels on 2D-only diffusion wave and refuses a level below the area's starting level.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N] [--allow-unqualified-ruleset] [--require-intel-libm]
-        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|bc.pump_rules|geometry.pump_ramps|geometry.reach_pump|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.multirate_screening]...
+        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|bc.pump_rules|geometry.pump_ramps|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.multirate_screening]...
         [--screening-ratio M] [--screening-macro-dt SECONDS]
         [--correct-face-courant-record] [--correct-bc-withdrawal-volume] [--experimental-first-row-rule]
       Refuse unsupported features before writing anything; otherwise run the engine the
@@ -403,6 +409,8 @@ impl Args {
                 pump_ramps: has(PUMP_RAMPS_KEY),
                 reach_pump: has(REACH_PUMP_KEY),
                 encroachments: has(capability::ENCROACHMENT_PLAN_KEY),
+                breach: has(fast_unsteady_2d::route::UNQUALIFIED_BREACH),
+                centerline_gate: has(CENTERLINE_GATE_KEY),
             },
             dw: DwOptIns {
                 iteration_cap: has(fast_unsteady_2d::route::UNQUALIFIED_ITERATION_CAP),
@@ -433,7 +441,6 @@ impl Args {
             allow_swe_area_rain: options.admissions.precipitation_hydrograph,
             allow_swe_breach: options.allow_unqualified_breach,
             allow_swe_crest_extension: options.allow_unqualified_crest_extension,
-            allow_calibration_regions_2d: options.gates.contains(Gate::CalibrationRegions2d),
             screening_multirate,
             ..self.switches
         }
@@ -1232,9 +1239,10 @@ fn run(argv: &[String]) -> ExitCode {
         Ok(on) => on,
         Err(e) => return fail(2, e),
     };
-    if direct_native_handover {
+    if !direct_native_handover {
         eprintln!(
-            "fast-unsteady: note: {}=1 (static-confirmed, ungraded).",
+            "fast-unsteady: note: {}=0 (the earlier rule: the reach-end stage handed to the \
+             mesh is the binary64 accumulator).",
             fast_unsteady_2d::DIRECT_NATIVE_HANDOVER_ENV
         );
     }

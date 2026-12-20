@@ -108,14 +108,18 @@ fn dw_step_seconds(base_step_seconds: i64) -> f64 {
     base_step_seconds as f64
 }
 
-/// Opt-in, off by default (static-confirmed, ungraded): hand the mesh the binary32 sum
-/// `f32(theta * dz) + z_start` at the reach end, not the rounded binary64 accumulator. A 1D
-/// theta other than 1 also needs it.
+/// On by default: hand the mesh the binary32 sum `f32(theta * dz) + z_start` at the reach end,
+/// not the rounded binary64 accumulator. `0` restores the accumulator (the earlier rule); a 1D
+/// theta other than 1 needs the sum. On BE17b against the one-core HEC-RAS 7.0.2 result the sum
+/// keeps every mesh water surface within 1e-4 ft through base row 38, where the accumulator
+/// departs at row 2. On the integrated build the peak water-surface difference falls from
+/// 0.01007 ft to 0.00916 ft, and the peak relative flow difference moves from 2.95e-3 to
+/// 3.63e-3 (the Lock Haven 35300 lateral structure; 1.84e-3 on the handover's own branch).
 pub const DIRECT_NATIVE_HANDOVER_ENV: &str = "FAST_UNSTEADY_DIRECT_NATIVE_HANDOVER";
 
-/// Whether [`DIRECT_NATIVE_HANDOVER_ENV`] turns the handover form on.
+/// Whether [`DIRECT_NATIVE_HANDOVER_ENV`] leaves the handover form on (unset, empty or `1`).
 pub fn direct_native_handover_from_env() -> Result<bool, String> {
-    crate::env_switch(DIRECT_NATIVE_HANDOVER_ENV)
+    crate::env_switch_default_on(DIRECT_NATIVE_HANDOVER_ENV)
 }
 
 /// The stage handed to the mesh at the reach end: with the switch on, the step-start stage plus
@@ -132,7 +136,8 @@ fn handover_stage(native: bool, theta: f32, change: f32, start: f32, accumulated
 fn check_theta(native_handover: bool, theta: f32) -> Result<(), String> {
     if !native_handover && theta != 1.0 {
         return Err(format!(
-            "direct DW/FD exchange with 1D theta other than 1 needs {DIRECT_NATIVE_HANDOVER_ENV}=1"
+            "direct DW/FD exchange with 1D theta other than 1 needs the binary32 stage \
+             handover, which {DIRECT_NATIVE_HANDOVER_ENV}=0 turns off"
         ));
     }
     Ok(())
@@ -915,7 +920,7 @@ mod tests {
         assert!(check_theta(true, 0.6).is_ok());
         let error = check_theta(false, 0.6).expect_err("theta below 1 needs the switch");
         assert!(
-            error.contains("FAST_UNSTEADY_DIRECT_NATIVE_HANDOVER=1"),
+            error.contains("FAST_UNSTEADY_DIRECT_NATIVE_HANDOVER=0"),
             "{error}"
         );
     }

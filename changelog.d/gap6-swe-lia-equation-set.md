@@ -11,4 +11,4 @@ at most 0.0052 ft of water surface and 1.9e-4 of peak flow, with no wet/dry disa
 `--allow-unqualified-feature plan.2d_equation_set` also runs SWE-LIA with the Coriolis term or with
 additional output variables, which miss the L2 flow limit, and with a normal-depth boundary, which
 has not been compared. Other SWE-LIA forms stay refused under `plan.2d_equation_set`. SWE-ELM
-results are unchanged. See [SWE-LIA](docs/swe-elm-parity.md#swe-lia).
+results are unchanged. See `plan.2d_equation_set` in [known gaps](docs/known-gaps.md#major-gaps).

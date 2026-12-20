@@ -30,6 +30,8 @@ pub const RELAX: f32 = 0.7;
 pub struct Output {
     #[serde(skip)]
     pub(crate) lateral_weirs: Vec<[fast_unsteady_results::LateralWeirSeries; 3]>,
+    /// Elapsed seconds at which each lateral weir's breach started.
+    pub(crate) lateral_breach_starts: Vec<Option<f64>>,
     pub(crate) lateral_rule_samples: Vec<f32>,
     #[serde(skip)]
     pub(crate) pump: [Vec<[f32; 5]>; 3],
@@ -183,6 +185,10 @@ pub struct Engine<'m> {
     best_vtot: Vec<f32>,
     out_vch: Vec<f32>,
     out_vtot: Vec<f32>,
+    /// Stages and flows of the assembly whose lateral structure rows the step writes: the saved
+    /// iteration's after a restore, like the velocities, otherwise the last one's.
+    lateral_state: [Vec<f32>; 2],
+    best_lateral_state: [Vec<f32>; 2],
     crossing_stages: Vec<[f32; 2]>,
     /// Bridge flow and stage pair of the step's minimum-error iteration, which native reports
     /// in its outputs. It differs from the step-end
@@ -221,7 +227,10 @@ pub struct Engine<'m> {
 struct LateralRun {
     flow: Vec<f32>,
     spill: crate::lateral_weir::Spill,
+    /// Segment flows and spill of the saved iteration's assembly.
+    best: (Vec<f32>, crate::lateral_weir::Spill),
     gate_work: Option<crate::lateral_weir::GateWork>,
+    breach: crate::lateral_weir::BreachRun,
 }
 
 struct Trace {
@@ -387,6 +396,8 @@ impl<'m> Engine<'m> {
             best_vtot: vec![0.0; n],
             out_vch: vec![0.0; n],
             out_vtot: vec![0.0; n],
+            lateral_state: [vec![0.0; n], vec![0.0; n]],
+            best_lateral_state: [vec![0.0; n], vec![0.0; n]],
             inline_stages: m
                 .inline_overflows
                 .iter()
@@ -409,7 +420,16 @@ impl<'m> Engine<'m> {
             solves: 0,
             trace: Trace::open(m),
             steady: m.steady_state,
-            pools: crate::storage::PoolRun::new_with_network(&m.storage, &m.storage_weirs, &m.net),
+            pools: {
+                let mut pools = crate::storage::PoolRun::new_with_network(
+                    &m.storage,
+                    &m.storage_weirs,
+                    &m.net,
+                    m.lateral_weirs().filter_map(|weir| weir.pool_index()),
+                );
+                pools.seed_reach_heads(&m.net, &m.ic.q);
+                pools
+            },
             pump_state: m.pump.as_ref().map(|pump| pump.station.state()),
             pump_flow: None,
             pump_rule_state: {
@@ -428,7 +448,9 @@ impl<'m> Engine<'m> {
                 .map(|weir| LateralRun {
                     flow: vec![0.0; n],
                     spill: Default::default(),
+                    best: (vec![0.0; n], Default::default()),
                     gate_work: weir.gate_work(),
+                    breach: Default::default(),
                 })
                 .collect(),
             lateral_initial_ratio: 0.0,
@@ -779,21 +801,27 @@ impl<'m> Engine<'m> {
             self.pools.assemble_hydrographs(&mut self.sys);
             self.pools.assemble_connections(&mut self.sys, theta)?;
             for reach in &m.net.reaches {
-                if let EndKind::StorageStage {
-                    pool,
-                    row: pool_row,
-                } = reach.downstream
-                {
-                    let row = m.net.col_z(reach.last);
+                // The end section stands at the pool's level. The equation takes the row its end
+                // leaves open: the first section's flow row or the last section's stage row.
+                for (end, node, row) in [
+                    (&reach.upstream, reach.first, m.net.col_q(reach.first)),
+                    (&reach.downstream, reach.last, m.net.col_z(reach.last)),
+                ] {
+                    let EndKind::StorageStage {
+                        pool,
+                        row: pool_row,
+                    } = *end
+                    else {
+                        continue;
+                    };
                     let slot = m.profile.index(row, pool_row).ok_or_else(|| {
                         Refusal::invalid(format!(
                             "missing reach storage skyline entry ({row}, {pool_row})"
                         ))
                     })?;
                     self.sys.a[slot] = -theta;
-                    self.sys.set(row, row, theta);
-                    self.sys.rhs[row - 1] =
-                        self.pools.assembly_stage(pool) - self.asm.z[reach.last];
+                    self.sys.set(row, m.net.col_z(node), theta);
+                    self.sys.rhs[row - 1] = self.pools.assembly_stage(pool) - self.asm.z[node];
                 }
             }
             self.pools
@@ -825,7 +853,8 @@ impl<'m> Engine<'m> {
                 self.pump_flow = Some(flow);
             }
             for (weir, run) in m.lateral_weirs().zip(&mut self.laterals) {
-                run.spill = weir.assemble(
+                run.breach.advance(weir, &self.asm.z, t_bc, dt)?;
+                run.spill = run.breach.weir(weir).assemble(
                     m,
                     &self.asm,
                     &mut self.sys,
@@ -851,14 +880,20 @@ impl<'m> Engine<'m> {
             // A reach that takes its inflow from a 2D area: HEC-RAS adds every nonzero
             // coefficient of the first node's stage row, and that row's right-hand side, into the
             // node's flow row in binary32, once per matrix build and before the solve.
-            // Stated as an assumption and checked against HEC-RAS 7.0.2 results. Only
-            // the direct 1D/2D interface route (Gate::DirectInterface) builds such a network.
-            if m.net.upstream_mesh {
-                let first = m.net.reaches[0].first;
-                let (flow_row, stage_row) = (m.net.col_q(first), m.net.col_z(first));
+            // Stated as an assumption and checked against HEC-RAS 7.0.2 results. The preprocessor
+            // gives the flow row of a reach headed by a storage area the same extra columns, and
+            // without the addition that row has no pivot. Only the direct 1D/2D interface route
+            // (Gate::DirectInterface) and the pool network build such networks.
+            for (r, reach) in m.net.reaches.iter().enumerate() {
+                let pool_head = matches!(reach.upstream, EndKind::StorageStage { .. });
+                if !(pool_head || (r == 0 && m.net.upstream_mesh)) {
+                    continue;
+                }
+                let (flow_row, stage_row) = (m.net.col_q(reach.first), m.net.col_z(reach.first));
                 if let Err((row, column)) = self.sys.add_row(flow_row, stage_row) {
                     return Err(Refusal::invalid(format!(
-                        "direct interface row add has no slot at ({row}, {column})"
+                        "reach {} head row add has no slot at ({row}, {column})",
+                        r + 1
                     )));
                 }
             }
@@ -946,6 +981,15 @@ impl<'m> Engine<'m> {
                 // iteration's assembly (R4_thrc, 482 restored steps, bitwise).
                 self.best_vch.copy_from_slice(&self.asm.vch);
                 self.best_vtot.copy_from_slice(&self.asm.vtot);
+                if !self.laterals.is_empty() {
+                    let [z, q] = &mut self.best_lateral_state;
+                    z.copy_from_slice(&self.asm.z);
+                    q.copy_from_slice(&self.asm.q);
+                    for run in &mut self.laterals {
+                        run.best.0.copy_from_slice(&run.flow);
+                        run.best.1 = run.spill;
+                    }
+                }
                 best = e;
                 best_rep = last;
                 self.best_dzc.copy_from_slice(&self.dzc);
@@ -986,7 +1030,19 @@ impl<'m> Engine<'m> {
             last.zerr_node = best_rep.zerr_node;
             self.out_vch.copy_from_slice(&self.best_vch);
             self.out_vtot.copy_from_slice(&self.best_vtot);
+            // The lateral structure rows are the saved iteration's too (BaldEagleDamBrk p04 step
+            // 5119: the native total and tailwater are the restored pool row's, bitwise).
+            self.lateral_state.clone_from(&self.best_lateral_state);
+            for run in &mut self.laterals {
+                run.flow.copy_from_slice(&run.best.0);
+                run.spill = run.best.1;
+            }
         } else {
+            if !self.laterals.is_empty() {
+                let [z, q] = &mut self.lateral_state;
+                z.copy_from_slice(&self.asm.z);
+                q.copy_from_slice(&self.asm.q);
+            }
             // Without a restore the recorded errors are the last iteration's, but the recorded
             // location is still the minimum-error iteration's (MN07, 31 converged steps).
             last.zerr_node = best_rep.zerr_node;
@@ -1325,7 +1381,7 @@ impl<'m> Engine<'m> {
                     } else {
                         0.0
                     };
-                    self.pools.add_lateral_flow(pool, spill);
+                    self.pools.add_lateral_flow(pool, weir.pool_slot, spill);
                 }
             }
             let (report_z, report_q) = if p.warmup_steps == 0 {
@@ -1512,15 +1568,15 @@ impl<'m> Engine<'m> {
                 .zip(&self.laterals)
                 .zip(&mut out.lateral_weirs)
             {
-                weir.record(
+                run.breach.weir(weir).record(
                     samples,
                     [
                         s % m.out_stride == 0,
                         s % os.hydro_stride == 0,
                         s % os.profile_stride == 0,
                     ],
-                    &self.asm.z,
-                    &self.asm.q,
+                    &self.lateral_state[0],
+                    &self.lateral_state[1],
                     &run.flow,
                     run.spill,
                     t_bc,
@@ -1537,6 +1593,14 @@ impl<'m> Engine<'m> {
                 t_bc,
             );
         }
+        for (index, inline) in out.inline_output.iter_mut().enumerate() {
+            inline.breach_started_at = self.asm.inline[index].breach.started_at;
+        }
+        out.lateral_breach_starts = self
+            .laterals
+            .iter()
+            .map(|run| run.breach.started_at())
+            .collect();
         out.volume_end = self.total_volume();
         out.sa_end = self.pools.total_volume();
         out.sa_released_volume = self.pools.released_volume();
@@ -1628,7 +1692,7 @@ impl<'m> Engine<'m> {
                 out.flow_lateral.push(if self.m.lateral_inflow.is_empty() {
                     spill
                 } else {
-                    self.asm.lateral[node] + spill
+                    self.asm.lateral_row[node] + spill
                 });
             }
         } else if !self.mesh_lateral.is_empty() {
@@ -1637,14 +1701,14 @@ impl<'m> Engine<'m> {
             } else {
                 out.flow_lateral.extend(
                     self.asm
-                        .lateral
+                        .lateral_row
                         .iter()
                         .zip(&self.mesh_lateral)
                         .map(|(inflow, spill)| inflow + spill),
                 );
             }
         } else if !self.m.lateral_inflow.is_empty() {
-            out.flow_lateral.extend_from_slice(&self.asm.lateral);
+            out.flow_lateral.extend_from_slice(&self.asm.lateral_row);
         }
         if self.m.lateral_rules.is_some() {
             out.lateral_rule_samples
@@ -1913,7 +1977,7 @@ mod retry_tests {
         assert_eq!(baseline.vtot, repeated.vtot);
         for (base, replay) in baseline.pools.iter().zip(&repeated.pools) {
             assert_eq!(base.end_stage, replay.end_stage);
-            assert_eq!(base.lateral_flow, replay.lateral_flow);
+            assert_eq!(base.lateral_flows, replay.lateral_flows);
         }
         assert_eq!(
             repeated.last_iteration.iter().sum::<i32>()

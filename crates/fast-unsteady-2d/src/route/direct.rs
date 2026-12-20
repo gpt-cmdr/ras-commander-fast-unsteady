@@ -91,9 +91,9 @@ pub(super) fn route(bundle: &Bundle) -> Result<Result<Route, Refusal>, String> {
             shape.bridges,
             shape.pools,
             if model.native_handover() {
-                "; binary32 stage handover on (static-confirmed, ungraded)"
-            } else {
                 ""
+            } else {
+                "; binary32 stage handover off (the earlier accumulator rule)"
             }
         ),
     }))

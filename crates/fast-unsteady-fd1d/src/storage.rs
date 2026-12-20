@@ -42,7 +42,13 @@ impl Shape {
             Self::Constant(area) => ((stage - minimum) * area, *area),
             Self::Table(table) => {
                 let [[v_lo, z_lo, _], [v_hi, z_hi, area]] = Self::bracket(table, stage, 1);
-                let volume = crate::steady::hydpar::line_interp(z_lo, z_hi, stage, v_lo, v_hi);
+                // The interpolation starts from the upper point, so it can leave a rounding residue
+                // at the lower one. An empty pool holds exactly zero (BaldEagleDamBrk 1D p04).
+                let volume = if stage == minimum {
+                    0.0
+                } else {
+                    crate::steady::hydpar::line_interp(z_lo, z_hi, stage, v_lo, v_hi)
+                };
                 (volume, area)
             }
         }
@@ -146,13 +152,24 @@ fn initial_indices(
     Ok(indices)
 }
 
+/// The starting level of a pool the plan HDF lists no level for.
+#[derive(Clone, Copy)]
+pub(crate) enum UnsetLevel<'a> {
+    Refuse,
+    /// The pool begins empty at its hydraulic minimum.
+    Empty,
+    /// The boundary sidecar lists a level for every pool, in geometry order.
+    Listed(&'a [f32]),
+}
+
 pub(crate) fn read(
     b: &Bundle,
     rows: &[i32],
     inflows: Vec<LateralInflow>,
     coupled_inflow: bool,
-    allow_unset: bool,
+    unset: UnsetLevel,
 ) -> Result<Vec<Pool>, Refusal> {
+    let allow_unset = !matches!(unset, UnsetLevel::Refuse);
     if rows.is_empty() {
         if inflows.iter().any(|inflow| inflow.storage_area.is_some()) {
             return Err(Refusal::invalid("storage inflow without storage geometry"));
@@ -242,8 +259,13 @@ pub(crate) fn read(
                 "P2",
             ));
         };
-        // An unauthored computed-start pool begins empty at its hydraulic minimum.
-        let initial = initial_index.map_or(minimum, |index| initial[index]);
+        let initial = match (initial_index, unset) {
+            (Some(index), _) => initial[index],
+            (None, UnsetLevel::Listed(levels)) => *levels
+                .get(i)
+                .ok_or_else(|| Refusal::invalid(format!("no starting level for pool {name:?}")))?,
+            (None, _) => minimum,
+        };
         if !minimum.is_finite() || !initial.is_finite() || initial < minimum {
             return Err(Refusal::invalid(format!(
                 "invalid area or elevation for pool {name:?}"
@@ -288,13 +310,25 @@ pub(crate) struct PoolState {
     pub(crate) net: f32,
     pub(crate) inflow: f32,
     pub(crate) outflow: f32,
-    lateral_flow: f32,
     hydrograph: f32,
     pub(crate) minimum: (f32, usize),
     pub(crate) maximum: (f32, usize),
 }
 
 impl Pool {
+    /// A coupled pool of constant area (acres) that starts empty.
+    #[cfg(test)]
+    pub(crate) fn level(area: f32, minimum: f32) -> Self {
+        Self {
+            name: "pool".into(),
+            row: Some(1),
+            shape: Shape::Constant(area),
+            minimum,
+            initial: minimum,
+            inflows: Vec::new(),
+        }
+    }
+
     pub(crate) fn initial_state(&self) -> PoolState {
         let (volume, area) = self.shape.evaluate(self.initial, self.minimum);
         let net = if self.row.is_some() {
@@ -313,7 +347,6 @@ impl Pool {
             net,
             inflow: net.max(0.0),
             outflow: if net < 0.0 { -net } else { 0.0 },
-            lateral_flow: 0.0,
             hydrograph: 0.0,
             minimum: (self.initial, 0),
             maximum: (self.initial, 0),
@@ -387,6 +420,16 @@ impl Pool {
 }
 
 impl PoolState {
+    /// Book a flow into the pool; a negative one leaves it.
+    fn add_flow(&mut self, flow: f32) {
+        if flow >= 0.0 {
+            self.inflow += flow;
+        } else {
+            self.outflow -= flow;
+        }
+        self.net = self.inflow - self.outflow;
+    }
+
     pub(crate) fn update_extrema(&mut self, step: usize) {
         if self.stage < self.minimum.0 {
             self.minimum = (self.stage, step);
@@ -403,7 +446,9 @@ pub(crate) struct PoolOutput {
     pub(crate) hydrograph: Vec<[f32; 6]>,
     pub(crate) profile: Vec<[f32; 6]>,
     pub(crate) end_stage: [Vec<f32>; 3],
-    pub(crate) lateral_flow: [Vec<f32>; 3],
+    /// One entry per lateral structure into the pool, in geometry order, with three output
+    /// cadences.
+    pub(crate) lateral_flows: Vec<[Vec<f32>; 3]>,
     pub(crate) hydrograph_inflow: [Vec<f32>; 3],
     /// One entry per direct reach attachment, in native NSACON order, with three output cadences.
     pub(crate) reach_flows: Vec<[Vec<f32>; 3]>,
@@ -432,6 +477,9 @@ pub(crate) struct PoolRun<'a> {
     best_connections: Vec<[f32; 6]>,
     reach_values: Vec<Vec<f32>>,
     best_reach_values: Vec<Vec<f32>>,
+    /// Flow into each pool from each of its lateral structures.
+    lateral_values: Vec<Vec<f32>>,
+    best_lateral_values: Vec<Vec<f32>>,
 }
 
 impl<'a> PoolRun<'a> {
@@ -439,7 +487,12 @@ impl<'a> PoolRun<'a> {
         models: &'a [Pool],
         weirs: &'a [crate::storage_connection::Weir],
         net: &Network,
+        lateral_pools: impl Iterator<Item = usize>,
     ) -> Self {
+        let mut lateral_values = vec![Vec::new(); models.len()];
+        for pool in lateral_pools {
+            lateral_values[pool].push(0.0);
+        }
         let states: Vec<_> = models.iter().map(Pool::initial_state).collect();
         let connection_values: Vec<_> = weirs
             .iter()
@@ -481,6 +534,20 @@ impl<'a> PoolRun<'a> {
             connection_values,
             best_reach_values: reach_values.clone(),
             reach_values,
+            best_lateral_values: lateral_values.clone(),
+            lateral_values,
+        }
+    }
+
+    /// Draw the starting flow of every reach headed by a pool from that pool. A reach that ends
+    /// in a pool reports no flow before the first solve.
+    pub(crate) fn seed_reach_heads(&mut self, net: &Network, q: &[f32]) {
+        for (pool, ends) in net.storage_attachments.iter().enumerate() {
+            for (slot, end) in ends.iter().enumerate().filter(|(_, end)| end.upstream) {
+                let flow = end.into_pool(q[end.node]);
+                self.reach_values[pool][slot] = flow;
+                self.states[pool].add_flow(flow);
+            }
         }
     }
 
@@ -504,7 +571,7 @@ impl<'a> PoolRun<'a> {
                 0.0
             };
             state.net = state.hydrograph;
-            state.lateral_flow = 0.0;
+            self.lateral_values[i].fill(0.0);
         }
     }
 
@@ -604,26 +671,23 @@ impl<'a> PoolRun<'a> {
                 .ok_or_else(|| Refusal::invalid("storage reach attachment has no pool row"))?;
             let state = &mut self.states[pool];
             let mut discharge = 0.0_f32;
-            for (&node, value) in ends.iter().zip(values) {
-                let col = net.col_q(node);
+            for (&end, value) in ends.iter().zip(values) {
+                let col = net.col_q(end.node);
                 let slot = sys.profile().index(row, col).ok_or_else(|| {
                     Refusal::invalid(format!(
                         "missing storage reach skyline entry ({row}, {col})"
                     ))
                 })?;
-                let q = q_iter[node];
-                sys.a[slot] = -theta;
-                discharge += q;
+                let q = q_iter[end.node];
+                let into_pool = end.into_pool(q);
+                sys.a[slot] = -end.into_pool(theta);
+                discharge += into_pool;
+                // Native reports the section's own flow for either end.
                 *value = q;
-                if q >= 0.0 {
-                    state.inflow += q;
-                } else {
-                    state.outflow -= q;
-                }
+                state.add_flow(into_pool);
             }
             // Native forms a separate NSACON subtotal before adding it to the pool row.
             sys.rhs[row - 1] += discharge;
-            state.net = state.inflow - state.outflow;
         }
         Ok(())
     }
@@ -637,15 +701,10 @@ impl<'a> PoolRun<'a> {
         self.states[pool].stage
     }
 
-    pub(crate) fn add_lateral_flow(&mut self, pool: usize, flow: f32) {
-        let state = &mut self.states[pool];
-        state.lateral_flow += flow;
-        if flow >= 0.0 {
-            state.inflow += flow;
-        } else {
-            state.outflow -= flow;
-        }
-        state.net = state.inflow - state.outflow;
+    /// Add the flow of the pool's lateral structure number `lateral`.
+    pub(crate) fn add_lateral_flow(&mut self, pool: usize, lateral: usize, flow: f32) {
+        self.lateral_values[pool][lateral] += flow;
+        self.states[pool].add_flow(flow);
     }
 
     pub(crate) fn add_pump_outflow(&mut self, pool: usize, discharge: f32) {
@@ -681,6 +740,13 @@ impl<'a> PoolRun<'a> {
             for (best, current) in self.best_reach_values.iter_mut().zip(&self.reach_values) {
                 best.copy_from_slice(current);
             }
+            for (best, current) in self
+                .best_lateral_values
+                .iter_mut()
+                .zip(&self.lateral_values)
+            {
+                best.copy_from_slice(current);
+            }
         }
     }
 
@@ -690,6 +756,13 @@ impl<'a> PoolRun<'a> {
             self.connection_values
                 .copy_from_slice(&self.best_connections);
             for (current, best) in self.reach_values.iter_mut().zip(&self.best_reach_values) {
+                current.copy_from_slice(best);
+            }
+            for (current, best) in self
+                .lateral_values
+                .iter_mut()
+                .zip(&self.best_lateral_values)
+            {
                 current.copy_from_slice(best);
             }
         }
@@ -785,9 +858,13 @@ impl<'a> PoolRun<'a> {
             .enumerate()
         {
             let row = model.snapshot(state);
-            if let Some(values) = self.reach_values.get(pool) {
-                out.reach_flows.resize_with(values.len(), Default::default);
-                for (flow, series) in values.iter().zip(&mut out.reach_flows) {
+            for (values, flows) in [
+                (self.reach_values.get(pool), &mut out.reach_flows),
+                (self.lateral_values.get(pool), &mut out.lateral_flows),
+            ] {
+                let Some(values) = values else { continue };
+                flows.resize_with(values.len(), Default::default);
+                for (flow, series) in values.iter().zip(flows) {
                     for (active, samples) in cadences.into_iter().zip(series) {
                         if active {
                             samples.push(*flow);
@@ -804,7 +881,6 @@ impl<'a> PoolRun<'a> {
                     series.push(row);
                     if model.row.is_some() {
                         out.end_stage[index].push(state.stage);
-                        out.lateral_flow[index].push(state.lateral_flow);
                         if !model.inflows.is_empty() {
                             out.hydrograph_inflow[index].push(state.hydrograph);
                         }
@@ -843,5 +919,45 @@ impl<'a> PoolRun<'a> {
             out.minimum = state.minimum;
             out.maximum = state.maximum;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pool_that_heads_a_reach_starts_by_feeding_it() {
+        let net = Network::new_with_storage(
+            2,
+            5,
+            &[2, 4],
+            &[1],
+            &[2],
+            &[5],
+            &[0],
+            &[1],
+            &[0],
+            &[1],
+            &[0],
+            &[0.0],
+            &[0.0],
+            1,
+            &[5],
+            &[1],
+            &[-1],
+        )
+        .unwrap();
+        let mut pool = Pool::level(10.0, 600.0);
+        pool.inflows = vec![vec![(0.0, 1068.5), (1.0, 1068.5)]];
+        let pools = [pool];
+        let mut run = PoolRun::new_with_network(&pools, &[], &net, std::iter::empty());
+        run.seed_reach_heads(&net, &[1068.0, 1000.0]);
+        let state = run.states[0];
+        assert_eq!(
+            (state.inflow, state.outflow, state.net),
+            (1068.5, 1068.0, 0.5)
+        );
+        assert_eq!(run.reach_values, [[-1068.0]]);
     }
 }

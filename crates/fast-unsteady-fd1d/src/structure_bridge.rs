@@ -58,23 +58,30 @@ fn parse_low_tailwater_lookup(value: Option<&std::ffi::OsStr>) -> Result<bool, S
 }
 
 /// Whether the internal boundary types (`IBCTYP`) of a plan with rated crossings are ones the
-/// reach can solve: river crossings (5) with inline structures (2), or, when the caller has
-/// already validated its lateral weirs (type 3), crossings beside those laterals. The
-/// lateral-coupled layout validates its laterals when it reads them.
-fn crossing_types_supported(types: &[i32], validated_laterals: bool) -> bool {
+/// reach can solve: river crossings (5) with inline structures (2), or crossings beside the
+/// types the caller has already validated.
+fn crossing_types_supported(types: &[i32], validated: &[i32]) -> bool {
     types.iter().all(|&v| matches!(v, 2 | 5))
-        || (validated_laterals && types.iter().all(|&v| matches!(v, 3 | 5)))
+        || types.iter().all(|v| *v == 5 || validated.contains(v))
 }
+
+/// The boundary types a layout validates when it reads its lateral weirs.
+pub(crate) const VALIDATED_LATERALS: &[i32] = &[3];
+/// The boundary types of a storage-area network: inline structures, lateral weirs and
+/// linear-routing connections between storage areas.
+pub(crate) const VALIDATED_NETWORK: &[i32] = &[2, 3, 8];
 
 impl Bridge {
     pub(crate) fn read(bundle: &Bundle, net: &Network) -> Result<BTreeMap<usize, Self>, Refusal> {
-        Self::read_with_storage_laterals(bundle, net, false)
+        Self::read_beside(bundle, net, &[])
     }
 
-    pub(crate) fn read_with_storage_laterals(
+    /// Read the crossings of a plan whose other internal boundaries are of the `validated`
+    /// types.
+    pub(crate) fn read_beside(
         bundle: &Bundle,
         net: &Network,
-        validated_laterals: bool,
+        validated: &[i32],
     ) -> Result<BTreeMap<usize, Self>, Refusal> {
         let connections = read_river_boundaries(bundle)?;
         let mut out = BTreeMap::new();
@@ -83,7 +90,7 @@ impl Bridge {
         }
         let h = &bundle.h5;
         let types = h.i32_array("Geometry/GeomPreprocess/IBC_CON/IBCTYP")?.1;
-        if !crossing_types_supported(&types, validated_laterals)
+        if !crossing_types_supported(&types, validated)
             && !fast_unsteady_bundle::storage_connection::compound_river_storage_supported(h)?
         {
             return Err(Refusal::unsupported(
@@ -474,7 +481,7 @@ mod tests {
 
 #[cfg(test)]
 mod coupled_layout_types {
-    use super::crossing_types_supported;
+    use super::{VALIDATED_LATERALS, VALIDATED_NETWORK, crossing_types_supported};
 
     // IBCTYP rows of retained plans.
     const BE17B: [i32; 13] = [5, 3, 5, 3, 5, 3, 5, 3, 5, 3, 3, 5, 3];
@@ -484,23 +491,38 @@ mod coupled_layout_types {
 
     #[test]
     fn rated_crossings_beside_validated_laterals_are_accepted() {
-        assert!(crossing_types_supported(&BE17B, true));
-        assert!(crossing_types_supported(&[3, 5], true));
+        assert!(crossing_types_supported(&BE17B, VALIDATED_LATERALS));
+        assert!(crossing_types_supported(&[3, 5], VALIDATED_LATERALS));
         // BE13b2 also carries an inline structure (type 2): still outside the coupled form.
-        assert!(!crossing_types_supported(&BE13B2, true));
+        assert!(!crossing_types_supported(&BE13B2, VALIDATED_LATERALS));
         let without_inline: Vec<i32> = BE13B2.iter().copied().filter(|&v| v != 2).collect();
-        assert!(crossing_types_supported(&without_inline, true));
+        assert!(crossing_types_supported(
+            &without_inline,
+            VALIDATED_LATERALS
+        ));
+    }
+
+    #[test]
+    fn a_storage_area_network_adds_inline_structures_and_pool_links() {
+        assert!(crossing_types_supported(&BE13B2, VALIDATED_NETWORK));
+        assert!(crossing_types_supported(
+            &[8, 8, 3, 5, 3, 2, 3],
+            VALIDATED_NETWORK
+        ));
+        // Pumps and rated pool connections are not part of it.
+        assert!(!crossing_types_supported(&[7, 3, 5], VALIDATED_NETWORK));
+        assert!(!crossing_types_supported(&[9, 3, 5], VALIDATED_NETWORK));
     }
 
     #[test]
     fn laterals_beside_crossings_stay_refused_unless_validated() {
-        assert!(!crossing_types_supported(&BE17B, false));
-        assert!(!crossing_types_supported(&[3, 5], false));
+        assert!(!crossing_types_supported(&BE17B, &[]));
+        assert!(!crossing_types_supported(&[3, 5], &[]));
     }
 
     #[test]
     fn the_standalone_and_other_mixes_are_unchanged() {
-        for validated in [false, true] {
+        for validated in [&[][..], VALIDATED_LATERALS] {
             assert!(crossing_types_supported(&[5, 5], validated));
             assert!(crossing_types_supported(&[2, 5], validated));
             assert!(crossing_types_supported(&[2, 2, 5], validated));

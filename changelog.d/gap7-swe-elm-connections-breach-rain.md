@@ -14,7 +14,7 @@ curve-number layer (no percent-impervious layer, a run shorter than the reset ti
 bitwise water surface, flow and volume. Reference lines and points no longer stop such a plan; their
 series are written with `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT=1`. A SWE-ELM plan with rain and
 Courant stepping, which `capabilities` reported as supported, is no longer refused by `solve`. See
-`docs/swe-elm-parity.md`.
+`plan.2d_adaptive_time_step` in `docs/known-gaps.md`.
 
 ### Reference lines and points match HEC-RAS at time zero, and directions run 0 to 360 degrees
 

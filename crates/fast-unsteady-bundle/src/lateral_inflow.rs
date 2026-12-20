@@ -20,16 +20,27 @@ pub struct LateralInflow {
 
 const UPSTREAM: &str = "Upstream Flow Hydrograph - ";
 
-/// Critical limit cards of the upstream flow hydrographs in the boundary sidecar, keyed by the
-/// location suffix of the record title (`River: ...  Reach: ...  RS: ...`). The card, not the
-/// plan HDF `Critical Flow` attribute, carries the critical flag: a disabled boundary has
-/// ` 3.4E+38` even when a threshold is authored. `None` marks a disabled card.
-pub fn upstream_critical_cards(path: &Path) -> Result<Vec<(String, Option<f32>)>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse_upstream_cards(&String::from_utf8_lossy(&bytes))
+/// An upstream flow hydrograph of the boundary sidecar.
+#[derive(Debug)]
+pub struct UpstreamFlow {
+    /// Location suffix of the record title (`River: ...  Reach: ...  RS: ...`).
+    pub location: String,
+    /// The flows the solver interpolates. Their eight-character fields hold fewer digits than the
+    /// plan HDF's float32 values.
+    pub flows: Vec<f32>,
+    /// Critical limit card. The card, not the plan HDF `Critical Flow` attribute, carries the
+    /// critical flag: a disabled boundary has ` 3.4E+38` even when a threshold is authored.
+    /// `None` marks a disabled card.
+    pub critical: Option<f32>,
 }
 
-fn parse_upstream_cards(text: &str) -> Result<Vec<(String, Option<f32>)>, String> {
+/// The upstream flow hydrographs of the boundary sidecar, in file order.
+pub fn upstream_flows(path: &Path) -> Result<Vec<UpstreamFlow>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_upstream_flows(&String::from_utf8_lossy(&bytes))
+}
+
+fn parse_upstream_flows(text: &str) -> Result<Vec<UpstreamFlow>, String> {
     let mut out = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
@@ -40,10 +51,21 @@ fn parse_upstream_cards(text: &str) -> Result<Vec<(String, Option<f32>)>, String
             .next()
             .and_then(|l| l.trim().parse().ok())
             .ok_or("invalid upstream flow hydrograph length")?;
-        let mut seen = 0;
-        while seen < n {
+        let mut flows = Vec::new();
+        while flows.len() < n {
             let l = lines.next().ok_or("truncated upstream flow hydrograph")?;
-            seen += l.len() / 16;
+            let pairs = l.as_bytes().as_chunks::<16>().0;
+            if pairs.is_empty() {
+                return Err("invalid upstream flow hydrograph record".into());
+            }
+            for pair in pairs {
+                let flow = std::str::from_utf8(&pair[8..])
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .ok_or("invalid upstream flow hydrograph ordinate")?;
+                flows.push(flow);
+            }
         }
         let limit: f32 = lines
             .next()
@@ -56,7 +78,11 @@ fn parse_upstream_cards(text: &str) -> Result<Vec<(String, Option<f32>)>, String
         } else {
             return Err(format!("invalid upstream flow critical threshold {limit}"));
         };
-        out.push((location.trim_end().to_owned(), critical));
+        out.push(UpstreamFlow {
+            location: location.trim_end().to_owned(),
+            flows,
+            critical,
+        });
     }
     Ok(out)
 }
@@ -178,10 +204,10 @@ fn parse(text: &str) -> Result<Vec<LateralInflow>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEADER, parse, parse_upstream_cards};
+    use super::{HEADER, parse, parse_upstream_flows};
 
     #[test]
-    fn reads_upstream_critical_cards() {
+    fn reads_upstream_flows_and_critical_cards() {
         let text = "Upstream Flow Hydrograph - River: R  Reach: L  RS: 12
        6
        0    1311      .1    1311      .2    1311      .3    1311      .4    1311
@@ -189,15 +215,19 @@ mod tests {
  3.4E+38
 Upstream Flow Hydrograph - River: R  Reach: L  RS: 9
        2
-       0      10      .1      20
+       0      10      .11137.762
      500
 ";
-        let cards = parse_upstream_cards(text).unwrap();
-        assert_eq!(cards[0], ("River: R  Reach: L  RS: 12".to_owned(), None));
+        let records = parse_upstream_flows(text).unwrap();
+        assert_eq!(records[0].location, "River: R  Reach: L  RS: 12");
         assert_eq!(
-            cards[1],
-            ("River: R  Reach: L  RS: 9".to_owned(), Some(500.0))
+            (&records[0].flows, records[0].critical),
+            (&vec![1311.0; 6], None)
         );
+        assert_eq!(records[1].location, "River: R  Reach: L  RS: 9");
+        assert_eq!(records[1].flows, [10.0, 1137.762]);
+        assert_eq!(records[1].critical, Some(500.0));
+        assert!(parse_upstream_flows(&text.replace("1137.762", "        ")).is_err());
     }
 
     #[test]

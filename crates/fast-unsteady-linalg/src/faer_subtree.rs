@@ -284,6 +284,8 @@ pub(crate) unsafe fn backward_supernode(
     allow(dead_code)
 )]
 pub(crate) struct FactorConfig<'a> {
+    /// Run the subtree tasks in turn on the calling thread instead of on the rayon pool.
+    pub serial: bool,
     pub top_threads: usize,
     pub zero_prune: bool,
     /// Enable column-tile block-sparse Schur complement GEMMs (`C -= sum_ct A[:,ct] B[:,ct]^T`)
@@ -339,7 +341,12 @@ impl SubtreePlan {
         _: &[f64],
         _: &mut [f64],
         _: FactorConfig<'_>,
+        _: Option<&[u8]>,
     ) -> Result<usize, usize> {
+        match *self {}
+    }
+
+    pub(crate) fn changed_paths(&self, _: &[f64], _: &[f64], _: &mut Vec<u8>, _: usize) -> f64 {
         match *self {}
     }
 
@@ -772,6 +779,12 @@ mod plan {
         max_pat: usize,
         top_share: f64,
         input_len: usize,
+        /// Supernode whose block each input value enters.
+        entry_sup: Vec<u32>,
+        /// Elimination-tree parent of each supernode (`u32::MAX` at a root), and its estimated
+        /// factorization work.
+        parent: Vec<u32>,
+        own: Vec<f64>,
     }
 
     fn instr_set() -> Option<InstrSet> {
@@ -863,9 +876,11 @@ mod plan {
             }
             let mut cursor = scatter_ptr.clone();
             let mut scatter = vec![(0u32, 0u32); col_idx.len()];
+            let mut entry_sup = vec![0u32; col_idx.len()];
             for i in 0..n {
                 for k in row_ptr[i]..row_ptr[i + 1] {
                     let (s, col, row) = place(i, col_idx[k]);
+                    entry_sup[k] = s as u32;
                     let (start, stop) = (begin[s] as usize, end[s] as usize);
                     let pat = pattern(s);
                     let s_ncols = ncols(s);
@@ -1050,6 +1065,12 @@ mod plan {
                 max_pat,
                 top_share,
                 input_len: col_idx.len(),
+                entry_sup,
+                parent: parent
+                    .iter()
+                    .map(|&p| if p == NONE { u32::MAX } else { p as u32 })
+                    .collect(),
+                own,
             })
         }
 
@@ -1061,8 +1082,11 @@ mod plan {
                 + self.deferred_ptr.len()
                 + self.deferred.len()
                 + self.tile_ptr.len()
+                + self.own.len()
                 + self.defect.len())
                 + 4 * (self.desc.len()
+                    + self.entry_sup.len()
+                    + self.parent.len()
                     + 2 * self.inside.len()
                     + 2 * self.top_level.len()
                     + self.replay_ops.len())
@@ -2439,19 +2463,84 @@ mod plan {
             Ok(0)
         }
 
+        /// Mark in `changed` the supernodes whose factor block can differ between the input
+        /// values `anchor` and `values`: those that hold an entry that differs bitwise, and
+        /// their ancestors. Returns their share of the estimated factorization work.
+        ///
+        /// The block of a supernode is a function of its own input entries and of the blocks of
+        /// its descendants, so every other supernode has the same block for both inputs.
+        pub(crate) fn changed_paths(
+            &self,
+            anchor: &[f64],
+            values: &[f64],
+            changed: &mut Vec<u8>,
+            threads: usize,
+        ) -> f64 {
+            assert!(anchor.len() == self.input_len && values.len() == self.input_len);
+            const CHUNK: usize = 1 << 16;
+            let n_sup = self.parent.len();
+            changed.clear();
+            changed.resize(n_sup, 0);
+            let scan = |c: usize| {
+                let r = c * CHUNK..((c + 1) * CHUNK).min(self.input_len);
+                let mut hits: Vec<u32> = Vec::new();
+                for ((a, v), &s) in anchor[r.clone()]
+                    .iter()
+                    .zip(&values[r.clone()])
+                    .zip(&self.entry_sup[r])
+                {
+                    if a.to_bits() != v.to_bits() && hits.last() != Some(&s) {
+                        hits.push(s);
+                    }
+                }
+                hits
+            };
+            let chunks = self.input_len.div_ceil(CHUNK);
+            let parts: Vec<Vec<u32>> = if threads > 1 {
+                (0..chunks).into_par_iter().map(scan).collect()
+            } else {
+                (0..chunks).map(scan).collect()
+            };
+            for s in parts.into_iter().flatten() {
+                changed[s as usize] = 1;
+            }
+            // Parents have larger indices, so one ascending pass marks every ancestor.
+            let (mut work, mut total) = (0.0, 0.0);
+            for s in 0..n_sup {
+                total += self.own[s];
+                if changed[s] != 0 {
+                    work += self.own[s];
+                    if self.parent[s] != u32::MAX {
+                        changed[self.parent[s] as usize] = 1;
+                    }
+                }
+            }
+            work / total.max(1.0)
+        }
+
         /// Factor the matrix with CSR values `values` into `l`. Returns `Ok(dropped_tiles)`
         /// (`0` for exact factorization), or `Err(column)` on a non-positive pivot.
+        ///
+        /// With `changed` (from [`Self::changed_paths`]), `l` must hold this plan's last
+        /// factorization, of the anchor values with the same `cfg`: the unmarked supernodes keep
+        /// their blocks, which are bitwise those of a full factorization.
         pub(crate) fn factor(
             &self,
             symbolic: &SymbolicSupernodalCholesky<u32>,
             values: &[f64],
             l: &mut [f64],
             cfg: FactorConfig<'_>,
+            changed: Option<&[u8]>,
         ) -> Result<usize, usize> {
             assert_eq!(l.len(), symbolic.len_val());
             assert_eq!(values.len(), self.input_len);
             let prune = cfg.zero_prune || cfg.tile_ic_delta > 0.0;
             let prev_valid = self.bot_state_valid.swap(false, Ordering::Relaxed);
+            // The kept blocks' sparsity states must be those of their factorization.
+            let changed = changed
+                .filter(|c| c.len() == self.parent.len() && cfg.tile_ic_delta == 0.0)
+                .filter(|_| prev_valid || !prune);
+            let keep = |s: u32| changed.is_some_and(|c| c[s as usize] == 0);
             if cfg.tile_ic_delta > 0.0 {
                 assert_eq!(cfg.inv_sqrt_d.len(), self.n);
                 for d in &self.defect {
@@ -2465,59 +2554,65 @@ mod plan {
                 Mutex::new((0.0, 0.0, StageTimes::default()));
             let leaf_t0 = Instant::now();
             let leaf_timer = spd_reuse::timer("faer.numeric.subtrees");
-            let leaf_failure = self
-                .tasks
-                .par_iter()
-                .with_max_len(1)
-                .map(|task| {
-                    let t0 = prof_on.then(Instant::now);
-                    let mut st = StageTimes::default();
-                    let rec: *mut StageTimes = if prof_on {
-                        &raw mut st
-                    } else {
-                        std::ptr::null_mut()
+            let run_task = |task: &Vec<u32>| {
+                if task.iter().all(|&s| keep(s)) {
+                    return usize::MAX;
+                }
+                let t0 = prof_on.then(Instant::now);
+                let mut st = StageTimes::default();
+                let rec: *mut StageTimes = if prof_on {
+                    &raw mut st
+                } else {
+                    std::ptr::null_mut()
+                };
+                let mut w = self.worker();
+                let mut failed = usize::MAX;
+                let mut local_dropped = 0usize;
+                for &s in task {
+                    if keep(s) {
+                        continue;
+                    }
+                    // SAFETY: the task owns its subtree and runs its children first.
+                    let r = unsafe {
+                        self.factor_supernode(
+                            symbolic,
+                            s as usize,
+                            values,
+                            l,
+                            &mut w,
+                            Par::Seq,
+                            cfg,
+                            prev_valid,
+                            rec,
+                        )
                     };
-                    let mut w = self.worker();
-                    let mut failed = usize::MAX;
-                    let mut local_dropped = 0usize;
-                    for &s in task {
-                        // SAFETY: the task owns its subtree and runs its children first.
-                        let r = unsafe {
-                            self.factor_supernode(
-                                symbolic,
-                                s as usize,
-                                values,
-                                l,
-                                &mut w,
-                                Par::Seq,
-                                cfg,
-                                prev_valid,
-                                rec,
-                            )
-                        };
-                        match r {
-                            Ok(d) => local_dropped += d,
-                            Err(column) => {
-                                failed = column;
-                                break;
-                            }
+                    match r {
+                        Ok(d) => local_dropped += d,
+                        Err(column) => {
+                            failed = column;
+                            break;
                         }
                     }
-                    if local_dropped > 0 {
-                        dropped_total.fetch_add(local_dropped, Ordering::Relaxed);
-                    }
-                    self.release(w);
-                    if let Some(t0) = t0 {
-                        let e = t0.elapsed().as_secs_f64();
-                        let mut g = task_prof.lock().unwrap();
-                        g.0 += e;
-                        g.1 = g.1.max(e);
-                        g.2.add(&st);
-                    }
-                    failed
-                })
-                .min()
-                .unwrap_or(usize::MAX);
+                }
+                if local_dropped > 0 {
+                    dropped_total.fetch_add(local_dropped, Ordering::Relaxed);
+                }
+                self.release(w);
+                if let Some(t0) = t0 {
+                    let e = t0.elapsed().as_secs_f64();
+                    let mut g = task_prof.lock().unwrap();
+                    g.0 += e;
+                    g.1 = g.1.max(e);
+                    g.2.add(&st);
+                }
+                failed
+            };
+            let leaf_failure = if cfg.serial {
+                self.tasks.iter().map(run_task).min()
+            } else {
+                self.tasks.par_iter().with_max_len(1).map(run_task).min()
+            }
+            .unwrap_or(usize::MAX);
             drop(leaf_timer);
             let leaf_wall = leaf_t0.elapsed().as_secs_f64();
             let top_t0 = Instant::now();
@@ -2546,7 +2641,14 @@ mod plan {
             // failed column is skipped (it is never reached serially).
             let mut top_failure = leaf_failure;
             let mut top_dropped = 0usize;
-            for level in &self.top_levels {
+            let mut level = Vec::new();
+            for full_level in &self.top_levels {
+                level.clear();
+                level.extend(full_level.iter().copied().filter(|&s| !keep(s)));
+                if level.is_empty() {
+                    continue;
+                }
+                let level = &level;
                 if cfg.top_threads > 1 && level.len() >= cfg.top_threads {
                     let level_dropped = AtomicUsize::new(0);
                     let level_fail = level

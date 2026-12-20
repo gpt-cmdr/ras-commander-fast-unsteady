@@ -34,26 +34,51 @@ pub fn supported_at(h: &H5, structure_id: usize) -> Result<bool, String> {
     supports_attributes(h, &kinds[structure_id], structure_id, false, false)
 }
 
+/// The routing mode of a storage-area connection that moves water in proportion to the storage
+/// between its two pool levels.
+pub const LINEAR_ROUTING: &str = "Linear Routing";
+
+/// The structure rows of a storage-area network.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolNetwork {
+    /// Lateral weirs into storage areas.
+    pub laterals: Vec<usize>,
+    /// Inline structures between two cross sections.
+    pub inlines: Vec<usize>,
+    /// Linear-routing connections between two storage areas.
+    pub links: Vec<usize>,
+}
+
 /// Rated river crossings (`Bridge` rows) beside two or more lateral weirs into storage areas, in
-/// any geometry order, with no other structure type. Returns the structure rows of the laterals.
-/// The solver admits this layout only when the caller asks for it.
-pub fn pool_network(h: &H5) -> Result<Option<Vec<usize>>, String> {
+/// any geometry order. Inline structures between cross sections and linear-routing connections
+/// between storage areas may sit beside them; any other structure is outside the layout. The
+/// solver admits the layout only when the caller asks for it.
+pub fn pool_network(h: &H5) -> Result<Option<PoolNetwork>, String> {
     if h.shape(ATTR)?.and_then(|s| s.first().copied()).unwrap_or(0) == 0 {
         return Ok(None);
     }
     let kinds = h.compound_strings(ATTR, &["Type", "Mode", "US Type", "DS Type", "Weir Shape"])?;
     let mut crossings = 0;
-    let mut laterals = Vec::new();
+    let mut found = PoolNetwork::default();
     for (id, kind) in kinds.iter().enumerate() {
+        let between = |side: &str| kind[2] == side && kind[3] == side;
         match kind[0].as_str() {
-            "Bridge" if kind[2] == "XS" && kind[3] == "XS" => crossings += 1,
-            "Lateral" if kind[3] == "SA" && supports_attributes(h, kind, id, false, false)? => {
-                laterals.push(id);
-            }
+            "Bridge" if between("XS") => crossings += 1,
+            "Lateral" if kind[3] == "SA" && plain_weir(h, kind, id)? => found.laterals.push(id),
+            "Inline" if between("XS") => found.inlines.push(id),
+            "Connection" if between("SA") && kind[1] == LINEAR_ROUTING => found.links.push(id),
             _ => return Ok(None),
         }
     }
-    Ok((crossings > 0 && laterals.len() >= 2).then_some(laterals))
+    Ok((crossings > 0 && found.laterals.len() >= 2).then_some(found))
+}
+
+/// A supported lateral that is a broad-crested weir with a fixed coefficient and nothing else.
+fn plain_weir(h: &H5, kind: &[String], id: usize) -> Result<bool, String> {
+    Ok(supports_attributes(h, kind, id, false, false)?
+        && h.compound_f32(ATTR, "Hagers Weir Coef")?[id].is_nan()
+        && h.compound_number(ATTR, "Gate Groups")?[id] == 0.0
+        && h.compound_number(ATTR, "Culvert Groups")?[id] == 0.0)
 }
 
 fn supports_attributes(
@@ -104,7 +129,7 @@ fn supports_attributes(
 
 #[cfg(test)]
 mod tests {
-    use super::{ATTR, pool_network, supported, supported_gate_and_culvert};
+    use super::{ATTR, PoolNetwork, pool_network, supported, supported_gate_and_culvert};
     use crate::hdf::H5;
     use fast_unsteady_h5::build::{compound_type, contiguous};
     use fast_unsteady_h5::{File, H5Type, write_new};
@@ -180,14 +205,32 @@ mod tests {
         found
     }
 
-    fn classify(name: &str, rows: &[[&str; 5]]) -> Option<Vec<usize>> {
+    const INLINE: [&str; 5] = ["Inline", "", "XS", "XS", "Ogee"];
+    const LINK: [&str; 5] = ["Connection", "Linear Routing", "SA", "SA", ""];
+
+    fn classify(name: &str, rows: &[[&str; 5]]) -> Option<PoolNetwork> {
         with_hdf(name, rows, [0.0; 2], |h| pool_network(h).expect("classify"))
     }
 
     #[test]
     fn crossings_beside_several_pool_laterals_are_a_network() {
         let rows = [TO_POOL, BRIDGE, BRIDGE, TO_POOL];
-        assert_eq!(classify("two", &rows), Some(vec![0, 3]));
+        let expected = PoolNetwork {
+            laterals: vec![0, 3],
+            ..PoolNetwork::default()
+        };
+        assert_eq!(classify("two", &rows), Some(expected));
+    }
+
+    #[test]
+    fn inline_structures_and_linear_routing_links_join_the_network() {
+        let rows = [TO_POOL, BRIDGE, INLINE, TO_POOL, LINK, LINK];
+        let expected = PoolNetwork {
+            laterals: vec![0, 3],
+            inlines: vec![2],
+            links: vec![4, 5],
+        };
+        assert_eq!(classify("links", &rows), Some(expected));
     }
 
     #[test]
@@ -197,11 +240,34 @@ mod tests {
             ("no-crossing", &[TO_POOL, TO_POOL][..]),
             ("reach-lateral", &[BRIDGE, TO_POOL, TO_REACH][..]),
             (
-                "inline",
-                &[BRIDGE, TO_POOL, TO_POOL, ["Inline", "", "XS", "XS", ""]][..],
+                "weir-link",
+                &[
+                    BRIDGE,
+                    TO_POOL,
+                    TO_POOL,
+                    ["Connection", "Weir/Gate/Culverts", "SA", "SA", ""],
+                ][..],
+            ),
+            (
+                "mesh-link",
+                &[
+                    BRIDGE,
+                    TO_POOL,
+                    TO_POOL,
+                    ["Connection", "Linear Routing", "SA", "2D", ""],
+                ][..],
             ),
         ] {
             assert_eq!(classify(name, rows), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn network_laterals_are_plain_weirs() {
+        for (name, groups) in [("net-gates", [1.0, 0.0]), ("net-culvert", [0.0, 1.0])] {
+            let rows = [TO_POOL, BRIDGE, TO_POOL];
+            let found = with_hdf(name, &rows, groups, |h| pool_network(h).expect("classify"));
+            assert_eq!(found, None, "{name}");
         }
     }
 

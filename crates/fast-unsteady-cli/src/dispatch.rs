@@ -24,9 +24,10 @@ use fast_unsteady_2d::dw::DwOptIns;
 use fast_unsteady_2d::route::admission::{BuildOptions, Gate, GateSet};
 use fast_unsteady_2d::{mesh_connection, route, same_mesh};
 use fast_unsteady_bundle::capability::{
-    Admissions, CapabilityReport, ENCROACHMENT_PLAN_KEY, Feature, Forms, GATE_AND_CULVERT_KEY,
-    IC_POINTS, INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, PUMP_RAMPS_KEY, PUMP_RULES_KEY,
-    REACH_PUMP_KEY, REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, Support, XS_MINOR_LOSS_KEY,
+    Admissions, CENTERLINE_GATE_KEY, CapabilityReport, ENCROACHMENT_PLAN_KEY, Feature, Forms,
+    GATE_AND_CULVERT_KEY, IC_POINTS, INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY,
+    PUMP_RAMPS_KEY, PUMP_RULES_KEY, REACH_PUMP_KEY, REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES,
+    Support, XS_MINOR_LOSS_KEY,
 };
 use fast_unsteady_bundle::precipitation_hydrograph::KEY as AREA_PRECIPITATION;
 use fast_unsteady_bundle::ruleset::{RuleSet, TwoDEquations};
@@ -113,7 +114,8 @@ pub struct Options {
     /// Admit Courant-controlled 2D stepping before it is qualified
     /// (`--allow-unqualified-feature plan.2d_adaptive_time_step`; 2D-only plans).
     pub allow_unqualified_adaptive: bool,
-    /// Allow the supported experimental storage-to-2D breach form.
+    /// Allow the supported experimental storage-to-2D breach form. On FD 1D plans the same key
+    /// sets [`Forms::breach`].
     pub allow_unqualified_breach: bool,
     /// Admit the experimental same-mesh SA/2D connection form
     /// (`--allow-unqualified-feature geometry.same_mesh_experimental`; 2D-only plans).
@@ -149,7 +151,8 @@ pub struct Options {
     pub gates: GateSet,
     /// Unqualified FD 1D geometry layouts the caller opted in to
     /// (`--allow-unqualified-feature geometry.pool_network`, `geometry.lateral_gate_and_culvert`,
-    /// `bc.pump_rules`, `geometry.pump_ramps` and `geometry.reach_pump`).
+    /// `bc.pump_rules`, `geometry.pump_ramps`, `geometry.reach_pump`, `plan.breach` and
+    /// `structure.inline_gate_centerline`).
     pub forms: Forms,
     /// The diffusion-wave rules the caller opted in to (`--allow-unqualified-feature
     /// native_iteration_cap|dw.native_partial_structure_seeds`). Each changes how a plan is solved
@@ -229,6 +232,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     PUMP_RAMPS_KEY,
     REACH_PUMP_KEY,
     ENCROACHMENT_PLAN_KEY,
+    CENTERLINE_GATE_KEY,
     route::UNQUALIFIED_ITERATION_CAP,
     route::UNQUALIFIED_PARTIAL_STRUCTURE_SEEDS,
     UNQUALIFIED_MODIFIED_PULS,
@@ -295,6 +299,7 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     PUMP_RAMPS_KEY,
     REACH_PUMP_KEY,
     ENCROACHMENT_PLAN_KEY,
+    CENTERLINE_GATE_KEY,
     route::UNQUALIFIED_ITERATION_CAP,
     route::UNQUALIFIED_PARTIAL_STRUCTURE_SEEDS,
     UNQUALIFIED_MODIFIED_PULS,
@@ -1127,7 +1132,10 @@ fn two_d(
                 weir_decay_opted || (same_mesh_admitted && r.counts.same_mesh != 0);
             let gate_decay_free_sluice = two_d_only
                 && free_sluice_gates_only(&r, mesh_connection::two_mesh_crest_laws_from_env()?);
-            let experimental_regions = two_d_only && r.accounts_calibration_regions;
+            // The diffusion-wave writer is the default on every 2D-only route that books its
+            // regions; the SWE-ELM writer stays behind its opt-in.
+            let experimental_regions =
+                two_d_only && r.accounts_calibration_regions && r.engine == route::Engine::SweElm;
             if options.admissions.same_mesh_above_last_knot && r.counts.same_mesh != 0 {
                 admitted.push(ok(
                     same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
@@ -1138,12 +1146,8 @@ fn two_d(
             }
             if experimental_regions {
                 admitted.push(ok(
-                    if r.engine == route::Engine::SweElm {
-                        Gate::SweRegions.name()
-                    } else {
-                        Gate::CalibrationRegions2d.name()
-                    },
-                    "2D-only calibration-region output admitted unqualified",
+                    Gate::SweRegions.name(),
+                    "2D-only SWE-ELM calibration-region output admitted unqualified",
                 ));
             }
             for f in features.iter_mut().filter(|f| is_refused(f)) {
@@ -1185,10 +1189,14 @@ fn two_d(
                         && r.accounts_calibration_regions);
                 if accounted {
                     f.support = Support::Supported;
-                    f.detail = if experimental_regions
-                        && f.key == "geometry.calibration_region_output"
-                    {
-                        format!("calibration-region output handled by the {path} path under opt-in")
+                    f.detail = if f.key == "geometry.calibration_region_output" {
+                        if experimental_regions {
+                            format!(
+                                "calibration-region output handled by the {path} path under opt-in"
+                            )
+                        } else {
+                            format!("calibration-region output written by the {path} path")
+                        }
                     } else {
                         format!("{} (handled by the {path} path)", f.detail)
                     };
@@ -1720,6 +1728,7 @@ mod tests {
                 "geometry.pump_ramps",
                 "geometry.reach_pump",
                 "plan.encroachments",
+                "structure.inline_gate_centerline",
                 "native_iteration_cap",
                 "dw.native_partial_structure_seeds",
                 "geometry.modified_puls_experimental",

@@ -12,7 +12,10 @@ omits from `Names` have no bundle record to report.
 The capability and solve reports list each ignored record under
 `plan.breach_ignored`. The engine refuses active or unresolved breach data
 under `plan.breach`. These details appear in the JSON reports. The solver
-writes the native HDF layout.
+writes the native HDF layout. With `--allow-unqualified-feature plan.breach` a
+1D finite-difference plan reports its active breaches as supported and marks
+the run unqualified; the model reader still refuses the
+[forms it does not implement](2d-breach.md#1d-inline-and-lateral-structures).
 
 ## Stock Bald Eagle p18
 

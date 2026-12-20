@@ -469,10 +469,11 @@ fn meteorology(h: &H5) -> Result<Meteorology> {
 
 /// Land-cover calibration regions (`LCMann Region` blocks in the geometry text). HEC-RAS writes a
 /// `Calibration Regions` group of unsteady time series for them (volume, WSE statistics, perimeter
-/// and internal flows, roughness factor). Only the coupled 1D + 2D diffusion-wave path writes it
-/// (for a dry mesh), so the bundle report refuses regions and the dispatcher converts the refusal
-/// on that path. The regional Manning's n itself reaches the solver through the preprocessed cell
-/// and face values.
+/// and internal flows, roughness factor). The coupled 1D + 2D diffusion-wave path (for a dry
+/// mesh) and the 2D-only diffusion-wave path write it; the SWE-ELM path does under its opt-in.
+/// The bundle report refuses regions and the dispatcher converts the refusal on a route that
+/// writes them, so a plan whose route is refused for another reason still lists it. The regional
+/// Manning's n itself reaches the solver through the preprocessed cell and face values.
 const LAND_COVER_REGIONS: &str = "Geometry/Land Cover (Manning's n)/Attributes";
 
 fn calibration_region_refusal(regions: u64) -> Option<Feature> {
@@ -480,7 +481,7 @@ fn calibration_region_refusal(regions: u64) -> Option<Feature> {
         refuse(
             "geometry.calibration_region_output",
             format!(
-                "{regions} land-cover calibration region(s); only the coupled 1D + 2D path writes their 'Calibration Regions' output"
+                "{regions} land-cover calibration region(s); their 'Calibration Regions' output is written once the plan takes a diffusion-wave 2D route (this route was not built)"
             ),
             "P4",
         )
@@ -545,7 +546,8 @@ fn river_crossings_only(b: &Bundle, structures: u64) -> Result<bool> {
 }
 
 /// The capability key of the storage-area network layout: rated river crossings beside several
-/// lateral weirs into storage areas.
+/// lateral weirs into storage areas, with any inline structures and linear-routing connections
+/// between storage areas (see [`crate::lateral_weir::pool_network`]).
 pub const POOL_NETWORK_KEY: &str = "geometry.pool_network";
 
 /// The capability key of one lateral structure that carries both gates and a culvert.
@@ -559,6 +561,9 @@ pub const PUMP_RAMPS_KEY: &str = "geometry.pump_ramps";
 
 /// The capability key of a pump from a cross section to a cross section.
 pub const REACH_PUMP_KEY: &str = "geometry.reach_pump";
+
+/// The capability key of an inline gate whose head is measured from the opening centerline.
+pub const CENTERLINE_GATE_KEY: &str = "structure.inline_gate_centerline";
 
 /// Forms that are not qualified yet. Each is off unless the caller asks for it, and
 /// with every field off the report is the same as [`assess`].
@@ -576,6 +581,11 @@ pub struct Forms {
     pub reach_pump: bool,
     /// Admit [`ENCROACHMENT_PLAN_KEY`] with [`ENCROACHMENT_TABLE_KEY`] on the FD 1D route.
     pub encroachments: bool,
+    /// Admit active breaches (`plan.breach`) of 1D inline and lateral structures. The model reader
+    /// binds each breach record and refuses the forms it does not implement.
+    pub breach: bool,
+    /// Admit [`CENTERLINE_GATE_KEY`].
+    pub centerline_gate: bool,
 }
 
 /// Classifies every feature of the bundle.
@@ -857,15 +867,19 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
             .into_iter()
             .map(|detail| ok("plan.breach_ignored", detail)),
     );
-    f.extend(
-        breach
-            .refused
-            .into_iter()
-            .map(|detail| refuse("plan.breach", detail, "P3")),
-    );
-
     // Geometry.
     let (geo_groups, _) = h.members("Geometry")?;
+    let two_d_geometry = geo_groups.iter().any(|g| g == "2D Flow Areas");
+    let river_breach = forms.breach && !finite_volume && !two_d_geometry;
+    f.extend(breach.refused.into_iter().map(|detail| {
+        if river_breach {
+            let detail = format!("{detail} (admitted unqualified on the 1D path)");
+            ok("plan.breach", detail)
+        } else {
+            refuse("plan.breach", detail, "P3")
+        }
+    }));
+
     let compound = crate::storage_connection::compound_river_storage_supported(h)?;
     let pool_weirs = crate::storage_connection::supported(h)?;
     let gated_pool_pair = crate::storage_connection::inline_with_gated_pair(h)?;
@@ -877,7 +891,6 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
             "straight broad-crested Hager weir and single level pool",
         ));
     }
-    let two_d_geometry = geo_groups.iter().any(|g| g == "2D Flow Areas");
     let pool_network = forms.pool_network
         && !finite_volume
         && !two_d_geometry
@@ -991,11 +1004,18 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                         .and_then(|s| s.first().copied())
                         .unwrap_or(0);
                     if !finite_volume && n > 0 && has_centerline_inline_gate(h)? {
-                        f.push(refuse(
-                            "geometry.inline_structure",
-                            "inline gate with opening-centerline head is unqualified for complete plans",
-                            "P2",
-                        ));
+                        f.push(if forms.centerline_gate && !two_d_geometry {
+                            ok(
+                                CENTERLINE_GATE_KEY,
+                                "inline gate with opening-centerline head (admitted unqualified)",
+                            )
+                        } else {
+                            refuse(
+                                "geometry.inline_structure",
+                                "inline gate with opening-centerline head is unqualified for complete plans",
+                                "P2",
+                            )
+                        });
                     }
                     if n > 0 && river_crossings_only(b, n)? {
                         f.push(ok(
@@ -1010,7 +1030,8 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                     } else if pool_network {
                         f.push(ok(
                             POOL_NETWORK_KEY,
-                            "river crossings beside lateral weirs into storage areas",
+                            "river crossings beside lateral weirs into storage areas, with any \
+                             inline structures and linear-routing storage-area connections",
                         ));
                     } else if compound {
                         f.push(ok(
@@ -1167,7 +1188,9 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
     if let Ok(bytes) = std::fs::read(&b.summary.boundary_sidecar.path) {
         let sidecar = String::from_utf8_lossy(&bytes);
         f.extend(unread_sidecar_refusals(&sidecar));
-        f.extend(extra_command_refusals(&sidecar));
+        let diffusion_wave_70 = b.summary.ruleset == Some(RuleSet::Hecras70)
+            && every_area_diffusion_wave(&b.summary.plan_parameters);
+        f.extend(extra_command_refusals(&sidecar, diffusion_wave_70));
     }
 
     match crate::pump_rules::read(&b.summary.boundary_sidecar.path) {
@@ -1878,13 +1901,32 @@ pub(crate) fn decay_exponent_refusals(
 /// Chippewa_2D p02 sidecar, whose standalone 2D restart window is L1 (82 of 82 datasets).
 const QUALIFIED_EXTRA_COMMANDS: &[&str] = &["SOFT_LINK"];
 
+/// The 1D-to-2D velocity command. HEC-RAS 7.0.2 results of BaldEagleDamBrk p15 (a 1D reach
+/// joined to a diffusion-wave 2D area by a direct interface and a lateral structure) are
+/// bitwise identical with and without it, with the breach on and off: the diffusion-wave 2D
+/// equations carry no momentum for a 1D velocity to enter. It is admitted as a no-op on HEC-RAS
+/// 7.0 plans whose every 2D area runs diffusion wave, and refused otherwise.
+const DW_NO_OP_EXTRA_COMMAND: &str = "1D_Q2D_VEL";
+
+/// Whether every 2D area of the plan runs the diffusion-wave equations (true without 2D areas).
+fn every_area_diffusion_wave(pp: &BTreeMap<String, Value>) -> bool {
+    const DW: &str = "Diffusion Wave";
+    match pp.get("2D Equation Set") {
+        None => true,
+        Some(Value::Text(set)) => set == DW,
+        Some(Value::Texts(sets)) => sets.iter().all(|set| set == DW),
+        Some(_) => false,
+    }
+}
+
 /// Extra Commands of the boundary sidecar (`Extra Commands`, a count, then one command per
 /// line). No `fast-unsteady-*` reader consumes them, so a command outside
-/// [`QUALIFIED_EXTRA_COMMANDS`] is refused rather than dropped. In the 381 distinct corpus
-/// sidecars the count is 0 in 369, absent in six and 1 in six: `SOFT_LINK` in five
-/// (Chippewa_2D p02) and `1D_Q2D_VEL` in one (BaldEagleDamBrk p15, already refused for its
-/// coupled layout).
-pub(crate) fn extra_command_refusals(text: &str) -> Vec<Feature> {
+/// [`QUALIFIED_EXTRA_COMMANDS`] is refused rather than dropped, except
+/// [`DW_NO_OP_EXTRA_COMMAND`] when `diffusion_wave_70` (HEC-RAS 7.0 ruleset, every 2D area on
+/// diffusion wave). In the 381 distinct corpus sidecars the count is 0 in 369, absent in six
+/// and 1 in six: `SOFT_LINK` in five (Chippewa_2D p02) and `1D_Q2D_VEL` in one
+/// (BaldEagleDamBrk p15).
+pub(crate) fn extra_command_refusals(text: &str, diffusion_wave_70: bool) -> Vec<Feature> {
     let lines: Vec<&str> = text.lines().collect();
     let mut f = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -1915,6 +1957,7 @@ pub(crate) fn extra_command_refusals(text: &str) -> Vec<Feature> {
                 .iter()
                 .copied()
                 .filter(|c| !QUALIFIED_EXTRA_COMMANDS.contains(c))
+                .filter(|&c| !(diffusion_wave_70 && c == DW_NO_OP_EXTRA_COMMAND))
                 .collect()
         };
         if !unqualified.is_empty() {
@@ -2496,26 +2539,46 @@ Extra Commands
 
     #[test]
     fn corpus_extra_commands_stay_admitted() {
-        assert!(extra_command_refusals(EXTRA_COMMANDS_NONE).is_empty());
-        assert!(extra_command_refusals("").is_empty());
-        // Chippewa_2D p02: the measured command, followed by the next card.
-        let soft_link = "Extra Commands\n       1\nSOFT_LINK\n      10       0       1     .02     .02       0       0\n";
-        assert!(extra_command_refusals(soft_link).is_empty());
+        for dw in [false, true] {
+            assert!(extra_command_refusals(EXTRA_COMMANDS_NONE, dw).is_empty());
+            assert!(extra_command_refusals("", dw).is_empty());
+            // Chippewa_2D p02: the measured command, followed by the next card.
+            let soft_link = "Extra Commands\n       1\nSOFT_LINK\n      10       0       1     .02     .02       0       0\n";
+            assert!(extra_command_refusals(soft_link, dw).is_empty());
+        }
     }
 
     #[test]
     fn unmeasured_extra_commands_are_typed_refusals() {
-        // BaldEagleDamBrk p15 carries 1D_Q2D_VEL.
+        // BaldEagleDamBrk p15 carries 1D_Q2D_VEL: a no-op only for diffusion-wave 2D areas.
         let text = "Extra Commands\n       1\n1D_Q2D_VEL\n";
-        let features = extra_command_refusals(text);
+        assert!(extra_command_refusals(text, true).is_empty());
+        let features = extra_command_refusals(text, false);
         assert_eq!(keys(&features), ["plan.extra_commands"]);
         assert!(matches!(features[0].support, Support::Refused { .. }));
         assert!(features[0].detail.contains("1D_Q2D_VEL"));
         // A qualified command does not excuse an unqualified one beside it.
-        let text = "Extra Commands\n       2\nSOFT_LINK\nOTHER\n";
-        let features = extra_command_refusals(text);
+        let text = "Extra Commands\n       3\nSOFT_LINK\n1D_Q2D_VEL\nOTHER\n";
+        let features = extra_command_refusals(text, true);
         assert_eq!(keys(&features), ["plan.extra_commands"]);
-        assert!(features[0].detail.ends_with("OTHER"));
+        assert!(features[0].detail.ends_with(": OTHER"));
+    }
+
+    #[test]
+    fn the_velocity_command_is_a_no_op_only_on_diffusion_wave_areas() {
+        use super::{BTreeMap, Value, every_area_diffusion_wave as all_dw};
+        const DW: &str = "Diffusion Wave";
+        let set = |sets: &[&str]| {
+            BTreeMap::from([(
+                "2D Equation Set".to_owned(),
+                Value::Texts(sets.iter().map(|s| (*s).to_owned()).collect()),
+            )])
+        };
+        assert!(all_dw(&BTreeMap::new()));
+        assert!(all_dw(&set(&[DW])));
+        assert!(all_dw(&set(&[DW, DW])));
+        assert!(!all_dw(&set(&[DW, "SWE-ELM"])));
+        assert!(!all_dw(&set(&["SWE-EM"])));
     }
 
     #[test]
@@ -2525,7 +2588,10 @@ Extra Commands
             "Extra Commands\n  many\n",
             "Extra Commands\n       2\nSOFT_LINK\n",
         ] {
-            assert_eq!(keys(&extra_command_refusals(text)), ["plan.extra_commands"]);
+            assert_eq!(
+                keys(&extra_command_refusals(text, true)),
+                ["plan.extra_commands"]
+            );
         }
     }
 

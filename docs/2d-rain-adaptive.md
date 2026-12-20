@@ -20,14 +20,14 @@ A standalone SWE-ELM area is inside a second form (`route::SWE_QUALIFIED_FORM`) 
 stepping only: the same conditions with the SWE-ELM equation set in place of diffusion wave. Its
 switches are `SWE_COURANT` (no rain), `SWE_RAIN_COURANT` (gridded rain) and
 `SWE_RAIN_COURANT_CURVE_NUMBER` (gridded rain with a curve-number layer, no percent-impervious
-layer, and a run shorter than the layer's reset time), with the evidence in
-[swe-elm-parity.md](swe-elm-parity.md#courant-stepping). SWE-ELM rain on a fixed step keeps its
+layer, and a run shorter than the layer's reset time), with the evidence under
+`plan.2d_adaptive_time_step` in [known gaps](known-gaps.md#major-gaps). SWE-ELM rain on a fixed step keeps its
 opt-in (`event.2d_rainfall`).
 
 A standalone SWE-LIA area is inside a third form (`route::lia::QUALIFIED_FORM`), which covers
 fixed and Courant steps with and without gridded rainfall. Its switches are in
-`route::lia::admitted`, its refusals carry `plan.2d_equation_set`, and its evidence is in
-[swe-elm-parity.md](swe-elm-parity.md#swe-lia).
+`route::lia::admitted`, its refusals carry `plan.2d_equation_set`, and its evidence is under
+that key in [known gaps](known-gaps.md#major-gaps).
 
 Inside the form, each feature combination has its own switch in `route::admitted`:
 
@@ -154,8 +154,8 @@ diffusion-wave large-watershed reference needs its own native run.
 | a1 | Gridded rainfall, infiltration off, fixed step | `event.2d_rainfall` | L2 on Chippewa (WSE, flow, volume bitwise); residual last bits open; admitted by default in the qualified form | — |
 | a2 | Courant-controlled stepping | `plan.2d_adaptive_time_step` | 122/123 without rain (summary Courant envelope open); WSE bitwise on every variant; admitted by default in the qualified form | — |
 | a3 | Reference-line output | `geometry.2d_reference_output` | not started | — |
-| b | Rainfall with infiltration (curve number, then deficit and constant) | `geometry.2d_infiltration` | curve number: L2 on Chippewa (WSE, infiltration bitwise; excess within 2e-17 in), [2d-infiltration.md](2d-infiltration.md); percent impervious beside curve number: L2 on two Chippewa derivations (excess within 1e-17 in); deficit and constant: engine rules in place, refused until native references | — |
-| c | Connection inside one 2D area | `route.model_rejected` | not started | — |
+| b | Rainfall with infiltration (curve number, then deficit and constant) | `geometry.2d_infiltration` | curve number: L2 on Chippewa (WSE, infiltration bitwise; excess within 2e-17 in), [2d-infiltration.md](2d-infiltration.md); curve number under Courant stepping (run shorter than the reset time, no percent impervious): L2 on Chippewa (WSE, flow and loss series bitwise), admitted by default; percent impervious beside curve number: L2 on two Chippewa derivations (excess within 1e-17 in); deficit and constant: engine rules in place, refused until native references | — |
+| c | Connection inside one 2D area | `geometry.same_mesh_experimental` with `plan.2d_adaptive_time_step` (two-mesh and storage-area connections: `route.model_rejected`) | stepped under Courant control; step clock bitwise on derived BaldEagle p03 and p06; water surface fails L2 (p03: 8 oscillating cells, the rest within 0.0097 ft; p06: 0.16 ft on cells far from the dam during the rain recession), [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
 | d | Multi-threaded 2D on Linux | — | not started | — |
 
 ## Public references

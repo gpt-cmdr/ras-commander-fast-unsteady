@@ -138,6 +138,7 @@ impl<'m> ConnectionStepper<'m> {
             for (i, run) in runs.iter_mut().enumerate() {
                 let seconds = model.areas[i].warm_step_seconds;
                 run.last_step_seconds = seconds;
+                run.warm_steps += 1;
                 states.push(run.advance(0.0, seconds, Some(1.0), &flows[i])?);
             }
             let discharge: Vec<_> = states.iter().map(|s| s.discharge.as_slice()).collect();
@@ -336,8 +337,12 @@ impl<'m> ConnectionStepper<'m> {
     }
 }
 
-/// Rows of every same-mesh connection, in area order, at `seconds`.
-fn same_mesh_rows(runs: &[AreaRun<'_>], seconds: f64) -> Result<Vec<MeshLinkSample>, String> {
+/// Rows of every same-mesh connection, in area order, at `seconds`. The Courant loop takes them
+/// too, once at the start and once after each accepted step.
+pub(crate) fn same_mesh_rows(
+    runs: &[AreaRun<'_>],
+    seconds: f64,
+) -> Result<Vec<MeshLinkSample>, String> {
     let mut rows = Vec::new();
     for run in runs {
         rows.extend(run.same_mesh_samples((seconds / 3600.0) as f32)?);

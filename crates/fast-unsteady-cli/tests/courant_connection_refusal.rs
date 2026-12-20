@@ -1,18 +1,17 @@
 //! Courant stepping with a connection the Courant loop does not step.
 //!
-//! `Model::run_native_courant` steps no two-mesh link, storage-area connection or same-mesh
-//! link. A one-area plan with Courant stepping and a same-mesh link, admitted through the legacy
-//! opt-ins, used to pass `capabilities` and then solve with no connection output. The route now
-//! refuses it with the Courant loop's own text, so both commands give one keyed verdict and
-//! `solve` writes nothing.
+//! `Model::run_native_courant` steps no two-mesh link or storage-area connection. The route
+//! refuses such a plan with the Courant loop's own text, so both commands give one keyed verdict
+//! and `solve` writes nothing. Same-mesh links are stepped by the diffusion-wave Courant loop
+//! (with their connection output), so a same-mesh plan is not one of these bundles.
 //!
 //! The check needs retained compiled bundles, so it is opt-in.
 //! `FAST_UNSTEADY_COURANT_CONNECTION_BUNDLES` lists, with the platform path-list separator,
-//! Courant plans with a two-mesh, same-mesh or storage-area connection whose other refusals the
-//! four legacy opt-ins waive. `FAST_UNSTEADY_BIN` names the CLI to run, so the test runs away
-//! from the build folder. The one real plan so far is a compiled BaldEagleDamBrk p18 with
-//! Courant stepping (two meshes joined by the Dam connection); the same-mesh and storage-area
-//! forms have no real plan behind them yet.
+//! Courant plans with a two-mesh or storage-area connection whose other refusals the four
+//! legacy opt-ins waive. `FAST_UNSTEADY_BIN` names the CLI to run, so the test runs away from
+//! the build folder. The one real plan so far is a compiled BaldEagleDamBrk p18 with Courant
+//! stepping (two meshes joined by the Dam connection); the storage-area form has no real plan
+//! behind it yet.
 
 use serde_json::Value;
 use std::path::Path;

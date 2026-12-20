@@ -18,6 +18,7 @@
 //! | 6 | downstream | stage row of the last node | stage equality with the `NDCON` node |
 //! | 2 | upstream | flow row of the first node | flow continuity: `sum QSIGNU * dQ` over `NUCON` |
 //! | 7 | downstream | stage row of the last node | stage equality with the storage area in `NDCON` |
+//! | 5 | upstream | flow row of the first node | stage equality with the storage area in `NUCON`, plus the node's stage row |
 //! Codes 2 and 6 are inferred from 3ReachUnsteady's confluence by symmetry with 3 and 5 and are
 //! not yet confirmed against a captured matrix.
 
@@ -33,8 +34,24 @@ pub enum EndKind {
     FlowContinuity { nodes: Vec<usize>, signs: Vec<f32> },
     /// `+dZ_this - dZ_partner = Z_partner* - Z_this*`.
     StageEquality { partner: usize },
-    /// Downstream storage boundary, with a zero-based pool and one-based stage row.
+    /// Storage area at the reach end, with a zero-based pool and one-based stage row.
     StorageStage { pool: usize, row: usize },
+}
+
+/// A reach end that opens into a storage area.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StorageEnd {
+    /// Zero-based cross section.
+    pub(crate) node: usize,
+    /// The pool heads the reach, so positive reach flow leaves the pool.
+    pub(crate) upstream: bool,
+}
+
+impl StorageEnd {
+    /// The flow into the pool when the section carries `q`.
+    pub(crate) fn into_pool(self, q: f32) -> f32 {
+        if self.upstream { -q } else { q }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,9 +83,9 @@ pub struct Network {
     /// Pools sit beside lateral weirs into 2D areas (a lateral-coupled layout with pools).
     #[serde(skip)]
     pub(crate) mesh_pools: bool,
-    /// Zero-based reach-end nodes in native NSACON order for each geometry storage area.
+    /// Reach ends in native NSACON order for each geometry storage area.
     #[serde(skip)]
-    pub(crate) storage_attachments: Vec<Vec<usize>>,
+    pub(crate) storage_attachments: Vec<Vec<StorageEnd>>,
 }
 
 impl Network {
@@ -127,10 +144,10 @@ impl Network {
         )
     }
 
-    /// Builds a network with direct downstream reach attachments to storage areas.
+    /// Builds a network whose reach ends may open into storage areas.
     ///
     /// IROWZSA defines the storage rows in geometry order. NSAC partitions the signed
-    /// one-based NSACON node list in that same order.
+    /// one-based NSACON node list in that same order; a negative node is an upstream end.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_storage(
         nodes: usize,
@@ -229,6 +246,29 @@ impl Network {
                 Ok(v as usize - 1)
             }
         };
+        let storage_end = |reach: usize, count: i32, index: Option<i32>, table: &str| {
+            let index = index.filter(|_| count == 1).ok_or_else(|| {
+                Refusal::invalid(format!(
+                    "reach {reach} storage end needs one {table} storage area"
+                ))
+            })?;
+            let pool = usize::try_from(index)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .filter(|&i| i < storage_rows.len())
+                .ok_or_else(|| {
+                    Refusal::invalid(format!(
+                        "reach {reach} {table} storage area {index} is out of range"
+                    ))
+                })?;
+            let row = storage_rows[pool] as usize;
+            if !(1..=nrow).contains(&row) {
+                return Err(Refusal::invalid(format!(
+                    "reach {reach} storage area {index} has no valid stage row"
+                )));
+            }
+            Ok(EndKind::StorageStage { pool, row })
+        };
         let mut reaches = Vec::with_capacity(nr);
         for r in 0..nr {
             let (first, last) = (node(icsu[r])?, node(icsd[r])?);
@@ -276,6 +316,10 @@ impl Network {
                         signs: (0..k).map(|j| rowf(qsignu, j)).collect(),
                     }
                 }
+                5 if storage.is_some() => {
+                    let index = (width > 0).then(|| row(nucon, 0));
+                    storage_end(r + 1, nnucon[r], index, "NUCON")?
+                }
                 t => {
                     return Err(Refusal::unsupported(
                         "network.reach_end_type",
@@ -312,31 +356,8 @@ impl Network {
                     }
                 }
                 7 if storage.is_some() => {
-                    if nndcon[r] != 1 || width == 0 {
-                        return Err(Refusal::invalid(format!(
-                            "reach {} storage end needs one NDCON storage area",
-                            r + 1
-                        )));
-                    }
-                    let index = row(ndcon, 0);
-                    let pool = usize::try_from(index)
-                        .ok()
-                        .and_then(|i| i.checked_sub(1))
-                        .filter(|&i| i < storage_rows.len())
-                        .ok_or_else(|| {
-                            Refusal::invalid(format!(
-                                "reach {} NDCON storage area {index} is out of range",
-                                r + 1
-                            ))
-                        })?;
-                    let row = storage_rows[pool] as usize;
-                    if !(1..=nrow).contains(&row) {
-                        return Err(Refusal::invalid(format!(
-                            "reach {} storage area {index} has no valid stage row",
-                            r + 1
-                        )));
-                    }
-                    EndKind::StorageStage { pool, row }
+                    let index = (width > 0).then(|| row(ndcon, 0));
+                    storage_end(r + 1, nndcon[r], index, "NDCON")?
                 }
                 t => {
                     return Err(Refusal::unsupported(
@@ -435,16 +456,22 @@ fn read_storage_attachments(
     pools: usize,
     nsac: &[i32],
     mut nsacon: &[i32],
-) -> Result<Vec<Vec<usize>>, Refusal> {
+) -> Result<Vec<Vec<StorageEnd>>, Refusal> {
     if nsac.len() != pools {
         return Err(Refusal::invalid("NSAC length differs from IROWZSA"));
     }
+    // A section is the first of one reach or the last of one, never both.
     let mut expected = vec![None; nodes];
     for reach in reaches {
-        if let EndKind::StorageStage { pool, .. } = reach.downstream
-            && expected[reach.last].replace(pool).is_some()
-        {
-            return Err(Refusal::invalid("duplicate reach end at storage area"));
+        for (end, node, upstream) in [
+            (&reach.upstream, reach.first, true),
+            (&reach.downstream, reach.last, false),
+        ] {
+            if let EndKind::StorageStage { pool, .. } = *end
+                && expected[node].replace((pool, upstream)).is_some()
+            {
+                return Err(Refusal::invalid("duplicate reach end at storage area"));
+            }
         }
     }
     let mut attachments = Vec::with_capacity(pools);
@@ -457,24 +484,18 @@ fn read_storage_attachments(
         nsacon = rest;
         let mut pool_ends = Vec::with_capacity(count);
         for &end in ends {
-            if end < 0 {
-                return Err(Refusal::unsupported(
-                    "network.storage_upstream",
-                    "upstream reach attachment in NSACON",
-                    "P2",
-                ));
-            }
-            let node = usize::try_from(end - 1)
-                .ok()
+            let upstream = end < 0;
+            let node = (end.unsigned_abs() as usize)
+                .checked_sub(1)
                 .filter(|&node| node < nodes)
                 .ok_or_else(|| Refusal::invalid(format!("NSACON node {end} out of range")))?;
-            if expected[node].take() != Some(pool) {
+            if expected[node].take() != Some((pool, upstream)) {
                 return Err(Refusal::invalid(format!(
-                    "NSACON node {end} does not match a unique NDCON end at storage area {}",
+                    "NSACON node {end} does not match a unique reach end at storage area {}",
                     pool + 1
                 )));
             }
-            pool_ends.push(node);
+            pool_ends.push(StorageEnd { node, upstream });
         }
         attachments.push(pool_ends);
     }
@@ -484,4 +505,73 @@ fn read_storage_attachments(
         ));
     }
     Ok(attachments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One reach of three sections between an optional pool at each end. The pools take rows 7
+    /// and 8.
+    fn reach(
+        types: [i32; 2],
+        pools: [i32; 2],
+        nsac: &[i32],
+        nsacon: &[i32],
+    ) -> Result<Network, Refusal> {
+        let [up, down] = types.map(|kind| [kind]);
+        let [nucon, ndcon] = pools.map(|pool| [pool]);
+        Network::new_with_storage(
+            3,
+            8,
+            &[2, 4, 6],
+            &[1],
+            &[3],
+            &up,
+            &down,
+            &nucon,
+            &ndcon,
+            &[1],
+            &[1],
+            &[0.0],
+            &[0.0],
+            1,
+            &[7, 8],
+            nsac,
+            nsacon,
+        )
+    }
+
+    #[test]
+    fn a_pool_can_head_or_end_a_reach() {
+        let net = reach([5, 7], [2, 1], &[1, 1], &[3, -1]).unwrap();
+        assert_eq!(
+            net.reaches[0].upstream,
+            EndKind::StorageStage { pool: 1, row: 8 }
+        );
+        assert_eq!(
+            net.reaches[0].downstream,
+            EndKind::StorageStage { pool: 0, row: 7 }
+        );
+        let [end, head] = [&net.storage_attachments[0], &net.storage_attachments[1]];
+        assert_eq!((end[0].node, end[0].into_pool(5.0)), (2, 5.0));
+        assert_eq!((head[0].node, head[0].into_pool(5.0)), (0, -5.0));
+    }
+
+    #[test]
+    fn the_attachment_list_must_match_the_reach_ends() {
+        for (nsac, nsacon) in [
+            // The sign names the other end.
+            (&[0, 1], &[1][..]),
+            // The wrong section, the wrong pool, no entry, and no such section.
+            (&[0, 1], &[-2]),
+            (&[1, 0], &[-1]),
+            (&[0, 0], &[]),
+            (&[0, 1], &[0]),
+        ] {
+            let net = reach([5, 0], [2, 0], nsac, nsacon);
+            assert!(net.is_err(), "{nsac:?} {nsacon:?}");
+        }
+        assert!(reach([5, 0], [3, 0], &[0, 1], &[-1]).is_err());
+    }
 }

@@ -893,11 +893,12 @@ impl Model {
     /// The region tally and rows do not read rain, infiltration or the time-step control: rain
     /// and infiltration reach a row only through the storage, and so stay in its volume error.
     /// Native Courant stepping books the Base and Adaptive blocks and resamples the fixed block,
-    /// and a same-mesh connection books its gates in the internal term. A storage pool and a
-    /// two-mesh link move water through boundary faces, which the tally does not book in that
-    /// term. The 2D-only diffusion-wave route requires the calibration-region opt-in.
+    /// and a same-mesh connection books its gates in the internal term. A storage pool (its
+    /// gates, crest and breach) and a two-mesh link move water through boundary faces of the
+    /// mesh; the tally books those faces on the perimeter, as HEC-RAS 7.0.2 does (derived
+    /// BaldEagle p18 and p19 regions; `docs/calibration-regions.md`).
     pub fn writes_calibration_regions(&self) -> bool {
-        self.calibration.is_some() && self.pool_connection.is_none() && self.mesh_links.is_empty()
+        self.calibration.is_some()
     }
 
     /// Read a 2D-only DW plan. Two 2D areas joined by an SA/2D connection are admitted only in
@@ -1697,10 +1698,10 @@ impl Model {
             hydrograph_seconds.is_some(),
         )?;
         let mut region_run = match &self.calibration {
-            Some(_) if options.courant.is_some() || !self.writes_calibration_regions() => {
+            Some(_) if options.courant.is_some() => {
                 return Err(
                     "calibration-region output of this driver covers fixed-step 2D-only plans \
-                     without a storage pool or a two-mesh link"
+                     (native Courant stepping writes them on its own driver)"
                         .into(),
                 );
             }
@@ -2049,6 +2050,7 @@ impl Model {
             restart,
             reference,
             last_step_seconds: setup.step.seconds,
+            warm_steps: 0,
             controls: setup.step,
             engine: DiffusionWave::new(area, solver)?,
             forcing: FaceForcing::new(area, bc)?,
@@ -2300,6 +2302,7 @@ impl Model {
                 run.record_starting_state(0, true);
             }
         }
+        run.warm_steps = steps;
         if self.mesh_links.is_empty() {
             run.finish_start(summaries);
         }
@@ -2561,6 +2564,8 @@ struct AreaRun<'a> {
     restart: Option<&'a DwRestart>,
     reference: Option<&'a reference_output::Locations>,
     last_step_seconds: f64,
+    /// Warm-up steps taken before model start (area, combined and two-mesh warm-up).
+    warm_steps: usize,
     controls: StepControls,
     engine: DiffusionWave<'a>,
     forcing: FaceForcing<'a>,

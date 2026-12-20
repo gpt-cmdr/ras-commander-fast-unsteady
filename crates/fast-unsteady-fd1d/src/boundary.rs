@@ -133,6 +133,28 @@ pub struct Boundaries {
 
 const ROOT: &str = "Event Conditions/Unsteady/Boundary Conditions";
 
+/// The flows HEC-RAS interpolates: the sidecar's text values, which must be the plan HDF's values
+/// `hdf` to the precision of an eight-character field. With them the inflow of BaldEagleDamBrk p04
+/// and p05 matches HEC-RAS 7.0.2 at every 20-second step; the HDF values miss most steps by one
+/// float32 step.
+fn sidecar_flows(hdf: &[f32], text: &[f32]) -> Result<Vec<f32>, String> {
+    if hdf.len() != text.len() {
+        return Err(format!(
+            "{} ordinates, but {} in the boundary sidecar",
+            hdf.len(),
+            text.len()
+        ));
+    }
+    for (k, (a, b)) in hdf.iter().zip(text).enumerate() {
+        if (a - b).abs() > 1e-4 * a.abs().max(1.0) {
+            return Err(format!(
+                "ordinate {k} is {a}, but {b} in the boundary sidecar"
+            ));
+        }
+    }
+    Ok(text.to_vec())
+}
+
 impl Boundaries {
     pub fn read(b: &Bundle, nodes: usize) -> Result<Self, Refusal> {
         Self::read_domain(b, nodes, false)
@@ -156,10 +178,9 @@ impl Boundaries {
         let sections = SectionIndex::read(b)?;
         // The sidecar limit card is the critical flag; the HDF attribute follows the authored
         // threshold even when the boundary is not critical.
-        let cards = fast_unsteady_bundle::lateral_inflow::upstream_critical_cards(
-            &b.summary.boundary_sidecar.path,
-        )
-        .map_err(Refusal::invalid)?;
+        let cards =
+            fast_unsteady_bundle::lateral_inflow::upstream_flows(&b.summary.boundary_sidecar.path)
+                .map_err(Refusal::invalid)?;
         let node_of = |path: &str| -> Result<usize, Refusal> {
             let a = h5.attrs(path).map_err(Refusal::invalid)?;
             let v = a
@@ -217,7 +238,7 @@ impl Boundaries {
                             return Err(Refusal::invalid(format!("{p}: shape {shape:?}")));
                         }
                         let t_days: Vec<f32> = v.iter().step_by(2).copied().collect();
-                        let q: Vec<f32> = v.iter().skip(1).step_by(2).copied().collect();
+                        let mut q: Vec<f32> = v.iter().skip(1).step_by(2).copied().collect();
                         let interval_s = (f64::from(t_days[1]) * 86400.0 * 1000.0).round() / 1000.0;
                         for (k, &t) in t_days.iter().enumerate() {
                             let expect = k as f64 * interval_s / 86400.0;
@@ -242,8 +263,15 @@ impl Boundaries {
                             .and_then(|v| v.as_f64())
                             .filter(|&c| c > 0.0 && c < 3.0e38)
                             .map(|c| c as f32);
-                        let critical = match cards.iter().find(|(loc, _)| loc == &name) {
-                            Some(&(_, card)) => card,
+                        let card = cards
+                            .iter()
+                            .find(|card| g == "Flow Hydrographs" && card.location == name);
+                        if let Some(card) = card {
+                            q = sidecar_flows(&q, &card.flows)
+                                .map_err(|e| Refusal::invalid(format!("{p}: {e}")))?;
+                        }
+                        let critical = match card {
+                            Some(card) => card.critical,
                             None if critical.is_some() && g == "Flow Hydrographs" => {
                                 return Err(Refusal::invalid(format!(
                                     "{p}: no sidecar limit card for the critical threshold"
@@ -338,6 +366,17 @@ mod tests {
         // 5 min into the first hour; the native first step implies Q_bc = 507.13333 (f32).
         assert_eq!(h.at(300.0), 507.133_33_f32);
         assert_eq!(h.at_hours(2.0), 551.11);
+    }
+
+    #[test]
+    fn flows_come_from_the_sidecar_text() {
+        let hdf = [1_137.762_2, 536.04];
+        assert_eq!(
+            sidecar_flows(&hdf, &[1137.762, 536.04]).unwrap(),
+            [1137.762, 536.04]
+        );
+        assert!(sidecar_flows(&hdf, &[1137.762]).is_err());
+        assert!(sidecar_flows(&hdf, &[1137.762, 537.0]).is_err());
     }
 
     #[test]

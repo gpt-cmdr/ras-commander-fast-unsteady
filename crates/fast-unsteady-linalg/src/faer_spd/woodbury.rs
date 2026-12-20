@@ -14,6 +14,12 @@
 //! This is `A⁻¹ r` in exact arithmetic (Sherman-Morrison-Woodbury); `I + Δ Wᵀ W` is
 //! nonsingular because `det A = det A₀ · det(I + Δ Wᵀ W)` and both `A` and `A₀` are positive
 //! definite. In floating point the solution differs from a fresh factorization's by rounding.
+//!
+//! The rows of the small matrix are scaled by `S_rr = 1 / (1 + |Δ_r| (Wᵀ W)_rr)` before its LU
+//! factorization, and [`PathWoodbury::amplification`] estimates how much the small solve
+//! magnifies rounding: a diagonal that shrinks by many orders of magnitude cancels digits. The
+//! solver refactors above a limit, refines the solution on the residual of `A` itself, and
+//! refactors when the componentwise backward error stays above its tolerance.
 
 use faer::sparse::linalg::cholesky::supernodal::SymbolicSupernodalCholesky;
 use faer::{Accum, Conj, MatMut, MatRef, Par, linalg};
@@ -24,6 +30,49 @@ const NONE: u32 = u32::MAX;
 /// dense kernels.
 const PAR_MIN_COLS: usize = 256;
 const PAR_MIN_RHS: usize = 4;
+
+/// `t ← A⁻¹ t` with the row-major partial-pivoting factors `P A = L U`.
+fn lu_solve(lu: &[f64], piv: &[usize], t: &mut [f64]) {
+    let k = t.len();
+    for (col, &p) in piv.iter().enumerate().take(k) {
+        t.swap(col, p);
+    }
+    for r in 0..k {
+        let mut acc = t[r];
+        for c in 0..r {
+            acc -= lu[r * k + c] * t[c];
+        }
+        t[r] = acc;
+    }
+    for r in (0..k).rev() {
+        let mut acc = t[r];
+        for c in r + 1..k {
+            acc -= lu[r * k + c] * t[c];
+        }
+        t[r] = acc / lu[r * k + r];
+    }
+}
+
+/// `t ← A⁻ᵀ t` with the same factors.
+fn lu_solve_transposed(lu: &[f64], piv: &[usize], t: &mut [f64]) {
+    let k = t.len();
+    for r in 0..k {
+        let v = t[r] / lu[r * k + r];
+        t[r] = v;
+        for c in r + 1..k {
+            t[c] -= lu[r * k + c] * v;
+        }
+    }
+    for r in (0..k).rev() {
+        let v = t[r];
+        for c in 0..r {
+            t[c] -= lu[r * k + c] * v;
+        }
+    }
+    for (col, &p) in piv.iter().enumerate().take(k).rev() {
+        t.swap(col, p);
+    }
+}
 
 /// The low-rank update of the last factor and the structure it is built on.
 #[derive(Default)]
@@ -45,8 +94,9 @@ pub(super) struct PathWoodbury {
     /// The column-major `width x active` block of `W` of each supernode of `sups`.
     blk_ptr: Vec<usize>,
     w: Vec<f64>,
-    /// Row-major LU factors (partial pivoting) of `I + Δ Wᵀ W`.
+    /// Row-major LU factors (partial pivoting) of `S (I + Δ Wᵀ W)`, and the row scales `S`.
     lu: Vec<f64>,
+    row_scale: Vec<f64>,
     piv: Vec<usize>,
     pos: Vec<u32>,
     scratch: Vec<f64>,
@@ -80,6 +130,7 @@ impl PathWoodbury {
                 + self.blk_ptr.capacity()
                 + self.w.capacity()
                 + self.lu.capacity()
+                + self.row_scale.capacity()
                 + self.piv.capacity()
                 + self.scratch.capacity()
                 + self.gram.capacity()
@@ -138,6 +189,7 @@ impl PathWoodbury {
             blk_ptr,
             w,
             lu,
+            row_scale,
             piv,
             pos,
             scratch,
@@ -332,12 +384,17 @@ impl PathWoodbury {
                 }
             }
         }
-        // I + Δ G, row-major, then LU with partial pivoting.
+        // S (I + Δ G), row-major, then LU with partial pivoting. `S_rr = 1 / (1 + |Δ_r| G_rr)`
+        // is the reciprocal of the two terms' magnitude, so a scaled diagonal far below one is
+        // digits cancelled by a diagonal that shrank.
+        row_scale.clear();
+        row_scale.extend((0..k).map(|r| 1.0 / (1.0 + delta[r].abs() * gram[r * k + r])));
         lu.clear();
         lu.resize(k * k, 0.0);
         for r in 0..k {
+            let s = row_scale[r];
             for c in 0..k {
-                lu[r * k + c] = delta[r] * gram[r * k + c] + if r == c { 1.0 } else { 0.0 };
+                lu[r * k + c] = s * (delta[r] * gram[r * k + c] + if r == c { 1.0 } else { 0.0 });
             }
         }
         piv.clear();
@@ -374,6 +431,43 @@ impl PathWoodbury {
         w.iter().all(|v| v.is_finite())
     }
 
+    /// Estimate of `‖(S (I + Δ Wᵀ W))⁻¹‖_∞` (Hager's one-norm estimator on the transpose): the
+    /// rounding amplification of the small solve. The rows of the scaled matrix are of order
+    /// one, so `1e6` means about six digits are lost to cancellation.
+    pub(super) fn amplification(&self) -> f64 {
+        let k = self.cols.len();
+        if k == 0 {
+            return 1.0;
+        }
+        let mut x = vec![1.0 / k as f64; k];
+        let mut estimate = 0.0_f64;
+        for _ in 0..5 {
+            lu_solve_transposed(&self.lu, &self.piv, &mut x);
+            let norm = x.iter().map(|v| v.abs()).sum::<f64>();
+            if !norm.is_finite() {
+                return f64::INFINITY;
+            }
+            if norm <= estimate {
+                break;
+            }
+            estimate = norm;
+            for v in &mut x {
+                *v = 1.0_f64.copysign(*v);
+            }
+            lu_solve(&self.lu, &self.piv, &mut x);
+            let (mut best, mut at) = (0.0_f64, 0);
+            for (i, v) in x.iter().enumerate() {
+                if v.abs() > best {
+                    best = v.abs();
+                    at = i;
+                }
+            }
+            x.fill(0.0);
+            x[at] = 1.0;
+        }
+        estimate
+    }
+
     /// Between the forward and backward halves of a solve: `f ← f − W μ` with
     /// `(I + Δ Wᵀ W) μ = Δ Wᵀ f`. `f` is in the factorization's ordering.
     pub(super) fn apply(&mut self, sym: &SymbolicSupernodalCholesky<u32>, f: &mut [f64]) -> bool {
@@ -386,6 +480,7 @@ impl PathWoodbury {
             blk_ptr,
             w,
             lu,
+            row_scale,
             piv,
             t,
             ..
@@ -404,27 +499,11 @@ impl PathWoodbury {
                 t[v as usize] += col.iter().zip(fs).map(|(&a, &b)| a * b).sum::<f64>();
             }
         }
-        for (ti, &d) in t.iter_mut().zip(delta.iter()) {
-            *ti *= d;
+        for (ti, (&d, &s)) in t.iter_mut().zip(delta.iter().zip(row_scale.iter())) {
+            *ti *= d * s;
         }
-        // μ = (I + Δ G)⁻¹ t.
-        for (col, &p) in piv.iter().enumerate().take(k) {
-            t.swap(col, p);
-        }
-        for r in 0..k {
-            let mut acc = t[r];
-            for c in 0..r {
-                acc -= lu[r * k + c] * t[c];
-            }
-            t[r] = acc;
-        }
-        for r in (0..k).rev() {
-            let mut acc = t[r];
-            for c in r + 1..k {
-                acc -= lu[r * k + c] * t[c];
-            }
-            t[r] = acc / lu[r * k + r];
-        }
+        // μ = (S (I + Δ G))⁻¹ S t.
+        lu_solve(lu, piv, t);
         if !t.iter().all(|v| v.is_finite()) {
             return false;
         }

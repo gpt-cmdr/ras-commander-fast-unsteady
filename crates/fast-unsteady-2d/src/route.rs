@@ -785,6 +785,22 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         courant,
         rain: rain || area_rain,
     };
+    // A curve-number layer in a plan with no precipitation input is inert: HEC-RAS 7.0.2 computes
+    // no loss from it and writes no loss series, and the engine never reads it without rain
+    // (`Model::read_with_options`). Such layers are left out of the loss checks below.
+    let inert = !context.rain && !precipitation_input(bundle)?;
+    let infiltration_layers: Vec<AreaInfiltration> = infiltration_layers
+        .into_iter()
+        .filter(|layer| {
+            !(inert
+                && curve_number_without_precipitation_admitted(
+                    layer,
+                    &context,
+                    &equations,
+                    bundle.summary.ruleset,
+                ))
+        })
+        .collect();
     let mut losses = infiltration_refusals_with(
         &infiltration_layers,
         &context,
@@ -1130,7 +1146,8 @@ fn area_infiltration(bundle: &Bundle) -> Result<Vec<AreaInfiltration>, String> {
 /// the same plan context, with the expected cell datasets and no percent-impervious layer.
 ///
 /// Only with [`crate::infiltration::CN_ROUNDING_NATIVE_ENV`] on does a refusal under Courant
-/// stepping carry a gate, and a percent-impervious layer get a Courant refusal of its own.
+/// stepping carry a gate. A percent-impervious layer under Courant stepping has a refusal of
+/// its own while [`admitted::RAIN_COURANT_PERCENT_IMPERVIOUS`] is off.
 pub fn infiltration_refusals(
     areas: &[AreaInfiltration],
     context: &InfiltrationContext,
@@ -1197,14 +1214,16 @@ fn infiltration_refusals_with(
                     "P4",
                     Gate::DeficitConstant,
                 ));
-            } else if courant_gates && context.courant && !admitted::RAIN_COURANT_PERCENT_IMPERVIOUS
-            {
-                out.push(refusal_gated(
-                    PERCENT_IMPERVIOUS,
-                    format!("{area}: percent impervious with Courant-controlled stepping (not qualified)"),
-                    "P4",
-                    Gate::ImperviousCourant,
-                ));
+            } else if context.courant && !admitted::RAIN_COURANT_PERCENT_IMPERVIOUS {
+                // The refusal stands with or without the rounding switch; only its gate needs it.
+                let detail = format!(
+                    "{area}: percent impervious with Courant-controlled stepping (not qualified)"
+                );
+                out.push(if courant_gates {
+                    refusal_gated(PERCENT_IMPERVIOUS, detail, "P4", Gate::ImperviousCourant)
+                } else {
+                    refusal(PERCENT_IMPERVIOUS, detail, "P4")
+                });
             }
         }
         let Some(members) = &entry.layer else {
@@ -1783,13 +1802,46 @@ pub(crate) fn has_gridded_rain(bundle: &Bundle) -> Result<bool, String> {
         == Some("Gridded"))
 }
 
+/// Whether the plan holds any precipitation input: a `Precipitation` group (gridded or not) or
+/// an area precipitation record.
+fn precipitation_input(bundle: &Bundle) -> Result<bool, String> {
+    Ok(bundle.h5.exists(crate::precipitation::ROOT)?
+        || fast_unsteady_bundle::precipitation_hydrograph::present(bundle)?)
+}
+
+/// Whether [`admitted::CURVE_NUMBER_WITHOUT_PRECIPITATION`] leaves `layer` out of the loss
+/// checks of a plan without precipitation input: a qualified SCS curve-number layer, with no
+/// percent-impervious layer or one with exactly its native members, in a HEC-RAS 7.0 2D-only
+/// plan with one diffusion-wave or SWE-ELM area, on a fixed or a Courant step. The caller has
+/// established that the plan has no precipitation input.
+fn curve_number_without_precipitation_admitted(
+    layer: &AreaInfiltration,
+    context: &InfiltrationContext,
+    equations: &[String],
+    ruleset: Option<RuleSet>,
+) -> bool {
+    admitted::CURVE_NUMBER_WITHOUT_PRECIPITATION
+        && layer.is_qualified_curve_number()
+        && layer.impervious.as_ref().is_none_or(|members| {
+            members
+                .iter()
+                .map(String::as_str)
+                .eq(crate::infiltration::PERCENT_IMPERVIOUS_DATASETS)
+        })
+        && context.two_d_only
+        && context.areas == 1
+        && !context.rain
+        && matches!(equations, [e] if e == "Diffusion Wave" || e == "SWE-ELM")
+        && ruleset == Some(RuleSet::Hecras70)
+}
+
 /// The plan scope in which gridded rainfall and Courant-controlled stepping can be admitted by
 /// default (qualified against HEC-RAS 7.0.2 on HEC example projects; see
 /// `docs/2d-rain-adaptive.md`). Everything outside it keeps the typed refusals.
 pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only diffusion-wave plans with one 2D area, no structures and no storage areas";
 
 /// The SWE-ELM part of the default scope: Courant-controlled stepping of one standalone SWE-ELM
-/// area, with or without gridded rainfall (`docs/swe-elm-parity.md`).
+/// area, with or without gridded rainfall (`plan.2d_adaptive_time_step` in `docs/known-gaps.md`).
 pub const SWE_QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only SWE-ELM plans under Courant stepping with one 2D area, no structures and no storage areas";
 
 /// Default admission of each form inside [`QUALIFIED_FORM`]. A form set to `false` keeps its
@@ -1799,6 +1851,14 @@ pub mod admitted {
     pub const RAIN: bool = true;
     /// Courant-controlled stepping without rainfall.
     pub const COURANT: bool = true;
+    /// The qualified SCS curve-number layer, alone or beside the native percent-impervious
+    /// layer, in a plan with no precipitation input of any kind (2D-only, one diffusion-wave or
+    /// SWE-ELM area, HEC-RAS 7.0 rule set, fixed or Courant step). HEC-RAS 7.0.2 computes no
+    /// loss from the layers and writes no loss series: on derived BaldEagle p03 (one core) all
+    /// 144 result datasets are bitwise between the native with both layers and the native
+    /// without them. The engine never reads the layers without rain. See
+    /// docs/2d-infiltration.md ("Curve number without precipitation").
+    pub const CURVE_NUMBER_WITHOUT_PRECIPITATION: bool = true;
     /// Gridded rainfall with Courant-controlled stepping, no infiltration layer.
     pub const RAIN_COURANT: bool = true;
     /// Gridded rainfall on a fixed step with the qualified SCS curve-number layer
@@ -1807,8 +1867,13 @@ pub mod admitted {
     /// Gridded rainfall with Courant-controlled stepping and the qualified SCS curve-number
     /// layer. The engine never repeats a Courant step (assumption, checked against HEC-RAS 7.0.2
     /// results), so the loss state advances once per accepted step exactly as on a fixed step.
-    /// Off until a native reference is L2 or better.
-    pub const RAIN_COURANT_CURVE_NUMBER: bool = false;
+    /// On: the Chippewa_2D p02 curve-number Courant reference (Courant 1.5 / 0.45, 4 h) is L2
+    /// against its one-core HEC-RAS 7.0.2 native with water surface, flow and the three
+    /// cumulative loss series bitwise ([`RAIN_COURANT_CURVE_NUMBER_EVIDENCE`]). A run that
+    /// reaches the reset time and a percent-impervious layer keep their own switches.
+    ///
+    /// [`RAIN_COURANT_CURVE_NUMBER_EVIDENCE`]: super::RAIN_COURANT_CURVE_NUMBER_EVIDENCE
+    pub const RAIN_COURANT_CURVE_NUMBER: bool = true;
     /// [`RAIN_COURANT_CURVE_NUMBER`] for a run as long as the layer's SCS initial-loss reset
     /// time or longer, where a dry cell can reset under a variable step. Requires
     /// [`RAIN_COURANT_CURVE_NUMBER`]. Opens only on an engine run graded across a reset under
@@ -2040,16 +2105,15 @@ pub const QUALIFICATION_EVIDENCE: &str =
     "Chippewa_2D p02, L2 against HEC-RAS 7.0.2 (docs/2d-rain-adaptive.md)";
 /// Qualification evidence behind [`admitted::RAIN_CURVE_NUMBER`].
 pub const CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02, L2 against HEC-RAS 7.0.2 (derived curve-number fixtures; docs/2d-infiltration.md)";
-/// Qualification evidence behind [`admitted::RAIN_COURANT_CURVE_NUMBER`]. The flip commit
-/// replaces it with the graded level and the receipt; until then the switch is off.
-pub const RAIN_COURANT_CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02 curve-number fixtures with Courant stepping (c30, b20s) against HEC-RAS 7.0.2 one-core natives; level not yet called (docs/2d-infiltration.md)";
+/// Qualification evidence behind [`admitted::RAIN_COURANT_CURVE_NUMBER`].
+pub const RAIN_COURANT_CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02 with gridded rain, a curve-number layer and Courant stepping, L2 against a HEC-RAS 7.0.2 one-core native with water surface, flow and loss series bitwise (docs/2d-infiltration.md)";
 
 /// Qualification evidence behind [`admitted::SWE_COURANT`] and [`admitted::SWE_RAIN_COURANT`].
-pub const SWE_COURANT_EVIDENCE: &str = "Chippewa_2D p02 with SWE-ELM, Courant stepping without and with rain (dry, tight-bound and rain fixtures), L2 against HEC-RAS 7.0.2 with the native step count (docs/swe-elm-parity.md)";
+pub const SWE_COURANT_EVIDENCE: &str = "Chippewa_2D p02 with SWE-ELM, Courant stepping without and with rain (dry, tight-bound and rain fixtures), L2 against HEC-RAS 7.0.2 with the native step count (docs/known-gaps.md)";
 
 const SWE_CURVE_NUMBER_SWITCH: &str = "SWE_RAIN_COURANT_CURVE_NUMBER";
 /// Qualification evidence behind [`admitted::SWE_RAIN_COURANT_CURVE_NUMBER`].
-pub const SWE_COURANT_CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02 with SWE-ELM, rain, Courant stepping and a curve-number layer, L2 against HEC-RAS 7.0.2 (docs/swe-elm-parity.md)";
+pub const SWE_COURANT_CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02 with SWE-ELM, rain, Courant stepping and a curve-number layer, L2 against HEC-RAS 7.0.2 (docs/known-gaps.md)";
 
 /// Provenance of a plan admitted by default through [`QUALIFIED_FORM`], reported by `solve`.
 /// It names the admission only; it changes nothing in the computed results.
@@ -2270,10 +2334,12 @@ pub struct Route {
 }
 
 impl Engine {
-    /// Whether the engine writes `Calibration Regions` output. Only the coupled diffusion-wave
-    /// path does (for a dry mesh; it fails the solve otherwise). The 2D-only engines do not.
+    /// Whether the engine writes `Calibration Regions` output by default. The coupled
+    /// diffusion-wave path does (for a dry mesh; it fails the solve otherwise). The 2D-only
+    /// diffusion-wave engine does when its model books the plan's connections
+    /// ([`Model::writes_calibration_regions`]). The SWE-ELM writer needs its opt-in.
     pub fn writes_calibration_regions(self) -> bool {
-        matches!(self, Self::CoupledDiffusionWave)
+        matches!(self, Self::CoupledDiffusionWave | Self::DiffusionWave)
     }
 }
 
@@ -2423,11 +2489,8 @@ fn build_with_startup(
             &model,
             structures,
             storage,
-            options.gates.contains(if swe {
-                Gate::SweRegions
-            } else {
-                Gate::CalibrationRegions2d
-            }),
+            // The diffusion-wave writer is the default; SWE-ELM regions keep their opt-in.
+            !swe || options.gates.contains(Gate::SweRegions),
         );
         if !swe && matches!(outcome, Ok(Ok(_))) {
             stash_model(bundle, model);
@@ -2543,7 +2606,7 @@ fn two_d_route(
     model: &Model,
     structures: u64,
     storage: u64,
-    allow_calibration_regions_2d: bool,
+    allow_calibration_regions: bool,
 ) -> Result<Result<Route, Refusal>, String> {
     let rejected = |engine: Engine, e: String| Ok(Err(model_rejection(engine, e)));
     if model.native_courant.is_some()
@@ -2570,7 +2633,7 @@ fn two_d_route(
             accounts_structures: true,
             accounts_storage_areas: false,
             accounts_lateral_inflows: false,
-            accounts_calibration_regions: engine.writes_calibration_regions(),
+            accounts_calibration_regions: model.writes_calibration_regions(),
             accounts_breach: false,
             counts: RouteCounts {
                 mesh_links: links,
@@ -2612,7 +2675,7 @@ fn two_d_route(
         accounts_structures: (connection && structures == 1) || same_mesh != 0,
         accounts_storage_areas: pool.is_some(),
         accounts_lateral_inflows: pool.is_some_and(|pool| inflows_enter_pool(bundle, &pool)),
-        accounts_calibration_regions: allow_calibration_regions_2d
+        accounts_calibration_regions: allow_calibration_regions
             && model.writes_calibration_regions(),
         accounts_breach: model
             .pool_connection
@@ -2768,8 +2831,6 @@ pub struct Switches {
     pub allow_swe_breach: bool,
     /// Read stepped same-mesh crest faces above their last knot in the SWE driver.
     pub allow_swe_crest_extension: bool,
-    /// Allow the calibration-region writer on supported 2D-only diffusion-wave plans.
-    pub allow_calibration_regions_2d: bool,
     /// Opt-in conservative multirate screening engine (`FluxReg-IMR-DW`), strictly `None` by
     /// default so regulatory-parity execution is bitwise unchanged.
     pub screening_multirate: Option<crate::multirate::ScreeningConfig>,
@@ -2821,10 +2882,9 @@ pub fn solve_with(
     }
     // Callers that skip the capability report must not get results missing the regions' output.
     let regions = calibration_regions(bundle)?;
-    // The diffusion-wave 2D-only path decides on the model it reads, below, once the switch is on.
+    // The diffusion-wave 2D-only path decides on the model it reads, below.
     if regions > 0
         && !engine.writes_calibration_regions()
-        && !(switches.allow_calibration_regions_2d && engine == Engine::DiffusionWave)
         && !(switches.swe_gates.contains(Gate::SweRegions) && engine == Engine::SweElm)
     {
         return Err(format!(
@@ -3226,9 +3286,11 @@ mod tests {
         AreaInfiltration, Engine, INFILTRATION, INFILTRATION_DEFICIT_CONSTANT,
         INFILTRATION_GREEN_AMPT, INITIAL_CONDITIONS, InfiltrationContext, PERCENT_IMPERVIOUS,
         QUALIFIED_FORM, RainCourantScope, SWE_CORIOLIS, SWE_COURANT_EVIDENCE, SWE_QUALIFIED_FORM,
-        admitted, infiltration_refusals, model_rejection, swe_coriolis_refusals,
+        admitted, curve_number_without_precipitation_admitted, infiltration_refusals,
+        model_rejection, swe_coriolis_refusals,
     };
     use fast_unsteady_bundle::hdf::Value;
+    use fast_unsteady_bundle::ruleset::RuleSet;
     use std::collections::BTreeMap;
 
     const FLOAT32_MAX: f64 = 3.4028234663852886e38;
@@ -3395,6 +3457,89 @@ mod tests {
             .into_iter()
             .map(|r| r.key)
             .collect()
+    }
+
+    /// Without precipitation input the qualified curve-number layer is left out of the loss
+    /// checks on one 2D-only HEC-RAS 7.0 area of either equation set, fixed or Courant step.
+    /// Percent impervious, a malformed layer, another loss method, rain, 1D reaches, a second
+    /// area and the 6.6 rule set keep the layer in the checks.
+    #[test]
+    fn a_curve_number_layer_without_precipitation_is_inert_only_in_its_form() {
+        let dry = InfiltrationContext {
+            rain: false,
+            ..QUALIFIED
+        };
+        let dw = ["Diffusion Wave".to_string()];
+        let swe = ["SWE-ELM".to_string()];
+        let v70 = Some(RuleSet::Hecras70);
+        let admitted = |layer: &AreaInfiltration, context: &InfiltrationContext, eq: &[String]| {
+            curve_number_without_precipitation_admitted(layer, context, eq, v70)
+        };
+        assert_eq!(
+            admitted::CURVE_NUMBER_WITHOUT_PRECIPITATION,
+            admitted(&curve_number(), &dry, &dw)
+        );
+        if !admitted::CURVE_NUMBER_WITHOUT_PRECIPITATION {
+            return;
+        }
+        let courant = InfiltrationContext {
+            courant: true,
+            ..dry
+        };
+        let swe_dry = InfiltrationContext {
+            diffusion_wave: false,
+            ..dry
+        };
+        assert!(admitted(&curve_number(), &courant, &dw));
+        assert!(admitted(&curve_number(), &swe_dry, &swe));
+        assert!(!admitted(&curve_number(), &QUALIFIED, &dw), "rain");
+        // BaldEagle g09 (p03) carries the native percent-impervious layer beside its curve
+        // numbers; it is inert as well. Another member list is not.
+        let mut impervious = curve_number();
+        impervious.impervious = percent_impervious();
+        assert!(admitted(&impervious, &dry, &dw));
+        assert!(admitted(&impervious, &courant, &dw));
+        impervious.impervious = Some(vec!["Percent Impervious".to_string()]);
+        assert!(!admitted(&impervious, &dry, &dw));
+        let mut alone = AreaInfiltration {
+            layer: None,
+            ..curve_number()
+        };
+        alone.impervious = percent_impervious();
+        assert!(!admitted(&alone, &dry, &dw));
+        let malformed = layer(
+            &["Curve Number", "Properties"],
+            &["SCS Initial Loss Reset Time"],
+        );
+        assert!(!admitted(&malformed, &dry, &dw));
+        let deficit = layer(
+            &[
+                "Cell Center Classifications",
+                "Face Center Classifications",
+                "Initial Deficit",
+                "Maximum Deficit",
+                "Potential Percolation Rate",
+            ],
+            &[],
+        );
+        assert!(!admitted(&deficit, &dry, &dw));
+        let coupled = InfiltrationContext {
+            two_d_only: false,
+            ..dry
+        };
+        assert!(!admitted(&curve_number(), &coupled, &dw));
+        let two = InfiltrationContext { areas: 2, ..dry };
+        assert!(!admitted(&curve_number(), &two, &dw));
+        let lia = ["SWE-LIA".to_string()];
+        assert!(!admitted(&curve_number(), &swe_dry, &lia));
+        assert!(!curve_number_without_precipitation_admitted(
+            &curve_number(),
+            &dry,
+            &dw,
+            Some(RuleSet::Hecras66)
+        ));
+        // Outside the form the old refusal stands.
+        assert_eq!(keys(&[curve_number()], &dry), [INFILTRATION]);
     }
 
     /// A model-read error for `Initial Conditions` keeps its typed key on every 2D engine; any
@@ -3784,10 +3929,6 @@ mod tests {
                 ..QUALIFIED
             },
             InfiltrationContext {
-                courant: true,
-                ..QUALIFIED
-            },
-            InfiltrationContext {
                 rain: false,
                 ..QUALIFIED
             },
@@ -3798,6 +3939,17 @@ mod tests {
                 "{context:?}"
             );
         }
+        // Courant stepping follows its switch.
+        let courant = InfiltrationContext {
+            courant: true,
+            ..QUALIFIED
+        };
+        let expected: &[&str] = if admitted::RAIN_COURANT_CURVE_NUMBER {
+            &[]
+        } else {
+            &[INFILTRATION]
+        };
+        assert_eq!(keys(&[curve_number()], &courant), expected);
     }
 
     /// The model `build` read is handed only to `solve` on the same open bundle. A bundle
@@ -3827,22 +3979,18 @@ mod tests {
         );
     }
 
+    /// The diffusion-wave engines write calibration regions by default; the SWE-ELM writer
+    /// keeps its opt-in.
     #[test]
-    fn two_d_only_region_admission_is_off_by_default() {
+    fn diffusion_wave_engines_write_calibration_regions_by_default() {
+        assert!(Engine::CoupledDiffusionWave.writes_calibration_regions());
+        assert!(Engine::DiffusionWave.writes_calibration_regions());
+        assert!(!Engine::SweElm.writes_calibration_regions());
         assert!(
             !super::BuildOptions::default()
                 .gates
-                .contains(super::Gate::CalibrationRegions2d)
+                .contains(super::Gate::SweRegions)
         );
-        assert!(!super::Switches::default().allow_calibration_regions_2d);
-    }
-
-    /// Only the coupled path supports calibration-region output without the opt-in.
-    #[test]
-    fn only_the_coupled_path_writes_calibration_regions_by_default() {
-        assert!(Engine::CoupledDiffusionWave.writes_calibration_regions());
-        assert!(!Engine::DiffusionWave.writes_calibration_regions());
-        assert!(!Engine::SweElm.writes_calibration_regions());
     }
 
     /// Inside the qualified scope each form follows its `admitted` switch; outside it rain and
@@ -3921,7 +4069,20 @@ mod tests {
             );
         }
         assert_eq!(scope(None, false, false, false).admission(), None);
-        assert_eq!(scope(None, true, true, true).admission(), None);
+        let combined = scope(None, true, true, true).admission();
+        if admitted::RAIN_COURANT_CURVE_NUMBER {
+            let combined = combined.expect("Courant curve-number provenance");
+            assert_eq!(combined.switch, "RAIN_COURANT_CURVE_NUMBER");
+            assert_eq!(combined.form, QUALIFIED_FORM);
+            assert_eq!(combined.evidence, super::RAIN_COURANT_CURVE_NUMBER_EVIDENCE);
+            assert!(
+                scope(Some("with structures"), true, true, true)
+                    .admission()
+                    .is_none()
+            );
+        } else {
+            assert_eq!(combined, None);
+        }
     }
 
     /// A standalone SWE-ELM area is admitted by default only under Courant stepping, with or
@@ -4086,22 +4247,35 @@ mod courant_infiltration_tests {
             .collect()
     }
 
-    /// With the switch off, a Courant plan gets the one untagged curve-number refusal, with or
-    /// without a percent-impervious layer, so no gate admits it.
+    /// With the rounding switch off, a Courant plan's refusals carry no gate, so no gate admits
+    /// it: the percent-impervious refusal while its admission switch is off, and the
+    /// curve-number refusal while that one is off.
     #[test]
     fn without_the_switch_courant_refusals_carry_no_gate() {
         for impervious in [false, true] {
             let out = infiltration_refusals_with(&[curve_number(impervious)], &COURANT, false);
+            let mut expected = Vec::new();
+            if impervious && !admitted::RAIN_COURANT_PERCENT_IMPERVIOUS {
+                expected.push((
+                    PERCENT_IMPERVIOUS,
+                    None,
+                    "Perimeter 1: percent impervious with Courant-controlled stepping \
+                     (not qualified)",
+                ));
+            }
+            if !admitted::RAIN_COURANT_CURVE_NUMBER {
+                expected.push((
+                    INFILTRATION,
+                    None,
+                    "Perimeter 1: curve-number infiltration with Courant-controlled stepping \
+                     (not qualified)",
+                ));
+            }
             assert_eq!(
                 out.iter()
                     .map(|r| (r.key, r.gate, r.detail.as_str()))
                     .collect::<Vec<_>>(),
-                [(
-                    INFILTRATION,
-                    None,
-                    "Perimeter 1: curve-number infiltration with Courant-controlled stepping \
-                     (not qualified)"
-                )],
+                expected,
                 "{impervious}"
             );
         }

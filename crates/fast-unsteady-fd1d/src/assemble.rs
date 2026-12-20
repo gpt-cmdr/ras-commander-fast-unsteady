@@ -84,6 +84,8 @@ pub struct Assembler {
     bc_stage: Vec<f32>,
     geometric_mean_power: GeometricMeanPower,
     pub(crate) lateral: Vec<f32>,
+    /// The lateral inflow as the results report it.
+    pub(crate) lateral_row: Vec<f32>,
     pub(crate) lateral_total: f64,
     /// Routed flows of this step (Modified Puls), set by the engine before the solve.
     pub(crate) routed: Vec<f32>,
@@ -112,6 +114,7 @@ impl Assembler {
             bc_stage: Vec::new(),
             geometric_mean_power: GeometricMeanPower::default(),
             lateral: vec![0.0; nodes],
+            lateral_row: vec![0.0; nodes],
             lateral_total: 0.0,
             routed: Vec::new(),
         }
@@ -233,11 +236,13 @@ impl Assembler {
                 }
             }
             if !m.lateral_inflow.is_empty() {
-                self.lateral_total = crate::lateral_inflow::evaluate(
+                self.lateral_total =
+                    crate::lateral_inflow::evaluate(&m.lateral_inflow, it.t_bc, &mut self.lateral);
+                crate::lateral_inflow::reported(
                     &m.lateral_inflow,
-                    &m.len_ob,
                     it.t_bc,
-                    &mut self.lateral,
+                    &self.lateral,
+                    &mut self.lateral_row,
                 );
             }
         }
@@ -305,6 +310,7 @@ impl Assembler {
                     // rhs uses the unweighted Q_old + dQc.
                     sys.rhs[row - 1] = flow - (it.qold[reach.first] + it.dqc[reach.first]);
                 }
+                EndKind::StorageStage { .. } => {} // Engine prepares the pool iterate.
                 end => self.junction_row(m, row, reach.first, end, theta, true, sys),
             }
             // Interior segments.

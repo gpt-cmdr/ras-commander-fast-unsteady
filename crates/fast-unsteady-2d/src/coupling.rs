@@ -481,8 +481,8 @@ impl PoolConnection {
         if let Some(input) = breach
             && (input.node != node
                 || ruleset != RuleSet::Hecras70
-                || input.station - input.final_width * 0.5 < profile[0][0]
-                || input.station + input.final_width * 0.5 > profile.last().unwrap()[0])
+                || input.station - input.growth.final_width * 0.5 < profile[0][0]
+                || input.station + input.growth.final_width * 0.5 > profile.last().unwrap()[0])
         {
             return Err("unsupported breach structure binding or centerline extent".into());
         }
@@ -495,9 +495,9 @@ impl PoolConnection {
                 let Some(&([start, top], [end, _])) = span else {
                     return Err("breach station is off the structure crest".into());
                 };
-                let half_top =
-                    input.final_width * 0.5 + input.side_slope * (top - input.final_invert);
-                if top <= input.final_invert
+                let last = input.growth;
+                let half_top = last.final_width * 0.5 + last.side_slope * (top - last.final_invert);
+                if top <= last.final_invert
                     || input.station - half_top < start
                     || input.station + half_top > end
                 {
@@ -507,6 +507,7 @@ impl PoolConnection {
             }
             None => f32::NAN,
         };
+        let breach = breach.map(|input| input.with_crest(breach_top));
         let breach_pool_iterations = if breach.is_some() {
             breach::check_binding(bundle, &item[7])?;
             let params = &bundle.summary.plan_parameters;

@@ -77,8 +77,8 @@ no opt-in of their own; the rainfall of a fixed-step plan still needs `event.2d_
 The shared curve-number reader retains its `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1` switch
 for native rounding and no-data handling. SWE-ELM still requires a single unit-theta area
 and standard convergence. These opt-ins do not enable Courant stepping for SWE-ELM; its own
-default form, with rain, curve-number loss and reference locations, is in
-[swe-elm-parity.md](swe-elm-parity.md#courant-stepping).
+default form, with rain, curve-number loss and reference locations, is under
+`plan.2d_adaptive_time_step` in [known gaps](known-gaps.md#major-gaps).
 
 ## Parity scope
 

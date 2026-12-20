@@ -26,7 +26,7 @@ use crate::route::UNQUALIFIED_SHORT_STEP;
 use fast_unsteady_bundle::ruleset::RuleSet;
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::{Instant, axis};
-use fast_unsteady_results::twod::AreaComputation;
+use fast_unsteady_results::twod::{AreaComputation, MeshLinkSample};
 
 /// Courant number of one accepted step: value, 1-based area pointer (0: none), face (-1: none).
 pub type StepCourant = (f32, i32, i32);
@@ -67,12 +67,24 @@ pub struct CourantOutput {
     pub calibration_regions: Option<RegionOutput>,
     /// Telemetry from the opt-in multirate screening engine (`None` in default parity mode).
     pub multirate_stats: Option<crate::multirate::MultirateStats>,
+    /// Rows of every same-mesh connection (area order, as on a fixed step): one at the start
+    /// and one after each accepted step, so row `k` is the state of computation row `k`. Empty
+    /// without a same-mesh connection; only the diffusion-wave Courant loop steps one.
+    pub same_mesh_steps: Vec<Vec<MeshLinkSample>>,
 }
 
 impl Model {
     /// Why the Courant loop refuses this model's connections, if it does. `route::two_d_route`
-    /// asks the same question, so `capabilities` and `solve` agree.
+    /// asks the same question, so `capabilities` and `solve` agree. Same-mesh connections are
+    /// stepped by the diffusion-wave loop; the multirate screening engine and the
+    /// VRAM-resident driver keep refusing them (`courant_connection_refusal_without_same_mesh`).
     pub(crate) fn courant_connection_refusal(&self) -> Result<(), String> {
+        courant_connections_refused(self.mesh_links.len(), self.pool_connection.is_some(), 0)
+    }
+
+    /// [`Self::courant_connection_refusal`] for the Courant drivers that do not step same-mesh
+    /// connections (the multirate screening engine).
+    pub(crate) fn courant_connection_refusal_without_same_mesh(&self) -> Result<(), String> {
         courant_connections_refused(
             self.mesh_links.len(),
             self.pool_connection.is_some(),
@@ -235,7 +247,16 @@ impl Model {
             areas: Vec::new(),
             calibration_regions: None,
             multirate_stats: None,
+            same_mesh_steps: Vec::new(),
         };
+        // Same-mesh connections: the gates and crest faces run inside `AreaRun::advance` at the
+        // step's own length; their rows are taken at the start and after every accepted step,
+        // as on a fixed step, and the result tree picks each block's rows from them.
+        let same_mesh = !self.same_mesh_links.is_empty();
+        if same_mesh {
+            out.same_mesh_steps
+                .push(super::connections::same_mesh_rows(&runs, 0.0)?);
+        }
         let mut area_courant = vec![(0.0_f32, 0_i32); runs.len()];
         let mut ticks = 0_i64;
         let mut hours = 0.0_f64;
@@ -402,6 +423,10 @@ impl Model {
                 )?;
                 if let Some(regions) = &mut region_run {
                     regions.step(&runs, step_hours);
+                }
+                if same_mesh {
+                    out.same_mesh_steps
+                        .push(super::connections::same_mesh_rows(&runs, t1)?);
                 }
                 ticks = next;
                 hours = next_hours;
@@ -613,6 +638,11 @@ impl Model {
                     ..run.controls
                 },
             );
+            // A same-mesh connection without a gate reports the stage its step started from,
+            // as on a fixed step.
+            if run.same_mesh.iter().any(|link| link.reports_step_start()) {
+                run.step_start_stage.clone_from(&run.state.stage);
+            }
             run.state = state;
             run.last_step_seconds = step_seconds;
             if let Some(depths) = &mut run.rain {
@@ -647,7 +677,7 @@ impl Model {
         if self.restart.is_some() {
             return Err("ic.restart_file: multirate screening does not resume a restart".into());
         }
-        self.courant_connection_refusal()?;
+        self.courant_connection_refusal_without_same_mesh()?;
         let accept_native = crate::adaptive::courant_accept_native_from_env()?;
         let courant_scale = match self.ruleset {
             RuleSet::Hecras66 => 0.5,
@@ -737,6 +767,7 @@ impl Model {
             areas: Vec::new(),
             calibration_regions: None,
             multirate_stats: None,
+            same_mesh_steps: Vec::new(),
         };
         let mut area_courant = vec![(0.0_f32, 0_i32); runs.len()];
         let mut ticks = 0_i64;
@@ -1286,10 +1317,11 @@ pub(crate) fn keep_written_rows(output: &mut AreaOutput, written: &[bool]) -> Re
     Ok(())
 }
 
-/// Refuse every connection the Courant loop does not step: two-mesh links, the storage-area
-/// pool and same-mesh links. The loop has no structure hooks and writes no connection series on
-/// its axes. Same-mesh gates would still run inside `AreaRun::advance`, so a same-mesh plan would
-/// solve without its connection outputs; it is refused like the others.
+/// Refuse every connection a Courant driver does not step: two-mesh links and the storage-area
+/// pool always; same-mesh links only for a driver that passes their count. The diffusion-wave
+/// loop passes 0: same-mesh gates and crest faces run inside `AreaRun::advance` at each step's
+/// own length, and the loop records their rows for the result tree. The multirate screening
+/// engine and the VRAM-resident driver record none, so they pass the count and refuse.
 fn courant_connections_refused(
     mesh_links: usize,
     pool: bool,
@@ -1750,8 +1782,73 @@ impl Model {
             })
             .collect();
         add_courant(&mut tree, &last, &output.courant);
+        self.add_courant_same_mesh(&mut tree, output)?;
         Ok(tree)
     }
+
+    /// The same-mesh connection series of a Courant run: each block takes the connection rows
+    /// of the computation rows it wrote (`Base Output` the base rows, the fixed DSS hydrograph
+    /// block the row each instant names for its diagnostics, the DSS adaptive hydrograph and
+    /// profile blocks their own rows). Links are numbered in area order, as the rows are.
+    fn add_courant_same_mesh(
+        &self,
+        tree: &mut fast_unsteady_results::ResultsTree,
+        output: &CourantOutput,
+    ) -> Result<(), String> {
+        use fast_unsteady_results::twod::{BlockRows, add_same_mesh_connection};
+        if self.same_mesh_links.is_empty() {
+            return Ok(());
+        }
+        if output.same_mesh_steps.len() != output.computation_seconds.len() {
+            return Err(format!(
+                "same-mesh connection rows: {} for {} computation rows",
+                output.same_mesh_steps.len(),
+                output.computation_seconds.len()
+            ));
+        }
+        let blocks = BlockRows::Rows([
+            output.base_rows.clone(),
+            output.hydrograph_rows.clone(),
+            output.adaptive_rows.clone(),
+            profile_computation_rows(&output.profile_seconds, &output.computation_seconds)?,
+        ]);
+        let mut ordered: Vec<_> = self.same_mesh_links.iter().collect();
+        ordered.sort_by_key(|link| link.layout.area);
+        for (k, link) in ordered.into_iter().enumerate() {
+            let samples: Vec<_> = output
+                .same_mesh_steps
+                .iter()
+                .map(|row| row[k].clone())
+                .collect();
+            add_same_mesh_connection(
+                tree,
+                &self.geometry.areas[link.layout.area].name,
+                &link.output_geometry(),
+                &samples,
+                &blocks,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The computation row of each DSS Profile Output row: the row whose elapsed seconds it was
+/// written at (the loop writes a profile row only at a step start or end).
+fn profile_computation_rows(profile: &[f64], computation: &[f64]) -> Result<Vec<usize>, String> {
+    let mut rows = Vec::with_capacity(profile.len());
+    let mut at = 0;
+    for &seconds in profile {
+        while at < computation.len() && computation[at] != seconds {
+            at += 1;
+        }
+        if at == computation.len() {
+            return Err(format!(
+                "a profile row at {seconds} s is not on a computation row"
+            ));
+        }
+        rows.push(at);
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -2223,8 +2320,8 @@ mod courant_loop_tests {
         for (mesh_links, pool, same_mesh, names) in [
             (1, false, 0, "1 two-mesh connection(s)"),
             (0, true, 0, "a storage-area connection"),
-            // BaldEagle p06: Sayers Dam is a same-mesh connection. Its gates run inside the
-            // area step, so without this refusal the plan would solve with no connection output.
+            // Only a driver that records no same-mesh rows (multirate screening, the VRAM
+            // driver) passes a same-mesh count; the diffusion-wave loop passes 0.
             (0, false, 1, "1 same-mesh connection(s)"),
             (
                 2,
@@ -2236,5 +2333,17 @@ mod courant_loop_tests {
             let refused = courant_connections_refused(mesh_links, pool, same_mesh).unwrap_err();
             assert_eq!(refused, format!("{prefix}; the plan has {names}"));
         }
+    }
+
+    #[test]
+    fn profile_rows_take_the_computation_row_of_their_time() {
+        use super::profile_computation_rows;
+        let computation = [0.0, 20.0, 40.0, 80.0, 120.0];
+        assert_eq!(
+            profile_computation_rows(&[0.0, 0.0, 40.0, 120.0], &computation),
+            Ok(vec![0, 0, 2, 4])
+        );
+        assert!(profile_computation_rows(&[0.0, 60.0], &computation).is_err());
+        assert!(profile_computation_rows(&[40.0, 20.0], &computation).is_err());
     }
 }

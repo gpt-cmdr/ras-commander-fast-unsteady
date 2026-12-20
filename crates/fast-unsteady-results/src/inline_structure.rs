@@ -1,7 +1,42 @@
 //! Inline structure and gate group datasets.
 
 use super::{ResultsTree, UNSTEADY, variable_unit};
-use fast_unsteady_h5::build::{attr_str_array, f32_dataset, string_dataset};
+use crate::time::{Instant, stamp};
+use fast_unsteady_h5::Attr;
+use fast_unsteady_h5::build::{attr_f32, attr_str, attr_str_array, f32_dataset, string_dataset};
+
+/// When a structure breach started.
+#[derive(Debug, Clone)]
+pub struct BreachStart {
+    stamp: String,
+    days: f32,
+}
+
+impl BreachStart {
+    /// A breach `seconds` after the simulation `start`.
+    pub fn new(start: Instant, seconds: f64) -> Self {
+        Self {
+            stamp: stamp(start + seconds as i64),
+            days: (seconds / 86_400.0) as f32,
+        }
+    }
+
+    pub(super) fn attrs(&self) -> [Attr; 2] {
+        [
+            attr_f32("Breach at Time (Days)", self.days),
+            attr_str("Breach at", &self.stamp),
+        ]
+    }
+}
+
+/// The breach of an inline structure. Each of the three output blocks has six columns, and a
+/// seventh with the pipe top for a piping failure.
+#[derive(Debug, Clone)]
+pub struct InlineBreachSeries<'a> {
+    pub piping: bool,
+    pub blocks: [&'a [f32]; 3],
+    pub start: Option<BreachStart>,
+}
 
 #[derive(Debug, Clone)]
 pub struct InlineSeries<'a> {
@@ -13,6 +48,7 @@ pub struct InlineSeries<'a> {
     pub blocks: [&'a [f32]; 3],
     /// Gate group name and its three blocks' interleaved flow and opening.
     pub gates: Vec<(&'a str, [&'a [f32]; 3])>,
+    pub breach: Option<InlineBreachSeries<'a>>,
 }
 
 /// Rule values and execution state sampled at the base-output cadence.
@@ -51,6 +87,30 @@ pub(super) fn write(t: &mut ResultsTree, s: &InlineSeries, dss: bool) -> Result<
             data,
             vec![variable_unit(&columns[..width])],
         ));
+        if let Some(breach) = &s.breach {
+            let data = breach.blocks[block];
+            let columns = [
+                ("Bottom-Width", "ft"),
+                ("Bottom-Elevation", "ft"),
+                ("Left Side Slope", "feet/feet"),
+                ("Right Side Slope", "feet/feet"),
+                ("Breach Flow", "cfs"),
+                ("Breach Velocity", "ft/s"),
+                ("Top-Elevation", "ft"),
+            ];
+            let width = if breach.piping { 7 } else { 6 };
+            if data.len() != rows * width {
+                return Err(format!("invalid breach data shape for {}", s.label));
+            }
+            let mut attrs = vec![variable_unit(&columns[..width])];
+            attrs.extend(breach.start.iter().flat_map(BreachStart::attrs));
+            t.datasets.push(f32_dataset(
+                &format!("{root}/Breaching Variables"),
+                &[rows as u64, width as u64],
+                data,
+                attrs,
+            ));
+        }
         let root = format!("{root}/Gate Groups");
         t.group(&root, Vec::new());
         for (name, blocks) in &s.gates {

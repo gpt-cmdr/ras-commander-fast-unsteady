@@ -21,10 +21,10 @@ pub use lateral_weir::{LateralWeirSeries, LateralWeirValues};
 pub mod time;
 pub mod twod;
 pub use crossings::{CrossingKind, CrossingSeries, write_crossings};
-pub use inline_structure::{InlineSeries, RuleSeries};
+pub use inline_structure::{BreachStart, InlineBreachSeries, InlineSeries, RuleSeries};
 pub use storage::{
-    PoolConnectionValues, PumpStationValues, ReachConnectionValues, StorageConnectionValues,
-    StorageValues,
+    PoolConnectionValues, PoolSide, PumpStationValues, ReachConnectionValues,
+    StorageConnectionValues, StorageValues,
 };
 
 use fast_unsteady_bundle::BundleSummary;

@@ -1,5 +1,6 @@
 //! Lateral discharges from 1D cross sections to a free-flow outlet, level pool, or receiving reach.
 
+use crate::breach::{CutCrest, Growth, Opening, Progress, Record, crest_at, cut_crest};
 use crate::core_switches::CoreSwitches;
 use crate::lateral_culvert::Group as Culvert;
 use crate::lateral_gate::{Group, Transfer};
@@ -31,9 +32,9 @@ fn parse_per_segment_pool_balance(value: Option<&OsStr>) -> Result<bool, String>
     parse_switch(PER_SEGMENT_POOL_BALANCE_ENV, value)
 }
 
-/// Two rules for lateral structures, static-confirmed and ungraded: they were read by static
-/// inspection and no solve has yet been graded against HEC-RAS results with them. Each is off
-/// by default, so solved values change only when a switch is turned on.
+/// Two rules for lateral structures, read by static inspection. Each is off by default, so solved
+/// values change only when a switch is turned on. The pool network always applies both, which
+/// HEC-RAS 7.0.2 results confirm there; elsewhere they are ungraded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LateralWeirSwitches {
     /// Each interior headwater station of a 1D lateral weir becomes a crest point before the
@@ -93,28 +94,26 @@ fn insert_crest_points(crest: &mut Vec<[f32; 2]>, stations: impl Iterator<Item =
     }
 }
 
-/// The crest between headwater stations `x0` and `x1`, as pairs of `[station, elevation]`
-/// ends. With `split` both stations are already crest points, so whole intervals are taken as
-/// they are; otherwise each interval is clipped to the segment and its line evaluated at the
-/// clipped ends.
-fn crest_spans(crest: &[[f32; 2]], x0: f32, x1: f32, split: bool) -> Vec<[[f32; 2]; 2]> {
-    crest
-        .windows(2)
-        .filter_map(|pair| {
-            let [[x_lo, z_lo], [x_hi, z_hi]] = [pair[0], pair[1]];
-            if split {
-                let inside = x_hi > x_lo && x_lo >= x0 && x_hi <= x1;
-                return inside.then_some([[x_lo, z_lo], [x_hi, z_hi]]);
-            }
-            let start = x0.max(x_lo);
-            let end = x1.min(x_hi);
-            (end > start).then(|| {
-                let g = (z_hi - z_lo) / (x_hi - x_lo);
-                let c = z_lo - g * x_lo;
-                [[start, g * start + c], [end, g * end + c]]
-            })
-        })
-        .collect()
+/// The part of one crest interval between headwater stations `x0` and `x1`, as a pair of
+/// `[station, elevation]` ends. With `split` both stations are already crest points, so a whole
+/// interval is taken as it is; otherwise the interval is clipped to the segment and its line
+/// evaluated at the clipped ends. Only a breach cut can leave an interval that crosses a station
+/// of a split crest.
+fn clip_span(
+    [[x_lo, z_lo], [x_hi, z_hi]]: [[f32; 2]; 2],
+    [x0, x1]: [f32; 2],
+    split: bool,
+) -> Option<[[f32; 2]; 2]> {
+    if split && x_hi > x_lo && x_lo >= x0 && x_hi <= x1 {
+        return Some([[x_lo, z_lo], [x_hi, z_hi]]);
+    }
+    let start = x0.max(x_lo);
+    let end = x1.min(x_hi);
+    (end > start).then(|| {
+        let g = (z_hi - z_lo) / (x_hi - x_lo);
+        let c = z_lo - g * x_lo;
+        [[start, g * start + c], [end, g * end + c]]
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -252,6 +251,91 @@ struct CrestPiece {
     slope: f32,
     intercept: f32,
     elevations: [f32; 2],
+    /// The weir coefficient of the structure, or of its breach.
+    coefficient: f32,
+    breach: bool,
+}
+
+impl CrestPiece {
+    /// The pieces of a crest between two headwater stations.
+    fn between(
+        crest: &CutCrest,
+        ends: [f32; 2],
+        split: bool,
+        [weir, breach]: [f32; 2],
+    ) -> Vec<Self> {
+        let clip = |(i, &span): (usize, &[[f32; 2]; 2])| {
+            let [[start, z0], [end, z1]] = clip_span(span, ends, split)?;
+            // Native divides the original crest at the headwater attachment station
+            // and recomputes the crest grade using the rounded elevations there.
+            let slope = (z0 - z1) / (start - end);
+            let intercept = z0 - slope * start;
+            let in_breach = crest.breach.contains(&i);
+            Some(Self {
+                start,
+                end,
+                slope,
+                intercept,
+                elevations: [start, end].map(|x| slope * x + intercept),
+                coefficient: if in_breach { breach } else { weir },
+                breach: in_breach,
+            })
+        };
+        crest.spans.iter().enumerate().filter_map(clip).collect()
+    }
+}
+
+/// An overtopping breach of a lateral weir.
+#[derive(Debug, Clone)]
+struct LateralBreach {
+    growth: Growth,
+    station: f32,
+    coefficient: f32,
+    /// The opening cut into this copy of the weir.
+    opening: Option<Opening>,
+}
+
+/// The growth of a lateral breach during a run, with the weir it has been cut into.
+#[derive(Default)]
+pub(crate) struct BreachRun {
+    progress: Progress,
+    opened: Option<Box<LateralWeir>>,
+}
+
+impl BreachRun {
+    /// The weir as it stands in the current step.
+    pub(crate) fn weir<'a>(&'a self, closed: &'a LateralWeir) -> &'a LateralWeir {
+        self.opened.as_deref().unwrap_or(closed)
+    }
+
+    pub(crate) fn started_at(&self) -> Option<f64> {
+        self.progress.started_at
+    }
+
+    /// Advance the breach for the step that ends at `hour`, from the stages `z` of this assembly.
+    pub(crate) fn advance(
+        &mut self,
+        closed: &LateralWeir,
+        z: &[f32],
+        hour: f32,
+        dt: f32,
+    ) -> Result<(), Refusal> {
+        let Some(breach) = &closed.breach else {
+            return Ok(());
+        };
+        let stage = closed.stage_at(breach.station, z);
+        let previous = self.progress.opening();
+        let opening = breach.growth.advance(&mut self.progress, hour, dt, stage);
+        if let Some(opening) = opening
+            && previous != Some(opening)
+        {
+            let weir = closed
+                .opened(breach, opening)
+                .ok_or_else(|| closed.breach_refusal("the opening does not fit the crest"))?;
+            self.opened = Some(Box::new(weir));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +368,8 @@ impl Receiver {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LateralWeir {
+    /// Position among the lateral structures that empty into the same pool.
+    pub(crate) pool_slot: usize,
     segments: Vec<Segment>,
     coefficient: f32,
     hager: Option<Hager>,
@@ -298,6 +384,10 @@ pub(crate) struct LateralWeir {
     pub(crate) schematic_node: usize,
     stations: Vec<f32>,
     river_stations: Vec<String>,
+    crest: CutCrest,
+    /// The interior headwater stations are crest points.
+    split_crest: bool,
+    breach: Option<LateralBreach>,
     minimum_crest: f32,
     receiver: Receiver,
     /// See [`PER_SEGMENT_POOL_BALANCE_ENV`].
@@ -341,11 +431,14 @@ impl CrestPiece {
     }
 
     // The higher mean surface selects the integration direction for each crest piece.
-    // The submergence ratio uses the mean elevations over the wet part of that piece.
+    // The submergence ratio uses the mean crest and the mean higher surface over the wet part of
+    // that piece. The lower surface of a reverse flow is the river's mean over the whole piece:
+    // with it the segment flows of 1D BaldEagleDamBrk p02 to p05 and p08 replay within one
+    // float32 stage step at every 20-second step of HEC-RAS 7.0.2.
     fn submergence(&self, slope: f32, intercept: f32, tailwater: f32) -> Option<(bool, f32, f32)> {
         let river = [self.start, self.end].map(|x| slope * x + intercept);
-        let reverse = (river[0] + river[1]) * 0.5 < tailwater;
-        let [mut a, mut b] = [self.start, self.end];
+        let river_mean = (river[0] + river[1]) * 0.5;
+        let reverse = river_mean < tailwater;
         let [mut first, mut last] = if reverse { [tailwater; 2] } else { river };
         let [mut c0, mut c1] = self.elevations;
         let [h0, h1] = [first - c0, last - c1];
@@ -354,25 +447,18 @@ impl CrestPiece {
         }
         if h0 < 0.0 || h1 < 0.0 {
             let fraction = f64::from(h0) / (f64::from(h0) - f64::from(h1));
-            let cross = (f64::from(a) + f64::from(b - a) * fraction) as f32;
             let elevation = (f64::from(c0) + f64::from(c1 - c0) * fraction) as f32;
             if h0 < 0.0 {
-                a = cross;
                 first = elevation;
                 c0 = elevation;
             } else {
-                b = cross;
                 last = elevation;
                 c1 = elevation;
             }
         }
         let crest = (c0 + c1) * 0.5;
         let high = (first + last) * 0.5;
-        let low = if reverse {
-            ((a * slope + intercept) + (b * slope + intercept)) * 0.5
-        } else {
-            tailwater
-        };
+        let low = if reverse { river_mean } else { tailwater };
         Some((
             reverse,
             ((low - crest) / (high - crest)).clamp(0.0, 1.0),
@@ -560,6 +646,8 @@ fn mesh_discharge_crest(
         slope,
         intercept,
         elevations,
+        coefficient,
+        breach: false,
     };
     match middle.filter(|&x| start < x && x < end) {
         Some(x) => {
@@ -584,6 +672,85 @@ impl Segment {
 }
 
 impl LateralWeir {
+    fn breach_refusal(&self, detail: &str) -> Refusal {
+        Refusal::unsupported(
+            crate::breach::KEY,
+            format!("lateral structure {}: {detail}", self.name),
+            "P2",
+        )
+    }
+
+    /// Attach the breach of a sidecar record to this weir.
+    pub(crate) fn bind_breach(&mut self, record: &Record) -> Result<(), Refusal> {
+        if self.breach.is_some() {
+            return Err(self.breach_refusal("more than one breach record"));
+        }
+        if record.pipe_center.is_some() {
+            return Err(self.breach_refusal("only an overtopping breach is implemented"));
+        }
+        if record.lateral || record.second_flag {
+            return Err(self.breach_refusal("the record has the controls of a 2D receiver"));
+        }
+        if !self.gates.is_empty()
+            || self.culvert.is_some()
+            || self.hager.is_some()
+            || !matches!(self.receiver, Receiver::Pool { .. })
+        {
+            return Err(self.breach_refusal(
+                "a breach needs a plain weir with a fixed coefficient that empties into a \
+                 storage area",
+            ));
+        }
+        let crest = crest_at(&self.crest.spans, record.station)
+            .filter(|&crest| crest > record.final_invert)
+            .ok_or_else(|| self.breach_refusal("the breach does not cut the crest"))?;
+        let breach = LateralBreach {
+            growth: record.growth(crest),
+            station: record.station,
+            coefficient: record.weir_coefficient,
+            opening: None,
+        };
+        let last = Opening {
+            width: record.final_width,
+            bottom: record.final_invert,
+            side_slope: record.side_slope,
+            top: None,
+        };
+        if self.opened(&breach, last).is_none() {
+            return Err(self.breach_refusal("the final breach extends past the crest"));
+        }
+        self.breach = Some(breach);
+        Ok(())
+    }
+
+    /// A copy of this closed weir with `opening` cut into its crest.
+    fn opened(&self, breach: &LateralBreach, opening: Opening) -> Option<Self> {
+        let crest = cut_crest(&self.crest.spans, breach.station, opening)?;
+        let mut weir = self.clone();
+        for seg in &mut weir.segments {
+            seg.pieces = CrestPiece::between(
+                &crest,
+                [seg.start, seg.end],
+                self.split_crest,
+                [self.coefficient, breach.coefficient],
+            );
+        }
+        weir.minimum_crest = self.minimum_crest.min(opening.bottom);
+        weir.breach = Some(LateralBreach {
+            opening: Some(opening),
+            ..breach.clone()
+        });
+        Some(weir)
+    }
+
+    /// The river stage at a crest station.
+    fn stage_at(&self, station: f32, z: &[f32]) -> f32 {
+        let last = self.segments.len() - 1;
+        let i = self.segments[..last].partition_point(|seg| seg.end < station);
+        let seg = &self.segments[i];
+        z[seg.node] + (station - seg.start) * seg.water_slope(z)
+    }
+
     pub(crate) fn is_dry(&self, z: &[f32]) -> bool {
         self.gates.is_empty()
             && self.culvert.is_none()
@@ -630,6 +797,8 @@ impl LateralWeir {
                 station_sum / opening_count as f32
             },
             cadences,
+            breach_station: self.breach.as_ref().map(|breach| breach.station),
+            breach_start: None,
         }
     }
 
@@ -702,6 +871,7 @@ impl LateralWeir {
         }
         let receiving_reach = matches!(self.receiver, Receiver::Reach { .. });
         let submerged = spill.tailwater > self.minimum_crest && !self.is_outlet();
+        let [mut breach_flow, mut breach_area] = [0.0_f32; 2];
         if total > 0.0 || receiving_reach || submerged {
             let (mut sum_sub, mut sum_flow) = (0.0, 0.0);
             let (mut start, mut end) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -740,9 +910,12 @@ impl LateralWeir {
                                 slope,
                                 intercept,
                                 spill.tailwater,
-                                self.coefficient,
+                                crest.coefficient,
                                 self.submergence_exponent,
                             );
+                            if crest.breach {
+                                breach_flow += flow;
+                            }
                             let pq = flow.abs();
                             sum_sub += ratio * pq;
                             sum_flow += pq;
@@ -754,7 +927,11 @@ impl LateralWeir {
                         depth = depth
                             .max(stage[0] - c0.max(downstream[0]))
                             .max(stage[1] - c1.max(downstream[1]));
-                        area += (0.5 * w) * (h0 + h1);
+                        let wet = (0.5 * w) * (h0 + h1);
+                        area += wet;
+                        if crest.breach {
+                            breach_area += wet;
+                        }
                         continue;
                     }
                     if receiving_reach {
@@ -782,7 +959,12 @@ impl LateralWeir {
                     }
                     width += x1 - x0;
                     depth = depth.max(h0.max(h1));
-                    area += (0.5 * (x1 - x0)) * (h0 + h1);
+                    let wet = (0.5 * (x1 - x0)) * (h0 + h1);
+                    area += wet;
+                    if crest.breach {
+                        breach_flow += crest.discharge(slope, intercept, crest.coefficient).0;
+                        breach_area += wet;
+                    }
                 }
             }
             if start.is_finite() {
@@ -812,8 +994,31 @@ impl LateralWeir {
                 ];
             }
         }
+        let breach = self.breach.as_ref().map(|breach| {
+            let mut row = [f32::NAN; 9];
+            row[0] = self.stage_at(breach.station, z);
+            row[1] = spill.tailwater;
+            if let Some(opening) = breach.opening {
+                let velocity = if breach_area > 0.0 {
+                    breach_flow / breach_area
+                } else {
+                    0.0
+                };
+                row[2..].copy_from_slice(&[
+                    opening.width,
+                    opening.bottom,
+                    opening.side_slope,
+                    opening.side_slope,
+                    breach_flow,
+                    velocity,
+                    breach_area,
+                ]);
+            }
+            row
+        });
         for (s, save) in series.iter_mut().zip(cadences) {
             if save {
+                s.breach.extend(breach);
                 s.segment_flow
                     .extend(lateral[first..last].iter().map(|&spill| 0.0 - spill));
                 s.segment_flow.push(0.0);
@@ -1329,7 +1534,7 @@ impl LateralWeir {
                         sys.a[diag] -= total_down;
                     }
                 }
-                pools.add_lateral_flow(index, total);
+                pools.add_lateral_flow(index, self.pool_slot, total);
             }
             Receiver::Reach { node, .. } => output[node] = total,
             Receiver::Outlet => {}
@@ -1581,7 +1786,7 @@ impl LateralWeir {
                     slope,
                     intercept,
                     tailwater,
-                    self.coefficient,
+                    piece.coefficient,
                     self.submergence_exponent,
                 )
             };
@@ -1593,7 +1798,7 @@ impl LateralWeir {
                 weights.weighted_ratio += discharge * ratio;
                 weights.magnitude += discharge;
                 if self.hager.is_none() {
-                    weights.weighted_coefficient += discharge * self.coefficient;
+                    weights.weighted_coefficient += discharge * piece.coefficient;
                 }
             }
         }
@@ -1619,7 +1824,7 @@ impl LateralWeir {
                 let (h, he) = crest.hager_heads(hw);
                 (hager.coefficient(h, he), hager.discharge_factor(h))
             } else {
-                (self.coefficient, 1.0)
+                (crest.coefficient, 1.0)
             };
             let (spill, d) = crest.discharge(hw.slope, hw.intercept, c);
             let spill = spill * factor;
@@ -1638,9 +1843,12 @@ pub(crate) fn read(
     storage_rows: &[i32],
     gravity: f32,
 ) -> Result<LateralWeir, Refusal> {
-    read_at(b, net, profile, storage_rows, gravity, 0)
+    read_at(b, net, profile, storage_rows, gravity, 0, false)
 }
 
+/// Lateral structure `structure_id`. In the pool network (`network`) both rules of
+/// [`LateralWeirSwitches`] apply without their switches: on BaldEagleDamBrk the per-segment flows
+/// of HEC-RAS 7.0.2 confirm them.
 pub(crate) fn read_at(
     b: &Bundle,
     net: &Network,
@@ -1648,6 +1856,7 @@ pub(crate) fn read_at(
     storage_rows: &[i32],
     gravity: f32,
     structure_id: usize,
+    network: bool,
 ) -> Result<LateralWeir, Refusal> {
     let h = &b.h5;
     let name = h.compound_strings(ATTR, &["River", "Reach", "RS"])?;
@@ -1667,7 +1876,7 @@ pub(crate) fn read_at(
     let attachments = h.compound_strings(HW, &["HW/TW", "RS/FP"])?;
     let switches = LateralWeirSwitches::from_env().map_err(Refusal::invalid)?;
     let mut station = h.compound_f32(HW, "Station")?;
-    if switches.text_stations {
+    if network || switches.text_stations {
         station
             .iter_mut()
             .for_each(|x| *x = crate::lateral_mesh::execution_text_station(*x));
@@ -1763,27 +1972,19 @@ pub(crate) fn read_at(
                 .is_some());
     let receiver_row = receiver.row(net);
     let mut crest = rows.to_vec();
-    if switches.headwater_crest_points {
+    let split_crest = network || switches.headwater_crest_points;
+    if split_crest {
         insert_crest_points(&mut crest, points[1..n - 1].iter().map(|p| p.1));
     }
+    let coefficient = number("Weir Coef")?;
+    let crest = CutCrest {
+        spans: crest.windows(2).map(|pair| [pair[0], pair[1]]).collect(),
+        breach: 0..0,
+    };
     let mut segments = Vec::new();
     for pair in points.windows(2) {
         let [(i, x0), (_, x1)] = [pair[0], pair[1]];
-        let mut pieces = Vec::new();
-        for [[start, z0], [end, z1]] in crest_spans(&crest, x0, x1, switches.headwater_crest_points)
-        {
-            // Native divides the original crest at the headwater attachment station
-            // and recomputes the crest grade using the rounded elevations there.
-            let slope = (z0 - z1) / (start - end);
-            let intercept = z0 - slope * start;
-            pieces.push(CrestPiece {
-                start,
-                end,
-                slope,
-                intercept,
-                elevations: [start, end].map(|x| slope * x + intercept),
-            });
-        }
+        let pieces = CrestPiece::between(&crest, [x0, x1], split_crest, [coefficient; 2]);
         let receiver_columns = receiver_row
             .map(|row| {
                 let slot = |i| {
@@ -1817,7 +2018,6 @@ pub(crate) fn read_at(
             pieces,
         });
     }
-    let coefficient = number("Weir Coef")?;
     let submergence_exponent = if net.with_2d() {
         b.summary
             .plan_parameters
@@ -1903,6 +2103,7 @@ pub(crate) fn read_at(
         );
     }
     Ok(LateralWeir {
+        pool_slot: 0,
         hager,
         segments,
         coefficient,
@@ -1917,6 +2118,9 @@ pub(crate) fn read_at(
         schematic_node,
         stations,
         river_stations: points.iter().map(|&(i, _)| meta[i][2].clone()).collect(),
+        crest,
+        split_crest,
+        breach: None,
         minimum_crest: rows.iter().map(|row| row[1]).fold(f32::INFINITY, f32::min),
         receiver,
         per_segment_pool_balance,
@@ -2034,17 +2238,172 @@ mod tests {
     }
 
     #[test]
+    fn reverse_flow_over_a_partly_wet_piece_takes_the_mean_river_of_the_whole_piece() {
+        // BaldEagleDamBrk p02, HEC-RAS 7.0.2 step 2717: the pool is under the crest's high end.
+        let [start, end] = [1430.208_f32, 1950.101];
+        let elevations = [542.916_5_f32, 541.016_6];
+        let slope = (elevations[1] - elevations[0]) / (end - start);
+        let piece = CrestPiece {
+            start,
+            end,
+            slope,
+            intercept: elevations[0] - slope * start,
+            elevations,
+            coefficient: 1.0,
+            breach: false,
+        };
+        let river = [542.979_5_f32, 542.601_26];
+        let grade = (river[1] - river[0]) / (end - start);
+        let intercept = river[0] - grade * start;
+        let (q, _, _, ratio) = piece.submerged_discharge(grade, intercept, 542.791_9, 1.0, 1.0);
+        assert!((ratio - 0.998_31).abs() < 1e-4, "{ratio}");
+        // Native: -53.1 cfs. The wet part's mean river would give -252 cfs.
+        assert!((q + 53.1).abs() < 4.0, "{q}");
+    }
+
+    #[test]
     fn crest_spans_clip_or_take_whole_intervals() {
-        let rows = [[0.0, 10.0], [100.0, 20.0]];
+        let whole = [[0.0, 10.0], [100.0, 20.0]];
         assert_eq!(
-            crest_spans(&rows, -5.0, 25.0, false),
-            [[[0.0, 10.0], [25.0, 12.5]]]
+            clip_span(whole, [-5.0, 25.0], false),
+            Some([[0.0, 10.0], [25.0, 12.5]])
         );
-        let split = [[0.0, 10.0], [25.0, 12.5], [100.0, 20.0]];
+        let split = [[[0.0, 10.0], [25.0, 12.5]], [[25.0, 12.5], [100.0, 20.0]]];
+        assert_eq!(clip_span(split[0], [25.0, 100.0], true), None);
+        assert_eq!(clip_span(split[1], [25.0, 100.0], true), Some(split[1]));
+    }
+
+    /// A plain weir into a storage area: crest 573 ft to 575 ft over 1,000 ft, river at 574 ft.
+    fn pool_weir() -> LateralWeir {
+        let crest = CutCrest {
+            spans: vec![[[0.0, 573.0], [1000.0, 575.0]]],
+            breach: 0..0,
+        };
+        let pieces = CrestPiece::between(&crest, [0.0, 1000.0], false, [1.0; 2]);
+        LateralWeir {
+            pool_slot: 0,
+            segments: vec![Segment {
+                node: 0,
+                start: 0.0,
+                end: 1000.0,
+                pieces,
+                receiver_columns: None,
+                pool_column: None,
+                tailwater_columns: None,
+            }],
+            coefficient: 1.0,
+            hager: None,
+            half_stability: 1.0,
+            stability: 2.0,
+            submergence_exponent: 1.0,
+            gravity: 32.174,
+            gates: Vec::new(),
+            culvert: None,
+            blend_initial_flow: false,
+            name: "weir".into(),
+            schematic_node: 0,
+            stations: vec![0.0, 1000.0],
+            river_stations: vec!["2".into(), "1".into()],
+            crest,
+            split_crest: false,
+            breach: None,
+            minimum_crest: 573.0,
+            receiver: Receiver::Pool { index: 0, row: 5 },
+            per_segment_pool_balance: false,
+            head_above_table: false,
+        }
+    }
+
+    fn breach_record(text: &str) -> Record {
+        crate::breach::read_records(text).unwrap()[0]
+    }
+
+    const BREACH: &str = "Breach Data\n       1\n\
+        \x20      1     500      .5       T       F                             2.6       0       T       T               0\n\
+        \x20    100     560              .1      .1       F       F       1\n\
+        \x20    574      0.       2               T       F       F                       F       F\n\
+        \x20      2\n       0       0       1       1\nHydrograph Data\n";
+
+    #[test]
+    fn a_breach_cuts_the_weir_and_reports_its_flow_and_area() {
+        let mut weir = pool_weir();
+        weir.bind_breach(&breach_record(BREACH)).unwrap();
+        let z = [574.0_f32; 2];
+        let mut run = BreachRun::default();
+        run.advance(&weir, &z, 0.0, 60.0).unwrap();
+        assert!(run.weir(&weir).breach.as_ref().unwrap().opening.is_none());
+        for minute in 1..=10 {
+            run.advance(&weir, &z, minute as f32 / 60.0, 60.0).unwrap();
+        }
+        assert_eq!(run.started_at(), Some(60.0));
+        // Nine steps of 100 ft in 2 h: 7.5 ft wide, 7.5 ft down from the crest at 574 ft.
+        let open = run.weir(&weir);
+        let opening = open.breach.as_ref().unwrap().opening.unwrap();
+        assert!((opening.width - 7.5).abs() < 1e-4 && (opening.bottom - 566.5).abs() < 1e-3);
+        assert_eq!(open.minimum_crest, opening.bottom);
         assert_eq!(
-            crest_spans(&split, 25.0, 100.0, true),
-            [[[25.0, 12.5], [100.0, 20.0]]]
+            open.segments[0].pieces.iter().filter(|p| p.breach).count(),
+            3
         );
+
+        let hw = Headwater {
+            surface: z,
+            energy: z,
+            stations: [0.0, 1000.0],
+            slope: 0.0,
+            intercept: 574.0,
+        };
+        let (closed_flow, ..) = weir.segment_discharge(&weir.segments[0], &hw);
+        let (flow, _, weighted) = open.segment_discharge(&open.segments[0], &hw);
+        let mut series = <[LateralWeirSeries; 3]>::default();
+        let spill = open.spill(flow, flow, weighted, 560.0, Submergence::default());
+        let on = [true, false, false];
+        open.record(&mut series, on, &z, &z, &[0.0; 2], spill, 0.0)
+            .unwrap();
+        let [hw, tw, .., breach_flow, velocity, area] = series[0].breach[0];
+        assert_eq!([hw, tw], [574.0, 560.0]);
+        // Bottom 7.5 ft wide plus two sides of 0.75 ft, 7.5 ft deep.
+        assert!((area - (7.5 + 0.75) * 7.5).abs() < 0.01, "{area}");
+        assert_eq!(velocity, breach_flow / area);
+        let bottom = 2.6 * 7.5 * 7.5_f32.powf(1.5);
+        assert!(
+            breach_flow > bottom && breach_flow < 1.1 * bottom,
+            "{breach_flow}"
+        );
+        assert!((flow - closed_flow - breach_flow).abs() < 0.1);
+
+        // Before the breach only the stages are known.
+        weir.record(&mut series, on, &z, &z, &[0.0; 2], spill, 0.0)
+            .unwrap();
+        assert!(series[0].breach[1][2..].iter().all(|value| value.is_nan()));
+    }
+
+    #[test]
+    fn breaches_outside_the_lateral_form_are_refused() {
+        let refused = |weir: &mut LateralWeir, record: &str| {
+            weir.bind_breach(&breach_record(record))
+                .unwrap_err()
+                .feature
+        };
+        for record in [
+            // The record of a 2D receiver, a pipe, a breach past the end of the crest and one
+            // above it.
+            BREACH.replace("T               0\n", "T       2       0\n"),
+            BREACH
+                .replace("F       F       1\n", "T       F       1\n")
+                .replace("       2               T", "       2     570       T"),
+            BREACH.replace("     500 ", "     980 "),
+            BREACH.replace("     560 ", "     575 "),
+        ] {
+            assert_ne!(record, BREACH);
+            assert_eq!(refused(&mut pool_weir(), &record), "plan.breach");
+        }
+        let mut twice = pool_weir();
+        twice.bind_breach(&breach_record(BREACH)).unwrap();
+        assert_eq!(refused(&mut twice, BREACH), "plan.breach");
+        let mut outlet = pool_weir();
+        outlet.receiver = Receiver::Outlet;
+        assert_eq!(refused(&mut outlet, BREACH), "plan.breach");
     }
 
     #[test]

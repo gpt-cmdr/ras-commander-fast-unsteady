@@ -260,6 +260,12 @@ pub(crate) struct RegionRun<'a> {
 impl<'a> RegionRun<'a> {
     /// Start the tally, and the engines' tracking of the stage of their last cell-volume
     /// evaluation, at the initial state of the runs.
+    ///
+    /// The first row of a block reports the latest step's perimeter rates. After a warm-up
+    /// those are the last warm-up step's: HEC-RAS 7.0.2 tallies the warm-up steps and writes
+    /// their final rates on row 0 (BaldEagle p03 with its region: 26.25 cfs in, 31.26 cfs out),
+    /// while the totals start at model start. A region in an area without a warm-up reports
+    /// zero.
     pub(super) fn new(geometry: &'a CalibrationRegions, runs: &mut [AreaRun<'_>]) -> Self {
         for region in &geometry.regions {
             let run = &mut runs[region.area];
@@ -267,7 +273,16 @@ impl<'a> RegionRun<'a> {
                 run.engine.track_volume_stage(&run.state.stage);
             }
         }
-        Self::start(geometry)
+        let mut this = Self::start(geometry);
+        if geometry.regions.iter().any(|r| runs[r.area].warm_steps > 0) {
+            this.step(runs, 0.0);
+            for (region, tally) in geometry.regions.iter().zip(&mut this.tallies) {
+                if runs[region.area].warm_steps == 0 {
+                    tally.rates = [0.0; 2];
+                }
+            }
+        }
+        this
     }
 
     /// Start an empty tally; the caller tracks the stage of the last cell-volume evaluation.
@@ -434,10 +449,11 @@ impl<'a> RegionRun<'a> {
                 series_row(inflow, outflow, internal, net_out, error, tally)
             } else {
                 // A block's first row, or a repeated clock, reports the latest step's float32
-                // rates (zero before any step), not the cumulative totals.
+                // rates (zero before any step, the last warm-up step's after a warm-up), not the
+                // cumulative totals. Its net comes from the unchanged totals, not from those
+                // rates: HEC-RAS 7.0.2 writes -0 after a warm-up (derived BaldEagle p18 and p19).
                 let [rate_in, rate_out] = tally.rates.map(f64::from);
-                let mut net_out = -rate_in;
-                net_out += rate_out;
+                let mut net_out = 0.0_f64;
                 net_out += cum_internal;
                 tally.volume_snapshot[slot] = tally.volume;
                 let error = (tally.volume - tally.volume_snapshot[slot]) + net_out * 0.0;

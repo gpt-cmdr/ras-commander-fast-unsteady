@@ -143,19 +143,27 @@ percent-impervious layer. No HEC example uses deficit and constant or Green-Ampt
 
 **BaldEagleCrkMulti2D p06.** Not usable as a qualification basis yet. Turning its breach off is not
 enough: the 2D precheck still refuses the plan for
-- the Sayers Dam SA/2D connection inside the one mesh (`geometry.same_mesh_connection`);
+- the Sayers Dam SA/2D connection inside the one mesh, which runs only with the
+  `geometry.same_mesh_experimental` opt-in, under Courant stepping beside
+  `plan.2d_adaptive_time_step`;
 - its land-cover calibration region (`geometry.calibration_region_output`);
-- Courant-controlled stepping with infiltration (`geometry.2d_infiltration`, until
-  `RAIN_COURANT_CURVE_NUMBER` is qualified, and, because its run reaches the 24-hour reset time,
-  `RAIN_COURANT_CURVE_NUMBER_RESET`; see [Courant stepping](#courant-stepping));
-- its percent-impervious layer under Courant stepping (`RAIN_COURANT_PERCENT_IMPERVIOUS`; it has
-  a refusal of its own, `geometry.2d_percent_impervious`, only with the switch of
-  [Native rounding forms](#native-rounding-forms-switch-off-by-default) on).
+- Courant-controlled stepping with infiltration past the 24-hour reset time
+  (`geometry.2d_infiltration`, `RAIN_COURANT_CURVE_NUMBER_RESET`; see
+  [Courant stepping](#courant-stepping));
+- its percent-impervious layer under Courant stepping (`geometry.2d_percent_impervious`,
+  `RAIN_COURANT_PERCENT_IMPERVIOUS`).
 
 Its percent-impervious layer has exactly the admitted form ([Percent impervious](#percent-impervious)).
-A disclosed p06 derivation (breach off, fixed 20-second step) becomes a qualification case once
-the same-mesh connection and the calibration-region output are admitted. Until
-then the basis is the Chippewa_2D derivation below.
+With the calibration region removed, the same-mesh and Courant opt-ins, the two Courant
+infiltration gates and `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1`, the derived p06 runs its 120 hours
+across the 24-hour reset. Against its own one-core HEC-RAS 7.0.2 result, `Cell Cumulative
+Infiltration Depth` and `Cell Cumulative Precipitation Depth` are bitwise and `Cell Cumulative
+Excess Depth` is within 3.6e-15 in. The run still fails L2 on water surface (0.203 ft), as the
+same plan without the layers does (0.160 ft), on cells far from the connection
+([same-mesh-connections.md](same-mesh-connections.md#courant-stepping)); the same plan on a fixed
+20 s step fails at the same cells by the same amounts. The reset and percent-impervious
+switches under Courant stepping stay off until a hydraulic grade of that form is L2. Until then
+the basis is the Chippewa_2D derivations below.
 
 **Chippewa_2D p02 (derived).** The basis for the curve-number admission. Disclosed derivation,
 built only with ras-commander APIs:
@@ -388,7 +396,7 @@ Graded with the drainage rule (residual 0.05 and index 0.25 unless the variant s
 Every loss difference is the binary32 output rounding. The SWE-ELM near-saturation case misses
 the 0.01 ft bar by 0.0007 ft with bitwise-equivalent loss series: the difference is the SWE-ELM
 hydraulics', not the loss rule's. The two SWE-ELM rows were graded before the SWE-ELM row-0 and
-starting-stage changes described in [swe-elm-parity.md](swe-elm-parity.md); with those changes
+starting-stage changes; with those changes
 and the earlier, ponded-only loss rule, loam on SWE-ELM was L2 at 6.10e-5 ft (59/87 datasets
 bitwise). Neither SWE-ELM row has been re-graded with both changes.
 
@@ -441,6 +449,38 @@ and the size of the effect, not the rule:
 Admission waits for a rule that splits the withdrawal between ponded water and the soil, says
 what happens on a dry cell, and settles the unit, each graded against these references.
 
+## Curve number without precipitation
+
+A qualified curve-number layer in a plan with no precipitation input (no `Event Conditions/
+Meteorology/Precipitation` group and no precipitation hydrograph) is inert in HEC-RAS 7.0.2: the
+loss acts only on rain, and native writes no infiltration or excess datasets for it. The engine
+reads it the same way and leaves the layer out of the loss checks, by default
+(`route::admitted::CURVE_NUMBER_WITHOUT_PRECIPITATION`), when all of these hold:
+
+- the layer is a qualified curve-number layer (the five per-cell datasets and the single
+  `SCS Initial Loss Reset Time` property), with no percent-impervious layer or exactly its three
+  native members;
+- the plan is 2D-only with one 2D area, under the HEC-RAS 7.0 rule set;
+- the equation set is diffusion wave or SWE-ELM;
+- fixed or Courant-controlled stepping.
+
+Any other layer, a second area, 1D reaches, SWE-LIA or the 6.6 rule set keep the old refusal
+(`geometry.2d_infiltration`). With precipitation the layer is a loss, as above.
+
+**Evidence.** Derived BaldEagleCrkMulti2D p03 (breach off, calibration region removed, Sayers Dam
+same-mesh gate kept, the g09 curve-number and percent-impervious layers kept, no precipitation),
+one-core HEC-RAS 7.0.2:
+
+| Pair (native against native) | Stepping | Datasets | Bitwise |
+|---|---|---:|---:|
+| with the two layers / without them | fixed 20 s | 144 | 144 |
+| with the two layers / without them | Courant (stock p06 controls) | 204 | 204 |
+
+The engine's run of the same plan is the run without the layers: the layer adds no dataset and
+changes no value. Its grade against native is therefore the grade of the plan's other features
+(here the experimental same-mesh gate; see
+[same-mesh-connections.md](same-mesh-connections.md#parity)).
+
 ## Scope guard
 
 The 2D precheck reads each area's infiltration members and `Properties` names and refuses:
@@ -449,9 +489,9 @@ The 2D precheck reads each area's infiltration members and `Properties` names an
 |---|---|
 | `geometry.2d_infiltration_deficit_constant` | a deficit-and-constant layer outside its admitted form: the expected cell datasets and no `Properties`, with or without a native percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall (admitted by default; results include base-output cumulative percolation depth in inches). |
 | `geometry.2d_infiltration_green_ampt` | a Green-Ampt layer. Pass `--allow-unqualified-feature geometry.2d_infiltration_green_ampt` for exactly the eight native members (no `Properties`) without a percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall. Any other layer or context stays refused. |
-| `geometry.2d_percent_impervious` | a percent-impervious layer (area or top level) other than exactly its three native members beside a qualified curve-number layer, or beside a qualified deficit-and-constant layer in its admitted context; with the rounding switch on, the qualified layer under Courant-controlled stepping |
+| `geometry.2d_percent_impervious` | a percent-impervious layer (area or top level) other than exactly its three native members beside a qualified curve-number layer, or beside a qualified deficit-and-constant layer in its admitted context; the qualified layer under Courant-controlled stepping (gated with the rounding switch on) |
 | `event.meteorology` | an `Event Conditions/Meteorology/Evapotranspiration` group, in any mode ([Evapotranspiration](#evapotranspiration)) |
-| `geometry.2d_infiltration` | any other layer; a curve-number layer whose members are not exactly the five per-cell datasets plus `Properties`, or whose only property is not `SCS Initial Loss Reset Time`; a curve-number layer on a plan with 1D reaches, more than one 2D area, or without gridded rainfall; on diffusion wave, Courant-controlled stepping; on SWE-ELM, a fixed step (opt-in `geometry.2d_infiltration.swe_elm`), or Courant-controlled stepping that reaches the reset time or has a percent-impervious layer. A top-level group with an active area layer also refuses (see below). |
+| `geometry.2d_infiltration` | any other layer; a curve-number layer whose members are not exactly the five per-cell datasets plus `Properties`, or whose only property is not `SCS Initial Loss Reset Time`; a curve-number layer on a plan with 1D reaches or more than one 2D area; a curve-number layer without gridded rainfall outside the inert form ([Curve number without precipitation](#curve-number-without-precipitation)); on diffusion wave, Courant-controlled stepping that reaches the reset time; on SWE-ELM, a fixed step (opt-in `geometry.2d_infiltration.swe_elm`), or Courant-controlled stepping that reaches the reset time or has a percent-impervious layer. A top-level group with an active area layer also refuses (see below). |
 
 ### Courant stepping
 
@@ -467,22 +507,34 @@ the fixed-step tree does.
 On **SWE-ELM** the curve-number layer is admitted by default under Courant stepping
 (`route::admitted::SWE_RAIN_COURANT_CURVE_NUMBER`), without a percent-impervious layer and for a
 run shorter than the layer's reset time. The Chippewa_2D p02 reference is L2 with bitwise water
-surface and flow ([swe-elm-parity.md](swe-elm-parity.md#courant-stepping)).
+surface and flow (`geometry.2d_infiltration` in [known gaps](known-gaps.md#major-gaps)).
 
-On **diffusion wave**, admission is held by three switches in `route::admitted`, all `false`:
+On **diffusion wave**, admission is held by three switches in `route::admitted`:
 
-- `RAIN_COURANT_CURVE_NUMBER`: the curve-number layer under Courant stepping, until a native
-  reference with this form is L2 or better. The basis is the disclosed Courant derivations of
-  `cn_reset24_m2` (Chippewa_2D p02 with the `702_adapt_rain` Courant controls: maximum 1.5,
-  minimum 0.45, 5 steps to double, 2 doublings, 2 halvings; 30-minute mapping interval).
-- `RAIN_COURANT_CURVE_NUMBER_RESET`: a run as long as the layer's `SCS Initial Loss Reset Time`
-  or longer, where a dry cell can reset its initial loss under a variable step. Such a run stays
-  refused with `geometry.2d_infiltration` after `RAIN_COURANT_CURVE_NUMBER` opens. The switch
-  opens only on an engine run graded across a reset under Courant stepping against the stock
-  BaldEagleCrkMulti2D p06 native; the Chippewa references run 4 hours against a 24-hour reset
-  and never reach one.
-- `RAIN_COURANT_PERCENT_IMPERVIOUS`: a percent-impervious layer beside the curve-number layer
-  under Courant stepping (refused with `geometry.2d_percent_impervious`).
+- `RAIN_COURANT_CURVE_NUMBER`, **on**: the qualified curve-number layer under Courant stepping
+  runs by default in the qualified form (HEC-RAS 7.0 2D-only plan, one area, gridded rain, no
+  structures and no storage areas). Basis: a Chippewa_2D p02 curve-number Courant reference
+  (Courant maximum 1.5, minimum 0.45, gridded rain, 4 hours) against its one-core HEC-RAS 7.0.2
+  native (Linux engine, one thread, oneMKL):
+
+  | Run | Level | Water surface, max | Flow, max | Loss series | Bitwise datasets |
+  |---|---|---:|---:|---|---:|
+  | default (no opt-in) | L2 | 0 | 0 | infiltration, excess and precipitation bitwise | 105/126 |
+  | `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1` | L2 | 0 | 0 | infiltration, excess and precipitation bitwise | 104/126 |
+
+  Every computation row is on the native step clock (no shape differs), and the volume gap is
+  1.5e-10 % of the inflow basis. The datasets that differ are `Face Velocity` (up to 2.4e-7
+  ft/s), the summary `Maximum Face Courant` envelope (up to 0.14 on a face),
+  and residual, correction and iteration diagnostics. The receipt names
+  `route::admitted::RAIN_COURANT_CURVE_NUMBER` as the qualified form.
+- `RAIN_COURANT_CURVE_NUMBER_RESET`, off: a run as long as the layer's `SCS Initial Loss Reset
+  Time` or longer, where a dry cell can reset its initial loss under a variable step. Such a run
+  stays refused with `geometry.2d_infiltration`. On derived BaldEagleCrkMulti2D p06 (120 hours,
+  24-hour reset) the loss series are bitwise across the reset, but the water surface fails L2
+  for reasons outside the loss (see the p06 basis above), so the switch stays off.
+- `RAIN_COURANT_PERCENT_IMPERVIOUS`, off: a percent-impervious layer beside the curve-number
+  layer under Courant stepping, refused with `geometry.2d_percent_impervious` with or without
+  the rounding switch. The p06 reference carries one and fails L2 as above.
 
 For qualification runs, which need `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1` (without it neither gate
 waives anything), `--allow-unqualified-feature geometry.2d_infiltration.courant` waives the
@@ -508,8 +560,8 @@ carries infiltration or impervious parameters, the capability report lists the g
   under Courant stepping.
 - Evapotranspiration: the split between ponded water and the soil of the loss layer, the
   dry-cell rule, and the meaning of `Constant Units` (see below).
-- A native reference for diffusion-wave Courant stepping with curve-number infiltration, and for a
-  curve-number reset under Courant stepping on either equation set.
-- A curve-number layer in a plan with no meteorology and no precipitation hydrographs
-  (BaldEagleCrkMulti2D p03): native never solves it; admission waits for a native comparison.
+- An L2 hydraulic grade for diffusion-wave Courant stepping with curve-number infiltration and a
+  reset. The derived BaldEagle p06 reference has the loss series bitwise across its reset
+  (above), but its water surface fails L2 for reasons outside the loss. A curve-number reset
+  under Courant stepping on SWE-ELM has no reference.
 - 6.6 rule set: the same rules are expected (the 6.6 code is the same); no 6.6 references yet.

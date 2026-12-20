@@ -228,8 +228,11 @@ pub(crate) fn preconditions(
     model: &Model,
     gates: GateSet,
 ) -> Result<DssIntervals, String> {
+    // The SWE-ELM tally books perimeter momentum fluxes only: no pool or two-mesh link.
     if model.calibration.is_some()
-        && (!gates.contains(Gate::SweRegions) || !model.writes_calibration_regions())
+        && (!gates.contains(Gate::SweRegions)
+            || model.pool_connection.is_some()
+            || model.mesh_link_count() != 0)
     {
         return Err(
             "SWE-ELM calibration regions require the standalone region output opt-in".into(),

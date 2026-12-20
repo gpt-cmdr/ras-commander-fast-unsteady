@@ -45,7 +45,6 @@ pub(crate) struct NavigationStep<'a> {
     pub(crate) gate_groups: usize,
     pub(crate) stages: &'a [f32],
     pub(crate) flows: &'a [f32],
-    pub(crate) len_ob: &'a [f32],
 }
 
 fn refuse() -> Refusal {
@@ -240,7 +239,6 @@ impl Navigation {
             gate_groups,
             stages,
             flows,
-            len_ob,
         } = step;
         let scale = if state.steady_opening.is_some() {
             self.maximum
@@ -262,8 +260,8 @@ impl Navigation {
                 .reaches
                 .iter()
                 .find(|reach| reach.first <= upstream && upstream <= reach.last)?;
-            let mut by_segment = vec![0.0; len_ob.len()];
-            crate::lateral_inflow::evaluate(lateral_inflow, len_ob, end_hour, &mut by_segment);
+            let mut by_segment = vec![0.0; flows.len()];
+            crate::lateral_inflow::evaluate(lateral_inflow, end_hour, &mut by_segment);
             // Each reach's segment sources are summed in node order,
             // starting from zero, and then adds that partial sum to the monitored flow.
             let partial = |range: std::ops::Range<usize>| {

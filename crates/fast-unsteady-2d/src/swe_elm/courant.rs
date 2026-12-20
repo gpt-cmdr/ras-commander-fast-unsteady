@@ -255,6 +255,7 @@ pub(crate) fn run(
         areas: Vec::new(),
         calibration_regions: None,
         multirate_stats: None,
+        same_mesh_steps: Vec::new(),
     };
     let mut area_courant = (0.0_f32, 0_i32);
     let mut ticks = 0_i64;

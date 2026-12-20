@@ -73,8 +73,39 @@ impl Curve {
     }
 }
 
+/// Linear routing between two pools: each hour the fraction `rate` of the water that the
+/// receiving pool would take up between the two levels moves to it, with every level counted
+/// from `elevation` up. The flow enters the two pool rows without slopes: on BaldEagleDamBrk p04
+/// HEC-RAS 7.0.2 raises the receiving pool by the assembled flow alone at each step's first
+/// iteration, and only further iterations follow the rising head.
+#[derive(Debug, Clone)]
+struct LinearRouting {
+    /// Per hour, for flow from the geometry's upstream pool and for flow back to it.
+    rates: [f32; 2],
+    elevation: f32,
+    pools: [Pool; 2],
+}
+
+impl LinearRouting {
+    fn transfer(&self, stage: [f32; 2]) -> PoolTransfer {
+        let reverse = stage[1] > stage[0];
+        let (source, receiver) = if reverse { (1, 0) } else { (0, 1) };
+        let (high, low) = (stage[source], stage[receiver]);
+        if high <= self.elevation {
+            return PoolTransfer::linear(0.0);
+        }
+        let pool = &self.pools[receiver];
+        let floor = low.max(self.elevation);
+        // The volumes are in acre-feet and the rates per hour.
+        let scale = self.rates[source] * 43560.0 / 3600.0;
+        let q = scale * (pool.volume_at(high) - pool.volume_at(floor));
+        PoolTransfer::linear(if reverse { -q } else { q })
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Hydraulic {
+    Linear(Box<LinearRouting>),
     Weir(Curve),
     DryGated(PrescribedGate),
     Flap(flap::FlapCulvert),
@@ -101,6 +132,15 @@ impl PoolTransfer {
             discharge,
             slopes,
             components: None,
+        }
+    }
+
+    /// The whole transfer of a linear-routing connection is reported as its weir flow.
+    fn linear(discharge: f32) -> Self {
+        Self {
+            discharge,
+            slopes: [0.0; 2],
+            components: Some([discharge, 0.0, 0.0]),
         }
     }
 }
@@ -131,6 +171,9 @@ impl Weir {
         if self.gate().is_some() {
             return 0.0;
         }
+        if let Hydraulic::Linear(routing) = &self.hydraulic {
+            return routing.transfer(stage).discharge;
+        }
         let h = stage[0].max(stage[1]) - self.crest;
         let mut q = (self.coefficient * self.width) * crate::libm::powf(h.max(0.0), 1.5);
         if h > 0.0 {
@@ -144,7 +187,7 @@ impl Weir {
         match &self.hydraulic {
             Hydraulic::Flap(culvert) => Some((&culvert.barrel.name, culvert.initial)),
             Hydraulic::Rated { group, startup, .. } => Some((group, *startup)),
-            Hydraulic::Weir(_) | Hydraulic::DryGated(_) => None,
+            Hydraulic::Linear(_) | Hydraulic::Weir(_) | Hydraulic::DryGated(_) => None,
         }
     }
 
@@ -155,13 +198,20 @@ impl Weir {
         }
     }
 
+    /// Whether the pools' connection columns hold this connection's flow.
     pub(crate) fn is_direct(&self) -> bool {
-        matches!(self.hydraulic, Hydraulic::Flap(_))
+        matches!(self.hydraulic, Hydraulic::Flap(_) | Hydraulic::Linear(_))
+    }
+
+    /// Whether the upstream pool's column keeps the sign of a reverse flow.
+    pub(crate) fn reports_reverse_flow(&self) -> bool {
+        matches!(self.hydraulic, Hydraulic::Linear(_))
     }
 
     pub(crate) fn flow(&self, stage: [f32; 2]) -> Result<PoolTransfer, Refusal> {
         let curve = match &self.hydraulic {
             Hydraulic::Weir(curve) => curve,
+            Hydraulic::Linear(routing) => return Ok(routing.transfer(stage)),
             Hydraulic::Flap(culvert) => return Ok(culvert.transfer(self, stage)),
             Hydraulic::Rated {
                 family,
@@ -409,16 +459,7 @@ pub(crate) fn read(
             }
         };
         let rows = ends.map(|i| pools[i].row.unwrap());
-        let mut slots = [[0; 2]; 2];
-        for (i, &row) in rows.iter().enumerate() {
-            for (j, &col) in rows.iter().enumerate() {
-                slots[i][j] = skyline.index(row, col).ok_or_else(|| {
-                    Refusal::invalid(format!(
-                        "weir {name:?} has no skyline slot at ({row}, {col})"
-                    ))
-                })?;
-            }
-        }
+        let slots = matrix_slots(skyline, &name, rows)?;
         let weir = Weir {
             name,
             pools: ends,
@@ -436,6 +477,105 @@ pub(crate) fn read(
         weirs.push(weir);
     }
     Ok(weirs)
+}
+
+fn matrix_slots(
+    skyline: &SkylineProfile,
+    name: &str,
+    rows: [usize; 2],
+) -> Result<[[usize; 2]; 2], Refusal> {
+    let mut slots = [[0; 2]; 2];
+    for (i, &row) in rows.iter().enumerate() {
+        for (j, &col) in rows.iter().enumerate() {
+            slots[i][j] = skyline.index(row, col).ok_or_else(|| {
+                Refusal::invalid(format!(
+                    "weir {name:?} has no skyline slot at ({row}, {col})"
+                ))
+            })?;
+        }
+    }
+    Ok(slots)
+}
+
+/// The storage areas at the two ends of the linear-routing connection in structure row `id`.
+pub(crate) fn link_pools(h: &H5, id: usize) -> Result<[usize; 2], Refusal> {
+    let names = h.compound_strings("Geometry/Storage Areas/Attributes", &["Name"])?;
+    let ends = h.compound_strings(ATTR, &["US SA/2D", "DS SA/2D"])?;
+    let find = |end: &String| {
+        names
+            .iter()
+            .position(|name| name[0] == *end)
+            .ok_or_else(|| Refusal::invalid(format!("linear routing to unknown pool {end:?}")))
+    };
+    let [up, down] = ends
+        .get(id)
+        .map(Vec::as_slice)
+        .ok_or_else(|| Refusal::invalid("missing linear routing connection"))?
+    else {
+        return Err(Refusal::invalid("missing linear routing ends"));
+    };
+    Ok([find(up)?, find(down)?])
+}
+
+/// The linear-routing connections in the structure rows `links`.
+pub(crate) fn read_links(
+    b: &Bundle,
+    pools: &[Pool],
+    skyline: &SkylineProfile,
+    links: &[usize],
+) -> Result<Vec<Weir>, Refusal> {
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    let h = &b.h5;
+    let names = h.compound_strings(ATTR, &["Connection"])?;
+    let [forward, back, elevation] = [
+        "Linear Routing Positive Coef",
+        "Linear Routing Negative Coef",
+        "Linear Routing Elevation",
+    ]
+    .map(|field| h.compound_f32(ATTR, field));
+    let (forward, back, elevation) = (forward?, back?, elevation?);
+    links
+        .iter()
+        .map(|&id| {
+            let name = names[id][0].clone();
+            let ends = link_pools(h, id)?;
+            let rows = match ends.map(|i| pools[i].row) {
+                [Some(up), Some(down)] if ends[0] != ends[1] => [up, down],
+                _ => {
+                    return Err(Refusal::invalid(format!(
+                        "linear routing connection {name:?} needs two coupled pools"
+                    )));
+                }
+            };
+            let rates = [forward[id], back[id]];
+            if rates.iter().any(|rate| !rate.is_finite() || *rate < 0.0)
+                || !elevation[id].is_finite()
+            {
+                return Err(Refusal::unsupported(
+                    "structure.linear_routing",
+                    format!("connection {name:?} needs finite rates and an elevation"),
+                    "P2",
+                ));
+            }
+            Ok(Weir {
+                pools: ends,
+                rows,
+                slots: matrix_slots(skyline, &name, rows)?,
+                name,
+                crest: elevation[id],
+                width: 0.0,
+                coefficient: 0.0,
+                hydraulic: Hydraulic::Linear(Box::new(LinearRouting {
+                    rates,
+                    elevation: elevation[id],
+                    pools: ends.map(|i| pools[i].clone()),
+                })),
+                stability: 1.0,
+            })
+        })
+        .collect()
 }
 
 fn read_prescribed_gate(b: &Bundle, index: usize) -> Result<PrescribedGate, Refusal> {
@@ -478,4 +618,45 @@ fn read_prescribed_gate(b: &Bundle, index: usize) -> Result<PrescribedGate, Refu
         schedule,
         invert,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Upstream pool 100 acres from 500 ft, downstream pool 50 acres from 510 ft, threshold 520 ft.
+    fn routing() -> LinearRouting {
+        LinearRouting {
+            rates: [0.1, 0.2],
+            elevation: 520.0,
+            pools: [Pool::level(100.0, 500.0), Pool::level(50.0, 510.0)],
+        }
+    }
+
+    #[test]
+    fn linear_routing_moves_the_receiving_volume_between_the_levels() {
+        let flow = |stage| routing().transfer(stage);
+        // Nothing moves until the higher pool passes the threshold.
+        assert_eq!(flow([519.0, 512.0]).discharge, 0.0);
+        // One acre-foot an hour is 12.1 cfs.
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} {b}");
+        // Down: a tenth an hour of 50 acres over 530 to 525 ft.
+        let down = flow([530.0, 525.0]);
+        close(down.discharge, 0.1 * 250.0 * 12.1);
+        assert_eq!(down.slopes, [0.0; 2]);
+        assert_eq!(down.components, Some([down.discharge, 0.0, 0.0]));
+        // A receiving pool under the threshold counts from the threshold.
+        let free = flow([530.0, 512.0]);
+        close(free.discharge, 0.1 * 500.0 * 12.1);
+        // Back: the other rate, the other pool's area and a negative flow.
+        let back = flow([525.0, 530.0]);
+        close(back.discharge, -0.2 * 500.0 * 12.1);
+        assert_eq!(back.slopes, [0.0; 2]);
+    }
+
+    #[test]
+    fn equal_levels_exchange_nothing() {
+        let level = routing().transfer([530.0, 530.0]);
+        assert_eq!(level.discharge, 0.0);
+    }
 }

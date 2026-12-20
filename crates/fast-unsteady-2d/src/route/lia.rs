@@ -39,7 +39,7 @@ pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only SWE-LIA 
 
 /// Qualification evidence behind the [`admitted`] switches.
 pub const EVIDENCE: &str =
-    "Chippewa_2D p02 with SWE-LIA, L2 against HEC-RAS 7.0.2 (docs/swe-elm-parity.md)";
+    "Chippewa_2D p02 with SWE-LIA, L2 against HEC-RAS 7.0.2 (docs/known-gaps.md)";
 
 /// What the admission reads of a plan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

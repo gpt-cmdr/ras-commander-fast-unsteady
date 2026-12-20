@@ -2,9 +2,11 @@
 
 use crate::native_pow::pow32;
 use fast_unsteady_bundle::Bundle;
+use fast_unsteady_fd1d::breach::Growth;
+pub(crate) use fast_unsteady_fd1d::breach::{Opening, Progress};
 
 pub(crate) const PLAN_GROUP: &str = "Plan Data/Breach Data";
-pub const CAPABILITY_KEY: &str = "plan.breach";
+pub const CAPABILITY_KEY: &str = fast_unsteady_fd1d::breach::KEY;
 
 pub(crate) fn sidecar_has_breach(sidecar: &str) -> bool {
     let mut lines = sidecar.lines();
@@ -64,14 +66,9 @@ pub(crate) fn check_binding(bundle: &Bundle, name: &str) -> Result<(), String> {
 pub(crate) struct Input {
     pub node: usize,
     pub station: f32,
-    pub final_width: f32,
-    pub final_invert: f32,
-    pub side_slope: f32,
+    pub growth: Growth,
     pipe_coefficient: f32,
     weir_coefficient: f32,
-    trigger: f32,
-    formation_seconds: f64,
-    pipe_center: f32,
     /// Twice the plan's gravity, in float32 (`plan_gravity`).
     two_g: f32,
     /// The plan's 1D-2D weir submergence decay exponent, applied to the opening's
@@ -87,117 +84,43 @@ impl Input {
             ..self
         }
     }
+
+    /// The breach with the crest elevation it is cut into, which sets its growth rate when it is
+    /// taller than wide.
+    pub(crate) fn with_crest(self, crest: f32) -> Self {
+        Self {
+            growth: self.growth.with_crest(crest),
+            ..self
+        }
+    }
 }
 
-/// Parse the executable sidecar record, whose node is the hydraulic structure identity.
-/// The HDF group alone lists authored names, widths and slopes, including unresolved names.
+/// Parse the executable sidecar record, whose node is the hydraulic structure identity. This
+/// route takes one piping breach with the linear two-point progression table.
 pub(crate) fn read(sidecar: &str, two_g: f32) -> Result<Option<Input>, String> {
-    let mut lines = sidecar.lines();
-    if !lines.any(|line| line.trim() == "Breach Data") {
-        return Ok(None);
-    }
-    let count = lines
-        .next()
-        .and_then(|line| line.trim().parse::<usize>().ok())
-        .ok_or("invalid count in Breach Data")?;
-    if count == 0 {
-        return Ok(None);
-    }
-    if count != 1 {
-        return Err("expected one executable breach record".into());
-    }
-    let mut row = || lines.next().ok_or("truncated Breach Data record");
-    let identity = fields::<14>(row()?)?;
-    let geometry = fields::<8>(row()?)?;
-    let timing = fields::<11>(row()?)?;
-    let points = fields::<1>(row()?)?;
-    let progression = fields::<4>(row()?)?;
-    // These fields select user-entered geometry, piping, water-surface trigger,
-    // default growth ratio, and the linear two-point table.
-    if identity[3..8] != ["T", "F", "", "", ""]
-        || identity[9..] != ["0", "T", "T", "", "0"]
-        || !geometry[2].is_empty()
-        || geometry[5..] != ["T", "T", "1"]
-        || timing[4..] != ["T", "F", "F", "", "", "F", "F"]
-        || number(timing[1])? != 0.0
-        || points[0] != "2"
-        || progression.map(|value| number(value).ok())
-            != [Some(0.0), Some(0.0), Some(1.0), Some(1.0)]
-        || lines.next().map(str::trim) != Some("Hydrograph Data")
+    let records = fast_unsteady_fd1d::breach::read_records(sidecar)?;
+    let record = match records.as_slice() {
+        [] => return Ok(None),
+        [record] => record,
+        _ => return Err("expected one executable breach record".into()),
+    };
+    if record.pipe_center.is_none()
+        || !record.second_flag
+        || record.lateral
+        || !record.table.is_linear()
     {
         return Err("unsupported breach controls or progression".into());
     }
-
-    let side_slope = number(geometry[3])?;
-    let input = Input {
-        node: identity[0]
-            .parse()
-            .map_err(|_| "invalid breach node pointer")?,
-        station: number(identity[1])?,
-        pipe_coefficient: number(identity[2])?,
-        weir_coefficient: number(identity[8])?,
-        final_width: number(geometry[0])?,
-        final_invert: number(geometry[1])?,
-        side_slope,
-        trigger: number(timing[0])?,
-        formation_seconds: 3600.0 * f64::from(number(timing[2])?),
-        pipe_center: number(timing[3])?,
+    Ok(Some(Input {
+        node: record.node,
+        station: record.station,
+        // A piping breach starts at the pipe, not at the crest.
+        growth: record.growth(f32::NAN),
+        pipe_coefficient: record.pipe_coefficient,
+        weir_coefficient: record.weir_coefficient,
         two_g,
         submergence_exponent: 1.0,
-    };
-    if input.node == 0
-        || input.station < 0.0
-        || input.final_width <= 0.0
-        || input.side_slope < 0.0
-        || side_slope != number(geometry[4])?
-        || !(0.0..=1.0).contains(&input.pipe_coefficient)
-        || input.pipe_coefficient == 0.0
-        || input.weir_coefficient <= 0.0
-        || input.formation_seconds <= 0.0
-        || input.pipe_center <= input.final_invert
-        || input.trigger <= input.pipe_center
-    {
-        return Err("unsupported breach geometry or timing".into());
-    }
-    Ok(Some(input))
-}
-
-fn fields<const N: usize>(row: &str) -> Result<[&str; N], String> {
-    if !row.is_ascii() || row.len() != N * 8 {
-        return Err("invalid fixed-width Breach Data record".into());
-    }
-    Ok(std::array::from_fn(|i| row[i * 8..(i + 1) * 8].trim()))
-}
-
-fn number(field: &str) -> Result<f32, String> {
-    field
-        .parse::<f32>()
-        .ok()
-        .filter(|value| value.is_finite())
-        .ok_or_else(|| format!("invalid Breach Data number {field:?}"))
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Opening {
-    pub width: f32,
-    pub bottom: f32,
-    pub side_slope: f32,
-    pub top: Option<f32>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Progress {
-    pub started_at: Option<f64>,
-    step_start: Option<f64>,
-    opening: Option<Opening>,
-    lower_offset: f32,
-    open_growth: Option<OpenGrowth>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct OpenGrowth {
-    invert_rate: f32,
-    slope_rate: f32,
+    }))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -232,76 +155,7 @@ impl Input {
         step_start: f64,
         headwater: f32,
     ) -> (Progress, Option<Opening>) {
-        let mut state = previous;
-        if state.started_at.is_none() && elapsed > 0.0 && headwater >= self.trigger {
-            // The water level just used for assembly belongs to the start of
-            // the current fixed computation step.
-            state.started_at = Some(step_start);
-        }
-        let Some(start) = state.started_at else {
-            return (state, None);
-        };
-        // Reassembly at the same computation time uses the same breach geometry.
-        if state.step_start == Some(step_start) {
-            return (state, state.opening);
-        }
-        let hours = self.formation_seconds as f32 / 3600.0;
-        let initial_hour = (start / 3600.0) as f32;
-        let current_hour = (step_start / 3600.0) as f32;
-        let step_hours = (elapsed - step_start) as f32 / 3600.0;
-        let end_hour = initial_hour + hours;
-        let opening = if current_hour >= end_hour {
-            Opening {
-                width: self.final_width,
-                bottom: self.final_invert,
-                side_slope: self.side_slope,
-                top: None,
-            }
-        } else {
-            let start_fraction = (current_hour - initial_hour) / hours;
-            let end_fraction = start_fraction + step_hours / hours;
-            // Keep the upper-knot interpolation and incremental growth in
-            // single precision, including the rounding at the first step.
-            let progress = |fraction| 1.0_f32 - (1.0_f32 - fraction);
-            let erosion_hours = (progress(end_fraction) - progress(start_fraction)) * hours;
-            let width_inc = (self.final_width / hours) * erosion_hours;
-            let width = (state.opening.map_or(0.0, |opening| opening.width) + width_inc)
-                .min(self.final_width);
-            if let Some(growth) = state.open_growth {
-                state.lower_offset += growth.invert_rate * erosion_hours;
-                let previous_slope = state.opening.unwrap().side_slope;
-                Opening {
-                    width,
-                    bottom: (self.pipe_center - state.lower_offset).max(self.final_invert),
-                    side_slope: (previous_slope + growth.slope_rate * erosion_hours)
-                        .min(self.side_slope),
-                    top: None,
-                }
-            } else {
-                state.lower_offset += 0.5 * width_inc;
-                let bottom = (self.pipe_center - state.lower_offset).max(self.final_invert);
-                let top = self.pipe_center + state.lower_offset;
-                let top = if top >= headwater {
-                    let remaining = hours * (1.0 - progress(start_fraction));
-                    state.open_growth = Some(OpenGrowth {
-                        invert_rate: (bottom - self.final_invert) / remaining,
-                        slope_rate: self.side_slope / remaining,
-                    });
-                    None
-                } else {
-                    Some(top)
-                };
-                Opening {
-                    width,
-                    bottom,
-                    side_slope: 0.0,
-                    top,
-                }
-            }
-        };
-        state.opening = Some(opening);
-        state.step_start = Some(step_start);
-        (state, state.opening)
+        self.growth.trial(previous, elapsed, step_start, headwater)
     }
 
     /// Positive discharge moves water from the pool into the receiving face.
@@ -313,39 +167,27 @@ impl Input {
         tw: f32,
         design_head: f32,
     ) -> (f32, f32, f32) {
-        let depth = (hw - opening.bottom).max(0.0);
-        if depth == 0.0 || hw <= tw {
-            return (0.0, 0.0, 0.0);
-        }
-        let height = top - opening.bottom;
-        let area = opening.width * height;
-        let orifice_head = (hw - (0.5 * (opening.bottom + top)).max(tw)).max(0.0);
-        let orifice = self.pipe_coefficient * area * pow32(self.two_g * orifice_head, 0.5);
-        let blend = ((depth / height - 1.0) / 0.25).clamp(0.0, 1.0);
-        let orifice_slope = 0.5 * orifice / orifice_head.max(0.001);
-        if blend == 1.0 {
-            return (orifice, area, orifice_slope);
-        }
-        let tail_depth = (tw - opening.bottom).max(0.0);
-        let coefficient = self.weir_coefficient;
-        let power = pow32(depth, 1.5);
-        let ogee = crate::mesh_connection::ogee_ratio(depth / design_head);
-        let correction = if tail_depth == 0.0 {
-            ogee
-        } else {
-            ogee * crate::mesh_connection::decayed(
-                crate::mesh_connection::ogee_submergence((hw - tw) / depth),
-                self.submergence_exponent,
-            )
-        };
-        // The coefficient is corrected first, then scaled by width and head: with this order
-        // all 38 piping rows of BaldEagle p19 match the HEC-RAS 7.0.2 Breach Flow bit for bit.
-        let pipe_weir = ((coefficient * correction) * opening.width) * power;
-        (
-            pipe_weir + blend * (orifice - pipe_weir),
-            area,
-            orifice_slope * blend + 1.5 * pipe_weir / depth * (1.0 - blend),
-        )
+        let (flow, area, [slope, _]) = fast_unsteady_fd1d::breach::pipe_discharge(
+            opening,
+            top,
+            hw,
+            tw,
+            [self.pipe_coefficient, self.weir_coefficient],
+            self.two_g,
+            pow32,
+            |depth, tail_depth| {
+                let ogee = crate::mesh_connection::ogee_ratio(depth / design_head);
+                if tail_depth == 0.0 {
+                    ogee
+                } else {
+                    ogee * crate::mesh_connection::decayed(
+                        crate::mesh_connection::ogee_submergence((hw - tw) / depth),
+                        self.submergence_exponent,
+                    )
+                }
+            },
+        );
+        (flow, area, slope)
     }
 
     /// Integrate the clipped open-breach crest over one half-face. The tailwater
@@ -367,8 +209,11 @@ impl Input {
         running: &mut [f32; 2],
     ) -> OpenTransfer {
         let half = 0.5 * opening.width;
-        // The cut reaches the crest; when the water is above it the side ends at the water.
-        let rim = top.min(stage).max(opening.bottom);
+        // The cut always reaches the crest; a side below the water is clipped where it rises out
+        // of it (below). Cutting the side at the water instead gives the same wetted figure but
+        // other float32 corner stations: HEC-RAS 7.0.2 BaldEagle p19 Breach Flow Area matches the
+        // crest cut on 644 of its 646 fully formed rows, and the water cut on 197.
+        let rim = top.max(opening.bottom);
         let wing = opening.side_slope * (rim - opening.bottom);
         let points = [
             (self.station - (half + wing), rim),
@@ -680,7 +525,7 @@ mod tests {
         }
         assert_eq!(area, 200.0);
         assert_eq!(running[1], 200.0);
-        // The wetted wings are the same whether cut from the crest or the water surface.
+        // A crest at the water surface wets the same trapezoid.
         let mut flat = [0.0; 2];
         for face in [[440.0, 490.0], [490.0, 510.0], [510.0, 560.0]] {
             input.open_piece(opening, 610.0, 610.0, 20.0, face, [590.0; 2], &mut flat);

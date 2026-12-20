@@ -2460,7 +2460,7 @@ impl Model {
         let settings = self
             .native_courant
             .ok_or("the plan does not select Courant stepping")?;
-        self.courant_connection_refusal()?;
+        self.courant_connection_refusal_without_same_mesh()?;
         let accept_native = crate::adaptive::courant_accept_native_from_env()?;
         let mut clock = NativeStepController::with_ladder(
             settings,
@@ -2704,6 +2704,7 @@ impl Model {
             areas: Vec::new(),
             calibration_regions: None,
             multirate_stats: None,
+            same_mesh_steps: Vec::new(),
         };
         // Slot 0 is the Base Output block and slot 1 the DSS Adaptive Hydrograph Output
         // block, as on the host Courant driver.

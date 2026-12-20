@@ -123,6 +123,49 @@ fn read_ic_cards(
     dummy_junction: bool,
 ) -> Result<(Vec<IcBoundary>, Vec<IcRating>), Refusal> {
     let lines: Vec<&str> = b_text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    read_ic_block(b_text, &lines, reaches, dummy_junction)
+        .map(|(cards, ratings, _)| (cards, ratings))
+}
+
+/// The starting level of every storage area, in geometry order. The sidecar lists them one to a
+/// line after the steady boundary cards. The plan HDF can leave out a pool that heads a reach.
+pub(crate) fn read_pool_levels(
+    b_text: &str,
+    net: &Network,
+    pools: usize,
+) -> Result<Vec<f32>, Refusal> {
+    let lines: Vec<&str> = b_text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let (_, _, at) = read_ic_block(b_text, &lines, external_cards(net), !net.downstream_mesh)?;
+    lines
+        .iter()
+        .skip(at)
+        .take(pools)
+        .map(|line| line.trim().parse::<f32>().ok().filter(|z| z.is_finite()))
+        .collect::<Option<Vec<_>>>()
+        .filter(|levels| levels.len() == pools)
+        .ok_or_else(|| Refusal::invalid("boundary sidecar: storage-area starting levels"))
+}
+
+/// The steady boundary cards a network's external ends consume. An end attached to a 2D area
+/// (upstream or downstream) has no card.
+fn external_cards(net: &Network) -> usize {
+    net.reaches
+        .iter()
+        .flat_map(|reach| [&reach.upstream, &reach.downstream])
+        .filter(|&end| *end == EndKind::External)
+        .count()
+        - usize::from(net.upstream_mesh)
+        - usize::from(net.downstream_mesh)
+}
+
+/// The steady boundary cards, the rating curves and the index of the line after them.
+/// `dummy_junction` as in [`read_ic_cards`].
+fn read_ic_block(
+    b_text: &str,
+    lines: &[&str],
+    reaches: usize,
+    dummy_junction: bool,
+) -> Result<(Vec<IcBoundary>, Vec<IcRating>, usize), Refusal> {
     let at = lines
         .iter()
         .position(|l| l.trim() == "Flow and Seasonal Roughness Flag (plan)")
@@ -186,8 +229,8 @@ fn read_ic_cards(
                 if n == 0 {
                     return Err(Refusal::invalid("rating curve without points"));
                 }
-                let q = fixed_values(&lines, &mut cur, n)?;
-                let ws = fixed_values(&lines, &mut cur, n)?;
+                let q = fixed_values(lines, &mut cur, n)?;
+                let ws = fixed_values(lines, &mut cur, n)?;
                 ratings.push(IcRating { q, ws });
                 IcBoundary::RatingCurve {
                     idx: ratings.len() - 1,
@@ -206,7 +249,7 @@ fn read_ic_cards(
             }
         });
     }
-    Ok((out, ratings))
+    Ok((out, ratings, cur))
 }
 
 /// Maps boundary cards to reaches in native numbering. Each external end consumes one card.
@@ -223,14 +266,7 @@ pub(crate) fn read_network_boundaries_with_pools(
     net: &Network,
     pools: &[crate::storage::Pool],
 ) -> Result<(Vec<IcBoundary>, Vec<IcRating>), Refusal> {
-    let count = net
-        .reaches
-        .iter()
-        .flat_map(|reach| [&reach.upstream, &reach.downstream])
-        .filter(|&end| *end == EndKind::External)
-        .count();
-    let mesh_ends = usize::from(net.upstream_mesh) + usize::from(net.downstream_mesh);
-    let (cards, ratings) = read_ic_cards(text, count - mesh_ends, !net.downstream_mesh)?;
+    let (cards, ratings) = read_ic_cards(text, external_cards(net), !net.downstream_mesh)?;
     let mut cards = cards.into_iter();
     let mut downstream = Vec::with_capacity(net.reaches.len());
     for (r, reach) in net.reaches.iter().enumerate() {
@@ -282,7 +318,8 @@ pub struct IcProfile {
     pub iterations: Vec<i32>,
     /// Steady module state after the profile (the unsteady energy junction continues from it).
     pub state: SteadyState,
-    pub(crate) inline_gate_flow: Option<f32>,
+    /// The steady solution at each inline structure whose starting headwater is prescribed.
+    pub(crate) inline_starts: Vec<crate::structure_path::InlineStart>,
 }
 
 /// Junction of the execution sidecar that `reach` (zero-based) flows into, with the index of
@@ -437,7 +474,7 @@ pub(crate) fn compute_pass(
     let mut z = vec![f32::NAN; n];
     let mut its = vec![-1i32; n];
     let mut hyd: Vec<Option<Hyd>> = vec![None; n];
-    let mut inline_gate_flow = None;
+    let mut inline_starts = Vec::new();
     let mut controls = mixed.then(|| vec![false; n]);
     let mut done = vec![false; net.reaches.len()];
     for r in (0..net.reaches.len()).rev() {
@@ -586,8 +623,8 @@ pub(crate) fn compute_pass(
                 ));
             }
             if let Some(spillway) = inline.iter().find(|s| s.upstream == i) {
-                if spillway.rule_initial_stage.is_some() {
-                    inline_gate_flow = spillway.initial_rule_gate_flow(ctx, st, &xs[i], q[i], &dn);
+                if spillway.prescribed_start_stage.is_some() {
+                    inline_starts.extend(spillway.steady_start(ctx, st, &xs[i], q[i], &dn));
                 }
                 let solved = spillway.initial_hydraulics(ctx, &mut st, &xs[i], q[i], &dn).ok_or_else(|| {
                     Refusal::unsupported(
@@ -705,7 +742,7 @@ pub(crate) fn compute_pass(
         }
     }
     Ok(IcProfile {
-        inline_gate_flow,
+        inline_starts,
         z,
         iterations: its,
         state: st,
@@ -736,6 +773,45 @@ mod tests {
         assert_eq!(b[2], IcBoundary::KnownWs { ws: 73.11 });
         assert_eq!(r[0].q.len(), 10);
         assert_eq!(r[0].ws[9], 88.1);
+    }
+
+    #[test]
+    fn pool_levels_follow_the_boundary_cards() {
+        let net = Network::new_with_storage(
+            2,
+            6,
+            &[2, 4],
+            &[1],
+            &[2],
+            &[5],
+            &[0],
+            &[2],
+            &[0],
+            &[1],
+            &[0],
+            &[0.0],
+            &[0.0],
+            1,
+            &[5, 6],
+            &[0, 1],
+            &[-1],
+        )
+        .unwrap();
+        // A reach headed by a pool has one card, for its downstream end.
+        let text = "Flow and Seasonal Roughness Flag (plan)
+       F       F
+Set WS Elevations
+      11
+       3     657
+       3       0   .0003
+   559.7
+     657
+       1       3       0       1
+";
+        assert_eq!(read_pool_levels(text, &net, 2).unwrap(), [559.7, 657.0]);
+        assert!(read_pool_levels(text, &net, 3).is_err());
+        let (bounds, _) = read_network_boundaries(text, &net).unwrap();
+        assert_eq!(bounds, [IcBoundary::NormalDepth { slope: 0.0003 }]);
     }
 
     #[test]

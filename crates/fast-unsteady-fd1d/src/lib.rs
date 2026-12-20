@@ -13,6 +13,7 @@
 
 pub mod assemble;
 pub mod boundary;
+pub mod breach;
 mod core_switches;
 pub use core_switches::{
     CoreSwitches, ENERGY_JUNCTION_THETA_ENV, LATERAL_HEAD_ABOVE_TABLE_ENV,

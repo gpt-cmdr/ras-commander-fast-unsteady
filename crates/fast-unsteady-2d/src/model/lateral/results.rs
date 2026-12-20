@@ -422,6 +422,8 @@ impl LateralOutputs<'_> {
                 report_station: weir.report_station,
                 cadences: &series.common,
                 rules: None,
+                breach_station: None,
+                breach_start: None,
             }
             .write(tree, &blocks);
             let face_points: Vec<_> = weir.tailwater_points.iter().map(|&i| i as i32).collect();

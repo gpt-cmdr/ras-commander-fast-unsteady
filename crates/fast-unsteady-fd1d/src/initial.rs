@@ -244,7 +244,7 @@ impl InitialState {
         if text.lines().any(|line| line.trim() == "Set WS Elevations")
             && !inline
                 .iter()
-                .any(|structure| structure.rule_initial_stage.is_some())
+                .any(|structure| structure.prescribed_start_stage.is_some())
         {
             return Err(Refusal::unsupported(
                 "ic.prescribed_internal_stage",
