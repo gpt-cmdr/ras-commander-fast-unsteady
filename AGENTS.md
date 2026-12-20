@@ -9,3 +9,9 @@
 - CI and releases run only on CLB self-hosted runners. Feature work goes on branches with a pull request.
 - **PR CI budget:** Finish the default checks in 5 minutes or less, with a target of about 2 minutes. Fix CI slowdowns in the PR that introduces them. Keep heavy fixture and oracle suites in manual or scheduled jobs or in the parity harness.
 - **Release qualification:** The CI workflow runs the full Windows and Linux release-configuration checks on each push to main and supports manual qualification. Confirm both jobs are green for the release commit before creating a release tag. The tag workflow also checks the built binaries and bundles before upload.
+
+## Documentation site
+
+- The docs in `docs/` publish to https://rascommander.info/fastunsteady/ on every push to `main`. The build infrastructure is in `CLB-Engineering-Corporation/ras-commander-docs`. A broken `mkdocs.yml` or a missing nav page fails the live build.
+- The site build adds the shared cross-product theme (product switcher, `stylesheets/clb-branding.css`) into `docs/overrides/` at publish time. Keep `theme.custom_dir: docs/overrides` and the `extra_css` entry in `mkdocs.yml`, and do not copy the shared theme into this repository.
+- User-facing guidance for ras-commander users stays on the ras-commander site (https://rascommander.info/ras/native-engine/#unsteady-engine); link to it rather than duplicating it here.

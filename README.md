@@ -1,20 +1,28 @@
 # ras-commander-fast-unsteady
 
+<p align="center"><img src="docs/images/logo/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="450"></p>
+
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange)
+![mode: opt-in only](https://img.shields.io/badge/mode-opt--in%20only-blue)
 ![version: 0.2.0-exp](https://img.shields.io/badge/version-0.2.0--exp-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
-An experimental Rust unsteady-flow engine for RAS Commander. It reads a HEC-RAS 7.0.2 pre-solve plan
-bundle and writes a `Results/Unsteady` tree in the HEC-RAS plan HDF layout, so RAS Commander's
-`Hdf*` readers open its output like a native run.
+An **experimental, opt-in** Rust unsteady-flow engine for RAS Commander. Native HEC-RAS remains the
+default solver; `fast-unsteady` runs only when you explicitly opt in. It reads a HEC-RAS 7.0.2
+pre-solve plan bundle and writes a `Results/Unsteady` tree in the HEC-RAS plan HDF layout, so RAS
+Commander's `Hdf*` readers open its output like a native run.
 
-> **Not for regulatory use.** This engine is not HEC-RAS. It is not produced, reviewed or endorsed by
-> the U.S. Army Corps of Engineers Hydrologic Engineering Center. It is not recognized for
-> regulatory use, including FEMA flood studies, permitting or certification, or any submittal that
-> requires HEC-RAS. Use the official HEC-RAS programs for that work.
+> **Experimental · Opt-In Only · Not for Regulatory Use.** This engine is not HEC-RAS. It is not
+> produced, reviewed or endorsed by the U.S. Army Corps of Engineers Hydrologic Engineering Center.
+> It is not recognized for regulatory use, including FEMA flood studies, permitting or certification,
+> or any submittal that requires HEC-RAS. Use the official HEC-RAS programs for that work.
 >
-> Parity on the published test models does not prove parity on your model. Validate each model
-> against official HEC-RAS before relying on the results. Which solver to use for a purpose is the
+> Parity on the published test models does not prove parity on your model. Use the built-in
+> comparison harness (`harness/compare.py` or RAS Commander's
+> [`RasValidate.compare_engines()`](https://rascommander.info/ras/user-guide/plan-execution/#compare-a-plan-with-the-rust-unsteady-engine))
+> to run native HEC-RAS and `fast-unsteady` side by side and grade the result (**L1**, **L2**,
+> **L3**, or **not at parity / refused**) so engineers can decide whether the outputs are useful
+> for their **research and non-regulatory** work. Which solver to use for any purpose is the
 > responsible professional engineer's decision.
 
 ## What it runs
@@ -32,15 +40,24 @@ Everything else is **refused before any output is written**, with a named reason
 `plan.breach` or `event.meteorology`. The engine never approximates an unsupported feature. See
 [docs/known-gaps.md](docs/known-gaps.md).
 
-## Parity levels
+## Parity levels and comparison harness
+
+Use `harness/compare.py` directly or RAS Commander's
+[`RasValidate.compare_engines()`](https://rascommander.info/ras/user-guide/plan-execution/#compare-a-plan-with-the-rust-unsteady-engine)
+to run a native HEC-RAS solve and a `fast-unsteady` solve on independent copies of your project
+and grade the output on the parity ladder:
 
 | Level | Meaning |
 |---|---|
 | L1 (exact) | Every compared result dataset and nonvolatile summary attribute is bitwise identical to HEC-RAS 7.0.2 at one core. |
 | L2 (within 0.01 ft) | Maximum water-surface difference ≤ 0.01 ft, plus flow and volume checks. A 2D `Min`/`Max Water Surface` row whose selected cell changes only because a cell sits at its wet threshold is graded by membership ([argmin-threshold rule](docs/argmin-threshold-rule.md)). |
-| L3 (statistical) | The distribution of differences is within the documented statistical bounds. |
+| L3 (statistical) | The distribution of differences is within the documented statistical bounds against a same-core native repeat (opt-in via `check_l3=True` / `--swe-native-8`). |
+| Other (`not_at_parity` / `refused`) | Either the differences exceed the L1/L2/L3 bounds (reported per dataset with worst deltas and timings) or the scope guard refused an unsupported feature before writing output. |
 
-The per-plan record is [equivalence/evidence.json](equivalence/evidence.json).
+The harness retains both project copies, the raw comparison JSON, and a Markdown report so
+engineers can review the exact grade and per-dataset deltas before deciding whether the outputs
+are useful for their **research and non-regulatory** work. The per-plan qualification record is
+[equivalence/evidence.json](equivalence/evidence.json).
 
 ## Install
 
@@ -200,7 +217,7 @@ library search path.
 
 ## Project files
 
-[CHANGELOG](CHANGELOG.md) · [Known gaps](docs/known-gaps.md) · [Contributing](CONTRIBUTING.md) ·
+[Documentation site](https://rascommander.info/fastunsteady/) · [CHANGELOG](CHANGELOG.md) · [Known gaps](docs/known-gaps.md) · [Contributing](CONTRIBUTING.md) ·
 [Security](SECURITY.md) · [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## License and citation

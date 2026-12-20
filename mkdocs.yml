@@ -1,0 +1,50 @@
+site_name: RAS Commander — Fast-Unsteady (Experimental)
+site_description: Experimental, opt-in Rust unsteady-flow solver engine for HEC-RAS plans with L1/L2/L3 parity comparison harness (not for regulatory use)
+site_url: https://rascommander.info/fastunsteady/
+repo_url: https://github.com/gpt-cmdr/ras-commander-fast-unsteady
+repo_name: gpt-cmdr/ras-commander-fast-unsteady
+edit_uri: edit/main/docs/
+theme:
+  name: material
+  custom_dir: docs/overrides
+extra_css:
+  - stylesheets/clb-branding.css
+hooks:
+  - scripts/mkdocs_social_meta.py
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.superfences
+nav:
+  - Overview: README.md
+  - Parity & Scope:
+      - Known Gaps: known-gaps.md
+      - Omitted Outputs: omitted-outputs.md
+      - Results Schema: results-schema.md
+      - Rulesets (HEC-RAS 7.0 & 6.6): rulesets.md
+      - Argmin-Threshold L2 Rule: argmin-threshold-rule.md
+      - Q019 L1 Gate: q019-l1-gate.md
+      - Intel libm Parity: libm.md
+      - Native Defects: native-defects.md
+  - Hydraulic Routes & Features:
+      - 1D Pool Networks: 1d-pool-network.md
+      - Same-Mesh Connections: same-mesh-connections.md
+      - 2D Coupled Multiple Areas: 2d-coupled-multiple-areas.md
+      - 2D Rain & Adaptive Timestep: 2d-rain-adaptive.md
+      - 2D Infiltration: 2d-infiltration.md
+      - 2D Prior Water Surface: 2d-prior-ws.md
+      - 2D Breach: 2d-breach.md
+      - Breach Admission: breach-admission.md
+      - Calibration Regions: calibration-regions.md
+      - Restart File Writer: restart-write.md
+      - GPU VRAM-Resident DW Solver: gpu-dw-vram.md
+  - Benchmarks:
+      - Thread Scaling (2026-12-04): benchmarks/2026-12-04-thread-scaling.md
+      - Unified Sprint Matrix (2026-12-17): benchmarks/2026-12-17-unified-sprint.md
+      - GPU Full Equivalence (2026-12-17): benchmarks/2026-12-17-gpu-full-equiv.md
+      - GPU Wave 5 Certified Stop (2026-12-17): benchmarks/2026-12-17-gpu-wave5.md
+      - GPU Wave 3 (2026-12-16): benchmarks/2026-12-16-gpu-wave3.md
+      - GPU Ensemble & Graph (2026-12-18): benchmarks/2026-12-18-gpu-kron-graph-ensemble.md
