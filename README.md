@@ -4,7 +4,7 @@
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange)
 ![mode: opt-in only](https://img.shields.io/badge/mode-opt--in%20only-blue)
-![version: 0.2.0-exp](https://img.shields.io/badge/version-0.2.0--exp-blue)
+![version: 0.3.0-exp](https://img.shields.io/badge/version-0.3.0--exp-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
 An **experimental, opt-in** Rust unsteady-flow engine for RAS Commander. Native HEC-RAS remains the
@@ -27,14 +27,14 @@ Commander's `Hdf*` readers open its output like a native run.
 
 ## What it runs
 
-| Engine | Status in 0.2.0-exp |
+| Engine | Status in 0.3.0-exp |
 |---|---|
 | 1D finite difference | Qualified plan classes, whole-file bitwise (L1) on the published examples |
 | 1D finite volume | Qualified plan classes, L1 or L2 (see [equivalence](equivalence/README.md)) |
 | 2D diffusion wave | Qualified plans, including one-area meshes and two areas joined by the qualified SA/2D Dam connection |
 | 2D SWE-ELM | Qualified structure-free and level-pool plans |
 | 2D SWE-LIA | Qualified one-area, structure-free plans with flow and stage boundaries (L2) |
-| 1D finite difference coupled to 2D diffusion wave | Lateral weirs to one 2D area |
+| 1D finite difference coupled to 2D diffusion wave | Lateral weirs to one 2D area; one sluice-gate group or one circular culvert group beside a lateral weir (one reach, one area) |
 
 Everything else is **refused before any output is written**, with a named reason such as
 `plan.breach` or `event.meteorology`. The engine never approximates an unsupported feature. See
@@ -150,8 +150,7 @@ is the largest `Maximum Water Surface` difference from HEC-RAS. With the stop of
 (`FAST_UNSTEADY_GPU_DW_CERT_TOL=off`) the GPU envelope is 0.0142 ft on the 980k-cell plan and
 0.00073 ft on the 292k-cell plan, at a higher wall time.
 
-The unreleased build on `main` is faster on the same plans, windows and machines (one or two runs
-per entry):
+0.3.0-exp is faster on the same plans, windows and machines (one or two runs per entry):
 
 | Plan | Configuration | Wall s | × HEC-RAS 1c / 8c |
 |---|---|---:|---:|

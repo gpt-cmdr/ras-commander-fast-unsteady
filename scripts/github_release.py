@@ -6,7 +6,8 @@ Usage:
   python -I scripts/github_release.py upload <tag> <file> [<file> ...]
 
 Needs GITHUB_TOKEN and GITHUB_REPOSITORY in the environment. The release is created as a
-**draft prerelease**: a maintainer reviews the assets and publishes it by hand.
+**draft prerelease**: a maintainer reviews the assets and publishes it by hand. Its notes are the
+tag's own ``## <version>`` section of CHANGELOG.md.
 """
 import json
 import mimetypes
@@ -78,6 +79,32 @@ def find_release(repo: str, tag: str):
     return None
 
 
+# GitHub refuses a release body longer than this many characters.
+BODY_LIMIT = 125_000
+PREAMBLE = "Experimental release. Not for regulatory use.\n\n"
+
+
+def release_notes(changelog: str, version: str) -> str:
+    """The ``## <version>`` section of CHANGELOG.md, up to the next ``## `` heading.
+
+    The whole file would outgrow GitHub's body limit as releases accumulate, so the notes of a
+    release are its own section only. A changelog without that section stops the release.
+    """
+    lines = changelog.splitlines(keepends=True)
+    start = None
+    for i, line in enumerate(lines):
+        if not line.startswith("## "):
+            continue
+        if start is not None:
+            return "".join(lines[start:i]).rstrip() + "\n"
+        title = line[3:].strip()
+        if title == version or title.startswith(version + " "):
+            start = i
+    if start is None:
+        raise SystemExit(f"CHANGELOG.md has no '## {version}' section. No release was created.")
+    return "".join(lines[start:]).rstrip() + "\n"
+
+
 def unfolded_entries(root: Path = Path(".")) -> list:
     """Files in ``changelog.d`` other than its README: entries CHANGELOG.md does not yet hold."""
     folder = root / "changelog.d"
@@ -99,17 +126,22 @@ def main() -> None:
                 f"{', '.join(pending)}\nMove them under the version heading in CHANGELOG.md, delete "
                 "the files and tag again (see changelog.d/README.md). No release was created."
             )
+        body = PREAMBLE + release_notes(Path("CHANGELOG.md").read_text(encoding="utf-8"), tag.lstrip("v"))
+        if len(body) > BODY_LIMIT:
+            raise SystemExit(
+                f"the {tag} section of CHANGELOG.md gives a {len(body)}-character release body; "
+                f"GitHub accepts at most {BODY_LIMIT}. Shorten the section. No release was created."
+            )
     repo = os.environ["GITHUB_REPOSITORY"]
     if action == "create":
         existing = find_release(repo, tag)
         if existing:
             print(f"release for {tag} exists: id {existing['id']} draft={existing['draft']}")
             return
-        notes = Path("CHANGELOG.md").read_text(encoding="utf-8")
         r = request("POST", f"{API}/repos/{repo}/releases", {
             "tag_name": tag,
             "name": f"ras-commander-fast-unsteady {tag.lstrip('v')}",
-            "body": "Experimental release. Not for regulatory use.\n\n" + notes,
+            "body": body,
             "draft": True,
             "prerelease": True,
         })

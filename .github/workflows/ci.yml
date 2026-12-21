@@ -316,7 +316,15 @@ jobs:
       - name: cargo clippy (release features)
         run: cargo clippy --locked -p ras-commander-fast-unsteady-cli --all-targets --features release -- -D warnings
 
+      # The test binaries use thin-local LTO (Cargo's release default, `lto = false`) instead of the
+      # workspace's cross-crate `lto = "thin"`. With "thin", each of the ~70 test binaries re-runs
+      # ThinLTO over the whole 2D, solver and faer graph: 85% of this step's compile time, and an
+      # hour on a two-core runner. The same 1073 tests pass either way, and LTO leaves results
+      # bitwise unchanged (Cargo.toml). The binaries built in the steps below, which the FMA check
+      # and the bundle smoke test examine, keep `lto = "thin"`.
       - name: Tests with both solvers linked
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: cargo test --locked --release --workspace --features faer,mkl-link -- --test-threads=1
 
       - name: No FMA in the MKL-only binary (Windows)
@@ -719,7 +727,10 @@ jobs:
 
       # Includes the CLI's strict reading of the FAST_UNSTEADY_AMG_* and FAST_UNSTEADY_GPU_AMG_* settings,
       # the refusal of the VRAM-resident path, and the Windows LoadLibraryW loader code.
+      # Thin-local LTO for the test binaries, as in release-config; the exe below keeps "thin".
       - name: cargo test (faer, gpu-amg)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: cargo test --locked --release --workspace --features faer,gpu-amg -- --test-threads=1
 
       - name: Build fast-unsteady.exe (faer, gpu-amg)

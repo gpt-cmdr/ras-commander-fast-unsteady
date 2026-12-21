@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0-exp"
+version = "0.3.0-exp"
 edition = "2024"
 rust-version = "1.88"
 authors = ["William M. Katzenmeyer"]
@@ -35,14 +35,14 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-fast-unsteady-h5 = { package = "ras-commander-fast-unsteady-h5", version = "=0.2.0-exp", path = "crates/fast-unsteady-h5" }
-fast-unsteady-bundle = { package = "ras-commander-fast-unsteady-bundle", version = "=0.2.0-exp", path = "crates/fast-unsteady-bundle" }
-fast-unsteady-results = { package = "ras-commander-fast-unsteady-results", version = "=0.2.0-exp", path = "crates/fast-unsteady-results" }
-fast-unsteady-linalg = { package = "ras-commander-fast-unsteady-linalg", version = "=0.2.0-exp", path = "crates/fast-unsteady-linalg" }
-fast-unsteady-accel-abi = { package = "ras-commander-fast-unsteady-accel-abi", version = "=0.2.0-exp", path = "crates/fast-unsteady-accel-abi" }
-fast-unsteady-gpu-dw-cuda = { package = "ras-commander-fast-unsteady-gpu-dw-cuda", version = "=0.2.0-exp", path = "crates/fast-unsteady-gpu-dw-cuda" }
-fast-unsteady-fd1d = { package = "ras-commander-fast-unsteady-fd1d", version = "=0.2.0-exp", path = "crates/fast-unsteady-fd1d" }
-fast-unsteady-fv1d = { package = "ras-commander-fast-unsteady-fv1d", version = "=0.2.0-exp", path = "crates/fast-unsteady-fv1d", default-features = false }
+fast-unsteady-h5 = { package = "ras-commander-fast-unsteady-h5", version = "=0.3.0-exp", path = "crates/fast-unsteady-h5" }
+fast-unsteady-bundle = { package = "ras-commander-fast-unsteady-bundle", version = "=0.3.0-exp", path = "crates/fast-unsteady-bundle" }
+fast-unsteady-results = { package = "ras-commander-fast-unsteady-results", version = "=0.3.0-exp", path = "crates/fast-unsteady-results" }
+fast-unsteady-linalg = { package = "ras-commander-fast-unsteady-linalg", version = "=0.3.0-exp", path = "crates/fast-unsteady-linalg" }
+fast-unsteady-accel-abi = { package = "ras-commander-fast-unsteady-accel-abi", version = "=0.3.0-exp", path = "crates/fast-unsteady-accel-abi" }
+fast-unsteady-gpu-dw-cuda = { package = "ras-commander-fast-unsteady-gpu-dw-cuda", version = "=0.3.0-exp", path = "crates/fast-unsteady-gpu-dw-cuda" }
+fast-unsteady-fd1d = { package = "ras-commander-fast-unsteady-fd1d", version = "=0.3.0-exp", path = "crates/fast-unsteady-fd1d" }
+fast-unsteady-fv1d = { package = "ras-commander-fast-unsteady-fv1d", version = "=0.3.0-exp", path = "crates/fast-unsteady-fv1d", default-features = false }
 
 # Fast PR checks keep development assertions and omit debug info and LTO.
 [profile.ci]
@@ -54,7 +54,8 @@ codegen-units = 32
 
 [profile.release]
 overflow-checks = true
-# Cross-crate inlining (linalg, 2d, h5); results are bitwise those without it.
+# Cross-crate inlining (linalg, 2d, h5); results are bitwise those without it. CI builds the
+# release-profile test binaries with CARGO_PROFILE_RELEASE_LTO=false (see ci.yml).
 lto = "thin"
 
 # Release code with full debug info, for sampling profilers (samply).

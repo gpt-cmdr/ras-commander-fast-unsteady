@@ -1,4 +1,4 @@
-# Known gaps (0.2.0-exp)
+# Known gaps (0.3.0-exp)
 
 The engine refuses any plan feature it cannot reproduce, **before any output is written**. A refused
 plan exits with code 3, and `fast-unsteady capabilities <PLAN_HDF>` lists every refusal with a
