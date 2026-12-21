@@ -40,6 +40,25 @@ Everything else is **refused before any output is written**, with a named reason
 `plan.breach` or `event.meteorology`. The engine never approximates an unsupported feature. See
 [docs/known-gaps.md](docs/known-gaps.md).
 
+## Research paper and scaling architecture
+
+The GPU solver architecture and scaling behavior are detailed in the FloodProofs working preprint:
+
+> **[Semi-Implicit 2D Subgrid Diffusion-Wave Hydrodynamics on GPUs: Unscaled Aggregation AMG, Two-Tier Casulli Matrix Reuse, and Formally Checked Exact-Arithmetic Model Properties](https://floodproofs.com/papers/gpu-semi-implicit-2d-diffusion-wave)**
+> — William M. Katzenmeyer, P.E., C.F.M. (CLB Engineering Corporation, 2026-12-12, working preprint; not journal peer-reviewed and not for regulatory use).
+
+Explicit finite-volume GPU solvers scale linearly with mesh size (O(N)), but require a global
+explicit CFL timestep and solve a different discrete formulation from HEC-RAS. Traditional
+semi-implicit Casulli subgrid solvers take large timesteps on irregular meshes, but rely on sparse
+direct factorization whose fill-in and solve cost grow superlinearly on 200k–1M+ cell meshes. By
+pairing **unscaled double-pairwise aggregation algebraic multigrid (AMG)** with **two-tier Casulli
+matrix reuse** and **VRAM-resident 2D diffusion-wave kernels**, `fast-unsteady` avoids repeated
+sparse direct refactorization — **scaling linearly with mesh size like explicit GPU methods while
+maintaining computational continuity with the semi-implicit solver solutions from the HEC-RAS
+6.x/7.x solver series** (targeting L2 stage parity ≤ 0.01 ft on qualifying 2D
+diffusion-wave plans, with exact-arithmetic mathematical model properties checked by 207 Lean 4
+theorems).
+
 ## Parity levels and comparison harness
 
 Use `harness/compare.py` directly or RAS Commander's
@@ -150,14 +169,28 @@ is the largest `Maximum Water Surface` difference from HEC-RAS. With the stop of
 (`FAST_UNSTEADY_GPU_DW_CERT_TOL=off`) the GPU envelope is 0.0142 ft on the 980k-cell plan and
 0.00073 ft on the 292k-cell plan, at a higher wall time.
 
-0.3.0-exp is faster on the same plans, windows and machines (one or two runs per entry):
+**0.3.0-exp production benchmarks** on the same plans, windows and machines (one or two runs per
+entry; native HEC-RAS 7.0.2 baselines: 4,422.4 s 1c / 1,056.1 s 8c on 980k; 248.0 s 1c / 86.0 s 8c
+on 292k):
 
-| Plan | Configuration | Wall s | × HEC-RAS 1c / 8c |
-|---|---|---:|---:|
-| 980k cells, 3 h | `--solver faer --threads 8` | 372.8 | 11.9 / 2.83 |
-| 980k cells, 3 h | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | 185.3 | 23.9 / 5.70 |
-| 292k cells, 6 h | `--solver faer --threads 8` | 45.8 | 5.41 / 1.88 |
-| 292k cells, 6 h | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | 34.8 | 7.13 / 2.47 |
+| Plan | Configuration | 0.3.0-exp wall s | × HEC-RAS 1c / 8c | 0.2.0-exp wall s | Envelope ft |
+|---|---|---:|---:|---:|---:|
+| 980k cells, 3 h | `--solver faer --threads 8` | **372.8** | **11.9 / 2.83** | 646.6 | 0.014 |
+| 980k cells, 3 h | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **185.3** | **23.9 / 5.70** | 195.9 | 0.015 |
+| 292k cells, 6 h | `--solver faer --threads 8` | **45.8** | **5.41 / 1.88** | 71.4 | 0.0007 |
+| 292k cells, 6 h | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **34.8** | **7.13 / 2.47** | 40.4 | 0.0006 |
+
+- **VRAM-resident GPU SWE-ELM / SWE-LIA (0.3.0-exp, opt-in `solver.gpu_swe`):** on a single node
+  (8-core i9-11900K `--solver mkl --threads 8` vs. GTX 1660 Ti, median of 3 runs), a 252k-cell
+  SWE-ELM plan with rain (first 0.5 h) solves in **20.86 s** on GPU vs. **122.30 s** on 8-core CPU
+  (**5.86×**, ungraded against native; 0.0022 ft max WSE envelope vs. CPU), and BaldEagle p19
+  (4,026 cells, 72 h, L2 0.0066 ft) solves in **75.97 s** vs. **81.70 s** (**1.08×**). Small meshes
+  stay faster on CPU. See [docs/gpu-swe-vram.md](docs/gpu-swe-vram.md).
+- **Batched multi-GPU / concurrent ensembles (`solve-ensemble`, 0.3.0-exp):** with one shared host
+  plan copy and reference-counted static GPU arrays, a GTX 1660 Ti (6 GB) sustains **103.5 storms/h**
+  (1 storm, 34.8 s) → **156.1 storms/h** (4 concurrent storms, 92.3 s, 2,050 MiB VRAM, 3,147 MiB
+  host RSS) on 292k cells (6 h), and **19.4 → 21.5 storms/h** on 980k cells (3 h), with every storm
+  bitwise identical to running alone. See [docs/gpu-dw-vram.md](docs/gpu-dw-vram.md).
 
 Scope: the VRAM-resident GPU path refuses plans with same-mesh connections (they run on the CPU
 or the hybrid `gpu-amg` path); its summary face-velocity envelopes are sampled at output
