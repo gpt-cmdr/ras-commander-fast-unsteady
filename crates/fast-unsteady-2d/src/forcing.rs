@@ -36,6 +36,9 @@ pub(crate) struct MappedFlow<'a> {
     pub faces: &'a [usize],
     pub flow_cfs: f64,
     pub elevation_ft: f64,
+    /// With slices, each face takes its share of the end section's conveyance at the reach-end
+    /// water surface over the face's station range, not its share of the face conveyance.
+    pub slices: Option<&'a crate::xs_slices::XsSlices>,
 }
 
 pub struct FaceForcing<'a> {
@@ -43,7 +46,8 @@ pub struct FaceForcing<'a> {
     boundaries: &'a [BoundaryLine],
     mapped_stage: Option<MappedStage<'a>>,
     mapped_flow: Option<MappedFlow<'a>>,
-    gradients: FaceGradients,
+    /// Shared by every model over the same area ([`FlowArea::gradients`]).
+    gradients: &'a FaceGradients,
     normal_gradient: Vec<f64>,
     prescribed_structure_faces: Vec<bool>,
     terms: Vec<FaceTerm>,
@@ -194,7 +198,7 @@ impl<'a> FaceForcing<'a> {
     pub fn new(area: &'a FlowArea, boundaries: &'a [BoundaryLine]) -> Result<Self, String> {
         let mesh = &area.mesh;
         let n = mesh.faces.len();
-        let gradients = FaceGradients::build(mesh)?;
+        let gradients = area.gradients()?;
         let pressure = gradients
             .iter()
             .map(|g| FacePressure {
@@ -439,6 +443,59 @@ impl<'a> FaceForcing<'a> {
     ) {
         self.flow_stages.copy_from_slice(line_stages);
         self.flow_face_stages.copy_from_slice(face_stages);
+    }
+
+    /// The boundary faces of the prepared step as the resident device engine takes them: every
+    /// stage face with its elevation (the device builds its conductance, as on the single-area
+    /// device path), and every face this forcing set to a prescribed flow (flow lines after the
+    /// withdrawal limit, normal-depth lines evaluated at the step-start stage, and the flows of
+    /// two-mesh links and storage-area connections) with its flow area. A flow-line face whose
+    /// stored stage gave it a normal gradient passes that stage, so the device rebuilds the
+    /// same gradient. An interior face with a prescribed flow has no device form.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn device_boundary_faces(
+        &self,
+        stage_out: &mut Vec<fast_unsteady_gpu_dw_cuda::CudaDwStageBc>,
+        flux_out: &mut Vec<fast_unsteady_gpu_dw_cuda::CudaDwFluxBc>,
+    ) -> Result<(), String> {
+        stage_out.clear();
+        flux_out.clear();
+        let mesh = &self.area.mesh;
+        for (face, term) in self.terms.iter().enumerate() {
+            let boundary = mesh.boundary_cell(face).is_some();
+            match *term {
+                FaceTerm::Stage { elevation, .. } if boundary => {
+                    stage_out.push(fast_unsteady_gpu_dw_cuda::CudaDwStageBc {
+                        face: face as i32,
+                        _pad0: 0,
+                        elevation,
+                        override_conductance: -1.0,
+                    });
+                }
+                FaceTerm::Flux { discharge } if boundary => {
+                    let face_stage = if self.normal_gradient[face] != 0.0 {
+                        f64::from(self.next_flow_face_stages[face])
+                    } else {
+                        f64::NAN
+                    };
+                    flux_out.push(fast_unsteady_gpu_dw_cuda::CudaDwFluxBc {
+                        face: face as i32,
+                        _pad0: 0,
+                        discharge,
+                        face_stage,
+                        face_area: self.flow_area[face],
+                    });
+                }
+                FaceTerm::Closed | FaceTerm::Interior { .. } => {}
+                FaceTerm::Stage { .. } | FaceTerm::Flux { .. } => {
+                    return Err(format!(
+                        "face {face}: an interior face with a prescribed stage or flow has no \
+                         resident device form"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn update_with_ramp(
@@ -693,10 +750,16 @@ impl<'a> FaceForcing<'a> {
                     (face, sign, area, conveyance.max(0.0))
                 })
                 .collect();
+            let section = mapped
+                .slices
+                .filter(|slices| slices.faces() == shares.len())
+                .and_then(|slices| slices.weights(mapped.elevation_ft));
             let total: f64 = shares.iter().map(|share| share.3).sum();
             let count = shares.len() as f64;
-            for (face, sign, area, conveyance) in shares {
-                let share = if total > 0.0 {
+            for (j, (face, sign, area, conveyance)) in shares.into_iter().enumerate() {
+                let share = if let Some(section) = &section {
+                    section[j]
+                } else if total > 0.0 {
                     conveyance / total
                 } else {
                     1.0 / count
@@ -1623,7 +1686,7 @@ impl<'a> FaceForcing<'a> {
     }
 
     pub(crate) fn gradients(&self) -> &FaceGradients {
-        &self.gradients
+        self.gradients
     }
 
     pub(crate) fn flow_areas(&self) -> &[f64] {
@@ -2355,7 +2418,7 @@ pub(crate) mod tests {
         };
         let face_values: Vec<_> = [100.0, 100.5, 100.5].into_iter().flat_map(knots).collect();
         let tables = HydraulicTables {
-            cell_volume: Tables {
+            cell_volume: Arc::new(Tables {
                 ranges: vec![0..3, 3..6, 6..6, 6..6],
                 values: vec![
                     [100.0, 0.0],
@@ -2365,18 +2428,55 @@ pub(crate) mod tests {
                     [101.5, 100.0],
                     [102.5, 200.0],
                 ],
-            },
-            face_area: Tables {
+            }),
+            face_area: Arc::new(Tables {
                 ranges: vec![0..3, 3..6, 6..9],
                 values: face_values,
-            },
+            }),
             face_memo: FaceMemo::new(3),
         };
-        FlowArea {
-            name: "test".into(),
-            mesh,
-            tables,
-        }
+        FlowArea::new("test".into(), mesh, tables)
+    }
+
+    #[test]
+    fn a_shared_area_holds_one_mesh_until_one_user_edits_it() {
+        let first = two_cell_area();
+        let mut second = first.share();
+        assert!(Arc::ptr_eq(&first.mesh, &second.mesh));
+        assert!(Arc::ptr_eq(
+            &first.tables.cell_volume,
+            &second.tables.cell_volume
+        ));
+        assert!(Arc::ptr_eq(
+            &first.tables.face_area,
+            &second.tables.face_area
+        ));
+        // One set of gradient stencils serves both.
+        assert!(std::ptr::eq(
+            first.gradients().unwrap(),
+            second.gradients().unwrap()
+        ));
+        // An edit copies what it changes, drops the derived values and leaves the other area.
+        let (mesh, tables) = second.edit();
+        mesh.faces[2].minimum_elevation = 101.0;
+        tables.values.push([0.0; 4]);
+        assert_eq!(first.mesh.faces[2].minimum_elevation, 100.5);
+        assert_eq!(first.tables.face_area.values.len(), 9);
+        assert_eq!(second.mesh.faces[2].minimum_elevation, 101.0);
+        assert_eq!(second.tables.face_area.values.len(), 10);
+        assert!(Arc::ptr_eq(
+            &first.tables.cell_volume,
+            &second.tables.cell_volume
+        ));
+        assert!(!std::ptr::eq(
+            first.gradients().unwrap(),
+            second.gradients().unwrap()
+        ));
+        // A sole owner edits in place.
+        let mut alone = two_cell_area();
+        let before = Arc::as_ptr(&alone.mesh);
+        alone.edit().0.faces[2].minimum_elevation = 101.0;
+        assert_eq!(Arc::as_ptr(&alone.mesh), before);
     }
 
     #[test]
@@ -2432,6 +2532,62 @@ pub(crate) mod tests {
             forcing.update(&stage, 0.0, 1.0).unwrap()[0],
             FaceTerm::Closed
         ));
+    }
+
+    /// A device-stepped area takes the host's prepared boundary faces: a stage face by its
+    /// elevation, a normal-depth face and a connection face as the host's explicit flows with
+    /// their flow areas (no stored stage), and nothing for the closed and interior faces.
+    #[cfg(feature = "gpu-amg")]
+    #[test]
+    fn device_boundary_faces_carry_the_prepared_host_terms() {
+        let area = two_cell_area();
+        let mut outflow = line([1.0, 0.0]);
+        outflow.faces.truncate(1);
+        let lines = [outflow];
+        let mut forcing = FaceForcing::new(&area, &lines).unwrap();
+        forcing
+            .set_mapped_stage(Some(MappedStage {
+                faces: &[1],
+                elevation_ft: 101.75,
+            }))
+            .unwrap();
+        let stage = [101.0, 101.5];
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        let (mut stages, mut fluxes) = (Vec::new(), Vec::new());
+        forcing
+            .device_boundary_faces(&mut stages, &mut fluxes)
+            .unwrap();
+        assert_eq!(stages.len(), 1);
+        assert_eq!((stages[0].face, stages[0].elevation), (1, 101.75));
+        assert_eq!(stages[0].override_conductance, -1.0);
+        let FaceTerm::Flux { discharge } = forcing.terms[0] else {
+            panic!("normal-depth face without a flux");
+        };
+        assert_eq!(fluxes.len(), 1);
+        assert_eq!((fluxes[0].face, fluxes[0].discharge), (0, discharge));
+        assert_eq!(fluxes[0].face_area, forcing.flow_area[0]);
+        assert!(fluxes[0].face_stage.is_nan());
+
+        // A connection flow into the area replaces the closed stage face's flux entry.
+        forcing.set_mapped_stage(None).unwrap();
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        forcing.add_connection_flow(1, 3.0);
+        forcing
+            .device_boundary_faces(&mut stages, &mut fluxes)
+            .unwrap();
+        assert!(stages.is_empty());
+        let (_, sign) = area.mesh.boundary_cell(1).unwrap();
+        let connection = fluxes.iter().find(|bc| bc.face == 1).unwrap();
+        assert_eq!(connection.discharge, -f64::from(sign) * 3.0);
+        assert!(connection.face_area > 0.0);
+
+        // An interior face with a prescribed flow has no device form.
+        forcing.add_interior_transfer(2, 1.0);
+        assert!(
+            forcing
+                .device_boundary_faces(&mut stages, &mut fluxes)
+                .is_err()
+        );
     }
 
     fn line(fractions: [f64; 2]) -> BoundaryLine {

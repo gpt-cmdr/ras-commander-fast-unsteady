@@ -278,6 +278,107 @@ pub fn outer2_skip_from_env() -> Result<Outer2Skip, String> {
     }
 }
 
+/// Switch for the opt-in Fenchel–Rockafellar dual gate (`0` or `1`, off by default).
+///
+/// A diffusion-wave step with frozen face conductances minimizes a convex energy whose
+/// Hessian, the step matrix `J`, is a symmetric M-matrix: its off-diagonal entries are the
+/// negative face weights, and each row exceeds the sum of its off-diagonal magnitudes by at
+/// least the cell's storage area `A_i` (stage-boundary weights only add to the excess). The
+/// dual of the Newton step `J d = r` gives the certificate `|d|_inf <= max_i |r_i| / A_i` (the
+/// vector `max_i(|r_i| / A_i) 1` is dual-feasible: `J` times it dominates `|r|` and `J^-1 >= 0`),
+/// and the quadratic model's duality gap `r^T J^-1 r / 2` is at most half that bound times
+/// `|r|_1`. When the residual is already within the volume tolerance and the certificate is
+/// below `kappa` times the stage tolerance, the next correction cannot move any stage by the
+/// stage tolerance, so the gate ends the step without it:
+///
+/// - **G1**: the unconditional first solve of the step's first outer iteration, when the step
+///   opens within tolerance.
+/// - **G2**: a further outer iteration (its local re-solve grid and solves), when the outer
+///   iteration that just converged moved a stage by more than the stage tolerance.
+///
+/// The certificate holds for the linearized step; the result differs from the full iteration
+/// by at most the skipped correction. Steps with interior structure transfers, moving gates or
+/// a pending nonlinear collapse never take the gate.
+pub const FENCHEL_GATE_ENV: &str = "FAST_UNSTEADY_2D_FENCHEL_GATE";
+
+/// Scale `kappa` of the gate's stage-tolerance threshold (`0 < kappa <= 1`, default 1).
+pub const FENCHEL_KAPPA_ENV: &str = "FAST_UNSTEADY_2D_FENCHEL_KAPPA";
+
+/// The gate's `kappa` when [`FENCHEL_GATE_ENV`] is on, else `None`.
+pub fn fenchel_gate_from_env() -> Result<Option<f64>, String> {
+    if !crate::env_switch(FENCHEL_GATE_ENV)? {
+        return Ok(None);
+    }
+    match std::env::var(FENCHEL_KAPPA_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(Some(1.0)),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{FENCHEL_KAPPA_ENV} is not valid UTF-8"))
+        }
+        Ok(raw) => match raw.trim().parse::<f64>() {
+            Ok(kappa) if kappa > 0.0 && kappa <= 1.0 => Ok(Some(kappa)),
+            _ => Err(format!(
+                "{FENCHEL_KAPPA_ENV} must be a number in (0, 1], not {raw:?}"
+            )),
+        },
+    }
+}
+
+/// The dual certificate `max_i |r_i + shift_i| / A_i` over the physical cells, with `A_i` the
+/// storage area. A cell with no storage area and a nonzero residual (or a residual that is not
+/// a number) gives infinity. `shifts` lists `(cell, shift)` pairs added to `rhs`; a cell's
+/// unshifted value is also counted, which can only raise the bound.
+fn fenchel_certificate(
+    pool: Option<&ThreadPool>,
+    rhs: &[f64],
+    storage: &[(f64, f64)],
+    shifts: &[(usize, f64)],
+) -> f64 {
+    let ratio = |r: f64, area: f64| {
+        if r == 0.0 {
+            0.0
+        } else if area > 0.0 && r.is_finite() {
+            r.abs() / area
+        } else {
+            f64::INFINITY
+        }
+    };
+    let base = crate::par::ordered_scan(
+        pool,
+        Cost::Light,
+        rhs.len(),
+        |range| {
+            range
+                .map(|i| ratio(rhs[i], storage[i].1))
+                .fold(0.0, f64::max)
+        },
+        f64::max,
+    );
+    shifts.iter().fold(base, |bound, &(cell, shift)| {
+        bound.max(ratio(rhs[cell] + shift, storage[cell].1))
+    })
+}
+
+/// Counters of the opt-in Fenchel gate, printed once on stderr when the engine is dropped.
+#[derive(Default)]
+struct FenchelCounts {
+    steps: u64,
+    checks: u64,
+    g1: u64,
+    g2: u64,
+    solves: u64,
+}
+
+impl Drop for FenchelCounts {
+    fn drop(&mut self) {
+        if self.checks > 0 || self.steps > 0 {
+            eprintln!(
+                "[fenchel-gate] steps={} checks={} g1_skipped_first_solve={} g2_skipped_outer={} solves={}",
+                self.steps, self.checks, self.g1, self.g2, self.solves
+            );
+        }
+    }
+}
+
 /// Opt-in per-engine outer-loop diagnostics (`FAST_UNSTEADY_DW_DIAG=1`).
 #[derive(Default)]
 struct DwDiag {
@@ -404,6 +505,9 @@ pub struct DiffusionWave<'a> {
     outer2_skip: Outer2Skip,
     /// Optional outer-loop diagnostic counters (`FAST_UNSTEADY_DW_DIAG=1`).
     diag: DwDiag,
+    /// The opt-in Fenchel dual gate's `kappa` ([`FENCHEL_GATE_ENV`]); `None` when off.
+    fenchel: Option<f64>,
+    fenchel_counts: FenchelCounts,
     /// Pool for the face, cell and row loops of large meshes; `None` runs them serially.
     /// The linear solves keep their own thread settings.
     workers: Option<Arc<ThreadPool>>,
@@ -631,6 +735,8 @@ impl<'a> DiffusionWave<'a> {
             rain_last: false,
             outer2_skip: outer2_skip_from_env()?,
             diag: DwDiag::from_env(),
+            fenchel: fenchel_gate_from_env()?,
+            fenchel_counts: FenchelCounts::default(),
             workers: None,
             adjacency: None,
             columns,
@@ -657,6 +763,12 @@ impl<'a> DiffusionWave<'a> {
     /// Configure the unmasked outer-2 skip policy (`DD.6`) on this engine.
     pub fn set_outer2_skip(&mut self, mode: Outer2Skip) {
         self.outer2_skip = mode;
+    }
+
+    /// Configure the opt-in Fenchel dual gate ([`FENCHEL_GATE_ENV`]): `Some(kappa)` turns it
+    /// on with that threshold scale, `None` off.
+    pub fn set_fenchel_gate(&mut self, kappa: Option<f64>) {
+        self.fenchel = kappa;
     }
 
     /// Run the face, cell and row loops of large meshes on `workers` and the calling
@@ -1194,11 +1306,41 @@ impl<'a> DiffusionWave<'a> {
             } else {
                 false
             };
+            // Opt-in Fenchel dual gate: a structure-free step whose residual is within the
+            // volume tolerance before any solve, and whose dual certificate bounds the
+            // unconditional first correction below the stage tolerance, ends without it (G1).
+            let gate_open = self.fenchel.is_some()
+                && interior.is_none()
+                && held.is_empty()
+                && !gates_moving
+                && !aspin_blocks_exit
+                && accepted_before.is_none()
+                && !controls.native_iteration_cap;
+            let fenchel_first = gate_open
+                && outer_iterations == 1
+                && inner_iterations == 0
+                && maximum_volume_residual != 0.0
+                && residual_depth.0 < controls.volume_tolerance
+                && {
+                    self.fenchel_counts.checks += 1;
+                    let kappa = self.fenchel.unwrap_or(1.0);
+                    fenchel_certificate(
+                        parallel.map(|(pool, _)| pool),
+                        rhs,
+                        &self.storage.values,
+                        &[],
+                    ) < kappa * controls.stage_tolerance
+                };
+            if fenchel_first {
+                self.fenchel_counts.g1 += 1;
+                crate::prof::count("dw.fenchel_g1", 1);
+            }
             // The first native correction is unconditional for a nonzero balance.
             // It can wet a dry cell even when the wet-cell residual is zero.
             if !aspin_blocks_exit
                 && (accepted_before.is_some()
                     || inner_at_limit
+                    || fenchel_first
                     || ((inner_iterations > 0 || maximum_volume_residual == 0.0)
                         && residual_depth.0 < controls.volume_tolerance))
             {
@@ -1207,11 +1349,12 @@ impl<'a> DiffusionWave<'a> {
                 // and no interior structure or stage-boundary weight change alters the system on
                 // outer iteration 2, skip the redundant second outer pass cleanly.
                 let mut unmasked_outer2_depth = unmasked_residual_depth;
+                // The residual shift of each stage-boundary cell from the outer-2 weights.
+                let mut deltas: Vec<(usize, f64)> = Vec::new();
                 if outer_iterations == 1
                     && !stage_faces.is_empty()
                     && let Some(prepared) = prepared
                 {
-                    let mut deltas: Vec<(usize, f64)> = Vec::new();
                     for &StageFace {
                         index,
                         cell,
@@ -1228,7 +1371,7 @@ impl<'a> DiffusionWave<'a> {
                             }
                         }
                     }
-                    for (cell, d) in deltas {
+                    for &(cell, d) in &deltas {
                         let shifted = (rhs[cell] + d).abs() / residual_area[cell];
                         if shifted > unmasked_outer2_depth {
                             unmasked_outer2_depth = shifted;
@@ -1249,6 +1392,31 @@ impl<'a> DiffusionWave<'a> {
                     && !gates_moving
                     && !inner_at_limit
                     && skip_tol.is_some_and(|tol| unmasked_outer2_depth < tol);
+                // Opt-in Fenchel dual gate (G2): the next outer iteration starts from this
+                // residual (shifted by its stage-boundary weights) and its correction is bounded
+                // by the dual certificate, so below the stage tolerance it cannot change the
+                // convergence decision; end the step here instead.
+                let fenchel_outer = gate_open
+                    && !stage_converged
+                    && !outer2_skipped
+                    && inner_iterations > 0
+                    && !inner_at_limit
+                    && !step_at_limit
+                    && {
+                        self.fenchel_counts.checks += 1;
+                        let kappa = self.fenchel.unwrap_or(1.0);
+                        fenchel_certificate(
+                            parallel.map(|(pool, _)| pool),
+                            rhs,
+                            &self.storage.values,
+                            &deltas,
+                        ) < kappa * controls.stage_tolerance
+                    };
+                if fenchel_outer {
+                    self.fenchel_counts.g2 += 1;
+                    crate::prof::count("dw.fenchel_g2", 1);
+                }
+                let outer2_skipped = outer2_skipped || fenchel_outer;
                 if self.diag.enabled && outer_iterations == 1 {
                     if stage_converged {
                         self.diag.outer1_converged_stage += 1;
@@ -1290,6 +1458,10 @@ impl<'a> DiffusionWave<'a> {
                     if self.diag.enabled {
                         self.diag.steps += 1;
                         self.diag.total_solves += iterations as u64;
+                    }
+                    if self.fenchel.is_some() {
+                        self.fenchel_counts.steps += 1;
+                        self.fenchel_counts.solves += iterations as u64;
                     }
                     if let Some(d) = self.newton_diag.as_mut() {
                         d.end_step(iterations, 0, outer_iterations);
@@ -1429,6 +1601,10 @@ impl<'a> DiffusionWave<'a> {
                                 );
                             }
                             crate::prof::count("dw.partial.applied", 1);
+                            if self.fenchel.is_some() {
+                                self.fenchel_counts.steps += 1;
+                                self.fenchel_counts.solves += (iterations + partial.solves) as u64;
+                            }
                             if self.diag.enabled {
                                 if outer_iterations == 1 {
                                     self.diag.outer2_partial_applied += 1;
@@ -2372,19 +2548,19 @@ pub(crate) fn update_maximum(maximum: &mut (f64, i32), value: f64, cell: usize) 
 /// of the candidates that are numbers. The serial scan keeps a first candidate that is
 /// not a number (no later value compares greater), and otherwise the first largest.
 #[derive(Clone, Copy)]
-struct MaxPick {
+pub(crate) struct MaxPick {
     first: (f64, i32),
     best: (f64, i32),
 }
 
 impl MaxPick {
-    const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         first: (0.0, -1),
         best: (0.0, -1),
     };
 
     #[inline]
-    fn offer(&mut self, value: f64, cell: usize) {
+    pub(crate) fn offer(&mut self, value: f64, cell: usize) {
         if self.first.1 < 0 {
             self.first = (value, cell as i32);
         }
@@ -2394,7 +2570,7 @@ impl MaxPick {
     }
 
     /// `self` covers the cells before `later`.
-    fn join(self, later: Self) -> Self {
+    pub(crate) fn join(self, later: Self) -> Self {
         Self {
             first: if self.first.1 < 0 {
                 later.first
@@ -2409,7 +2585,7 @@ impl MaxPick {
         }
     }
 
-    fn result(self) -> (f64, i32) {
+    pub(crate) fn result(self) -> (f64, i32) {
         if self.first.1 < 0 || self.first.0.is_nan() {
             self.first
         } else {
@@ -2780,7 +2956,7 @@ mod native_iteration_cap_tests {
     /// fraction: 101.953125, 102.90625, 103.8125, 104.625, 105.25 and last 105.5 ft.
     fn stepped_area() -> FlowArea {
         let mut area = two_cell_area();
-        area.tables.cell_volume = Tables {
+        area.tables.cell_volume = std::sync::Arc::new(Tables {
             ranges: vec![0..7, 7..10, 10..10, 10..10],
             values: vec![
                 [100.0, 0.0],
@@ -2794,7 +2970,7 @@ mod native_iteration_cap_tests {
                 [101.5, 100.0],
                 [102.5, 200.0],
             ],
-        };
+        });
         area
     }
 
@@ -3297,22 +3473,18 @@ mod amg_parity_tests {
         let face_count = faces.len();
         let mesh = Mesh::with_edge_vectors(cells, faces, face_points, phys, flat_cell_faces);
         let tables = HydraulicTables {
-            cell_volume: Tables {
+            cell_volume: std::sync::Arc::new(Tables {
                 ranges: vol_ranges,
                 values: vol_values,
-            },
-            face_area: Tables {
+            }),
+            face_area: std::sync::Arc::new(Tables {
                 ranges: vec![0..0; face_count],
                 values: Vec::new(),
-            },
+            }),
             face_memo: FaceMemo::new(face_count),
         };
         (
-            FlowArea {
-                name: "Synthetic2D".into(),
-                mesh,
-                tables,
-            },
+            FlowArea::new("Synthetic2D".into(), mesh, tables),
             west_faces,
             east_faces,
         )
@@ -3573,7 +3745,7 @@ mod amg_parity_tests {
     #[test]
     fn aspin_collapses_multi_bracket_htab_kinks_to_one_global_solve() {
         let mut area = crate::forcing::tests::two_cell_area();
-        area.tables.cell_volume = crate::htab::Tables {
+        area.tables.cell_volume = std::sync::Arc::new(crate::htab::Tables {
             ranges: vec![0..7, 7..10, 10..10, 10..10],
             values: vec![
                 [100.0, 0.0],
@@ -3587,7 +3759,7 @@ mod amg_parity_tests {
                 [101.5, 100.0],
                 [102.5, 200.0],
             ],
-        };
+        });
         let controls = StepControls {
             seconds: 1.0,
             theta: 1.0,

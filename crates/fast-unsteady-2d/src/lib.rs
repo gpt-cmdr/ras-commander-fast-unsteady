@@ -17,6 +17,7 @@ pub mod dw;
 mod dw_active;
 mod dw_gradient;
 mod dw_partial;
+pub mod evapotranspiration;
 pub mod forcing;
 mod gate_coupling;
 pub mod geometry;
@@ -47,6 +48,7 @@ pub mod swe_elm;
 pub mod tuning;
 mod weir_connectivity;
 pub mod wind;
+pub mod xs_slices;
 
 /// The storage-connection gate switch outside free sluice flow, for callers that report it.
 pub use coupling::{
@@ -63,7 +65,7 @@ pub use dw::{
     DISCHARGE_AFTER_FLOOR_ENV, DRY_STEP_SKIP_ENV, discharge_after_floor_from_env,
     dry_step_skip_from_env,
 };
-pub use model::{DIRECT_NATIVE_HANDOVER_ENV, direct_native_handover_from_env};
+pub use model::{DIRECT_NATIVE_HANDOVER_ENV, DIRECT_XS_SPLIT_ENV, direct_native_handover_from_env};
 
 /// A rule switch read from `name`: unset, empty or `0` is off and `1` is on.
 pub(crate) fn env_switch(name: &str) -> Result<bool, String> {

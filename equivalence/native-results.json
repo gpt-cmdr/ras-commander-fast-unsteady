@@ -1801,6 +1801,275 @@
     }
    ],
    "note": "Retained one-core native results in the order of the row's detail: no rain (fixed 20 s, fixed 1 min, Courant 1.5 to 4, Courant 0.45 to 1), gridded rain (fixed, Courant), Coriolis (fixed, Courant), Coriolis with rain (fixed, Courant), additional outputs."
+  },
+  {
+   "row": 108,
+   "project": "Contraction and Expansion (derived: inline gate replaced by culverts)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "872a253f5d32a3afdd8fbbecb33082e3fb24fbed36ec8eb8d219acfea6def9c5",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "729bd7d81555b7b87ff8053b3c456998ff8ecd74d0092b2eb7c38b632648e4df",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results of the box culverts with a submerged outlet and the circular culverts with a free outlet, in that order."
+  },
+  {
+   "row": 109,
+   "project": "Unsteady Flow Encroachment",
+   "plan": "p03",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f01e3fa51838229756725c1262dab79fa4d7ddd0d87f475a9428c69be8e075cb",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native result of the stock encroachment plan."
+  },
+  {
+   "row": 110,
+   "project": "Pumping Station (derived: curve, ramps, operation rules)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "eb03754ec2f0b56a0532de683bce81f01a288922e335ac00a887f07c11583280",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "bf77cfec01c1bcb75d7ef3396db3f832d33cac0dfe1b26944c6f33459e3f6b39",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "feabd744b276fcc8ca9a6ce23c6fcfade9ecb9029c8aba423df51c294663d454",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "325cf89096f40dad9f2163ff1499ddb23fd2a2f9dca2d3034d3559b125f47080",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "455157e8d532b06f15d07bb734bd8588e76a760aa274ea25fdd5b2391b0e4ff3",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "a51afcf994a3dde4ba20b3c27eb810d26f80e0a97c50ffa51446663d8c5094cd",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "9fc4ae7bf33e74034ec53f9b857e803bec7a655ba6818686240c367eb70e386a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results in the order of the row's detail: another curve, 5-minute ramps, 15/20-minute ramps, the rule set, rules with ramps, Turn Pump On/Off rules, WSEL On rules."
+  },
+  {
+   "row": 111,
+   "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant, constant evapotranspiration)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4113a9e6a14a578b789222b76cfc9bd3a1044b86f7262bb435d6884b4b57cb4a",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2cdb73ccb7a0083824a17e9cf3a39bd2df57d52886d78c9723c1ed1132901903",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "599b89fa8457de7b4b671b5e75f61996c40021d58c42ed3ffefed63af1316e00",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "8030d5d3ada97a49a61c0c20fc1137277738736594e0a8f0832d08bab6d8706d",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "df61b08a08a159ace5e0782e91d11ca9a2399d7dae46f9e710559af3b6b4e429",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "7382ffc281eaedfda71b794eb2d0a581798b898e4cdb5f0ff117d287c71ea50a",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "6eb2fdeaf54634f364a70cf2f4cf171a2e4fe82553bcc27183dabc98a9bf785b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f19e351c819cdedb74b3438d9b1b5670385a7fa20bcc4f99feb6232e58ffea4c",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results in the order of the row's detail: stock storm at 0.1 in/hr, three bursts at 0.5, three light bursts at 0.1 and at 0.5, the staircases at 0.5 and at 0.1, the storm with drizzle, the six bursts."
+  },
+  {
+   "row": 112,
+   "project": "BaldEagleDamBrk (derived: diffusion wave, two-mesh Dam breach)",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9a97d7f62d8c213bb41d9aede51a37518923c778133253df20a805e3eba59b09",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0cb8d040438eebad68431594d4ba5f6f65af72f0fc7a8806088b81453f18690d",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results with stock output and then with output at every step."
+  },
+  {
+   "row": 113,
+   "project": "BaldEagleDamBrk (derived: diffusion wave, storage-area Dam or Upper Levee breach)",
+   "plan": "p04",
+   "geom": "g13",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "74286cd8ee193f8825fdb0ae61431ad7286e1967a28e473f14b6f272776e84b0",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "8e412c42ba5f52e415b8e7e99c31d1e1f40aad9f77cc31c8e80f4d4165f25aed",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "9a5e15897ad32ec4da8b814805a2ac63bef1bab8d4bc6d1b1b237995ee2780d0",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results of the Dam breach, the Upper Levee breach, and the 40 h levee breach with output at every step."
+  },
+  {
+   "row": 114,
+   "project": "BaldEagleDamBrk (derived: diffusion wave, same-mesh Sayers Dam breach)",
+   "plan": "p03",
+   "geom": "g09",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9ea54fbc08e308fa7414830249544de56a8882343e1d7894481ada9bce5da763",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "156e9216e5ccb9e19ae84e5198fb13c075ef5569c7d4a7e255ea4a15c1530aab",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results with stock output and then with output at every step."
+  },
+  {
+   "row": 115,
+   "project": "BaldEagleDamBrk (derived: diffusion wave, Upper Levee breach beside the storage-area Dam)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "709abf822f1bc15be577620cd0d92b066e47c9e735bd70a67266c8ce06f8f264",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native result with stock output."
+  },
+  {
+   "row": 116,
+   "project": "Chippewa_2D (sediment-off derivative, SWE-LIA, VRAM-resident GPU engine)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e4ba68cd693717bd0088c70538bc96168cae5eb3f42e3d35140ce97ee66b7e3e",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "25c795a366415516eeb72ad20d661e2524f6c8cb6430a7d1096b48f8fa1f0f2e",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "3e317bc3ee94114da2d24f400142b58d9ab858598d81a275adf2cbfe20761404",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2deb0b3679b5daa6db3e7db845dc0fc00d0c6f6838843e336ecb4eb7084f085b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "aaa2c0bbc10aaccf54b986ef97200d832e1ff26d06804587b3670f34e3bce172",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "ee199f0581bd065efdea938937a0982f1d4be605ceb106a424838c14d057c495",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results in the order of the row's detail: no rain (fixed 20 s, fixed 1 min, Courant 1.5 to 4, Courant 0.45 to 1), gridded rain (fixed, Courant)."
+  },
+  {
+   "row": 117,
+   "project": "Chippewa_2D (SWE-ELM derivatives, VRAM-resident GPU engine)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5f81a005c0e452acc60c36837678ac41eb7874e8bd57da787d910f7bf4b39dd6",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "5250240e31806dbfb0d190165596ee1c037f0a3905db61ed6605e2e2ae44afd1",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "12a31f115593ec4b985bd80070419e1be3f061c3cd6a23b10566f6ee19d5d3b6",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "9c4b24677f8da5143f4ce597e5607504363459b7ee1ad5866c5af9898ed5f1de",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results in the order of the row's detail: Courant dry start, Courant tight tolerance, Courant gridded rain, fixed-step dry start."
+  },
+  {
+   "row": 118,
+   "project": "BaldEagleCrkMulti2D (breach-disabled SWE-ELM derivative, VRAM-resident GPU engine)",
+   "plan": "p19",
+   "geom": "g12",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "86b7c77d3aab041f0384728cb3ed2a49ef95007c80e50e7441fa4446f835292a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native result of the 72 h run with the breach disabled."
   }
  ]
 }

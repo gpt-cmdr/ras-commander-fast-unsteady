@@ -16,6 +16,12 @@
 //! - the ineffective-flow storage term is active above `ELV`, and also in the band between
 //!   `Z_OB_Store` and `ELV` (confirmed on the 3ReachUnsteady p02 captured matrix: storage
 //!   width counts at nodes above both thresholds and not at nodes below both);
+//! - above the last row every value keeps the last interval's line. In a table built with
+//!   encroachments the conveyance of each subarea (left overbank, channel, right overbank)
+//!   instead grows with its extended area to the 5/3 power, wetted perimeter held. That rule is
+//!   fitted to one HEC-RAS 7.0.2 result (UnsteadyEncroachment p03, 0.0016 ft; the conveyance line
+//!   gives 0.0140 ft, a growing perimeter 0.0021 ft, the two overbanks taken as one 0.0094 ft);
+//!   the same river without encroachments (p02) is bitwise on the line;
 //! - between `ZMN` and `ZSTRT` the first regular row is scaled by `(z - ZMN)/(ZSTRT - ZMN)`,
 //!   with 0.001 added to areas and width and slopes taken as value / (z - ZMN).
 
@@ -69,7 +75,7 @@ pub enum Extension {
     None,
     /// Between the invert (`ZMN`) and the first regular row.
     BelowFirstRow,
-    /// Above the last row (linear extrapolation of the last interval).
+    /// Above the last row (see the module's lookup rules).
     AboveTop,
 }
 
@@ -92,6 +98,27 @@ fn pilot_fraction(z: f32, top: f32, zstrt: f32) -> f32 {
     1.0 - (zstrt - z) / (zstrt - top)
 }
 
+/// One subarea (left overbank, channel or right overbank) at the last two rows of the table.
+#[derive(Debug, Clone, Copy)]
+struct TopRow {
+    area: f32,
+    /// Area gained over the last interval.
+    gain: f32,
+    conveyance: f32,
+}
+
+impl TopRow {
+    /// Conveyance and its elevation slope `rows` table intervals of `interval` above the last row.
+    fn above(&self, rows: f32, interval: f32) -> [f32; 2] {
+        let area = self.gain * rows + self.area;
+        if self.conveyance <= 0.0 || self.area <= 0.0 || area <= 0.0 {
+            return [0.0; 2];
+        }
+        let k = self.conveyance * crate::libm::powf(area / self.area, 5.0 / 3.0);
+        [k, 5.0 / 3.0 * (k / area) * (self.gain / interval)]
+    }
+}
+
 /// One cross section's zone tables. Index 0 is the invert row, 1 the first regular row.
 #[derive(Debug, Clone)]
 pub struct XsTable {
@@ -102,6 +129,10 @@ pub struct XsTable {
     stor: Vec<f32>,
     tw: Vec<f32>,
     alpha: Vec<f32>,
+    /// Left overbank, channel and right overbank at the top of the table.
+    top: [TopRow; 3],
+    /// The table was built with encroachments: conveyance above it follows [`TopRow::above`].
+    encroached: bool,
     /// Number of regular rows (rows above the invert row).
     count: usize,
     /// `FAST_UNSTEADY_PILOT_TIE_FIRST_ROW`: a stage exactly on the pilot channel's top takes the
@@ -137,7 +168,20 @@ impl XsTable {
             return Err(Refusal::invalid(format!("XS {xs}: bad table scalars")));
         }
         let col = |c: usize| rows.iter().map(|r| r[c]).collect::<Vec<f32>>();
+        let (below, last) = (&rows[rows.len() - 2], &rows[rows.len() - 1]);
+        let top = [
+            (col::AREA_LOB, col::CONV_LOB),
+            (col::AREA_CH, col::CONV_CH),
+            (col::AREA_ROB, col::CONV_ROB),
+        ]
+        .map(|(area, conveyance)| TopRow {
+            area: last[area],
+            gain: last[area] - below[area],
+            conveyance: last[conveyance],
+        });
         Ok(Self {
+            top,
+            encroached: false,
             a1: col(col::AREA_CH),
             k1: col(col::CONV_CH),
             a2: rows
@@ -156,6 +200,10 @@ impl XsTable {
             pilot_below_top_from_invert: false,
             s,
         })
+    }
+
+    pub(crate) fn set_encroached(&mut self, on: bool) {
+        self.encroached = on;
     }
 
     pub(crate) fn set_pilot_tie_first_row(&mut self, on: bool) {
@@ -284,6 +332,14 @@ impl XsTable {
                 p.stor = r * (hi - lo) + lo;
                 p.bstor = (hi - lo) / interval;
             }
+            if self.encroached && ext == Extension::AboveTop {
+                let [left, channel, right] = self.top.map(|t| t.above(r - 1.0, sc.zinc));
+                [p.k1, p.kp1] = channel;
+                if sc.elv < z {
+                    p.k2 = left[0] + right[0];
+                    p.kp2 = left[1] + right[1];
+                }
+            }
             Some(p)
         } else {
             // Off by default, a stage below a pilot channel's top stops the run. With
@@ -342,6 +398,7 @@ pub fn read_xs_tables(h: &H5, nodes: usize) -> Result<Vec<XsTable>, Refusal> {
     let (zstrt, zinc, zmn) = (xp("ZSTRT")?, xp("ZINC")?, xp("ZMN")?);
     let (elv, zob) = (xp("ELV")?, xp("Z_OB_Store")?);
     let (pilot, slot) = (xp("Top of Pilot Channel")?, xp("Priessman Elevation")?);
+    let encroached = h.exists(fast_unsteady_bundle::capability::ENCROACHMENT_TABLE_MARKER)?;
     let mut tables = Vec::with_capacity(nodes);
     for i in 0..nodes {
         let (st, cnt) = (info[3 * i] as usize, info[3 * i + 1] as usize);
@@ -370,7 +427,9 @@ pub fn read_xs_tables(h: &H5, nodes: usize) -> Result<Vec<XsTable>, Refusal> {
             pilot_top: pilot[i],
             slot_elev: slot[i],
         };
-        tables.push(XsTable::new(&rows, sc, i)?);
+        let mut table = XsTable::new(&rows, sc, i)?;
+        table.set_encroached(encroached);
+        tables.push(table);
     }
     Ok(tables)
 }
@@ -502,6 +561,52 @@ mod tests {
         assert!(t.eval(9.5).is_none());
         // These rows hold no velocity coefficient, so the head is the stage.
         assert_eq!(t.energy_head(10.5, 1.0, 32.174, false), 10.5);
+    }
+
+    /// Above the last row every value keeps the last interval's line, except that in an encroached
+    /// table each subarea's conveyance follows its own area to the 5/3 power.
+    #[test]
+    fn conveyance_above_an_encroached_table_follows_each_subarea() {
+        let mut rows = [
+            row(10.0, 0.0, 0.0),
+            row(11.0, 10.0, 100.0),
+            row(12.0, 20.0, 400.0),
+            row(13.0, 32.0, 900.0),
+        ];
+        // The left overbank grows; the right one stays dry.
+        (rows[2][col::AREA_LOB], rows[2][col::CONV_LOB]) = (2.0, 10.0);
+        (rows[3][col::AREA_LOB], rows[3][col::CONV_LOB]) = (8.0, 60.0);
+        let scalars = XsScalars {
+            zstrt: 11.0,
+            zinc: 1.0,
+            zmn: 10.0,
+            elv: 11.5,
+            z_ob_store: 11.5,
+            pilot_top: BIG,
+            slot_elev: BIG,
+        };
+        let mut t = XsTable::new(&rows, scalars, 0).unwrap();
+        let line = t.eval(14.0).unwrap();
+        assert_eq!(
+            (line.k1, line.k2, line.kp1, line.kp2),
+            (1400.0, 110.0, 500.0, 50.0)
+        );
+        t.set_encroached(true);
+        let top = t.eval(13.0).unwrap();
+        assert_eq!(
+            (top.k1, top.k2, top.extension),
+            (900.0, 60.0, Extension::None)
+        );
+        let p = t.eval(14.0).unwrap();
+        assert_eq!(p.extension, Extension::AboveTop);
+        assert_eq!((p.a1, p.a2), (44.0, 14.0 + ZONE2_FLOOR));
+        let expect = |k: f32, a: f32, at: f32| k * (a / at).powf(5.0 / 3.0);
+        assert!((p.k1 - expect(900.0, 44.0, 32.0)).abs() < 0.01, "{p:?}");
+        assert!((p.k2 - expect(60.0, 14.0, 8.0)).abs() < 0.01, "{p:?}");
+        // The slopes are those of the conveyance itself.
+        let up = t.eval(14.01).unwrap();
+        assert!((p.kp1 - (up.k1 - p.k1) / 0.01).abs() < 0.01 * p.kp1);
+        assert!((p.kp2 - (up.k2 - p.k2) / 0.01).abs() < 0.02 * p.kp2);
     }
 
     #[test]

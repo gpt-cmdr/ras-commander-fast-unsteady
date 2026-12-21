@@ -139,7 +139,14 @@ impl LateralCoupledModel {
                 } else {
                     checked.0
                 };
-                series.record(map, weir, sections, (mesh, stages), transfers, cadence);
+                series.record(
+                    map,
+                    weir,
+                    sections,
+                    (mesh, stages),
+                    (transfers, None, None),
+                    cadence,
+                );
             }
         };
         let fd_output = Engine::new(&self.river)

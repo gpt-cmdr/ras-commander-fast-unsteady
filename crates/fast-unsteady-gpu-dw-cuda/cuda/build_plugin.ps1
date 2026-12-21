@@ -70,10 +70,16 @@ try {
     # NVIDIA's cudart_static.lib asks the linker for the static runtime (LIBCMT, LIBCPMT) as a default library; without the
     # two /NODEFAULTLIB options the link prints LNK4098 and mixes both runtimes in one DLL (two heaps). With them the CUDA
     # runtime resolves its C runtime calls against the DLL runtime, and an unresolved symbol would fail the link.
+    # The SWE engine reproduces the CPU's binary64 arithmetic operation by operation, so its file is compiled on its own
+    # without multiply-add contraction (-fmad=false, /fp:precise); the other files keep theirs.
+    & $nvcc.Source -O3 -std=c++17 @gencode -DFU_GPU_AGMG_EXPORTS -fmad=false -Xcompiler /MD -Xcompiler /fp:precise `
+        -c swe_vram_engine.cu -o swe_vram_engine.obj
+    if ($LASTEXITCODE -ne 0) { throw "nvcc build of swe_vram_engine.cu failed with exit code $LASTEXITCODE" }
     & $nvcc.Source -O3 -std=c++17 @gencode -DFU_GPU_AGMG_EXPORTS -Xcompiler /MD `
         -Xlinker /NODEFAULTLIB:LIBCMT -Xlinker /NODEFAULTLIB:LIBCPMT --shared `
-        agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu -o fast_unsteady_gpu_agmg.dll
+        agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu swe_vram_engine.obj -o fast_unsteady_gpu_agmg.dll
     if ($LASTEXITCODE -ne 0) { throw "nvcc build failed with exit code $LASTEXITCODE" }
+    Remove-Item -LiteralPath swe_vram_engine.obj -ErrorAction SilentlyContinue
 
     Write-Host "Built: $(Join-Path $ScriptDir 'fast_unsteady_gpu_agmg.dll')"
 
@@ -88,6 +94,12 @@ try {
         & $cl.Source /O2 /EHsc /std:c++17 test_dw_vram.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_dw_vram.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_dw_vram.exe')"
+        }
+    }
+    if ($cl -and (Test-Path "test_session_scheduler.cpp")) {
+        & $cl.Source /O2 /EHsc /std:c++17 test_session_scheduler.cpp /link /OUT:test_session_scheduler.exe
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "Built: $(Join-Path $ScriptDir 'test_session_scheduler.exe')"
         }
     }
 }

@@ -181,7 +181,8 @@ pub struct Dataset {
     pub data: Vec<u8>,
     /// Stored chunks copied verbatim from an input file (offsets in elements, filtered bytes),
     /// in place of `data`. Their filters must be exactly `storage`'s; `data` is then empty.
-    pub raw_chunks: Option<Vec<Chunk>>,
+    /// Copies of the dataset hold the same chunks.
+    pub raw_chunks: Option<std::sync::Arc<Vec<Chunk>>>,
     /// The fill value, little-endian.
     pub fill: Vec<u8>,
     pub fill_is_explicit: bool,
@@ -470,8 +471,39 @@ fn compress(chunk: &[u8], element: usize, level: u32) -> Vec<u8> {
     zlib(&shuffled, level.min(9))
 }
 
+/// A chunk's stored (filtered) bytes: encoded here, or a view of the open input file they came
+/// from, which stays in memory as long as a view of it does.
+#[derive(Clone)]
+pub enum ChunkBytes {
+    Encoded(Vec<u8>),
+    Input(hdf5_reader::storage::StorageBuffer),
+}
+
+impl std::ops::Deref for ChunkBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Encoded(bytes) => bytes,
+            Self::Input(view) => view,
+        }
+    }
+}
+
+impl std::fmt::Debug for ChunkBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} stored bytes", self.len())
+    }
+}
+
+impl PartialEq for ChunkBytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
 /// A stored chunk: its offsets (in elements) and its bytes.
-pub type Chunk = (Vec<u64>, Vec<u8>);
+pub type Chunk = (Vec<u64>, ChunkBytes);
 
 /// The number of chunks of a dataset of `chunk` dimensions.
 fn chunk_count(d: &Dataset, chunk: &[u64]) -> usize {
@@ -531,7 +563,7 @@ fn chunk_at(d: &Dataset, chunk: &[u64], index: usize) -> Chunk {
         Some(level) => deflate(&buf, level),
         None => buf,
     };
-    (origin, stored)
+    (origin, ChunkBytes::Encoded(stored))
 }
 
 /// Raw bytes to filter at or above which chunks are compressed on the rayon pool. Below it,
@@ -663,8 +695,16 @@ fn btree(chunks: &[(Vec<u64>, u32, u64)], chunk: &[u64], at: u64) -> (Vec<(u64, 
     }
 }
 
-/// Encodes a file.
+/// Encodes a file in memory.
 pub fn encode(f: &File) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_to(f, &mut out).expect("writing to memory");
+    out
+}
+
+/// Encodes a file to `w`, front to back. The stored chunks and contiguous values go straight
+/// from the image to `w`; no copy of the whole file is made.
+pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
     // Global heap objects: one per DIMENSION_LIST element, holding a reference.
     let mut heap_objects: Vec<(usize, usize, usize)> = Vec::new(); // (dataset, attribute, element)
     for (di, d) in f.datasets.iter().enumerate() {
@@ -891,7 +931,7 @@ pub fn encode(f: &File) -> Vec<u8> {
                 let mut index = Vec::with_capacity(chunks.len());
                 for (offsets, bytes) in chunks.iter() {
                     index.push((offsets.clone(), bytes.len() as u32, at));
-                    raw.push((at, std::borrow::Cow::Borrowed(bytes.as_slice())));
+                    raw.push((at, std::borrow::Cow::Borrowed(&**bytes)));
                     at += bytes.len() as u64;
                 }
                 let chunk = d.storage.chunks.clone().unwrap_or_default();
@@ -919,7 +959,8 @@ pub fn encode(f: &File) -> Vec<u8> {
     let (root, group_headers, headers) = build(&addr);
     let eof = at;
 
-    let mut out = Vec::with_capacity(eof as usize);
+    // Everything ahead of the raw data.
+    let mut out = Vec::new();
     out.extend_from_slice(b"\x89HDF\r\n\x1a\n");
     out.extend_from_slice(&[2, 8, 8, 0]);
     out.extend_from_slice(&0u64.to_le_bytes());
@@ -959,11 +1000,18 @@ pub fn encode(f: &File) -> Vec<u8> {
         }
         out.resize(start + size, 0);
     }
+    w.write_all(&out)?;
+    let mut at = out.len() as u64;
+    let pad_to = |w: &mut dyn std::io::Write, at: &mut u64, address: u64| {
+        let zeros = vec![0; address.checked_sub(*at).expect("pieces do not overlap") as usize];
+        *at = address;
+        w.write_all(&zeros)
+    };
     raw.sort_by_key(|(a, _)| *a);
     for (a, b) in raw {
-        out.resize(a as usize, 0);
-        out.extend_from_slice(&b);
+        pad_to(w, &mut at, a)?;
+        w.write_all(&b)?;
+        at += b.len() as u64;
     }
-    out.resize(eof as usize, 0);
-    out
+    pad_to(w, &mut at, eof)
 }

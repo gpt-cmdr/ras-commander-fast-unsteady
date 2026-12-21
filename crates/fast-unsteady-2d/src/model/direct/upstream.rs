@@ -42,7 +42,17 @@ pub struct DirectUpstreamModel {
     /// The reach-end flow and water surface a downstream area warmed up with (set by
     /// [`Self::settle_downstream_start`], which closes the initial profile at the result).
     warm_up: Option<[f32; 2]>,
+    /// At a downstream end (unless [`DIRECT_XS_SPLIT_ENV`] is `0`), the end section cut at the
+    /// face fractions: the reach-end flow is split by the section's conveyance over each face.
+    slices: Option<crate::xs_slices::XsSlices>,
 }
+
+/// On by default: a downstream reach-end flow is split over the mapped faces by the end
+/// section's conveyance between each face's fractions along the section, at the reach water
+/// surface. `0` restores the split by face conveyance (the earlier rule). On derived BaldEagle
+/// p15e0x against HEC-RAS 7.0.2 the largest 2D water-surface difference falls from 0.921 ft to
+/// 0.089 ft and the largest relative cross-section flow difference from 2.4e-4 to 2.7e-5.
+pub const DIRECT_XS_SPLIT_ENV: &str = "FAST_UNSTEADY_DIRECT_XS_SPLIT";
 
 #[derive(Debug)]
 pub struct DirectUpstreamOutput {
@@ -200,6 +210,17 @@ impl DirectUpstreamModel {
         };
         let end = if downstream { "downstream" } else { "upstream" };
         let faces = read_faces(&bundle.h5, 0, end, &river.xs[node][..2], &area.name)?;
+        let slices = if downstream && crate::env_switch_default_on(DIRECT_XS_SPLIT_ENV)? {
+            Some(super::read_slices(
+                &bundle.h5,
+                0,
+                end,
+                &river.xs[node][..2],
+                &area.name,
+            )?)
+        } else {
+            None
+        };
         let dss = DssIntervals::read(bundle, mesh.base_step_seconds)?;
         let iterations = Iterations::read(bundle)?;
         let native_handover = direct_native_handover_from_env()?;
@@ -214,6 +235,7 @@ impl DirectUpstreamModel {
             node,
             downstream,
             warm_up: None,
+            slices,
         })
     }
 
@@ -626,6 +648,7 @@ impl DirectUpstreamModel {
             faces: &self.faces,
             flow_cfs: f64::from(flow_cfs),
             elevation_ft: f64::from(elevation_ft),
+            slices: self.slices.as_ref(),
         }
     }
 

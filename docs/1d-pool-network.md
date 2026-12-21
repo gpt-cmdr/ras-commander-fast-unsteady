@@ -88,8 +88,18 @@ Compared with HEC-RAS 7.0.2. The shortened runs are the same plans with an earli
 | BaldEagleDamBrk p04, first 25 h | L2 | 354 of 367 | 0 | 0 | 0 |
 | BaldEagleDamBrk p04, first 32 h | L2 | 233 of 367 | 0.000061 | 0.00088 | 0.031 |
 | BaldEagleDamBrk p05, first 41 h | L2 | 265 of 367 | 0.000061 | 0.000023 | 0.0052 |
+| BaldEagleDamBrk p06, first 25 h | L2 | 267 of 370 | 0.000061 | 0.000018 | 0.0020 |
+| BaldEagleDamBrk p06, first 33 h | L2 | 179 of 370 | 0.00012 | 0.000041 | 0.064 |
+| BaldEagleDamBrk p06, first 35 h | Below L2 | 176 of 370 | 0.00012 | 0.00115 | 0.091 |
 | BaldEagleDamBrk p04, whole plan | Below L2 | 108 of 367 | 0.00031 | 0.0152 | 0.038 |
 | BaldEagleDamBrk p05, whole plan | Below L2 | 201 of 367 | 0.0093 | 2.91 | 0.028 |
+| BaldEagleDamBrk p06, whole plan, 20-second output | Below L2 | 93 of 370 | 0.00018 | 0.00179 | 0.056 |
+
+All ten stock 1D plans of BaldEagleDamBrk (p02 to p11) solve under the opt-in. p06 needed the
+iteration rule [below](#max-iter-wo-improvement). Against HEC-RAS 7.0.2 (one core, oneMKL, Linux),
+every whole plan has water levels within 0.01 ft except p03 (0.0137 ft) and p11 (0.0173 ft). Every
+whole plan misses the flow limit, at 1.3e-3 (p08) to 2.91 (p05) of the peak. p06 misses it at
+1.79e-3; its first 33 hours are L2.
 
 The shortened runs stop before the differences of the whole plans begin, so they show the equations
 and not a whole flood. Water levels of both whole plans are within the 0.01 ft limit. Their flows are
@@ -103,4 +113,19 @@ RS 102900, and 983 of the 1,109 of one at RS 35300, stand at such a change. Both
 about equally often, at different steps. Such rows match only when the stages are bitwise equal, so
 the network stays an opt-in.
 
-BaldEagleDamBrk p06 is still refused, by `plan.max_iterations_without_improvement`.
+## Max Iter WO Improvement
+
+BaldEagleDamBrk p06 sets `1D Maximum Iterations Without Improvement`. It used to stop under
+`plan.max_iterations_without_improvement` and now solves. This rule applies to every 1D
+finite-difference plan; `0` sets no limit, and a negative or non-finite value is refused under
+`plan.max_iterations_without_improvement`.
+
+Every iteration whose error is not below the best error of the step adds one to a count, and an
+improvement sets it back to zero. When the count reaches the setting, the iterations end and the step
+keeps its best iteration, as it does at the iteration limit. Converging in the same iteration comes
+first.
+
+The rule was identified on p06 rebuilt with one-second output and with settings other than its own. It
+gives the native iteration count on every stalled step, except near steps 7126 to 7131, 7643 and 10510,
+where the stages already differ by a float32 step. Two variants of the count give the same result on
+all of these runs, so the data cannot tell them apart.

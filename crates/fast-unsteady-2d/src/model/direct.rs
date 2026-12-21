@@ -2,8 +2,8 @@
 
 mod upstream;
 pub use upstream::{
-    DIRECT_NATIVE_HANDOVER_ENV, DirectShape, DirectUpstreamModel, DirectUpstreamOutput,
-    direct_native_handover_from_env,
+    DIRECT_NATIVE_HANDOVER_ENV, DIRECT_XS_SPLIT_ENV, DirectShape, DirectUpstreamModel,
+    DirectUpstreamOutput, direct_native_handover_from_env,
 };
 pub(crate) use upstream::{schematic_nodes, write_pool_laterals};
 
@@ -79,6 +79,58 @@ fn read_faces(
     river_reach: &[String],
     area: &str,
 ) -> Result<Vec<usize>, String> {
+    let (_, map) = reach_connection(hdf, reach, end, river_reach, area)?;
+    let area_path = format!("{}/{area}", crate::geometry::AREAS);
+    let attributes = hdf.attrs(&map)?;
+    read_face_map(hdf, &map, &area_path, area, &attributes)
+}
+
+/// The reach-end section's ground and roughness cut at the face fractions of its compiled map.
+fn read_slices(
+    hdf: &H5,
+    reach: usize,
+    end: &str,
+    river_reach: &[String],
+    area: &str,
+) -> Result<crate::xs_slices::XsSlices, String> {
+    let (section, map) = reach_connection(hdf, reach, end, river_reach, area)?;
+    let Some(Value::Floats(fractions)) = hdf.attrs(&map)?.remove("Face Point Fraction Along XS")
+    else {
+        return Err(format!("{map}: missing Face Point Fraction Along XS"));
+    };
+    let pairs = |info_name: &str, values_name: &str| -> Result<Vec<(f64, f64)>, String> {
+        let (_, info) = hdf.i32_array(&format!("Geometry/Cross Sections/{info_name}"))?;
+        let (_, values) = hdf.f32_array(&format!("Geometry/Cross Sections/{values_name}"))?;
+        let (start, count) = (info.get(2 * section), info.get(2 * section + 1));
+        let (Some(&start), Some(&count)) = (start, count) else {
+            return Err(format!("{info_name}: no row for the reach-end section"));
+        };
+        let (start, count) = (start.max(0) as usize, count.max(0) as usize);
+        values
+            .get(2 * start..2 * (start + count))
+            .map(|v| {
+                v.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[x, y]| (f64::from(x), f64::from(y)))
+                    .collect()
+            })
+            .ok_or_else(|| "reach-end section rows exceed the value table".to_string())
+    };
+    let ground = pairs("Station Elevation Info", "Station Elevation Values")?;
+    let roughness = pairs("Manning's n Info", "Manning's n Values")?;
+    crate::xs_slices::XsSlices::new(ground, roughness, &fractions)
+}
+
+/// The reach-end section (0-based row of the cross-section table) and the path of its compiled
+/// face map in the 2D area.
+fn reach_connection(
+    hdf: &H5,
+    reach: usize,
+    end: &str,
+    river_reach: &[String],
+    area: &str,
+) -> Result<(usize, String), String> {
     let (node_key, type_key, expected_type) = if end == "upstream" {
         ("ICSU", "IUSTYP", 5)
     } else {
@@ -93,11 +145,11 @@ fn read_faces(
     }
     let (_, nodes) = hdf.i32_array(&format!("{REACHES}/{node_key}"))?;
     let sections = hdf.compound_strings(CROSS_SECTIONS, &["River", "Reach", "RS"])?;
-    let section = nodes
+    let (row, section) = nodes
         .get(reach)
         .and_then(|&node| usize::try_from(node).ok()?.checked_sub(1))
-        .and_then(|node| sections.get(node))
-        .filter(|section| &section[..2] == river_reach)
+        .and_then(|node| Some((node, sections.get(node)?)))
+        .filter(|(_, section)| &section[..2] == river_reach)
         .ok_or_else(|| format!("{node_key} does not identify the reach's end section"))?;
     let area_path = format!("{}/{area}", crate::geometry::AREAS);
     let map = format!(
@@ -112,6 +164,17 @@ fn read_faces(
             ));
         }
     }
+    Ok((row, map))
+}
+
+/// The ordered perimeter faces of a compiled reach-end face map.
+fn read_face_map(
+    hdf: &H5,
+    map: &str,
+    area_path: &str,
+    area: &str,
+    attributes: &std::collections::BTreeMap<String, Value>,
+) -> Result<Vec<usize>, String> {
     let Some(Value::Ints(faces)) = attributes.get("Face Indexes") else {
         return Err(format!("{map}: missing Face Indexes"));
     };

@@ -10,9 +10,10 @@
 //!
 //! The surface stress is `rho_air Cd |W| W`. A SWE-ELM face takes it as the acceleration
 //! `(rho_air / rho_water) Cd |W| (W . n) / h` over the step, added to the departure velocity
-//! before the friction factor, with `h` the face section's area over its wetted perimeter. The
-//! initial-condition warm-up steps take no stress. `Cd` follows the plan's `Wind Formulation`; the
-//! forms below are the published ones, with the 10 m wind speed in m/s.
+//! before the friction factor, with `h` the face section's area over its wetted perimeter (over
+//! the face length on a face with a boundary condition). The initial-condition warm-up steps take
+//! no stress. `Cd` follows the plan's `Wind Formulation`; the forms below take the 10 m wind speed
+//! in m/s.
 //!
 //! This rule is identified from HEC-RAS 7.0.2 results, not from a published description: on
 //! derived Chippewa_2D SWE-ELM Courant plans it is L2 at 10 ft/s and misses L2 at 30 ft/s and
@@ -45,7 +46,9 @@ pub enum DragLaw {
     Hsu,
     /// Garratt (1977): `Cd = (0.75 + 0.067 U10) 1e-3`.
     Garratt,
-    /// Large and Pond (1981): `1.2e-3` below 11 m/s, `(0.49 + 0.065 U10) 1e-3` from 11 to 25.
+    /// Large and Pond (1981): `(0.49 + 0.065 U10) 1e-3` up to 25 m/s. The published law is a
+    /// constant `1.2e-3` below 11 m/s; HEC-RAS 7.0.2 keeps the line there (at 10 ft/s the line
+    /// gives 0.0018 ft of WSE difference, the constant 0.0032 ft).
     LargePond,
     /// Andreas et al. (2012): `u* = 0.239 + 0.0433 ((U - 8.271) + sqrt(0.120 (U - 8.271)^2 +
     /// 0.181))`, `Cd = (u* / U10)^2`.
@@ -79,13 +82,7 @@ impl DragLaw {
                 k * k
             }
             Self::Garratt => (0.75 + 0.067 * speed) * 1e-3,
-            Self::LargePond => {
-                if speed < 11.0 {
-                    1.2e-3
-                } else {
-                    (0.49 + 0.065 * speed.min(25.0)) * 1e-3
-                }
-            }
+            Self::LargePond => (0.49 + 0.065 * speed.min(25.0)) * 1e-3,
             Self::Andreas => {
                 if speed <= 0.0 {
                     return 0.0;
@@ -259,7 +256,7 @@ mod tests {
         let hsu = DragLaw::Hsu.coefficient(10.0);
         assert!((hsu - (0.4 / (14.56 - 2.0 * 10f64.ln())).powi(2)).abs() < 1e-15);
         assert!((DragLaw::Garratt.coefficient(10.0) - 1.42e-3).abs() < 1e-12);
-        assert_eq!(DragLaw::LargePond.coefficient(5.0), 1.2e-3);
+        assert!((DragLaw::LargePond.coefficient(5.0) - 0.815e-3).abs() < 1e-12);
         assert!((DragLaw::LargePond.coefficient(20.0) - 1.79e-3).abs() < 1e-12);
         assert_eq!(DragLaw::Hsu.coefficient(0.0), 0.0);
         assert!(DragLaw::Andreas.coefficient(10.0) > 0.0);

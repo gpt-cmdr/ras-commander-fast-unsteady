@@ -49,9 +49,12 @@ impl From<std::io::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Collects the many small stored chunks of a results file into few system calls.
+const WRITE_BUFFER_BYTES: usize = 1 << 20;
+
 /// Encodes an image and writes it to `path`, which must not exist. The bytes are written to a
 /// sibling temporary file first and renamed into place, so a failed write never leaves a partial
-/// file at `path`.
+/// file at `path`. They are written as they are encoded: no copy of the whole file is held.
 pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
     use std::io::Write as _;
     if path.exists() {
@@ -60,7 +63,6 @@ pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
             path.display()
         )));
     }
-    let bytes = writer::encode(image);
     let name = path
         .file_name()
         .ok_or_else(|| Error::new("output path has no file name"))?
@@ -68,14 +70,16 @@ pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
         .into_owned();
     let staging = path.with_file_name(format!(".{name}.partial-{}", std::process::id()));
     {
-        let mut f = std::fs::OpenOptions::new()
+        let f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staging)?;
         // No fsync: it cost about 3 ms of a 30 ms solve on the Windows test host, and HDF5 (native HEC-RAS)
         // does not sync either. The staging-then-rename still keeps a failed or interrupted
         // write from leaving a partial file at `path`.
-        f.write_all(&bytes)?;
+        let mut f = std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, f);
+        writer::encode_to(image, &mut f)?;
+        f.flush()?;
     }
     if path.exists() {
         let _ = std::fs::remove_file(&staging);

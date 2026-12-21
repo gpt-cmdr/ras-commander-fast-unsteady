@@ -50,11 +50,11 @@ With the opt-in, on a 2D-only diffusion-wave plan:
   With it off the plan is taken to ask for energy-grade heads (assumption), which are not
   implemented;
 - no override HW/TW connectivity, or velocity transfer into 2D;
-- a breach only with the further opt-in `plan.breach`, on a diffusion-wave plan, and not beside a
+- a breach only with the further opt-in `plan.breach`, only on diffusion wave, and not beside a
   culvert or weir-equation overflow ([breaches](2d-breach.md#same-mesh));
-- a 2D-only plan under the HEC-RAS 7.0 rule set. On diffusion wave one storage area with one
-  storage-to-2D connection may stand beside the same-mesh connections. SWE-ELM takes only the mesh
-  overflow, without a gate group, culvert or storage connection, on a fixed step.
+- a 2D-only plan under the HEC-RAS 7.0 rule set. SWE-ELM takes only the mesh overflow, without a
+  gate group or culvert, on a fixed step. On either equation set one storage area with one
+  storage-to-2D connection may stand beside the same-mesh connections.
 
 The original form uses mesh overflow. The crest tables below apply to that method. The plan HDF's
 `Use 2D for Overflow` (`Geometry/Structures/Attributes`) is the setting of the geometry card

@@ -1,17 +1,39 @@
 //! Read the preprocessed geometry embedded in a plan HDF, or the standalone geometry HDF.
 
+use crate::dw_gradient::FaceGradients;
 use crate::htab::{HydraulicTables, Tables};
 use crate::mesh::{Cell, Face, Mesh, OrientedFace};
 use fast_unsteady_bundle::{Bundle, hdf::H5};
+use std::sync::{Arc, OnceLock};
 use std::{ops::Range, path::Path};
 
 pub(crate) const AREAS: &str = "Geometry/2D Flow Areas";
 
+/// One 2D flow area. The mesh and the table values are read-only during a run, so solves of one
+/// plan in one process hold the same copy ([`FlowArea::share`]). Code that edits them while a
+/// model is read goes through [`FlowArea::edit`].
 #[derive(Debug)]
 pub struct FlowArea {
     pub name: String,
-    pub mesh: Mesh,
+    pub mesh: Arc<Mesh>,
     pub tables: HydraulicTables,
+    derived: Arc<Derived>,
+}
+
+/// Values computed from an area's mesh and tables alone: built on first use, then shared by
+/// every user of the area.
+#[derive(Default)]
+pub(crate) struct Derived {
+    gradients: OnceLock<Result<FaceGradients, String>>,
+    /// The arrays a VRAM-resident session uploads, kept only while a session is being created.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) upload: std::sync::Mutex<std::sync::Weak<crate::model::vram_dw::StaticUpload>>,
+}
+
+impl std::fmt::Debug for Derived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Derived").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -20,8 +42,31 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    /// The geometry of the bundle's plan. Solves that share a pooled bundle share one read of it.
     pub fn from_bundle(bundle: &Bundle) -> Result<Self, String> {
-        Self::read(&bundle.h5)
+        if !bundle.is_shared() {
+            return Self::read(&bundle.h5);
+        }
+        let read = bundle.shared("2d.geometry", || {
+            Self::read(&bundle.h5).map(Self::without_memos)
+        })?;
+        Ok(read.share())
+    }
+
+    /// The geometry as a source of [`Geometry::share`] only: it evaluates no section itself, so
+    /// it keeps no memo.
+    pub(crate) fn without_memos(mut self) -> Self {
+        for area in &mut self.areas {
+            area.tables.face_memo = Default::default();
+        }
+        self
+    }
+
+    /// Another geometry over the same meshes and tables.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            areas: self.areas.iter().map(FlowArea::share).collect(),
+        }
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -53,6 +98,50 @@ impl Geometry {
 }
 
 impl FlowArea {
+    pub(crate) fn new(name: String, mesh: Mesh, tables: HydraulicTables) -> Self {
+        Self {
+            name,
+            mesh: Arc::new(mesh),
+            tables,
+            derived: Arc::default(),
+        }
+    }
+
+    /// Another area over the same mesh, tables and derived values, with a section memo of its
+    /// own: the memo follows the stages of one run.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            mesh: self.mesh.clone(),
+            tables: self.tables.share(),
+            derived: self.derived.clone(),
+        }
+    }
+
+    /// The mesh and the face tables for an edit. Parts another area also holds are copied first,
+    /// and the values derived from them are dropped.
+    pub(crate) fn edit(&mut self) -> (&mut Mesh, &mut Tables<4>) {
+        self.derived = Arc::default();
+        (
+            Arc::make_mut(&mut self.mesh),
+            Arc::make_mut(&mut self.tables.face_area),
+        )
+    }
+
+    /// The normal and tangential gradient stencils of the mesh faces.
+    pub(crate) fn gradients(&self) -> Result<&FaceGradients, String> {
+        self.derived
+            .gradients
+            .get_or_init(|| FaceGradients::build(&self.mesh))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn derived(&self) -> &Derived {
+        &self.derived
+    }
+
     fn read(h5: &H5, name: &str, physical_cell_count: usize) -> Result<Self, String> {
         let path = |dataset: &str| format!("{AREAS}/{name}/{dataset}");
         let centers = rows::<2, _>(
@@ -202,15 +291,12 @@ impl FlowArea {
             .and_then(fast_unsteady_bundle::hdf::Value::as_text)
             .and_then(fast_unsteady_bundle::ruleset::RuleSet::from_file_version)
             == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66);
-        Ok(Self {
-            name: name.to_owned(),
-            mesh,
-            tables: HydraulicTables {
-                cell_volume,
-                face_memo: crate::htab::FaceMemo::new(face_area.ranges.len()),
-                face_area,
-            },
-        })
+        let tables = HydraulicTables {
+            cell_volume: Arc::new(cell_volume),
+            face_memo: crate::htab::FaceMemo::new(face_area.ranges.len()),
+            face_area: Arc::new(face_area),
+        };
+        Ok(Self::new(name.to_owned(), mesh, tables))
     }
 }
 

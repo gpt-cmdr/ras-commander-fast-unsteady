@@ -27,10 +27,11 @@ under `engine_report.gpu_amg.vram_dw` (`vram_resident_path: "resident"`).
 One 2D area, 7.0 rules, diffusion wave, flow/stage/normal-depth boundary lines, on
 either a fixed computation step or the native Courant (adaptive) clock, starting from
 computed initial conditions, a prior water surface (`Startup Mode = Prior WS`) or a
-restart file (see below). Anything else is refused at solve time under the same key,
-and the message names the first form that fails, for example `solver.vram_resident_unavailable:
-the plan does not qualify for the VRAM-resident diffusion-wave path: more than one 2D area`:
-more areas, a storage pool, two-mesh links (a multi-area plan such as BaldEagle p18),
+restart file (see below). Several 2D areas, storage pools and two-mesh links run on a
+fixed step in the form described under [Several areas](#several-2d-areas-storage-pools-and-two-mesh-links-fixed-step).
+Anything else is refused at solve time under the same key, and the message names the
+first form that fails, for example `solver.vram_resident_unavailable: the plan does not
+qualify for the VRAM-resident diffusion-wave path: a bridge`:
 same-mesh connections other than the outlet-free form below (and any same-mesh
 connection on the Courant clock), bridges, a restart that carries an infiltration loss
 state, additional or reference outputs, a native-defect correction, local-grid structure
@@ -135,6 +136,98 @@ once per outer iteration on the host), an area warm-up followed by a combined wa
 (that start records its starting state mid-warm-up), and same-mesh connections on the
 Courant clock. A plugin without the connection entry points refuses such a plan.
 
+## Several 2D areas, storage pools and two-mesh links (fixed step)
+
+A fixed-step plan with more than one 2D area, a storage pool connected to a 2D area or a
+two-mesh link runs every area's cell solve on the device, inside the host multi-area
+driver. The host keeps what couples the areas, as it does on the CPU solvers:
+
+- the connection stepper computes the two-mesh link and storage-pool flows once per step
+  from the step-start stages, steps the pools, and runs the connection warm-up;
+- each area's face forcing (flow, stage and normal-depth lines, mapped stage and flow, the
+  connection inflows and the withdrawal limit) is built on the host with the host
+  formulas, then uploaded as stage and flux faces with the face stage and flow area of each
+  imposed flow;
+- each area keeps one device session for the run, and its stage and discharge are read
+  back after every step for the connection stepper, the outputs and the summary.
+
+Each area's step is the resident engine's step, so each accepted step costs one upload of
+the boundary faces and one read-back of the area. There is no further opt-in key beyond
+`solver.gpu_dw_vram`.
+
+Refused under `solver.vram_resident_unavailable`, naming the form: the Courant clock,
+same-mesh connections, bridges, rain or infiltration, calibration-region outputs,
+additional or reference outputs, rule sets other than 7.0, native-defect corrections,
+an assumed rule that changes the device arithmetic, local-grid structure seeds, and a
+restart that carries a loss state. A breach of a pool or two-mesh connection is part of
+the host connection flow and still needs its own `plan.breach` opt-in; no breached plan
+has been graded on this path.
+
+Measured on derived BaldEagle plans (GTX 1660 Ti, one run each, against HEC-RAS 7.0.2):
+
+| Plan | GPU vs native: WSE | GPU vs native: flow | CPU (oneMKL) vs native: WSE | GPU vs CPU: WSE | Wall: CPU / GPU |
+|---|---|---|---|---|---|
+| p18, two areas and a two-mesh link, no breach | 0.0028 ft (summary), 6.1e-5 ft (series) | 0.69 cfs, rel 1.8e-5 | 0.0028 ft (summary), 6.1e-5 ft (series) | 0.0025 ft | 67.6 s / 50.8 s |
+| p19, storage pool to 2D, breach off | 0.0035 ft (summary), 6.1e-5 ft (series) | rel 1.4e-8 | 0.00023 ft | 0.0035 ft | 53.5 s / 30.1 s |
+
+Both plans are L2 with 0 wet/dry disagreements; the p18 face velocities are within
+0.0028 ft/s.
+
+## Local re-solve grids
+
+When a step's full solve leaves only a few cells out of tolerance, the device re-solves a
+local grid around them, as the host step does. The engine carries two local rules:
+
+- **`outer`** (the default): the host local rule of the same-mesh breach work (GAP-15),
+  which the host step uses, so the CPU and GPU paths take the same rule. Within each outer
+  iteration, the grid is solved until its volume residual is within tolerance, and the
+  storage diagonal is refreshed after every solve. Only the first solve is unconditional;
+  it ends the outer iteration at once when the residual was already within tolerance.
+  - The grid settles when its outer correction falls below the water-surface tolerance.
+  - A grid that does not settle picks a smaller nested grid from the cells that moved, capped
+    at 0.3 of its own size, which grows only through the faces the current grid keeps. A cut
+    face carries the discharge it held in the outer grid.
+  - Solves and outer iterations are counted the way the host counts them, with the same cap
+    rule: with the native iteration cap set, `max_iterations + 1` solves in all; otherwise
+    `max_iterations` inner solves, after which the full mesh takes over.
+- **`solve`** (opt-out): the earlier device rule. The grid holds one matrix, and each local
+  solve counts as one outer iteration.
+
+`FAST_UNSTEADY_GPU_DW_LOCAL_RULE=solve` selects the opt-out rule; `outer` or an empty value
+keeps the default, and any other value is refused. `FAST_UNSTEADY_DW_DIAG=1` prints the
+counts at session end (`pg_calls`, `pg_accepted`, `pg_solves`, `pg_outers`, `pg_nested`,
+`local_rule`).
+
+Measured on a GTX 1660 Ti. "CPU new rule" is the host step with the GAP-15 local rule (faer,
+8 threads):
+
+| Plan | GPU `outer` vs GPU `solve` | GPU `outer` vs CPU new rule | GPU `solve` vs CPU new rule | Wall, GPU `outer` / `solve` |
+|---|---|---|---|---|
+| p18 and p19 (pool) | bitwise | — | — | unchanged |
+| 292k-cell rain-on-mesh plan, 6 h | 0.0031 ft series, 0.016 ft summary | 0.0020 ft | 0.0031 ft | 35.6 s / 36.0 s |
+| 980k-cell rain-on-mesh plan, 3 h | 0.039 ft envelope | 0.0098 ft envelope | 0.041 ft envelope | 190 s / 190 s |
+
+- On p18 and p19, the CPU new rule is bitwise identical to the CPU old rule, so neither plan
+  needed a local grid that the two rules treat differently.
+- On the 980k-cell plan, the GPU `outer` rule's envelope difference from the CPU new rule is
+  about a quarter of the GPU `solve` rule's.
+- On the OB-Ref-2M west-boundary pocket, both rules leave the 0.225 ft envelope difference
+  unchanged; see `known-gaps.md`.
+
+The table was measured before the CPU faer step took its current nested-dissection order. The
+same comparison on the released build, with `outer` and `solve` (980k-cell plan, 3 h, GTX 1660 Ti):
+
+| Measure | GPU `outer` (default) | GPU `solve` |
+|---|---|---|
+| Envelope difference from the CPU step (faer, 8 threads) | 0.029 ft | 0.033 ft |
+| Largest water-surface difference from HEC-RAS 7.0.2 | 0.590 ft | 0.745 ft |
+| Envelope difference from HEC-RAS 7.0.2 | 0.015 ft | 0.012 ft |
+| Wall time | 184 s | 184 s |
+
+Neither rule is at L2 on this plan: the largest differences are at isolated cycling cells (see
+`known-gaps.md`). The two GPU rules differ by up to 0.020 ft in the envelope. On the 292k-cell
+plan the default GPU run is within 0.0012 ft of HEC-RAS 7.0.2 (envelope 0.0006 ft).
+
 ## Courant stepping
 
 A Courant plan runs the host Courant driver's contract for one area on the device: the
@@ -153,15 +246,25 @@ corrections stay refused on this path, so the Courant number is the unscaled 7.0
 default. Every storm has its own session, CUDA stream, matrix values and solver hierarchy,
 and steps on its own clock, so its result is the result of the same storm run alone.
 
+- **One host copy of the plan.** The plan HDF is opened and decoded once. The mesh, the
+  property tables, the gradient stencils, the arrays prepared for upload, the rain stencils
+  and loss layers, and the input datasets copied into each result are built once and shared
+  by all storms, which only read them. Each storm keeps its own forcing, state, output
+  records and property-table lookup hints. A storm that must change the geometry (a same-mesh
+  connection edits its face tables) shares the edited copy, since the edit is the same for
+  every storm. The summary counts what was opened, built and reused as `host_shared`. The
+  files are read when the first storm opens them: do not change them while an ensemble runs.
+- **Several devices.** Storms that run at once are spread over every visible CUDA device, or
+  over those named with `--gpu-devices` (next section).
 - **Shared static arrays.** While storms run at once, mesh, property-table and fine-level
-  matrix index arrays with the same content are held once on the device and counted by
+  matrix index arrays with the same content are held once per device and counted by
   reference. A match is confirmed byte for byte against the device copy before it is
   shared. Matrix values, state and the coarse solver levels are never shared: how cells
   are grouped into coarse levels depends on each storm's matrix. The ensemble summary
   reports the shared bytes and the bytes sharing avoided as `gpu_shared_static`. The
   `vram_used_bytes` of a storm still counts the shared arrays in full.
-- **Admission.** A storm that does not fit in the free device memory waits for a running
-  one to finish instead of failing. The check uses the memory estimate made when the
+- **Admission.** A storm that does not fit in the free memory of any device waits for a
+  running one to finish instead of failing. The check uses the memory estimate made when the
   session is created; a storm that does not fit on an empty device is refused as before.
 - **Host threads of a hierarchy rebuild.** The host part of a rebuild runs on up to 8
   threads, divided among the storms rebuilding at that moment
@@ -200,8 +303,89 @@ for one storm (34.8 s) and 156.1 for four at once (92.3 s) on the 292k mesh, and
 
 The rain scales differ between rows, and wetter storms take more steps, so compare before with
 after in one row. On the 980k mesh one storm already keeps the card 89 % busy, and two keep it
-98 % busy: running storms together saves little time there. Host memory is not shared (about
-2.1 GB per storm on the 292k mesh and 4 GB on the 980k mesh).
+98 % busy: running storms together saves little time there.
+
+The one host copy of the plan was measured afterwards on the same machine, against the version of
+the "after" columns above, again with one run per entry. Start is the time from the command to the
+first computation step of the last storm. Every storm was bitwise identical to the same storm run
+alone, and the rest of each result file matched the earlier version. Device memory did not change.
+
+| Mesh, window | Storms at once | Storms/h before | after | Start s before | after | Host MiB before | after |
+|---|---|---|---|---|---|---|---|
+| 292k cells, 6 h | 1 | 104.1 | 105.7 | 2.5 | 2.3 | 2,264 | 2,318 |
+| 292k cells, 6 h | 4 | 157.0 | 160.4 | 4.4 | 3.3 | 8,579 | 3,147 |
+| 292k cells, 6 h | 8 | 148.3 | 150.6 | 7.3 | 4.6 | 16,935 | 4,580 |
+| 980k cells, 3 h | 1 | 19.1 | 19.2 | 3.5 | 3.1 | 4,196 | 4,215 |
+| 980k cells, 3 h | 4 | 21.4 | 21.5 | 6.6 | 4.9 | 16,393 | 7,254 |
+| 250k cells (second mesh), 3 h | 1 | 51.6 | 51.6 | 1.0 | 0.9 | 1,106 | 1,129 |
+| 250k cells (second mesh), 3 h | 4 | 77.8 | 78.1 | 1.7 | 1.4 | 3,610 | 2,011 |
+
+Each further storm now takes 323 MiB of host memory instead of 2,096 on the 292k mesh, 1,013
+instead of 4,066 on the 980k mesh and 294 instead of 835 on the 250k mesh. The storms per hour
+differ by about 2 % at most, which single runs do not resolve: the gain is memory and start-up
+time.
+
+### Several devices
+
+`--gpu-devices 0,1` names the CUDA devices storms may use, `--gpu-devices auto` takes every
+visible one. `auto` is the default of concurrent mode; `CUDA_VISIBLE_DEVICES` limits what is
+visible. With `FAST_UNSTEADY_GPU_AMG_DEVICE` set, every storm uses that device, and naming
+devices as well is refused. A device the plugin has no code for is left out by `auto` and
+refused when it is named.
+
+- **Placement.** A storm is placed when it creates its session and stays on that device. It
+  goes to the device with the fewest running storms that has room for it; between equals to
+  the one with the most free memory, then to the one listed first. The load is the number of
+  storms, not their speed, so a slow card beside a fast one gets as many storms as fit: name
+  the devices if that is not wanted.
+- **Per device.** Each device holds its own copy of the shared static arrays, its own memory
+  gate with the memory its storms have yet to allocate, and its own session cap
+  (`FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB`, or the default share of that card). Sessions are
+  created one at a time on a device, and at the same time on different devices.
+- **Waiting.** A storm that fits on no device waits until a storm ends on any of them.
+- **Reporting.** The summary gives the device of each storm (`per_storm[].gpu_device`) and,
+  per device, the storms it ran, the most at once and its shared bytes (`gpu_devices`).
+- **Results.** A storm's result does not depend on which storms run beside it or on which of
+  several equal cards it runs. Cards of different models were not compared.
+
+The placement rule has no CUDA dependency (`cuda/session_scheduler.h`) and is tested with
+simulated devices (`cuda/test_session_scheduler.cpp`). No machine with two CUDA cards was
+available, so a run on several real cards has not been tested or timed.
+
+### Planning 16 to 32 storms
+
+These are projections from the runs above, not measurements. Memory grows by a fixed amount per
+storm, so it can be added up: the first storm on a card brings the shared arrays, and each further
+one brings only its own state.
+
+| Mesh | Device MiB, first storm | each further | Host MiB, first storm | each further |
+|---|---|---|---|---|
+| 250k cells (second mesh) | 546 | 241 | 1,129 | 294 |
+| 292k cells | 988 | 337 | 2,318 | 323 |
+| 980k cells | 1,960 | 971 | 4,215 | 1,013 |
+
+| Ensemble | Device memory, one card | Split over two cards | Host memory |
+|---|---|---|---|
+| 292k cells, 16 storms | 5.9 GiB | 3.3 GiB each | 7.0 GiB |
+| 292k cells, 32 storms | 11.2 GiB | 5.9 GiB each | 12.0 GiB |
+| 980k cells, 16 storms | 16.1 GiB | 8.6 GiB each | 19.0 GiB |
+| 980k cells, 32 storms | 31.3 GiB | 16.1 GiB each | 34.8 GiB |
+
+- **Memory.** By these numbers 16 storms of the 980k mesh fit one 24 GB card, and 32 fit two of
+  them or one card of 40 GB or more. Leave a margin: admission works with an estimate made
+  before the hierarchy exists, and a rebuild may need more than the one before it. A second card
+  adds its own copy of the shared device arrays but no second host copy of the plan; what its
+  driver context takes on the host was not measured.
+- **Time.** Memory is not what limits throughput. On the tested card the storms per hour stop
+  rising at 2 to 4 storms, when the card is busy, so more storms per card only help on a faster
+  card. The scheduler admits every storm that fits and has no limit on storms per card: if too
+  many slow each other down, run the ensemble in smaller parts.
+- **Host processors.** Each running storm has a host thread of its own, and the hierarchy
+  rebuilds running at one moment, on all cards, divide the host's processors among them (at
+  most 8 threads each). With several fast cards the host part may become the limit.
+- **Waiting storms hold host memory.** All storms of an ensemble start at once, and one that
+  waits for a card has already built its own host state. Size the host for the whole ensemble,
+  not for the storms that run at one time. One command takes at most 64 storms.
 
 ## Linear solve stop and solver policy
 
@@ -268,20 +452,28 @@ The embedded AGMG solver's policy no longer depends on the iteration cap
   `max(80, 3 x base)`). The operator itself is always the current one; staleness only
   weakens the preconditioner. `rebuilds.{wet, dt, iters}` in the receipt count the reasons.
 - **Q0.16 smoother weights.** The packed weights are `floor(65536 |a_ij| / a_ii)`. With
-  `FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1` they are formed with a round-down division
-  (`__ddiv_rd`), so a stored weight never exceeds the exact quotient. The default multiplies by
-  the stored, rounded `1 / a_ii`, which can round up across a step (`a_ii = 5`,
-  `|a_ij| = 3.75 - 2^-51` stores 49152 instead of 49151). The weights only shape the
-  preconditioner; the matrix and the residual the solve is judged by are FP64 either way.
+  `FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1` they are the exact floor of the quotient, so a stored
+  weight never exceeds it. The default multiplies by the stored, rounded `1 / a_ii`, which can
+  round up across a step (`a_ii = 5`, `|a_ij| = 3.75 - 2^-51` stores 49152 instead of 49151).
+  The weights only shape the preconditioner; the matrix and the residual the solve is judged by
+  are FP64 either way. The strict floor is formed without a directed-rounding division per
+  entry: one round-to-nearest reciprocal per row, `q = floor(65536 |a_ij| r)`, accepted directly
+  when the fraction of the product is at least `2^-30` from an integer (the product is within
+  `2^-32` of the exact quotient below `2^17`), and otherwise corrected with the exact sign of
+  `q a_ii - 65536 |a_ij|` from one fused multiply-add per step. The device kernels and the host
+  twin run the same code and store bit-identical weights; `cuda/test_cert_rtz.cu` checks them
+  against the `__ddiv_rd` reference on 500,000 boundary values and 120,000 adversarial ones,
+  and times the refresh kernel against the earlier per-entry `__ddiv_rd` rebuild. The default
+  path keeps the reciprocal product and computes no per-row reciprocal of its own.
 
 ## What a large rain-on-mesh plan still needs
 
 For a 292k-cell watershed plan (about 292k cells, gridded rain with curve-number loss):
 
 - **Structures are the blocker when the plan has them.** Outlet-free same-mesh
-  connections run on the device (above); gated, culverted or equation connections,
-  bridges, pool and two-mesh links are refused, as the device step has no structure
-  transfers.
+  connections run on the device, and pools and two-mesh links on a fixed step through
+  the host multi-area driver (above); gated, culverted or equation connections and
+  bridges are refused, as the device step has no structure transfers.
 - **Device memory is measured per run.** Indices are 32-bit and 292k cells is far
   inside them, and the AGMG memory budget is enforced at session creation; the step
   output reports `vram_used_bytes` for the mesh, property tables and hierarchy.

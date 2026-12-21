@@ -382,10 +382,10 @@ pub(crate) fn read(b: &Bundle, forms: Forms) -> Result<Option<Station>, Refusal>
         let times = h.compound_f32(GROUP, field)?;
         if times.iter().any(|&t| !t.is_nan() && t != 0.0) {
             match times.as_slice() {
-                &[t] if forms.pump_ramps && t.is_finite() && t > 0.0 => *ramp = Some(t),
+                &[t] if t.is_finite() && t > 0.0 => *ramp = Some(t),
                 _ => {
                     return Err(unsupported(
-                        "pump startup and shutdown ramps are unsupported",
+                        "expected one positive pump startup and shutdown time",
                     ));
                 }
             }
@@ -409,24 +409,21 @@ pub(crate) fn read(b: &Bundle, forms: Forms) -> Result<Option<Station>, Refusal>
             "pump count, grouping, or operating elevations",
         ));
     }
-    let pump_names = if forms.pump_rules {
-        let names: Vec<String> = h
-            .compound_strings(PUMPS, &["Name"])?
-            .into_iter()
-            .map(|row| row[0].clone())
-            .collect();
-        if names.len() != on.len()
-            || names
-                .iter()
-                .enumerate()
-                .any(|(i, name)| name.is_empty() || names[..i].contains(name))
-        {
-            return Err(Refusal::invalid("pump names"));
-        }
-        names
-    } else {
-        Vec::new()
-    };
+    // Only a rule names a pump. With names that are missing or not unique the list stays empty,
+    // and a rule that names one is refused (`InlineRules::check_pumps`).
+    let mut pump_names: Vec<String> = h
+        .compound_strings(PUMPS, &["Name"])?
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    if pump_names.len() != on.len()
+        || pump_names
+            .iter()
+            .enumerate()
+            .any(|(i, name)| name.is_empty() || pump_names[..i].contains(name))
+    {
+        pump_names.clear();
+    }
     let levels = on.into_iter().zip(off).map(|(on, off)| [on, off]).collect();
     let (info_shape, info) = h.i32_array(CURVE_INFO)?;
     let (value_shape, values) = h.f32_array(CURVE_VALUES)?;

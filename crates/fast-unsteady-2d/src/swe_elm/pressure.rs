@@ -172,6 +172,16 @@ pub struct FixedContinuityRow {
     pub target: f64,
 }
 
+impl FixedContinuityRow {
+    /// A placeholder row of zeros.
+    pub(crate) const ZERO: Self = Self {
+        stage: 0.0,
+        storage: 0.0,
+        storage_derivative: 0.0,
+        target: 0.0,
+    };
+}
+
 struct InteriorLink {
     face: usize,
     cells: [usize; 2],

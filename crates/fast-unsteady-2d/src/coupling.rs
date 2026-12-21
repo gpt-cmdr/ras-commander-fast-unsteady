@@ -1012,9 +1012,13 @@ impl PoolConnection {
                 // the pipe is wider than that face: in HEC-RAS 7.0.2 (derived BaldEagle p04, dam
                 // breach at station 5700, 14 ft from a face point) the next face takes nothing
                 // until the pipe collapses, up to 69.9 ft of width.
+                // The pipe adds no flow area to the face for its reported velocity: on derived
+                // BaldEagle p04 (HEC-RAS 7.0.2) the face reports the critical-section velocity in
+                // the last piping rows (28.67 ft/s at 28.75 h, where the pipe's area would give
+                // 24.48), and the same velocity as before on every other row.
                 let wetted = input.wetted_pipe(opening, top, stage);
                 if wetted > 0.0 {
-                    step.add_breach_transfer(self.segment_faces[i], flow, wetted);
+                    step.add_breach_transfer(self.segment_faces[i], flow, 0.0);
                 }
                 (flow, area, slope)
             } else {
@@ -1792,8 +1796,8 @@ mod tests {
         }
     }
 
-    /// The pipe discharges to the face that holds the breach station alone, however wide it is;
-    /// the open breach to every face it crosses.
+    /// The pipe discharges to the face that holds the breach station alone, however wide it is,
+    /// and adds no flow area there; the open breach discharges to every face it crosses.
     #[test]
     fn a_pipe_discharges_to_one_face_and_an_open_breach_to_all_it_crosses() {
         let pool = breached_pool();
@@ -1811,7 +1815,8 @@ mod tests {
         assert_eq!([row.values[2], row.values[9]], [4.0, 103.0]);
         assert!(row.values[6] > 0.0);
         assert_eq!(pipe.face_flows, [(8, f64::from(row.values[6]))]);
-        assert_eq!(pipe.connection_areas, [(8, 16.0)]);
+        // The pipe's flow area is not the face's: the velocity takes the critical section.
+        assert_eq!(pipe.connection_areas, [(8, 0.0)]);
         let open = step(row.progress, 1.0);
         let row = open.breach.unwrap();
         assert!(row.values[9].is_nan());

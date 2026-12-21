@@ -465,18 +465,19 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_read_watch(FuGpuDwHandle *h,
 FU_GPU_AGMG_API int32_t fu_gpu_dw_hierarchy_stats(const FuGpuDwHandle *h,
                                                   FuGpuAgmgHierarchyStats *out);
 
-/* Declare that several DW sessions run at once on one device in this process (`on` nonzero; off
- * by default; set before the first fu_gpu_dw_create). Sessions created afterwards hold one device
- * copy of every static mesh, stencil and table array whose bytes are equal, and a session that
- * does not fit in free device memory waits for a live one to end instead of failing. A session's
- * results do not depend on the setting. Optional export. */
+/* Declare that several DW sessions run at once in this process (`on` nonzero; off by default; set
+ * before the first fu_gpu_dw_create). Sessions created afterwards hold one copy per device of
+ * every static mesh, stencil and table array whose bytes are equal, and a session that does not
+ * fit in free device memory waits for a live one to end instead of failing. A session's results
+ * do not depend on the setting. Optional export. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_set_shared_sessions(int32_t on);
 
 /* Bytes of shared static buffers resident on the device, and the bytes sharing them avoided
  * (either may be NULL). Optional export. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_shared_stats(uint64_t *resident_bytes, uint64_t *saved_bytes);
 
-/* The highest values of both counters since the plugin was loaded. Optional export. */
+/* The highest values of both counters since the plugin was loaded, added up over the devices.
+ * Optional export. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_shared_peak(uint64_t *resident_bytes, uint64_t *saved_bytes);
 
 /* Certified-stop bound forms (FAST_UNSTEADY_GPU_DW_CERT_MODE = legacy-floor | row-sum |
@@ -508,11 +509,205 @@ typedef struct FuGpuDwSolverStats {
 /* Fill the solver-policy telemetry (synchronizes the engine stream). Optional export. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_solver_stats(const FuGpuDwHandle *h, FuGpuDwSolverStats *out);
 
+/* Number of CUDA devices the process sees (CUDA_VISIBLE_DEVICES applies). Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_device_count(int32_t *count);
+
+/* The devices sessions created from now on may run on (`count` 0 clears the list: a session then
+ * runs on its configuration's device). Each session goes to the listed device with the fewest live
+ * sessions that has room for it, between equals to the one with the most free memory, then to the
+ * one listed first. `max_vram_bytes` holds a cap per device (NULL, or 0 for a device: the
+ * configuration's). Equal devices give equal results. Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_devices(const int32_t *device_ids,
+                                              const uint64_t *max_vram_bytes,
+                                              int32_t count);
+
+/* The device a session runs on (-1 for NULL). Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_session_device(const FuGpuDwHandle *h);
+
+/* Sessions and shared static buffers of one device. Sessions are counted while a device list is
+ * set or shared sessions are on. */
+typedef struct FuGpuDwDeviceStats {
+    uint64_t sessions;            /* created so far */
+    int32_t live;                 /* alive now */
+    int32_t live_peak;            /* most alive at once */
+    uint64_t reserved_bytes;      /* held back for what live sessions have yet to allocate */
+    uint64_t shared_bytes;        /* shared static buffers on the device now */
+    uint64_t saved_bytes;         /* what sharing them avoids allocating now */
+    uint64_t shared_peak_bytes;
+    uint64_t saved_peak_bytes;
+} FuGpuDwDeviceStats;
+
+/* Optional export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_device_stats(int32_t device_id, FuGpuDwDeviceStats *out);
+
 /* Release all GPU and host resources held by the DW engine handle. Safe to call with NULL. */
 FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle *h);
 
 /* Return a NUL-terminated error message for the last failed DW engine operation. */
 FU_GPU_AGMG_API const char *fu_gpu_dw_last_error(const FuGpuDwHandle *h);
+
+/* ============================================================================
+ * VRAM-resident SWE-ELM / SWE-LIA step engine C ABI (`fu_gpu_swe_*`, optional exports)
+ *
+ * One unit-theta 2D area. The host prescribes the boundary faces of each step (flow, normal
+ * depth, stage, structure connection) and optional per-cell rain volumes; the outer sweeps (face
+ * sections, momentum, friction, continuity targets, inner Newton pressure solves on the
+ * embedded AGMG, face velocities, terminal velocity fit, partial-grid reselection) and the
+ * acceptance run on the device.
+ * ============================================================================ */
+
+#define FU_GPU_SWE_ABI_VERSION 1u
+
+/* Boundary face kinds */
+#define FU_GPU_SWE_BC_FLOW   0
+#define FU_GPU_SWE_BC_NORMAL 1
+#define FU_GPU_SWE_BC_STAGE  2
+/* Structure connection face: prescribed discharge with the higher time-averaged side's section */
+#define FU_GPU_SWE_BC_CONNECTION 3
+
+/* Device error codes reported in the last error message */
+#define FU_GPU_SWE_ERR_TRACE_SECTOR  1
+#define FU_GPU_SWE_ERR_TRACE_TIME    2
+#define FU_GPU_SWE_ERR_TRACE_LIMIT   3
+#define FU_GPU_SWE_ERR_WEIGHT        4
+#define FU_GPU_SWE_ERR_ROW           5
+
+typedef struct FuGpuSweHandle FuGpuSweHandle;
+
+typedef struct FuGpuSweMeshDesc {
+    uint32_t abi_version;
+    int32_t num_cells;              /* All cells C, ghosts included */
+    int32_t num_physical;           /* Physical cells P (indices 0..P) */
+    int32_t num_faces;              /* F */
+    int32_t num_nodes;              /* Face points N */
+    int32_t local_inertia;          /* 1 = SWE-LIA, 0 = SWE-ELM */
+    int32_t upper_nnz;              /* Upper-triangle CSR nnz over the physical cells */
+    int32_t _pad0;
+    double gravity;                 /* ft/s^2 */
+    /* Cells (C) */
+    const float *cell_min_elev;
+    const float *cell_surface_area;
+    const int32_t *cell_vol_ptr;    /* C + 1 */
+    const float *cell_vol;          /* 2 per row: elevation, volume */
+    const int32_t *ring_ptr;        /* C + 1: oriented face ring of each cell */
+    const int32_t *ring_face;
+    const int32_t *ring_orient;     /* +1 when the face normal points out of the cell */
+    const double *ring_edge;        /* 2 per entry: oriented edge vector (SWE-ELM trace) */
+    /* Faces (F) */
+    const int32_t *face_cells;      /* 2 per face: negative and positive side */
+    const int32_t *face_points;     /* 2 per face */
+    const double *face_normal;      /* 2 per face: solver normal */
+    const float *face_length;
+    const float *face_min_elev;
+    const double *face_inv_dist;    /* Inverse projected centroid distance */
+    const int32_t *face_tab_ptr;    /* F + 1 */
+    const float *face_tab;          /* 4 per row: elevation, area, wetted perimeter, Manning n */
+    const int32_t *tangent_face;    /* 6 per face: three terms of side 0, then of side 1 */
+    const double *tangent_coef;     /* 6 per face */
+    const int32_t *boundary_side;   /* Physical side of a perimeter face (0/1), -1 interior */
+    /* Upper-triangle CSR pattern over the physical cells (diagonal first in each row) */
+    const int32_t *upper_row_ptr;   /* P + 1 */
+    const int32_t *upper_col_idx;   /* upper_nnz */
+    const int32_t *face_upper_slot; /* Off-diagonal slot of an interior face, -1 otherwise */
+    /* SWE-ELM only (NULL for SWE-LIA) */
+    const int32_t *nfit_ptr;        /* N + 1: node velocity fit rows */
+    const int32_t *nfit_face;
+    const double *nfit_weight;      /* 2 per term */
+    const int32_t *fan_ptr;         /* N + 1: node fan sectors */
+    const int32_t *fan_face;
+    const int32_t *fan_next_side;
+    const int32_t *fan_cell_ptr;    /* N + 1: node fan cells */
+    const int32_t *fan_cell;
+    const uint8_t *fan_perimeter;   /* N */
+    /* Starting state */
+    const double *initial_stage;    /* C, ghosts set */
+    const double *initial_velocity; /* F */
+} FuGpuSweMeshDesc;
+
+typedef struct FuGpuSweConfig {
+    uint32_t abi_version;
+    int32_t _pad0;
+    FuGpuAgmgConfig agmg;           /* Embedded AGMG config + VRAM cap */
+    double manning_scale;           /* <= 0: 0.3048^(1/3) */
+} FuGpuSweConfig;
+
+typedef struct FuGpuSweBoundaryFace {
+    int32_t face;
+    int32_t cell;                   /* Physical cell */
+    int32_t outward_sign;           /* +1 when the physical cell is face side 0 */
+    int32_t kind;                   /* FU_GPU_SWE_BC_* */
+    double elevation;               /* Section stage (ft) */
+    double area;                    /* Section flow area (ft^2) */
+    double manning_n;               /* Section roughness in the solver's working units */
+    double radius;                  /* Section hydraulic radius (ft) */
+    double discharge;               /* Flow and normal-depth discharge (cfs, face side 0 to 1) */
+    double energy_slope;            /* Normal depth only */
+} FuGpuSweBoundaryFace;
+
+typedef struct FuGpuSweStepInput {
+    double seconds;
+    double stage_tolerance;
+    double volume_tolerance;
+    int32_t maximum_sweeps;         /* Pressure-solve limit (2D maximum iterations + 1) */
+    int32_t warmup;                 /* 1 inside the ramped initial-condition warm-up */
+    int32_t num_boundary;
+    int32_t _pad0;
+    const FuGpuSweBoundaryFace *boundary; /* Boundary-line order */
+    const double *rain_volume;      /* P cell rain volumes (ft^3), or NULL */
+    /* Coupled step (1): the perimeter faces of a structure connection are wet walls that keep
+     * momentum and friction, and the step opens on the selection of the previous wet cells and
+     * the ghosts of the prescribed and structure faces. */
+    int32_t coupled;
+    int32_t num_structure_faces;
+    const int32_t *structure_faces;
+} FuGpuSweStepInput;
+
+typedef struct FuGpuSweStepOutput {
+    int32_t sweeps;
+    int32_t pressure_solves;
+    int32_t converged;
+    int32_t reached_limit;
+    double residual;                /* Largest wet-row residual depth of the last assembly (ft) */
+    double correction;              /* Largest wet-cell stage change of the accepted sweep (ft) */
+    int32_t residual_cell;          /* -1 when every row is dry */
+    int32_t correction_cell;
+    int32_t active_cells;           /* Physical rows of the accepted sweep */
+    int32_t krylov_iters;
+    double solve_ms;
+    double refresh_ms;
+    double step_ms;
+    uint64_t vram_used_bytes;
+} FuGpuSweStepOutput;
+
+/* Create the engine: uploads the mesh, tables, stencils and starting state once. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc *mesh,
+                                          const FuGpuSweConfig *cfg,
+                                          FuGpuSweHandle **out);
+
+/* Advance one timestep. `out_normal_stage` (num_boundary, may be NULL) receives the stage each
+ * normal-depth face took in the accepted sweep (NaN for the other kinds). */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle *h,
+                                        const FuGpuSweStepInput *in,
+                                        FuGpuSweStepOutput *out,
+                                        double *out_normal_stage);
+
+/* Read the accepted state: stage (C), normal velocity (F), carried velocity (F) and the
+ * stage the accepted sweep started from (C). Any pointer may be NULL. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_read_state(FuGpuSweHandle *h,
+                                              double *out_stage,
+                                              double *out_normal_velocity,
+                                              double *out_carry_velocity,
+                                              double *out_reference_stage);
+
+/* Overwrite the carried velocity of `count` faces (connection velocities set by the host). */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_set_carry(FuGpuSweHandle *h,
+                                             int32_t count,
+                                             const int32_t *faces,
+                                             const double *velocity);
+
+FU_GPU_AGMG_API void fu_gpu_swe_destroy(FuGpuSweHandle *h);
+
+FU_GPU_AGMG_API const char *fu_gpu_swe_last_error(const FuGpuSweHandle *h);
 
 /* ============================================================================
  * Opt-in batched multi-storm solver `Ensemble-AGMG-B` C ABI (`fu_gpu_ens_*`, optional exports)

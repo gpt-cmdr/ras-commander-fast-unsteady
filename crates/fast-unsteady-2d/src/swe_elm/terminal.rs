@@ -25,7 +25,7 @@ struct NodeFan {
 
 type TangentTerms = [(usize, f64); 3];
 
-/// The flat node-sector array, shared by the tasks of a partial refresh that write the
+/// The flat node-sector array, shared by the tasks of a threaded refresh that write the
 /// disjoint ranges of distinct nodes.
 #[derive(Clone, Copy)]
 struct NodeSectors(*mut [f64; 2]);
@@ -80,16 +80,13 @@ impl TerminalVelocities {
         &self.node_values[self.node_offsets[node]..self.node_offsets[node + 1]]
     }
 
-    /// Mutable per-node slices of `values` in node order (for the threaded refresh).
-    fn split_nodes<'a>(values: &'a mut [[f64; 2]], offsets: &[usize]) -> Vec<&'a mut [[f64; 2]]> {
-        let mut rest = values;
-        let mut out = Vec::with_capacity(offsets.len().saturating_sub(1));
-        for w in offsets.windows(2) {
-            let (head, tail) = rest.split_at_mut(w[1] - w[0]);
-            out.push(head);
-            rest = tail;
+    /// Copy `other` into this field's allocations; the node sectors only `with_nodes`.
+    pub(crate) fn copy_from(&mut self, other: &Self, with_nodes: bool) {
+        self.face_midpoints.clone_from(&other.face_midpoints);
+        if with_nodes {
+            self.node_values.clone_from(&other.node_values);
+            self.node_offsets.clone_from(&other.node_offsets);
         }
-        out
     }
 
     /// The opening sweep uses the previous field once, averaged across sides.
@@ -107,6 +104,25 @@ impl TerminalVelocities {
             [0, 1].map(|i| (((old_left[i] + old_right[i]) + new_left[i]) + new_right[i]) * 0.25);
         (u * u + v * v).sqrt()
     }
+}
+
+/// The terminal fit's stencils in the flat layout of the VRAM-resident SWE engine
+/// (`FuGpuSweMeshDesc`).
+#[cfg(feature = "gpu-amg")]
+pub(crate) struct TerminalLayout {
+    /// Per face, the three tangent terms of side 0 and then of side 1.
+    pub tangent_face: Vec<i32>,
+    pub tangent_coef: Vec<f64>,
+    /// The physical side of a perimeter face, -1 on an interior face.
+    pub boundary_side: Vec<i32>,
+    /// Node fan sectors (`fan_ptr` has one more entry than there are nodes).
+    pub fan_ptr: Vec<i32>,
+    pub fan_face: Vec<i32>,
+    pub fan_next_side: Vec<i32>,
+    /// Node fan cells, which are also the node sector slots of the terminal fields.
+    pub fan_cell_ptr: Vec<i32>,
+    pub fan_cell: Vec<i32>,
+    pub fan_perimeter: Vec<u8>,
 }
 
 /// The face and node fields refreshed by a native partial-grid sweep.
@@ -162,6 +178,51 @@ impl TerminalVelocityFit {
         })
     }
 
+    /// The stencils for the VRAM-resident engine. `None` on the HEC-RAS 6.6 rules, whose tangent
+    /// sum the device does not reproduce.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn device_layout(&self) -> Option<TerminalLayout> {
+        if self.faces.iter().any(|face| face.legacy_swe) {
+            return None;
+        }
+        let index = |value: usize| i32::try_from(value).ok();
+        let mut layout = TerminalLayout {
+            tangent_face: Vec::with_capacity(6 * self.faces.len()),
+            tangent_coef: Vec::with_capacity(6 * self.faces.len()),
+            boundary_side: Vec::with_capacity(self.faces.len()),
+            fan_ptr: vec![0],
+            fan_face: Vec::new(),
+            fan_next_side: Vec::new(),
+            fan_cell_ptr: vec![0],
+            fan_cell: Vec::new(),
+            fan_perimeter: Vec::with_capacity(self.fans.len()),
+        };
+        for face in &self.faces {
+            for side in &face.side {
+                for &(id, coefficient) in side {
+                    layout.tangent_face.push(index(id)?);
+                    layout.tangent_coef.push(coefficient);
+                }
+            }
+            layout
+                .boundary_side
+                .push(face.boundary_side.map_or(Some(-1), index)?);
+        }
+        for fan in &self.fans {
+            for sector in &fan.sectors {
+                layout.fan_face.push(index(sector.face)?);
+                layout.fan_next_side.push(index(sector.next_side)?);
+            }
+            layout.fan_ptr.push(index(layout.fan_face.len())?);
+            for &cell in &fan.cells {
+                layout.fan_cell.push(index(cell)?);
+            }
+            layout.fan_cell_ptr.push(index(layout.fan_cell.len())?);
+            layout.fan_perimeter.push(u8::from(fan.perimeter));
+        }
+        Some(layout)
+    }
+
     pub fn empty_fields(&self) -> TerminalVelocities {
         TerminalVelocities {
             face_midpoints: vec![[[0.0; 2]; 2]; self.faces.len()],
@@ -199,11 +260,13 @@ impl TerminalVelocityFit {
         fields: &mut TerminalVelocities,
         active: Option<ActiveTerminalStencils<'_>>,
     ) -> Result<(), String> {
-        self.refresh_with(None, normal_velocity, area, fields, active)
+        self.refresh_with(None, normal_velocity, area, fields, active, true)
     }
 
-    /// `refresh` with a worker pool for the full-mesh case. Every face vector is
-    /// set from its own face, and then every node from the finished face vectors.
+    /// `refresh` with a worker pool. Every face vector is set from its own face, and then
+    /// every node from the finished face vectors. With `with_nodes` off only the face vectors
+    /// are refreshed: for SWE-LIA, which never samples a node sector (no characteristic trace),
+    /// the node sectors are never read.
     pub(crate) fn refresh_with(
         &self,
         workers: Option<&rayon::ThreadPool>,
@@ -211,6 +274,7 @@ impl TerminalVelocityFit {
         area: &[f64],
         fields: &mut TerminalVelocities,
         active: Option<ActiveTerminalStencils<'_>>,
+        with_nodes: bool,
     ) -> Result<(), String> {
         if normal_velocity.len() != self.faces.len()
             || area.len() != self.faces.len()
@@ -219,29 +283,36 @@ impl TerminalVelocityFit {
         {
             return Err("terminal velocity fit needs the mesh's full face fields".into());
         }
+        let cost = crate::par::Cost::Heavy;
         if let Some(active) = active {
             if active.faces.iter().any(|&id| id >= self.faces.len())
                 || active.nodes.iter().any(|&id| id >= self.fans.len())
             {
                 return Err("a partial interpolation stencil ID is outside the mesh".into());
             }
-            let cost = crate::par::Cost::Heavy;
             let items = active.faces.len().max(active.nodes.len());
-            // Distinct node IDs (a partial grid lists them ascending) own disjoint sector ranges.
+            // Distinct face and node IDs (a partial grid lists them ascending) own disjoint
+            // midpoint entries and sector ranges.
             if crate::par::pool_for(workers, items, cost).is_some()
+                && active.faces.windows(2).all(|pair| pair[0] < pair[1])
                 && active.nodes.windows(2).all(|pair| pair[0] < pair[1])
             {
-                let midpoints = crate::par::map_collect(workers, cost, active.faces, |&face| {
-                    self.faces[face].velocity(normal_velocity, face, area[face])
-                });
-                for (&face, midpoint) in active.faces.iter().zip(midpoints) {
-                    fields.face_midpoints[face] = midpoint;
-                }
                 let TerminalVelocities {
                     face_midpoints,
                     node_values,
                     node_offsets,
                 } = fields;
+                {
+                    let out = crate::par::DisjointSlice::new(face_midpoints);
+                    crate::par::for_each(workers, cost, active.faces, |&face| {
+                        // SAFETY: the face IDs are distinct.
+                        *unsafe { out.element(face) } =
+                            self.faces[face].velocity(normal_velocity, face, area[face]);
+                    });
+                }
+                if !with_nodes {
+                    return Ok(());
+                }
                 let (midpoints, offsets) = (&*face_midpoints, &**node_offsets);
                 let length = node_values.len();
                 let values = NodeSectors(node_values.as_mut_ptr());
@@ -259,12 +330,13 @@ impl TerminalVelocityFit {
                 });
                 return Ok(());
             }
+            let nodes: &[usize] = if with_nodes { active.nodes } else { &[] };
             self.refresh_selected(
                 normal_velocity,
                 area,
                 fields,
                 active.faces.iter().copied(),
-                active.nodes.iter().copied(),
+                nodes.iter().copied(),
             );
         } else if workers.is_some() {
             crate::par::each_mut(
@@ -275,27 +347,36 @@ impl TerminalVelocityFit {
                     *midpoint = self.faces[face].velocity(normal_velocity, face, area[face]);
                 },
             );
+            if !with_nodes {
+                return Ok(());
+            }
             let TerminalVelocities {
                 face_midpoints: midpoints,
                 node_values,
                 node_offsets,
             } = fields;
-            let mut nodes = TerminalVelocities::split_nodes(node_values, node_offsets);
-            crate::par::each_mut(
-                workers,
-                crate::par::Cost::Heavy,
-                &mut nodes,
-                |node, sectors| {
-                    self.fans[node].refresh(midpoints, area, &self.inverse_length, sectors);
-                },
-            );
+            let (midpoints, offsets) = (&*midpoints, &**node_offsets);
+            let length = node_values.len();
+            let values = NodeSectors(node_values.as_mut_ptr());
+            crate::par::for_range(workers, cost, self.fans.len(), |node| {
+                let (start, end) = (offsets[node], offsets[node + 1]);
+                assert!(
+                    start <= end && end <= length,
+                    "node sector offsets out of order"
+                );
+                // SAFETY: each node index is visited once, and its sector range lies inside
+                // `node_values` and is disjoint from every other node's.
+                let sectors =
+                    unsafe { std::slice::from_raw_parts_mut(values.at(start), end - start) };
+                self.fans[node].refresh(midpoints, area, &self.inverse_length, sectors);
+            });
         } else {
             self.refresh_selected(
                 normal_velocity,
                 area,
                 fields,
                 0..self.faces.len(),
-                0..self.fans.len(),
+                0..if with_nodes { self.fans.len() } else { 0 },
             );
         }
         Ok(())

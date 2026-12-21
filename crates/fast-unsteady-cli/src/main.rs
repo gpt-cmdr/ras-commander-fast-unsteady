@@ -20,7 +20,7 @@ use fast_unsteady_2d::route::admission::{Gate, GateSet};
 use fast_unsteady_2d::route::{Backend, Engine as Engine2d};
 use fast_unsteady_bundle::capability::{
     self, Admissions, CENTERLINE_GATE_KEY, CapabilityReport, Forms, GATE_AND_CULVERT_KEY,
-    POOL_NETWORK_KEY, PUMP_RAMPS_KEY, PUMP_RULES_KEY, REACH_PUMP_KEY,
+    POOL_NETWORK_KEY, REACH_PUMP_KEY,
 };
 use fast_unsteady_bundle::omitted_outputs::{self, OmittedOutputs, RestartWritten};
 use fast_unsteady_bundle::{Bundle, BundleError};
@@ -30,6 +30,7 @@ use fast_unsteady_results::{PLACEHOLDER_SOLUTION, PRODUCER, computed_1d, placeho
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// The `libm` block of the solve report. `two_d_pow` is present on 2D routes only.
@@ -122,7 +123,7 @@ USAGE:
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused. Exit 4
       when the plan is supported but requests outputs the engine does not produce (a restart or
       initial-conditions file, a DSS output file, Write Detailed, Computation Level Output,
-      additional HDF output variables); the report's
+      additional HDF output variables, the unsteady encroachment analysis); the report's
       omitted_outputs record lists them (docs/omitted-outputs.md).
       --solver names the FV 1D backend a later solve will use, so a plan that backend rejects
       (a stage hydrograph on faer) is refused here as it is by solve.
@@ -173,10 +174,12 @@ USAGE:
       river crossings beside several lateral weirs into storage areas, with any inline structures
       and linear-routing connections between the storage areas. The capability report lists it in
       unqualified_features_used when admitted. geometry.lateral_gate_and_culvert does the same
-      for one lateral structure that carries both gates and a culvert. bc.pump_rules admits
-      pump-station operation rules, geometry.pump_ramps the start-up and shut-down times of a pump
-      group, and geometry.reach_pump a pump from a cross section to a cross section beside an
-      inline structure.
+      for one lateral structure that carries both gates and a culvert, and geometry.reach_pump
+      for a pump from a cross section to a cross section beside an inline structure. A circular
+      culvert group or one prescribed, invert-referenced sluice-gate group beside a plain lateral
+      weir into one diffusion-wave area runs by default; structure.lateral_culvert_to_2d and
+      structure.lateral_gate_to_2d admit them on the other lateral routes (several 2D areas),
+      where the run is unqualified.
       FAST_UNSTEADY_COURANT_ACCEPT_NATIVE=1 makes Courant runs climb one ladder rung higher and
       write output rows under our row rule (assumptions, checked against HEC-RAS 7.0.2 results),
       and refuses Courant bounds that HEC-RAS 7.0.2 did not run. Such a run then stops before a
@@ -199,7 +202,7 @@ USAGE:
       levels on 2D-only diffusion wave and refuses a level below the area's starting level.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N] [--allow-unqualified-ruleset] [--require-intel-libm]
-        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|bc.pump_rules|geometry.pump_ramps|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.multirate_screening]...
+        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.multirate_screening]...
         [--screening-ratio M] [--screening-macro-dt SECONDS]
         [--correct-face-courant-record] [--correct-bc-withdrawal-volume] [--experimental-first-row-rule]
       Refuse unsupported features before writing anything; otherwise run the engine the
@@ -234,6 +237,11 @@ USAGE:
       (solver.vram_resident_unavailable): with --solver amg or gpu-amg,
       FAST_UNSTEADY_GPU_DW_VRAM set to anything but 0, false or off stays such a refusal, and
       the variable alone never selects it (0, false or off disables even the explicit solver).
+      The VRAM-resident SWE-ELM / SWE-LIA engine is experimental too: --solver gpu-amg-vram
+      together with --allow-unqualified-feature solver.gpu_swe (or FAST_UNSTEADY_GPU_SWE=1) steps a
+      standalone single-area SWE plan on the device; a plan with Coriolis, wind, a structure
+      connection, a breach, reference lines, calibration regions or additional face outputs is
+      refused, and neither opt-in admits the other engine's VRAM path.
       Without an AMG solver none of these variables is read. engine_report.solver names the
       solver that ran (gpu-amg with no GPU solve reports amg), solver_requested the one asked
       for, and the amg and gpu_amg blocks the settings in force and the solve counts.
@@ -275,13 +283,18 @@ USAGE:
       the 2D plan reads by X (finite, positive): one storm of a multi-storm ensemble on the same
       mesh. Without it the rain is read unchanged, bit for bit.
   fast-unsteady solve-ensemble <PLAN_HDF> --rain-scales X1,X2,... --out-dir <DIR>
-        [--ensemble-mode concurrent|sequential] [solve flags...]
+        [--ensemble-mode concurrent|sequential] [--gpu-devices auto|N1,N2,...] [solve flags...]
       Opt-in, experimental: run one solve per rain scale (each as solve --rain-scale Xk --out
       <DIR>/storm-k.hdf with the remaining solve flags). concurrent (the default) advances all
       storms at once in one process, each in its own thread and, with --solver gpu-amg-vram, its
-      own VRAM-resident session and CUDA stream on the shared device; sequential runs them one
-      after another. Prints a JSON summary (wall time, storms per hour, per-storm exit and wall
-      time). Exit 0 when every storm exits 0 or 4, else 1.
+      own VRAM-resident session and CUDA stream; sequential runs them one after another. The
+      storms read the plan once and share its mesh and tables in host memory. Prints a JSON
+      summary (wall time, storms per hour, per-storm exit and wall time). Exit 0 when every storm
+      exits 0 or 4, else 1.
+      --gpu-devices (with --solver gpu-amg-vram) names the CUDA devices storms are spread over;
+      auto, the default of concurrent mode, takes every visible one (CUDA_VISIBLE_DEVICES
+      applies). A storm goes to the device with the fewest storms that has room for it, and waits
+      while it fits on none. With FAST_UNSTEADY_GPU_AMG_DEVICE set all storms use that device.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --placeholder [--x XNN]
       As P0: write a schema-only placeholder (every hydraulic value NaN, marked).
   fast-unsteady time <PLAN_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--repeat N] [--x XNN]
@@ -382,7 +395,6 @@ impl Args {
             allow_unqualified_weir_decay: has(fast_unsteady_2d::route::UNQUALIFIED_WEIR_DECAY),
             allow_unqualified_modified_puls: has(dispatch::UNQUALIFIED_MODIFIED_PULS),
             allow_unqualified_inline_ic: has(dispatch::INLINE_IC_KEY),
-            allow_unqualified_inline_culvert: has(dispatch::INLINE_CULVERT_KEY),
             allow_unqualified_gate_regimes: has(dispatch::GATE_REGIMES_KEY),
             allow_unqualified_crest_extension: has(
                 fast_unsteady_2d::same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
@@ -405,10 +417,7 @@ impl Args {
             forms: Forms {
                 pool_network: has(POOL_NETWORK_KEY),
                 lateral_gate_and_culvert: has(GATE_AND_CULVERT_KEY),
-                pump_rules: has(PUMP_RULES_KEY),
-                pump_ramps: has(PUMP_RAMPS_KEY),
                 reach_pump: has(REACH_PUMP_KEY),
-                encroachments: has(capability::ENCROACHMENT_PLAN_KEY),
                 breach: has(fast_unsteady_2d::route::UNQUALIFIED_BREACH),
                 centerline_gate: has(CENTERLINE_GATE_KEY),
             },
@@ -419,6 +428,9 @@ impl Args {
                 ),
             },
             allow_unqualified_bridge_curve_memory: has(dispatch::BRIDGE_CURVE_MEMORY_KEY),
+            allow_unqualified_gpu_dw_vram: has(fast_unsteady_2d::route::UNQUALIFIED_GPU_DW_VRAM),
+            allow_unqualified_gpu_swe: has(fast_unsteady_2d::route::UNQUALIFIED_GPU_SWE)
+                || fast_unsteady_2d::route::gpu_swe_env(),
         }
     }
 
@@ -441,6 +453,7 @@ impl Args {
             allow_swe_area_rain: options.admissions.precipitation_hydrograph,
             allow_swe_breach: options.allow_unqualified_breach,
             allow_swe_crest_extension: options.allow_unqualified_crest_extension,
+            gpu_swe: options.allow_unqualified_gpu_swe,
             screening_multirate,
             ..self.switches
         }
@@ -622,13 +635,16 @@ fn parse(args: &[String]) -> Result<Args, String> {
             p => a.positional.push(p.to_owned()),
         }
     }
-    // The one VRAM-resident request that runs: the exact solver value with its opt-in, in
-    // either flag order. It becomes the backend; every other such value stays a recorded
-    // request for `run` to refuse before the model is read.
+    // The one VRAM-resident request that runs: the exact solver value with an opt-in of the
+    // diffusion-wave or the SWE engine (the SWE one also by its environment switch), in either
+    // flag order. It becomes the backend; every other such value stays a recorded request for
+    // `run` to refuse before the model is read. The dispatcher refuses a SWE plan without the
+    // SWE opt-in.
     if a.vram_flag.as_deref() == Some("gpu-amg-vram")
-        && a.allow_unqualified
-            .iter()
-            .any(|key| key == fast_unsteady_2d::route::UNQUALIFIED_GPU_DW_VRAM)
+        && (a.allow_unqualified.iter().any(|key| {
+            key == fast_unsteady_2d::route::UNQUALIFIED_GPU_DW_VRAM
+                || key == fast_unsteady_2d::route::UNQUALIFIED_GPU_SWE
+        }) || fast_unsteady_2d::route::gpu_swe_env())
     {
         a.backend = a.vram_flag.take();
     }
@@ -970,8 +986,9 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
     let o = fast_unsteady_gpu_dw_cuda::options();
     let s = fast_unsteady_gpu_dw_cuda::stats();
     let cpu = fast_unsteady_linalg::amg::options();
+    let swe = fast_unsteady_gpu_dw_cuda::vram_swe_stats();
     // The plugin is named only when this run loaded it; asking otherwise would load it now.
-    let plugin = (s.solves > 0 || s.vram_dw.vram_dw_steps > 0)
+    let plugin = (s.solves > 0 || s.vram_dw.vram_dw_steps > 0 || swe.is_some())
         .then(|| fast_unsteady_gpu_dw_cuda::AgmgLibrary::global().ok())
         .flatten()
         .map(|library| library.loaded_path().to_owned());
@@ -1057,6 +1074,18 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
                 "iters": s.vram_dw.rebuilds_iters,
             },
         },
+        "vram_swe": swe.map(|swe| json!({
+            "steps": swe.steps,
+            "sweeps": swe.sweeps,
+            "pressure_solves": swe.pressure_solves,
+            "krylov_iters_total": swe.krylov_iters,
+            "gpu_solve_s": swe.solve_s,
+            "gpu_refresh_s": swe.refresh_s,
+            "gpu_step_s": swe.step_s,
+            "readback_s": swe.readback_s,
+            "vram_used_bytes": swe.vram_used_bytes,
+            "device_name": swe.device_name,
+        })),
     })
 }
 
@@ -1248,6 +1277,18 @@ fn run(argv: &[String]) -> ExitCode {
         Ok(on) => on,
         Err(e) => return fail(2, e),
     };
+    let direct_xs_split =
+        match fast_unsteady_2d::env_switch_default_on(fast_unsteady_2d::DIRECT_XS_SPLIT_ENV) {
+            Ok(on) => on,
+            Err(e) => return fail(2, e),
+        };
+    if !direct_xs_split {
+        eprintln!(
+            "fast-unsteady: note: {}=0 (the earlier rule: a downstream reach-end flow is split \
+             over the mapped faces by face conveyance).",
+            fast_unsteady_2d::DIRECT_XS_SPLIT_ENV
+        );
+    }
     let dw_discharge_after_floor = match fast_unsteady_2d::discharge_after_floor_from_env() {
         Ok(on) => on,
         Err(e) => return fail(2, e),
@@ -1398,7 +1439,7 @@ fn run(argv: &[String]) -> ExitCode {
                 }
             }
             let t_open = Instant::now();
-            let b = match Bundle::open(Path::new(hdf), args.x.as_deref()) {
+            let b = match Bundle::open_shared(Path::new(hdf), args.x.as_deref()) {
                 Ok(b) => b,
                 Err(e) => return bundle_error(e),
             };
@@ -1825,12 +1866,14 @@ fn run(argv: &[String]) -> ExitCode {
             }
             let t_engine_end = t0.elapsed().as_secs_f64();
             let t_img = Instant::now();
-            let mut image =
-                match fast_unsteady_h5::image::read_image_passthrough(Path::new(hdf), &["Results"])
-                {
-                    Ok(i) => i,
-                    Err(e) => return fail(1, e),
-                };
+            // The plan's own objects, from the open bundle. Storms of one plan start from one
+            // image; a storm's copy of it holds the same stored chunks.
+            let mut image = match b.shared("h5.image", || {
+                fast_unsteady_h5::image::read_open_image_passthrough(&b.h5.file, &["Results"])
+            }) {
+                Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
+                Err(e) => return fail(1, e),
+            };
             let image_s = t_img.elapsed().as_secs_f64();
             let equations = fast_unsteady_bundle::ruleset::TwoDEquations::from_plan_parameters(
                 &b.summary.plan_parameters,

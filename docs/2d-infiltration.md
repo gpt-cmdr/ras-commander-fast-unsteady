@@ -5,9 +5,9 @@ Stage b of [2d-rain-adaptive.md](2d-rain-adaptive.md). The default infiltration 
 ([Percent impervious](#percent-impervious)), on a 2D-only diffusion-wave plan with one 2D flow
 area, a fixed time step and gridded rainfall. **Deficit and constant** without a
 percent-impervious layer is admitted by default in the same form, on diffusion wave and on
-fixed-step SWE-ELM ([qualification](#deficit-and-constant-qualification)). **Green-Ampt** can be
-enabled for qualification with its [opt-in](#scope-guard): it matches HEC-RAS 7.0.2 on the soils
-graded, but not on a soil near saturation ([Green-Ampt](#green-ampt)).
+fixed-step SWE-ELM ([qualification](#deficit-and-constant-qualification)). **Green-Ampt** without a
+percent-impervious layer is admitted by default in that form too, under continuous rain and with
+dry spells ([Green-Ampt](#green-ampt)).
 
 Gridded rainfall is admitted by default inside its qualified form (HEC-RAS 7.0 rule set, 2D-only
 diffusion wave, one 2D area, no structures, no storage areas; see
@@ -28,7 +28,7 @@ A scan of the public models available to this project:
 | Green-Ampt | Wetting Front Suction, Saturated Hydraulic Conductivity, Initial, Saturated and Residual Soil Water Content, Pore Size Distribution Index (no `Properties`) | none found |
 
 The curve-number method was qualified first on diffusion wave. Deficit and constant followed
-on diffusion wave and fixed-step SWE-ELM. Green-Ampt is behind its opt-in.
+on diffusion wave and fixed-step SWE-ELM, and then Green-Ampt on both.
 
 ## Rules
 
@@ -356,12 +356,12 @@ solves the ponded Green-Ampt form
     F1 - F0 - S ln((S + F1) / (S + F0)) = K dt
 
 from the water held above the front, `F0 = F - D`: the cumulative infiltration `F` less the
-drained depth `D`, which grows by `Ki dt` after each step with rain (Newton from an upper bound,
-which decreases monotonically to the root). The step infiltrates `min(F1 - F0, P)`, the rest of
-the step's rain `P` being excess; with nothing held above the front (`F0 <= 0` once drainage has
-started) the whole step's rain infiltrates. Only rain infiltrates: a dry step infiltrates
-nothing and keeps the state, and ponded water is not infiltrated (the native cumulative depth
-stays flat after the rain on cells 13 ft deep). The parameters are checked
+drained depth `D`, which grows by `Ki dt` on every step since infiltration began, wet or dry
+(Newton from an upper bound, which decreases monotonically to the root). The step infiltrates
+`min(F1 - F0, P)`, the rest of the step's rain `P` being excess; with nothing held above the
+front (`F0 <= 0` once drainage has started) the whole step's rain infiltrates. Only rain
+infiltrates: ponded water does not (the native cumulative depth stays flat after the rain on
+cells 13 ft deep). The parameters are checked
 (`theta_r <= theta_i <= theta_s <= 1`, `lambda > 0`). Outputs are the curve-number pair,
 `Cell Cumulative Infiltration Depth` and `Cell Cumulative Excess Depth` (inches, binary32). Note
 that the compiled layer stores per-cell binary32 values that differ from the authored ones in
@@ -372,11 +372,35 @@ closes the near-saturation gap of the earlier rule (0.0777 ft there). Back-solvi
 native step of a near-saturation storm with `K` = 1 in/hr gives `D / (Ki dt)` = 2.000, 3.000,
 ..., 14.000 on successive wet steps: the drained depth after `n` wet steps is exactly `n Ki dt`.
 
+**Pauses in the rain.** Once a cell has infiltrated, a step whose rain rate `r` is below `K`
+(none included) is a pause. Its rain infiltrates whole, and the water behind the front
+redistributes after Ogden and Saghafian (1997). The content `theta` behind the front starts at
+`theta_s` on the first step of the pause; with `d = theta - theta_i` and the held water `H`
+
+    d(theta)/dt = (d / H) [ r - Ki - ( K(theta) + K G d / H ) ]
+    K(theta) = K Se(theta)^(3 + 2/lambda)
+    G = psi (Se(theta)^e - Se(theta_i)^e) / (1 - Se(theta_i)^e),   e = 3 + 1/lambda
+
+One step takes the Euler value and the Heun value of this equation. Where the two differ by no
+more than 1e-4 the Heun value stands; otherwise a fourth-order Runge-Kutta increment is added to
+the Heun value, with the first slope kept from the start of the step. `H` moves linearly over the
+step from its value before the step's rain and drainage to the value after them.
+
+Rain at `K` or above after a pause enters through a second front: the same ponded form, from that
+front's own depth `F2` (zero at first), with `S2 = psi (theta_s - theta)`. The first front goes on
+redistributing with `r = 0` and takes all of the drainage until it is empty. When
+`F2 (theta_s - theta) >= H (theta - theta_i)` the second front has reached the first, and the two
+become one saturated front holding `F - D`.
+
+The form was found by running it free against the native increments of twelve references, one
+cell after another, with no native value fed back. Held water that moves through the stages (not
+its value at the start, the end or the middle of the step) is needed by two of them, and the
+merge test by three; its place before or after the step's drainage makes no difference on any.
+
 **References.** Chippewa_2D p02 with a Green-Ampt layer on every land-cover class, the same
 four-hour plan and 1 in storm as the deficit-and-constant references, 2-minute mapping output,
-one core, oneMKL, Linux, `--allow-unqualified-feature geometry.2d_infiltration_green_ampt`:
-
-Graded with the drainage rule (residual 0.05 and index 0.25 unless the variant sets them):
+one core, oneMKL, Linux, default admission (the SWE-ELM rows take `event.2d_rainfall`). Residual
+0.05 and index 0.25 unless the variant sets them:
 
 | Variant | psi (in) | K (in/hr) | theta_i | theta_s | Max WSE diff (ft) | Max rel flow diff | Volume gap (% inflow) | Max loss diff (in) | Bitwise datasets | Level |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -390,42 +414,53 @@ Graded with the drainage rule (residual 0.05 and index 0.25 unless the variant s
 | near saturation, K 1.0 | 6.0 | 1.0 | 0.44 | 0.46 | 0 | 0 | 1.77e-10 | 7.5e-9 | 69/87 | L2 |
 | near saturation, psi 12 | 12.0 | 0.30 | 0.44 | 0.46 | 0 | 0 | 1.23e-10 | 6.0e-8 | 67/87 | L2 |
 | theta_i 0.38 | 6.0 | 0.30 | 0.38 | 0.46 | 0 | 0 | 7.28e-11 | 3.0e-8 | 68/87 | L2 |
-| loam, SWE-ELM | 6.0 | 0.30 | 0.20 | 0.46 | 6.65e-3 | 6.1e-6 | 3.05e-7 | 6.0e-8 | 43/87 | L2 |
-| near saturation, SWE-ELM | 6.0 | 0.30 | 0.44 | 0.46 | 0.0107 | 4.3e-6 | 4.82e-7 | 6.0e-8 | 49/87 | fails (WSE) |
+| loam, SWE-ELM | 6.0 | 0.30 | 0.20 | 0.46 | 0 | 0 | 6.1e-11 | 6.0e-8 | 69/87 | L2 |
+| near saturation, SWE-ELM | 6.0 | 0.30 | 0.44 | 0.46 | 0 | 0 | 1.2e-10 | 6.0e-8 | 70/87 | L2 |
 
-Every loss difference is the binary32 output rounding. The SWE-ELM near-saturation case misses
-the 0.01 ft bar by 0.0007 ft with bitwise-equivalent loss series: the difference is the SWE-ELM
-hydraulics', not the loss rule's. The two SWE-ELM rows were graded before the SWE-ELM row-0 and
-starting-stage changes; with those changes
-and the earlier, ponded-only loss rule, loam on SWE-ELM was L2 at 6.10e-5 ft (59/87 datasets
-bitwise). Neither SWE-ELM row has been re-graded with both changes.
+Every loss difference is the binary32 output rounding. The two SWE-ELM rows missed or nearly missed
+the 0.01 ft bar before the SWE-ELM row-0 and starting-stage changes; with them, water surface and
+flow are bitwise.
 
-**Gap: rain after a dry spell.** The rule above is exact while rain is continuous. With the
-rain zeroed for some steps and then resumed (the gridded record's increments zeroed and
-re-accumulated), native infiltration recovers after the dry spell by a rule not established:
+**Rain after a dry spell.** The same plan with other storms (the gridded record rewritten), and
+three references whose single storm is zeroed for some steps and then resumed (`gap3`). Before the
+pause rule, those three missed by 0.197 ft, 0.335 ft and 0.383 ft. The soils are those of the table
+above; `mid` is the loam with an initial water content of 0.35. Every loss difference is below
+2e-6 in, and no wet/dry state differs:
 
-| Variant (rain frames zeroed) | Max WSE diff (ft) | Max rel flow diff | Max loss diff (in) | Wet/dry disagreements |
-|---|---:|---:|---:|---:|
-| near saturation (36-54) | 0.197 | 4.1e-3 | 0.0112 | 0 |
-| loam (40-50) | 0.335 | 0.0376 | 0.0304 | 9 |
-| near saturation, K 1.0 (36-54) | 0.383 | 0.0382 | 0.0297 | 469 |
+| Variant | Soils | Storm (rain rate, gaps) | Max WSE diff (ft) | Max rel flow diff | Volume gap (% inflow) | Bitwise datasets | Level |
+|---|---|---|---:|---:|---:|---:|---|
+| four bursts | loam, near saturation, mid | 3 in/hr; gaps of 36, 36 and 56 min | 0 | 0 | at most 2.3e-10 | 67/87 | L2 |
+| four bursts | clay | 2 in/hr, same gaps | 6.1e-5 | 0 | 1.0e-9 | 66/87 | L2 |
+| four bursts | sand | 12 in/hr, same gaps | 0 | 0 | 5.9e-10 | 69/87 | L2 |
+| nine bursts | loam, near saturation, mid | 6 in/hr; gaps of 4 to 8 min | 0 | 0 | at most 3.2e-10 | 68/87 | L2 |
+| nine bursts | clay | 4 in/hr, same gaps | 0 | 1.6e-9 | 3.0e-10 | 66/87 | L2 |
+| nine bursts | sand | 24 in/hr, same gaps | 0 | 0 | 4.5e-10 | 68/87 | L2 |
+| five bursts | loam | 3 in/hr; gaps of 4 to 40 min | 0 | 0 | 3.9e-10 | 67/87 | L2 |
+| five bursts | loam | 8 in/hr; gaps of 4 min | 0 | 0 | 1.8e-10 | 68/87 | L2 |
+| two bursts | loam | 3 in/hr; a gap of 16 min | 0 | 0 | 3.5e-11 | 68/87 | L2 |
+| rain below `K` in the pause | loam | 3, then 0.1, then 3 in/hr | 0 | 0 | 3.1e-10 | 68/87 | L2 |
+| varying rate | loam | 0.5, 2, 0.2, 2 and 0.6 in/hr, two gaps | 0 | 0 | 1.6e-10 | 67/87 | L2 |
+| `gap3` | loam; near saturation; near saturation, K 1.0 | one storm, interrupted | 0 | 0 | at most 7.1e-10 | 67/87, 68/87, 68/87 | L2 |
+| four bursts, SWE-ELM | loam, near saturation | 3 in/hr; gaps of 36, 36 and 56 min | 0 | 0 | 0 | 62/79, 61/79 | L2 |
 
-Letting `D` grow on dry steps as well fits the first case to 3e-8 in but leaves the K 1.0 case
-at 5.4e-3 in; back-solved, its drained depth after the gap is 12.5 `Ki dt` against 6 (wet steps
-only) and 14 (every step). The loam case recovers its full rain-limited capacity on the first
-wet step and then needs a drained depth that falls from 0.134 in to -0.044 in over four steps,
-which no single drained depth fits; a SWMM-style recovery (`sqrt(K) / 75` per hour) is too slow
-for it. Until a rule fits all three, Green-Ampt stays behind
-`--allow-unqualified-feature geometry.2d_infiltration_green_ampt`
-(`route::admitted::GREEN_AMPT_DIFFUSION_WAVE` and `GREEN_AMPT_SWE_ELM` are off): a storm with a
-dry spell is not expected to be within L2.
+The remaining non-bitwise datasets are the residual and iteration diagnostics, face velocities and
+volume-error attributes that also differ without a loss layer. The rule was found on twelve of these
+references. Six were graded afterwards with nothing adjusted, as its independent check: nine bursts
+on sand, clay, mid and near saturation, four bursts on mid, and the varying rate.
+
+The layer is admitted by default on both equation sets
+(`route::admitted::GREEN_AMPT_DIFFUSION_WAVE` and `GREEN_AMPT_SWE_ELM`).
 
 ## Evapotranspiration
 
-Not modeled; refused with `event.meteorology`. HEC-RAS 7.0.2 references (Chippewa_2D p02 with
-the deficit-and-constant base inputs and a constant evapotranspiration added through the
-unsteady flow file's `Met BC=Evapotranspiration` keys; one core, Linux) establish the storage
-and the size of the effect, not the rule:
+A constant rate in in/hr runs by default beside a qualified deficit-and-constant layer without
+percent impervious, on a HEC-RAS 7.0 2D-only diffusion-wave plan with one area, a fixed step,
+gridded rain, a computed start without 1D-2D warm-up steps, and no structures or storage areas
+(`route::admitted::EVAPOTRANSPIRATION_DEFICIT_CONSTANT`). Every other form is refused under
+`event.meteorology`, and no opt-in waives it: another mode or unit, Green-Ampt, curve number, no
+loss layer, SWE-ELM, SWE-LIA and Courant stepping. The references are Chippewa_2D p02 with the
+deficit-and-constant base inputs and a constant evapotranspiration added through the unsteady
+flow file's `Met BC=Evapotranspiration` keys, run on one core on Linux:
 
 - **Input.** `Mode=Constant` with `Constant Value` and `Constant Units` runs. In 7.0.2
   `Mode=Point Gage` stops with "Error processing event conditions" and `Mode=Point` with an
@@ -436,18 +471,48 @@ and the size of the effect, not the rule:
   `Cell Info`, `Cell Indexes`, `Cell Weights`, `Face Info`, `Face Indexes`, `Face Weights`), and
   `Event Conditions/Meteorology/Attributes` lists it beside the precipitation. The results gain
   `Cell Cumulative Evapotranspiration Depth` (rows by cells, ghost cells included).
-- **Rate.** The cumulative depth grows by the constant value times the elapsed hours in every
-  cell, wet or dry: 0.1 in/hr gives 0.00333 per 2-minute row (0.4 after 4 hours). A value of
-  4.8 with `Constant Units=mm/day` grows by 0.16 per row as well, the value per hour, so the unit
-  is not applied as labeled (reading it as mm/day would give 0.00667 mm per row).
+- **Rule (fitted to HEC-RAS 7.0.2 output, our own form).** Per cell and step, with the potential
+  depth `E = rate x dt`, standing water gives up `min(E, V / A)`: the cell's water volume at the
+  start of the step over its surface area. This holds on steps with rain too, and the water leaves
+  the cell as a negative source over the step. On a step without rain the soil gives up the rest
+  of `E`: the deficit of the deficit-and-constant layer grows by it, up to the maximum deficit.
+  On a step with rain the soil gives up nothing. A step counts as dry when the cell's rain rate
+  is below 1e-10 ft/s (`evapotranspiration::DRY_RAIN_RATE`). Two references whose rain steps up
+  from 1e-8 to 0.3 in/hr fix that threshold between 9.95e-11 and 1.004e-10 ft/s at both 0.5 and
+  0.1 in/hr. The trace of about 1e-11 ft/s that the rain interpolation leaves on the step after
+  a burst ends is therefore dry. Counting it as rain was what put two earlier references outside
+  L2 (0.143 ft and 0.044 ft).
+- **Rate.** The reported cumulative depth is the evaporation of surface water only. A cell that
+  stays wet grows by the constant value times the elapsed hours: 0.1 in/hr gives 0.00333 in per
+  2-minute row (0.4 in after 4 hours). A cell that stays dry reports zero, and a cell that turns
+  wet or dry reports part of the rate on some rows. The water taken from the soil is not in this
+  dataset. A value of 4.8 with `Constant Units=mm/day` grows by 0.16 per row, the value per hour,
+  so the unit is not applied as labeled (reading it as mm/day would give 0.00667 mm per row).
 - **Effect.** ET draws down ponded water (13 ft deep cells fall about 0.011 ft per row at the
   4.8 value against a rising reference) and raises the deficit of the loss layer: over the
   4-hour run, deficit-and-constant infiltration rises by 0.0145 in on average at 0.1 in/hr and
   by 0.227 in at the 4.8 value, with excess lower by the same amount and percolation lower by
   0.0008 in and 0.012 in. Water surfaces differ by up to 0.96 ft and 1.59 ft.
 
-Admission waits for a rule that splits the withdrawal between ponded water and the soil, says
-what happens on a dry cell, and settles the unit, each graded against these references.
+Graded with harness/compare.py against HEC-RAS 7.0.2 (one core, oneMKL, Linux, no opt-in). Rain
+times are minutes into the 4-hour run; ET is the constant potential rate:
+
+| Reference | Rain | ET (in/hr) | Max WSE (ft) | Max flow (relative) | Volume gap (% of inflow) | Bitwise | Grade |
+|---|---|---:|---:|---:|---:|---:|---|
+| stock storm | p02 gridded rain | 0.1 | 0 | 1.7e-9 | 5.3e-10 | 63/89 | L2 |
+| three bursts | 1.5 in/hr at 20-40, 80-100, 160-176 | 0.5 | 0 | 1.6e-9 | 1.2e-10 | 64/89 | L2 |
+| three light bursts | 0.3 in/hr, same times | 0.1 | 0 | 3.4e-9 | 5.7e-10 | 64/89 | L2 |
+| three light bursts | 0.3 in/hr, same times | 0.5 | 0 | 0 | 5.5e-11 | 67/89 | L2 |
+| rain staircase | 1e-8 to 0.3 in/hr in 4-minute steps, then 4 in/hr | 0.5 | 0 | 0 | 2.3e-10 | 66/89 | L2 |
+| rain staircase | the same | 0.1 | 0 | 3.2e-9 | 3.6e-10 | 65/89 | L2 |
+| storm with drizzle | 0.3, 0.02, 2, 0.01 and 2 in/hr | 0.3 | 0 | 2.7e-8 | 1.1e-10 | 62/89 | L2 |
+| six bursts, initial deficit 0.4 in, maximum 0.6 in | 3, 1, 0.5, 3, 1 and 3 in/hr | 0.8 | 0 | 5.2e-8 | 3.3e-10 | 63/89 | L2 |
+
+The two staircases fixed the dry threshold. The storm with drizzle and the six bursts were graded
+afterwards with nothing adjusted, as its independent check. The remaining non-bitwise datasets
+are the residual and iteration diagnostics, face velocities and volume-error attributes that also
+differ without evapotranspiration. Three HEC-RAS 7.0.2 runs stay refused: a value labelled
+`mm/day`, evapotranspiration beside Green-Ampt, and evapotranspiration without a loss layer.
 
 ## Curve number without precipitation
 
@@ -488,9 +553,9 @@ The 2D precheck reads each area's infiltration members and `Properties` names an
 | Key | When |
 |---|---|
 | `geometry.2d_infiltration_deficit_constant` | a deficit-and-constant layer outside its admitted form: the expected cell datasets and no `Properties`, with or without a native percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall (admitted by default; results include base-output cumulative percolation depth in inches). |
-| `geometry.2d_infiltration_green_ampt` | a Green-Ampt layer. Pass `--allow-unqualified-feature geometry.2d_infiltration_green_ampt` for exactly the eight native members (no `Properties`) without a percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall. Any other layer or context stays refused. |
+| `geometry.2d_infiltration_green_ampt` | a Green-Ampt layer outside its admitted form: exactly the eight native members (no `Properties`) without a percent-impervious layer, on a fixed-step 7.0 single-area 2D-only diffusion-wave or SWE-ELM plan with gridded rainfall (admitted by default). Any other layer or context stays refused. |
 | `geometry.2d_percent_impervious` | a percent-impervious layer (area or top level) other than exactly its three native members beside a qualified curve-number layer, or beside a qualified deficit-and-constant layer in its admitted context; the qualified layer under Courant-controlled stepping (gated with the rounding switch on) |
-| `event.meteorology` | an `Event Conditions/Meteorology/Evapotranspiration` group, in any mode ([Evapotranspiration](#evapotranspiration)) |
+| `event.meteorology` | an `Event Conditions/Meteorology/Evapotranspiration` group outside its admitted form: a constant in in/hr beside a qualified deficit-and-constant layer without percent impervious, on a fixed-step 7.0 single-area 2D-only diffusion-wave plan with gridded rain, a computed start and no structures or storage areas ([Evapotranspiration](#evapotranspiration)) |
 | `geometry.2d_infiltration` | any other layer; a curve-number layer whose members are not exactly the five per-cell datasets plus `Properties`, or whose only property is not `SCS Initial Loss Reset Time`; a curve-number layer on a plan with 1D reaches or more than one 2D area; a curve-number layer without gridded rainfall outside the inert form ([Curve number without precipitation](#curve-number-without-precipitation)); on diffusion wave, Courant-controlled stepping that reaches the reset time; on SWE-ELM, a fixed step (opt-in `geometry.2d_infiltration.swe_elm`), or Courant-controlled stepping that reaches the reset time or has a percent-impervious layer. A top-level group with an active area layer also refuses (see below). |
 
 ### Courant stepping
@@ -555,11 +620,12 @@ carries infiltration or impervious parameters, the capability report lists the g
 
 ## Still to establish
 
-- Deficit and constant with Courant stepping or evapotranspiration.
-- Green-Ampt after a dry spell (the recovery rule above), with a percent-impervious layer, or
-  under Courant stepping.
-- Evapotranspiration: the split between ponded water and the soil of the loss layer, the
-  dry-cell rule, and the meaning of `Constant Units` (see below).
+- Deficit and constant with Courant stepping.
+- Green-Ampt with a percent-impervious layer, under Courant stepping, or with
+  evapotranspiration.
+- Evapotranspiration outside its admitted form: units other than in/hr (the meaning of
+  `Constant Units`), a time-varying record, Green-Ampt or no loss layer, Courant stepping,
+  SWE-ELM, and restarts.
 - An L2 hydraulic grade for diffusion-wave Courant stepping with curve-number infiltration and a
   reset. The derived BaldEagle p06 reference has the loss series bitwise across its reset
   (above), but its water surface fails L2 for reasons outside the loss. A curve-number reset

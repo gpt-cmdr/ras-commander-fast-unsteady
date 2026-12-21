@@ -24,10 +24,9 @@ use fast_unsteady_2d::dw::DwOptIns;
 use fast_unsteady_2d::route::admission::{BuildOptions, Gate, GateSet};
 use fast_unsteady_2d::{mesh_connection, route, same_mesh};
 use fast_unsteady_bundle::capability::{
-    Admissions, CENTERLINE_GATE_KEY, CapabilityReport, ENCROACHMENT_PLAN_KEY, Feature, Forms,
-    GATE_AND_CULVERT_KEY, IC_POINTS, INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY,
-    PUMP_RAMPS_KEY, PUMP_RULES_KEY, REACH_PUMP_KEY, REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES,
-    Support, XS_MINOR_LOSS_KEY,
+    Admissions, CENTERLINE_GATE_KEY, CapabilityReport, Feature, Forms, GATE_AND_CULVERT_KEY,
+    IC_POINTS, INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, REACH_PUMP_KEY,
+    REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, Support, XS_MINOR_LOSS_KEY,
 };
 use fast_unsteady_bundle::precipitation_hydrograph::KEY as AREA_PRECIPITATION;
 use fast_unsteady_bundle::ruleset::{RuleSet, TwoDEquations};
@@ -135,9 +134,6 @@ pub struct Options {
     /// Use the gate starting trials and standard gravity for inline gates
     /// (`--allow-unqualified-feature structure.inline_ic_native`; FD 1D plans).
     pub allow_unqualified_inline_ic: bool,
-    /// Admit culvert groups through an inline structure
-    /// (`--allow-unqualified-feature structure.inline_culvert`; FD 1D plans).
-    pub allow_unqualified_inline_culvert: bool,
     /// Evaluate the closed, sill, blended and submerged regimes of a broad-crested sluice gate
     /// (`--allow-unqualified-feature structure.inline_gate_regimes`; FD 1D plans).
     pub allow_unqualified_gate_regimes: bool,
@@ -151,8 +147,7 @@ pub struct Options {
     pub gates: GateSet,
     /// Unqualified FD 1D geometry layouts the caller opted in to
     /// (`--allow-unqualified-feature geometry.pool_network`, `geometry.lateral_gate_and_culvert`,
-    /// `bc.pump_rules`, `geometry.pump_ramps`, `geometry.reach_pump`, `plan.breach` and
-    /// `structure.inline_gate_centerline`).
+    /// `geometry.reach_pump`, `plan.breach` and `structure.inline_gate_centerline`).
     pub forms: Forms,
     /// The diffusion-wave rules the caller opted in to (`--allow-unqualified-feature
     /// native_iteration_cap|dw.native_partial_structure_seeds`). Each changes how a plan is solved
@@ -168,13 +163,19 @@ pub struct Options {
     pub allow_unqualified_dw_restart: bool,
     /// Name a restart written at midnight `2400` (`restart.write_time_name`; FD 1D writer).
     pub allow_unqualified_midnight_restart_name: bool,
+    /// Step a standalone diffusion-wave plan on the VRAM-resident CUDA engine under
+    /// `--solver gpu-amg-vram` (`--allow-unqualified-feature solver.gpu_dw_vram`).
+    pub allow_unqualified_gpu_dw_vram: bool,
+    /// Step a standalone SWE-ELM / SWE-LIA plan on the VRAM-resident CUDA engine under
+    /// `--solver gpu-amg-vram` (`--allow-unqualified-feature solver.gpu_swe`, or
+    /// `FAST_UNSTEADY_GPU_SWE=1`).
+    pub allow_unqualified_gpu_swe: bool,
 }
 
 impl Options {
     /// The inline forms the caller opted in to.
     pub(crate) fn inline_opt_ins(&self) -> InlineOptIns {
         InlineOptIns {
-            culverts: self.allow_unqualified_inline_culvert,
             gate_trials: self.allow_unqualified_inline_ic,
             gate_regimes: self.allow_unqualified_gate_regimes,
         }
@@ -226,19 +227,17 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::GreenAmpt.name(),
     Gate::PriorWaterSurface.name(),
     Gate::CoupledMultipleAreas.name(),
+    Gate::LateralCulvert2d.name(),
+    Gate::LateralGate2d.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
-    PUMP_RULES_KEY,
-    PUMP_RAMPS_KEY,
     REACH_PUMP_KEY,
-    ENCROACHMENT_PLAN_KEY,
     CENTERLINE_GATE_KEY,
     route::UNQUALIFIED_ITERATION_CAP,
     route::UNQUALIFIED_PARTIAL_STRUCTURE_SEEDS,
     UNQUALIFIED_MODIFIED_PULS,
     BRIDGE_CURVE_MEMORY_KEY,
     INLINE_IC_KEY,
-    INLINE_CULVERT_KEY,
     GATE_REGIMES_KEY,
     IC_POINTS,
     route::UNQUALIFIED_SHORT_STEP,
@@ -248,6 +247,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     route::UNQUALIFIED_WEIR_DECAY,
     same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
     route::UNQUALIFIED_GPU_DW_VRAM,
+    route::UNQUALIFIED_GPU_SWE,
     route::UNQUALIFIED_MULTIRATE_SCREENING,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
@@ -260,7 +260,8 @@ pub const BRIDGE_CURVE_MEMORY_KEY: &str = "structure.bridge_curve_memory";
 /// The opt-in for the inline-gate starting trials with standard gravity in the gate law.
 pub const INLINE_IC_KEY: &str = "structure.inline_ic_native";
 
-/// The opt-in for culvert groups through an inline structure.
+/// The feature culvert groups through an inline structure report. Admitted by default; it is no
+/// longer an opt-in.
 pub const INLINE_CULVERT_KEY: &str = "structure.inline_culvert";
 /// The feature an inline weir with no gate groups reports. Admitted by default; it is no longer
 /// an opt-in.
@@ -293,19 +294,17 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::GreenAmpt.name(),
     Gate::PriorWaterSurface.name(),
     Gate::CoupledMultipleAreas.name(),
+    Gate::LateralCulvert2d.name(),
+    Gate::LateralGate2d.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
-    PUMP_RULES_KEY,
-    PUMP_RAMPS_KEY,
     REACH_PUMP_KEY,
-    ENCROACHMENT_PLAN_KEY,
     CENTERLINE_GATE_KEY,
     route::UNQUALIFIED_ITERATION_CAP,
     route::UNQUALIFIED_PARTIAL_STRUCTURE_SEEDS,
     UNQUALIFIED_MODIFIED_PULS,
     BRIDGE_CURVE_MEMORY_KEY,
     INLINE_IC_KEY,
-    INLINE_CULVERT_KEY,
     GATE_REGIMES_KEY,
     IC_POINTS,
     route::UNQUALIFIED_SHORT_STEP,
@@ -315,6 +314,7 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     route::UNQUALIFIED_WEIR_DECAY,
     same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
     route::UNQUALIFIED_GPU_DW_VRAM,
+    route::UNQUALIFIED_GPU_SWE,
     route::UNQUALIFIED_MULTIRATE_SCREENING,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
@@ -617,12 +617,27 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
             ));
         }
         if options.solver == SolverChoice::GpuAmgVram {
-            report.features.push(ok(
-                route::UNQUALIFIED_GPU_DW_VRAM,
-                "standalone fixed-step diffusion wave stepped by the experimental \
-                 VRAM-resident CUDA engine (unqualified: no HEC-RAS result has been compared \
-                 on this path)",
-            ));
+            // The SWE engine's opt-in also selects the backend; it does not admit this path.
+            report
+                .features
+                .push(if options.allow_unqualified_gpu_dw_vram {
+                    ok(
+                        route::UNQUALIFIED_GPU_DW_VRAM,
+                        "standalone fixed-step diffusion wave stepped by the experimental \
+                         VRAM-resident CUDA engine (unqualified: no HEC-RAS result has been \
+                         compared on this path)",
+                    )
+                } else {
+                    refuse(
+                        route::UNQUALIFIED_GPU_DW_VRAM,
+                        format!(
+                            "--solver gpu-amg-vram on diffusion wave needs \
+                             --allow-unqualified-feature {}",
+                            route::UNQUALIFIED_GPU_DW_VRAM
+                        ),
+                        "P06",
+                    )
+                });
         }
         if options.dw.partial_structure_seeds {
             report.features.push(ok(
@@ -763,7 +778,8 @@ fn fd(b: &Bundle, options: Options, features: &mut Vec<Feature>) -> Result<(), S
                     }
                 }
                 if model.uses_inline_culvert() {
-                    let detail = "inline culvert groups (opt-in, not compared with HEC-RAS)";
+                    let detail = "inline culvert groups without gates (L2 against HEC-RAS 7.0.2, \
+                                  derived ContExp fixtures)";
                     features.push(ok(INLINE_CULVERT_KEY, detail));
                 }
                 if model.uses_bare_inline_weir() {
@@ -1107,6 +1123,30 @@ fn two_d(
                 && let Some(refusal) = route::admission::solver_refusal(r.engine, backend)
             {
                 features.push(refuse(refusal.key, refusal.detail, refusal.planned));
+            }
+            if options.solver == SolverChoice::GpuAmgVram
+                && matches!(r.engine, route::Engine::SweElm | route::Engine::SweLia)
+            {
+                if options.allow_unqualified_gpu_swe {
+                    admitted.push(ok(
+                        route::UNQUALIFIED_GPU_SWE,
+                        "standalone SWE-ELM / SWE-LIA stepped by the experimental VRAM-resident \
+                         CUDA engine (single area, optionally with a non-breaching storage-area \
+                         connection; no Coriolis, wind, breach, same-mesh or mesh-to-mesh \
+                         connection, reference line, calibration region or additional face \
+                         output)",
+                    ));
+                } else {
+                    features.push(refuse(
+                        route::UNQUALIFIED_GPU_SWE,
+                        format!(
+                            "--solver gpu-amg-vram on {} needs --allow-unqualified-feature {}",
+                            r.engine.name(),
+                            route::UNQUALIFIED_GPU_SWE
+                        ),
+                        "GAP-22b",
+                    ));
+                }
             }
             if let Some(feature) = two_d_backend_unavailable(options.solver) {
                 features.push(feature);
@@ -1722,19 +1762,17 @@ mod tests {
                 "geometry.2d_infiltration_green_ampt",
                 "ic.prior_ws",
                 "geometry.coupled_2d_multiple_areas",
+                "structure.lateral_culvert_to_2d",
+                "structure.lateral_gate_to_2d",
                 "geometry.pool_network",
                 "geometry.lateral_gate_and_culvert",
-                "bc.pump_rules",
-                "geometry.pump_ramps",
                 "geometry.reach_pump",
-                "plan.encroachments",
                 "structure.inline_gate_centerline",
                 "native_iteration_cap",
                 "dw.native_partial_structure_seeds",
                 "geometry.modified_puls_experimental",
                 "structure.bridge_curve_memory",
                 "structure.inline_ic_native",
-                "structure.inline_culvert",
                 "structure.inline_gate_regimes",
                 "geometry.2d_ic_points",
                 "plan.2d_adaptive_time_step.short_step",
@@ -1744,6 +1782,7 @@ mod tests {
                 "plan.weir_submergence_decay_exponent",
                 "geometry.same_mesh_crest_above_last_knot",
                 "solver.gpu_dw_vram",
+                "solver.gpu_swe",
                 "solver.multirate_screening",
                 "run.slab_checkpoint",
                 "plan.2d_advanced_convergence",

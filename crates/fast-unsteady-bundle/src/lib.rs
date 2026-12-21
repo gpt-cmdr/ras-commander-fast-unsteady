@@ -19,6 +19,7 @@ pub mod hdf;
 pub mod lateral_inflow;
 pub mod lateral_weir;
 pub mod omitted_outputs;
+pub mod pool;
 pub mod precipitation_hydrograph;
 pub mod pump_rules;
 pub mod restart;
@@ -36,7 +37,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Errors that make a bundle unusable (as opposed to unsupported features, which are refusals).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum BundleError {
     /// The path does not name a plan HDF.
     Name(String),
@@ -135,6 +136,8 @@ pub struct Bundle {
     pub summary: BundleSummary,
     /// Process-unique identity of this open (see [`Bundle::instance`]).
     instance: u64,
+    /// The values shared with the other users of a pooled bundle ([`pool`]).
+    slots: Option<pool::Slots>,
 }
 
 /// Splits `<stem>.p##.tmp.hdf` or `<stem>.p##.hdf` into (stem, plan number, kind).
@@ -380,6 +383,7 @@ impl Bundle {
             h5,
             summary,
             instance,
+            slots: None,
         })
     }
 

@@ -36,11 +36,14 @@ nav:
       - 2D Rain & Adaptive Timestep: 2d-rain-adaptive.md
       - 2D Infiltration: 2d-infiltration.md
       - 2D Prior Water Surface: 2d-prior-ws.md
+      - 2D Lateral Culverts: 2d-lateral-culverts.md
+      - 2D Lateral Gates: 2d-lateral-gates.md
       - 2D Breach: 2d-breach.md
       - Breach Admission: breach-admission.md
       - Calibration Regions: calibration-regions.md
       - Restart File Writer: restart-write.md
       - GPU VRAM-Resident DW Solver: gpu-dw-vram.md
+      - GPU VRAM-Resident SWE Solver (opt-in): gpu-swe-vram.md
   - Benchmarks:
       - Thread Scaling (2026-12-04): benchmarks/2026-12-04-thread-scaling.md
       - Unified Sprint Matrix (2026-12-17): benchmarks/2026-12-17-unified-sprint.md

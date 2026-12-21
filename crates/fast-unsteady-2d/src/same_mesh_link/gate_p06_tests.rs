@@ -110,7 +110,7 @@ fn sayers() -> (SameMeshLink, FlowArea) {
     };
     let link = SameMeshLink {
         layout,
-        gate: Some(gate),
+        gate: Some(Arc::new(gate)),
         culvert: None,
         equation_overflow: None,
         user_curve: None,

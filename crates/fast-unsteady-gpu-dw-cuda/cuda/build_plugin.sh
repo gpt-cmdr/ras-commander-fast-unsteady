@@ -73,9 +73,15 @@ if [ -n "${GLIBC_VER}" ]; then
     fi
 fi
 
+# The SWE engine reproduces the CPU's binary64 arithmetic operation by operation, so its file is
+# compiled on its own without multiply-add contraction (-fmad=false); the other files keep theirs.
+SWE_OBJ="$(mktemp /tmp/swe_vram_engine_XXXXXX.o)"
+trap 'rm -f "${SWE_OBJ}" "${FIX_HDR:-}"' EXIT
+nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" -fmad=false \
+    -Xcompiler -fPIC -Xcompiler -ffp-contract=off -c swe_vram_engine.cu -o "${SWE_OBJ}"
 nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" \
     -Xcompiler -fPIC -shared \
-    agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu -o libfast_unsteady_gpu_agmg.so
+    agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu "${SWE_OBJ}" -o libfast_unsteady_gpu_agmg.so
 
 echo "Built: ${SCRIPT_DIR}/libfast_unsteady_gpu_agmg.so"
 
@@ -99,4 +105,17 @@ if command -v g++ >/dev/null 2>&1 && [ -f test_dw_vram.cpp ]; then
         -Wl,-rpath,'$ORIGIN' \
         -o test_dw_vram
     echo "Built: ${SCRIPT_DIR}/test_dw_vram"
+fi
+
+if command -v g++ >/dev/null 2>&1 && [ -f test_session_scheduler.cpp ]; then
+    g++ -O2 -std=c++17 -pthread test_session_scheduler.cpp -o test_session_scheduler
+    echo "Built: ${SCRIPT_DIR}/test_session_scheduler"
+fi
+
+if command -v g++ >/dev/null 2>&1 && [ -f test_swe_vram.cpp ]; then
+    g++ -O3 -std=c++17 test_swe_vram.cpp \
+        -L"${SCRIPT_DIR}" -lfast_unsteady_gpu_agmg \
+        -Wl,-rpath,'$ORIGIN' \
+        -o test_swe_vram
+    echo "Built: ${SCRIPT_DIR}/test_swe_vram"
 fi

@@ -1770,8 +1770,9 @@ static int run_lever_regression(const DwTestMesh& mesh) {
 
 // One storm on `mesh`: ten steps with the inflow scaled by `scale`. The freeze length of 4 makes
 // the hierarchy rebuild several times. Returns false, with the message in `error`, on any failure.
+// `device`, when given, receives the device the session ran on.
 static bool run_storm(const DwTestMesh& mesh, double scale, std::vector<double>& state,
-                      std::string& error) {
+                      std::string& error, int32_t* device = nullptr) {
     FuGpuDwMeshDesc mdesc = mesh.desc();
     FuGpuDwConfig cfg = default_dw_cfg(1e-9);
     cfg.agmg.freeze_steps = 4;
@@ -1781,6 +1782,7 @@ static bool run_storm(const DwTestMesh& mesh, double scale, std::vector<double>&
         error = fu_gpu_dw_last_error(nullptr);
         return false;
     }
+    if (device) *device = fu_gpu_dw_session_device(h);
     std::vector<FuGpuDwFluxBc> flux_bcs;
     std::vector<FuGpuDwNormalDepthBc> nd_bcs;
     for (int32_t y = 260; y < 365; ++y) {
@@ -1901,6 +1903,116 @@ static int run_shared_session_test(const DwTestMesh& mesh) {
     return failures;
 }
 
+// Storms placed over every visible device end bit for bit as on device 0 alone (between cards of
+// one model), each device counts its own, and all memory comes back. With one card this covers the
+// same code with a list of one; `test_session_scheduler` covers the choice between several.
+static int run_device_placement_test(const DwTestMesh& mesh) {
+    std::printf("\n--- Test 6: Storms placed on devices ---\n");
+    int failures = 0;
+    auto check = [&](bool pass, const char* what) {
+        std::printf("  [%s] %s\n", pass ? "PASS" : "FAIL", what);
+        if (!pass) failures++;
+    };
+    int32_t visible = 0;
+    check(fu_gpu_dw_device_count(&visible) == FU_GPU_AGMG_OK && visible > 0, "devices are counted");
+    const int32_t missing[] = {0, visible}, twice[] = {0, 0}, negative[] = {-1};
+    check(fu_gpu_dw_set_devices(missing, nullptr, 2) == FU_GPU_AGMG_ERR_NO_DEVICE,
+          "a device that is not there is refused");
+    check(fu_gpu_dw_set_devices(twice, nullptr, 2) == FU_GPU_AGMG_ERR_INVALID_ARG,
+          "a device listed twice is refused");
+    check(fu_gpu_dw_set_devices(negative, nullptr, 1) == FU_GPU_AGMG_ERR_NO_DEVICE,
+          "a negative device is refused");
+
+    const std::vector<double> scales = {1.0, 0.8, 1.25, 0.9, 1.1};
+    const size_t storms = scales.size();
+    std::vector<std::vector<double>> solo(storms), placed(storms);
+    std::vector<std::string> errors(storms);
+    fu_gpu_dw_set_shared_sessions(0);
+    for (size_t s = 0; s < storms; ++s) {
+        if (!run_storm(mesh, scales[s], solo[s], errors[s])) {
+            std::fprintf(stderr, "  [FAIL] solo storm %zu: %s\n", s, errors[s].c_str());
+            return failures + 1;
+        }
+    }
+
+    std::vector<int32_t> ids;
+    std::vector<FuGpuDwDeviceStats> before(static_cast<size_t>(visible));
+    std::vector<FuGpuAgmgDeviceInfo> free_before(static_cast<size_t>(visible));
+    bool one_model = true;
+    for (int32_t d = 0; d < visible; ++d) {
+        ids.push_back(d);
+        fu_gpu_dw_device_stats(d, &before[static_cast<size_t>(d)]);
+        FuGpuAgmgDeviceInfo& info = free_before[static_cast<size_t>(d)];
+        info.device_id = d;
+        if (fu_gpu_agmg_probe(&info) != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] probe %d: %s\n", d, fu_gpu_agmg_last_error(nullptr));
+            return failures + 1;
+        }
+        one_model = one_model && std::strcmp(info.name, free_before[0].name) == 0;
+    }
+
+    // A cap that one session exceeds rules its device out.
+    const std::vector<uint64_t> tiny(ids.size(), 64ULL << 20);
+    check(fu_gpu_dw_set_devices(ids.data(), tiny.data(), visible) == FU_GPU_AGMG_OK,
+          "a cap per device is taken");
+    std::vector<double> none;
+    std::string refused;
+    check(!run_storm(mesh, 1.0, none, refused) &&
+              refused.find("budget exceeded") != std::string::npos,
+          "a storm over every device's cap is refused");
+
+    check(fu_gpu_dw_set_devices(ids.data(), nullptr, visible) == FU_GPU_AGMG_OK,
+          "every visible device is listed");
+    fu_gpu_dw_set_shared_sessions(1);
+    std::vector<uint8_t> ok(storms, 0);
+    std::vector<int32_t> device(storms, -1);
+    {
+        std::vector<std::thread> threads;
+        for (size_t s = 0; s < storms; ++s) {
+            threads.emplace_back([&, s] {
+                ok[s] = run_storm(mesh, scales[s], placed[s], errors[s], &device[s]) ? 1 : 0;
+            });
+        }
+        for (auto& t : threads) t.join();
+    }
+    std::vector<uint64_t> per_device(static_cast<size_t>(visible), 0);
+    for (size_t s = 0; s < storms; ++s) {
+        if (!ok[s]) std::fprintf(stderr, "  storm %zu: %s\n", s, errors[s].c_str());
+        const bool listed = device[s] >= 0 && device[s] < visible;
+        if (listed) per_device[static_cast<size_t>(device[s])]++;
+        const bool same = solo[s].size() == placed[s].size() && !solo[s].empty() &&
+                          std::memcmp(solo[s].data(), placed[s].data(),
+                                      solo[s].size() * sizeof(double)) == 0;
+        check(ok[s] && listed && (same || !one_model), "placed storm is bitwise identical to solo");
+    }
+    for (int32_t d = 0; d < visible; ++d) {
+        const size_t k = static_cast<size_t>(d);
+        FuGpuDwDeviceStats after{};
+        fu_gpu_dw_device_stats(d, &after);
+        std::printf("  device %d: %llu storms, at most %d at once, shared %.1f MiB, saved %.1f MiB\n",
+                    d, static_cast<unsigned long long>(after.sessions - before[k].sessions),
+                    after.live_peak, static_cast<double>(after.shared_peak_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(after.saved_peak_bytes) / (1024.0 * 1024.0));
+        check(after.sessions - before[k].sessions == per_device[k] && per_device[k] > 0,
+              "the device counts its storms, and had some");
+        check(after.live == 0 && after.reserved_bytes == 0 && after.shared_bytes == 0 &&
+                  after.saved_bytes == 0,
+              "nothing stays booked on the device");
+    }
+
+    // A listed device serves sessions that do not run at once as well.
+    fu_gpu_dw_set_shared_sessions(0);
+    std::vector<double> alone;
+    int32_t alone_on = -1;
+    check(run_storm(mesh, scales[0], alone, errors[0], &alone_on) && alone_on >= 0 &&
+              (!one_model || (alone.size() == solo[0].size() &&
+                              std::memcmp(alone.data(), solo[0].data(),
+                                          alone.size() * sizeof(double)) == 0)),
+          "a storm alone on the list is bitwise identical to solo");
+    check(fu_gpu_dw_set_devices(nullptr, nullptr, 0) == FU_GPU_AGMG_OK, "the list is cleared");
+    return failures;
+}
+
 int main() {
     std::printf("=== Full VRAM-Resident P06 2D Diffusion Wave Live Verification ===\n");
     FuGpuAgmgDeviceInfo dev{};
@@ -1970,6 +2082,7 @@ int main() {
     failures += run_500k_benchmark(1e-9, mesh500k);
     failures += run_lever_regression(mesh500k);
     failures += run_shared_session_test(mesh500k);
+    failures += run_device_placement_test(mesh500k);
 
     std::printf("\n=== Summary: %s (failures=%d) ===\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
     return failures == 0 ? 0 : 1;

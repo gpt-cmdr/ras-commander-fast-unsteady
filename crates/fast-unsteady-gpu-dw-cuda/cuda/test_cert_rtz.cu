@@ -5,10 +5,12 @@
 // switch selects, off and on, through a real solve; it then stays on.
 //
 // The plugin source is included so the tests drive the exact device kernels the solver runs:
-//   1. RTZ: `q16_mag_rd` (device, __ddiv_rd) equals the exact floor(65536 m / d) of the host
-//      twin `q16_mag_exact_host` on the 2x2 counterexample (a11 = 5, a12 = -(3.75 - 2^-51):
-//      49151, where multiplying by a rounded 1 / a11 stores 49152) and on a random batch with
-//      exact quotient boundaries.
+//   1. RTZ: the multiply-and-correct floor `q16_mag_rtz` (device, one reciprocal per row) equals
+//      the host `q16_mag_exact_host` and an independent __ddiv_rd reference on the 2x2
+//      counterexample (a11 = 5, a12 = -(3.75 - 2^-51): 49151, where multiplying by a rounded
+//      1 / a11 stores 49152), on a random batch with exact quotient boundaries, and on an
+//      adversarial batch (near-integer quotients, extreme exponents, m >= d, m > 2^900).
+//      Times the refresh kernel against the OPT-6 per-entry __ddiv_rd rebuild.
 //   2. Dry-cell exactness: a dry cell (row sum 0) coupled to a wet one, with nonnegative
 //      residuals, has max |e| equal to the Schur-Collatz bound (ratio 1 to 1e-12), where the
 //      row-sum bound is unbounded and the legacy floor under-estimates.
@@ -23,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <utility>
 #include <vector>
@@ -39,12 +42,28 @@ namespace cert_rtz_test {
         }                                                                                \
     } while (0)
 
-__global__ void q16_rd_batch_kernel(int n, const double* m, const double* d, double* out) {
+// `mode` 0: the solver's multiply-and-correct floor (`q16_mag_rtz` with the per-row reciprocal
+// 1 / d, as the rebuild kernels call it); 1: the independent directed-rounding reference
+// floor(__ddiv_rd(m, d) * 2^16) clamped to [0, 65535] (the OPT-6 device form, kept as the oracle).
+__global__ void q16_rd_batch_kernel(int n, const double* m, const double* d, double* out, int mode) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = q16_mag_rd(m[i], d[i]);
+    if (i >= n) return;
+    if (mode == 0) {
+        out[i] = q16_mag_rtz(m[i], d[i], 1.0 / d[i]);
+        return;
+    }
+    const double mi = m[i], di = d[i];
+    if (!(di > 1e-300) || !(mi > 0.0)) {
+        out[i] = 0.0;
+        return;
+    }
+    double mag = floor(__ddiv_rd(mi, di) * 65536.0);
+    if (!(mag >= 0.0)) mag = 0.0;
+    if (mag > 65535.0) mag = 65535.0;
+    out[i] = mag;
 }
 
-std::vector<double> device_q16(const std::vector<double>& m, const std::vector<double>& d) {
+std::vector<double> device_q16(const std::vector<double>& m, const std::vector<double>& d, int mode = 0) {
     const int n = static_cast<int>(m.size());
     double *dm = nullptr, *dd = nullptr, *dout = nullptr;
     T_CUDA(cudaMalloc(&dm, n * sizeof(double)));
@@ -52,7 +71,7 @@ std::vector<double> device_q16(const std::vector<double>& m, const std::vector<d
     T_CUDA(cudaMalloc(&dout, n * sizeof(double)));
     T_CUDA(cudaMemcpy(dm, m.data(), n * sizeof(double), cudaMemcpyHostToDevice));
     T_CUDA(cudaMemcpy(dd, d.data(), n * sizeof(double), cudaMemcpyHostToDevice));
-    q16_rd_batch_kernel<<<(n + 255) / 256, 256>>>(n, dm, dd, dout);
+    q16_rd_batch_kernel<<<(n + 255) / 256, 256>>>(n, dm, dd, dout, mode);
     T_CUDA(cudaGetLastError());
     std::vector<double> out(n);
     T_CUDA(cudaMemcpy(out.data(), dout, n * sizeof(double), cudaMemcpyDeviceToHost));
@@ -69,11 +88,12 @@ int test_rtz() {
     const double m0 = 3.75 - std::ldexp(1.0, -51);
     const double legacy = std::floor(m0 * (1.0 / d0) * 65536.0); // former reciprocal multiply
     const std::vector<double> dev = device_q16({m0}, {d0});
+    const std::vector<double> ref = device_q16({m0}, {d0}, 1);
     const double host = q16_mag_exact_host(m0, d0);
-    const bool ok0 = dev[0] == 49151.0 && host == 49151.0;
-    std::printf("  [%s] RTZ 2x2 counterexample: device __ddiv_rd=%.0f host exact=%.0f "
-                "(reciprocal multiply stored %.0f)\n",
-                ok0 ? "PASS" : "FAIL", dev[0], host, legacy);
+    const bool ok0 = dev[0] == 49151.0 && host == 49151.0 && ref[0] == 49151.0;
+    std::printf("  [%s] RTZ 2x2 counterexample: device multiply-and-correct=%.0f __ddiv_rd=%.0f "
+                "host exact=%.0f (reciprocal multiply stored %.0f)\n",
+                ok0 ? "PASS" : "FAIL", dev[0], ref[0], host, legacy);
     if (!ok0) ++fails;
 
     // Random batch: diagonally dominant magnitudes (m <= d), plus quotients placed exactly on,
@@ -99,18 +119,74 @@ int test_rtz() {
         d.push_back(dd);
     }
     const std::vector<double> got = device_q16(m, d);
-    size_t mismatch = 0, legacy_over = 0;
+    const std::vector<double> oracle = device_q16(m, d, 1);
+    size_t mismatch = 0, oracle_mismatch = 0, legacy_over = 0;
     for (size_t i = 0; i < m.size(); ++i) {
         const double want = q16_mag_exact_host(m[i], d[i]);
         if (got[i] != want) ++mismatch;
+        if (got[i] != oracle[i]) ++oracle_mismatch;
         double lg = std::floor(m[i] * (1.0 / d[i]) * 65536.0);
         lg = std::min(std::max(lg, 0.0), 65535.0);
         if (lg > want) ++legacy_over;
     }
-    std::printf("  [%s] RTZ batch: %zu of %zu device values differ from the exact floor "
-                "(reciprocal multiply rounded up %zu)\n",
-                mismatch == 0 ? "PASS" : "FAIL", mismatch, m.size(), legacy_over);
-    if (mismatch != 0) ++fails;
+    std::printf("  [%s] RTZ batch: %zu of %zu device values differ from the host exact floor, "
+                "%zu from the __ddiv_rd reference (reciprocal multiply rounded up %zu)\n",
+                (mismatch == 0 && oracle_mismatch == 0) ? "PASS" : "FAIL", mismatch, m.size(),
+                oracle_mismatch, legacy_over);
+    if (mismatch != 0 || oracle_mismatch != 0) ++fails;
+
+    // Adversarial batch: the full exponent range of d (1e-299 .. 1e299), weights above 1
+    // (clamp), subnormal and zero magnitudes, quotients one ulp around 65535/65536 and 65536,
+    // and non-finite inputs.
+    // The host floor is checked against the oracle too: the OPT-6 host twin returned 65535 once
+    // 65536 m overflowed (m > 2.7e303) even where m / d was far below 1.
+    std::vector<double> m2, d2;
+    for (int t = 0; t < 120000; ++t) {
+        double dd = std::ldexp(0.5 + u01(rng), static_cast<int>(u01(rng) * 1980.0) - 990);
+        const int kind = t % 6;
+        double mm;
+        if (kind == 0) mm = dd * u01(rng) * 4.0;                       // up to w = 4 (clamped)
+        else if (kind == 1) mm = std::nextafter(dd * (65535.0 / 65536.0), (t & 8) ? 0.0 : 1e300);
+        else if (kind == 2) mm = std::nextafter(dd, (t & 8) ? 0.0 : 1e300);
+        else if (kind == 3) mm = std::ldexp(u01(rng), -1060);           // subnormal magnitude
+        else if (kind == 4) mm = dd * std::ldexp(u01(rng), -(static_cast<int>(u01(rng) * 30.0)));
+        else {
+            // magnitudes beyond 2^900, where 65536 m overflows unless both are rescaled
+            dd = std::ldexp(0.5 + u01(rng), 900 + static_cast<int>(u01(rng) * 124.0));
+            mm = dd * u01(rng);
+        }
+        m2.push_back(mm);
+        d2.push_back(dd);
+    }
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double specials[][2] = {{0.0, 1.0}, {1.0, 0.0}, {1.0, 1e-300}, {1.0, 2e-300}, {1.0, inf},
+                                  {inf, 1.0}, {nan, 1.0}, {1.0, nan}, {-1.0, 1.0}, {1e308, 1e-10},
+                                  {1e-310, 1e300}, {1.7e308, 1.7e308}, {DBL_MAX, DBL_MAX},
+                                  {DBL_MAX, 1.0}, {1e-300, DBL_MAX}, {inf, inf},
+                                  {2.8e303, 1.7e308}, {1e300, 1e308}, {0x1p901, 0x1p902},
+                                  {0x1.fffffffffffffp899, 0x1p900}, {5.0 * 0x1p950, 0x1p953}};
+    for (const auto& s : specials) {
+        m2.push_back(s[0]);
+        d2.push_back(s[1]);
+    }
+    const std::vector<double> got2 = device_q16(m2, d2);
+    const std::vector<double> ora2 = device_q16(m2, d2, 1);
+    size_t mm2 = 0, om2 = 0;
+    for (size_t i = 0; i < m2.size(); ++i) {
+        if (got2[i] != q16_mag_exact_host(m2[i], d2[i])) ++mm2;
+        if (got2[i] != ora2[i]) {
+            ++om2;
+            if (om2 <= 5) {
+                std::fprintf(stderr, "    adversarial %zu: m=%a d=%a got %.0f ref %.0f\n", i, m2[i],
+                             d2[i], got2[i], ora2[i]);
+            }
+        }
+    }
+    std::printf("  [%s] RTZ adversarial: %zu of %zu device values differ from the host exact "
+                "floor, %zu from the __ddiv_rd reference\n",
+                (mm2 == 0 && om2 == 0) ? "PASS" : "FAIL", mm2, m2.size(), om2);
+    if (mm2 != 0 || om2 != 0) ++fails;
     return fails;
 }
 
@@ -234,6 +310,147 @@ int test_strict_switch() {
     std::printf("  [%s] strict switch on: schur-collatz stop, %zu of %zu weights off the exact "
                 "floor\n", strict_fails == 0 ? "PASS" : "FAIL", differ, total);
     return fails + strict_fails;
+}
+
+// Refresh-kernel cost: the OPT-6 per-entry `__ddiv_rd` Q0.16 rebuild against the
+// multiply-and-correct one (`build_q16_m_kernel`), on a 2M-row M-matrix with 6 off-diagonals
+// per row; the outputs must be identical.
+__global__ void legacy_build_q16_m_kernel(int n, const int32_t* __restrict__ row_ptr,
+                                          const int32_t* __restrict__ col_idx,
+                                          const double* __restrict__ val,
+                                          const double* __restrict__ diag,
+                                          uint16_t* __restrict__ val_q16) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double di = diag[i];
+    for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
+        double mag = 0.0;
+        const double m = -val[k];
+        if (col_idx[k] != i && di > 1e-300 && m > 0.0) {
+            mag = floor(__ddiv_rd(m, di) * 65536.0);
+            if (!(mag >= 0.0)) mag = 0.0;
+            if (mag > 65535.0) mag = 65535.0;
+        }
+        val_q16[k] = static_cast<uint16_t>(mag);
+    }
+}
+
+// The reciprocal-multiply rebuild floor(m * (1 / d) * 2^16) (not RTZ: it can store one step
+// above the exact floor), timed for comparison only.
+__global__ void recip_build_q16_m_kernel(int n, const int32_t* __restrict__ row_ptr,
+                                         const int32_t* __restrict__ col_idx,
+                                         const double* __restrict__ val,
+                                         const double* __restrict__ diag,
+                                         uint16_t* __restrict__ val_q16) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double di = diag[i];
+    const double inv = 1.0 / di;
+    for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
+        double mag = 0.0;
+        const double m = -val[k];
+        if (col_idx[k] != i && di > 1e-300 && m > 0.0) {
+            mag = floor(m * inv * 65536.0);
+            if (!(mag >= 0.0)) mag = 0.0;
+            if (mag > 65535.0) mag = 65535.0;
+        }
+        val_q16[k] = static_cast<uint16_t>(mag);
+    }
+}
+
+int test_refresh_cost() {
+    const int nx = 1414, n = nx * nx;
+    std::mt19937_64 rng(77);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::vector<int32_t> rp(1, 0), ci;
+    std::vector<double> val, diag(n);
+    for (int i = 0; i < n; ++i) {
+        const int x = i % nx;
+        const int nb[6] = {i - nx, i - 1, i + 1, i + nx, i - 2 * nx, i + 2 * nx};
+        double s = 0.0;
+        std::vector<std::pair<int, double>> row;
+        for (int t = 0; t < 6; ++t) {
+            const int j = nb[t];
+            if (j < 0 || j >= n || (t == 1 && x == 0) || (t == 2 && x == nx - 1)) continue;
+            const double c = 0.05 + u01(rng);
+            row.push_back({j, -c});
+            s += c;
+        }
+        diag[i] = s + u01(rng);
+        row.push_back({i, diag[i]});
+        std::sort(row.begin(), row.end());
+        for (auto& kv : row) {
+            ci.push_back(kv.first);
+            val.push_back(kv.second);
+        }
+        rp.push_back(static_cast<int32_t>(ci.size()));
+    }
+    const int nnz = static_cast<int>(ci.size());
+    int32_t *drp, *dci;
+    double *dval, *ddiag;
+    uint16_t *dq_new, *dq_old;
+    T_CUDA(cudaMalloc(&drp, (n + 1) * sizeof(int32_t)));
+    T_CUDA(cudaMalloc(&dci, nnz * sizeof(int32_t)));
+    T_CUDA(cudaMalloc(&dval, nnz * sizeof(double)));
+    T_CUDA(cudaMalloc(&ddiag, n * sizeof(double)));
+    T_CUDA(cudaMalloc(&dq_new, nnz * sizeof(uint16_t)));
+    T_CUDA(cudaMalloc(&dq_old, nnz * sizeof(uint16_t)));
+    T_CUDA(cudaMemcpy(drp, rp.data(), (n + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+    T_CUDA(cudaMemcpy(dci, ci.data(), nnz * sizeof(int32_t), cudaMemcpyHostToDevice));
+    T_CUDA(cudaMemcpy(dval, val.data(), nnz * sizeof(double), cudaMemcpyHostToDevice));
+    T_CUDA(cudaMemcpy(ddiag, diag.data(), n * sizeof(double), cudaMemcpyHostToDevice));
+    // The solver kernel's Jacobi reciprocals (read by its default path only; `exact` is on here).
+    std::vector<double> inv(n);
+    for (int i = 0; i < n; ++i) inv[i] = 1.0 / diag[i];
+    double* dinv = nullptr;
+    T_CUDA(cudaMalloc(&dinv, n * sizeof(double)));
+    T_CUDA(cudaMemcpy(dinv, inv.data(), n * sizeof(double), cudaMemcpyHostToDevice));
+    cudaEvent_t a, b;
+    T_CUDA(cudaEventCreate(&a));
+    T_CUDA(cudaEventCreate(&b));
+    const int g = (n + 255) / 256, reps = 20;
+    float ms_old = 0.0f, ms_new = 0.0f, ms_rcp = 0.0f;
+    uint16_t* dq_rcp = nullptr;
+    T_CUDA(cudaMalloc(&dq_rcp, nnz * sizeof(uint16_t)));
+    for (int pass = 0; pass < 2; ++pass) { // pass 0 warms up
+        T_CUDA(cudaEventRecord(a));
+        for (int r = 0; r < reps; ++r) recip_build_q16_m_kernel<<<g, 256>>>(n, drp, dci, dval, ddiag, dq_rcp);
+        T_CUDA(cudaEventRecord(b));
+        T_CUDA(cudaEventSynchronize(b));
+        T_CUDA(cudaEventElapsedTime(&ms_rcp, a, b));
+        T_CUDA(cudaEventRecord(a));
+        for (int r = 0; r < reps; ++r) legacy_build_q16_m_kernel<<<g, 256>>>(n, drp, dci, dval, ddiag, dq_old);
+        T_CUDA(cudaEventRecord(b));
+        T_CUDA(cudaEventSynchronize(b));
+        T_CUDA(cudaEventElapsedTime(&ms_old, a, b));
+        T_CUDA(cudaEventRecord(a));
+        for (int r = 0; r < reps; ++r) build_q16_m_kernel<<<g, 256>>>(n, drp, dci, dval, ddiag, dinv, true, dq_new, nullptr);
+        T_CUDA(cudaEventRecord(b));
+        T_CUDA(cudaEventSynchronize(b));
+        T_CUDA(cudaEventElapsedTime(&ms_new, a, b));
+    }
+    T_CUDA(cudaGetLastError());
+    std::vector<uint16_t> qn(nnz), qo(nnz);
+    T_CUDA(cudaMemcpy(qn.data(), dq_new, nnz * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    T_CUDA(cudaMemcpy(qo.data(), dq_old, nnz * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    std::vector<uint16_t> qr(nnz);
+    T_CUDA(cudaMemcpy(qr.data(), dq_rcp, nnz * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    size_t diff = 0, rcp_over = 0;
+    for (int k = 0; k < nnz; ++k) {
+        diff += (qn[k] != qo[k]) ? 1 : 0;
+        rcp_over += (qr[k] > qo[k]) ? 1 : 0;
+    }
+    std::printf("  [%s] refresh kernel, %d rows / %d nonzeros: __ddiv_rd %.3f ms, "
+                "multiply-and-correct %.3f ms (%.2fx), reciprocal multiply %.3f ms (%zu values "
+                "above the exact floor); %zu values differ\n",
+                diff == 0 ? "PASS" : "FAIL", n, nnz, ms_old / reps, ms_new / reps,
+                (ms_new > 0.0f) ? ms_old / ms_new : 0.0, ms_rcp / reps, rcp_over, diff);
+    cudaFree(dq_rcp);
+    cudaFree(dinv);
+    cudaFree(drp); cudaFree(dci); cudaFree(dval); cudaFree(ddiag); cudaFree(dq_new); cudaFree(dq_old);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return diff == 0 ? 0 : 1;
 }
 
 // Symmetric sparse matrix in full CSR with explicit diagonal, plus the engine-side inputs.
@@ -503,6 +720,7 @@ int main() {
     int fails = 0;
     fails += test_strict_switch();
     fails += test_rtz();
+    fails += test_refresh_cost();
     fails += test_dry_cell_exactness();
     fails += test_random_soundness();
     std::printf("%s (%d failing)\n", fails == 0 ? "ALL PASS" : "FAILURES", fails);

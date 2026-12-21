@@ -63,11 +63,17 @@ pub enum Gate {
     /// One finite-difference reach whose lateral weirs reach two or more diffusion-wave areas,
     /// with or without storage-area pools beside them.
     CoupledMultipleAreas,
+    /// A circular culvert group through a finite-difference lateral structure into a
+    /// diffusion-wave area.
+    LateralCulvert2d,
+    /// A prescribed sluice-gate group through a finite-difference lateral structure into a
+    /// diffusion-wave area.
+    LateralGate2d,
 }
 
 impl Gate {
     /// Every gate, in declaration order.
-    pub const ALL: [Gate; 16] = [
+    pub const ALL: [Gate; 18] = [
         Self::CoupledBridges,
         Self::DirectInterface,
         Self::CoupledSweElm,
@@ -84,6 +90,8 @@ impl Gate {
         Self::GreenAmpt,
         Self::PriorWaterSurface,
         Self::CoupledMultipleAreas,
+        Self::LateralCulvert2d,
+        Self::LateralGate2d,
     ];
 
     /// The key `--allow-unqualified-feature` accepts and the capability report names.
@@ -105,6 +113,8 @@ impl Gate {
             Self::GreenAmpt => super::INFILTRATION_GREEN_AMPT,
             Self::PriorWaterSurface => super::PRIOR_WS_KEY,
             Self::CoupledMultipleAreas => super::COUPLED_MULTI_AREA,
+            Self::LateralCulvert2d => super::LATERAL_CULVERT_2D,
+            Self::LateralGate2d => super::LATERAL_GATE_2D,
         }
     }
 
@@ -122,17 +132,19 @@ impl Gate {
                 | Self::CoupledSweElm
                 | Self::CoupledFv1d
                 | Self::CoupledMultipleAreas
+                | Self::LateralCulvert2d
+                | Self::LateralGate2d
         )
     }
 
-    const fn bit(self) -> u16 {
-        1 << (self as u16)
+    const fn bit(self) -> u32 {
+        1 << (self as u32)
     }
 }
 
 /// The gates a caller opted in to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GateSet(u16);
+pub struct GateSet(u32);
 
 impl GateSet {
     #[must_use]
@@ -405,10 +417,20 @@ const AMG_ADMITTED_ENGINES: [Engine; 2] = [Engine::DiffusionWave, Engine::Couple
 /// SWE-ELM is outside it: its AMG
 /// comparisons (Chippewa p02 off by 0.371 ft, BE19 SWE failing at a 1e-6 tolerance) are outside
 /// L2, so no tier is claimed there and the solve does not start.
+///
+/// The VRAM-resident backend (`gpu-amg-vram`) has its own drivers: standalone diffusion wave,
+/// and standalone SWE-ELM / SWE-LIA, which runs only under its opt-in
+/// ([`super::UNQUALIFIED_GPU_SWE`], checked by the dispatcher and `solve`).
 pub fn solver_refusal(engine: Engine, backend: Backend) -> Option<Refusal> {
-    // The VRAM-resident driver steps one standalone fixed-step area only; the coupled
-    // diffusion-wave engine the other AMG solvers admit is outside its form.
-    if backend == Backend::GpuAmgVram && engine != Engine::DiffusionWave {
+    // The VRAM-resident drivers step one standalone area only; the coupled engines the other
+    // AMG solvers admit are outside their form.
+    if backend == Backend::GpuAmgVram {
+        if matches!(
+            engine,
+            Engine::DiffusionWave | Engine::SweElm | Engine::SweLia
+        ) {
+            return None;
+        }
         return Some(refusal(
             AMG_ROUTE_UNQUALIFIED,
             format!(
@@ -541,6 +563,13 @@ mod admission_tests {
             "event.2d_rainfall.straddling_step"
         );
         assert!(!Gate::RainStraddlingStep.applies_to_coupled());
+        assert_eq!(
+            Gate::LateralCulvert2d.name(),
+            "structure.lateral_culvert_to_2d"
+        );
+        assert_eq!(Gate::LateralGate2d.name(), "structure.lateral_gate_to_2d");
+        assert!(Gate::LateralCulvert2d.applies_to_coupled());
+        assert!(Gate::LateralGate2d.applies_to_coupled());
     }
 
     #[test]
@@ -828,6 +857,29 @@ mod amg_solver_tests {
                     backend.name(),
                     engine.name()
                 );
+            }
+        }
+    }
+
+    /// The VRAM-resident backend admits the standalone diffusion-wave and SWE engines (the SWE
+    /// engines under their own opt-in, which `solve` and the dispatcher check) and refuses every
+    /// coupled engine.
+    #[test]
+    fn vram_backend_admits_the_standalone_engines_only() {
+        for engine in ENGINES {
+            let admitted = solver_refusal(engine, Backend::GpuAmgVram).is_none();
+            assert_eq!(
+                admitted,
+                matches!(
+                    engine,
+                    Engine::DiffusionWave | Engine::SweElm | Engine::SweLia
+                ),
+                "{}",
+                engine.name()
+            );
+            if !admitted {
+                let refused = solver_refusal(engine, Backend::GpuAmgVram).unwrap();
+                assert_eq!(refused.key, AMG_ROUTE_UNQUALIFIED);
             }
         }
     }

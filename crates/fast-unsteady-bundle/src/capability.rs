@@ -68,8 +68,8 @@ impl CapabilityReport {
 }
 
 /// Pump-station operation rules switch pumps on rule logic, not on the geometry `WS On` /
-/// `WS Off` elevations. The plan HDF does not show them and no engine evaluates them, so a plan
-/// that carries any is refused.
+/// `WS Off` elevations. The plan HDF does not show them. The 1D pump engine applies the operations
+/// [`pump_rules_admissible`] lists for an admitted station; a plan with any other is refused.
 fn pump_rule_refusal(rules: &crate::pump_rules::PumpRules) -> Option<Feature> {
     if rules.operations.is_empty() {
         return None;
@@ -77,8 +77,8 @@ fn pump_rule_refusal(rules: &crate::pump_rules::PumpRules) -> Option<Feature> {
     Some(refuse(
         "bc.operation_rules",
         format!(
-            "{} pump-station operation(s) in {} rule set(s): {}; the 1D pump engine switches \
-             pumps on the geometry WS On/WS Off elevations and evaluates no rules",
+            "{} pump-station operation(s) in {} rule set(s): {}; the 1D pump engine applies \
+             on, off, WSEL On and station-maximum operations of one admitted pump station only",
             rules.operations.len(),
             rules.sets,
             rules.summary()
@@ -87,8 +87,7 @@ fn pump_rule_refusal(rules: &crate::pump_rules::PumpRules) -> Option<Feature> {
     ))
 }
 
-/// Whether every pump-station operation is one the 1D pump engine can apply when the caller
-/// opts in.
+/// Whether every pump-station operation is one the 1D pump engine applies.
 fn pump_rules_admissible(rules: &crate::pump_rules::PumpRules) -> bool {
     !rules.operations.is_empty()
         && rules.operations.iter().all(|function| {
@@ -179,9 +178,11 @@ pub fn is_encroachment_key(key: &str) -> bool {
     matches!(key, ENCROACHMENT_PLAN_KEY | ENCROACHMENT_TABLE_KEY)
 }
 
-/// Encroachment inputs the bundle carries. Refused by default: the solver reads the preprocessed
-/// property tables as they are and never reads `Plan Data/Encroachments`, so a plan with either
-/// marker would otherwise run without the solver knowing what the tables were built from.
+/// Encroachment inputs the bundle carries, as the finite-volume and 2D readers see them: refused.
+/// Those solvers read the preprocessed property tables as they are and never read
+/// `Plan Data/Encroachments`, so a plan with either marker would otherwise run without the solver
+/// knowing what the tables were built from. The 1D finite-difference route uses
+/// [`encroachment_features_with`].
 ///
 /// Both markers are checked independently. A plan group without the table marker means the
 /// preprocessor has not applied the stations; a table marker without the plan group means the
@@ -395,6 +396,9 @@ fn is_flag_metadata(h: &H5, group: &str) -> Result<bool> {
 enum Meteorology {
     Disabled,
     GriddedPrecipitation,
+    /// Gridded precipitation with an `Evapotranspiration` record beside it. The 2D route decides
+    /// whether the record and the plan are in the supported form.
+    PrecipitationAndEvapotranspiration,
     /// Wind forcing alone: the `Wind` record with its `Wind Speed`/`Wind Direction` (or velocity)
     /// inputs and the air density. The 2D route decides whether its form is supported.
     Wind,
@@ -412,24 +416,19 @@ const WIND_GROUPS: [&str; 6] = [
 ];
 
 /// Classifies `Event Conditions/Meteorology`. Period-cumulative gridded precipitation in inches
-/// (the native solver's materialized product) and wind alone are recognised.
+/// (the native solver's materialized product), the same with evapotranspiration, and wind alone
+/// are recognised.
 fn meteorology(h: &H5) -> Result<Meteorology> {
     const MET: &str = "Event Conditions/Meteorology";
     const PRECIP: &str = "Event Conditions/Meteorology/Precipitation";
-    let (groups, sets) = h.members(MET)?;
-    if groups.iter().any(|g| g == "Evapotranspiration") {
-        // HEC-RAS 7.0.2 removes it from ponded water and from the soil of the loss layer, and
-        // writes `Cell Cumulative Evapotranspiration Depth`; the engine has no rule for either
-        // (docs/2d-infiltration.md, "Evapotranspiration").
-        let mode = h
-            .attrs(&format!("{MET}/Evapotranspiration"))?
-            .get("Mode")
-            .and_then(|v| v.as_text())
-            .unwrap_or_default()
-            .to_string();
+    let (mut groups, sets) = h.members(MET)?;
+    let named = groups.len();
+    groups.retain(|g| g != "Evapotranspiration");
+    let evapotranspiration = groups.len() < named;
+    if evapotranspiration && groups != ["Precipitation"] {
         return Ok(Meteorology::Other(format!(
-            "evapotranspiration (Mode = {mode}) is not modeled: the engine has no rule for its \
-             removal from ponded water and soil"
+            "evapotranspiration beside meteorology groups {groups:?}; only beside gridded \
+             precipitation alone is it supported"
         )));
     }
     if groups.iter().any(|g| g == "Wind")
@@ -451,13 +450,20 @@ fn meteorology(h: &H5) -> Result<Meteorology> {
     let attrs = h.attrs(PRECIP)?;
     let text = |k: &str| attrs.get(k).and_then(|v| v.as_text()).unwrap_or_default();
     Ok(match text("Mode") {
+        "None" if evapotranspiration => {
+            Meteorology::Other("evapotranspiration without gridded precipitation".into())
+        }
         "None" => Meteorology::Disabled,
         "Gridded"
             if text("Data Type").eq_ignore_ascii_case("per-cum")
                 && text("Units") == "in"
                 && h.exists(&format!("{PRECIP}/Values"))? =>
         {
-            Meteorology::GriddedPrecipitation
+            if evapotranspiration {
+                Meteorology::PrecipitationAndEvapotranspiration
+            } else {
+                Meteorology::GriddedPrecipitation
+            }
         }
         mode => Meteorology::Other(format!(
             "precipitation Mode = {mode}, Data Type = {}, Units = {}",
@@ -553,10 +559,12 @@ pub const POOL_NETWORK_KEY: &str = "geometry.pool_network";
 /// The capability key of one lateral structure that carries both gates and a culvert.
 pub const GATE_AND_CULVERT_KEY: &str = "geometry.lateral_gate_and_culvert";
 
-/// The capability key of pump-station operation rules.
+/// The capability key of pump-station operation rules. Admitted by default for an admitted
+/// station (L2 against HEC-RAS 7.0.2).
 pub const PUMP_RULES_KEY: &str = "bc.pump_rules";
 
-/// The capability key of pump start-up and shut-down times.
+/// The capability key of pump start-up and shut-down times. Admitted by default for an admitted
+/// station (L2 against HEC-RAS 7.0.2).
 pub const PUMP_RAMPS_KEY: &str = "geometry.pump_ramps";
 
 /// The capability key of a pump from a cross section to a cross section.
@@ -573,14 +581,8 @@ pub struct Forms {
     pub pool_network: bool,
     /// Admit [`GATE_AND_CULVERT_KEY`].
     pub lateral_gate_and_culvert: bool,
-    /// Admit [`PUMP_RULES_KEY`].
-    pub pump_rules: bool,
-    /// Admit [`PUMP_RAMPS_KEY`].
-    pub pump_ramps: bool,
     /// Admit [`REACH_PUMP_KEY`].
     pub reach_pump: bool,
-    /// Admit [`ENCROACHMENT_PLAN_KEY`] with [`ENCROACHMENT_TABLE_KEY`] on the FD 1D route.
-    pub encroachments: bool,
     /// Admit active breaches (`plan.breach`) of 1D inline and lateral structures. The model reader
     /// binds each breach record and refuses the forms it does not implement.
     pub breach: bool,
@@ -859,7 +861,7 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
             ));
         }
     }
-    f.extend(encroachment_features_with(h, forms.encroachments)?);
+    f.extend(encroachment_features_with(h, !finite_volume && !two_d)?);
     let breach = crate::breach::assess(b);
     f.extend(
         breach
@@ -908,6 +910,8 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
         && geo_groups.iter().any(|g| g == "Pump Stations")
         && h.shape("Geometry/Pump Stations/Attributes")?.as_deref() == Some(&[1])
         && h.i32_array("Geometry/GeomPreprocess/IBC_CON/IBCTYP")?.1 == [7, 2];
+    // Set with the `Pump Stations` group: a pump station the 1D engine solves.
+    let mut admitted_pump = false;
     let no_cross_sections = !geo_groups.iter().any(|g| g == "Cross Sections")
         || h.shape("Geometry/Cross Sections/Attributes")?
             .and_then(|s| s.first().copied())
@@ -1110,6 +1114,7 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                     let pool_pump = lateral_weir
                         && types == [7, 3]
                         && h.shape("Geometry/Pump Stations/Attributes")?.as_deref() == Some(&[1]);
+                    admitted_pump = pool_pump || reach_pump;
                     if pool_pump {
                         f.push(ok(
                             "geometry.pump_station",
@@ -1127,7 +1132,7 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                             "P2",
                         ));
                     }
-                    if forms.pump_ramps && (pool_pump || reach_pump) && pump_ramps(h)? {
+                    if admitted_pump && pump_ramps(h)? {
                         f.push(ok(
                             PUMP_RAMPS_KEY,
                             "pump start-up and shut-down times ramp each pump's flow",
@@ -1194,11 +1199,7 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
     }
 
     match crate::pump_rules::read(&b.summary.boundary_sidecar.path) {
-        Ok(rules)
-            if forms.pump_rules
-                && geo_groups.iter().any(|g| g == "Pump Stations")
-                && pump_rules_admissible(&rules) =>
-        {
+        Ok(rules) if admitted_pump && !finite_volume && pump_rules_admissible(&rules) => {
             f.push(ok(PUMP_RULES_KEY, rules.summary()))
         }
         Ok(rules) => f.extend(pump_rule_refusal(&rules)),
@@ -1226,7 +1227,13 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                     "event.gridded_precipitation",
                     "gridded period-cumulative precipitation in inches",
                 ),
-                Meteorology::GriddedPrecipitation => refuse(
+                Meteorology::PrecipitationAndEvapotranspiration if two_d_geometry => ok(
+                    "event.gridded_precipitation",
+                    "gridded period-cumulative precipitation in inches, with evapotranspiration; \
+                     the 2D route checks its form (constant in/hr, fixed-step diffusion wave)",
+                ),
+                Meteorology::GriddedPrecipitation
+                | Meteorology::PrecipitationAndEvapotranspiration => refuse(
                     "event.meteorology",
                     "gridded precipitation without 2D flow areas",
                     "unknown",
@@ -2168,7 +2175,7 @@ mod tests {
     }
 
     #[test]
-    fn opted_in_pump_rules_admit_only_the_operations_the_engine_applies() {
+    fn pump_rules_admit_only_the_operations_the_engine_applies() {
         let rules = |operations: &[&str]| PumpRules {
             sets: 1,
             operations: operations.iter().map(|&s| s.into()).collect(),

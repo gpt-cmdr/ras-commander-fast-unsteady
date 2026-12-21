@@ -220,6 +220,72 @@ impl LateralCoupledModel {
             .iter()
             .map(|link| vec![None; link.len()])
             .collect();
+        // One culvert state per lateral with a culvert group, in lateral order, with the lateral
+        // index, its area and its outlet face and cell.
+        let culvert_outlets: Vec<(usize, usize, usize, usize)> = self
+            .lateral_maps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, map)| {
+                map.culvert_outlet
+                    .map(|(face, cell)| (i, self.weir_areas[i], face, cell))
+            })
+            .collect();
+        let mut culverts =
+            vec![fast_unsteady_fd1d::lateral_mesh::MeshCulvert::default(); culvert_outlets.len()];
+        let culvert_rows = |culverts: &[fast_unsteady_fd1d::lateral_mesh::MeshCulvert],
+                            start: bool|
+         -> Vec<Option<[f32; 5]>> {
+            let mut rows = vec![None; self.river.mesh_laterals.len()];
+            for (state, &(i, ..)) in culverts.iter().zip(&culvert_outlets) {
+                rows[i] = if start {
+                    self.river.mesh_laterals[i].culvert_start_values()
+                } else {
+                    Some(state.values)
+                };
+            }
+            rows
+        };
+        // One gate state per lateral with a gate group, in lateral order, with the lateral index,
+        // its area, each opening's outlet faces, cells and widths, and the gate invert.
+        type Outlets<'a> = &'a [Vec<(usize, usize, f32)>];
+        let gate_outlets: Vec<(usize, usize, Outlets<'_>, f32)> = self
+            .lateral_maps
+            .iter()
+            .enumerate()
+            .filter(|(_, map)| !map.gate_outlets.is_empty())
+            .map(|(i, map)| {
+                let invert = self.river.mesh_laterals[i]
+                    .gate_invert()
+                    .unwrap_or(f32::MIN);
+                (i, self.weir_areas[i], &map.gate_outlets[..], invert)
+            })
+            .collect();
+        let mut gates: Vec<_> = gate_outlets
+            .iter()
+            .map(
+                |&(_, _, outlets, _)| fast_unsteady_fd1d::lateral_mesh::MeshGate {
+                    tailwater: vec![0.0; outlets.len()],
+                    flows: vec![0.0; outlets.len()],
+                    values: [0.0; 6],
+                },
+            )
+            .collect();
+        let gate_rows = |gates: &[fast_unsteady_fd1d::lateral_mesh::MeshGate],
+                         start: bool|
+         -> Vec<Option<(Vec<f32>, [f32; 6])>> {
+            let mut rows = vec![None; self.river.mesh_laterals.len()];
+            for (state, &(i, ..)) in gates.iter().zip(&gate_outlets) {
+                rows[i] = if start {
+                    self.river.mesh_laterals[i]
+                        .gate_start_values()
+                        .map(|values| (vec![0.0; state.flows.len()], values))
+                } else {
+                    Some((state.flows.clone(), state.values))
+                };
+            }
+            rows
+        };
         let mut face_flows = vec![Vec::new(); count];
         let mut face_totals = Vec::<(usize, f32)>::new();
         let mut checked_flows = flow_by_piece.clone();
@@ -233,15 +299,22 @@ impl LateralCoupledModel {
             |sections: [&[f32]; 2],
              areas: &[super::AreaRun<'_>],
              flows: &[Vec<f32>],
+             culvert_values: &[Option<[f32; 5]>],
+             gate_values: &[Option<(Vec<f32>, [f32; 6])>],
              cadence,
              checked: Option<(&[bool], &[f64])>| {
-                for (i, (((series, map), weir), flows)) in lateral_series
+                for (i, (((((series, map), weir), flows), &culvert), gate)) in lateral_series
                     .iter_mut()
                     .zip(&self.lateral_maps)
                     .zip(&self.river.mesh_laterals)
                     .zip(flows)
+                    .zip(culvert_values)
+                    .zip(gate_values)
                     .enumerate()
                 {
+                    let gate = gate
+                        .as_ref()
+                        .map(|(flows, values)| (flows.as_slice(), *values));
                     let area = &areas[weir_areas[i]];
                     let stages = checked
                         .filter(|(relaxed, _)| relaxed[i])
@@ -251,7 +324,7 @@ impl LateralCoupledModel {
                         weir,
                         sections,
                         (&area.geometry.mesh, stages),
-                        flows,
+                        (flows, culvert, gate),
                         cadence,
                     );
                 }
@@ -275,9 +348,30 @@ impl LateralCoupledModel {
                     } else {
                         [&river.asm.z[..], &river.asm.q[..]]
                     };
-                    record_laterals(sections, &areas, &flow_by_piece, [true; 3], None);
+                    record_laterals(
+                        sections,
+                        &areas,
+                        &flow_by_piece,
+                        &culvert_rows(&culverts, true),
+                        &gate_rows(&gates, true),
+                        [true; 3],
+                        None,
+                    );
                 }
                 self.sample_all(&areas, &mut tailwater);
+                // A culvert discharges against the held stage of its outlet cell.
+                for (state, &(_, a, _, cell)) in culverts.iter_mut().zip(&culvert_outlets) {
+                    state.tailwater = areas[a].state.stage[cell] as f32;
+                }
+                // So does each gate opening, against the width-weighted held stage of the cells
+                // its span crosses that stand above the gate invert (all of them when none
+                // does), as HEC-RAS 7.0.2 reports it.
+                for (state, &(_, a, outlets, invert)) in gates.iter_mut().zip(&gate_outlets) {
+                    for (tail, pieces) in state.tailwater.iter_mut().zip(outlets) {
+                        let stage = |cell: usize| areas[a].state.stage[cell] as f32;
+                        *tail = opening_tailwater(pieces, stage, invert);
+                    }
+                }
                 let elapsed = clock
                     .main_step
                     .map_or(0, |step| step as i64 * model.base_step_seconds);
@@ -297,67 +391,110 @@ impl LateralCoupledModel {
                 });
                 let mut retries = 0;
                 relaxed.fill(false);
-                let iteration = loop {
-                    let iteration =
-                        river.step_with_mesh_tailwater(clock, &tailwater, &mut flow_by_piece)?;
-                    scratch.transfers(self, &flow_by_piece, &mut face_totals, &mut face_flows);
-                    states.clear();
-                    for (area, flows) in areas.iter_mut().zip(&face_flows) {
-                        states.push(
-                            area.advance(elapsed as f64, seconds, None, flows)
-                                .map_err(Refusal::invalid)?,
+                let iteration =
+                    loop {
+                        let iteration = river.step_with_mesh_exchange(
+                            clock,
+                            &tailwater,
+                            &mut flow_by_piece,
+                            &mut culverts,
+                            &mut gates,
+                        )?;
+                        scratch.transfers(self, &flow_by_piece, &mut face_totals, &mut face_flows);
+                        // The culvert flow enters its outlet cell through the receiving face of
+                        // the tailwater interval that holds the barrels.
+                        let culvert_faces = culverts
+                            .iter()
+                            .zip(&culvert_outlets)
+                            .map(|(state, &(_, a, face, _))| (a, face, state.values[0]));
+                        // Each gate opening's flow enters through the receiving faces of the
+                        // tailwater intervals its span crosses, shared by width.
+                        let gate_faces = gates.iter().zip(&gate_outlets).flat_map(
+                            |(state, &(_, a, outlets, _))| {
+                                state
+                                    .flows
+                                    .iter()
+                                    .zip(outlets)
+                                    .flat_map(move |(&q, pieces)| {
+                                        let width: f32 = pieces.iter().map(|piece| piece.2).sum();
+                                        pieces.iter().map(move |&(face, _, share)| {
+                                            let q = if pieces.len() == 1 {
+                                                q
+                                            } else {
+                                                q * (share / width)
+                                            };
+                                            (a, face, q)
+                                        })
+                                    })
+                            },
                         );
-                    }
-                    let Some((stage, exact_stage, discharge)) = saved.as_ref() else {
-                        break iteration;
-                    };
-                    if retries == maximum {
-                        break iteration;
-                    }
-                    // Retries are admitted with a single area only (see `read_equation`).
-                    let area = &mut areas[0];
-                    let state = &states[0];
-                    sample_tailwater(
-                        &area.geometry.mesh,
-                        &self.receivers,
-                        &state.stage,
-                        &mut updated_tailwater,
-                    );
-                    self.check_transfers(river, &updated_tailwater, &mut checked_flows);
-                    for ((error, previous), checked) in
-                        errors.iter_mut().zip(&flow_by_piece).zip(&checked_flows)
-                    {
-                        *error = self.iterations.flow_error(previous, checked);
-                    }
-                    if errors.iter().all(Option::is_none) {
-                        break iteration;
-                    }
-                    for i in 0..tailwater.len() {
-                        if let Some(residual) = errors[i] {
-                            let weights = CouplingIterations::weights(
-                                retries,
-                                residual,
-                                previous_residual[i],
-                            );
-                            CouplingIterations::relax(
-                                &mut tailwater[i],
-                                &updated_tailwater[i],
-                                &initial_tailwater[i],
-                                &self.receivers[i],
-                                &area.geometry.mesh.cells,
-                                weights,
-                            );
-                            previous_residual[i] = residual;
-                            relaxed[i] = true;
+                        for (a, face, q) in culvert_faces.chain(gate_faces) {
+                            let q = f64::from(q);
+                            if q == 0.0 {
+                                continue;
+                            }
+                            match face_flows[a].iter_mut().find(|entry| entry.0 == face) {
+                                Some(entry) => entry.1 += q,
+                                None => face_flows[a].push((face, q)),
+                            }
                         }
-                    }
-                    river.discard_sweep(iteration);
-                    area.count_discarded_solve();
-                    river.zold.copy_from_slice(stage);
-                    river.zd.copy_from_slice(exact_stage);
-                    river.qold.copy_from_slice(discharge);
-                    retries += 1;
-                };
+                        states.clear();
+                        for (area, flows) in areas.iter_mut().zip(&face_flows) {
+                            states.push(
+                                area.advance(elapsed as f64, seconds, None, flows)
+                                    .map_err(Refusal::invalid)?,
+                            );
+                        }
+                        let Some((stage, exact_stage, discharge)) = saved.as_ref() else {
+                            break iteration;
+                        };
+                        if retries == maximum {
+                            break iteration;
+                        }
+                        // Retries are admitted with a single area only (see `read_equation`).
+                        let area = &mut areas[0];
+                        let state = &states[0];
+                        sample_tailwater(
+                            &area.geometry.mesh,
+                            &self.receivers,
+                            &state.stage,
+                            &mut updated_tailwater,
+                        );
+                        self.check_transfers(river, &updated_tailwater, &mut checked_flows);
+                        for ((error, previous), checked) in
+                            errors.iter_mut().zip(&flow_by_piece).zip(&checked_flows)
+                        {
+                            *error = self.iterations.flow_error(previous, checked);
+                        }
+                        if errors.iter().all(Option::is_none) {
+                            break iteration;
+                        }
+                        for i in 0..tailwater.len() {
+                            if let Some(residual) = errors[i] {
+                                let weights = CouplingIterations::weights(
+                                    retries,
+                                    residual,
+                                    previous_residual[i],
+                                );
+                                CouplingIterations::relax(
+                                    &mut tailwater[i],
+                                    &updated_tailwater[i],
+                                    &initial_tailwater[i],
+                                    &self.receivers[i],
+                                    &area.geometry.mesh.cells,
+                                    weights,
+                                );
+                                previous_residual[i] = residual;
+                                relaxed[i] = true;
+                            }
+                        }
+                        river.discard_sweep(iteration);
+                        area.count_discarded_solve();
+                        river.zold.copy_from_slice(stage);
+                        river.zd.copy_from_slice(exact_stage);
+                        river.qold.copy_from_slice(discharge);
+                        retries += 1;
+                    };
                 // Native reports a receiving face's velocity from the wetted weir-call area that
                 // feeds it, using the same critical-section bound as storage connections. The
                 // area is the change in the structure's running float32 call-area total across
@@ -383,6 +520,8 @@ impl LateralCoupledModel {
                         [&river.asm.z[..], &river.asm.q[..]],
                         &areas,
                         &flow_by_piece,
+                        &culvert_rows(&culverts, false),
+                        &gate_rows(&gates, false),
                         [base, hydrograph, profile],
                         Some((&relaxed[..], &states[0].stage[..])),
                     );
@@ -399,6 +538,23 @@ impl LateralCoupledModel {
                         );
                         let volume = f64::from(total) * seconds;
                         if total > 0.0 {
+                            areas[a].volume.internal_inflow += volume;
+                        } else {
+                            areas[a].volume.internal_outflow -= volume;
+                        }
+                    }
+                    for (state, &(_, a, ..)) in culverts.iter().zip(&culvert_outlets) {
+                        let volume = f64::from(state.values[0]) * seconds;
+                        if volume > 0.0 {
+                            areas[a].volume.internal_inflow += volume;
+                        } else {
+                            areas[a].volume.internal_outflow -= volume;
+                        }
+                    }
+                    // A gate group's volume is booked from its signed total, as one structure.
+                    for (state, &(_, a, ..)) in gates.iter().zip(&gate_outlets) {
+                        let volume = f64::from(state.values[0]) * seconds;
+                        if volume > 0.0 {
                             areas[a].volume.internal_inflow += volume;
                         } else {
                             areas[a].volume.internal_outflow -= volume;
@@ -485,6 +641,35 @@ impl LateralCoupledModel {
     }
 }
 
+/// The tailwater of one gate opening into a 2D area: the width-weighted stage of the cells its
+/// span crosses (`(face, cell, width)` pieces), over the cells above the gate `invert`, or over
+/// all of them when none is. On Muncie RS 7300 an 8 ft opening at 3600 (3.85 ft over cell 538,
+/// 4.15 ft over cell 591) reports HEC-RAS 7.0.2's tailwater within 0.001 ft (median), and cell
+/// 538 alone while cell 591 is below the 929.5 ft invert.
+fn opening_tailwater(
+    pieces: &[(usize, usize, f32)],
+    stage: impl Fn(usize) -> f32,
+    invert: f32,
+) -> f32 {
+    if let [(_, cell, _)] = pieces {
+        return stage(*cell);
+    }
+    let weighted = |above: bool| {
+        let (mut sum, mut width) = (0.0f32, 0.0f32);
+        for &(_, cell, share) in pieces {
+            let z = stage(cell);
+            if !above || z > invert {
+                sum += share * z;
+                width += share;
+            }
+        }
+        (width > 0.0).then(|| sum / width)
+    };
+    weighted(true)
+        .or_else(|| weighted(false))
+        .unwrap_or_else(|| stage(pieces[0].1))
+}
+
 /// Per-area copies of the lateral receivers and piece flows. With one area the receivers and
 /// flows are used as they are, so the single-area exchange is unchanged.
 struct AreaScratch {
@@ -554,5 +739,27 @@ impl LateralCoupledModel {
                 *flow = weir.hydraulics(piece, &river.zold, tail).0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tailwater {
+    use super::opening_tailwater;
+
+    #[test]
+    fn one_cell_is_its_stage_and_several_are_weighted_above_the_invert() {
+        let stages = [933.25_f32, 929.0, 934.1];
+        let stage = |cell: usize| stages[cell];
+        assert_eq!(opening_tailwater(&[(7, 0, 8.0)], stage, 929.5), 933.25);
+        // Cell 1 below the invert: the other cell alone.
+        let one = opening_tailwater(&[(7, 0, 3.85), (8, 1, 4.15)], stage, 929.5);
+        assert!((one - 933.25).abs() < 1e-4, "{one}");
+        // Both above it: weighted by width.
+        let both = opening_tailwater(&[(7, 2, 3.85), (8, 0, 4.15)], stage, 929.5);
+        let expected = (3.85 * 934.1 + 4.15 * 933.25) / 8.0;
+        assert!((both - expected).abs() < 1e-3, "{both} {expected}");
+        // Neither above it: weighted over all.
+        let low = opening_tailwater(&[(7, 1, 4.0), (8, 1, 4.0)], stage, 935.0);
+        assert_eq!(low, 929.0);
     }
 }

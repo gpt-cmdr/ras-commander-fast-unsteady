@@ -3,8 +3,13 @@
 //! overwrite.
 
 use fast_unsteady_h5::build::*;
-use fast_unsteady_h5::image::{read_image, read_image_excluding, remove_subtree, top_level_groups};
+use fast_unsteady_h5::image::{
+    read_image, read_image_excluding, read_image_passthrough, read_open_image_passthrough,
+    remove_subtree, top_level_groups,
+};
+use fast_unsteady_h5::writer::{self, ChunkBytes};
 use fast_unsteady_h5::{File, H5Type, Values, write_new};
+use std::sync::Arc;
 
 fn scratch(name: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("fu-h5-{}-{name}", std::process::id()));
@@ -147,7 +152,7 @@ fn round_trips_unallocated_chunked_dataset() {
     let mut image = sample();
     let dataset = &mut image.datasets[0];
     dataset.data.clear();
-    dataset.raw_chunks = Some(Vec::new());
+    dataset.raw_chunks = Some(Arc::default());
     let path = scratch("empty-chunk-index.hdf");
     write_new(&image, &path).unwrap();
 
@@ -159,7 +164,49 @@ fn round_trips_unallocated_chunked_dataset() {
         .find(|d| d.name == dataset.name)
         .unwrap();
     assert_eq!(reread.shape, dataset.shape);
-    assert_eq!(reread.raw_chunks, Some(Vec::new()));
+    assert_eq!(reread.raw_chunks, Some(Arc::default()));
     assert!(reread.storage.chunks.is_some());
+    std::fs::remove_file(path).unwrap();
+}
+
+/// An image of an open file views the file's bytes, and a clone holds the same chunks; what is
+/// written from either is what the copying reader's image writes.
+#[test]
+fn an_open_file_image_shares_its_chunks_and_writes_the_same_file() {
+    let path = scratch("open.hdf");
+    write_new(&sample(), &path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes, writer::encode(&sample()), "streamed as encoded");
+
+    let copied = read_image_passthrough(&path, &[]).unwrap();
+    let file = hdf5_reader::Hdf5File::from_vec(bytes).unwrap();
+    let open = read_open_image_passthrough(&file, &[]).unwrap();
+    drop(file);
+    let mut clone = open.clone();
+    let mut chunked = 0;
+    for (a, b) in open.datasets.iter().zip(&clone.datasets) {
+        let (Some(a), Some(b)) = (&a.raw_chunks, &b.raw_chunks) else {
+            continue;
+        };
+        chunked += 1;
+        assert!(Arc::ptr_eq(a, b));
+        assert!(
+            a.iter()
+                .all(|(_, bytes)| matches!(bytes, ChunkBytes::Input(_)))
+        );
+    }
+    assert!(chunked > 0);
+    let expected = writer::encode(&copied);
+    assert_eq!(writer::encode(&open), expected);
+
+    // What one clone adds reaches neither the original nor its other clones.
+    clone.datasets.push(i32_dataset(
+        "Results/Unsteady/Storm",
+        &[1],
+        &[3],
+        Vec::new(),
+    ));
+    assert_ne!(writer::encode(&clone), expected);
+    assert_eq!(writer::encode(&open), expected);
     std::fs::remove_file(path).unwrap();
 }

@@ -4,7 +4,7 @@ use crate::same_mesh_layout::SameMeshLayout;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_fd1d::weir_submergence::broad_crest_factor;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct EquationOverflow {
     face: usize,
     cells: [usize; 2],

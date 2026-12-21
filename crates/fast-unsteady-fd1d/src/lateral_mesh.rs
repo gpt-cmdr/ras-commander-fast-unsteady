@@ -35,6 +35,34 @@ pub struct LateralMesh {
     /// Native results match whole pieces when 1D-2D sweeps are configured and midpoint halves
     /// otherwise.
     pub whole_pieces: bool,
+    /// One circular culvert group through the structure into the 2D area, if any. It discharges
+    /// into the receiving cell of the tailwater interval holding its barrel station.
+    pub(crate) culvert: Option<crate::lateral_culvert::Group>,
+    /// One prescribed sluice-gate group through the structure into the 2D area, if any, and the
+    /// gravity it is solved with. Each opening discharges into the receiving cell of the
+    /// tailwater interval holding its station.
+    pub(crate) gate: Option<(crate::lateral_gate::Group, f32)>,
+}
+
+/// One step's state of a lateral gate group into a 2D area. The caller sets one tailwater per
+/// opening (the stage of the cell it discharges into) before the step; the step writes each
+/// opening's flow (cfs, positive into the mesh) and the group's reported values: total flow,
+/// opening, headwater and tailwater stages at the last opening, mean flowing area and
+/// flow-weighted submergence.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeshGate {
+    pub tailwater: Vec<f32>,
+    pub flows: Vec<f32>,
+    pub values: [f32; 6],
+}
+
+/// One step's state of a lateral culvert into a 2D area. The caller sets the tailwater (the
+/// outlet cell's stage) before the step; the step writes `values`: culvert flow (cfs, positive
+/// into the mesh), headwater stage, tailwater stage and the headwater and tailwater velocities.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MeshCulvert {
+    pub tailwater: f32,
+    pub values: [f32; 5],
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +146,136 @@ fn water_crest_crossing(x: [f32; 2], water: [f32; 2], crest: [f32; 2]) -> Option
 }
 
 impl LateralMesh {
+    /// The culvert group's name, when the structure has one.
+    pub fn culvert_name(&self) -> Option<&str> {
+        self.culvert.as_ref().map(|group| group.name.as_str())
+    }
+
+    /// The culvert's barrel station along the crest (the mean of its barrels).
+    pub fn culvert_station(&self) -> Option<f32> {
+        self.culvert.as_ref().map(|group| group.station)
+    }
+
+    /// The saved segment that holds the culvert barrels.
+    pub fn culvert_segment(&self) -> Option<usize> {
+        self.culvert.as_ref().map(|group| group.segment)
+    }
+
+    /// The culvert's values before the first step: no flow, and the inlet and outlet inverts as
+    /// the headwater and tailwater stages (as HEC-RAS 7.0.2 writes the first row).
+    pub fn culvert_start_values(&self) -> Option<[f32; 5]> {
+        self.culvert.as_ref().map(|group| {
+            let [inlet, outlet] = group.inverts();
+            [0.0, inlet, outlet, 0.0, 0.0]
+        })
+    }
+
+    /// The gate group's name, when the structure has one.
+    pub fn gate_name(&self) -> Option<&str> {
+        self.gate.as_ref().map(|(group, _)| group.name.as_str())
+    }
+
+    /// The crest station of each gate opening, in source order (empty without a gate group).
+    pub fn gate_stations(&self) -> Vec<f32> {
+        self.gate
+            .as_ref()
+            .map_or_else(Vec::new, |(group, _)| group.stations().collect())
+    }
+
+    /// The crest span of each gate opening, in source order: the opening discharges into the
+    /// tailwater cells this span crosses (see `lateral_gate::Group::opening_spans`).
+    pub fn gate_spans(&self) -> Vec<[f32; 2]> {
+        self.gate
+            .as_ref()
+            .map_or_else(Vec::new, |(group, _)| group.opening_spans().collect())
+    }
+
+    /// The gate group's invert elevation, when the structure has one.
+    pub fn gate_invert(&self) -> Option<f32> {
+        self.gate.as_ref().map(|(group, _)| group.invert())
+    }
+
+    /// The saved segment holding each gate opening, in source order.
+    pub fn gate_segments(&self) -> Vec<usize> {
+        self.gate
+            .as_ref()
+            .map_or_else(Vec::new, |(group, _)| group.segments().collect())
+    }
+
+    /// The gate group's values before the first step, as HEC-RAS 7.0.2 writes the first row:
+    /// no flow or area, the opening, and no stages or submergence.
+    pub fn gate_start_values(&self) -> Option<[f32; 6]> {
+        self.gate
+            .as_ref()
+            .map(|(group, _)| closed_gate_values(group.opening_at(0.0)))
+    }
+
+    /// The reach section each culvert or gate flow leaves from: the upstream section of the
+    /// crest piece holding `station`.
+    pub fn control_section(&self, station: f32) -> usize {
+        self.piece_at(station).headwater_ends[0]
+    }
+
+    fn piece_at(&self, x: f32) -> &LateralPiece {
+        self.pieces
+            .iter()
+            .find(|piece| piece.station[0] <= x && x <= piece.station[1])
+            .unwrap_or(&self.pieces[self.pieces.len() - 1])
+    }
+
+    /// The reach water surface at crest station `x`, on the headwater line of the piece holding
+    /// it.
+    fn stage_at(&self, stages: &[f32], x: f32) -> f32 {
+        let piece = self.piece_at(x);
+        let [slope, intercept] = self.water_line(piece, stages);
+        slope * x + intercept
+    }
+
+    /// Each gate opening's discharge into the mesh and its derivative with respect to the reach
+    /// stage, offered to `apply` by opening index, and the group's reported values, for reach
+    /// `stages`, one outlet-cell `tailwater` per opening and the boundary `hour`. A closed gate
+    /// reports no stages or submergence.
+    pub(crate) fn gate_flow(
+        &self,
+        stages: &[f32],
+        tailwater: &[f32],
+        hour: f32,
+        mut apply: impl FnMut(usize, f32, f32),
+    ) -> Result<Option<[f32; 6]>, Refusal> {
+        let Some((group, gravity)) = &self.gate else {
+            return Ok(None);
+        };
+        if tailwater.len() != group.opening_count() {
+            return Err(Refusal::invalid("lateral gate tailwater shape"));
+        }
+        let values = group.evaluate_openings(
+            hour,
+            *gravity,
+            |i| tailwater[i],
+            |_, x| self.stage_at(stages, x),
+            |i, _, response| apply(i, response.discharge, response.river_slope),
+        )?;
+        Ok(Some(if values[1] == 0.0 {
+            closed_gate_values(0.0)
+        } else {
+            values
+        }))
+    }
+
+    /// The culvert's discharge into the mesh, its derivative with respect to the reach stage,
+    /// and its reported values, for reach `stages` and outlet-cell `tailwater`.
+    pub(crate) fn culvert_flow(
+        &self,
+        stages: &[f32],
+        tailwater: f32,
+    ) -> Result<Option<(f32, f32, [f32; 5])>, Refusal> {
+        let Some(group) = &self.culvert else {
+            return Ok(None);
+        };
+        let (transfer, values) = group.evaluate(tailwater, |x| self.stage_at(stages, x), |_| {})?;
+        Ok(Some((transfer.discharge, transfer.river_slope, values)))
+    }
+
     /// Headwater line `[slope, intercept]` of the section pair holding the piece start.
     pub fn water_line(&self, piece: &LateralPiece, stages: &[f32]) -> [f32; 2] {
         let i = self
@@ -243,20 +401,29 @@ impl LateralMesh {
     }
 }
 
+/// A gate group's row with no flow: HEC-RAS 7.0.2 writes `[0, opening, NaN, NaN, 0, NaN]`.
+fn closed_gate_values(opening: f32) -> [f32; 6] {
+    [0.0, opening, f32::NAN, f32::NAN, 0.0, f32::NAN]
+}
+
 #[derive(Default)]
 struct Connectivity {
     headwater: Vec<(String, f32)>,
     tailwater: Vec<(String, f32)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble(
     model: &Model,
     assembler: &Assembler,
     system: &mut SkylineSystem,
     theta: f32,
+    hour: f32,
     tailwater: &[Vec<Option<f32>>],
     transfers: &mut [Vec<f32>],
-) {
+    culverts: &mut [MeshCulvert],
+    gates: &mut [MeshGate],
+) -> Result<(), Refusal> {
     let mut segments = vec![[0.0f32; 2]; model.net.nodes];
     for ((weir, tailwater), transfers) in model.mesh_laterals.iter().zip(tailwater).zip(transfers) {
         for ((piece, &tail), transfer) in weir.pieces.iter().zip(tailwater).zip(transfers) {
@@ -265,6 +432,47 @@ pub(crate) fn assemble(
             *transfer = q;
             segments[upstream][0] += q;
             segments[upstream][1] += slope;
+        }
+    }
+    // Each culvert leaves the reach at the upstream section of the piece holding its barrels.
+    let mut slots = culverts.iter_mut();
+    for weir in &model.mesh_laterals {
+        let Some(station) = weir.culvert_station() else {
+            continue;
+        };
+        let slot = slots
+            .next()
+            .ok_or_else(|| Refusal::invalid("missing lateral culvert state"))?;
+        let Some((q, slope, values)) = weir.culvert_flow(&assembler.z, slot.tailwater)? else {
+            continue;
+        };
+        slot.values = values;
+        let upstream = weir.control_section(station);
+        segments[upstream][0] += q;
+        segments[upstream][1] += slope;
+    }
+    // Each gate opening leaves the reach the same way, at the piece holding its station.
+    let mut slots = gates.iter_mut();
+    for weir in &model.mesh_laterals {
+        if weir.gate.is_none() {
+            continue;
+        }
+        let slot = slots
+            .next()
+            .ok_or_else(|| Refusal::invalid("missing lateral gate state"))?;
+        let stations = weir.gate_stations();
+        if slot.flows.len() != stations.len() {
+            return Err(Refusal::invalid("lateral gate flow shape"));
+        }
+        let flows = &mut slot.flows;
+        let values = weir.gate_flow(&assembler.z, &slot.tailwater, hour, |i, q, slope| {
+            flows[i] = q;
+            let upstream = weir.control_section(stations[i]);
+            segments[upstream][0] += q;
+            segments[upstream][1] += slope;
+        })?;
+        if let Some(values) = values {
+            slot.values = values;
         }
     }
     let half_stability = 0.5 * model.mesh_lateral_stability;
@@ -279,6 +487,7 @@ pub(crate) fn assemble(
             }
         }
     }
+    Ok(())
 }
 
 fn unsupported(detail: impl Into<String>) -> Refusal {
@@ -537,13 +746,17 @@ pub fn read_geometry(bundle: &Bundle, xs: &[[String; 4]]) -> Result<Vec<LateralM
     if section_nodes.len() != xs.len() {
         return Err(Refusal::invalid("missing cross-section schematic nodes"));
     }
-    read(bundle, xs, |node| section_nodes.contains(&node))
+    read(bundle, xs, |node| section_nodes.contains(&node), None)
 }
 
+/// Read the lateral structures into 2D areas. With `culvert_gravity` a lateral may carry one
+/// circular culvert group into its area (solved with that gravity); without it a culvert group
+/// refuses the plan.
 pub(crate) fn read(
     bundle: &Bundle,
     xs: &[[String; 4]],
     schematic_is_section: impl Fn(usize) -> bool,
+    culvert_gravity: Option<f32>,
 ) -> Result<Vec<LateralMesh>, Refusal> {
     let h = &bundle.h5;
     let Some(shape) = h.shape(ATTRIBUTES)? else {
@@ -584,8 +797,6 @@ pub(crate) fn read(
         return Err(unsupported("lateral exchange requires named 2D areas"));
     }
     let forbidden = [
-        "Gate Groups",
-        "Culvert Groups",
         "Culverts Flap Gates",
         "Use 2D for Overflow",
         "Use Velocity into 2D",
@@ -611,6 +822,42 @@ pub(crate) fn read(
         .zip(&pool_rows)
         .map(|(fields, &pool)| pool || is_bridge_row(fields))
         .collect();
+    // A culvert group or a gate group is read only on a lateral into a 2D area, and only when
+    // the caller solves lateral controls. A lateral carries at most one of them.
+    let culvert_groups = h.compound_number(ATTRIBUTES, "Culvert Groups")?;
+    let gate_groups = h.compound_number(ATTRIBUTES, "Gate Groups")?;
+    if culvert_groups.len() != count || gate_groups.len() != count {
+        return Err(Refusal::invalid(
+            "lateral metadata does not match the structure count",
+        ));
+    }
+    for (field, groups) in [
+        ("Culvert Groups", &culvert_groups),
+        ("Gate Groups", &gate_groups),
+    ] {
+        if groups
+            .iter()
+            .zip(&bridge_rows)
+            .any(|(&groups, &other)| groups != 0.0 && (other || culvert_gravity.is_none()))
+        {
+            return Err(unsupported(format!("active lateral control {field}")));
+        }
+    }
+    if let Some(id) = (0..count).find(|&id| {
+        !bridge_rows[id]
+            && (gate_groups[id] > 1.0 || (gate_groups[id] != 0.0 && culvert_groups[id] != 0.0))
+    }) {
+        return Err(Refusal::unsupported(
+            "structure.lateral_gate_to_2d",
+            format!(
+                "lateral structure {} into a 2D area with {} gate group(s) and {} culvert group(s) (qualified: one gate group, or one culvert group)",
+                id + 1,
+                gate_groups[id],
+                culvert_groups[id]
+            ),
+            "P4C",
+        ));
+    }
     let reference = h.compound_number(ATTRIBUTES, "Use WS for Weir Reference")?;
     let hagers = h.compound_f32(ATTRIBUTES, "Hagers Weir Coef")?;
     let pilot = h.compound_f32(ATTRIBUTES, "Pilot Flow")?;
@@ -809,22 +1056,43 @@ pub(crate) fn read(
             ));
         }
 
-        // Saved segment boundaries use the completed default HW axis.
+        // Saved segment boundaries use the HW axis of the exchange: the completed default axis,
+        // also under a station-only override (Muncie p03), and the override's own axis when it
+        // names other sections (BaldEagle p13 RS 74000, which drops the default's last section).
         let mut stations = vec![first, last];
         insert_cuts(
             &mut stations,
-            default
-                .headwater
+            source
                 .iter()
                 .map(|point| point.1)
                 .chain(tailwater.iter().map(|point| point.1)),
             first,
             last,
         );
-        let default_stations: Vec<f32> = default.headwater.iter().map(|point| point.1).collect();
-        let pieces = split_crest(crest, &stations, &headwater, &tailwater, &default_stations);
-        let output_headwater = headwater_sections(&default.headwater, &fields[8..10], xs)?;
-        let report_station = crest.iter().min_by(|a, b| a[1].total_cmp(&b[1])).unwrap()[0];
+        let axis_stations: Vec<f32> = source.iter().map(|point| point.1).collect();
+        let pieces = split_crest(crest, &stations, &headwater, &tailwater, &axis_stations);
+        let output_headwater = headwater_sections(source, &fields[8..10], xs)?;
+        let culvert = match culvert_gravity {
+            Some(gravity) if culvert_groups[id] != 0.0 => {
+                crate::lateral_culvert::read(bundle, &stations, gravity, id)?
+            }
+            _ => None,
+        };
+        let gate = match culvert_gravity {
+            Some(gravity) if gate_groups[id] != 0.0 => {
+                let mut groups = crate::lateral_gate::read(bundle, &stations, id)?;
+                (groups.len() == 1).then(|| (groups.remove(0), gravity))
+            }
+            _ => None,
+        };
+        // HEC-RAS reports the structure's stages at the culvert barrels when it has a culvert,
+        // at the mean gate-opening station when it has a gate group, and at the lowest crest
+        // point otherwise.
+        let report_station = match (&culvert, &gate) {
+            (Some(group), _) => group.station,
+            (None, Some((group, _))) => group.mean_station(),
+            (None, None) => crest.iter().min_by(|a, b| a[1].total_cmp(&b[1])).unwrap()[0],
+        };
         let (headwater_sections, headwater_stations) = headwater.into_iter().unzip();
         let (tailwater_points, tailwater_stations) = tailwater.into_iter().unzip();
         result.push(LateralMesh {
@@ -842,6 +1110,8 @@ pub(crate) fn read(
             tailwater_stations,
             pieces,
             whole_pieces: false,
+            culvert,
+            gate,
         });
         recognized[node] = true;
     }

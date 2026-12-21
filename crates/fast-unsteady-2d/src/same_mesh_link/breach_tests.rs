@@ -9,7 +9,9 @@ use crate::dw::InteriorFlux;
 fn breached(gated: bool) -> (SameMeshLink, FlowArea) {
     let (mut link, area) = link(104.0, false, gated);
     link.layout.crest = vec![[0.0, 104.0], [10.0, 104.0]];
-    link.breach = Some(LinkBreach::new(small_breach(), &link.layout, f32::NAN).unwrap());
+    link.breach = Some(Arc::new(
+        LinkBreach::new(small_breach(), &link.layout, f32::NAN).unwrap(),
+    ));
     (link, area)
 }
 

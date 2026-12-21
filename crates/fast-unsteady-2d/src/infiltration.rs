@@ -34,8 +34,12 @@
 //! content `Ki = K Se^((2 + 3 lambda) / lambda)`, `Se = (theta_i - theta_r) / (theta_s -
 //! theta_r)`, a wet step solves the ponded form `F1 - F0 - S ln((S + F1) / (S + F0)) = K dt`
 //! from the water held above the wetting front `F0 = F - D` (the cumulative infiltration `F` less
-//! the initial soil water `D` drained below the front, which grows by `Ki dt` after each wet step)
-//! and infiltrates `min(F1 - F0, P)`; a dry step infiltrates nothing.
+//! the initial soil water `D` drained below the front, which grows by `Ki dt` after each step)
+//! and infiltrates `min(F1 - F0, P)`. Once infiltration has started, rain below `K` (none
+//! included) is a pause: it infiltrates, and the water behind the front redistributes (Ogden and
+//! Saghafian, 1997). Rain after a pause enters through a second front, the same form from that
+//! front's own depth with `S = psi x (theta_s - theta)` for the redistributed content `theta`,
+//! until the second front reaches the first and the two become one.
 //!
 //! [`CN_ROUNDING_NATIVE_ENV`], off by default, takes alternative rounding forms instead, which are
 //! our own assumptions: `S = (1 / CN) x (1000 / 12) + (-10 / 12)` with two assumed binary64
@@ -97,6 +101,9 @@ const INCHES_TO_FEET: f64 = f64::from_bits(0x3fb5_5555_5555_5555);
 const INCHES_PER_HOUR_TO_FEET_PER_SECOND: f64 = f64::from_bits(0x3ef8_45c8_a0ce_5129);
 /// Native lower bound of the deficit rate in the potential-rate weight (ft/s).
 const DEFICIT_RATE_FLOOR: f64 = 1e-20;
+/// Largest difference of water content between the Euler and Heun values of a Green-Ampt
+/// redistribution step that keeps the Heun value.
+const REDISTRIBUTION_TOLERANCE: f64 = 1e-4;
 /// Assumed constants of the curve-number retention `S = (1 / CN) x RETENTION_SCALE +
 /// RETENTION_OFFSET` (ft): binary64 `1000 / 12`, and `-10 / 12` one unit in the last place
 /// toward zero from its nearest binary64 (assumptions). Read only under
@@ -159,6 +166,25 @@ struct GreenAmptParameters {
     /// Brooks-Corey conductivity of the initial water content, ft/s: the rate at which the
     /// initial soil water drains below the wetting front once infiltration has started.
     drainage: f64,
+    /// Wetting-front suction head, ft.
+    suction: f64,
+    /// Initial, saturated and residual water contents and the pore-size index.
+    initial: f64,
+    saturated: f64,
+    residual: f64,
+    pore_size: f64,
+}
+
+/// The wetting fronts of a Green-Ampt cell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Fronts {
+    /// One saturated front, under rain that has not paused.
+    #[default]
+    Single,
+    /// No rain: the water behind the front redistributes.
+    Redistributing,
+    /// Rain after a pause: a second saturated front enters the redistributed soil.
+    Second,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -193,6 +219,13 @@ struct CellState {
     /// Green-Ampt: the initial soil water drained below the wetting front since infiltration
     /// started, ft.
     drained: f64,
+    /// Green-Ampt: which fronts the cell has.
+    fronts: Fronts,
+    /// Green-Ampt: the redistributed water content behind the first front (unused while
+    /// [`Fronts::Single`]).
+    moisture: f64,
+    /// Green-Ampt: depth held by the second front, ft (zero while there is none).
+    second: f64,
     /// The infiltration rate of the last step, ft/s (a restart file records it).
     rate: f64,
     /// The surface excess rate of the last step, ft/s (a restart file records it).
@@ -283,21 +316,86 @@ impl GreenAmptParameters {
             1.0
         };
         let lambda = f64::from(pore_size);
+        let suction = f64::from(suction_inches) * INCHES_TO_FEET;
         Self {
-            suction_deficit: f64::from(suction_inches) * INCHES_TO_FEET * deficit,
+            suction_deficit: suction * deficit,
             conductivity,
             drainage: conductivity * effective.powf((2.0 + 3.0 * lambda) / lambda),
+            suction,
+            initial,
+            saturated,
+            residual,
+            pore_size: lambda,
         }
+    }
+
+    /// Effective saturation of a water content, 0 to 1.
+    fn effective_saturation(&self, content: f64) -> f64 {
+        let range = self.saturated - self.residual;
+        if range > 0.0 {
+            ((content - self.residual) / range).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// The rate of change (1/s) of the water content `content` behind a front that holds `held`
+    /// feet of water above the initial content, under rain at `rain_rate` ft/s (Ogden and
+    /// Saghafian, 1997): `(d / H) (r - Ki - (K(content) + Ks G d / H))` with
+    /// `d = content - initial`, the Brooks-Corey conductivity `K` and the suction integral
+    /// `G = psi (Se^(3 + 1/lambda) - Si^(3 + 1/lambda)) / (1 - Si^(3 + 1/lambda))`.
+    fn redistribution_rate(&self, content: f64, held: f64, rain_rate: f64) -> f64 {
+        let above = (content - self.initial).max(0.0);
+        let se = self.effective_saturation(content);
+        let exponent = 3.0 + 1.0 / self.pore_size;
+        let floor = self.effective_saturation(self.initial).powf(exponent);
+        let conductivity =
+            self.conductivity * se.powf((2.0 + 3.0 * self.pore_size) / self.pore_size);
+        let integral = if floor < 1.0 {
+            self.suction * (se.powf(exponent) - floor) / (1.0 - floor)
+        } else {
+            0.0
+        };
+        let gradient = above / held;
+        gradient
+            * (rain_rate - self.drainage - (conductivity + self.conductivity * integral * gradient))
+    }
+
+    /// The water content behind the first front after `dt` seconds of redistribution, over which
+    /// the held water goes linearly from `start` to `end` feet. The step is Heun's. Where Heun and
+    /// Euler differ by more than [`REDISTRIBUTION_TOLERANCE`], a Runge-Kutta step is added to the
+    /// Heun value with the first slope kept from the start of the step, the form that reproduces
+    /// HEC-RAS 7.0.2 (docs/2d-infiltration.md). A front left without water is at the initial
+    /// content.
+    fn redistribute(&self, content: f64, start: f64, end: f64, rain_rate: f64, dt: f64) -> f64 {
+        if start <= 0.0 || end <= 0.0 {
+            return self.initial;
+        }
+        let middle = 0.5 * (start + end);
+        let rate = |content: f64, held: f64| self.redistribution_rate(content, held, rain_rate);
+        let first = rate(content, start);
+        let euler = content + dt * first;
+        let heun = content + 0.5 * dt * (first + rate(euler, end));
+        let next = if (heun - euler).abs() > REDISTRIBUTION_TOLERANCE {
+            let a = rate(heun + 0.5 * dt * first, middle);
+            let b = rate(heun + 0.5 * dt * a, middle);
+            let c = rate(heun + dt * b, end);
+            heun + dt / 6.0 * (first + 2.0 * a + 2.0 * b + c)
+        } else {
+            heun
+        };
+        next.clamp(self.initial, self.saturated)
     }
 
     /// The cumulative infiltration `F1 >= F0` (ft) that the Green-Ampt capacity
     /// `K (1 + S / F)` reaches from `F0` over `dt` seconds under ponding: the root of
-    /// `F1 - F0 - S ln((S + F1) / (S + F0)) = K dt`.
+    /// `F1 - F0 - S ln((S + F1) / (S + F0)) = K dt`, where `s` is the suction head times the
+    /// moisture deficit of the soil the front enters (ft).
     ///
     /// `g(F1)` is increasing and convex for `F1 >= F0`, so Newton's method from an upper
     /// bound decreases monotonically to the root; it stops when an iterate no longer decreases.
-    fn ponded_depth(&self, f0: f64, dt: f64) -> f64 {
-        let (s, k) = (self.suction_deficit, self.conductivity * dt);
+    fn ponded_depth(&self, s: f64, f0: f64, dt: f64) -> f64 {
+        let k = self.conductivity * dt;
         if s <= 0.0 {
             return f0 + k;
         }
@@ -740,13 +838,23 @@ impl CellState {
     }
 
     /// One Green-Ampt step at gross rain rate `rain_rate` (ft/s) over `dt` seconds; returns the
-    /// infiltration rate (ft/s). Only rain infiltrates: a dry step infiltrates nothing and leaves
-    /// the state as it is. A wet step takes the ponded capacity from the water held above the
-    /// wetting front, the cumulative depth `F` less the initial soil water drained below it
-    /// ([`GreenAmptParameters::ponded_depth`]), and infiltrates the lesser of it and the step's
-    /// rain, so the capacity grows only with what actually infiltrated. After each wet step the
-    /// drained depth grows by the initial-content conductivity times the step. With nothing
-    /// held above the front the capacity is unbounded and the step's rain infiltrates.
+    /// infiltration rate (ft/s). Only rain infiltrates. A wet step takes the ponded capacity from
+    /// the water held above the wetting front, the cumulative depth `F` less the initial soil
+    /// water drained below it ([`GreenAmptParameters::ponded_depth`]), and infiltrates the lesser
+    /// of it and the step's rain, so the capacity grows only with what actually infiltrated.
+    /// After each wet step the drained depth grows by the initial-content conductivity times the
+    /// step. With nothing held above the front the capacity is unbounded and the step's rain
+    /// infiltrates.
+    ///
+    /// Once the cell has infiltrated, rain below the saturated conductivity counts as a pause.
+    /// The first step of a pause takes the content behind the front from saturation; on each step
+    /// of it the rain infiltrates, the initial water goes on draining and the content
+    /// redistributes ([`GreenAmptParameters::redistribute`]). Rain that follows enters through a
+    /// second front: the same ponded form, from that front's own depth, into a deficit measured
+    /// from the redistributed content. The first front takes the drainage, down to empty, and its
+    /// content goes on redistributing without rain. When the second front reaches the first,
+    /// `F2 (theta_s - theta) >= H (theta - theta_i)`, the two become one saturated front holding
+    /// the water of both.
     fn green_ampt_step(
         &mut self,
         p: &GreenAmptParameters,
@@ -755,25 +863,58 @@ impl CellState {
         dt: f64,
     ) -> f64 {
         let rain = rain_rate * dt;
-        let infiltration = if rain < DRY_DEPTH {
-            0.0
-        } else {
-            let held = self.infiltrated - self.drained;
-            let capacity = if held > 0.0 || self.drained == 0.0 {
-                p.ponded_depth(held, dt) - held
-            } else {
-                f64::INFINITY
-            };
-            if capacity >= rain {
-                rain_rate
-            } else {
-                capacity / dt
-            }
-        };
-        if rain >= DRY_DEPTH {
-            self.drained += p.drainage * dt;
+        let drainage = p.drainage * dt;
+        if rain < DRY_DEPTH && self.infiltrated <= 0.0 {
+            return 0.0;
         }
-        self.infiltrated += infiltration * dt;
+        if self.infiltrated > 0.0 && rain_rate < p.conductivity {
+            if self.fronts != Fronts::Redistributing {
+                self.fronts = Fronts::Redistributing;
+                self.moisture = p.saturated;
+                self.second = 0.0;
+            }
+            let start = self.infiltrated - self.drained;
+            self.infiltrated += rain;
+            self.drained = (self.drained + drainage).min(self.infiltrated);
+            let end = start + rain - drainage;
+            self.moisture = p.redistribute(self.moisture, start, end, rain_rate, dt);
+            return rain_rate;
+        }
+        if self.fronts == Fronts::Redistributing {
+            self.fronts = Fronts::Second;
+            self.second = 0.0;
+        }
+        let second = self.fronts == Fronts::Second;
+        let (suction_deficit, held) = if second {
+            (p.suction * (p.saturated - self.moisture), self.second)
+        } else {
+            (p.suction_deficit, self.infiltrated - self.drained)
+        };
+        let capacity = if held > 0.0 || second || self.drained == 0.0 {
+            p.ponded_depth(suction_deficit, held, dt) - held
+        } else {
+            f64::INFINITY
+        };
+        let infiltration = if capacity >= rain {
+            rain_rate
+        } else {
+            capacity / dt
+        };
+        if second {
+            let start = ((self.infiltrated - self.drained) - self.second).max(0.0);
+            self.second += infiltration * dt;
+            self.infiltrated += infiltration * dt;
+            let end = start - drainage;
+            self.moisture = p.redistribute(self.moisture, start, end, 0.0, dt);
+            let first = end.max(0.0);
+            self.drained = (self.infiltrated - self.second) - first;
+            if self.second * (p.saturated - self.moisture) >= first * (self.moisture - p.initial) {
+                self.fronts = Fronts::Single;
+            }
+        } else {
+            self.drained += drainage;
+            self.infiltrated += infiltration * dt;
+        }
         self.excess_total += excess_rate(rain_rate, pervious, infiltration) * dt;
         infiltration
     }
@@ -800,11 +941,18 @@ impl LossState<'_> {
                 s.deficit,
                 s.percolated,
                 s.drained,
+                s.moisture,
+                s.second,
                 s.rate,
                 s.excess_rate,
             ] {
                 out.f64(value);
             }
+            out.u64(match s.fronts {
+                Fronts::Single => 0,
+                Fronts::Redistributing => 1,
+                Fronts::Second => 2,
+            });
         }
     }
 
@@ -822,8 +970,16 @@ impl LossState<'_> {
             s.deficit = input.f64()?;
             s.percolated = input.f64()?;
             s.drained = input.f64()?;
+            s.moisture = input.f64()?;
+            s.second = input.f64()?;
             s.rate = input.f64()?;
             s.excess_rate = input.f64()?;
+            s.fronts = match input.u64()? {
+                0 => Fronts::Single,
+                1 => Fronts::Redistributing,
+                2 => Fronts::Second,
+                code => return Err(format!("state file has wetting-front code {code}")),
+            };
         }
         Ok(())
     }
@@ -837,13 +993,49 @@ impl LossState<'_> {
 
     /// [`route_trial`](Self::route_trial) on `workers`: every cell routes on its own, so the
     /// result is the serial result bit for bit.
-    #[inline(never)]
     pub fn route_trial_in(
         &mut self,
         workers: Option<&rayon::ThreadPool>,
         seconds: f64,
         rates: &mut [f64],
     ) -> Result<(), String> {
+        self.route_trial_drying_in(workers, seconds, rates, None)
+    }
+
+    /// [`route_trial`](Self::route_trial) with an evapotranspiration rate (ft/s) drawn from the
+    /// soil of each cell. Only a deficit-and-constant layer takes one: its deficit grows by the
+    /// depth after the step's loss, up to the maximum deficit (a deficit already above it stays).
+    #[cfg(test)]
+    pub(crate) fn route_trial_drying(
+        &mut self,
+        seconds: f64,
+        rates: &mut [f64],
+        soil: Option<&[f64]>,
+    ) -> Result<(), String> {
+        self.route_trial_drying_in(None, seconds, rates, soil)
+    }
+
+    /// [`route_trial_drying`](Self::route_trial_drying) on `workers`: every cell routes on its
+    /// own, so the result is the serial result bit for bit.
+    #[inline(never)]
+    pub(crate) fn route_trial_drying_in(
+        &mut self,
+        workers: Option<&rayon::ThreadPool>,
+        seconds: f64,
+        rates: &mut [f64],
+        soil: Option<&[f64]>,
+    ) -> Result<(), String> {
+        if let Some(soil) = soil
+            && (!self.loss.is_deficit_constant()
+                || soil.len() != self.accepted.len()
+                || soil.iter().any(|v| !v.is_finite() || *v < 0.0))
+        {
+            return Err(
+                "evapotranspiration from the soil requires a deficit-and-constant layer and \
+                 finite nonnegative rates"
+                    .into(),
+            );
+        }
         if !seconds.is_finite()
             || seconds <= 0.0
             || rates.len() != self.accepted.len()
@@ -865,7 +1057,13 @@ impl LossState<'_> {
                         reset_seconds,
                     } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
                     Method::DeficitConstant { cells } => {
-                        state.deficit_step(&cells[index], pervious, *rain, seconds)
+                        let p = &cells[index];
+                        let infiltration = state.deficit_step(p, pervious, *rain, seconds);
+                        if let Some(soil) = soil {
+                            state.deficit = (state.deficit + soil[index] * seconds)
+                                .min(p.maximum.max(state.deficit));
+                        }
+                        infiltration
                     }
                     Method::GreenAmpt { cells } => {
                         state.green_ampt_step(&cells[index], pervious, *rain, seconds)
@@ -1439,6 +1637,32 @@ mod tests {
     }
 
     #[test]
+    fn evapotranspiration_from_the_soil_grows_the_deficit_up_to_its_maximum() {
+        // Deficits of 0.5 of at most 2 in, and 0.5 of 0.5 in, drying by 0.2 in per step.
+        let layer =
+            InfiltrationLoss::fully_pervious_deficit_constant(&[[0.5, 2.0, 0.1], [0.5, 0.5, 0.1]]);
+        let mut state = layer.state();
+        let soil = [0.2 / 12.0 / DT; 2];
+        for _ in 0..3 {
+            let mut rates = [0.0; 2];
+            state
+                .route_trial_drying(DT, &mut rates, Some(&soil))
+                .unwrap();
+            assert_eq!(rates, [0.0; 2]);
+            state.accept_trial();
+        }
+        assert!((state.accepted[0].deficit - 1.1 / 12.0).abs() < 1e-15);
+        assert_eq!(state.accepted[1].deficit, 0.5 * INCHES_TO_FEET);
+        assert!(state.accepted.iter().all(|cell| cell.percolated == 0.0));
+
+        let curve = InfiltrationLoss::fully_pervious_curve_numbers(&[70.0, 70.0]);
+        let refused = curve
+            .state()
+            .route_trial_drying(DT, &mut [0.0; 2], Some(&soil));
+        assert!(refused.is_err());
+    }
+
+    #[test]
     fn deficit_constant_percolation_reciprocal_retains_the_positive_rounding() {
         let first = (1.0_f64 / (256.0 * DT)).to_bits();
         let rain = (first..first + 128)
@@ -1485,7 +1709,7 @@ mod tests {
         );
         let k = p.conductivity * DT;
         for f0 in [0.0, 1e-6, 0.01, 0.1, 1.0, 10.0] {
-            let f1 = p.ponded_depth(f0, DT);
+            let f1 = p.ponded_depth(p.suction_deficit, f0, DT);
             let s = p.suction_deficit;
             let g = (f1 - f0) - s * ((s + f1) / (s + f0)).ln() - k;
             assert!(g.abs() <= 1e-15 * (1.0 + f1), "{f0}: residual {g}");
@@ -1496,7 +1720,7 @@ mod tests {
         // At saturation the initial water drains at the saturated conductivity.
         assert_eq!(saturated.drainage, saturated.conductivity);
         assert_eq!(
-            saturated.ponded_depth(0.25, DT),
+            saturated.ponded_depth(saturated.suction_deficit, 0.25, DT),
             0.25 + saturated.conductivity * DT
         );
     }
@@ -1558,16 +1782,175 @@ mod tests {
         assert!((drained - 15.0 * p.drainage * DT).abs() < 1e-15);
     }
 
+    /// Cell 0 of four 7.0.2 runs whose rain pauses and returns: the native cumulative-depth
+    /// increments (binary32 differences, inches) after the pause. The first three stop raining
+    /// between the bursts; in the last, 38 steps of rain below the conductivity separate them, and
+    /// its second front joins the first.
     #[test]
-    fn green_ampt_dry_steps_infiltrate_nothing() {
-        let p = GreenAmptParameters::new(10.5, 0.03, 0.28, 0.43, 0.09, 0.15);
-        let steps = green_ampt_run(&p, &[TWO_IN_PER_HOUR, 0.0, 0.0, TWO_IN_PER_HOUR]);
-        for (rate, state) in &steps[1..3] {
-            assert_eq!(*rate, 0.0);
-            assert_eq!(*state, steps[0].1);
+    fn green_ampt_follows_the_native_increments_after_a_pause() {
+        let loam = 0x3e4c_ca4b;
+        let near_saturation = 0x3ee1_427a;
+        let k03 = 0x3e99_9c92;
+        let k10 = 0x3f80_0000;
+        let full = 2.0 / 30.0;
+        let third = full / 3.0;
+        let storm = 0.078_909_55;
+        let drizzle = 0.002_630_32;
+        type Case<'a> = (u32, u32, &'a [(usize, f64)], &'a [f64]);
+        let cases: [Case; 4] = [
+            (
+                k03,
+                near_saturation,
+                &[(3, full), (8, 0.0), (1, third), (3, full)],
+                &[0.0222222, 0.0261102, 0.0228648, 0.0209635],
+            ),
+            (
+                k10,
+                near_saturation,
+                &[(3, full), (8, 0.0), (1, third), (3, full)],
+                &[0.0222222, 0.0666667, 0.0666667, 0.0612212],
+            ),
+            (
+                k03,
+                loam,
+                &[(5, full), (4, 0.0), (1, third), (5, full)],
+                &[
+                    0.0222223, 0.0666667, 0.0597214, 0.0452080, 0.0388464, 0.0350503,
+                ],
+            ),
+            (
+                k03,
+                loam,
+                &[(10, storm), (38, drizzle), (20, storm)],
+                &[
+                    0.0789094, 0.0580862, 0.0430133, 0.0366397, 0.0328857, 0.0303419, 0.0284745,
+                    0.0270299, 0.0258702, 0.0249132, 0.0241061, 0.0234140, 0.0228118, 0.0222818,
+                    0.0218104, 0.0213881, 0.0210063, 0.0206596, 0.0203422, 0.0200509,
+                ],
+            ),
+        ];
+        for (case, (conductivity, initial, rain, native)) in cases.into_iter().enumerate() {
+            let p = GreenAmptParameters::new(
+                6.0,
+                f32::from_bits(conductivity),
+                f32::from_bits(initial),
+                f32::from_bits(0x3eeb_81e6),
+                f32::from_bits(0x3d4c_ca4b),
+                0.25,
+            );
+            let rates: Vec<f64> = rain
+                .iter()
+                .flat_map(|&(steps, inches)| vec![inches / (12.0 * DT); steps])
+                .collect();
+            let steps = green_ampt_run(&p, &rates);
+            let after = &steps[steps.len() - native.len()..];
+            for (n, ((rate, _), expected)) in after.iter().zip(native).enumerate() {
+                let inches = rate * DT * 12.0;
+                assert!(
+                    (inches - expected).abs() < 4e-6,
+                    "case {case} step {n}: {inches} vs {expected}"
+                );
+            }
         }
-        // The capacity resumes from the accumulated depth.
-        assert!(steps[3].0 < steps[0].0);
+    }
+
+    #[test]
+    fn green_ampt_dry_steps_infiltrate_nothing_and_recover_capacity() {
+        let p = GreenAmptParameters::new(10.5, 0.03, 0.28, 0.43, 0.09, 0.15);
+        // Dry steps before any rain leave the state as it is.
+        assert_eq!(
+            green_ampt_run(&p, &[0.0; 3])[2],
+            (0.0, CellState::default())
+        );
+
+        let mut rates = vec![TWO_IN_PER_HOUR; 10];
+        rates.extend([0.0; 20]);
+        rates.push(TWO_IN_PER_HOUR);
+        let steps = green_ampt_run(&p, &rates);
+        let wet = steps[9].1;
+        assert_eq!(wet.fronts, Fronts::Single);
+        let mut moisture = p.saturated;
+        for (step, (rate, state)) in steps[10..30].iter().enumerate() {
+            assert_eq!(*rate, 0.0);
+            assert_eq!(
+                (state.infiltrated, state.excess_total),
+                (wet.infiltrated, wet.excess_total)
+            );
+            // The initial water drains on dry steps as on wet ones.
+            let drained = p.drainage * DT * (11 + step) as f64;
+            assert!((state.drained - drained).abs() < 1e-15);
+            assert_eq!(state.fronts, Fronts::Redistributing);
+            assert!(state.moisture < moisture && state.moisture > p.initial);
+            moisture = state.moisture;
+        }
+        // The second front starts with more capacity than the first had left, and the cumulative
+        // depth goes on from the first storm's.
+        let (rate, state) = steps[30];
+        assert_eq!(state.fronts, Fronts::Second);
+        assert!(rate > steps[9].0);
+        assert_eq!(state.second, rate * DT);
+        assert_eq!(state.infiltrated, wet.infiltrated + rate * DT);
+    }
+
+    #[test]
+    fn green_ampt_rain_below_the_conductivity_is_a_pause_that_infiltrates() {
+        let p = GreenAmptParameters::new(6.0, 0.3, 0.2, 0.46, 0.05, 0.25);
+        let drizzle = 0.5 * p.conductivity;
+        let mut rates = vec![TWO_IN_PER_HOUR; 10];
+        rates.extend([drizzle; 10]);
+        let wet = green_ampt_run(&p, &rates);
+        rates[10..].fill(0.0);
+        let dry = green_ampt_run(&p, &rates);
+        for (step, (rate, state)) in wet[10..].iter().enumerate() {
+            assert_eq!(*rate, drizzle);
+            assert_eq!(state.fronts, Fronts::Redistributing);
+            assert_eq!(state.excess_total, wet[9].1.excess_total);
+            // The rain that enters keeps the content above that of a dry pause.
+            assert!(state.moisture > dry[10 + step].1.moisture);
+        }
+    }
+
+    /// Near saturation the drainage empties the first front during a long pause: its content is
+    /// then the initial one, and the rain that follows starts a front of its own.
+    #[test]
+    fn green_ampt_front_that_drains_empty_starts_over() {
+        let p = GreenAmptParameters::new(6.0, 1.0, 0.44, 0.46, 0.05, 0.25);
+        let mut rates = vec![TWO_IN_PER_HOUR; 3];
+        rates.extend([0.0; 40]);
+        rates.extend([TWO_IN_PER_HOUR; 3]);
+        let steps = green_ampt_run(&p, &rates);
+        let empty = steps[42].1;
+        assert_eq!(empty.moisture, p.initial);
+        assert_eq!(empty.drained, empty.infiltrated);
+        // The new front meets no water of the first, so the two join at once. Its first step loses
+        // nothing to drainage, which still belonged to the empty first front.
+        let (rate, state) = steps[43];
+        assert_eq!(rate, steps[0].0);
+        assert_eq!(state.fronts, Fronts::Single);
+        assert!((state.infiltrated - state.drained - rate * DT).abs() < 1e-15);
+        for (_, state) in &steps[44..] {
+            assert_eq!(state.fronts, Fronts::Single);
+        }
+    }
+
+    /// The second front joins the first once it has come as deep, and the one front then holds
+    /// the water of both.
+    #[test]
+    fn green_ampt_fronts_join_and_keep_their_water() {
+        let p = GreenAmptParameters::new(6.0, 0.3, 0.2, 0.46, 0.05, 0.25);
+        let mut rates = vec![TWO_IN_PER_HOUR; 3];
+        rates.extend([0.0; 4]);
+        rates.extend([TWO_IN_PER_HOUR; 60]);
+        let steps = green_ampt_run(&p, &rates);
+        assert_eq!(steps[7].1.fronts, Fronts::Second);
+        let joined = (7..steps.len())
+            .find(|&k| steps[k].1.fronts == Fronts::Single)
+            .expect("the fronts join");
+        for (k, (_, state)) in steps.iter().enumerate().skip(7) {
+            assert_eq!(state.fronts == Fronts::Single, k >= joined);
+            let drained = p.drainage * DT * (k + 1) as f64;
+            assert!((state.drained - drained).abs() < 1e-14, "{k}");
+        }
     }
 
     #[test]

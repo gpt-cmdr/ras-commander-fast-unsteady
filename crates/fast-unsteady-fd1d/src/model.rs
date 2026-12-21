@@ -150,11 +150,9 @@ pub(crate) struct RestartStages {
     pub(crate) crossings: Vec<[f32; 2]>,
 }
 
-/// Opt-ins for inline structure forms that have no HEC-RAS comparison yet.
+/// Opt-ins for inline structure forms that are not qualified against HEC-RAS.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InlineOptIns {
-    /// Culvert groups through an inline structure.
-    pub culverts: bool,
     /// The critical-stage and gates-only starting trials, with standard gravity in the gate
     /// law, for an inline structure whose only outlets are free broad-crested sluice gates.
     pub gate_trials: bool,
@@ -446,11 +444,13 @@ impl Model {
         }
         let h = &b.h5;
         // The solver reads the preprocessed property tables as they are and never reads
-        // `Plan Data/Encroachments`. Refuse encroachment inputs here too, unless the caller
-        // admitted them (the plan group with its encroached tables), so a direct library caller
-        // cannot solve tables whose construction the engine does not know.
+        // `Plan Data/Encroachments`. A river plan is admitted with the plan group and its
+        // encroached tables together. Refuse either marker alone, and any beside a 2D area, here
+        // too, so a direct library caller cannot solve tables whose construction the engine does
+        // not know.
+        let river = layout == Layout::River;
         if let Some(feature) =
-            fast_unsteady_bundle::capability::encroachment_features_with(h, forms.encroachments)?
+            fast_unsteady_bundle::capability::encroachment_features_with(h, river)?
                 .into_iter()
                 .find(|f| {
                     !matches!(
@@ -778,7 +778,12 @@ impl Model {
                     "P4C",
                 ));
             }
-            crate::lateral_mesh::read(b, &xs, |node| node_map.is_section(node))?
+            crate::lateral_mesh::read(
+                b,
+                &xs,
+                |node| node_map.is_section(node),
+                Some(params.gravity),
+            )?
         } else {
             Vec::new()
         };
@@ -790,12 +795,8 @@ impl Model {
         if coupled && (!mesh_lateral_stability.is_finite() || mesh_lateral_stability <= 0.0) {
             return Err(Refusal::invalid("invalid 1D–2D lateral stability factor"));
         }
-        // A station's rule set is labelled with its name, and is read as the pump's only when
-        // the caller opted in.
-        let rule_station = pump
-            .as_ref()
-            .filter(|_| forms.pump_rules)
-            .map(|station| station.name.as_str());
+        // A station's rule set is labelled with its name.
+        let rule_station = pump.as_ref().map(|station| station.name.as_str());
         let mut inline_overflows = crate::structure_path::InlineOverflow::read(
             b,
             &net,
@@ -963,6 +964,7 @@ impl Model {
         let (elv, zob) = (xp("ELV")?, xp("Z_OB_Store")?);
         let (pilot, slot) = (xp("Top of Pilot Channel")?, xp("Priessman Elevation")?);
         let core_switches = CoreSwitches::from_env().map_err(Refusal::invalid)?;
+        let encroached = h.exists(fast_unsteady_bundle::capability::ENCROACHMENT_TABLE_MARKER)?;
         let mut tables = Vec::with_capacity(nodes);
         for i in 0..nodes {
             let (st, cnt) = (info[3 * i] as usize, info[3 * i + 1] as usize);
@@ -983,6 +985,7 @@ impl Model {
                 slot_elev: slot[i],
             };
             let mut table = XsTable::new(&rows, sc, i)?;
+            table.set_encroached(encroached);
             table.set_pilot_tie_first_row(core_switches.pilot_tie_first_row);
             table.set_pilot_below_top_from_invert(core_switches.pilot_below_top_from_invert);
             tables.push(table);
@@ -1065,7 +1068,7 @@ impl Model {
             .map(|station| station.bind(&storage, lateral_pool, &net))
             .transpose()?;
         let pump_rules = match &pump {
-            Some(pump) if forms.pump_rules => {
+            Some(pump) => {
                 let text = std::fs::read_to_string(&s.boundary_sidecar.path)
                     .map_err(|err| Refusal::invalid(format!("boundary sidecar: {err}")))?;
                 crate::structure_rules::InlineRules::read_pump(
@@ -1074,7 +1077,7 @@ impl Model {
                     &pump.station.name,
                 )?
             }
-            _ => None,
+            None => None,
         };
         if let (Some(rules), Some(pump)) = (&pump_rules, &pump) {
             check_pump_rules(rules, pump, &inline_overflows)?;
@@ -1252,10 +1255,10 @@ impl Model {
         } else {
             Ok(None)
         };
-        // An admitted encroachment plan: the steady initial profile takes the encroachment
-        // stations the encroached property tables were built with.
+        // An encroachment plan: the steady initial profile takes the encroachment stations the
+        // encroached property tables were built with.
         let steady = match steady {
-            Ok(Some(mut model)) if forms.encroachments => {
+            Ok(Some(mut model)) => {
                 if let Some(stations) = encroachment_stations(h, xs.len())? {
                     model.encroach(&stations)?;
                 }

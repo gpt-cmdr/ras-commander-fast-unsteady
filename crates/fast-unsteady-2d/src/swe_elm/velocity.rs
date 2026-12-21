@@ -90,6 +90,28 @@ impl NodeVelocityFit {
         })
     }
 
+    /// The fit rows in the flat layout of the VRAM-resident engine: row offsets (one more than
+    /// the nodes), faces and the two weights of each term. `None` on the HEC-RAS 6.6 rules, whose
+    /// serial sum the device does not reproduce.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn device_layout(&self) -> Option<(Vec<i32>, Vec<i32>, Vec<f64>)> {
+        if self.legacy_swe {
+            return None;
+        }
+        let mut ptr = Vec::with_capacity(self.rows.len() + 1);
+        let mut faces = Vec::new();
+        let mut weights = Vec::new();
+        ptr.push(0);
+        for row in &self.rows {
+            for term in row {
+                faces.push(i32::try_from(term.face).ok()?);
+                weights.extend_from_slice(&term.weights);
+            }
+            ptr.push(i32::try_from(faces.len()).ok()?);
+        }
+        Some((ptr, faces, weights))
+    }
+
     /// Refresh Cartesian node velocities from the full-index normal field.
     /// On a partial sweep, untouched nodes retain their previous vectors.
     pub fn refresh(
@@ -98,24 +120,28 @@ impl NodeVelocityFit {
         nodes: &mut [[f64; 2]],
         active: Option<&[usize]>,
     ) -> Result<(), String> {
-        self.refresh_with(None, face_velocity, nodes, active)
+        if face_velocity.len() != self.face_count {
+            return Err("node fit needs the mesh's full face and node fields".into());
+        }
+        self.refresh_with(None, |face| face_velocity[face], nodes, active)
     }
 
-    /// `refresh` with a worker pool: every node is predicted alone from the face field, so the
-    /// vectors are the serial ones bit for bit.
+    /// [`Self::refresh`] from a face velocity function (evaluated once per stencil term) on
+    /// `workers`: every node is predicted alone from the face field, so the vectors are the
+    /// serial ones bit for bit at any thread count.
     pub(crate) fn refresh_with(
         &self,
         workers: Option<&rayon::ThreadPool>,
-        face_velocity: &[f64],
+        face_velocity: impl Fn(usize) -> f64 + Sync + Send,
         nodes: &mut [[f64; 2]],
         active: Option<&[usize]>,
     ) -> Result<(), String> {
-        if face_velocity.len() != self.face_count || nodes.len() != self.rows.len() {
+        if nodes.len() != self.rows.len() {
             return Err("node fit needs the mesh's full face and node fields".into());
         }
         let predict = |row: &[NodeTerm]| {
             [0, 1].map(|component| {
-                let term = |i: usize| row[i].weights[component] * face_velocity[row[i].face];
+                let term = |i: usize| row[i].weights[component] * face_velocity(row[i].face);
                 if self.legacy_swe {
                     (0..row.len()).fold(0.0, |sum, i| sum + term(i))
                 } else {
@@ -128,13 +154,14 @@ impl NodeVelocityFit {
             if active.iter().any(|&node| node >= nodes.len()) {
                 return Err("a partial node ID is outside the mesh".into());
             }
-            if crate::par::pool_for(workers, active.len(), cost).is_some() {
-                let values = crate::par::map_collect(workers, cost, active, |&node| {
-                    predict(&self.rows[node])
+            if crate::par::pool_for(workers, active.len(), cost).is_some()
+                && active.windows(2).all(|pair| pair[0] < pair[1])
+            {
+                let out = crate::par::DisjointSlice::new(nodes);
+                crate::par::for_each(workers, cost, active, |&node| {
+                    // SAFETY: the node IDs are distinct (strictly ascending).
+                    *unsafe { out.element(node) } = predict(&self.rows[node]);
                 });
-                for (&node, value) in active.iter().zip(values) {
-                    nodes[node] = value;
-                }
             } else {
                 for &node in active {
                     nodes[node] = predict(&self.rows[node]);

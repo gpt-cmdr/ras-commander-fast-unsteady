@@ -19,7 +19,6 @@ use crate::bench_window::Progress;
 use crate::boundary::{BoundaryKind, BoundaryLine};
 use crate::cell_beds::CellBeds;
 use crate::dw::{Step, dw_iteration_record};
-use crate::dw_gradient::FaceGradients;
 use crate::forcing::{
     FaceForcing, FlowFace, distribute_flow, limited_withdrawal, other_face_inflow, sampled_flow,
     sampled_stage,
@@ -42,6 +41,7 @@ use fast_unsteady_gpu_dw_cuda::{
 };
 use fast_unsteady_results::time::axis;
 use fast_unsteady_results::twod::{AreaComputation, AreaIteration, Extremum, MeshLinkSample};
+use std::sync::Arc;
 
 /// Uniform rainfall evaluated on the device: the host keeps the step's scalar rate and the
 /// running gross depth, and reads the loss state back for base output rows.
@@ -287,7 +287,7 @@ impl HilbertOrder {
 /// remains unchanged.
 pub(crate) struct VramSession {
     inner: GpuVramDwSession,
-    hilbert: Option<HilbertOrder>,
+    hilbert: Option<Arc<HilbertOrder>>,
     stage_bc_buf: Vec<CudaDwStageBc>,
     flux_bc_buf: Vec<CudaDwFluxBc>,
     nd_bc_buf: Vec<CudaDwNormalDepthBc>,
@@ -1099,18 +1099,66 @@ fn scatter_watched(
     }
 }
 
-/// Build a VRAM-resident 2D DW CUDA session from a [`FlowArea`] and initial physical cell stages.
-pub(crate) fn build_vram_session(
-    area: &FlowArea,
-    initial_stage: &[f64],
-    curve_number: Option<&CurveNumberArrays>,
-    opts: GpuAmgOptions,
-) -> Result<VramSession, String> {
+/// The arrays a session uploads that depend on the mesh and its tables alone, in device order
+/// (the layout the CUDA engine's mesh descriptor names).
+///
+/// Sessions of one area that are created at the same time read one copy of them, and the copy
+/// goes when the last of those sessions is up: the device, and the plugin, keep what they need.
+pub(crate) struct StaticUpload {
+    hilbert: Option<Arc<HilbertOrder>>,
+    upper_row_ptr: Vec<i32>,
+    upper_col_idx: Vec<i32>,
+    face_upper_slot: Vec<i32>,
+    face_inv_dist: Vec<f64>,
+    face_output_inv_dist: Vec<f64>,
+    grad_row_ptr: Vec<i32>,
+    grad_nbr_face: Vec<i32>,
+    grad_weight: Vec<f64>,
+    cell_min_elev: Vec<f32>,
+    cell_surface_area: Vec<f32>,
+    face_cell_a: Vec<i32>,
+    face_cell_b: Vec<i32>,
+    face_length: Vec<f32>,
+    face_min_elev: Vec<f32>,
+    cell_face_offsets: Vec<u32>,
+    cell_face_entries: Vec<u32>,
+    cell_htab_offsets: Vec<u32>,
+    cell_htab_elev: Vec<f32>,
+    cell_htab_vol: Vec<f32>,
+    face_htab_offsets: Vec<u32>,
+    face_htab_elev: Vec<f32>,
+    face_htab_area: Vec<f32>,
+    face_htab_perim: Vec<f32>,
+    face_htab_manning_n: Vec<f32>,
+    face_is_boundary: Vec<u8>,
+    face_boundary_sign: Vec<i8>,
+    face_type: Vec<u8>,
+}
+
+impl StaticUpload {
+    /// The area's upload arrays: the copy another session is being created from, or a new one.
+    fn of(area: &FlowArea) -> Result<Arc<Self>, String> {
+        let mut slot = area
+            .derived()
+            .upload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(upload) = slot.upgrade() {
+            return Ok(upload);
+        }
+        let upload = Arc::new(build_static_upload(area)?);
+        *slot = Arc::downgrade(&upload);
+        Ok(upload)
+    }
+}
+
+fn build_static_upload(area: &FlowArea) -> Result<StaticUpload, String> {
     let mesh = &area.mesh;
     let n = mesh.physical_cell_count;
     let nf = mesh.faces.len();
 
-    let hilbert = (hilbert_env_enabled() && n >= 256).then(|| HilbertOrder::from_mesh(mesh));
+    let hilbert =
+        (hilbert_env_enabled() && n >= 256).then(|| Arc::new(HilbertOrder::from_mesh(mesh)));
     let cell_to_dev = |c: usize| -> usize {
         if c < n {
             hilbert.as_ref().map_or(c, |h| h.cell_perm[c])
@@ -1165,7 +1213,7 @@ pub(crate) fn build_vram_session(
         );
     }
 
-    let gradients = FaceGradients::build(mesh)?;
+    let gradients = area.gradients()?;
     let mut face_inv_dist = Vec::with_capacity(nf);
     let mut face_output_inv_dist = Vec::with_capacity(nf);
     let mut grad_row_ptr = Vec::with_capacity(nf + 1);
@@ -1184,16 +1232,11 @@ pub(crate) fn build_vram_session(
         grad_row_ptr.push(grad_nbr_face.len() as i32);
     }
 
-    // Flat mesh and property-table arrays for the device upload, built directly from the
-    // mesh and its tables (the layout the CUDA engine's mesh descriptor names).
     let cell_min_elev: Vec<f32> = (0..n)
         .map(|dev_c| mesh.cells[dev_to_cell(dev_c)].minimum_elevation)
         .collect();
     let cell_surface_area: Vec<f32> = (0..n)
         .map(|dev_c| mesh.cells[dev_to_cell(dev_c)].surface_area)
-        .collect();
-    let initial_stage_dev: Vec<f64> = (0..n)
-        .map(|dev_c| initial_stage[dev_to_cell(dev_c)])
         .collect();
     let face_cell_a: Vec<i32> = (0..nf)
         .map(|dev_f| cell_to_dev(mesh.faces[dev_to_face(dev_f)].cells[0]) as i32)
@@ -1278,6 +1321,55 @@ pub(crate) fn build_vram_session(
         }
     }
 
+    Ok(StaticUpload {
+        hilbert,
+        upper_row_ptr,
+        upper_col_idx,
+        face_upper_slot,
+        face_inv_dist,
+        face_output_inv_dist,
+        grad_row_ptr,
+        grad_nbr_face,
+        grad_weight,
+        cell_min_elev,
+        cell_surface_area,
+        face_cell_a,
+        face_cell_b,
+        face_length,
+        face_min_elev,
+        cell_face_offsets,
+        cell_face_entries,
+        cell_htab_offsets,
+        cell_htab_elev,
+        cell_htab_vol,
+        face_htab_offsets,
+        face_htab_elev,
+        face_htab_area,
+        face_htab_perim,
+        face_htab_manning_n,
+        face_is_boundary,
+        face_boundary_sign,
+        face_type,
+    })
+}
+
+/// Build a VRAM-resident 2D DW CUDA session from a [`FlowArea`] and initial physical cell stages.
+pub(crate) fn build_vram_session(
+    area: &FlowArea,
+    initial_stage: &[f64],
+    curve_number: Option<&CurveNumberArrays>,
+    opts: GpuAmgOptions,
+) -> Result<VramSession, String> {
+    let n = area.mesh.physical_cell_count;
+    let nf = area.mesh.faces.len();
+    let fixed = StaticUpload::of(area)?;
+    let hilbert = fixed.hilbert.clone();
+    let dev_to_cell =
+        |dev_c: usize| -> usize { hilbert.as_ref().map_or(dev_c, |h| h.cell_inv[dev_c]) };
+    let initial_stage_dev: Vec<f64> = (0..n)
+        .map(|dev_c| initial_stage[dev_to_cell(dev_c)])
+        .collect();
+
     let cn_perm = curve_number.map(|c| {
         let retention: Vec<f64> = (0..n).map(|dc| c.retention[dev_to_cell(dc)]).collect();
         let abstraction: Vec<f64> = (0..n).map(|dc| c.abstraction[dev_to_cell(dc)]).collect();
@@ -1296,34 +1388,34 @@ pub(crate) fn build_vram_session(
     let input = DwVramMeshInput {
         num_cells: n,
         num_faces: nf,
-        cell_min_elev: &cell_min_elev,
-        cell_surface_area: &cell_surface_area,
+        cell_min_elev: &fixed.cell_min_elev,
+        cell_surface_area: &fixed.cell_surface_area,
         initial_stage: &initial_stage_dev,
-        upper_row_ptr: &upper_row_ptr,
-        upper_col_idx: &upper_col_idx,
-        face_cell_a: &face_cell_a,
-        face_cell_b: &face_cell_b,
-        face_length: &face_length,
-        face_min_elev: &face_min_elev,
-        face_inv_dist: &face_inv_dist,
-        face_output_inv_dist: &face_output_inv_dist,
-        face_upper_slot: &face_upper_slot,
-        face_is_boundary: &face_is_boundary,
-        face_boundary_sign: &face_boundary_sign,
-        face_type: &face_type,
-        cell_face_offsets: &cell_face_offsets,
-        cell_face_entries: &cell_face_entries,
-        grad_row_ptr: &grad_row_ptr,
-        grad_nbr_face: &grad_nbr_face,
-        grad_weight: &grad_weight,
-        cell_htab_offsets: &cell_htab_offsets,
-        cell_htab_elev: &cell_htab_elev,
-        cell_htab_vol: &cell_htab_vol,
-        face_htab_offsets: &face_htab_offsets,
-        face_htab_elev: &face_htab_elev,
-        face_htab_area: &face_htab_area,
-        face_htab_perim: &face_htab_perim,
-        face_htab_manning_n: &face_htab_manning_n,
+        upper_row_ptr: &fixed.upper_row_ptr,
+        upper_col_idx: &fixed.upper_col_idx,
+        face_cell_a: &fixed.face_cell_a,
+        face_cell_b: &fixed.face_cell_b,
+        face_length: &fixed.face_length,
+        face_min_elev: &fixed.face_min_elev,
+        face_inv_dist: &fixed.face_inv_dist,
+        face_output_inv_dist: &fixed.face_output_inv_dist,
+        face_upper_slot: &fixed.face_upper_slot,
+        face_is_boundary: &fixed.face_is_boundary,
+        face_boundary_sign: &fixed.face_boundary_sign,
+        face_type: &fixed.face_type,
+        cell_face_offsets: &fixed.cell_face_offsets,
+        cell_face_entries: &fixed.cell_face_entries,
+        grad_row_ptr: &fixed.grad_row_ptr,
+        grad_nbr_face: &fixed.grad_nbr_face,
+        grad_weight: &fixed.grad_weight,
+        cell_htab_offsets: &fixed.cell_htab_offsets,
+        cell_htab_elev: &fixed.cell_htab_elev,
+        cell_htab_vol: &fixed.cell_htab_vol,
+        face_htab_offsets: &fixed.face_htab_offsets,
+        face_htab_elev: &fixed.face_htab_elev,
+        face_htab_area: &fixed.face_htab_area,
+        face_htab_perim: &fixed.face_htab_perim,
+        face_htab_manning_n: &fixed.face_htab_manning_n,
         curve_number: cn_perm.as_ref().map(|c| DwVramCurveNumber {
             retention: &c.0,
             abstraction: &c.1,
@@ -1685,8 +1777,9 @@ impl Model {
         } else {
             fixed_step_vram_rules_supported(self.rules)
         };
-        let checks: [(bool, &str); 17] = [
+        let checks: [(bool, &str); 18] = [
             (self.geometry.areas.len() != 1, "more than one 2D area"),
+            (self.evapotranspiration.is_some(), "evapotranspiration"),
             (self.pool_connection.is_some(), "a storage-area connection"),
             (!self.mesh_links.is_empty(), "a two-mesh (2D to 2D) link"),
             (
@@ -1851,7 +1944,7 @@ impl Model {
         let mut flux_bcs: Vec<CudaDwFluxBc> = Vec::new();
         let mut nd_bcs: Vec<CudaDwNormalDepthBc> = Vec::new();
         let mut sources = vec![0.0; mesh.physical_cell_count];
-        let mut loss = self.infiltration[0].as_ref().map(InfiltrationLoss::state);
+        let mut loss = self.infiltration[0].as_deref().map(InfiltrationLoss::state);
         // The device checkpoints carry no loss trailer (`super::checkpoint_of`), so a restart
         // write beside a loss layer stays on the host solver.
         if loss.is_some() && !self.restart_targets.is_empty() {
@@ -2546,7 +2639,7 @@ impl Model {
         let mut flux_bcs: Vec<CudaDwFluxBc> = Vec::new();
         let mut nd_bcs: Vec<CudaDwNormalDepthBc> = Vec::new();
         let mut sources = vec![0.0; mesh.physical_cell_count];
-        let mut loss = self.infiltration[0].as_ref().map(InfiltrationLoss::state);
+        let mut loss = self.infiltration[0].as_deref().map(InfiltrationLoss::state);
         // The device checkpoints carry no loss trailer (`super::checkpoint_of`), so a restart
         // write beside a loss layer stays on the host solver.
         if loss.is_some() && !self.restart_targets.is_empty() {
@@ -3769,6 +3862,192 @@ fn fixed_step_vram_rules_supported(rules: AssumedRules) -> bool {
     }
     .on()
     .is_empty()
+}
+
+/// One 2D area of a multi-area or storage-connected fixed-step run whose volume solve steps on
+/// its own resident device session (GAP-22a).
+///
+/// The host loop keeps every rule around the solve: the boundary forcing, the two-mesh link
+/// and storage-area connection flows (evaluated once per step from the step-start stages, as
+/// on the host), the withdrawal limit, the volume tally, the warm-ups and every writer. Each
+/// step hands the device the host's prepared boundary faces ([`FaceForcing::device_boundary_faces`])
+/// and its cell sources, and reads the accepted stage and face flows back, so the next
+/// connection evaluation and the output rows see the device state. The device builds the
+/// interior face terms and solves the step as on the single-area resident path.
+pub(crate) struct DeviceArea {
+    session: VramSession,
+    stage_bcs: Vec<CudaDwStageBc>,
+    flux_bcs: Vec<CudaDwFluxBc>,
+    diagnostics: AreaIteration,
+}
+
+impl DeviceArea {
+    /// Start a session at `stage` (the area's starting stage, before any warm-up).
+    pub(crate) fn new(
+        area: &FlowArea,
+        stage: &[f64],
+        controls: &crate::dw::StepControls,
+    ) -> Result<Self, String> {
+        let mut session = build_vram_session(area, stage, None, *gpu_amg_options())
+            .map_err(|e| format!("{:?} device session: {e}", area.name))?;
+        if controls.native_iteration_cap {
+            if !session.has_connections() {
+                return Err(vram_unavailable(
+                    "the loaded CUDA plugin has no iteration-cap entry point",
+                ));
+            }
+            session.set_iteration_cap(true)?;
+        }
+        Ok(Self {
+            session,
+            stage_bcs: Vec::new(),
+            flux_bcs: Vec::new(),
+            diagnostics: AreaIteration::default(),
+        })
+    }
+
+    /// The iteration record of the last device step (the host engine's `diagnostics`).
+    pub(crate) fn diagnostics(&self) -> AreaIteration {
+        self.diagnostics
+    }
+
+    /// Solve one step under the prepared `forcing` with cell `sources` (ft³/s) and read the
+    /// accepted state back.
+    pub(crate) fn step(
+        &mut self,
+        forcing: &FaceForcing<'_>,
+        sources: &[f64],
+        controls: crate::dw::StepControls,
+    ) -> Result<Step, String> {
+        forcing.device_boundary_faces(&mut self.stage_bcs, &mut self.flux_bcs)?;
+        let fed = sources.iter().any(|&rate| rate != 0.0);
+        let input = DwVramStepInput {
+            dt: controls.seconds,
+            theta: controls.theta,
+            stage_tolerance: controls.stage_tolerance,
+            volume_tolerance: controls.volume_tolerance,
+            max_iterations: controls.max_iterations,
+            stage_faces: &self.stage_bcs,
+            flux_faces: &self.flux_bcs,
+            normal_depth_faces: &[],
+            source_rates: fed.then_some(sources),
+            uniform_rain_rate: None,
+        };
+        let out = self.session.step(&input)?;
+        self.diagnostics = iteration_from_vram(&out);
+        let mut state = Step {
+            stage: vec![0.0; self.session.cells],
+            discharge: vec![0.0; self.session.faces],
+            iterations: out.iterations.max(0) as usize,
+            maximum_volume_residual: out.max_vol_res,
+        };
+        self.session
+            .read_state(Some(&mut state.stage), Some(&mut state.discharge))?;
+        Ok(state)
+    }
+}
+
+impl Model {
+    /// Whether the plan has more than one 2D area, a two-mesh link or a storage-area
+    /// connection: the forms the device-area host loop runs instead of the single-area
+    /// resident driver.
+    pub(crate) fn has_area_connections(&self) -> bool {
+        self.geometry.areas.len() > 1
+            || self.pool_connection.is_some()
+            || !self.mesh_links.is_empty()
+    }
+
+    /// The first reason this plan cannot run its 2D areas on device sessions inside the host
+    /// multi-area loop ([`DeviceArea`]), or `None` when it qualifies: a fixed-step 7.0
+    /// diffusion-wave plan with more than one area, a two-mesh link or a storage-area
+    /// connection, and none of the forms that loop's device step does not carry.
+    pub(crate) fn device_areas_disqualifier(&self) -> Option<String> {
+        let checks: [(bool, &str); 15] = [
+            (
+                !self.has_area_connections(),
+                "a single 2D area without connections (the single-area resident driver's form)",
+            ),
+            (
+                self.native_courant.is_some(),
+                "Courant time-step control with more than one area or a connection",
+            ),
+            (
+                !self.same_mesh_links.is_empty(),
+                "a same-mesh connection beside a two-mesh link or a storage-area connection",
+            ),
+            (!self.bridges.is_empty() || self.bridge_trial, "a bridge"),
+            (
+                self.precipitation.is_some() || self.infiltration.iter().any(Option::is_some),
+                "rainfall or an infiltration layer with more than one area or a connection",
+            ),
+            (self.calibration.is_some(), "calibration-region output"),
+            (self.additional.any(), "additional 2D output variables"),
+            (
+                self.reference_locations
+                    .iter()
+                    .any(|locations| !locations.is_empty()),
+                "reference line or point output",
+            ),
+            (
+                self.ruleset != RuleSet::Hecras70,
+                "a rule set other than 7.0",
+            ),
+            (
+                self.corrections.face_courant_record || self.corrections.bc_withdrawal_volume,
+                "a native-defect correction",
+            ),
+            (
+                !fixed_step_vram_rules_supported(self.rules),
+                "an assumed rule that changes the device arithmetic",
+            ),
+            (
+                self.areas
+                    .iter()
+                    .any(|setup| setup.step.native_partial_structure_seeds),
+                "local-grid structure seeds",
+            ),
+            (
+                self.restart
+                    .as_ref()
+                    .is_some_and(|saved| saved.loss.is_some()),
+                "a restart start that carries an infiltration loss state",
+            ),
+            (
+                !vram_dw_env_enabled(),
+                "FAST_UNSTEADY_GPU_DW_VRAM is set to an off value",
+            ),
+            (
+                !vram_dw_available(),
+                "the loaded CUDA plugin has no resident entry points",
+            ),
+        ];
+        checks
+            .into_iter()
+            .find(|(fails, _)| *fails)
+            .map(|(_, reason)| reason.to_owned())
+    }
+
+    /// Run a fixed-step plan with more than one 2D area, a two-mesh link or a storage-area
+    /// connection on the host multi-area loop, each area's volume solve on its own device
+    /// session ([`DeviceArea`]). Refused with `solver.vram_resident_unavailable` when the plan
+    /// does not qualify ([`Self::device_areas_disqualifier`]).
+    pub(crate) fn try_run_fixed_step_device_areas(
+        &self,
+        make_solver: fn() -> Box<dyn fast_unsteady_linalg::LinearSolver>,
+        hydrograph_seconds: i64,
+        threads: usize,
+    ) -> Result<Output, String> {
+        if let Some(reason) = self.device_areas_disqualifier() {
+            return Err(vram_unavailable(&reason));
+        }
+        self.device_areas
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let output =
+            self.run_fixed_step_outputs_with_threads(make_solver, hydrograph_seconds, threads);
+        self.device_areas
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        output
+    }
 }
 
 /// The refusal text of a plan the resident path does not run, naming the reason.

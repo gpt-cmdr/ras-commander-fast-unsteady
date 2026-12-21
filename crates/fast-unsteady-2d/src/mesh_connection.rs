@@ -438,6 +438,8 @@ pub struct MeshExchange {
     pub tailwater_cells: Vec<f64>,
     /// The breach of a connection that has one, started or not.
     pub(crate) breach: Option<ExchangeBreach>,
+    /// Head-water faces that hold a wetted piece of an open breach.
+    pub(crate) breach_headwater_faces: Vec<usize>,
 }
 
 /// The breach of a two-mesh connection.
@@ -521,8 +523,9 @@ impl MeshExchange {
     }
 
     /// Add the groups to their perimeter faces and return the float32 sum of the headwater
-    /// face transfers in face order.
-    fn flush(&mut self, groups: Vec<(usize, usize, f32, f32)>) -> f32 {
+    /// face transfers in face order. `headwater_area`: the groups' areas count on the
+    /// head-water faces too (crest pieces), not only on the tail-water faces (gate openings).
+    fn flush(&mut self, groups: Vec<(usize, usize, f32, f32)>, headwater_area: bool) -> f32 {
         // Native accumulates the transfer of each perimeter face in float32 on each side, so
         // two pieces that share a headwater face but not a tailwater face add before they
         // reach the cell (BaldEagle p18 face 58 at 28.77 h).
@@ -542,10 +545,13 @@ impl MeshExchange {
         self.tailwater
             .extend(tailwater.into_iter().map(|(f, q)| (f, f64::from(q))));
         for (hw, tw, _, area) in groups {
-            for (areas, face) in [
-                (&mut self.headwater_areas, hw),
-                (&mut self.tailwater_areas, tw),
+            for (areas, face, counts) in [
+                (&mut self.headwater_areas, hw, headwater_area),
+                (&mut self.tailwater_areas, tw, true),
             ] {
+                if !counts {
+                    continue;
+                }
                 match areas.iter_mut().find(|(f, _)| *f == face) {
                     Some((_, total)) => *total += area,
                     None => areas.push((face, area)),
@@ -924,7 +930,9 @@ impl MeshConnection {
                         input.pipe_discharge(cut, top, heads[0], heads[1], self.design_head);
                     let hw = self.headwater.faces[self.headwater.interval(input.station)];
                     let tw = self.tailwater.faces[self.tailwater.interval(input.station)];
-                    MeshExchange::push(&mut gate_flows, hw, tw, row.discharge, row.area);
+                    // As on a storage-area connection, the pipe adds no flow area to the faces
+                    // for their reported velocity.
+                    MeshExchange::push(&mut gate_flows, hw, tw, row.discharge, 0.0);
                 } else {
                     breach_pieces = self.breach_pieces(breach, cut);
                     breach_coefficient = input.weir_coefficient();
@@ -992,7 +1000,11 @@ impl MeshConnection {
                 MeshExchange::push(&mut gate_flows, hw, tw, q, area);
             }
         }
-        let _ = result.flush(gate_flows);
+        // The head-water faces count only crest and open-breach area for their velocity: on
+        // BaldEagle p18 with the Dam breached (HEC-RAS 7.0.2), the head-water face that holds the
+        // gates and the breach reports the face flow (gates included) over the breach and crest
+        // area alone once the pipe has collapsed, and nothing before.
+        let _ = result.flush(gate_flows, false);
         // The crest is evaluated by connection segment: the discharge of the segment's pieces
         // is summed in float32, one running float32 total of the crest flow area is kept, and
         // each segment gets the change of that total. The segments are then added to their
@@ -1102,6 +1114,9 @@ impl MeshConnection {
             if let Some(row) = result.breach.as_mut().filter(|_| in_breach) {
                 row.discharge += q;
                 row.area += area;
+                if !result.breach_headwater_faces.contains(&hw) {
+                    result.breach_headwater_faces.push(hw);
+                }
             }
             let segment = self.segment(piece.start);
             match (crest_flows.last_mut(), crest_segments.last()) {
@@ -1121,7 +1136,8 @@ impl MeshConnection {
                 }
             }
         }
-        result.headwater_cfs = result.flush(crest_flows) + result.gate_cfs + result.pipe_cfs();
+        result.headwater_cfs =
+            result.flush(crest_flows, true) + result.gate_cfs + result.pipe_cfs();
         Ok(result)
     }
 

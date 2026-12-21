@@ -12,6 +12,9 @@ pub struct InlineOutput {
     structure: [Vec<f32>; 3],
     gates: Vec<[Vec<f32>; 3]>,
     gate_sample: Vec<[f32; 2]>,
+    /// Culvert Flow of each culvert group per block.
+    culverts: Vec<[Vec<f32>; 3]>,
+    culvert_sample: Vec<f32>,
     rule_samples: Vec<f32>,
     observed_openings: Option<Vec<[f32; 2]>>,
     /// This step's gate subtotal, whether every gate is closed, and the written
@@ -31,6 +34,8 @@ impl InlineOutput {
             structure: Default::default(),
             gates: vec![Default::default(); gate_count],
             gate_sample: Vec::with_capacity(gate_count),
+            culverts: vec![Default::default(); structure.culvert_names().count()],
+            culvert_sample: Vec::new(),
             rule_samples: Vec::new(),
             step_gates: None,
             sampled: [false; 3],
@@ -109,6 +114,7 @@ impl InlineOutput {
         }
         let (i, j) = (s.upstream, s.downstream);
         let g = m.params.gravity;
+        let culverts_at_solve = e.asm.inline[index].culverts.as_slice();
         let (flow, gate_sample) = if let Some(flow) = observed {
             (flow, self.gate_sample.as_slice())
         } else if e.solves == 0 {
@@ -119,17 +125,21 @@ impl InlineOutput {
             let energy = steady.ctx.hyd(&steady.xs[i], e.zold[i], e.qold[i]).eg;
             let tailwater = steady.ctx.hyd(&steady.xs[j], e.zold[j], e.qold[j]);
             self.gate_sample.clear();
+            self.culvert_sample.clear();
             let stages = InlineStages {
                 up_energy: energy,
                 up_stage: e.zold[i],
-                down_energy: tailwater.eg,
                 down_stage: e.zold[j],
             };
             let mut flow = s
                 .evaluate(hour, energy, e.zold[j], tailwater.eg, g, |q, opening| {
                     self.gate_sample.push([q, opening])
                 })
-                .and_then(|flow| s.with_culverts(flow, stages, &Default::default()))
+                .and_then(|flow| {
+                    s.with_culverts(flow, stages, &Default::default(), |q| {
+                        self.culvert_sample.push(q)
+                    })
+                })
                 .ok_or_else(|| {
                     Refusal::unsupported(
                         "output.inline_flow",
@@ -165,12 +175,26 @@ impl InlineOutput {
                 .ok_or_else(|| Refusal::invalid("inline flow was not assembled"))?;
             (flow, e.asm.inline[index].gates.as_slice())
         };
+        let culvert_sample = if e.solves == 0 {
+            self.culvert_sample.as_slice()
+        } else {
+            culverts_at_solve
+        };
+        if culvert_sample.len() != self.culverts.len() {
+            return Err(Refusal::invalid("inline culvert flow was not evaluated"));
+        }
         let q = e.qold[i];
         let raw_total = flow.total.discharge;
         let ratio = if raw_total == 0.0 { 1.0 } else { q / raw_total };
         let [hw, tw] = e.inline_stages[index];
         // At the initial profile, structure components are unscaled. Gate-group series use
         // the same discharge ratio as later steps. Preserve the multiply after dividing.
+        // Culvert groups follow the weir (ContExp p01 culvert fixtures, HEC-RAS 7.0.2: the
+        // first row's weir and culvert flows are unscaled, and later rows' weir and culvert
+        // flows add up to the total).
+        let culvert_scale = if e.solves == 0 { 1.0 } else { ratio };
+        let culvert_flows: Vec<f32> = culvert_sample.iter().map(|q| q * culvert_scale).collect();
+        let culvert_total = culvert_sample.iter().sum::<f32>() * culvert_scale;
         let [total, weir, gates] = if e.solves == 0 {
             [q, flow.weir, flow.gate]
         } else {
@@ -193,9 +217,14 @@ impl InlineOutput {
                 if s.writes_total_gate() {
                     self.pending[block] = Some(self.structure[block].len());
                     self.structure[block].push(gates);
+                } else if s.has_culverts() {
+                    self.structure[block].push(culvert_total);
                 }
                 for (series, &[q_group, opening]) in self.gates.iter_mut().zip(gate_sample) {
                     series[block].extend([q_group * ratio, opening]);
+                }
+                for (series, &q_group) in self.culverts.iter_mut().zip(&culvert_flows) {
+                    series[block].push(q_group);
                 }
             }
         }
@@ -213,7 +242,13 @@ impl InlineOutput {
             schematic_node: s.schematic_node,
             label: &s.label,
             includes_total_gate: s.writes_total_gate(),
+            includes_total_culvert: !s.writes_total_gate() && s.has_culverts(),
             blocks: block_slices(&self.structure),
+            culverts: s
+                .culvert_names()
+                .zip(&self.culverts)
+                .map(|(name, c)| (name, block_slices(c)))
+                .collect(),
             rules: s
                 .rules
                 .as_ref()

@@ -81,9 +81,13 @@ impl Default for ScreeningConfig {
     }
 }
 
-/// Whether `FAST_UNSTEADY_SCREENING_MULTIRATE` is set to `1`.
+/// Alias of [`SCREENING_MULTIRATE_ENV`] named for the engine (`0` or `1`, default `0`). Either
+/// switch turns screening on; both still need the unqualified-feature opt-in.
+pub const FLUXREG_IMR_ENV: &str = "FAST_UNSTEADY_2D_FLUXREG_IMR";
+
+/// Whether `FAST_UNSTEADY_SCREENING_MULTIRATE` or `FAST_UNSTEADY_2D_FLUXREG_IMR` is set to `1`.
 pub fn screening_multirate_from_env() -> Result<bool, String> {
-    crate::env_switch(SCREENING_MULTIRATE_ENV)
+    Ok(crate::env_switch(SCREENING_MULTIRATE_ENV)? | crate::env_switch(FLUXREG_IMR_ENV)?)
 }
 
 /// Parse screening multirate settings from optional CLI flags and environment variables.
@@ -1522,21 +1526,18 @@ mod tests {
             fa_ranges.push(start..fa_values.len());
         }
 
-        FlowArea {
-            name: "synthetic_strip".to_owned(),
-            mesh,
-            tables: HydraulicTables {
-                cell_volume: Tables {
-                    ranges: cv_ranges,
-                    values: cv_values,
-                },
-                face_area: Tables {
-                    ranges: fa_ranges,
-                    values: fa_values,
-                },
-                face_memo: Default::default(),
-            },
-        }
+        let tables = HydraulicTables {
+            cell_volume: std::sync::Arc::new(Tables {
+                ranges: cv_ranges,
+                values: cv_values,
+            }),
+            face_area: std::sync::Arc::new(Tables {
+                ranges: fa_ranges,
+                values: fa_values,
+            }),
+            face_memo: Default::default(),
+        };
+        FlowArea::new("synthetic_strip".to_owned(), mesh, tables)
     }
 
     fn total_volume(area: &FlowArea, stage: &[f64]) -> f64 {

@@ -83,6 +83,8 @@ pub(crate) struct InlineState {
     pub(crate) breach: Progress,
     pub(crate) flow: Option<InlineFlow>,
     pub(crate) gates: Vec<[f32; 2]>,
+    /// Discharge of each culvert group at the last evaluation, in table order.
+    pub(crate) culverts: Vec<f32>,
     pub(crate) openings: Vec<f32>,
     pub(crate) observed_flow: Option<f32>,
     pub(crate) rules: crate::structure_rules::RuleState,
@@ -246,12 +248,8 @@ impl InlineOverflow {
             _ => return Err(unsupported("unqualified inline spillway crest")),
         };
         let culvert_groups = h.compound_number(STRUCTURES, "Culvert Groups")?[structure_id];
-        if (culvert_groups != 0.0 && !opt_ins.culverts)
-            || h.compound_number(STRUCTURES, "Pilot Flow")?[structure_id] != 0.0
-        {
-            return Err(unsupported(
-                "spillway contains culvert groups or pilot flow",
-            ));
+        if h.compound_number(STRUCTURES, "Pilot Flow")?[structure_id] != 0.0 {
+            return Err(unsupported("spillway contains pilot flow"));
         }
         let culverts = if culvert_groups != 0.0 {
             crate::lateral_culvert::read_inline(h, structure_id, gravity)?
@@ -283,13 +281,18 @@ impl InlineOverflow {
                  elevation controls, navigation or observed operation",
             ));
         }
-        // No gate groups: a plain weir, with or without culverts. A plain weir alone is admitted
-        // (L2 against HEC-RAS 7.0.2 on derived ContExp p01 fixtures with the gate removed); one
-        // under rules, elevation controls, navigation or observed operation is not.
+        // No gate groups: a plain weir, with or without culverts, is admitted (L2 against HEC-RAS
+        // 7.0.2 on derived ContExp p01 fixtures with the gate removed or replaced by culverts);
+        // one under rules, elevation controls, navigation or observed operation is not.
         let gateless = h
             .compound_number(STRUCTURES, "Gate Groups")?
             .get(structure_id)
             == Some(&0.0);
+        if !gateless && !culverts.is_empty() {
+            return Err(unsupported(
+                "inline culverts beside gate groups have no HEC-RAS comparison",
+            ));
+        }
         if gateless && culverts.is_empty() && !plain {
             return Err(Refusal::unsupported(
                 "structure.inline_weir_only",
@@ -841,12 +844,19 @@ impl InlineOverflow {
         self.gates.is_empty() && self.culverts.is_empty()
     }
 
-    /// Adds the culvert groups to a weir and gate evaluation made with the same energies.
+    /// The names of the culvert groups, in table order.
+    pub(crate) fn culvert_names(&self) -> impl Iterator<Item = &str> {
+        self.culverts.iter().map(|culvert| culvert.name.as_str())
+    }
+
+    /// Adds the culvert groups to a weir and gate evaluation made at the same stages. `record`
+    /// receives the discharge of each group in table order.
     pub(crate) fn with_culverts(
         &self,
         mut flow: InlineFlow,
         stages: InlineStages,
         stop: &Cell<Option<String>>,
+        mut record: impl FnMut(f32),
     ) -> Option<InlineFlow> {
         if self.culverts.is_empty() {
             return Some(flow);
@@ -855,6 +865,7 @@ impl InlineOverflow {
         for culvert in &self.culverts {
             match culvert.evaluate(stages) {
                 Ok(group) => {
+                    record(group[0]);
                     for (sum, value) in total.iter_mut().zip(group) {
                         *sum += value;
                     }
@@ -1052,10 +1063,10 @@ impl InlineOverflow {
             );
         }
         state.gates.clear();
+        state.culverts.clear();
         let stages = InlineStages {
             up_energy: energy,
             up_stage: z[i],
-            down_energy: tail_energy,
             down_stage: z[j],
         };
         let opening = self.breach.as_ref().and_then(|breach| {
@@ -1074,7 +1085,7 @@ impl InlineOverflow {
                 |q, opening| state.gates.push([q, opening]),
                 &stop,
             )
-            .and_then(|flow| self.with_culverts(flow, stages, &stop))
+            .and_then(|flow| self.with_culverts(flow, stages, &stop, |q| state.culverts.push(q)))
         else {
             state.stop = stop.take();
             return false;
@@ -1111,10 +1122,13 @@ impl InlineOverflow {
                 let stages = InlineStages {
                     up_energy,
                     up_stage: up,
-                    down_energy,
                     down_stage: down,
                 };
-                Some(self.with_culverts(flow, stages, &stop)?.total.discharge)
+                Some(
+                    self.with_culverts(flow, stages, &stop, |_| {})?
+                        .total
+                        .discharge,
+                )
             };
             let (Some(up_hi), Some(up_lo), Some(down_hi), Some(down_lo)) = (
                 sample(head_step, 0.0),
@@ -1472,10 +1486,9 @@ impl InlineOverflow {
                 let stages = InlineStages {
                     up_energy: h.eg,
                     up_stage: h.ws,
-                    down_energy: down.eg,
                     down_stage: down.ws,
                 };
-                let response = self.with_culverts(response, stages, &Cell::new(None))?;
+                let response = self.with_culverts(response, stages, &Cell::new(None), |_| {})?;
                 Some((h, response))
             },
         )

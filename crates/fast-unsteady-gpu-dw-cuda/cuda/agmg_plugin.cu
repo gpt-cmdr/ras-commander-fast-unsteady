@@ -1811,41 +1811,60 @@ __global__ void smooth_pre_cheb2_q16_packed_kernel(int n, float w_sum, float w_p
     x_out[i] = w_sum * bi - w_prod * ab;
 }
 
+// Exact floor(p m / d) clamped to [0, cap], for m > 0, d > 1e-300 (finite or +inf), p = 2^k
+// with 8 <= k <= 40 and cap < p, cap + 2 <= 2^17, from r = RN(1 / d): one division per row
+// instead of one directed-rounding division (`__ddiv_rd`) per entry.
+//  - m >= d: the weight is at least 1 and the floor at least p > cap.
+//  - m > 2^900: m and d are scaled by 2^-200 (exact, both stay normal), so x = p m is finite.
+//  - Fast path: t = RN(x r) is within 2^-49 t of t* = x / d (r has relative error <= 2^-51
+//    even when subnormal, since d <= DBL_MAX). A guess q = floor(t) > cap + 1 means t* > cap + 1.
+//    Otherwise t < 2^17, so |t - t*| < 2^-32, and when the fraction t - q (exact: Sterbenz)
+//    lies in [2^-30, 1 - 2^-30], t* lies in the same unit interval and floor(t*) = q.
+//  - Slow path (a quotient within 2^-30 of an integer): q moves until q d <= x < (q + 1) d. Each
+//    test takes the exact sign of q d - x from one fused multiply-add: the FMA rounds the exact
+//    value once, rounding never changes the sign of a nonzero value, and the difference is a
+//    multiple of 2^-1066 (d >= 1e-300, x = 2^k m with k >= 8), so it never rounds to zero.
+// Every path returns the exact clamped floor, so the host and the device store bit-identical
+// magnitudes whichever path each takes.
+__host__ __device__ __forceinline__ double rtz_floor_div(double m, double d, double p, double r,
+                                                         double cap) {
+    if (!(m < d)) return cap;
+    if (m > 0x1p900) {
+        m *= 0x1p-200;
+        d *= 0x1p-200;
+        r *= 0x1p200;
+    }
+    const double x = m * p;
+    const double t = x * r;
+    double q = floor(t);
+    if (q > cap + 1.0) return cap;
+    if (fabs((t - q) - 0.5) <= 0.5 - 0x1p-30) return (q < cap) ? q : cap;
+    while (q > 0.0 && fma(q, d, -x) > 0.0) q -= 1.0;
+    while (q < cap && fma(q + 1.0, d, -x) <= 0.0) q += 1.0;
+    return (q < cap) ? q : cap;
+}
+
 // RTZ Q0.16 magnitude floor(65536 * m / d) of one normalized off-diagonal weight w = m / d
-// (m = |a_ij| >= 0, d = a_ii), exact in IEEE-754 FP64: the quotient is rounded down in hardware
-// (`__ddiv_rd`), and scaling by 2^16 and `floor` are exact, so the stored magnitude never
-// exceeds the exact weight (0 <= w_hat <= w) and equals floor(65536 * w) exactly. Rows with
-// d <= 1e-300 store 0, as the zero Jacobi reciprocal did.
-__device__ __forceinline__ double q16_mag_rd(double m, double d) {
-    if (!(d > 1e-300) || !(m > 0.0)) return 0.0;
-    double mag = floor(__ddiv_rd(m, d) * 65536.0);
-    if (!(mag >= 0.0)) mag = 0.0;
-    if (mag > 65535.0) mag = 65535.0;
-    return mag;
+// (m = |a_ij| >= 0, d = a_ii, r = RN(1 / d)), clamped to 65535 and exact in IEEE-754 FP64 (see
+// `rtz_floor_div`), so the stored magnitude never exceeds the exact weight (0 <= w_hat <= w).
+// Rows with d <= 1e-300 store 0, as the zero Jacobi reciprocal did.
+__host__ __device__ __forceinline__ double q16_mag_rtz(double m, double d, double r) {
+    if (!(d > 1e-300) || !(m > 0.0) || !(d <= 1.7976931348623157e308)) return 0.0;
+    return rtz_floor_div(m, d, 65536.0, r, 65535.0);
 }
 
-// Host twin of `q16_mag_rd`, bit-identical without changing the FP rounding mode: start from the
-// round-to-nearest quotient and correct it with the exact sign of q * d - 65536 * m, which one
-// fused multiply-add delivers (a single rounding never changes the sign of a nonzero value, and
-// 65536 * m is exact). Returns floor(65536 * m / d) clamped to [0, 65535].
+// One-entry host form (upload, tests): the reciprocal is the round-to-nearest 1 / d.
 static inline double q16_mag_exact_host(double m, double d) {
-    if (!(d > 1e-300) || !(m > 0.0) || !std::isfinite(d)) return 0.0;
-    const double x = m * 65536.0;
-    if (!std::isfinite(x)) return 65535.0;
-    double q = std::floor(x / d);
-    if (!(q >= 0.0)) q = 0.0;
-    if (q > 65536.0) return 65535.0;
-    while (q > 0.0 && std::fma(q, d, -x) > 0.0) q -= 1.0;
-    while (q < 65536.0 && std::fma(q + 1.0, d, -x) <= 0.0) q += 1.0;
-    return std::min(q, 65535.0);
+    return q16_mag_rtz(m, d, 1.0 / d);
 }
 
-// Q0.16 magnitude of one weight, m = |a_ij|, d = a_ii, inv = the stored Jacobi reciprocal of d.
-// `exact` (FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1) takes the round-down quotient of `q16_mag_rd`.
-// The default multiplies by the rounded reciprocal, which can store one step more than the exact
-// floor; that only touches the preconditioner, never the operator or the residual.
-__device__ __forceinline__ double q16_mag(double m, double d, double inv, bool exact) {
-    if (exact) return q16_mag_rd(m, d);
+// Q0.16 magnitude of one weight, m = |a_ij|, d = a_ii, inv = the stored Jacobi reciprocal of d,
+// r = RN(1 / d) (computed by the caller only when `exact`). `exact`
+// (FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1) stores the exact floor of `q16_mag_rtz`. The default
+// multiplies by the stored reciprocal, which can store one step more than the exact floor; that
+// only touches the preconditioner, never the operator or the residual.
+__device__ __forceinline__ double q16_mag(double m, double d, double inv, double r, bool exact) {
+    if (exact) return q16_mag_rtz(m, d, r);
     double mag = floor(m * inv * 65536.0);
     if (!(mag >= 0.0)) mag = 0.0;
     if (mag > 65535.0) mag = 65535.0;
@@ -1864,6 +1883,7 @@ __global__ void build_packed_q16_m_kernel(int n,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double di = diag[i];
+    const double ri = exact ? 1.0 / di : 0.0;
     int start = row_ptr[i], end = row_ptr[i + 1];
     int p = start - i;
     for (int k = start; k < end; ++k) {
@@ -1875,7 +1895,7 @@ __global__ void build_packed_q16_m_kernel(int n,
             if (non_m_flag) *non_m_flag = 1;
         } else {
             mag_u = static_cast<uint32_t>(
-                static_cast<uint16_t>(q16_mag(-a_ij, di, jac_inv_d[i], exact)));
+                static_cast<uint16_t>(q16_mag(-a_ij, di, jac_inv_d[i], ri, exact)));
         }
         int32_t diff = col - i;
         int16_t d16 = (diff >= -32767 && diff <= 32767)
@@ -1886,9 +1906,9 @@ __global__ void build_packed_q16_m_kernel(int n,
 }
 
 // Atomic-free M-matrix RTZ Q0.16 rebuild: diagonal stored as 0 (implicit exact +1.0f),
-// non-positive off-diagonals quantized by `q16_mag` (with `exact`, 0 <= w_hat <= w holds
-// unconditionally). Flags any unexpected positive off-diagonal in `non_m_flag` so Galerkin
-// refresh safely rebuilds signed.
+// non-positive off-diagonals quantized by `q16_mag` (with `exact`, the exact floor of
+// `q16_mag_rtz` from one reciprocal per row, so 0 <= w_hat <= w holds unconditionally). Flags any
+// unexpected positive off-diagonal in `non_m_flag` so Galerkin refresh safely rebuilds signed.
 __global__ void build_q16_m_kernel(int n,
                                    const int32_t* __restrict__ row_ptr,
                                    const int32_t* __restrict__ col_idx,
@@ -1901,6 +1921,7 @@ __global__ void build_q16_m_kernel(int n,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double di = diag[i];
+    const double ri = exact ? 1.0 / di : 0.0;
     int start = row_ptr[i], end = row_ptr[i + 1];
     for (int k = start; k < end; ++k) {
         if (col_idx[k] == i) {
@@ -1911,15 +1932,15 @@ __global__ void build_q16_m_kernel(int n,
                 if (non_m_flag) *non_m_flag = 1;
                 val_q16[k] = 0u;
             } else {
-                val_q16[k] = static_cast<uint16_t>(q16_mag(-a_ij, di, jac_inv_d[i], exact));
+                val_q16[k] = static_cast<uint16_t>(q16_mag(-a_ij, di, jac_inv_d[i], ri, exact));
             }
         }
     }
 }
 
 // Rebuild RTZ Q0.16 values from the FP64 matrix: q = min(65535, floor(65536 * |a_ij| / a_ii))
-// by `q16_mag`; with `exact`, quantization only ever shrinks |w| (round toward zero) and row sums
-// of |w| never grow. Sign bits must be zeroed first.
+// by `q16_mag`; with `exact` (the exact floor of `q16_mag_rtz`), quantization only ever shrinks
+// |w| (round toward zero) and row sums of |w| never grow. Sign bits must be zeroed first.
 __global__ void build_q16_kernel(int n,
                                  const int32_t* __restrict__ row_ptr,
                                  const double* __restrict__ val,
@@ -1931,10 +1952,11 @@ __global__ void build_q16_kernel(int n,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double di = diag[i];
+    const double ri = exact ? 1.0 / di : 0.0;
     int start = row_ptr[i], end = row_ptr[i + 1];
     for (int k = start; k < end; ++k) {
         double a = val[k];
-        val_q16[k] = static_cast<uint16_t>(q16_mag(fabs(a), di, jac_inv_d[i], exact));
+        val_q16[k] = static_cast<uint16_t>(q16_mag(fabs(a), di, jac_inv_d[i], ri, exact));
         if (a < 0.0 && di > 1e-300) atomicOr(&sign_bits[k >> 5], 1u << (k & 31));
     }
 }
@@ -3744,7 +3766,8 @@ struct FuGpuAgmgHandle {
         }
 
         // Concurrent storms check and allocate one at a time; the copies below run unlocked.
-        std::unique_lock<std::mutex> vram(fu_agmg_internal::vram_mutex(), std::defer_lock);
+        std::unique_lock<std::mutex> vram(fu_agmg_internal::vram_mutex(cfg.device_id),
+                                          std::defer_lock);
         if (fu_agmg_internal::shared_buffers()) vram.lock();
         clock.mark(RebuildTimes::LOCK);
 
@@ -5755,12 +5778,9 @@ namespace fu_agmg_internal {
 
 namespace {
 
-struct SharedKey {
-    int device;
-    size_t bytes;
-    uint64_t lo, hi;
-    bool operator<(const SharedKey& o) const {
-        return std::tie(device, bytes, lo, hi) < std::tie(o.device, o.bytes, o.lo, o.hi);
+struct DigestOrder {
+    bool operator()(const SharedDigest& a, const SharedDigest& b) const {
+        return std::tie(a.bytes, a.lo, a.hi) < std::tie(b.bytes, b.lo, b.hi);
     }
 };
 struct SharedEntry {
@@ -5768,19 +5788,54 @@ struct SharedEntry {
     uint64_t refs = 0;
 };
 
-// Guards the pool maps. Uploads and confirmations run under it, so a buffer is never handed out
-// before its bytes are on the device.
-std::mutex g_shared_mutex;
-std::map<SharedKey, SharedEntry> g_shared;
-std::map<void*, SharedKey> g_shared_by_ptr;
-uint64_t g_shared_resident = 0;
-uint64_t g_shared_saved = 0;
-uint64_t g_shared_resident_peak = 0;
-uint64_t g_shared_saved_peak = 0;
+// One device's pool. Uploads and confirmations run under its mutex, so a buffer is never handed
+// out before its bytes are on the device; the pools of two devices do not wait for each other.
+struct DevicePool {
+    std::mutex mutex;
+    std::map<SharedDigest, SharedEntry, DigestOrder> entries;
+    std::map<void*, SharedDigest> by_ptr;
+    SharedPoolStats stats{};
+
+    // Drops one reference. `known` says whether the pool holds the buffer, the result whether
+    // the caller must free it.
+    bool drop(void* d_ptr, bool& known) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto at = by_ptr.find(d_ptr);
+        known = at != by_ptr.end();
+        if (!known) return false;
+        auto it = entries.find(at->second);
+        if (--it->second.refs > 0) {
+            stats.saved -= at->second.bytes;
+            return false;
+        }
+        stats.resident -= at->second.bytes;
+        entries.erase(it);
+        by_ptr.erase(at);
+        return true;
+    }
+};
+
+std::mutex g_devices_mutex;
+std::map<int, DevicePool> g_pools;         // nodes stay where they are
+std::map<int, std::mutex> g_vram_mutexes;  // likewise
 std::atomic<bool> g_shared_on{false};
 
+DevicePool& device_pool(int device) {
+    std::lock_guard<std::mutex> lock(g_devices_mutex);
+    return g_pools[device];
+}
+
+std::vector<DevicePool*> device_pools() {
+    std::lock_guard<std::mutex> lock(g_devices_mutex);
+    std::vector<DevicePool*> pools;
+    for (auto& entry : g_pools) pools.push_back(&entry.second);
+    return pools;
+}
+
+} // namespace
+
 // 128-bit content digest: four multiply-xorshift lanes over 32-byte blocks, folded twice.
-SharedKey shared_key(int device, const void* src, size_t bytes) {
+SharedDigest shared_digest(const void* src, size_t bytes) {
     auto mix = [](uint64_t x) {
         x ^= x >> 30;
         x *= 0xbf58476d1ce4e5b9ULL;
@@ -5805,8 +5860,10 @@ SharedKey shared_key(int device, const void* src, size_t bytes) {
         left -= take;
     }
     const uint64_t a = mix(lane[0]) ^ lane[1], b = mix(lane[2]) ^ lane[3];
-    return SharedKey{device, bytes, mix(a + 3 * mix(b)), mix(b + 5 * mix(a ^ k[2]))};
+    return SharedDigest{bytes, mix(a + 3 * mix(b)), mix(b + 5 * mix(a ^ k[2]))};
 }
+
+namespace {
 
 // Whether the device buffer holds exactly the host bytes.
 cudaError_t shared_confirm(const void* d_ptr, const void* src, size_t bytes, bool& same) {
@@ -5836,9 +5893,9 @@ cudaError_t plain_upload(void** d_ptr, const void* src, size_t bytes) {
 
 } // namespace
 
-std::mutex& vram_mutex() {
-    static std::mutex m;
-    return m;
+std::mutex& vram_mutex(int device) {
+    std::lock_guard<std::mutex> lock(g_devices_mutex);
+    return g_vram_mutexes[device];
 }
 
 void set_shared_buffers(bool on) { g_shared_on.store(on); }
@@ -5850,67 +5907,66 @@ cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes) {
     int device = 0;
     cudaError_t err = cudaGetDevice(&device);
     if (err != cudaSuccess) return err;
-    const SharedKey key = shared_key(device, src, bytes);
-    std::lock_guard<std::mutex> lock(g_shared_mutex);
-    auto it = g_shared.find(key);
-    if (it != g_shared.end()) {
+    const SharedDigest key = shared_digest(src, bytes);
+    DevicePool& pool = device_pool(device);
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    auto it = pool.entries.find(key);
+    if (it != pool.entries.end()) {
         bool same = false;
         err = shared_confirm(it->second.ptr, src, bytes, same);
         if (err != cudaSuccess) return err;
         // Equal digests over different bytes: keep this array private.
         if (!same) return plain_upload(d_ptr, src, bytes);
         ++it->second.refs;
-        g_shared_saved += bytes;
-        g_shared_saved_peak = std::max(g_shared_saved_peak, g_shared_saved);
+        pool.stats.saved += bytes;
+        pool.stats.saved_peak = std::max(pool.stats.saved_peak, pool.stats.saved);
         *d_ptr = it->second.ptr;
         return cudaSuccess;
     }
     err = plain_upload(d_ptr, src, bytes);
     if (err != cudaSuccess) return err;
-    g_shared[key] = SharedEntry{*d_ptr, 1};
-    g_shared_by_ptr[*d_ptr] = key;
-    g_shared_resident += bytes;
-    g_shared_resident_peak = std::max(g_shared_resident_peak, g_shared_resident);
+    pool.entries[key] = SharedEntry{*d_ptr, 1};
+    pool.by_ptr[*d_ptr] = key;
+    pool.stats.resident += bytes;
+    pool.stats.resident_peak = std::max(pool.stats.resident_peak, pool.stats.resident);
     return cudaSuccess;
 }
 
-uint64_t shared_resident_bytes(const SharedArray* arrays, size_t count) {
-    int device = 0;
-    if (!shared_buffers() || cudaGetDevice(&device) != cudaSuccess) return 0;
+uint64_t shared_resident_bytes(int device, const std::vector<SharedDigest>& arrays) {
+    if (!shared_buffers()) return 0;
+    DevicePool& pool = device_pool(device);
+    std::lock_guard<std::mutex> lock(pool.mutex);
     uint64_t found = 0;
-    std::lock_guard<std::mutex> lock(g_shared_mutex);
-    if (g_shared.empty()) return 0;
-    for (size_t k = 0; k < count; ++k) {
-        if (arrays[k].bytes > 0 &&
-            g_shared.count(shared_key(device, arrays[k].src, arrays[k].bytes)) != 0) {
-            found += arrays[k].bytes;
-        }
+    for (const SharedDigest& array : arrays) {
+        if (array.bytes > 0 && pool.entries.count(array) != 0) found += array.bytes;
     }
     return found;
 }
 
 void release_buffer(void* d_ptr) {
     if (!d_ptr) return;
-    {
-        std::lock_guard<std::mutex> lock(g_shared_mutex);
-        auto by_ptr = g_shared_by_ptr.find(d_ptr);
-        if (by_ptr != g_shared_by_ptr.end()) {
-            auto it = g_shared.find(by_ptr->second);
-            if (--it->second.refs > 0) {
-                g_shared_saved -= by_ptr->second.bytes;
-                return;
-            }
-            g_shared_resident -= by_ptr->second.bytes;
-            g_shared.erase(it);
-            g_shared_by_ptr.erase(by_ptr);
-        }
+    // A device address belongs to one device, so at most one pool knows it.
+    for (DevicePool* pool : device_pools()) {
+        bool known = false;
+        const bool last = pool->drop(d_ptr, known);
+        if (!known) continue;
+        if (last) cudaFree(d_ptr);
+        return;
     }
     cudaFree(d_ptr);
 }
 
-SharedPoolStats shared_pool_stats() {
-    std::lock_guard<std::mutex> lock(g_shared_mutex);
-    return {g_shared_resident, g_shared_saved, g_shared_resident_peak, g_shared_saved_peak};
+SharedPoolStats shared_pool_stats(int device) {
+    SharedPoolStats sum{};
+    for (DevicePool* pool : device >= 0 ? std::vector<DevicePool*>{&device_pool(device)}
+                                        : device_pools()) {
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        sum.resident += pool->stats.resident;
+        sum.saved += pool->stats.saved;
+        sum.resident_peak += pool->stats.resident_peak;
+        sum.saved_peak += pool->stats.saved_peak;
+    }
+    return sum;
 }
 
 void bind_external_stream(FuGpuAgmgHandle* h, cudaStream_t stream) {

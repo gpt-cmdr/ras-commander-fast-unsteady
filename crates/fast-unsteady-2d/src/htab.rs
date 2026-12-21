@@ -1,9 +1,10 @@
 //! Preprocessed hydraulic property tables, retained in their native float32 precision.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Tables<const COLS: usize> {
     pub(crate) ranges: Vec<Range<usize>>,
     pub(crate) values: Vec<[f32; COLS]>,
@@ -18,11 +19,22 @@ impl<const COLS: usize> Tables<COLS> {
 #[derive(Debug)]
 pub struct HydraulicTables {
     /// Elevation, volume. Ghost cells have empty curves.
-    pub cell_volume: Tables<2>,
+    pub cell_volume: Arc<Tables<2>>,
     /// Elevation, flow area, wetted perimeter, Manning's n.
-    pub face_area: Tables<4>,
+    pub face_area: Arc<Tables<4>>,
     /// Last `face_section` result per face at the model's own length and Manning scale.
     pub(crate) face_memo: FaceMemo,
+}
+
+impl HydraulicTables {
+    /// The same table values with a fresh section memo.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            cell_volume: self.cell_volume.clone(),
+            face_area: self.face_area.clone(),
+            face_memo: FaceMemo::new(self.face_area.ranges.len()),
+        }
+    }
 }
 
 /// One memo slot per face, keyed by the elevation's bits. `face_section` is a pure function of

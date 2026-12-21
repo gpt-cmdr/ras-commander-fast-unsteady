@@ -17,19 +17,21 @@
 #define FU_GPU_AGMG_EXPORTS
 #include "agmg_plugin.h"
 #include "agmg_internal.h"
+#include "session_scheduler.h"
 
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
 #include <chrono>
-#include <condition_variable>
 #include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -39,14 +41,18 @@ namespace {
 
 thread_local std::string g_dw_last_error;
 
-// Admission of concurrent storm sessions (shared buffers on). Sessions are created one at a
-// time; each reserves the estimate of the hierarchy it has not uploaded yet, so a later session
-// is not admitted into memory an earlier one still needs. A session that does not fit waits for
-// a live one to end. All of it is guarded by `fu_agmg_internal::vram_mutex()`, which a hierarchy
-// rebuild also holds while it replaces its buffers.
-std::condition_variable g_admit_cv;
-uint64_t g_admit_reserved = 0;
-int32_t g_admit_live = 0;
+// Admission and placement of sessions (shared buffers on, or a device list set). A session
+// reserves the estimate of the hierarchy it has not uploaded yet.
+fu_sched::SessionScheduler g_sessions;
+
+// The devices sessions are placed on, each with its VRAM cap (0 = the session's own). Empty: every
+// session runs on the device its configuration names.
+struct SessionDevice {
+    int id;
+    uint64_t max_vram_bytes;
+};
+std::mutex g_session_devices_mutex;
+std::vector<SessionDevice> g_session_devices;
 
 static void set_dw_error(std::string* slot, const std::string& msg) {
     g_dw_last_error = msg;
@@ -1048,24 +1054,36 @@ __global__ void dw_reduce_finalize_kernel(int num_blocks,
 // ============================================================================
 // In-VRAM Local Partial-Grid Selection, Assembly & Compact Solvers
 // Matches `crates/fast-unsteady-2d/src/dw_partial.rs` (5-hop BFS, 0.3 limit,
-// cut-face balances, fixed local matrix across local inner iterations).
+// cut-face balances). Two local iteration rules: `solve`, a fixed local matrix with each local
+// solve one outer iteration, and `outer`, GAP-15's outer iterations with refreshed storage
+// slopes and smaller grids inside the one in use (`try_partial_correction_outer`).
 // ============================================================================
 
 static constexpr uint8_t PG_FRINGE = 5u;
 static constexpr uint8_t PG_OUTSIDE = 255u;
 static constexpr double PG_FRACTION = 0.3;
+// The local re-solve rule a session takes when FAST_UNSTEADY_GPU_DW_LOCAL_RULE is unset:
+// 0 `solve` (each local solve one outer iteration, the earlier device rule), 1 `outer` (the
+// host rule of GAP-15). It follows the host `dw_partial.rs` rule it ships beside, so the CPU
+// and GPU paths take the same rule; `solve` stays available as an opt-out.
+static constexpr int32_t DW_LOCAL_RULE_DEFAULT = 1;
 
 __device__ __forceinline__ bool pg_keeps(uint8_t la, uint8_t lb) {
     return la != PG_OUTSIDE && lb != PG_OUTSIDE && (la < PG_FRINGE || lb < PG_FRINGE);
 }
 
+// `cur` (null for the full mesh) holds the levels of the local grid in use when a smaller grid
+// inside it is chosen (`dw_partial.rs`, `grow` with `inside`): only its cells seed, the new grid
+// grows only through the faces it solves for, and only its ghosts join the fringe.
 __global__ void dw_pg_seed_cells_kernel(int n,
                                         double stage_tol,
                                         const double* __restrict__ stage,
                                         const double* __restrict__ outer_stage,
+                                        const uint8_t* __restrict__ cur,
                                         uint8_t* __restrict__ pg_levels) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n && fabs(stage[i] - outer_stage[i]) > stage_tol) {
+    if (i < n && (cur == nullptr || cur[i] != PG_OUTSIDE) &&
+        fabs(stage[i] - outer_stage[i]) > stage_tol) {
         pg_levels[i] = 0u;
     }
 }
@@ -1080,6 +1098,7 @@ __global__ void dw_pg_seed_ghosts_kernel(int nf,
                                          const double* __restrict__ stage,
                                          const double* __restrict__ outer_stage,
                                          const double* __restrict__ prev_stage,
+                                         const uint8_t* __restrict__ cur,
                                          uint8_t* __restrict__ pg_levels) {
     int f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= nf) return;
@@ -1090,6 +1109,7 @@ __global__ void dw_pg_seed_ghosts_kernel(int nf,
     if (a_phys == b_phys) return;
     int32_t cell = a_phys ? a : b;
     int32_t ghost = a_phys ? b : a;
+    if (cur != nullptr && cur[ghost] == PG_OUTSIDE) return;
     double ref = first_outer
         ? fmax(prev_stage[cell], static_cast<double>(face_min_elev[f]))
         : outer_stage[cell];
@@ -1102,11 +1122,13 @@ __global__ void dw_pg_expand_hop_kernel(int nf,
                                         uint8_t hop,
                                         const int32_t* __restrict__ face_cell_a,
                                         const int32_t* __restrict__ face_cell_b,
+                                        const uint8_t* __restrict__ cur,
                                         uint8_t* __restrict__ pg_levels) {
     int f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= nf) return;
     int32_t a = face_cell_a[f];
     int32_t b = face_cell_b[f];
+    if (cur != nullptr && !pg_keeps(cur[a], cur[b])) return;
     uint8_t la = pg_levels[a];
     uint8_t lb = pg_levels[b];
     if (la == hop && lb == PG_OUTSIDE) {
@@ -1121,15 +1143,18 @@ __global__ void dw_pg_mark_fringe_ghosts_kernel(int nf,
                                                 int n,
                                                 const int32_t* __restrict__ face_cell_a,
                                                 const int32_t* __restrict__ face_cell_b,
+                                                const uint8_t* __restrict__ cur,
                                                 uint8_t* __restrict__ pg_levels) {
     int f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= nf) return;
     int32_t a = face_cell_a[f];
     int32_t b = face_cell_b[f];
-    if (a < n && b >= n && pg_levels[a] == PG_FRINGE && pg_levels[b] == PG_OUTSIDE) {
+    if (a < n && b >= n && pg_levels[a] == PG_FRINGE && pg_levels[b] == PG_OUTSIDE &&
+        (cur == nullptr || cur[b] != PG_OUTSIDE)) {
         pg_levels[b] = PG_FRINGE;
     }
-    if (b < n && a >= n && pg_levels[b] == PG_FRINGE && pg_levels[a] == PG_OUTSIDE) {
+    if (b < n && a >= n && pg_levels[b] == PG_FRINGE && pg_levels[a] == PG_OUTSIDE &&
+        (cur == nullptr || cur[a] != PG_OUTSIDE)) {
         pg_levels[a] = PG_FRINGE;
     }
 }
@@ -1266,6 +1291,10 @@ __global__ void dw_pg_assemble_kernel(
     const double* __restrict__ face_bc_val,
     const double* __restrict__ face_inv_dist,
     const double* __restrict__ face_pressure_factor,
+    // Flow each face cut by the grid before this one keeps (NaN elsewhere; null for none),
+    // and the flow through each face this grid cuts (null to skip the record).
+    const double* __restrict__ held_flow,
+    double* __restrict__ edge_flow,
     const int32_t* __restrict__ upper_row_ptr,
     const int32_t* __restrict__ upper_col_idx,
     const double* __restrict__ upper_values,
@@ -1342,9 +1371,15 @@ __global__ void dw_pg_assemble_kernel(
             if (pg_keeps(pg_levels[a], pg_levels[b])) {
                 weights -= slot_val;
             } else if (slot_val != 0.0) {
-                double inv_d = face_inv_dist[f];
-                double cut_q = face_pressure_factor[f] *
-                               (__ldg(&stage[a]) * inv_d - __ldg(&stage[b]) * inv_d);
+                double cut_q;
+                if (held_flow != nullptr && isfinite(held_flow[f])) {
+                    cut_q = held_flow[f];
+                } else {
+                    double inv_d = face_inv_dist[f];
+                    cut_q = face_pressure_factor[f] *
+                            (__ldg(&stage[a]) * inv_d - __ldg(&stage[b]) * inv_d);
+                }
+                if (edge_flow != nullptr) edge_flow[f] = cut_q;
                 balance -= (cut_q * dt) * orient;
             }
         }
@@ -1437,7 +1472,7 @@ __global__ void dw_pg_apply_delta_kernel(int len,
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < len) {
         double z = pg_stage[r];
-        pg_stage_before[r] = z;
+        if (pg_stage_before != nullptr) pg_stage_before[r] = z;
         pg_stage[r] = z + pg_delta[r];
     }
 }
@@ -1556,6 +1591,147 @@ __global__ void dw_pg_scatter_kernel(int len,
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < len) {
         full_dst[pg_cells[r]] = pg_src[r];
+    }
+}
+
+// One solve of a local outer iteration under the outer rule (`dw_partial.rs`, `solve_grid`):
+// the residual at the stage reached, its largest volume and wet depth values, and the storage
+// diagonal set to the slope at that stage. `_pad0` reports a diagonal that changed, which
+// needs a fresh factorisation.
+__global__ void dw_pg_eval_refresh_kernel(
+    int len,
+    double residual_area_fraction,
+    const int32_t* __restrict__ pg_cells,
+    const int32_t* __restrict__ pg_row_ptr,
+    const int32_t* __restrict__ pg_col_idx,
+    double* __restrict__ pg_val,
+    double* __restrict__ pg_diag,
+    double* __restrict__ pg_inv_diag,
+    const double* __restrict__ pg_pdiag,
+    const double* __restrict__ pg_target,
+    const double* __restrict__ pg_stage,
+    const float* __restrict__ cell_min_elev,
+    const float* __restrict__ cell_surface_area,
+    const uint32_t* __restrict__ chtab_group_base,
+    const uint16_t* __restrict__ chtab_len,
+    const float* __restrict__ chtab_z,
+    const float* __restrict__ chtab_v,
+    uint8_t* __restrict__ cell_seg_hints,
+    double* __restrict__ pg_rhs,
+    DwReduceSummary* __restrict__ block_out) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    double mv = 0.0;
+    double rd_val = 0.0;
+    int32_t rd_cell = -1;
+    int32_t nf = 0;
+    int32_t refreshed = 0;
+
+    if (r < len) {
+        int32_t cell = pg_cells[r];
+        double elev = pg_stage[r];
+        double cell_area = static_cast<double>(cell_surface_area[cell]);
+        double vol = 0.0, area = 0.0;
+        eval_cell_storage_aosoa32(
+            cell, cell_area, elev,
+            chtab_group_base, chtab_len, chtab_z, chtab_v, cell_seg_hints,
+            vol, area);
+        int rs = pg_row_ptr[r];
+        int re = pg_row_ptr[r + 1];
+        double psum = pg_pdiag[r] * elev;
+        for (int k = rs + 1; k < re; ++k) {
+            psum += pg_val[k] * __ldg(&pg_stage[pg_col_idx[k]]);
+        }
+        double ri = (pg_target[r] - vol) - psum;
+        pg_rhs[r] = ri;
+        if (!isfinite(elev) || !isfinite(ri)) {
+            nf = 1;
+        } else {
+            mv = fabs(ri);
+            if (elev > static_cast<double>(cell_min_elev[cell])) {
+                rd_val = mv / fmax(area, residual_area_fraction * cell_area);
+                rd_cell = cell;
+            }
+        }
+        double diag = pg_pdiag[r] + area;
+        if (diag == 0.0) diag = cell_area;
+        if (pg_val[rs] != diag) {
+            pg_val[rs] = diag;
+            pg_diag[r] = diag;
+            pg_inv_diag[r] = (diag > 1e-300) ? (1.0 / diag) : 0.0;
+            refreshed = 1;
+        }
+    }
+
+    __shared__ double s_mv[256];
+    __shared__ double s_rdv[256];
+    __shared__ int32_t s_rdc[256];
+    __shared__ int32_t s_nf[256];
+    __shared__ int32_t s_rf[256];
+    int tid = threadIdx.x;
+    s_mv[tid] = mv;
+    s_rdv[tid] = rd_val;
+    s_rdc[tid] = rd_cell;
+    s_nf[tid] = nf;
+    s_rf[tid] = refreshed;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (s_mv[tid + stride] > s_mv[tid]) s_mv[tid] = s_mv[tid + stride];
+            merge_max_cell_dev(s_rdv[tid], s_rdc[tid], s_rdv[tid + stride], s_rdc[tid + stride]);
+            s_nf[tid] |= s_nf[tid + stride];
+            s_rf[tid] |= s_rf[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        DwReduceSummary out{};
+        out.max_vol_res = s_mv[0];
+        out.max_res_depth = s_rdv[0];
+        out.max_res_cell = s_rdc[0];
+        out.max_corr_cell = -1;
+        out.nonfinite_flag = s_nf[0];
+        out._pad0 = s_rf[0];
+        block_out[blockIdx.x] = out;
+    }
+}
+
+// The correction of a local outer iteration: the largest change of a wet cell from the stage
+// at its start.
+__global__ void dw_pg_outer_correction_kernel(int len,
+                                              const int32_t* __restrict__ pg_cells,
+                                              const double* __restrict__ pg_stage,
+                                              const double* __restrict__ pg_outer_before,
+                                              const float* __restrict__ cell_min_elev,
+                                              DwReduceSummary* __restrict__ block_out) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    double co_val = 0.0;
+    int32_t co_cell = -1;
+    if (r < len) {
+        int32_t cell = pg_cells[r];
+        double elev = pg_stage[r];
+        if (elev > static_cast<double>(cell_min_elev[cell])) {
+            co_val = fabs(elev - pg_outer_before[r]);
+            co_cell = cell;
+        }
+    }
+    __shared__ double s_cov[256];
+    __shared__ int32_t s_coc[256];
+    int tid = threadIdx.x;
+    s_cov[tid] = co_val;
+    s_coc[tid] = co_cell;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_max_cell_dev(s_cov[tid], s_coc[tid], s_cov[tid + stride], s_coc[tid + stride]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        DwReduceSummary out{};
+        out.max_res_cell = -1;
+        out.max_correction = s_cov[0];
+        out.max_corr_cell = s_coc[0];
+        block_out[blockIdx.x] = out;
     }
 }
 
@@ -2742,6 +2918,102 @@ static void build_lower_off_diag(int32_t n,
     }
 }
 
+// What a session's creation derives from the static mesh arrays.
+struct HostStatics {
+    PackedCellHtab cell;
+    PackedFaceHtab face;
+    // Strictly-lower off-diagonal CSR for the atomic-free symmetric P*z.
+    std::vector<int32_t> l_row_ptr, l_col_idx, l_val_slot;
+    // The large static arrays as the shared pools know them (shared buffers on).
+    std::vector<fu_agmg_internal::SharedDigest> digests;
+
+    bool build(const FuGpuDwMeshDesc& mesh, bool pooled) {
+        const int32_t n = mesh.num_cells, nf = mesh.num_faces;
+        if (!pack_cell_htab_aosoa32(n, mesh.cell_htab_offsets, mesh.cell_htab_elev,
+                                    mesh.cell_htab_vol, cell, nullptr) ||
+            !pack_face_htab_aosoa32(nf, mesh.face_htab_offsets, mesh.face_htab_elev,
+                                    mesh.face_htab_area, mesh.face_htab_perim,
+                                    mesh.face_htab_manning_n, face, nullptr)) {
+            return false;
+        }
+        build_lower_off_diag(n, mesh.upper_row_ptr, mesh.upper_col_idx,
+                             l_row_ptr, l_col_idx, l_val_slot);
+        if (!pooled) return true;
+        const size_t sn = static_cast<size_t>(n), sf = static_cast<size_t>(nf);
+        const size_t u_nnz = static_cast<size_t>(mesh.upper_nnz);
+        const size_t grad_nnz = static_cast<size_t>(mesh.grad_row_ptr[nf]);
+        const std::pair<const void*, size_t> arrays[] = {
+            {mesh.cell_min_elev, sn * 4}, {mesh.cell_surface_area, sn * 4},
+            {mesh.upper_row_ptr, (sn + 1) * 4}, {mesh.upper_col_idx, u_nnz * 4},
+            {l_row_ptr.data(), (sn + 1) * 4}, {l_col_idx.data(), l_col_idx.size() * 4},
+            {l_val_slot.data(), l_val_slot.size() * 4},
+            {mesh.face_cell_a, sf * 4}, {mesh.face_cell_b, sf * 4}, {mesh.face_length, sf * 4},
+            {mesh.face_min_elev, sf * 4}, {mesh.face_inv_dist, sf * 8},
+            {mesh.face_output_inv_dist, sf * 8}, {mesh.face_upper_slot, sf * 4},
+            {mesh.cell_face_offsets, (sn + 1) * 4},
+            {mesh.cell_face_entries, static_cast<size_t>(mesh.cell_face_offsets[n]) * 4},
+            {mesh.grad_row_ptr, (sf + 1) * 4}, {mesh.grad_nbr_face, grad_nnz * 4},
+            {mesh.grad_weight, grad_nnz * 8},
+            {cell.elev.data(), cell.elev.size() * 4}, {cell.vol.data(), cell.vol.size() * 4},
+            {face.elev.data(), face.elev.size() * 4}, {face.area.data(), face.area.size() * 4},
+            {face.perim.data(), face.perim.size() * 4},
+            {face.manning_n.data(), face.manning_n.size() * 4},
+        };
+        digests.clear();
+        for (const auto& a : arrays) {
+            digests.push_back(fu_agmg_internal::shared_digest(a.first, a.second));
+        }
+        return true;
+    }
+};
+
+// The host statics of a mesh; null (with the error set) for a malformed table. Sessions being
+// created at the same time from the same arrays hold one copy. The key is the arrays' addresses:
+// an entry lives only while a creation uses it, and that creation's caller keeps the arrays alive
+// and unchanged, so equal addresses are equal arrays.
+static std::shared_ptr<const HostStatics> host_statics(const FuGpuDwMeshDesc& mesh, bool pooled) {
+    struct Slot {
+        std::mutex mutex;
+        bool built = false;
+        HostStatics value;
+    };
+    if (!pooled) {
+        auto own = std::make_shared<HostStatics>();
+        return own->build(mesh, false) ? own : nullptr;
+    }
+    static std::mutex slots_mutex;
+    static std::map<std::vector<uintptr_t>, std::weak_ptr<Slot>> slots;
+    std::vector<uintptr_t> key{static_cast<uintptr_t>(mesh.num_cells),
+                               static_cast<uintptr_t>(mesh.num_faces),
+                               static_cast<uintptr_t>(mesh.upper_nnz)};
+    for (const void* p : std::initializer_list<const void*>{
+             mesh.cell_min_elev, mesh.cell_surface_area, mesh.upper_row_ptr, mesh.upper_col_idx,
+             mesh.face_cell_a, mesh.face_cell_b, mesh.face_length, mesh.face_min_elev,
+             mesh.face_inv_dist, mesh.face_output_inv_dist, mesh.face_upper_slot,
+             mesh.cell_face_offsets, mesh.cell_face_entries, mesh.grad_row_ptr,
+             mesh.grad_nbr_face, mesh.grad_weight, mesh.cell_htab_offsets, mesh.cell_htab_elev,
+             mesh.cell_htab_vol, mesh.face_htab_offsets, mesh.face_htab_elev,
+             mesh.face_htab_area, mesh.face_htab_perim, mesh.face_htab_manning_n}) {
+        key.push_back(reinterpret_cast<uintptr_t>(p));
+    }
+    std::shared_ptr<Slot> slot;
+    {
+        std::lock_guard<std::mutex> lock(slots_mutex);
+        for (auto it = slots.begin(); it != slots.end();) {
+            it = it->second.expired() ? slots.erase(it) : std::next(it);
+        }
+        slot = slots[key].lock();
+        if (!slot) {
+            slot = std::make_shared<Slot>();
+            slots[key] = slot;
+        }
+    }
+    std::lock_guard<std::mutex> lock(slot->mutex);
+    if (!slot->built && !slot->value.build(mesh, true)) return nullptr;
+    slot->built = true;
+    return std::shared_ptr<const HostStatics>(slot, &slot->value);
+}
+
 } // namespace
 
 // Device uniform rainfall with optional SCS curve-number loss. Arithmetic mirrors the host
@@ -2896,12 +3168,17 @@ struct FuGpuDwHandle {
     int32_t num_reduce_blocks = 0;
     int32_t num_face_blocks = 0;
     uint64_t dw_vram_bytes = 0;
-    // Counted among the live concurrent sessions, and the hierarchy estimate still reserved.
-    bool admitted = false;
+    // Where `g_sessions` counts this session, and the hierarchy estimate still reserved there.
+    enum class Booking { None, Creating, Live };
+    Booking booking = Booking::None;
     uint64_t admit_reserved = 0;
     // 32-cell active-tile mask & buffer dedup (default on; FAST_UNSTEADY_GPU_VRAM_ACTIVE=0 disables).
     bool vram_active = true;
     bool enable_partial_grid = true;
+    // Local re-solve rule (FAST_UNSTEADY_GPU_DW_LOCAL_RULE). `solve` (0): each local solve is
+    // one outer iteration and keeps the matrix of the first. `outer` (1): the rule of
+    // `dw_partial.rs` from GAP-15 (4269f3bd), see `try_partial_correction_outer`; the default.
+    int32_t local_rule = DW_LOCAL_RULE_DEFAULT;
     uint32_t* d_tile_active = nullptr;
 
     // Unmasked outer-2 skip (FAST_UNSTEADY_GPU_DW_OUTER2_SKIP, default off): 0 off, 1 the step's
@@ -2958,6 +3235,8 @@ struct FuGpuDwHandle {
         uint64_t pg_calls = 0;
         uint64_t pg_accepted = 0;
         uint64_t pg_solves = 0;
+        uint64_t pg_outers = 0;        // local outer iterations (outer rule)
+        uint64_t pg_nested = 0;        // smaller grids that took over (outer rule)
         double pg_ms = 0.0;
         uint64_t outer2_full = 0;      // steps that ran a full-mesh outer 2
         uint64_t outer_ge3 = 0;        // steps that reached outer 3 or later
@@ -3188,6 +3467,16 @@ struct FuGpuDwHandle {
     double* d_pg_L_row = nullptr;
     double* d_pg_L_col = nullptr;
     double* d_pg_L_inv = nullptr;
+    // Outer rule only, allocated at its first local grid: the levels of the next grid, the
+    // whole-mesh stages the local iteration has reached and those at the start of each cell's
+    // last local outer iteration, the cut-face flows of the grid before and of the grid in use,
+    // and the local stages at the start of the outer iteration in progress.
+    uint8_t* d_pg_levels_alt = nullptr;
+    double* d_pg_state = nullptr;
+    double* d_pg_before = nullptr;
+    double* d_pg_edge_a = nullptr;
+    double* d_pg_edge_b = nullptr;
+    double* d_pg_outer_before = nullptr;
 
     void free_all() {
         if (agmg) {
@@ -3337,6 +3626,12 @@ struct FuGpuDwHandle {
         cf(d_pg_L_row);
         cf(d_pg_L_col);
         cf(d_pg_L_inv);
+        cf(d_pg_levels_alt);
+        cf(d_pg_state);
+        cf(d_pg_before);
+        cf(d_pg_edge_a);
+        cf(d_pg_edge_b);
+        cf(d_pg_outer_before);
         cf(d_cert_inv_area);
         cf(d_cert_cand);
 
@@ -3356,23 +3651,15 @@ struct FuGpuDwHandle {
 
     // Give back the hierarchy reservation and let a waiting session look again.
     void release_reservation() {
-        {
-            std::lock_guard<std::mutex> lock(fu_agmg_internal::vram_mutex());
-            g_admit_reserved -= admit_reserved;
-            admit_reserved = 0;
-        }
-        g_admit_cv.notify_all();
+        g_sessions.release(cfg.agmg.device_id, admit_reserved);
+        admit_reserved = 0;
     }
 
     ~FuGpuDwHandle() {
+        cudaSetDevice(cfg.agmg.device_id);
         free_all();
-        if (admitted) {
-            {
-                std::lock_guard<std::mutex> lock(fu_agmg_internal::vram_mutex());
-                --g_admit_live;
-            }
-            release_reservation();
-        }
+        if (booking == Booking::Live) g_sessions.finished(cfg.agmg.device_id, admit_reserved);
+        if (booking == Booking::Creating) g_sessions.abandon(cfg.agmg.device_id, admit_reserved);
     }
 
     int32_t ensure_stage_bc_cap(int32_t need) {
@@ -3448,6 +3735,7 @@ struct FuGpuDwHandle {
         cf(d_pg_pcg_q);
         cf(d_pg_pcg_z);
         cf(d_pg_partials);
+        cf(d_pg_outer_before);
         size_t n_s = static_cast<size_t>(next);
         size_t blk_s = static_cast<size_t>((next + 255) / 256);
         DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_cells, n_s * sizeof(int32_t)));
@@ -3466,6 +3754,9 @@ struct FuGpuDwHandle {
         DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_pcg_q, n_s * sizeof(double)));
         DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_pcg_z, n_s * sizeof(double)));
         DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_partials, blk_s * 2 * sizeof(double)));
+        if (local_rule == 1) {
+            DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_outer_before, n_s * sizeof(double)));
+        }
         if (!d_pg_scalars) {
             DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_scalars, 4 * sizeof(double)));
             DW_CUDA_TRY(&last_error, cudaMallocHost(&h_pg_scalars_pinned, 4 * sizeof(double)));
@@ -3482,6 +3773,20 @@ struct FuGpuDwHandle {
         DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_col_idx, static_cast<size_t>(next) * sizeof(int32_t)));
         DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_val, static_cast<size_t>(next) * sizeof(double)));
         cap_pg_nnz = next;
+        return FU_GPU_AGMG_OK;
+    }
+
+    int32_t ensure_pg_outer_bufs() {
+        if (d_pg_state) return FU_GPU_AGMG_OK;
+        const size_t n_s = static_cast<size_t>(num_cells);
+        const size_t f_s = static_cast<size_t>(num_faces);
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_levels_alt, static_cast<size_t>(num_total_cells)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_state, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_before, n_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_edge_a, f_s * sizeof(double)));
+        DW_CUDA_TRY(&last_error, cudaMalloc(&d_pg_edge_b, f_s * sizeof(double)));
+        dw_vram_bytes += static_cast<uint64_t>(num_total_cells) +
+                         static_cast<uint64_t>(2 * n_s + 2 * f_s) * sizeof(double);
         return FU_GPU_AGMG_OK;
     }
 
@@ -3681,6 +3986,347 @@ struct FuGpuDwHandle {
         return FU_GPU_AGMG_OK;
     }
 
+    // Mark a local grid into `levels` (`dw_partial.rs`, `grow`): the cells whose stage moved
+    // from `outer_stage` by more than the tolerance and the ghosts of such cells seed it, and it
+    // grows five hops. With `cur` (the levels of the grid in use) only that grid's cells seed and
+    // join. Returns the marked physical and ghost cells and the physical ones; it also leaves the
+    // per-block physical counts that `pg_build` compacts.
+    int32_t pg_select(double stage_tol,
+                      bool first_outer,
+                      const double* stage,
+                      const double* outer_stage,
+                      const uint8_t* cur,
+                      uint8_t* levels,
+                      int32_t& total_out,
+                      int32_t& len_out) {
+        const int32_t n = num_cells;
+        const int32_t n_tot = num_total_cells;
+        const int32_t nf = num_faces;
+        const int blk = 256;
+        const int grd_cells = (n + blk - 1) / blk;
+        const int grd_total = (n_tot + blk - 1) / blk;
+        const int grd_faces = (nf + blk - 1) / blk;
+        DW_CUDA_TRY(&last_error, cudaMemsetAsync(levels, 0xFF, static_cast<size_t>(n_tot), stream));
+        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_counts, 0, 2 * sizeof(int32_t), stream));
+        dw_pg_seed_cells_kernel<<<grd_cells, blk, 0, stream>>>(
+            n, stage_tol, stage, outer_stage, cur, levels);
+        dw_pg_seed_ghosts_kernel<<<grd_faces, blk, 0, stream>>>(
+            nf, n, first_outer ? 1 : 0, stage_tol,
+            d_face_cell_a, d_face_cell_b, d_face_min_elev,
+            stage, outer_stage, d_prev_stage, cur, levels);
+        for (uint8_t hop = 0; hop < PG_FRINGE; ++hop) {
+            dw_pg_expand_hop_kernel<<<grd_faces, blk, 0, stream>>>(
+                nf, hop, d_face_cell_a, d_face_cell_b, cur, levels);
+        }
+        dw_pg_mark_fringe_ghosts_kernel<<<grd_faces, blk, 0, stream>>>(
+            nf, n, d_face_cell_a, d_face_cell_b, cur, levels);
+        dw_pg_count_marked_kernel<<<grd_total, blk, 0, stream>>>(
+            n_tot, n, grd_cells, levels, d_pg_block_counts, d_pg_counts);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, d_pg_counts,
+                                                 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        total_out = h_pg_counts_pinned[0];
+        len_out = h_pg_counts_pinned[1];
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Compact the grid the last `pg_select` marked into `levels` (sorted physical cells), then
+    // assemble its matrix, targets and residual at `stage` (`held` / `edges`: see
+    // `dw_pg_assemble_kernel`). `first_sum` holds the residual of the assembled stage.
+    int32_t pg_build(const FuGpuDwStepInput* in,
+                     const double* d_src_ptr,
+                     const uint8_t* levels,
+                     int32_t len,
+                     const double* stage,
+                     const double* held,
+                     double* edges,
+                     int32_t& pg_nnz_out,
+                     DwReduceSummary& first_sum) {
+        const int32_t n = num_cells;
+        const int blk = 256;
+        const int grd_cells = (n + blk - 1) / blk;
+        int32_t rc = ensure_pg_cell_cap(len);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        dw_pg_prefix_sum_single_block_kernel<<<1, blk, 0, stream>>>(
+            grd_cells, d_pg_block_counts, d_pg_block_offsets, nullptr);
+        dw_pg_compact_cells_kernel<<<grd_cells, blk, 0, stream>>>(
+            n, levels, d_pg_block_offsets, d_pg_cells, d_pg_pos);
+
+        const int grd_pg = (len + blk - 1) / blk;
+        dw_pg_count_nnz_kernel<<<grd_pg, blk, 0, stream>>>(
+            len, d_pg_cells, levels, d_upper_row_ptr, d_upper_col_idx,
+            d_lower_row_ptr, d_lower_col_idx, d_pg_row_nnz);
+        dw_pg_prefix_sum_single_block_kernel<<<1, blk, 0, stream>>>(
+            len, d_pg_row_nnz, d_pg_row_ptr, &d_pg_row_ptr[len]);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, &d_pg_row_ptr[len],
+                                                 sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        const int32_t pg_nnz = h_pg_counts_pinned[0];
+        rc = ensure_pg_nnz_cap(pg_nnz);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        if (edges) {
+            DW_CUDA_TRY(&last_error, cudaMemsetAsync(edges, 0xFF,
+                                                     static_cast<size_t>(num_faces) * sizeof(double),
+                                                     stream));
+        }
+
+        dw_pg_assemble_kernel<<<grd_pg, blk, 0, stream>>>(
+            len, in->dt, cfg.residual_area_fraction,
+            d_pg_cells, levels, d_pg_pos, d_pg_row_ptr,
+            d_cell_min_elev, d_cell_surface_area,
+            d_cell_face_offsets, d_cell_face_entries,
+            d_face_cell_a, d_face_cell_b, d_face_upper_slot,
+            d_face_type_step, d_face_bc_val, d_face_inv_dist, d_face_pressure_factor,
+            held, edges,
+            d_upper_row_ptr, d_upper_col_idx, d_upper_values,
+            d_lower_row_ptr, d_lower_col_idx, d_lower_val_slot,
+            d_stage_pdiag_outer, d_stage_tgt_outer,
+            stage, d_prev_stage, d_src_ptr,
+            d_chtab_group_base, d_chtab_len, d_chtab_z, d_chtab_v, d_cell_seg_hints,
+            d_pg_col_idx, d_pg_val, d_pg_diag, d_pg_inv_diag, d_pg_pdiag, d_pg_target,
+            d_pg_stage, d_pg_rhs, d_block_reduce);
+        dw_reduce_finalize_kernel<<<1, blk, 0, stream>>>(grd_pg, d_block_reduce, d_final_reduce);
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_summary_pinned, d_final_reduce,
+                                                 sizeof(DwReduceSummary), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        first_sum = *h_summary_pinned;
+        if (first_sum.nonfinite_flag != 0) {
+            set_dw_error(&last_error, "partial grid assembly produced non-finite values");
+            return FU_GPU_AGMG_ERR_NOT_CONVERGED;
+        }
+        pg_nnz_out = pg_nnz;
+        return FU_GPU_AGMG_OK;
+    }
+
+    // The local re-solve under the outer rule, ported from `dw_partial.rs` of GAP-15 (4269f3bd,
+    // `try_correction` / `solve_grid` / `select_next`) without its cell beds and limited
+    // withdrawals, which the resident engine does not take:
+    //
+    // - Each local outer iteration solves, with the storage slope of the stage reached on the
+    //   diagonal, until its volume residual is in tolerance. Its first solve is unconditional and
+    //   ends it when the residual was in tolerance before. A local outer iteration that reaches
+    //   `max_iterations` solves without the native iteration cap gives the step back to the full
+    //   mesh; under the cap it ends at `max_iterations + 1` solves.
+    // - The grid settles when the correction of the outer iteration is in tolerance at every wet
+    //   cell; `after_local_solve` counts outer iterations against the limit.
+    // - After an outer iteration that does not settle, the cells of the grid in use that moved
+    //   by more than the stage tolerance choose a smaller grid by the rule of the first one, with
+    //   the grid in use as the current grid (0.3 of its cells, growing only through the faces it
+    //   solves for). The faces the grid in use cut keep their flow on the next one.
+    //
+    // Outputs as `try_partial_correction`, plus `pg_outers_out`, the local outer iterations.
+    int32_t try_partial_correction_outer(
+        const FuGpuDwStepInput* in,
+        const double* d_src_ptr,
+        int32_t outer_iterations,
+        int32_t solves_before,
+        bool& accepted_out,
+        bool& capped_out,
+        int32_t& pg_solves_out,
+        int32_t& pg_outers_out,
+        double& max_vol_res_out,
+        double& reported_res_depth_out,
+        int32_t& reported_res_cell_out,
+        double& max_corr_out,
+        int32_t& max_corr_cell_out,
+        int32_t& total_krylov_iters_io,
+        double& refresh_ms_io,
+        double& solve_ms_io) {
+        accepted_out = false;
+        capped_out = false;
+        pg_solves_out = 0;
+        pg_outers_out = 0;
+        const int32_t n = num_cells;
+        const int32_t n_tot = num_total_cells;
+        const int blk = 256;
+        const size_t stage_bytes = static_cast<size_t>(n) * sizeof(double);
+        const int32_t pg_limit = static_cast<int32_t>(static_cast<double>(n_tot) * PG_FRACTION);
+        if (pg_limit <= 0) return FU_GPU_AGMG_OK;
+
+        int32_t grid_total = 0, len = 0;
+        int32_t rc = pg_select(in->stage_tolerance, outer_iterations == 1, d_stage, d_outer_stage,
+                               nullptr, d_pg_levels, grid_total, len);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        if (grid_total <= 0 || grid_total > pg_limit || len <= 0) {
+            return FU_GPU_AGMG_OK;
+        }
+        rc = ensure_pg_outer_bufs();
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_pg_state, d_stage, stage_bytes,
+                                                 cudaMemcpyDeviceToDevice, stream));
+
+        uint8_t* levels = d_pg_levels;
+        uint8_t* spare = d_pg_levels_alt;
+        const double* held = nullptr;
+        double* edges = d_pg_edge_a;
+        bool have_before = false;
+        int32_t solves = 0;
+        int32_t outers = 0;
+        const int32_t inner_limit = in->max_iterations + (iteration_cap ? 1 : 0);
+
+        FuGpuAgmgHandle* pg_agmg = nullptr;
+        std::vector<int32_t> h_pg_u_rp, h_pg_u_ci;
+        std::vector<double> h_pg_u_val, h_pg_rhs_buf, h_pg_sol_buf;
+        auto cleanup_pg = [&]() {
+            if (pg_agmg) {
+                fu_gpu_agmg_destroy(pg_agmg);
+                pg_agmg = nullptr;
+            }
+        };
+        auto fail = [&](int32_t code) {
+            cleanup_pg();
+            return code;
+        };
+
+        while (true) {
+            // One local grid: compact and assemble it at the stages reached.
+            const int grd_pg = (len + blk - 1) / blk;
+            int32_t pg_nnz = 0;
+            DwReduceSummary first_sum{};
+            // `ensure_pg_cell_cap` (in `pg_build`) sizes `d_pg_outer_before` under this rule.
+            rc = pg_build(in, d_src_ptr, levels, len, d_pg_state, held, edges, pg_nnz, first_sum);
+            if (rc != FU_GPU_AGMG_OK) return fail(rc);
+            cleanup_pg();
+            bool chol_factored = false;
+            double entry_depth = first_sum.max_res_depth;
+            int32_t entry_cell = first_sum.max_res_cell;
+            bool next_grid = false;
+
+            while (!next_grid) {
+                // One local outer iteration.
+                DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_pg_outer_before, d_pg_stage,
+                                                         static_cast<size_t>(len) * sizeof(double),
+                                                         cudaMemcpyDeviceToDevice, stream));
+                int32_t inner = 0;
+                DwReduceSummary last{};
+                double res_depth = 0.0;
+                int32_t res_cell = -1;
+                while (true) {
+                    rc = solve_pg_linear(len, pg_nnz, chol_factored, pg_agmg,
+                                         h_pg_u_rp, h_pg_u_ci, h_pg_u_val, h_pg_rhs_buf, h_pg_sol_buf,
+                                         total_krylov_iters_io, refresh_ms_io, solve_ms_io);
+                    if (rc != FU_GPU_AGMG_OK) return fail(rc);
+                    inner += 1;
+                    solves += 1;
+                    dw_pg_apply_delta_kernel<<<grd_pg, blk, 0, stream>>>(
+                        len, d_pg_delta, d_pg_stage, nullptr);
+                    dw_pg_eval_refresh_kernel<<<grd_pg, blk, 0, stream>>>(
+                        len, cfg.residual_area_fraction,
+                        d_pg_cells, d_pg_row_ptr, d_pg_col_idx, d_pg_val, d_pg_diag, d_pg_inv_diag,
+                        d_pg_pdiag, d_pg_target, d_pg_stage, d_cell_min_elev, d_cell_surface_area,
+                        d_chtab_group_base, d_chtab_len, d_chtab_z, d_chtab_v, d_cell_seg_hints,
+                        d_pg_rhs, d_block_reduce);
+                    dw_reduce_finalize_kernel<<<1, blk, 0, stream>>>(grd_pg, d_block_reduce, d_final_reduce);
+                    DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_summary_pinned, d_final_reduce,
+                                                             sizeof(DwReduceSummary),
+                                                             cudaMemcpyDeviceToHost, stream));
+                    DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+                    last = *h_summary_pinned;
+                    if (last.nonfinite_flag != 0) {
+                        set_dw_error(&last_error, "non-finite partial DW stage correction");
+                        return fail(FU_GPU_AGMG_ERR_NOT_CONVERGED);
+                    }
+                    if (last._pad0 != 0) {
+                        // The storage diagonal moved: the next solve factors afresh.
+                        chol_factored = false;
+                        cleanup_pg();
+                    }
+                    if (inner == 1 && entry_depth < in->volume_tolerance) {
+                        res_depth = entry_depth;
+                        res_cell = entry_cell;
+                        break;
+                    }
+                    if (last.max_res_depth < in->volume_tolerance) {
+                        res_depth = last.max_res_depth;
+                        res_cell = last.max_res_cell;
+                        break;
+                    }
+                    if (inner >= inner_limit) {
+                        if (!iteration_cap) return fail(FU_GPU_AGMG_OK);
+                        res_depth = last.max_res_depth;
+                        res_cell = last.max_res_cell;
+                        break;
+                    }
+                }
+                outers += 1;
+
+                dw_pg_outer_correction_kernel<<<grd_pg, blk, 0, stream>>>(
+                    len, d_pg_cells, d_pg_stage, d_pg_outer_before, d_cell_min_elev, d_block_reduce);
+                dw_reduce_finalize_kernel<<<1, blk, 0, stream>>>(grd_pg, d_block_reduce, d_final_reduce);
+                DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_summary_pinned, d_final_reduce,
+                                                         sizeof(DwReduceSummary),
+                                                         cudaMemcpyDeviceToHost, stream));
+                DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+                const DwReduceSummary corr = *h_summary_pinned;
+                const bool settled = corr.max_correction < in->stage_tolerance;
+                const bool at_limit = iteration_cap ? (solves_before + solves > in->max_iterations)
+                                                    : (outers == in->max_iterations);
+                if (settled || (at_limit && iteration_cap)) {
+                    // Accept: the stages reached, and as reference those at the start of each
+                    // cell's last local outer iteration.
+                    if (d_volume_stage) {
+                        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_volume_stage,
+                                                                 have_before ? d_pg_before : d_pg_state,
+                                                                 stage_bytes, cudaMemcpyDeviceToDevice,
+                                                                 stream));
+                        dw_pg_scatter_kernel<<<grd_pg, blk, 0, stream>>>(
+                            len, d_pg_cells, d_pg_outer_before, d_volume_stage);
+                    }
+                    if (have_before) {
+                        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_stage, d_pg_state, stage_bytes,
+                                                                 cudaMemcpyDeviceToDevice, stream));
+                    }
+                    dw_pg_scatter_kernel<<<grd_pg, blk, 0, stream>>>(
+                        len, d_pg_cells, d_pg_stage, d_stage);
+                    accepted_out = true;
+                    capped_out = iteration_cap && solves_before + solves > in->max_iterations &&
+                                 corr.max_correction != 0.0;
+                    pg_solves_out = solves;
+                    pg_outers_out = outers;
+                    max_vol_res_out = last.max_vol_res;
+                    reported_res_depth_out = res_depth;
+                    reported_res_cell_out = res_cell;
+                    max_corr_out = corr.max_correction;
+                    max_corr_cell_out = corr.max_corr_cell;
+                    if (diag.enabled) diag.pg_outers += static_cast<uint64_t>(outers);
+                    return fail(FU_GPU_AGMG_OK);
+                }
+                if (at_limit) return fail(FU_GPU_AGMG_OK); // the full mesh continues
+
+                // Solve again: the whole-mesh stages take this outer iteration's local ones.
+                if (!have_before) {
+                    DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_pg_before, d_pg_state, stage_bytes,
+                                                             cudaMemcpyDeviceToDevice, stream));
+                    have_before = true;
+                }
+                dw_pg_scatter_kernel<<<grd_pg, blk, 0, stream>>>(
+                    len, d_pg_cells, d_pg_outer_before, d_pg_before);
+                dw_pg_scatter_kernel<<<grd_pg, blk, 0, stream>>>(
+                    len, d_pg_cells, d_pg_stage, d_pg_state);
+
+                // A smaller grid around the cells that still move (`select_next`).
+                int32_t next_total = 0, next_len = 0;
+                rc = pg_select(in->stage_tolerance, false, d_pg_state, d_pg_before, levels, spare,
+                               next_total, next_len);
+                if (rc != FU_GPU_AGMG_OK) return fail(rc);
+                const int32_t next_limit =
+                    static_cast<int32_t>(static_cast<double>(grid_total) * PG_FRACTION);
+                if (next_total > 0 && next_total <= next_limit && next_len > 0) {
+                    std::swap(levels, spare);
+                    grid_total = next_total;
+                    len = next_len;
+                    held = edges;
+                    edges = (edges == d_pg_edge_a) ? d_pg_edge_b : d_pg_edge_a;
+                    if (diag.enabled) diag.pg_nested += 1;
+                    next_grid = true;
+                } else {
+                    entry_depth = last.max_res_depth;
+                    entry_cell = last.max_res_cell;
+                }
+            }
+        }
+    }
+
     // Attempt exact PartialGrid selection + local correction loop in VRAM.
     // Sets `accepted_out = true` and updates `d_stage` / `d_volume_stage` / metrics if settled;
     // leaves `d_stage` untouched and sets `accepted_out = false` to fall back to full mesh.
@@ -3708,86 +4354,25 @@ struct FuGpuDwHandle {
         pg_solves_out = 0;
         const int32_t n = num_cells;
         const int32_t n_tot = num_total_cells;
-        const int32_t nf = num_faces;
         const int blk = 256;
-        const int grd_cells = (n + blk - 1) / blk;
-        const int grd_total = (n_tot + blk - 1) / blk;
-        const int grd_faces = (nf + blk - 1) / blk;
         const int32_t pg_limit = static_cast<int32_t>(static_cast<double>(n_tot) * PG_FRACTION);
         if (pg_limit <= 0) return FU_GPU_AGMG_OK;
 
         // 1. 5-hop BFS selection over physical + ghost cells.
-        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_levels, 0xFF, static_cast<size_t>(n_tot), stream));
-        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_counts, 0, 2 * sizeof(int32_t), stream));
-        dw_pg_seed_cells_kernel<<<grd_cells, blk, 0, stream>>>(
-            n, in->stage_tolerance, d_stage, d_outer_stage, d_pg_levels);
-        dw_pg_seed_ghosts_kernel<<<grd_faces, blk, 0, stream>>>(
-            nf, n, (outer_iterations == 1) ? 1 : 0, in->stage_tolerance,
-            d_face_cell_a, d_face_cell_b, d_face_min_elev,
-            d_stage, d_outer_stage, d_prev_stage, d_pg_levels);
-        for (uint8_t hop = 0; hop < PG_FRINGE; ++hop) {
-            dw_pg_expand_hop_kernel<<<grd_faces, blk, 0, stream>>>(
-                nf, hop, d_face_cell_a, d_face_cell_b, d_pg_levels);
-        }
-        dw_pg_mark_fringe_ghosts_kernel<<<grd_faces, blk, 0, stream>>>(
-            nf, n, d_face_cell_a, d_face_cell_b, d_pg_levels);
-        dw_pg_count_marked_kernel<<<grd_total, blk, 0, stream>>>(
-            n_tot, n, grd_cells, d_pg_levels, d_pg_block_counts, d_pg_counts);
-        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, d_pg_counts,
-                                                 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
-
-        const int32_t total_marked = h_pg_counts_pinned[0];
-        const int32_t len = h_pg_counts_pinned[1];
+        int32_t total_marked = 0, len = 0;
+        int32_t rc = pg_select(in->stage_tolerance, outer_iterations == 1, d_stage, d_outer_stage,
+                               nullptr, d_pg_levels, total_marked, len);
+        if (rc != FU_GPU_AGMG_OK) return rc;
         if (total_marked <= 0 || total_marked > pg_limit || len <= 0) {
             return FU_GPU_AGMG_OK;
         }
 
-        // 2. Deterministic sorted compaction of physical cells.
-        int32_t rc = ensure_pg_cell_cap(len);
-        if (rc != FU_GPU_AGMG_OK) return rc;
-        dw_pg_prefix_sum_single_block_kernel<<<1, blk, 0, stream>>>(
-            grd_cells, d_pg_block_counts, d_pg_block_offsets, nullptr);
-        dw_pg_compact_cells_kernel<<<grd_cells, blk, 0, stream>>>(
-            n, d_pg_levels, d_pg_block_offsets, d_pg_cells, d_pg_pos);
-
-        // 3. Compact CSR row count + prefix sum + local assembly + initial residual.
+        // 2-3. Sorted compaction, local assembly and initial residual.
         const int grd_pg = (len + blk - 1) / blk;
-        dw_pg_count_nnz_kernel<<<grd_pg, blk, 0, stream>>>(
-            len, d_pg_cells, d_pg_levels, d_upper_row_ptr, d_upper_col_idx,
-            d_lower_row_ptr, d_lower_col_idx, d_pg_row_nnz);
-        dw_pg_prefix_sum_single_block_kernel<<<1, blk, 0, stream>>>(
-            len, d_pg_row_nnz, d_pg_row_ptr, &d_pg_row_ptr[len]);
-        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, &d_pg_row_ptr[len],
-                                                 sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
-        const int32_t pg_nnz = h_pg_counts_pinned[0];
-        rc = ensure_pg_nnz_cap(pg_nnz);
+        int32_t pg_nnz = 0;
+        DwReduceSummary first_sum{};
+        rc = pg_build(in, d_src_ptr, d_pg_levels, len, d_stage, nullptr, nullptr, pg_nnz, first_sum);
         if (rc != FU_GPU_AGMG_OK) return rc;
-
-        dw_pg_assemble_kernel<<<grd_pg, blk, 0, stream>>>(
-            len, in->dt, cfg.residual_area_fraction,
-            d_pg_cells, d_pg_levels, d_pg_pos, d_pg_row_ptr,
-            d_cell_min_elev, d_cell_surface_area,
-            d_cell_face_offsets, d_cell_face_entries,
-            d_face_cell_a, d_face_cell_b, d_face_upper_slot,
-            d_face_type_step, d_face_bc_val, d_face_inv_dist, d_face_pressure_factor,
-            d_upper_row_ptr, d_upper_col_idx, d_upper_values,
-            d_lower_row_ptr, d_lower_col_idx, d_lower_val_slot,
-            d_stage_pdiag_outer, d_stage_tgt_outer,
-            d_stage, d_prev_stage, d_src_ptr,
-            d_chtab_group_base, d_chtab_len, d_chtab_z, d_chtab_v, d_cell_seg_hints,
-            d_pg_col_idx, d_pg_val, d_pg_diag, d_pg_inv_diag, d_pg_pdiag, d_pg_target,
-            d_pg_stage, d_pg_rhs, d_block_reduce);
-        dw_reduce_finalize_kernel<<<1, blk, 0, stream>>>(grd_pg, d_block_reduce, d_final_reduce);
-        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_summary_pinned, d_final_reduce,
-                                                 sizeof(DwReduceSummary), cudaMemcpyDeviceToHost, stream));
-        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
-        DwReduceSummary first_sum = *h_summary_pinned;
-        if (first_sum.nonfinite_flag != 0) {
-            set_dw_error(&last_error, "partial grid assembly produced non-finite values");
-            return FU_GPU_AGMG_ERR_NOT_CONVERGED;
-        }
 
         // 4. Local inner Newton loop with FIXED local matrix (`dw_partial.rs:381-447`).
         bool chol_factored = false;
@@ -4067,12 +4652,21 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
                                                  : std::string("cudaGetDeviceCount failed: ") + cudaGetErrorString(err));
         return FU_GPU_AGMG_ERR_NO_DEVICE;
     }
-    int dev_id = cfg->agmg.device_id;
-    if (dev_id < 0 || dev_id >= count) {
-        set_dw_error(nullptr, "fu_gpu_dw_create: invalid CUDA device_id");
-        return FU_GPU_AGMG_ERR_NO_DEVICE;
+    std::vector<SessionDevice> candidates;
+    {
+        std::lock_guard<std::mutex> lock(g_session_devices_mutex);
+        candidates = g_session_devices;
     }
-    DW_CUDA_TRY(nullptr, cudaSetDevice(dev_id));
+    const bool pooled = fu_agmg_internal::shared_buffers();
+    const bool scheduled = pooled || !candidates.empty();
+    if (candidates.empty()) candidates.push_back({cfg->agmg.device_id, 0});
+    for (SessionDevice& c : candidates) {
+        if (c.id < 0 || c.id >= count) {
+            set_dw_error(nullptr, "fu_gpu_dw_create: invalid CUDA device_id");
+            return FU_GPU_AGMG_ERR_NO_DEVICE;
+        }
+        if (c.max_vram_bytes == 0) c.max_vram_bytes = cfg->agmg.max_vram_bytes;
+    }
 
     const int32_t n = mesh->num_cells;
     const int32_t nf = mesh->num_faces;
@@ -4085,23 +4679,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         if (mesh->face_cell_b[f] + 1 > num_total_cells) num_total_cells = mesh->face_cell_b[f] + 1;
     }
 
-    // 1. Pack cell & face HTABs into warp-coalesced AoSoA-32 on host.
-    PackedCellHtab packed_cell;
-    if (!pack_cell_htab_aosoa32(n, mesh->cell_htab_offsets, mesh->cell_htab_elev,
-                                mesh->cell_htab_vol, packed_cell, nullptr)) {
-        return FU_GPU_AGMG_ERR_INVALID_ARG;
-    }
-    PackedFaceHtab packed_face;
-    if (!pack_face_htab_aosoa32(nf, mesh->face_htab_offsets, mesh->face_htab_elev,
-                                mesh->face_htab_area, mesh->face_htab_perim,
-                                mesh->face_htab_manning_n, packed_face, nullptr)) {
-        return FU_GPU_AGMG_ERR_INVALID_ARG;
-    }
-
-    // 2. Build strictly-lower off-diagonal CSR for atomic-free symmetric P*z on GPU.
-    std::vector<int32_t> l_row_ptr, l_col_idx, l_val_slot;
-    build_lower_off_diag(n, mesh->upper_row_ptr, mesh->upper_col_idx,
-                         l_row_ptr, l_col_idx, l_val_slot);
+    // 1-2. Cell & face HTABs packed into warp-coalesced AoSoA-32, and the strictly-lower CSR.
+    const std::shared_ptr<const HostStatics> statics = host_statics(*mesh, pooled);
+    if (!statics) return FU_GPU_AGMG_ERR_INVALID_ARG;
+    const PackedCellHtab& packed_cell = statics->cell;
+    const PackedFaceHtab& packed_face = statics->face;
+    const std::vector<int32_t>& l_row_ptr = statics->l_row_ptr;
+    const std::vector<int32_t>& l_col_idx = statics->l_col_idx;
+    const std::vector<int32_t>& l_val_slot = statics->l_val_slot;
     const int32_t l_nnz = l_row_ptr[static_cast<size_t>(n)];
     const int32_t reduce_blocks = (n + 255) / 256;
     const int32_t face_blocks = (nf + 255) / 256;
@@ -4129,7 +4714,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
 
     uint64_t agmg_est = fu_agmg_internal::estimate_vram_bytes(n, u_nnz);
     uint64_t total_est = dw_bytes + agmg_est;
-    if (cfg->agmg.max_vram_bytes > 0 && total_est > cfg->agmg.max_vram_bytes) {
+    // Devices whose cap the session exceeds are out; the widest cap tells when none is left.
+    uint64_t widest_cap = 0;
+    std::vector<int> devices;
+    for (const SessionDevice& c : candidates) {
+        widest_cap = std::max(widest_cap, c.max_vram_bytes);
+        if (c.max_vram_bytes == 0 || total_est <= c.max_vram_bytes) devices.push_back(c.id);
+    }
+    if (devices.empty()) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
                       "VRAM memory budget exceeded for DW engine: estimated %.1f MiB "
@@ -4137,61 +4729,66 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
                       static_cast<double>(total_est) / (1024.0 * 1024.0),
                       static_cast<double>(dw_bytes) / (1024.0 * 1024.0),
                       static_cast<double>(agmg_est) / (1024.0 * 1024.0),
-                      static_cast<double>(cfg->agmg.max_vram_bytes) / (1024.0 * 1024.0));
+                      static_cast<double>(widest_cap) / (1024.0 * 1024.0));
         set_dw_error(nullptr, buf);
         return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
     }
-    const bool pooled = fu_agmg_internal::shared_buffers();
-    std::unique_lock<std::mutex> admit(fu_agmg_internal::vram_mutex(), std::defer_lock);
-    if (pooled) admit.lock();
-    size_t free_vram = 0, total_vram = 0;
-    for (;;) {
-        DW_CUDA_TRY(nullptr, cudaMemGetInfo(&free_vram, &total_vram));
-        if (!pooled) break;
-        // Count only what this session adds: static arrays a live session already holds are
-        // shared, and memory reserved for another session's hierarchy is not free.
-        const size_t sn = static_cast<size_t>(n), sf = static_cast<size_t>(nf);
-        const fu_agmg_internal::SharedArray statics[] = {
-            {mesh->cell_min_elev, sn * 4}, {mesh->cell_surface_area, sn * 4},
-            {mesh->upper_row_ptr, (sn + 1) * 4}, {mesh->upper_col_idx, static_cast<size_t>(u_nnz) * 4},
-            {l_row_ptr.data(), (sn + 1) * 4}, {l_col_idx.data(), static_cast<size_t>(l_nnz) * 4},
-            {l_val_slot.data(), static_cast<size_t>(l_nnz) * 4},
-            {mesh->face_cell_a, sf * 4}, {mesh->face_cell_b, sf * 4}, {mesh->face_length, sf * 4},
-            {mesh->face_min_elev, sf * 4}, {mesh->face_inv_dist, sf * 8},
-            {mesh->face_output_inv_dist, sf * 8}, {mesh->face_upper_slot, sf * 4},
-            {mesh->cell_face_offsets, (sn + 1) * 4}, {mesh->cell_face_entries, static_cast<size_t>(cf_nnz) * 4},
-            {mesh->grad_row_ptr, (sf + 1) * 4}, {mesh->grad_nbr_face, static_cast<size_t>(grad_nnz) * 4},
-            {mesh->grad_weight, static_cast<size_t>(grad_nnz) * 8},
-            {packed_cell.elev.data(), packed_cell.elev.size() * 4},
-            {packed_cell.vol.data(), packed_cell.vol.size() * 4},
-            {packed_face.elev.data(), packed_face.elev.size() * 4},
-            {packed_face.area.data(), packed_face.area.size() * 4},
-            {packed_face.perim.data(), packed_face.perim.size() * 4},
-            {packed_face.manning_n.data(), packed_face.manning_n.size() * 4},
-        };
-        const uint64_t resident = fu_agmg_internal::shared_resident_bytes(
-            statics, sizeof(statics) / sizeof(statics[0]));
-        const uint64_t need = total_est - std::min(resident, total_est) + g_admit_reserved;
-        if (need <= free_vram) {
-            free_vram = std::max<size_t>(free_vram, static_cast<size_t>(total_est));
-            break;
+    // What a device has free, and what the session adds to it: static arrays a live session there
+    // already holds are shared.
+    cudaError_t probe_error = cudaSuccess;
+    const auto probe = [&](int device, fu_sched::Offer& offer) {
+        size_t free_vram = 0, total_vram = 0;
+        std::lock_guard<std::mutex> vram(fu_agmg_internal::vram_mutex(device));
+        cudaError_t e = cudaSetDevice(device);
+        if (e == cudaSuccess) e = cudaMemGetInfo(&free_vram, &total_vram);
+        if (e != cudaSuccess) {
+            probe_error = e;
+            return false;
         }
-        if (g_admit_live == 0) break;
-        g_admit_cv.wait(admit);
+        const uint64_t resident = fu_agmg_internal::shared_resident_bytes(device, statics->digests);
+        offer.free_bytes = free_vram;
+        offer.need_bytes = total_est - std::min(resident, total_est);
+        return true;
+    };
+    fu_sched::Placement place;
+    if (scheduled) {
+        place = g_sessions.place(devices, agmg_est, probe);
+    } else if (probe(devices[0], place.offer)) {
+        place.device = devices[0];
+        place.fits = place.offer.need_bytes <= place.offer.free_bytes;
     }
-    if (total_est > free_vram) {
+    if (place.device < 0) {
+        return dw_cuda_fail(nullptr, probe_error, "cudaMemGetInfo", __LINE__);
+    }
+    if (!place.fits) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
                       "insufficient free VRAM for DW engine: estimated %.1f MiB > free %.1f MiB",
-                      static_cast<double>(total_est) / (1024.0 * 1024.0),
-                      static_cast<double>(free_vram) / (1024.0 * 1024.0));
+                      static_cast<double>(place.offer.need_bytes) / (1024.0 * 1024.0),
+                      static_cast<double>(place.offer.free_bytes) / (1024.0 * 1024.0));
         set_dw_error(nullptr, buf);
         return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
     }
 
-    // 4. Create handle and embedded AGMG handle sharing the exact same CUDA stream.
+    // 4. Create handle and embedded AGMG handle sharing the exact same CUDA stream. From here the
+    // handle owns the booking: deleting it gives the place back.
     FuGpuDwHandle* h = new FuGpuDwHandle();
     h->cfg = *cfg;
+    h->cfg.agmg.device_id = place.device;
+    for (const SessionDevice& c : candidates) {
+        if (c.id == place.device) h->cfg.agmg.max_vram_bytes = c.max_vram_bytes;
+    }
+    if (scheduled) {
+        h->booking = FuGpuDwHandle::Booking::Creating;
+        h->admit_reserved = agmg_est;
+    }
+    // Hierarchy rebuilds on this device wait until the session holds its buffers.
+    std::unique_lock<std::mutex> admit(fu_agmg_internal::vram_mutex(place.device), std::defer_lock);
+    if (pooled) admit.lock();
+    if (const cudaError_t e = cudaSetDevice(place.device); e != cudaSuccess) {
+        delete h;
+        return dw_cuda_fail(nullptr, e, "cudaSetDevice", __LINE__);
+    }
     if (!std::isfinite(h->cfg.manning_scale) || h->cfg.manning_scale <= 0.0) {
         h->cfg.manning_scale = DEFAULT_MANNING_ENGLISH_SCALE;
     }
@@ -4220,6 +4817,22 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         std::string v(e);
         for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         h->enable_partial_grid = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    // Local re-solve rule: unset or empty = the default (`outer`); `solve` opts out to the
+    // earlier device rule. Anything else is refused.
+    h->local_rule = DW_LOCAL_RULE_DEFAULT;
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DW_LOCAL_RULE")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "solve") {
+            h->local_rule = 0;
+        } else if (v == "outer") {
+            h->local_rule = 1;
+        } else if (!v.empty()) {
+            set_dw_error(nullptr, "FAST_UNSTEADY_GPU_DW_LOCAL_RULE must be solve or outer");
+            delete h;
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
     }
     // Unmasked outer-2 skip: unset/0/off = off; 1/on/vol = the step's volume tolerance; a
     // positive number = that residual-depth threshold in feet. Anything else is refused.
@@ -4327,7 +4940,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         h->aspin_tol_factor = factor;
     }
 
-    FuGpuAgmgConfig agmg_cfg = cfg->agmg;
+    FuGpuAgmgConfig agmg_cfg = h->cfg.agmg;
     // Preconditioner CUDA-graph capture ablation: unset/1/on keeps the configured capture;
     // 0/off replays the cycle as individual launches. Anything else is refused.
     if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DW_GRAPH")) {
@@ -4539,11 +5152,10 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         return fail_cleanup(dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaMallocHost(pg_counts)", __LINE__));
     }
 
-    if (pooled) {
-        h->admitted = true;
-        h->admit_reserved = agmg_est;
-        g_admit_reserved += agmg_est;
-        ++g_admit_live;
+    if (admit.owns_lock()) admit.unlock();
+    if (scheduled) {
+        h->booking = FuGpuDwHandle::Booking::Live;
+        g_sessions.created(place.device);
     }
     *out = h;
     return FU_GPU_AGMG_OK;
@@ -4966,13 +5578,24 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
                 bool pg_accepted = false;
                 bool pg_capped = false;
                 int32_t pg_solves = 0;
+                // Local outer iterations: one per solve under the solve rule.
+                int32_t pg_outers = 0;
                 double pg_max_vol = 0.0, pg_res_depth = 0.0, pg_max_corr = 0.0;
                 int32_t pg_res_cell = -1, pg_corr_cell = -1;
                 const auto pg_t0 = std::chrono::steady_clock::now();
-                int32_t pg_rc = h->try_partial_correction(
-                    in, d_src_ptr, outer_iterations, iterations, pg_accepted, pg_capped,
-                    pg_solves, pg_max_vol, pg_res_depth, pg_res_cell, pg_max_corr, pg_corr_cell,
-                    total_krylov_iters, refresh_ms, solve_ms);
+                int32_t pg_rc = FU_GPU_AGMG_OK;
+                if (h->local_rule == 1) {
+                    pg_rc = h->try_partial_correction_outer(
+                        in, d_src_ptr, outer_iterations, iterations, pg_accepted, pg_capped,
+                        pg_solves, pg_outers, pg_max_vol, pg_res_depth, pg_res_cell, pg_max_corr,
+                        pg_corr_cell, total_krylov_iters, refresh_ms, solve_ms);
+                } else {
+                    pg_rc = h->try_partial_correction(
+                        in, d_src_ptr, outer_iterations, iterations, pg_accepted, pg_capped,
+                        pg_solves, pg_max_vol, pg_res_depth, pg_res_cell, pg_max_corr, pg_corr_cell,
+                        total_krylov_iters, refresh_ms, solve_ms);
+                    pg_outers = pg_solves;
+                }
                 if (pg_rc != FU_GPU_AGMG_OK) return pg_rc;
                 if (h->diag.enabled) {
                     h->diag.pg_calls += 1;
@@ -4986,7 +5609,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
                 }
                 if (pg_accepted) {
                     iterations += pg_solves;
-                    outer_iterations += pg_solves;
+                    outer_iterations += pg_outers;
                     inner_iterations = pg_solves;
                     summary.max_vol_res = pg_max_vol;
                     reported_res_depth = pg_res_depth;
@@ -5703,14 +6326,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_set_shared_sessions(int32_t on) {
 }
 
 FU_GPU_AGMG_API int32_t fu_gpu_dw_shared_stats(uint64_t* resident_bytes, uint64_t* saved_bytes) {
-    const fu_agmg_internal::SharedPoolStats s = fu_agmg_internal::shared_pool_stats();
+    const fu_agmg_internal::SharedPoolStats s = fu_agmg_internal::shared_pool_stats(-1);
     if (resident_bytes) *resident_bytes = s.resident;
     if (saved_bytes) *saved_bytes = s.saved;
     return FU_GPU_AGMG_OK;
 }
 
 FU_GPU_AGMG_API int32_t fu_gpu_dw_shared_peak(uint64_t* resident_bytes, uint64_t* saved_bytes) {
-    const fu_agmg_internal::SharedPoolStats s = fu_agmg_internal::shared_pool_stats();
+    const fu_agmg_internal::SharedPoolStats s = fu_agmg_internal::shared_pool_stats(-1);
     if (resident_bytes) *resident_bytes = s.resident_peak;
     if (saved_bytes) *saved_bytes = s.saved_peak;
     return FU_GPU_AGMG_OK;
@@ -5726,6 +6349,63 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_solver_stats(const FuGpuDwHandle* h, FuGpuDwSo
     return FU_GPU_AGMG_OK;
 }
 
+FU_GPU_AGMG_API int32_t fu_gpu_dw_device_count(int32_t* count) {
+    if (!count) {
+        set_dw_error(nullptr, "fu_gpu_dw_device_count: null output pointer");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    int visible = 0;
+    DW_CUDA_TRY(nullptr, cudaGetDeviceCount(&visible));
+    *count = visible;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_devices(const int32_t* device_ids,
+                                              const uint64_t* max_vram_bytes,
+                                              int32_t count) {
+    if (count < 0 || (count > 0 && !device_ids)) {
+        set_dw_error(nullptr, "fu_gpu_dw_set_devices: invalid device list");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    int visible = 0;
+    if (count > 0) DW_CUDA_TRY(nullptr, cudaGetDeviceCount(&visible));
+    std::vector<SessionDevice> list;
+    for (int32_t k = 0; k < count; ++k) {
+        const int id = device_ids[k];
+        const bool repeated = std::any_of(list.begin(), list.end(),
+                                          [&](const SessionDevice& d) { return d.id == id; });
+        if (id < 0 || id >= visible || repeated) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf),
+                          repeated ? "fu_gpu_dw_set_devices: device %d is listed twice"
+                                   : "fu_gpu_dw_set_devices: no CUDA device %d (%d visible)",
+                          id, visible);
+            set_dw_error(nullptr, buf);
+            return repeated ? FU_GPU_AGMG_ERR_INVALID_ARG : FU_GPU_AGMG_ERR_NO_DEVICE;
+        }
+        list.push_back({id, max_vram_bytes ? max_vram_bytes[k] : 0});
+    }
+    std::lock_guard<std::mutex> lock(g_session_devices_mutex);
+    g_session_devices = std::move(list);
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_session_device(const FuGpuDwHandle* h) {
+    return h ? h->cfg.agmg.device_id : -1;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_device_stats(int32_t device_id, FuGpuDwDeviceStats* out) {
+    if (!out || device_id < 0) {
+        set_dw_error(nullptr, "fu_gpu_dw_device_stats: null output or negative device_id");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    const fu_sched::DeviceCounters c = g_sessions.counters(device_id);
+    const fu_agmg_internal::SharedPoolStats s = fu_agmg_internal::shared_pool_stats(device_id);
+    *out = FuGpuDwDeviceStats{c.admitted, c.live, c.live_peak, c.reserved,
+                              s.resident, s.saved, s.resident_peak, s.saved_peak};
+    return FU_GPU_AGMG_OK;
+}
+
 FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
     if (h && h->diag.enabled && h->diag.steps > 0) {
         const auto& d = h->diag;
@@ -5735,7 +6415,8 @@ FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
                      "krylov_o1=%llu krylov_o2=%llu solve_ms_o1=%.1f solve_ms_o2=%.1f "
                      "o1_solves_hist=[%llu,%llu,%llu,%llu,%llu] o1_stage_conv=%llu o1_accept=%llu "
                      "o1_unmasked[<1e-6=%llu <1e-5=%llu <vol=%llu >=vol=%llu] outer2_skipped=%llu "
-                     "stage_face_reevals=%llu pg_calls=%llu pg_accepted=%llu pg_solves=%llu pg_ms=%.1f "
+                     "stage_face_reevals=%llu pg_calls=%llu pg_accepted=%llu pg_solves=%llu "
+                     "pg_outers=%llu pg_nested=%llu local_rule=%d pg_ms=%.1f "
                      "outer2_full=%llu outer_ge3=%llu cert_stops=%llu step_ms=%.1f front_ms=%.1f "
                      "rows_ms=%.1f refresh_ms=%.1f finish_ms=%.1f\n",
                      static_cast<unsigned long long>(d.steps),
@@ -5760,7 +6441,9 @@ FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
                      static_cast<unsigned long long>(d.stage_face_reevals),
                      static_cast<unsigned long long>(d.pg_calls),
                      static_cast<unsigned long long>(d.pg_accepted),
-                     static_cast<unsigned long long>(d.pg_solves), d.pg_ms,
+                     static_cast<unsigned long long>(d.pg_solves),
+                     static_cast<unsigned long long>(d.pg_outers),
+                     static_cast<unsigned long long>(d.pg_nested), h->local_rule, d.pg_ms,
                      static_cast<unsigned long long>(d.outer2_full),
                      static_cast<unsigned long long>(d.outer_ge3),
                      static_cast<unsigned long long>(fu_agmg_internal::certified_stops(h->agmg)),

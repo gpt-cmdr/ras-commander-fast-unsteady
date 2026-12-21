@@ -15,13 +15,19 @@
 //!   with $N < \text{FAST\_UNSTEADY\_GPU\_AMG\_MIN\_N}$ (default `4096`).
 
 pub mod backend;
+pub mod devices;
 pub mod dw_vram;
 pub mod ensemble;
 pub mod loader;
 pub mod solver;
+pub mod swe_vram;
 pub mod vram;
 
 pub use backend::{CudaAgmgBackend, PLUGIN_DESCRIPTOR, estimate_vram_bytes};
+pub use devices::{
+    SessionDeviceReport, SessionDevices, last_session_device, session_device_reports,
+    set_session_devices,
+};
 pub use dw_vram::{
     DRY_STEP_REFRESH_KIND, DryStepMode, DwVramCurveNumber, DwVramMeshInput, DwVramStepInput,
     GpuVramDwSession, GpuVramDwStats, VelocityEnvelopeMode, record_velocity_envelope_mode,
@@ -32,12 +38,17 @@ pub use ensemble::{
     EnsLayout, EnsembleSolver,
 };
 pub use loader::{
-    AgmgLibrary, CudaDeviceInfo, CudaDwConfig, CudaDwFluxBc, CudaDwMeshDesc, CudaDwNormalDepthBc,
-    CudaDwSolverStats, CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, CudaHierarchyStats,
-    CudaSolveConfig, CudaSolveInfo, FfiStatus, LIBRARY_STEM, concurrent_sessions,
-    set_concurrent_sessions,
+    AgmgLibrary, CudaDeviceInfo, CudaDwConfig, CudaDwDeviceStats, CudaDwFluxBc, CudaDwMeshDesc,
+    CudaDwNormalDepthBc, CudaDwSolverStats, CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput,
+    CudaHierarchyStats, CudaSolveConfig, CudaSolveInfo, CudaSweBoundaryFace, CudaSweStepOutput,
+    FfiStatus, LIBRARY_STEM, SWE_BC_CONNECTION, SWE_BC_FLOW, SWE_BC_NORMAL, SWE_BC_STAGE,
+    concurrent_sessions, set_concurrent_sessions,
 };
 pub use solver::{GpuAmgOptions, GpuAmgSpdSolver, GpuAmgStats, configure, options, stats};
+pub use swe_vram::{
+    GpuVramSweSession, GpuVramSweStats, SweVramControls, SweVramMesh, SweVramState,
+    vram_swe_available, vram_swe_stats,
+};
 pub use vram::{VRAM_RESIDENT_ENV, vram_resident_request, vram_resident_request_in};
 
 use fast_unsteady_accel_abi::{AccelError, DeviceCapabilities, UnsteadyAccelBackend};

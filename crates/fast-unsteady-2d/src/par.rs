@@ -117,6 +117,20 @@ pub(crate) fn for_each<K: Sync>(
     }
 }
 
+/// Run `body(i)` for every `i` in `0..len`. Each body must write only data that no other
+/// index's body reads or writes.
+pub(crate) fn for_range(
+    workers: Option<&ThreadPool>,
+    cost: Cost,
+    len: usize,
+    body: impl Fn(usize) + Sync + Send,
+) {
+    match pool_for(workers, len, cost) {
+        Some(pool) => pool.install(|| (0..len).into_par_iter().with_min_len(GRAIN).for_each(body)),
+        None => (0..len).for_each(body),
+    }
+}
+
 /// A slice that the tasks of one loop write at distinct indices: each key owns its own
 /// element, as when keys are distinct cell or node IDs.
 pub(crate) struct DisjointSlice<'a, T> {
@@ -163,15 +177,30 @@ impl<'a, T> DisjointSlice<'a, T> {
     }
 }
 
-/// Collect `map(keys[i])` in order.
-pub(crate) fn map_collect<K: Sync, T: Send>(
+/// Fold `scan(range)` over fixed `GRAIN`-multiple chunks of `0..len` and join the chunk
+/// results in order with `join`. With `join` associative and `scan` over consecutive ranges
+/// equal to the joined scans, the result is the serial `scan(0..len)` at any thread count.
+pub(crate) fn ordered_scan<T: Send>(
     workers: Option<&ThreadPool>,
     cost: Cost,
-    keys: &[K],
-    map: impl Fn(&K) -> T + Sync + Send,
-) -> Vec<T> {
-    match pool_for(workers, keys.len(), cost) {
-        Some(pool) => pool.install(|| keys.par_iter().with_min_len(GRAIN).map(map).collect()),
-        None => keys.iter().map(map).collect(),
+    len: usize,
+    scan: impl Fn(std::ops::Range<usize>) -> T + Sync + Send,
+    join: impl Fn(T, T) -> T,
+) -> T {
+    const CHUNK: usize = GRAIN * 16;
+    match pool_for(workers, len, cost).filter(|_| len > CHUNK) {
+        Some(pool) => {
+            let chunks: Vec<_> = (0..len.div_ceil(CHUNK)).collect();
+            let parts: Vec<T> = pool.install(|| {
+                chunks
+                    .par_iter()
+                    .map(|&c| scan(c * CHUNK..((c + 1) * CHUNK).min(len)))
+                    .collect()
+            });
+            let mut parts = parts.into_iter();
+            let first = parts.next().expect("at least one chunk");
+            parts.fold(first, join)
+        }
+        None => scan(0..len),
     }
 }

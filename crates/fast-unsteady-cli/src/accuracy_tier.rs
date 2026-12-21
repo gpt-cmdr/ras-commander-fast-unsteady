@@ -21,11 +21,18 @@ pub const UNQUALIFIED: &str = "unqualified";
 /// uses one is capped at L2 whatever its route entry says: the route entry's L1 rows do not
 /// include rainfall or adaptive-step solves (Chippewa_2D p02, docs/2d-rain-adaptive.md). The
 /// free-flow broad-crested inline sluice (Q-019) is capped the same way: its retained Linux
-/// solves are within the L2 bounds, and lifting the cap needs the Windows CI L1 result.
-pub const L2_CAPPED_FEATURES: [&str; 3] = [
+/// solves are within the L2 bounds, and lifting the cap needs the Windows CI L1 result. Pump
+/// rules and ramps, inline culverts and weirs, and encroachment plans were graded L2 against
+/// Linux Wine natives (docs/known-gaps.md).
+pub const L2_CAPPED_FEATURES: [&str; 8] = [
     "event.2d_rainfall",
     "plan.2d_adaptive_time_step",
     "geometry.inline_gate_sluice_broad",
+    "bc.pump_rules",
+    "geometry.pump_ramps",
+    "plan.encroachments",
+    "structure.inline_culvert",
+    "structure.inline_weir_only",
 ];
 
 #[derive(Debug, Deserialize)]

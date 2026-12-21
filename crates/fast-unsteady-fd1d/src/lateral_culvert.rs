@@ -270,6 +270,11 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    /// The barrel inverts at the river (inlet) and the far (outlet) end.
+    pub(crate) fn inverts(&self) -> [f32; 2] {
+        [self.barrels[0].invert, self.barrels[0].outlet_invert]
+    }
+
     pub(crate) fn evaluate(
         &self,
         pool: f32,
@@ -494,18 +499,21 @@ pub(crate) fn read(
     }))
 }
 
-/// Water surface and energy stages on the two sides of an inline structure.
+/// What an inline culvert reads on its two sides: the headwater energy and stage, and the tailwater
+/// stage. The tailwater velocity head does not enter the culvert (assumption, checked against
+/// HEC-RAS 7.0.2 on two derived ContExp p01 fixtures; with it the free-outlet one is 0.41 ft off).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InlineStages {
     pub(crate) up_energy: f32,
     pub(crate) up_stage: f32,
-    pub(crate) down_energy: f32,
     pub(crate) down_stage: f32,
 }
 
 /// One culvert group through an inline structure, evaluated in the downstream direction.
 #[derive(Debug, Clone)]
 pub(crate) struct InlineCulvert {
+    /// The group's `Name`: its `Culvert Groups` dataset in the results.
+    pub(crate) name: String,
     barrel: Barrel,
     count: f32,
     flap: u32,
@@ -517,28 +525,26 @@ impl InlineCulvert {
         self.barrel.invert.min(self.barrel.outlet_invert)
     }
 
-    /// Discharge of the group and its slopes with respect to the upstream and downstream
-    /// energies, or the reason the state is outside the implemented regime.
+    /// Discharge of the group and its slopes with respect to the upstream energy and the
+    /// downstream stage, or the reason the state is outside the implemented regime.
     pub(crate) fn evaluate(&self, stages: InlineStages) -> Result<[f32; 3], &'static str> {
         let barrel = &self.barrel;
         if self.flap == 2 || stages.up_stage <= barrel.invert.max(barrel.outlet_invert) {
             return Ok([0.0; 3]);
         }
-        if stages.up_energy <= stages.down_energy {
+        if stages.up_energy <= stages.down_stage {
             return Err("culvert flow would reverse");
         }
         let crown = barrel.outlet_invert + barrel.diameter;
-        if stages.down_energy >= crown
-            && (stages.down_stage <= crown || barrel.invert < barrel.outlet_invert)
-        {
-            return Err("the downstream energy reaches the outlet crown and the stage does not");
+        if stages.down_stage >= crown && barrel.invert < barrel.outlet_invert {
+            return Err("the outlet of a barrel that rises downstream is submerged");
         }
         let mut barrel = barrel.clone();
         barrel.tail_surface = Some(stages.down_stage);
         let solve = |barrel: &Barrel| {
             barrel.discharge_with_tolerance(
                 stages.up_energy,
-                stages.down_energy,
+                stages.down_stage,
                 self.count,
                 LIVE_HEAD_TOLERANCE,
             )
@@ -589,6 +595,7 @@ pub(crate) fn read_inline(
         .get(structure_id)
         .copied();
     let ids = h.compound_number(GROUPS, "Structure ID")?;
+    let names = h.compound_strings(GROUPS, &["Name"])?;
     let mut culverts = Vec::new();
     for (i, _) in ids
         .iter()
@@ -639,7 +646,14 @@ pub(crate) fn read_inline(
         {
             return Err(unsupported());
         }
+        let name = names
+            .get(i)
+            .and_then(|row| row.first())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+            .ok_or_else(|| missing("group name"))?;
         culverts.push(InlineCulvert {
+            name,
             barrel: Barrel::new([up, down], rise, length, n, entrance, shape, gravity),
             count: count as f32,
             flap: flap as u32,
@@ -994,32 +1008,41 @@ mod tests {
             32.174,
         );
         let group = InlineCulvert {
+            name: "Culvert #1".into(),
             barrel,
             count: 2.0,
             flap: 0,
         };
-        let stages = |up: f32, down: f32, down_stage: f32| InlineStages {
+        let stages = |up: f32, down: f32| InlineStages {
             up_energy: up,
             up_stage: up,
-            down_energy: down,
-            down_stage,
+            down_stage: down,
         };
         let closed = InlineCulvert {
             flap: 2,
             ..group.clone()
         };
-        assert_eq!(closed.evaluate(stages(103.0, 99.6, 99.6)), Ok([0.0; 3]));
-        assert_eq!(group.evaluate(stages(100.0, 99.6, 99.6)), Ok([0.0; 3]));
+        assert_eq!(closed.evaluate(stages(103.0, 99.6)), Ok([0.0; 3]));
+        assert_eq!(group.evaluate(stages(100.0, 99.6)), Ok([0.0; 3]));
         assert_eq!(
-            group.evaluate(stages(102.0, 102.5, 102.4)),
+            group.evaluate(stages(102.0, 102.5)),
             Err("culvert flow would reverse")
         );
+        let mut rising = group.clone();
+        rising.barrel.invert = 99.0;
         assert_eq!(
-            group.evaluate(stages(106.0, 103.6, 103.4)),
-            Err("the downstream energy reaches the outlet crown and the stage does not")
+            rising.evaluate(stages(106.0, 103.6)),
+            Err("the outlet of a barrel that rises downstream is submerged")
         );
-        for [up, down] in [[103.0, 99.6], [106.0, 99.6], [103.2, 103.0], [106.0, 103.0]] {
-            let [flow, up_slope, down_slope] = group.evaluate(stages(up, down, down)).unwrap();
+        // The last two tailwaters straddle the outlet crown at 103.5.
+        for [up, down] in [
+            [103.0, 99.6],
+            [106.0, 99.6],
+            [103.2, 103.0],
+            [106.0, 103.0],
+            [106.0, 103.6],
+        ] {
+            let [flow, up_slope, down_slope] = group.evaluate(stages(up, down)).unwrap();
             assert!(flow.is_finite() && flow > 0.0, "{up} {down}: {flow}");
             assert!(
                 up_slope.is_finite() && down_slope.is_finite(),

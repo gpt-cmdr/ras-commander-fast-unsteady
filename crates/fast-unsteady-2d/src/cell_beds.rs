@@ -120,7 +120,7 @@ mod tests {
     fn the_depth_counts_from_the_lowered_bed_and_the_step_from_the_own_ones() {
         let face = |own: [f32; 2], invert: f64, stage: [f64; 2]| {
             let mut area = two_cell_area();
-            for (cell, bed) in area.mesh.cells.iter_mut().zip(own) {
+            for (cell, bed) in area.edit().0.cells.iter_mut().zip(own) {
                 cell.minimum_elevation = bed;
             }
             let mut beds = CellBeds::of(&area.mesh);

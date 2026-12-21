@@ -14,18 +14,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace fu_agmg_internal {
 
-/* Serializes the free-memory check and the allocations that rely on it: session admission, and
- * the buffers a hierarchy rebuild adds (its host work and copies run unlocked). Taken by those
- * two only while shared buffers are on; it also guards the admission reservations. */
-std::mutex& vram_mutex();
+/* Serializes the free-memory check on `device` and the allocations that rely on it: the creation
+ * of a session, and the buffers a hierarchy rebuild adds (its host work and copies run unlocked).
+ * Taken by those two only while shared buffers are on. The session scheduler asks for a device's
+ * free memory under it, so the holder must not call the scheduler. */
+std::mutex& vram_mutex(int device);
 
 /*
- * Shared read-only device buffers (concurrent storm sessions on one device).
+ * Shared read-only device buffers (concurrent storm sessions), one pool per device.
  *
- * The pool is keyed by content: two sessions that upload the same bytes get the same device
+ * A pool is keyed by content: two sessions that upload the same bytes to one device get the same
  * buffer, with a reference count. Only arrays no kernel writes may go through it. A matching key
  * (length and a 128-bit digest) is confirmed byte for byte against the device copy before it is
  * shared, so a session can never read another mesh's data. Off by default: `shared_upload` is
@@ -37,22 +39,25 @@ bool shared_buffers();
 /* Allocate (or share) a device copy of `bytes` host bytes on the current device. */
 cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes);
 
-/* Bytes of the `count` host arrays that a live pool buffer already holds (digest match). */
-struct SharedArray {
-    const void* src;
+/* What a pool knows an array by. */
+struct SharedDigest {
     size_t bytes;
+    uint64_t lo, hi;
 };
-uint64_t shared_resident_bytes(const SharedArray* arrays, size_t count);
+SharedDigest shared_digest(const void* src, size_t bytes);
+
+/* Bytes of these host arrays that the pool of `device` already holds (digest match). */
+uint64_t shared_resident_bytes(int device, const std::vector<SharedDigest>& arrays);
 
 /* Release a device buffer: drop one reference of a pool buffer, or free any other. */
 void release_buffer(void* d_ptr);
 
 /* Pool telemetry: bytes resident on the device and bytes sharing avoided allocating, now and at
- * their highest since the plugin was loaded. */
+ * their highest since the plugin was loaded. A negative `device` adds up every device's. */
 struct SharedPoolStats {
     uint64_t resident, saved, resident_peak, saved_peak;
 };
-SharedPoolStats shared_pool_stats();
+SharedPoolStats shared_pool_stats(int device);
 
 /* Bind an externally owned CUDA stream to `h` (preserved across internal rebuilds). */
 void bind_external_stream(FuGpuAgmgHandle* h, cudaStream_t stream);

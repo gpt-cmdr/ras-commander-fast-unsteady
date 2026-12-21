@@ -43,11 +43,16 @@ pub struct InlineSeries<'a> {
     pub schematic_node: usize,
     pub label: &'a str,
     pub includes_total_gate: bool,
+    /// The fifth `Structure Variables` column is `Total Culvert Flow` (a structure with culvert
+    /// groups and no gate total).
+    pub includes_total_culvert: bool,
     pub rules: Option<RuleSeries<'a>>,
     /// Base Output, DSS Hydrograph Output and DSS Profile Output.
     pub blocks: [&'a [f32]; 3],
     /// Gate group name and its three blocks' interleaved flow and opening.
     pub gates: Vec<(&'a str, [&'a [f32]; 3])>,
+    /// Culvert group name and its three blocks' `Culvert Flow`.
+    pub culverts: Vec<(&'a str, [&'a [f32]; 3])>,
     pub breach: Option<InlineBreachSeries<'a>>,
 }
 
@@ -61,14 +66,29 @@ pub struct RuleSeries<'a> {
 pub(super) fn write(t: &mut ResultsTree, s: &InlineSeries, dss: bool) -> Result<(), String> {
     let names = ["Base Output", "DSS Hydrograph Output", "DSS Profile Output"];
     let count = if dss { names.len() } else { 1 };
+    if s.includes_total_gate && s.includes_total_culvert {
+        return Err(format!(
+            "{}: a gate total beside a culvert total has no HEC-RAS layout",
+            s.label
+        ));
+    }
+    let fifth = if s.includes_total_culvert {
+        ("Total Culvert Flow", "cfs")
+    } else {
+        ("Total Gate Flow", "cfs")
+    };
     let columns = [
         ("Total Flow", "cfs"),
         ("Stage HW", "ft"),
         ("Stage TW", "ft"),
         ("Weir Flow", "cfs"),
-        ("Total Gate Flow", "cfs"),
+        fifth,
     ];
-    let width = if s.includes_total_gate { 5 } else { 4 };
+    let width = if s.includes_total_gate || s.includes_total_culvert {
+        5
+    } else {
+        4
+    };
     for (block, name) in names[..count].iter().enumerate() {
         let data = s.blocks[block];
         if !data.len().is_multiple_of(width) {
@@ -110,6 +130,22 @@ pub(super) fn write(t: &mut ResultsTree, s: &InlineSeries, dss: bool) -> Result<
                 data,
                 attrs,
             ));
+        }
+        if !s.culverts.is_empty() {
+            let root = format!("{root}/Culvert Groups");
+            t.group(&root, Vec::new());
+            for (name, blocks) in &s.culverts {
+                let data = blocks[block];
+                if data.len() != rows {
+                    return Err(format!("invalid culvert group data shape for {name}"));
+                }
+                t.datasets.push(f32_dataset(
+                    &format!("{root}/{name}"),
+                    &[rows as u64, 1],
+                    data,
+                    vec![variable_unit(&[("Culvert Flow", "cfs")])],
+                ));
+            }
         }
         let root = format!("{root}/Gate Groups");
         t.group(&root, Vec::new());

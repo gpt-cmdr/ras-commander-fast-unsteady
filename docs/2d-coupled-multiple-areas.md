@@ -19,8 +19,11 @@ reports `unqualified`. Without the opt-in the plan refuses under
 `geometry.coupled_2d_multiple_areas`. The route requires:
 
 - fixed-step diffusion-wave areas and zero additional 1D/2D iterations (no mesh warm-up);
-- only plain water-surface-referenced lateral weirs into the areas (no gates, culverts,
-  overflow by 2D equations or velocity transfer);
+- only plain water-surface-referenced lateral weirs into the areas (no overflow by 2D
+  equations or velocity transfer); a circular culvert group beside such a weir runs under
+  `structure.lateral_culvert_to_2d` ([lateral culverts into 2D](2d-lateral-culverts.md)) and a
+  sluice-gate group under `structure.lateral_gate_to_2d` ([lateral gates into
+  2D](2d-lateral-gates.md)). On this route both stay opt-in;
 - pools reached only through supported 1D lateral weirs, with no reach end attached to a
   storage element and no SA/2D connection;
 - the bridges on the reach under `geometry.coupled_bridges`, as on the one-area route.
@@ -50,10 +53,19 @@ against the native, 491 datasets:
 | Area LockHaven water surface | 4.79 ft (wetting front, row 68) | 68 |
 
 137 datasets are bitwise. The result misses L2 (0.01 ft, 1e-3 relative flow), so the route
-stays opt-in. Rows 0 to 34 of the cross sections are within L2; the cause of the later
-departure is not yet identified. The RS 74000 lateral into area 194 also writes one more
-segment than native (23 headwater segments and 22 tailwater cells against 22 and 21), so its
-five segment datasets differ in shape.
+stays opt-in. Rows 0 to 34 of the cross sections are within L2.
+
+The RS 74000 lateral into area 194 carries a user-defined headwater connectivity that drops
+the default's last section (five sections at 0, 1570, 2692, 3633 and 4484 ft against six).
+HEC-RAS cuts its segments and reports its headwater on that override axis. The engine now does
+the same, so the lateral's 22 segments, headwater river stations and tailwater cells match
+native and its five segment datasets are compared (503 datasets, 140 bitwise; earlier 23
+segments on the default axis left them out). A station-only override, as on Muncie p03, keeps
+the default axis. The lateral's headwater and tailwater match native through output row 62. In
+that interval area cells 1148 and 1149 first wet, and the segment from 2262.9 to 2595.0 ft
+carries 78.374 cfs against native's 78.451. From row 63 the tailwater cells run higher than
+native, and the area 194 departure grows from there. The cause of that first flow difference is
+not yet identified.
 
 ## Still refused
 

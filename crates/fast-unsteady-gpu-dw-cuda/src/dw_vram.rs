@@ -11,14 +11,14 @@
 //! switch for that selection: `"0"`, `"false"` or `"off"` disables it; any other value (or
 //! unset) leaves the explicit selection in force and never enables it on its own.
 
-use crate::backend::CudaAgmgBackend;
+use crate::devices;
 use crate::loader::{
     AgmgLibrary, CudaDwConfig, CudaDwFluxBc, CudaDwMeshDesc, CudaDwNormalDepthBc,
     CudaDwSolverStats, CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, DW_ABI_VERSION, FfiStatus,
     GpuDwHandle,
 };
 use crate::solver::{GpuAmgOptions, record_device_meta};
-use fast_unsteady_accel_abi::{ABI_VERSION, AccelError, DeviceCapabilities, UnsteadyAccelBackend};
+use fast_unsteady_accel_abi::{ABI_VERSION, AccelError, DeviceCapabilities};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 
@@ -470,26 +470,14 @@ impl GpuVramDwSession {
                 "loaded CUDA AGMG plugin does not export fu_gpu_dw_*".into(),
             ));
         }
-        let backend_abi = CudaAgmgBackend::with_device(opts.device_id);
-        let devs = backend_abi.probe_devices()?;
-        let device = devs.into_iter().next().ok_or_else(|| {
-            AccelError::Unavailable("no CUDA device reported by GPU AGMG plugin".into())
-        })?;
-        if !device.supports_unsteady_l2_dw() {
-            return Err(AccelError::Unavailable(format!(
-                "CUDA device '{}' does not meet L2 DW requirements",
-                device.name
-            )));
-        }
-        record_device_meta(&device);
-
-        let vram_cap = CudaAgmgBackend::effective_vram_cap(&device, opts.max_vram_mb);
+        let candidates = devices::candidates(lib, &opts)?;
+        let first = &candidates.devices[0];
         let cfg = CudaDwConfig {
             abi_version: DW_ABI_VERSION,
             agmg: crate::loader::CudaSolveConfig {
                 abi_version: ABI_VERSION,
-                device_id: opts.device_id,
-                max_vram_bytes: vram_cap,
+                device_id: first.id,
+                max_vram_bytes: first.vram_cap,
                 tol: opts.tol,
                 max_iters: opts.max_iters.min(i32::MAX as usize) as i32,
                 cycle_mode: opts.cycle_mode,
@@ -548,6 +536,19 @@ impl GpuVramDwSession {
 
         // SAFETY: all slice lengths were validated above and remain live for the duration of `create_dw`.
         let handle = unsafe { lib.create_dw(&desc, &cfg) }.map_err(map_dw_err)?;
+        let device = match handle.device_id().filter(|_| candidates.placed_by_plugin) {
+            Some(id) => candidates
+                .devices
+                .iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| {
+                    AccelError::Backend(format!("the plugin chose device {id}, not in its list"))
+                })?,
+            None => first,
+        };
+        devices::record_session_device(device.id);
+        let device = device.capabilities.clone();
+        record_device_meta(&device);
         let has_curve_number = mesh.curve_number.is_some();
         if has_curve_number && !handle.has_cn_state() {
             return Err(AccelError::Unavailable(

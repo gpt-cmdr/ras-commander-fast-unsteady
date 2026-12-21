@@ -40,7 +40,7 @@ pub(super) fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, Flow
     });
     let link = SameMeshLink {
         layout,
-        gate,
+        gate: gate.map(Arc::new),
         culvert: None,
         equation_overflow: None,
         user_curve: None,

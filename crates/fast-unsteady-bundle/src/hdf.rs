@@ -298,7 +298,8 @@ impl H5 {
 
     /// Reads an eight-bit integer flag dataset: (shape, row-major bytes).
     pub fn u8_array(&self, path: &str) -> Result<(Vec<u64>, Vec<u8>)> {
-        self.numeric_raw(path, 0, 1)
+        let (shape, raw) = self.numeric_raw(path, 0, 1)?;
+        Ok((shape, Arc::unwrap_or_clone(raw)))
     }
 
     /// Reads a little-endian 64-bit float dataset: (shape, row-major values).
@@ -325,7 +326,7 @@ impl H5 {
         Ok((shape, v))
     }
 
-    fn numeric_raw(&self, path: &str, class: u8, size: usize) -> Result<(Vec<u64>, Vec<u8>)> {
+    fn numeric_raw(&self, path: &str, class: u8, size: usize) -> Result<(Vec<u64>, Arc<Vec<u8>>)> {
         let d = self
             .dataset(path)?
             .ok_or_else(|| format!("missing dataset {path}"))?;
@@ -341,7 +342,7 @@ impl H5 {
             return Err(format!("{path}: element size {el}, expected {size}"));
         }
         let shape = d.shape().to_vec();
-        let raw = Arc::unwrap_or_clone(self.raw_bytes(path, &d)?);
+        let raw = self.raw_bytes(path, &d)?;
         let want = shape.iter().product::<u64>() as usize * size;
         if raw.len() != want {
             return Err(format!("{path}: {} bytes, expected {want}", raw.len()));

@@ -32,7 +32,7 @@ use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_fd1d::structure_user_gate::UserGateCurve;
 use fast_unsteady_fd1d::weir_submergence::broad_crest_factor;
 use fast_unsteady_results::twod::{BreachRow, MeshLinkGeometry, MeshLinkSample};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const GATES: &str = "Geometry/Structures/Gate Groups/Attributes";
 const TABLES: &str = "Geometry/Structures/Table Info";
@@ -66,8 +66,8 @@ struct Gate {
 #[derive(Debug)]
 pub(crate) struct SameMeshLink {
     pub(crate) layout: SameMeshLayout,
-    gate: Option<Gate>,
-    culvert: Option<Culvert>,
+    gate: Option<Arc<Gate>>,
+    culvert: Option<Arc<Culvert>>,
     equation_overflow: Option<EquationOverflow>,
     user_curve: Option<UserGateCurve>,
     /// Each connection face's crest table, in `layout.faces` order.
@@ -80,12 +80,48 @@ pub(crate) struct SameMeshLink {
     /// The caller opted in to reading stepped faces above their last knot.
     extends_above_last_knot: bool,
     reads: Mutex<CapRowTally>,
-    breach: Option<LinkBreach>,
+    /// The breach's parameters, read-only: its run state is a [`BreachState`] of the run.
+    breach: Option<Arc<LinkBreach>>,
 }
 
 impl SameMeshLink {
     /// Read every same-mesh connection and give its faces the crest section.
+    ///
+    /// Solves that share a pooled bundle also share one edited geometry. The edit depends only on
+    /// the bundle and the process-wide rule switches, and it starts from the geometry every one
+    /// of them reads.
     pub(crate) fn read_all(bundle: &Bundle, geometry: &mut Geometry) -> Result<Vec<Self>, String> {
+        if !bundle.is_shared() {
+            return Self::read_into(bundle, geometry);
+        }
+        let read = bundle.shared("2d.same_mesh", || {
+            let mut edited = geometry.share();
+            let links = Self::read_into(bundle, &mut edited)?;
+            Ok::<_, String>((edited.without_memos(), links))
+        })?;
+        let (edited, links) = &*read;
+        *geometry = edited.share();
+        Ok(links.iter().map(Self::share).collect())
+    }
+
+    /// The same connection for another run, with a read tally of its own.
+    fn share(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            gate: self.gate.clone(),
+            culvert: self.culvert.clone(),
+            equation_overflow: self.equation_overflow.clone(),
+            user_curve: self.user_curve.clone(),
+            crest: self.crest.clone(),
+            zero_initial_weir_flow: self.zero_initial_weir_flow,
+            weir_low_station: self.weir_low_station,
+            extends_above_last_knot: self.extends_above_last_knot,
+            reads: Mutex::default(),
+            breach: self.breach.clone(),
+        }
+    }
+
+    fn read_into(bundle: &Bundle, geometry: &mut Geometry) -> Result<Vec<Self>, String> {
         let layouts = SameMeshLayout::read_all(bundle, geometry)?;
         if layouts.is_empty() {
             return Ok(Vec::new());
@@ -188,7 +224,7 @@ impl SameMeshLink {
                             tailwater_cell: opening.tailwater_cell,
                         })
                         .collect();
-                    Some(Gate {
+                    Some(Arc::new(Gate {
                         width: widths[row],
                         height: heights[row],
                         invert: inverts[row],
@@ -199,17 +235,17 @@ impl SameMeshLink {
                         two_g,
                         openings,
                         schedule: Series::gate(&sidecar, node, &group.name, ruleset)?,
-                    })
+                    }))
                 }
                 _ => return Err(format!("{}: more than one gate group", layout.name)),
             };
             let culvert = if culvert_counts.get(layout.structure) == Some(&1.0) {
-                Some(Culvert::read(
+                Some(Arc::new(Culvert::read(
                     bundle,
                     &geometry.areas[layout.area],
                     &layout,
                     two_g * 0.5,
-                )?)
+                )?))
             } else {
                 None
             };
@@ -241,7 +277,7 @@ impl SameMeshLink {
                 }
                 Some(input) => {
                     let design_head = design_heads[layout.structure];
-                    Some(LinkBreach::new(input, &layout, design_head)?)
+                    Some(Arc::new(LinkBreach::new(input, &layout, design_head)?))
                 }
                 None => None,
             };
@@ -1447,23 +1483,21 @@ fn install_crest_sections(
     layout: &SameMeshLayout,
     prepared: &PreparedCrest,
 ) -> Result<Vec<CrestRange>, String> {
-    let area = &mut geometry.areas[layout.area];
+    let (mesh, tables) = geometry.areas[layout.area].edit();
     let mut ranges = Vec::with_capacity(layout.faces.len());
     for (k, &face) in layout.faces.iter().enumerate() {
         let [start, end] = [prepared.stations[k], prepared.stations[k + 1]];
-        let roughness = area
-            .tables
-            .face_area
+        let roughness = tables
             .curve(face)
             .first()
             .map(|row| row[3])
             .ok_or_else(|| format!("{}: face {face} has no hydraulic table", layout.name))?;
         let (knots, curve) = face_crest_table(&prepared.profile, start, end, roughness)
             .ok_or_else(|| format!("{}: face {face} has no crest elevation", layout.name))?;
-        let begin = area.tables.face_area.values.len();
-        area.tables.face_area.values.extend_from_slice(&curve);
-        area.tables.face_area.ranges[face] = begin..area.tables.face_area.values.len();
-        area.mesh.faces[face].minimum_elevation = curve[0][0];
+        let begin = tables.values.len();
+        tables.values.extend_from_slice(&curve);
+        tables.ranges[face] = begin..tables.values.len();
+        mesh.faces[face].minimum_elevation = curve[0][0];
         ranges.push(CrestRange::of(&knots));
     }
     Ok(ranges)

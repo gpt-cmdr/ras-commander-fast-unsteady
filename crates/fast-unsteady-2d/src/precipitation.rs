@@ -1,8 +1,10 @@
 //! Materialized gridded rainfall and native mesh interpolation stencils.
 
 use crate::geometry::{Geometry, rows};
+use fast_unsteady_bundle::Bundle;
 use fast_unsteady_bundle::hdf::{H5, Value, trim_fixed};
 use fast_unsteady_results::time::{Instant, parse_datetime};
+use std::sync::Arc;
 
 const METEOROLOGY: &str = "Event Conditions/Meteorology";
 pub(crate) const ROOT: &str = "Event Conditions/Meteorology/Precipitation";
@@ -18,7 +20,7 @@ const AREA_HYDROGRAPH_FEET_PER_INCH: f32 = (1.0_f32 / 12.0).next_down();
 /// step unless the caller opts in by the same key (`Gate::RainStraddlingStep`).
 pub const STRADDLING_STEP: &str = "event.2d_rainfall.straddling_step";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GriddedRain {
     /// Grid times in binary32 hours from the simulation start, with native's extrapolated
     /// time before the first record: `times[k + 1]` is the end of value row `k`.
@@ -26,7 +28,9 @@ pub struct GriddedRain {
     /// Grid cumulative depth in feet (binary32), one row per entry of `times`.
     cumulative_ft: Vec<f32>,
     width: usize,
-    areas: Vec<AreaStencil>,
+    /// The interpolation stencils depend on the mesh and the grid only, so the storms of an
+    /// ensemble hold one copy.
+    areas: Arc<Vec<AreaStencil>>,
     uniform: bool,
     /// For a plan with structures, whether the rain rate changes at each entry of `times`
     /// ([`Record::rate_changes`]); a step that straddles such a time is refused. `None` without
@@ -48,7 +52,7 @@ pub struct GriddedRain {
 /// constant record interval. A computation step takes the rate of the row whose period contains
 /// the step's end time, whole: it is neither interpolated nor split where it crosses a record
 /// time. After the last record time the last row's rate is held.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PeriodRates {
     /// Record end times in binary32 hours, strictly increasing and evenly spaced.
     hours: Vec<f32>,
@@ -264,7 +268,11 @@ impl Record {
         if crate::wind::is_wind_only(h5)? {
             return Ok(None);
         }
-        if groups.iter().any(|g| g != "Precipitation") || datasets.iter().any(|d| d != "Attributes")
+        // The model reads an evapotranspiration record itself and refuses it outside its form.
+        if groups
+            .iter()
+            .any(|g| g != "Precipitation" && g != "Evapotranspiration")
+            || datasets.iter().any(|d| d != "Attributes")
         {
             return Err(format!("unsupported meteorology: {groups:?}, {datasets:?}"));
         }
@@ -466,17 +474,33 @@ impl GriddedRain {
             times,
             cumulative_ft,
             width: 1,
-            areas: vec![AreaStencil {
+            areas: Arc::new(vec![AreaStencil {
                 count: cell_count,
                 spans: Vec::new(),
                 indexes: Vec::new(),
                 weights: Vec::new(),
-            }],
+            }]),
             uniform: true,
             straddle: None,
             split_straddles: false,
             period_rates: None,
         })
+    }
+
+    /// [`GriddedRain::read`] for the bundle's plan. Solves that share a pooled bundle share one
+    /// read; each gets the depths as read, to multiply by its own storm factor.
+    pub(crate) fn read_bundle(
+        bundle: &Bundle,
+        geometry: &Geometry,
+        origin: Instant,
+    ) -> Result<Option<Self>, String> {
+        if !bundle.is_shared() {
+            return Self::read(&bundle.h5, geometry, origin);
+        }
+        let read = bundle.shared("2d.gridded_rain", || {
+            Self::read(&bundle.h5, geometry, origin)
+        })?;
+        Ok(Option::clone(&read))
     }
 
     /// Read the native solver's US customary period-accumulation rainfall product.
@@ -554,7 +578,7 @@ impl GriddedRain {
             times,
             cumulative_ft: cumulative,
             width,
-            areas,
+            areas: Arc::new(areas),
             uniform: false,
             straddle,
             split_straddles: false,
@@ -931,12 +955,12 @@ mod tests {
             times: times.into_iter().map(|t: f64| t as f32).collect(),
             cumulative_ft: cumulative.into_iter().map(|c| c / 12.0).collect(),
             width: 1,
-            areas: vec![AreaStencil {
+            areas: Arc::new(vec![AreaStencil {
                 count: 1,
                 spans: std::iter::once(0..1).collect(),
                 indexes: vec![0],
                 weights: vec![1.0],
-            }],
+            }]),
             uniform: false,
             straddle: None,
             split_straddles: false,
@@ -1175,12 +1199,12 @@ mod tests {
             times: vec![0.0, 1.0],
             cumulative_ft: vec![depth; 4],
             width: 4,
-            areas: vec![AreaStencil {
+            areas: Arc::new(vec![AreaStencil {
                 count: 1,
                 spans: std::iter::once(0..4).collect(),
                 indexes: vec![0, 1, 2, 3],
                 weights: weights.to_vec(),
-            }],
+            }]),
             uniform: false,
             straddle: None,
             split_straddles: false,
@@ -1295,12 +1319,12 @@ mod straddling_step_tests {
             times: record.times,
             cumulative_ft: cumulative.into_iter().map(|c| c / 12.0).collect(),
             width: 1,
-            areas: vec![AreaStencil {
+            areas: Arc::new(vec![AreaStencil {
                 count: 1,
                 spans: std::iter::once(0..1).collect(),
                 indexes: vec![0],
                 weights: vec![1.0],
-            }],
+            }]),
         }
     }
 

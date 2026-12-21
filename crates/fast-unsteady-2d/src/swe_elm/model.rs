@@ -73,8 +73,44 @@ pub(crate) fn fixed_step_results_with_rain_option(
         switches,
         stop_after,
         truncated_hours,
+        false,
     )
     .map(|run| run.tree)
+}
+
+/// Step a standalone engine on the VRAM-resident CUDA engine (`--solver gpu-amg-vram` under
+/// the `solver.gpu_swe` opt-in) from its current state.
+pub(super) fn enable_device(engine: &mut SweElm<'_>, model: &Model) -> Result<(), String> {
+    // The device carries a storage-area connection's weir and gate flows: the host evaluates
+    // the structure and prescribes its flows on the connection faces each step. A breach reads
+    // its tailwater from the sweep's face sections, which stay on the device.
+    if model
+        .pool_connection
+        .as_ref()
+        .is_some_and(|pool| pool.has_breach())
+    {
+        return Err(
+            "[gpu-amg-vram] SWE: a breaching structure connection is not carried by the \
+             VRAM-resident engine"
+                .into(),
+        );
+    }
+    if !model.same_mesh_links.is_empty() || model.mesh_link_count() != 0 {
+        return Err(
+            "[gpu-amg-vram] SWE: same-mesh and mesh-to-mesh connections are not carried by the \
+             VRAM-resident engine"
+                .into(),
+        );
+    }
+    #[cfg(feature = "gpu-amg")]
+    {
+        engine.enable_device()
+    }
+    #[cfg(not(feature = "gpu-amg"))]
+    {
+        let _ = engine;
+        Err("[gpu-amg-vram] SWE: this build has no gpu-amg feature".into())
+    }
 }
 
 /// A finished standalone SWE-ELM run.
@@ -86,7 +122,7 @@ pub(crate) struct SweRun {
 }
 
 /// The SWE-ELM run of a standalone plan: fixed steps, or Courant stepping when the plan selects
-/// it.
+/// it. `device` steps the area on the VRAM-resident CUDA engine ([`enable_device`]).
 pub(crate) fn results_with_options(
     bundle: &Bundle,
     make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
@@ -94,6 +130,7 @@ pub(crate) fn results_with_options(
     switches: Switches,
     stop_after: Option<f64>,
     truncated_hours: &mut Option<f64>,
+    device: bool,
 ) -> Result<SweRun, String> {
     let local_inertia = super::local_inertia(&bundle.summary.plan_parameters);
     let refused = if local_inertia {
@@ -157,6 +194,7 @@ pub(crate) fn results_with_options(
             make_solver,
             workers,
             switches.allow_short_step,
+            device,
         )?;
         return Ok(SweRun {
             tree: model.courant_result_tree(bundle, &output)?,
@@ -164,7 +202,7 @@ pub(crate) fn results_with_options(
             same_mesh_cap_rows: None,
         });
     }
-    let output = run_fixed_step(bundle, &model, &intervals, make_solver, workers)?;
+    let output = run_fixed_step(bundle, &model, &intervals, make_solver, workers, device)?;
     Ok(SweRun {
         tree: model.fixed_step_result_tree(bundle, &output)?,
         short_steps: 0,
@@ -304,11 +342,13 @@ pub(crate) fn preconditions(
             "standalone SWE-ELM normal-depth boundaries require their experimental opt-in".into(),
         );
     }
+    // Every structure's flag counts: a pool may stand beside same-mesh connections.
     if model.pool_connection.is_some()
         && bundle
             .h5
             .compound_number("Geometry/Structures/Attributes", "Use Velocity into 2D")?
-            != [0.0]
+            .iter()
+            .any(|&flag| flag != 0.0)
     {
         return Err("SWE-ELM connection momentum transfer is unsupported".into());
     }
@@ -376,6 +416,7 @@ fn run_fixed_step(
     intervals: &DssIntervals,
     make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
     workers: Option<std::sync::Arc<rayon::ThreadPool>>,
+    device: bool,
 ) -> Result<Output, String> {
     let area = &model.geometry.areas[0];
     let boundaries = &model.boundaries[0];
@@ -419,6 +460,9 @@ fn run_fixed_step(
         .filter(|pool| pool.has_breach())
     {
         engine.track_sections(pool.breach_stage_face_ids());
+    }
+    if device {
+        enable_device(&mut engine, model)?;
     }
     let controls = StepControls {
         seconds: dt as f64,
@@ -492,7 +536,7 @@ fn run_fixed_step(
     let mut rain = model
         .precipitation
         .as_ref()
-        .map(|forcing| RainRun::new(area, forcing, model.infiltration[0].as_ref()));
+        .map(|forcing| RainRun::new(area, forcing, model.infiltration[0].as_deref()));
     let mut volume = VolumeTally {
         start: total_storage(area, &engine.state().stage),
         rain_area: rain.as_ref().map(|rain| rain.cell_areas.iter().sum()),
@@ -1318,9 +1362,9 @@ mod tests {
                 minimum_elevation: 10.0,
             })
             .collect();
-        let area = FlowArea {
-            name: "Closed cell".into(),
-            mesh: Mesh::with_edge_vectors(
+        let area = FlowArea::new(
+            "Closed cell".into(),
+            Mesh::with_edge_vectors(
                 cells,
                 faces,
                 vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
@@ -1332,18 +1376,18 @@ mod tests {
                     })
                     .collect(),
             ),
-            tables: HydraulicTables {
-                cell_volume: Tables {
+            HydraulicTables {
+                cell_volume: std::sync::Arc::new(Tables {
                     ranges: std::iter::once(0..2).collect(),
                     values: vec![[10.0, 0.0], [11.0, 100.0]],
-                },
-                face_area: Tables {
+                }),
+                face_area: std::sync::Arc::new(Tables {
                     ranges: vec![0..0; 4],
                     values: Vec::new(),
-                },
+                }),
                 face_memo: FaceMemo::default(),
             },
-        };
+        );
         let dataset = |name: &str, shape: &[u64], values: &[i32]| {
             i32_dataset(
                 &format!("Geometry/2D Flow Areas/{}/FacePoints {name}", area.name),

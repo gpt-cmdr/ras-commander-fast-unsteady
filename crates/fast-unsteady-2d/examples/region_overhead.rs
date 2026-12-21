@@ -1,7 +1,7 @@
 //! perf/2d-analysis: cost of one parallel element-map region on this OS.
 //!
 //! Each region maps `items` independent items (a few hundred flops each, about the cost of an
-//! SWE face section + trace) into a result vector in item order, like `par::map_collect`.
+//! SWE face section + trace) into a result vector in item order, like the parallel SWE face pass.
 //! Three executors, `regions` regions each, with serial work between regions (as in a solver
 //! step, so workers go idle between regions):
 //! - `serial`: one thread;

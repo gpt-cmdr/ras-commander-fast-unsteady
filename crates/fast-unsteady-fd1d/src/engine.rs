@@ -305,6 +305,14 @@ pub(crate) fn date_stop(mut refusal: Refusal, step: usize, steps: usize, hour: f
     refusal
 }
 
+/// Count an iteration for the plan's `Max Iter WO Improvement` and say whether the loop ends on
+/// it: after `limit` iterations in a row that did not bring the error below its best (`0` sets no
+/// limit). The best iteration is then restored as at the iteration limit.
+fn stalled_out(stalled: &mut u32, improved: bool, limit: u32) -> bool {
+    *stalled = if improved { 0 } else { *stalled + 1 };
+    limit > 0 && *stalled >= limit
+}
+
 /// Time-weighted discharge before this time step, with the first accepted
 /// discharge retained for the portion of the window before simulation start.
 fn average_rule_flow(samples: &[(f64, f32)], hours: f32) -> f32 {
@@ -375,6 +383,8 @@ pub struct CoupledStepCheckpoint<'m> {
 struct MeshExchange<'a> {
     tailwater: &'a [Vec<Option<f32>>],
     transfers: &'a mut [Vec<f32>],
+    culverts: &'a mut [crate::lateral_mesh::MeshCulvert],
+    gates: &'a mut [crate::lateral_mesh::MeshGate],
 }
 
 impl<'m> Engine<'m> {
@@ -616,7 +626,37 @@ impl<'m> Engine<'m> {
         tailwater: &[Vec<Option<f32>>],
         transfers: &mut [Vec<f32>],
     ) -> Result<StepReport, Refusal> {
+        self.step_with_mesh_exchange(clock, tailwater, transfers, &mut [], &mut [])
+    }
+
+    /// [`Self::step_with_mesh_tailwater`] with one [`MeshCulvert`](crate::lateral_mesh::MeshCulvert)
+    /// per lateral that carries a culvert group and one [`MeshGate`](crate::lateral_mesh::MeshGate)
+    /// per lateral that carries a gate group, each in lateral order: their outlet-cell tailwater
+    /// is held over the step and their flows and reported values are written back.
+    pub fn step_with_mesh_exchange(
+        &mut self,
+        clock: CoupledStep,
+        tailwater: &[Vec<Option<f32>>],
+        transfers: &mut [Vec<f32>],
+        culverts: &mut [crate::lateral_mesh::MeshCulvert],
+        gates: &mut [crate::lateral_mesh::MeshGate],
+    ) -> Result<StepReport, Refusal> {
         let weirs = &self.m.mesh_laterals;
+        let culverted = weirs.iter().filter(|weir| weir.culvert.is_some()).count();
+        if culverts.len() != culverted || culverts.iter().any(|c| !c.tailwater.is_finite()) {
+            return Err(Refusal::invalid("lateral culvert tailwater shape"));
+        }
+        let gated: Vec<_> = weirs.iter().filter(|weir| weir.gate.is_some()).collect();
+        if gates.len() != gated.len()
+            || gates.iter().zip(&gated).any(|(gate, weir)| {
+                let openings = weir.gate_stations().len();
+                gate.tailwater.len() != openings
+                    || gate.flows.len() != openings
+                    || gate.tailwater.iter().any(|z| !z.is_finite())
+            })
+        {
+            return Err(Refusal::invalid("lateral gate tailwater shape"));
+        }
         if weirs.is_empty()
             || tailwater.len() != weirs.len()
             || transfers.len() != weirs.len()
@@ -639,6 +679,8 @@ impl<'m> Engine<'m> {
             Some(MeshExchange {
                 tailwater,
                 transfers,
+                culverts,
+                gates,
             }),
             None,
         )
@@ -766,6 +808,9 @@ impl<'m> Engine<'m> {
         let mut best = f32::INFINITY;
         let mut best_rep = last;
         let mut last_error = f32::INFINITY;
+        // Iterations since the error measure last fell below its best (the plan's `Max Iter WO
+        // Improvement`).
+        let mut stalled = 0u32;
         let mut best_transfer = mesh.as_ref().map(|exchange| exchange.transfers.to_vec());
         for k in 0..=p.max_iter {
             self.energy_offsets(theta)?;
@@ -873,9 +918,12 @@ impl<'m> Engine<'m> {
                     &self.asm,
                     &mut self.sys,
                     theta,
+                    t_bc,
                     exchange.tailwater,
                     exchange.transfers,
-                );
+                    exchange.culverts,
+                    exchange.gates,
+                )?;
             }
             // A reach that takes its inflow from a 2D area: HEC-RAS adds every nonzero
             // coefficient of the first node's stage row, and that row's right-hand side, into the
@@ -968,6 +1016,11 @@ impl<'m> Engine<'m> {
                 && (pool.is_none() || sa_error < p.zsatol)
                 && qerr.abs() < p.qtol
                 && !flags.extension;
+            let stop_stalled = stalled_out(
+                &mut stalled,
+                k == 0 || e < best,
+                p.max_iter_without_improvement,
+            );
             last = StepReport {
                 iterations: k,
                 zerr,
@@ -1008,7 +1061,7 @@ impl<'m> Engine<'m> {
                     best.clone_from_slice(exchange.transfers);
                 }
             }
-            if converged {
+            if converged || stop_stalled {
                 break;
             }
         }
@@ -1061,9 +1114,25 @@ impl<'m> Engine<'m> {
         }
         if let Some(exchange) = mesh.as_ref() {
             self.mesh_lateral.fill(0.0);
+            let mut culverts = exchange.culverts.iter();
+            let mut gates = exchange.gates.iter();
             for (weir, transfers) in m.mesh_laterals.iter().zip(exchange.transfers.iter()) {
                 for (piece, &flow) in weir.pieces.iter().zip(transfers) {
                     self.mesh_lateral[piece.headwater_ends[0]] -= flow;
+                }
+                // HEC-RAS 7.0.2 also books culvert and gate flow in `Flow Lateral`, at the
+                // section the flow leaves from (Muncie RS 7300 at station 3000: RS 4185.719).
+                if let Some(station) = weir.culvert_station()
+                    && let Some(culvert) = culverts.next()
+                {
+                    self.mesh_lateral[weir.control_section(station)] -= culvert.values[0];
+                }
+                if weir.gate.is_some()
+                    && let Some(gate) = gates.next()
+                {
+                    for (station, &flow) in weir.gate_stations().into_iter().zip(&gate.flows) {
+                        self.mesh_lateral[weir.control_section(station)] -= flow;
+                    }
                 }
             }
         }
@@ -1920,6 +1989,36 @@ impl<'m> Engine<'m> {
                 out.min_q[i] = (q, z, step);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::stalled_out;
+
+    /// The iteration the loop ends on for a sequence of error measures.
+    fn last_iteration(errors: &[f32], limit: u32) -> usize {
+        let (mut stalled, mut best) = (0, f32::INFINITY);
+        for (k, &e) in errors.iter().enumerate() {
+            let stop = stalled_out(&mut stalled, k == 0 || e < best, limit);
+            best = best.min(e);
+            if stop {
+                return k;
+            }
+        }
+        errors.len() - 1
+    }
+
+    #[test]
+    fn the_loop_ends_after_the_limit_of_iterations_without_a_new_best() {
+        // Best at iteration 2, then five that do not improve on it: the native count is 7.
+        let errors = [9.0, 5.0, 2.0, 3.0, 2.5, 4.0, 2.1, 2.2, 1.0, 1.0];
+        assert_eq!(last_iteration(&errors, 5), 7);
+        // Falling from one iteration to the next (3.0 to 2.5) is not an improvement on the best.
+        assert_eq!(last_iteration(&errors, 2), 4);
+        // A new best starts the count again.
+        assert_eq!(last_iteration(&errors, 6), 9);
+        assert_eq!(last_iteration(&errors, 0), 9);
     }
 }
 

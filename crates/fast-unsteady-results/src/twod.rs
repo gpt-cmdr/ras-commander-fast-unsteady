@@ -508,6 +508,26 @@ pub fn add_cumulative_percolation(
     )
 }
 
+/// Append base-output cumulative evapotranspiration depth in inches: the water taken from standing
+/// water, not from the soil.
+pub fn add_cumulative_evapotranspiration(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    cells: usize,
+    depth_inches: &[f32],
+) -> Result<(), String> {
+    add_cumulative_depth(
+        tree,
+        area,
+        rows,
+        cells,
+        depth_inches,
+        "Cumulative Evapotranspiration Depth",
+        true,
+    )
+}
+
 /// A per-cell cumulative depth series in inches. Native marks the loss series (not the
 /// rainfall) `Can Interpolate = False`.
 fn add_cumulative_depth(

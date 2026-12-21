@@ -131,6 +131,7 @@ pub(crate) fn run(
     make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
     workers: Option<Arc<ThreadPool>>,
     allow_short_step: bool,
+    device: bool,
 ) -> Result<CourantOutput, String> {
     let settings = model
         .native_courant
@@ -199,6 +200,9 @@ pub(crate) fn run(
         ));
         engine.track_sections(locations.lines.iter().flat_map(|line| line.face_indices()));
     }
+    if device {
+        super::model::enable_device(&mut engine, model)?;
+    }
     let controls = |seconds: f64| StepControls {
         seconds,
         stage_tolerance: setup.step.stage_tolerance,
@@ -225,7 +229,7 @@ pub(crate) fn run(
     let mut rain = model
         .precipitation
         .as_ref()
-        .map(|forcing| RainRun::new(area, forcing, model.infiltration[0].as_ref()));
+        .map(|forcing| RainRun::new(area, forcing, model.infiltration[0].as_deref()));
     let mut volume = VolumeTally {
         start: total_storage(area, &engine.state().stage),
         rain_area: rain.as_ref().map(|rain| rain.cell_areas.iter().sum()),

@@ -275,7 +275,7 @@ impl MeshLateral for FvMeshRun<'_> {
                 weir,
                 [stages_ft, flows_cfs],
                 (&self.area.geometry.mesh, &self.area.state.stage),
-                flows,
+                (flows, None, None),
                 [true; 3],
             );
         }
@@ -413,7 +413,7 @@ impl MeshLateral for FvMeshRun<'_> {
                         &model.weirs[index],
                         [&stages, &flows],
                         (mesh, tail),
-                        &accepted_flows[index],
+                        (&accepted_flows[index], None, None),
                         cadence,
                     );
                 }

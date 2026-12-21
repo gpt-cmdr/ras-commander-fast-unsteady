@@ -15,7 +15,7 @@ pub(crate) mod vram_dw;
 pub use adaptive_run::{CourantOutput, StepCourant};
 use connections::ConnectionStepper;
 pub use direct::{
-    DIRECT_NATIVE_HANDOVER_ENV, DirectUpstreamModel, DirectUpstreamOutput,
+    DIRECT_NATIVE_HANDOVER_ENV, DIRECT_XS_SPLIT_ENV, DirectUpstreamModel, DirectUpstreamOutput,
     direct_native_handover_from_env,
 };
 pub use lateral::{LateralCoupledModel, LateralCoupledOutput};
@@ -30,6 +30,7 @@ pub use crate::coupling::ConnectionSample;
 use crate::coupling::{PoolConnection, PoolRun, Series, warmup_outflow_fraction};
 use crate::dw::InteriorFlux;
 use crate::dw::{DiffusionWave, DwOptIns, Step, StepControls, Transfer};
+use crate::evapotranspiration::Evapotranspiration;
 use crate::forcing::{FaceForcing, MappedStage};
 use crate::gate_coupling::FlowTolerance;
 use crate::geometry::{FlowArea, Geometry};
@@ -106,7 +107,11 @@ pub struct Model {
     /// whatever its mode or amount. The router refuses a normal-depth line when the group exists
     /// without a gridded record, because no HEC-RAS run confirms that case.
     pub(crate) precipitation_group: bool,
-    pub(crate) infiltration: Vec<Option<InfiltrationLoss>>,
+    /// The loss layer's parameters, read-only: the storms of an ensemble hold one copy.
+    pub(crate) infiltration: Vec<Option<Arc<InfiltrationLoss>>>,
+    /// Constant evapotranspiration of a fixed-step diffusion-wave plan with gridded rain; the
+    /// precheck refuses it elsewhere.
+    pub(crate) evapotranspiration: Option<Evapotranspiration>,
     pub(crate) pool_connection: Option<PoolConnection>,
     mesh_links: Vec<MeshLink>,
     /// Same-mesh connections in the qualified form (design C).
@@ -118,6 +123,10 @@ pub struct Model {
     /// The bridge trial takes the rating lookup's headwater as it is (opt-in, assumption); see
     /// [`Model::use_direct_bridge_lookup`].
     bridge_direct_lookup: bool,
+    /// Set for the duration of a [`Model::try_run_fixed_step_device_areas`] run: each area the
+    /// host multi-area loop starts steps its volume solve on a device session.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) device_areas: std::sync::atomic::AtomicBool,
     /// Area and cell of each mode-32 bridge deck cell (`2DBR Cells`), read by the bridge trial
     /// with or without feedback. Native seeds them in the step-start active grid at level 0,
     /// like the cells of same-mesh connection faces (BaldEagle p05: 3976 active cells).
@@ -267,14 +276,19 @@ impl MeshLink {
             );
         }
         // Native reports no velocity on a headwater face that holds a gate opening (p18 face
-        // 171); crest faces keep theirs.
+        // 171) until an open breach crosses it; crest faces keep theirs.
         let headwater = &self.connection.headwater;
-        let gate_faces = self.connection.gates.iter().flat_map(|group| {
-            group
-                .openings
-                .iter()
-                .map(|opening| headwater.faces[headwater.interval(opening.station)])
-        });
+        let gate_faces = self
+            .connection
+            .gates
+            .iter()
+            .flat_map(|group| {
+                group
+                    .openings
+                    .iter()
+                    .map(|opening| headwater.faces[headwater.interval(opening.station)])
+            })
+            .filter(|face| !exchange.breach_headwater_faces.contains(face));
         runs[headwater.area]
             .forcing
             .zero_connection_velocities(gate_faces);
@@ -381,6 +395,9 @@ pub struct AreaOutput {
     pub cumulative_percolation_inches: Vec<f32>,
     /// Gross cumulative rainfall per base-output row and cell, inches (empty without rain).
     pub cumulative_precipitation_inches: Vec<f32>,
+    /// Cumulative evapotranspiration of standing water per base-output row and cell, inches
+    /// (empty without evapotranspiration).
+    pub cumulative_evapotranspiration_inches: Vec<f32>,
     /// Mode-32 bridge series of the opt-in bridge trial (empty otherwise).
     pub bridges: Vec<fast_unsteady_results::twod::BridgeSeries>,
 }
@@ -421,6 +438,7 @@ impl AreaOutput {
             cumulative_excess_inches: Vec::new(),
             cumulative_percolation_inches: Vec::new(),
             cumulative_precipitation_inches: Vec::new(),
+            cumulative_evapotranspiration_inches: Vec::new(),
             bridges: Vec::new(),
         }
     }
@@ -761,6 +779,15 @@ impl Model {
                     output.times.len(),
                     values.cell_count,
                     &values.cumulative_percolation_inches,
+                )?;
+            }
+            if !values.cumulative_evapotranspiration_inches.is_empty() {
+                fast_unsteady_results::twod::add_cumulative_evapotranspiration(
+                    &mut tree,
+                    area.name,
+                    output.times.len(),
+                    values.cell_count,
+                    &values.cumulative_evapotranspiration_inches,
                 )?;
             }
         }
@@ -1123,18 +1150,17 @@ impl Model {
                 .iter_mut()
                 .for_each(SameMeshLink::extend_above_last_knot);
         }
-        // Without an outlet the crest sections are all a connection adds, and they sit in the
-        // face tables both equation sets read. On diffusion wave a storage-area connection may
-        // stand beside them.
-        let swe_overflow = pool_connection.is_none()
-            && equation == "SWE-ELM"
-            && !same_mesh_links.iter().any(SameMeshLink::has_outlets);
+        // A storage-area connection may stand beside them. Without an outlet the crest sections
+        // are all a connection adds, and they sit in the face tables both equation sets read, so
+        // the SWE-ELM pool route steps them as it steps any other face.
+        let swe_overflow =
+            equation == "SWE-ELM" && !same_mesh_links.iter().any(SameMeshLink::has_outlets);
         if (coupled || !(equation == "Diffusion Wave" || swe_overflow))
             && !same_mesh_links.is_empty()
         {
             return Err(
                 "same-mesh connections are admitted in 2D-only plans: diffusion wave, or SWE-ELM \
-                 with mesh overflow only and no storage connection"
+                 with mesh overflow only, either beside a storage connection too"
                     .into(),
             );
         }
@@ -1389,7 +1415,7 @@ impl Model {
                 GriddedRain::read_area_hydrograph_constant_rate(record, &geometry, start)?,
             ),
             Some(record) => Some(GriddedRain::read_area_hydrograph(record, &geometry, start)?),
-            None => GriddedRain::read(h, &geometry, start)?,
+            None => GriddedRain::read_bundle(bundle, &geometry, start)?,
         };
         // An opt-in ensemble storm multiplier; unset (1) leaves the rain read unchanged.
         if let Some(rain) = precipitation.as_mut() {
@@ -1400,13 +1426,33 @@ impl Model {
             .areas
             .iter()
             .map(|area| {
-                if precipitation.is_some() {
-                    InfiltrationLoss::read(h, &area.name, area.mesh.physical_cell_count)
-                } else {
-                    Ok(None)
+                if precipitation.is_none() {
+                    return Ok(None);
                 }
+                bundle
+                    .shared(&format!("2d.infiltration/{}", area.name), || {
+                        InfiltrationLoss::read(h, &area.name, area.mesh.physical_cell_count)
+                            .map(|layer| layer.map(Arc::new))
+                    })
+                    .map(|layer| Option::clone(&layer))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let evapotranspiration = Evapotranspiration::read(h)?;
+        // The fixed-step diffusion-wave driver alone takes the sink; the precheck refuses the
+        // other forms first, with their reasons.
+        if evapotranspiration.is_some()
+            && (precipitation.is_none()
+                || area_hydrograph
+                || native_courant.is_some()
+                || restart.is_some()
+                || equation != "Diffusion Wave"
+                || infiltration
+                    .iter()
+                    .flatten()
+                    .any(|layer| !layer.is_deficit_constant() || layer.has_impervious()))
+        {
+            return Err("evapotranspiration outside the graded diffusion-wave form".into());
+        }
         // Courant stepping and the curve-number loss compose with the record; the precheck
         // admits the loss layer and the Courant switch behind their own opt-ins. Structures
         // compose only as same-mesh connections, under that form's own opt-in.
@@ -1581,12 +1627,15 @@ impl Model {
             // An area-wide record is precipitation too for the line-stage rule.
             precipitation_group: precipitation_group || area_hydrograph,
             infiltration,
+            evapotranspiration,
             pool_connection,
             mesh_links,
             same_mesh_links,
             bridges: Vec::new(),
             bridge_trial,
             bridge_direct_lookup: false,
+            #[cfg(feature = "gpu-amg")]
+            device_areas: Default::default(),
             bridge_structure_cells: Vec::new(),
             initial_elevations,
             point_levels,
@@ -1827,7 +1876,9 @@ impl Model {
                             for (rate, cell) in
                                 area.sources.iter_mut().zip(&area.geometry.mesh.cells)
                             {
-                                if !rate.is_finite() || *rate < 0.0 {
+                                // Evapotranspiration takes water out of a cell.
+                                let drying = area.evapotranspiration.is_some();
+                                if !rate.is_finite() || (*rate < 0.0 && !drying) {
                                     return Err(
                                         "rainfall requires finite nonnegative rates in ft/s".into(),
                                     );
@@ -1891,13 +1942,19 @@ impl Model {
                                 *total += step;
                             }
                         }
+                        if let Some(depths) = &mut run.evapotranspiration {
+                            for (total, step) in depths.total.iter_mut().zip(&depths.step) {
+                                *total += step;
+                            }
+                        }
                         if options.rainfall.is_none()
                             && let Some(loss) = &mut run.loss
                         {
                             loss.accept_trial();
                         }
                         run.forcing.accept_flow_stages();
-                        run.output.iterations.push(run.engine.diagnostics());
+                        let diagnostic = run.diagnostics();
+                        run.output.iterations.push(diagnostic);
                         run.record_summary(next);
                     }
                     drop(p_accept);
@@ -2121,6 +2178,8 @@ impl Model {
             warm_steps: 0,
             controls: setup.step,
             engine: DiffusionWave::new(area, solver)?,
+            #[cfg(feature = "gpu-amg")]
+            device: None,
             forcing: FaceForcing::new(area, bc)?,
             bridges: (!self.bridges.is_empty())
                 .then(|| crate::bridge::DwBridges::new(&self.bridges, self.bridge_direct_lookup)),
@@ -2152,6 +2211,12 @@ impl Model {
                 step: vec![0.0; mesh.physical_cell_count],
                 total: vec![0.0; mesh.physical_cell_count],
                 state: rain.state(i),
+            }),
+            evapotranspiration: self.evapotranspiration.map(|potential| DryingDepths {
+                potential,
+                step: vec![0.0; mesh.physical_cell_count],
+                total: vec![0.0; mesh.physical_cell_count],
+                soil: vec![0.0; mesh.physical_cell_count],
             }),
             velocity_envelope_started: vec![false; if summaries { mesh.faces.len() } else { 0 }],
             volume: VolumeTally {
@@ -2301,6 +2366,14 @@ impl Model {
                 .flat_map(|link| link.equation_pressure_faces()),
         );
         run.forcing.update(&run.state.stage, 0.0, 1.0)?;
+        #[cfg(feature = "gpu-amg")]
+        if self.device_areas.load(std::sync::atomic::Ordering::Relaxed) {
+            run.device = Some(vram_dw::DeviceArea::new(
+                area,
+                &run.state.stage,
+                &run.controls,
+            )?);
+        }
         if steps == 0
             && let Some(pool) = &mut pool
         {
@@ -2656,6 +2729,15 @@ struct RainDepths {
     state: RainState,
 }
 
+/// Evapotranspiration of standing water per physical cell, ft: the trial step and the accepted
+/// running total, with the rate (ft/s) the trial step leaves for the soil.
+struct DryingDepths {
+    potential: Evapotranspiration,
+    step: Vec<f64>,
+    total: Vec<f64>,
+    soil: Vec<f64>,
+}
+
 struct AreaRun<'a> {
     geometry: &'a FlowArea,
     restart: Option<&'a DwRestart>,
@@ -2665,6 +2747,10 @@ struct AreaRun<'a> {
     warm_steps: usize,
     controls: StepControls,
     engine: DiffusionWave<'a>,
+    /// The device session that steps this area's volume solve in place of `engine`
+    /// ([`Model::try_run_fixed_step_device_areas`]).
+    #[cfg(feature = "gpu-amg")]
+    device: Option<vram_dw::DeviceArea>,
     forcing: FaceForcing<'a>,
     bridges: Option<crate::bridge::DwBridges<'a>>,
     state: Step,
@@ -2674,6 +2760,7 @@ struct AreaRun<'a> {
     /// Gross rainfall of the trial step and its accepted running total per physical cell, ft
     /// (`None` without rainfall).
     rain: Option<RainDepths>,
+    evapotranspiration: Option<DryingDepths>,
     /// [`Model::precipitation_group`]: selects the normal-depth line stage rule.
     precipitation_flag: bool,
     velocity_envelope_started: Vec<bool>,
@@ -2788,9 +2875,19 @@ impl AreaRun<'_> {
         checkpoint
     }
 
+    /// The iteration record of the last step, from the device session when one steps the area.
+    fn diagnostics(&self) -> AreaIteration {
+        #[cfg(feature = "gpu-amg")]
+        if let Some(device) = &self.device {
+            return device.diagnostics();
+        }
+        self.engine.diagnostics()
+    }
+
     /// Close the start-up phase: diagnostics, initial storage and the time-zero summary.
     fn finish_start(&mut self, summaries: bool) {
-        self.output.iterations.push(self.engine.diagnostics());
+        let diagnostic = self.diagnostics();
+        self.output.iterations.push(diagnostic);
         if summaries {
             self.volume.initial_storage = self.storage();
         }
@@ -2821,10 +2918,30 @@ impl AreaRun<'_> {
         for (depth, &rate) in depths.step.iter_mut().zip(&self.sources) {
             *depth = rate * span;
         }
+        if let Some(drying) = &mut self.evapotranspiration {
+            for (cell, (&stage, &rate)) in self.state.stage.iter().zip(&self.sources).enumerate() {
+                let surface = f64::from(self.geometry.mesh.cells[cell].surface_area);
+                let curve = self.geometry.tables.cell_volume.curve(cell);
+                let depth = crate::htab::cell_storage(curve, surface, stage).0 / surface;
+                (drying.step[cell], drying.soil[cell]) =
+                    drying.potential.split(depth, rate, step_seconds);
+            }
+        }
         if let Some(loss) = &mut self.loss {
             // Native routes the step's gross rate through the loss model and discharges the
             // excess rate (rain rate less infiltration rate, floored at +0) over the same step.
-            loss.route_trial_in(self.forcing.workers(), step_seconds, &mut self.sources)?;
+            let soil = self.evapotranspiration.as_ref().map(|d| d.soil.as_slice());
+            loss.route_trial_drying_in(
+                self.forcing.workers(),
+                step_seconds,
+                &mut self.sources,
+                soil,
+            )?;
+        }
+        if let Some(drying) = &self.evapotranspiration {
+            for (rate, depth) in self.sources.iter_mut().zip(&drying.step) {
+                *rate -= depth / step_seconds;
+            }
         }
         Ok(())
     }
@@ -2955,6 +3072,14 @@ impl AreaRun<'_> {
             );
             self.engine.set_volume_limits(limits);
         }
+        // A device-stepped area solves under the same prepared boundary faces and sources;
+        // its plan form has no same-mesh gates or bridges (`Model::device_areas_disqualifier`).
+        #[cfg(feature = "gpu-amg")]
+        if let Some(device) = self.device.as_mut() {
+            return device
+                .step(&self.forcing, &self.sources, step)
+                .map_err(|e| format!("{:?} at t={sample_time} s: {e}", self.geometry.name));
+        }
         let (terms, prepared) = self.forcing.prepared_terms();
         let result = self
             .engine
@@ -3084,7 +3209,7 @@ impl AreaRun<'_> {
     /// Count a main-step solve that a 1D-2D coupling retry discards. Native counts every
     /// sweep's correction cell in `Cell Last Iteration`.
     pub(super) fn count_discarded_solve(&mut self) {
-        let diagnostic = self.engine.diagnostics();
+        let diagnostic = self.diagnostics();
         if let Some(summary) = &mut self.output.summary
             && let Ok(cell) = usize::try_from(diagnostic.correction.1)
         {
@@ -3112,12 +3237,22 @@ impl AreaRun<'_> {
         {
             self.record_starting_state(starting, initial);
         }
+        let diagnostic = self.diagnostics();
+        // A device-stepped area keeps no outer-iteration reference on the host: its
+        // Maximum Error stays unrecorded, as on the single-area resident driver.
+        #[cfg(feature = "gpu-amg")]
+        let outer_reference = if self.device.is_some() {
+            &self.state.stage[..]
+        } else {
+            self.engine.outer_reference()
+        };
+        #[cfg(not(feature = "gpu-amg"))]
+        let outer_reference = self.engine.outer_reference();
         let Some(summary) = &mut self.output.summary else {
             return;
         };
         let mesh = &self.geometry.mesh;
         let first_main_step = self.output.iterations.len() == 2;
-        let diagnostic = self.engine.diagnostics();
         let days = ((elapsed_seconds / 3600.0) as f32) / 24.0;
         if initial {
             summary.minimum_velocity.fill(Extremum {
@@ -3129,7 +3264,6 @@ impl AreaRun<'_> {
         // parallel (on the forcing's worker pool) with the serial result bit for bit.
         let workers = self.forcing.workers();
         let stages = &self.state.stage;
-        let outer_reference = self.engine.outer_reference();
         let beds = self.engine.beds().levels();
         let cell_body = |cell: usize,
                          maximum_stage: &mut Extremum,
@@ -3380,6 +3514,11 @@ impl AreaRun<'_> {
                     .cumulative_precipitation_inches
                     .resize(start + mesh.cells.len(), 0.0);
             }
+            if let Some(depths) = &self.evapotranspiration {
+                let inches = &mut self.output.cumulative_evapotranspiration_inches;
+                inches.extend(depths.total.iter().map(|&depth| (12.0 * depth) as f32));
+                inches.resize(start + mesh.cells.len(), 0.0);
+            }
             if let Some(loss) = &self.loss {
                 // (pervious fraction x 12) x depth, rounded to binary32; with no impervious
                 // part this is 12 x depth.
@@ -3588,12 +3727,11 @@ struct VolumeTally {
 
 /// Add a step's source volume to the running total. Under
 /// [`crate::assumed_rules::RAIN_SUM_ORDER_ENV`] each cell's volume joins the total in cell
-/// order, on a step where some cell has a positive source; otherwise the cells are summed
-/// first.
+/// order, on a step where some cell has a source; otherwise the cells are summed first.
 fn book_sources(total: &mut f64, sources: &[f64], seconds: f64, cell_order: bool) {
     if !cell_order {
         *total += sources.iter().sum::<f64>() * seconds;
-    } else if sources.iter().any(|&flow| flow > 0.0) {
+    } else if sources.iter().any(|&flow| flow != 0.0) {
         for &flow in sources {
             *total += flow * seconds;
         }
@@ -4007,12 +4145,15 @@ pub(crate) mod tests {
             precipitation: None,
             precipitation_group: false,
             infiltration: vec![None],
+            evapotranspiration: None,
             pool_connection: None,
             mesh_links: Vec::new(),
             same_mesh_links: Vec::new(),
             bridges: Vec::new(),
             bridge_trial: false,
             bridge_direct_lookup: false,
+            #[cfg(feature = "gpu-amg")]
+            device_areas: Default::default(),
             bridge_structure_cells: Vec::new(),
             initial_elevations: vec![None],
             point_levels: Vec::new(),
@@ -4105,12 +4246,15 @@ pub(crate) mod tests {
             precipitation: None,
             precipitation_group: false,
             infiltration: vec![None],
+            evapotranspiration: None,
             pool_connection: None,
             mesh_links: Vec::new(),
             same_mesh_links: Vec::new(),
             bridges: Vec::new(),
             bridge_trial: false,
             bridge_direct_lookup: false,
+            #[cfg(feature = "gpu-amg")]
+            device_areas: Default::default(),
             bridge_structure_cells: Vec::new(),
             initial_elevations: vec![None],
             point_levels: Vec::new(),
@@ -4177,9 +4321,9 @@ pub(crate) mod tests {
         );
         // Two inches stay below the CN 50 cell's five-inch initial abstraction. The CN
         // 100 cell has zero retention, so all of its rainfall reaches the surface.
-        model.infiltration[0] = Some(InfiltrationLoss::fully_pervious_curve_numbers(&[
+        model.infiltration[0] = Some(Arc::new(InfiltrationLoss::fully_pervious_curve_numbers(&[
             50.0, 100.0,
-        ]));
+        ])));
         model
     }
 
@@ -4210,6 +4354,65 @@ pub(crate) mod tests {
         }
         let [_, excess_inches] = area.volume_accounting.precipitation_excess.unwrap();
         assert!((excess_inches - 1.0).abs() < 1e-6);
+    }
+
+    /// Evapotranspiration empties a shallow cell and no more, draws the rest of its potential
+    /// from the soil only while no rain falls, and books the water it took as a loss of storage.
+    #[test]
+    fn evapotranspiration_takes_standing_water_then_soil_water() {
+        let mut model = area_rain_and_curve_number_model();
+        // No rain infiltrates (zero initial deficit, zero rate); the soil can dry by 5 in.
+        model.infiltration[0] = Some(Arc::new(InfiltrationLoss::fully_pervious_deficit_constant(
+            &[[0.0, 5.0, 0.0], [0.0, 5.0, 0.0]],
+        )));
+        model.evapotranspiration = Some(Evapotranspiration::from_inches_per_hour(0.5));
+        let rain = model.precipitation.as_ref().unwrap();
+        let mut area = model
+            .start_area(0, 1, Box::new(SkylineSolver::new()), true, None, None)
+            .unwrap();
+        // Both cells dry: the rain's excess is whole and nothing evaporates under it.
+        for (z, cell) in area
+            .state
+            .stage
+            .iter_mut()
+            .zip(&model.geometry.areas[0].mesh.cells)
+        {
+            *z = f64::from(cell.minimum_elevation);
+        }
+        area.rain_sources(rain, 0, 0.0, 0.5, 1800.0).unwrap();
+        assert!(area.sources.iter().all(|&rate| rate > 0.0));
+        let drying = area.evapotranspiration.as_ref().unwrap();
+        assert_eq!([&drying.step[..], &drying.soil[..]], [&[0.0; 2][..]; 2]);
+        area.loss.as_mut().unwrap().accept_trial();
+        // After the storm the potential, 0.25 in per half hour, is the soil's where the cell is
+        // dry and the water's where it is deep.
+        area.state.stage[1] += 1.0;
+        area.rain_sources(rain, 0, 4.0, 4.5, 1800.0).unwrap();
+        let drying = area.evapotranspiration.as_ref().unwrap();
+        let potential = 0.25 / 12.0;
+        assert_eq!(drying.step[0], 0.0);
+        assert!((drying.soil[0] * 1800.0 - potential).abs() < 1e-15);
+        assert!((drying.step[1] - potential).abs() < 1e-15);
+        assert_eq!(drying.soil[1], 0.0);
+        assert_eq!(area.sources[0], 0.0);
+        assert!((area.sources[1] * 1800.0 + potential).abs() < 1e-15);
+
+        // The whole run keeps its volume balance, and the reported depth never falls.
+        let result = model
+            .run_fixed_step_outputs(|| Box::new(SkylineSolver::new()), model.output_seconds)
+            .unwrap();
+        let output = &result.areas[0];
+        let rows: Vec<_> = output
+            .cumulative_evapotranspiration_inches
+            .chunks_exact(output.cell_count)
+            .collect();
+        assert_eq!(rows.len(), 13);
+        assert!(
+            rows.windows(2)
+                .all(|w| w[0][0] <= w[1][0] && w[0][1] <= w[1][1])
+        );
+        assert!(rows[12][..2].iter().any(|&depth| depth > 0.0));
+        assert!(output.volume_accounting.error_percent < 0.1);
     }
 
     /// Two slabs handed a state file, and a full run with the mid-run state injected, end on

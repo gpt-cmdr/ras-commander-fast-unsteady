@@ -2,8 +2,9 @@
 //!
 //! The engine never reads plan text. It reads the pre-solve plan HDF, the `.b##` boundary
 //! sidecar and the `.x##` execution sidecar, and writes the results HDF. Five families of plan
-//! outputs lie outside that contract, and one results-HDF dataset is left out. The engine neither
-//! writes them nor refuses the plan, so without this module the omission is silent:
+//! outputs lie outside that contract, and two families of results-HDF datasets are left out. The
+//! engine neither writes them nor refuses the plan, so without this module the omission is
+//! silent:
 //!
 //! | family | what the plan asks for | where the request is visible |
 //! |---|---|---|
@@ -13,12 +14,14 @@
 //! | `computation_level_output` | computation-level output | plan text `Computation Level Output *` |
 //! | `hdf_additional_output` | extra 2D result variables | plan HDF `Plan Parameters` `HDF Additional Output Variables` |
 //! | `connection_output` | `Structure Variables` of a same-mesh connection without gates or centerline profile | plan HDF `Geometry/Structures/Attributes` |
+//! | `encroachment_output` | the unsteady encroachment analysis results (`Results/Unsteady/Unsteady Encroachment*`) | plan HDF `Plan Data/Encroachments` |
 //!
-//! The plan HDF carries only the last of these keys: its `Plan Parameters` and `Plan Information`
-//! attributes otherwise hold solver and identity settings. The `.b##` Job Control block is part of
-//! the bundle and always present. The plan text `<stem>.p##` is not part of the bundle, so it is
-//! read only when it sits beside the plan HDF. When it is absent the two plan-text families cannot
-//! be checked, and the record says so in `unchecked` rather than reporting nothing.
+//! The plan HDF carries only the last three of these requests: its `Plan Parameters` and
+//! `Plan Information` attributes otherwise hold solver and identity settings. The `.b##` Job
+//! Control block is part of the bundle and always present. The plan text `<stem>.p##` is not
+//! part of the bundle, so it is read only when it sits beside the plan HDF. When it is absent the
+//! two plan-text families cannot be checked, and the record says so in `unchecked` rather than
+//! reporting nothing.
 //!
 //! [`detect`] returns the record. A run with a non-empty `entries` list still runs; the CLI
 //! writes the record and warns on stderr for every entry. It exits with [`WARNING_EXIT_CODE`]
@@ -51,6 +54,15 @@ pub const FAMILY_WRITE_DETAILED: &str = "write_detailed";
 pub const FAMILY_COMPUTATION_LEVEL_OUTPUT: &str = "computation_level_output";
 pub const FAMILY_HDF_ADDITIONAL_OUTPUT: &str = "hdf_additional_output";
 pub const FAMILY_CONNECTION_OUTPUT: &str = "connection_output";
+pub const FAMILY_ENCROACHMENT_OUTPUT: &str = "encroachment_output";
+
+// HEC-RAS 7.0.2 writes `Results/Unsteady/Unsteady Encroachment` (`Base Input`, `Conv Max Water
+// Surface`, `Results`) and `Unsteady Encroachment Trials` (eight datasets) for a plan with
+// encroachment inputs (UnsteadyEncroachment p03).
+const REASON_ENCROACHMENT_OUTPUT: &str = "fast-unsteady does not write the unsteady encroachment \
+analysis results (`Results/Unsteady/Unsteady Encroachment` and `Unsteady Encroachment Trials`) \
+of this plan. The encroached run itself is solved and written; the other datasets in the \
+results HDF are not affected.";
 
 /// Reference line and reference point series. Listed only for a plan admitted with them.
 pub const FAMILY_REFERENCE_OUTPUT: &str = "reference_output";
@@ -248,7 +260,7 @@ impl OmittedOutputs {
                     FAMILY_HDF_ADDITIONAL_OUTPUT => {
                         "the standard datasets in the results HDF are unaffected"
                     }
-                    FAMILY_CONNECTION_OUTPUT => {
+                    FAMILY_CONNECTION_OUTPUT | FAMILY_ENCROACHMENT_OUTPUT => {
                         "the other datasets in the results HDF are unaffected"
                     }
                     _ => "the results HDF is unaffected",
@@ -767,6 +779,28 @@ pub fn add_connection_outputs(record: &mut OmittedOutputs, file: &str, rows: &[S
     }
 }
 
+/// Adds the `encroachment_output` entry when the plan HDF carries encroachment inputs
+/// (`present`: the `Plan Data/Encroachments` group exists). The engine solves the encroached run
+/// from the preprocessed property tables but writes none of the encroachment analysis results.
+pub fn add_encroachment_output(record: &mut OmittedOutputs, file: &str, present: bool) {
+    if !present {
+        return;
+    }
+    record.inspected.plan_hdf = Some(file.to_owned());
+    record.entries.push(OmittedOutput {
+        family: FAMILY_ENCROACHMENT_OUTPUT,
+        output: "unsteady_encroachment_results",
+        requests: vec![request(
+            SOURCE_PLAN_HDF,
+            file,
+            crate::capability::ENCROACHMENT_PLAN_GROUP,
+            "present",
+        )],
+        detail: Vec::new(),
+        reason: REASON_ENCROACHMENT_OUTPUT,
+    });
+}
+
 /// Builds the record from the text of the `.b##` sidecar and of the plan text. Either may be
 /// absent: an absent `.b##` leaves the restart and DSS families unchecked, and an absent plan
 /// text leaves the restart-at-time/at-end/fixed, write-detailed and computation-level families
@@ -913,6 +947,16 @@ pub fn detect(bundle: &Bundle) -> OmittedOutputs {
         Err(e) => record.unchecked.push(Unchecked {
             family: FAMILY_CONNECTION_OUTPUT,
             reason: format!("{plan_hdf}: '{STRUCTURES}' could not be read: {e}"),
+        }),
+    }
+    match bundle.h5.exists(crate::capability::ENCROACHMENT_PLAN_GROUP) {
+        Ok(present) => add_encroachment_output(&mut record, &plan_hdf, present),
+        Err(e) => record.unchecked.push(Unchecked {
+            family: FAMILY_ENCROACHMENT_OUTPUT,
+            reason: format!(
+                "{plan_hdf}: '{}' could not be read: {e}",
+                crate::capability::ENCROACHMENT_PLAN_GROUP
+            ),
         }),
     }
     record
@@ -1496,6 +1540,30 @@ mod tests {
             seen.insert(request.source);
         }
         assert_eq!(seen, BTreeSet::from(SOURCES));
+    }
+}
+
+#[cfg(test)]
+mod encroachment_omission_tests {
+    use super::*;
+
+    #[test]
+    fn encroachment_inputs_list_the_analysis_results_and_exit_4() {
+        let mut r = OmittedOutputs::empty();
+        add_encroachment_output(&mut r, "P.p03.hdf", false);
+        assert_eq!(r, OmittedOutputs::empty());
+
+        add_encroachment_output(&mut r, "P.p03.hdf", true);
+        assert_eq!(r.entries.len(), 1, "{r:?}");
+        let e = &r.entries[0];
+        assert_eq!(
+            (e.family, e.output),
+            (FAMILY_ENCROACHMENT_OUTPUT, "unsteady_encroachment_results")
+        );
+        assert_eq!(e.requests[0].plan_key, "Plan Data/Encroachments");
+        assert_eq!(r.inspected.plan_hdf.as_deref(), Some("P.p03.hdf"));
+        assert_eq!(r.exit_code(), WARNING_EXIT_CODE);
+        assert!(r.warning_lines()[0].contains("the other datasets in the results HDF"));
     }
 }
 

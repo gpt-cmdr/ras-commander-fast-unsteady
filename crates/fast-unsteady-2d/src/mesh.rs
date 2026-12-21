@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Mesh {
     pub cells: Vec<Cell>,
     pub faces: Vec<Face>,
@@ -17,7 +17,7 @@ pub struct Mesh {
     pub(crate) cell_edge_vectors: Vec<[f64; 2]>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Cell {
     pub center: [f64; 2],
     pub minimum_elevation: f32,
@@ -25,7 +25,7 @@ pub struct Cell {
     pub(crate) faces: Range<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Face {
     /// Native negative and positive sides, including ghost cells.
     pub cells: [usize; 2],

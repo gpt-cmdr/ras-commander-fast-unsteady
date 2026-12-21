@@ -30,12 +30,14 @@ pub mod admitted {
     pub const RAIN_COURANT: bool = true;
     /// The Coriolis term beside an admitted form. Off: its flows are outside L2.
     pub const CORIOLIS: bool = false;
-    /// The additional 2D outputs beside an admitted form. Off: `Face Flow` is outside L2.
-    pub const ADDITIONAL_OUTPUTS: bool = false;
+    /// The additional 2D outputs on fixed steps without rainfall: L2 (0.0052 ft, `Face Flow`
+    /// within 2.43 cfs, `Face Water Surface` within 0.0099 ft). The other steps and rainfall
+    /// have no HEC-RAS result with them and keep the opt-in.
+    pub const ADDITIONAL_OUTPUTS_FIXED: bool = true;
 }
 
 /// The plan scope of the default SWE-LIA forms.
-pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only SWE-LIA plans with one 2D area, flow and stage boundaries, no structures, no storage areas, no infiltration, no Coriolis and the standard outputs";
+pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only SWE-LIA plans with one 2D area, flow and stage boundaries, no structures, no storage areas, no infiltration, no Coriolis and the standard outputs (the additional 2D outputs on fixed steps without rainfall only)";
 
 /// Qualification evidence behind the [`admitted`] switches.
 pub const EVIDENCE: &str =
@@ -85,8 +87,10 @@ impl Form {
             }
         } else if self.coriolis && !admitted::CORIOLIS {
             "with the Coriolis term"
-        } else if self.additional_outputs && !admitted::ADDITIONAL_OUTPUTS {
-            "with HDF Additional Output Variables"
+        } else if self.additional_outputs
+            && (self.rain || self.courant || !admitted::ADDITIONAL_OUTPUTS_FIXED)
+        {
+            "with HDF Additional Output Variables beside rainfall or Courant stepping"
         } else {
             return None;
         };
@@ -206,6 +210,11 @@ mod tests {
                     "Additional Output",
                 ),
             ] {
+                if form.additional_outputs && !rain && !courant {
+                    // The one graded form of the additional outputs.
+                    assert_eq!(form.refusal(), None);
+                    continue;
+                }
                 let found = form.refusal().expect(named);
                 assert_eq!(found.key, "plan.2d_equation_set");
                 assert_eq!(found.gate, Some(Gate::CoupledSweElm));

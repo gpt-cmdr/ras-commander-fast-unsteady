@@ -9,7 +9,7 @@
 //! Port of `export.rs` from the ras-commander plan pre-compute writer prototype, writing to memory
 //! instead of a schema directory.
 
-use crate::writer::{Attr, Dataset, File, H5Type, Storage, Values};
+use crate::writer::{Attr, Chunk, ChunkBytes, Dataset, File, H5Type, Storage, Values};
 use crate::{Error, Result};
 use hdf5_reader::{
     Dataset as RDataset, Datatype, Hdf5File, RawAttribute,
@@ -19,6 +19,7 @@ use hdf5_reader::{
 };
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 struct Reader<'a> {
     file: &'a Hdf5File,
@@ -279,9 +280,9 @@ impl Reader<'_> {
         rank: usize,
         offset_size: u8,
         length_size: u8,
-    ) -> Option<Vec<crate::writer::Chunk>> {
+    ) -> Option<Arc<Vec<Chunk>>> {
         if address == u64::MAX {
-            return Some(Vec::new());
+            return Some(Arc::default());
         }
         let leaves = hdf5_reader::btree_v1::collect_btree_v1_leaves_storage(
             self.file.storage(),
@@ -311,10 +312,10 @@ impl Reader<'_> {
                 .storage()
                 .read_range(addr, chunk_size as usize)
                 .ok()?;
-            out.push((offsets[..rank].to_vec(), bytes.to_vec()));
+            out.push((offsets[..rank].to_vec(), ChunkBytes::Input(bytes)));
         }
         let _ = name;
-        Some(out)
+        Some(Arc::new(out))
     }
 }
 
@@ -346,14 +347,23 @@ pub fn read_image_passthrough(path: &Path, exclude: &[&str]) -> Result<File> {
     read(path, exclude, true)
 }
 
+/// As [`read_image_passthrough`], from a file that is already open in memory. The stored chunks
+/// are views of its bytes, so the image holds no second copy of them.
+pub fn read_open_image_passthrough(file: &Hdf5File, exclude: &[&str]) -> Result<File> {
+    read_open(file, exclude, true)
+}
+
 fn read(path: &Path, exclude: &[&str], passthrough: bool) -> Result<File> {
     // Parse from memory (one read instead of many small positioned reads).
     let bytes = std::fs::read(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
     // `from_vec` keeps the buffer (`from_bytes` copied it); stored chunks are read through
     // the file's storage, which also accounts for a user block.
-    let file = Hdf5File::from_vec(bytes)?;
+    read_open(&Hdf5File::from_vec(bytes)?, exclude, passthrough)
+}
+
+fn read_open(file: &Hdf5File, exclude: &[&str], passthrough: bool) -> Result<File> {
     let mut reader = Reader {
-        file: &file,
+        file,
         passthrough,
         image: File::default(),
         addresses: HashMap::new(),

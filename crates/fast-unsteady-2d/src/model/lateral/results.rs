@@ -19,6 +19,11 @@ pub(in crate::model) struct LateralOutputMap {
     hydraulic_cells: Vec<usize>,
     headwater_stations: Vec<f32>,
     headwater_sections: Vec<usize>,
+    /// The receiving face and cell of the tailwater interval that holds the culvert barrels.
+    pub(in crate::model) culvert_outlet: Option<(usize, usize)>,
+    /// For each gate opening, the receiving face and cell of every tailwater interval its span
+    /// crosses, with the width of the span inside it.
+    pub(in crate::model) gate_outlets: Vec<Vec<(usize, usize, f32)>>,
 }
 
 impl LateralOutputMap {
@@ -56,12 +61,55 @@ impl LateralOutputMap {
             .collect();
         let (headwater_sections, headwater_stations) =
             weir.output_headwater.iter().copied().unzip();
+        // A culvert or gate opening discharges through the receiving face of the tailwater
+        // interval holding its station, into that face's cell.
+        let outlet = |station: f32, what: &str| {
+            let i = weir
+                .tailwater_stations
+                .partition_point(|&s| s <= station)
+                .clamp(1, weir.tailwater_stations.len() - 1)
+                - 1;
+            let mut key = [weir.tailwater_points[i], weir.tailwater_points[i + 1]];
+            key.sort_unstable();
+            edges
+                .get(&key)
+                .copied()
+                .ok_or_else(|| format!("{}: missing {what} outlet face {key:?}", weir.name))
+        };
+        let culvert_outlet = weir
+            .culvert_station()
+            .map(|station| outlet(station, "culvert"))
+            .transpose()?;
+        // A gate opening is cut at the tailwater face points its span crosses; each piece
+        // discharges into the cell behind its own interval.
+        let gate_outlets = weir
+            .gate_spans()
+            .into_iter()
+            .map(|[start, end]| {
+                let mut cuts = vec![start];
+                cuts.extend(
+                    weir.tailwater_stations
+                        .iter()
+                        .copied()
+                        .filter(|&s| start < s && s < end),
+                );
+                cuts.push(end);
+                cuts.windows(2)
+                    .map(|piece| {
+                        let (face, cell) = outlet(0.5 * (piece[0] + piece[1]), "gate")?;
+                        Ok((face, cell, piece[1] - piece[0]))
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             cells,
             segment_cells,
             hydraulic_cells,
             headwater_stations,
             headwater_sections,
+            culvert_outlet,
+            gate_outlets,
         })
     }
 }
@@ -94,6 +142,10 @@ fn at_station(
     values[upper] + correction
 }
 
+/// One step of a lateral gate group: each opening's flow (cfs, positive into the area) and the
+/// group's reported row.
+pub(in crate::model) type GateRow<'a> = (&'a [f32], [f32; 6]);
+
 impl LateralSeries {
     pub(in crate::model) fn record(
         &mut self,
@@ -101,7 +153,7 @@ impl LateralSeries {
         weir: &LateralMesh,
         [section_stage, section_flow]: [&[f32]; 2],
         (mesh, stages): (&Mesh, &[f64]),
-        flow: &[f32],
+        (flow, culvert, gate): (&[f32], Option<[f32; 5]>, Option<GateRow<'_>>),
         cadence: [bool; 3],
     ) {
         // `stages` is the start-of-step mesh state, except after a 1D-2D coupling retry: native
@@ -210,9 +262,20 @@ impl LateralSeries {
             wetted_width += end - start;
             wetted_area += 0.5 * (left.max(0.0) + right.max(0.0)) * (end - start);
         }
+        let weir_total = segment_flows.iter().fold(0.0, |q, flow| q + flow);
+        // HEC-RAS books the culvert flow in the segment holding its barrels.
+        if let (Some(values), Some(segment)) = (culvert, weir.culvert_segment()) {
+            segment_flows[segment] += values[0];
+        }
+        // Each gate opening's flow likewise, in the segment holding the opening.
+        if let Some((flows, _)) = gate {
+            for (segment, &q) in weir.gate_segments().into_iter().zip(flows) {
+                segment_flows[segment] += q;
+            }
+        }
         let total = segment_flows.iter().fold(0.0, |q, flow| q + flow);
         let mut variables = [f32::NAN; 9];
-        variables[0] = total;
+        variables[0] = weir_total;
         let lowest_crest = weir
             .pieces
             .iter()
@@ -249,7 +312,7 @@ impl LateralSeries {
         let right = head_at(*weir.stations.last().unwrap());
         let structure = [
             total,
-            total,
+            weir_total,
             0.5 * (left + right),
             cells[reference_cell],
             section_flow[us],
@@ -266,6 +329,13 @@ impl LateralSeries {
                     .extend(weir.stations.iter().map(|&station| head_at(station)));
                 series.structure.push(structure);
                 series.weir.push(variables);
+                if let Some(values) = culvert {
+                    series.culvert.push(values);
+                }
+                if let Some((_, values)) = gate {
+                    series.gates.push(values);
+                    series.gate_total.push(values[0]);
+                }
                 self.tailwater[index].extend(weir.stations.iter().map(|&station| tail_at(station)));
                 self.cells[index].extend_from_slice(&cells);
             }
@@ -417,8 +487,8 @@ impl LateralOutputs<'_> {
                 stations: &weir.stations,
                 river_stations: &stations,
                 tailwater_stations: None,
-                gate_names: Vec::new(),
-                culvert_name: None,
+                gate_names: weir.gate_name().into_iter().collect(),
+                culvert_name: weir.culvert_name(),
                 report_station: weir.report_station,
                 cadences: &series.common,
                 rules: None,
@@ -453,6 +523,14 @@ impl LateralOutputs<'_> {
                     &weir.tailwater_stations,
                     Vec::new(),
                 ));
+                if let (Some(name), Some((_, cell))) = (weir.culvert_name(), map.culvert_outlet) {
+                    tree.datasets.push(i32_dataset(
+                        &format!("{geometry}/Gates and Culverts/{name}/Culvert CL Cell TW"),
+                        &[1],
+                        &[cell as i32],
+                        Vec::new(),
+                    ));
+                }
                 let mut cell_labels = string_dataset(
                     &format!("{segments}/Tailwater Cells"),
                     10,

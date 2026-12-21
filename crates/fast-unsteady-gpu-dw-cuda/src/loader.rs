@@ -34,8 +34,8 @@ pub const DW_ABI_VERSION: u32 = 3;
 static CONCURRENT_SESSIONS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Declares that several solver sessions run at once on one device in this process (an opt-in
-/// concurrent storm ensemble). Every handle the solvers create afterwards then replays its
+/// Declares that several solver sessions run at once in this process (an opt-in concurrent storm
+/// ensemble). Every handle the solvers create afterwards then replays its
 /// preconditioner cycle as individual launches instead of capturing it as a CUDA graph: a
 /// capturing blocking stream forbids the legacy-stream copies another session makes when it
 /// rebuilds its hierarchy, so concurrent capture fails. The graph is a launch-overhead
@@ -218,6 +218,172 @@ pub struct CudaDwStepOutput {
     pub boundary_vol_in: f64,
     pub boundary_vol_out: f64,
     pub source_vol: f64,
+}
+
+/// C ABI version for the VRAM-resident SWE-ELM / SWE-LIA step engine (`fu_gpu_swe_*`).
+pub const SWE_ABI_VERSION: u32 = 1;
+
+/// Boundary face kinds matching `FU_GPU_SWE_BC_*`.
+pub const SWE_BC_FLOW: i32 = 0;
+pub const SWE_BC_NORMAL: i32 = 1;
+pub const SWE_BC_STAGE: i32 = 2;
+pub const SWE_BC_CONNECTION: i32 = 3;
+
+/// Opaque C handle type (`FuGpuSweHandle`).
+#[repr(C)]
+pub struct FuGpuSweHandle {
+    _private: [u8; 0],
+}
+
+/// Static mesh, tables, stencils and starting state matching `FuGpuSweMeshDesc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CudaSweMeshDesc {
+    pub abi_version: u32,
+    pub num_cells: i32,
+    pub num_physical: i32,
+    pub num_faces: i32,
+    pub num_nodes: i32,
+    pub local_inertia: i32,
+    pub upper_nnz: i32,
+    pub _pad0: i32,
+    pub gravity: f64,
+    pub cell_min_elev: *const f32,
+    pub cell_surface_area: *const f32,
+    pub cell_vol_ptr: *const i32,
+    pub cell_vol: *const f32,
+    pub ring_ptr: *const i32,
+    pub ring_face: *const i32,
+    pub ring_orient: *const i32,
+    pub ring_edge: *const f64,
+    pub face_cells: *const i32,
+    pub face_points: *const i32,
+    pub face_normal: *const f64,
+    pub face_length: *const f32,
+    pub face_min_elev: *const f32,
+    pub face_inv_dist: *const f64,
+    pub face_tab_ptr: *const i32,
+    pub face_tab: *const f32,
+    pub tangent_face: *const i32,
+    pub tangent_coef: *const f64,
+    pub boundary_side: *const i32,
+    pub upper_row_ptr: *const i32,
+    pub upper_col_idx: *const i32,
+    pub face_upper_slot: *const i32,
+    pub nfit_ptr: *const i32,
+    pub nfit_face: *const i32,
+    pub nfit_weight: *const f64,
+    pub fan_ptr: *const i32,
+    pub fan_face: *const i32,
+    pub fan_next_side: *const i32,
+    pub fan_cell_ptr: *const i32,
+    pub fan_cell: *const i32,
+    pub fan_perimeter: *const u8,
+    pub initial_stage: *const f64,
+    pub initial_velocity: *const f64,
+}
+
+/// SWE engine configuration matching `FuGpuSweConfig`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CudaSweConfig {
+    pub abi_version: u32,
+    pub _pad0: i32,
+    pub agmg: CudaSolveConfig,
+    pub manning_scale: f64,
+}
+
+impl Default for CudaSweConfig {
+    fn default() -> Self {
+        Self {
+            abi_version: SWE_ABI_VERSION,
+            _pad0: 0,
+            agmg: CudaSolveConfig::default(),
+            manning_scale: 0.672_984_384_975_506_2,
+        }
+    }
+}
+
+/// One prescribed boundary face of a step matching `FuGpuSweBoundaryFace`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CudaSweBoundaryFace {
+    pub face: i32,
+    pub cell: i32,
+    pub outward_sign: i32,
+    pub kind: i32,
+    pub elevation: f64,
+    pub area: f64,
+    pub manning_n: f64,
+    pub radius: f64,
+    pub discharge: f64,
+    pub energy_slope: f64,
+}
+
+/// Per-step controls and forcing matching `FuGpuSweStepInput`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CudaSweStepInput {
+    pub seconds: f64,
+    pub stage_tolerance: f64,
+    pub volume_tolerance: f64,
+    pub maximum_sweeps: i32,
+    pub warmup: i32,
+    pub num_boundary: i32,
+    pub _pad0: i32,
+    pub boundary: *const CudaSweBoundaryFace,
+    pub rain_volume: *const f64,
+    pub coupled: i32,
+    pub num_structure_faces: i32,
+    pub structure_faces: *const i32,
+}
+
+/// Per-step diagnostics matching `FuGpuSweStepOutput`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CudaSweStepOutput {
+    pub sweeps: i32,
+    pub pressure_solves: i32,
+    pub converged: i32,
+    pub reached_limit: i32,
+    pub residual: f64,
+    pub correction: f64,
+    pub residual_cell: i32,
+    pub correction_cell: i32,
+    pub active_cells: i32,
+    pub krylov_iters: i32,
+    pub solve_ms: f64,
+    pub refresh_ms: f64,
+    pub step_ms: f64,
+    pub vram_used_bytes: u64,
+}
+
+type SweCreateFn = unsafe extern "C" fn(
+    *const CudaSweMeshDesc,
+    *const CudaSweConfig,
+    *mut *mut FuGpuSweHandle,
+) -> i32;
+type SweStepFn = unsafe extern "C" fn(
+    *mut FuGpuSweHandle,
+    *const CudaSweStepInput,
+    *mut CudaSweStepOutput,
+    *mut f64,
+) -> i32;
+type SweReadStateFn =
+    unsafe extern "C" fn(*mut FuGpuSweHandle, *mut f64, *mut f64, *mut f64, *mut f64) -> i32;
+type SweSetCarryFn = unsafe extern "C" fn(*mut FuGpuSweHandle, i32, *const i32, *const f64) -> i32;
+type SweDestroyFn = unsafe extern "C" fn(*mut FuGpuSweHandle);
+type SweLastErrorFn = unsafe extern "C" fn(*const FuGpuSweHandle) -> *const c_char;
+
+/// The SWE engine entry points (all present or none).
+#[derive(Clone, Copy)]
+struct SweSymbols {
+    fn_create: SweCreateFn,
+    fn_step: SweStepFn,
+    fn_read_state: SweReadStateFn,
+    fn_set_carry: SweSetCarryFn,
+    fn_destroy: SweDestroyFn,
+    fn_last_error: SweLastErrorFn,
 }
 
 /// Status codes returned by the C ABI (`cuda/agmg_plugin.h`).
@@ -535,6 +701,33 @@ struct DwVelocityEnvelopeSymbols {
 type DwSetDryStepSkipFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
 type DwSetSharedSessionsFn = unsafe extern "C" fn(i32) -> i32;
 type DwSharedPeakFn = unsafe extern "C" fn(*mut u64, *mut u64) -> i32;
+type DwDeviceCountFn = unsafe extern "C" fn(*mut i32) -> i32;
+type DwSetDevicesFn = unsafe extern "C" fn(*const i32, *const u64, i32) -> i32;
+type DwSessionDeviceFn = unsafe extern "C" fn(*const FuGpuDwHandle) -> i32;
+type DwDeviceStatsFn = unsafe extern "C" fn(i32, *mut CudaDwDeviceStats) -> i32;
+
+/// Sessions and shared static buffers of one device, matching `FuGpuDwDeviceStats`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CudaDwDeviceStats {
+    pub sessions: u64,
+    pub live: i32,
+    pub live_peak: i32,
+    pub reserved_bytes: u64,
+    pub shared_bytes: u64,
+    pub saved_bytes: u64,
+    pub shared_peak_bytes: u64,
+    pub saved_peak_bytes: u64,
+}
+
+/// Session placement on several devices (all present or none).
+#[derive(Clone, Copy)]
+struct DwDeviceSymbols {
+    fn_count: DwDeviceCountFn,
+    fn_set: DwSetDevicesFn,
+    fn_session: DwSessionDeviceFn,
+    fn_stats: DwDeviceStatsFn,
+}
 
 type DwSetIterationCapFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
 type DwSetWatchFn =
@@ -596,6 +789,8 @@ pub struct AgmgLibrary {
     dw_connection_syms: Option<DwConnectionSymbols>,
     fn_dw_set_shared_sessions: Option<DwSetSharedSessionsFn>,
     fn_dw_shared_peak: Option<DwSharedPeakFn>,
+    dw_device_syms: Option<DwDeviceSymbols>,
+    swe_syms: Option<SweSymbols>,
 }
 
 // SAFETY: All function pointers reside in `_lib` which lives as long as `AgmgLibrary`.
@@ -893,9 +1088,60 @@ impl AgmgLibrary {
             )
         };
 
+        // SAFETY: signatures match the session-placement exports in the header.
+        let dw_device_syms = unsafe {
+            match (
+                load_sym_opt::<DwDeviceCountFn>(lib.handle, "fu_gpu_dw_device_count"),
+                load_sym_opt::<DwSetDevicesFn>(lib.handle, "fu_gpu_dw_set_devices"),
+                load_sym_opt::<DwSessionDeviceFn>(lib.handle, "fu_gpu_dw_session_device"),
+                load_sym_opt::<DwDeviceStatsFn>(lib.handle, "fu_gpu_dw_device_stats"),
+            ) {
+                (Some(fn_count), Some(fn_set), Some(fn_session), Some(fn_stats)) => {
+                    Some(DwDeviceSymbols {
+                        fn_count,
+                        fn_set,
+                        fn_session,
+                        fn_stats,
+                    })
+                }
+                _ => None,
+            }
+        };
+
+        // Optional VRAM-resident SWE engine exports (all present or none).
+        // SAFETY: signatures match the `fu_gpu_swe_*` declarations in the header.
+        let swe_syms = unsafe {
+            match (
+                load_sym_opt::<SweCreateFn>(lib.handle, "fu_gpu_swe_create"),
+                load_sym_opt::<SweStepFn>(lib.handle, "fu_gpu_swe_step"),
+                load_sym_opt::<SweReadStateFn>(lib.handle, "fu_gpu_swe_read_state"),
+                load_sym_opt::<SweSetCarryFn>(lib.handle, "fu_gpu_swe_set_carry"),
+                load_sym_opt::<SweDestroyFn>(lib.handle, "fu_gpu_swe_destroy"),
+                load_sym_opt::<SweLastErrorFn>(lib.handle, "fu_gpu_swe_last_error"),
+            ) {
+                (
+                    Some(fn_create),
+                    Some(fn_step),
+                    Some(fn_read_state),
+                    Some(fn_set_carry),
+                    Some(fn_destroy),
+                    Some(fn_last_error),
+                ) => Some(SweSymbols {
+                    fn_create,
+                    fn_step,
+                    fn_read_state,
+                    fn_set_carry,
+                    fn_destroy,
+                    fn_last_error,
+                }),
+                _ => None,
+            }
+        };
+
         Ok(Self {
             fn_dw_set_shared_sessions,
             fn_dw_shared_peak,
+            dw_device_syms,
             _lib: lib,
             loaded_path,
             fn_probe,
@@ -917,7 +1163,60 @@ impl AgmgLibrary {
             dw_velocity_envelope_syms,
             fn_dw_set_dry_step_skip,
             dw_connection_syms,
+            swe_syms,
         })
+    }
+
+    /// Whether the loaded shared library exports the VRAM-resident SWE engine (`fu_gpu_swe_*`).
+    pub fn has_vram_swe(&self) -> bool {
+        self.swe_syms.is_some()
+    }
+
+    fn swe_last_error(&self, handle: *const FuGpuSweHandle) -> String {
+        let Some(syms) = self.swe_syms else {
+            return "loaded CUDA plugin does not export fu_gpu_swe_*".into();
+        };
+        // SAFETY: `fn_last_error` accepts NULL or a valid SWE handle and returns a NUL-terminated
+        // string.
+        let ptr = unsafe { (syms.fn_last_error)(handle) };
+        if ptr.is_null() {
+            return String::new();
+        }
+        // SAFETY: plugin guarantees a valid NUL-terminated string until the next call on this thread.
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Create a VRAM-resident SWE engine handle.
+    ///
+    /// # Safety
+    /// All pointers inside `mesh` must be valid for the duration of `fu_gpu_swe_create` and match
+    /// the declared array lengths.
+    pub unsafe fn create_swe(
+        &'static self,
+        mesh: &CudaSweMeshDesc,
+        cfg: &CudaSweConfig,
+    ) -> Result<GpuSweHandle, (FfiStatus, String)> {
+        let Some(syms) = self.swe_syms else {
+            return Err((
+                FfiStatus::NoDevice,
+                "loaded CUDA plugin does not export fu_gpu_swe_*".into(),
+            ));
+        };
+        let mut raw: *mut FuGpuSweHandle = std::ptr::null_mut();
+        // SAFETY: caller guarantees `mesh` pointers are valid for the duration of this FFI call.
+        let rc = unsafe { (syms.fn_create)(mesh, cfg, &mut raw) };
+        let status = FfiStatus::from_code(rc);
+        if status == FfiStatus::Ok && !raw.is_null() {
+            Ok(GpuSweHandle {
+                lib: self,
+                syms,
+                raw,
+            })
+        } else {
+            Err((status, self.swe_last_error(std::ptr::null())))
+        }
     }
 
     /// Whether the loaded shared library exports the batched ensemble solver (`fu_gpu_ens_*`).
@@ -1001,6 +1300,45 @@ impl AgmgLibrary {
         (FfiStatus::from_code(rc) == FfiStatus::Ok).then_some((resident, saved))
     }
 
+    /// The CUDA devices this process sees, when the plugin can place sessions on several of them.
+    pub fn dw_device_count(&self) -> Option<i32> {
+        let syms = self.dw_device_syms?;
+        let mut count = 0_i32;
+        // SAFETY: `count` is valid for one write.
+        let rc = unsafe { (syms.fn_count)(&mut count) };
+        (FfiStatus::from_code(rc) == FfiStatus::Ok).then_some(count)
+    }
+
+    /// Places the sessions created from now on over these devices, each with the most device
+    /// memory one session may take (0 = the session's own cap).
+    pub(crate) fn dw_set_devices(&self, devices: &[(i32, u64)]) -> Result<(), AccelError> {
+        let Some(syms) = self.dw_device_syms else {
+            return Err(AccelError::Unavailable(
+                "loaded CUDA plugin does not export fu_gpu_dw_set_devices".into(),
+            ));
+        };
+        let (ids, caps): (Vec<i32>, Vec<u64>) = devices.iter().copied().unzip();
+        let count = i32::try_from(ids.len())
+            .map_err(|_| AccelError::Backend("too many CUDA devices".into()))?;
+        // SAFETY: both arrays hold `count` entries and are only read during the call.
+        let rc = unsafe { (syms.fn_set)(ids.as_ptr(), caps.as_ptr(), count) };
+        if FfiStatus::from_code(rc) == FfiStatus::Ok {
+            return Ok(());
+        }
+        Err(AccelError::Unavailable(
+            self.dw_last_error(std::ptr::null()),
+        ))
+    }
+
+    /// The sessions and shared buffers of one device. `None` when the plugin does not count them.
+    pub fn dw_device_stats(&self, device: i32) -> Option<CudaDwDeviceStats> {
+        let syms = self.dw_device_syms?;
+        let mut out = CudaDwDeviceStats::default();
+        // SAFETY: `out` is valid `#[repr(C)]` memory matching `FuGpuDwDeviceStats`.
+        let rc = unsafe { (syms.fn_stats)(device, &mut out) };
+        (FfiStatus::from_code(rc) == FfiStatus::Ok).then_some(out)
+    }
+
     pub(crate) fn dw_last_error(&self, handle: *const FuGpuDwHandle) -> String {
         let Some(syms) = self.dw_syms else {
             return "loaded CUDA plugin does not export fu_gpu_dw_*".into();
@@ -1065,6 +1403,13 @@ pub struct GpuDwHandle {
 unsafe impl Send for GpuDwHandle {}
 
 impl GpuDwHandle {
+    /// The device the session runs on, when the plugin reports it.
+    pub fn device_id(&self) -> Option<i32> {
+        let syms = self.lib.dw_device_syms?;
+        // SAFETY: `raw` is a valid handle.
+        Some(unsafe { (syms.fn_session)(self.raw) })
+    }
+
     /// Execute one full 7.0.2 semi-implicit 2D DW step in VRAM.
     ///
     /// # Safety
@@ -1440,6 +1785,112 @@ impl Drop for GpuDwHandle {
     }
 }
 
+/// RAII wrapper around an opaque `FuGpuSweHandle*`.
+pub struct GpuSweHandle {
+    lib: &'static AgmgLibrary,
+    syms: SweSymbols,
+    raw: *mut FuGpuSweHandle,
+}
+
+// SAFETY: A `FuGpuSweHandle` owns exclusive GPU resources and is only accessed via `&mut self`.
+unsafe impl Send for GpuSweHandle {}
+
+impl GpuSweHandle {
+    fn check(&self, rc: i32) -> Result<(), (FfiStatus, String)> {
+        let status = FfiStatus::from_code(rc);
+        if status == FfiStatus::Ok {
+            Ok(())
+        } else {
+            Err((status, self.lib.swe_last_error(self.raw)))
+        }
+    }
+
+    /// Advance one timestep in VRAM. `normal_stage` receives, per boundary face, the stage a
+    /// normal-depth face took in the accepted sweep (NaN for the other kinds).
+    ///
+    /// # Safety
+    /// `input.boundary` must point to `input.num_boundary` faces and `input.rain_volume` must be
+    /// NULL or point to one value per physical cell, both valid for the duration of the call;
+    /// `normal_stage` must hold `input.num_boundary` values.
+    pub unsafe fn step(
+        &mut self,
+        input: &CudaSweStepInput,
+        normal_stage: &mut [f64],
+    ) -> Result<CudaSweStepOutput, (FfiStatus, String)> {
+        let mut out = CudaSweStepOutput::default();
+        let stage_ptr = if normal_stage.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            normal_stage.as_mut_ptr()
+        };
+        // SAFETY: caller guarantees the input pointers and the output length.
+        let rc = unsafe { (self.syms.fn_step)(self.raw, input, &mut out, stage_ptr) };
+        self.check(rc).map(|()| out)
+    }
+
+    /// Read back the accepted stage (cells), normal and carried velocity (faces) and the stage the
+    /// accepted sweep started from (cells). Empty slices are skipped.
+    pub fn read_state(
+        &mut self,
+        stage: &mut [f64],
+        normal_velocity: &mut [f64],
+        carry_velocity: &mut [f64],
+        reference_stage: &mut [f64],
+    ) -> Result<(), (FfiStatus, String)> {
+        fn ptr(s: &mut [f64]) -> *mut f64 {
+            if s.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                s.as_mut_ptr()
+            }
+        }
+        // SAFETY: non-empty slices are writable buffers of the mesh lengths (checked by the
+        // session wrapper).
+        let rc = unsafe {
+            (self.syms.fn_read_state)(
+                self.raw,
+                ptr(stage),
+                ptr(normal_velocity),
+                ptr(carry_velocity),
+                ptr(reference_stage),
+            )
+        };
+        self.check(rc)
+    }
+
+    /// Overwrite the carried velocity of `faces`.
+    pub fn set_carry(
+        &mut self,
+        faces: &[i32],
+        velocity: &[f64],
+    ) -> Result<(), (FfiStatus, String)> {
+        if faces.len() != velocity.len() {
+            return Err((
+                FfiStatus::InvalidArg,
+                "carry faces and velocities differ in length".into(),
+            ));
+        }
+        let count = i32::try_from(faces.len())
+            .map_err(|_| (FfiStatus::InvalidArg, "carry face count exceeds i32".into()))?;
+        // SAFETY: both slices hold `count` values; the plugin range-checks the faces.
+        let rc =
+            unsafe { (self.syms.fn_set_carry)(self.raw, count, faces.as_ptr(), velocity.as_ptr()) };
+        self.check(rc)
+    }
+}
+
+impl Drop for GpuSweHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` was allocated by `fu_gpu_swe_create` and is destroyed once here.
+            unsafe {
+                (self.syms.fn_destroy)(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
 /// RAII wrapper around an opaque `FuGpuAgmgHandle*`.
 pub struct GpuHandle {
     lib: &'static AgmgLibrary,
@@ -1659,6 +2110,16 @@ mod tests {
         assert_eq!(std::mem::size_of::<CudaDwConfig>(), 112);
         assert_eq!(std::mem::size_of::<CudaDwStepInput>(), 88);
         assert_eq!(std::mem::size_of::<CudaDwStepOutput>(), 152);
+        assert_eq!(std::mem::size_of::<CudaDwDeviceStats>(), 56);
+        assert_eq!(std::mem::size_of::<CudaSweMeshDesc>(), 304);
+        assert_eq!(std::mem::size_of::<CudaSweConfig>(), 88);
+        assert_eq!(std::mem::size_of::<CudaSweBoundaryFace>(), 64);
+        assert_eq!(std::mem::size_of::<CudaSweStepInput>(), 72);
+        assert_eq!(std::mem::size_of::<CudaSweStepOutput>(), 80);
+        assert_eq!(std::mem::offset_of!(CudaSweMeshDesc, gravity), 32);
+        assert_eq!(std::mem::offset_of!(CudaSweMeshDesc, initial_velocity), 296);
+        assert_eq!(std::mem::offset_of!(CudaSweStepOutput, vram_used_bytes), 72);
+        assert_eq!(CudaSweConfig::default().abi_version, SWE_ABI_VERSION);
 
         let cfg = CudaSolveConfig::default();
         assert_eq!(cfg.abi_version, ABI_VERSION);

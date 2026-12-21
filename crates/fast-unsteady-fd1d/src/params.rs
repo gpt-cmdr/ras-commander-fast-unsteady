@@ -187,10 +187,10 @@ impl Params {
         let theta = theta_value as f32;
         let theta_warmup = theta_warmup_value as f32;
         let max_iter_wo = f(p, "1D Maximum Iterations Without Improvement")?;
-        if max_iter_wo != 0.0 {
+        if !max_iter_wo.is_finite() || max_iter_wo < 0.0 {
             return Err(Refusal::unsupported(
                 "plan.max_iterations_without_improvement",
-                "the no-improvement exit and best-iteration restore are not pinned (spec gap 7)",
+                format!("1D Maximum Iterations Without Improvement = {max_iter_wo}"),
                 "P1",
             ));
         }
@@ -289,6 +289,22 @@ mod tests {
             assert_eq!(friction, FrictionMethod::ProgramSelects);
             // The reader of the finite-volume start state is unchanged.
             assert!(steady_settings(&pp).is_err());
+        }
+    }
+
+    #[test]
+    fn iterations_without_improvement_are_read_and_bad_values_refused() {
+        let key = "1D Maximum Iterations Without Improvement".to_owned();
+        let mut pp = plan(1.0, 1.0, 0);
+        for limit in [0, 1, 5] {
+            pp.insert(key.clone(), Value::Int(limit));
+            let params = Params::from_plan(&pp, 60, 3600).unwrap();
+            assert_eq!(i64::from(params.max_iter_without_improvement), limit);
+        }
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            pp.insert(key.clone(), Value::Float(bad));
+            let refused = Params::from_plan(&pp, 60, 3600).unwrap_err();
+            assert_eq!(refused.feature, "plan.max_iterations_without_improvement");
         }
     }
 

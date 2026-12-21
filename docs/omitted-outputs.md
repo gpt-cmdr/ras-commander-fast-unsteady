@@ -69,10 +69,10 @@ experimental feature. The reference switch alone never enables these features.
 | `geometry.2d_infiltration.swe_elm` | Curve-number loss using the shared loss reader and accumulator |
 | `geometry.calibration_region_output.2d_swe_elm` | Standalone calibration-region series |
 | `bc.2d_normal_depth.swe_elm` | Standalone normal-depth boundary |
-| `geometry.2d_infiltration_green_ampt` | Green-Ampt loss (also needs `event.2d_rainfall`) |
 
-Deficit-and-constant loss without a percent-impervious layer and a prior water-surface start need
-no opt-in of their own; the rainfall of a fixed-step plan still needs `event.2d_rainfall`.
+Deficit-and-constant and Green-Ampt loss without a percent-impervious layer and a prior
+water-surface start need no opt-in of their own; the rainfall of a fixed-step plan still needs
+`event.2d_rainfall`.
 
 The shared curve-number reader retains its `FAST_UNSTEADY_CN_ROUNDING_NATIVE=1` switch
 for native rounding and no-data handling. SWE-ELM still requires a single unit-theta area
@@ -105,6 +105,7 @@ computation-level output. Those requests are visible in two other files:
 | `computation_level_output` | `computation_level_output` | any `Computation Level Output *` key that is `True` | plan text |
 | `hdf_additional_output` | `additional_output_variables` | `HDF Additional Output Variables` names at least one variable (BaldEagle p06 names five) | plan HDF `Plan Parameters` |
 | `connection_output` | `structure_variables` | a same-mesh SA/2D connection (`Type` `Connection`, both sides the same 2D flow area) that no `Gate Groups/Attributes` row names and that has no centerline profile (`Table Info` `Centerline Profile (Count)` 0 or absent); the request is `Connection = <name>` | plan HDF `Geometry/Structures/Attributes`, `Gate Groups/Attributes` and `Table Info` |
+| `encroachment_output` | `unsteady_encroachment_results` | the plan HDF has a `Plan Data/Encroachments` group; the request is `Plan Data/Encroachments = present` | plan HDF |
 
 Rules:
 
@@ -127,6 +128,13 @@ Rules:
   `2D Hyd Conn/<name>` and `SA 2D Area Conn/<area> <name>` rather than writing NaN or guessed
   values. It writes no gate datasets either, as native does not. Each such connection is one
   entry, named in its request. The rest of the results HDF is written as usual.
+- `encroachment_output` is not a plan request either. For a plan with encroachment inputs
+  HEC-RAS 7.0.2 writes `Results/Unsteady/Unsteady Encroachment` (`Base Input`, `Conv Max Water
+  Surface`, `Results`) and `Results/Unsteady/Unsteady Encroachment Trials` (`Debug Results`,
+  `EG Difference`, `Energy Grade`, `K Rise WS`, `Sta L`, `Sta R`, `WSE Difference`, `Water
+  Surface`) beside the encroached run (UnsteadyEncroachment p03). The 1D finite-difference
+  route solves the encroached run from the preprocessed property tables and writes its usual
+  results, but none of these eleven datasets.
   The test is the writer's own: no `Geometry/Structures/Gate Groups/Attributes` row carries the
   connection's `Structure ID`. The `Gate Groups` column (`Gate Groups: 0`), or its absence, is
   reported as detail, so a table without that column still gives an entry and exit code 4.
@@ -228,13 +236,13 @@ Version `fast-unsteady-omitted-outputs/v1`. A change to a field name or meaning 
 | Field | Meaning |
 |---|---|
 | `entries[]` | One entry per omitted output. Empty when nothing is omitted. |
-| `entries[].family` | `restart_write`, `dss_output`, `write_detailed`, `computation_level_output`, `hdf_additional_output`, `connection_output` or `reference_output`. |
+| `entries[].family` | `restart_write`, `dss_output`, `write_detailed`, `computation_level_output`, `hdf_additional_output`, `connection_output`, `encroachment_output` or `reference_output`. |
 | `entries[].output` | The output within the family (table above). |
 | `entries[].requests[]` | Every key that requests this output. `source` is `boundary_sidecar`, `plan_text` or `plan_hdf`; `file` is the file name without a directory; `plan_key` and `value` are the key and its value as the file holds them (whitespace squashed). The first request is the primary one. |
 | `entries[].detail[]` | Qualifying values as `name: value` text. Omitted when empty. |
 | `entries[].reason` | Why the output is not produced. |
 | `unchecked[]` | A family the engine could not check, with the reason. Its absence from `entries` proves nothing. Not counted as an omission and does not change the exit code. |
-| `inspected` | The file names read. `plan_text` is `null` when no plan text sits beside the plan HDF. `plan_hdf` names the file when it contains an additional output request, a same-mesh connection without gates, or locations for omitted reference series. Every request's `source` has its file named here. |
+| `inspected` | The file names read. `plan_text` is `null` when no plan text sits beside the plan HDF. `plan_hdf` names the file when it contains an additional output request, a same-mesh connection without gates, encroachment inputs, or locations for omitted reference series. Every request's `source` has its file named here. |
 | `warning_exit_code` | The exit code of a run with at least one entry, whatever its family (always 4). |
 
 The record is in `capabilities.omitted_outputs` for a `capabilities` run and in `omitted_outputs` of

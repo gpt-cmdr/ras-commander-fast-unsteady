@@ -1,0 +1,729 @@
+//! Safe RAII wrapper for the VRAM-resident SWE-ELM / SWE-LIA step engine (`fu_gpu_swe_*` in
+//! `libfast_unsteady_gpu_agmg.{so,dll}`).
+//!
+//! One timestep runs on the device: the outer sweeps (face sections, momentum start, Manning
+//! friction, continuity targets, the inner Newton pressure solves on the embedded AGMG, face
+//! velocities, the terminal velocity fit and the partial-grid reselection) and the acceptance.
+//! The host prescribes each step's boundary faces and rain volumes and reads the accepted state
+//! back.
+//!
+//! Experimental. Nothing selects this engine by default: the 2D driver builds a session only
+//! for the explicitly selected VRAM-resident backend on a SWE plan with its opt-in.
+
+use crate::backend::CudaAgmgBackend;
+use crate::loader::{
+    AgmgLibrary, CudaSweBoundaryFace, CudaSweConfig, CudaSweMeshDesc, CudaSweStepInput,
+    CudaSweStepOutput, GpuSweHandle, SWE_ABI_VERSION,
+};
+use crate::solver::{GpuAmgOptions, record_device_meta};
+use fast_unsteady_accel_abi::{ABI_VERSION, AccelError, UnsteadyAccelBackend};
+use std::sync::Mutex;
+
+/// Process-wide telemetry of the VRAM-resident SWE engine (for the run receipt).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuVramSweStats {
+    pub steps: u64,
+    pub sweeps: u64,
+    pub pressure_solves: u64,
+    pub krylov_iters: u64,
+    pub solve_s: f64,
+    pub refresh_s: f64,
+    pub step_s: f64,
+    /// Host time spent reading the accepted state back, seconds.
+    pub readback_s: f64,
+    /// Largest device allocation a step reported (engine plus embedded solver), bytes.
+    pub vram_used_bytes: u64,
+    pub device_name: String,
+}
+
+static STATS: Mutex<Option<GpuVramSweStats>> = Mutex::new(None);
+
+/// Snapshot of the SWE engine telemetry, `None` when no session has run in this process.
+pub fn vram_swe_stats() -> Option<GpuVramSweStats> {
+    STATS.lock().ok().and_then(|stats| stats.clone())
+}
+
+fn with_stats(update: impl FnOnce(&mut GpuVramSweStats)) {
+    if let Ok(mut stats) = STATS.lock() {
+        update(stats.get_or_insert_with(GpuVramSweStats::default));
+    }
+}
+
+/// Whether the dynamically loaded CUDA plugin is present and exports `fu_gpu_swe_*`.
+pub fn vram_swe_available() -> bool {
+    AgmgLibrary::global().is_ok_and(AgmgLibrary::has_vram_swe)
+}
+
+/// Mesh, tables, stencils and starting state of one SWE area, owned by the caller.
+/// Layouts follow `FuGpuSweMeshDesc` in `cuda/agmg_plugin.h`.
+#[derive(Debug, Clone, Default)]
+pub struct SweVramMesh {
+    pub num_cells: usize,
+    pub num_physical: usize,
+    pub num_faces: usize,
+    pub num_nodes: usize,
+    pub local_inertia: bool,
+    pub gravity: f64,
+    pub manning_scale: f64,
+    pub cell_min_elev: Vec<f32>,
+    pub cell_surface_area: Vec<f32>,
+    pub cell_vol_ptr: Vec<i32>,
+    pub cell_vol: Vec<f32>,
+    pub ring_ptr: Vec<i32>,
+    pub ring_face: Vec<i32>,
+    pub ring_orient: Vec<i32>,
+    pub ring_edge: Vec<f64>,
+    pub face_cells: Vec<i32>,
+    pub face_points: Vec<i32>,
+    pub face_normal: Vec<f64>,
+    pub face_length: Vec<f32>,
+    pub face_min_elev: Vec<f32>,
+    pub face_inv_dist: Vec<f64>,
+    pub face_tab_ptr: Vec<i32>,
+    pub face_tab: Vec<f32>,
+    pub tangent_face: Vec<i32>,
+    pub tangent_coef: Vec<f64>,
+    pub boundary_side: Vec<i32>,
+    pub upper_row_ptr: Vec<i32>,
+    pub upper_col_idx: Vec<i32>,
+    pub face_upper_slot: Vec<i32>,
+    pub nfit_ptr: Vec<i32>,
+    pub nfit_face: Vec<i32>,
+    pub nfit_weight: Vec<f64>,
+    pub fan_ptr: Vec<i32>,
+    pub fan_face: Vec<i32>,
+    pub fan_next_side: Vec<i32>,
+    pub fan_cell_ptr: Vec<i32>,
+    pub fan_cell: Vec<i32>,
+    pub fan_perimeter: Vec<u8>,
+    pub initial_stage: Vec<f64>,
+    pub initial_velocity: Vec<f64>,
+}
+
+fn last(v: &[i32]) -> Option<usize> {
+    v.last().and_then(|&n| usize::try_from(n).ok())
+}
+
+impl SweVramMesh {
+    /// Check every array against the declared sizes and its offsets.
+    pub fn validate(&self) -> Result<(), String> {
+        let (c, p, f, n) = (
+            self.num_cells,
+            self.num_physical,
+            self.num_faces,
+            self.num_nodes,
+        );
+        if p == 0 || c < p || f == 0 {
+            return Err("SWE VRAM mesh needs physical cells and faces".into());
+        }
+        if [c, f, n].iter().any(|&v| i32::try_from(v).is_err()) {
+            return Err("SWE VRAM mesh exceeds the i32 index range".into());
+        }
+        let ok = |what: &str, len: usize, want: usize| {
+            if len == want {
+                Ok(())
+            } else {
+                Err(format!(
+                    "SWE VRAM mesh: {what} has {len} values, expected {want}"
+                ))
+            }
+        };
+        ok("cell_min_elev", self.cell_min_elev.len(), c)?;
+        ok("cell_surface_area", self.cell_surface_area.len(), c)?;
+        ok("cell_vol_ptr", self.cell_vol_ptr.len(), c + 1)?;
+        ok(
+            "cell_vol",
+            self.cell_vol.len(),
+            2 * last(&self.cell_vol_ptr).unwrap_or(0),
+        )?;
+        ok("ring_ptr", self.ring_ptr.len(), c + 1)?;
+        let ring = last(&self.ring_ptr).unwrap_or(0);
+        ok("ring_face", self.ring_face.len(), ring)?;
+        ok("ring_orient", self.ring_orient.len(), ring)?;
+        ok("face_cells", self.face_cells.len(), 2 * f)?;
+        ok("face_points", self.face_points.len(), 2 * f)?;
+        ok("face_normal", self.face_normal.len(), 2 * f)?;
+        ok("face_length", self.face_length.len(), f)?;
+        ok("face_min_elev", self.face_min_elev.len(), f)?;
+        ok("face_inv_dist", self.face_inv_dist.len(), f)?;
+        ok("face_tab_ptr", self.face_tab_ptr.len(), f + 1)?;
+        ok(
+            "face_tab",
+            self.face_tab.len(),
+            4 * last(&self.face_tab_ptr).unwrap_or(0),
+        )?;
+        ok("tangent_face", self.tangent_face.len(), 6 * f)?;
+        ok("tangent_coef", self.tangent_coef.len(), 6 * f)?;
+        ok("boundary_side", self.boundary_side.len(), f)?;
+        ok("upper_row_ptr", self.upper_row_ptr.len(), p + 1)?;
+        ok(
+            "upper_col_idx",
+            self.upper_col_idx.len(),
+            last(&self.upper_row_ptr).unwrap_or(0),
+        )?;
+        ok("face_upper_slot", self.face_upper_slot.len(), f)?;
+        ok("initial_stage", self.initial_stage.len(), c)?;
+        ok("initial_velocity", self.initial_velocity.len(), f)?;
+        if !self.local_inertia {
+            ok("ring_edge", self.ring_edge.len(), 2 * ring)?;
+            ok("nfit_ptr", self.nfit_ptr.len(), n + 1)?;
+            let fit = last(&self.nfit_ptr).unwrap_or(0);
+            ok("nfit_face", self.nfit_face.len(), fit)?;
+            ok("nfit_weight", self.nfit_weight.len(), 2 * fit)?;
+            ok("fan_ptr", self.fan_ptr.len(), n + 1)?;
+            let sectors = last(&self.fan_ptr).unwrap_or(0);
+            ok("fan_face", self.fan_face.len(), sectors)?;
+            ok("fan_next_side", self.fan_next_side.len(), sectors)?;
+            ok("fan_cell_ptr", self.fan_cell_ptr.len(), n + 1)?;
+            ok(
+                "fan_cell",
+                self.fan_cell.len(),
+                last(&self.fan_cell_ptr).unwrap_or(0),
+            )?;
+            ok("fan_perimeter", self.fan_perimeter.len(), n)?;
+        }
+        let in_range = |v: &[i32], bound: usize| v.iter().all(|&x| x >= 0 && (x as usize) < bound);
+        if !in_range(&self.face_cells, c)
+            || !in_range(&self.ring_face, f)
+            || !in_range(&self.face_points, n.max(1))
+            || !in_range(&self.upper_col_idx, p)
+        {
+            return Err("SWE VRAM mesh: an index is outside the mesh".into());
+        }
+        if self.gravity.is_nan() || self.gravity <= 0.0 {
+            return Err("SWE VRAM mesh: gravity must be positive".into());
+        }
+        Ok(())
+    }
+
+    fn desc(&self) -> CudaSweMeshDesc {
+        fn ptr<T>(v: &[T]) -> *const T {
+            if v.is_empty() {
+                std::ptr::null()
+            } else {
+                v.as_ptr()
+            }
+        }
+        CudaSweMeshDesc {
+            abi_version: SWE_ABI_VERSION,
+            num_cells: self.num_cells as i32,
+            num_physical: self.num_physical as i32,
+            num_faces: self.num_faces as i32,
+            num_nodes: self.num_nodes as i32,
+            local_inertia: i32::from(self.local_inertia),
+            upper_nnz: self.upper_col_idx.len() as i32,
+            _pad0: 0,
+            gravity: self.gravity,
+            cell_min_elev: ptr(&self.cell_min_elev),
+            cell_surface_area: ptr(&self.cell_surface_area),
+            cell_vol_ptr: ptr(&self.cell_vol_ptr),
+            cell_vol: ptr(&self.cell_vol),
+            ring_ptr: ptr(&self.ring_ptr),
+            ring_face: ptr(&self.ring_face),
+            ring_orient: ptr(&self.ring_orient),
+            ring_edge: ptr(&self.ring_edge),
+            face_cells: ptr(&self.face_cells),
+            face_points: ptr(&self.face_points),
+            face_normal: ptr(&self.face_normal),
+            face_length: ptr(&self.face_length),
+            face_min_elev: ptr(&self.face_min_elev),
+            face_inv_dist: ptr(&self.face_inv_dist),
+            face_tab_ptr: ptr(&self.face_tab_ptr),
+            face_tab: ptr(&self.face_tab),
+            tangent_face: ptr(&self.tangent_face),
+            tangent_coef: ptr(&self.tangent_coef),
+            boundary_side: ptr(&self.boundary_side),
+            upper_row_ptr: ptr(&self.upper_row_ptr),
+            upper_col_idx: ptr(&self.upper_col_idx),
+            face_upper_slot: ptr(&self.face_upper_slot),
+            nfit_ptr: ptr(&self.nfit_ptr),
+            nfit_face: ptr(&self.nfit_face),
+            nfit_weight: ptr(&self.nfit_weight),
+            fan_ptr: ptr(&self.fan_ptr),
+            fan_face: ptr(&self.fan_face),
+            fan_next_side: ptr(&self.fan_next_side),
+            fan_cell_ptr: ptr(&self.fan_cell_ptr),
+            fan_cell: ptr(&self.fan_cell),
+            fan_perimeter: ptr(&self.fan_perimeter),
+            initial_stage: ptr(&self.initial_stage),
+            initial_velocity: ptr(&self.initial_velocity),
+        }
+    }
+}
+
+/// Controls of one device step.
+#[derive(Debug, Clone, Copy)]
+pub struct SweVramControls {
+    pub seconds: f64,
+    pub stage_tolerance: f64,
+    pub volume_tolerance: f64,
+    pub maximum_sweeps: usize,
+    /// Inside the ramped initial-condition warm-up (no boundary carry update).
+    pub warmup: bool,
+}
+
+/// The accepted state of the last step.
+#[derive(Debug, Clone, Default)]
+pub struct SweVramState {
+    pub stage: Vec<f64>,
+    pub normal_velocity: Vec<f64>,
+    pub carry_velocity: Vec<f64>,
+    pub reference_stage: Vec<f64>,
+}
+
+/// RAII session owning one VRAM-resident SWE engine.
+pub struct GpuVramSweSession {
+    handle: GpuSweHandle,
+    num_cells: usize,
+    num_physical: usize,
+    num_faces: usize,
+}
+
+impl GpuVramSweSession {
+    /// Upload the mesh, tables, stencils and starting state once.
+    pub fn new(mesh: &SweVramMesh, opts: GpuAmgOptions) -> Result<Self, AccelError> {
+        mesh.validate().map_err(AccelError::Backend)?;
+        let lib = AgmgLibrary::global()?;
+        if !lib.has_vram_swe() {
+            return Err(AccelError::Unavailable(
+                "loaded CUDA AGMG plugin does not export fu_gpu_swe_*".into(),
+            ));
+        }
+        let backend = CudaAgmgBackend::with_device(opts.device_id);
+        let device = backend.probe_devices()?.into_iter().next().ok_or_else(|| {
+            AccelError::Unavailable("no CUDA device reported by GPU AGMG plugin".into())
+        })?;
+        if !device.supports_unsteady_l2_dw() {
+            return Err(AccelError::Unavailable(format!(
+                "CUDA device '{}' does not meet the FP64 requirements of the SWE engine",
+                device.name
+            )));
+        }
+        record_device_meta(&device);
+        let cfg = CudaSweConfig {
+            abi_version: SWE_ABI_VERSION,
+            agmg: crate::loader::CudaSolveConfig {
+                abi_version: ABI_VERSION,
+                device_id: opts.device_id,
+                max_vram_bytes: CudaAgmgBackend::effective_vram_cap(&device, opts.max_vram_mb),
+                tol: opts.tol,
+                max_iters: opts.max_iters.min(i32::MAX as usize) as i32,
+                cycle_mode: opts.cycle_mode,
+                precision_mode: opts.precision_mode(),
+                freeze_steps: opts.freeze_steps.min(i32::MAX as usize) as i32,
+                use_cuda_graph: crate::loader::cuda_graph_flag(),
+                ..crate::loader::CudaSolveConfig::default()
+            },
+            manning_scale: mesh.manning_scale,
+            ..CudaSweConfig::default()
+        };
+        let desc = mesh.desc();
+        // SAFETY: every pointer in `desc` borrows `mesh`, which outlives the call; `validate`
+        // checked the lengths the plugin reads.
+        let handle = unsafe { lib.create_swe(&desc, &cfg) }.map_err(|(status, msg)| {
+            AccelError::Backend(format!("fu_gpu_swe_create ({status:?}): {msg}"))
+        })?;
+        with_stats(|stats| {
+            *stats = GpuVramSweStats {
+                device_name: device.name.clone(),
+                ..GpuVramSweStats::default()
+            };
+        });
+        Ok(Self {
+            handle,
+            num_cells: mesh.num_cells,
+            num_physical: mesh.num_physical,
+            num_faces: mesh.num_faces,
+        })
+    }
+
+    /// Advance one step. Returns the device diagnostics and, per boundary face, the stage a
+    /// normal-depth face took in the accepted sweep (NaN for the other kinds).
+    ///
+    /// `structure_faces` is `Some` on a step coupled to a structure connection: those perimeter
+    /// faces keep their momentum and friction, and the step opens on the selection of the
+    /// previous wet cells and the ghosts of the prescribed and structure faces.
+    pub fn step(
+        &mut self,
+        controls: SweVramControls,
+        boundary: &[CudaSweBoundaryFace],
+        rain_volume: Option<&[f64]>,
+        structure_faces: Option<&[i32]>,
+    ) -> Result<(CudaSweStepOutput, Vec<f64>), AccelError> {
+        if rain_volume.is_some_and(|rain| rain.len() != self.num_physical) {
+            return Err(AccelError::Backend(
+                "SWE VRAM rain volumes disagree with the physical cells".into(),
+            ));
+        }
+        let num_boundary = i32::try_from(boundary.len())
+            .map_err(|_| AccelError::Backend("SWE VRAM boundary face count exceeds i32".into()))?;
+        let structure = structure_faces.unwrap_or_default();
+        if structure
+            .iter()
+            .any(|&face| !usize::try_from(face).is_ok_and(|face| face < self.num_faces))
+        {
+            return Err(AccelError::Backend(
+                "SWE VRAM structure face outside the mesh".into(),
+            ));
+        }
+        let num_structure_faces = i32::try_from(structure.len())
+            .map_err(|_| AccelError::Backend("SWE VRAM structure face count exceeds i32".into()))?;
+        let input = CudaSweStepInput {
+            seconds: controls.seconds,
+            stage_tolerance: controls.stage_tolerance,
+            volume_tolerance: controls.volume_tolerance,
+            maximum_sweeps: controls.maximum_sweeps.min(i32::MAX as usize) as i32,
+            warmup: i32::from(controls.warmup),
+            num_boundary,
+            _pad0: 0,
+            boundary: if boundary.is_empty() {
+                std::ptr::null()
+            } else {
+                boundary.as_ptr()
+            },
+            rain_volume: rain_volume.map_or(std::ptr::null(), <[f64]>::as_ptr),
+            coupled: i32::from(structure_faces.is_some()),
+            num_structure_faces,
+            structure_faces: if structure.is_empty() {
+                std::ptr::null()
+            } else {
+                structure.as_ptr()
+            },
+        };
+        let mut normal_stage = vec![f64::NAN; boundary.len()];
+        // SAFETY: `input` borrows `boundary`, `rain_volume` (length checked above) and the
+        // structure faces (checked inside the mesh) for the call; `normal_stage` holds one value
+        // per boundary face.
+        let out =
+            unsafe { self.handle.step(&input, &mut normal_stage) }.map_err(|(status, msg)| {
+                AccelError::Backend(format!("fu_gpu_swe_step ({status:?}): {msg}"))
+            })?;
+        with_stats(|stats| {
+            stats.steps += 1;
+            stats.sweeps += out.sweeps.max(0) as u64;
+            stats.pressure_solves += out.pressure_solves.max(0) as u64;
+            stats.krylov_iters += out.krylov_iters.max(0) as u64;
+            stats.solve_s += out.solve_ms * 1e-3;
+            stats.refresh_s += out.refresh_ms * 1e-3;
+            stats.step_s += out.step_ms * 1e-3;
+            stats.vram_used_bytes = stats.vram_used_bytes.max(out.vram_used_bytes);
+        });
+        Ok((out, normal_stage))
+    }
+
+    /// Read the accepted state into `state` (resized to the mesh).
+    pub fn read_state(&mut self, state: &mut SweVramState) -> Result<(), AccelError> {
+        let started = std::time::Instant::now();
+        state.stage.resize(self.num_cells, 0.0);
+        state.reference_stage.resize(self.num_cells, 0.0);
+        state.normal_velocity.resize(self.num_faces, 0.0);
+        state.carry_velocity.resize(self.num_faces, 0.0);
+        self.handle
+            .read_state(
+                &mut state.stage,
+                &mut state.normal_velocity,
+                &mut state.carry_velocity,
+                &mut state.reference_stage,
+            )
+            .map_err(|(status, msg)| {
+                AccelError::Backend(format!("fu_gpu_swe_read_state ({status:?}): {msg}"))
+            })?;
+        let seconds = started.elapsed().as_secs_f64();
+        with_stats(|stats| stats.readback_s += seconds);
+        Ok(())
+    }
+
+    /// Overwrite the carried velocity of some faces.
+    pub fn set_carry(&mut self, faces: &[i32], velocity: &[f64]) -> Result<(), AccelError> {
+        self.handle
+            .set_carry(faces, velocity)
+            .map_err(|(status, msg)| {
+                AccelError::Backend(format!("fu_gpu_swe_set_carry ({status:?}): {msg}"))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_names_the_disagreeing_array() {
+        let mesh = SweVramMesh {
+            num_cells: 2,
+            num_physical: 1,
+            num_faces: 1,
+            num_nodes: 2,
+            local_inertia: true,
+            gravity: 32.174,
+            cell_min_elev: vec![0.0; 2],
+            cell_surface_area: vec![1.0; 2],
+            cell_vol_ptr: vec![0, 0, 0],
+            ring_ptr: vec![0, 1, 1],
+            ring_face: vec![0],
+            ring_orient: vec![1],
+            face_cells: vec![0, 1],
+            face_points: vec![0, 1],
+            face_normal: vec![1.0, 0.0],
+            face_length: vec![1.0],
+            face_min_elev: vec![0.0],
+            face_inv_dist: vec![1.0],
+            face_tab_ptr: vec![0, 0],
+            tangent_face: vec![0; 6],
+            tangent_coef: vec![0.0; 6],
+            boundary_side: vec![0],
+            upper_row_ptr: vec![0, 1],
+            upper_col_idx: vec![0],
+            face_upper_slot: vec![-1],
+            initial_stage: vec![0.0; 2],
+            initial_velocity: vec![0.0],
+            ..SweVramMesh::default()
+        };
+        assert_eq!(mesh.validate(), Ok(()));
+        let short = SweVramMesh {
+            initial_velocity: Vec::new(),
+            ..mesh.clone()
+        };
+        let err = short.validate().unwrap_err();
+        assert!(err.contains("initial_velocity"), "{err}");
+        // SWE-ELM needs the trace and fit stencils as well.
+        let elm = SweVramMesh {
+            local_inertia: false,
+            ..mesh
+        };
+        assert!(elm.validate().unwrap_err().contains("ring_edge"));
+    }
+
+    /// A walled SWE-LIA channel strip of `cells` 10 ft x 10 ft cells on a flat bed, every
+    /// perimeter face with its own ghost cell, starting from a sloped water surface at rest.
+    fn walled_strip(cells: usize) -> SweVramMesh {
+        let (dx, width, n) = (10.0_f64, 10.0_f64, 0.03_f32);
+        let p = cells;
+        let ghosts = 2 * p + 2;
+        let c = p + ghosts;
+        let nodes = 2 * (p + 1);
+        let bottom = |k: usize| k as i32;
+        let top = |k: usize| (p + 1 + k) as i32;
+        let mut m = SweVramMesh {
+            num_cells: c,
+            num_physical: p,
+            num_nodes: nodes,
+            local_inertia: true,
+            gravity: 32.174,
+            manning_scale: 0.0,
+            ..SweVramMesh::default()
+        };
+        // Faces: interior faces 0..p-1, then per cell its bottom and top walls, then both ends.
+        let mut ghost = p;
+        let face = |m: &mut SweVramMesh, a: usize, b: usize, pts: [i32; 2], normal: [f64; 2]| {
+            m.face_cells.extend([a as i32, b as i32]);
+            m.face_points.extend(pts);
+            m.face_normal.extend(normal);
+            let length = if normal[0] == 0.0 { dx } else { width };
+            m.face_length.push(length as f32);
+            m.face_min_elev.push(0.0);
+            m.face_inv_dist.push(1.0 / dx);
+            let l = length as f32;
+            m.face_tab
+                .extend([0.0, 0.0, 0.0, n, 0.01, 0.01 * l, l, n, 10.0, 10.0 * l, l, n]);
+            m.face_tab_ptr.push((m.face_tab.len() / 4) as i32);
+            m.boundary_side.push(if b >= p { 0 } else { -1 });
+            m.num_faces += 1;
+            m.num_faces - 1
+        };
+        m.face_tab_ptr.push(0);
+        let mut interior = Vec::new();
+        for i in 0..p - 1 {
+            interior.push(face(
+                &mut m,
+                i,
+                i + 1,
+                [bottom(i + 1), top(i + 1)],
+                [1.0, 0.0],
+            ));
+        }
+        let mut walls = Vec::new();
+        for i in 0..p {
+            let low = face(&mut m, i, ghost, [bottom(i), bottom(i + 1)], [0.0, -1.0]);
+            let high = face(&mut m, i, ghost + 1, [top(i), top(i + 1)], [0.0, 1.0]);
+            ghost += 2;
+            walls.push((low, high));
+        }
+        let left = face(&mut m, 0, ghost, [top(0), bottom(0)], [-1.0, 0.0]);
+        let right = face(&mut m, p - 1, ghost + 1, [bottom(p), top(p)], [1.0, 0.0]);
+        let f = m.num_faces;
+        for k in 0..f {
+            m.tangent_face.extend([k as i32; 6]);
+            m.tangent_coef.extend([0.0; 6]);
+        }
+        // Rings, counterclockwise: bottom, right, top, left.
+        m.ring_ptr.push(0);
+        m.cell_vol_ptr.push(0);
+        for i in 0..c {
+            if let Some(&(low, high)) = walls.get(i) {
+                let east = if i + 1 < p { interior[i] } else { right };
+                let west = if i > 0 { interior[i - 1] } else { left };
+                for (face, orient) in [
+                    (low, 1),
+                    (east, 1),
+                    (high, 1),
+                    (west, if i > 0 { -1 } else { 1 }),
+                ] {
+                    m.ring_face.push(face as i32);
+                    m.ring_orient.push(orient);
+                }
+                m.cell_vol
+                    .extend([0.0, 0.0, 10.0, (10.0 * dx * width) as f32]);
+                m.cell_surface_area.push((dx * width) as f32);
+            } else {
+                m.cell_surface_area.push(0.0);
+            }
+            m.cell_min_elev.push(0.0);
+            m.ring_ptr.push(m.ring_face.len() as i32);
+            m.cell_vol_ptr.push((m.cell_vol.len() / 2) as i32);
+        }
+        // Upper pattern: each cell links to the next one.
+        for i in 0..p {
+            m.upper_row_ptr.push(m.upper_col_idx.len() as i32);
+            m.upper_col_idx.push(i as i32);
+            if i + 1 < p {
+                m.upper_col_idx.push((i + 1) as i32);
+            }
+        }
+        m.upper_row_ptr.push(m.upper_col_idx.len() as i32);
+        m.face_upper_slot = vec![-1; f];
+        for (i, &face) in interior.iter().enumerate() {
+            m.face_upper_slot[face] = m.upper_row_ptr[i] + 1;
+        }
+        m.initial_stage = vec![0.0; c];
+        for (i, stage) in m.initial_stage.iter_mut().enumerate().take(p) {
+            *stage = 1.0 - 0.5 * i as f64 / (p - 1) as f64;
+        }
+        for k in p - 1..f {
+            let (a, b) = (
+                m.face_cells[2 * k] as usize,
+                m.face_cells[2 * k + 1] as usize,
+            );
+            if b >= p {
+                m.initial_stage[b] = m.initial_stage[a];
+            }
+        }
+        m.initial_velocity = vec![0.0; f];
+        m
+    }
+
+    /// The device engine moves water down the slope of a walled strip and keeps its volume.
+    /// Runs where the CUDA plugin with the SWE exports loads; skipped elsewhere.
+    #[test]
+    fn walled_strip_conserves_volume_on_the_device() {
+        if !vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let mesh = walled_strip(8);
+        mesh.validate().expect("strip mesh is consistent");
+        let area = 100.0;
+        let volume = |stage: &[f64]| stage[..8].iter().map(|z| z * area).sum::<f64>();
+        let start = volume(&mesh.initial_stage);
+        let mut session = GpuVramSweSession::new(&mesh, *crate::options()).expect("session");
+        let controls = SweVramControls {
+            seconds: 1.0,
+            stage_tolerance: 1e-6,
+            volume_tolerance: 1e-6,
+            maximum_sweeps: 20,
+            warmup: false,
+        };
+        let mut state = SweVramState::default();
+        for step in 0..30 {
+            let (out, _) = session
+                .step(controls, &[], None, None)
+                .expect("device step");
+            assert!(out.sweeps >= 1 && out.pressure_solves >= 1, "{out:?}");
+            session.read_state(&mut state).expect("readback");
+            assert!(
+                state.stage[..8]
+                    .iter()
+                    .all(|z| z.is_finite() && (0.0..=1.5).contains(z))
+            );
+            if step == 0 {
+                // Water starts to run from the high end toward the low end.
+                assert!(
+                    state.normal_velocity[0] > 0.0,
+                    "{:?}",
+                    state.normal_velocity
+                );
+            }
+        }
+        let end = volume(&state.stage);
+        assert!(
+            ((end - start) / start).abs() < 1e-6,
+            "volume {start} -> {end}"
+        );
+    }
+
+    /// A coupled step takes a structure inflow on its connection face, holds that face's
+    /// accepted velocity at zero, and opens on the selection of the wet cells.
+    #[test]
+    fn coupled_strip_takes_the_connection_inflow_on_the_device() {
+        if !vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let cells = 100;
+        let mut mesh = walled_strip(cells);
+        // Only the high end starts wet.
+        for stage in &mut mesh.initial_stage {
+            if *stage < 0.95 {
+                *stage = 0.0;
+            }
+        }
+        mesh.validate().expect("strip mesh is consistent");
+        let (left, right) = (mesh.num_faces - 2, mesh.num_faces - 1);
+        let area = 100.0;
+        let volume = |stage: &[f64]| stage[..cells].iter().map(|z| z * area).sum::<f64>();
+        let start = volume(&mesh.initial_stage);
+        let mut session = GpuVramSweSession::new(&mesh, *crate::options()).expect("session");
+        let controls = SweVramControls {
+            seconds: 1.0,
+            stage_tolerance: 1e-6,
+            volume_tolerance: 1e-6,
+            maximum_sweeps: 20,
+            warmup: false,
+        };
+        let inflow = CudaSweBoundaryFace {
+            face: right as i32,
+            cell: (cells - 1) as i32,
+            outward_sign: 1,
+            kind: crate::loader::SWE_BC_CONNECTION,
+            discharge: -2.0,
+            ..CudaSweBoundaryFace::default()
+        };
+        let structure = [left as i32, right as i32];
+        let mut state = SweVramState::default();
+        let steps = 30;
+        for step in 0..steps {
+            let (out, _) = session
+                .step(controls, &[inflow], None, Some(&structure))
+                .expect("coupled device step");
+            if step == 0 {
+                assert!(
+                    out.active_cells > 0 && (out.active_cells as usize) < cells,
+                    "the coupled step opens on the wet selection: {out:?}"
+                );
+            }
+            session.read_state(&mut state).expect("readback");
+            assert!(
+                state.stage[..cells]
+                    .iter()
+                    .all(|z| z.is_finite() && (0.0..=1.5).contains(z))
+            );
+            assert_eq!(state.normal_velocity[right], 0.0);
+        }
+        let end = volume(&state.stage);
+        let expected = start + 2.0 * steps as f64;
+        assert!(
+            ((end - expected) / expected).abs() < 1e-3,
+            "volume {start} -> {end}, expected {expected}"
+        );
+    }
+}

@@ -747,9 +747,9 @@ mod tests {
 
     #[test]
     fn a_dry_or_starting_point_has_no_speed_or_direction() {
-        let area = FlowArea {
-            name: "Area".into(),
-            mesh: Mesh::with_edge_vectors(
+        let area = FlowArea::new(
+            "Area".into(),
+            Mesh::with_edge_vectors(
                 vec![Cell {
                     center: [0.0, 0.0],
                     minimum_elevation: 14.0,
@@ -761,18 +761,18 @@ mod tests {
                 1,
                 Vec::new(),
             ),
-            tables: HydraulicTables {
-                cell_volume: Tables {
+            HydraulicTables {
+                cell_volume: std::sync::Arc::new(Tables {
                     ranges: Vec::new(),
                     values: Vec::new(),
-                },
-                face_area: Tables {
+                }),
+                face_area: std::sync::Arc::new(Tables {
                     ranges: Vec::new(),
                     values: Vec::new(),
-                },
+                }),
                 face_memo: FaceMemo::new(0),
             },
-        };
+        );
         let point = Point {
             ordinal: 0,
             name: "Point".into(),
