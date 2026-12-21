@@ -63,9 +63,15 @@ one-core HEC-RAS 7.0.2 of the same window (one or two runs per entry):
 | 292k cells, 6 h (480 steps) | `--solver faer --threads 8` (CPU) | **45.8 s** | **5.41× / 1.88×** | 71.4 s | 248.0 s / 86.0 s | 0.0007 ft |
 | 292k cells, 6 h (480 steps) | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **34.8 s** | **7.13× / 2.47×** | 40.4 s | 248.0 s / 86.0 s | 0.0006 ft |
 
-Across the 3.35× cell jump from 292k to 980k cells, native one-core HEC-RAS slows by **17.8×**
-(248.0 s → 4,422.4 s even on a shorter 3 h window), while `gpu-amg-vram` scales near-linearly per
-cell-step and widens its speedup from **7.13×** to **23.9×** 1-core (**5.70×** 8-core) HEC-RAS.
+These two rows compare **different anonymous watersheds and simulation windows** (292k cells / 480
+steps vs. 980k cells / 628 steps), so they report measured end-to-end speedups rather than a
+controlled single-watershed mesh-refinement sweep. On these two production-scale plans,
+`gpu-amg-vram` reaches **7.13×** 1-core / **2.47×** 8-core HEC-RAS on the 292k-cell plan and
+**23.9×** 1-core / **5.70×** 8-core HEC-RAS on the 980k-cell plan while holding
+`0.0006–0.015 ft` WSE envelope continuity (`0.0012 ft` max series delta on 292k). For the
+architectural scaling analysis and per-phase solver breakdowns, see the
+[FloodProofs preprint](https://floodproofs.com/papers/gpu-semi-implicit-2d-diffusion-wave) and
+[GPU Wave 5 Certified Stop](benchmarks/2026-12-17-gpu-wave5.md).
 
 ### VRAM-resident GPU SWE-ELM / SWE-LIA (0.3.0-exp, opt-in)
 
