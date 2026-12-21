@@ -100,7 +100,11 @@ One shared host plan copy, reference-counted shared static GPU arrays, and multi
 | 980k cells, 3 h | 4 | **21.5** | 4,874 MiB | 7,254 MiB | 4/4 bitwise identical |
 
 *Large regional plans and opt-in GPU runs are benchmarks, not qualified parity rows. Always grade
-your own model against native HEC-RAS with the comparison harness below.*
+your own model with the exact solver configuration you plan to use: `RasValidate.compare_engines()`
+grades the default oneMKL solver, while non-default `--solver faer` and GPU (`--solver gpu-amg`,
+`--solver gpu-amg-vram`) runs should be graded by running `fast-unsteady solve` with those flags
+and comparing the output HDF directly against one-core native HEC-RAS with
+`harness/compare.py --baseline <native.p##.hdf> --candidate <rust.p##.hdf> --out-dir <dir>`.*
 
 ## Native vs. Fast-Unsteady Comparison Harness (L1, L2, L3, or Other)
 
