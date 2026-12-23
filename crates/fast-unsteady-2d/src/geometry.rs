@@ -42,12 +42,14 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// The geometry of the bundle's plan. Solves that share a pooled bundle share one read of it.
+    /// The geometry of the bundle's plan. Solves that share a pooled bundle, or pooled bundles
+    /// with identical `Geometry` groups ([`Bundle::shared_geometry`]), share one read of it: it
+    /// is read from that group alone.
     pub fn from_bundle(bundle: &Bundle) -> Result<Self, String> {
         if !bundle.is_shared() {
             return Self::read(&bundle.h5);
         }
-        let read = bundle.shared("2d.geometry", || {
+        let read = bundle.shared_geometry("2d.geometry", || {
             Self::read(&bundle.h5).map(Self::without_memos)
         })?;
         Ok(read.share())

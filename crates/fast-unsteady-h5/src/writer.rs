@@ -410,7 +410,7 @@ thread_local! {
 /// buffer is sized for the stored-block worst case, so a chunk deflates in one call; through
 /// flate2 a chunk that compressed to more than half its size ran out of buffer mid-stream and
 /// miniz closed its blocks at different points (same decoded values, a few bytes' difference).
-fn zlib(data: &[u8], level: u32) -> Vec<u8> {
+pub(crate) fn zlib(data: &[u8], level: u32) -> Vec<u8> {
     use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus, deflate::stream::deflate};
     let level = level.min(10) as u8;
     ZLIB.with(|cell| {
@@ -454,19 +454,36 @@ fn zlib(data: &[u8], level: u32) -> Vec<u8> {
     })
 }
 
+/// Give LLVM a constant stride and independent, contiguous output lanes.
+fn shuffle_fixed<const N: usize>(src: &[u8], dst: &mut [u8]) {
+    let (elements, tail) = src.as_chunks::<N>();
+    let (body, rest) = dst.split_at_mut(elements.len() * N);
+    rest.copy_from_slice(tail);
+    for (k, lane) in body.chunks_mut(elements.len().max(1)).enumerate() {
+        for (out, value) in lane.iter_mut().zip(elements) {
+            *out = value[k];
+        }
+    }
+}
+
 /// Shuffles (by byte position within elements) then deflates a chunk, as HDF5's filters do.
 fn compress(chunk: &[u8], element: usize, level: u32) -> Vec<u8> {
-    let n = chunk.len() / element.max(1);
+    if element <= 1 {
+        return zlib(chunk, level.min(9));
+    }
     let mut shuffled = vec![0u8; chunk.len()];
-    if element > 1 {
-        for i in 0..n {
-            for k in 0..element {
-                shuffled[k * n + i] = chunk[i * element + k];
+    match element {
+        4 => shuffle_fixed::<4>(chunk, &mut shuffled),
+        8 => shuffle_fixed::<8>(chunk, &mut shuffled),
+        _ => {
+            let n = chunk.len() / element;
+            for i in 0..n {
+                for k in 0..element {
+                    shuffled[k * n + i] = chunk[i * element + k];
+                }
             }
+            shuffled[n * element..].copy_from_slice(&chunk[n * element..]);
         }
-        shuffled[n * element..].copy_from_slice(&chunk[n * element..]);
-    } else {
-        shuffled.copy_from_slice(chunk);
     }
     zlib(&shuffled, level.min(9))
 }
@@ -528,6 +545,19 @@ fn chunk_at(d: &Dataset, chunk: &[u64], index: usize) -> Chunk {
         origin[i] = (rest % count) * chunk[i];
         rest /= count;
     }
+    // Whole rows need no fill buffer or strided copy.
+    if rank == 2
+        && chunk[1] == shape[1]
+        && origin[0] + chunk[0] <= shape[0]
+        && !d.storage.shuffle
+        && let Some(level) = d.storage.deflate
+    {
+        let start = origin[0] as usize * shape[1] as usize * esize;
+        return (
+            origin,
+            ChunkBytes::Encoded(zlib(&d.data[start..start + chunk_len * esize], level)),
+        );
+    }
     // Fill the chunk, padding beyond the dataset's edges with the fill value.
     let fill: Vec<u8> = (0..esize)
         .map(|i| d.fill.get(i).copied().unwrap_or(0))
@@ -566,8 +596,9 @@ fn chunk_at(d: &Dataset, chunk: &[u64], index: usize) -> Chunk {
     (origin, ChunkBytes::Encoded(stored))
 }
 
-/// Raw bytes to filter at or above which chunks are compressed on the rayon pool. Below it,
-/// starting the pool costs more than it saves (small 1D results are about 0.1 MB).
+/// Raw bytes to filter at or above which chunks are compressed on the codec pool
+/// ([`crate::IO_THREADS_ENV`]). Below it, handing work to the pool costs more than it saves
+/// (small 1D results are about 0.1 MB).
 #[cfg(feature = "parallel")]
 const PARALLEL_MIN_BYTES: usize = 1 << 20;
 
@@ -575,13 +606,18 @@ const PARALLEL_MIN_BYTES: usize = 1 << 20;
 ///
 /// Each chunk is an independent zlib stream from a reset compressor, so its bytes do not depend
 /// on which thread filters it or on the thread count; chunks are collected in order.
-fn encode_chunks(f: &File) -> Vec<Option<Vec<Chunk>>> {
+fn encode_remaining(
+    f: &File,
+    pool: Option<&crate::CodecPool>,
+    placed: &[Option<Index>],
+) -> Vec<Option<Vec<Chunk>>> {
     let mut jobs: Vec<(usize, usize)> = Vec::new();
     let mut raw = 0usize;
     for (i, d) in f.datasets.iter().enumerate() {
         if let Some(c) = d.storage.chunks.as_deref()
             && d.shape.is_some()
             && d.raw_chunks.is_none()
+            && !placed.get(i).is_some_and(Option::is_some)
         {
             jobs.extend((0..chunk_count(d, c)).map(|k| (i, k)));
             raw += d.data.len();
@@ -592,15 +628,16 @@ fn encode_chunks(f: &File) -> Vec<Option<Vec<Chunk>>> {
         chunk_at(d, d.storage.chunks.as_deref().unwrap(), k)
     };
     #[cfg(feature = "parallel")]
-    let done: Vec<Chunk> = if raw >= PARALLEL_MIN_BYTES && jobs.len() > 1 {
-        use rayon::prelude::*;
-        jobs.par_iter().map(one).collect()
-    } else {
-        jobs.iter().map(one).collect()
+    let done: Vec<Chunk> = match pool {
+        Some(pool) if raw >= PARALLEL_MIN_BYTES && jobs.len() > 1 => {
+            use rayon::prelude::*;
+            pool.install(|| jobs.par_iter().map(one).collect())
+        }
+        _ => jobs.iter().map(one).collect(),
     };
     #[cfg(not(feature = "parallel"))]
     let done: Vec<Chunk> = {
-        let _ = raw;
+        let _ = (raw, pool);
         jobs.iter().map(one).collect()
     };
     let mut out: Vec<Option<Vec<Chunk>>> = vec![None; f.datasets.len()];
@@ -705,6 +742,20 @@ pub fn encode(f: &File) -> Vec<u8> {
 /// Encodes a file to `w`, front to back. The stored chunks and contiguous values go straight
 /// from the image to `w`; no copy of the whole file is made.
 pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
+    encode_body(f, w, &[], 48, None)
+}
+
+pub(crate) type Index = Vec<(Vec<u64>, u32, u64)>;
+
+/// With a staged prefix, raw data starts at 48 and the root follows the prefix.
+/// Write the body sequentially and return the superblock for the single backpatch.
+pub(crate) fn encode_body(
+    f: &File,
+    w: &mut impl std::io::Write,
+    placed: &[Option<Index>],
+    root_at: u64,
+    superblock: Option<&mut [u8; 48]>,
+) -> std::io::Result<()> {
     // Global heap objects: one per DIMENSION_LIST element, holding a reference.
     let mut heap_objects: Vec<(usize, usize, usize)> = Vec::new(); // (dataset, attribute, element)
     for (di, d) in f.datasets.iter().enumerate() {
@@ -727,7 +778,7 @@ pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
 
     // The data of each dataset: contiguous bytes, or its stored chunks (copied chunks of an
     // input file are used as they are, without decompressing and compressing them again).
-    let mut encoded = encode_chunks(f);
+    let mut encoded = encode_remaining(f, crate::codec_pool().as_deref(), placed);
     let stored: Vec<Option<std::borrow::Cow<[Chunk]>>> = f
         .datasets
         .iter()
@@ -905,7 +956,7 @@ pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
         data: vec![0; n],
     };
     let (root, group_headers, headers) = build(&placeholder);
-    let mut at = 48 + root.len() as u64;
+    let mut at = root_at + root.len() as u64;
     let mut group_addrs = Vec::with_capacity(groups.len());
     for h in &group_headers {
         group_addrs.push(at);
@@ -928,14 +979,20 @@ pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
     for (i, d) in f.datasets.iter().enumerate() {
         match &stored[i] {
             Some(chunks) => {
-                let mut index = Vec::with_capacity(chunks.len());
-                for (offsets, bytes) in chunks.iter() {
-                    index.push((offsets.clone(), bytes.len() as u32, at));
-                    raw.push((at, std::borrow::Cow::Borrowed(&**bytes)));
-                    at += bytes.len() as u64;
-                }
+                let mut fresh = Vec::new();
+                let index = if let Some(Some(index)) = placed.get(i) {
+                    index
+                } else {
+                    fresh.reserve(chunks.len());
+                    for (offsets, bytes) in chunks.iter() {
+                        fresh.push((offsets.clone(), bytes.len() as u32, at));
+                        raw.push((at, std::borrow::Cow::Borrowed(&**bytes)));
+                        at += bytes.len() as u64;
+                    }
+                    &fresh
+                };
                 let chunk = d.storage.chunks.clone().unwrap_or_default();
-                let (nodes, root_addr) = btree(&index, &chunk, at);
+                let (nodes, root_addr) = btree(index, &chunk, at);
                 for (addr, b) in nodes {
                     at = at.max(addr + b.len() as u64);
                     raw.push((addr, std::borrow::Cow::Owned(b)));
@@ -966,7 +1023,7 @@ pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
     out.extend_from_slice(&0u64.to_le_bytes());
     out.extend_from_slice(&UNDEF.to_le_bytes());
     out.extend_from_slice(&eof.to_le_bytes());
-    out.extend_from_slice(&48u64.to_le_bytes());
+    out.extend_from_slice(&root_at.to_le_bytes());
     let sum = hdf5_reader::checksum::jenkins_lookup3(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     out.extend_from_slice(&root);
@@ -1000,8 +1057,13 @@ pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
         }
         out.resize(start + size, 0);
     }
-    w.write_all(&out)?;
-    let mut at = out.len() as u64;
+    if let Some(block) = superblock {
+        block.copy_from_slice(&out[..48]);
+        w.write_all(&out[48..])?;
+    } else {
+        w.write_all(&out)?;
+    }
+    let mut at = root_at + out.len() as u64 - 48;
     let pad_to = |w: &mut dyn std::io::Write, at: &mut u64, address: u64| {
         let zeros = vec![0; address.checked_sub(*at).expect("pieces do not overlap") as usize];
         *at = address;
@@ -1014,4 +1076,65 @@ pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
         at += b.len() as u64;
     }
     pad_to(w, &mut at, eof)
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod codec_pool_tests {
+    use super::*;
+
+    /// The stored chunks of a 2 MiB shuffled, deflated dataset are the same on one thread and on
+    /// pools of 2, 3 and 8.
+    #[test]
+    fn stored_chunks_do_not_depend_on_the_thread_count() {
+        let values: Vec<f32> = (0u64..512 * 1024)
+            .map(|i| ((i * 7919) % 10007) as f32 * 0.25)
+            .collect();
+        let mut d =
+            crate::build::f32_dataset("Results/Synthetic", &[512, 1024], &values, Vec::new());
+        d.storage = Storage {
+            chunks: Some(vec![16, 1024]),
+            deflate: Some(1),
+            shuffle: true,
+        };
+        let f = File {
+            datasets: vec![d],
+            ..Default::default()
+        };
+        let serial = encode_remaining(&f, None, &[]);
+        assert_eq!(serial[0].as_ref().map(Vec::len), Some(32));
+        for threads in [2, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            assert_eq!(
+                encode_remaining(&f, Some(&pool), &[]),
+                serial,
+                "{threads} threads"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod shuffle_tests {
+    #[test]
+    fn fixed_lanes_match_scalar_including_partial_elements() {
+        for width in [4, 8] {
+            for length in [0, 1, 4, 7, 8, 9, 127, 128, 129, 50003] {
+                let src: Vec<_> = (0..length).map(|n| (n * 23) as u8).collect();
+                let mut dst = vec![0; length];
+                if width == 4 {
+                    super::shuffle_fixed::<4>(&src, &mut dst)
+                } else {
+                    super::shuffle_fixed::<8>(&src, &mut dst)
+                }
+                let n = length / width;
+                for i in 0..n * width {
+                    assert_eq!(dst[i], src[(i % n) * width + i / n])
+                }
+                assert_eq!(&dst[n * width..], &src[n * width..]);
+            }
+        }
+    }
 }

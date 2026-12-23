@@ -210,3 +210,112 @@ fn an_open_file_image_shares_its_chunks_and_writes_the_same_file() {
     assert_eq!(writer::encode(&open), expected);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn staged_prefix_roundtrips_and_linked_replacements_win() {
+    use fast_unsteady_h5::stage::{self, Row, Stage};
+    let input = scratch("source.hdf");
+    let out = scratch("stream.hdf");
+    write_new(&sample(), &input).unwrap();
+    let template = Arc::new(read_image_passthrough(&input, &[]).unwrap());
+    let mut image = template.as_ref().clone();
+    let stage = Stage::start(template, &out).unwrap();
+    let width = 50001;
+    let mut values = vec![-0.0f32; width];
+    values[17] = f32::from_bits(0x7fc0_1234);
+    let name = "Results/Unsteady/Cells";
+    stage.during(|| {
+        stage::submit(|| vec![Row::latest(name.into(), width, &values).unwrap()]);
+        values.extend((0..width).map(|k| k as f32));
+        stage::submit(|| vec![Row::latest(name.into(), width, &values).unwrap()]);
+    });
+    image
+        .datasets
+        .push(f32_dataset(name, &[2, width as u64], &values, vec![]));
+    let changed = image
+        .datasets
+        .iter_mut()
+        .find(|d| d.name.ends_with("Iter"))
+        .unwrap();
+    changed.raw_chunks = None;
+    changed.data = [55i32.to_le_bytes(), 123i32.to_le_bytes()].concat();
+    assert!(!out.exists());
+    stage.finish(&image).unwrap();
+    let decoded = read_image(&out).unwrap();
+    let get = |suffix: &str| {
+        decoded
+            .datasets
+            .iter()
+            .find(|d| d.name.ends_with(suffix))
+            .unwrap()
+            .data
+            .as_slice()
+    };
+    assert_eq!(get("Cells"), image.datasets.last().unwrap().data);
+    assert_eq!(
+        get("Iter"),
+        [55i32.to_le_bytes(), 123i32.to_le_bytes()].concat()
+    );
+    assert_eq!(get("WSE"), sample().datasets[0].data);
+    std::fs::remove_file(out).unwrap();
+    std::fs::remove_file(input).unwrap();
+}
+
+#[test]
+fn staged_abort_cleans_up_and_never_overwrites() {
+    use fast_unsteady_h5::stage::Stage;
+    let out = scratch("abort.hdf");
+    let template = Arc::new(sample());
+    drop(Stage::start(template.clone(), &out).unwrap());
+    let retry = Stage::start(template.clone(), &out).unwrap();
+    std::fs::write(&out, b"keep").unwrap();
+    assert!(retry.finish(&template).is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), b"keep");
+    std::fs::remove_file(out).unwrap();
+}
+
+/// A storm with a pool of its own holds one of its threads during the solve and the final write.
+/// With a pool of one thread, staging must not wait for that pool. The bytes are those of a stage
+/// that compresses on the shared pool.
+#[test]
+fn staging_beside_a_one_thread_storm_pool_ends_with_the_same_bytes() {
+    use fast_unsteady_h5::stage::{self, Row, Stage};
+    fn write(out: &std::path::Path) -> Vec<u8> {
+        let template = Arc::new(sample());
+        let stage = Stage::start(template.clone(), out).unwrap();
+        let (width, name) = (50_000, "Results/Unsteady/Cells");
+        let mut values = Vec::new();
+        stage.during(|| {
+            for row in 0..6 {
+                values.extend((0..width).map(|k| (row * k) as f32 * 0.5));
+                stage::submit(|| vec![Row::latest(name.into(), width, &values).unwrap()]);
+            }
+        });
+        let mut image = template.as_ref().clone();
+        let mut cells = f32_dataset(name, &[6, width as u64], &values, vec![]);
+        cells.storage.chunks = Some(vec![1, width as u64]);
+        cells.storage.deflate = Some(1);
+        cells.storage.shuffle = false;
+        image.datasets.push(cells);
+        assert_eq!(stage.finish(&image).unwrap().rows, 6);
+        let bytes = std::fs::read(out).unwrap();
+        std::fs::remove_file(out).unwrap();
+        bytes
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let own = scratch("own-pool.hdf");
+    std::thread::spawn(move || {
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let run = || fast_unsteady_h5::with_codec_pool(pool.clone(), || write(&own));
+        tx.send(pool.install(run)).unwrap();
+    });
+    let own = rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the stage waited for the storm's only thread");
+    assert!(own == write(&scratch("shared-pool.hdf")));
+}

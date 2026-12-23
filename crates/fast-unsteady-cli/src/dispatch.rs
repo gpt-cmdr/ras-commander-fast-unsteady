@@ -125,8 +125,8 @@ pub struct Options {
     /// a storage area to a 2D area by the level-pool coupling.
     pub allow_unqualified_weir_decay: bool,
     /// Read stepped same-mesh crest faces above their last table knot
-    /// (`--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot`; with the
-    /// same-mesh form opted in).
+    /// (`--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot`; on connections
+    /// admitted by default or by [`Self::allow_unqualified_same_mesh`]).
     pub allow_unqualified_crest_extension: bool,
     /// Admit a Modified Puls routing reach on a finite-difference 1D plan
     /// (`--allow-unqualified-feature geometry.modified_puls_experimental`).
@@ -229,6 +229,8 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::CoupledMultipleAreas.name(),
     Gate::LateralCulvert2d.name(),
     Gate::LateralGate2d.name(),
+    Gate::Bridges2d.name(),
+    Gate::InternalLine2d.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
     REACH_PUMP_KEY,
@@ -296,6 +298,8 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::CoupledMultipleAreas.name(),
     Gate::LateralCulvert2d.name(),
     Gate::LateralGate2d.name(),
+    Gate::Bridges2d.name(),
+    Gate::InternalLine2d.name(),
     POOL_NETWORK_KEY,
     GATE_AND_CULVERT_KEY,
     REACH_PUMP_KEY,
@@ -500,18 +504,18 @@ fn deny_unqualified(features: &mut Vec<Feature>, allowed: &[&str], path: &str) {
 pub const CAP_GATE_CONFLICT_KEY: &str =
     "switch_conflict.native_iteration_cap.geometry.same_mesh_experimental";
 
-/// The two switches change the same diffusion-wave accept test and no run has had both, so a
-/// plan with a gated same-mesh connection is refused when both are on.
+/// The iteration cap and a gate change the same diffusion-wave accept test and no run has had
+/// both, so a plan with a gated same-mesh connection (admitted by default or by the opt-in the
+/// key names) is refused when the cap is on.
 fn cap_gate_conflict(options: Options, gated_connection: bool) -> Option<Feature> {
     let gate_on = options.allow_unqualified_same_mesh || same_mesh::default_admitted(true);
     (options.dw.iteration_cap && gate_on && gated_connection).then(|| {
         refuse(
             CAP_GATE_CONFLICT_KEY,
             format!(
-                "{} and {} are both on for a plan with a gated same-mesh connection; the two have \
-                 not run together",
-                route::UNQUALIFIED_ITERATION_CAP,
-                same_mesh::UNQUALIFIED_KEY
+                "{} is on for a plan with a gated same-mesh connection; the two have not run \
+                 together",
+                route::UNQUALIFIED_ITERATION_CAP
             ),
             "unowned",
         )
@@ -556,15 +560,18 @@ fn plan_admissions(b: &Bundle, mut admit: Admissions, two_d: bool) -> Admissions
                 TwoDEquations::from_plan_parameters(&b.summary.plan_parameters),
                 TwoDEquations::ShallowWater
             ));
-    // The precheck refuses the SWE-ELM connection forms outside mesh overflow.
-    admit.same_mesh_connections &= two_d
+    // The precheck refuses the SWE-ELM connection forms outside mesh overflow. The crest read
+    // needs no second opt-in: it acts only on connections the route admits, and the gated form
+    // is admitted without one.
+    let same_mesh_plan = two_d
         && two_d_only
         && (diffusion
             || matches!(
                 TwoDEquations::from_plan_parameters(&b.summary.plan_parameters),
                 TwoDEquations::ShallowWater
             ));
-    admit.same_mesh_above_last_knot &= admit.same_mesh_connections;
+    admit.same_mesh_connections &= same_mesh_plan;
+    admit.same_mesh_above_last_knot &= same_mesh_plan;
     admit.advanced_convergence &= two_d && two_d_only && diffusion;
     admit.wind &= two_d && two_d_only;
     admit
@@ -1043,6 +1050,15 @@ fn two_d(
         if inside {
             admitted.push(ok(key, format!("{what} ({form})")));
         }
+    }
+    for name in same_mesh::admitted_by_default(b)? {
+        admitted.push(ok(
+            same_mesh::REFUSAL_KEY,
+            format!(
+                "{name}: gated connection inside one 2D area (overflow through the mesh, one \
+                 prescribed sluice gate group)"
+            ),
+        ));
     }
     const WEIR_DECAY_EXPONENT: &str = route::UNQUALIFIED_WEIR_DECAY;
     const GATE_DECAY_EXPONENT: &str = "plan.gate_submergence_decay_exponent";
@@ -1764,6 +1780,8 @@ mod tests {
                 "geometry.coupled_2d_multiple_areas",
                 "structure.lateral_culvert_to_2d",
                 "structure.lateral_gate_to_2d",
+                "geometry.2d_bridges",
+                "bc.2d_internal_line",
                 "geometry.pool_network",
                 "geometry.lateral_gate_and_culvert",
                 "geometry.reach_pump",
@@ -1814,10 +1832,10 @@ mod tests {
         assert!(!none.admits_unqualified(route::ADVANCED_CONVERGENCE));
     }
 
-    /// The above-last-knot read is off by default, waives no route-precheck refusal and acts
-    /// only with the same-mesh form opted in.
+    /// The above-last-knot read is off by default and waives no route-precheck refusal, that of
+    /// the same-mesh form included.
     #[test]
-    fn the_crest_extension_opt_in_is_off_by_default_and_needs_the_same_mesh_form() {
+    fn the_crest_extension_opt_in_is_off_by_default_and_waives_no_refusal() {
         let key = same_mesh::CREST_ABOVE_LAST_KNOT_KEY;
         assert!(!Options::default().allow_unqualified_crest_extension);
         assert!(!Admissions::default().same_mesh_above_last_knot);
@@ -1890,7 +1908,8 @@ mod tests {
     }
 
     /// The iteration cap and a moving same-mesh gate are refused together, by a key that names
-    /// both switches. Either one alone, or a plan without a gated connection, is not.
+    /// both, also when the gated form needs no opt-in. The gate alone, or a plan without a gated
+    /// connection, is not.
     #[test]
     fn the_iteration_cap_and_a_moving_gate_are_refused_together() {
         let both = Options {
@@ -1912,7 +1931,10 @@ mod tests {
             allow_unqualified_same_mesh: false,
             ..both
         };
-        assert!(cap_gate_conflict(cap_only, true).is_none());
+        assert_eq!(
+            cap_gate_conflict(cap_only, true).is_some(),
+            same_mesh::default_admitted(true)
+        );
         let gate_only = Options {
             dw: DwOptIns::default(),
             ..both

@@ -14,7 +14,10 @@ by default only inside one form (`route::QUALIFIED_FORM`):
 - a 2D-only plan (no 1D reaches);
 - exactly one 2D flow area;
 - the diffusion-wave equation set;
-- no structures (`Geometry/Structures/Attributes` has no rows) and no storage areas.
+- no structures (`Geometry/Structures/Attributes` has no rows) other than gated same-mesh
+  connections admitted by default ([same-mesh-connections.md](same-mesh-connections.md)), and no
+  storage areas. A plan with such a connection also needs no active breach record and no loss
+  layer other than the qualified curve number.
 
 A standalone SWE-ELM area is inside a second form (`route::SWE_QUALIFIED_FORM`) under Courant
 stepping only: the same conditions with the SWE-ELM equation set in place of diffusion wave. Its
@@ -52,7 +55,7 @@ output does not change.
 "qualified_form": {
   "switch": "route::admitted::RAIN_COURANT",
   "rule_set": "HEC-RAS 7.0",
-  "form": "qualified only on HEC-RAS 7.0 2D-only diffusion-wave plans with one 2D area, no structures and no storage areas",
+  "form": "qualified only on HEC-RAS 7.0 2D-only diffusion-wave plans with one 2D area, no structures other than qualified gated same-mesh connections, and no storage areas",
   "evidence": "Chippewa_2D p02, L2 against HEC-RAS 7.0.2 (docs/2d-rain-adaptive.md)"
 }
 ```
@@ -79,9 +82,12 @@ Remaining differences, and what L1 needs:
 
 Only Chippewa_2D among the HEC-RAS 7.0 example projects falls inside the form. Weise_2D is metric,
 Davis has two areas and a storm-sewer network, Muncie couples 1D and 2D, and the BaldEagleCrkMulti2D
-plans have storage areas, connections, lateral structures or several areas. BaldEagle p03/p06 (g09)
-also have a same-mesh dam connection, active breach data and a percent-impervious layer, so they
-stay outside the form.
+plans have storage areas, connections, lateral structures or several areas. BaldEagle p06 (g09)
+is the exception: its one structure is the gated Sayers Dam connection inside its one mesh, its
+breach record is inactive, and its curve-number and percent-impervious layers are qualified, so
+it runs by default (`SAME_MESH_GATED_RAIN_COURANT_CURVE_NUMBER`, L2 against HEC-RAS 7.0.2,
+[2d-infiltration.md](2d-infiltration.md#admission-basis-hec-example-projects)). BaldEagle p03 (same
+geometry) has an active breach.
 
 ## Default-on bar (D-4): re-measure and edge cases
 
@@ -115,7 +121,7 @@ Windows).** Every case solved with no `--allow-unqualified-feature` flag. Capabi
 The largest volume-error difference, 4.1e-8 acre-ft, is about 1.4e-7 % of the 29.12 acre-ft
 precipitation excess it accompanies, six orders of magnitude inside the 0.1% criterion.
 
-**Re-measure on the pinned tuple (2026-12-09).** The shared build `8f0482b2...` (main `e5d4040`)
+**Re-measure on the pinned tuple (2026-12-09).** One release build
 re-solved the eight bundles on the Windows test host with `--solver mkl --threads 1 --require-intel-libm` and no
 `--allow-unqualified-feature`. All eight result files have the SHA-256 recorded for the stored
 native comparison, so the L2 verdicts above carry over unchanged. The four 6.6 variants behave as
@@ -147,6 +153,32 @@ evidence is Chippewa_2D only. A large-watershed reference is pending: the candid
 plan is a SWE-ELM plan, so it does not supply a diffusion-wave rain and Courant reference, and a
 diffusion-wave large-watershed reference needs its own native run.
 
+## Area precipitation hydrograph: the first ordinate
+
+An area-wide precipitation hydrograph (`bc.2d_precipitation_hydrograph`, see
+[known gaps](known-gaps.md#input-admitted-on-request)) is a HEC-DSS `PER-CUM` series: each
+ordinate holds the depth that fell in the period ending at its time. Like HEC-RAS 7.0.2, the
+engine reads no depth from the first ordinate (row 0) in the two admitted forms:
+
+- **Row 0 at the simulation start (`t0 = t_start`).** The period that ends at row 0 lies before
+  the run, so there is no preceding interval to rain over. Ignoring row 0 is the standard
+  end-of-period reading of a `PER-CUM` record.
+- **Row 0 one record interval after the start (`t0 > t_start`).** The leading period, from the
+  start to row 0, rains at the depth of the next period (row 1). Row 0's own depth is still not
+  read, and HEC-RAS 7.0.2 gives no warning. The published San Gabriel 503 p04 (FEMA BLE
+  12070205, a 1-minute record that starts at 1 min) has this form: its one-core HEC-RAS 7.0.2
+  results with row 0 at 0.0 in, at 0.5 in and as published (0.0012060 in) are L1 against each
+  other on 141 of 141 datasets (three-way native ablation).
+
+A wet row 0 at any later start is not verified and stays refused
+(`bc.precip_hydrograph_out_of_scope`).
+
+Because HEC-RAS 7.0.2 drops a depth in row 0 silently, `solve` prints a non-fatal warning on
+stderr and lists it under `warnings` in its receipt whenever row 0 is not zero (`|row 0| > 0`).
+The warning changes nothing else: the results HDF is bitwise the same with and without it. If the
+depth in row 0 is meant to fall inside the run, prepend a row of 0 in at the simulation start: the
+record then starts at `t_start`, and the former row 0 becomes row 1, which is read.
+
 ## Stages
 
 | Stage | Feature | Refusal key | 7.0.2 | 6.6 |
@@ -155,7 +187,7 @@ diffusion-wave large-watershed reference needs its own native run.
 | a2 | Courant-controlled stepping | `plan.2d_adaptive_time_step` | 122/123 without rain (summary Courant envelope open); WSE bitwise on every variant; admitted by default in the qualified form | — |
 | a3 | Reference-line output | `geometry.2d_reference_output` | not started | — |
 | b | Rainfall with infiltration (curve number, then deficit and constant) | `geometry.2d_infiltration` | curve number: L2 on Chippewa (WSE, infiltration bitwise; excess within 2e-17 in), [2d-infiltration.md](2d-infiltration.md); curve number under Courant stepping (run shorter than the reset time, no percent impervious): L2 on Chippewa (WSE, flow and loss series bitwise), admitted by default; percent impervious beside curve number: L2 on two Chippewa derivations (excess within 1e-17 in); deficit and constant: engine rules in place, refused until native references | — |
-| c | Connection inside one 2D area | `geometry.same_mesh_experimental` with `plan.2d_adaptive_time_step` (two-mesh and storage-area connections: `route.model_rejected`) | stepped under Courant control; step clock bitwise on derived BaldEagle p03 and p06; water surface fails L2 (p03: 8 oscillating cells, the rest within 0.0097 ft; p06: 0.16 ft on cells far from the dam during the rain recession), [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
+| c | Connection inside one 2D area | gated same-mesh connections by default (`SAME_MESH_GATED_*` cells); weir-only ones with `geometry.same_mesh_experimental` (two-mesh and storage-area connections: `route.model_rejected`) | stock BaldEagle p06 and its derivations with rain, loss layers or Courant stepping taken out are L2; derived p03 with Courant stepping after its 20 h initial ramp fails on 6 cycling cells and needs the opt-in, [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
 | d | Multi-threaded 2D on Linux | — | not started | — |
 
 ## Public references
@@ -171,10 +203,10 @@ stays outside the repository.
   halvings). HEC-RAS refuses gridded rain without a RAS Mapper projection ("No projection set");
   the stock `.rasmap` names a missing out-of-project `.prj`, so the script sets the geometry CRS
   with `RasMap.set_project_projection` (ras-commander PR #958).
-- **BaldEagleCrkMulti2D p06** (layout reference only): gridded rain, Courant stepping and
-  curve-number infiltration. Its geometry (g09) has an internal dam with active breach data, so
-  the engine refuses it; its native files still define the output layout. Variants
-  `fixed_noinf` and `adapt_noinf` (infiltration association cleared).
+- **BaldEagleCrkMulti2D p06**: gridded rain, Courant stepping and curve-number infiltration
+  beside an internal gated dam. Its breach record is inactive. It first served as the output
+  layout reference (variants `fixed_noinf` and `adapt_noinf`, infiltration association cleared);
+  stock p06 now runs by default and grades L2.
 
 With the full multi-plan BaldEagle project, `Ras.exe -c <prj> <p06>` (7.0.2) computed p13 and p15
 instead of p06. Each reference project therefore lists only the plan under test.
@@ -225,11 +257,13 @@ iteration counters. The engine took 1.4 s, native 53 s.
 
 ### Courant stepping rules (Chippewa sweep, 27 native runs)
 
-**Assumed ladder top and output rows (switch, off by default).**
+**Assumed ladder top and output rows (switch; off by default except beside a same-mesh connection).**
 `FAST_UNSTEADY_COURANT_ACCEPT_NATIVE=1` turns on the four rules marked "(switch)" below. They are
-our assumptions, checked against HEC-RAS 7.0.2 results. Unset, empty or `0` leaves them off; any other
-value exits 2. With the switch on, `solve` prints a note and records `courant_accept_native` in
-its report.
+our assumptions, checked against HEC-RAS 7.0.2 results. `0` leaves them off; any value other than
+`0`, `1` or empty exits 2. Unset or empty, they are on for a Courant plan with a same-mesh
+connection (with them stock BaldEagle p06 writes every native dataset at its native shape;
+without them 50 of its 246 datasets have another number of rows) and off for every other plan.
+With the rules on, `solve` prints a note and records `courant_accept_native` in its report.
 
 The switch does not combine with the Courant assumption switches
 `FAST_UNSTEADY_2D_COURANT_FACE_VELOCITY`, `FAST_UNSTEADY_2D_COURANT_STEP_FROM_HOURS` and

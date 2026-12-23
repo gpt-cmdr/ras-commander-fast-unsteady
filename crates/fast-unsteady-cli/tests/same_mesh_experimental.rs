@@ -24,13 +24,14 @@ fn old_same_mesh_opt_in_key_is_rejected() {
 #[cfg(feature = "mkl-link")]
 #[test]
 #[ignore = "requires the retained p03 bundle: set FAST_UNSTEADY_BE_P03_EXPERIMENTAL_BUNDLE and FAST_UNSTEADY_BE_P03_EXPERIMENTAL_OUT"]
-fn same_mesh_experimental_cli_marks_the_opt_in_and_refuses_by_default() {
+fn a_gated_same_mesh_plan_solves_by_default_and_marks_no_opt_in() {
     use fast_unsteady_bundle::hdf::H5;
     use serde_json::{Value, json};
     use std::path::PathBuf;
     use std::process::Command;
 
     const KEY: &str = "geometry.same_mesh_experimental";
+    const SUPPORTED: &str = "geometry.same_mesh_connection";
     let Some(bundle) = common::data_variable(
         "FAST_UNSTEADY_BE_P03_EXPERIMENTAL_BUNDLE",
         "the experimental p03 CLI case",
@@ -41,10 +42,9 @@ fn same_mesh_experimental_cli_marks_the_opt_in_and_refuses_by_default() {
         std::env::var_os("FAST_UNSTEADY_BE_P03_EXPERIMENTAL_OUT")
             .expect("set an unused path with FAST_UNSTEADY_BE_P03_EXPERIMENTAL_OUT"),
     );
-    let refused_output = output.with_extension("refused.hdf");
-    assert!(!output.exists() && !refused_output.exists());
+    assert!(!output.exists());
 
-    fn report(command: &mut Command, exits: &[i32], warned: bool) -> Value {
+    fn report(command: &mut Command, exits: &[i32]) -> Value {
         let result = command.output().expect("start fast-unsteady");
         let stderr = String::from_utf8_lossy(&result.stderr);
         // A plan that requests outputs the engine omits (the DSS output file, in this bundle)
@@ -59,72 +59,37 @@ fn same_mesh_experimental_cli_marks_the_opt_in_and_refuses_by_default() {
             String::from_utf8_lossy(&result.stdout),
             stderr,
         );
-        let warning = format!(
-            "Warning: unqualified feature used: {KEY}. Experimental results are for qualification only."
-        );
-        assert_eq!(
-            stderr.lines().any(|line| line == warning),
-            warned,
-            "{stderr}"
-        );
+        assert!(!stderr.contains("unqualified feature used"), "{stderr}");
         serde_json::from_slice(&result.stdout).expect("JSON report")
     }
 
     let cli = common::cli;
-    let caps = report(cli().arg("capabilities").arg(&bundle), &[3], false);
-    assert!(caps.get("unqualified_features_used").is_none());
-    let refused = report(
-        cli()
-            .arg("solve")
-            .arg(&bundle)
-            .arg("--out")
-            .arg(&refused_output),
-        &[3],
-        false,
-    );
-    assert_eq!(refused["output_written"], false);
-    assert!(refused.get("unqualified_features_used").is_none());
-    assert!(
-        refused["refusals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["key"] == KEY)
-    );
-    assert!(!refused_output.exists());
-
+    // The opt-in admits nothing here, so it marks nothing either.
     let flag = ["--allow-unqualified-feature", KEY];
-    let caps = report(
-        cli().arg("capabilities").arg(&bundle).args(flag),
-        &[0, 4],
-        false,
-    );
-    assert_eq!(caps["unqualified_features_used"], json!([KEY]));
+    for flags in [&[][..], &flag[..]] {
+        let caps = report(cli().arg("capabilities").arg(&bundle).args(flags), &[0, 4]);
+        assert!(caps.get("unqualified_features_used").is_none(), "{caps}");
+        let features = caps["features"].as_array().unwrap();
+        assert!(
+            features
+                .iter()
+                .any(|f| f["key"] == SUPPORTED && f["support"] == "supported"),
+            "{caps}"
+        );
+    }
     let solved = report(
         cli()
             .arg("solve")
             .arg(&bundle)
             .arg("--out")
             .arg(&output)
-            .args(flag)
             .args(["--solver", "mkl", "--threads", "1", "--require-intel-libm"]),
         &[0, 4],
-        true,
     );
     assert_eq!(solved["verdict"], "written");
-    assert_eq!(solved["unqualified_features_used"], json!([KEY]));
-    assert_eq!(
-        solved["capabilities"]["unqualified_features_used"],
-        json!([KEY])
-    );
-    assert_eq!(
-        solved["corrections"],
-        json!([format!("unqualified feature used: {KEY}")])
-    );
+    assert!(solved.get("unqualified_features_used").is_none());
+    assert_eq!(solved["corrections"], json!([]));
     let hdf = H5::open(&output).unwrap();
     let summary = hdf.attrs("Results/Unsteady/Summary").unwrap();
-    assert_eq!(
-        summary["Fast Unsteady Unqualified Features Used"].as_text(),
-        Some(KEY)
-    );
+    assert!(!summary.contains_key("Fast Unsteady Unqualified Features Used"));
 }

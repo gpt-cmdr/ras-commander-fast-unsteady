@@ -5,8 +5,8 @@
 //! serial results bit for bit at any thread count.
 
 use super::{
-    FaceTerm, RESIDUAL_AREA_FRACTION, StageFace, StorageCache, add_late_source, face_discharge,
-    row_product, valid_conductance,
+    FaceTerm, RESIDUAL_AREA_FRACTION, StageFace, StorageCache, add_late_source, row_product,
+    valid_conductance,
 };
 use crate::cell_beds::CellBeds;
 use crate::geometry::FlowArea;
@@ -444,17 +444,16 @@ pub(super) fn update_stage(
 /// Every face's discharge at the accepted stage.
 pub(super) fn discharges(
     pool: &ThreadPool,
-    mesh: &Mesh,
-    terms: &[FaceTerm],
-    stage: &[f64],
+    faces: usize,
+    discharge_at: impl Fn(usize) -> f64 + Sync,
 ) -> Vec<f64> {
-    let mut out = vec![0.0; terms.len()];
+    let mut out = vec![0.0; faces];
     let run = run_length(pool, out.len());
     let parts: Vec<_> = out.chunks_mut(run).enumerate().collect();
     run_parts(pool, parts, |(part, out)| {
         for (offset, out) in out.iter_mut().enumerate() {
             let face = part * run + offset;
-            *out = face_discharge(mesh, stage, face, terms[face]);
+            *out = discharge_at(face);
         }
     });
     out

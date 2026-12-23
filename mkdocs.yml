@@ -42,6 +42,7 @@ nav:
       - Breach Admission: breach-admission.md
       - Calibration Regions: calibration-regions.md
       - Restart File Writer: restart-write.md
+      - Linked Watersheds (solve-dag): linked-watersheds-dag.md
       - GPU VRAM-Resident DW Solver: gpu-dw-vram.md
       - GPU VRAM-Resident SWE Solver (opt-in): gpu-swe-vram.md
   - Benchmarks:

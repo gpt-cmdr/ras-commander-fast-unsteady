@@ -83,6 +83,32 @@ pub fn interior_face_hydraulics(
     (stage, section, radius)
 }
 
+/// [`interior_face_hydraulics`] through a face table that replaces the area's own: `invert` and
+/// `curve` rows (elevation, area, wetted perimeter, Manning's n), as a same-mesh breach cuts them.
+/// The face memo is not read, since it holds the area's own table.
+pub(crate) fn weighted_face_hydraulics(
+    area: &FlowArea,
+    face: usize,
+    (invert, curve): (f64, &[[f32; 4]]),
+    [previous, iterate]: [[f64; 2]; 2],
+    iterate_weight: f64,
+) -> (f64, FaceHydraulics, f64) {
+    let geometry = &area.mesh.faces[face];
+    let old_weight = 1.0 - iterate_weight;
+    let stage = [0, 1].map(|i| old_weight * previous[i] + iterate_weight * iterate[i]);
+    let beds = geometry
+        .cells
+        .map(|cell| f64::from(area.mesh.cells[cell].minimum_elevation));
+    let stage = swe_interior_face_stage(stage, beds, invert);
+    let (section, radius) = crate::htab::face_section(
+        curve,
+        f64::from(geometry.length),
+        stage,
+        crate::forcing::MANNING_ENGLISH_SCALE,
+    );
+    (stage, section, radius)
+}
+
 /// Manning friction multiplier from evaluated wetted face properties and the
 /// magnitude of the face velocity reconstructed for friction. The caller
 /// selects the wet face and supplies roughness in native working units and
@@ -536,5 +562,87 @@ fn native_pressure_product(
         for entry in bounds[0] + 1..bounds[1] {
             product[col[entry]] += values[entry] * rows[i].stage;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{interior_face_hydraulics, weighted_face_hydraulics};
+    use crate::geometry::FlowArea;
+    use crate::htab::{FaceMemo, HydraulicTables, Tables};
+    use crate::mesh::{Cell, Face, Mesh, OrientedFace};
+    use std::sync::Arc;
+
+    /// Two cells either side of one face whose table rises from 100 ft.
+    fn two_cells(curve: &[[f32; 4]]) -> FlowArea {
+        let cell = |x: f64, bed: f32| Cell {
+            center: [x, 5.0],
+            minimum_elevation: bed,
+            surface_area: 100.0,
+            faces: 0..1,
+        };
+        FlowArea::new(
+            "Two cells".into(),
+            Mesh::with_edge_vectors(
+                vec![cell(5.0, 99.0), cell(15.0, 98.5)],
+                vec![Face {
+                    cells: [0, 1],
+                    points: [0, 1],
+                    unit_normal: [1.0, 0.0],
+                    length: 10.0,
+                    minimum_elevation: curve[0][0],
+                }],
+                vec![[10.0, 0.0], [10.0, 10.0]],
+                2,
+                vec![OrientedFace {
+                    face: 0,
+                    orientation: 1,
+                }],
+            ),
+            HydraulicTables {
+                cell_volume: Arc::new(Tables {
+                    ranges: vec![0..2, 2..4],
+                    values: vec![[99.0, 0.0], [110.0, 1100.0], [98.5, 0.0], [110.0, 1150.0]],
+                }),
+                face_area: Arc::new(Tables {
+                    ranges: std::iter::once(0..curve.len()).collect(),
+                    values: curve.to_vec(),
+                }),
+                face_memo: FaceMemo::default(),
+            },
+        )
+    }
+
+    /// Given the area's own table, the cut-table route is the interior face route, bit for bit;
+    /// given a cut table it reads the cut and not the area's.
+    #[test]
+    fn a_cut_table_replaces_the_face_table() {
+        let own = [
+            [100.0, 0.0, 0.0, 0.03],
+            [102.0, 20.0, 14.0, 0.03],
+            [106.0, 60.0, 18.0, 0.03],
+        ];
+        let area = two_cells(&own);
+        let [previous, iterate] = [[103.25, 101.5], [103.75, 101.0]];
+        for weight in [0.5, 1.0] {
+            let (stage, section, radius) =
+                interior_face_hydraulics(&area, 0, previous, iterate, weight);
+            let (cut_stage, cut_section, cut_radius) =
+                weighted_face_hydraulics(&area, 0, (100.0, &own), [previous, iterate], weight);
+            assert_eq!(stage.to_bits(), cut_stage.to_bits());
+            assert_eq!(section.area.to_bits(), cut_section.area.to_bits());
+            assert_eq!(section.perimeter.to_bits(), cut_section.perimeter.to_bits());
+            assert_eq!(radius.to_bits(), cut_radius.to_bits());
+        }
+        // The face cut down to 99 ft carries more area at the same water.
+        let cut = [
+            [99.0, 0.0, 0.0, 0.03],
+            [102.0, 30.0, 16.0, 0.03],
+            [106.0, 70.0, 20.0, 0.03],
+        ];
+        let (_, own_section, _) = interior_face_hydraulics(&area, 0, previous, iterate, 0.5);
+        let (_, cut_section, _) =
+            weighted_face_hydraulics(&area, 0, (99.0, &cut), [previous, iterate], 0.5);
+        assert!(cut_section.area > own_section.area);
     }
 }

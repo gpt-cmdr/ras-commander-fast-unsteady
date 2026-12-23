@@ -17,7 +17,11 @@ const WARMUP_WEIGHT_INTEL_POWF_ENV: &str = "FAST_UNSTEADY_WARMUP_WEIGHT_INTEL_PO
 const CAP_WARMUP_STEP_ENV: &str = "FAST_UNSTEADY_CAP_WARMUP_STEP";
 /// `1`: report zero ungated same-mesh segment flow at simulation start.
 const ZERO_INITIAL_WEIR_FLOW_ENV: &str = "FAST_UNSTEADY_ZERO_INITIAL_WEIR_FLOW";
+/// No effect: same-mesh culvert groups run under `geometry.same_mesh_experimental` alone. Kept so
+/// that a receipt still records a set variable.
 const SAME_MESH_CULVERT_ENV: &str = "FAST_UNSTEADY_SAME_MESH_CULVERT";
+/// `1` with [`SAME_MESH_USER_GATE_ENV`]: the method-4 gate form. Ungated weir-equation overflow
+/// runs under `geometry.same_mesh_experimental` alone.
 const SAME_MESH_WEIR_EQUATION_ENV: &str = "FAST_UNSTEADY_SAME_MESH_WEIR_EQUATION";
 const SAME_MESH_USER_GATE_ENV: &str = "FAST_UNSTEADY_SAME_MESH_USER_GATE";
 

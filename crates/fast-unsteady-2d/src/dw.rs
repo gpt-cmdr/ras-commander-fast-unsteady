@@ -6,7 +6,8 @@
 use crate::cell_beds::CellBeds;
 use crate::dw_active::{ActiveCache, ActiveDomain};
 use crate::dw_partial::{
-    CurrentGrid, PartialStep, PartialWorkspace, imposed_ghosts_do_not_seed_from_env,
+    CurrentGrid, LocalTransfers, PartialStep, PartialWorkspace,
+    imposed_ghosts_do_not_seed_from_env, replaced_fluxes,
 };
 use crate::forcing::VolumeLimit;
 use crate::geometry::FlowArea;
@@ -49,6 +50,12 @@ pub(crate) struct Transfer {
     /// d discharge / d stage of the upstream cell; 0 or more.
     pub slope: f64,
     pub mode: TransferMode,
+    /// The flow from head water to tail water as the law gave it, before relaxation.
+    pub evaluated: f32,
+    /// The open area of a gate opening, relaxed with its flow; 0 for any other outlet.
+    pub open_area: f32,
+    /// The submergence of a gate opening, relaxed with its flow; 0 for any other outlet.
+    pub submergence: f32,
 }
 
 impl Transfer {
@@ -128,33 +135,6 @@ fn apply_transfers(
         terms.to_mut()[face] = FaceTerm::Flux { discharge };
     }
     Ok(())
-}
-
-/// The base balance of a local grid: `base` with each transfer added between two cells moved from
-/// its upstream to its downstream cell at its held discharge (no tangent), as the outer iteration
-/// that enters at the evaluation stage applies it. Borrowed when there is none.
-fn between_cells_base<'a>(
-    mesh: &crate::mesh::Mesh,
-    dt: f64,
-    held: &[Transfer],
-    base: &'a [f64],
-) -> std::borrow::Cow<'a, [f64]> {
-    if !held
-        .iter()
-        .any(|t| matches!(t.mode, TransferMode::AddBetweenCells { .. }))
-    {
-        return std::borrow::Cow::Borrowed(base);
-    }
-    let mut out = base.to_vec();
-    for t in held {
-        if matches!(t.mode, TransferMode::AddBetweenCells { .. }) {
-            let [a, b] = mesh.faces[t.face].cells;
-            let moved = dt * (t.sign * t.discharge);
-            out[a] -= moved;
-            out[b] += moved;
-        }
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// Face term in the outward direction of native connectivity column zero.
@@ -1487,6 +1467,8 @@ impl<'a> DiffusionWave<'a> {
                     self.active_cache.park(active.take());
                     self.report_storage(evaluations_before);
                     return Ok(self.finish_step(
+                        previous_stage,
+                        controls.theta,
                         stage,
                         &terms,
                         iterations,
@@ -1519,11 +1501,10 @@ impl<'a> DiffusionWave<'a> {
                         terms.to_mut()[limit.face] = FaceTerm::Flux { discharge: fresh };
                     }
                 }
-                // Native evaluates a local grid at the start of every later outer iteration.
-                // A local grid ends the step, so it waits while the flow test holds it open.
+                // Native evaluates a local grid at the start of every later outer iteration, also
+                // while the structure flows still move: the local iterations carry them on.
                 let p_partial = crate::prof::phase("dw.partial");
                 if controls.theta == 1.0
-                    && !gates_moving
                     && let Some(prepared) = prepared
                 {
                     if let Some(d) = self.newton_diag.as_mut() {
@@ -1560,10 +1541,6 @@ impl<'a> DiffusionWave<'a> {
                     if let Some(cells) = selected {
                         let cell_count = cells.len();
                         let active_pct = (100.0 * (cell_count as f64 / n as f64)) as f32;
-                        // The local grid starts from the step's base balance and adds the flux
-                        // terms; a transfer added between two cells is not one, so it joins the
-                        // balance here at the value this iteration applies (no tangent).
-                        let partial_base = between_cells_base(mesh, dt, &held, base_target);
                         let maybe_partial = self.partial_work.try_correction(
                             &cells,
                             PartialStep {
@@ -1573,10 +1550,16 @@ impl<'a> DiffusionWave<'a> {
                                 full: &self.matrix,
                                 stage_faces,
                                 prepared,
-                                base_target: &partial_base,
+                                base_target,
                                 late_sources,
                                 face_terms: &terms,
                                 limits: &limits,
+                                transfers: interior.map(|interior| LocalTransfers {
+                                    interior,
+                                    held: &held,
+                                    moving: gates_moving,
+                                    outers_before: outer_iterations,
+                                }),
                                 imposed,
                                 structures,
                                 controls,
@@ -1586,10 +1569,15 @@ impl<'a> DiffusionWave<'a> {
                             |i, z| self.storage.get(flow_area, beds, i, z),
                             self.solver.name(),
                         )?;
-                        if maybe_partial.is_none()
-                            && let Some(d) = self.newton_diag.as_mut()
-                        {
-                            d.note_partial_try_none();
+                        if maybe_partial.is_none() {
+                            if let Some(d) = self.newton_diag.as_mut() {
+                                d.note_partial_try_none();
+                            }
+                            // The full mesh goes on from this stage with the transfers held here.
+                            if let Some(interior) = interior {
+                                interior.evaluate(&stage)?;
+                                interior.applied(&held);
+                            }
                         }
                         if let Some(partial) = maybe_partial {
                             if let Some(d) = self.newton_diag.as_mut() {
@@ -1632,10 +1620,13 @@ impl<'a> DiffusionWave<'a> {
                             );
                             self.active_cache.park(active.take());
                             self.report_storage(evaluations_before);
-                            for &(face, discharge) in &partial.limited {
+                            let replaced = replaced_fluxes(&partial.held);
+                            for &(face, discharge) in partial.limited.iter().chain(&replaced) {
                                 terms.to_mut()[face] = FaceTerm::Flux { discharge };
                             }
                             return Ok(self.finish_step(
+                                previous_stage,
+                                controls.theta,
                                 partial.stage,
                                 &terms,
                                 iterations + 1,
@@ -2127,6 +2118,8 @@ impl<'a> DiffusionWave<'a> {
                     );
                     self.report_storage(evaluations_before);
                     return Ok(self.finish_step(
+                        previous_stage,
+                        controls.theta,
                         stage,
                         face_terms,
                         iterations,
@@ -2326,6 +2319,8 @@ impl<'a> DiffusionWave<'a> {
 
     fn finish_step(
         &self,
+        previous_stage: &[f64],
+        theta: f64,
         mut stage: Vec<f64>,
         terms: &[FaceTerm],
         iterations: usize,
@@ -2356,14 +2351,24 @@ impl<'a> DiffusionWave<'a> {
         // Every face reports its discharge at the accepted stage, including the faces a local
         // grid cut: native evaluates them again after the local correction (BaldEagle p18
         // BaldEagleCr at 34.83 h).
-        let discharge: Vec<f64> = match pool_for(self.workers.as_deref(), terms.len(), Cost::Light)
-        {
-            Some(pool) => parallel::discharges(pool, mesh, terms, &stage),
-            None => terms
-                .iter()
-                .enumerate()
-                .map(|(face, &term)| face_discharge(mesh, &stage, face, term))
-                .collect(),
+        let discharge_at = |face: usize| {
+            let term = terms[face];
+            if theta != 1.0
+                && let FaceTerm::Stage {
+                    conductance,
+                    elevation,
+                } = term
+            {
+                let (cell, sign) = mesh.boundary_cell(face).unwrap();
+                let gradient =
+                    stage_difference(theta, previous_stage[cell], stage[cell], elevation);
+                return f64::from(sign) * (conductance * gradient);
+            }
+            face_discharge(mesh, &stage, face, term)
+        };
+        let discharge = match pool_for(self.workers.as_deref(), terms.len(), Cost::Light) {
+            Some(pool) => parallel::discharges(pool, terms.len(), discharge_at),
+            None => (0..terms.len()).map(discharge_at).collect(),
         };
         floor(&mut stage);
         Step {
@@ -2501,6 +2506,16 @@ fn dry_and_unfed(
     }
     interior.applied(&transfers);
     Ok(true)
+}
+
+/// Both parts of a DW stage face use this step's prescribed ordinate. Only the
+/// physical cell varies between the explicit and implicit terms.
+pub(crate) fn stage_difference(theta: f64, start: f64, end: f64, imposed: f64) -> f64 {
+    if theta == 1.0 {
+        end - imposed
+    } else {
+        theta * (end - imposed) + (1.0 - theta) * (start - imposed)
+    }
 }
 
 /// The discharge of one face term at `stage`.
@@ -2788,9 +2803,9 @@ mod tests {
         ];
         let stage = vec![101.0, 100.0];
         engine.discharge_after_floor = false;
-        let off = engine.finish_step(stage.clone(), &terms, 0, 0.0);
+        let off = engine.finish_step(&[], 1.0, stage.clone(), &terms, 0, 0.0);
         engine.discharge_after_floor = true;
-        let on = engine.finish_step(stage, &terms, 0, 0.0);
+        let on = engine.finish_step(&[], 1.0, stage, &terms, 0, 0.0);
         assert_eq!(off.discharge[2], 2.0);
         assert_eq!(on.discharge[2], 1.0);
         // The returned stage is floored either way.
@@ -2814,6 +2829,33 @@ mod dry_step_tests {
             max_iterations: 40,
             native_iteration_cap: false,
             native_partial_structure_seeds: false,
+        }
+    }
+
+    #[test]
+    fn stage_flow_balances_the_storage_change_even_when_end_head_reverses() {
+        let area = two_cell_area();
+        let mut engine = DiffusionWave::new(&area, Box::new(SkylineSolver::new())).unwrap();
+        let terms = [
+            FaceTerm::Stage {
+                conductance: 100.0,
+                elevation: 101.5,
+            },
+            FaceTerm::Closed,
+            FaceTerm::Closed,
+        ];
+        for theta in [0.6, 1.0] {
+            let controls = StepControls {
+                theta,
+                ..controls()
+            };
+            let step = engine
+                .step(&[101.0, 101.0], &terms, &[0.0; 2], controls)
+                .unwrap();
+            let stored = 100.0 * (step.stage[0] - 101.0);
+            assert_eq!(step.stage[0] > 101.5, theta < 1.0);
+            assert!(step.discharge[0] < 0.0);
+            assert!((stored + controls.seconds * step.discharge[0]).abs() < 1e-9);
         }
     }
 
@@ -3114,6 +3156,9 @@ mod interior_flux_tests {
             mode: TransferMode::AddBetweenCells {
                 downstream_slope: 0.0,
             },
+            evaluated: 2.0,
+            open_area: 0.0,
+            submergence: 0.0,
         };
         let entry = [105.0, 101.0];
         for _ in 0..2 {
@@ -3164,6 +3209,9 @@ mod interior_flux_tests {
                 discharge: head * head,
                 slope: 2.0 * head,
                 mode: TransferMode::ReplaceFace,
+                evaluated: (head * head) as f32,
+                open_area: 0.0,
+                submergence: 0.0,
             }])
         }
     }
@@ -3254,6 +3302,9 @@ mod interior_flux_tests {
             mode: TransferMode::AddBetweenCells {
                 downstream_slope: 0.0,
             },
+            evaluated: 1.5,
+            open_area: 0.0,
+            submergence: 0.0,
         };
         for discharge in [0.0, 5.0] {
             let face_terms = [

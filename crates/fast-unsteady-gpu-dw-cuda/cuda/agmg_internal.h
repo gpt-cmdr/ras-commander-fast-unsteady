@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <vector>
 
 namespace fu_agmg_internal {
@@ -29,7 +30,7 @@ std::mutex& vram_mutex(int device);
  *
  * A pool is keyed by content: two sessions that upload the same bytes to one device get the same
  * buffer, with a reference count. Only arrays no kernel writes may go through it. A matching key
- * (length and a 128-bit digest) is confirmed byte for byte against the device copy before it is
+ * (length and a 128-bit digest) is confirmed byte for byte against the immutable upload image before it is
  * shared, so a session can never read another mesh's data. Off by default: `shared_upload` is
  * then a plain allocate-and-copy and no digest is formed.
  */
@@ -37,7 +38,12 @@ void set_shared_buffers(bool on);
 bool shared_buffers();
 
 /* Allocate (or share) a device copy of `bytes` host bytes on the current device. */
-cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes);
+struct SharedDigest;
+// Only pass an owner when its lifetime guarantees *src cannot change or be recycled.
+// Entries keep a weak reference, never extending the caller's raw-array lifetime.
+cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes,
+                          const std::shared_ptr<const void>& owner = {},
+                          const SharedDigest* known = nullptr);
 
 /* What a pool knows an array by. */
 struct SharedDigest {

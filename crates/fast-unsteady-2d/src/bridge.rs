@@ -1,8 +1,9 @@
 //! Geometry and precomputed hydraulic curves for same-area SA/2D bridges (routing type 32).
 //!
 //! The geometry footprint and approach samples are separate from the centerline
-//! face sequence. The DW trial applies rating-curve drag experimentally. The route
-//! precheck still refuses bridge solves while the momentum coupling is unqualified.
+//! face sequence. The route precheck refuses each bridge under [`KEY`]; with that opt-in a
+//! fixed-step 2D-only diffusion-wave or SWE-ELM area applies rating-curve drag on the bridge
+//! faces ([`DwBridges`]) and writes the `2D Bridges` output. See `docs/2d-bridges.md`.
 
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage;
@@ -14,6 +15,33 @@ use std::collections::BTreeSet;
 const ROOT: &str = "Geometry/Structures";
 const ATTRIBUTES: &str = "Geometry/Structures/Attributes";
 const AREAS: &str = "Geometry/2D Flow Areas/Attributes";
+
+/// Refusal and opt-in key of mode-32 SA/2D bridges inside one 2D flow area.
+pub const KEY: &str = "geometry.2d_bridges";
+
+/// The `Mode` of a routing-type-32 SA/2D bridge in `Geometry/Structures/Attributes`.
+pub const MODE: &str = "Bridge Opening";
+
+/// One refusal detail per mode-32 bridge, in structure-table order. The bridge form itself is
+/// validated when the opted-in model is read.
+pub fn refusal_details(bundle: &Bundle) -> Result<Vec<String>, String> {
+    let h = &bundle.h5;
+    if !h.exists(ATTRIBUTES)? {
+        return Ok(Vec::new());
+    }
+    let rows = h.compound_strings(ATTRIBUTES, &["Type", "Mode", "US SA/2D", "Connection"])?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row[0] == "Connection" && row[1] == MODE)
+        .map(|row| {
+            format!(
+                "{} (2D bridge in {}): rating-curve bridge hydraulics require \
+                 --allow-unqualified-feature {KEY}",
+                row[3], row[2]
+            )
+        })
+        .collect())
+}
 
 /// One stage sample interval along an outside bridge cross section.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,14 +116,68 @@ impl Default for Controller {
     }
 }
 
+/// Gains of the drag controller: proportional (on the error rate), integral (on the error),
+/// derivative (on the change of the rate), the rate smoothing and the weight of the new error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Gains {
+    pub proportional: f64,
+    pub integral: f64,
+    pub derivative: f64,
+    pub smoothing: f64,
+    pub blend: f64,
+}
+
+impl Gains {
+    /// The diffusion-wave gains: 5, 0.1 and 5, rate smoothing 0.1, error blend 0.5.
+    pub const DIFFUSION_WAVE: Self = Self {
+        proportional: 5.0,
+        integral: 0.1,
+        derivative: 5.0,
+        smoothing: 0.1,
+        blend: 0.5,
+    };
+
+    /// `FAST_UNSTEADY_BRIDGE_PID=kp:ki:kd:smoothing:blend` (qualification knob, unset by
+    /// default; `,` also separates) replaces the gains; any other value keeps `default` and
+    /// says so.
+    fn from_env(default: Self) -> Self {
+        let Ok(text) = std::env::var("FAST_UNSTEADY_BRIDGE_PID") else {
+            return default;
+        };
+        let values: Vec<f64> = text
+            .split([',', ':'])
+            .filter_map(|v| v.trim().parse().ok())
+            .filter(|v: &f64| v.is_finite())
+            .collect();
+        match values[..] {
+            [proportional, integral, derivative, smoothing, blend] => Self {
+                proportional,
+                integral,
+                derivative,
+                smoothing,
+                blend,
+            },
+            _ => {
+                eprintln!("fast-unsteady: FAST_UNSTEADY_BRIDGE_PID={text:?} ignored (5 numbers)");
+                default
+            }
+        }
+    }
+}
+
 impl Controller {
+    #[cfg(test)]
     fn advance(&mut self, discharge: f32, error: f64, seconds: f64) {
-        let error = 0.5 * self.error + 0.5 * error;
-        let rate = ((error - self.error) / seconds) * 0.1 + (1.0 - 0.1) * self.rate;
-        // The DW coefficients are both 5. The integral term is 0.1 times the error.
-        let proportional = 5.0 * rate;
-        let derivative = ((rate - self.rate) * 5.0) / seconds;
-        let drag = self.drag + ((proportional + 0.1 * error) + derivative) * seconds;
+        self.advance_with(Gains::DIFFUSION_WAVE, discharge, error, seconds);
+    }
+
+    fn advance_with(&mut self, gains: Gains, discharge: f32, error: f64, seconds: f64) {
+        let error = (1.0 - gains.blend) * self.error + gains.blend * error;
+        let rate = ((error - self.error) / seconds) * gains.smoothing
+            + (1.0 - gains.smoothing) * self.rate;
+        let proportional = gains.proportional * rate;
+        let derivative = ((rate - self.rate) * gains.derivative) / seconds;
+        let drag = self.drag + ((proportional + gains.integral * error) + derivative) * seconds;
         *self = if drag < 1.0 || discharge.abs() < 1e-6_f32 {
             Self::default()
         } else {
@@ -107,15 +189,45 @@ impl Controller {
 /// The headwater the drag controller aims at: the largest of the free-flow headwater, the
 /// tailwater and the in-range submerged headwater. With `direct` (opt-in, assumption) it is the
 /// rating lookup's value as it is.
-fn rated_headwater(rating: &RatingFamily, flow: f32, tailwater: f32, direct: bool) -> f32 {
-    if direct {
-        return rating.direct_headwater(flow, tailwater);
+fn rated_headwater(rating: &RatingFamily, flow: f32, tailwater: f32, lookup: Lookup) -> f32 {
+    let direct = || rating.direct_headwater(flow, tailwater);
+    let rated = rating.free_headwater(flow).0.max(tailwater);
+    match lookup {
+        Lookup::Direct => direct(),
+        Lookup::MaxDirect => rated.max(direct()),
+        Lookup::Max => rating
+            .submerged_headwater(flow, tailwater)
+            .map_or(rated, |submerged| rated.max(submerged.elevation)),
     }
-    let mut rated = rating.free_headwater(flow).0.max(tailwater);
-    if let Some(submerged) = rating.submerged_headwater(flow, tailwater) {
-        rated = rated.max(submerged.elevation);
+}
+
+/// How the controller's rated headwater is formed from the family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    /// The largest of the free-flow headwater, the tailwater and the in-range submerged one.
+    Max,
+    /// The lookup's value as it is (opt-in, assumption).
+    Direct,
+    /// The largest of the free-flow headwater, the tailwater and the lookup's value, which
+    /// extrapolates the outer curve pairs outside the tailwater range.
+    MaxDirect,
+}
+
+impl Lookup {
+    /// `FAST_UNSTEADY_BRIDGE_LOOKUP=max|direct|max-direct` (qualification knob) replaces
+    /// `default`; any other value keeps it and says so.
+    fn from_env(default: Self) -> Self {
+        match std::env::var("FAST_UNSTEADY_BRIDGE_LOOKUP").as_deref() {
+            Err(_) => default,
+            Ok("max") => Self::Max,
+            Ok("direct") => Self::Direct,
+            Ok("max-direct") => Self::MaxDirect,
+            Ok(other) => {
+                eprintln!("fast-unsteady: FAST_UNSTEADY_BRIDGE_LOOKUP={other:?} ignored");
+                default
+            }
+        }
     }
-    rated
 }
 
 /// One independently initialized bridge set for a DW run.
@@ -123,8 +235,8 @@ pub(crate) struct DwBridges<'a> {
     bridges: &'a [Bridge],
     controllers: Vec<Controller>,
     drag: Vec<(usize, f64)>,
-    /// Take the rating lookup's headwater as it is (opt-in, assumption).
-    direct_lookup: bool,
+    lookup: Lookup,
+    gains: Gains,
 }
 
 impl<'a> DwBridges<'a> {
@@ -149,9 +261,10 @@ impl<'a> DwBridges<'a> {
         Ok(())
     }
 
-    pub(crate) fn new(bridges: &'a [Bridge], direct_lookup: bool) -> Self {
+    pub(crate) fn new(bridges: &'a [Bridge]) -> Self {
         Self {
-            direct_lookup,
+            lookup: Lookup::from_env(Lookup::Direct),
+            gains: Gains::from_env(Gains::DIFFUSION_WAVE),
             bridges,
             controllers: bridges.iter().map(|_| Controller::default()).collect(),
             drag: Vec::with_capacity(bridges.iter().map(|bridge| bridge.faces.len()).sum()),
@@ -172,8 +285,20 @@ impl<'a> DwBridges<'a> {
                 headwater,
                 tailwater,
             } = measure(area, bridge, stages, discharges);
-            let rated = rated_headwater(&bridge.rating, q.abs(), tailwater, self.direct_lookup);
-            state.advance(q, f64::from(rated) - f64::from(headwater), seconds);
+            // Below the free-flow curve's zero-flow stage the controller stays reset (on the
+            // 7.0.2 p05 bridge fixture no native row has a live controller there).
+            let below_curve = bridge
+                .rating
+                .free_flow()
+                .first()
+                .is_some_and(|point| headwater < point.headwater);
+            if below_curve {
+                *state = Controller::default();
+            } else {
+                let rated = rated_headwater(&bridge.rating, q.abs(), tailwater, self.lookup);
+                let error = f64::from(rated) - f64::from(headwater);
+                state.advance_with(self.gains, q, error, seconds);
+            }
             if state.drag > 1.0 {
                 let roughness_factor = state.drag.sqrt();
                 self.drag
@@ -219,7 +344,9 @@ impl<'a> DwBridges<'a> {
                     headwater,
                     tailwater,
                 } = measure(area, bridge, stages, discharges);
-                let head_loss = if flow == 0.0 {
+                // Native reports no head loss at a near-zero flow (SWE-ELM swebr row 279:
+                // 1.5e-9 cfs, head loss 0).
+                let head_loss = if flow.abs() < 1e-6 {
                     0.0
                 } else {
                     headwater - tailwater
@@ -312,7 +439,7 @@ impl Bridge {
         let selected: Vec<_> = fields
             .into_iter()
             .enumerate()
-            .filter(|(_, row)| row[0] == "Connection" && row[1] == "Bridge Opening")
+            .filter(|(_, row)| row[0] == "Connection" && row[1] == MODE)
             .collect();
         if selected.is_empty() {
             return Ok(Vec::new());
@@ -650,6 +777,26 @@ mod tests {
         assert_eq!((state.drag, state.error, state.rate), (1.0, 0.0, 0.0));
         state.advance(10.0, -2.0, 5.0);
         assert_eq!((state.drag, state.error, state.rate), (1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn controller_gains_scale_each_term() {
+        let mut dw = Controller::default();
+        dw.advance_with(Gains::DIFFUSION_WAVE, 10.0, 2.0, 5.0);
+        let mut legacy = Controller::default();
+        legacy.advance(10.0, 2.0, 5.0);
+        assert_eq!(dw.drag, legacy.drag);
+        // Integral only: drag = 1 + ki * (blend * error) * dt.
+        let integral = Gains {
+            proportional: 0.0,
+            integral: 0.2,
+            derivative: 0.0,
+            smoothing: 0.1,
+            blend: 0.5,
+        };
+        let mut state = Controller::default();
+        state.advance_with(integral, 10.0, 2.0, 5.0);
+        assert!((state.drag - 2.0).abs() < 1e-12);
     }
 
     #[test]

@@ -35,6 +35,9 @@ pub struct LateralMesh {
     /// Native results match whole pieces when 1D-2D sweeps are configured and midpoint halves
     /// otherwise.
     pub whole_pieces: bool,
+    /// The plan's 1D-2D weir submergence decay exponent (1 when the plan does not carry it):
+    /// HEC-RAS 7.0.2 raises each crest piece's submergence factor to it (BaldEagle p13, at 3).
+    pub decay: f32,
     /// One circular culvert group through the structure into the 2D area, if any. It discharges
     /// into the receiving cell of the tailwater interval holding its barrel station.
     pub(crate) culvert: Option<crate::lateral_culvert::Group>,
@@ -80,6 +83,10 @@ pub struct LateralPiece {
     pub tailwater_points: [usize; 2],
     /// Index in the saved segments, which can contain several hydraulic pieces.
     pub segment: usize,
+    /// The headwater section pair straddles a river bridge or other in-reach structure. HEC-RAS
+    /// 7.0.2 passes no flow over such a piece (BaldEagle p13 RS 21200, whose last segment lies
+    /// between RS 15496 and RS 14914 across the bridge at RS 15127).
+    pub across_structure: bool,
 }
 
 impl LateralPiece {
@@ -90,6 +97,9 @@ impl LateralPiece {
         tailwater: Option<f32>,
         coefficient: f32,
     ) -> (f32, f32, f32) {
+        if self.across_structure {
+            return (0.0, 0.0, 0.0);
+        }
         let [upstream, downstream] = self.headwater_ends;
         let left = stages[upstream];
         let change = stages[downstream] - left;
@@ -309,23 +319,91 @@ impl LateralMesh {
         stages: &[f32],
         tailwater: Option<f32>,
     ) -> (f32, f32, f32) {
-        let line = self.water_line(piece, stages);
+        self.hydraulics_with(piece, stages, tailwater, |_| tailwater)
+    }
+
+    /// [`Self::hydraulics`] for piece `index`, with every piece's receiving-cell stage in
+    /// `tails` (None when dry). Each evaluated half takes the tailwater at its centre, linear
+    /// between the receiving cells' stages, each held at the midpoint of its tailwater
+    /// face-point interval (see [`Self::tailwater_at`]).
+    pub fn hydraulics_in(
+        &self,
+        index: usize,
+        stages: &[f32],
+        tails: &[Option<f32>],
+    ) -> (f32, f32, f32) {
+        let piece = &self.pieces[index];
+        self.hydraulics_with(piece, stages, tails[index], |x| {
+            self.tailwater_at(index, 0.5 * (x[0] + x[1]), tails)
+        })
+    }
+
+    fn hydraulics_with(
+        &self,
+        piece: &LateralPiece,
+        stages: &[f32],
+        own: Option<f32>,
+        tail: impl Fn([f32; 2]) -> Option<f32>,
+    ) -> (f32, f32, f32) {
         let mut total = (0.0f32, 0.0f32, 0.0f32);
+        if piece.across_structure {
+            return total;
+        }
+        let line = self.water_line(piece, stages);
         for x in self.halves(piece) {
-            if !self.passes(piece, line, x, tailwater) {
+            if !self.passes(piece, line, x, own) {
                 continue;
             }
             let (q, derivative, ratio) = crate::lateral_weir::mesh_discharge_line(
                 x,
                 piece.line,
                 line,
-                tailwater,
+                tail(x),
                 self.coefficient,
                 None,
+                self.decay,
             );
             total = (total.0 + q, total.1 + derivative, total.2.max(ratio));
         }
         total
+    }
+
+    /// Index of the tailwater face-point interval holding station `x`.
+    fn interval(&self, x: f32) -> usize {
+        self.tailwater_stations
+            .partition_point(|&station| station <= x)
+            .saturating_sub(1)
+    }
+
+    /// The tailwater at crest station `x` of piece `index`: linear between the stage of the
+    /// piece's receiving cell, held at the midpoint of its tailwater interval, and the stage of
+    /// the neighbouring interval's cell on the side of `x`, held at that interval's midpoint.
+    /// A dry or missing neighbour leaves the piece's own cell stage.
+    ///
+    /// HEC-RAS 7.0.2 splits a crest piece at its interval midpoint for this reason. With the
+    /// rule, BaldEagle p13's RS 74000 segment 11 enters submergence within 0.007 cfs of native
+    /// (78.4575 against 78.4511 cfs at 31 h, where the receiving cell's own stage gives 78.2017).
+    pub fn tailwater_at(&self, index: usize, x: f32, tails: &[Option<f32>]) -> Option<f32> {
+        let own = tails[index]?;
+        let mid = |k: usize| {
+            self.tailwater_stations
+                .get(k..k + 2)
+                .map(|pair| 0.5 * (pair[0] + pair[1]))
+        };
+        let j = self.interval(self.pieces[index].station[0]);
+        let Some(m) = mid(j) else {
+            return Some(own);
+        };
+        let k = if x < m { j.checked_sub(1) } else { Some(j + 1) };
+        let Some((k, mk)) = k.and_then(|k| mid(k).map(|mk| (k, mk))) else {
+            return Some(own);
+        };
+        let neighbour = self
+            .pieces
+            .iter()
+            .position(|piece| self.interval(piece.station[0]) == k)
+            .and_then(|i| tails[i]);
+        Some(neighbour.map_or(own, |other| (other - own) * (x - m) / (mk - m) + own))
     }
 
     /// The piece, or its two halves when the tailwater midpoint lies strictly inside it.
@@ -369,9 +447,12 @@ impl LateralMesh {
         stages: &[f32],
         tailwater: Option<f32>,
     ) -> WeirCalls {
+        let mut result = WeirCalls::default();
+        if piece.across_structure {
+            return result;
+        }
         let line = self.water_line(piece, stages);
         let [slope, intercept] = line;
-        let mut result = WeirCalls::default();
         for mut x in self.halves(piece) {
             if !self.passes(piece, line, x, tailwater) {
                 continue;
@@ -426,9 +507,9 @@ pub(crate) fn assemble(
 ) -> Result<(), Refusal> {
     let mut segments = vec![[0.0f32; 2]; model.net.nodes];
     for ((weir, tailwater), transfers) in model.mesh_laterals.iter().zip(tailwater).zip(transfers) {
-        for ((piece, &tail), transfer) in weir.pieces.iter().zip(tailwater).zip(transfers) {
+        for ((index, piece), transfer) in weir.pieces.iter().enumerate().zip(transfers.iter_mut()) {
             let upstream = piece.headwater_ends[0];
-            let (q, slope, _) = weir.hydraulics(piece, &assembler.z, tail);
+            let (q, slope, _) = weir.hydraulics_in(index, &assembler.z, tailwater);
             *transfer = q;
             segments[upstream][0] += q;
             segments[upstream][1] += slope;
@@ -725,6 +806,7 @@ fn split_crest(
                 headwater_weights: station.map(|x| (x - x0) / (x1 - x0)),
                 tailwater_points: [tailwater[tw].0, tailwater[tw + 1].0],
                 segment: stations.partition_point(|&value| value <= left) - 1,
+                across_structure: false,
             }
         })
         .collect()
@@ -775,6 +857,18 @@ pub(crate) fn read(
     }
 
     let count = usize::try_from(count).map_err(|_| Refusal::invalid("too many structures"))?;
+    let decay = match bundle
+        .summary
+        .plan_parameters
+        .get("1D-2D Weir Flow Submergence Decay Exponent")
+    {
+        None => 1.0,
+        Some(value) => value
+            .as_f64()
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| Refusal::invalid("invalid 1D-2D weir submergence decay exponent"))?,
+    };
     let names = h.compound_strings(
         ATTRIBUTES,
         &[
@@ -918,6 +1012,18 @@ pub(crate) fn read(
         ));
     }
 
+    // Sections followed by a river bridge or another in-reach structure: NODE2ICS names the
+    // section just upstream of each internal-boundary node.
+    let structure_sections: Vec<usize> = names
+        .iter()
+        .zip(&nodes)
+        .filter(|(fields, _)| fields.first().is_some_and(|kind| kind != "Lateral"))
+        .filter_map(|(_, &node)| {
+            let node = (node as usize).checked_sub(1)?;
+            let section = *node2ics.get(node)?;
+            usize::try_from(section).ok()?.checked_sub(1)
+        })
+        .collect();
     let mut result = Vec::with_capacity(count);
     let mut recognized = vec![false; node2ibc.len()];
     for (id, fields) in names.iter().enumerate() {
@@ -1070,7 +1176,10 @@ pub(crate) fn read(
             last,
         );
         let axis_stations: Vec<f32> = source.iter().map(|point| point.1).collect();
-        let pieces = split_crest(crest, &stations, &headwater, &tailwater, &axis_stations);
+        let mut pieces = split_crest(crest, &stations, &headwater, &tailwater, &axis_stations);
+        for piece in &mut pieces {
+            piece.across_structure = structure_sections.contains(&piece.headwater_ends[0]);
+        }
         let output_headwater = headwater_sections(source, &fields[8..10], xs)?;
         let culvert = match culvert_gravity {
             Some(gravity) if culvert_groups[id] != 0.0 => {
@@ -1110,6 +1219,7 @@ pub(crate) fn read(
             tailwater_stations,
             pieces,
             whole_pieces: false,
+            decay,
             culvert,
             gate,
         });
@@ -1193,6 +1303,80 @@ mod bridge_rows {
 
 #[cfg(test)]
 mod tests {
+    use super::{LateralMesh, LateralPiece};
+
+    /// A flat crest at 0 ft over three 10 ft tailwater intervals, one piece each, with the
+    /// headwater line between sections 0 and 1.
+    fn three_intervals() -> LateralMesh {
+        let piece = |a: f32| LateralPiece {
+            station: [a, a + 10.0],
+            crest: [0.0; 2],
+            line: [0.0; 2],
+            crest_ends: [0.0; 2],
+            headwater_ends: [0, 1],
+            headwater_weights: [a / 30.0, (a + 10.0) / 30.0],
+            tailwater_points: [0, 1],
+            segment: 0,
+            across_structure: false,
+        };
+        LateralMesh {
+            name: String::new(),
+            area: String::new(),
+            node: 0,
+            coefficient: 1.0,
+            maximum_submergence: 1.0,
+            stations: vec![0.0, 30.0],
+            output_headwater: Vec::new(),
+            report_station: 0.0,
+            headwater_sections: vec![0, 1],
+            headwater_stations: vec![0.0, 30.0],
+            tailwater_points: vec![0, 1, 2, 3],
+            tailwater_stations: vec![0.0, 10.0, 20.0, 30.0],
+            pieces: vec![piece(0.0), piece(10.0), piece(20.0)],
+            whole_pieces: false,
+            decay: 1.0,
+            culvert: None,
+            gate: None,
+        }
+    }
+
+    #[test]
+    fn tailwater_is_linear_between_interval_midpoints() {
+        let weir = three_intervals();
+        let tails = [Some(1.0), Some(2.0), None];
+        // At its own midpoint a piece sees its receiving cell's stage.
+        assert_eq!(weir.tailwater_at(1, 15.0, &tails), Some(2.0));
+        // Towards the wet neighbour, linear to that cell's stage at its midpoint.
+        assert_eq!(weir.tailwater_at(1, 12.5, &tails), Some(1.75));
+        assert_eq!(weir.tailwater_at(1, 5.0, &tails), Some(1.0));
+        // Towards a dry neighbour, or past the end of the structure, the own stage.
+        assert_eq!(weir.tailwater_at(1, 17.5, &tails), Some(2.0));
+        assert_eq!(weir.tailwater_at(0, 2.5, &tails), Some(1.0));
+        // A dry receiving cell has no tailwater.
+        assert_eq!(weir.tailwater_at(2, 25.0, &tails), None);
+    }
+
+    #[test]
+    fn a_piece_across_a_river_structure_passes_no_flow() {
+        let mut weir = three_intervals();
+        let stages = [10.0_f32, 10.0];
+        let tails = [Some(1.0), Some(2.0), None];
+        let (q, _, _) = weir.hydraulics_in(1, &stages, &tails);
+        assert!(q > 0.0);
+        assert!(weir.pieces[1].hydraulics(&stages, Some(2.0), 1.0).0 > 0.0);
+        weir.pieces[1].across_structure = true;
+        assert_eq!(weir.hydraulics_in(1, &stages, &tails), (0.0, 0.0, 0.0));
+        assert_eq!(
+            weir.pieces[1].hydraulics(&stages, Some(2.0), 1.0),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(
+            weir.weir_calls(&weir.pieces[1], &stages, Some(2.0))
+                .calls
+                .is_empty()
+        );
+    }
+
     #[test]
     fn execution_text_station_fills_eight_characters() {
         for (stored, text) in [

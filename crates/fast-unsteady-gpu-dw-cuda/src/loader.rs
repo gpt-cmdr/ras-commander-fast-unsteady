@@ -648,6 +648,7 @@ type DwLastErrorFn = unsafe extern "C" fn(*const FuGpuDwHandle) -> *const c_char
 struct DwSymbols {
     fn_create: DwCreateFn,
     fn_step: DwStepFn,
+    fn_gridded: Option<DwStepFn>,
     fn_read_state: DwReadStateFn,
     fn_read_prev_stage: DwReadPrevStageFn,
     fn_destroy: DwDestroyFn,
@@ -936,6 +937,7 @@ impl AgmgLibrary {
                     Some(fn_destroy),
                     Some(fn_last_error),
                 ) => Some(DwSymbols {
+                    fn_gridded: load_sym_opt::<DwStepFn>(lib.handle, "fu_gpu_dw_step_gridded"),
                     fn_create,
                     fn_step,
                     fn_read_state,
@@ -1290,6 +1292,13 @@ impl AgmgLibrary {
         self.dw_syms.is_some()
     }
 
+    /// Can this plugin route per-cell gross rainfall on the device?
+    pub fn has_gridded_rain(&self) -> bool {
+        self.dw_syms
+            .as_ref()
+            .is_some_and(|s| s.fn_gridded.is_some())
+    }
+
     /// Shared static device buffers of concurrent sessions: the most bytes resident at once, and
     /// the most bytes sharing avoided at once. `None` when the plugin does not export them.
     pub fn dw_shared_peak(&self) -> Option<(u64, u64)> {
@@ -1418,9 +1427,28 @@ impl GpuDwHandle {
         &mut self,
         input: &CudaDwStepInput,
     ) -> Result<CudaDwStepOutput, (FfiStatus, String)> {
+        // SAFETY: identical pointer contract, ordinary volumetric sources.
+        unsafe { self.step_kind(input, false) }
+    }
+
+    pub(crate) unsafe fn step_kind(
+        &mut self,
+        input: &CudaDwStepInput,
+        gridded: bool,
+    ) -> Result<CudaDwStepOutput, (FfiStatus, String)> {
+        let step = if gridded {
+            self.syms.fn_gridded.ok_or_else(|| {
+                (
+                    FfiStatus::InvalidArg,
+                    "plugin lacks gridded rainfall".into(),
+                )
+            })?
+        } else {
+            self.syms.fn_step
+        };
         let mut out = CudaDwStepOutput::default();
         // SAFETY: caller guarantees `input` pointers are valid for the duration of this call.
-        let rc = unsafe { (self.syms.fn_step)(self.raw, input, &mut out) };
+        let rc = unsafe { step(self.raw, input, &mut out) };
         let status = FfiStatus::from_code(rc);
         if status == FfiStatus::Ok {
             Ok(out)

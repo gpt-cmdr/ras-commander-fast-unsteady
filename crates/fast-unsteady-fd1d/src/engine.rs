@@ -1444,8 +1444,12 @@ impl<'m> Engine<'m> {
                 run.spill =
                     weir.initial_spill(m, &self.zold, &self.qold, &mut run.flow, &self.pools)?;
                 if let Some(pool) = weir.pool_index() {
-                    // The computed start works out the pool spill of the first weir only.
-                    let spill = if index == 0 {
+                    // A weir into a pool that starts above its crest books its submerged spill
+                    // (Baxter p02, Southside: -81.51 cfs on the first native row). Otherwise the
+                    // computed start works out the pool spill of the first weir only.
+                    let spill = if weir.pool_starts_submerged(&self.pools) {
+                        run.spill.total
+                    } else if index == 0 {
                         m.initial_pool_spill
                     } else {
                         0.0
@@ -1757,7 +1761,12 @@ impl<'m> Engine<'m> {
         out.flow.extend_from_slice(&self.qold);
         if let Some((first, rest)) = self.laterals.split_first() {
             for (node, &flow) in first.flow.iter().enumerate() {
-                let spill = rest.iter().fold(flow, |total, run| total + run.flow[node]);
+                let mut spill = rest.iter().fold(flow, |total, run| total + run.flow[node]);
+                // Lateral weirs into 2D areas beside the pools (BaldEagle p13): HEC-RAS 7.0.2
+                // books their flow at the same sections.
+                if let Some(&mesh) = self.mesh_lateral.get(node) {
+                    spill += mesh;
+                }
                 out.flow_lateral.push(if self.m.lateral_inflow.is_empty() {
                     spill
                 } else {

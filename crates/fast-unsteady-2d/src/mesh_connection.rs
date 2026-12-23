@@ -806,6 +806,39 @@ impl MeshConnection {
         previous: &[f64],
     ) -> Vec<[[f32; 2]; 2]> {
         let points = Self::face_point_stages(side, stage, previous);
+        Self::half_lines_through(side, stage, &points)
+    }
+
+    /// [`Self::half_lines`] of an SWE-ELM side: a point whose mesh face section is wet in the
+    /// last accepted sweep (`face_stage`, above the face's minimum elevation) takes that section
+    /// stage on both sides, the rule of the SWE-ELM breach tail water. Otherwise each side takes
+    /// the current stage of its own perimeter cell, as on diffusion wave.
+    pub(crate) fn sweep_half_lines(
+        side: &ConnectionSide,
+        stage: &[f64],
+        face_stage: &dyn Fn(usize) -> f64,
+    ) -> Vec<[[f32; 2]; 2]> {
+        let n = side.stations.len();
+        let points: Vec<[f32; 2]> = (0..n)
+            .map(|j| {
+                if let Some(face) = side.point_faces[j] {
+                    let water = face_stage(face);
+                    if water > f64::from(side.point_face_inverts[j]) {
+                        return [water as f32; 2];
+                    }
+                }
+                let own = |interval: usize| stage[side.cells[interval]] as f32;
+                [own(j.saturating_sub(1)), own(j.min(n - 2))]
+            })
+            .collect();
+        Self::half_lines_through(side, stage, &points)
+    }
+
+    fn half_lines_through(
+        side: &ConnectionSide,
+        stage: &[f64],
+        points: &[[f32; 2]],
+    ) -> Vec<[[f32; 2]; 2]> {
         (0..side.cells.len())
             .map(|i| {
                 let [a, b] = [side.stations[i], side.stations[i + 1]];

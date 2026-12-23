@@ -1,6 +1,6 @@
 //! Exact (strict-safe) speed-ups that can be switched off for A/B checks.
 //!
-//! Each one returns bit-for-bit what the code without it computes; perf-4 proved that on every
+//! Each one returns bit-for-bit what the code without it computes; a performance study showed that on every
 //! qualified 2D case with MKL and faer. `FAST_UNSTEADY_2D_OFF` takes a comma-separated list of
 //! the names below (or `all`) and turns those off, for timing and for re-proving parity.
 //!

@@ -11,6 +11,7 @@
 pub mod build;
 pub mod chunked;
 pub mod image;
+pub mod stage;
 pub mod writer;
 
 pub use writer::{Attr, Dataset, File, H5Type, Storage, Values};
@@ -48,6 +49,103 @@ impl From<std::io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Sets how many threads inflate HDF5 chunks on read and deflate them on write.
+pub const IO_THREADS_ENV: &str = "FAST_UNSTEADY_IO_THREADS";
+
+#[cfg(feature = "parallel")]
+thread_local! {
+    static LOCAL_POOL: std::cell::RefCell<Option<std::sync::Arc<CodecPool>>> = const {std::cell::RefCell::new(None)};
+}
+
+/// Use a storm's own Rayon pool for the driver thread's HDF work. Avoids
+/// initializing the shared codec pool under the first storm's CPU mask.
+#[cfg(feature = "parallel")]
+pub fn with_codec_pool<T>(pool: std::sync::Arc<rayon::ThreadPool>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::sync::Arc<CodecPool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_POOL.set(self.0.take());
+        }
+    }
+    let _restore = Restore(LOCAL_POOL.replace(Some(pool)));
+    f()
+}
+
+/// The pool on which the chunks of large datasets are inflated ([`chunked`]) and deflated
+/// ([`writer`]), or `None` for the calling thread alone.
+///
+/// It has [`IO_THREADS_ENV`] threads when that holds a positive integer, else one for each CPU
+/// this process may use. It is not rayon's global pool, so a solve pinned with
+/// `RAYON_NUM_THREADS=1` still reads and writes its files on every CPU it may use; its solver
+/// threads are set by `--threads`. Every chunk is an independent zlib stream, so the bytes read
+/// and written do not depend on the pool's size.
+#[cfg(feature = "parallel")]
+pub(crate) fn codec_pool() -> Option<std::sync::Arc<CodecPool>> {
+    if let Some(pool) = LOCAL_POOL.with_borrow(Clone::clone) {
+        return Some(pool);
+    }
+    static POOL: std::sync::OnceLock<Option<std::sync::Arc<CodecPool>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = io_threads(std::env::var(IO_THREADS_ENV).ok().as_deref());
+        if threads < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("fu-hdf-io-{i}"))
+            .build()
+            .ok()
+            .map(std::sync::Arc::new)
+    })
+    .clone()
+}
+
+#[cfg(not(feature = "parallel"))]
+pub(crate) fn codec_pool() -> Option<std::sync::Arc<CodecPool>> {
+    None
+}
+
+#[cfg(feature = "parallel")]
+pub(crate) type CodecPool = rayon::ThreadPool;
+/// Without the `parallel` feature there is no pool.
+#[cfg(not(feature = "parallel"))]
+pub(crate) type CodecPool = std::convert::Infallible;
+
+/// The codec thread count for a value of [`IO_THREADS_ENV`]. A value that is not a positive
+/// integer is ignored.
+#[cfg(feature = "parallel")]
+fn io_threads(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// The pool a solve's staging thread may compress on, asked for on the solve's own thread.
+///
+/// `None` when the solve runs on a pool of its own ([`with_codec_pool`]): the staging thread then
+/// compresses by itself. It inherits the worker's CPUs. The shared pool must not start under one
+/// worker's CPU mask, and the solve holds a thread of its own pool while it waits for the stage,
+/// which with one thread would never end.
+pub(crate) fn staging_pool() -> Option<std::sync::Arc<CodecPool>> {
+    #[cfg(feature = "parallel")]
+    if LOCAL_POOL.with_borrow(Option::is_some) {
+        return None;
+    }
+    codec_pool()
+}
+
+/// Limit active finalizers to two and reserve at least two codec workers
+/// per finalizer when the codec pool has four or more threads.
+pub fn writer_count() -> usize {
+    #[cfg(feature = "parallel")]
+    if codec_pool().is_some_and(|pool| pool.current_num_threads() >= 4) {
+        return 2;
+    }
+    1
+}
 
 /// Collects the many small stored chunks of a results file into few system calls.
 const WRITE_BUFFER_BYTES: usize = 1 << 20;
@@ -90,4 +188,17 @@ pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
     }
     std::fs::rename(&staging, path)?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod tests {
+    #[test]
+    fn io_threads_takes_a_positive_count_or_every_cpu() {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(super::io_threads(Some("3")), 3);
+        assert_eq!(super::io_threads(Some(" 1 ")), 1);
+        for ignored in [None, Some(""), Some("0"), Some("-2"), Some("two")] {
+            assert_eq!(super::io_threads(ignored), cpus, "{ignored:?}");
+        }
+    }
 }

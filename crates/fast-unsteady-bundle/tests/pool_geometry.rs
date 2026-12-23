@@ -1,0 +1,259 @@
+//! Plans on one mesh share geometry values in a pool that shares geometry.
+//!
+//! Two scratch bundles are built from nothing but group, attribute and dataset names: the same
+//! `Geometry` group under different plan forcing, and then a `Geometry` group that differs in one
+//! value. Then plans compiled from one geometry at different times, and plans that differ in an
+//! attribute other than those times. No retained project data is read.
+
+use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::pool::Pool;
+use fast_unsteady_h5::build::{attr_f32, attr_i32, attr_str, f32_dataset};
+use fast_unsteady_h5::{File, write_new};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const RELEASE: &str = "HEC-RAS 7.0.2 October 2026";
+const SHORT_ID: &str = "SYNTH";
+
+/// A scratch folder removed when the test ends, pass or fail.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("fu-pool-geometry-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch folder");
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A plan whose `Geometry` group holds one area table (`cells`) and whose event holds one
+/// boundary table (`flow`).
+fn plan(cells: &[f32], flow: &[f32]) -> File {
+    let mut file = File {
+        attrs: vec![
+            attr_str("File Type", "HEC-RAS Results"),
+            attr_str("File Version", RELEASE),
+            attr_str("Units System", "US Customary"),
+        ],
+        ..Default::default()
+    };
+    file.group_attrs.push((
+        "Plan Data/Plan Information".into(),
+        vec![
+            attr_str("Plan Name", "Synthetic"),
+            attr_str("Plan ShortID", SHORT_ID),
+            attr_str("Geometry Filename", "Synth.g01"),
+            attr_str("Simulation Start Time", "01JAN2020 00:00:00"),
+            attr_str("Simulation End Time", "01JAN2020 06:00:00"),
+            attr_str("Computation Time Step Base", "1MIN"),
+            attr_str("Base Output Interval", "1HOUR"),
+        ],
+    ));
+    file.group_attrs.push((
+        "Plan Data/Plan Parameters".into(),
+        vec![
+            attr_str("1D Methodology", "Finite Difference"),
+            attr_f32("1D Theta", 1.0),
+            attr_i32("1D Cores", 1),
+        ],
+    ));
+    file.group_attrs.push((
+        "Geometry".into(),
+        vec![attr_str("Complete Geometry", "True")],
+    ));
+    file.group_attrs
+        .push(("Geometry/GeomPreprocess".into(), Vec::new()));
+    file.group_attrs.push((
+        "Event Conditions".into(),
+        vec![attr_str("Completed Successfully", "True")],
+    ));
+    file.group_attrs.push((
+        "Event Conditions/Unsteady/Initial Conditions".into(),
+        vec![attr_str("Startup Mode", "Computed")],
+    ));
+    file.datasets.push(f32_dataset(
+        "Geometry/Synthetic Area/Cells",
+        &[cells.len() as u64 / 2, 2],
+        cells,
+        vec![attr_str("Area", "Area 1")],
+    ));
+    file.datasets.push(f32_dataset(
+        "Event Conditions/Unsteady/Boundary Conditions/Flow Hydrographs/Reach: Synthetic",
+        &[flow.len() as u64 / 2, 2],
+        flow,
+        vec![attr_str("Data Type", "INST-VAL")],
+    ));
+    file
+}
+
+/// Writes the plan HDF and its two sidecars into `dir`.
+fn write_bundle(dir: &Path, file: &File) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("create bundle folder");
+    let hdf = dir.join("Synth.p01.tmp.hdf");
+    write_new(file, &hdf).expect("write scratch HDF");
+    std::fs::write(
+        dir.join("Synth.b01"),
+        format!(
+            "{RELEASE}\r\nInitial Conditions Flow Information\r\n1\r\n\
+             Project Title, Plan Title and Plan ShortID\r\nSynth\r\nSynthetic\r\n{SHORT_ID}\r\n"
+        ),
+    )
+    .expect("write b01");
+    std::fs::write(
+        dir.join("Synth.x01"),
+        format!("{RELEASE}\r\nSection - Arrays Sizes\r\n{SHORT_ID}\r\n 1 2\r\n"),
+    )
+    .expect("write x01");
+    hdf
+}
+
+const CELLS: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+const FLOW: [f32; 4] = [0.0, 10.0, 1.0, 20.0];
+
+/// `plan(cells, FLOW)` with HEC-RAS compile stamps `time` on its `Geometry` group and area group
+/// (as GalIsWGalBay's AEP plans carry them), and a `Title`.
+fn compiled(time: &str, title: &str, cells: &[f32]) -> File {
+    let mut file = plan(cells, &FLOW);
+    let stamp = time.to_uppercase();
+    for (path, attrs) in &mut file.group_attrs {
+        if path == "Geometry" {
+            attrs.push(attr_str("Geometry Time", time));
+            attrs.push(attr_str("Title", title));
+        }
+    }
+    file.group_attrs.push((
+        "Geometry/Synthetic Area".into(),
+        vec![
+            attr_str("Data Date", time),
+            attr_str("Land Cover Date Last Modified", &stamp),
+            attr_str("Land Cover File Date", &stamp),
+            attr_str("Property Tables Last Computed", &stamp),
+            attr_str("Terrain File Date", &stamp),
+        ],
+    ));
+    file
+}
+
+#[test]
+fn plans_on_one_mesh_share_geometry_values_and_keep_their_own() {
+    let scratch = Scratch::new("same");
+    let storm_a = write_bundle(&scratch.0.join("a"), &plan(&CELLS, &[0.0, 10.0, 1.0, 20.0]));
+    let storm_b = write_bundle(&scratch.0.join("b"), &plan(&CELLS, &[0.0, 30.0, 1.0, 90.0]));
+    for sharing in [true, false] {
+        let pool = if sharing {
+            Pool::sharing_geometry()
+        } else {
+            Pool::new()
+        };
+        let _entered = pool.enter();
+        let a = Bundle::open_shared(&storm_a, None).expect("open a");
+        let b = Bundle::open_shared(&storm_b, None).expect("open b");
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(a.shares_geometry_with(&b), sharing);
+        let mesh = |x: &Bundle| {
+            x.shared_geometry::<u64, String>("mesh", || Ok(x.instance()))
+                .unwrap()
+        };
+        assert_eq!(Arc::ptr_eq(&mesh(&a), &mesh(&b)), sharing);
+        let own = |x: &Bundle| x.shared::<u64, String>("own", || Ok(x.instance())).unwrap();
+        assert!(
+            !Arc::ptr_eq(&own(&a), &own(&b)),
+            "forcing values stay per plan"
+        );
+        let stats = pool.stats();
+        assert_eq!(stats.geometries, u64::from(sharing));
+        assert_eq!((stats.bundles_opened, stats.bundles_reused), (2, 0));
+        assert_eq!(a.h5.difference(&b.h5, "Geometry"), Ok(None));
+        assert!(
+            a.h5.difference(&b.h5, "Event Conditions")
+                .unwrap()
+                .unwrap()
+                .contains("values differ")
+        );
+    }
+}
+
+#[test]
+fn a_plan_on_another_mesh_gets_its_own_geometry_values() {
+    let scratch = Scratch::new("other");
+    let flow = [0.0, 10.0, 1.0, 20.0];
+    let first = write_bundle(&scratch.0.join("a"), &plan(&CELLS, &flow));
+    let other = write_bundle(&scratch.0.join("b"), &plan(&[1.0, 2.0, 3.0, 4.5], &flow));
+    let pool = Pool::sharing_geometry();
+    let _entered = pool.enter();
+    let a = Bundle::open_shared(&first, None).expect("open a");
+    let b = Bundle::open_shared(&other, None).expect("open b");
+    assert!(!a.shares_geometry_with(&b));
+    assert_eq!(pool.stats().geometries, 2);
+    assert_eq!(
+        a.h5.difference(&b.h5, "Geometry"),
+        Ok(Some(
+            "Geometry/Synthetic Area/Cells: values differ".to_owned()
+        ))
+    );
+    // Reopening a plan gives the bundle the pool holds, and a third copy of the first mesh joins
+    // its group.
+    let again = write_bundle(&scratch.0.join("c"), &plan(&CELLS, &[0.0, 1.0, 1.0, 2.0]));
+    let c = Bundle::open_shared(&again, None).expect("open c");
+    assert!(c.shares_geometry_with(&a) && !c.shares_geometry_with(&b));
+    assert!(Arc::ptr_eq(&a, &Bundle::open_shared(&first, None).unwrap()));
+    assert_eq!(pool.stats().geometries, 2);
+}
+
+#[test]
+fn plans_compiled_at_different_times_are_on_one_mesh() {
+    let scratch = Scratch::new("stamps");
+    let bundle = |name: &str, file: &File| write_bundle(&scratch.0.join(name), file);
+    let first = bundle("a", &compiled("22Dec2026 01:51:21", "Synth", &CELLS));
+    let later = bundle("b", &compiled("22Dec2026 02:01:49", "Synth", &CELLS));
+    let titled = bundle("c", &compiled("22Dec2026 02:01:49", "Other", &CELLS));
+    let not_a_time = bundle("d", &compiled("Synth.g01", "Synth", &CELLS));
+    let moved = bundle(
+        "e",
+        &compiled("22Dec2026 02:01:49", "Synth", &[1.0, 2.0, 3.0, 4.5]),
+    );
+    let pool = Pool::sharing_geometry();
+    let _entered = pool.enter();
+    let open = |hdf: &Path| Bundle::open_shared(hdf, None).expect("open");
+    let (a, b, c, d, e) = (
+        open(&first),
+        open(&later),
+        open(&titled),
+        open(&not_a_time),
+        open(&moved),
+    );
+    // The compile times alone differ: one mesh, one copy of its values.
+    assert_eq!(
+        a.h5.difference(&b.h5, "Geometry"),
+        Ok(Some("Geometry: attributes differ".to_owned())),
+        "the strict comparison still sees the times"
+    );
+    assert_eq!(a.h5.mesh_difference(&b.h5, "Geometry"), Ok(None));
+    assert!(a.shares_geometry_with(&b));
+    let mesh = |x: &Bundle| {
+        x.shared_geometry::<u64, String>("mesh", || Ok(x.instance()))
+            .unwrap()
+    };
+    assert!(Arc::ptr_eq(&mesh(&a), &mesh(&b)));
+    // Any other attribute, a stamp that holds no time, or a dataset keeps the plans apart.
+    for (other, why) in [
+        (&c, "Geometry: attributes differ"),
+        (&d, "Geometry: attributes differ"),
+        (&e, "Geometry/Synthetic Area/Cells: values differ"),
+    ] {
+        assert_eq!(
+            a.h5.mesh_difference(&other.h5, "Geometry"),
+            Ok(Some(why.to_owned()))
+        );
+        assert!(!a.shares_geometry_with(other));
+    }
+    assert_eq!(pool.stats().geometries, 4);
+}

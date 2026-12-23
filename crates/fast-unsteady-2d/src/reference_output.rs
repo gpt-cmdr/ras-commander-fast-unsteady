@@ -27,6 +27,12 @@ pub(crate) struct Locations {
     pub initial_elevation: Option<f32>,
 }
 
+/// Whether this solve samples reference locations: the environment asks for their output, or a
+/// linked solve takes the flow of one of its reference lines.
+pub(crate) fn requested() -> Result<bool, String> {
+    Ok(crate::env_switch(SWITCH)? || crate::hydro::needs_reference_lines())
+}
+
 impl Locations {
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty() && self.points.is_empty()
@@ -391,6 +397,11 @@ pub(crate) struct Samples {
 }
 
 impl Samples {
+    /// The hydrograph output rows of line `line` recorded so far: flow and water surface.
+    pub fn line_hydrograph(&self, line: usize) -> &[[f32; 2]] {
+        &self.lines[line].hydrograph
+    }
+
     pub fn resample(&mut self, action: Resample<'_>) -> Result<(), String> {
         for line in &mut self.lines {
             line.resample(action)?;

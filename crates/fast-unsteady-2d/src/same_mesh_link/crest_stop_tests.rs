@@ -230,19 +230,15 @@ fn the_graded_submerged_band_runs_and_states_beyond_it_stop() {
 }
 
 #[test]
-fn a_gate_below_one_and_a_quarter_openings_holds_no_tangent() {
+fn a_gate_holds_its_flow_without_a_tangent_at_every_head() {
     let (link, area) = link(101.0, true, true);
-    // Weir flow through the 2 ft opening (head 1.5 ft) and the band (head 2.2 ft): no tangent.
-    for head in [101.5, 102.2] {
+    // Weir flow through the 2 ft opening (head 1.5 ft), the band (2.2 ft), and free and submerged
+    // flow under the gate (5 ft).
+    for (head, tail) in [(101.5, 99.0), (102.2, 99.0), (105.0, 99.0), (105.0, 104.0)] {
         let t = link
-            .outlet_transfers(&area, &[head, 99.0, head, 99.0], 1.0)
+            .outlet_transfers(&area, &[head, tail, head, tail], 1.0)
             .unwrap()[0];
         assert!(t.discharge > 0.0, "{head}");
         assert_eq!(t.slope, 0.0, "{head}");
     }
-    // Sluice flow from 2.5 ft keeps it.
-    let sluice = link
-        .outlet_transfers(&area, &[105.0, 99.0, 105.0, 99.0], 1.0)
-        .unwrap()[0];
-    assert!(sluice.slope > 0.0);
 }

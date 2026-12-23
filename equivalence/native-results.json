@@ -927,8 +927,14 @@
    "plan": "p03",
    "geom": "g09",
    "hec_version": "7.0.2",
-   "state": "nothing_compared",
-   "note": "Nothing compared: the engine writes no result for this row."
+   "state": "recorded",
+   "note": "One-core HEC-RAS 7.0.2 rerun of the stock plan (W1, 2026-12-22), bitwise in all 167 datasets to the corpus result; the W1 compare reports name this sha256.",
+   "native": [
+    {
+     "sha256": "e1868f559f49d315b7df903bedfedcd6476a9632f485b9a132893ef1551b8b19",
+     "tie": "credited_report"
+    }
+   ]
   },
   {
    "row": 58,
@@ -936,8 +942,14 @@
    "plan": "p04",
    "geom": "g13",
    "hec_version": "7.0.2",
-   "state": "nothing_compared",
-   "note": "Nothing compared: the engine writes no result for this row."
+   "state": "recorded",
+   "note": "One-core HEC-RAS 7.0.2 result of the stock plan; the W1 compare reports name this sha256.",
+   "native": [
+    {
+     "sha256": "cadc22d796d15432b75c5c5363c5a4a88f217c8fc6e8e59b8090daebeea6f465",
+     "tie": "credited_report"
+    }
+   ]
   },
   {
    "row": 59,
@@ -999,8 +1011,14 @@
    "plan": "p06",
    "geom": "g09",
    "hec_version": "7.0.2",
-   "state": "nothing_compared",
-   "note": "Nothing compared: the engine writes no result for this row."
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "08d5172f09bea91bd9164894f17502bf062804b246bd0c489fdade3b41c954e2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux HEC-RAS 7.0.2 result of the stock plan (120 h), regenerated 2026-12-21; the retained grade report names this sha256. The derivations' natives are held beside it."
   },
   {
    "row": 64,
@@ -1031,6 +1049,36 @@
   },
   {
    "row": 67,
+   "project": "BaldEagleCrkMulti2D (2D bridges DW derivative)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d26f3b8d877634143024f5b1a57b1a2e1e7f39c3df2ffbc0c49e54654c1297b4",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Fresh one-core HEC-RAS 7.0.2 Linux reference captured 2026-12-21; the retained harness/compare.py report of the release-build candidate names the same baseline sha256."
+  },
+  {
+   "row": 68,
+   "project": "BaldEagleCrkMulti2D (2D bridges SWE-ELM derivative)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "b182f525c553ab2152c619a6fe87cefe8c512a52a512381f4ac732b270e20dfe",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Fresh one-core HEC-RAS 7.0.2 Linux reference captured 2026-12-21; the retained harness/compare.py report of the release-build candidate names the same baseline sha256."
+  },
+  {
+   "row": 69,
    "project": "Chippewa_2D (sediment-off SWE-ELM derivative)",
    "plan": "p02",
    "geom": "g01",
@@ -1045,16 +1093,22 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
   },
   {
-   "row": 68,
+   "row": 70,
    "project": "BaldEagleCrkMulti2D (p03 derivative, breach and calibration region cleared)",
    "plan": "p03",
    "geom": "g09",
    "hec_version": "7.0.2",
-   "state": "not_credited",
-   "note": "Partial row, not credited at L1 or L2: no baseline is recorded."
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e5eba90503f0e49b72bffc4299705de3d4da573d6edcd161bb9d2d48a45a186f",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux HEC-RAS 7.0.2 result of the derived plan (72 h); the retained grade report names this sha256."
   },
   {
-   "row": 69,
+   "row": 71,
    "project": "BaldEagleCrkMulti2D (breach-disabled SWE-ELM derivative)",
    "plan": "p19",
    "geom": "g12",
@@ -1069,7 +1123,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Result of a run derived from the HEC example (breach disabled)."
   },
   {
-   "row": 70,
+   "row": 72,
    "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p01",
    "geom": "g01",
@@ -1084,7 +1138,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
   },
   {
-   "row": 71,
+   "row": 73,
    "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p03",
    "geom": "g01",
@@ -1099,7 +1153,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
   },
   {
-   "row": 72,
+   "row": 74,
    "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p06",
    "geom": "g01",
@@ -1114,7 +1168,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
   },
   {
-   "row": 73,
+   "row": 75,
    "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p07",
    "geom": "g01",
@@ -1129,7 +1183,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
   },
   {
-   "row": 74,
+   "row": 76,
    "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p08",
    "geom": "g01",
@@ -1144,7 +1198,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
   },
   {
-   "row": 75,
+   "row": 77,
    "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p01",
    "geom": "g01",
@@ -1159,7 +1213,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: Windows workstation, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
-   "row": 76,
+   "row": 78,
    "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p02",
    "geom": "g02",
@@ -1174,7 +1228,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: Windows workstation, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
-   "row": 77,
+   "row": 79,
    "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p03",
    "geom": "g02",
@@ -1189,7 +1243,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: Windows workstation, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
-   "row": 78,
+   "row": 80,
    "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p06",
    "geom": "g01",
@@ -1204,7 +1258,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: Windows workstation, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
-   "row": 79,
+   "row": 81,
    "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p09",
    "geom": "g01",
@@ -1219,7 +1273,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: Windows workstation, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
-   "row": 80,
+   "row": 82,
    "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p07",
    "geom": "g02",
@@ -1234,7 +1288,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256. Native host: Windows workstation, interactive session, HEC-RAS 7.0.2, 1 core, RAS Commander 0.124.0, 2026-12-01."
   },
   {
-   "row": 81,
+   "row": 83,
    "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p01",
    "geom": "g01",
@@ -1243,7 +1297,7 @@
    "note": "Nothing compared: the engine writes no result for this row."
   },
   {
-   "row": 82,
+   "row": 84,
    "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p03",
    "geom": "g01",
@@ -1252,7 +1306,7 @@
    "note": "Nothing compared: the engine writes no result for this row."
   },
   {
-   "row": 83,
+   "row": 85,
    "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p04",
    "geom": "g01",
@@ -1261,7 +1315,7 @@
    "note": "Nothing compared: the engine writes no result for this row."
   },
   {
-   "row": 84,
+   "row": 86,
    "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
    "plan": "p05",
    "geom": "g01",
@@ -1276,7 +1330,7 @@
    "note": "The row quotes the 2026-12-02 release-build result; the retained 2026-12-03 final-sweep report names the same baseline sha256."
   },
   {
-   "row": 85,
+   "row": 87,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant)",
    "plan": "p02",
    "geom": "g01",
@@ -1311,7 +1365,7 @@
    "note": "Retained native results for base, initial, rate, zero-rate, saturated and below-rate, in fixture order."
   },
   {
-   "row": 86,
+   "row": 88,
    "project": "Chippewa_2D (area precipitation hydrograph, uniform)",
    "plan": "p02",
    "geom": "g01",
@@ -1326,7 +1380,7 @@
    "note": "Retained one-core 7.0.2 reference used for the credited area precipitation comparison."
   },
   {
-   "row": 87,
+   "row": 89,
    "project": "Chippewa_2D (area precipitation hydrograph, dry-start)",
    "plan": "p02",
    "geom": "g01",
@@ -1341,7 +1395,7 @@
    "note": "Retained one-core 7.0.2 reference used for the credited area precipitation comparison."
   },
   {
-   "row": 88,
+   "row": 90,
    "project": "Chippewa_2D (area precipitation hydrograph, truncated)",
    "plan": "p02",
    "geom": "g01",
@@ -1356,7 +1410,7 @@
    "note": "Retained one-core 7.0.2 reference used for the credited area precipitation comparison."
   },
   {
-   "row": 89,
+   "row": 91,
    "project": "Chippewa_2D (area precipitation hydrograph, zero-control)",
    "plan": "p02",
    "geom": "g01",
@@ -1371,7 +1425,7 @@
    "note": "Retained one-core 7.0.2 reference used for the credited area precipitation comparison."
   },
   {
-   "row": 90,
+   "row": 92,
    "project": "Muncie (P7 active lateral exchange, FD + SWE-ELM)",
    "plan": "p03",
    "geom": "g02",
@@ -1386,8 +1440,8 @@
    "note": "Retained one-core 7.0.2 reference used for the coupled FD and SWE-ELM comparison."
   },
   {
-   "row": 91,
-   "project": "Muncie",
+   "row": 93,
+   "project": "Muncie (breach-disabled derivative, FV1D + DW opt-in plan.2d_with_fv1d)",
    "plan": "p03",
    "geom": "g02",
    "hec_version": "7.0.2",
@@ -1401,7 +1455,7 @@
    "note": "One-core finite-volume and diffusion-wave reference with 289 saved rows. The coupled comparison names the retained result hash."
   },
   {
-   "row": 92,
+   "row": 94,
    "project": "3ReachUnsteady (derived: cross section Minor Loss)",
    "plan": "p02",
    "geom": "g02",
@@ -1428,7 +1482,7 @@
    "note": "One-core Wine executor references for Minor Loss 0.3 at RS 10, 0.6 at RS 10, 0.3 at RS 10 and 9.9, and the loss-free platform baseline; the compare.py reports name the same hashes."
   },
   {
-   "row": 93,
+   "row": 95,
    "project": "ContExp (Wine reference)",
    "plan": "p04",
    "geom": "g03",
@@ -1443,7 +1497,7 @@
    "note": "One-core Wine executor reference; the compare.py report names the same hash."
   },
   {
-   "row": 94,
+   "row": 96,
    "project": "Chippewa_2D (derived: 2D WS max/RMS/stalling tolerances)",
    "plan": "p02",
    "geom": "g01",
@@ -1466,7 +1520,7 @@
    "note": "One-core Wine executor references with the advanced convergence test off, on, and the stock plan; the compare.py reports name the same hashes."
   },
   {
-   "row": 95,
+   "row": 97,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant, SWE-ELM)",
    "plan": "p02",
    "geom": "g01",
@@ -1481,7 +1535,7 @@
    "note": "Retained one-core SWE-ELM native result for the base deficit-and-constant inputs."
   },
   {
-   "row": 96,
+   "row": 98,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant beside percent impervious)",
    "plan": "p02",
    "geom": "g01",
@@ -1504,7 +1558,7 @@
    "note": "Retained one-core native results for percent impervious by land-cover class and varied per cell on diffusion wave, and varied per cell on SWE-ELM, in that order."
   },
   {
-   "row": 97,
+   "row": 99,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, curve number, restart at 00:50 mid-storm)",
    "plan": "p02",
    "geom": "g01",
@@ -1527,7 +1581,7 @@
    "note": "Retained one-core native results: HEC-RAS restarted at 00:50 from its own file and from the engine's file, and the continuous run that wrote the 00:50 file, in that order."
   },
   {
-   "row": 98,
+   "row": 100,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, Green-Ampt)",
    "plan": "p02",
    "geom": "g01",
@@ -1598,7 +1652,7 @@
    "note": "Retained one-core native results for loam, clay, sand, loam on SWE-ELM and the near-saturated soil, then the near-saturation variants (residual 0.25, index 0.5, index 1.0, conductivity 1.0 in/hr, suction 12 in, initial 0.38), near saturation on SWE-ELM, and the three dry-spell references (near saturation, loam, near saturation with conductivity 1.0 in/hr), in that order."
   },
   {
-   "row": 99,
+   "row": 101,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, Prior WS from a p01 result)",
    "plan": "p02",
    "geom": "g01",
@@ -1617,7 +1671,7 @@
    "note": "Retained one-core native results of the Prior WS start on diffusion wave and on SWE-ELM, in that order."
   },
   {
-   "row": 100,
+   "row": 102,
    "project": "BaldEagleCrkMulti2D (p15 derivative: dam, gate series, breach and reservoir starting elevation removed; one core)",
    "plan": "p15",
    "geom": "g08",
@@ -1636,7 +1690,7 @@
    "note": "Retained one-core native results without 1D/2D iterations and with three, in that order."
   },
   {
-   "row": 101,
+   "row": 103,
    "project": "BaldEagleCrkMulti2D (p13 derivative: dam, gate series, breaches, reservoir starting elevation and one area-to-pool connection removed; one core)",
    "plan": "p13",
    "geom": "g06",
@@ -1651,7 +1705,7 @@
    "note": "Retained one-core native result of the derived multi-area plan."
   },
   {
-   "row": 102,
+   "row": 104,
    "project": "BaldEagleCrkMulti2D (p13 derivative with one 4 ft circular culvert through a lateral structure into LockHaven)",
    "plan": "p13",
    "geom": "g06",
@@ -1660,7 +1714,7 @@
    "note": "Refused; the retained native result is a reference for the lateral culvert work, not a comparison."
   },
   {
-   "row": 103,
+   "row": 105,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, curve number, Courant stepping, SWE-ELM)",
    "plan": "p02",
    "geom": "g01",
@@ -1679,7 +1733,7 @@
    "note": "Retained one-core native results without and with the two reference lines and three reference points, in that order."
   },
   {
-   "row": 104,
+   "row": 106,
    "project": "BaldEagleDamBrk (derived: SWE-ELM, breach off, submerged pool gate)",
    "plan": "p19",
    "geom": "g12",
@@ -1706,7 +1760,7 @@
    "note": "Retained one-core native results for Manning's n of 20, 40 and 80 and for the 72 h run with the stock gate geometry, in that order."
   },
   {
-   "row": 105,
+   "row": 107,
    "project": "BaldEagleDamBrk (derived: SWE-ELM, stock piping breach)",
    "plan": "p19",
    "geom": "g12",
@@ -1721,7 +1775,64 @@
    "note": "Retained one-core native result of the 72 h breach run."
   },
   {
-   "row": 106,
+   "row": 108,
+   "project": "Chippewa_2D (derived: SWE-ELM, same-mesh weir with a piping breach)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "ce6b94b35fcf9bfbb2dee7339564963262fed9d92873ecbe3f1ca384322b0fc7",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "54b0cbaff30927c603592d25dbf2b33febdedd925e4d302d1d96ca6416088eaa",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results of the breach plan and of the same plan without the breach record."
+  },
+  {
+   "row": 109,
+   "project": "BaldEagleDamBrk (derived: SWE-ELM, breaches off, calibration region removed)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "034a77ef0b670b3c47217604badb7663d89be6c0fca0c1a200f30281785e34ba",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "ef4ce38723bc57858ab31378793dd9da7a2547e07774e693aaca357a967c78fc",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results of the 72 h breach-off run and of the same plan over 27 h with output at every 5 s step, in that order."
+  },
+  {
+   "row": 110,
+   "project": "BaldEagleDamBrk (SWE-ELM, stock Dam and Upper Levee breaches; as authored and with the calibration region removed)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "599050cc2983008376ffecfa440949e59508a4748140b8cd5916fbeed4f5ab94",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "7d97b60b1eb3ca79c3699814ae3958116a33d1ae2c21c08c21886f9bea77c993",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results of the 72 h run with the stock breach records and of stock p01 as authored (with its calibration region), in that order."
+  },
+  {
+   "row": 111,
    "project": "Chippewa_2D (derived: same-mesh weir, mesh overflow, SWE-ELM)",
    "plan": "p02",
    "geom": "g01",
@@ -1748,7 +1859,7 @@
    "note": "Retained one-core native results of the two weirs on a 2 min step and then on a 20 s step."
   },
   {
-   "row": 107,
+   "row": 112,
    "project": "Chippewa_2D (sediment-off derivative, SWE-LIA)",
    "plan": "p02",
    "geom": "g01",
@@ -1803,7 +1914,7 @@
    "note": "Retained one-core native results in the order of the row's detail: no rain (fixed 20 s, fixed 1 min, Courant 1.5 to 4, Courant 0.45 to 1), gridded rain (fixed, Courant), Coriolis (fixed, Courant), Coriolis with rain (fixed, Courant), additional outputs."
   },
   {
-   "row": 108,
+   "row": 113,
    "project": "Contraction and Expansion (derived: inline gate replaced by culverts)",
    "plan": "p01",
    "geom": "g01",
@@ -1822,7 +1933,7 @@
    "note": "Retained one-core native results of the box culverts with a submerged outlet and the circular culverts with a free outlet, in that order."
   },
   {
-   "row": 109,
+   "row": 114,
    "project": "Unsteady Flow Encroachment",
    "plan": "p03",
    "geom": "g01",
@@ -1837,7 +1948,7 @@
    "note": "Retained one-core native result of the stock encroachment plan."
   },
   {
-   "row": 110,
+   "row": 115,
    "project": "Pumping Station (derived: curve, ramps, operation rules)",
    "plan": "p01",
    "geom": "g01",
@@ -1876,7 +1987,7 @@
    "note": "Retained one-core native results in the order of the row's detail: another curve, 5-minute ramps, 15/20-minute ramps, the rule set, rules with ramps, Turn Pump On/Off rules, WSEL On rules."
   },
   {
-   "row": 111,
+   "row": 116,
    "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant, constant evapotranspiration)",
    "plan": "p02",
    "geom": "g01",
@@ -1919,7 +2030,7 @@
    "note": "Retained one-core native results in the order of the row's detail: stock storm at 0.1 in/hr, three bursts at 0.5, three light bursts at 0.1 and at 0.5, the staircases at 0.5 and at 0.1, the storm with drizzle, the six bursts."
   },
   {
-   "row": 112,
+   "row": 117,
    "project": "BaldEagleDamBrk (derived: diffusion wave, two-mesh Dam breach)",
    "plan": "p18",
    "geom": "g11",
@@ -1938,7 +2049,7 @@
    "note": "Retained one-core native results with stock output and then with output at every step."
   },
   {
-   "row": 113,
+   "row": 118,
    "project": "BaldEagleDamBrk (derived: diffusion wave, storage-area Dam or Upper Levee breach)",
    "plan": "p04",
    "geom": "g13",
@@ -1961,7 +2072,7 @@
    "note": "Retained one-core native results of the Dam breach, the Upper Levee breach, and the 40 h levee breach with output at every step."
   },
   {
-   "row": 114,
+   "row": 119,
    "project": "BaldEagleDamBrk (derived: diffusion wave, same-mesh Sayers Dam breach)",
    "plan": "p03",
    "geom": "g09",
@@ -1980,7 +2091,7 @@
    "note": "Retained one-core native results with stock output and then with output at every step."
   },
   {
-   "row": 115,
+   "row": 120,
    "project": "BaldEagleDamBrk (derived: diffusion wave, Upper Levee breach beside the storage-area Dam)",
    "plan": "p02",
    "geom": "g01",
@@ -1995,7 +2106,7 @@
    "note": "Retained one-core native result with stock output."
   },
   {
-   "row": 116,
+   "row": 121,
    "project": "Chippewa_2D (sediment-off derivative, SWE-LIA, VRAM-resident GPU engine)",
    "plan": "p02",
    "geom": "g01",
@@ -2030,7 +2141,7 @@
    "note": "Retained one-core native results in the order of the row's detail: no rain (fixed 20 s, fixed 1 min, Courant 1.5 to 4, Courant 0.45 to 1), gridded rain (fixed, Courant)."
   },
   {
-   "row": 117,
+   "row": 122,
    "project": "Chippewa_2D (SWE-ELM derivatives, VRAM-resident GPU engine)",
    "plan": "p02",
    "geom": "g01",
@@ -2057,7 +2168,7 @@
    "note": "Retained one-core native results in the order of the row's detail: Courant dry start, Courant tight tolerance, Courant gridded rain, fixed-step dry start."
   },
   {
-   "row": 118,
+   "row": 123,
    "project": "BaldEagleCrkMulti2D (breach-disabled SWE-ELM derivative, VRAM-resident GPU engine)",
    "plan": "p19",
    "geom": "g12",
@@ -2070,6 +2181,271 @@
     }
    ],
    "note": "Retained one-core native result of the 72 h run with the breach disabled."
+  },
+  {
+   "row": 124,
+   "project": "UngagedAreaInflows (multi-step warm-up derivative)",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9fa563d08352c1d36f3036d535f6b886b4d183df14491620ff321a9ef6584fb0",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "124d1f8f7d076b88cc3f53a645bb43d4abbdf37e955b5121d7fe551db0ab380f",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c1bcc256c7b4e7ae60a52bf70ec9d66b7121c4e06468199baeaa4728f39c35cd",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux Wine natives of the 4-step warm-up fixture, its 25 s variant and the one-step control, in that order; each compare report names its baseline sha256."
+  },
+  {
+   "row": 125,
+   "project": "JunctionHydraulics (multi-step warm-up derivative)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "155ef58a523b9741ea377aab7a896e120d4daaf83c0d8cd19c4c391a8854cfcd",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "fee14ca6dc314f719aff5288d2372e4b93f498e5fe3273c62d142111234c7cf4",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "1c1f5dc238c6099775bd323015d0750ba7a0271253176195856534c7b06f5ac7",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux Wine natives of the warm-up theta 0.6 fixture, the control and the 1D Theta 0.8 fixture, in that order; each compare report names its baseline sha256."
+  },
+  {
+   "row": 126,
+   "project": "BaldEagleCrkMulti2D (1D storage-area network with breaches)",
+   "plan": "p08",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "55e8e335027da5490cf6dd5bb2df92faedd52ea2965a31064e47329d131e397a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native result of the stock plan; the compare report names the same baseline sha256."
+  },
+  {
+   "row": 127,
+   "project": "Kalamazoo River MI (USGS ScienceBase, zero 1D-2D warm-up step)",
+   "plan": "p44",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4cd21d27991b405584d3d086a9b30ae811f438b9829017219d633c4bb04b8c4d",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "3570ebc50ac16ae2e50de2767f28c4472cbe1087cbd941e945054c175ba2eaa7",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results in the order of the row's detail: reference points removed, published geometry."
+  },
+  {
+   "row": 128,
+   "project": "Kalamazoo River MI (USGS ScienceBase, zero 1D-2D warm-up step)",
+   "plan": "p52",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9bda1bca20c4ce706fb25edce4f83b2ddf50c16604958f1b63bc83295bb19e7b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "bf45b713264821454dfa3e15988fc9f0807ab028ed10f9e293bf7fa53345db9c",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results: reference points removed (graded in the row's detail), and the published geometry, graded with the earlier ramp count with the same figures as that build's reference-points-removed grade and 19 missing datasets."
+  },
+  {
+   "row": 129,
+   "project": "San Gabriel 503 (FEMA BLE 12070205, wet first precipitation ordinate)",
+   "plan": "p04",
+   "geom": "g04",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "53f01a74e558236c532e822229da2c39c26109a6427e6ffd322114553013b266",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "a8f043e85dfd47835000282b90ae775146a9b6e03925ca0fc82e0911b7c1912c",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "805fbc2683a1652691cbef714f7403861e62fedb0672598c965e38bf8ce892ed",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "53f08714573f1e397ac2db52498179c7db62a76be94fe28a125bb9d5dff3121d",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b9f0b3eaf05743bfa86646b9d76310f7a60dfe7a5939b9081527acab06e1226f",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Retained one-core native results: as published (first ordinate as compiled, 0.5 in, 0), then shifted to time zero (0.5 in, 0)."
+  },
+  {
+   "row": 130,
+   "project": "GalIsWGalBay (derived, moving stage)",
+   "plan": "p01",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "bdca7498c5655d59d32764888e84a820a680c314672dd2d34e78e596ca826a05",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native coastal DW result for the 60-step comparison at theta 0.6."
+  },
+  {
+   "row": 131,
+   "project": "GalIsWGalBay (derived, constant stage)",
+   "plan": "p01",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "bac6638638ffd8e6b5cd6afabb0b0f23f2c9e1b28f549366e2ca10dff74d3303",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native coastal DW result for the 60-step comparison at theta 0.6."
+  },
+  {
+   "row": 132,
+   "project": "Hydrologic Routing (App Guide Ex 19)",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "230bb6a89d1d49e231e01a2a9cfccb9efcfc08e47ee468200a286f81e8ea43f9",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 7.0.2 result of the stock plan; the W1 compare reports name this sha256."
+  },
+  {
+   "row": 133,
+   "project": "Bald Eagle Creek (Balde_Eagle_Creek)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "6bbed37e7f61a1bf05c87df6242183978dcc69e9c9578492457f6fbcc67d5432",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 7.0.2 result of the stock plan; the W1 compare reports name this sha256."
+  },
+  {
+   "row": 134,
+   "project": "Contraction and Expansion",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "dd7589da853a933bd32737acdf21d895c4222dc259a0867386f0ea1cd214dd96",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 7.0.2 result of the stock plan; the W1 compare reports name this sha256."
+  },
+  {
+   "row": 135,
+   "project": "Contraction and Expansion",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "1dd80b0c893bae7d3396272d7eb76012800655d64d675b7f65ca75af3bba0ba4",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 7.0.2 result of the stock plan; the W1 compare reports name this sha256."
+  },
+  {
+   "row": 136,
+   "project": "Baxter (RAS Mapper example)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f9ccd54a459c71a80eba4bbded4f51db09f5287f8912347b81037954103c4cd1",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 7.0.2 result of the stock plan; the W1 compare reports name this sha256."
+  },
+  {
+   "row": 137,
+   "project": "Silver Creek at Scott AFB (derived, internal flow lines)",
+   "plan": "p10",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f4a297d23582c6f56ddb6ce527a6bff47feabc5cedb6d0f3693267260e4e54dd",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the derived p10 plan (connections cut, 14 internal flow lines)."
+  },
+  {
+   "row": 138,
+   "project": "BaldEagleDamBrk (derived, Use WS for Weir Reference = 0)",
+   "plan": "p06",
+   "geom": "g09",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "ef82a5639030639066dd2166f99ac47e8f4677353f24fabecd249db4678e01bf",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of stock p06 with Use WS for Weir Reference set to 0 on its structure."
   }
  ]
 }

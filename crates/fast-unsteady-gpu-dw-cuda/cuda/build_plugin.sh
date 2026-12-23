@@ -27,31 +27,67 @@ else
     SM_ARCH="sm_$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '. \r\n')"
 fi
 
-# CUDA_ARCH=release builds the ready-built file: the card list in release_archs.txt (machine code
-# per card, PTX for the newest). CUDA_ARCH=dual builds one fatbin for the two lab cards
-# (Pascal sm_61 + Turing sm_75 machine code, compute_75 PTX). Any other value is one
-# architecture (sm_75): its machine code and PTX.
+# CUDA_ARCH selects the cards the file carries code for:
+#   release  the ready-built file: the card list in release_archs.txt (machine code per card, PTX
+#            for the newest)
+#   dual     the two lab cards: Pascal sm_61 + Turing sm_75 machine code, compute_75 PTX
+#   cloud    the lab cards and the common cloud cards: sm_61, sm_75, Ampere sm_80 (A100) and sm_86
+#            (A10, RTX 30xx), Ada sm_89 (L4, L40S, RTX 40xx) and Hopper sm_90 (H100) machine code,
+#            compute_89 PTX for newer cards
+#   a list   entries in release_archs.txt syntax, separated by spaces or commas
+#            ("sm_75,sm_86,compute_86")
+#   sm_NN    one architecture: its machine code and PTX
+# Every entry is checked against the architectures this nvcc can build, so an unsupported one stops
+# the build with its name instead of an nvcc error.
 GENCODE=()
-if [ "${SM_ARCH}" = "release" ]; then
-    while IFS= read -r line || [ -n "${line}" ]; do
-        line="${line%$'\r'}"
-        case "${line}" in ''|'#'*) continue ;; esac
-        for tok in ${line}; do
-            case "${tok}" in
-                sm_[0-9]*)      GENCODE+=("-gencode=arch=compute_${tok#sm_},code=${tok}") ;;
-                compute_[0-9]*) GENCODE+=("-gencode=arch=${tok},code=${tok}") ;;
-                *) echo "ERROR: release_archs.txt: unknown entry '${tok}'" >&2; exit 1 ;;
-            esac
-        done
-    done < release_archs.txt
-    if [ "${#GENCODE[@]}" -eq 0 ]; then
-        echo "ERROR: release_archs.txt lists no architecture" >&2
-        exit 1
-    fi
-elif [ "${SM_ARCH}" = "dual" ]; then
-    GENCODE=("-gencode=arch=compute_61,code=sm_61" "-gencode=arch=compute_75,code=sm_75" "-gencode=arch=compute_75,code=compute_75")
-else
-    GENCODE=("-arch=${SM_ARCH}")
+add_entries() {  # entries... -> GENCODE
+    local tok
+    for tok in "$@"; do
+        case "${tok}" in
+            sm_[0-9]*)      GENCODE+=("-gencode=arch=compute_${tok#sm_},code=${tok}") ;;
+            compute_[0-9]*) GENCODE+=("-gencode=arch=${tok},code=${tok}") ;;
+            *) echo "ERROR: unknown architecture entry '${tok}' (want sm_NN or compute_NN)" >&2; exit 1 ;;
+        esac
+    done
+}
+case "${SM_ARCH}" in
+    release)
+        while IFS= read -r line || [ -n "${line}" ]; do
+            line="${line%$'\r'}"
+            case "${line}" in ''|'#'*) continue ;; esac
+            # shellcheck disable=SC2086
+            add_entries ${line}
+        done < release_archs.txt ;;
+    dual)  add_entries sm_61 sm_75 compute_75 ;;
+    cloud) add_entries sm_61 sm_75 sm_80 sm_86 sm_89 sm_90 compute_89 ;;
+    *[\ ,]*)
+        # shellcheck disable=SC2086
+        add_entries ${SM_ARCH//,/ } ;;
+    *)     GENCODE=("-arch=${SM_ARCH}") ;;
+esac
+if [ "${#GENCODE[@]}" -eq 0 ]; then
+    echo "ERROR: CUDA_ARCH=${SM_ARCH} names no architecture" >&2
+    exit 1
+fi
+# The architectures this nvcc builds (CUDA 11.0 and later list them; older ones skip the check).
+if KNOWN_CODE="$(nvcc --list-gpu-code 2>/dev/null)" && KNOWN_ARCH="$(nvcc --list-gpu-arch 2>/dev/null)"; then
+    KNOWN=" $(echo ${KNOWN_CODE} ${KNOWN_ARCH}) "
+    for g in "${GENCODE[@]}"; do
+        case "${g}" in
+            -gencode=*)
+                code="${g##*code=}"
+                virt="${g#-gencode=arch=}"; virt="${virt%%,*}"
+                for want in "${code}" "${virt}"; do
+                    case "${KNOWN}" in
+                        *" ${want} "*) ;;
+                        *)
+                            echo "ERROR: this nvcc ($(nvcc --version | tail -n 1)) cannot build ${want}." >&2
+                            echo "It builds: $(echo ${KNOWN_CODE})" >&2
+                            exit 1 ;;
+                    esac
+                done ;;
+        esac
+    done
 fi
 
 echo "=== Building libfast_unsteady_gpu_agmg.so ==="
@@ -110,6 +146,16 @@ fi
 if command -v g++ >/dev/null 2>&1 && [ -f test_session_scheduler.cpp ]; then
     g++ -O2 -std=c++17 -pthread test_session_scheduler.cpp -o test_session_scheduler
     echo "Built: ${SCRIPT_DIR}/test_session_scheduler"
+fi
+
+if command -v g++ >/dev/null 2>&1 && [ -f test_pg_host_cholesky.cpp ]; then
+    g++ -O3 -std=c++17 test_pg_host_cholesky.cpp -o test_pg_host_cholesky
+    echo "Built: ${SCRIPT_DIR}/test_pg_host_cholesky"
+fi
+
+if command -v g++ >/dev/null 2>&1 && [ -f test_rebuild_backoff.cpp ]; then
+    g++ -O2 -std=c++17 test_rebuild_backoff.cpp -o test_rebuild_backoff
+    echo "Built: ${SCRIPT_DIR}/test_rebuild_backoff"
 fi
 
 if command -v g++ >/dev/null 2>&1 && [ -f test_swe_vram.cpp ]; then

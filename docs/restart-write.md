@@ -321,5 +321,5 @@ until a native run on a hydrograph that separates them selects one.
 
 ## Qualification state
 
-See the slot receipt `agent_tasks/engine-coordination/receipts/fun-r1/RECEIPT.md` for the
-measured comparison with the native file, the hashes and the open items.
+The measured comparison with the native file, the hashes and the open items are held with the
+retained qualification results, which are not published.

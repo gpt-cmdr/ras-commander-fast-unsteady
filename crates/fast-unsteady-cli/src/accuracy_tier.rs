@@ -22,11 +22,12 @@ pub const UNQUALIFIED: &str = "unqualified";
 /// include rainfall or adaptive-step solves (Chippewa_2D p02, docs/2d-rain-adaptive.md). The
 /// free-flow broad-crested inline sluice (Q-019) is capped the same way: its retained Linux
 /// solves are within the L2 bounds, and lifting the cap needs the Windows CI L1 result. Pump
-/// rules and ramps, inline culverts and weirs, and encroachment plans were graded L2 against
-/// Linux Wine natives (docs/known-gaps.md).
-pub const L2_CAPPED_FEATURES: [&str; 8] = [
+/// rules and ramps, inline culverts and weirs, encroachment plans and gated same-mesh
+/// connections were graded L2 against Linux Wine natives (docs/known-gaps.md).
+pub const L2_CAPPED_FEATURES: [&str; 9] = [
     "event.2d_rainfall",
     "plan.2d_adaptive_time_step",
+    "geometry.same_mesh_connection",
     "geometry.inline_gate_sluice_broad",
     "bc.pump_rules",
     "geometry.pump_ramps",

@@ -1030,10 +1030,6 @@ static int run_device_rain_region_test() {
     const double rain_rate = 1.0e-4; // ft/s
     std::vector<double> sources(mesh.num_cells, 0.0);
     double expected_vol_rate = 0.0;
-    for (int32_t i = 0; i < mesh.num_cells; ++i) {
-        sources[i] = rain_rate * static_cast<double>(mesh.cell_surface_area[i]);
-        expected_vol_rate += sources[i];
-    }
 
     std::vector<double> sd(mesh.num_cells), su(mesh.num_cells), sv(mesh.num_cells);
     std::vector<double> qd(mesh.num_faces), qu(mesh.num_faces), rf(region_faces.size());
@@ -1054,8 +1050,26 @@ static int run_device_rain_region_test() {
         in.flux_faces = fb.data();
 
         FuGpuDwStepOutput od{}, ou{};
-        in.uniform_rain_rate = rain_rate;
-        if (fu_gpu_dw_step(hd, &in, &od) != FU_GPU_AGMG_OK) return fail("device-rain step", hd);
+        // Alternate uniform and nonuniform inputs on the same session. The
+        // gridded branch must reproduce the serial cell-order volume exactly.
+        std::vector<double> gross(mesh.num_cells, rain_rate);
+        expected_vol_rate = 0.0;
+        for (int32_t i = 0; i < mesh.num_cells; ++i) {
+            if (step % 2) gross[i] *= (i % 13) * 0.1;
+            sources[i] = gross[i] * static_cast<double>(mesh.cell_surface_area[i]);
+            expected_vol_rate += sources[i];
+        }
+        if (step % 2) {
+            in.uniform_rain_rate = -1.0;
+            in.source_rates = gross.data();
+            if (fu_gpu_dw_step_gridded(hd, &in, &od) != FU_GPU_AGMG_OK)
+                return fail("gridded-rain step", hd);
+            if (od.source_vol != expected_vol_rate * in.dt)
+                return fail("ordered gridded volume", hd);
+        } else {
+            in.uniform_rain_rate = rain_rate;
+            if (fu_gpu_dw_step(hd, &in, &od) != FU_GPU_AGMG_OK) return fail("device-rain step", hd);
+        }
         in.uniform_rain_rate = -1.0;
         in.source_rates = sources.data();
         if (fu_gpu_dw_step(hu, &in, &ou) != FU_GPU_AGMG_OK) return fail("uploaded-rate step", hu);
@@ -1098,7 +1112,8 @@ static int run_device_rain_region_test() {
     bad.uniform_rain_rate = rain_rate;
     bad.source_rates = sources.data();
     FuGpuDwStepOutput bad_out{};
-    const bool refused = fu_gpu_dw_step(hd, &bad, &bad_out) == FU_GPU_AGMG_ERR_INVALID_ARG;
+    const bool refused = fu_gpu_dw_step(hd, &bad, &bad_out) == FU_GPU_AGMG_ERR_INVALID_ARG &&
+                         fu_gpu_dw_step_gridded(hd, &bad, &bad_out) == FU_GPU_AGMG_ERR_INVALID_ARG;
 
     fu_gpu_dw_destroy(hd);
     fu_gpu_dw_destroy(hu);

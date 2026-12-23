@@ -12,10 +12,9 @@ fn retained_bald_eagle_mesh_link_gates() {
         eprintln!("skipping mesh-link reader cases: set FAST_UNSTEADY_BE_MESH_LINK_CASES");
         return;
     };
-    // p03 (Sayers Dam, no breach) fits the experimental form: the reader builds it, and the route
-    // precheck refuses its connection under the opt-in key. The stock
-    // plan's other refusals (curve-number infiltration without rain, percent impervious) belong
-    // to other gates; its calibration-region output is written by the diffusion-wave route.
+    // p03 (Sayers Dam, no breach) has the gated form that runs by default: the reader builds it
+    // and the route precheck does not refuse its connection. The stock plan's calibration-region
+    // output is written by the diffusion-wave route.
     let p03 = Bundle::open(&cases.join("BE03/pre/BaldEagleDamBrk.p03.tmp.hdf"), None).unwrap();
     assert_eq!(Model::read(&p03).unwrap().same_mesh_count(), 1);
     let refused: Vec<_> = route::precheck(&p03)
@@ -24,10 +23,10 @@ fn retained_bald_eagle_mesh_link_gates() {
         .filter(|r| r.key == same_mesh::REFUSAL_KEY || r.key == same_mesh::UNQUALIFIED_KEY)
         .map(|r| (r.key, r.detail))
         .collect();
+    assert!(refused.is_empty(), "p03: {refused:?}");
     assert_eq!(
-        refused,
-        [(same_mesh::UNQUALIFIED_KEY, "Sayers Dam (same-mesh in BaldEagleCr): experimental routing requires --allow-unqualified-feature geometry.same_mesh_experimental".to_string())],
-        "p03"
+        same_mesh::admitted_by_default(&p03).unwrap(),
+        ["Sayers Dam"]
     );
     // The p04 levees use a rating-curve family, outside the experimental form: the route precheck
     // refuses each by name before any model build, and the model reader refuses the plan.
@@ -47,28 +46,25 @@ fn retained_bald_eagle_mesh_link_gates() {
     );
 }
 
-/// The derived BaldEagle p03 (breach disabled, design C fixture) is in the experimental same-mesh
-/// form: ogee crest with 2D overflow and one sluice gate group. The reader builds it; the route
-/// precheck refuses it under the opt-in key (`--allow-unqualified-feature`).
+/// The derived BaldEagle p03 (breach disabled, design C fixture) is in the gated same-mesh form:
+/// ogee crest with 2D overflow and one sluice gate group. The reader builds it and the route
+/// precheck admits it by default.
 #[test]
-fn derived_bald_eagle_p03_fits_the_experimental_same_mesh_form() {
+fn derived_bald_eagle_p03_runs_by_default() {
     let Some(path) = std::env::var_os("FAST_UNSTEADY_BE_P03_SAME_MESH").map(PathBuf::from) else {
         eprintln!("skipping the p03 same-mesh scope case: set FAST_UNSTEADY_BE_P03_SAME_MESH");
         return;
     };
     let bundle = Bundle::open(&path, None).unwrap();
-    let classified = same_mesh::classify(&bundle).unwrap();
-    assert_eq!(classified.len(), 1);
-    assert!(classified[0].is_qualified(), "{:?}", classified[0]);
-    // Its connection is refused under the opt-in key only. The plan's curve-number infiltration
-    // without rain and its percent-impervious layer are refused by their own gates.
+    assert!(same_mesh::classify(&bundle).unwrap().is_empty());
+    assert_eq!(same_mesh::admitted_by_default(&bundle).unwrap().len(), 1);
     let keys: Vec<_> = route::precheck(&bundle)
         .unwrap()
         .into_iter()
         .map(|r| r.key)
         .filter(|key| *key == same_mesh::REFUSAL_KEY || *key == same_mesh::UNQUALIFIED_KEY)
         .collect();
-    assert_eq!(keys, [same_mesh::UNQUALIFIED_KEY]);
+    assert!(keys.is_empty(), "{keys:?}");
     assert_eq!(Model::read(&bundle).unwrap().same_mesh_count(), 1);
 }
 

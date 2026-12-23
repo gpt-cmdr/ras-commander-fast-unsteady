@@ -939,22 +939,90 @@ fn as_lower_csc(pattern: &CsrPattern) -> SymbolicSparseColMatRef<'_, usize> {
     )
 }
 
-/// The nested dissection permutation `(fwd, inv)` when `faer_options` selects it for this
-/// pattern; `None` for faer's AMD.
+/// One immutable nested-dissection ordering per CPU ensemble. Every storm
+/// retains its own symbolic and numeric factors, caches and solver workspace.
+#[derive(Default)]
+pub struct SharedOrdering(OnceLock<Ordered>);
+
+struct Ordered {
+    pattern: CsrPattern,
+    params: NdParams,
+    permutation: (Vec<u32>, Vec<u32>),
+}
+
+thread_local! {
+    static SHARED_ORDER: RefCell<Option<std::sync::Arc<SharedOrdering>>> = const { RefCell::new(None) };
+}
+
+impl SharedOrdering {
+    /// Make this ensemble's first ordering available to this solve only.
+    pub fn install<T>(self: &std::sync::Arc<Self>, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<std::sync::Arc<SharedOrdering>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SHARED_ORDER.set(self.0.take());
+            }
+        }
+        let _restore = Restore(SHARED_ORDER.replace(Some(self.clone())));
+        f()
+    }
+
+    fn get(
+        &self,
+        pattern: &CsrPattern,
+        params: NdParams,
+        build: impl Fn() -> (Vec<u32>, Vec<u32>),
+    ) -> (Vec<u32>, Vec<u32>) {
+        let cached = self.0.get_or_init(|| Ordered {
+            pattern: pattern.clone(),
+            params,
+            permutation: build(),
+        });
+        // The active topology can differ even on one mesh. Never key on size
+        // alone, and never retain every transient pattern.
+        if cached.params == params && cached.pattern == *pattern {
+            cached.permutation.clone()
+        } else {
+            build()
+        }
+    }
+}
+
+/// The nested dissection permutation (forward, inverse) or None for faer's AMD.
 fn fill_ordering(pattern: &CsrPattern, faer_options: &FaerOptions) -> Option<(Vec<u32>, Vec<u32>)> {
     if !faer_options.use_nd(pattern.n) {
         return None;
     }
-    let _timer = spd_reuse::timer("faer.ordering");
-    Some(nd_order::nested_dissection_order(
-        pattern.n,
-        &pattern.row_ptr,
-        &pattern.col_idx,
-        NdParams {
-            threads: faer_options.threads,
-            ..faer_options.nd
-        },
-    ))
+    let params = NdParams {
+        threads: faer_options.threads,
+        ..faer_options.nd
+    };
+    let build = || {
+        let _timer = spd_reuse::timer("faer.ordering");
+        nd_order::nested_dissection_order(pattern.n, &pattern.row_ptr, &pattern.col_idx, params)
+    };
+    Some(match SHARED_ORDER.with_borrow(Clone::clone) {
+        Some(cache) => cache.get(pattern, params, build),
+        None => build(),
+    })
+}
+
+#[test]
+fn shared_ordering_requires_the_same_graph_and_settings() {
+    let cache = SharedOrdering::default();
+    let mut p = CsrPattern {
+        n: 3,
+        row_ptr: vec![0, 2, 3, 4],
+        col_idx: vec![0, 1, 1, 2],
+    };
+    let params = NdParams::default();
+    let first = || (vec![0, 1, 2], vec![0, 1, 2]);
+    let second = || (vec![1, 0, 2], vec![1, 0, 2]);
+    assert_eq!(cache.get(&p, params, first), first());
+    assert_eq!(cache.get(&p, params, || panic!("rebuilt")), first());
+    assert_eq!(cache.get(&p, NdParams::legacy(), second), second());
+    p.col_idx[1] = 2;
+    assert_eq!(cache.get(&p, params, second), second());
 }
 
 /// Symbolic statistics of one fill-reducing ordering (diagnostics, see [`ordering_stats`]).

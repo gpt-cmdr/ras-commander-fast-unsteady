@@ -5,7 +5,7 @@
 //! (`Property Tables/XSEC Value` is 78,980 chunks of 92 bytes on Canal p01). `hdf5-reader`
 //! decodes such a dataset at about 4.7 µs a chunk, mostly setting up a new inflate state per
 //! chunk. This path walks the B-tree once and inflates every chunk with one reset decompressor
-//! per thread, on the rayon pool when the dataset is large.
+//! per thread, on the codec pool ([`crate::IO_THREADS_ENV`]) when the dataset is large.
 //!
 //! Anything else (other filters, a filter skipped on a chunk, missing chunks, other chunk
 //! indexes) returns `None`, and the caller reads through `hdf5-reader`. The result
@@ -19,7 +19,7 @@ use hdf5_reader::{
     object_header::ObjectHeader,
 };
 
-/// Decoded bytes at or above which chunks are inflated on the rayon pool.
+/// Decoded bytes at or above which chunks are inflated on the codec pool.
 #[cfg(feature = "parallel")]
 const PARALLEL_MIN_BYTES: usize = 1 << 20;
 
@@ -179,11 +179,12 @@ pub fn read_v1_deflate(file: &Hdf5File, dataset: &RDataset) -> Option<Vec<u8>> {
         Some(out)
     };
     #[cfg(feature = "parallel")]
-    let decoded: Option<Vec<Vec<u8>>> = if total >= PARALLEL_MIN_BYTES && chunks.len() > 1 {
-        use rayon::prelude::*;
-        chunks.par_iter().map(decode).collect()
-    } else {
-        chunks.iter().map(decode).collect()
+    let decoded: Option<Vec<Vec<u8>>> = match crate::codec_pool() {
+        Some(pool) if total >= PARALLEL_MIN_BYTES && chunks.len() > 1 => {
+            use rayon::prelude::*;
+            pool.install(|| chunks.par_iter().map(decode).collect())
+        }
+        _ => chunks.iter().map(decode).collect(),
     };
     #[cfg(not(feature = "parallel"))]
     let decoded: Option<Vec<Vec<u8>>> = chunks.iter().map(decode).collect();

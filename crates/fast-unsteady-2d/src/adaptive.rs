@@ -9,13 +9,27 @@ const PLAN: &str = "Plan Data/Plan Information";
 /// HEC-RAS 7.0.2 results: the ladder climbs to the assumed ladder period, the DSS Adaptive
 /// Hydrograph Output and DSS Profile Output rows follow the assumed row rule, a run stops before a
 /// step of 0.288 s or less without its own opt-in, and a plan whose Courant bounds HEC-RAS 7.0.2
-/// did not run is refused. Unset, empty or `0`: the ladder stops at the set doublings and the
-/// earlier row rule applies.
+/// did not run is refused. `0`: the ladder stops at the set doublings and the earlier row rule
+/// applies. Unset or empty: as `1` on a plan with a same-mesh connection
+/// ([`courant_accept_native`]), as `0` on every other plan.
 pub const COURANT_ACCEPT_NATIVE_ENV: &str = "FAST_UNSTEADY_COURANT_ACCEPT_NATIVE";
 
-/// Whether [`COURANT_ACCEPT_NATIVE_ENV`] is on; a value other than `0`, `1` or empty is an error.
+/// Whether [`COURANT_ACCEPT_NATIVE_ENV`] is set on; a value other than `0`, `1` or empty is an
+/// error.
 pub fn courant_accept_native_from_env() -> Result<bool, String> {
     crate::env_switch(COURANT_ACCEPT_NATIVE_ENV)
+}
+
+/// Whether a Courant run takes the rules of [`COURANT_ACCEPT_NATIVE_ENV`]. A plan with a same-mesh
+/// connection takes them unless the variable is `0`: with them stock BaldEagle p06 writes every
+/// HEC-RAS 7.0.2 dataset at its native shape, without them 50 of its 246 datasets have another
+/// number of rows.
+pub fn courant_accept_native(same_mesh: bool) -> Result<bool, String> {
+    if same_mesh {
+        crate::env_switch_default_on(COURANT_ACCEPT_NATIVE_ENV)
+    } else {
+        courant_accept_native_from_env()
+    }
 }
 
 /// Our explanation of the Courant-bounds refusal, in our own words. HEC-RAS 7.0.2 stopped at its

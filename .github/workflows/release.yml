@@ -144,9 +144,16 @@ jobs:
         name: Remove job-local Cargo build artifacts
         if: always()
         shell: bash
+        # cargo clean refuses a target folder without CACHEDIR.TAG ("missing or invalid
+        # CACHEDIR.TAG"): the crates.io job's folder after cargo publish failed so on v0.3.0-exp,
+        # after every crate had published. Such a folder is removed directly.
         run: |
           if [[ -d target ]]; then
-            cargo clean --target-dir target
+            if [[ -f target/CACHEDIR.TAG ]]; then
+              cargo clean --target-dir target
+            else
+              rm -rf target
+            fi
           fi
 
   windows-upload:

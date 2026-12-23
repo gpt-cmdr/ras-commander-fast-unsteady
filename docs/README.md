@@ -3,7 +3,7 @@
 <p align="center"><img src="images/logo/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="450"></p>
 
 !!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
-    `ras-commander-fast-unsteady` (`fast-unsteady`, **`0.3.0-exp`**) is an **experimental,
+    `ras-commander-fast-unsteady` (`fast-unsteady`, **`0.4.0-exp`**) is an **experimental,
     opt-in** Rust unsteady-flow solver engine for HEC-RAS plans. Native HEC-RAS (`engine="native"`)
     remains the default solver in [RAS Commander](https://rascommander.info/ras/native-unsteady-engine/).
     This engine is independent of HEC/USACE and is **not for regulatory use** (FEMA flood studies,
@@ -12,7 +12,7 @@
     to grade your own model against native HEC-RAS (**L1**, **L2**, **L3**, or **other**) so you
     can decide whether the outputs are useful for your **research and non-regulatory** work.
 
-Developer and qualification documentation for `ras-commander-fast-unsteady` (**`0.3.0-exp`**,
+Developer and qualification documentation for `ras-commander-fast-unsteady` (**`0.4.0-exp`**,
 **Stage 3** of the experimental Rust compute pipeline): it reads a HEC-RAS pre-solve bundle
 (`.pNN.tmp.hdf` + `.bNN` + `.xGG`) and writes a `Results/Unsteady` tree in the HEC-RAS plan HDF
 layout so RAS Commander's `Hdf*` readers open its output like a native run. Unsupported features
@@ -46,7 +46,8 @@ The GPU solver architecture and scaling behavior are detailed in the FloodProofs
 
 ## Benchmarks (0.3.0-exp)
 
-The shipped **`0.3.0-exp`** release (2026-12-21) improves both the CPU direct solver (better
+These figures are for the **`0.3.0-exp`** release (2026-12-21); [the changelog](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/CHANGELOG.md)
+has the measured changes of `0.4.0-exp`. `0.3.0-exp` improves both the CPU direct solver (better
 nested-dissection ordering in `faer`, path refactorization, and thread-invariant parallel
 non-solver loops) and the opt-in VRAM-resident GPU engines, and adds experimental opt-in
 VRAM-resident GPU SWE-ELM/SWE-LIA plus batched multi-GPU ensembles (`solve-ensemble`).
@@ -145,10 +146,12 @@ copies of your project and grades the comparison on a transparent parity ladder:
   [2D Prior Water Surface](2d-prior-ws.md) ·
   [2D Lateral Culverts](2d-lateral-culverts.md) ·
   [2D Lateral Gates](2d-lateral-gates.md) ·
+  [2D Bridges](2d-bridges.md) ·
   [2D Breach](2d-breach.md) ·
   [Breach Admission](breach-admission.md) ·
   [Calibration Regions](calibration-regions.md) ·
   [Restart File Writer](restart-write.md) ·
+  [Linked Watersheds (`solve-dag`)](linked-watersheds-dag.md) ·
   [GPU VRAM-Resident DW Solver](gpu-dw-vram.md) ·
   [GPU VRAM-Resident SWE Solver (opt-in)](gpu-swe-vram.md)
 - **Benchmarks:** [Thread Scaling (2026-12-04)](benchmarks/2026-12-04-thread-scaling.md) ·

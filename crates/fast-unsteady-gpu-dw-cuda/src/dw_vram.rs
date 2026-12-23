@@ -659,6 +659,31 @@ impl GpuVramDwSession {
 
     /// Execute one full HEC-RAS 7.0.2 semi-implicit 2D DW timestep 100% in VRAM.
     pub fn step(&mut self, input: &DwVramStepInput<'_>) -> Result<CudaDwStepOutput, AccelError> {
+        self.step_kind(input, false)
+    }
+
+    /// Send gross precipitation in ft/s instead of volumetric cell sources.
+    pub fn step_gridded(
+        &mut self,
+        input: &DwVramStepInput<'_>,
+    ) -> Result<CudaDwStepOutput, AccelError> {
+        if input.uniform_rain_rate.is_some()
+            || input
+                .source_rates
+                .is_none_or(|r| r.iter().any(|v| !v.is_finite() || *v < 0.0))
+        {
+            return Err(AccelError::Backend(
+                "gridded rain requires finite nonnegative rates".into(),
+            ));
+        }
+        self.step_kind(input, true)
+    }
+
+    fn step_kind(
+        &mut self,
+        input: &DwVramStepInput<'_>,
+        gridded: bool,
+    ) -> Result<CudaDwStepOutput, AccelError> {
         if let Some(src) = input.source_rates
             && src.len() != self.num_cells
         {
@@ -709,7 +734,7 @@ impl GpuVramDwSession {
         };
 
         // SAFETY: all input slices remain valid for the duration of `handle.step`.
-        let out = unsafe { self.handle.step(&c_in) }.map_err(map_dw_err)?;
+        let out = unsafe { self.handle.step_kind(&c_in, gridded) }.map_err(map_dw_err)?;
         STAT_STEPS.fetch_add(1, Ordering::Relaxed);
         if out.refresh_kind == DRY_STEP_REFRESH_KIND {
             STAT_DRY_SKIPPED.fetch_add(1, Ordering::Relaxed);

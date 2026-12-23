@@ -11,19 +11,27 @@
 //!   reference 0) with what stock BaldEagle p06 uses: a broad-crested gate spillway shape, no
 //!   momentum, Rehbok, Kindsvater-Carter or user-curve option, and a prescribed opening that stays
 //!   constant, open and within the gate height for the whole run ([`gate_disqualifiers`]);
-//! - with a gate, the water surface as the weir reference (`Use WS for Weir Reference = 1`);
-//! - no culverts, no override HW/TW connectivity, no velocity transfer into 2D;
+//! - with a gate, the water surface as the weir reference (`Use WS for Weir Reference = 1`), or on
+//!   a diffusion-wave plan the energy grade (`= 0`) behind the opt-in ([`ENERGY_REFERENCE`]);
+//! - without gates, weir-equation overflow (`Use 2D for Overflow = 0`) over a broad crest with the
+//!   water surface as the weir reference (`same_mesh_weir`), and culvert groups beside either
+//!   overflow, in the barrel forms the 1D culvert implements (`same_mesh_culvert`);
+//! - no override HW/TW connectivity, no velocity transfer into 2D;
 //! - a 2D-only diffusion-wave plan, or a 2D-only SWE-ELM plan whose connections have neither
 //!   gates nor culverts and overflow through the 2D equations.
 //!
 //! A breach of such a connection has its own refusal and opt-in, `plan.breach`
-//! (`same_mesh_breach`).
+//! (`same_mesh_breach`). Mode-32 bridges have their own (`crate::bridge`) and may stand beside
+//! these connections.
 //!
-//! Separate default-off switches extend this route to level culverts with mesh overflow,
-//! broad-crested weir-equation overflow, and prescribed user gate curves with that overflow.
-//! Other forms are refused with [`REFUSAL_KEY`] and a detail for each disqualifier.
+//! The form with a gate group runs by default ([`GATED_QUALIFIED`]); the form without one needs
+//! the opt-in [`UNQUALIFIED_KEY`].
+//!
+//! Default-off switches extend this route to prescribed user gate curves with weir-equation
+//! overflow. Other forms are refused with [`REFUSAL_KEY`] and a detail for each disqualifier.
 
 use fast_unsteady_bundle::{Bundle, hdf::Value, ruleset::RuleSet};
+use std::collections::BTreeMap;
 
 /// Stable refusal key for same-mesh connections.
 pub const REFUSAL_KEY: &str = "geometry.same_mesh_connection";
@@ -32,9 +40,11 @@ const STRUCTURES: &str = "Geometry/Structures/Attributes";
 /// Per-structure table counts, in the row order of [`STRUCTURES`].
 const TABLES: &str = "Geometry/Structures/Table Info";
 const GATES: &str = "Geometry/Structures/Gate Groups/Attributes";
+/// The gravity the culvert-table check builds its barrels with; the check reads the tables only.
+const CHECK_GRAVITY: f32 = 32.174;
 
-/// Refusal and opt-in key for the experimental connection form. The derived BaldEagle p03
-/// misses standard L2 against HEC-RAS 7.0.2.
+/// Refusal and opt-in key for the experimental connection form: a connection that fits the form
+/// and is not admitted by default ([`default_admitted`]).
 pub const UNQUALIFIED_KEY: &str = "geometry.same_mesh_experimental";
 
 /// Stable key of the run-time stop when a step would read a stepped crest face's table above its
@@ -55,9 +65,11 @@ pub const STOP_KEYS: [&str; 2] = [CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY];
 pub const WEIR_ONLY_QUALIFIED: bool = false;
 
 /// Whether a connection with one sluice gate group that fits the experimental form is admitted
-/// without the opt-in. It stays `false` until a stock BaldEagle p06 run stays inside the free gate
-/// range and grades against HEC-RAS 7.0.2.
-pub const GATED_QUALIFIED: bool = false;
+/// without the opt-in. On: stock BaldEagle p06 (120 h) and seven derived p03 plans, four of them
+/// with the gate submerged, are L2 against their one-core HEC-RAS 7.0.2 natives
+/// (docs/same-mesh-connections.md, "Parity"). A run that leaves the graded gate range or reads a
+/// crest face above its last knot still stops ([`STOP_KEYS`]).
+pub const GATED_QUALIFIED: bool = true;
 
 /// Whether a connection that fits the experimental form needs no opt-in, by its form.
 pub const fn default_admitted(gated: bool) -> bool {
@@ -125,6 +137,8 @@ pub struct Classified {
     pub name: String,
     pub area: String,
     pub disqualifiers: Vec<String>,
+    /// Why a connection that fits the form still needs the opt-in, when its form alone would not.
+    pub opt_in_reason: Option<&'static str>,
 }
 
 impl Classified {
@@ -145,8 +159,11 @@ impl Classified {
     /// The refusal detail; it is pinned by tests and reported by the CLI.
     pub fn detail(&self) -> String {
         if self.is_qualified() {
+            let reason = self
+                .opt_in_reason
+                .map_or_else(String::new, |reason| format!("{reason}; "));
             format!(
-                "{} (same-mesh in {}): experimental routing requires --allow-unqualified-feature {UNQUALIFIED_KEY}",
+                "{} (same-mesh in {}): {reason}experimental routing requires --allow-unqualified-feature {UNQUALIFIED_KEY}",
                 self.name, self.area
             )
         } else {
@@ -342,6 +359,9 @@ fn connection_disqualifiers(
 ) -> Vec<String> {
     let mut out = Vec::new();
     let curve = curve_form(row, gates, switches);
+    // A diffusion-wave mesh has no velocity head: 7.0.2 takes the same weir and gate heads for
+    // either weir reference ([`ENERGY_REFERENCE`]).
+    let diffusion_wave = matches!(plan.equation_sets.as_slice(), [e] if e == "Diffusion Wave");
     match row.mode.as_str() {
         "Weir/Gate/Culverts" => {}
         "Bridge Opening" => out.push("bridge mode (routing type 32)".into()),
@@ -359,22 +379,38 @@ fn connection_disqualifiers(
         None => out.push("no 'Use 2D for Overflow' column".into()),
         Some(1.0) => {}
         Some(0.0)
-            if switches.same_mesh_weir_equation
-                && row.weir_shape == "Broad Crested"
-                && (row.gate_groups == Some(0.0) || curve)
-                && row.culvert_groups == Some(0.0) => {}
-        Some(_) => out.push("weir-equation overflow (Use 2D for Overflow = 0; design C3)".into()),
+            if row.weir_shape == "Broad Crested" && (row.gate_groups == Some(0.0) || curve) =>
+        {
+            // The weir heads are the cell water surfaces.
+            match row.use_ws_for_weir_reference {
+                Some(1.0) => {}
+                Some(0.0) if diffusion_wave => {}
+                None => out.push("no 'Use WS for Weir Reference' column".into()),
+                Some(_) if curve => {}
+                Some(_) => out.push(
+                    "weir-equation heads from the energy grade (Use WS for Weir Reference = 0), \
+                     not implemented"
+                        .into(),
+                ),
+            }
+        }
+        Some(0.0) if row.weir_shape != "Broad Crested" => out.push(format!(
+            "weir-equation overflow over a {:?} crest (broad crested only)",
+            row.weir_shape
+        )),
+        Some(_) => out.push(
+            "gated weir-equation overflow (Use 2D for Overflow = 0 with gates; design C3)".into(),
+        ),
     }
     if !matches!(row.weir_shape.as_str(), "Broad Crested" | "Ogee") {
         out.push(format!("weir shape {:?}", row.weir_shape));
     }
     match row.culvert_groups {
         None => out.push("no 'Culvert Groups' column".into()),
-        Some(1.0)
-            if switches.same_mesh_culvert
-                && row.gate_groups == Some(0.0)
-                && row.use_2d_for_overflow == Some(1.0) => {}
-        Some(n) if n != 0.0 => out.push(format!("{n} culvert group(s)")),
+        // The barrel forms are checked against the culvert tables by `connections`.
+        Some(n) if n != 0.0 && row.gate_groups != Some(0.0) => {
+            out.push(format!("{n} culvert group(s) beside gates"));
+        }
         Some(_) => {}
     }
     match row.gate_groups {
@@ -400,6 +436,7 @@ fn connection_disqualifiers(
     if row.gate_groups.is_some_and(|groups| groups > 0.0) && !curve {
         match row.use_ws_for_weir_reference {
             Some(1.0) => {}
+            Some(0.0) if diffusion_wave => {}
             None => out.push("no 'Use WS for Weir Reference' column".into()),
             Some(_) => out.push(
                 "gate heads from the energy grade (Use WS for Weir Reference = 0), not implemented"
@@ -461,6 +498,20 @@ pub fn classify(bundle: &Bundle) -> Result<Vec<Classified>, String> {
         .collect())
 }
 
+/// Whether the plan has a same-mesh connection, admitted or not.
+pub fn present(bundle: &Bundle) -> Result<bool, String> {
+    Ok(!connections(bundle)?.is_empty())
+}
+
+/// The names of the same-mesh connections admitted by default, in structure-table order.
+pub fn admitted_by_default(bundle: &Bundle) -> Result<Vec<String>, String> {
+    Ok(connections(bundle)?
+        .into_iter()
+        .filter(Connection::admitted_by_default)
+        .map(|c| c.classified.name)
+        .collect())
+}
+
 /// Whether the plan has a same-mesh connection with gates, admitted or not.
 pub fn has_gated_connection(bundle: &Bundle) -> Result<bool, String> {
     Ok(connections(bundle)?.iter().any(|c| c.gated))
@@ -483,6 +534,35 @@ struct Connection {
 impl Connection {
     fn admitted_by_default(&self) -> bool {
         self.classified.is_qualified() && default_admitted(self.gated) && !self.opt_in_only
+    }
+}
+
+/// Why a gated connection needs the opt-in on a Courant plan that starts with an initial-condition
+/// ramp-up ([`initial_ramp`]). How native carries the gate flow through that warm-up is not
+/// established (a native takes one outer iteration per warm-up step once the gate flows; this
+/// engine iterates), and the small difference it leaves at time zero grows under Courant stepping:
+/// two derived BaldEagle p03 plans with Courant stepping miss L2 by up to 2.5 ft on six cells
+/// beside the gate, which the same plans on a fixed step do not (docs/same-mesh-connections.md).
+pub const COURANT_AFTER_RAMP: &str = "a gated connection under Courant stepping after an initial-condition ramp-up is not graded at L2";
+
+/// Why a diffusion-wave connection whose weir or gate heads are set to the energy grade
+/// (`Use WS for Weir Reference = 0`, every HEC-RAS 6.x compile) needs the opt-in. HEC-RAS 7.0.2
+/// takes the same heads either way on a diffusion-wave mesh, which carries no velocity head. With
+/// the setting 0 on every structure, one-core 7.0.2 runs of derived BaldEagle p05 write results
+/// bitwise identical to the same plans with 1: the gated Sayers Dam beside seven bridges and three
+/// weir-equation levees, the gate passing up to 1,234 cfs (280 of 280 datasets), and Sayers Dam
+/// ungated, overflowing by the weir equation at up to 16,053 cfs (196 of 196). This engine runs
+/// the water-surface heads for both settings. The setting is written only by 6.x compiles, so the
+/// opt-in keeps such a plan from running by default on that evidence alone.
+pub const ENERGY_REFERENCE: &str = "weir and gate heads from the energy grade (Use WS for Weir Reference = 0) run as water-surface heads, which HEC-RAS 7.0.2 takes for both settings on a diffusion-wave mesh";
+
+/// Whether some 2D area of the plan starts with an initial-condition ramp-up
+/// (`2D Initial Conditions Ramp Up Time (hrs)` above 0).
+fn initial_ramp(parameters: &BTreeMap<String, Value>) -> bool {
+    match parameters.get("2D Initial Conditions Ramp Up Time (hrs)") {
+        Some(Value::Floats(hours)) => hours.iter().any(|&h| h > 0.0),
+        Some(value) => value.as_f64().is_some_and(|h| h > 0.0),
+        None => false,
     }
 }
 
@@ -586,11 +666,14 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         two_d_only: parameters.get("2D Only").and_then(Value::as_text) == Some("True"),
         ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
     };
+    let courant_after_ramp =
+        crate::adaptive::NativeCourantControls::read(h)?.is_some() && initial_ramp(parameters);
     let mut out = Vec::new();
     for (i, item) in fields.iter().enumerate() {
         let same_mesh =
             item[0] == "Connection" && item[2] == "2D" && item[4] == "2D" && item[3] == item[5];
-        if !same_mesh {
+        // A mode-32 bridge has its own refusal and opt-in (`crate::bridge::KEY`).
+        if !same_mesh || item[1] == crate::bridge::MODE {
             continue;
         }
         let row = ConnectionRow {
@@ -615,6 +698,14 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         let switches = crate::rule_switches::switches();
         let curve = curve_form(&row, &own, switches);
         let mut reasons = connection_disqualifiers(&row, &own, &plan, switches);
+        // Culvert groups beside an ungated crest: the barrel forms the 1D culvert implements.
+        if row.culvert_groups.is_some_and(|groups| groups > 0.0)
+            && row.gate_groups == Some(0.0)
+            && let Err(refusal) =
+                fast_unsteady_fd1d::ConnectionCulvertGroup::read_all(h, i, CHECK_GRAVITY)
+        {
+            reasons.push(refusal.detail);
+        }
         if let Some((names, [height, momentum, rehbok, kindsvater], [shape, curves], nodes)) =
             &gate_detail
         {
@@ -663,11 +754,23 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
             }
         }
         let gated = row.gate_groups.is_some_and(|groups| groups > 0.0);
-        let opt_in_only = row.has_empty_rc_family();
+        // A tabulated user-curve gate fits the form only through its rule switches; no HEC-RAS
+        // result admits it by default.
+        // An energy-grade weir reference matters to weir-equation and gate heads only.
+        let energy_reference = !curve
+            && row.use_ws_for_weir_reference == Some(0.0)
+            && (gated || row.use_2d_for_overflow == Some(0.0));
+        let opt_in_reason = if gated && courant_after_ramp {
+            Some(COURANT_AFTER_RAMP)
+        } else {
+            energy_reference.then_some(ENERGY_REFERENCE)
+        };
+        let opt_in_only = row.has_empty_rc_family() || curve || opt_in_reason.is_some();
         let classified = Classified {
             disqualifiers: reasons,
             name: row.name,
             area: item[3].clone(),
+            opt_in_reason,
         };
         out.push(Connection {
             classified,
@@ -717,7 +820,67 @@ mod tests {
             name: row.name.clone(),
             area: "BaldEagleCr".into(),
             disqualifiers: disqualifiers(row, gates, plan),
+            opt_in_reason: None,
         }
+    }
+
+    #[test]
+    fn a_courant_plan_with_an_initial_ramp_needs_the_opt_in_for_a_gate() {
+        let ramp = |value: Value| {
+            BTreeMap::from([("2D Initial Conditions Ramp Up Time (hrs)".to_owned(), value)])
+        };
+        assert!(initial_ramp(&ramp(Value::Floats(vec![0.0, 20.0]))));
+        assert!(initial_ramp(&ramp(Value::Float(0.5))));
+        assert!(!initial_ramp(&ramp(Value::Floats(vec![0.0]))));
+        assert!(!initial_ramp(&BTreeMap::new()));
+        let mut c = classified(&qualified_row(), &[SLUICE], &dw_plan());
+        c.opt_in_reason = Some(COURANT_AFTER_RAMP);
+        assert_eq!(c.key(), UNQUALIFIED_KEY);
+        assert_eq!(
+            c.detail(),
+            format!(
+                "Sayers Dam (same-mesh in BaldEagleCr): {COURANT_AFTER_RAMP}; experimental routing requires --allow-unqualified-feature {UNQUALIFIED_KEY}"
+            )
+        );
+        let connection = Connection {
+            classified: c,
+            gated: true,
+            opt_in_only: true,
+        };
+        assert!(!connection.admitted_by_default());
+    }
+
+    /// An energy-grade weir reference fits the form on a diffusion-wave plan (7.0.2 takes the
+    /// same heads, `ENERGY_REFERENCE`) and is refused elsewhere.
+    #[test]
+    fn an_energy_grade_reference_fits_only_on_diffusion_wave() {
+        let gated = ConnectionRow {
+            use_ws_for_weir_reference: Some(0.0),
+            ..qualified_row()
+        };
+        let weir = ConnectionRow {
+            weir_shape: "Broad Crested".into(),
+            use_2d_for_overflow: Some(0.0),
+            gate_groups: Some(0.0),
+            use_ws_for_weir_reference: Some(0.0),
+            ..qualified_row()
+        };
+        assert!(disqualifiers(&gated, &[SLUICE], &dw_plan()).is_empty());
+        assert!(disqualifiers(&weir, &[], &dw_plan()).is_empty());
+        let swe = PlanContext {
+            equation_sets: vec!["SWE-ELM".into()],
+            ..dw_plan()
+        };
+        let gate_heads =
+            "gate heads from the energy grade (Use WS for Weir Reference = 0), not implemented";
+        let weir_heads = "weir-equation heads from the energy grade (Use WS for Weir Reference = 0), \
+                          not implemented";
+        assert!(disqualifiers(&gated, &[SLUICE], &swe).contains(&gate_heads.to_owned()));
+        assert!(disqualifiers(&weir, &[], &swe).contains(&weir_heads.to_owned()));
+        let mut c = classified(&gated, &[SLUICE], &dw_plan());
+        c.opt_in_reason = Some(ENERGY_REFERENCE);
+        assert_eq!(c.key(), UNQUALIFIED_KEY);
+        assert!(c.detail().contains("Use WS for Weir Reference = 0"));
     }
 
     #[test]
@@ -732,12 +895,20 @@ mod tests {
         assert_eq!(STOP_KEYS, [CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY]);
     }
 
-    /// Flipping either constant admits a form by default: that needs a HEC-RAS comparison, so the
-    /// flip must change this test with it.
+    /// Flipping either constant changes what runs by default: that needs a HEC-RAS comparison, so
+    /// the flip must change this test with it.
     #[test]
-    fn no_form_is_admitted_by_default() {
+    fn only_the_gated_form_is_admitted_by_default() {
         let both = [default_admitted(false), default_admitted(true)];
-        assert_eq!(both, [false; 2]);
+        assert_eq!(both, [false, true]);
+        let connection = |gated, opt_in_only| Connection {
+            classified: classified(&qualified_row(), &[SLUICE], &dw_plan()),
+            gated,
+            opt_in_only,
+        };
+        assert!(connection(true, false).admitted_by_default());
+        assert!(!connection(true, true).admitted_by_default());
+        assert!(!connection(false, false).admitted_by_default());
     }
 
     /// BaldEagle p03 (no breach): ogee crest, 2D overflow, one sluice group.
@@ -794,6 +965,32 @@ mod tests {
             ..qualified_row()
         };
         assert!(classified(&row, &[], &dw_plan()).is_qualified());
+    }
+
+    /// Without gates, weir-equation overflow over a broad crest and culvert groups fit the
+    /// experimental form on diffusion wave, with no rule switch; the barrel forms are checked
+    /// against the culvert tables by `connections`.
+    #[test]
+    fn ungated_weir_equation_overflow_and_culverts_fit_without_switches() {
+        let ungated = ConnectionRow {
+            weir_shape: "Broad Crested".into(),
+            gate_groups: Some(0.0),
+            ..qualified_row()
+        };
+        for (overflow, culverts) in [(0.0, 0.0), (0.0, 3.0), (1.0, 2.0)] {
+            let row = ConnectionRow {
+                use_2d_for_overflow: Some(overflow),
+                culvert_groups: Some(culverts),
+                ..ungated.clone()
+            };
+            let c = classified(&row, &[], &dw_plan());
+            assert!(
+                c.is_qualified(),
+                "{overflow} {culverts}: {:?}",
+                c.disqualifiers
+            );
+            assert_eq!(c.key(), UNQUALIFIED_KEY);
+        }
     }
 
     /// SWE-ELM takes the overflow-only connection; gates and culverts stay diffusion wave only.
@@ -887,7 +1084,17 @@ mod tests {
                 },
                 vec![SLUICE],
                 plan.clone(),
-                "weir-equation overflow (Use 2D for Overflow = 0; design C3)",
+                "weir-equation overflow over a \"Ogee\" crest (broad crested only)",
+            ),
+            (
+                ConnectionRow {
+                    weir_shape: "Broad Crested".into(),
+                    use_2d_for_overflow: Some(0.0),
+                    ..qualified_row()
+                },
+                vec![SLUICE],
+                plan.clone(),
+                "gated weir-equation overflow (Use 2D for Overflow = 0 with gates; design C3)",
             ),
             (
                 ConnectionRow {
@@ -905,7 +1112,7 @@ mod tests {
                 },
                 vec![SLUICE],
                 plan.clone(),
-                "2 culvert group(s)",
+                "2 culvert group(s) beside gates",
             ),
             (
                 ConnectionRow {
@@ -975,15 +1182,6 @@ mod tests {
                 vec![SLUICE],
                 plan.clone(),
                 "no 'Use 2D for Overflow' column",
-            ),
-            (
-                ConnectionRow {
-                    use_ws_for_weir_reference: Some(0.0),
-                    ..qualified_row()
-                },
-                vec![SLUICE],
-                plan.clone(),
-                "gate heads from the energy grade (Use WS for Weir Reference = 0), not implemented",
             ),
             (
                 ConnectionRow {
@@ -1101,7 +1299,7 @@ mod tests {
             for (setting, detail) in [
                 (
                     Some(0.0),
-                    "weir-equation overflow (Use 2D for Overflow = 0; design C3)",
+                    "weir-equation overflow over a \"Ogee\" crest (broad crested only)",
                 ),
                 (None, "no 'Use 2D for Overflow' column"),
             ] {
@@ -1131,7 +1329,7 @@ mod tests {
         };
         assert_eq!(
             classified(&row, &[SLUICE], &plan).detail(),
-            "Sayers Dam (same-mesh in BaldEagleCr): weir-equation overflow (Use 2D for Overflow = 0; design C3); 1 culvert group(s); 1D reaches in the plan (2D-only plans only)"
+            "Sayers Dam (same-mesh in BaldEagleCr): weir-equation overflow over a \"Ogee\" crest (broad crested only); 1 culvert group(s) beside gates; 1D reaches in the plan (2D-only plans only)"
         );
     }
 }

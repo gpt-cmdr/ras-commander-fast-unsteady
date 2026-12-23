@@ -432,9 +432,8 @@ impl CrestPiece {
 
     // The higher mean surface selects the integration direction for each crest piece.
     // The submergence ratio uses the mean crest and the mean higher surface over the wet part of
-    // that piece. The lower surface of a reverse flow is the river's mean over the whole piece:
-    // with it the segment flows of 1D BaldEagleDamBrk p02 to p05 and p08 replay within one
-    // float32 stage step at every 20-second step of HEC-RAS 7.0.2.
+    // that piece. The lower surface of a reverse flow is the river's mean over the part of the
+    // piece where either surface is above the crest (see `union_river_mean`).
     fn submergence(&self, slope: f32, intercept: f32, tailwater: f32) -> Option<(bool, f32, f32)> {
         let river = [self.start, self.end].map(|x| slope * x + intercept);
         let river_mean = (river[0] + river[1]) * 0.5;
@@ -458,12 +457,75 @@ impl CrestPiece {
         }
         let crest = (c0 + c1) * 0.5;
         let high = (first + last) * 0.5;
-        let low = if reverse { river_mean } else { tailwater };
+        let low = if reverse {
+            self.union_river_mean(slope, intercept, tailwater, river_mean)
+        } else {
+            tailwater
+        };
         Some((
             reverse,
             ((low - crest) / (high - crest)).clamp(0.0, 1.0),
             (high - low) / (high - crest),
         ))
+    }
+
+    /// The lower surface of a reverse flow: the river's mean over the part of the piece where
+    /// either surface is above the crest, the union of the river-wet and tailwater-wet parts
+    /// (`whole`, the mean over the whole piece, when that union is the piece). With the union
+    /// the 1D shortened BaldEagleDamBrk plans (p04cut25sec, p04cut32sec, p05cut41sec) stay within
+    /// L2 of HEC-RAS 7.0.2 and the direct-coupled BE17b keeps the error the tailwater-wet part
+    /// gave it; the whole piece alone doubled BE17b's flow error, the wet part alone broke
+    /// p04cut32sec.
+    ///
+    /// When the two wet parts overlap, the union mean is not taken below `whole`. The direction
+    /// is chosen on the whole-piece mean, so with the floor a piece that has just turned reverse
+    /// starts with its lower surface at the tailwater and a ratio of one instead of a jump. On
+    /// Baxter p02 (RS 33042, a crest notch from 70 to 66.08 ft under a pool within 0.0005 ft of
+    /// the river mean) the union alone added about 12.7 cfs of reverse flow at each switch, a
+    /// sawtooth of 5 to 6 steps that HEC-RAS 7.0.2 does not show. The floor leaves the
+    /// shortened plans and BE17b unchanged.
+    fn union_river_mean(&self, slope: f32, intercept: f32, tailwater: f32, whole: f32) -> f32 {
+        let [c0, c1] = self.elevations;
+        let river = [self.start, self.end].map(|x| slope * x + intercept);
+        let wet = |h0: f32, h1: f32| (h0 > 0.0 || h1 > 0.0).then(|| self.cut_wet(h0, h1));
+        let tail = wet(tailwater - c0, tailwater - c1);
+        let reach = wet(river[0] - c0, river[1] - c1);
+        let line = |x: f32| x * slope + intercept;
+        let mean = |[a, b]: [f32; 2]| (line(a) + line(b)) * 0.5;
+        match (tail, reach) {
+            (None, None) => whole,
+            (Some(p), None) | (None, Some(p)) => mean(p),
+            (Some(p), Some(q)) => {
+                let (p, q) = if p[0] <= q[0] { (p, q) } else { (q, p) };
+                if p[1] >= q[0] {
+                    let span = [p[0], p[1].max(q[1])];
+                    if span == [self.start, self.end] {
+                        whole
+                    } else {
+                        mean(span).max(whole)
+                    }
+                } else {
+                    let [lp, lq] = [p[1] - p[0], q[1] - q[0]];
+                    (mean(p) * lp + mean(q) * lq) / (lp + lq)
+                }
+            }
+        }
+    }
+
+    /// The part of the piece where a surface `h0`/`h1` above the crest at its ends is positive,
+    /// cut as HEC-RAS cuts a partly wet piece (the fraction in float64).
+    fn cut_wet(&self, h0: f32, h1: f32) -> [f32; 2] {
+        let [mut a, mut b] = [self.start, self.end];
+        if h0 < 0.0 || h1 < 0.0 {
+            let fraction = f64::from(h0) / (f64::from(h0) - f64::from(h1));
+            let cross = (f64::from(a) + f64::from(b - a) * fraction) as f32;
+            if h0 < 0.0 {
+                a = cross;
+            } else {
+                b = cross;
+            }
+        }
+        [a, b]
     }
 
     fn submerged_discharge(
@@ -595,13 +657,16 @@ pub(crate) fn mesh_discharge_split(
         tailwater,
         coefficient,
         middle,
+        1.0,
     )
 }
 
 /// Evaluate a crest piece on a stored native crest-table chord `[slope, intercept]`.
 ///
 /// The endpoint crest elevations come from the chord, so they can differ
-/// by one float32 step from the table elevations themselves.
+/// by one float32 step from the table elevations themselves. `decay` is the plan's 1D-2D weir
+/// submergence decay exponent, applied to the submergence factor.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mesh_discharge_line(
     stations: [f32; 2],
     [slope, intercept]: [f32; 2],
@@ -609,6 +674,7 @@ pub(crate) fn mesh_discharge_line(
     tailwater: Option<f32>,
     coefficient: f32,
     middle: Option<f32>,
+    decay: f32,
 ) -> (f32, f32, f32) {
     mesh_discharge_crest(
         stations,
@@ -618,9 +684,11 @@ pub(crate) fn mesh_discharge_line(
         tailwater,
         coefficient,
         middle,
+        decay,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mesh_discharge_crest(
     stations: [f32; 2],
     elevations: [f32; 2],
@@ -629,6 +697,7 @@ fn mesh_discharge_crest(
     tailwater: Option<f32>,
     coefficient: f32,
     middle: Option<f32>,
+    decay: f32,
 ) -> (f32, f32, f32) {
     let [start, end] = stations;
     let flow = |piece: CrestPiece| {
@@ -637,7 +706,7 @@ fn mesh_discharge_crest(
             return (q, derivative, 0.0);
         };
         let (q, derivative, _, ratio) =
-            piece.submerged_discharge(water_slope, water_intercept, tailwater, coefficient, 1.0);
+            piece.submerged_discharge(water_slope, water_intercept, tailwater, coefficient, decay);
         (q, derivative, ratio)
     };
     let piece = |start, end, elevations| CrestPiece {
@@ -1565,13 +1634,9 @@ impl LateralWeir {
                 "P2",
             ));
         }
-        if tailwater > self.minimum_crest && self.pool_index().is_some() && self.hager.is_none() {
-            return Err(Refusal::unsupported(
-                "structure.lateral_submerged_start",
-                "submerged initialization without warm-up",
-                "P2",
-            ));
-        }
+        // A storage level above the crest at a start without warm-up takes the submerged crest
+        // law, as for a reach receiver (Baxter p02, RS 33042 into Southside: every segment flow
+        // of the first row is bitwise with HEC-RAS 7.0.2).
         let submerged = tailwater > self.minimum_crest;
         if !submerged && self.is_dry(z) {
             return Ok(self.spill(0.0, 0.0, 0.0, tailwater, Submergence::default()));
@@ -1619,6 +1684,17 @@ impl LateralWeir {
             output[node] = total;
         }
         Ok(self.spill(total, total, weighted_coeff, tailwater, submergence))
+    }
+
+    /// Whether the weir, not a Hager weir, drains into a storage area that starts above its
+    /// lowest crest: the start [`Self::initial_spill`] used to refuse.
+    pub(crate) fn pool_starts_submerged(&self, pools: &PoolRun<'_>) -> bool {
+        match self.receiver {
+            Receiver::Pool { index, .. } => {
+                self.hager.is_none() && pools.assembly_stage(index) > self.minimum_crest
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn pool_index(&self) -> Option<usize> {
@@ -2259,6 +2335,78 @@ mod tests {
         assert!((ratio - 0.998_31).abs() < 1e-4, "{ratio}");
         // Native: -53.1 cfs. The wet part's mean river would give -252 cfs.
         assert!((q + 53.1).abs() < 4.0, "{q}");
+    }
+
+    #[test]
+    fn reverse_flow_low_surface_is_the_river_mean_over_the_wet_union() {
+        // Crest 10 ft falling to 0 ft over 100 ft; river rising from 3 ft to 4.5 ft.
+        let elevations = [10.0_f32, 0.0];
+        let piece = CrestPiece {
+            start: 0.0,
+            end: 100.0,
+            slope: -0.1,
+            intercept: 10.0,
+            elevations,
+            coefficient: 1.0,
+            breach: false,
+        };
+        let [grade, intercept] = [0.015_f32, 3.0];
+        // Tailwater 5 ft wets [50, 100]; the river wets [60.9, 100]: the union is [50, 100].
+        let low = piece.union_river_mean(grade, intercept, 5.0, -1.0);
+        assert!((low - 4.125).abs() < 1e-5, "{low}");
+        // A tailwater over the whole crest makes the union the piece: the whole-piece mean.
+        assert_eq!(piece.union_river_mean(grade, intercept, 11.0, -1.0), -1.0);
+        // Both surfaces below the crest everywhere: the whole-piece mean.
+        assert_eq!(piece.union_river_mean(0.0, -1.0, -1.0, -2.0), -2.0);
+    }
+
+    #[test]
+    fn overlapping_reverse_union_is_floored_at_the_whole_piece_mean() {
+        // Crest 10 ft falling to 0 ft over 100 ft; river falling from 5.2 ft to 4.8 ft, mean 5 ft.
+        let piece = CrestPiece {
+            start: 0.0,
+            end: 100.0,
+            slope: -0.1,
+            intercept: 10.0,
+            elevations: [10.0, 0.0],
+            coefficient: 1.0,
+            breach: false,
+        };
+        let [grade, intercept] = [-0.004_f32, 5.2];
+        let whole = (intercept + (grade * 100.0 + intercept)) * 0.5;
+        // Tailwater 5.01 ft wets [49.9, 100] and the river [50, 100]: the union mean (4.90 ft)
+        // lies below the whole-piece mean, so the whole-piece mean is the lower surface.
+        assert_eq!(piece.union_river_mean(grade, intercept, 5.01, whole), whole);
+        // Just past the reverse switch the ratio is one, not the union's 0.96.
+        let (reverse, ratio, _) = piece.submergence(grade, intercept, whole + 1e-4).unwrap();
+        assert!(reverse);
+        assert!(ratio > 0.9999, "{ratio}");
+    }
+
+    #[test]
+    fn mesh_decay_exponent_raises_the_submergence_factor() {
+        // Flat crest at 0 ft, headwater 10 ft, tailwater 9 ft: ratio 0.9, table factor 0.93.
+        let flow = |tailwater, decay| {
+            mesh_discharge_line(
+                [0.0, 10.0],
+                [0.0, 0.0],
+                [0.0, 10.0],
+                tailwater,
+                1.0,
+                None,
+                decay,
+            )
+        };
+        let (free, _, _) = flow(None, 3.0);
+        let (one, _, ratio) = flow(Some(9.0), 1.0);
+        let (three, _, _) = flow(Some(9.0), 3.0);
+        assert!((ratio - 0.9).abs() < 1e-6, "{ratio}");
+        assert!((one / free - 0.93).abs() < 1e-5, "{}", one / free);
+        assert!(
+            (three / free - 0.93_f32.powi(3)).abs() < 1e-5,
+            "{}",
+            three / free
+        );
     }
 
     #[test]

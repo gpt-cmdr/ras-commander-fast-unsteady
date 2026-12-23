@@ -107,12 +107,18 @@ impl SameMeshLayout {
                 "DS Type",
                 "DS SA/2D",
                 "Connection",
+                "Mode",
             ],
         )?;
+        // A mode-32 bridge is read by `crate::bridge`, beside these connections.
         let same: Vec<usize> = (0..fields.len())
             .filter(|&i| {
                 let f = &fields[i];
-                f[0] == "Connection" && f[1] == "2D" && f[3] == "2D" && f[2] == f[4]
+                f[0] == "Connection"
+                    && f[1] == "2D"
+                    && f[3] == "2D"
+                    && f[2] == f[4]
+                    && f[6] != crate::bridge::MODE
             })
             .collect();
         if same.is_empty() {

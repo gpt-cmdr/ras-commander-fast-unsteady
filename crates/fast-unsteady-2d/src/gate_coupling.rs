@@ -52,7 +52,10 @@ const EARLY_WEIGHT: f32 = 0.7;
 const LATE_WEIGHT: f32 = 0.85;
 /// Assumption: the iteration index from which the late weight applies.
 const LATE_FROM: usize = 10;
-/// Assumption: a change of total flow below this (cfs) counts as settled.
+/// Assumption: a structure whose total flow, as evaluated, changed by less than this (cfs) since
+/// the evaluation before it counts as settled. The two evaluations are compared before relaxation:
+/// on the first gated steps of stock BaldEagle p06 (HEC-RAS 7.0.2, one core) that reproduces every
+/// reported relaxed flow and area, and the comparison with the applied flow does not.
 const SETTLED_CHANGE: f32 = 0.001;
 /// Assumption: the weight of a settled flow where `k` is a multiple of 3.
 const SETTLED_THIRD_WEIGHT: f32 = 0.6;
@@ -60,8 +63,8 @@ const SETTLED_THIRD_WEIGHT: f32 = 0.6;
 const SETTLED_EVEN_WEIGHT: f32 = 0.5;
 
 /// The weight of the previously applied flow in the evaluation that enters outer iteration `k`
-/// (0-based; the step's first iteration, `k` = 0, is not blended), when the structure's total flow
-/// changed by `change` cfs.
+/// (0-based; the step's first iteration, `k` = 0, is not blended), when the structure's total
+/// evaluated flow changed by `change` cfs since the evaluation before.
 fn previous_weight(k: usize, change: f32) -> f32 {
     if k == 1 {
         return SECOND_ITERATION_WEIGHT;
@@ -87,9 +90,9 @@ pub(crate) fn structure_flow<'a>(transfers: impl IntoIterator<Item = &'a Transfe
         .fold(0.0, |total, t| total + t.headwater_flow())
 }
 
-/// Blend each new evaluation with the flows applied before it, one structure at a time. Returns
-/// whether some structure's total, before blending, moved by more than both tolerances from the
-/// applied one.
+/// Blend each new evaluation with the flows applied before it, one structure at a time, and each
+/// opening's area and submergence with the same weight. Returns whether some structure's total, before blending,
+/// moved by more than both tolerances from the applied one.
 pub(crate) fn relax(
     fresh: &mut [Transfer],
     applied: &[Transfer],
@@ -112,10 +115,14 @@ pub(crate) fn relax(
         let now = structure_flow(&fresh[start..end]);
         let before = structure_flow(&applied[start..end]);
         moving |= tolerance.exceeded(now, before);
-        let r = previous_weight(k, (now - before).abs());
+        let evaluated = |of: &[Transfer]| of.iter().fold(0.0_f32, |total, t| total + t.evaluated);
+        let change = (evaluated(&fresh[start..end]) - evaluated(&applied[start..end])).abs();
+        let r = previous_weight(k, change);
         for (t, old) in fresh[start..end].iter_mut().zip(&applied[start..end]) {
             let relaxed = (1.0 - r) * t.headwater_flow() + r * old.headwater_flow();
             t.set_headwater_flow(relaxed);
+            t.open_area = (1.0 - r) * t.open_area + r * old.open_area;
+            t.submergence = (1.0 - r) * t.submergence + r * old.submergence;
         }
         start = end;
     }
@@ -144,6 +151,9 @@ mod tests {
             discharge: 0.0,
             slope: 2.0,
             mode: TransferMode::ReplaceFace,
+            evaluated: flow,
+            open_area: flow / 10.0,
+            submergence: flow / 1000.0,
         };
         t.set_headwater_flow(flow);
         t
@@ -219,6 +229,33 @@ mod tests {
         // The face flow keeps the face's orientation and the tangent is left as evaluated.
         assert_eq!(fresh[1].sign * fresh[1].discharge, -190.0);
         assert_eq!(fresh[1].slope, 2.0);
+    }
+
+    /// Step 259 of stock BaldEagle p06 (HEC-RAS 7.0.2, one core), entering the fourth iteration:
+    /// the evaluation moved by 0.000996 cfs, so the flow is settled (weight 0.6) although it
+    /// stands 0.008 cfs from the applied one.
+    #[test]
+    fn a_flow_settles_on_two_evaluations_not_on_the_applied_flow() {
+        let mut applied = [transfer(0, 3, 1.0, 0.099_874)];
+        applied[0].evaluated = 0.090_833;
+        let mut fresh = [transfer(0, 3, 1.0, 0.091_829)];
+        relax(&mut fresh, &applied, 3, WIDE).unwrap();
+        let expected = (1.0 - 0.6_f32) * 0.091_829 + 0.6 * 0.099_874;
+        assert_eq!(fresh[0].headwater_flow(), expected);
+        // The evaluation itself is kept for the next comparison, and the area takes the weight.
+        assert_eq!(fresh[0].evaluated, 0.091_829);
+        let area = (1.0 - 0.6_f32) * (0.091_829_f32 / 10.0) + 0.6 * (0.099_874_f32 / 10.0);
+        assert_eq!(fresh[0].open_area, area);
+        let submergence =
+            (1.0 - 0.6_f32) * (0.091_829_f32 / 1000.0) + 0.6 * (0.099_874_f32 / 1000.0);
+        assert_eq!(fresh[0].submergence, submergence);
+
+        // Two evaluations 0.0012 cfs apart are not settled.
+        applied[0].evaluated = 0.090_6;
+        let mut fresh = [transfer(0, 3, 1.0, 0.091_829)];
+        relax(&mut fresh, &applied, 3, WIDE).unwrap();
+        let expected = (1.0 - 0.7_f32) * 0.091_829 + 0.7 * 0.099_874;
+        assert_eq!(fresh[0].headwater_flow(), expected);
     }
 
     #[test]

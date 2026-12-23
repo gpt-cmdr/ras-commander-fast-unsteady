@@ -4,7 +4,7 @@
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange)
 ![mode: opt-in only](https://img.shields.io/badge/mode-opt--in%20only-blue)
-![version: 0.3.0-exp](https://img.shields.io/badge/version-0.3.0--exp-blue)
+![version: 0.4.0-exp](https://img.shields.io/badge/version-0.4.0--exp-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
 An **experimental, opt-in** Rust unsteady-flow engine for RAS Commander. Native HEC-RAS remains the
@@ -27,7 +27,7 @@ Commander's `Hdf*` readers open its output like a native run.
 
 ## What it runs
 
-| Engine | Status in 0.3.0-exp |
+| Engine | Status in 0.4.0-exp |
 |---|---|
 | 1D finite difference | Qualified plan classes, whole-file bitwise (L1) on the published examples |
 | 1D finite volume | Qualified plan classes, L1 or L2 (see [equivalence](equivalence/README.md)) |
@@ -208,9 +208,68 @@ These options do not change results; each is checked bitwise against the default
 | Option | Default | Effect |
 |---|---|---|
 | `--spd-cache-mb N` | 2048 | Per-thread byte budget of the symmetric-solver pattern cache, which reuses the analysis of a repeated sparsity pattern and skips a refactorization when the matrix values are unchanged. It is a ceiling: memory is used only for patterns a run meets. `0` turns the cache off. |
-| `--threads N` | 1 | Threads for the SWE-ELM face loops and the standalone 2D diffusion-wave face, cell and row loops. Other engines run one worker. On the qualified SWE-ELM plans every thread count above 1 was slower ([benchmark](docs/benchmarks/2026-12-04-thread-scaling.md)); diffusion wave uses them only on meshes of at least 8192 cells. |
+| `--threads N` | 1 | Threads for the SWE-ELM face loops and the standalone 2D diffusion-wave face, cell and row loops. Other engines run one worker. On the qualified SWE-ELM plans every thread count above 1 was slower ([benchmark](docs/benchmarks/2026-12-04-thread-scaling.md)); diffusion wave uses them only on meshes of at least 8192 cells. With `--solver mkl` on Linux the count also applies to oneMKL's factorizations: always on the diffusion wave, and from 50,000 cells on SWE-ELM and SWE-LIA (`FAST_UNSTEADY_2D_SWE_MKL_THREADS=0` keeps them on one thread, `=1` lifts the mesh limit). |
 | `--faer-threads N` | 1 | Threads for the faer symmetric solver on large systems. `FAST_UNSTEADY_FAER_THREADS` sets the same. |
+| `FAST_UNSTEADY_IO_THREADS=N` | every CPU the process may use | Threads that inflate the plan HDF's large datasets on read and compress the results on write. They are separate from the solver's threads, so `RAYON_NUM_THREADS=1` no longer makes reading and writing single-threaded. The files read and written are byte-identical for any count. |
 | `--rust-mode strict` | strict | The only mode in this release. |
+
+### Streaming full output
+
+For full output on 2D plans of at least 50,000 cells, the writer copies the plan's stored chunks to a
+temporary file beside the output while the solve runs. The diffusion-wave engines (CPU and
+`gpu-amg-vram`) also hand over each finished row of the large time series, which is compressed and
+written at once. Small series, summaries and linked inflows are written at the end, and the output
+file appears under its name only when it is complete. The layout and the values are those of a file
+written at the end.
+
+The solve report's `hdf_staging` fields measure the work done during the solve: `template_s` includes
+the wait for a copy slot, `compress_s` the wait for the compression threads, and `drain_s` is what was
+still pending when the solve ended. `phases_s.encode_write` includes that rest and the final writes,
+and `writer_handoff` is the time from the finished results to the start of the final write. These
+intervals overlap. Concurrent ensembles share one compression pool and finish at most two files at
+once; with the CPU worker options below, each worker compresses and writes its files on its own cores.
+
+### CPU ensembles
+
+To run four independent storms on four eight-core L3 cache domains with a
+`release` build, use a fresh output directory and the usual solve flags.
+
+```sh
+fast-unsteady solve-ensemble plan.p01.tmp.hdf --solver faer \
+  --rain-scales 1,0.9,1.1,1.2 --out-dir storms \
+  --cpu-workers 4 --cpu-threads-per-worker 8 --cpu-pin ccd \
+  --output-profile envelope-only
+```
+
+Use `--output-profile full` for time series. The compact profile supports 2D
+diffusion wave only. Storm IDs and filenames follow input order. For the
+equivalent solo faer run, use `solve --threads 8 --faer-threads 8` and the
+corresponding `--rain-scale`, with the same build, settings and CPU budget.
+
+- Any CPU option enables bounded execution. Without one, the existing ensemble
+  modes are unchanged. Workers default to one per storm in concurrent mode and
+  one in sequential mode. With more storms than workers, worker `i` runs storms
+  `i`, `i + W`, and so on, with fresh solver state for each storm.
+- Threads per worker default to `--threads` or one. Parallel faer uses this
+  count unless `--faer-threads` specifies a smaller one. The driver uses its
+  own Rayon pool for HDF compression and decompression. The experimental CPU
+  AMG solver keeps its separate `FAST_UNSTEADY_AMG_THREADS` setting (default
+  one). Keep solver thread overrides within the per-worker budget.
+- On Linux, `auto` (default) intersects the calling thread's allowed CPUs with
+  L3 cache membership and picks one hardware thread per physical core. It
+  spreads workers over caches first, then uses spare disjoint groups in each
+  cache. If the topology or capacity is insufficient, it warns and runs
+  unpinned. `ccd` requires placement and `none` leaves affinity alone. This
+  controls thread placement only. It does not set a NUMA memory policy.
+- Inspect `solve_ensemble.cpu_packing.masks` in the final JSON. Empty lists
+  mean unpinned. The plan pool shares immutable geometry and tables. Workers
+  can reuse the first faer ordering on an identical matrix pattern, while
+  factors, hydraulic state and output buffers are private.
+- CPU options exclude GPU solvers and `--gpu-devices`. Ensemble solves are
+  experimental. For SIMD comparisons use `FAST_UNSTEADY_SUPERNODE_SIMD=base`
+  for faer or `FAST_UNSTEADY_AMG_SIMD=base` for CPU AMG products and
+  residuals. `avx2` caps either path at AVX2. By default each picks the host
+  width at run time, including AVX-512F on supported x86-64 builds.
 
 ### Exit codes
 
@@ -250,7 +309,7 @@ library search path.
 
 | Crate | Purpose |
 |---|---|
-| `ras-commander-fast-unsteady-cli` | The `fast-unsteady` binary: `inspect`, `capabilities`, `solve`, `time`, `strip-results`. |
+| `ras-commander-fast-unsteady-cli` | The `fast-unsteady` binary: `inspect`, `capabilities`, `solve`, `solve-ensemble`, `solve-dag`, `time`, `strip-results`. |
 | `ras-commander-fast-unsteady-bundle` | Pre-solve bundle reader, validation and the refusal framework. |
 | `ras-commander-fast-unsteady-fd1d` | 1D finite-difference engine. |
 | `ras-commander-fast-unsteady-fv1d` | 1D finite-volume engine. |

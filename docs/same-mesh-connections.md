@@ -1,9 +1,14 @@
 # Same-mesh SA/2D connections (design C)
 
 A same-mesh SA/2D connection is a weir, dam or levee whose upstream and downstream sides are the
-same 2D flow area. Supported forms run through an **experimental opt-in**, on diffusion wave and,
-for mesh overflow without a gate or culvert, on fixed-step [SWE-ELM](#swe-elm).
-The default path refuses it. To run the experiment, pass:
+same 2D flow area. A connection with one sluice gate group in the form below runs **by default**
+on diffusion wave (`same_mesh::GATED_QUALIFIED`): stock BaldEagle p06 and its derivations grade
+L2 against HEC-RAS 7.0.2 ([Parity](#parity)). Three gated cases still need the opt-in: a gate on
+a user curve, a connection whose `Use RC Family` selects no curve, and a gated connection under
+Courant stepping on a plan that starts with an initial-condition ramp-up
+([Courant stepping](#courant-stepping)). Every other supported form, mesh overflow without a gate
+on diffusion wave and on fixed-step [SWE-ELM](#swe-elm) included, runs through an
+**experimental opt-in**, and the default path refuses it. To run the experiment, pass:
 
 ```text
 fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --allow-unqualified-feature geometry.same_mesh_experimental
@@ -40,15 +45,20 @@ With the opt-in, on a 2D-only diffusion-wave plan:
 - routing type 1 (`Weir/Gate/Culverts`), with no rating-curve family. `Use RC Family` may be set
   only where the structure's `RC (Count)` in `Geometry/Structures/Table Info` is 0: the flag then
   selects no curve. Such a connection always needs the opt-in;
-- overflow through the 2D equations (`Use 2D for Overflow`), on a broad-crested or ogee crest;
+- overflow through the 2D equations (`Use 2D for Overflow = 1`), on a broad-crested or ogee crest;
+  or, without a gate group, overflow by the weir equation (`Use 2D for Overflow = 0`) over a
+  broad crest ([weir-equation overflow](#weir-equation-overflow));
+- without a gate group, culvert groups of HDS-5 form-1 barrels
+  ([culvert groups](#culvert-groups)), beside either overflow method;
 - at most one conventional sluice gate group (method 0, head reference 0), cut to what stock
   BaldEagle p06 uses: no momentum, Rehbok or Kindsvater-Carter option, a broad-crested gate
   spillway shape, no user curve set, and a prescribed opening that is constant over the run,
   above 0 and at most the gate height. Anything else is refused before the run, with one
   detail per gate group;
-- with a gate group, the water surface as the weir reference (`Use WS for Weir Reference = 1`).
-  With it off the plan is taken to ask for energy-grade heads (assumption), which are not
-  implemented;
+- weir and gate heads from the cell water surfaces. With `Use WS for Weir Reference = 0` (the
+  energy grade, which every HEC-RAS 6.x compile writes) a diffusion-wave connection runs with the
+  same heads behind the opt-in, as HEC-RAS 7.0.2 does
+  ([energy-grade weir reference](#energy-grade-weir-reference)); on SWE-ELM it is refused;
 - no override HW/TW connectivity, or velocity transfer into 2D;
 - a breach only with the further opt-in `plan.breach`, only on diffusion wave, and not beside a
   culvert or weir-equation overflow ([breaches](2d-breach.md#same-mesh));
@@ -63,14 +73,15 @@ g11's Dam (p18) have the card `True` and the column 1.
 
 ### Additional experimental switches
 
-Set these environment variables to `1` alongside the `geometry.same_mesh_experimental` opt-in.
+Set these environment variables to `1` alongside the `geometry.same_mesh_experimental` opt-in
+(the forms they admit are never default).
 Each variable defaults to `0`. The capability guard reports unsupported combinations under
 `geometry.same_mesh_connection`.
 
 | Variable | Admitted form |
 | --- | --- |
-| `FAST_UNSTEADY_SAME_MESH_CULVERT` | One level barrel with coincident end stations in an ungated connection with mesh overflow. The barrel moves water between its two cells while the crest continues to overflow through the mesh. |
-| `FAST_UNSTEADY_SAME_MESH_WEIR_EQUATION` | A level broad crest over one mesh face with `Use 2D for Overflow = 0`, and a plan submergence decay exponent from 1 to 3. |
+| `FAST_UNSTEADY_SAME_MESH_CULVERT` | No effect. Culvert groups in ungated connections are part of the experimental form above. |
+| `FAST_UNSTEADY_SAME_MESH_WEIR_EQUATION` | No effect on its own. Ungated weir-equation overflow is part of the experimental form above. |
 | `FAST_UNSTEADY_SAME_MESH_USER_GATE` | One method-4 gate group with head reference 0, a compiled headwater-only curve, and prescribed openings. This form also requires the weir-equation switch. |
 
 For a method-4 gate, the higher water surface supplies the curve's stage. Flow is signed from the
@@ -79,8 +90,9 @@ tabulated opening, flow increases linearly from zero to that opening's curve. A 
 7.0.2 Chippewa reference exercised reverse flow and closure with `Use WS for Weir Reference = 1`.
 The configuration with that flag off still needs a native comparison.
 
-These routes are limited to US customary units. Qualified production routing, bridge mode, culvert
-groups with multiple barrels, and cross-area culverts remain outside this experiment.
+These routes are limited to US customary units. Qualified production routing, bridge mode on a
+plan without `geometry.2d_bridges` (see [2D bridges](2d-bridges.md)), culverts beside a gate group
+and cross-area culverts remain outside this experiment.
 
 ### Weir submergence decay exponent
 
@@ -155,31 +167,29 @@ recorded as unqualified; no HEC-RAS comparison covers it.
   [breaches of same-mesh connections](2d-breach.md#parity) read such faces up to 39 ft above the
   last knot of the cut table and stay within L2. The faces beside the cut keep the stop.
 
-  `--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot` (with the same-mesh
-  opt-in) lifts the stop and reads the row above the crest top there: the exact section, so the
-  area grows by the face's station width per foot of stage and the wetted perimeter stays that of
-  the top. The run is recorded as unqualified and its stepped reads are still counted in
-  `same_mesh_cap_rows`.
+  `--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot` lifts the stop and reads
+  the row above the crest top there: the exact section, so the area grows by the face's station
+  width per foot of stage and the wetted perimeter stays that of the top. On a gated connection
+  admitted by default it needs no other opt-in. The run is recorded as unqualified and its stepped
+  reads are still counted in `same_mesh_cap_rows`.
 
   What the natives cover above the last knot. Four derived gated p03 plans multiply every face
   and cell Manning's n by 5, 15, 40 and 80, so that the reservoir rises over the crest. Each has
-  its own one-core HEC-RAS 7.0.2 result. With the opt-in, the engine's reads on the stepped Sayers
-  Dam faces reach 0.38, 4.34, 9.12 and 7.08 ft above 683.00098 ft:
+  its own one-core HEC-RAS 7.0.2 result. With the opt-in alone, the engine's reads on the stepped
+  Sayers Dam faces reach several feet above 683.00098 ft (up to 9.12 ft on x40), and each plan is
+  L2 (oneMKL, one thread):
 
-  | Plan | Largest read above the knot | Max dWSE | Connection flows | Result |
-  |---|---|---|---|---|
-  | n x5 | 0.38 ft | 0.0089 ft | 0.65 cfs | L2 |
-  | n x15 | 4.34 ft | 0.0193 ft (cell 17720, far from the dam) | 0.40 cfs | L2 fail |
-  | n x40 | 9.12 ft | 0.0092 ft | 0.82 cfs | L2 |
-  | n x80 | 7.08 ft | 0.0115 ft (headwater samples) | 1.56 cfs | L2 fail |
+  | Plan | Max dWSE | Connection and boundary flows, max | Bitwise datasets |
+  |---|---|---|---|
+  | n x5 | 6.1e-5 ft | 0.012 cfs (3.9e-7 rel) | 82/144 |
+  | n x15 | 6.1e-5 ft | 0.0049 cfs (3.8e-7 rel) | 92/144 |
+  | n x40 | 6.1e-5 ft | 0.0024 cfs (3.2e-7 rel) | 98/144 |
+  | n x80 | 6.1e-5 ft | 0.00098 cfs (2.6e-7 rel) | 99/144 |
 
-  On x15 the connection's `Structure Variables` match native to 0.02 cfs on every row above the
-  crest. The miss is a high cell (bed 736.8 ft) far from the connection, whose slow drainage drifts
-  to 0.019 ft, plus one 0.019 ft row on the headwater cell as the gate first opens. On x80 every
-  cell is within 0.0097 ft, and `Maximum Water Surface` is bitwise. The 0.0115 ft is on the
-  connection's headwater samples during the submerged event, before the crest overtops. These
-  four plans cover one crest geometry: Sayers Dam's 26 ft range with `dz = 0.52` ft. They do not
-  test the 0.5 ft floor or other ranges, so the stop stays the default.
+  Before the coupling rules of [Coupling](#method) were found, x15 and x80 missed L2 (0.019 and
+  0.0115 ft). These four plans cover one crest geometry: Sayers Dam's 26 ft range with
+  `dz = 0.52` ft. They do not test the 0.5 ft floor or other ranges, so the stop stays the
+  default.
 
   A flat face (one knot) is not stopped: it reads the cap row at every wet step. For runs with a
   same-mesh connection, `engine_report` carries `same_mesh_cap_rows` with the largest head over a
@@ -250,37 +260,43 @@ recorded as unqualified; no HEC-RAS comparison covers it.
   The detail names the connection, the gate group, the hour, the head and tail water and the
   opening. `capabilities` cannot know the stages, so it reports the plan as supported; the stop is
   a run-time stop (see `known-gaps.md`).
-- **Coupling.** These are this engine's own rules, and each is an assumption. A gate is
-  evaluated once per outer iteration, at the stage entering it: on the first, the stage the step
-  starts from. With the higher water at or above `1.25 B` (sluice and orifice), the transfer
-  inside the iteration is the applied value plus the upstream cell's tangent, and its `dt dQ/dH`
-  is added to that cell's diagonal; the other side is held. Below `1.25 B` (weir and transition)
-  the applied value is held for the whole iteration, with no tangent. The stages the inner solves
-  pass through never reach the law.
-  - **Tangent.** It is the slope of the flow at the held stage, above the opening. In the
-    submerged branches it is the flow exponent over the branch head. Below `1.25 B` there is none.
-    On the derived p03 plan an earlier form carried a weir tangent and a blended one through the
-    transition. It converged in fewer outer iterations than HEC-RAS 7.0.2 and missed L2 by
-    0.405 ft. With the flow held, all 22 weir rows and 6 of the 8 transition rows take native's
-    outer-iteration count, and the plan grades L2 (Parity, below).
+- **Coupling.** These are this engine's rules, read from HEC-RAS 7.0.2 results (one core) as a
+  black box; the weights are assumptions that reproduce those results. A gate is evaluated once
+  per outer iteration, at the stage entering it: on the first, the stage the step starts from.
+  The flow evaluated there is held for the whole iteration at every head, with no tangent. The
+  stages the inner solves pass through never reach the law.
+  - **No tangent.** Stock p06's first 30 free-sluice steps (heads of 2.55 to 4.9 ft over a 2 ft
+    opening) take native's outer iterations only with the flow held; a sluice tangent there left
+    the head-water cell 0.011 ft off. On derived p03 a weir tangent had missed L2 by 0.405 ft.
+    The derived p03 plans (weir, transition band, free and submerged sluice) agree as well.
   - **Relaxation.** Entering each outer iteration after the first, each gate group's flow is
-    relaxed toward the flow applied before, with weights that depend on the iteration and on how
-    much the flow changed (`gate_coupling.rs`; assumption).
+    relaxed toward the flow applied before, with weights that depend on the iteration and on
+    whether the flow has settled (`gate_coupling.rs`). The opening's area and submergence are
+    relaxed with the same weight: native reports them relaxed (stock p06 Gate Area on partly
+    open rows, Gate Submergence at row 974).
+  - **Settled test.** A group's flow counts as settled when its last two evaluations, before
+    relaxation, differ by less than 0.001 cfs. Comparing the evaluation with the applied flow
+    instead does not reproduce the first gated steps of stock p06; this test reproduces every
+    reported relaxed flow and area there.
   - **Flow test.** A step does not end on an iteration whose evaluation moved a group's flow by
     more than the plan's `1D-2D Minimum Flow Tolerance` (0 when unset) and by more than
     `1D-2D Flow Tolerance` percent of the larger of the two flows, unless the plan's maximum
     iterations are reached. A plan with a gate and without a positive `1D-2D Flow Tolerance`
     stops the read.
-  - **Local grid.** A later outer iteration's local grid takes the applied value without the
-    tangent. It ends the step, so it is skipped while the flow test holds the step open. Its
-    right-hand side carries every transfer that moves water between two cells beside a face's own
-    flux: the gate and the same-mesh culvert barrel. Before, the local grid left those transfers
-    out, which is harmless only while the gate replaced its face's flux. The barrel's results have
-    not been graded again since this change.
+  - **Local grid.** A later outer iteration evaluates a local grid at its start also while the
+    gate flows still move; the local iterations carry the gate on, relaxed and tested as the full
+    mesh does (`dw_partial::LocalTransfers`). Its right-hand side carries every transfer that
+    moves water between two cells beside a face's own flux: the gate and the same-mesh culvert
+    barrel. When the local grid gives up, the full mesh goes on from that stage with the
+    transfers held there. The barrel's results have not been graded again since this change.
 - **Reported flows.** Gate Flow is the relaxed flow of the step's last evaluation. The segment
-  that holds a gate reports that value plus the gate face's crest flux; the volume balance carries
-  the gate value plus the tangent (none below `1.25 B`). Before any step (a run without warm-up steps) the first row is the law at the starting
-  stages.
+  that holds a gate reports the law at that last evaluation (not the relaxed flow) plus the gate
+  face's crest flux. With a gate, the `HW TW Cells` and `HW TW Segments` water surfaces and the
+  gate's own stages are those of the last evaluation; only `Structure Variables` holds the
+  accepted stages (stock p06: `Structure Variables` equals the mesh water surface on all 721 base
+  rows, the other stages on 400 head-water and 266 tail-water rows, and the gate segment's flow is
+  the law at those other stages). Before any step (a run without warm-up steps) the first row is
+  the law at the starting stages.
 
   Set `FAST_UNSTEADY_ZERO_INITIAL_WEIR_FLOW=1` to write zero segment flow at time zero for an
   ungated connection. The one-core Chippewa weir reference reports that initial value while the
@@ -293,6 +309,22 @@ recorded as unqualified; no HEC-RAS comparison covers it.
 - **Warm-up and wetting.** The connection's headwater and tailwater cells seed the active grid at
   level 0, like wet cells (five hops). Boundary-condition cells start one hop out. The area takes
   the connection warm-up steps.
+  - **Combined warm-up.** Each of the plan's `1D-2D Number of Warmup Steps` moves only a part of
+    the gate's flow, the outflow fraction of a storage connection's warm-up
+    (`coupling::warmup_outflow_fraction`): on derived p03 written with its warm-up rows, native's
+    Total Flow over Gate Flow is that fraction in each of the 20 steps (0.013458, 0.03295, ...,
+    1 from step 14), with Gate Flow reported whole. The settled test compares the scaled
+    evaluations; with them every warm-up step takes native's outer iterations and most step flows
+    match to seven or eight digits.
+  - **Initial-condition ramp-up (not established).** On the area's initial-condition warm-up
+    (`2D Initial Conditions Ramp Up Time`, 20 h on p03) the gate starts to flow near its end.
+    Seven HEC-RAS 7.0.2 runs of p03 with that warm-up cut to 2162 to 2190 steps show that native
+    takes one outer iteration per warm-up step there, with the flow evaluated at the stage the step
+    starts from. That rule reproduces the first two gated steps exactly but not the later ones,
+    and over the whole warm-up it ends further from native than the engine's iterated coupling,
+    which leaves up to 0.002 ft on a few cells beside the gate at time zero. The engine keeps the
+    iterated coupling. On a fixed step that difference stays below 0.01 ft (Parity); under
+    Courant stepping it grows on cycling cells beside the gate, so that form needs the opt-in.
 - **Outputs.** `2D Flow Areas/<area>/2D Hyd Conn/<name>` and `SA 2D Area Conn/<area> <name>`, in
   the native layout without `Weir Variables`. In the base block the second name is a hard link to
   the first, one group under two names, as in the BaldEagle N1, p03 and p06 natives; the DSS blocks
@@ -325,8 +357,8 @@ recorded as unqualified; no HEC-RAS comparison covers it.
 - **Gated outputs.** `Structure Variables` holds Total Flow (weir plus gate, in float32), Weir
   Flow, Stage HW, Stage TW and Total Gate Flow; the stages are the accepted stages of the first
   opening's cells.
-  - The segment that holds a gate reports the step's final gate flow (the value in Total Gate
-    Flow) plus its face's crest flux. The law is not evaluated again at the accepted stage.
+  - The segment that holds a gate reports the law at the step's last evaluation plus its face's
+    crest flux. The law is not evaluated again at the accepted stage.
   - Weir Flow is the crest flux summed over every face, the gate's face included. That is the
     segment total minus the gate flow. BaldEagle p06 matches it on all 257 rows with overflow (to
     7.3e-4 cfs), but its gate face never overtops. The derived p03 plan with n x80 overtops it,
@@ -335,46 +367,179 @@ recorded as unqualified; no HEC-RAS comparison covers it.
   - The stages refer to the midpoint of the openings' station extent, as read from the
     HEC-RAS 7.0.2 solver. p06's two openings confirm 5268 ft but cannot tell the midpoint from
     the mean; for three or more unevenly spaced openings it is an assumption.
-  - Gate Area is the area of one opening at the head the law was last evaluated at, the stage
-    entering the step's last outer iteration. Known difference: on five one-minute p06 rows with that head just below the full opening,
-    native's area is up to 0.155 ft2 smaller. It is not reproduced.
+  - The gate table (`Gate Groups`) reports Stage HW and Stage TW at the
+    stages the law was last evaluated at, not the accepted ones that `Structure Variables`
+    reports. On derived p03 with 30 s output the gate Stage HW is exact on 4478 of 5281 rows
+    (4922 within one float32 step) against 4124 at the accepted stage, Stage TW on 1039 against
+    725. The rest differ from native by the drift of the evaluation stage itself.
+  - Gate Area is the area of one opening, relaxed over the outer iterations with the weights of
+    the flow, and Gate Submergence the first opening's submergence, relaxed the same way. On stock
+    p06 every `Gate Groups` column is within 0.0071 of native on every row of every block (the
+    earlier gap of up to 0.155 ft2 on partly open rows is closed).
+
+## Weir-equation overflow
+
+An ungated connection with `Use 2D for Overflow = 0` passes its overflow by the weir equation
+instead of through the mesh faces. Admitted: a broad crest, either weir reference
+([energy-grade weir reference](#energy-grade-weir-reference)), US customary units, diffusion
+wave. A gated weir-equation connection and SWE-ELM are refused under
+`geometry.same_mesh_connection`.
+
+- **Faces.** Each connection face whose span holds crest replaces its mesh flux with the weir
+  flow over its own stretch of the prepared crest profile (`Transfer::ReplaceFace`). The crest
+  is raised to the higher bed of the face's two cells. Over a level piece the flow is
+  `C L H^1.5`; over a sloped piece it is `0.4 C L (H_low^2.5 - H_high^2.5) / (z_high - z_low)`
+  over the wet part. Each piece is reduced by the broad-crested submergence curve at the mean
+  crest of its wet part, raised to the plan's 1D-2D weir submergence decay exponent. The heads
+  are the face's two cell stages; flow runs from the higher to the lower.
+- **Coupling.** The weir faces are evaluated with the gates, once per outer iteration at the
+  stage entering it, and held without a tangent.
+- **Outputs.** `Weir Variables` (nine columns) follows the two-mesh rule. `Structure Variables`
+  Stage HW and Stage TW are the accepted stages of the cells of the face interval that holds the
+  weir reference station (`Weir Sta for WS HW/TW`). That station is the middle of the first run
+  of lowest points of the centerline profile (BaldEagle levees: their single low points 7990.29,
+  10025.5 and 2819.67 ft; Sayers Dam made weir-equation: 2074.3 ft, the middle of the level crest
+  1774.3 to 2374.3 ft). With culverts it is the middle of the barrel stations of the
+  [reference culvert group](#culvert-groups). These stages matched native on all 432 rows of the
+  weir-equation reference. `HW TW Cells` and `HW TW Segments` report the stage of the step's last
+  evaluation; a segment's stage is the mean of its two cells.
+- **Known difference.** Native's flow differs from face to face even where every headwater cell
+  has one stage. Its heads do not follow the cell stages, the face-point stages (mean of adjacent
+  cells) or the two-mesh half lines: on the stock Sayers crest at peak, each of those rules misses
+  native's segment flows by 0.03% to 0.35% per face. Where the pool rises fast, at the first
+  overflow rows, native's flow is also 1% to 2% below the value at the accepted state, so it is
+  evaluated a little behind it. Neither rule is reproduced.
+- **Grades.** Derived BaldEagle p05/g03 on diffusion wave, breach records off, each against its
+  own one-core HEC-RAS 7.0.2 reference. `dwnb` (stock structures: 7 bridges, 3 weir-equation
+  levees, gated Sayers Dam with mesh overflow) has every cell within 0.0048 ft, flows within
+  3.4e-6 relative, 251 of 434 datasets bitwise and the levee `Structure Variables` bitwise, but
+  misses L2 on two `Computations/Min Water Surface` rows: the candidate selects a cell at its bed
+  that is wet by less than one float32 step (argmin-threshold condition iii). `dwweq` (Sayers Dam
+  made ungated weir-equation) is not at parity: rows match to 6e-5 ft until the dam overtops at
+  row 270, then reach 1.3 ft (71% of cells within 0.01 ft). On zero-flow rows native leaves Weir
+  Variables Top Width, Max Depth and Flow Area NaN on some rows and 0 on others, the same rows for
+  every levee; the engine writes NaN, 0 and NaN.
+
+## Culvert groups
+
+An ungated connection may hold culvert groups beside either overflow method. Each barrel moves
+water between the headwater and tailwater cells of the face interval that holds its station, as
+an added transfer between the two cells, with the 1D engine's culvert hydraulics (HDS-5 form 1,
+inlet and outlet control, flap gates, flow either way through the barrel turned end for end).
+
+- Admitted: circular barrels (chart 1 or 2, span equal to rise) and box barrels (chart 8),
+  entrance scales 1 to 3, a uniform lining, no blocked depth, no momentum option, and the same
+  station at both ends of each barrel. Anything else is refused under `geometry.same_mesh_connection` with
+  the group and the reason (shape, chart, lining).
+- A barrel whose headwater invert lies below its headwater cell's bed, or whose tailwater
+  invert lies below its tailwater cell's bed, is refused at build
+  (`route.model_rejected`, "lies below its cells"). Native reports barrel stages below the bed and
+  flow from dry cells there; that rule is not reproduced.
+- Culverts beside a gate group, cross-area culverts and SWE-ELM stay refused.
+- **Outputs.** One `Culvert Groups/<group>` dataset per group (Culvert Flow, Stage HW, Stage TW,
+  Velocity HW, Velocity TW), and the group's barrel cells under
+  `Geometric Info/Gates and Culverts/<group>/Culvert CL Cell HW` and `TW`. A group of several
+  barrels reports as its velocity the group flow over the flow area of one barrel (two 6 ft pipes: 60.36 ft/s for
+  1706.6 cfs, twice the barrel velocity). `Structure Variables` adds Total Culvert Flow, and Total
+  Flow includes it.
+- **Reference group.** The group with the lowest invert, the first on a tie. `Weir Sta for WS
+  HW/TW` is the middle of its barrel stations (derived BaldEagle Sayers Dam: 5115 ft for a
+  two-pipe group at 592 ft; 5400 ft for a box at 594.9 ft once that group is raised to 615.2 ft).
+  Beside mesh overflow the `Structure Variables` stages are that group's stages (an assumption: the
+  earlier first-group rule came from Chippewa, and no mesh-overflow plan with several groups has
+  been compared).
+- **Grades.** Derived BaldEagle p05/g03, diffusion wave, Sayers Dam ungated with weir-equation
+  overflow and three groups (two 6 ft concrete pipes, chart 1 scale 1; one box 6 ft wide and 8 ft
+  high, chart 8 scale 1;
+  one 5 ft corrugated metal pipe projecting, chart 2 scale 3), inverts 0.1 ft above their cells,
+  each against its own one-core HEC-RAS 7.0.2 reference. `dwcul2` (no bridges) and `dwall2`
+  (with the 7 bridges and 3 weir-equation levees) are not at parity: 5.9 and 6.5 ft water
+  surface, 77% and 76% of cells within 0.01 ft. The pipe pair and the box are within 0.6 cfs of
+  native on every row. The projecting metal pipe passes up to 20% less than native (263 against
+  309.76 cfs on `dwcul2` row 1548) while its headwater is between about 2.43 and 2.75 diameters.
+  There native (rows 1541 to 1600) reports full-barrel outlet control (`Velocity HW` equal to
+  `Velocity TW`) at 305.84 to 338.26 cfs, above the HDS-5 form-1 submerged inlet capacity
+  (chart 2 scale 3: K 0.0340, M 1.5, c 0.0553, Y 0.54) that the engine applies. Between 2.7534
+  and 2.7588 diameters native drops to that submerged inlet law, from 338.26 to 281.47 cfs, and
+  matches it exactly through row 1671 (3.1386 diameters); from 3.144 diameters it is in outlet
+  control again and both agree to 0.05 cfs. A drop of 57 cfs as the headwater rises is not what
+  taking the lower of the inlet and outlet capacities gives, so native's test for bypassing the
+  inlet limit is not established and the engine keeps the HDS-5 rule.
+
+## Energy-grade weir reference
+
+No geometry card sets `Use WS for Weir Reference`: HEC-RAS 6.4.1 writes 0 (the energy grade) for
+every connection of a large corpus geometry, and 7.0.1 writes 1 (the water surface) for the same
+geometry text. On a diffusion-wave mesh HEC-RAS 7.0.2 takes the same weir and gate heads for both:
+the equations carry no velocity head. One-core 7.0.2 runs of derived plans with the flag set to
+0 on every structure write results bitwise identical to the same plans with 1:
+
+| Derived plan | Connections that flow | Datasets identical |
+|---|---|---:|
+| BaldEagle p05 `dwnb` (7 bridges, 3 weir-equation levees, gated Sayers Dam, 72 h) | Sayers gate, up to 1,234 cfs | 280/280 |
+| BaldEagle p05 `dwweq` (3 levees, Sayers Dam ungated with weir-equation overflow, 72 h) | Sayers weir, up to 16,053 cfs | 196/196 |
+| BaldEagle p05 `dwcul2` (`dwweq` plus three culvert groups at Sayers Dam, 72 h) | weir and culverts | 205/205 |
+| BaldEagle p06 stock (gated Sayers Dam, gridded rain, region, 120 h) | Sayers gate | 164/164 |
+
+The engine runs the water-surface heads for both settings: under the opt-in
+`geometry.same_mesh_experimental` (`same_mesh::ENERGY_REFERENCE`) a diffusion-wave connection with
+the flag 0 runs as it does with 1. It stays opt-in because only 6.x compiles write 0. Against its own flag-0 native,
+stock p06 with the flag 0 is L2 (water surface within 0.00067 ft, flow 5.2e-6 relative, volume
+gap 3.5e-7 percent, 138/246 datasets bitwise; refused before), and `dwnb` with the flag 0 gives
+the result it gives with 1 (cells within 0.0047 ft, 251/434 datasets bitwise, short of L2 only
+on the two `Min Water Surface` argmin rows it misses with 1). As stored, with no edit to the
+plan HDF, the capability probe of the 6.4.1-compiled West Fork Calcasieu p05 and Upper Calcasieu p44
+plans (diffusion wave) refuses 12 of 105 and 29 of 124 connections, down from 63 and 68: the same
+counts as with the flag rewritten to 1. What still refuses is culvert shapes, charts and linings,
+and gated weir-equation overflow. SWE-ELM keeps refusing the flag 0 for weir-equation and gate
+heads.
 
 ## Parity
 
-The fixture is the derived BaldEagle p03: Sayers Dam, breach disabled, calibration region removed.
-The derivative has its own one-core HEC-RAS 7.0.2 reference. The candidate run used oneMKL; faer
-was not measured on this form of the gate coupling. The run passes
-`--allow-unqualified-feature geometry.same_mesh_experimental` and is graded with
-`harness/compare.py`.
+Every plan below has its own one-core HEC-RAS 7.0.2 (Linux) reference and was solved with no
+opt-in unless stated (Linux build, oneMKL, one thread), graded with `harness/compare.py`. None is
+L1. No cell of any L2 plan is 0.01 ft or more from native, and wet and dry cells agree on every
+plan.
 
-The derived p03 result **reaches L2** (L1 fail).
+| Plan | Step | Water surface, max | Flow, max rel | Volume gap (% of basis) | Bitwise datasets | Level |
+|---|---|---:|---:|---:|---:|---|
+| stock p06 (gridded rain, curve number and percent impervious, calibration region, 120 h) | Courant | 0.00067 ft | 5.2e-6 | 3.8e-7 | 137/246 | L2 |
+| p06, breach record removed | Courant | identical to stock | | | 137/246 | L2 |
+| p06, calibration region removed | Courant | 0.00067 ft | 5.2e-6 | 3.8e-7 | 132/216 | L2 |
+| p06, region and loss layers removed | Courant | 0.00031 ft | 6.7e-5 | 3.6e-8 | 121/214 | L2 |
+| p06, rain, region and loss layers removed, 36 h | Courant | 6.1e-5 ft | 6.8e-8 | 7.7e-9 | 167/213 | L2 |
+| p06 36 h, breach record removed | Courant | 6.1e-5 ft | 1.6e-5 | 1.1e-9 | 166/246 | L2 |
+| p06 36 h, Manning's n raised inside the region | Courant | 6.1e-5 ft | 6.1e-8 | 6.5e-8 | 174/246 | L2 |
+| p06, region removed | 20 s | 0.0016 ft | 9.8e-6 | 8.7e-7 | 98/156 | L2 |
+| p06, region and loss layers removed | 20 s | 6.1e-5 ft | 4.2e-5 | 1.4e-7 | 88/154 | L2 |
+| p03, breach off, curve-number layer and region removed | 30 s | 0.00995 ft | 2.0e-5 | 5.1e-8 | 73/144 | L2 |
+| the same without combined warm-up steps | 30 s | 0.0051 ft | 1.1e-5 | 3.3e-8 | 72/144 | L2 |
+| p03 as above, Manning's n x5, x15, x40, x80 (`geometry.same_mesh_crest_above_last_knot`) | 30 s | 6.1e-5 ft | 3.9e-7 or less | 1.9e-9 or less | 82 to 99/144 | L2 |
+| p03, Courant (stock p06's controls) after its 20 h initial ramp, with and without combined warm-up (`geometry.same_mesh_experimental`) | Courant | 2.52 ft and 1.54 ft on 6 cells | 1.8e-5, 1.6e-5 | 8.2e-8, 2.2e-7 | 95/204, 101/204 | fails |
 
-| Measure | oneMKL |
-|---|---|
-| Water surface, max difference | 0.00879 ft (row 98, cell 17848); no row above 0.01 ft |
-| Boundary and structure flows, max difference | 0.742 cfs (relative 1.9e-5) |
-| Face velocity, max difference | 0.063 ft/s |
-| Volume gap | 3.9e-7 % of the inflow basis |
-| Wet/dry extent | 1 disagreement, 0 beyond the water-surface limit |
-| Bitwise result datasets | 69 of 144 |
+The p03 fixed-step plan is L2 by a small margin: its largest difference is on the gate's
+tail-water cell 17721, which amplifies differences of one float32 step. The 20 h initial
+ramp-up of every p03 plan leaves up to 0.002 ft beside the gate at time zero (Warm-up, above).
+Under Courant stepping that difference grows on six cells beside the gate whose native water
+surface swings by 0.4 to 2.3 ft from one base row to the next; the other 18,060 cells are within
+0.01 ft (99.97 % of the cells; the 99.99th percentile of all cell-times is 6.1e-5 ft) and flows are
+within 1.8e-5 relative. No solver rule is added for these cycling cells; the form needs the opt-in
+instead (`same_mesh::COURANT_AFTER_RAMP`). On Courant p06 plans, which have no initial ramp, every
+cell is within 0.00067 ft.
 
-- **Iteration counts.** On the 433 output rows the outer count equals native's on 428. All 22
-  weir rows take native's three outer iterations.
-- **Connection outputs.** Geometry datasets are bitwise. Gate Flow is within 0.41 cfs. Headwater
-  and tailwater stages are within 0.0068 and 0.0082 ft. Gate Area is within 0.054 ft2.
-- **Before the present coupling.** The weir and transition tangent converged the weir rows in
-  one or two outer iterations against native's three, and missed L2 at 0.405 ft. An earlier
-  form, without relaxation and the flow test, missed at 0.042 ft.
+- **Connection outputs (stock p06).** Geometry datasets are bitwise. `Structure Variables` is
+  within 0.0071 cfs (8.4e-7 relative), `Gate Groups` within 0.0071, segment flows within 0.016 cfs
+  and the cell and segment water surfaces within 1.2e-4 ft, on every block.
+- **Before the present coupling.** The derived p03 plan was L2 at 0.0088 ft with the earlier
+  coupling (sluice tangent, settled test against the applied flow), but stock p06 and its
+  derivations missed at 0.16 to 0.20 ft and the raised-n p03 plans x15 and x80 at 0.019 and
+  0.0115 ft. The 0.16 ft p06 miss was a cell cluster far from the dam draining slower in the
+  rain recession: an inflow face perched above its cell, which keeps its drop in native once it
+  has carried water (`forcing.rs`).
 
-### Derived plans
-
-The derived plans below take the same opt-in. The four with raised Manning's n also pass
-`--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot` (see the table in
-Method). The inflow-scaled plan (every hydrograph ordinate x8) misses L2 at 0.396 ft from row 0.
-That plan already differs at the end of warm-up, before any gate flow, so its miss is not a
-connection result.
-
-Follow-up toward L1: private issue #24.
+The inflow-scaled p03 plan (every hydrograph ordinate x8) missed L2 at 0.396 ft from row 0 with
+the earlier coupling; it already differs at the end of warm-up, before any gate flow, and has
+not been graded again.
 
 ## Courant stepping
 
@@ -390,37 +555,20 @@ every accepted step, and each output block picks its rows from them:
 | DSS Hydrograph Output | the rows of the block's own instants; `HW TW Segments` `Flow`, `Water Surface HW` and `Water Surface TW` are one row of zeros (shape 1 x segments), as HEC-RAS 7.0.2 writes them under Courant stepping |
 | DSS Profile Output | the computation row at each profile instant |
 
-The plan needs `--allow-unqualified-feature plan.2d_adaptive_time_step` beside
-`geometry.same_mesh_experimental`. Two-mesh and storage-area connections are still refused under
+A gated connection admitted by default runs under Courant stepping with no opt-in, with or
+without gridded rain and a qualified curve-number layer (the `SAME_MESH_GATED_*` cells of
+`route::admission::structures`). On such a plan the Courant acceptance rules of
+[2d-rain-adaptive.md](2d-rain-adaptive.md) (`FAST_UNSTEADY_COURANT_ACCEPT_NATIVE`) are on unless
+the variable is `0`: without them 50 of stock p06's 246 datasets have another number of rows than
+native. A plan that starts with an initial-condition ramp-up needs
+`--allow-unqualified-feature geometry.same_mesh_experimental` (`same_mesh::COURANT_AFTER_RAMP`;
+derived p03, [Parity](#parity)). A weir-only connection under Courant stepping needs that opt-in
+and `plan.2d_adaptive_time_step`. Two-mesh and storage-area connections are still refused under
 Courant stepping (`route.model_rejected`), and so is any connection under the multirate screen
 and the VRAM-resident driver.
 
-Graded against one-core HEC-RAS 7.0.2 (oneMKL, Linux, one thread) on derivations of
-BaldEagleCrkMulti2D, all with the calibration region removed. Each fixture has its own native.
-
-| Fixture | Plan | Step clock | Water surface, max | Flow, max rel | Level |
-|---|---|---|---:|---:|---|
-| p03, fixed step | breach off, Sayers Dam gate, no rain | - | 0.00879 ft | 1.9e-5 | L2 |
-| p03, Courant | the same with stock p06's Courant controls (Representative Length/Velocity, 20 s base, Max Courant 1, Min 0.45, 4 steps to double, 1 doubling, no halving) | 4321 of 4321 adaptive rows bitwise (Time and Time Step) | 2.33 ft, one cell | 1.9e-5 | fails |
-| p06, Courant | stock p06 (Sayers Dam gate, gridded rain, Courant), infiltration removed | 7500 of 7500 adaptive rows bitwise | 0.160 ft | 3.8e-3 | fails |
-| p06, fixed step | the same with the Courant controls removed (20 s) | - | 0.160 ft | 5.9e-3 | fails |
-
-Derived p03 under Courant stepping fails L2 on 8 of 19,597 cells. Each of them is a cell whose
-native water surface swings by 0.4 to 2.3 ft from one base row to the next (the gate's
-tail-water cell 17721 is the 2.33 ft one). The other 19,589 cells are within 0.0097 ft, the 99.9th
-percentile of all cell-times is 6.1e-5 ft, and the flows are within 1.9e-5 relative. Those
-cells amplify any difference. The fixed-step run of the same plan stays within 0.0088 ft on
-every cell.
-
-Derived p06 fails on a cluster of about 15 cells about 39,000 ft from the dam. They match
-native to 0.001 ft through the first 30 hours, then drain up to 0.16 ft slower during the
-recession of the rain event. On the base rows the connection's Total Flow is within 7.9e-5
-relative and its structure stages within 0.004 ft. The fixed-step run of the same plan fails at
-the same cells by the same amount (0.160 ft), so this residual is not a Courant-stepping one;
-the cluster is far from the connection, and the same gate on derived p03 without rain is L2.
-
-The form stays opt-in: `GATED_QUALIFIED` stays `false`, and Courant stepping with structures
-stays behind `plan.2d_adaptive_time_step`.
+The step clock is bitwise on the graded plans (stock p06: `Time` and `Time Step` of all 7528
+adaptive rows and of the computation block; derived p03: 4321 of 4321 adaptive rows). The grades are in the [Parity](#parity) table.
 
 ## SWE-ELM
 
@@ -453,9 +601,9 @@ None is formally L2:
 
 ## Qualification status
 
-BaldEagle qualification with this route requires the derived p03 result to reach at least L2.
-It does (Parity, above). Stock BaldEagle p06 still cannot run in this engine for reasons outside
-the connection, so the gated form has no stock-plan grade.
+BaldEagle qualification with this route required the derived p03 result to reach at least L2,
+and a stock BaldEagle p06 run to grade against HEC-RAS 7.0.2. Both do ([Parity](#parity)): stock
+p06 runs by default and grades L2 at 0.00067 ft.
 
 The weir-only form (no gate group) stays unqualified. One condition must hold before it can be
 qualified: either a HEC-RAS result confirms the crest tables above the last knot of a stepped face,
@@ -463,12 +611,11 @@ or a plan whose stepped faces enter that range stops. It does stop, at run time 
 `geometry.same_mesh_crest_above_last_knot`: an admission refusal cannot know the stages. No
 HEC-RAS result confirms that range yet.
 
-The gated form (one sluice gate group) stays unqualified. The constants
-`same_mesh::WEIR_ONLY_QUALIFIED` and `same_mesh::GATED_QUALIFIED` are both `false`, so either form
-runs only with `--allow-unqualified-feature geometry.same_mesh_experimental`. Admitting the gated
-form by default needs a stock BaldEagle p06 run that grades against HEC-RAS 7.0.2. Until then a
-plan that would take a submerged gate state outside the compared band (reverse, or `S >= 0.9`)
-stops at run time under `geometry.same_mesh_gate_range`.
+The gated form (one sluice gate group) is qualified: `same_mesh::GATED_QUALIFIED` is `true` and
+`same_mesh::WEIR_ONLY_QUALIFIED` is `false`. A gated connection runs without the opt-in except in
+the three cases named at the top of this page. A plan that would take a submerged gate state
+outside the compared band (reverse, or `S >= 0.9`) still stops at run time under
+`geometry.same_mesh_gate_range`, with or without the opt-in.
 
 A plan with a gated connection is refused under
 `switch_conflict.native_iteration_cap.geometry.same_mesh_experimental` when

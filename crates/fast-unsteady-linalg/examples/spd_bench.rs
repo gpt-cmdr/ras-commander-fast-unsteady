@@ -201,7 +201,7 @@ fn w4(matrix: &CsrMatrix, rhs: &[f64], threads: usize) {
     };
     let mut reference = None;
     let r = &mut reference;
-    let (base_fac, base_solve) = variant("Nt base (96bfd42)", base_par, matrix, rhs, r);
+    let (base_fac, base_solve) = variant("Nt base", base_par, matrix, rhs, r);
     let (fac, solve) = variant("Nt zero_prune+par_top", zp, matrix, rhs, r);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -258,7 +258,7 @@ fn w4(matrix: &CsrMatrix, rhs: &[f64], threads: usize) {
             let baseline = fac + solve;
             let tol: f64 = 1e-11;
             println!(
-                "[kill] baseline (96bfd42 {base_fac:.2}+{base_solve:.2}) zero_prune total = fac {fac:.2} + solve {solve:.2} = {baseline:.2} ms; PASS needs <= {:.2} ms",
+                "[kill] baseline ({base_fac:.2}+{base_solve:.2}) zero_prune total = fac {fac:.2} + solve {solve:.2} = {baseline:.2} ms; PASS needs <= {:.2} ms",
                 0.7 * baseline
             );
             for (delta, blr) in deltas.iter().zip(&a.blr_flops) {
@@ -330,13 +330,13 @@ fn w4_chunked(matrix: &CsrMatrix, rhs: &[f64], threads: usize) {
         ..base
     };
     let variants = [
-        ("base (96bfd42)", opt(false, false, 0)),
+        ("base", opt(false, false, 0)),
         ("base+top_chunked", opt(false, true, 0)),
         ("base+small_update=1024", opt(false, false, 1024)),
         ("base+chunked+small=512", opt(false, true, 512)),
         ("base+chunked+small=1024", opt(false, true, 1024)),
         ("base+chunked+small=2048", opt(false, true, 2048)),
-        ("zero_prune+par_top (efee26e)", opt(true, false, 0)),
+        ("zero_prune+par_top", opt(true, false, 0)),
         ("zero_prune+chunked+small=1024", opt(true, true, 1024)),
     ];
     let mut reference = None;
@@ -545,7 +545,7 @@ fn main() {
         };
         let mut reference = None;
         let r = &mut reference;
-        variant("Nt base (96bfd42)", base_par, &matrix, &rhs, r);
+        variant("Nt base", base_par, &matrix, &rhs, r);
         let zp = FaerOptions {
             zero_prune: true,
             par_top_solve: true,

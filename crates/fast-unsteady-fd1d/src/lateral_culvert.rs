@@ -42,6 +42,28 @@ struct Barrel {
     tail_surface: Option<f32>,
     /// Take the outlet-control grade whatever the inlet grade is.
     force_outlet: bool,
+    /// FHWA HDS-5 form 1 inlet-control coefficients `[K, M, c, Y]` of the entrance.
+    inlet: [f32; 4],
+}
+
+/// FHWA HDS-5 form 1 inlet-control coefficients `[K, M, c, Y]` (English units) of the entrance
+/// charts and scales that the circular and box barrels here take: chart 1 (concrete pipe:
+/// square edge with headwall, groove end with headwall, groove end projecting), chart 2
+/// (corrugated metal pipe: headwall, mitered to slope, projecting) and chart 8 (box with flared
+/// wingwalls: 30 to 75 degrees, 90 and 15 degrees, 0 degrees). Other charts are refused.
+fn form_one_inlet(shape: Shape, chart: u32, scale: u32) -> Option<[f32; 4]> {
+    Some(match (shape, chart, scale) {
+        (Shape::Circular, 1, 1) => [0.0098, 2.0, 0.0398, 0.67],
+        (Shape::Circular, 1, 2) => [0.0018, 2.0, 0.0292, 0.74],
+        (Shape::Circular, 1, 3) => [0.0045, 2.0, 0.0317, 0.69],
+        (Shape::CircularCmp, 2, 1) => [0.0078, 2.0, 0.0379, 0.69],
+        (Shape::CircularCmp, 2, 2) => [0.0210, 1.33, 0.0463, 0.75],
+        (Shape::CircularCmp, 2, 3) => [0.0340, 1.50, 0.0553, 0.54],
+        (Shape::Rectangular { .. }, 8, 1) => [0.026, 1.0, 0.0347, 0.81],
+        (Shape::Rectangular { .. }, 8, 2) => [0.061, 0.75, 0.0400, 0.80],
+        (Shape::Rectangular { .. }, 8, 3) => [0.061, 0.75, 0.0423, 0.82],
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +171,11 @@ impl Barrel {
             bed_slope: fall / (length * length - fall * fall).sqrt(),
             tail_surface: None,
             force_outlet: false,
+            inlet: match shape {
+                Shape::Circular => [0.0098, 2.0, 0.0398, 0.67],
+                Shape::CircularCmp => [0.0078, 2.0, 0.0379, 0.69],
+                Shape::Rectangular { .. } => [0.026, 1.0, 0.0347, 0.81],
+            },
         }
     }
 
@@ -714,36 +741,232 @@ impl LevelCulvert {
 
     /// Evaluate the barrel for a pair of endpoint stages in ft.
     pub fn evaluate(&self, stage: [f32; 2]) -> Result<LevelCulvertFlow, Refusal> {
-        let mut result = LevelCulvertFlow::default();
-        let Some((flow, reverse)) = self.0.solve(stage, HEAD_TOLERANCE) else {
-            return Ok(result);
-        };
-        let [dh, dt] = flow.slopes;
-        let [mut entry, mut exit] = flow.area;
-        if reverse {
-            result.discharge = -flow.total;
-            result.slopes = [-dt, -dh];
-            std::mem::swap(&mut entry, &mut exit);
-        } else {
-            result.discharge = flow.total;
-            result.slopes = flow.slopes;
+        match self.0.solve(stage, HEAD_TOLERANCE) {
+            Some((flow, reverse)) => oriented(&flow, reverse),
+            None => Ok(LevelCulvertFlow::default()),
         }
-        result.velocity = [entry, exit].map(|area| {
-            if area > 0.0 {
-                result.discharge / area
-            } else {
-                0.0
-            }
-        });
-        if std::iter::once(result.discharge)
-            .chain(result.slopes)
-            .chain(result.velocity)
-            .all(f32::is_finite)
+    }
+}
+
+/// A barrel's flow in the geometry's headwater-to-tailwater orientation: `reverse` when it was
+/// solved from the tailwater end.
+fn oriented(flow: &Flow, reverse: bool) -> Result<LevelCulvertFlow, Refusal> {
+    let mut result = LevelCulvertFlow::default();
+    let [dh, dt] = flow.slopes;
+    let [mut entry, mut exit] = flow.area;
+    if reverse {
+        result.discharge = -flow.total;
+        result.slopes = [-dt, -dh];
+        std::mem::swap(&mut entry, &mut exit);
+    } else {
+        result.discharge = flow.total;
+        result.slopes = flow.slopes;
+    }
+    result.velocity = [entry, exit].map(|area| {
+        if area > 0.0 {
+            result.discharge / area
+        } else {
+            0.0
+        }
+    });
+    if std::iter::once(result.discharge)
+        .chain(result.slopes)
+        .chain(result.velocity)
+        .all(f32::is_finite)
+    {
+        Ok(result)
+    } else {
+        Err(Refusal::invalid("non-finite connection culvert flow"))
+    }
+}
+
+/// Refusal key of a connection culvert group outside the implemented barrel forms.
+pub const CONNECTION_CULVERT_KEY: &str = "geometry.2d_culvert";
+
+/// One culvert group of an SA/2D connection: identical barrels, each at its own station along
+/// the connection, between a headwater and a tailwater stage. The barrel may slope either way;
+/// flow from the tailwater side is solved through the barrel turned end for end. A flap gate
+/// (`Culverts Flap Gates` 1 or 2) closes the group to flow toward the headwater side or toward
+/// the tailwater side, as it does on a lateral structure.
+#[derive(Debug, Clone)]
+pub struct ConnectionCulvertGroup {
+    /// The group's `Name`: its `Culvert Groups` dataset in the results.
+    pub name: String,
+    /// The station of each barrel along the connection, in barrel-table order.
+    pub stations: Vec<f32>,
+    /// The barrel from headwater to tailwater, and turned end for end.
+    barrels: [Barrel; 2],
+    flap: u32,
+}
+
+impl ConnectionCulvertGroup {
+    /// Every culvert group of connection `structure`, in table order. Admitted: circular
+    /// (chart 1 or 2, span equal to rise) and box (chart 8) barrels, entrance scales 1 to 3
+    /// ([`form_one_inlet`]), a uniform lining, no blocked depth and no momentum option, with the
+    /// two end stations of each barrel equal. Anything else is refused under
+    /// [`CONNECTION_CULVERT_KEY`] with the reason.
+    pub fn read_all(
+        h: &fast_unsteady_bundle::hdf::H5,
+        structure: usize,
+        gravity: f32,
+    ) -> Result<Vec<Self>, Refusal> {
+        let missing = |field: &str| Refusal::invalid(format!("missing connection culvert {field}"));
+        let expected = h
+            .compound_number(GEOMETRY, "Culvert Groups")?
+            .get(structure)
+            .copied()
+            .ok_or_else(|| missing("group count"))?;
+        let flap = h
+            .compound_number(GEOMETRY, "Culverts Flap Gates")?
+            .get(structure)
+            .copied()
+            .filter(|code| [0.0, 1.0, 2.0].contains(code))
+            .ok_or_else(|| missing("flap code"))? as u32;
+        let ids = h.compound_number(GROUPS, "Structure ID")?;
+        let names = h.compound_strings(GROUPS, &["Name"])?;
+        // Some 7.0 geometries have no momentum column; the option is then off.
+        let momentum = h.compound_number(GROUPS, "Use Momentum").ok();
+        let barrel_groups = h.compound_number(BARRELS, "Culvert Group ID")?;
+        let barrel_structures = h.compound_number(BARRELS, "Structure ID")?;
+        let up_stations = h.compound_f32(BARRELS, "US Station")?;
+        let down_stations = h.compound_f32(BARRELS, "DS Station")?;
+        let mut groups = Vec::new();
+        for (i, _) in ids
+            .iter()
+            .enumerate()
+            .filter(|&(_, &id)| id == structure as f64)
         {
-            Ok(result)
-        } else {
-            Err(Refusal::invalid("non-finite connection culvert flow"))
+            let number = |field: &str| -> Result<f32, Refusal> {
+                h.compound_f32(GROUPS, field)?
+                    .get(i)
+                    .copied()
+                    .ok_or_else(|| missing(field))
+            };
+            let code = |field: &str| -> Result<f64, Refusal> {
+                h.compound_number(GROUPS, field)?
+                    .get(i)
+                    .copied()
+                    .ok_or_else(|| missing(field))
+            };
+            let name = names
+                .get(i)
+                .and_then(|row| row.first())
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty() && !name.contains('/'))
+                .ok_or_else(|| missing("group name"))?;
+            let refuse = |reason: String| {
+                Refusal::unsupported(
+                    CONNECTION_CULVERT_KEY,
+                    format!("culvert group {name:?}: {reason}"),
+                    "P2",
+                )
+            };
+            let width = number("Span")?;
+            let rise = number("Rise")?;
+            let n = number("Mann Top")?;
+            let [up, down] = [number("US Invert")?, number("DS Invert")?];
+            let length = number("Length")?;
+            let entrance = number("Entrance Loss")?;
+            let exit = number("Exit Loss")?;
+            let count = code("Barrels")?;
+            let (shape_code, chart, scale) = (code("Shape")?, code("Chart")?, code("Scale")?);
+            let shape = match shape_code {
+                2.0 => Shape::Rectangular { width },
+                1.0 if width == rise && chart == 2.0 => Shape::CircularCmp,
+                1.0 if width == rise => Shape::Circular,
+                _ => {
+                    return Err(refuse(format!(
+                        "shape {shape_code} (circular with span equal to rise, or box, only)"
+                    )));
+                }
+            };
+            let inlet = form_one_inlet(shape, chart as u32, scale as u32).ok_or_else(|| {
+                refuse(format!(
+                    "entrance chart {chart} scale {scale} (circular charts 1 and 2 and box chart \
+                     8, scales 1 to 3, only)"
+                ))
+            })?;
+            if momentum
+                .as_ref()
+                .and_then(|values| values.get(i))
+                .is_some_and(|&value| value != 0.0)
+            {
+                return Err(refuse("the momentum option".into()));
+            }
+            if number("Depth for Bottom Mann")? != 0.0 || number("Depth Blocked")? != 0.0 {
+                return Err(refuse("a bottom lining depth or a blocked depth".into()));
+            }
+            if [width, rise, n, up, down, length, entrance, exit]
+                .iter()
+                .any(|v| !v.is_finite())
+                || width <= 0.0
+                || rise <= 0.0
+                || n <= 0.0
+                || entrance < 0.0
+                || !(0.0..=1.0).contains(&exit)
+                || length <= (up - down).abs()
+                || !(1.0..=1000.0).contains(&count)
+                || count.fract() != 0.0
+            {
+                return Err(refuse("invalid barrel dimensions or losses".into()));
+            }
+            let mut stations = Vec::new();
+            for (k, &group) in barrel_groups.iter().enumerate() {
+                if group != i as f64 || barrel_structures.get(k) != Some(&(structure as f64)) {
+                    continue;
+                }
+                let [a, b] = [up_stations[k], down_stations[k]];
+                if a != b || !a.is_finite() {
+                    return Err(refuse(
+                        "barrel end stations differ (one station per barrel only)".into(),
+                    ));
+                }
+                stations.push(a);
+            }
+            if stations.len() != count as usize {
+                return Err(Refusal::invalid(format!(
+                    "culvert group {name:?}: {} barrel rows for {count} barrels",
+                    stations.len()
+                )));
+            }
+            let barrels = [[up, down], [down, up]].map(|inverts| {
+                let mut barrel = Barrel::new(inverts, rise, length, n, entrance, shape, gravity);
+                barrel.exit_loss = exit;
+                barrel.inlet = inlet;
+                barrel
+            });
+            groups.push(Self {
+                name,
+                stations,
+                barrels,
+                flap,
+            });
         }
+        if groups.is_empty() || expected != groups.len() as f64 {
+            return Err(Refusal::invalid(
+                "wrong culvert group count for a connection",
+            ));
+        }
+        Ok(groups)
+    }
+
+    /// The barrel inverts at the headwater and the tailwater end.
+    pub fn inverts(&self) -> [f32; 2] {
+        [self.barrels[0].invert, self.barrels[0].outlet_invert]
+    }
+
+    /// The flow of one barrel between the stages `[headwater, tailwater]` in ft, in the
+    /// headwater-to-tailwater orientation.
+    pub fn evaluate(&self, stage: [f32; 2]) -> Result<LevelCulvertFlow, Refusal> {
+        let reverse = stage[1] > stage[0];
+        let [headwater, tailwater] = if reverse { [stage[1], stage[0]] } else { stage };
+        let barrel = &self.barrels[usize::from(reverse)];
+        let blocked = (reverse && self.flap == 1) || (!reverse && self.flap == 2);
+        if blocked || headwater <= tailwater || headwater <= barrel.invert {
+            return Ok(LevelCulvertFlow::default());
+        }
+        let flow = barrel.discharge_with_tolerance(headwater, tailwater, 1.0, HEAD_TOLERANCE);
+        oriented(&flow, reverse)
     }
 }
 
@@ -864,8 +1087,84 @@ impl StartupBox {
 
 #[cfg(test)]
 mod tests {
-    use super::{Barrel, InlineCulvert, InlineStages, LevelCulvert, Shape, StartupBox};
+    use super::{
+        Barrel, ConnectionCulvertGroup, InlineCulvert, InlineStages, LevelCulvert, Shape,
+        StartupBox, form_one_inlet,
+    };
     use std::path::PathBuf;
+
+    #[test]
+    fn scale_one_entrances_keep_the_shape_coefficients() {
+        for (shape, chart) in [
+            (Shape::Circular, 1),
+            (Shape::CircularCmp, 2),
+            (Shape::Rectangular { width: 4.0 }, 8),
+        ] {
+            let barrel = Barrel::new([100.0; 2], 2.0, 50.0, 0.013, 0.5, shape, 32.174);
+            assert_eq!(form_one_inlet(shape, chart, 1), Some(barrel.inlet));
+            for scale in [2, 3] {
+                let other = form_one_inlet(shape, chart, scale).unwrap();
+                assert_ne!(other, barrel.inlet, "{shape:?} {scale}");
+            }
+            assert_eq!(form_one_inlet(shape, chart, 4), None);
+        }
+        assert_eq!(form_one_inlet(Shape::Circular, 2, 1), None);
+        assert_eq!(
+            form_one_inlet(Shape::Rectangular { width: 4.0 }, 10, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn a_connection_group_turns_a_sloped_barrel_for_reverse_flow() {
+        let barrel = |z| Barrel::new(z, 4.0, 100.0, 0.013, 0.5, Shape::Circular, 32.174);
+        let level = LevelCulvert(StartupBox {
+            name: "c".into(),
+            barrel: barrel([100.0; 2]),
+        });
+        let group = ConnectionCulvertGroup {
+            name: "c".into(),
+            stations: vec![0.0],
+            barrels: [barrel([100.0; 2]), barrel([100.0; 2])],
+            flap: 0,
+        };
+        // A level barrel without a flap gate is the level culvert, bit for bit.
+        for levels in [
+            [104.0, 103.0],
+            [103.0, 104.0],
+            [101.0, 100.25],
+            [99.0, 98.0],
+        ] {
+            let [a, b] = [level.evaluate(levels), group.evaluate(levels)].map(Result::unwrap);
+            let bits = |f: super::LevelCulvertFlow| {
+                [f.discharge, f.slopes[0], f.slopes[1]].map(f32::to_bits)
+            };
+            assert_eq!(bits(a), bits(b), "{levels:?}");
+        }
+        let sloped = ConnectionCulvertGroup {
+            barrels: [barrel([100.0, 99.0]), barrel([99.0, 100.0])],
+            ..group.clone()
+        };
+        let forward = sloped.evaluate([103.0, 99.5]).unwrap();
+        let reverse = sloped.evaluate([99.5, 103.0]).unwrap();
+        assert!(forward.discharge > 0.0 && reverse.discharge < 0.0);
+        assert_ne!(forward.discharge, -reverse.discharge);
+        assert_eq!(sloped.evaluate([99.95, 99.5]).unwrap().discharge, 0.0);
+        let closed_back = ConnectionCulvertGroup {
+            flap: 1,
+            ..sloped.clone()
+        };
+        assert_eq!(closed_back.evaluate([99.5, 103.0]).unwrap().discharge, 0.0);
+        assert_eq!(
+            closed_back.evaluate([103.0, 99.5]).unwrap().discharge,
+            forward.discharge
+        );
+        let closed_forward = ConnectionCulvertGroup { flap: 2, ..sloped };
+        assert_eq!(
+            closed_forward.evaluate([103.0, 99.5]).unwrap().discharge,
+            0.0
+        );
+    }
 
     #[test]
     fn a_level_barrel_carries_flow_in_either_direction() {

@@ -56,6 +56,7 @@ pub struct FaceForcing<'a> {
     pressure: Vec<FacePressure>,
     flow_area: Vec<f64>,
     previous_stage: Vec<f64>,
+    theta: f64,
     flow_stages: Vec<Option<f32>>,
     next_flow_stages: Vec<Option<f32>>,
     flow_face_stages: Vec<f32>,
@@ -220,6 +221,7 @@ impl<'a> FaceForcing<'a> {
             corrected_stage_weights: vec![0.0; n],
             pressure,
             flow_area: vec![0.0; n],
+            theta: 1.0,
             previous_stage: vec![0.0; mesh.physical_cell_count],
             flow_stages: vec![None; boundaries.len()],
             next_flow_stages: vec![None; boundaries.len()],
@@ -669,13 +671,14 @@ impl<'a> FaceForcing<'a> {
                             if let Some(face_stage) = face_stage {
                                 self.next_flow_face_stages[face] = face_stage;
                             }
-                            if let Some(elevation) = face_stage.map(f64::from)
-                                && elevation > invert
-                            {
+                            if f64::from(self.next_flow_face_stages[face]) > invert {
                                 // Native's ghost cell holds max(cell stage, face invert). A flow
                                 // face that carries water into a cell below its invert keeps that
                                 // drop as its normal gradient, which enters the tangential
                                 // gradient of the neighbouring faces (BaldEagle p18 inflow).
+                                // Native tests the stored stage, which a face keeps after the
+                                // line stage falls below it: a face that has carried water keeps
+                                // its drop once it is dry (BaldEagle p06 inflow recession).
                                 let [a, b] = mesh.faces[face].cells;
                                 let cell_stage =
                                     stage[if a < mesh.physical_cell_count { a } else { b }];
@@ -1091,7 +1094,7 @@ impl<'a> FaceForcing<'a> {
                 // Main-run stage BC output divides rounded discharge by rounded area.
                 let (cell, sign) = self.area.mesh.boundary_cell(face).unwrap();
                 let discharge =
-                    f64::from(sign) * self.stage_line_discharge(face, stage[cell], elevation);
+                    f64::from(sign) * self.stage_line_discharge(face, cell, stage[cell], elevation);
                 f64::from(discharge as f32 / area as f32)
             }
             FaceTerm::Flux { .. } => match self.normal_depth_flow(face) {
@@ -1138,7 +1141,8 @@ impl<'a> FaceForcing<'a> {
         match self.terms[face] {
             FaceTerm::Stage { elevation, .. } if self.flow_area[face] > 0.0 && !initial => {
                 let (cell, sign) = self.area.mesh.boundary_cell(face).unwrap();
-                (f64::from(sign) * self.stage_line_discharge(face, stage[cell], elevation)) as f32
+                (f64::from(sign) * self.stage_line_discharge(face, cell, stage[cell], elevation))
+                    as f32
             }
             FaceTerm::Flux { .. } => match self.normal_depth_flow(face) {
                 Some(flow) => flow as f32,
@@ -1245,10 +1249,23 @@ impl<'a> FaceForcing<'a> {
         }
     }
 
-    fn stage_line_discharge(&self, face: usize, stage: f64, elevation: f64) -> f64 {
+    pub(crate) fn with_theta(mut self, theta: f64) -> Self {
+        self.theta = theta;
+        self
+    }
+
+    // The matrix uses the same imposed ordinate and pressure factor on both sides of
+    // the step. Weight the two cell heads against that ordinate, even for a static line.
+    fn stage_line_discharge(&self, face: usize, cell: usize, stage: f64, elevation: f64) -> f64 {
         let pressure = self.pressure[face];
         let inverse_distance = self.gradients[face].output_inverse_distance;
-        pressure.factor * (stage * inverse_distance - elevation * inverse_distance)
+        pressure.factor
+            * crate::dw::stage_difference(
+                self.theta,
+                self.previous_stage[cell] * inverse_distance,
+                stage * inverse_distance,
+                elevation * inverse_distance,
+            )
     }
 
     pub(crate) fn visit_boundary_volume(
@@ -1286,13 +1303,17 @@ impl<'a> FaceForcing<'a> {
                 let face = entry.index;
                 let (cell, direction) = self.area.mesh.boundary_cell(face).unwrap();
                 let sign = f64::from(direction);
-                let outward = match self.terms[face] {
+                let weighted = match self.terms[face] {
+                    // Already weighted with this step's conductance. The previous
+                    // discharge belongs to a different section and boundary stage.
                     FaceTerm::Stage { elevation, .. } => {
-                        self.stage_line_discharge(face, current.stage[cell], elevation)
+                        self.stage_line_discharge(face, cell, current.stage[cell], elevation)
                     }
-                    _ => sign * current.discharge[face],
+                    _ => {
+                        theta * (sign * current.discharge[face])
+                            + (1.0 - theta) * sign * previous.discharge[face]
+                    }
                 };
-                let weighted = theta * outward + (1.0 - theta) * sign * previous.discharge[face];
                 add(weighted * seconds);
             }
         }
@@ -1489,7 +1510,7 @@ impl<'a> FaceForcing<'a> {
                 match self.terms[face] {
                     FaceTerm::Stage { elevation, .. } => {
                         let flow = if !initial && self.flow_area[face] > 0.0 {
-                            self.stage_line_discharge(face, stage[cell], elevation)
+                            self.stage_line_discharge(face, cell, stage[cell], elevation)
                         } else {
                             outward
                         };
@@ -2438,6 +2459,47 @@ pub(crate) mod tests {
         FlowArea::new("test".into(), mesh, tables)
     }
 
+    /// Inflow line over both boundary faces of [`two_cell_area`]: 50 cfs falling to 0.5 cfs at
+    /// one hour, which wets face 1 (invert 100.5 ft) and then only face 0 (invert 100 ft).
+    pub(crate) fn receding_inflow() -> [BoundaryLine; 1] {
+        [BoundaryLine {
+            name: "Inflow".into(),
+            kind: BoundaryKind::Flow {
+                series: Hydrograph::from_points(vec![0.0, 1.0], vec![50.0, 0.5]),
+                energy_slope: 0.001,
+            },
+            faces: [0, 1]
+                .map(|index| BoundaryFace {
+                    index,
+                    fraction: 1.0,
+                })
+                .to_vec(),
+        }]
+    }
+
+    #[test]
+    fn a_perched_flow_face_keeps_its_gradient_once_it_is_dry() {
+        let area = two_cell_area();
+        let bc = receding_inflow();
+        // Cell 1 stands below its flow face's invert.
+        let stage = [100.0, 100.2];
+        let mut forcing = FaceForcing::new(&area, &bc).unwrap();
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        let wet = forcing.normal_gradient[1];
+        assert_ne!(wet, 0.0);
+        assert!(forcing.flow_area[1] > 0.0);
+        forcing.accept_flow_stages();
+
+        forcing.update(&stage, 3600.0, 1.0).unwrap();
+        assert_eq!(forcing.flow_area[1], 0.0);
+        assert_eq!(forcing.normal_gradient[1], wet);
+
+        // A face that never carried water has no drop.
+        let mut fresh = FaceForcing::new(&area, &bc).unwrap();
+        fresh.update(&stage, 3600.0, 1.0).unwrap();
+        assert_eq!(fresh.normal_gradient[1], 0.0);
+    }
+
     #[test]
     fn a_shared_area_holds_one_mesh_until_one_user_edits_it() {
         let first = two_cell_area();
@@ -2498,6 +2560,95 @@ pub(crate) mod tests {
         let with = courant(Some(&ended));
         assert!(with[0] > 0.0, "{with:?}");
         assert_eq!(with[1..], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn stage_flow_and_volume_use_one_weighted_gradient() {
+        let area = two_cell_area();
+        for (start, imposed, end) in [
+            (101.0, 102.0, 102.5),
+            (102.0, 101.0, 100.5),
+            (101.0, 101.0, 101.5),
+        ] {
+            let lines = [BoundaryLine {
+                name: "Stage".into(),
+                faces: vec![BoundaryFace {
+                    index: 0,
+                    fraction: 1.0,
+                }],
+                kind: BoundaryKind::Stage {
+                    series: Hydrograph::from_points(
+                        vec![0.0, 1.0],
+                        vec![start as f32, imposed as f32],
+                    ),
+                    use_initial_stage: true,
+                },
+            }];
+            for theta in [0.6, 1.0] {
+                let mut forcing = FaceForcing::new(&area, &lines).unwrap().with_theta(theta);
+                let state = |z| Step {
+                    stage: vec![z, 101.0],
+                    discharge: vec![12345.0; 3],
+                    iterations: 1,
+                    maximum_volume_residual: 0.0,
+                };
+                let previous = state(start);
+                let current = state(end);
+                let seconds = 30.0;
+                forcing
+                    .update_with_ramp(&previous.stage, 3600.0, 1.0, None, theta * seconds, &[])
+                    .unwrap();
+                let FaceTerm::Stage {
+                    conductance,
+                    elevation,
+                } = forcing.terms[0]
+                else {
+                    panic!()
+                };
+                assert_eq!(elevation, imposed);
+                assert!(conductance > 0.0);
+                let expected =
+                    conductance * (theta * (end - imposed) + (1.0 - theta) * (start - imposed));
+                let (_, samples) = forcing.boundary_output(
+                    0,
+                    &current.stage,
+                    &current.discharge,
+                    false,
+                    false,
+                    FlowRow::Later,
+                );
+                assert_eq!(samples[0], [imposed as f32, expected as f32]);
+                let velocity =
+                    forcing.output_velocity(0, current.discharge[0], &current.stage, false);
+                assert_eq!(velocity, expected as f32 / forcing.flow_area[0] as f32);
+                assert_eq!(
+                    forcing.output_flow(0, current.discharge[0], &current.stage, false, velocity),
+                    expected as f32
+                );
+                let controls = crate::dw::StepControls {
+                    seconds,
+                    theta,
+                    stage_tolerance: 0.01,
+                    volume_tolerance: 0.01,
+                    max_iterations: 10,
+                    native_iteration_cap: false,
+                    native_partial_structure_seeds: false,
+                };
+                let mut volumes = Vec::new();
+                forcing.visit_boundary_volume(&previous, &current, 3600.0, controls, false, |v| {
+                    volumes.push(v)
+                });
+                assert_eq!(volumes.len(), 1);
+                // Output projects the centroid displacement before subtracting
+                // the heads, so allow roundoff relative to the transported volume.
+                let volume = seconds * expected;
+                assert!(
+                    (volumes[0] - volume).abs() < 1e-12 * volume.abs(),
+                    "{} vs {volume}",
+                    volumes[0]
+                );
+            }
+        }
     }
 
     #[test]

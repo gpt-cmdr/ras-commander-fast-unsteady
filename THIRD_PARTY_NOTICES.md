@@ -179,8 +179,10 @@ applies where available.
 | `generativity` | 1.2.1 | MIT OR Apache-2.0 |
 | `half` | 2.7.1 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.16.1 | MIT OR Apache-2.0 |
+| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
 | `hdf5-core` | 0.12.1 | MIT OR Apache-2.0 |
 | `hdf5-reader` | 0.12.1 | MIT OR Apache-2.0 |
+| `indexmap` | 2.15.0 | Apache-2.0 OR MIT |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |
 | `libm` | 0.2.16 | MIT |
@@ -222,6 +224,7 @@ applies where available.
 | `serde_core` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_derive` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 |
+| `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 |
 | `simd-adler32` | 0.3.10 | MIT |
 | `smallvec` | 1.16.6 | MIT OR Apache-2.0 |
 | `spindle` | 0.2.6 | MIT |
@@ -229,10 +232,15 @@ applies where available.
 | `syn` | 3.0.10 | MIT OR Apache-2.0 |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 |
 | `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 |
+| `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 |
+| `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
+| `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
+| `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
 | `windows-sys` | 0.42.0 | MIT OR Apache-2.0 |
 | `windows_x86_64_msvc` | 0.42.2 | MIT OR Apache-2.0 |
+| `winnow` | 1.0.5 | MIT |
 | `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | `zlib-rs` | 0.6.9 | Zlib |

@@ -82,8 +82,9 @@ pub(crate) fn fixed_step_results_with_rain_option(
 /// the `solver.gpu_swe` opt-in) from its current state.
 pub(super) fn enable_device(engine: &mut SweElm<'_>, model: &Model) -> Result<(), String> {
     // The device carries a storage-area connection's weir and gate flows: the host evaluates
-    // the structure and prescribes its flows on the connection faces each step. A breach reads
-    // its tailwater from the sweep's face sections, which stay on the device.
+    // the structure and prescribes its flows on the connection faces each step. The tail-water
+    // stages of a submerged crest follow from the cell stages the device reads back
+    // (`SweElm::advance_device`). A breach is not carried: no run has graded one on the device.
     if model
         .pool_connection
         .as_ref()
@@ -95,10 +96,13 @@ pub(super) fn enable_device(engine: &mut SweElm<'_>, model: &Model) -> Result<()
                 .into(),
         );
     }
-    if !model.same_mesh_links.is_empty() || model.mesh_link_count() != 0 {
+    if !model.same_mesh_links.is_empty()
+        || model.mesh_link_count() != 0
+        || model.bridge_count() != 0
+    {
         return Err(
-            "[gpu-amg-vram] SWE: same-mesh and mesh-to-mesh connections are not carried by the \
-             VRAM-resident engine"
+            "[gpu-amg-vram] SWE: same-mesh and mesh-to-mesh connections and 2D bridges are not \
+             carried by the VRAM-resident engine"
                 .into(),
         );
     }
@@ -154,22 +158,30 @@ pub(crate) fn results_with_options(
                 .map_err(|e| format!("SWE-ELM worker pool: {e}"))?,
         )),
     };
-    let mut model = Model::read_admitting(
-        bundle,
-        if local_inertia {
-            super::SWE_LIA
-        } else {
-            super::SWE_ELM
-        },
-        switches.allow_swe_breach && !local_inertia,
-        fast_unsteady_bundle::capability::Admissions {
-            precipitation_hydrograph: switches.allow_swe_area_rain,
-            same_mesh_above_last_knot: switches.allow_swe_crest_extension,
-            ..Default::default()
-        },
-        false,
-    )?;
-    if crate::env_switch(crate::route::REFERENCE_OUTPUT_ENV)? {
+    // Opted-in mode-32 bridges: a single-mesh SWE-ELM plan whose structures are all bridges.
+    let bridges = !local_inertia
+        && switches.swe_gates.contains(Gate::Bridges2d)
+        && !crate::bridge::refusal_details(bundle)?.is_empty();
+    let mut model = if bridges {
+        Model::read_bridges(bundle, super::SWE_ELM, true)?
+    } else {
+        Model::read_admitting(
+            bundle,
+            if local_inertia {
+                super::SWE_LIA
+            } else {
+                super::SWE_ELM
+            },
+            switches.allow_swe_breach && !local_inertia,
+            fast_unsteady_bundle::capability::Admissions {
+                precipitation_hydrograph: switches.allow_swe_area_rain,
+                same_mesh_above_last_knot: switches.allow_swe_crest_extension,
+                ..Default::default()
+            },
+            false,
+        )?
+    };
+    if crate::reference_output::requested()? {
         model.enable_reference_output(bundle)?;
         model.read_reference_elevations(bundle)?;
     }
@@ -210,13 +222,38 @@ pub(crate) fn results_with_options(
     })
 }
 
+/// Update the 2D bridge drag controllers from the step-start state and give the next step their
+/// Manning's n multipliers (`sqrt` of each drag factor), as the diffusion-wave route does.
+fn bridge_drag(
+    bridges: &mut Option<crate::bridge::DwBridges<'_>>,
+    engine: &mut SweElm<'_>,
+    area: &crate::geometry::FlowArea,
+    seconds: f64,
+) {
+    if let Some(bridges) = bridges {
+        let drag = bridges.advance(
+            area,
+            &engine.state().stage,
+            engine.output_discharge(),
+            seconds,
+        );
+        engine.set_roughness_factors(drag);
+    }
+}
+
 /// The mesh-overflow connections of a run. Their crest sections sit in the face tables, so the
 /// ordinary face equations carry the flow; this keeps the stage each step starts from, which the
-/// connection rows report, and samples the rows. The reader takes no breach of these connections
-/// with SWE-ELM, so the beds stay the mesh's own and no face is cut.
+/// connection rows report, and samples the rows.
+///
+/// A breach of such a connection (no gate, culvert or weir equation) runs as on the
+/// diffusion-wave route (`same_mesh_breach`): the pipe is reported but moves no water, the step
+/// in which it collapses carries none, and from the next step on the faces under the opening are
+/// read through the crest tables the opening cuts ([`SweElm::set_cut_faces`]). The run stops at
+/// a cut below the bed of a cell beside it, so the beds stay the mesh's own.
 struct OverflowRows<'a> {
     links: &'a [SameMeshLink],
     beds: CellBeds,
+    breaches: Vec<BreachState>,
     step_start: Vec<f64>,
     rows: Vec<Vec<MeshLinkSample>>,
 }
@@ -226,21 +263,50 @@ impl<'a> OverflowRows<'a> {
         Self {
             links,
             beds: CellBeds::of(mesh),
+            breaches: links.iter().map(|_| BreachState::default()).collect(),
             step_start: Vec::new(),
             rows: Vec::new(),
         }
     }
 
-    /// Check the crest tables the step ending at `hour` reads and keep its starting stage.
-    fn begin_step(&mut self, area: &FlowArea, stage: &[f64], hour: f32) -> Result<(), String> {
+    /// Take each breach into the step over `span` seconds, check the crest tables the step
+    /// ending at `hour` reads and keep its starting stage. Gives the engine the faces the open
+    /// breaches cut.
+    fn begin_step(
+        &mut self,
+        area: &FlowArea,
+        engine: &mut SweElm<'_>,
+        hour: f32,
+        span: [f64; 2],
+    ) -> Result<(), String> {
         if self.links.is_empty() {
             return Ok(());
         }
-        for link in self.links {
-            link.check_crest_reads((area, &self.beds), stage, hour, &BreachState::default())?;
+        let stage = &engine.state().stage;
+        let water = (area, &self.beds);
+        for (link, breach) in self.links.iter().zip(&mut self.breaches) {
+            link.begin_breach_step(breach, water, stage, span)?;
+            refuse_cut_below_beds(area, &self.beds, breach, &link.layout.name)?;
+            link.check_crest_reads(water, stage, hour, breach)?;
         }
         self.step_start.clear();
         self.step_start.extend_from_slice(stage);
+        if self
+            .links
+            .iter()
+            .any(|link| link.breach_identity().is_some())
+        {
+            let cut = self.breaches.iter().flat_map(BreachState::cut_faces);
+            engine.set_cut_faces(cut.cloned().collect());
+        }
+        Ok(())
+    }
+
+    /// Stop the run when a piping breach ended the step at `stage` in reverse.
+    fn end_step(&self, stage: &[f64]) -> Result<(), String> {
+        for (link, breach) in self.links.iter().zip(&self.breaches) {
+            link.check_breach(breach, &self.beds, stage)?;
+        }
         Ok(())
     }
 
@@ -256,10 +322,13 @@ impl<'a> OverflowRows<'a> {
             &self.step_start
         };
         let flow = engine.output_discharge();
+        // The sections are tracked whenever the run has a same-mesh connection.
+        let sections = engine.output_sections();
         let row = self
             .links
             .iter()
-            .map(|link| {
+            .zip(&self.breaches)
+            .map(|(link, breach)| {
                 link.result_sample(
                     (area, &self.beds),
                     stage,
@@ -268,8 +337,8 @@ impl<'a> OverflowRows<'a> {
                     flow,
                     hour,
                     &[],
-                    &BreachState::default(),
-                    &|_| f64::NAN,
+                    breach,
+                    &|face| sections[face],
                 )
             })
             .collect::<Result<_, _>>()?;
@@ -278,25 +347,46 @@ impl<'a> OverflowRows<'a> {
     }
 }
 
+/// Refuse an opening cut below the bed of a cell beside a cut face: the diffusion-wave route
+/// lowers such a bed and slides the cell's volume table (`cell_beds`); SWE-ELM does not.
+fn refuse_cut_below_beds(
+    area: &FlowArea,
+    beds: &CellBeds,
+    breach: &BreachState,
+    name: &str,
+) -> Result<(), String> {
+    for (face, bed) in breach.new_cut() {
+        if area.mesh.faces[face]
+            .cells
+            .into_iter()
+            .any(|cell| cell < beds.levels().len() && beds.above(cell, bed))
+        {
+            return Err(format!(
+                "{name}: the SWE-ELM breach cuts face {face} to {bed} ft, below the bed of a \
+                 cell beside it; lowering a cell bed is diffusion-wave only"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate the fixed-step driver before the route is advertised or the solve starts.
 pub(crate) fn preconditions(
     bundle: &Bundle,
     model: &Model,
     gates: GateSet,
 ) -> Result<DssIntervals, String> {
-    // The SWE-ELM tally books perimeter momentum fluxes only: no pool or two-mesh link.
+    // The SWE-ELM tally books perimeter face discharges only. A storage-area crest face carries
+    // its connection flow as a prescribed face discharge and a same-mesh overflow (or its breach)
+    // as an ordinary face flow, so both are booked; a two-mesh link's transfer is not. HEC-RAS
+    // 7.0.2 bakes a region's Manning's n into the preprocessed face and cell tables, so the
+    // hydraulics read the regions without a run-time override.
     if model.calibration.is_some()
-        && (!gates.contains(Gate::SweRegions)
-            || model.pool_connection.is_some()
-            || model.mesh_link_count() != 0)
+        && (!gates.contains(Gate::SweRegions) || model.mesh_link_count() != 0)
     {
         return Err(
-            "SWE-ELM calibration regions require the standalone region output opt-in".into(),
-        );
-    }
-    if model.calibration.is_some() && !model.same_mesh_links.is_empty() {
-        return Err(
-            "SWE-ELM calibration regions beside a same-mesh connection are ungraded".into(),
+            "SWE-ELM calibration regions require the region output opt-in and no two-mesh link"
+                .into(),
         );
     }
     for loss in model.infiltration.iter().flatten() {
@@ -435,6 +525,8 @@ fn run_fixed_step(
         make_solver(false),
         make_solver(true),
         start,
+        // The flow-face ghost floor came from, and is graded on, the 2D bridges derivative.
+        !model.bridges.is_empty(),
     )?;
     engine.set_workers(workers);
     if model.additional.any() {
@@ -445,6 +537,11 @@ fn run_fixed_step(
     output.reference = locations.map(|l| Samples::new(l, &area.mesh, l.initial_elevation));
     let mut regions = model.calibration.as_ref().map(RegionRun::start);
     let mut overflow = OverflowRows::new(&model.same_mesh_links, &area.mesh);
+    let mut bridges =
+        (!model.bridges.is_empty()).then(|| crate::bridge::DwBridges::new(&model.bridges));
+    if let Some(bridges) = &bridges {
+        output.bridges = bridges.output_series(area);
+    }
     if regions.is_some() || locations.is_some() || !overflow.links.is_empty() {
         engine.track_sections(
             locations
@@ -453,14 +550,18 @@ fn run_fixed_step(
                 .flat_map(|line| line.face_indices()),
         );
     }
-    // A breach reads its tailwater at the interior face points from the last accepted sweep.
-    if let Some(pool) = model
-        .pool_connection
-        .as_ref()
-        .filter(|pool| pool.has_breach())
-    {
-        engine.track_sections(pool.breach_stage_face_ids());
+    // A breach reads its tailwater at the interior face points from the last accepted sweep, and
+    // so does a crest under tail water at its tail-water face points.
+    if let Some(pool) = model.pool_connection.as_ref() {
+        if pool.has_breach() {
+            engine.track_sections(pool.breach_stage_face_ids());
+        }
+        let crest_faces = pool.crest_point_faces();
+        if !crest_faces.is_empty() {
+            engine.track_reference_stages(crest_faces.into_iter());
+        }
     }
+    engine.set_crest_wetted_area(super::crest_wetted_area_from_env()?);
     if device {
         enable_device(&mut engine, model)?;
     }
@@ -486,7 +587,7 @@ fn run_fixed_step(
     } else if pool.is_some() {
         (setup.warm_seconds as f64 / 3600.0 / f64::from(step_hours)) as usize
     } else {
-        (setup.warm_seconds as f64 / warm.seconds).round() as usize
+        crate::model::area_warmup_steps(setup.warm_seconds, warm.seconds)
     };
     let steps = area_warmup + model.connection_warmup_steps;
     let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
@@ -524,12 +625,28 @@ fn run_fixed_step(
             pool.accepted = next;
             result.diagnostic
         } else {
-            overflow.begin_step(area, &engine.state().stage, 0.0)?;
-            engine.step(0.0, Some(weight), warm)?.diagnostic
+            // A warm-up step ends at time zero, where no breach starts.
+            overflow.begin_step(area, &mut engine, 0.0, [0.0; 2])?;
+            if bridges.is_some() {
+                bridge_drag(&mut bridges, &mut engine, area, warm.seconds);
+                // A bridge plan may open on a partial grid (the coupled entry, no transfers).
+                engine
+                    .step_coupled(0.0, Some(weight), warm, &[], &[])?
+                    .diagnostic
+            } else {
+                engine.step(0.0, Some(weight), warm)?.diagnostic
+            }
         };
         if let Some(prior) = prior_profile {
             let first = starting_profile(&engine.state().stage, engine.output_velocity());
             connection_starting_profiles = Some([prior, first]);
+        }
+        // A block's first row reports the last warm-up sweep's perimeter rates, as on the
+        // diffusion-wave route (`RegionRun::new`); the totals start at model start.
+        if step == steps
+            && let Some(regions) = &mut regions
+        {
+            regions.step_swe(engine.output_discharge(), 0.0);
         }
     }
 
@@ -566,7 +683,12 @@ fn run_fixed_step(
         let time = k * dt;
         let hour = (time as f64 / 3600.0) as f32;
         if k > 0 {
-            overflow.begin_step(area, &engine.state().stage, hour)?;
+            overflow
+                .begin_step(area, &mut engine, hour, [(time - dt) as f64, time as f64])
+                .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
+            if bridges.is_some() {
+                bridge_drag(&mut bridges, &mut engine, area, dt as f64);
+            }
             let result = if let Some((pool, output)) = pool.as_mut().zip(pool_results.as_mut()) {
                 let stage = &engine.state().stage;
                 let next = pool
@@ -583,7 +705,7 @@ fn run_fixed_step(
                         perimeter_faces,
                     )
                     .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
-                // Native books the float32 gate and weir totals (p4a 286e390); with a breach, the
+                // Native books the float32 gate and weir totals; with a breach, the
                 // total of its segment transfers.
                 volume.internal_inflow += f64::from(next.outflow_cfs()) * dt as f64;
                 output.volume.external_inflow += f64::from(next.sample.inflow_cfs) * dt as f64;
@@ -607,6 +729,10 @@ fn run_fixed_step(
                     .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
                 volume.rain += rain.accept();
                 result
+            } else if bridges.is_some() {
+                engine
+                    .step_coupled(time as f64, None, controls, &[], &[])
+                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?
             } else {
                 engine
                     .step(time as f64, None, controls)
@@ -617,6 +743,9 @@ fn run_fixed_step(
                 regions.step_swe(engine.output_discharge(), dt as f64);
             }
             volume.accept(area, boundaries, &engine, time as f64, dt as f64);
+            overflow
+                .end_step(&engine.state().stage)
+                .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
         }
         overflow.record(area, &engine, hour)?;
         output.iterations.push(diagnostic);
@@ -639,6 +768,18 @@ fn run_fixed_step(
             }
         }
         if base || dss {
+            if let Some(bridges) = &bridges {
+                let state = &engine.state().stage;
+                let samples = bridges.samples(area, state, engine.output_discharge());
+                for (series, sample) in output.bridges.iter_mut().zip(samples) {
+                    if dss {
+                        series.hydrograph.push(sample.clone());
+                    }
+                    if base {
+                        series.base.push(sample);
+                    }
+                }
+            }
             if let Some((locations, samples)) = locations.zip(output.reference.as_mut()) {
                 samples.record_swe(locations, area, &engine, k == 0, base, dss);
             }
@@ -654,7 +795,7 @@ fn run_fixed_step(
             } else {
                 dt as f64
             };
-            record(
+            record_with_start(
                 &mut output,
                 area,
                 &engine,
@@ -664,7 +805,13 @@ fn run_fixed_step(
                 dss,
                 k == 0,
                 model.prior.as_ref(),
+                LineRules {
+                    flows_at_start: bridges.is_some() && model.connection_warmup_steps > 0,
+                    unstepped: steps == 0 && model.plan_warmup_count == 0,
+                    precipitation: model.precipitation_group,
+                },
             );
+            crate::hydro::publish(&area.name, &output, locations)?;
         }
     }
     if let Some(
@@ -818,6 +965,55 @@ pub(crate) fn record(
     initial: bool,
     prior: Option<&PriorState>,
 ) {
+    record_with_start(
+        output,
+        area,
+        engine,
+        additional,
+        step_seconds,
+        base,
+        dss,
+        initial,
+        prior,
+        LineRules::default(),
+    );
+}
+
+/// How [`record_with_start`] writes the boundary lines of a run.
+#[derive(Clone, Copy, Debug, Default)]
+struct LineRules {
+    /// The first row reports the imposed flows of the last combined warm-up step.
+    flows_at_start: bool,
+    /// The area takes no step before the first row: no warm-up steps (plan count zero), no ramp
+    /// and no prior water surface. The first row then reports as the diffusion-wave writer's
+    /// ([`crate::start_row`]): each imposed-flow face at its cell stage with the unramped start
+    /// value split over the line, the line at its lowest face stage, and each normal-depth face
+    /// at its invert while it carries no flow (HEC-RAS 7.0.2, m012k benchmark SWE-ELM run).
+    unstepped: bool,
+    /// Native's per-area precipitation flag (`Model::precipitation_group`): it selects the
+    /// normal-depth line stage rule ([`crate::forcing::normal_depth_line_stage`]).
+    precipitation: bool,
+}
+
+/// [`record`] with the boundary-line `rules` of the run.
+#[allow(clippy::too_many_arguments)]
+fn record_with_start(
+    output: &mut AreaOutput,
+    area: &FlowArea,
+    engine: &SweElm<'_>,
+    additional: AdditionalOutputs,
+    step_seconds: f32,
+    base: bool,
+    dss: bool,
+    initial: bool,
+    prior: Option<&PriorState>,
+    rules: LineRules,
+) {
+    let LineRules {
+        flows_at_start,
+        unstepped,
+        precipitation,
+    } = rules;
     let stage = &engine.state().stage;
     let velocities = engine.output_velocity();
     let discharge = engine.output_discharge();
@@ -826,6 +1022,7 @@ pub(crate) fn record(
     // start value split over the line, at the face invert raised to the area's initial
     // elevation, and the line at its lowest face stage (as the diffusion-wave writer does).
     let prior_start = prior.filter(|_| initial);
+    let unstepped = unstepped && initial && prior_start.is_none() && !flows_at_start;
     for (line, (flow_stage, faces)) in output.boundaries.iter_mut().zip(engine.boundary_samples()) {
         let sample = |face: &super::boundary::PrescribedFace| {
             if let Some(prior) = prior_start
@@ -835,9 +1032,33 @@ pub(crate) fn record(
                 let flow = if outward == 0.0 { 0.0 } else { -outward };
                 return [prior.first_row_flow_face(mesh, face.index), flow as f32];
             }
+            let invert = mesh.faces[face.index].minimum_elevation;
+            if unstepped {
+                match face.prescription {
+                    Prescription::Flow(prescribed) => {
+                        // The unramped start value the boundaries hold before the first step,
+                        // +0.0 on a dry face; the face at its cell stage, not floored.
+                        let outward = f64::from(face.outward_sign) * prescribed;
+                        let flow = if outward == 0.0 { 0.0 } else { -outward };
+                        return [stage[face.cell] as f32, flow as f32];
+                    }
+                    Prescription::NormalDepth(_) => {
+                        let outward = f64::from(face.outward_sign) * discharge[face.index];
+                        let elevation = if outward == 0.0 {
+                            invert
+                        } else {
+                            (stage[face.cell] as f32).max(invert)
+                        };
+                        return [elevation, outward as f32];
+                    }
+                    _ => {}
+                }
+            }
             let outward = f64::from(face.outward_sign) * discharge[face.index];
             let flow = match face.prescription {
-                Prescription::Flow(_) if initial => 0.0,
+                // After a combined (connection) warm-up the first row reports the flows the
+                // last warm-up step imposed (BaldEagle p05 bridges: 499.99997 cfs, 7.0.2).
+                Prescription::Flow(_) if initial && !flows_at_start => 0.0,
                 Prescription::Flow(_) if outward == 0.0 => -0.0,
                 Prescription::Flow(_) => -outward,
                 Prescription::Stage if outward == 0.0 => 0.0,
@@ -850,8 +1071,10 @@ pub(crate) fn record(
         };
         let samples: Vec<_> = faces.iter().map(sample).collect();
         let stage = match faces[0].prescription {
-            Prescription::NormalDepth(_) => normal_depth_line_stage(&samples),
-            Prescription::Flow(_) if prior_start.is_some() => samples
+            Prescription::NormalDepth(_) => {
+                crate::forcing::normal_depth_line_stage(&samples, precipitation)
+            }
+            Prescription::Flow(_) if prior_start.is_some() || unstepped => samples
                 .iter()
                 .map(|row| row[0])
                 .fold(f32::INFINITY, f32::min),
@@ -885,6 +1108,20 @@ pub(crate) fn record(
     if base {
         let start = output.water_surface.len();
         output.water_surface.extend(stage.iter().map(|&z| z as f32));
+        // HEC-RAS 7.0.2 writes an imposed-flow face's ghost cell at max(cell stage, face invert)
+        // on every row, whatever stage the sweep gave the ghost (the m012k-m623k benchmark SWE-ELM
+        // runs: dry inflow faces at their inverts, up to 10 ft above the cell stage). The output
+        // only: the engine's own ghost stays as it solved.
+        for (_, faces) in engine.boundary_samples() {
+            for face in faces {
+                if let Prescription::Flow(_) = face.prescription {
+                    let ghost = mesh.faces[face.index].cells[usize::from(face.outward_sign > 0)];
+                    let floor = mesh.faces[face.index].minimum_elevation;
+                    let value = &mut output.water_surface[start + ghost];
+                    *value = (stage[face.cell] as f32).max(floor);
+                }
+            }
+        }
         // The first row of a prior-water-surface start reports the ghost cells at their prior
         // values, raised to the face inverts.
         if let Some(prior) = prior_start {
@@ -937,26 +1174,6 @@ pub(crate) fn record(
     }
     if dss {
         output.hydrograph_computations.push(computation);
-    }
-}
-
-fn normal_depth_line_stage(samples: &[[f32; 2]]) -> f32 {
-    // The native writer widens each stored face ordinate before weighting by
-    // absolute discharge and uses the lowest face stage below the flow cutoff.
-    let mut flow = 0.0;
-    let mut weighted_stage = 0.0;
-    for &[stage, discharge] in samples {
-        let weight = f64::from(discharge.abs());
-        flow += weight;
-        weighted_stage += f64::from(stage) * weight;
-    }
-    if flow > f64::from(1e-5_f32) {
-        (weighted_stage / flow) as f32
-    } else {
-        samples
-            .iter()
-            .map(|row| row[0])
-            .fold(f32::INFINITY, f32::min)
     }
 }
 
@@ -1456,6 +1673,168 @@ mod tests {
         let accounting = tally.finish(total_storage(&area, &solver.state().stage));
         assert_eq!(accounting.error, 0.0);
         assert_eq!(accounting.precipitation_excess.unwrap()[1], 12.0);
+        drop(h5);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A standalone step on a nearly dry mesh opens on the previous-stage selection, as
+    /// native does, instead of refusing the opening partial sweep: ten closed cells, one wetted
+    /// by rain, then dry steps that select that cell and its ghosts only.
+    #[cfg(feature = "faer")]
+    #[test]
+    fn dry_start_step_opens_on_the_wet_selection() {
+        use crate::htab::{FaceMemo, HydraulicTables, Tables};
+        use crate::mesh::{Cell, Face, Mesh, OrientedFace};
+        use fast_unsteady_h5::build::{attr_f32, i32_dataset};
+        use fast_unsteady_h5::{File, write_new};
+
+        const SQUARES: usize = 10;
+        let ghost = |square: usize, face: usize| SQUARES + 4 * square + face;
+        let mut cells: Vec<_> = (0..SQUARES)
+            .map(|square| Cell {
+                center: [20.0 * square as f64 + 5.0, 5.0],
+                minimum_elevation: 10.0,
+                surface_area: 100.0,
+                faces: 4 * square..4 * square + 4,
+            })
+            .collect();
+        cells.extend((0..4 * SQUARES).map(|_| Cell {
+            center: [0.0, 0.0],
+            minimum_elevation: 10.0,
+            surface_area: 0.0,
+            faces: 4 * SQUARES..4 * SQUARES,
+        }));
+        let normals = [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+        let faces = (0..SQUARES)
+            .flat_map(|square| {
+                normals
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(face, unit_normal)| Face {
+                        cells: [square, ghost(square, face)],
+                        points: [4 * square + face, 4 * square + (face + 1) % 4],
+                        unit_normal,
+                        length: 10.0,
+                        minimum_elevation: 10.0,
+                    })
+            })
+            .collect();
+        let points = (0..SQUARES)
+            .flat_map(|square| {
+                let x = 20.0 * square as f64;
+                [[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 10.0], [x, 10.0]]
+            })
+            .collect();
+        let area = FlowArea::new(
+            "Closed cells".into(),
+            Mesh::with_edge_vectors(
+                cells,
+                faces,
+                points,
+                SQUARES,
+                (0..4 * SQUARES)
+                    .map(|face| OrientedFace {
+                        face,
+                        orientation: 1,
+                    })
+                    .collect(),
+            ),
+            HydraulicTables {
+                cell_volume: std::sync::Arc::new(Tables {
+                    ranges: (0..SQUARES)
+                        .map(|square| 2 * square..2 * square + 2)
+                        .collect(),
+                    values: [[10.0, 0.0], [11.0, 100.0]].repeat(SQUARES),
+                }),
+                face_area: std::sync::Arc::new(Tables {
+                    ranges: vec![0..0; 4 * SQUARES],
+                    values: Vec::new(),
+                }),
+                face_memo: FaceMemo::default(),
+            },
+        );
+        // Each square's facepoints as in the single closed cell, offset by square.
+        let (mut orientation, mut orientation_info) = (Vec::new(), Vec::new());
+        let (mut cell_index, mut cell_info) = (Vec::new(), Vec::new());
+        for square in 0..SQUARES {
+            for point in 0..4 {
+                let (before, after) = (4 * square + (point + 3) % 4, 4 * square + point);
+                orientation_info.extend([orientation.len() as i32 / 2, 2]);
+                orientation.extend([before as i32, -1, after as i32, 1]);
+                cell_info.extend([cell_index.len() as i32, 3]);
+                cell_index.extend([
+                    ghost(square, (point + 3) % 4) as i32,
+                    square as i32,
+                    ghost(square, point) as i32,
+                ]);
+            }
+        }
+        let points = 4 * SQUARES as u64;
+        let dataset = |name: &str, shape: &[u64], values: &[i32]| {
+            i32_dataset(
+                &format!("Geometry/2D Flow Areas/{}/FacePoints {name}", area.name),
+                shape,
+                values,
+                vec![],
+            )
+        };
+        let image = File {
+            group_attrs: vec![(
+                "Plan Data/Plan Parameters".into(),
+                vec![attr_f32("Gravity", 32.174)],
+            )],
+            datasets: vec![
+                dataset(
+                    "Face and Orientation Values",
+                    &[2 * points, 2],
+                    &orientation,
+                ),
+                dataset("Face and Orientation Info", &[points, 2], &orientation_info),
+                dataset("Cell Index Values", &[3 * points], &cell_index),
+                dataset("Cell Info", &[points, 2], &cell_info),
+                dataset("Is Perimeter", &[points], &vec![1; points as usize]),
+            ],
+            ..File::default()
+        };
+        let path = std::env::temp_dir().join(format!("swe-dry-start-{}.hdf", std::process::id()));
+        write_new(&image, &path).expect("write closed-cells HDF");
+        let h5 = fast_unsteady_bundle::hdf::H5::open(&path).unwrap();
+        let mut solver = SweElm::new(
+            &h5,
+            &area,
+            &[],
+            crate::dw::faer_solver(),
+            crate::dw::faer_solver(),
+        )
+        .unwrap();
+        let controls = StepControls {
+            seconds: 20.0,
+            stage_tolerance: 1e-8,
+            volume_tolerance: 1e-8,
+            maximum_sweeps: 5,
+        };
+        let mut rain = vec![0.0; SQUARES];
+        rain[3] = 50.0;
+        // A raining step opens on the full grid.
+        solver.step_with_rain(20.0, controls, &rain).unwrap();
+        let wet_stage = solver.state().stage[3];
+        assert!(wet_stage > 10.0);
+        assert_eq!(total_storage(&area, &solver.state().stage), 50.0);
+        for k in 2..=4 {
+            // One wet cell and its four ghosts are 5 of 50 cells: under the 30 % cap, so the
+            // step opens on that selection (it used to stop for want of a momentum state).
+            let outcome = solver
+                .step_with_rain(f64::from(k) * 20.0, controls, &[0.0; SQUARES])
+                .unwrap();
+            assert_eq!(outcome.diagnostic.percent_active, 10.0, "step {k}");
+            let stage = &solver.state().stage;
+            assert_eq!(stage[3], wet_stage);
+            assert!(
+                (0..SQUARES).all(|cell| cell == 3 || stage[cell] == 10.0),
+                "{stage:?}"
+            );
+            assert_eq!(total_storage(&area, stage), 50.0);
+        }
         drop(h5);
         std::fs::remove_file(path).unwrap();
     }

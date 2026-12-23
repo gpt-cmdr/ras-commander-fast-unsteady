@@ -108,6 +108,19 @@ needs no host coupling and every cell stays resident. The host keeps only what i
   only a few cells still move, and takes the storage slopes of the stages reached. The two
   agree on steps with one local solve. They have not been compared on the others since the
   host changed.
+- **Local grid solve**: up to 256 rows the local system is factored densely on the device;
+  above that it is solved by Jacobi-PCG and then by the AMG solver to the 1e-9 relative
+  tolerance. When the AMG solve misses that tolerance, the grid is factored exactly on the
+  host (sparse Cholesky in reverse Cuthill-McKee order, at most 32 Mi stored entries;
+  `cuda/pg_host_cholesky.h`, tested by `cuda/test_pg_host_cholesky.cpp`) and that
+  factor serves the grid's later solves while its matrix stands. From then on the run's
+  later local grids above 256 rows go to the host factor first, after the Jacobi-PCG, so
+  each one does not pay for a failing AGMG solve first. A run whose AGMG solves all converge
+  is unchanged. Kalamazoo p44 (48,124 cells) needs this in its warm-up: an 11,548-row local
+  grid made of 8,366 separate pieces, some of them floating clusters joined by conductances
+  up to 6e10 with storage terms near 5e2, that no Krylov setting brought from 1e-7 to 1e-9 in
+  1,000 iterations; the host factor (99,684 stored entries) solves it to 4e-14. If the factor
+  would be larger or a pivot is not positive, the step fails with the AMG error as before.
 - **Combined warm-up**: the area warm-up is followed by the plan's combined warm-up steps,
   the ramp weight continuing by step index and an area-wide rain record falling at its
   first period's rate when there is no loss layer, as on the host start. The first output
@@ -178,7 +191,7 @@ Both plans are L2 with 0 wet/dry disagreements; the p18 face velocities are with
 When a step's full solve leaves only a few cells out of tolerance, the device re-solves a
 local grid around them, as the host step does. The engine carries two local rules:
 
-- **`outer`** (the default): the host local rule of the same-mesh breach work (GAP-15),
+- **`outer`** (the default): the host local rule of the same-mesh breach work,
   which the host step uses, so the CPU and GPU paths take the same rule. Within each outer
   iteration, the grid is solved until its volume residual is within tolerance, and the
   storage diagonal is refreshed after every solve. Only the first solve is unconditional;
@@ -198,7 +211,7 @@ keeps the default, and any other value is refused. `FAST_UNSTEADY_DW_DIAG=1` pri
 counts at session end (`pg_calls`, `pg_accepted`, `pg_solves`, `pg_outers`, `pg_nested`,
 `local_rule`).
 
-Measured on a GTX 1660 Ti. "CPU new rule" is the host step with the GAP-15 local rule (faer,
+Measured on a GTX 1660 Ti. "CPU new rule" is the host step with the `outer` local rule (faer,
 8 threads):
 
 | Plan | GPU `outer` vs GPU `solve` | GPU `outer` vs CPU new rule | GPU `solve` vs CPU new rule | Wall, GPU `outer` / `solve` |
@@ -451,6 +464,50 @@ The embedded AGMG solver's policy no longer depends on the iteration cap
   solve (`FAST_UNSTEADY_GPU_AMG_LEGACY_DEGRADE=1` restores `max(60, 2 x base)` /
   `max(80, 3 x base)`). The operator itself is always the current one; staleness only
   weakens the preconditioner. `rebuilds.{wet, dt, iters}` in the receipt count the reasons.
+- **Rebuilds that cannot help (opt-in).** `FAST_UNSTEADY_GPU_REBUILD_BACKOFF` turns on two rules that
+  keep the host rebuilds down: `rows`, `slow`, or `1` for both. The default `0` keeps the rules above.
+  - `rows`: the hierarchy is also rebuilt when more than 2 % of the rows (at least 512) are coupled but
+    belong to no aggregate, as newly wet cells do. The pairwise aggregation leaves strongly dominant
+    rows out on purpose, and those count too, so a rain plan with many thin-water cells can ask for a
+    rebuild right after one. With the rule, only rows that came on top of those of the last build count.
+  - `slow`: when a rebuild for slow solves does not cut the largest iteration count by 15 %, the
+    operator is hard and not the hierarchy stale, and the slow-solve rules rest for 2 refreshes, then
+    4, up to 64. A solve of twice the judged count, a wetting rebuild or a time-step rebuild ends the
+    rest.
+
+  Only the storm's own counts enter, so a storm rebuilds at the same steps alone and in an ensemble
+  (checked bit for bit with four storms on two meshes). With both rules on a Quadro P2200:
+
+  | Plan | Rebuilds | Krylov iterations | Wall (s) | Largest difference from HEC-RAS 7.0.2 (ft) |
+  |---|---|---|---|---|
+  | 292k cells, 6 h (`rows` acts) | 134 / 53 | 34,275 / 31,267 | 44.3 / 36.0 | 0.0012 / **0.0151** |
+  | 413k cells, 3 h (`slow` acts) | 47 / 21 | 70,319 / 71,949 | 179.1 / 187.9 | 0.0105 / 0.0002 |
+  | 981k cells, 3 h | 34 / 31 | 71,578 / 71,923 | 279.5 / 278.7 | 2.12 / 1.27 |
+
+  (off / on.) They are off by default for two reasons. On the 292k-cell plan one of 2.0 million
+  water-surface values leaves the 0.01 ft tolerance, so a qualified plan loses L2. On the 413k-cell plan
+  the kept hierarchies cost more solve time than the rebuilds did. A faster card shifts that balance
+  towards fewer rebuilds, because they run on the host; it was not measured.
+  `FAST_UNSTEADY_GPU_REBUILD_STATS=1` prints the reasons for the rebuilds.
+- **Large local grids (opt-in).** A local grid above 4,096 cells gets 32 Jacobi-PCG iterations, then
+  its own AMG hierarchy, aggregated on the host. `FAST_UNSTEADY_GPU_PG_PCG_CAP` raises the 32 (up to
+  4096); the PCG gives up early when its rate says it will not finish. With 256 the 292k-cell window
+  builds 6 local hierarchies instead of 291 and saves 1.8 s of 44.3 s. On the 981k-cell window 542
+  of 568 local solves give up, the run is 1.6 % slower, and isolated cells move by up to 0.88 ft. So
+  the default stays 32.
+- **Local grids on the global aggregates: not built.** The global hierarchy could solve a local grid
+  with identity rows outside it, and no local hierarchy would be needed. On the 981k-cell window
+  (P2200) a local solve takes 37 ms in all, 20 ms of it for the hierarchy, while one Krylov
+  iteration on the full mesh takes 5.0 ms and a full-mesh solve 17 of them. The scattered solve would
+  cost about 85 ms to save 20.
+- **Relaxed W-cycle on slow solves (opt-in).** `FAST_UNSTEADY_GPU_AMG_W_REGIME=n` moves an adaptive
+  solver to the relaxed W-cycle once a V-PCG solve converges in `n` iterations or more, until the next
+  rebuild or K re-probe. The trigger reads only the storm's own iteration counts.
+  `FAST_UNSTEADY_GPU_AMG_CYCLE=relaxed-w` uses the W-cycle from the start. On a GTX 1660 Ti it loses
+  with four storms at once: 135.4 s against 91.0 s on the 292k-cell mesh, 78.5 s against 53.5 s on the
+  413k-cell one, for 2 to 4 % fewer iterations. A W-cycle visits the small coarse levels many times,
+  and each visit costs a kernel launch however little it computes, so it can only pay where many
+  storms keep a much larger card busy. Try 16 to 32 storms there, starting with `n` = 24.
 - **Q0.16 smoother weights.** The packed weights are `floor(65536 |a_ij| / a_ii)`. With
   `FAST_UNSTEADY_GPU_AMG_CERT_STRICT=1` they are the exact floor of the quotient, so a stored
   weight never exceeds it. The default multiplies by the stored, rounded `1 / a_ii`, which can

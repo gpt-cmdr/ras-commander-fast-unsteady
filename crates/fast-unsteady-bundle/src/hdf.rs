@@ -148,6 +148,68 @@ pub fn attrs_of(raw: Vec<hdf5_reader::RawAttribute>) -> BTreeMap<String, Value> 
     out
 }
 
+/// An attribute as stored: (datatype message, dimensions, simple?, null?, bytes).
+type RawAttr = (Vec<u8>, Vec<u64>, bool, bool, Vec<u8>);
+/// Attributes by name as stored.
+type RawAttrs = BTreeMap<String, RawAttr>;
+
+/// Attributes in which HEC-RAS records when it compiled the geometry or read a source layer
+/// (terrain, land cover, infiltration), as `DDMMMYYYY HH:MM:SS`. Plans compiled from one
+/// geometry at different times differ in these alone. [`H5::mesh_difference`] skips them.
+pub const COMPILE_STAMPS: [&str; 8] = [
+    "Data Date",
+    "Geometry Time",
+    "Infiltration Date Last Modified",
+    "Infiltration File Date",
+    "Land Cover Date Last Modified",
+    "Land Cover File Date",
+    "Property Tables Last Computed",
+    "Terrain File Date",
+];
+
+/// Whether `bytes` read `DDMMMYYYY HH:MM:SS` (any case), padded with NUL or space bytes.
+fn is_timestamp(bytes: &[u8]) -> bool {
+    let end = bytes
+        .iter()
+        .rposition(|&c| c != 0 && c != b' ')
+        .map_or(0, |i| i + 1);
+    let text = &bytes[..end];
+    text.len() == 18
+        && text.iter().enumerate().all(|(i, &c)| match i {
+            2..=4 => c.is_ascii_alphabetic(),
+            9 => c == b' ',
+            12 | 15 => c == b':',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// A scalar fixed-length string attribute named in [`COMPILE_STAMPS`] that holds a time.
+fn is_compile_stamp(name: &str, (datatype, _, simple, null, bytes): &RawAttr) -> bool {
+    const STRING_CLASS: u8 = 3;
+    COMPILE_STAMPS.contains(&name)
+        && !simple
+        && !null
+        && datatype.first().is_some_and(|b| b & 0x0f == STRING_CLASS)
+        && is_timestamp(bytes)
+}
+
+fn raw_attrs(raw: Vec<hdf5_reader::RawAttribute>) -> RawAttrs {
+    raw.into_iter()
+        .map(|item| {
+            let (msg, dt) = item.into_parts();
+            let space = &msg.dataspace;
+            let shape = (
+                dt.to_vec(),
+                space.dims.to_vec(),
+                space.dataspace_type == DataspaceType::Simple,
+                space.dataspace_type == DataspaceType::Null,
+                msg.raw_data.to_vec(),
+            );
+            (msg.name.clone(), shape)
+        })
+        .collect()
+}
+
 /// An open file with path navigation.
 pub struct H5 {
     pub file: Hdf5File,
@@ -264,6 +326,96 @@ impl H5 {
                 Ok(raw)
             }
             None => Ok(Arc::new(d.read_raw_bytes().map_err(err)?)),
+        }
+    }
+
+    /// The first difference between the object at `path` in this file and in `other`, or `None`
+    /// when both hold the same groups and datasets, by name, with the same attributes (name,
+    /// datatype, dataspace and bytes) and, for each dataset, the same datatype, shape and logical
+    /// bytes. Storage (chunking, compression, member order in the file) is not compared. Nothing
+    /// read here is cached.
+    pub fn difference(&self, other: &H5, path: &str) -> Result<Option<String>> {
+        self.compare(other, path, false)
+    }
+
+    /// As [`H5::difference`], except that an attribute named in [`COMPILE_STAMPS`] is skipped
+    /// in both files when it is a scalar string holding a `DDMMMYYYY HH:MM:SS` time in each.
+    /// Every other attribute, and every dataset, is compared as there. Plans compiled from one
+    /// geometry at different times are then on one mesh; a stamp with another value or type in
+    /// one file is still a difference, as it is kept in that file only.
+    pub fn mesh_difference(&self, other: &H5, path: &str) -> Result<Option<String>> {
+        self.compare(other, path, true)
+    }
+
+    fn compare(&self, other: &H5, path: &str, skip_stamps: bool) -> Result<Option<String>> {
+        let at = |what: &str| Ok(Some(format!("{path}: {what}")));
+        let attrs = |raw| {
+            let mut attrs = raw_attrs(raw);
+            if skip_stamps {
+                attrs.retain(|name, attr| !is_compile_stamp(name, attr));
+            }
+            attrs
+        };
+        match (self.find(path)?, other.find(path)?) {
+            (None, None) => Ok(None),
+            (Some(Node::Group(a)), Some(Node::Group(b))) => {
+                if attrs(a.raw_attributes().map_err(err)?)
+                    != attrs(b.raw_attributes().map_err(err)?)
+                {
+                    return at("attributes differ");
+                }
+                let names = |g: &Group| -> Result<(Vec<String>, Vec<String>)> {
+                    let (groups, datasets) = g.members().map_err(err)?;
+                    let sorted = |mut v: Vec<String>| {
+                        v.sort();
+                        v
+                    };
+                    Ok((
+                        sorted(groups.iter().map(|g| g.name().to_owned()).collect()),
+                        sorted(datasets.iter().map(|d| d.name().to_owned()).collect()),
+                    ))
+                };
+                let (ga, da) = names(&a)?;
+                if (ga.clone(), da.clone()) != names(&b)? {
+                    return at("members differ");
+                }
+                for child in ga.iter().chain(&da) {
+                    let child = if path.is_empty() {
+                        child.clone()
+                    } else {
+                        format!("{path}/{child}")
+                    };
+                    if let Some(d) = self.compare(other, &child, skip_stamps)? {
+                        return Ok(Some(d));
+                    }
+                }
+                Ok(None)
+            }
+            (Some(Node::Dataset(a)), Some(Node::Dataset(b))) => {
+                if attrs(a.raw_attributes().map_err(err)?)
+                    != attrs(b.raw_attributes().map_err(err)?)
+                {
+                    return at("attributes differ");
+                }
+                if a.raw_datatype().map_err(err)? != b.raw_datatype().map_err(err)? {
+                    return at("datatypes differ");
+                }
+                if a.shape() != b.shape() {
+                    return at("shapes differ");
+                }
+                let bytes = |file: &Hdf5File, d: &Dataset| -> Result<Vec<u8>> {
+                    match fast_unsteady_h5::chunked::read_v1_deflate(file, d) {
+                        Some(raw) => Ok(raw),
+                        None => d.read_raw_bytes().map_err(err),
+                    }
+                };
+                if bytes(&self.file, &a)? != bytes(&other.file, &b)? {
+                    return at("values differ");
+                }
+                Ok(None)
+            }
+            (Some(_), None) | (None, Some(_)) => at("present in one file only"),
+            _ => at("a group in one file, a dataset in the other"),
         }
     }
 

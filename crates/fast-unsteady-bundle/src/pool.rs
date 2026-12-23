@@ -10,6 +10,14 @@
 //!
 //! The bundle's files are read once, when the first storm opens them. A change to them while the
 //! ensemble runs reaches no storm.
+//!
+//! An ensemble of several plans over one mesh (one hyetograph per plan) uses a pool made by
+//! [`Pool::sharing_geometry`]: bundles whose `Geometry` groups are identical, compared byte for
+//! byte when a bundle is opened ([`crate::hdf::H5::mesh_difference`]: every dataset and every
+//! attribute except the times at which HEC-RAS compiled the geometry,
+//! [`crate::hdf::COMPILE_STAMPS`]), also share the values of [`Bundle::shared_geometry`], which
+//! are read from that group alone and read no such time. Every other value stays with its own
+//! bundle.
 
 use crate::{Bundle, BundleError};
 use std::any::{Any, TypeId};
@@ -40,16 +48,25 @@ pub struct PoolStats {
     pub bundles_reused: u64,
     pub values_built: u64,
     pub values_reused: u64,
+    /// The distinct `Geometry` groups of the bundles opened, in a pool that shares geometry
+    /// (0 in one that does not).
+    pub geometries: u64,
 }
 
 type Key = (PathBuf, Option<String>);
 type Opened = Result<Arc<Bundle>, BundleError>;
+
+/// The group whose identical copies share geometry values.
+const GEOMETRY: &str = "Geometry";
 
 /// The bundles open for the threads that entered it.
 #[derive(Default)]
 pub struct Pool {
     bundles: Mutex<HashMap<Key, Arc<OnceLock<Opened>>>>,
     counters: Arc<Counters>,
+    /// In a pool that shares geometry, the first bundle opened with each distinct `Geometry`
+    /// group; it carries that group's [`Slots`].
+    geometries: Option<Mutex<Vec<Arc<Bundle>>>>,
 }
 
 thread_local! {
@@ -75,6 +92,16 @@ impl Pool {
         Arc::default()
     }
 
+    /// A pool whose bundles with identical `Geometry` groups also share the values of
+    /// [`Bundle::shared_geometry`]. Opening a bundle then compares its group with that of each
+    /// distinct geometry opened before it.
+    pub fn sharing_geometry() -> Arc<Self> {
+        Arc::new(Self {
+            geometries: Some(Mutex::default()),
+            ..Self::default()
+        })
+    }
+
     /// Makes this the pool of the calling thread until the guard is dropped.
     #[must_use = "the thread leaves the pool when the guard is dropped"]
     pub fn enter(self: &Arc<Self>) -> Entered {
@@ -91,7 +118,34 @@ impl Pool {
             bundles_reused: c.bundles_reused.load(Ordering::Relaxed),
             values_built: c.values_built.load(Ordering::Relaxed),
             values_reused: c.values_reused.load(Ordering::Relaxed),
+            geometries: self.geometries.as_ref().map_or(0, |g| lock(g).len() as u64),
         }
+    }
+
+    /// Attaches the slots of the bundles whose `Geometry` group is identical to `bundle`'s, or
+    /// new slots when none is, in a pool that shares geometry.
+    fn attach_geometry(&self, bundle: Bundle) -> Opened {
+        let Some(geometries) = &self.geometries else {
+            return Ok(Arc::new(bundle));
+        };
+        let mut geometries = lock(geometries);
+        let mut same = None;
+        for seen in geometries.iter() {
+            let difference = seen.h5.mesh_difference(&bundle.h5, GEOMETRY);
+            if difference.map_err(BundleError::Read)?.is_none() {
+                same = seen.geometry_slots.clone();
+                break;
+            }
+        }
+        let new = same.is_none();
+        let mut bundle = bundle;
+        bundle.geometry_slots =
+            Some(same.unwrap_or_else(|| Arc::new(Slots::new(self.counters.clone()))));
+        let bundle = Arc::new(bundle);
+        if new {
+            geometries.push(bundle.clone());
+        }
+        Ok(bundle)
     }
 
     /// The pool's bundle of these files. Threads that ask for one being opened wait for it, and
@@ -103,9 +157,9 @@ impl Pool {
         let opened = slot
             .get_or_init(|| {
                 opened_here = true;
-                Bundle::open(hdf, geometry_token).map(|mut bundle| {
+                Bundle::open(hdf, geometry_token).and_then(|mut bundle| {
                     bundle.slots = Some(Slots::new(self.counters.clone()));
-                    Arc::new(bundle)
+                    self.attach_geometry(bundle)
                 })
             })
             .clone();
@@ -187,6 +241,34 @@ impl Bundle {
             None => build().map(Arc::new),
         }
     }
+
+    /// As [`Bundle::shared`], but in a pool that shares geometry ([`Pool::sharing_geometry`])
+    /// one copy also serves every pooled bundle whose `Geometry` group is identical to this
+    /// one's. The value must depend on nothing but that group and the process-wide settings; it
+    /// must not read the times at which HEC-RAS compiled the group
+    /// ([`crate::hdf::COMPILE_STAMPS`]), which may differ between those bundles.
+    pub fn shared_geometry<T, E>(
+        &self,
+        key: &str,
+        build: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E>
+    where
+        T: Any + Send + Sync,
+    {
+        match &self.geometry_slots {
+            Some(slots) => slots.get(key, build),
+            None => self.shared(key, build),
+        }
+    }
+
+    /// Whether this bundle and `other` share the values of [`Bundle::shared_geometry`]: both
+    /// came from one pool that shares geometry, with identical `Geometry` groups.
+    pub fn shares_geometry_with(&self, other: &Bundle) -> bool {
+        match (&self.geometry_slots, &other.geometry_slots) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +329,16 @@ mod tests {
         assert_eq!(*slots.get::<u64, String>("k", || Ok(4)).unwrap(), 3);
         assert_eq!(*slots.get::<u32, String>("k", || Ok(5)).unwrap(), 5);
         assert_eq!(*slots.get::<u64, String>("other", || Ok(6)).unwrap(), 6);
+    }
+
+    /// Plans on one mesh: `tests/pool_geometry.rs`.
+    #[test]
+    fn a_failed_open_adds_no_geometry() {
+        let pool = Pool::sharing_geometry();
+        let _entered = pool.enter();
+        assert!(Bundle::open_shared(Path::new("no-such-dir/x.p01.tmp.hdf"), None).is_err());
+        assert_eq!(pool.stats().geometries, 0);
+        assert_eq!(Pool::new().stats().geometries, 0);
     }
 
     #[test]

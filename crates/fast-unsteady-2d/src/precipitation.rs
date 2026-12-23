@@ -107,19 +107,23 @@ impl PeriodRates {
 /// The period depths of an area record in inches, and whether its first period's rate is known
 /// from time zero.
 ///
-/// A record may start one interval after time zero with a dry first ordinate. The period from
-/// time zero to that ordinate then takes the depth of the following period, not zero. A record
-/// that starts at time zero keeps its depths. Any later start also keeps them, with no known rate
-/// before the record.
+/// A record may start one interval after time zero. The period from time zero to its first
+/// ordinate then takes the depth of the following period; the first ordinate's own depth, wet or
+/// dry, is not read. A record that starts at time zero reads no depth from its first ordinate
+/// either: that period ends before the simulation. HEC-RAS 7.0.2 gives bitwise the same results
+/// for a wet and a dry first ordinate in both forms. Any later start keeps its depths (the bundle
+/// admits only a dry first ordinate there), with no known rate before the record.
 fn leading_depths(ordinates: &[[f32; 2]]) -> (Vec<f32>, bool) {
+    use fast_unsteady_bundle::precipitation_hydrograph::starts_one_interval_late;
     let mut depths: Vec<f32> = ordinates.iter().map(|&[_, depth]| depth).collect();
-    let [[first, _], [second, _], ..] = *ordinates else {
+    let [[first, _], _, ..] = *ordinates else {
         return (depths, false);
     };
-    let interval = second - first;
-    let one_interval_late = (first - interval).abs() <= interval * PeriodRates::SPACING_TOLERANCE;
+    let one_interval_late = starts_one_interval_late(ordinates);
     if one_interval_late {
         depths[0] = depths[1];
+    } else if first == 0.0 {
+        depths[0] = 0.0;
     }
     (depths, one_interval_late || first == 0.0)
 }
@@ -1001,6 +1005,45 @@ mod tests {
         rain.step_rates(0, &mut rain.state(0), 0.0, 0.1, 360.0, &mut rates)
             .unwrap();
         assert_eq!(rates, [0.0; 2]);
+    }
+
+    /// A wet first ordinate at time zero or one interval after it rains as a dry one: its depth
+    /// is not read (HEC-RAS 7.0.2, San Gabriel 503 wet/dry A/B).
+    #[test]
+    fn a_wet_first_ordinate_rains_as_a_dry_one() {
+        for start in [0.0_f32, 1.0 / 240.0] {
+            let series = |first: f32| -> Vec<[f32; 2]> {
+                [first, 0.3, 0.9, 0.1]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &depth)| [start + k as f32 / 240.0, depth])
+                    .collect()
+            };
+            let (dry, wet) = (series(0.0), series(0.5));
+            let pairs = [
+                (
+                    GriddedRain::area_hydrograph(&dry, 2).unwrap(),
+                    GriddedRain::area_hydrograph(&wet, 2).unwrap(),
+                ),
+                (
+                    GriddedRain::area_hydrograph_constant_rate(&dry, 2).unwrap(),
+                    GriddedRain::area_hydrograph_constant_rate(&wet, 2).unwrap(),
+                ),
+            ];
+            for (dry, wet) in pairs {
+                assert_eq!(dry.warmup_rate(), wet.warmup_rate());
+                let (mut dry_state, mut wet_state) = (dry.state(0), wet.state(0));
+                for step in 0..6 {
+                    let (begin, end) = (f64::from(step) * 0.05, f64::from(step + 1) * 0.05);
+                    let (mut a, mut b) = ([0.0; 2], [0.0; 2]);
+                    dry.step_rates(0, &mut dry_state, begin, end, 180.0, &mut a)
+                        .unwrap();
+                    wet.step_rates(0, &mut wet_state, begin, end, 180.0, &mut b)
+                        .unwrap();
+                    assert_eq!(a, b, "start {start} step {step}");
+                }
+            }
+        }
     }
 
     #[test]

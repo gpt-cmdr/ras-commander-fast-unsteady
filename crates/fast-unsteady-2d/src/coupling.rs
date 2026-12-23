@@ -718,6 +718,16 @@ impl PoolConnection {
         self.crest.tail_side = None;
     }
 
+    /// The mesh faces whose section stages set the crest's tail-water face points on SWE-ELM
+    /// ([`PoolRun::trial_with_sweep_stages`]); empty when the crest runs free.
+    pub(crate) fn crest_point_faces(&self) -> Vec<usize> {
+        self.crest
+            .tail_side
+            .as_ref()
+            .map(|side| side.point_faces.iter().flatten().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Structure node and name of the breached connection.
     pub(crate) fn breach_identity(&self) -> Option<(usize, &str)> {
         let name = self.output_geometry.connection_name.as_str();
@@ -807,6 +817,7 @@ impl PoolConnection {
         opening: f32,
         tailwater: &[f64],
         previous: &[f64],
+        sweep: Option<&dyn Fn(usize) -> f64>,
     ) -> Result<(ConnectionStep, f32), String> {
         let mut face_flows =
             Vec::with_capacity(self.gate.face_cells.len() + self.crest.spans.len());
@@ -848,12 +859,17 @@ impl PoolConnection {
         let mut crest_slope = 0.0_f32;
         let mut weighted_submergence = 0.0_f32;
         let overtopped = self.crest.spans.iter().any(|span| stage > span.elevation);
-        let tail_lines = self
-            .crest
-            .tail_side
-            .as_ref()
-            .filter(|_| overtopped)
-            .map(|side| MeshConnection::half_lines(side, tailwater, previous));
+        let tail_lines =
+            self.crest
+                .tail_side
+                .as_ref()
+                .filter(|_| overtopped)
+                .map(|side| match sweep {
+                    Some(face_stage) => {
+                        MeshConnection::sweep_half_lines(side, tailwater, face_stage)
+                    }
+                    None => MeshConnection::half_lines(side, tailwater, previous),
+                });
         for span in &self.crest.spans {
             let head = stage - span.elevation;
             if head <= 0.0 {
@@ -1325,7 +1341,7 @@ impl PoolRun<'_> {
         let opening = self.model.schedule.at(0.0);
         let (mut step, _) =
             self.model
-                .flows(self.model.pool_initial, opening, tailwater, tailwater)?;
+                .flows(self.model.pool_initial, opening, tailwater, tailwater, None)?;
         step.sample.inflow_cfs = self.model.inflows.iter().map(|s| s.at(0.0)).sum();
         self.model
             .apply_breach(&mut step, breach::Progress::default(), 0.0, 0.0, &[])?;
@@ -1360,12 +1376,13 @@ impl PoolRun<'_> {
             )
         });
         let water = [tailwater, previous];
-        self.trial_at(elapsed, seconds, water, &stages, outflow_fraction)
+        self.trial_at(elapsed, seconds, water, &stages, outflow_fraction, None)
     }
 
     /// A SWE-ELM step: the same face points read the section stage `face_stage` gives for their
-    /// mesh face, the one of the last accepted sweep. The crest runs free here
-    /// (`PoolConnection::require_free_crest`), so no stage before `tailwater` is read.
+    /// mesh face, the one of the last accepted sweep. A crest under tail water (when the plan's
+    /// route keeps its tail side, see `PoolConnection::require_free_crest`) reads its
+    /// tail-water face points the same way ([`MeshConnection::sweep_half_lines`]).
     pub(crate) fn trial_with_sweep_stages(
         &self,
         elapsed: f64,
@@ -1374,7 +1391,14 @@ impl PoolRun<'_> {
         face_stage: impl Fn(usize) -> f64,
     ) -> Result<ConnectionStep, String> {
         let stages = self.wet_face_stages(|face| face_stage(face.face));
-        self.trial_at(elapsed, seconds, [tailwater, tailwater], &stages, 1.0)
+        self.trial_at(
+            elapsed,
+            seconds,
+            [tailwater, tailwater],
+            &stages,
+            1.0,
+            Some(&face_stage),
+        )
     }
 
     /// The stage at each breach face point whose mesh face is wet.
@@ -1398,13 +1422,15 @@ impl PoolRun<'_> {
         [tailwater, previous]: [&[f64]; 2],
         face_stages: &[Option<f32>],
         outflow_fraction: f32,
+        sweep: Option<&dyn Fn(usize) -> f64>,
     ) -> Result<ConnectionStep, String> {
         let hour = (elapsed / 3600.0) as f32;
         let opening = self.model.schedule.at(hour);
         let inflow = self.model.inflows.iter().map(|s| s.at(hour)).sum::<f32>();
         let stage = self.accepted.level_ft as f32;
-        let (mut result, mut outflow_slope) =
-            self.model.flows(stage, opening, tailwater, previous)?;
+        let (mut result, mut outflow_slope) = self
+            .model
+            .flows(stage, opening, tailwater, previous, sweep)?;
         if outflow_fraction != 1.0 {
             for (_, discharge) in &mut result.face_flows {
                 *discharge = f64::from(*discharge as f32 * outflow_fraction);
@@ -1448,7 +1474,7 @@ impl PoolRun<'_> {
                 let iterated_stage = stage + total_correction;
                 let (mut next, ordinary_slope) =
                     self.model
-                        .flows(iterated_stage, opening, tailwater, previous)?;
+                        .flows(iterated_stage, opening, tailwater, previous, sweep)?;
                 let breach_slope = self.model.apply_breach(
                     &mut next,
                     progress,
@@ -1697,7 +1723,7 @@ mod tests {
         };
         pool.crest.spans = vec![span(7, 0, [0.0, 2.0]), span(8, 1, [4.0, 7.0])];
         let stage = [108.0, 95.0, 95.0];
-        let (step, slope) = pool.flows(106.0, 0.0, &stage, &stage).unwrap();
+        let (step, slope) = pool.flows(106.0, 0.0, &stage, &stage, None).unwrap();
         let [(7, back), (8, forward)] = step.face_flows[..] else {
             panic!("{:?}", step.face_flows);
         };
@@ -1803,7 +1829,7 @@ mod tests {
         let pool = breached_pool();
         let tail = [98.0; 3];
         let step = |previous, hour: f64| {
-            let (mut step, _) = pool.flows(106.0, 0.0, &tail, &tail).unwrap();
+            let (mut step, _) = pool.flows(106.0, 0.0, &tail, &tail, None).unwrap();
             let seconds = [hour * 3600.0, (hour + 1.0) * 3600.0];
             pool.apply_breach(&mut step, previous, seconds[1], seconds[0], &[None; 4])
                 .unwrap();

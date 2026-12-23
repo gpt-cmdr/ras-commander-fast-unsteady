@@ -839,7 +839,7 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     let courant = controls.is_some();
     // HEC-RAS 7.0.2 computed nothing for these bounds; refused only under the Courant switch.
     // That switch also refuses the Courant assumption switches.
-    let accept_native = crate::adaptive::courant_accept_native_from_env()?;
+    let accept_native = courant_accept_native(bundle)?;
     if accept_native {
         out.extend(controls.and_then(courant_bounds_refusal));
         let rules = crate::assumed_rules::AssumedRules::from_env()?;
@@ -882,6 +882,38 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     for connection in crate::same_mesh::classify(bundle)? {
         out.push(refusal(connection.key(), connection.detail(), "P4"));
     }
+    // Mode-32 bridges inside one area: waived only by their own gate.
+    for detail in crate::bridge::refusal_details(bundle)? {
+        out.push(refusal_gated(
+            crate::bridge::KEY,
+            detail,
+            "P4",
+            Gate::Bridges2d,
+        ));
+    }
+    // Flow hydrographs on internal boundary-condition lines: waived only by their own gate, on
+    // the standalone diffusion-wave route. Any other condition on such a line, and every other
+    // route, is refused by the model read.
+    if two_d_only && equations == ["Diffusion Wave"] {
+        let lines: Vec<String> = crate::boundary::internal_conditions(bundle)?
+            .into_iter()
+            .filter(|[group, _, _]| group == "Flow Hydrographs")
+            .map(|[_, area, line]| format!("{line:?} of {area:?}"))
+            .collect();
+        if !lines.is_empty() {
+            out.push(refusal_gated(
+                crate::boundary::INTERNAL_LINE_KEY,
+                format!(
+                    "{} flow hydrograph(s) on internal boundary-condition lines ({}): the line's \
+                     flow enters the cells it crosses as volume sources",
+                    lines.len(),
+                    lines.join(", ")
+                ),
+                "P4",
+                Gate::InternalLine2d,
+            ));
+        }
+    }
     // A fixed rain step across a record time where the rate changes, with structures.
     out.extend(admission::straddling_step(bundle, rain, courant, gap)?);
     // An opted-in area precipitation record is the rain of the infiltration context when the
@@ -907,16 +939,22 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     // no loss from it and writes no loss series, and the engine never reads it without rain
     // (`Model::read_with_options`). Such layers are left out of the loss checks below.
     let inert = !context.rain && !precipitation_input(bundle)?;
+    // A percent-impervious layer with no loss layer beside it is inert in such a plan too.
     let infiltration_layers: Vec<AreaInfiltration> = infiltration_layers
         .into_iter()
         .filter(|layer| {
             !(inert
-                && curve_number_without_precipitation_admitted(
+                && (curve_number_without_precipitation_admitted(
                     layer,
                     &context,
                     &equations,
                     bundle.summary.ruleset,
-                ))
+                ) || impervious_without_loss_admitted(
+                    layer,
+                    &context,
+                    &equations,
+                    bundle.summary.ruleset,
+                )))
         })
         .collect();
     let mut losses = infiltration_refusals_with(
@@ -1137,7 +1175,11 @@ mod prior_ws_tests {
 /// crest refusal carry their keys as a prefix and keep them; every other error is a
 /// `route.model_rejected` refusal.
 fn model_rejection(engine: Engine, error: String) -> Refusal {
-    for (key, priority) in [(INITIAL_CONDITIONS, "P5"), (CREST_BELOW_CELLS_KEY, "P4")] {
+    for (key, priority) in [
+        (INITIAL_CONDITIONS, "P5"),
+        (CREST_BELOW_CELLS_KEY, "P4"),
+        (crate::boundary::INTERNAL_LINE_KEY, "P4"),
+    ] {
         if let Some(rest) = error.strip_prefix(&format!("{key}: ")) {
             return refusal(key, format!("{}: {rest}", engine.name()), priority);
         }
@@ -1701,6 +1743,14 @@ fn courant_bounds_refusal(controls: NativeCourantControls) -> Option<Refusal> {
     })
 }
 
+/// Whether this plan's Courant run takes the native acceptance rules
+/// ([`crate::adaptive::courant_accept_native`]).
+pub fn courant_accept_native(bundle: &Bundle) -> Result<bool, String> {
+    let same_mesh =
+        NativeCourantControls::read(&bundle.h5)?.is_some() && crate::same_mesh::present(bundle)?;
+    crate::adaptive::courant_accept_native(same_mesh)
+}
+
 /// The refusals for the Courant acceptance switch
 /// ([`crate::adaptive::COURANT_ACCEPT_NATIVE_ENV`]) set together with a Courant assumption switch
 /// of [`crate::assumed_rules`]. Both change the Courant stepping and no test covers them together,
@@ -1734,8 +1784,8 @@ fn courant_switch_refusals(
         refusal(
             key,
             format!(
-                "{}=1 and {other}=1 both change the 2D Courant stepping and are not tested \
-                 together; unset one",
+                "{}=1 (the default on a Courant plan with a same-mesh connection) and {other}=1 \
+                 both change the 2D Courant stepping and are not tested together; set one to 0",
                 crate::adaptive::COURANT_ACCEPT_NATIVE_ENV
             ),
             "out of scope",
@@ -1966,10 +2016,36 @@ fn curve_number_without_precipitation_admitted(
         && ruleset == Some(RuleSet::Hecras70)
 }
 
+/// Whether [`admitted::IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION`] leaves `layer` out of the loss
+/// checks of a plan without precipitation input: a percent-impervious layer of exactly its native
+/// members and no infiltration layer in that area, in a HEC-RAS 7.0 2D-only plan with one
+/// diffusion-wave or SWE-ELM area, on a fixed or a Courant step. The caller has established that
+/// the plan has no precipitation input.
+fn impervious_without_loss_admitted(
+    layer: &AreaInfiltration,
+    context: &InfiltrationContext,
+    equations: &[String],
+    ruleset: Option<RuleSet>,
+) -> bool {
+    admitted::IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION
+        && layer.layer.is_none()
+        && layer.impervious.as_ref().is_some_and(|members| {
+            members
+                .iter()
+                .map(String::as_str)
+                .eq(crate::infiltration::PERCENT_IMPERVIOUS_DATASETS)
+        })
+        && context.two_d_only
+        && context.areas == 1
+        && !context.rain
+        && matches!(equations, [e] if e == "Diffusion Wave" || e == "SWE-ELM")
+        && ruleset == Some(RuleSet::Hecras70)
+}
+
 /// The plan scope in which gridded rainfall and Courant-controlled stepping can be admitted by
 /// default (qualified against HEC-RAS 7.0.2 on HEC example projects; see
 /// `docs/2d-rain-adaptive.md`). Everything outside it keeps the typed refusals.
-pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only diffusion-wave plans with one 2D area, no structures and no storage areas";
+pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 2D-only diffusion-wave plans with one 2D area, no structures other than qualified gated same-mesh connections, and no storage areas";
 
 /// The SWE-ELM part of the default scope: Courant-controlled stepping of one standalone SWE-ELM
 /// area, with or without gridded rainfall (`plan.2d_adaptive_time_step` in `docs/known-gaps.md`).
@@ -1990,6 +2066,14 @@ pub mod admitted {
     /// without them. The engine never reads the layers without rain. See
     /// docs/2d-infiltration.md ("Curve number without precipitation").
     pub const CURVE_NUMBER_WITHOUT_PRECIPITATION: bool = true;
+    /// The native percent-impervious layer with no infiltration layer beside it, in a plan with
+    /// no precipitation input of any kind (the scope of [`CURVE_NUMBER_WITHOUT_PRECIPITATION`]).
+    /// Without a loss layer and without rain the layer has nothing to act on: on Millstone River
+    /// at Blackwells Mills p08 (SWE-ELM, one core, the first 0.5 h) all 164 result datasets are
+    /// bitwise between the HEC-RAS 7.0.2 native with the layer and the native without it. The
+    /// engine never reads the layer without rain. See docs/2d-infiltration.md ("Percent
+    /// impervious without a loss layer").
+    pub const IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION: bool = true;
     /// Gridded rainfall with Courant-controlled stepping, no infiltration layer.
     pub const RAIN_COURANT: bool = true;
     /// Gridded rainfall on a fixed step with the qualified SCS curve-number layer
@@ -2007,14 +2091,16 @@ pub mod admitted {
     pub const RAIN_COURANT_CURVE_NUMBER: bool = true;
     /// [`RAIN_COURANT_CURVE_NUMBER`] for a run as long as the layer's SCS initial-loss reset
     /// time or longer, where a dry cell can reset under a variable step. Requires
-    /// [`RAIN_COURANT_CURVE_NUMBER`]. Opens only on an engine run graded across a reset under
-    /// Courant stepping against the stock BaldEagle p06 one-core 7.0.2 native (673c9069); the
-    /// Chippewa curve-number Courant references (4 h runs, 24 h reset) never reach one.
-    pub const RAIN_COURANT_CURVE_NUMBER_RESET: bool = false;
+    /// [`RAIN_COURANT_CURVE_NUMBER`]. On: stock BaldEagle p06 (120 h run, 24 h reset, Courant
+    /// stepping) and a derived Chippewa_2D p02 whose 0.5 h reset falls between its two bursts
+    /// are L2 against their one-core HEC-RAS 7.0.2 natives, with the infiltration series bitwise
+    /// (docs/2d-infiltration.md, "Courant stepping").
+    pub const RAIN_COURANT_CURVE_NUMBER_RESET: bool = true;
     /// A percent-impervious layer beside the qualified curve-number layer under Courant
-    /// stepping. Requires [`RAIN_COURANT_CURVE_NUMBER`]. Off until a native reference with the
-    /// layer under Courant stepping is graded.
-    pub const RAIN_COURANT_PERCENT_IMPERVIOUS: bool = false;
+    /// stepping. Requires [`RAIN_COURANT_CURVE_NUMBER`]. On: stock BaldEagle p06 carries one, and
+    /// so do two derived Chippewa_2D p02 plans without structures; all are L2 against their
+    /// one-core HEC-RAS 7.0.2 natives.
+    pub const RAIN_COURANT_PERCENT_IMPERVIOUS: bool = true;
     /// Courant-controlled stepping of one standalone SWE-ELM area without rainfall
     /// ([`super::SWE_COURANT_EVIDENCE`]).
     pub const SWE_COURANT: bool = true;
@@ -2252,14 +2338,19 @@ const SWE_CURVE_NUMBER_SWITCH: &str = "SWE_RAIN_COURANT_CURVE_NUMBER";
 /// Qualification evidence behind [`admitted::SWE_RAIN_COURANT_CURVE_NUMBER`].
 pub const SWE_COURANT_CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02 with SWE-ELM, rain, Courant stepping and a curve-number layer, L2 against HEC-RAS 7.0.2 (docs/known-gaps.md)";
 
+/// Qualification evidence behind the gated same-mesh cells of [`admission::structures`].
+pub const SAME_MESH_GATED_EVIDENCE: &str = "BaldEagleCrkMulti2D p06, stock and with its rain, loss layers or Courant stepping taken out, L2 against HEC-RAS 7.0.2 one-core natives (docs/same-mesh-connections.md)";
+
 /// Provenance of a plan admitted by default through [`QUALIFIED_FORM`], reported by `solve`.
 /// It names the admission only; it changes nothing in the computed results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QualifiedAdmission {
-    /// The [`admitted`] switch that admitted the plan, for example `RAIN_COURANT`.
+    /// The [`admitted`] switch that admitted the plan, for example `RAIN_COURANT`, or its
+    /// [`admission::structures`] cell beside a same-mesh connection.
     pub switch: &'static str,
     /// The admitted form: the HEC-RAS 7.0 rule set, 2D only, one 2D area, diffusion wave, no
-    /// structures and no storage areas ([`QUALIFIED_FORM`]).
+    /// structures other than gated same-mesh connections and no storage areas
+    /// ([`QUALIFIED_FORM`]).
     pub form: &'static str,
     /// The qualification evidence for that switch.
     pub evidence: &'static str,
@@ -2289,19 +2380,48 @@ pub fn qualified_admission(bundle: &Bundle) -> Result<Option<QualifiedAdmission>
     if lia::selected(bundle) {
         return lia::admission(bundle);
     }
-    let admission = plan_scope(bundle)?.admission();
+    let scope = plan_scope(bundle)?;
+    let mut admission = scope.admission();
+    // Structures inside the form are gated same-mesh connections. One that runs only with its
+    // opt-in leaves the plan without this provenance.
+    if let Some(admission) = &mut admission
+        && rows(bundle, STRUCTURES)? != 0
+    {
+        if !crate::same_mesh::classify(bundle)?.is_empty() {
+            return Ok(None);
+        }
+        admission.switch = match (scope.rain, scope.courant, scope.infiltration) {
+            (true, false, false) => "SAME_MESH_GATED_RAIN",
+            (true, true, false) => "SAME_MESH_GATED_RAIN_COURANT",
+            (true, false, true) => "SAME_MESH_GATED_RAIN_CURVE_NUMBER",
+            (true, true, true) => "SAME_MESH_GATED_RAIN_COURANT_CURVE_NUMBER",
+            (false, _, _) => "SAME_MESH_GATED_COURANT",
+        };
+        admission.evidence = SAME_MESH_GATED_EVIDENCE;
+    }
     // A curve-number plan under Courant stepping carries this provenance only when the precheck
     // leaves no infiltration refusal (the reset and percent-impervious guards): a run admitted
     // through a gate has none.
-    if admission.is_some_and(|a| {
-        a.switch == "RAIN_COURANT_CURVE_NUMBER" || a.switch == SWE_CURVE_NUMBER_SWITCH
-    }) && precheck(bundle)?
-        .iter()
-        .any(|r| r.key == INFILTRATION || r.key == PERCENT_IMPERVIOUS)
+    if admission.is_some()
+        && (scope.rain && scope.courant && scope.infiltration)
+        && precheck(bundle)?
+            .iter()
+            .any(|r| r.key == INFILTRATION || r.key == PERCENT_IMPERVIOUS)
     {
         return Ok(None);
     }
     Ok(admission)
+}
+
+/// Whether a plan whose structures have open cells in the switch matrix is the graded form behind
+/// them: diffusion wave, no active breach record, and no loss layer other than the qualified
+/// curve number.
+fn gated_scope(bundle: &Bundle, swe: bool) -> Result<bool, String> {
+    Ok(!swe
+        && !crate::breach::present(bundle)?
+        && area_infiltration(bundle)?
+            .iter()
+            .all(|a| a.layer.is_none() || a.is_qualified_curve_number()))
 }
 
 fn rain_courant_scope(
@@ -2324,6 +2444,8 @@ fn rain_courant_scope(
         Some("outside the diffusion-wave equation set")
     } else if let Some(gap) = admission::structures_gap(bundle, (rain, courant, infiltration))? {
         Some(gap)
+    } else if rows(bundle, STRUCTURES)? != 0 && !gated_scope(bundle, swe)? {
+        Some(admission::WITH_STRUCTURES)
     } else if rows(bundle, STORAGE)? != 0 {
         Some("with storage areas")
     } else {
@@ -2671,14 +2793,32 @@ fn build_with_startup(
             advanced_convergence: options.advanced_convergence,
             // Wind is admitted at the precheck; the model read does not consult it.
             wind: false,
+            internal_lines: options.gates.contains(Gate::InternalLine2d) && !swe && !local_inertia,
         };
-        let mut model = match Model::read_admitting(
-            bundle,
-            equation,
-            allow_breach && !allow_dw_restart,
-            admit,
-            allow_dw_restart,
-        ) {
+        // Opted-in mode-32 bridges: a single-mesh plan whose structures are bridges and
+        // same-mesh connections (the connections keep their own refusals and opt-in).
+        let bridges = options.gates.contains(Gate::Bridges2d)
+            && !crate::bridge::refusal_details(bundle)?.is_empty();
+        let read = if bridges {
+            if local_inertia || allow_dw_restart {
+                Err("2D bridges need diffusion wave or SWE-ELM from a computed start".into())
+            } else {
+                let connections = Admissions {
+                    same_mesh_above_last_knot: admit.same_mesh_above_last_knot,
+                    ..Admissions::default()
+                };
+                Model::read_bridges_admitting(bundle, equation, true, connections)
+            }
+        } else {
+            Model::read_admitting(
+                bundle,
+                equation,
+                allow_breach && !allow_dw_restart,
+                admit,
+                allow_dw_restart,
+            )
+        };
+        let mut model = match read {
             Ok(m) => m,
             Err(e) => return rejected(engine, e),
         };
@@ -2691,7 +2831,7 @@ fn build_with_startup(
         }
         // Rainfall outside QUALIFIED_FORM is refused by `precheck` (UNQUALIFIED_RAIN) unless
         // the caller opts in.
-        if crate::env_switch(REFERENCE_OUTPUT_ENV)?
+        if crate::reference_output::requested()?
             && let Err(detail) = model.enable_reference_output(bundle)
         {
             return Ok(Err(refusal("geometry.2d_reference_output", detail, "P4")));
@@ -2869,6 +3009,32 @@ fn two_d_route(
     }
     let connection = model.pool_connection.is_some();
     let same_mesh = model.same_mesh_count() as u64;
+    let bridges = model.bridge_count() as u64;
+    if bridges != 0 {
+        // `Model::read_bridges` admits a plan only when every structure is a mode-32 bridge or a
+        // same-mesh connection.
+        return Ok(Ok(Route {
+            engine,
+            accounts_structures: bridges + same_mesh == structures,
+            accounts_storage_areas: false,
+            accounts_lateral_inflows: false,
+            accounts_calibration_regions: allow_calibration_regions
+                && model.writes_calibration_regions(),
+            accounts_breach: model.has_breach(),
+            counts: RouteCounts {
+                same_mesh,
+                ..RouteCounts::default()
+            },
+            detail: if same_mesh != 0 {
+                format!(
+                    "one 2D flow area with {bridges} mode-32 SA/2D bridge(s) and {same_mesh} \
+                     same-mesh SA/2D connection(s)"
+                )
+            } else {
+                format!("one 2D flow area with {bridges} mode-32 SA/2D bridge(s)")
+            },
+        }));
+    }
     let admitted = same_mesh + u64::from(connection);
     if same_mesh != 0 && admitted != structures {
         return rejected(
@@ -3001,14 +3167,84 @@ impl Drop for FixedMklThreads {
     }
 }
 
-/// oneMKL threads a 2D MKL solve of `engine` uses (the CLI reports it): the count the process
-/// asked for ([`fast_unsteady_linalg::request_mkl_threads`]) on the standalone diffusion-wave
-/// engine, one on every other engine.
-pub fn mkl_threads(engine: Engine) -> usize {
-    if engine == Engine::DiffusionWave {
-        fast_unsteady_linalg::mkl_threads()
-    } else {
-        1
+/// oneMKL threads a 2D MKL solve of `engine` on a mesh of `cells` cells uses (the CLI reports
+/// it): the count the process asked for ([`fast_unsteady_linalg::request_mkl_threads`]) on the
+/// standalone diffusion-wave engine and, from [`SWE_MKL_THREADS_MIN_CELLS`] cells, on the
+/// standalone SWE-ELM and SWE-LIA engines. One on every other engine.
+///
+/// [`SWE_MKL_THREADS_ENV`] overrides the mesh rule of the SWE engines. The requested count is one
+/// by default (`--threads 1`), so a default run keeps one-thread oneMKL everywhere.
+pub fn mkl_threads(engine: Engine, cells: Option<u64>) -> usize {
+    mkl_threads_for(
+        engine,
+        cells,
+        fast_unsteady_linalg::mkl_threads(),
+        std::env::var(SWE_MKL_THREADS_ENV).ok().as_deref(),
+    )
+}
+
+/// The SWE oneMKL solves under `--threads N`: `0`, `off`, `false` or `no` keeps them on one
+/// thread, `1`, `on`, `true` or `yes` gives them the N threads on a mesh of any size.
+pub const SWE_MKL_THREADS_ENV: &str = "FAST_UNSTEADY_2D_SWE_MKL_THREADS";
+
+/// Smallest mesh whose SWE oneMKL solves follow `--threads N`. On the 4,026-cell BaldEagle p19
+/// eight threads were 1.3 times slower than one.
+pub const SWE_MKL_THREADS_MIN_CELLS: u64 = 50_000;
+
+fn mkl_threads_for(
+    engine: Engine,
+    cells: Option<u64>,
+    requested: usize,
+    swe_switch: Option<&str>,
+) -> usize {
+    let swe = || match swe_switch.map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => cells.is_some_and(|n| n >= SWE_MKL_THREADS_MIN_CELLS),
+    };
+    match engine {
+        Engine::DiffusionWave => requested,
+        Engine::SweElm | Engine::SweLia if swe() => requested,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod mkl_threads_tests {
+    use super::{Engine, SWE_MKL_THREADS_MIN_CELLS, mkl_threads_for};
+
+    const LARGE: Option<u64> = Some(SWE_MKL_THREADS_MIN_CELLS);
+    const SMALL: Option<u64> = Some(SWE_MKL_THREADS_MIN_CELLS - 1);
+
+    #[test]
+    fn large_standalone_2d_meshes_take_the_requested_count() {
+        for engine in [Engine::DiffusionWave, Engine::SweElm, Engine::SweLia] {
+            assert_eq!(mkl_threads_for(engine, LARGE, 1, None), 1);
+            assert_eq!(mkl_threads_for(engine, LARGE, 8, None), 8);
+        }
+    }
+
+    #[test]
+    fn small_swe_meshes_stay_on_one_thread() {
+        for cells in [SMALL, None] {
+            assert_eq!(mkl_threads_for(Engine::SweElm, cells, 8, None), 1);
+            assert_eq!(mkl_threads_for(Engine::SweLia, cells, 8, None), 1);
+            assert_eq!(mkl_threads_for(Engine::DiffusionWave, cells, 8, None), 8);
+        }
+    }
+
+    #[test]
+    fn the_switch_overrides_the_mesh_rule_of_the_swe_engines_only() {
+        for off in ["0", "off", "FALSE", "no"] {
+            assert_eq!(mkl_threads_for(Engine::SweElm, LARGE, 8, Some(off)), 1);
+            assert_eq!(mkl_threads_for(Engine::SweLia, LARGE, 8, Some(off)), 1);
+            assert_eq!(
+                mkl_threads_for(Engine::DiffusionWave, LARGE, 8, Some(off)),
+                8
+            );
+        }
+        assert_eq!(mkl_threads_for(Engine::SweElm, SMALL, 8, Some("on")), 8);
+        assert_eq!(mkl_threads_for(Engine::SweElm, SMALL, 1, Some("on")), 1);
     }
 }
 
@@ -3035,6 +3271,8 @@ fn dw_solver(backend: Backend) -> Result<(MakeSolver, &'static str), String> {
 /// Behaviours that no HEC-RAS result covers yet; all off by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Switches {
+    /// Write only the diffusion-wave extrema and their times.
+    pub envelope_only: bool,
     /// Apply the diffusion-wave first-output-row rule of imposed-flow lines also in the cases
     /// without a retained result: an area without a connection in a plan with warmup steps, or
     /// with a zero ramp. The SWE-ELM route has its own first-row handling.
@@ -3064,6 +3302,64 @@ pub struct Switches {
 pub const UNVERIFIED_FIRST_ROW_FLAG: &str = "--experimental-first-row-rule";
 /// The key a run with that switch lists among its unqualified features.
 pub const UNVERIFIED_FIRST_ROW_KEY: &str = "output.first_row_rule_unverified";
+
+/// Reuse the native summaries, including their tie, ghost and dry-cell rules.
+/// Each column holds the value and the time in days. Cell speed is the largest
+/// absolute incident face record, with the earliest time breaking equal speeds.
+#[cfg(any(feature = "faer", feature = "mkl-link"))]
+fn envelope_tree(
+    model: &Model,
+    outputs: &[crate::model::AreaOutput],
+) -> Result<ResultsTree, String> {
+    use fast_unsteady_h5::build::{attr_str, f32_dataset};
+    use fast_unsteady_results::twod::{Extremum, add_restarted_area_summary};
+    let mut tree = ResultsTree::default();
+    for (area, output) in model.geometry.areas.iter().zip(outputs) {
+        let summary = output.summary.as_ref().ok_or("missing area summary")?;
+        add_restarted_area_summary(&mut tree, &area.name, summary)?;
+        let mut speed = vec![Extremum::default(); area.mesh.physical_cell_count];
+        for (face, peak) in area.mesh.faces.iter().zip(&summary.maximum_velocity) {
+            for cell in face.cells {
+                if let Some(best) = speed.get_mut(cell) {
+                    let value = peak.value.abs();
+                    if value > best.value || (value == best.value && peak.days < best.days) {
+                        *best = Extremum {
+                            value,
+                            days: peak.days,
+                        };
+                    }
+                }
+            }
+        }
+        let values: Vec<_> = speed
+            .iter()
+            .map(|x| x.value as f32)
+            .chain(speed.iter().map(|x| x.days))
+            .collect();
+        tree.datasets.push(f32_dataset(
+            &format!(
+                "{}/2D Flow Areas/{}/Maximum Incident Face Speed",
+                fast_unsteady_results::BASE_SUMMARY,
+                area.name
+            ),
+            &[2, speed.len() as u64],
+            &values,
+            vec![attr_str("Row0", "ft/s"), attr_str("Row1", "days")],
+        ));
+    }
+    tree.datasets.retain(|d| {
+        matches!(
+            d.name.rsplit('/').next(),
+            Some(
+                "Maximum Water Surface"
+                    | "Minimum Water Surface"
+                    | "Maximum Face Velocity"
+                    | "Maximum Incident Face Speed"
+            )
+        )
+    });
+    Ok(tree)
+}
 
 /// Run a routed 2D plan. SWE-ELM shares its face and fit loops, and diffusion wave its
 /// face, cell and row loops, among `threads` threads (one: serial); the result is the
@@ -3099,6 +3395,9 @@ pub fn solve_with(
     dw_opt_ins: crate::dw::DwOptIns,
     switches: Switches,
 ) -> Result<Solved, String> {
+    if switches.envelope_only && engine != Engine::DiffusionWave {
+        return Err("envelope-only requires a 2D diffusion-wave plan".into());
+    }
     // A backend the engine cannot run is refused here as well as by the dispatcher, so a caller
     // that skips the capability report gets the same verdict.
     if let Some(refused) = admission::solver_refusal(engine, backend) {
@@ -3137,7 +3436,8 @@ pub fn solve_with(
         ));
     }
     #[cfg(feature = "mkl-link")]
-    let _mkl_threads = (backend == Backend::Mkl).then(|| FixedMklThreads::new(mkl_threads(engine)));
+    let _mkl_threads = (backend == Backend::Mkl)
+        .then(|| FixedMklThreads::new(mkl_threads(engine, physical_cells(bundle).ok())));
     let start = std::time::Instant::now();
     match engine {
         Engine::DiffusionWave => {
@@ -3179,7 +3479,7 @@ pub fn solve_with(
                 truncated_hours = Some(hours);
             }
             let writer = crate::restart_output::Writer::prepare(bundle, &mut model);
-            if crate::env_switch(REFERENCE_OUTPUT_ENV)? {
+            if crate::reference_output::requested()? {
                 model.enable_reference_output(bundle)?;
             }
             // ND-1 (the face Courant record) exists only under Courant stepping.
@@ -3218,6 +3518,7 @@ pub fn solve_with(
                                 dss.hydrograph_seconds,
                                 dss.profile_seconds,
                                 switches.allow_short_step,
+                                switches.envelope_only,
                             )?
                             .ok_or_else(|| {
                                 "solver.vram_resident_unavailable: the loaded CUDA plugin lacks \
@@ -3236,7 +3537,11 @@ pub fn solve_with(
                         let warnings = line_stage_warnings(&output.areas);
                         (
                             run_s,
-                            model.courant_result_tree(bundle, &output)?,
+                            if switches.envelope_only {
+                                envelope_tree(&model, &output.areas)?
+                            } else {
+                                model.courant_result_tree(bundle, &output)?
+                            },
                             warnings,
                             restart_output,
                         )
@@ -3258,14 +3563,21 @@ pub fn solve_with(
                         let warnings = line_stage_warnings(&output.areas);
                         (
                             run_s,
-                            model.fixed_step_result_tree(bundle, &output)?,
+                            if switches.envelope_only {
+                                envelope_tree(&model, &output.areas)?
+                            } else {
+                                model.fixed_step_result_tree(bundle, &output)?
+                            },
                             warnings,
                             restart_output,
                         )
                     } else {
                         let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
                         let output = model
-                            .try_run_fixed_step_vram(dss.hydrograph_seconds)?
+                            .try_run_fixed_step_vram(
+                                dss.hydrograph_seconds,
+                                switches.envelope_only,
+                            )?
                             .ok_or_else(|| {
                                 "solver.vram_resident_unavailable: the loaded CUDA plugin lacks \
                                  an entry point this plan needs on the VRAM-resident \
@@ -3280,7 +3592,11 @@ pub fn solve_with(
                         let warnings = line_stage_warnings(&output.areas);
                         (
                             run_s,
-                            model.fixed_step_result_tree(bundle, &output)?,
+                            if switches.envelope_only {
+                                envelope_tree(&model, &output.areas)?
+                            } else {
+                                model.fixed_step_result_tree(bundle, &output)?
+                            },
                             warnings,
                             restart_output,
                         )
@@ -3322,7 +3638,11 @@ pub fn solve_with(
                 let warnings = line_stage_warnings(&output.areas);
                 (
                     run_s,
-                    model.courant_result_tree(bundle, &output)?,
+                    if switches.envelope_only {
+                        envelope_tree(&model, &output.areas)?
+                    } else {
+                        model.courant_result_tree(bundle, &output)?
+                    },
                     warnings,
                     restart_output,
                 )
@@ -3340,7 +3660,11 @@ pub fn solve_with(
                 let warnings = line_stage_warnings(&output.areas);
                 (
                     run_s,
-                    model.fixed_step_result_tree(bundle, &output)?,
+                    if switches.envelope_only {
+                        envelope_tree(&model, &output.areas)?
+                    } else {
+                        model.fixed_step_result_tree(bundle, &output)?
+                    },
                     warnings,
                     restart_output,
                 )
@@ -3548,8 +3872,8 @@ mod tests {
         AreaInfiltration, Engine, INFILTRATION, INFILTRATION_DEFICIT_CONSTANT,
         INFILTRATION_GREEN_AMPT, INITIAL_CONDITIONS, InfiltrationContext, PERCENT_IMPERVIOUS,
         QUALIFIED_FORM, RainCourantScope, SWE_CORIOLIS, SWE_COURANT_EVIDENCE, SWE_QUALIFIED_FORM,
-        admitted, curve_number_without_precipitation_admitted, infiltration_refusals,
-        model_rejection, swe_coriolis_refusals,
+        admitted, curve_number_without_precipitation_admitted, impervious_without_loss_admitted,
+        infiltration_refusals, model_rejection, swe_coriolis_refusals,
     };
     use fast_unsteady_bundle::hdf::Value;
     use fast_unsteady_bundle::ruleset::RuleSet;
@@ -3804,6 +4128,69 @@ mod tests {
         assert_eq!(keys(&[curve_number()], &dry), [INFILTRATION]);
     }
 
+    /// Without precipitation input the native percent-impervious layer with no loss layer beside
+    /// it is left out of the loss checks in the same form (Millstone River p08). A loss layer
+    /// beside it, another member list, rain, 1D reaches, a second area, another equation set and
+    /// the 6.6 rule set keep it in the checks.
+    #[test]
+    fn a_percent_impervious_layer_without_loss_or_precipitation_is_inert_only_in_its_form() {
+        let dry = InfiltrationContext {
+            rain: false,
+            ..QUALIFIED
+        };
+        let dw = ["Diffusion Wave".to_string()];
+        let swe = ["SWE-ELM".to_string()];
+        let v70 = Some(RuleSet::Hecras70);
+        let admitted = |layer: &AreaInfiltration, context: &InfiltrationContext, eq: &[String]| {
+            impervious_without_loss_admitted(layer, context, eq, v70)
+        };
+        let alone = AreaInfiltration {
+            area: "nearBlackwells".into(),
+            impervious: percent_impervious(),
+            ..AreaInfiltration::default()
+        };
+        assert_eq!(
+            admitted::IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION,
+            admitted(&alone, &dry, &swe)
+        );
+        if !admitted::IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION {
+            return;
+        }
+        let courant = InfiltrationContext {
+            courant: true,
+            ..dry
+        };
+        assert!(admitted(&alone, &dry, &dw));
+        assert!(admitted(&alone, &courant, &swe));
+        assert!(!admitted(&alone, &QUALIFIED, &swe), "rain");
+        let mut beside = curve_number();
+        beside.impervious = percent_impervious();
+        assert!(!admitted(&beside, &dry, &dw), "loss layer beside it");
+        let odd = AreaInfiltration {
+            impervious: Some(vec!["Percent Impervious".to_string()]),
+            ..alone.clone()
+        };
+        assert!(!admitted(&odd, &dry, &dw));
+        let none = AreaInfiltration::default();
+        assert!(!admitted(&none, &dry, &dw), "no layer at all");
+        let coupled = InfiltrationContext {
+            two_d_only: false,
+            ..dry
+        };
+        assert!(!admitted(&alone, &coupled, &dw));
+        let two = InfiltrationContext { areas: 2, ..dry };
+        assert!(!admitted(&alone, &two, &dw));
+        assert!(!admitted(&alone, &dry, &["SWE-LIA".to_string()]));
+        assert!(!impervious_without_loss_admitted(
+            &alone,
+            &dry,
+            &dw,
+            Some(RuleSet::Hecras66)
+        ));
+        // Outside the form the old refusal stands.
+        assert_eq!(keys(&[alone], &dry), [PERCENT_IMPERVIOUS]);
+    }
+
     /// A model-read error for `Initial Conditions` keeps its typed key on every 2D engine; any
     /// other model-read error stays a `route.model_rejected` refusal.
     #[test]
@@ -3820,6 +4207,14 @@ mod tests {
             );
             assert_eq!(typed.key, INITIAL_CONDITIONS);
             assert!(typed.detail.starts_with(engine.name()), "{}", typed.detail);
+            let internal = model_rejection(
+                engine,
+                format!(
+                    "{}: Flow Hydrographs on internal boundary-condition line \"L\" of \"A\"",
+                    crate::boundary::INTERNAL_LINE_KEY
+                ),
+            );
+            assert_eq!(internal.key, crate::boundary::INTERNAL_LINE_KEY);
             let other = model_rejection(
                 engine,
                 "prototype requires computed initial conditions".into(),

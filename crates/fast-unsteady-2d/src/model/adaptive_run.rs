@@ -9,13 +9,13 @@
 //! interpolates the boundary series between them, with the nearer row's diagnostics. DSS Profile
 //! Output follows the same row rule on the instantaneous-profile instants.
 //!
-//! [`COURANT_ACCEPT_NATIVE_ENV`](crate::adaptive::COURANT_ACCEPT_NATIVE_ENV), off by default,
-//! writes rows by our assumed row rule instead ([`AdaptiveSchedule`]): after every step, a row at
+//! [`COURANT_ACCEPT_NATIVE_ENV`](crate::adaptive::COURANT_ACCEPT_NATIVE_ENV), off by default
+//! except on a plan with a same-mesh connection, writes rows by our assumed row rule instead ([`AdaptiveSchedule`]): after every step, a row at
 //! or past each hydrograph instant and, before it, the last row within two thirds of the step just
 //! taken, and the same for DSS Profile Output on the instantaneous-profile instants. It also lets
 //! the ladder climb to the assumed ladder period and stops before a very short step.
 
-use super::regions::{RegionRun, add_region_blocks};
+use super::regions::{FixedRow, RegionRun, add_region_blocks, fixed_rows};
 use super::slab::{Checkpoints, March, Snapshot};
 use super::{AreaOutput, AreaRun, Model, RegionOutput, worker_pool};
 use crate::adaptive::NativeStepController;
@@ -145,7 +145,8 @@ impl Model {
             .native_courant
             .ok_or("the plan does not select Courant stepping")?;
         self.courant_connection_refusal()?;
-        let accept_native = crate::adaptive::courant_accept_native_from_env()?;
+        let accept_native =
+            crate::adaptive::courant_accept_native(!self.same_mesh_links.is_empty())?;
         // Rule (assumption): under the 6.6 rule set the reported and limiting face Courant
         // number is scaled by 0.5. Checked against the Chippewa 6.6 step clock (bitwise).
         let courant_scale = match self.ruleset {
@@ -280,6 +281,7 @@ impl Model {
         for (run, &courant) in runs.iter_mut().zip(&area_courant) {
             record_adaptive(run, courant)?;
             copy_adaptive_to_fixed(run, 0)?;
+            run.hand_on()?;
         }
         if let Some(regions) = &mut region_run {
             // Only the adaptive block is written here. The Base Output rows come from the loop
@@ -529,6 +531,9 @@ impl Model {
                     out.hydrograph_times.push(self.start + instant);
                     out.hydrograph_rows.push(row);
                 }
+                for run in &runs {
+                    run.hand_on()?;
+                }
             }
             for (run, &courant) in runs.iter_mut().zip(&area_courant) {
                 run.record(true, false)?;
@@ -679,6 +684,12 @@ impl Model {
         if self.restart.is_some() {
             return Err("ic.restart_file: multirate screening does not resume a restart".into());
         }
+        if self.internal_lines.iter().any(|lines| !lines.is_empty()) {
+            return Err(format!(
+                "{}: multirate screening does not step internal boundary-condition lines",
+                crate::boundary::INTERNAL_LINE_KEY
+            ));
+        }
         self.courant_connection_refusal_without_same_mesh()?;
         let accept_native = crate::adaptive::courant_accept_native_from_env()?;
         let courant_scale = match self.ruleset {
@@ -784,6 +795,7 @@ impl Model {
         for (run, &courant) in runs.iter_mut().zip(&area_courant) {
             record_adaptive(run, courant)?;
             copy_adaptive_to_fixed(run, 0)?;
+            run.hand_on()?;
         }
         if let Some(regions) = &mut region_run {
             regions.write(1, 0.0, &runs);
@@ -1034,6 +1046,9 @@ impl Model {
                     }
                     out.hydrograph_times.push(self.start + instant);
                     out.hydrograph_rows.push(row);
+                }
+                for run in &runs {
+                    run.hand_on()?;
                 }
             }
             for (run, &courant) in runs.iter_mut().zip(&area_courant) {
@@ -1789,9 +1804,11 @@ impl Model {
     }
 
     /// The same-mesh connection series of a Courant run: each block takes the connection rows
-    /// of the computation rows it wrote (`Base Output` the base rows, the fixed DSS hydrograph
-    /// block the row each instant names for its diagnostics, the DSS adaptive hydrograph and
-    /// profile blocks their own rows). Links are numbered in area order, as the rows are.
+    /// of the computation rows it wrote (`Base Output` the base rows, the DSS adaptive hydrograph
+    /// and profile blocks their own rows). The fixed DSS hydrograph block is resampled from the
+    /// adaptive rows, as the region series are: HEC-RAS 7.0.2 stock p06 follows that rule bitwise
+    /// in all 7,201 rows of its gate, structure and headwater/tailwater cell series, 326 of them
+    /// inside a step. Links are numbered in area order, as the rows are.
     fn add_courant_same_mesh(
         &self,
         tree: &mut fast_unsteady_results::ResultsTree,
@@ -1808,20 +1825,44 @@ impl Model {
                 output.computation_seconds.len()
             ));
         }
+        let fixed_days: Vec<f64> = output
+            .hydrograph_times
+            .iter()
+            .map(|&t| (t - self.start) as f64 / 86400.0)
+            .collect();
+        // A fixed row inside a step has no computation row: its sample follows the computed ones.
+        let mut inside = Vec::new();
+        let mut hydrograph_rows = Vec::with_capacity(fixed_days.len());
+        for source in fixed_rows(&output.adaptive_days, &fixed_days) {
+            hydrograph_rows.push(match source {
+                FixedRow::Copy(row) => output.adaptive_rows[row],
+                FixedRow::Between { .. } => {
+                    inside.push(source);
+                    output.same_mesh_steps.len() + inside.len() - 1
+                }
+            });
+        }
         let blocks = BlockRows::Rows([
             output.base_rows.clone(),
-            output.hydrograph_rows.clone(),
+            hydrograph_rows,
             output.adaptive_rows.clone(),
             profile_computation_rows(&output.profile_seconds, &output.computation_seconds)?,
         ]);
         let mut ordered: Vec<_> = self.same_mesh_links.iter().collect();
         ordered.sort_by_key(|link| link.layout.area);
         for (k, link) in ordered.into_iter().enumerate() {
-            let samples: Vec<_> = output
+            let mut samples: Vec<_> = output
                 .same_mesh_steps
                 .iter()
                 .map(|row| row[k].clone())
                 .collect();
+            let between: Vec<_> = inside
+                .iter()
+                .map(|source| {
+                    connection_row_between(source, |row| &samples[output.adaptive_rows[row]])
+                })
+                .collect();
+            samples.extend(between);
             add_same_mesh_connection(
                 tree,
                 &self.geometry.areas[link.layout.area].name,
@@ -1833,6 +1874,44 @@ impl Model {
         }
         Ok(())
     }
+}
+
+/// The connection sample of a fixed hydrograph row, every series resampled from the adaptive
+/// rows' samples (`at`).
+fn connection_row_between<'a>(
+    source: &FixedRow,
+    at: impl Fn(usize) -> &'a MeshLinkSample,
+) -> MeshLinkSample {
+    let (FixedRow::Copy(like)
+    | FixedRow::Between {
+        rows: [_, like], ..
+    }) = *source;
+    let mut sample = at(like).clone();
+    let resample = |values: &mut [f32], get: &dyn Fn(&'a MeshLinkSample) -> &'a [f32]| {
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = source.value(|row| get(at(row))[i]);
+        }
+    };
+    resample(&mut sample.gate, &|s| &s.gate);
+    resample(&mut sample.structure, &|s| &s.structure);
+    resample(&mut sample.weir, &|s| &s.weir);
+    resample(&mut sample.segment_flows, &|s| &s.segment_flows);
+    for k in 0..2 {
+        resample(&mut sample.cells[k], &|s| &s.cells[k]);
+        resample(&mut sample.segment_stages[k], &|s| &s.segment_stages[k]);
+    }
+    // One `Culvert Groups` row per culvert group.
+    if let Some(culvert) = &mut sample.culvert {
+        for (group, row) in culvert.iter_mut().enumerate() {
+            resample(row, &|s| {
+                s.culvert
+                    .as_ref()
+                    .and_then(|rows| rows.get(group))
+                    .map_or(&[0.0; 5][..], |c| &c[..])
+            });
+        }
+    }
+    sample
 }
 
 /// The computation row of each DSS Profile Output row: the row whose elapsed seconds it was
@@ -2336,6 +2415,35 @@ mod courant_loop_tests {
             let refused = courant_connections_refused(mesh_links, pool, same_mesh).unwrap_err();
             assert_eq!(refused, format!("{prefix}; the plan has {names}"));
         }
+    }
+
+    #[test]
+    fn a_connection_row_inside_a_step_is_linear_between_its_adaptive_rows() {
+        use super::{FixedRow, MeshLinkSample, connection_row_between, fixed_rows};
+        let sample = |v: f32| MeshLinkSample {
+            breach: None,
+            gate: [v; 6],
+            culvert: Some(vec![[v + 1.0; 5], [v + 1.5; 5]]),
+            structure: [v + 2.0; 5],
+            weir: [v + 3.0; 9],
+            segment_flows: vec![v + 4.0],
+            cells: [vec![v + 5.0], vec![v + 6.0; 2]],
+            segment_stages: [vec![v + 7.0], vec![v + 8.0]],
+        };
+        let rows = [sample(0.0), sample(8.0)];
+        let days = |seconds: &[f64]| -> Vec<f64> { seconds.iter().map(|s| s / 86400.0).collect() };
+        // Adaptive rows at 0 and 40 s; a fixed instant on each and one at 20 s, inside the step.
+        let sources = fixed_rows(&days(&[0.0, 40.0]), &days(&[0.0, 20.0, 40.0]));
+        assert_eq!(sources[0], FixedRow::Copy(0));
+        assert_eq!(sources[2], FixedRow::Copy(1));
+        let middle = connection_row_between(&sources[1], |row| &rows[row]);
+        assert_eq!(middle.gate, [4.0; 6]);
+        assert_eq!(middle.culvert, Some(vec![[5.0; 5], [5.5; 5]]));
+        assert_eq!(middle.structure, [6.0; 5]);
+        assert_eq!(middle.weir, [7.0; 9]);
+        assert_eq!(middle.segment_flows, [8.0]);
+        assert_eq!(middle.cells, [vec![9.0], vec![10.0; 2]]);
+        assert_eq!(middle.segment_stages, [[11.0], [12.0]]);
     }
 
     #[test]

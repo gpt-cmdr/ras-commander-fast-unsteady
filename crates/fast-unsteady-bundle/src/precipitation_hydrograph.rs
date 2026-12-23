@@ -82,21 +82,134 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
         return Err("expected at least two elapsed-day/depth pairs".into());
     }
     let ordinates = values.as_chunks::<2>().0.to_vec();
-    // A native period-end series can start after time zero. Its dry first record keeps
-    // cumulative precipitation zero through that endpoint without inventing an initial depth.
+    // A native period-end series can start after time zero. HEC-RAS 7.0.2 reads no depth from
+    // its first ordinate when the series starts at time zero or one record interval after it:
+    // a wet and a dry first ordinate give bitwise the same results there (docs/known-gaps.md).
+    // At any later start a wet first ordinate is unverified and stays refused.
     let [first_day, first_depth] = ordinates[0];
     if first_day < 0.0
-        || first_depth != 0.0
+        || (first_depth != 0.0 && !first_depth_unread(&ordinates))
         || ordinates
             .iter()
             .any(|&[day, depth]| !day.is_finite() || !depth.is_finite() || depth < 0.0)
         || ordinates.windows(2).any(|pair| pair[0][0] >= pair[1][0])
     {
-        return Err("precipitation hydrograph requires a dry first ordinate at or after time zero and increasing times with finite nonnegative depths".into());
+        return Err("precipitation hydrograph requires a first ordinate at time zero, one record interval after it, or a dry one later, and increasing times with finite nonnegative depths".into());
     }
     Ok(Some(AreaPrecipitation {
         area: area.to_owned(),
         start_date: start_date.to_owned(),
         ordinates,
     }))
+}
+
+/// Relative tolerance on record times, which are binary32 products of the record interval.
+pub const SPACING_TOLERANCE: f32 = 1e-4;
+
+/// Whether the series starts one record interval (the spacing of its first two ordinates)
+/// after time zero.
+pub fn starts_one_interval_late(ordinates: &[[f32; 2]]) -> bool {
+    let [[first, _], [second, _], ..] = *ordinates else {
+        return false;
+    };
+    let interval = second - first;
+    (first - interval).abs() <= interval * SPACING_TOLERANCE
+}
+
+/// Whether HEC-RAS 7.0.2 reads no depth from the first ordinate: the series starts at time
+/// zero, where the first period ends before the simulation, or one record interval after it,
+/// where the leading period takes the second ordinate's depth.
+pub fn first_depth_unread(ordinates: &[[f32; 2]]) -> bool {
+    ordinates.len() >= 2 && (ordinates[0][0] == 0.0 || starts_one_interval_late(ordinates))
+}
+
+/// The non-fatal warning for a record whose first ordinate (row 0) holds a depth, `None` for a
+/// dry one.
+///
+/// A `PER-CUM` ordinate is the depth of the period that ends at its time, so a record that starts
+/// at the simulation start has no period before its first ordinate inside the run. HEC-RAS 7.0.2
+/// reads no depth from the first ordinate in either admitted form ([`first_depth_unread`]), also
+/// when the record starts one record interval after the simulation start, and it says nothing:
+/// San Gabriel 503 p04 gives bitwise the same native results with row 0 as published, set to
+/// 0.5 in and set to 0. The engine drops it the same way, and says so.
+pub fn first_ordinate_warning(area: &str, ordinates: &[[f32; 2]]) -> Option<String> {
+    let &[day, depth] = ordinates.first()?;
+    (depth != 0.0).then(|| {
+        let hours = f64::from(day) * 24.0;
+        format!(
+            "precipitation hydrograph on 2D area {area:?}: the depth of its first ordinate ({depth} in at \
+             {hours:.4} h) is not read, as HEC-RAS 7.0.2 does not read it (a PER-CUM depth belongs to \
+             the period ending at its time, and the first ordinate has no preceding interval in the \
+             run); HEC-RAS 7.0.2 drops it without a warning, also when the record starts one interval \
+             late. To have that depth fall inside the run, prepend an ordinate of 0 in at the \
+             simulation start"
+        )
+    })
+}
+
+/// The [`first_ordinate_warning`] of the plan's area record. Nothing without a record, and nothing
+/// when the record does not read: that refusal is reported by the capability check.
+pub fn warnings(bundle: &Bundle) -> Vec<String> {
+    match read(bundle) {
+        Ok(Some(record)) => first_ordinate_warning(&record.area, &record.ordinates)
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_depth_is_unread_at_time_zero_and_one_interval_late() {
+        let minute = 1.0 / 1440.0_f32;
+        let at = |start: f32| {
+            [
+                [start, 0.5],
+                [start + minute, 0.1],
+                [start + 2.0 * minute, 0.2],
+            ]
+        };
+        assert!(first_depth_unread(&at(0.0)));
+        assert!(first_depth_unread(&at(minute)));
+        // The binary32 record times of a one-minute DSS series (San Gabriel 503).
+        assert!(first_depth_unread(&[
+            [0.000_694_444_46, 0.001_206],
+            [0.001_388_888_9, 0.001_207],
+        ]));
+        assert!(!first_depth_unread(&at(2.0 * minute)));
+        assert!(!first_depth_unread(&at(0.5 * minute)));
+        assert!(!first_depth_unread(&[[0.0, 0.5]]));
+        assert!(!starts_one_interval_late(&at(0.0)));
+    }
+
+    #[test]
+    fn a_wet_first_ordinate_warns_and_a_dry_one_does_not() {
+        let minute = 1.0 / 1440.0_f32;
+        // San Gabriel 503 p04 as published: a wet first ordinate one interval late.
+        let late = [[minute, 0.001_206], [2.0 * minute, 0.001_207]];
+        let warning = first_ordinate_warning("Area 1", &late).expect("a wet row 0 warns");
+        for part in [
+            "\"Area 1\"",
+            "0.001206 in",
+            "0.0167 h",
+            "not read",
+            "HEC-RAS 7.0.2",
+            "PER-CUM",
+            "prepend an ordinate of 0 in",
+        ] {
+            assert!(warning.contains(part), "{part:?} missing in {warning}");
+        }
+        assert!(first_ordinate_warning("Area 1", &[[0.0, 0.5], [minute, 0.1]]).is_some());
+        // A dry row 0 (also negative zero) and an empty record stay silent.
+        for dry in [
+            [[0.0, 0.0], [minute, 0.1]],
+            [[minute, -0.0], [2.0 * minute, 0.1]],
+        ] {
+            assert_eq!(first_ordinate_warning("Area 1", &dry), None);
+        }
+        assert_eq!(first_ordinate_warning("Area 1", &[]), None);
+    }
 }

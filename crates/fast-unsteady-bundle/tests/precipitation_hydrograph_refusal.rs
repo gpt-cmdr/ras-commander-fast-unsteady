@@ -241,18 +241,68 @@ fn the_opt_in_reads_a_dry_first_period_ending_after_time_zero() {
     }));
 }
 
+/// HEC-RAS 7.0.2 reads no depth from a first ordinate at time zero or one record interval after
+/// it, so a wet one is admitted there (San Gabriel 503 wet/dry A/B, bitwise).
+#[test]
+fn the_opt_in_reads_a_wet_first_ordinate_at_time_zero_or_one_interval_late() {
+    for (label, ordinates) in [
+        ("wet-one-interval-late", [0.01, 0.25, 0.02, 0.25]),
+        ("wet-time-zero", [0.0, 0.25, 0.01, 0.25]),
+    ] {
+        let mut scratch = Scratch::new(label);
+        let file = area_plan_with_ordinates(&ordinates);
+        let report = area_report(&mut scratch, &file);
+        assert!(
+            report.features.iter().any(|feature| {
+                feature.key == fast_unsteady_bundle::precipitation_hydrograph::KEY
+                    && feature.support == Support::Supported
+            }),
+            "{label}"
+        );
+    }
+}
+
+/// The first ordinate's depth is dropped as HEC-RAS 7.0.2 drops it, with a warning when it is wet
+/// and none when it is dry; a plan without a record gives none either.
+#[test]
+fn a_wet_first_ordinate_warns_and_a_dry_one_does_not() {
+    for (label, ordinates, warns) in [
+        ("warn-wet-one-interval-late", [0.01, 0.25, 0.02, 0.25], true),
+        ("warn-wet-time-zero", [0.0, 0.25, 0.01, 0.25], true),
+        ("warn-dry-time-zero", [0.0, 0.0, 0.01, 0.25], false),
+        ("warn-dry-one-interval-late", [0.01, 0.0, 0.02, 0.25], false),
+    ] {
+        let mut scratch = Scratch::new(label);
+        let bundle = open_bundle(&mut scratch, &area_plan_with_ordinates(&ordinates));
+        let warnings = fast_unsteady_bundle::precipitation_hydrograph::warnings(&bundle);
+        assert_eq!(warnings.len(), usize::from(warns), "{label}: {warnings:?}");
+        if warns {
+            assert!(warnings[0].contains("\"Area 1\""), "{label}: {warnings:?}");
+            assert!(warnings[0].contains("0.25 in"), "{label}: {warnings:?}");
+        }
+    }
+    let mut scratch = Scratch::new("warn-no-record");
+    let mut file = area_plan();
+    file.datasets.clear();
+    let bundle = open_bundle(&mut scratch, &file);
+    assert!(fast_unsteady_bundle::precipitation_hydrograph::warnings(&bundle).is_empty());
+}
+
 #[test]
 fn the_opt_in_refuses_an_ambiguous_first_period() {
     for (label, day, depth) in [
-        ("wet-first-period", 0.01, 0.25),
+        ("wet-first-period-two-intervals-late", 0.02, 0.25),
         ("negative-time", -0.01, 0.0),
     ] {
         let mut scratch = Scratch::new(label);
-        let file = area_plan_with_ordinates(&[day, depth, 0.02, 0.25]);
+        let file = area_plan_with_ordinates(&[day, depth, day + 0.01, 0.25]);
         let report = area_report(&mut scratch, &file);
-        assert!(report.refusals().any(|feature| {
-            feature.key == fast_unsteady_bundle::precipitation_hydrograph::OUT_OF_SCOPE
-        }));
+        assert!(
+            report.refusals().any(|feature| {
+                feature.key == fast_unsteady_bundle::precipitation_hydrograph::OUT_OF_SCOPE
+            }),
+            "{label}"
+        );
     }
 }
 

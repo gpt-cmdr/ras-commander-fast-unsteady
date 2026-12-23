@@ -342,7 +342,8 @@ impl GpuVramSweSession {
     ///
     /// `structure_faces` is `Some` on a step coupled to a structure connection: those perimeter
     /// faces keep their momentum and friction, and the step opens on the selection of the
-    /// previous wet cells and the ghosts of the prescribed and structure faces.
+    /// previous wet cells and the ghosts of the prescribed and structure faces. A standalone step
+    /// whose opening selection is partial passes `Some(&[])`.
     pub fn step(
         &mut self,
         controls: SweVramControls,
@@ -661,6 +662,64 @@ mod tests {
         );
     }
 
+    /// The certified stop reaches the state of the full 2-norm stop, with no more Krylov
+    /// iterations, and a second run with it repeats bit for bit. The switch is read when a
+    /// session is created.
+    #[test]
+    fn certified_stop_keeps_the_state_on_the_device() {
+        const SWITCH: &str = "FAST_UNSTEADY_GPU_SWE_CERT_STOP";
+        if !vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let mesh = walled_strip(3000);
+        let controls = SweVramControls {
+            seconds: 5.0,
+            stage_tolerance: 1e-3,
+            volume_tolerance: 1e-3,
+            maximum_sweeps: 20,
+            warmup: false,
+        };
+        let run = |switch: &str| {
+            // SAFETY: the device tests run on one thread (`--test-threads=1`), and no other thread
+            // of this process reads the environment while a session is created.
+            unsafe { std::env::set_var(SWITCH, switch) };
+            let session = GpuVramSweSession::new(&mesh, *crate::options());
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(SWITCH) };
+            let mut session = session.expect("session");
+            let mut state = SweVramState::default();
+            let mut krylov = 0;
+            for _ in 0..20 {
+                let (out, _) = session
+                    .step(controls, &[], None, None)
+                    .expect("device step");
+                krylov += out.krylov_iters;
+            }
+            session.read_state(&mut state).expect("readback");
+            (state, krylov)
+        };
+        let (full, full_iters) = run("0");
+        let (cert, cert_iters) = run("1");
+        let (again, again_iters) = run("1");
+        let worst = |a: &[f64], b: &[f64]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f64::max)
+        };
+        let stage = worst(&full.stage[..3000], &cert.stage[..3000]);
+        let velocity = worst(&full.normal_velocity, &cert.normal_velocity);
+        eprintln!(
+            "krylov {full_iters} -> {cert_iters}, stage {stage:e} ft, velocity {velocity:e} ft/s"
+        );
+        assert!(cert_iters <= full_iters, "{full_iters} -> {cert_iters}");
+        assert!(stage < 1e-4, "stage differs by {stage} ft");
+        assert!(velocity < 1e-3, "velocity differs by {velocity} ft/s");
+        assert_eq!(cert_iters, again_iters);
+        assert!(cert.stage == again.stage && cert.normal_velocity == again.normal_velocity);
+    }
+
     /// A coupled step takes a structure inflow on its connection face, holds that face's
     /// accepted velocity at zero, and opens on the selection of the wet cells.
     #[test]
@@ -724,6 +783,58 @@ mod tests {
         assert!(
             ((end - expected) / expected).abs() < 1e-3,
             "volume {start} -> {end}, expected {expected}"
+        );
+    }
+
+    /// A standalone step of a nearly dry mesh, passed as coupled with no structure faces,
+    /// opens on the selection of the wet cells and keeps the volume of the walled strip.
+    #[test]
+    fn standalone_dry_start_opens_on_the_wet_selection_on_the_device() {
+        if !vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let cells = 100;
+        let mut mesh = walled_strip(cells);
+        for stage in &mut mesh.initial_stage {
+            if *stage < 0.95 {
+                *stage = 0.0;
+            }
+        }
+        mesh.validate().expect("strip mesh is consistent");
+        let area = 100.0;
+        let volume = |stage: &[f64]| stage[..cells].iter().map(|z| z * area).sum::<f64>();
+        let start = volume(&mesh.initial_stage);
+        let mut session = GpuVramSweSession::new(&mesh, *crate::options()).expect("session");
+        let controls = SweVramControls {
+            seconds: 1.0,
+            stage_tolerance: 1e-6,
+            volume_tolerance: 1e-6,
+            maximum_sweeps: 20,
+            warmup: false,
+        };
+        let mut state = SweVramState::default();
+        for step in 0..10 {
+            let (out, _) = session
+                .step(controls, &[], None, Some(&[]))
+                .expect("standalone partial-opening device step");
+            if step == 0 {
+                assert!(
+                    out.active_cells > 0 && (out.active_cells as usize) < cells,
+                    "the standalone step opens on the wet selection: {out:?}"
+                );
+            }
+            session.read_state(&mut state).expect("readback");
+            assert!(
+                state.stage[..cells]
+                    .iter()
+                    .all(|z| z.is_finite() && (0.0..=1.5).contains(z))
+            );
+        }
+        let end = volume(&state.stage);
+        assert!(
+            ((end - start) / start).abs() < 1e-6,
+            "volume {start} -> {end}"
         );
     }
 }

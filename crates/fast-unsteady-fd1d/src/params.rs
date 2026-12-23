@@ -121,10 +121,24 @@ fn solver_settings(
 impl Params {
     /// Reads and checks the parameters. `computation_interval` and `output_interval` are the
     /// `Plan Information` strings (e.g. `5MIN`, `1HOUR`), already parsed to seconds.
+    /// The warm-up theta verdict is the one of a plan with 2D areas; see
+    /// [`Self::from_plan_layout`].
     pub fn from_plan(
         p: &BTreeMap<String, Value>,
         computation_interval_s: i64,
         output_interval_s: i64,
+    ) -> Result<Self, Refusal> {
+        Self::from_plan_layout(p, computation_interval_s, output_interval_s, false)
+    }
+
+    /// [`Self::from_plan`] for a reach that is (`one_d_only`) or is not the whole plan: a 1D-only
+    /// plan admits a multi-step warm-up whose warm-up theta differs from `1D Theta`, which its
+    /// warm-up does not read (`fast_unsteady_bundle::theta`).
+    pub fn from_plan_layout(
+        p: &BTreeMap<String, Value>,
+        computation_interval_s: i64,
+        output_interval_s: i64,
+        one_d_only: bool,
     ) -> Result<Self, Refusal> {
         let method = t(p, "1D Methodology")?;
         if method != "Finite Difference" {
@@ -175,8 +189,12 @@ impl Params {
                 theta_range::UNMEASURED_PHASE,
             )
         })?;
-        let warmup_verdict =
-            theta_range::fd_theta_warmup(theta_warmup_value, theta_value, warmup_steps_value);
+        let warmup_verdict = theta_range::fd_theta_warmup(
+            theta_warmup_value,
+            theta_value,
+            warmup_steps_value,
+            one_d_only,
+        );
         warmup_verdict.map_err(|detail| {
             Refusal::unsupported(
                 theta_range::THETA_WARMUP_KEY,
@@ -309,11 +327,25 @@ mod tests {
     }
 
     /// The model read and `capabilities` give one verdict on every pair of theta settings with 0,
-    /// 1 or 2 warm-up steps: the read refuses with the first refusal `capabilities` lists (theta
-    /// before warm-up theta), same key and detail, and admits exactly the cases `capabilities`
-    /// does not refuse.
+    /// 1 or 2 warm-up steps, beside 2D areas and on a 1D-only plan: the read refuses with the
+    /// first refusal `capabilities` lists (theta before warm-up theta), same key and detail, and
+    /// admits exactly the cases `capabilities` does not refuse.
     #[test]
     fn the_model_read_refuses_exactly_what_capabilities_refuses() {
+        // 5 admitted values (0.6, 0.8, 0.9, 1 and the float32 below 1): every in-range pair with 0
+        // or 1 warm-up steps (25 each). With 2 steps beside 2D areas only the 5 equal pairs, the
+        // other 20 in-range pairs being the multi-step refusals; a 1D-only plan admits all 25.
+        for (one_d_only, counts) in [(false, (55, 308, 20)), (true, (75, 288, 0))] {
+            assert_eq!(
+                read_and_capabilities_agree(one_d_only),
+                counts,
+                "{one_d_only}"
+            );
+        }
+    }
+
+    /// (admitted, refused, multi-step refusals) over the theta grid.
+    fn read_and_capabilities_agree(one_d_only: bool) -> (usize, usize, usize) {
         let values = [
             f32v(0.59),
             f32v(0.6),
@@ -332,12 +364,13 @@ mod tests {
             for theta in values {
                 for warmup in values {
                     let pp = plan(theta, warmup, steps);
-                    let capability_refusals: Vec<(String, String)> = theta_features(&pp, false)
-                        .into_iter()
-                        .filter(|f| matches!(f.support, Support::Refused { .. }))
-                        .map(|f| (f.key, f.detail))
-                        .collect();
-                    match Params::from_plan(&pp, 60, 3600) {
+                    let capability_refusals: Vec<(String, String)> =
+                        theta_features(&pp, false, one_d_only)
+                            .into_iter()
+                            .filter(|f| matches!(f.support, Support::Refused { .. }))
+                            .map(|f| (f.key, f.detail))
+                            .collect();
+                    match Params::from_plan_layout(&pp, 60, 3600, one_d_only) {
                         Ok(params) => {
                             admitted += 1;
                             assert!(
@@ -366,9 +399,6 @@ mod tests {
                 }
             }
         }
-        // 5 admitted values (0.6, 0.8, 0.9, 1 and the float32 below 1): every in-range pair with 0
-        // or 1 warm-up steps (25 each), and only the 5 equal pairs with 2 steps; the other 20
-        // in-range pairs with 2 steps are the multi-step refusals.
-        assert_eq!((admitted, refused, multi_step), (55, 308, 20));
+        (admitted, refused, multi_step)
     }
 }

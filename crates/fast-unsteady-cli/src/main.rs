@@ -9,8 +9,10 @@
 #![recursion_limit = "256"]
 
 mod accuracy_tier;
+mod dag;
 mod dispatch;
 mod ensemble;
+mod opt_in_hints;
 mod solver_env;
 
 use dispatch::Route;
@@ -120,6 +122,7 @@ USAGE:
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
   fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--allow-unqualified-ruleset] [--solver mkl|faer|amg|gpu-amg|gpu-amg-vram]
+        [--allow-unqualified-feature KEY]... [--no-opt-in-hints]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused. Exit 4
       when the plan is supported but requests outputs the engine does not produce (a restart or
       initial-conditions file, a DSS output file, Write Detailed, Computation Level Output,
@@ -132,10 +135,13 @@ USAGE:
       qualified: it is refused unless --allow-unqualified-ruleset is given, and solve then
       records HEC-RAS 6.6 (unqualified) in the report and in Results/Unsteady.
       Gridded rainfall and Courant stepping are supported by default on HEC-RAS 7.0 2D-only
-      diffusion-wave plans with one 2D area, no structures and no storage areas.
+      diffusion-wave plans with one 2D area, no storage areas and no structures other than
+      connections inside the area with one prescribed sluice gate group and overflow through
+      the mesh. Such a gated connection runs by default without rain or Courant stepping too.
       --allow-unqualified-feature KEY admits one unqualified 2D-only feature for a
       qualification run: event.2d_rainfall, plan.2d_adaptive_time_step,
-      geometry.same_mesh_experimental (experimental same-mesh SA/2D routing) or plan.breach.
+      geometry.same_mesh_experimental (same-mesh SA/2D routing outside the default form) or
+      plan.breach.
       On a finite-difference 1D plan, plan.breach admits breaches of inline structures (piping or
       overtopping) and of lateral weirs into a storage area (overtopping), and
       structure.inline_gate_centerline admits inline gates with opening-centerline head.
@@ -162,14 +168,16 @@ USAGE:
        geometry.2d_infiltration_deficit_constant or geometry.2d_infiltration_green_ampt) waives
        only the refusals tagged with it, and
        only once the route behind it is built; until then it is accepted and changes nothing.
-       The two .courant gate keys act only with FAST_UNSTEADY_CN_ROUNDING_NATIVE=1, which also
-       takes the HEC-RAS 7.0.2 rounding forms of the 2D curve-number loss (docs/2d-infiltration.md).
+       The curve-number and percent-impervious layers run under Courant stepping by default, so
+       the two .courant gate keys change nothing. FAST_UNSTEADY_CN_ROUNDING_NATIVE=1 takes
+       other rounding forms of the 2D curve-number loss (docs/2d-infiltration.md).
       plan.2d_with_fv1d admits one fixed-step, theta-one finite-volume reach connected
       to one diffusion-wave area by plain broad-crested lateral weirs. The route is unqualified.
       The 2D-only diffusion-wave route writes calibration-region output by default;
       geometry.calibration_region_output.2d_diffusion_wave is still accepted and changes nothing.
-      geometry.calibration_region_output.2d_swe_elm permits the standalone SWE-ELM writer and
-      marks the output unqualified.
+      geometry.calibration_region_output.2d_swe_elm permits the fixed-step SWE-ELM writer
+      (beside storage and same-mesh connections, not two-mesh links) and marks the output
+      unqualified.
       geometry.pool_network admits, for a qualification run, a finite-difference 1D plan with
       river crossings beside several lateral weirs into storage areas, with any inline structures
       and linear-routing connections between the storage areas. The capability report lists it in
@@ -182,7 +190,8 @@ USAGE:
       where the run is unqualified.
       FAST_UNSTEADY_COURANT_ACCEPT_NATIVE=1 makes Courant runs climb one ladder rung higher and
       write output rows under our row rule (assumptions, checked against HEC-RAS 7.0.2 results),
-      and refuses Courant bounds that HEC-RAS 7.0.2 did not run. Such a run then stops before a
+      and refuses Courant bounds that HEC-RAS 7.0.2 did not run. It is the default on a Courant
+      plan with a connection inside one 2D area (0 turns it off). Such a run then stops before a
       step of 0.288 s or less (exit 3, nothing written): the row rule is not confirmed there. The
       key plan.2d_adaptive_time_step.short_step runs it, marked unqualified, and
       plan.2d_adaptive_time_step does not; without the switch the key changes nothing. With the
@@ -192,17 +201,26 @@ USAGE:
       Two diffusion-wave rules are off unless asked for (static-confirmed, ungraded: no HEC-RAS
       result has been compared). --allow-unqualified-feature native_iteration_cap limits each
       step to 2D Maximum Iterations + 1 solves and accepts the step there. A plan with a gated
-      same-mesh connection is refused when it and geometry.same_mesh_experimental are both on.
+      same-mesh connection is refused when it is on.
       --allow-unqualified-feature dw.native_partial_structure_seeds also seeds later local
       re-solve grids with internal-structure cells. Each is listed in unqualified_features_used;
       other engines ignore them.
       --allow-unqualified-feature structure.bridge_curve_memory (FD 1D, assumption) keeps each
       rated crossing's submerged curve index across lookups.
+      --allow-unqualified-feature geometry.2d_bridges admits mode-32 SA/2D bridges (rating-curve
+      drag on the bridge faces) inside one fixed-step 2D-only diffusion-wave or SWE-ELM area,
+      marked unqualified (docs/2d-bridges.md).
       --allow-unqualified-feature geometry.2d_ic_points raises cells to initial-condition point
       levels on 2D-only diffusion wave and refuses a level below the area's starting level.
+      Opt-in hints: when the plan is refused, capabilities assesses it again with the opt-in
+      keys not already given and names, for each refusal one of them admits, the key that does
+      (the refused feature's opt_in_keys and the report's opt_in block: keys, flags, the verdict
+      with them and the refusals no key admits), with one stderr hint line each. The verdict and
+      exit code stay those of the flags given; the keys run unqualified. --no-opt-in-hints skips
+      the extra assessments.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N] [--allow-unqualified-ruleset] [--require-intel-libm]
-        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.multirate_screening]...
+        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|geometry.2d_bridges|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.multirate_screening]...
         [--screening-ratio M] [--screening-macro-dt SECONDS]
         [--correct-face-courant-record] [--correct-bc-withdrawal-volume] [--experimental-first-row-rule]
       Refuse unsupported features before writing anything; otherwise run the engine the
@@ -258,6 +276,9 @@ USAGE:
       threads (FAST_UNSTEADY_MKL_THREADS overrides the count), and then the result is not
       bitwise the one-thread result. FAST_UNSTEADY_MKL_FLUSH_SUBNORMALS=1 runs the 2D PARDISO
       calls with x86 subnormals flushed to zero (off by default).
+      FAST_UNSTEADY_IO_THREADS=N sets the threads that inflate the plan HDF's large datasets
+      and compress the results (default: every CPU the process may use, whatever
+      RAYON_NUM_THREADS says); the files read and written are byte-identical for any N.
       The initial stages are the steady backwater profile computed from the bundle; with
       --ic-oracle they are read from a native results HDF of the same plan instead (labelled).
       Native HEC-RAS defects are reproduced by default (docs/native-defects.md). A correction
@@ -279,22 +300,58 @@ USAGE:
       fast-unsteady-omitted-outputs/v1), stderr carries one warning line per omission, and the
       exit code is 4 instead of 0, for every omitted output including the DSS file. Parity
       covers the results HDF only (docs/omitted-outputs.md).
+      --output-profile full (default) or envelope-only (2D diffusion wave only). Compact
+      HDF contains only summary extrema and times in days, without a plan or time series.
       --rain-scale X (opt-in, experimental, unqualified) multiplies every rain depth and rate
       the 2D plan reads by X (finite, positive): one storm of a multi-storm ensemble on the same
       mesh. Without it the rain is read unchanged, bit for bit.
   fast-unsteady solve-ensemble <PLAN_HDF> --rain-scales X1,X2,... --out-dir <DIR>
-        [--ensemble-mode concurrent|sequential] [--gpu-devices auto|N1,N2,...] [solve flags...]
+        [--ensemble-mode concurrent|sequential] [--gpu-devices auto|N1,N2,...]
+        [--cpu-workers W] [--cpu-threads-per-worker T] [--cpu-pin auto|ccd|none] [solve flags...]
+  fast-unsteady solve-ensemble --bundles <PLAN_HDF1>,<PLAN_HDF2>,... [--rain-scales X1,X2,...] --out-dir <DIR> [...]
+  fast-unsteady solve-ensemble --manifest <FILE.json> --out-dir <DIR> [...]
       Opt-in, experimental: run one solve per rain scale (each as solve --rain-scale Xk --out
-      <DIR>/storm-k.hdf with the remaining solve flags). concurrent (the default) advances all
+      <DIR>/storm-k.hdf with the remaining solve flags), or one solve per plan of --bundles or
+      of the manifest (a JSON list of plan HDFs, or {\"storms\": [{\"plan\": P, \"rain_scale\": X}]},
+      paths relative to the manifest; rain_scale optional): several hyetographs, such as the
+      AEPs of a design-storm set, on one mesh. Those plans must have identical Geometry groups,
+      compared byte for byte before any storm starts (exit 2 otherwise) apart from the
+      DDMMMYYYY HH:MM:SS times at which HEC-RAS compiled the geometry and read its terrain and
+      layers (Geometry Time, Data Date, Property Tables Last Computed, the File Date and Date
+      Last Modified of terrain, land cover and infiltration); their storms share one
+      read of the mesh and its tables, and each keeps its own plan's rain and boundary forcing.
+      concurrent (the default) advances all
       storms at once in one process, each in its own thread and, with --solver gpu-amg-vram, its
       own VRAM-resident session and CUDA stream; sequential runs them one after another. The
       storms read the plan once and share its mesh and tables in host memory. Prints a JSON
       summary (wall time, storms per hour, per-storm exit and wall time). Exit 0 when every storm
       exits 0 or 4, else 1.
+      CPU options bound simultaneous solves to W (default one per storm). T sets --threads
+      (default 1) and parallel faer threads unless --faer-threads sets a smaller count.
+      auto spreads workers across Linux L3 caches, using T distinct physical cores each,
+      or runs unpinned if unavailable. ccd requires this placement. none skips binding.
       --gpu-devices (with --solver gpu-amg-vram) names the CUDA devices storms are spread over;
       auto, the default of concurrent mode, takes every visible one (CUDA_VISIBLE_DEVICES
       applies). A storm goes to the device with the fewest storms that has room for it, and waits
       while it fits on none. With FAST_UNSTEADY_GPU_AMG_DEVICE set all storms use that device.
+  fast-unsteady solve-dag --graph <FILE.toml|FILE.json> --out-dir <DIR>
+        [--dag-mode wave|stream|sequential] [--jobs N] [--rain-scales X1,X2,...]
+        [--gpu-devices auto|N1,N2,...] [--check] [solve flags...]
+      Opt-in, experimental: solve a watershed of linked 2D plans in one process. The graph names
+      the plans (nodes), the outlet or reference line of one plan that feeds an inflow line of
+      another (edges, summed where several feed one line), and optionally several storms to run
+      through all of them (docs/linked-watersheds-dag.md). The upstream flows reach the
+      downstream solve in memory, with no DSS file and no edited plan, and its Results are those
+      of a solve of the same plan holding the upstream flows as its flow table.
+      Each result is written to <DIR>/<node>/<storm>.hdf. wave (the default) starts a solve when
+      the hydrographs it takes are complete; stream starts it when their first rows exist and
+      lets it advance behind the upstream solves; sequential runs one solve at a time. --jobs
+      bounds the solves at once (default: the CPUs divided by --threads, or every solve with
+      --solver gpu-amg-vram). --check validates the graph and prints it without solving.
+      A graph with a cycle, an unknown line, or hydrographs that do not fit the downstream window
+      is refused before any solve starts (exit 3; dag.cycle_unsupported names the cycle's edges).
+      When a solve fails, the solves downstream of it do not run or stop without a result. Prints
+      a JSON summary. Exit 0 when every solve exits 0 or 4, else 1.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --placeholder [--x XNN]
       As P0: write a schema-only placeholder (every hydraulic value NaN, marked).
   fast-unsteady time <PLAN_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--repeat N] [--x XNN]
@@ -352,6 +409,9 @@ struct Args {
     spd_cache_mb: Option<usize>,
     allow_unqualified_ruleset: bool,
     allow_unqualified: Vec<String>,
+    /// `--no-opt-in-hints`: `capabilities` skips the extra assessments that name the opt-in keys
+    /// admitting its refusals.
+    no_opt_in_hints: bool,
     corrections: fast_unsteady_2d::corrections::Corrections,
     switches: fast_unsteady_2d::route::Switches,
     require_intel_libm: bool,
@@ -377,7 +437,14 @@ impl Args {
     }
 
     fn dispatch_options(&self) -> dispatch::Options {
-        let has = |key: &str| self.allow_unqualified.iter().any(|k| k == key);
+        self.dispatch_options_with(&[], false)
+    }
+
+    /// [`Self::dispatch_options`] with `extra` opt-in keys, and the rule-set opt-in when
+    /// `ruleset`, on top of the caller's own (the `capabilities` opt-in hints).
+    fn dispatch_options_with(&self, extra: &[&str], ruleset: bool) -> dispatch::Options {
+        let has =
+            |key: &str| self.allow_unqualified.iter().any(|k| k == key) || extra.contains(&key);
         dispatch::Options {
             solver: match self.backend.as_deref() {
                 Some("mkl") => dispatch::SolverChoice::Mkl,
@@ -387,7 +454,7 @@ impl Args {
                 Some("gpu-amg-vram") => dispatch::SolverChoice::GpuAmgVram,
                 _ => dispatch::SolverChoice::Default,
             },
-            allow_unqualified_ruleset: self.allow_unqualified_ruleset,
+            allow_unqualified_ruleset: self.allow_unqualified_ruleset || ruleset,
             allow_unqualified_rain: has(fast_unsteady_2d::route::UNQUALIFIED_RAIN),
             allow_unqualified_adaptive: has(fast_unsteady_2d::route::UNQUALIFIED_ADAPTIVE),
             allow_unqualified_breach: has(fast_unsteady_2d::route::UNQUALIFIED_BREACH),
@@ -482,6 +549,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         spd_cache_mb: None,
         allow_unqualified_ruleset: false,
         allow_unqualified: Vec::new(),
+        no_opt_in_hints: false,
         corrections: Default::default(),
         switches: Default::default(),
         require_intel_libm: false,
@@ -496,6 +564,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--out" => a.out = Some(it.next().ok_or("--out needs a value")?.into()),
             "--placeholder" => a.placeholder = true,
             "--allow-unqualified-ruleset" => a.allow_unqualified_ruleset = true,
+            "--no-opt-in-hints" => a.no_opt_in_hints = true,
             fast_unsteady_2d::corrections::CORRECT_FACE_COURANT_RECORD => {
                 a.corrections.face_courant_record = true
             }
@@ -612,6 +681,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("--screening-macro-dt must be finite and positive".into());
                 }
                 a.screening_macro_dt = Some(dt);
+            }
+            "--output-profile" => {
+                a.switches.envelope_only = match it.next().map(String::as_str) {
+                    Some("full") => false,
+                    Some("envelope-only") => true,
+                    _ => return Err("--output-profile must be full or envelope-only".into()),
+                };
             }
             "--rain-scale" => {
                 let x: f64 = it
@@ -779,6 +855,48 @@ fn plan_restart(
         "refusal": write.refusal,
         "planned_outputs": planned,
     })
+}
+
+/// The refused and supported feature keys of one capability report.
+fn hint_probe(caps: &CapabilityReport) -> opt_in_hints::Probe {
+    opt_in_hints::Probe {
+        refused: caps
+            .refusals()
+            .map(|f| (f.key.clone(), f.detail.clone()))
+            .collect(),
+        supported: caps
+            .features
+            .iter()
+            .filter(|f| f.support == capability::Support::Supported)
+            .map(|f| f.key.clone())
+            .collect(),
+    }
+}
+
+/// The `--allow-unqualified-feature` keys (and `--allow-unqualified-ruleset`) that would admit
+/// the refusals of `caps`, found by assessing the plan again as `capabilities` does
+/// ([`opt_in_hints`]). The caller's own opt-ins stay on in every assessment.
+fn capability_hints(
+    b: &Bundle,
+    args: &Args,
+    caps: &CapabilityReport,
+) -> Result<Option<opt_in_hints::Hints>, String> {
+    let candidates: Vec<&str> = dispatch::UNQUALIFIED_FEATURE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !args.allow_unqualified.iter().any(|k| k == key))
+        .collect();
+    opt_in_hints::find(
+        &hint_probe(caps),
+        &candidates,
+        !args.allow_unqualified_ruleset,
+        |keys, ruleset| {
+            let options = args.dispatch_options_with(keys, ruleset);
+            let (mut caps, route) = dispatch::assess(b, options)?;
+            plan_restart(b, route, &mut caps, args.ic_oracle.as_deref(), options);
+            Ok(hint_probe(&caps))
+        },
+    )
 }
 
 /// One stderr line per omitted output, and a note for each family that could not be checked.
@@ -1121,6 +1239,13 @@ fn main() -> ExitCode {
     if argv.first().map(String::as_str) == Some("solve-ensemble") {
         return ensemble::run(
             &argv[1..],
+            run_with_writer,
+            ExitCode::from(omitted_outputs::WARNING_EXIT_CODE),
+        );
+    }
+    if argv.first().map(String::as_str) == Some("solve-dag") {
+        return dag::run(
+            &argv[1..],
             run,
             ExitCode::from(omitted_outputs::WARNING_EXIT_CODE),
         );
@@ -1170,6 +1295,10 @@ fn mkl_thread_request(threads: usize, env: Option<String>) -> Result<usize, Stri
 }
 
 fn run(argv: &[String]) -> ExitCode {
+    run_with_writer(argv, None)
+}
+
+fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> ExitCode {
     let Some(cmd) = argv.first() else {
         return fail(2, USAGE);
     };
@@ -1181,8 +1310,14 @@ fn run(argv: &[String]) -> ExitCode {
         Ok(a) => a,
         Err(e) => return fail(2, format!("{e}\n\n{USAGE}")),
     };
+    if args.switches.envelope_only && (cmd != "solve" || args.placeholder) {
+        return fail(
+            2,
+            "envelope-only requires a computed 2D diffusion-wave solve",
+        );
+    }
     // oneMKL fixes its threading layer at its first call (the capability report reads the runtime
-    // version), so the thread count of a 2D diffusion-wave MKL solve is asked for here.
+    // version), so the thread count of a 2D MKL solve (`route::mkl_threads`) is asked for here.
     if matches!(cmd.as_str(), "solve" | "time")
         && args.backend.as_deref().is_none_or(|b| b == "mkl")
     {
@@ -1402,6 +1537,19 @@ fn run(argv: &[String]) -> ExitCode {
                 if !restart.is_null() {
                     report["restart_write"] = restart;
                 }
+                if !caps.is_supported() && !args.no_opt_in_hints {
+                    match capability_hints(&b, &args, &caps) {
+                        Ok(Some(hints)) => {
+                            opt_in_hints::annotate(&mut report, &hints);
+                            for line in opt_in_hints::lines(&hints) {
+                                eprintln!("{line}");
+                            }
+                        }
+                        Ok(None) => {}
+                        // The verdict stands; only the hint is missing.
+                        Err(e) => eprintln!("fast-unsteady: hint: opt-in probe failed: {e}"),
+                    }
+                }
                 print(&report);
                 if caps.is_supported() {
                     warn_omitted(&caps.omitted_outputs);
@@ -1444,6 +1592,10 @@ fn run(argv: &[String]) -> ExitCode {
                 Err(e) => return bundle_error(e),
             };
             let open_s = t_open.elapsed().as_secs_f64();
+            // The variable's default depends on the plan. Courant controls that cannot be read are
+            // reported by the assessment below, on the plans that use them.
+            let courant_accept_native =
+                fast_unsteady_2d::route::courant_accept_native(&b).unwrap_or(courant_accept_native);
             // Refusal happens here, before anything is read for writing or written.
             let (mut caps, route) = match dispatch::assess(&b, args.dispatch_options()) {
                 Ok(c) => c,
@@ -1459,6 +1611,9 @@ fn run(argv: &[String]) -> ExitCode {
                 }));
                 return ExitCode::from(3);
             };
+            if args.switches.envelope_only && !matches!(route, Route::TwoD(_)) {
+                return fail(2, "envelope-only requires a 2D diffusion-wave plan");
+            }
             // A plan with omitted outputs still solves; its record goes beside the results.
             let omitted_path = omitted_outputs_path(&out);
             if !caps.omitted_outputs.is_empty() && omitted_path.exists() {
@@ -1564,6 +1719,12 @@ fn run(argv: &[String]) -> ExitCode {
             let mut restart_files: Vec<(String, Vec<u8>)> = Vec::new();
             let mut restart_written = RestartWritten::default();
             let mut dw_restart_files = false;
+            let mut staged = None;
+            fn read_template(b: &Bundle) -> fast_unsteady_h5::Result<Arc<fast_unsteady_h5::File>> {
+                b.shared("h5.image", || {
+                    fast_unsteady_h5::image::read_open_image_passthrough(&b.h5.file, &["Results"])
+                })
+            }
             let tree = match route {
                 Route::Fv1d { crossings } => {
                     let (result, backend) = match solve_fv(&b, args.backend.as_deref(), crossings) {
@@ -1613,15 +1774,36 @@ fn run(argv: &[String]) -> ExitCode {
                         caps.unqualified_features_used
                             .push(fast_unsteady_2d::route::UNVERIFIED_FIRST_ROW_KEY);
                     }
-                    let solved = match fast_unsteady_2d::route::solve_with(
-                        &b,
-                        engine,
-                        backend,
-                        args.threads,
-                        args.corrections,
-                        dw_opt_ins,
-                        args.route_switches_with(screening_multirate),
-                    ) {
+                    // Small plans and compact profiles keep the synchronous path.
+                    if !args.switches.envelope_only && cells.is_some_and(|n| n >= 50_000) {
+                        let start = Instant::now();
+                        let template = match read_template(&b) {
+                            Ok(t) => t,
+                            Err(e) => return fail(1, e),
+                        };
+                        let stage =
+                            match fast_unsteady_h5::stage::Stage::start(template.clone(), &out) {
+                                Ok(s) => s,
+                                Err(e) => return fail(1, e),
+                            };
+                        staged = Some((stage, template, start.elapsed().as_secs_f64()));
+                    }
+                    let run = || {
+                        fast_unsteady_2d::route::solve_with(
+                            &b,
+                            engine,
+                            backend,
+                            args.threads,
+                            args.corrections,
+                            dw_opt_ins,
+                            args.route_switches_with(screening_multirate),
+                        )
+                    };
+                    let solved = match if let Some((stage, _, _)) = &staged {
+                        stage.during(run)
+                    } else {
+                        run()
+                    } {
                         Ok(s) => s,
                         Err(e) => {
                             // A run-time stop is a typed entry, built as `engine.abort` is.
@@ -1641,6 +1823,10 @@ fn run(argv: &[String]) -> ExitCode {
                     }
                     applied_corrections = solved.corrections.clone();
                     solve_warnings = solved.warnings.clone();
+                    // A wet first precipitation ordinate is not read, as in HEC-RAS 7.0.2; the
+                    // results do not change, so this is a warning only.
+                    solve_warnings
+                        .extend(fast_unsteady_bundle::precipitation_hydrograph::warnings(&b));
                     applied_switches = solved.assumption_switches.clone();
                     truncated_hours = solved.truncated_hours;
                     if let Some(restart) = solved.restart_output {
@@ -1713,7 +1899,7 @@ fn run(argv: &[String]) -> ExitCode {
                         "faer": faer_report(),
                         "linear_solver": solved.linear_solver,
                         "mkl_threads": (backend == Backend::Mkl)
-                            .then(|| fast_unsteady_2d::route::mkl_threads(engine)),
+                            .then(|| fast_unsteady_2d::route::mkl_threads(engine, cells)),
                         "mkl_flush_subnormals": (backend == Backend::Mkl)
                             .then(fast_unsteady_linalg::mkl_flush_subnormals),
                         "ic_source": if caps.features.iter().any(|feature| feature.key == "ic.restart_file") {
@@ -1853,6 +2039,10 @@ fn run(argv: &[String]) -> ExitCode {
                     }
                 }
             };
+            // The hydrographs linked solves take are complete here, before any file is written.
+            if let Err(e) = fast_unsteady_2d::hydro::finish(&tree) {
+                return fail(1, e);
+            }
             if dw_restart_files {
                 for (name, _) in &restart_files {
                     let path = fast_unsteady_bundle::restart_write::output_path(&out, name);
@@ -1865,153 +2055,186 @@ fn run(argv: &[String]) -> ExitCode {
                 }
             }
             let t_engine_end = t0.elapsed().as_secs_f64();
-            let t_img = Instant::now();
-            // The plan's own objects, from the open bundle. Storms of one plan start from one
-            // image; a storm's copy of it holds the same stored chunks.
-            let mut image = match b.shared("h5.image", || {
-                fast_unsteady_h5::image::read_open_image_passthrough(&b.h5.file, &["Results"])
-            }) {
-                Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
-                Err(e) => return fail(1, e),
-            };
-            let image_s = t_img.elapsed().as_secs_f64();
-            let equations = fast_unsteady_bundle::ruleset::TwoDEquations::from_plan_parameters(
-                &b.summary.plan_parameters,
-            );
-            let ruleset = b.summary.ruleset.map(|r| {
-                if r.qualified_2d(
-                    equations,
-                    fast_unsteady_linalg::mkl_version().map(|(v, _)| v),
-                ) {
-                    r.label().to_owned()
-                } else {
-                    format!("{} (unqualified)", r.label())
-                }
-            });
-            let mut tree = tree;
-            // Only corrections the executed route applied (none on the 1D routes).
-            tree.record_corrections(&applied_corrections);
-            // A switch that is on marks the result like any other unqualified feature.
-            let mut unqualified = caps.unqualified_features_used.clone();
-            unqualified.extend(applied_switches.iter().copied());
-            tree.record_unqualified_features(&unqualified);
-            let mut corrections: Vec<_> =
-                applied_corrections.into_iter().map(str::to_owned).collect();
-            corrections.extend(
-                unqualified
-                    .iter()
-                    .map(|key| format!("unqualified feature used: {key}")),
-            );
-            let (n_ds, n_groups) = (tree.datasets.len(), tree.groups.len());
-            tree.apply(&mut image);
-            let t_w = Instant::now();
-            if let Err(e) = fast_unsteady_h5::write_new(&image, &out) {
-                return fail(1, e);
-            }
-            let write_s = t_w.elapsed().as_secs_f64();
-            for (name, bytes) in &restart_files {
-                let path = fast_unsteady_bundle::restart_write::output_path(&out, name);
-                let write = if dw_restart_files {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
-                } else {
-                    std::fs::write(&path, bytes)
+            let hdf = hdf.clone();
+            // Taken on this thread, which holds the hand-off; the write may run on the ensemble writer.
+            let linked_inflows = fast_unsteady_2d::hydro::linked_inflows();
+            let write = move || {
+                let (stage, prepared, prepare_s) = match staged {
+                    Some((stage, t, s)) => (Some(stage), Some(t), s),
+                    None => (None, None, 0.0),
                 };
-                if let Err(e) = write {
-                    return fail(1, format!("{}: {e}", path.display()));
+                let t_img = Instant::now();
+                let queue_s = (t0.elapsed().as_secs_f64() - t_engine_end).max(0.0);
+                // The plan's own objects, from the open bundle. Storms of one plan start from one
+                // image; a storm's copy of it holds the same stored chunks.
+                let mut image = if args.switches.envelope_only {
+                    fast_unsteady_h5::File::default()
+                } else {
+                    let mut image = match prepared.map(Ok).unwrap_or_else(|| read_template(&b)) {
+                        Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
+                        Err(e) => return fail(1, e),
+                    };
+                    // A compact result carries no plan objects, so it has no inflow table to fill.
+                    if let Err(e) = linked_inflows.record(&mut image) {
+                        return fail(1, e);
+                    }
+                    image
+                };
+                let image_s = prepare_s + t_img.elapsed().as_secs_f64();
+                let equations = fast_unsteady_bundle::ruleset::TwoDEquations::from_plan_parameters(
+                    &b.summary.plan_parameters,
+                );
+                let ruleset = b.summary.ruleset.map(|r| {
+                    if r.qualified_2d(
+                        equations,
+                        fast_unsteady_linalg::mkl_version().map(|(v, _)| v),
+                    ) {
+                        r.label().to_owned()
+                    } else {
+                        format!("{} (unqualified)", r.label())
+                    }
+                });
+                let mut tree = tree;
+                // Only corrections the executed route applied (none on the 1D routes).
+                tree.record_corrections(&applied_corrections);
+                // A switch that is on marks the result like any other unqualified feature.
+                let mut unqualified = caps.unqualified_features_used.clone();
+                unqualified.extend(applied_switches.iter().copied());
+                tree.record_unqualified_features(&unqualified);
+                let mut corrections: Vec<_> =
+                    applied_corrections.into_iter().map(str::to_owned).collect();
+                corrections.extend(
+                    unqualified
+                        .iter()
+                        .map(|key| format!("unqualified feature used: {key}")),
+                );
+                let (n_ds, n_groups) = (tree.datasets.len(), tree.groups.len());
+                tree.apply(&mut image);
+                let t_w = Instant::now();
+                let staging = match stage {
+                    Some(stage) => stage.finish(&image).map(Some),
+                    None => fast_unsteady_h5::write_new(&image, &out).map(|()| None),
+                };
+                let staging = match staging {
+                    Ok(metrics) => metrics,
+                    Err(e) => return fail(1, e),
+                };
+                let write_s = t_w.elapsed().as_secs_f64();
+                for (name, bytes) in &restart_files {
+                    let path = fast_unsteady_bundle::restart_write::output_path(&out, name);
+                    let write = if dw_restart_files {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)
+                            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+                    } else {
+                        std::fs::write(&path, bytes)
+                    };
+                    if let Err(e) = write {
+                        return fail(1, format!("{}: {e}", path.display()));
+                    }
                 }
-            }
-            let supported_features: Vec<&str> = caps
-                .features
-                .iter()
-                .filter(|f| f.support == fast_unsteady_bundle::capability::Support::Supported)
-                .map(|f| f.key.as_str())
-                .collect();
-            accuracy_tier::annotate(&mut engine_report, &unqualified, &supported_features);
-            // A restart this run wrote is not an omitted output; one it refused, skipped or
-            // withheld stays in the record and keeps exit code 4.
-            drop_written_restarts(&mut caps.omitted_outputs, restart_written);
-            let omitted_written = if caps.omitted_outputs.is_empty() {
-                None
-            } else {
-                let record = serde_json::to_string_pretty(&caps.omitted_outputs).unwrap();
-                if let Err(e) = std::fs::write(&omitted_path, record + "\n") {
-                    return fail(
-                        1,
-                        format!(
-                            "the results were written to {} but the omitted-outputs record {} was not: {e}",
-                            out.display(),
-                            omitted_path.display()
-                        ),
-                    );
+                let supported_features: Vec<&str> = caps
+                    .features
+                    .iter()
+                    .filter(|f| f.support == fast_unsteady_bundle::capability::Support::Supported)
+                    .map(|f| f.key.as_str())
+                    .collect();
+                accuracy_tier::annotate(&mut engine_report, &unqualified, &supported_features);
+                // A restart this run wrote is not an omitted output; one it refused, skipped or
+                // withheld stays in the record and keeps exit code 4.
+                drop_written_restarts(&mut caps.omitted_outputs, restart_written);
+                let omitted_written = if caps.omitted_outputs.is_empty() {
+                    None
+                } else {
+                    let record = serde_json::to_string_pretty(&caps.omitted_outputs).unwrap();
+                    if let Err(e) = std::fs::write(&omitted_path, record + "\n") {
+                        return fail(
+                            1,
+                            format!(
+                                "the results were written to {} but the omitted-outputs record {} was not: {e}",
+                                out.display(),
+                                omitted_path.display()
+                            ),
+                        );
+                    }
+                    Some(omitted_path.display().to_string())
+                };
+                let mut receipt = json!({
+                    "schema": "fast-unsteady-solve/v1",
+                    "verdict": "written",
+                    "producer": PRODUCER,
+                    "ruleset": b.summary.ruleset,
+                    "ruleset_label": ruleset,
+                    "mkl_runtime": fast_unsteady_linalg::mkl_version().map(|(_, text)| text),
+                    "corrections": corrections,
+                    "placeholder": args.placeholder,
+                    "solution": if args.placeholder { PLACEHOLDER_SOLUTION } else { "computed" },
+                    "libm": libm,
+                    "engine_report": engine_report,
+                    "restart_write": restart_report,
+                    "total_s": t0.elapsed().as_secs_f64(),
+                    "phases_s": {"bundle_open": open_s, "model_engine_tree": t_engine_end,
+                        "read_image": image_s, "encode_write": write_s, "writer_handoff":queue_s},
+                    "input": hdf,
+                    "input_kind": b.summary.input_kind,
+                    "output": out,
+                    "output_profile": if args.switches.envelope_only {"envelope-only"} else {"full"},
+                    "output_bytes": std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0),
+                    "cross_sections": xs_count,
+                    "results_groups": n_groups,
+                    "results_datasets": n_ds,
+                    "omitted_outputs": caps.omitted_outputs,
+                    "omitted_outputs_file": omitted_written,
+                    "exit_code": caps.omitted_outputs.exit_code(),
+                    "capabilities": caps,
+                });
+                if let Some(m) = staging {
+                    receipt["hdf_staging"] = json!({
+                        "template_bytes":m.template_bytes,"row_bytes":m.row_bytes,"row_chunks":m.rows,
+                        "template_s":m.template_time.as_secs_f64(),"compress_s":m.compress_time.as_secs_f64(),
+                        "row_write_s":m.row_write_time.as_secs_f64(),"drain_s":m.drain_time.as_secs_f64()});
                 }
-                Some(omitted_path.display().to_string())
+                record_pool_balance(&mut receipt, per_segment_pool_balance);
+                record_lateral_weir_switches(&mut receipt, lateral_weir_switches);
+                record_rule_switches(&mut receipt, rule_switches);
+                record_direct_rule_switches(&mut receipt, &direct_rule_switches);
+                record_core_switches(&mut receipt, core_switches);
+                receipt["cn_rounding_native"] = json!(cn_rounding_native);
+                receipt["courant_accept_native"] = json!(courant_accept_native);
+                if !applied_switches.is_empty() {
+                    receipt["assumption_switches"] = json!(applied_switches);
+                }
+                if let Some(hours) = truncated_hours {
+                    receipt["truncated_hours"] = json!(hours);
+                    receipt["accuracy_tier"] = json!("unqualified");
+                }
+                record_low_tailwater(&mut receipt, low_tailwater_lookup);
+                if !caps.unqualified_features_used.is_empty() {
+                    receipt["unqualified_features_used"] = json!(caps.unqualified_features_used);
+                    for key in &caps.unqualified_features_used {
+                        eprintln!(
+                            "Warning: unqualified feature used: {key}. Experimental results are for qualification only."
+                        );
+                    }
+                }
+                // Outputs written on an assumption no HEC-RAS run has confirmed: in the receipt and on
+                // stderr, so nobody relies on them unknowingly.
+                if !solve_warnings.is_empty() {
+                    receipt["warnings"] = json!(solve_warnings);
+                    for warning in &solve_warnings {
+                        eprintln!("Warning: {warning}");
+                    }
+                }
+                print(&receipt);
+                warn_omitted(&caps.omitted_outputs);
+                completion_code(&caps.omitted_outputs)
             };
-            let mut receipt = json!({
-                "schema": "fast-unsteady-solve/v1",
-                "verdict": "written",
-                "producer": PRODUCER,
-                "ruleset": b.summary.ruleset,
-                "ruleset_label": ruleset,
-                "mkl_runtime": fast_unsteady_linalg::mkl_version().map(|(_, text)| text),
-                "corrections": corrections,
-                "placeholder": args.placeholder,
-                "solution": if args.placeholder { PLACEHOLDER_SOLUTION } else { "computed" },
-                "libm": libm,
-                "engine_report": engine_report,
-                "restart_write": restart_report,
-                "total_s": t0.elapsed().as_secs_f64(),
-                "phases_s": {"bundle_open": open_s, "model_engine_tree": t_engine_end,
-                    "read_image": image_s, "encode_write": write_s},
-                "input": hdf,
-                "input_kind": b.summary.input_kind,
-                "output": out,
-                "output_bytes": std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0),
-                "cross_sections": xs_count,
-                "results_groups": n_groups,
-                "results_datasets": n_ds,
-                "omitted_outputs": caps.omitted_outputs,
-                "omitted_outputs_file": omitted_written,
-                "exit_code": caps.omitted_outputs.exit_code(),
-                "capabilities": caps,
-            });
-            record_pool_balance(&mut receipt, per_segment_pool_balance);
-            record_lateral_weir_switches(&mut receipt, lateral_weir_switches);
-            record_rule_switches(&mut receipt, rule_switches);
-            record_direct_rule_switches(&mut receipt, &direct_rule_switches);
-            record_core_switches(&mut receipt, core_switches);
-            receipt["cn_rounding_native"] = json!(cn_rounding_native);
-            receipt["courant_accept_native"] = json!(courant_accept_native);
-            if !applied_switches.is_empty() {
-                receipt["assumption_switches"] = json!(applied_switches);
+            match writer {
+                Some(w) => w.submit(write),
+                None => write(),
             }
-            if let Some(hours) = truncated_hours {
-                receipt["truncated_hours"] = json!(hours);
-                receipt["accuracy_tier"] = json!("unqualified");
-            }
-            record_low_tailwater(&mut receipt, low_tailwater_lookup);
-            if !caps.unqualified_features_used.is_empty() {
-                receipt["unqualified_features_used"] = json!(caps.unqualified_features_used);
-                for key in &caps.unqualified_features_used {
-                    eprintln!(
-                        "Warning: unqualified feature used: {key}. Experimental results are for qualification only."
-                    );
-                }
-            }
-            // Outputs written on an assumption no HEC-RAS run has confirmed: in the receipt and on
-            // stderr, so nobody relies on them unknowingly.
-            if !solve_warnings.is_empty() {
-                receipt["warnings"] = json!(solve_warnings);
-                for warning in &solve_warnings {
-                    eprintln!("Warning: {warning}");
-                }
-            }
-            print(&receipt);
-            warn_omitted(&caps.omitted_outputs);
-            completion_code(&caps.omitted_outputs)
         }
         "time" => {
             let [hdf] = args.positional.as_slice() else {

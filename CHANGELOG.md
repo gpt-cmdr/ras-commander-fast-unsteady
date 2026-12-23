@@ -7,6 +7,520 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 Entries for the next release are one file per pull request in [changelog.d](changelog.d/README.md).
 
+## 0.4.0-exp (2026-12-23)
+
+Throughput and coverage release: CPU ensembles packed by cache domain, linked watersheds solved in
+one process, faster GPU engines, and more same-mesh structures, 2D bridges, boundary lines and warm-up
+forms. Not for regulatory use (see the README). HEC-RAS example projects and models published by
+FEMA, USGS and state programs are named; other mesh sizes are anonymous benchmark watersheds.
+Parity is graded against one-core HEC-RAS 7.0.2 runs of the same window unless an entry says
+otherwise.
+
+### Highlights
+
+- **CPU ensembles packed by L3 cache domain (opt-in).** `solve-ensemble --cpu-workers`,
+  `--cpu-threads-per-worker` and `--cpu-pin ccd|auto|none` run several storms at once, each on its
+  own pinned cores, over one shared read of the plan. Four storms use 39% to 53% less memory than
+  four separate processes at equal or slightly higher throughput, and every storm's file is
+  byte-identical to the same storm run alone.
+- **AVX2 and AVX-512 kernels chosen at run time.** The faer supernode solve and the CPU AMG use the
+  widest instructions the host has, in the scalar order of operations, so the bits do not change.
+- **Linked 2D watersheds (opt-in, experimental).** `solve-dag` solves plans that feed each other in
+  one process and passes the flows in memory. See [linked watersheds](docs/linked-watersheds-dag.md).
+- **Ensembles of distinct plans.** `solve-ensemble --bundles` and `--manifest` run one storm per
+  plan on a shared mesh, and `--output-profile envelope-only` writes compact summary files.
+- **Faster GPU engines.** SWE pressure solves stop earlier, the coarsest multigrid level solves
+  faster with the same bits, a stalled local diffusion-wave solve falls back to an exact host
+  factor, and the plugin can be built for A10, L4, A100 and H100 cards.
+- **Stock BaldEagleCrkMulti2D p06 runs by default** at L2: a gated same-mesh dam, a calibration
+  region, curve-number losses with percent impervious, and Courant stepping in one plan.
+- **More same-mesh structures (opt-in).** Weir-equation overflow, circular and box culverts, 2D
+  bridges, and breaches under SWE-ELM.
+- **SWE-ELM.** Boundary-line output follows HEC-RAS 7.0.2, plans that start nearly dry now run, and
+  the initial-condition ramp takes the native step count.
+- **Streaming full output.** On 2D plans of 50,000 cells or more, full-output HDF5 files are written
+  while the solve runs. The final write phase is 15 to 20 times shorter on a 1.51M-cell plan, with
+  the same values; the whole run changes by a few percent at most.
+- **Parallel file input and output.** HDF5 chunks are inflated and compressed on their own thread
+  pool, with byte-identical files for any thread count.
+
+The sections below are the entries of this release.
+
+### CPU ensembles packed by L3 cache domain, and AVX2/AVX-512 solver kernels
+
+- **`solve-ensemble --cpu-workers N`, `--cpu-threads-per-worker N` and
+  `--cpu-pin ccd|auto|none`** (experimental) run several storms at once on the CPU. Each worker has
+  its own threads for the solver and for HDF compression. The storms share one read of the plan and
+  its immutable geometry and tables, and can reuse the first faer ordering on an identical matrix
+  pattern. Factors, hydraulic state and output buffers stay private. Without any of these options
+  the ensemble modes behave as before.
+- **Pinning (Linux).** `auto`, the default once a CPU option is given, takes the CPUs the process
+  may use, picks one hardware thread per physical core and spreads the workers over the L3 cache
+  domains (one per CCD on many AMD EPYC processors). If the topology cannot be read or is too small
+  it warns and runs unpinned. `ccd` requires the placement, and `none` leaves affinity alone. The
+  final JSON lists the CPUs of each worker under `solve_ensemble.cpu_packing.masks`. NUMA memory
+  policy is not set.
+- **Measured** with `--solver faer` on eight cores of one L3 domain (Xeon W-1370P): four diffusion-wave
+  storms on four two-thread workers, against four separate pinned processes without the change.
+  One run per entry, including start-up and file output, so differences of a few percent can be
+  noise. Every HDF is byte-identical to the separate run.
+
+  | Plan | Window | Storms/h, separate / packed | Memory, separate / packed |
+  |---|---|---:|---:|
+  | GalIsWGalBay, 534k cells | 30 min | 191.7 / 194.2 | 6.56 / 4.00 GiB |
+  | 413k cells | 1 h | 175.2 / 181.3 | 9.48 / 4.50 GiB |
+  | Cummins2D, 1.51M cells | 3 h | 115.0 / 117.2 | 34.19 / 18.68 GiB |
+
+  Memory is the largest sum of resident pages over the processes, which counts pages shared between
+  separate processes more than once. Placement over several L3 domains is unit-tested and has not
+  been timed on hardware with several.
+- **Run-time dispatched SIMD.** The faer backward supernode solve pairs independent columns with
+  AVX-512F, and the CPU AMG's product and residual kernels use AVX-512F or AVX2 on runs of
+  independent rows. Both keep the scalar order of operations. On the one large system replayed the
+  AMG solve was not faster (3% to 5% slower, one core).
+  `FAST_UNSTEADY_SUPERNODE_SIMD` and `FAST_UNSTEADY_AMG_SIMD` take `base` or `avx2` to cap the
+  width. The AVX-512F paths need Rust 1.89 or later at build time; the minimum toolchain is still
+  1.88.
+- See [CPU ensembles](README.md#cpu-ensembles) in the README.
+
+### Linked 2D watersheds in one process: `solve-dag`
+
+- **`fast-unsteady solve-dag --graph FILE.toml|FILE.json --out-dir DIR`** (opt-in, experimental)
+  solves a set of 2D plans that feed each other. The graph names the plans and the outlet or
+  reference line of one plan whose flow enters an inflow line of another. The flows reach the
+  downstream solve in memory: no DSS file is written and no plan is edited. Several upstream
+  flows can feed one line (`aggregate = "sum"`), each with a `scale` and `time_shift_seconds`.
+- **Same results as a chain through files.** By default the downstream solve uses the float32
+  table its plan HDF would hold had the upstream flows been written into it, and its `Results`
+  are bitwise those of that solve. `transfer = "f64_native"` works in float64 instead and has no
+  such baseline. Linked runs have not been compared with HEC-RAS runs linked through DSS.
+- **`--dag-mode wave`** (the default) runs independent branches at the same time and starts a
+  downstream solve when its flows are complete. **`stream`** starts it with the first flow row and
+  lets it advance behind the upstream solve. Every mode gives the same bits.
+- **Several storms** (`[[storms]]` or `--rain-scales`) go through the whole graph in one run, on
+  the CPU or with `--solver gpu-amg-vram`; the storms of a plan share its mesh as in
+  `solve-ensemble`.
+- **Graphs that cannot run are refused before any solve starts** (exit 3). Models that feed each
+  other are refused with `dag.cycle_unsupported` and the edges of the cycle. `--check` validates a
+  graph without solving it.
+- `--output-profile envelope-only` is refused, because a downstream plan reads the full results, and a
+  boundary on an internal 2D boundary-condition line cannot be linked.
+- See [linked watersheds](docs/linked-watersheds-dag.md).
+
+### Zero 1D-2D warm-up step, wet first rain ordinate, multi-plan ensembles, opt-in hints
+
+- **A stored zero `1D-2D Warmup Time Step` runs.** A plan whose warm-up step is 0 (the plan
+  text's `UNET DtIC= 0`, left blank in the editor) ramps its 2D initial conditions at the
+  computation interval, as HEC-RAS 7.0.2 does; it was refused (`route.model_rejected`, invalid
+  warmup time step). Graded on one-core 7.0.2 recompiles of the published Kalamazoo River plans
+  (48,124 cells, 6 h ramp at a 10 s step): p44 diffusion wave keeps every water surface within
+  6.1e-5 ft (one float32 step) and every flow within 1.5e-5 cfs, with a 3e-8% volume gap
+  (L2 once the two reference points the engine does not write are removed from both runs).
+  p52 on SWE-ELM is not at L2; its figures are under the SWE-ELM ramp entry below.
+- **A wet first ordinate of an area precipitation record runs** (behind
+  `bc.2d_precipitation_hydrograph`) when the record starts at time zero or one record interval
+  after it. HEC-RAS 7.0.2 reads no depth from that ordinate: San Gabriel 503 runs with the
+  ordinate as compiled, 0.5 in and 0 are bitwise identical in both forms, and so are the
+  engine's. A wet first ordinate at a later start stays refused.
+- **`solve-ensemble --bundles P1,P2,...` and `--manifest FILE`** run one storm per plan, for
+  ensembles of distinct hyetographs on one mesh (design-storm AEP sets). The plans must have
+  identical `Geometry` groups, compared byte for byte before any storm starts (exit 2 otherwise);
+  their storms share one host read of the mesh and its tables and, on the GPU, the static device
+  arrays, while each plan keeps its own rain and boundary forcing. `--rain-scales` is unchanged.
+  On San Gabriel 503 (122,457 cells, VRAM-resident GPU engine, GTX 1660 Ti), four plans with
+  their own hyetographs ran concurrently with one mesh read and 138 MB of static device arrays
+  held once (416 MB saved), and every storm's results are bitwise identical to the same plan
+  run alone; so are a manifest run and `--rain-scales` runs, which also match the previous
+  build bit for bit.
+- **`capabilities` names the opt-in keys that would admit a refused plan.** It assesses the plan
+  again with the unqualified opt-ins and reports, on each refused feature it can admit, the
+  `opt_in_keys`, plus an `opt_in` block (keys, flags, the verdict with them, the refusals no key
+  admits) and one stderr hint line per refusal. The verdict and exit code are unchanged;
+  `--no-opt-in-hints` skips the extra assessments.
+
+### `solve-ensemble` plans compiled at different times share one mesh
+
+- **`solve-ensemble --bundles` and `--manifest` no longer refuse plans on one mesh that HEC-RAS
+  compiled at different times.** The plans' `Geometry` groups are still compared byte for byte
+  before any storm starts, every dataset and every attribute, except the eight attributes in
+  which HEC-RAS records when it compiled the geometry and read its terrain and layers
+  (`Geometry Time`, `Data Date`, `Property Tables Last Computed`, and the `File Date` and
+  `Date Last Modified` of the terrain, land cover and infiltration layers). These are skipped
+  only when they hold a `DDMMMYYYY HH:MM:SS` string in both plans. No value the storms share is
+  read from them. The four GalIsWGalBay AEP plans (10-, 25-, 100- and 500-year), compiled a few
+  minutes apart, differed in these six times and nothing else, and were refused with
+  "Geometry: attributes differ". They now run as one ensemble, and each storm's results are
+  bitwise identical to the same plan run alone. Plans on different meshes are refused as before
+  (exit 2), for example San Gabriel 503 with Kalamazoo p44.
+
+### Compact result files, shared GPU mesh arrays and background result writing
+
+- **`--output-profile envelope-only`** on a 2D diffusion-wave `solve` or `solve-ensemble` writes a
+  compact HDF with the summary results only. Full plan output remains the default.
+- Concurrent diffusion-wave storms share the immutable mesh arrays on the GPU, and a bounded
+  background thread writes their result files.
+- Gridded rain is still routed on the host by default. `FAST_UNSTEADY_GPU_VRAM_RAIN=1` routes supported
+  grids on the GPU with an ordered sum, and `FAST_UNSTEADY_GPU_HOST_RAIN=1` overrides that opt-in.
+  Uniform rain is unchanged.
+
+### Full output is written while the solve runs
+
+- **Streaming HDF5 output for 2D plans of at least 50,000 cells.** The plan's stored chunks are
+  copied, and each finished row of the large diffusion-wave time series is compressed and written,
+  during the solve. The metadata, indexes and remaining results follow at the end, and the file
+  appears under its name only when it is complete. Smaller plans and the compact output profiles are
+  written as before. There is no option to set.
+- **Same output.** The writer is pure Rust and keeps the HDF5 1.8-compatible layout. In 55 pairs of
+  runs before and after the change, no value or attribute differed. Chunks sit at other addresses in
+  the file, so file hashes differ from those of earlier versions. The files were read back with
+  libhdf5 1.8.17; they have not been opened in HEC-RAS or RAS Mapper as part of this check.
+- **Measured** on the 1.51M-cell Cummins2D plan (3 h window, GPU diffusion wave, GTX 1660 Ti), the
+  final encode and write phase fell from 0.99 s to 0.05 s for one run (20 times), from 1.46 s to
+  0.09 s for a batch of four and from 1.59 s to 0.11 s for a batch of eight. Most of that work now
+  overlaps the solve, so whole runs change little: 25.8 s to 24.7 s for one run, and between about 4%
+  faster and 1% slower in the other cases.
+- With the CPU worker options of `solve-ensemble`, each worker compresses and writes its own files on
+  its own cores.
+- The solve report adds `hdf_staging` and `phases_s.writer_handoff`.
+
+### HDF5 chunks are inflated and deflated on a pool of their own
+
+- **Reading the plan HDF and writing the results HDF no longer run on one thread when the
+  solver does.** Inflating the plan's compressed chunks and compressing the result chunks now
+  run on a thread pool of their own, sized by `FAST_UNSTEADY_IO_THREADS` (default: every CPU;
+  `1` keeps them on the calling thread). Before, they ran on rayon's global pool, which
+  `RAYON_NUM_THREADS=1` (the setting for one-thread and GPU runs) cut to one thread. Every
+  chunk is still a zlib stream of its own, so the files written are byte for byte the same for
+  any thread count. On the 1.51M-cell Cummins2D plan (3 h window, GPU diffusion wave, one
+  solver thread, 8-core host) the host time outside the time loop fell from 12.0 s to 8.3 s (plan
+  read and setup 7.9 s to 5.7 s, results write 4.1 s to 2.5 s), and the run from 28.1 s to
+  24.3 s. The results file is byte-identical.
+
+### Fewer GPU SWE pressure iterations, rebuild opt-ins, A100 and H100 plugin code
+
+- **GPU SWE pressure solves stop earlier.** The VRAM-resident SWE-ELM / SWE-LIA engine now uses an
+  inexact Newton tolerance and a stage-error stop, as the diffusion-wave engine does. On a Quadro
+  P2200 a 534k-cell plan takes 42.9 s instead of 52.2 s and a 413k-cell one 110.3 s instead of
+  139.2 s, with 24 % fewer Krylov iterations. `FAST_UNSTEADY_GPU_SWE_CERT_STOP=0` restores the
+  earlier stop bit for bit. See [GPU SWE](docs/gpu-swe-vram.md).
+- **Three opt-ins against host AMG work, for larger cards.** All are off by default, where the
+  diffusion wave is bitwise identical to the earlier build. `FAST_UNSTEADY_GPU_REBUILD_BACKOFF` skips
+  hierarchy rebuilds that cannot help: a 292k-cell plan goes from 134 rebuilds to 53 and from 44.3 s to
+  36.0 s, but one water-surface value leaves the 0.01 ft tolerance, and a 413k-cell plan is 5 % slower.
+  `FAST_UNSTEADY_GPU_PG_PCG_CAP` gives local grids a longer Jacobi-PCG: it helps one plan and slows
+  another. `FAST_UNSTEADY_GPU_AMG_W_REGIME` moves to the relaxed W-cycle after slow solves: slower on
+  the cards tested. See
+  [GPU diffusion wave](docs/gpu-dw-vram.md).
+- **`CUDA_ARCH=cloud` adds sm_80 (A100) and sm_90 (H100) machine code.** Apart from the changed SWE
+  assembly kernel, the machine code for sm_61, sm_75, sm_86 and sm_89 is unchanged.
+- **`--threads N` reaches oneMKL on large SWE meshes.** With `--solver mkl` on Linux, SWE-ELM and
+  SWE-LIA factorizations were held at one thread. From 50,000 cells they now use N threads; the
+  default is still one. `FAST_UNSTEADY_2D_SWE_MKL_THREADS=0` restores the hold.
+
+### Faster GPU coarsest solve and factor, plugin builds for A10 and L4 cards
+
+- **The GPU AMG's coarsest level solves in one warp.** The dense triangular solves at the bottom
+  of every preconditioner cycle ran on a whole block with two block barriers and a global load per
+  row; one warp now holds the rows in registers and passes each pivot value by shuffle, so the
+  solve needs no barrier. The coarsest factorization (at most 64 rows by default) runs in shared
+  memory instead of global memory. Both keep every row's operations and their order, so results
+  are bitwise identical to the previous plugin; only the latency changes. On BaldEagle p19
+  (SWE-ELM, 3,439 cells) a run takes 90.3 s instead of 99.1 s on a Quadro P2200 (1.10x) and
+  76.1 s instead of 76.6 s on a GTX 1660 Ti (1.007x); a 250k-cell SWE-ELM plan, 292k- and
+  980k-cell rain-on-mesh diffusion-wave plans and one- to four-storm ensembles of 292k- and
+  413k-cell plans stay within 0.5% of their previous time on the GTX 1660 Ti. Every result is
+  bitwise identical to the previous plugin.
+- **`build_plugin.sh` / `build_plugin.ps1` take `cloud` and explicit card lists.**
+  `CUDA_ARCH=cloud` (`-Arch cloud`) builds machine code for Pascal and Turing cards (sm_61, sm_75) and
+  the common cloud cards, Ampere sm_86 (A10, RTX 30xx) and Ada sm_89 (L4, L40S, RTX 40xx), with
+  compute_89 PTX for newer cards; a list such as `sm_75,sm_86,compute_86` builds exactly those
+  entries. Every entry is checked against the architectures the installed nvcc can build
+  (`nvcc --list-gpu-code`), so an unsupported card stops the build with its name. `release` and
+  `dual` are unchanged. With nvcc 12.4 the sm_61 and sm_75 machine code of a `cloud` build is
+  identical to that of a `dual` build.
+
+### Submerged storage-area crest on the VRAM-resident SWE engine
+
+`--solver gpu-amg-vram` refused every plan with a storage-area crest unless
+`FAST_UNSTEADY_SWE_SUBMERGED_CREST=0` was set, even when the crest never submerges, as on BaldEagle
+p19 with its breach disabled. The refusal is gone. The host computes the submerged crest from the
+stages it already reads back each step, with the CPU engine's rule. A breach, reference lines,
+calibration regions and the additional face outputs are still refused by name.
+[GPU SWE](docs/gpu-swe-vram.md) has the measured
+agreement.
+
+### SWE-ELM dry starts, exact fallback for stalled GPU local solves
+
+- **SWE-ELM plans that start nearly dry now run.** A standalone SWE-ELM step whose opening
+  selection (the wet cells, the prescribed ghosts and five layers of halo) covers at most 30% of
+  the mesh stopped with "opening SWE-ELM partial sweep needs a prior momentum state". HEC-RAS
+  7.0.2 opens such a step on that selection, and so does the coupled step already. The standalone
+  step now does the same on the CPU and on the GPU: the cells left out are dry beyond the halo,
+  so their faces carry no transport and keep their velocity, which is zero on the first step.
+  Runs that previously succeeded take exactly the same path. The 12.9k-, 981k- and 1.51M-cell
+  benchmark plans of this kind now run; the 12.9k-cell plan's 2D cell water surfaces are
+  bitwise identical to HEC-RAS 7.0.2.
+- **The GPU diffusion-wave local re-solve falls back to an exact factor.** When the AMG solve of
+  a local grid larger than 256 rows misses its 1e-9 relative tolerance, the grid is now factored
+  exactly on the host (sparse Cholesky in reverse Cuthill-McKee order, at most 32 Mi stored
+  entries) and that factor serves the grid until its matrix changes; the run's later local grids
+  go to the host factor first. The tolerance is unchanged, and a run whose AGMG solves all
+  converge is unchanged. Kalamazoo p44 (48,124 cells) stopped in its warm-up
+  on an 11,548-row local grid of 8,366 separate pieces with floating, highly conductive clusters
+  that no Krylov setting brought below about 2e-9 in 1,000 iterations; it now runs on the GPU.
+
+### Stock BaldEagle p06 runs by default (gated same-mesh dam, calibration region, curve number with percent impervious, Courant stepping)
+
+Stock BaldEagleCrkMulti2D p06 (g09) now runs with no opt-in. Before, `capabilities` refused it
+under `plan.2d_adaptive_time_step`, `event.2d_rainfall`, `geometry.same_mesh_experimental`,
+`geometry.2d_percent_impervious` and `geometry.2d_infiltration`. Against a one-core HEC-RAS 7.0.2
+result (Linux build, oneMKL, one thread) it is L2, not L1: water surface within 0.00067 ft, flow
+within 5.2e-6 relative, volume within 3.8e-7 percent, 137 of 246 datasets bitwise. Cumulative
+infiltration and precipitation are bitwise and the Courant step clock is bitwise. Its derivations
+are L2 too: without the inactive breach record (identical on 246 of 246), without its loss
+layers, without its region, and on a fixed 20 s step with and without its loss layers.
+
+- **Gated same-mesh connections are qualified.** One sluice gate group in the documented form
+  runs by default on diffusion wave, with rain, Courant stepping and a curve-number layer
+  (`route::admitted` switch `SAME_MESH_GATED_RAIN_COURANT_CURVE_NUMBER` and its four parts). The
+  opt-in `geometry.same_mesh_experimental` is still needed for a connection without a gate, a
+  gate on a user curve, a `Use RC Family` that selects no curve, and a gated connection under
+  Courant stepping on a plan with an initial-condition ramp-up (new detail
+  `same_mesh::COURANT_AFTER_RAMP`: derived p03 under p06's Courant controls fails L2 at 2.52 ft on
+  6 cycling cells).
+- **Gate coupling, read off HEC-RAS 7.0.2 results.** The gate flow is held with no tangent at
+  every head; flow, Gate Area and submergence are relaxed with the same weights; the gate is
+  settled when two consecutive evaluations differ by less than 0.001 cfs, scaled by the
+  warm-up outflow fraction in a combined warm-up step, which also scales the moved flow; the
+  local re-solve grid starts while gate flows still move; the segment reports the law at the last
+  evaluation. Derived p03 is L2 at 0.00995 ft and the four Manning's-n p03 plans at 6.1e-5 ft
+  (with `geometry.same_mesh_crest_above_last_knot` only). The derived p03 piping breach (now with
+  `plan.breach` alone) moves from 0.0088 to 0.00995 ft, still L2; the p04 breaches are
+  unchanged. During an initial-condition ramp-up
+  HEC-RAS takes one outer iteration per step once the gate flows, by a rule not established; the
+  engine keeps its iterated coupling there.
+- **Courant output rows beside a connection.** `FAST_UNSTEADY_COURANT_ACCEPT_NATIVE` is on by
+  default on a Courant plan with a same-mesh connection (`0` turns it off). The fixed DSS rows of
+  the connection series are resampled from the adaptive rows by the calibration-region rule.
+- **Inflow faces.** A flow face that has carried water keeps its stored stage, and so its drop
+  into a perched cell, once the line stage falls below it (p06 inflow recession).
+- **Curve number under Courant stepping.** `RAIN_COURANT_CURVE_NUMBER_RESET` and
+  `RAIN_COURANT_PERCENT_IMPERVIOUS` are on: stock p06 (24 h reset in a 120 h run) and derived
+  Chippewa_2D p02 plans with a 0.5 h reset, with and without percent impervious, are L2 with the
+  infiltration series bitwise.
+- **Calibration regions.** The region writer follows stock p06 on all 30 region datasets (5
+  bitwise, the rest within the plan's own difference). HEC-RAS 7.0.2 does not read the region's
+  override table in the solve: it acts only through the preprocessed face and cell Manning's n,
+  which this engine already reads. See
+  [calibration regions](docs/calibration-regions.md).
+
+Unchanged, bit for bit against the build before this change: Chippewa_2D curve number, Green-Ampt,
+deficit-and-constant with percent impervious and evapotranspiration, and BaldEagle p18 and p19.
+Stock p06 with an active breach stays refused (Courant stepping and gridded rain with a breach).
+The gated form is capped at L2 in `accuracy_tier`. See
+[same-mesh connections](docs/same-mesh-connections.md), [2D infiltration](docs/2d-infiltration.md)
+and [known gaps](docs/known-gaps.md).
+
+### Same-mesh weir-equation overflow, culvert groups, and 2D bridges beside them (experimental)
+
+- An ungated same-mesh SA/2D connection on diffusion wave may overflow by the weir equation
+  (`Use 2D for Overflow = 0`, broad crest): each crest face
+  replaces its mesh flux with the weir flow over its own crest pieces. `Weir Variables` and the
+  four-column `Structure Variables` are written; the structure stages refer to the middle of the
+  first run of lowest centerline-profile points (or of the first culvert group's barrels).
+- An ungated same-mesh connection may hold culvert groups (circular charts 1 and 2, box chart 8,
+  entrance scales 1 to 3, uniform lining), beside either overflow method, with the 1D engine's
+  culvert hydraulics, `Culvert Groups/<group>` rows and Total Culvert Flow. A barrel invert below
+  its cells is refused.
+- `geometry.2d_bridges` plans may hold same-mesh connections that the same-mesh route admits; each
+  needs `geometry.same_mesh_experimental` beside the bridge opt-in. The bridges-only `dwbr`
+  derivative still grades L2 (0.00055 ft).
+- Refused, with the reason in the `geometry.same_mesh_connection` detail: gated
+  weir-equation overflow, culverts beside a gate group, other culvert shapes, charts,
+  linings and blocked depths, and SWE-ELM with weir-equation overflow or culverts.
+- On two large corpus plans relabelled to HEC-RAS 7.0.2 with the 7.0 reference default, refused
+  same-mesh connections fall from 64 to 12 and from 70 to 29.
+
+### 2D bridges (experimental, opt-in `geometry.2d_bridges`)
+
+- A mode-32 SA/2D bridge (`Bridge Opening`) inside one 2D area now has its own refusal key,
+  `geometry.2d_bridges`. `--allow-unqualified-feature geometry.2d_bridges` runs a fixed-step,
+  2D-only diffusion-wave or SWE-ELM plan with such bridges, with the rating-curve drag controller on
+  the bridge faces and the `2D Bridges` output, and reports the run as unqualified.
+- The BaldEagleCrkMulti2D p05 bridges-only derivative is L2 on diffusion wave: 0.00055 ft water
+  surface and 3.6e-7 relative flow. On SWE-ELM it is not at parity: one wetting front away from the
+  bridges reaches 1.76 ft. Stock p05 stays refused.
+- On SWE-ELM a dry imposed-flow face's ghost cell is floored at the face invert in the solve only on
+  plans run with this opt-in, where that rule was graded.
+- See [2D bridges](docs/2d-bridges.md).
+
+### Same-mesh gate table reports the evaluation stages
+
+The `Gate Groups` rows of a same-mesh SA/2D gate now report Stage HW and Stage TW at the
+stages the gate law was last evaluated at. `Structure Variables` keeps the
+accepted stages. Derived BaldEagle p03 (HEC-RAS 7.0.2, 30 s output): the gate Stage HW is exact
+on 4478 of 5281 rows, up from 4124, and Stage TW on 1039, up from 725. Cell, face and flow results
+are unchanged, and plans without a same-mesh gate give the same output bit for bit.
+
+[2D breaches](docs/2d-breach.md) records the breach parity analysis. It covers the first wet step of the
+40-hour levee breach, the mesh-solve limit on the 20 s p18 and p19 runs, and the face-point
+wet rules that were tested and rejected for the p02 Lower Levee row.
+
+### SWE-ELM: same-mesh breaches (opt-in) and submerged storage-area crests by default
+
+- **Same-mesh breaches** run on a fixed-step SWE-ELM plan of one 2D area under `plan.breach` and
+  `geometry.same_mesh_experimental`, with the breach laws of diffusion wave. BaldEagleDamBrk p01 runs
+  its 72 hours as authored with four opt-ins and is **not** at L2: 7.36 ft at one cell, with 90.7% of
+  cells within 0.01 ft and the pool stage within 0.0007 ft. A derived Chippewa_2D p02 piping breach
+  is within 0.00995 ft, with the breach flow about 40% low. See [2D breaches](docs/2d-breach.md).
+- **A storage-area crest under tail water** is computed by default, flow back into the storage area
+  included; the run stopped there before. `FAST_UNSTEADY_SWE_SUBMERGED_CREST=0` restores the stop.
+- **Crest-face velocity** divides by the wetted crest area, as HEC-RAS 7.0.2 does. On the BaldEagle
+  p19 storage breach this moves the largest difference from 0.228 to 0.211 ft, still not at L2.
+  `FAST_UNSTEADY_SWE_CREST_WETTED_AREA=0` restores the earlier area.
+- **Calibration regions** on SWE-ELM may stand beside storage-area and same-mesh connections, still
+  behind `geometry.calibration_region_output.2d_swe_elm`.
+
+### SWE-ELM boundary-line stages, internal flow lines, energy-grade weir reference
+
+- **SWE-ELM boundary-line output follows HEC-RAS 7.0.2.** An imposed-flow face's ghost cell is
+  written at the higher of its cell stage and the face invert on every row, whatever the sweep
+  left there. A first row with no warm-up reports each flow face at its cell stage with the
+  unramped first ordinate, and each normal-depth face at its invert when it passes no flow and at
+  the higher of its cell stage and invert otherwise. The normal-depth line stage takes the same
+  precipitation rule as the diffusion-wave writer. On the SWE-ELM benchmark meshes (3 h, one-core
+  7.0.2 natives), the largest water-surface difference over every compared dataset falls from
+  11.94 to 0 ft on m012k (every boundary dataset bitwise), 123.7 to 0.87 ft on m293k, 81.1 to
+  8.76 ft on m413k, 20.5 to 1.42 ft on m553k, 130.6 to 2.19 ft on m623k and 25.5 to 12.7 ft on
+  m1512k. Where a difference remains it is in the cells (unchanged: 99.80%, 94.37%, 81.27% and
+  99.68% of cells within 0.01 ft), except on dry normal-depth faces and zero-flow hydrograph
+  lines, where native writes stages below the face inverts by a rule not established (m981k
+  508 ft, its row 0 now matching; m1512k 12.7 ft). The 0.391 ft of GalIs SWE-ELM is a cell
+  difference and is unchanged.
+- **The first row of a 2D area with no connection and no ramp holds the unramped first
+  ordinate** of each inflow line (+0.0 on dry faces), as 7.0.2 writes on the 12,926-cell m012k area in
+  both equation sets (74.98 and 116.77 cfs); it was 0. Diffusion-wave m012k's boundary flow goes
+  from 1.0 to 1.7e-7 relative.
+- **Internal boundary-condition lines, opt-in.** `--allow-unqualified-feature
+  bc.2d_internal_line` runs a flow hydrograph on a line drawn inside a 2D area (`Type =
+  Internal`) on a 2D-only diffusion-wave plan: the flow enters the cells the line crosses as
+  volume sources split by length, and the line writes `Flow per Cell`, per-cell stages and the
+  totals; calibration regions count it in `Net Inflow - Internal`. Derived Silver Creek p10 (14
+  internal lines, 27,125 cells), refused before, is within 0.0013 ft of one-core 7.0.2 on every
+  cell, flow 2.1e-5 relative, every internal-line dataset bitwise.
+- **Calibration-region warm-up rows.** Row 0 of a region's rates books warm-up rates only after a
+  connection warm-up; after an area-only initial-condition ramp it is 0, as 7.0.2 writes.
+- **Energy-grade weir reference on diffusion wave, opt-in.** A same-mesh connection with `Use WS
+  for Weir Reference = 0` (every HEC-RAS 6.x compile) runs under `--allow-unqualified-feature
+  geometry.same_mesh_experimental` with water-surface heads: 7.0.2 writes bitwise identical
+  results for 0 and 1 on four derived BaldEagle plans (gate, weir-equation overflow, culverts). Stock
+  p06 with the flag 0 is L2 (0.00067 ft); as stored, the West Fork Calcasieu p05 and Upper Calcasieu p44
+  probes refuse 12 and 29 connections instead of 63 and 68.
+
+### SWE-ELM ramp step count, inert percent impervious, internal boundary-line refusal
+
+- **A standalone SWE-ELM area ramps its initial conditions for the diffusion-wave step count.**
+  On a fixed step and under Courant stepping it now takes steps of the warm-up length until the
+  next would reach the ramp time, one step fewer than the quotient when the step divides the
+  ramp; it rounded the quotient before. The level-pool route keeps its own count. On Kalamazoo
+  River p52 (48,124 cells, a 6 h ramp at 10 s) that is 2,159 steps, not 2,160. Graded against
+  the one-core HEC-RAS 7.0.2 recompile, the first-row cells that are not bitwise fall from 22,313
+  to 4,222. The cell that was 0.0325 ft off on every row, alternating between two states, now
+  follows native's phase. Bitwise datasets rise from 65 to 77 of 126, and flow is within 1.1e-6
+  relative. The plan is still not at L2, with two isolated cells above 0.01 ft: 0.0251 ft on
+  the first row and 0.0103 ft on the last.
+- **A percent-impervious layer with no infiltration layer is inert without precipitation.** In a
+  HEC-RAS 7.0 2D-only plan with one diffusion-wave or SWE-ELM area and no precipitation input,
+  the native three-member layer with no loss layer beside it no longer refuses
+  `geometry.2d_percent_impervious`. HEC-RAS 7.0.2 gives bitwise the same 164 result datasets
+  with and without it, on Millstone River at Blackwells Mills p08 (USGS ScienceBase, SWE-ELM).
+  That plan stays refused for its same-mesh weir-equation overflow under SWE-ELM.
+- **A boundary condition on an internal 2D boundary-condition line has its own refusal,
+  `bc.2d_internal_line`.** It was reported as `route.model_rejected` (missing external face
+  mapping). On Silver Creek at Scott AFB (USGS ScienceBase), 14 of the 27 flow-hydrograph lines
+  are internal. The published plans stay refused first for their 35 to 49 same-mesh culvert
+  and bridge connections.
+
+### Diffusion wave: stage boundaries under an implicit weight below 1
+
+- A stage-boundary face now weights the start-of-step and end-of-step gradients the same way in its
+  discharge, its boundary report and its velocity envelope, on the CPU and on the GPU. Fully implicit
+  runs (the default) are unchanged.
+- A plan with an explicitly zero initial-condition ramp and zero warm-up steps no longer refuses for
+  a warm-up theta that nothing reads.
+
+### Warning for a wet first precipitation ordinate
+
+`solve` warns, on stderr and under `warnings` in its receipt, when an area precipitation
+hydrograph (`bc.2d_precipitation_hydrograph`) has a depth in its first ordinate. That depth is
+not read, as HEC-RAS 7.0.2 does not read it. A `PER-CUM` depth belongs to the period that ends at
+its time, so when the record starts at the simulation start, row 0 has no interval inside the
+run. HEC-RAS 7.0.2 also drops it, without a warning, when the record starts one interval late, as
+the published San Gabriel 503 p04 does. To have that depth fall inside the run, prepend a row of
+0 in at the simulation start. Results are unchanged.
+[2D rain](docs/2d-rain-adaptive.md) and [known gaps](docs/known-gaps.md) describe both forms.
+
+### 1D/2D lateral weirs: decay exponent, tailwater line, bridge pieces, reverse-flow union
+
+- Lateral weirs into a diffusion-wave area apply the plan's `1D-2D Weir Flow Submergence Decay
+  Exponent` to each crest piece's submergence factor (3 on BaldEagle p13; it was taken as 1).
+- Each half of a crest piece split at its tailwater interval midpoint takes the tailwater at its
+  centre, linear between the receiving cells' stages held at their interval midpoints.
+- A crest piece whose headwater section pair straddles a river bridge or other in-reach structure
+  passes no flow, as HEC-RAS 7.0.2 reports on p13's RS 21200 (3,400 cfs before).
+- The XS `Flow Lateral` series books mesh-lateral flow beside storage pools.
+- Reverse flow over a partly wet 1D lateral crest piece takes the river's mean over the union of
+  the river-wet and tailwater-wet parts. The shortened 1D BaldEagleDamBrk plans stay L2
+  (5.3e-4 relative flow at most), and a lateral flow of the directly coupled BaldEagle p17
+  derivative goes from 3.63e-3 to 1.84e-3.
+- The BaldEagle p13 derivative with fine output (opt-in `geometry.coupled_2d_multiple_areas`)
+  grades 0.0104 ft and 9.3e-3 relative flow, from 0.138 ft and 0.270. Muncie p03 and p04 stay bitwise.
+
+### Lateral weir reverse flow over an overlapping wet union; evidence rows
+
+- The lower surface of a reverse flow over a lateral crest piece whose river-wet and tailwater-wet
+  parts overlap is no longer taken below the river's mean over the whole piece, the surface that
+  chooses the direction. A piece that turns reverse no longer jumps in flow. Stock Baxter p02
+  (`geometry.pool_network`) goes from 0.0028 ft and 5.8e-3 relative flow to L2 (0.00043 ft,
+  1.4e-4), and BaldEagleDamBrk p09 from 1.7e-2 to 1.7e-3. The shortened BaldEagleDamBrk
+  plans are unchanged. See [1D pool networks](docs/1d-pool-network.md).
+- The evidence table (`equivalence/evidence.json`) grows from 118 to 138 rows, with one entry per
+  row in `native-results.json`:
+  - Stock BaldEagleCrkMulti2D p03 (oneMKL L2, 0.00995 ft) and p04 (L2, 6.1e-5 ft) are no longer
+    refused, under `geometry.same_mesh_experimental` and `plan.breach`.
+  - New stock rows: ModPulsRoutingTes p03, Bald Eagle Creek p01, ContExp p01 and p03, and Baxter
+    p02. The Pumping Station with Rules p01 stock result was already credited, in the pump
+    derivatives row.
+  - The Muncie p03 FV1D + DW row is labelled the breach-disabled derivative, and the stock row
+    keeps its `plan.breach` refusal.
+- Near misses traced against HEC-RAS 7.0.2 (Beav_Lateral p01, StPaul p03, BaldEagleCrkMulti2D p19
+  and the p05 `dwnb` derivative) are listed in [known gaps](docs/known-gaps.md).
+
+### 1D stock-corpus closure: gate-schedule bound, 1D-only warm-up theta, submerged pool start
+
+- The `.b##` gate-schedule header's ordinate total is read as an upper bound: HEC-RAS 7.0.2 also
+  counts the `.u##` series of gate groups the geometry does not define (BaldEDmbrk p01 writes
+  `1 252 1 0` above one 126-ordinate group). The plan no longer fails as an invalid bundle;
+  `capabilities` and `solve` both refuse it under `plan.breach` (a Simplified Physical Breach).
+- A multi-step warm-up whose `1D Theta Warmup` differs from `1D Theta` is admitted on a plan
+  without 2D areas: HEC-RAS 7.0.2 does not read the warm-up theta there. Derived Ungaged_area p03
+  (4 steps, 0.8 against 0.6) and JunctionHydraulics p01 (20 steps, 0.6 against 1) are whole-file
+  L1. Beside 2D areas the refusal stays.
+- A lateral weir into a storage area that starts above its crest no longer refuses the plan
+  (`structure.lateral_submerged_start` is gone): the start takes the submerged crest law, and the
+  first storage-area row books the spill of every such weir (Baxter p02 Southside, -81.51 cfs).
+- `structure.inline_gate_regimes` evidence: stock BaldEagleDamBrk p08 is L2 with it (9.6e-4
+  relative flow); p11 is not.
+- The Linux misses on LatWeirCulverts p01 and Overflow p04 are not regressions: 0.1.0-exp built
+  on Linux writes the same bits as 0.3.0-exp, and both part from HEC-RAS 7.0.2 at one-ulp
+  differences of the Rust math library in the first rows.
+
+### Release workflow cleanup
+
+The release workflow's last step, which removes the job's Cargo build folder, no longer fails on a
+folder without `CACHEDIR.TAG`. The crates.io job of 0.3.0-exp failed there after all ten crates
+had published.
+
 ## 0.3.0-exp (2026-12-21)
 
 Coverage and performance release: 1D structures, 2D hydrology, lateral structures into 2D areas,
@@ -485,7 +999,7 @@ read and write.
 ### Merge of the 2D breach route with the shared breach model
 
 - The 2D breach route now reads its records through the shared breach model of the 1D route
-  (growth of the opening, piping law, crest cut), with the GAP-15 forms of the same-mesh and
+  (growth of the opening, piping law, crest cut), with the native forms of the same-mesh and
   two-mesh breaches unchanged.
 
 ### Storage-to-2D breach (opt-in): native piping, face-total and open-breach forms
@@ -837,7 +1351,7 @@ Measured on a GTX 1660 Ti against HEC-RAS 7.0.2, with 0 wet/dry disagreements on
 | BaldEagle p18, two areas and a two-mesh link | 0.0028 ft summary, 6.1e-5 ft series | 67.6 s / 50.8 s |
 | BaldEagle p19, storage pool to 2D, breach off | 0.0035 ft summary, 6.1e-5 ft series | 53.5 s / 30.1 s |
 
-### VRAM-resident diffusion wave: the GAP-15 local re-solve rule
+### VRAM-resident diffusion wave: the host local re-solve rule
 
 The device's local re-solve grid now follows the host local rule of the same-mesh breach work
 by default, so the CPU and GPU paths take the same rule:
@@ -2333,7 +2847,7 @@ change.
   admission (no engine change). BaldEagleCrkMulti2D g09 is the only HEC example with 2D
   infiltration; p06 stays refused after its breach is removed (same-mesh dam, percent impervious,
   calibration-region output, Courant stepping), so the basis is the disclosed Chippewa_2D p02
-  derivation, re-run on 7a1d82f with unchanged counts.
+  derivation, re-run with unchanged counts.
 - The remaining `Cell Cumulative Excess Depth` residue (issue #21) followed four or five cells,
   whatever their parameters, so it came from the per-cell gridded rain rate; the four-lane rain
   stencil sum (below) closes it. Curve-number infiltration is default-on with rainfall in the
@@ -2391,7 +2905,7 @@ does not admit it. A plan under the 6.6 rule set is refused with
   behind the final stage; the engine converges in one, which accounts for the first difference.
   The connection geometry datasets are bitwise; gate and segment flows are within 0.8 cfs and
   stages within 0.02 ft. faer is at the same level (same first difference and water surface
-  maximum; 121 rows bitwise against oneMKL). Follow-up toward L1: private issue #24. See
+  maximum; 121 rows bitwise against oneMKL). L1 is open. See
   [docs/known-gaps.md](docs/known-gaps.md).
 - Two-mesh connections, the storage-area connection and every plan without a same-mesh connection
   are unchanged (release-parity matrix bitwise against 0.1.1-exp).

@@ -226,6 +226,9 @@ impl LinkBreach {
             mode: TransferMode::AddBetweenCells {
                 downstream_slope: 0.0,
             },
+            evaluated: flow,
+            open_area: 0.0,
+            submergence: 0.0,
         })
     }
 

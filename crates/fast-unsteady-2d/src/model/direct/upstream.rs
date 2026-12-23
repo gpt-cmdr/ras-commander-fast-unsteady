@@ -124,7 +124,8 @@ fn dw_step_seconds(base_step_seconds: i64) -> f64 {
 /// keeps every mesh water surface within 1e-4 ft through base row 38, where the accumulator
 /// departs at row 2. On the integrated build the peak water-surface difference falls from
 /// 0.01007 ft to 0.00916 ft, and the peak relative flow difference moves from 2.95e-3 to
-/// 3.63e-3 (the Lock Haven 35300 lateral structure; 1.84e-3 on the handover's own branch).
+/// 3.63e-3 (the Lock Haven 35300 lateral structure; 1.84e-3 on the handover's own branch and
+/// again with the reverse-flow union rule of the 1D lateral weir).
 pub const DIRECT_NATIVE_HANDOVER_ENV: &str = "FAST_UNSTEADY_DIRECT_NATIVE_HANDOVER";
 
 /// Whether [`DIRECT_NATIVE_HANDOVER_ENV`] leaves the handover form on (unset, empty or `1`).

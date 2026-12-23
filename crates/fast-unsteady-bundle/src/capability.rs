@@ -612,7 +612,7 @@ pub struct Admissions {
     /// 2D-only diffusion wave).
     pub same_mesh_connections: bool,
     /// Read stepped same-mesh crest faces above their last table knot
-    /// (`geometry.same_mesh_crest_above_last_knot`; needs the form above).
+    /// (`geometry.same_mesh_crest_above_last_knot`; on connections the route admits).
     pub same_mesh_above_last_knot: bool,
     /// Solve a plan with "2D Advanced Convergence" on with the standard water-surface test only
     /// (`plan.2d_advanced_convergence`; 2D-only diffusion wave).
@@ -620,6 +620,9 @@ pub struct Admissions {
     /// Uniform Eulerian 2D wind forcing on one 2D-only SWE-ELM area without structures
     /// (`event.wind`).
     pub wind: bool,
+    /// Flow hydrographs on internal 2D boundary-condition lines (`bc.2d_internal_line`;
+    /// 2D-only diffusion wave).
+    pub internal_lines: bool,
 }
 
 /// Feature key of the `Geometry/Connections` authoring lines of opted-in same-mesh connections.
@@ -830,7 +833,12 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
     if pp.get("2D Only").and_then(|v| v.as_text()) == Some("True") {
         f.push(refuse("plan.2d_only", "2D Only = True", "P4"));
     }
-    f.extend(theta_features(&pp, finite_volume));
+    let one_d_only = !h
+        .members("Geometry")?
+        .0
+        .iter()
+        .any(|g| g == "2D Flow Areas");
+    f.extend(theta_features(&pp, finite_volume, one_d_only));
     if finite_volume && pp.get("HDF Write Warmup").and_then(|v| v.as_text()) == Some("True") {
         f.push(refuse(
             "plan.hdf_write_warmup",
@@ -1638,10 +1646,15 @@ fn attribute_numbers(value: &Value) -> Vec<f64> {
 /// other than 1, which the finite-volume solver does not read. Every other plan gets the
 /// finite-difference verdicts of [`crate::theta`], the ones the finite-difference model read
 /// applies, so `capabilities` refuses exactly what that read refuses. The warm-up verdict also
-/// takes `1D Theta` and `1D-2D Number of Warmup Steps` (a multi-step warm-up needs the two thetas
-/// equal). A missing step count counts as no warm-up steps and a missing `1D Theta` as the default
-/// 1; the model read refuses a plan without them as an invalid bundle.
-pub fn theta_features(pp: &BTreeMap<String, Value>, finite_volume: bool) -> Vec<Feature> {
+/// takes `1D Theta` and `1D-2D Number of Warmup Steps` (a multi-step warm-up beside 2D areas needs
+/// the two thetas equal; `one_d_only` is a geometry without `2D Flow Areas`). A missing step count
+/// counts as no warm-up steps and a missing `1D Theta` as the default 1; the model read refuses a
+/// plan without them as an invalid bundle.
+pub fn theta_features(
+    pp: &BTreeMap<String, Value>,
+    finite_volume: bool,
+    one_d_only: bool,
+) -> Vec<Feature> {
     use crate::theta::{THETA_KEY, THETA_WARMUP_KEY, UNMEASURED_PHASE, fd_theta, fd_theta_warmup};
     let theta = pp.get("1D Theta").and_then(Value::as_f64);
     let warmup = pp.get("1D Theta Warmup").and_then(Value::as_f64);
@@ -1682,7 +1695,7 @@ pub fn theta_features(pp: &BTreeMap<String, Value>, finite_volume: bool) -> Vec<
     if let Some(warmup) = warmup {
         push(
             THETA_WARMUP_KEY,
-            fd_theta_warmup(warmup, theta.unwrap_or(1.0), warmup_steps),
+            fd_theta_warmup(warmup, theta.unwrap_or(1.0), warmup_steps, one_d_only),
         );
     }
     f
@@ -1865,8 +1878,8 @@ pub(crate) fn changed_decay_exponent(pp: &BTreeMap<String, Value>, key: &str) ->
 ///   `Connection` crests and breach openings too. BaldEagle p18 (2D to 2D) and p19 (storage
 ///   area to 2D) run with it at 3 part from their default runs once the crest or breach
 ///   submergence factor falls below 1, while the gate exponent at 3 leaves both bitwise
-///   unchanged. The direct-coupled lateral weir, the same-mesh weir, the two-mesh crest and the
-///   level-pool breach opening read it; the refusal stays, and the 2D dispatcher admits it
+///   unchanged. The direct-coupled lateral weir, the lateral weir into a diffusion-wave area,
+///   the same-mesh weir, the two-mesh crest and the level-pool breach opening read it; the refusal stays, and the 2D dispatcher admits it
 ///   under its opt-in. Every corpus plan with a `Connection` and a value of 3.0 is already
 ///   refused; all 44 admitted plans with a `Connection` carry the default.
 ///
@@ -2679,6 +2692,7 @@ Extra Commands
         same_mesh_above_last_knot: false,
         advanced_convergence: false,
         wind: false,
+        internal_lines: false,
     };
 
     /// A two-connection geometry with authoring lines. `rows` are (US area, DS area, name);
@@ -3149,12 +3163,20 @@ Extra Commands
         pp
     }
 
-    /// (key, refused, detail) of each theta feature.
+    /// (key, refused, detail) of each theta feature of a plan with 2D areas.
     fn theta_rows(
         pp: &BTreeMap<String, Value>,
         finite_volume: bool,
     ) -> Vec<(String, bool, String)> {
-        theta_features(pp, finite_volume)
+        theta_rows_with(pp, finite_volume, false)
+    }
+
+    fn theta_rows_with(
+        pp: &BTreeMap<String, Value>,
+        finite_volume: bool,
+        one_d_only: bool,
+    ) -> Vec<(String, bool, String)> {
+        theta_features(pp, finite_volume, one_d_only)
             .into_iter()
             .map(|f| {
                 let refused = matches!(f.support, Support::Refused { .. });
@@ -3183,7 +3205,7 @@ Extra Commands
             assert_eq!(*is_refused, refused, "{theta}: {detail}");
             assert!(detail.starts_with(detail_start), "{theta}: {detail}");
         }
-        let refusal = theta_features(&thetas(f32v(0.59), 1.0), false).remove(0);
+        let refusal = theta_features(&thetas(f32v(0.59), 1.0), false, true).remove(0);
         assert_eq!(
             refusal.support,
             Support::Refused {
@@ -3237,12 +3259,12 @@ Extra Commands
                 "{steps} steps, {warmup_theta}: {detail}"
             );
             let multi_step = detail.starts_with(
-                "multi-step warm-up with warm-up theta ≠ 1D Theta: engine warm-up uses 1D Theta; \
-                 unmeasured",
+                "multi-step warm-up with warm-up theta ≠ 1D Theta beside 2D areas: engine \
+                 warm-up uses 1D Theta; unmeasured",
             );
             assert_eq!(multi_step, refused, "{detail}");
         }
-        let refusal = theta_features(&thetas_with_steps(theta, warmup, 2), false)
+        let refusal = theta_features(&thetas_with_steps(theta, warmup, 2), false, false)
             .into_iter()
             .find(|f| f.key == "plan.theta_warmup")
             .expect("a refusal");
@@ -3258,6 +3280,23 @@ Extra Commands
             warmup_row(&thetas_with_steps(f32v(0.8), 1.0, 30)).expect("a row");
         assert!(is_refused, "{detail}");
         assert!(theta_rows(&thetas_with_steps(1.0, 1.0, 20), false).is_empty());
+    }
+
+    #[test]
+    fn a_1d_only_multi_step_warmup_is_admitted() {
+        // Ungaged_area p02 (4 steps, warm-up 0.8 against 0.6) and Manning'snCalibra (30 steps,
+        // warm-up 1 against 0.8) on a geometry without 2D areas: admitted, not refused.
+        for (theta, warmup, steps) in [(f32v(0.6), f32v(0.8), 4), (f32v(0.8), 1.0, 30)] {
+            let rows = theta_rows_with(&thetas_with_steps(theta, warmup, steps), false, true);
+            let (_, refused, detail) = rows
+                .iter()
+                .find(|(key, _, _)| key == "plan.theta_warmup")
+                .expect("a warm-up row");
+            assert!(!refused, "{detail}");
+            assert!(detail.contains("1D-only warm-up of"), "{detail}");
+        }
+        // Equal defaults still report nothing.
+        assert!(theta_rows_with(&thetas_with_steps(1.0, 1.0, 20), false, true).is_empty());
     }
 
     #[test]

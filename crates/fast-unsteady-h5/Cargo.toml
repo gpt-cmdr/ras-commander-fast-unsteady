@@ -17,8 +17,9 @@ name = "fast_unsteady_h5"
 
 [features]
 default = ["parallel"]
-# Compress chunks on the rayon pool when a file has at least 1 MiB to filter. The stored bytes
-# do not depend on the thread count (every chunk is an independent zlib stream).
+# Inflate and compress the chunks of large datasets on a codec pool (FAST_UNSTEADY_IO_THREADS
+# threads, default every CPU the process may use). The bytes do not depend on the thread count
+# (every chunk is an independent zlib stream).
 parallel = ["dep:rayon"]
 
 [dependencies]

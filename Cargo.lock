@@ -599,6 +599,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
 name = "hdf5-core"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -635,6 +641,16 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown 0.17.2",
+]
 
 [[package]]
 name = "interpol"
@@ -714,7 +730,7 @@ version = "0.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
 dependencies = [
- "hashbrown",
+ "hashbrown 0.16.1",
 ]
 
 [[package]]
@@ -1037,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-2d"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-fd1d",
@@ -1052,11 +1068,11 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-accel-abi"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 
 [[package]]
 name = "ras-commander-fast-unsteady-bundle"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "hdf5-reader",
  "ras-commander-fast-unsteady-h5",
@@ -1066,9 +1082,10 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-cli"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "hdf5-reader",
+ "libc",
  "ras-commander-fast-unsteady-2d",
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-fd1d",
@@ -1077,13 +1094,15 @@ dependencies = [
  "ras-commander-fast-unsteady-h5",
  "ras-commander-fast-unsteady-linalg",
  "ras-commander-fast-unsteady-results",
+ "rayon",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
 name = "ras-commander-fast-unsteady-fd1d"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "criterion",
  "ras-commander-fast-unsteady-bundle",
@@ -1095,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-fv1d"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-fd1d",
@@ -1108,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-gpu-dw-cuda"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "ras-commander-fast-unsteady-accel-abi",
  "ras-commander-fast-unsteady-linalg",
@@ -1116,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-h5"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "flate2",
  "hdf5-reader",
@@ -1126,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-linalg"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "faer-fast",
  "private-gemm-x86",
@@ -1136,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-results"
-version = "0.3.0-exp"
+version = "0.4.0-exp"
 dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-h5",
@@ -1299,6 +1318,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1443,6 +1471,45 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -1632,6 +1699,12 @@ name = "windows_x86_64_msvc"
 version = "0.42.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9aec5da331524158c6d1a4ac0ab1541149c0b9505fde06423b02f5ef0106b9f0"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "zerocopy"

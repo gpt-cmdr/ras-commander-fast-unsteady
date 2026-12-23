@@ -6,7 +6,7 @@
 //! | factor skip | **on** (`FAST_UNSTEADY_SPD_SKIP_EQUAL=0` turns it off) | When a factor call's values are bitwise equal to the values last factored on the same handle, skip the numeric factorization (MKL phase 33 instead of 23; faer solve only). |
 //! | split phases | off (`FAST_UNSTEADY_PARDISO_SPLIT=1`) | Diagnostic: issue MKL phases 11, 22 and 33 separately instead of 13 and 23. |
 //!
-//! perf-3 (`perf/2d-analysis@75d4eab`) and perf-4 proved both defaults whole-file bitwise against
+//! Two performance studies showed both defaults whole-file bitwise against
 //! the build without them on every qualified 2D case, with MKL and with faer: reusing a handle
 //! analysed at a pattern's first occurrence gives the same bits as native's fresh phase 13.
 //!
@@ -50,7 +50,7 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Everything off: the solver call sequence of the build before perf-3.
+    /// Everything off: the solver call sequence without any of these reuses.
     pub fn off() -> Self {
         Self {
             pattern_cache: false,

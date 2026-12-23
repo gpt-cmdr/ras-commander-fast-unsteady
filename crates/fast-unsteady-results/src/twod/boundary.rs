@@ -17,6 +17,9 @@ pub struct BoundarySeries {
     pub face_ids: Vec<i32>,
     pub stage_ids: Vec<i32>,
     pub flow_cell_ids: Option<Vec<i32>>,
+    /// An internal boundary-condition line: its flow is written per cell (`Flow per Cell`,
+    /// named by `flow_cell_ids`), and `Stage per Face` names the cells as its faces.
+    pub per_cell: bool,
     pub base: BoundarySamples,
     pub hydrograph: BoundarySamples,
     /// Rows of the DSS Adaptive Hydrograph Output block (Courant stepping only).
@@ -93,6 +96,23 @@ fn write(
             attr_str("Units", "ft"),
         ],
     ));
+    if line.per_cell {
+        let cells = line
+            .flow_cell_ids
+            .as_ref()
+            .ok_or_else(|| format!("internal boundary line {:?}: no cells", line.name))?;
+        tree.datasets.push(f32_dataset(
+            &format!("{root} - Flow per Cell"),
+            &[rows as u64, faces as u64],
+            &samples.flows,
+            vec![
+                attr_str("2D Area", area),
+                attr_i32_array("Cells", cells),
+                attr_str("Units", "cfs"),
+            ],
+        ));
+        return Ok(());
+    }
     let mut flow_attrs = vec![
         attr_str("2D Area", area),
         attr_i32_array("Faces", &line.face_ids),

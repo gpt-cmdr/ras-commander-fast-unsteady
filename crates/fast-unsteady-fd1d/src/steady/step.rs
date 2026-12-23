@@ -647,7 +647,7 @@ impl SteadyCtx {
             t.f12 = false;
             return Ok(false);
         }
-        // Subcritical bracket logic (LAB_1400698d3).
+        // Subcritical: choose the next trial stage from the lower and upper bounds found so far.
         let (f20, f10) = (t.up, t.lo);
         if f10 <= -E38 || E38 <= f20 {
             if f11 <= f15b * 4.0 {

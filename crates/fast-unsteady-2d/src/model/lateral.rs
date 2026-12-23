@@ -735,8 +735,8 @@ impl LateralCoupledModel {
     ) {
         for ((weir, tailwater), flows) in self.river.mesh_laterals.iter().zip(tailwater).zip(flows)
         {
-            for ((piece, &tail), flow) in weir.pieces.iter().zip(tailwater).zip(flows) {
-                *flow = weir.hydraulics(piece, &river.zold, tail).0;
+            for (index, flow) in flows.iter_mut().enumerate().take(weir.pieces.len()) {
+                *flow = weir.hydraulics_in(index, &river.zold, tailwater).0;
             }
         }
     }

@@ -40,12 +40,12 @@ fn chippewa_prototype_comparison() {
         other => panic!("unsupported bridge trial setting {other:?}"),
     }
     .unwrap();
-    // Opt-in, an assumption: the bridge controller takes the rating lookup's value as it is.
-    match std::env::var("FAST_UNSTEADY_DW_TRIAL_BRIDGE_LOOKUP").as_deref() {
-        Ok("direct") => model.use_direct_bridge_lookup(),
-        Err(std::env::VarError::NotPresent) => {}
-        other => panic!("unsupported bridge lookup setting {other:?}"),
-    }
+    // The bridge controller's rated headwater is the lookup's value as it is; the former
+    // `FAST_UNSTEADY_DW_TRIAL_BRIDGE_LOOKUP` is now `FAST_UNSTEADY_BRIDGE_LOOKUP`.
+    assert!(
+        std::env::var_os("FAST_UNSTEADY_DW_TRIAL_BRIDGE_LOOKUP").is_none(),
+        "use FAST_UNSTEADY_BRIDGE_LOOKUP=max|direct|max-direct"
+    );
     let hours: i64 = std::env::var("FAST_UNSTEADY_DW_TRIAL_HOURS")
         .map_or(Ok(2), |value| value.parse())
         .unwrap();

@@ -1,7 +1,7 @@
 # VRAM-resident GPU engine — per-step water-surface envelope and full-length runs (2026-12-17)
 
-One release binary (`--features release,gpu-amg`, dual-arch `sm_61`+`sm_75` CUDA plugin) from
-commit `1a60fac`. GPU runs use `--solver gpu-amg-vram`, its defaults
+One release binary (`--features release,gpu-amg`, dual-arch `sm_61`+`sm_75` CUDA plugin) of
+2026-12-17. GPU runs use `--solver gpu-amg-vram`, its defaults
 and one host thread, unless the row says otherwise. Each run uses the verified pre-solve inputs
 of the unified sprint matrix (`2026-12-17-unified-sprint.md`). The reference is native HEC-RAS
 7.0.2. "Envelope" is the largest per-cell difference of the Summary Output

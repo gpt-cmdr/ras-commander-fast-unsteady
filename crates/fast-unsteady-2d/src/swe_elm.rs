@@ -40,6 +40,28 @@ pub fn face_velocity_components(velocity: [f64; 2], normal: [f64; 2]) -> [f64; 2
 
 /// Plan text of the advecting equation set (Eulerian-Lagrangian shallow water).
 pub const SWE_ELM: &str = "SWE-ELM";
+
+/// On by default: a SWE-ELM storage-area ogee crest under tail water (submerged flow and flow
+/// back into the storage area) is computed by the crest law of the diffusion-wave route, with
+/// its tail-water face points at the section stages of the last accepted sweep. `0` restores the
+/// run-time stop where the tail water rises above the crest.
+pub const SUBMERGED_CREST_ENV: &str = "FAST_UNSTEADY_SWE_SUBMERGED_CREST";
+
+/// Whether [`SUBMERGED_CREST_ENV`] leaves the submerged crest on (the default).
+pub fn submerged_crest_from_env() -> Result<bool, String> {
+    crate::env_switch_default_on(SUBMERGED_CREST_ENV)
+}
+
+/// On by default: a storage-area crest face's velocity is its flow over the wetted crest area,
+/// the section the crest flow passes through. `0` divides by the larger of it and the face's
+/// own section at the tail cell's stage instead.
+pub const CREST_WETTED_AREA_ENV: &str = "FAST_UNSTEADY_SWE_CREST_WETTED_AREA";
+
+/// Whether [`CREST_WETTED_AREA_ENV`] leaves the wetted crest area on (the default).
+pub fn crest_wetted_area_from_env() -> Result<bool, String> {
+    crate::env_switch_default_on(CREST_WETTED_AREA_ENV)
+}
+
 /// Plan text of the local inertia approximation.
 pub const SWE_LIA: &str = "SWE-LIA";
 

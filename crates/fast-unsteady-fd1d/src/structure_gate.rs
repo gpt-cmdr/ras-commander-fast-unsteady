@@ -285,7 +285,10 @@ pub fn read_gate_schedules(sidecar: &str) -> Result<GateSchedules, Refusal> {
             return Err(invalid("duplicate structure node"));
         }
     }
-    if read_groups != groups || read_samples != samples {
+    // The header ordinate total is an allocation bound, not an exact sum: HEC-RAS 7.0.2 also
+    // counts the `.u##` series of gate groups the geometry does not define (BaldEDmbrk p01 writes
+    // `1 252 1 0` above one 126-ordinate group because its `.u02` carries a second, absent gate).
+    if read_groups != groups || read_samples > samples {
         return Err(invalid("counts disagree with the series"));
     }
     Ok(schedules)
@@ -346,5 +349,24 @@ Gate:Gate #1\n\
         assert_eq!(series.opening_at(5.5), 0.1);
         assert_eq!(series.opening_at(6.0), 0.2);
         assert_eq!(series.opening_at(8.0), 0.4);
+    }
+
+    #[test]
+    fn header_ordinate_total_is_an_upper_bound() {
+        // BaldEDmbrk p01: the header counts the ordinates of a `.u##` gate group the
+        // geometry lacks (2 x 2 here), while only the defined group is written.
+        let head = "Number of Gate Groups and Internal Boundaries with Gates\n";
+        let block = "Time Series of Gate Opening Data for:Bald Eagle      Loc Hav         81500   \n\
+      78       1       T       F       F\n\
+Gate:Gate #1     \n\
+       2\n";
+        let rows = format!("{:>8}{:>8}{:>8}{:>8}\n", 0, 6.0, 1, 6.23);
+        let ok = format!("{head}       1       4       1       0\n{block}{rows}");
+        let data = read_gate_schedules(&ok).unwrap();
+        assert_eq!(data[&78]["Gate #1"].opening_at(1.0), 6.23);
+        let short = format!("{head}       1       1       1       0\n{block}{rows}");
+        assert!(read_gate_schedules(&short).is_err());
+        let groups = format!("{head}       2       4       1       0\n{block}{rows}");
+        assert!(read_gate_schedules(&groups).is_err());
     }
 }

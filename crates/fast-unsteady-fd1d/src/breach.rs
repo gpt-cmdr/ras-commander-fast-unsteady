@@ -186,9 +186,11 @@ pub fn read_records(sidecar: &str) -> Result<Vec<Record>, String> {
             || side_slope != number(geometry[4])?
             || record.weir_coefficient <= 0.0
             || record.formation_seconds <= 0.0
+            // A pipe centred on the final invert (BaldEagleDamBrk p01, Upper Levee) grows up from
+            // it from the first step.
             || record.pipe_center.is_some_and(|center| {
                 !(record.pipe_coefficient > 0.0 && record.pipe_coefficient <= 1.0)
-                    || center <= record.final_invert
+                    || center < record.final_invert
                     || record.trigger <= center
             })
         {
@@ -741,6 +743,34 @@ mod tests {
         assert!(even > 0 && upward > 0);
         let open = progress.opening().unwrap();
         assert_eq!((open.top, open.side_slope, open.bottom), (None, 0.0, 585.0));
+    }
+
+    /// The Upper Levee of stock BaldEagleDamBrk p01: a pipe centred on the 565 ft final invert,
+    /// 200 ft wide in two hours. It grows straight up from the invert; one below it is refused.
+    #[test]
+    fn a_pipe_centred_on_the_final_invert_grows_up_from_it() {
+        let levee = |center: &str| {
+            record(&[
+                &[
+                    "6", "3200", ".5", "T", "F", "", "", "", "2.6", "0", "T", "T", "", "0",
+                ],
+                &["200", "565", "", ".5", ".5", "T", "T", "1"],
+                &["572", "0.", "2", center, "T", "F", "F", "", "", "F", "F"],
+                &["2"],
+                &["0", "0", "1", "1"],
+            ])
+        };
+        assert!(read_records(&sidecar(&[levee("564")])).is_err());
+        let growth = read_records(&sidecar(&[levee("565")])).unwrap()[0].growth(580.0);
+        let mut progress = Progress::default();
+        for step in 1..=4 {
+            let end = 144_000.0 + 5.0 * step as f32;
+            let opening = growth
+                .advance(&mut progress, end / 3600.0, 5.0, 572.5)
+                .unwrap();
+            assert_eq!(opening.bottom, 565.0);
+            assert_eq!(opening.top, Some(565.0 + opening.width));
+        }
     }
 
     #[test]

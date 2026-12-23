@@ -63,7 +63,7 @@ mod simd_width {
 
     #[cold]
     fn detect() -> u8 {
-        let host = if std::arch::is_x86_feature_detected!("avx512f") {
+        let host = if cfg!(stable_avx512) && std::arch::is_x86_feature_detected!("avx512f") {
             AVX512
         } else if std::arch::is_x86_feature_detected!("avx2") {
             AVX2
@@ -139,7 +139,7 @@ unsafe fn forward_supernode_avx2(
 
 /// [`forward_supernode`] compiled for AVX-512F (no FMA).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[cfg_attr(stable_avx512, target_feature(enable = "avx512f"))]
 unsafe fn forward_supernode_avx512(
     ls: MatRef<'_, f64>,
     start: usize,
@@ -343,7 +343,7 @@ unsafe fn backward_supernode_avx2(
 
 /// [`backward_supernode`] compiled for AVX-512F (no FMA).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[cfg_attr(stable_avx512, target_feature(enable = "avx512f"))]
 unsafe fn backward_supernode_avx512(
     ls: MatRef<'_, f64>,
     start: usize,
@@ -352,7 +352,42 @@ unsafe fn backward_supernode_avx512(
     tmp: &mut [f64],
 ) {
     // SAFETY: as [`backward_supernode`].
-    unsafe { backward_supernode_body(ls, start, pat, x, tmp) }
+    unsafe { backward_impl::<true>(ls, start, pat, x, tmp) }
+}
+
+/// Two independent four-accumulator dots in one FP64 vector. The triangle
+/// still consumes the two results in descending column order. Duplicating
+/// the four RHS entries keeps the original reduction tree in each half.
+#[cfg(all(target_arch = "x86_64", stable_avx512))]
+#[clippy::msrv = "1.89.0"] // Only compiled with stable_avx512 (build.rs).
+#[target_feature(enable = "avx512f")]
+unsafe fn pair_dot(a: &[f64], b: &[f64], rhs: &[f64]) -> [f64; 2] {
+    use std::arch::x86_64::*;
+    assert_eq!(a.len(), rhs.len());
+    assert_eq!(b.len(), rhs.len());
+    let mut acc = _mm512_setzero_pd();
+    let mut i = 0;
+    // SAFETY: each input has at least four elements left. None of the
+    // loads or stores require alignment. No reduction crosses columns.
+    let mut lanes = [0.0; 8];
+    unsafe {
+        while rhs.len() - i >= 4 {
+            let left = _mm256_loadu_pd(a.as_ptr().add(i));
+            let right = _mm256_loadu_pd(b.as_ptr().add(i));
+            let both = _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(left), right);
+            let v = _mm512_broadcast_f64x4(_mm256_loadu_pd(rhs.as_ptr().add(i)));
+            acc = _mm512_add_pd(acc, _mm512_mul_pd(both, v));
+            i += 4;
+        }
+        _mm512_storeu_pd(lanes.as_mut_ptr(), acc);
+    }
+    let mut x = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    let mut y = (lanes[4] + lanes[5]) + (lanes[6] + lanes[7]);
+    for k in i..rhs.len() {
+        x += a[k] * rhs[k];
+        y += b[k] * rhs[k];
+    }
+    [x, y]
 }
 
 /// The loops of [`backward_supernode`], inlined into each width's wrapper.
@@ -362,6 +397,21 @@ unsafe fn backward_supernode_avx512(
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
 unsafe fn backward_supernode_body(
+    ls: MatRef<'_, f64>,
+    start: usize,
+    pat: &[u32],
+    x: *mut f64,
+    tmp: &mut [f64],
+) {
+    // SAFETY: as above, without the paired kernel.
+    unsafe { backward_impl::<false>(ls, start, pat, x, tmp) }
+}
+
+/// # Safety
+/// As for backward_supernode. PAIRED additionally requires AVX-512F on x86-64.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn backward_impl<const PAIRED: bool>(
     ls: MatRef<'_, f64>,
     start: usize,
     pat: &[u32],
@@ -420,7 +470,30 @@ unsafe fn backward_supernode_body(
     for (ti, &row) in t.iter_mut().zip(pat) {
         *ti = at(row);
     }
-    for j in (0..size).rev() {
+    let mut finish = |j: usize, col: &[f64], bot_sum: f64| {
+        let mut sub_sum = 0.0;
+        for (&xi, &lij) in x_top[j + 1..].iter().zip(&col[j + 1..size]) {
+            sub_sum += lij * xi;
+        }
+        x_top[j] = (x_top[j] - bot_sum - sub_sum) / col[j];
+    };
+    let mut remaining = size;
+    #[cfg(all(target_arch = "x86_64", stable_avx512))]
+    if PAIRED && pat_len >= 16 {
+        let column = |j: usize| ls.col(j).try_as_col_major().unwrap().as_slice();
+        while remaining >= 2 {
+            let j = remaining - 1;
+            let (a, b) = (column(j), column(j - 1));
+            // SAFETY: only the runtime-checked 512-bit wrapper requests pairing.
+            let [u, v] = unsafe { pair_dot(&a[size..size + pat_len], &b[size..size + pat_len], t) };
+            finish(j, a, u);
+            finish(j - 1, b, v);
+            remaining -= 2;
+        }
+    }
+    while remaining > 0 {
+        remaining -= 1;
+        let j = remaining;
         let col = ls.col(j).try_as_col_major().unwrap().as_slice();
         let bot = &col[size..size + pat_len];
         let mut s0 = 0.0;
@@ -439,11 +512,7 @@ unsafe fn backward_supernode_body(
         for i in chunks * 4..pat_len {
             bot_sum += bot[i] * t[i];
         }
-        let mut sub_sum = 0.0;
-        for (&xi, &lij) in x_top[j + 1..].iter().zip(&col[j + 1..size]) {
-            sub_sum += lij * xi;
-        }
-        x_top[j] = (x_top[j] - bot_sum - sub_sum) / col[j];
+        finish(j, col, bot_sum);
     }
 }
 
@@ -4061,7 +4130,11 @@ mod simd_tests {
 
     /// Per-column scatter, the general loop (with and without pattern rows), and faer's dense
     /// kernels.
-    const SHAPES: [(usize, usize, usize); 6] = [
+    const SHAPES: [(usize, usize, usize); 10] = [
+        (9, 16, 1),
+        (10, 17, 0),
+        (11, 18, 4),
+        (12, 19, 2),
         (6, 40, 25),
         (8, 17, 17),
         (20, 50, 30),
@@ -4076,7 +4149,7 @@ mod simd_tests {
         if std::arch::is_x86_feature_detected!("avx2") {
             widths.push(("avx2", forward_supernode_avx2, backward_supernode_avx2));
         }
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if cfg!(stable_avx512) && std::arch::is_x86_feature_detected!("avx512f") {
             widths.push((
                 "avx512",
                 forward_supernode_avx512,

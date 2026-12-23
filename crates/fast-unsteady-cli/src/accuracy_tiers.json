@@ -4,27 +4,27 @@
   "evidence": {
     "rescore-ce73515": {
       "sha256": "7eae40d2c1f13d368a09dbcbfe4d3270fef6512891fe711bbef846748bf9c9ba",
-      "description": "Windows release-matrix native verdicts: 107 compare reports from the PR #46 v5 full gate at ce73515 (run full-20261209T0155Z), rescored with compare.py e19e65e. 0 errors; 102 L1 / 5 L2 (BE17DirectOnly, fd-3r-pardiso-faer, fd-jh-pardiso-faer, fv-jh04-faer, fv-jh04-mkl). accuracy_tier_rows.json lists every report with the route and solver the CLI recorded for it."
+      "description": "Windows release-matrix native verdicts: 107 compare reports from the full gate of 2026-12-09, rescored with compare.py. 0 errors; 102 L1 / 5 L2 (BE17DirectOnly, fd-3r-pardiso-faer, fd-jh-pardiso-faer, fv-jh04-faer, fv-jh04-mkl). accuracy_tier_rows.json lists every report with the route and solver the CLI recorded for it."
     },
     "gate-ce73515": {
       "sha256": "7edac31ca96a65d02403b6cc5a0b8e49ec0a30fb128f1bdb18e49c508d1504ed",
-      "description": "Qualification receipt of the run the rescore scored (PR #46 v5 full gate, ce73515): all phases rc 0, 93/93 release-matrix rows bitwise to frozen r1-1a96891."
+      "description": "Qualification receipt of the run the rescore scored (full gate of 2026-12-09): all phases rc 0, 93/93 release-matrix rows bitwise to the frozen reference build."
     },
     "gate-pr46-merged": {
       "sha256": "7a164071c70ee5d6f60ad186e1cd7645333efd2d399b0e107c92a26584dc5119",
-      "description": "PR #46 merged-head gate (738746a): 93/93 release-matrix rows bitwise to r1-1a96891."
+      "description": "Merged-head gate: 93/93 release-matrix rows bitwise to the frozen reference build."
     },
     "gate-pr50": {
       "sha256": "79fa7871914c12fbd0716ebf52383c9b71c3bf9bfcdc4e8c43cb33d88e602c22",
-      "description": "PR #50 combined gate (90b6f7da): 93/93 release-matrix rows bitwise to r1-1a96891, 8/8 DW CLI rows L1 against native HEC-RAS 7.0.2."
+      "description": "Combined gate: 93/93 release-matrix rows bitwise to the frozen reference build, 8/8 DW CLI rows L1 against native HEC-RAS 7.0.2."
     },
     "gate-pr39": {
       "sha256": "4cc9b0ade068fa7957a76a89a41630784101ef24cd28ec923eeeabfce83d1858",
-      "description": "PR #39 gate (08857958): 93/93 release-matrix rows bitwise to r1-1a96891, 8/8 DW CLI rows L1 against native HEC-RAS 7.0.2."
+      "description": "Earlier gate: 93/93 release-matrix rows bitwise to the frozen reference build, 8/8 DW CLI rows L1 against native HEC-RAS 7.0.2."
     },
     "aq-addendum": {
       "sha256": "9386c621b0c08b1c28ee296a507f50a0fb80bb8c312df65fac19f54ae7e8dfa9",
-      "description": "Accelerator qualification (AQ) addendum, closed 2026-12-09, Linux x86_64 (oneMKL). SWE-ELM Chippewa p02: the Linux oneMKL CPU path (main d2a2ac84) is not at parity with native HEC-RAS (0.165771 ft, 314 wet/dry changes); the GPU AMG path is not qualified. Diffusion-wave GPU AMG qualified at L2."
+      "description": "Accelerator qualification (AQ) addendum, closed 2026-12-09, Linux x86_64 (oneMKL). SWE-ELM Chippewa p02: the Linux oneMKL CPU path is not at parity with native HEC-RAS (0.165771 ft, 314 wet/dry changes); the GPU AMG path is not qualified. Diffusion-wave GPU AMG qualified at L2."
     }
   },
   "entries": [

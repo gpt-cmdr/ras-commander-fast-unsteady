@@ -14,11 +14,16 @@
 //! +0.0 when there are no warmup steps and -0.0 when there are, on the first row only.
 //! The first row's `Time` is +0.0 when there are warmup steps and -0.0 when there are none.
 //!
-//! No retained result covers three cases: an area without a connection in a plan with warmup
-//! steps, an area without a connection with a zero ramp, and a plan that starts from a restart
-//! file. By default the first two keep 0 on the first row, with -0.0 in its `Time`;
-//! `--experimental-first-row-rule` applies the rule to them as an assumption. A restart start is
-//! refused before the run. The routine that sets the first-row values is not identified.
+//! An area without a connection, no warmup steps and a zero ramp follows the rule too: HEC-RAS
+//! 7.0.2 reports the unramped start value on the first row of the m012k benchmark mesh (12,926
+//! cells, two inflow lines of 74.98 and 116.77 cfs, rain on grid) on both its diffusion-wave and
+//! SWE-ELM runs, with +0.0 on the dry faces.
+//!
+//! No retained result covers two cases: an area without a connection in a plan with warmup
+//! steps, and a plan that starts from a restart file. By default the first keeps 0 on the first
+//! row, with -0.0 in its `Time`; `--experimental-first-row-rule` applies the rule to it as an
+//! assumption. A restart start is refused before the run. The routine that sets the first-row
+//! values is not identified.
 
 /// What an imposed-flow line reports as its flow on the first output row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,15 +67,15 @@ impl StartRow {
     }
 
     /// The rule as a run applies it. `connected` says whether the area has a connection (the
-    /// joint warmup runs there). Without one, no retained result covers warmup steps or a zero
-    /// ramp: the first row then reports 0 (+0.0) unless `unverified` asks for the rule there too.
+    /// joint warmup runs there). Without one, no retained result covers warmup steps: the first
+    /// row then reports 0 (+0.0) unless `unverified` asks for the rule there too.
     pub(crate) fn of_run(
         count: usize,
         ramp_seconds: i64,
         connected: bool,
         unverified: bool,
     ) -> Self {
-        if !connected && !unverified && (count > 0 || ramp_seconds == 0) {
+        if !connected && !unverified && count > 0 {
             return Self {
                 flows: StartFlows::Zero,
                 dry_face_positive: true,
@@ -147,7 +152,7 @@ mod tests {
 
     #[test]
     fn cases_without_a_retained_result_report_zero_unless_asked() {
-        for (count, ramp) in [(20, HOUR), (20, 0), (0, 0)] {
+        for (count, ramp) in [(20, HOUR), (20, 0)] {
             let row = StartRow::of_run(count, ramp, false, false);
             assert_eq!(row.first_row(), FlowRow::Zero, "{count} {ramp}");
             assert!(row.dry_face_positive);
@@ -156,7 +161,12 @@ mod tests {
         }
         // The cases the retained results cover follow the rule either way.
         for unverified in [false, true] {
-            for (count, ramp, connected) in [(0, HOUR, false), (20, HOUR, true), (0, 0, true)] {
+            for (count, ramp, connected) in [
+                (0, HOUR, false),
+                (20, HOUR, true),
+                (0, 0, true),
+                (0, 0, false),
+            ] {
                 let row = StartRow::of_run(count, ramp, connected, unverified);
                 assert_eq!(row, StartRow::of(count, ramp, connected), "{count} {ramp}");
             }

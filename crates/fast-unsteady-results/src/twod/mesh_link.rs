@@ -13,8 +13,9 @@ pub struct MeshLinkGeometry {
     /// datasets are written, and `Structure Variables` only with a finite `reference_station`
     /// (see `add_connection`).
     pub gate_name: String,
-    /// Optional culvert group name and its endpoint cells.
-    pub culvert: Option<(String, [i32; 2])>,
+    /// The connection's culvert groups, if any: each group's name and the headwater and
+    /// tailwater cell of each of its barrels.
+    pub culvert: Option<Vec<(String, [Vec<i32>; 2])>>,
     pub equation_weir: bool,
     pub node_pointer: i32,
     pub starting_station: f32,
@@ -49,7 +50,8 @@ pub struct BreachRow {
 pub struct MeshLinkSample {
     pub breach: Option<BreachRow>,
     pub gate: [f32; 6],
-    pub culvert: Option<[f32; 5]>,
+    /// One `Culvert Groups` row per culvert group of the geometry, in its order.
+    pub culvert: Option<Vec<[f32; 5]>>,
     pub structure: [f32; 5],
     pub weir: [f32; 9],
     pub segment_flows: Vec<f32>,
@@ -163,7 +165,7 @@ fn add_connection(
         || (0..2).any(|k| g.face_points[k].len() != g.face_point_stations[k].len())
         || samples.iter().any(|s| {
             s.segment_flows.len() != n
-                || s.culvert.is_some() != g.culvert.is_some()
+                || s.culvert.as_ref().map(Vec::len) != g.culvert.as_ref().map(Vec::len)
                 || s.breach.is_some() != g.breach_station.is_some()
                 || s.segment_stages.iter().any(|v| v.len() != n)
                 || (0..2).any(|k| s.cells[k].len() != g.cells[k].len())
@@ -210,10 +212,10 @@ fn add_connection(
                     g.gate_cells[k].as_slice(),
                 )
             });
-            let culvert_cells = g.culvert.as_ref().map(|(name, endpoints)| {
+            let culvert_cells = g.culvert.iter().flatten().map(|(name, cells)| {
                 (
                     format!("{info}/Gates and Culverts/{name}/Culvert CL Cell {tag}"),
-                    &endpoints[k..=k],
+                    cells[k].as_slice(),
                 )
             });
             for (name, values) in gate_cells.into_iter().chain(culvert_cells).chain([
@@ -292,11 +294,11 @@ fn add_connection(
                 ])],
             );
         }
-        if let Some((name, _)) = &g.culvert {
+        for (group, (name, _)) in g.culvert.iter().flatten().enumerate() {
             add(
                 format!("{conn}/Culvert Groups/{name}"),
                 5,
-                values(&|s| s.culvert.as_ref().unwrap()),
+                values(&|s| s.culvert.as_ref().map_or(&[][..], |rows| &rows[group][..])),
                 vec![variable_unit(&[
                     ("Culvert Flow", "cfs"),
                     ("Stage HW", "ft"),

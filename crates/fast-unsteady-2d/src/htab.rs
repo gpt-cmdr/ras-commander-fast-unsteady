@@ -40,7 +40,7 @@ impl HydraulicTables {
 /// One memo slot per face, keyed by the elevation's bits. `face_section` is a pure function of
 /// the face's curve, length, elevation and Manning scale, so a hit returns exactly what the call
 /// would compute. Callers repeat their previous elevation for a face 67-89% of the time
-/// (perf-3 repeat probe). Each slot is a sequence lock, so the opt-in worker pool may read and
+/// (repeat probe). Each slot is a sequence lock, so the opt-in worker pool may read and
 /// fill slots concurrently: a reader that races a writer just computes the value itself.
 #[derive(Default)]
 pub(crate) struct FaceMemo {

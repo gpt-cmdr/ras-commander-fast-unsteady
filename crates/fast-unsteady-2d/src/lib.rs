@@ -22,6 +22,7 @@ pub mod forcing;
 mod gate_coupling;
 pub mod geometry;
 pub mod htab;
+pub mod hydro;
 pub mod infiltration;
 pub mod mesh;
 pub mod mesh_connection;

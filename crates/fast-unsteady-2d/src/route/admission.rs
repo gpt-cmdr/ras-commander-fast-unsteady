@@ -1,9 +1,9 @@
 //! Admission scaffolding for the p06/p17 release slots.
 //!
-//! This module adds mechanisms and no behaviour: every switch in it is `false`, no refusal carries
-//! a [`Gate`] yet, and [`solver_refusal`] refuses only the opt-in AMG solvers outside the
-//! diffusion-wave engines. A slot turns its part on in its own pull request and only after its
-//! native comparison passes.
+//! A slot turns its part on in its own pull request and only after its native comparison passes.
+//! In the switch matrix only the gated same-mesh cells are on (stock BaldEagle p06 and its
+//! components); [`solver_refusal`] refuses the opt-in AMG solvers outside the diffusion-wave
+//! engines.
 //!
 //! - [`Gate`] and [`GateSet`]: an opt-in that waives one tagged refusal, never a whole key, and
 //!   that also works on coupled (1D + 2D) plans.
@@ -69,11 +69,17 @@ pub enum Gate {
     /// A prescribed sluice-gate group through a finite-difference lateral structure into a
     /// diffusion-wave area.
     LateralGate2d,
+    /// Mode-32 SA/2D bridges inside one 2D flow area (rating-curve drag on the bridge faces),
+    /// on a fixed-step 2D-only diffusion-wave or SWE-ELM area ([`crate::bridge`]).
+    Bridges2d,
+    /// Flow hydrographs on internal boundary-condition lines of a standalone diffusion-wave
+    /// area, as cell volume sources ([`crate::boundary::InternalLine`]).
+    InternalLine2d,
 }
 
 impl Gate {
     /// Every gate, in declaration order.
-    pub const ALL: [Gate; 18] = [
+    pub const ALL: [Gate; 20] = [
         Self::CoupledBridges,
         Self::DirectInterface,
         Self::CoupledSweElm,
@@ -92,6 +98,8 @@ impl Gate {
         Self::CoupledMultipleAreas,
         Self::LateralCulvert2d,
         Self::LateralGate2d,
+        Self::Bridges2d,
+        Self::InternalLine2d,
     ];
 
     /// The key `--allow-unqualified-feature` accepts and the capability report names.
@@ -115,6 +123,8 @@ impl Gate {
             Self::CoupledMultipleAreas => super::COUPLED_MULTI_AREA,
             Self::LateralCulvert2d => super::LATERAL_CULVERT_2D,
             Self::LateralGate2d => super::LATERAL_GATE_2D,
+            Self::Bridges2d => crate::bridge::KEY,
+            Self::InternalLine2d => crate::boundary::INTERNAL_LINE_KEY,
         }
     }
 
@@ -246,17 +256,19 @@ pub mod structures {
     pub const SAME_MESH_WEIR_COURANT: bool = false;
     /// Same-mesh weir-only connection with rain and Courant stepping (integration owner).
     pub const SAME_MESH_WEIR_RAIN_COURANT: bool = false;
-    /// Same-mesh gated connection with gridded rain.
-    pub const SAME_MESH_GATED_RAIN: bool = false;
-    /// Same-mesh gated connection with Courant stepping.
-    pub const SAME_MESH_GATED_COURANT: bool = false;
-    /// Same-mesh gated connection with rain and Courant stepping (integration owner).
-    pub const SAME_MESH_GATED_RAIN_COURANT: bool = false;
-    /// Same-mesh gated connection with rain and a curve-number layer (integration owner).
-    pub const SAME_MESH_GATED_RAIN_CURVE_NUMBER: bool = false;
-    /// Same-mesh gated connection with rain, Courant stepping and a curve-number layer: the
-    /// combination of BaldEagle p06 (integration owner).
-    pub const SAME_MESH_GATED_RAIN_COURANT_CURVE_NUMBER: bool = false;
+    // The five gated cells are on. Each has its own derived BaldEagle plan, L2 against its
+    // one-core HEC-RAS 7.0.2 native (docs/same-mesh-connections.md, "Parity").
+    /// Same-mesh gated connection with gridded rain (p06 without its loss layers, 20 s step).
+    pub const SAME_MESH_GATED_RAIN: bool = true;
+    /// Same-mesh gated connection with Courant stepping (p06 without rain or loss layers).
+    pub const SAME_MESH_GATED_COURANT: bool = true;
+    /// Same-mesh gated connection with rain and Courant stepping (p06 without its loss layers).
+    pub const SAME_MESH_GATED_RAIN_COURANT: bool = true;
+    /// Same-mesh gated connection with rain and a curve-number layer (p06 on a 20 s step).
+    pub const SAME_MESH_GATED_RAIN_CURVE_NUMBER: bool = true;
+    /// Same-mesh gated connection with rain, Courant stepping and a curve-number layer: stock
+    /// BaldEagle p06.
+    pub const SAME_MESH_GATED_RAIN_COURANT_CURVE_NUMBER: bool = true;
     /// SA/2D connection between two 2D flow areas with Courant stepping.
     pub const MESH_LINK_COURANT: bool = false;
 }
@@ -570,6 +582,9 @@ mod admission_tests {
         assert_eq!(Gate::LateralGate2d.name(), "structure.lateral_gate_to_2d");
         assert!(Gate::LateralCulvert2d.applies_to_coupled());
         assert!(Gate::LateralGate2d.applies_to_coupled());
+        assert_eq!(Gate::Bridges2d.name(), "geometry.2d_bridges");
+        assert_eq!(Gate::parse("geometry.2d_bridges"), Some(Gate::Bridges2d));
+        assert!(!Gate::Bridges2d.applies_to_coupled());
     }
 
     #[test]
@@ -639,13 +654,18 @@ mod admission_tests {
         }
     }
 
-    /// Nothing is admitted until a slot flips its own cell with a passing native comparison. The
-    /// pooled forms and every other structure have no cell at all.
+    /// Nothing is admitted until a slot flips its own cell with a passing native comparison: only
+    /// the gated same-mesh cells have one. The pooled forms and every other structure have no
+    /// cell at all.
     #[test]
-    fn every_cell_is_off() {
+    fn only_the_gated_same_mesh_cells_are_on() {
         for form in StructureForm::ALL {
             for combo in COMBOS {
-                assert!(!cell(form, combo), "{form:?} {combo:?}");
+                assert_eq!(
+                    cell(form, combo),
+                    form == StructureForm::SameMeshGated,
+                    "{form:?} {combo:?}"
+                );
             }
         }
         assert!(areas_gap(1, (true, true, true)).is_none());

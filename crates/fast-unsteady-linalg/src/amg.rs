@@ -39,18 +39,21 @@
 //! | `FAST_UNSTEADY_AMG_CHEB_DEGREE` | `2` | Chebyshev polynomial degree, 1 to 16. |
 //! | `FAST_UNSTEADY_AMG_CHEB_RATIO` | `4` | Ratio of the largest to the smallest eigenvalue the Chebyshev polynomial damps, above 1. |
 //!
-//! With the `amg-parallel` feature the worker threads form one persistent `rayon` pool per thread
-//! count instead of fresh OS threads for every kernel. The outer FCG residual, the cycle's
+//! With the `amg-parallel` feature the worker threads form one persistent `rayon` pool per solver
+//! driver instead of fresh OS threads for every kernel. The outer FCG residual, the cycle's
 //! operator applications and the dot products stay in FP64 whatever the cycle precision; only the
 //! preconditioner application runs in FP32, and the coarsest dense Cholesky factor stays FP64.
 
+mod spmv;
 use crate::spd_reuse;
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
 use std::ops::{Add, AddAssign, Mul, Sub, SubAssign};
 #[cfg(not(feature = "amg-parallel"))]
 use std::sync::Condvar;
+#[cfg(not(feature = "amg-parallel"))]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Barrier, Mutex, OnceLock};
+use std::sync::{Barrier, OnceLock};
 
 /// Sentinel aggregate ID for isolated (zero off-diagonal) rows solved directly by the fine smoother.
 const UNAGGREGATED: u32 = u32::MAX;
@@ -446,19 +449,27 @@ impl<T> SharedMut<T> {
 
 /// The persistent worker pool for `threads` workers (`None` if it could not be created).
 #[cfg(feature = "amg-parallel")]
-fn par_pool(threads: usize) -> Option<&'static rayon::ThreadPool> {
-    static POOLS: [OnceLock<Option<rayon::ThreadPool>>; MAX_AMG_THREADS + 1] =
-        [const { OnceLock::new() }; MAX_AMG_THREADS + 1];
+fn par_pool(threads: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    // Dedicated to the calling driver. A process-wide pool would inherit the
+    // first storm's affinity and serialize unrelated barrier sweeps.
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Option<std::sync::Arc<rayon::ThreadPool>>> = const {std::cell::RefCell::new(None)};
+    }
     let threads = threads.clamp(1, MAX_AMG_THREADS);
-    POOLS[threads]
-        .get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
+    LOCAL.with_borrow_mut(|slot| {
+        if slot
+            .as_ref()
+            .is_none_or(|pool| pool.current_num_threads() != threads)
+        {
+            *slot = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|index| format!("amg-worker-{index}"))
                 .build()
                 .ok()
-        })
-        .as_ref()
+                .map(std::sync::Arc::new);
+        }
+        slot.clone()
+    })
 }
 
 /// Rows per chunk when `n` rows are split over `threads` workers.
@@ -524,15 +535,13 @@ fn par_dot(par: Par, a: &[f64], b: &[f64]) -> f64 {
     par_sum(par, a.len(), |lo, hi| dot(&a[lo..hi], &b[lo..hi]))
 }
 
-/// Start a barrier-based sweep on the persistent pool. The sweep lock keeps two solvers from
-/// interleaving their barrier rounds on the same workers.
+/// Start a barrier-based sweep on this driver's private persistent pool.
 #[cfg(feature = "amg-parallel")]
 fn run_sweep_workers(
     threads: usize,
     allow_spawn: impl Fn(usize) -> bool,
     worker: impl Fn(usize, &Barrier) + Sync,
 ) -> bool {
-    static SWEEP_LOCK: Mutex<()> = Mutex::new(());
     if !(0..threads).all(allow_spawn) {
         return false;
     }
@@ -543,9 +552,6 @@ fn run_sweep_workers(
         return false;
     }
     let barrier = Barrier::new(threads);
-    let _guard = SWEEP_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     pool.broadcast(|context| worker(context.index(), &barrier));
     true
 }
@@ -753,19 +759,8 @@ impl SymCsr {
 
     #[inline]
     fn spmv_range(&self, row_start: usize, row_end: usize, x: &[f64], y_out: &mut [f64]) {
-        let diag = &self.diag;
-        let row_ptr = &self.row_ptr;
-        let col_idx = &self.col_idx;
-        let off_val = &self.off_val;
-        for (local, i) in (row_start..row_end).enumerate() {
-            let mut sum = diag[i] * x[i];
-            let s = row_ptr[i] as usize;
-            let e = row_ptr[i + 1] as usize;
-            for k in s..e {
-                sum += off_val[k] * x[col_idx[k] as usize];
-            }
-            y_out[local] = sum;
-        }
+        debug_assert_eq!(y_out.len(), row_end - row_start);
+        self.product(row_start, x, None, y_out);
     }
 
     /// Forward Gauss-Seidel sweep starting from `x = 0`: solves `(D + L) x = b`.
@@ -808,15 +803,8 @@ impl SymCsr {
     /// Residual rows `lo..hi` of `r = b - A x`, written to `r_out[0..hi - lo]`.
     #[inline]
     fn residual_range(&self, lo: usize, hi: usize, b: &[f64], x: &[f64], r_out: &mut [f64]) {
-        for (local, i) in (lo..hi).enumerate() {
-            let mut sum = self.diag[i] * x[i];
-            let s = self.row_ptr[i] as usize;
-            let e = self.row_ptr[i + 1] as usize;
-            for k in s..e {
-                sum += self.off_val[k] * x[self.col_idx[k] as usize];
-            }
-            r_out[local] = b[i] - sum;
-        }
+        debug_assert_eq!(r_out.len(), hi - lo);
+        self.product(lo, x, Some(b), r_out);
     }
 
     /// Residual `r = b - A x` (sequential, or row chunks on the worker threads).
@@ -3787,7 +3775,7 @@ mod tests {
     }
 
     /// 2D Poisson + mass upper-triangular SPD matrix (size `side x side`).
-    fn poisson_2d(side: usize, mass: f64) -> CsrMatrix {
+    pub(super) fn poisson_2d(side: usize, mass: f64) -> CsrMatrix {
         let n = side * side;
         let mut row_ptr = vec![0];
         let mut col_idx = Vec::with_capacity(3 * n);

@@ -20,6 +20,11 @@ const STAGE: [f64; 4] = [106.0, 101.5, 106.0, 101.5];
 
 /// The transfers of a piping step, and its output row.
 fn piping_step(gated: bool) -> (Vec<Transfer>, MeshLinkSample) {
+    piping_step_at(gated, 1.0)
+}
+
+/// [`piping_step`] in a step that moves `fraction` of the connection's flow.
+fn piping_step_at(gated: bool, fraction: f32) -> (Vec<Transfer>, MeshLinkSample) {
     let (link, area) = breached(gated);
     let beds = CellBeds::of(&area.mesh);
     let mut states = [BreachState::default()];
@@ -35,6 +40,7 @@ fn piping_step(gated: bool) -> (Vec<Transfer>, MeshLinkSample) {
         last: Default::default(),
         tolerance: None,
         applied: Default::default(),
+        fraction,
     }
     .evaluate(&STAGE)
     .unwrap();
@@ -67,6 +73,19 @@ fn the_pipe_beside_a_gate_moves_water_between_the_cells() {
         sample.segment_flows[0],
         gate.headwater_flow() + pipe.headwater_flow()
     );
+}
+
+/// A combined warm-up step moves part of the flow, and its settled test sees that part.
+#[test]
+fn a_warm_up_step_moves_part_of_the_flow_the_law_gives() {
+    let (whole, _) = piping_step(true);
+    let (part, _) = piping_step_at(true, 0.25);
+    assert_eq!(whole.len(), part.len());
+    for (whole, part) in whole.iter().zip(&part) {
+        assert_eq!(part.headwater_flow(), 0.25 * whole.headwater_flow());
+        assert_eq!(part.slope, 0.25 * whole.slope);
+        assert_eq!(part.evaluated, 0.25 * whole.evaluated);
+    }
 }
 
 #[test]

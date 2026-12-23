@@ -15,12 +15,14 @@
 //! at warm-up theta 0.8: Ungaged_area p03, 1D ledger row 74, graded input u9e762e612600 (1D Theta
 //! 0.6, one warm-up step). Other admitted values are interpolated.
 //!
-//! A plan with more than one warm-up step (`1D-2D Number of Warmup Steps` > 1) and a warm-up theta
-//! different from `1D Theta` is refused under `plan.theta_warmup` ([`MULTI_STEP_WARMUP`]): the
-//! engine's warm-up steps with `1D Theta`, only one warm-up step at a different warm-up theta is
-//! measured, and over several steps the engine may run a different scheme from HEC-RAS. Lifting
-//! the refusal needs a derived native run with 3 warm-up steps at warm-up theta 0.8 and `1D Theta`
-//! 0.6 (not requested).
+//! A 1D-only plan with more than one warm-up step (`1D-2D Number of Warmup Steps` > 1) and a
+//! warm-up theta different from `1D Theta` is admitted: HEC-RAS 7.0.2 steps such a warm-up with
+//! `1D Theta` too. Derived one-core Wine natives (2026-12-21) are L1 against the engine:
+//! Ungaged_area p03 with 4 warm-up steps at warm-up theta 0.8 and `1D Theta` 0.6 (48 of 48, also
+//! with a 0.25 h warm-up time step), and JunctionHydraulics p01 with its 20 warm-up steps at
+//! warm-up theta 0.6 and `1D Theta` 1 (57 of 57). Stepping the warm-up with the warm-up theta
+//! instead misses L1 on all three (0.0016 ft and 0.018 ft). A plan with 2D areas keeps the refusal
+//! under `plan.theta_warmup` ([`MULTI_STEP_WARMUP`]); nothing measures it there.
 
 /// Capability and refusal key for `1D Theta`.
 pub const THETA_KEY: &str = "plan.theta";
@@ -116,29 +118,34 @@ pub fn fd_theta(theta: f64) -> Result<Option<String>, String> {
 }
 
 /// The start of the refusal detail for a multi-step warm-up whose warm-up theta differs from
-/// `1D Theta`; [`fd_theta_warmup`] appends the two values and the step count.
-pub const MULTI_STEP_WARMUP: &str =
-    "multi-step warm-up with warm-up theta ≠ 1D Theta: engine warm-up uses 1D Theta; unmeasured";
+/// `1D Theta` on a plan with 2D areas; [`fd_theta_warmup`] appends the two values and the step
+/// count.
+pub const MULTI_STEP_WARMUP: &str = "multi-step warm-up with warm-up theta ≠ 1D Theta beside 2D areas: \
+     engine warm-up uses 1D Theta; unmeasured";
 
 /// The finite-difference verdict on `1D Theta Warmup` (key [`THETA_WARMUP_KEY`]): `Ok(None)` for
-/// the default 1, `Ok(Some(detail))` for an admitted value, `Err(detail)` for a refused one.
+/// the default 1 (or, on a 1D-only plan, any value the warm-up does not read), `Ok(Some(detail))`
+/// for an admitted value, `Err(detail)` for a refused one.
 ///
 /// In order: a value outside the range of [`fd_theta`] is refused as unmeasured; then, with more
-/// than one warm-up step (`warmup_steps` > 1), a warm-up theta that differs from `theta` is refused
-/// with [`MULTI_STEP_WARMUP`]. The two are the stored float32 values, compared exactly. One step, no
-/// steps or equal values keep the in-range verdict: the admitted detail gives the value and states
-/// that it is read, that a 1D-only warm-up steps with `1D Theta`, and where the L1 evidence is.
+/// than one warm-up step (`warmup_steps` > 1) on a plan that is not `one_d_only`, a warm-up theta
+/// that differs from `theta` is refused with [`MULTI_STEP_WARMUP`]. The two are the stored
+/// float32 values, compared exactly. Every other in-range value is admitted: the detail gives the
+/// value and states that it is read, that a 1D-only warm-up steps with `1D Theta`, and where the
+/// L1 evidence is.
 pub fn fd_theta_warmup(
     theta_warmup: f64,
     theta: f64,
     warmup_steps: f64,
+    one_d_only: bool,
 ) -> Result<Option<String>, String> {
     const NAME: &str = "1D Theta Warmup";
     let evidence = classify(theta_warmup);
     if evidence == ThetaEvidence::Unmeasured {
         return Err(refused(NAME, theta_warmup));
     }
-    if warmup_steps > 1.0 && theta_warmup != theta {
+    let multi_step = warmup_steps > 1.0 && theta_warmup != theta;
+    if multi_step && !one_d_only {
         return Err(format!(
             "{MULTI_STEP_WARMUP} ({NAME} = {}, 1D Theta = {}, {warmup_steps} warm-up steps)",
             shown(theta_warmup),
@@ -146,7 +153,14 @@ pub fn fd_theta_warmup(
         ));
     }
     match evidence {
-        ThetaEvidence::Default => Ok(None),
+        ThetaEvidence::Default if !multi_step => Ok(None),
+        _ if multi_step => Ok(Some(format!(
+            "{NAME} = {}: read; a 1D-only warm-up of {warmup_steps} steps uses 1D Theta = {}; \
+             L1 evidence on derived 4-step (Ungaged_area p03) and 20-step (JunctionHydraulics \
+             p01) warm-ups",
+            shown(theta_warmup),
+            shown(theta)
+        ))),
         _ => Ok(Some(format!(
             "{NAME} = {}: read; 1D-only warm-up uses 1D Theta; L1 evidence at warm-up 0.8 \
              (row 74, u9e762e612600); interpolated elsewhere in [0.6, 1]",
@@ -260,7 +274,7 @@ mod tests {
     #[test]
     fn warmup_verdicts_follow_the_same_range() {
         // One warm-up step, 1D Theta 1: only the range decides.
-        let one_step = |warmup: f64| fd_theta_warmup(warmup, 1.0, 1.0);
+        let one_step = |warmup: f64| fd_theta_warmup(warmup, 1.0, 1.0, false);
         assert_eq!(one_step(1.0), Ok(None));
         for v in [0.6_f32, 0.8, 0.9] {
             assert_eq!(one_step(f32_value(v)), Ok(Some(admitted_warmup_detail(v))));
@@ -281,51 +295,77 @@ mod tests {
     }
 
     #[test]
-    fn multi_step_warmup_needs_the_warmup_theta_to_equal_1d_theta() {
+    fn multi_step_warmup_beside_2d_areas_needs_the_warmup_theta_to_equal_1d_theta() {
         let (theta, warmup) = (f32_value(0.6), f32_value(0.8));
+        let with_2d = |w: f64, t: f64, steps: f64| fd_theta_warmup(w, t, steps, false);
         // 1 step, unequal (Ungaged_area p03, ledger row 74): the in-range verdict.
         assert_eq!(
-            fd_theta_warmup(warmup, theta, 1.0),
+            with_2d(warmup, theta, 1.0),
             Ok(Some(admitted_warmup_detail(0.8)))
         );
         // 1 step, equal.
         assert_eq!(
-            fd_theta_warmup(theta, theta, 1.0),
+            with_2d(theta, theta, 1.0),
             Ok(Some(admitted_warmup_detail(0.6)))
         );
         // 2 steps, equal.
         assert_eq!(
-            fd_theta_warmup(theta, theta, 2.0),
+            with_2d(theta, theta, 2.0),
             Ok(Some(admitted_warmup_detail(0.6)))
         );
-        assert_eq!(fd_theta_warmup(1.0, 1.0, 20.0), Ok(None));
+        assert_eq!(with_2d(1.0, 1.0, 20.0), Ok(None));
         // 2 steps, unequal: refused, the values and the step count appended.
         assert_eq!(
-            fd_theta_warmup(warmup, theta, 2.0),
+            with_2d(warmup, theta, 2.0),
             Err(
-                "multi-step warm-up with warm-up theta ≠ 1D Theta: engine warm-up uses 1D Theta; \
-                 unmeasured (1D Theta Warmup = 0.8, 1D Theta = 0.6, 2 warm-up steps)"
+                "multi-step warm-up with warm-up theta ≠ 1D Theta beside 2D areas: engine \
+                 warm-up uses 1D Theta; unmeasured (1D Theta Warmup = 0.8, 1D Theta = 0.6, 2 \
+                 warm-up steps)"
                     .to_owned()
             )
         );
-        // The default warm-up theta 1 against a 1D Theta of 0.8 over 30 steps (Manning'snCalibra).
+        // The default warm-up theta 1 against a 1D Theta of 0.8 over 30 steps.
         assert_eq!(
-            fd_theta_warmup(1.0, f32_value(0.8), 30.0),
+            with_2d(1.0, f32_value(0.8), 30.0),
             Err(format!(
                 "{MULTI_STEP_WARMUP} (1D Theta Warmup = 1, 1D Theta = 0.8, 30 warm-up steps)"
             ))
         );
         // No warm-up steps: nothing to compare.
         assert_eq!(
-            fd_theta_warmup(warmup, theta, 0.0),
+            with_2d(warmup, theta, 0.0),
             Ok(Some(admitted_warmup_detail(0.8)))
         );
         // Out of range is refused as out of range, whatever the steps.
         assert_eq!(
-            fd_theta_warmup(f32_value(0.59), theta, 2.0),
-            fd_theta_warmup(f32_value(0.59), 1.0, 1.0)
+            with_2d(f32_value(0.59), theta, 2.0),
+            with_2d(f32_value(0.59), 1.0, 1.0)
         );
         // Exact comparison: one float32 step apart is different.
-        assert!(fd_theta_warmup(f32_value(1.0_f32.next_down()), 1.0, 2.0).is_err());
+        assert!(with_2d(f32_value(1.0_f32.next_down()), 1.0, 2.0).is_err());
+    }
+
+    #[test]
+    fn a_1d_only_multi_step_warmup_is_admitted_at_any_in_range_warmup_theta() {
+        let one_d = |w: f64, t: f64, steps: f64| fd_theta_warmup(w, t, steps, true);
+        // Ungaged_area p02 (4 steps at 0.8 against 0.6) and Manning'snCalibra (30 steps at the
+        // default 1 against 0.8): admitted, the warm-up stepping with 1D Theta.
+        assert_eq!(
+            one_d(f32_value(0.8), f32_value(0.6), 4.0),
+            Ok(Some(
+                "1D Theta Warmup = 0.8: read; a 1D-only warm-up of 4 steps uses 1D Theta = 0.6; \
+                 L1 evidence on derived 4-step (Ungaged_area p03) and 20-step \
+                 (JunctionHydraulics p01) warm-ups"
+                    .to_owned()
+            ))
+        );
+        assert!(one_d(1.0, f32_value(0.8), 30.0).unwrap().is_some());
+        // Equal values and single steps give the verdicts of a plan with 2D areas.
+        for (w, t, steps) in [(1.0, 1.0, 20.0), (f32_value(0.8), f32_value(0.6), 1.0)] {
+            assert_eq!(one_d(w, t, steps), fd_theta_warmup(w, t, steps, false));
+        }
+        // The range still decides first.
+        assert!(one_d(f32_value(0.59), 1.0, 4.0).is_err());
+        assert!(one_d(f64::NAN, 1.0, 4.0).is_err());
     }
 }

@@ -177,34 +177,66 @@ impl RegionOutput {
     pub fn resample_fixed(&self, adaptive_days: &[f64], fixed_days: &[f64]) -> RegionBlock {
         let adaptive = &self.blocks[1];
         let count = self.count;
-        let hours: Vec<f64> = adaptive_days.iter().map(|day| day * 24.0).collect();
         let mut block = RegionBlock::default();
         for series in &mut block.series {
             series.reserve(fixed_days.len() * count);
         }
-        let last = hours.len().saturating_sub(1);
-        for day in fixed_days {
-            let instant = day * 24.0;
-            let first_at_or_after = hours.partition_point(|&t| t < instant);
-            let after = first_at_or_after.min(last);
-            let before = first_at_or_after.saturating_sub(1).min(last);
-            let copy = [before, after]
-                .into_iter()
-                .find(|&row| (hours[row] - instant).abs() <= RESAMPLE_COPY_HOURS);
+        for row in fixed_rows(adaptive_days, fixed_days) {
             for (target, source) in block.series.iter_mut().zip(&adaptive.series) {
                 for region in 0..count {
-                    let at = |row: usize| source[row * count + region];
-                    target.push(match copy {
-                        Some(row) => at(row),
-                        None => {
-                            interpolate(at(before), at(after), hours[before], hours[after], instant)
-                        }
-                    });
+                    target.push(row.value(|at| source[at * count + region]));
                 }
             }
         }
         block
     }
+}
+
+/// Where a row of the fixed DSS Hydrograph Output block of a Courant-stepping run comes from:
+/// the rule of [`RegionOutput::resample_fixed`], which the same-mesh connection series share.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FixedRow {
+    /// One adaptive row unchanged.
+    Copy(usize),
+    /// Linear in time between two adaptive rows, at `hours` before, after and at the instant.
+    Between { rows: [usize; 2], hours: [f64; 3] },
+}
+
+impl FixedRow {
+    /// The row's value of the series whose adaptive row `r` holds `at(r)`.
+    pub(crate) fn value(&self, at: impl Fn(usize) -> f32) -> f32 {
+        match *self {
+            Self::Copy(row) => at(row),
+            Self::Between {
+                rows: [before, after],
+                hours: [t1, t2, t],
+            } => interpolate(at(before), at(after), t1, t2, t),
+        }
+    }
+}
+
+/// The source of each fixed row, from the `Time` values (days) of the two blocks.
+/// `adaptive_days` must hold a row.
+pub(crate) fn fixed_rows(adaptive_days: &[f64], fixed_days: &[f64]) -> Vec<FixedRow> {
+    let hours: Vec<f64> = adaptive_days.iter().map(|day| day * 24.0).collect();
+    let last = hours.len().saturating_sub(1);
+    let source = |day: &f64| {
+        let instant = day * 24.0;
+        let first_at_or_after = hours.partition_point(|&t| t < instant);
+        let after = first_at_or_after.min(last);
+        let before = first_at_or_after.saturating_sub(1).min(last);
+        [before, after]
+            .into_iter()
+            .find(|&row| (hours[row] - instant).abs() <= RESAMPLE_COPY_HOURS)
+            .map_or(
+                FixedRow::Between {
+                    rows: [before, after],
+                    hours: [hours[before], hours[after], instant],
+                },
+                FixedRow::Copy,
+            )
+    };
+    fixed_days.iter().map(source).collect()
 }
 
 /// Native's copy tolerance of the DSS resampler: 0.3 s in hours.
@@ -261,11 +293,12 @@ impl<'a> RegionRun<'a> {
     /// Start the tally, and the engines' tracking of the stage of their last cell-volume
     /// evaluation, at the initial state of the runs.
     ///
-    /// The first row of a block reports the latest step's perimeter rates. After a warm-up
-    /// those are the last warm-up step's: HEC-RAS 7.0.2 tallies the warm-up steps and writes
-    /// their final rates on row 0 (BaldEagle p03 with its region: 26.25 cfs in, 31.26 cfs out),
-    /// while the totals start at model start. A region in an area without a warm-up reports
-    /// zero.
+    /// The first row of a block reports the latest step's perimeter rates. After a connection
+    /// warm-up (combined or two-mesh) those are the last warm-up step's: HEC-RAS 7.0.2 tallies
+    /// the warm-up steps and writes their final rates on row 0 (BaldEagle p03 with its region:
+    /// 26.25 cfs in, 31.26 cfs out), while the totals start at model start. A region in an area
+    /// whose only warm-up is its initial-conditions ramp reports zero (Silver Creek p10, 7.0.2:
+    /// a 1 h ramp and 19 regions, all zero), as does an area without a warm-up.
     pub(super) fn new(geometry: &'a CalibrationRegions, runs: &mut [AreaRun<'_>]) -> Self {
         for region in &geometry.regions {
             let run = &mut runs[region.area];
@@ -274,10 +307,15 @@ impl<'a> RegionRun<'a> {
             }
         }
         let mut this = Self::start(geometry);
-        if geometry.regions.iter().any(|r| runs[r.area].warm_steps > 0) {
+        let connection_warmed = |run: &AreaRun<'_>| run.warm_steps > run.area_warm_steps;
+        if geometry
+            .regions
+            .iter()
+            .any(|r| connection_warmed(&runs[r.area]))
+        {
             this.step(runs, 0.0);
             for (region, tally) in geometry.regions.iter().zip(&mut this.tallies) {
-                if runs[region.area].warm_steps == 0 {
+                if !connection_warmed(&runs[region.area]) {
                     tally.rates = [0.0; 2];
                 }
             }
@@ -358,6 +396,17 @@ impl<'a> RegionRun<'a> {
                     let cells = run.geometry.mesh.faces[t.face].cells;
                     let flow = t.discharge + t.slope * (stage[t.cell] - run.gate_stage[t.cell]);
                     book_gate(t.sign * flow, cells, &region.member, &mut internal);
+                }
+            }
+            // Internal boundary-condition lines are cell sources: the flow they put into
+            // member cells enters the internal term (Silver Creek p10, 7.0.2: each region's
+            // `Net Inflow - Internal` is the flow of the lines through its cells).
+            let mut flows = run.line_flows.iter();
+            for line in run.internal {
+                for (cell, &flow) in line.cells.iter().zip(flows.by_ref()) {
+                    if region.member[cell.cell] {
+                        internal -= f64::from(flow);
+                    }
                 }
             }
             for &(face, sign) in &region.faces {

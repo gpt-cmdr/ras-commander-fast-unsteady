@@ -1,8 +1,8 @@
 //! Local corrections after the full DW solve isolates a persistent stage change.
 
 use crate::dw::{
-    FaceTerm, PreparedFaces, RESIDUAL_AREA_FRACTION, StageFace, StepControls, add_late_source,
-    update_maximum,
+    FaceTerm, InteriorFlux, PreparedFaces, RESIDUAL_AREA_FRACTION, StageFace, StepControls,
+    Transfer, TransferMode, add_late_source, update_maximum,
 };
 use crate::forcing::VolumeLimit;
 use crate::mesh::Mesh;
@@ -233,6 +233,25 @@ impl LocalSolver {
     }
 }
 
+/// The structure transfers of a step, as its local outer iterations carry them on.
+///
+/// Every local outer iteration after the first evaluates and relaxes them again at the stages
+/// reached, and the step does not end while they still move, as on the full mesh. A structure
+/// whose cells lie outside the local grid keeps its stages, so only its relaxed flow goes on
+/// changing. Stock BaldEagle p06 without its breach (HEC-RAS 7.0.2, one core) shows both: at step
+/// 273 a local grid 90 cells from the gate takes five iterations of about 1e-13 ft while the
+/// reported gate stages stay those of the second iteration and Gate Flow relaxes toward the law
+/// there (0.24690 cfs, reproduced to float32).
+pub(crate) struct LocalTransfers<'a> {
+    pub interior: &'a dyn InteriorFlux,
+    /// The transfers the first local outer iteration applies.
+    pub held: &'a [Transfer],
+    /// That iteration cannot end the step.
+    pub moving: bool,
+    /// The step's outer iterations before the local grid.
+    pub outers_before: usize,
+}
+
 pub(crate) struct PartialStep<'a> {
     pub mesh: &'a Mesh,
     /// The bed of each physical cell.
@@ -250,6 +269,8 @@ pub(crate) struct PartialStep<'a> {
     pub face_terms: &'a [FaceTerm],
     /// Withdrawals limited by the volume of their cell, set again after every local solve.
     pub limits: &'a [VolumeLimit],
+    /// Same-mesh structure transfers; `None` without a structure.
+    pub transfers: Option<LocalTransfers<'a>>,
     /// Stage faces whose ghosts do not seed a grid, and structure cells that do, as for `select`.
     pub imposed: &'a [StageFace],
     pub structures: &'a [usize],
@@ -263,6 +284,8 @@ pub(crate) struct PartialCorrection {
     pub stage: Vec<f64>,
     /// The limited withdrawals the last local solve took: face and discharge.
     pub limited: Vec<(usize, f64)>,
+    /// The structure transfers the last local outer iteration took.
+    pub held: Vec<Transfer>,
     /// Stage at the start of the last local outer iteration.
     pub reference: Vec<f64>,
     /// Local solves.
@@ -291,6 +314,9 @@ struct LocalState {
     stage: Vec<f64>,
     /// The flow each limited withdrawal takes in the next solve.
     limited: Vec<(usize, f64)>,
+    /// The structure transfers of the next solve, and whether they still move.
+    held: Vec<Transfer>,
+    moving: bool,
     /// The flow through each cut face of the grid in use, sorted by face.
     edges: Vec<(usize, f64)>,
     solves: usize,
@@ -336,6 +362,21 @@ fn after_local_solve(
 /// zero correction is reported first, then the limit.
 fn local_step_capped(controls: &StepControls, step_solves: usize, correction: f64) -> bool {
     controls.native_iteration_cap && step_solves > controls.max_iterations && correction != 0.0
+}
+
+/// The flux of each face whose own flux the transfers replace, openings on one face added up.
+pub(crate) fn replaced_fluxes(held: &[Transfer]) -> Vec<(usize, f64)> {
+    let mut faces: Vec<(usize, f64)> = Vec::new();
+    for t in held {
+        if matches!(t.mode, TransferMode::ReplaceFace) {
+            let discharge = t.sign * t.discharge;
+            match faces.iter_mut().find(|(face, _)| *face == t.face) {
+                Some((_, total)) => *total += discharge,
+                None => faces.push((t.face, discharge)),
+            }
+        }
+    }
+    faces
 }
 
 /// The current solver grid when a later outer iteration selects a local grid.
@@ -529,6 +570,11 @@ impl PartialWorkspace {
                     _ => None,
                 })
                 .collect(),
+            held: step
+                .transfers
+                .as_ref()
+                .map_or_else(Vec::new, |transfers| transfers.held.to_vec()),
+            moving: step.transfers.as_ref().is_some_and(|t| t.moving),
             edges: Vec::new(),
             solves: 0,
             outers: 0,
@@ -666,6 +712,9 @@ impl PartialWorkspace {
         let mut sf_cursor = 0usize;
         let levels = &self.levels;
         let positions = &self.positions;
+        // A transfer that replaces its face's flux is that face's flux term. One added between
+        // two cells is no face term, so it joins the base balance. Neither has a tangent here.
+        let replaced = replaced_fluxes(&state.held);
 
         for (pos, &cell) in cells.iter().enumerate() {
             let z = stage[cell];
@@ -673,13 +722,25 @@ impl PartialWorkspace {
             let (volume, area) = storage_at(cell, z);
             let mut weights = 0.0;
             let mut balance = step.base_target[cell];
+            for t in &state.held {
+                if matches!(t.mode, TransferMode::AddBetweenCells { .. }) {
+                    let [a, b] = mesh.faces[t.face].cells;
+                    let moved = step.controls.seconds * (t.sign * t.discharge);
+                    if cell == a {
+                        balance -= moved;
+                    } else if cell == b {
+                        balance += moved;
+                    }
+                }
+            }
             for entry in mesh.cell_faces(cell) {
                 let face = entry.face;
                 if let FaceTerm::Flux { discharge } = step.face_terms[face] {
                     let discharge = state
                         .limited
                         .iter()
-                        .find_map(|&(limited, flow)| (limited == face).then_some(flow))
+                        .chain(&replaced)
+                        .find_map(|&(set, flow)| (set == face).then_some(flow))
                         .unwrap_or(discharge);
                     if discharge.is_finite() {
                         let sign = match mesh.boundary_cell(face) {
@@ -875,7 +936,12 @@ impl PartialWorkspace {
                     update_maximum(&mut correction, increment, cell);
                 }
             }
-            let settled = correction.0 < step.controls.stage_tolerance;
+            // Structure flows that still move hold the step open, up to its outer-iteration limit.
+            let held_open = state.moving
+                && step.transfers.as_ref().is_some_and(|transfers| {
+                    transfers.outers_before + state.outers < step.controls.max_iterations
+                });
+            let settled = correction.0 < step.controls.stage_tolerance && !held_open;
             match after_local_solve(
                 &step.controls,
                 settled,
@@ -908,6 +974,28 @@ impl PartialWorkspace {
                 changes.push((pos, step.controls.seconds * limit.sign * (fresh - *flow)));
                 *flow = fresh;
             }
+            if let Some(transfers) = &step.transfers {
+                let mut fresh = transfers.interior.evaluate(&state.stage)?;
+                let entering = transfers.outers_before + state.outers;
+                state.moving = transfers
+                    .interior
+                    .relax(&mut fresh, &state.held, entering)?;
+                for (new, old) in fresh.iter().zip(&state.held) {
+                    let moved = step.controls.seconds
+                        * (new.sign * new.discharge - old.sign * old.discharge);
+                    let [a, b] = mesh.faces[new.face].cells;
+                    for (cell, change) in [(a, moved), (b, -moved)] {
+                        // A ghost has no position.
+                        if let Some(&pos) = self.positions.get(cell)
+                            && pos != usize::MAX
+                        {
+                            changes.push((pos, change));
+                        }
+                    }
+                }
+                transfers.interior.applied(&fresh);
+                state.held = fresh;
+            }
             if let Some(grid) = self.select_next(step, &state.stage, before) {
                 state.edges.sort_unstable_by_key(|&(face, _)| face);
                 return Ok(LocalRun::Next(grid));
@@ -937,6 +1025,7 @@ impl PartialWorkspace {
         Ok(LocalRun::Done(PartialCorrection {
             stage: corrected,
             limited: std::mem::take(&mut state.limited),
+            held: std::mem::take(&mut state.held),
             reference,
             solves: state.solves,
             outers: state.outers,
@@ -1001,6 +1090,7 @@ pub(crate) fn variable_pattern_solver(backend: &str) -> Option<Box<dyn LinearSol
 mod tests {
     use super::*;
     use crate::mesh::{Cell, Face, OrientedFace};
+    use std::cell::RefCell;
 
     /// Forty unit cells in a row with a ghost at each end. Face 0, on the first ghost, has its
     /// invert 1 ft above the cell stages.
@@ -1105,6 +1195,44 @@ mod tests {
         assert_eq!(select(&[10, 30]), None);
     }
 
+    /// A gate from the first cell of `face` to the second, 0.01 cfs per foot above -1 ft, that
+    /// moves until the evaluation entering outer iteration 5 (0-based).
+    struct HeldGate {
+        face: usize,
+        applied: RefCell<Vec<usize>>,
+    }
+
+    impl InteriorFlux for HeldGate {
+        fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
+            let cell = self.face - 1;
+            Ok(vec![Transfer {
+                face: self.face,
+                cell,
+                sign: 1.0,
+                toward: 1.0,
+                group: 0,
+                discharge: 0.01 * (1.0 + stage[cell]),
+                slope: 0.0,
+                mode: TransferMode::AddBetweenCells {
+                    downstream_slope: 0.0,
+                },
+                evaluated: 0.0,
+                open_area: 0.0,
+                submergence: 0.0,
+            }])
+        }
+
+        fn relax(
+            &self,
+            _fresh: &mut [Transfer],
+            _applied: &[Transfer],
+            k: usize,
+        ) -> Result<bool, String> {
+            self.applied.borrow_mut().push(k);
+            Ok(k < 5)
+        }
+    }
+
     /// Each cell stores 1 ft³ per foot and trades 0.5 ft³ per foot with its neighbours. Cell 60
     /// gets 1 ft³, which the first solve balances and the second one confirms.
     #[test]
@@ -1179,6 +1307,7 @@ mod tests {
             late_sources: None,
             face_terms: &face_terms,
             limits: &[],
+            transfers: None,
             imposed: &[],
             structures: &[],
             controls: capped_controls(false),
@@ -1189,9 +1318,81 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((done.outers, done.solves), (2, 2));
+        assert!(done.held.is_empty());
         let z = &done.stage;
         let left_over = 1.0 - z[60] - 0.5 * (z[60] - z[61]) - 0.5 * (z[60] - z[59]);
         assert!(z[60] > 0.5 && left_over.abs() < 1e-6, "{left_over}");
+
+        // A gate from cell `from` to the next that is held open until the step's fifth outer
+        // iteration. Outside the grid (cell 150) no stage changes and only its flow goes on;
+        // inside (cell 60) the last solve balances the flow it reports.
+        for (from, inside) in [(150, false), (60, true)] {
+            let gate = HeldGate {
+                face: from + 1,
+                applied: RefCell::default(),
+            };
+            let held = gate.evaluate(&stage).unwrap();
+            let whole = CurrentGrid { cells: None };
+            let cells = workspace
+                .select(
+                    &mesh,
+                    &stage,
+                    &before,
+                    &before,
+                    false,
+                    0.01,
+                    &whole,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            let step = PartialStep {
+                mesh: &mesh,
+                beds: &beds,
+                face_slots: &face_slots,
+                full: &full,
+                stage_faces: &[],
+                prepared: PreparedFaces {
+                    weights: &weights,
+                    outer_stage_weights: &weights,
+                    pressure: &pressure,
+                },
+                base_target: &base_target,
+                late_sources: None,
+                face_terms: &face_terms,
+                limits: &[],
+                transfers: Some(LocalTransfers {
+                    interior: &gate,
+                    held: &held,
+                    moving: true,
+                    outers_before: 2,
+                }),
+                imposed: &[],
+                structures: &[],
+                controls: StepControls {
+                    max_iterations: 20,
+                    ..capped_controls(false)
+                },
+                solves_before: 0,
+            };
+            let done = workspace
+                .try_correction(&cells, step, &stage, |_, z| (z, 1.0), "amg-spd")
+                .unwrap()
+                .unwrap();
+            // The step's iterations 3 to 5 are held open, so the sixth ends it.
+            assert_eq!(done.outers, 4, "{from}");
+            assert_eq!(*gate.applied.borrow(), [3, 4, 5], "{from}");
+            let q = done.held[0].discharge;
+            let z = &done.stage;
+            let gate_out = if inside { q } else { 0.0 };
+            let left_over = 1.0 - z[60] - 0.5 * (z[60] - z[61]) - 0.5 * (z[60] - z[59]) - gate_out;
+            assert!(left_over.abs() < 1e-6, "{from}: {left_over}");
+            if inside {
+                assert!((q - 0.01 * (1.0 + z[60])).abs() < 1e-3, "{q}");
+            } else {
+                assert_eq!([z[150], z[151], q], [0.0, 0.0, 0.01]);
+            }
+        }
         assert!(workspace.levels.iter().all(|&level| level == OUTSIDE));
         assert!(workspace.next_levels.iter().all(|&level| level == OUTSIDE));
         assert!(workspace.positions.iter().all(|&pos| pos == usize::MAX));
@@ -1234,6 +1435,7 @@ mod tests {
             late_sources: None,
             face_terms: &terms,
             limits: &[],
+            transfers: None,
             imposed: &[],
             structures: &[],
             controls: capped_controls(false),

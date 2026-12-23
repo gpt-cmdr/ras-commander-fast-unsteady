@@ -211,9 +211,10 @@ pub(crate) fn run(
     };
 
     // Warmup, as on a fixed step. Rule (assumption, the diffusion-wave one): the warmup step is
-    // capped at the starting step.
+    // capped at the starting step. The count is the diffusion-wave one too, which is one step
+    // short of the quotient when the step divides the ramp (Kalamazoo River p52, 6 h at 10 s).
     let warm = controls(setup.warm_step_seconds.min(clock.next_seconds()));
-    let warm_steps = (setup.warm_seconds as f64 / warm.seconds).round() as usize;
+    let warm_steps = crate::model::area_warmup_steps(setup.warm_seconds, warm.seconds);
     let step_hours = (warm.seconds / 3600.0) as f32;
     let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
     let mut diagnostic = AreaIteration::default();
@@ -304,6 +305,8 @@ pub(crate) fn run(
     out.hydrograph_rows.push(0);
     next_instant += 1;
     next_profile += 1;
+    let locations = model.reference_locations.first();
+    crate::hydro::publish(&area.name, &output, locations)?;
 
     for (&output_time, &target) in times.iter().zip(&base_ticks) {
         while ticks < target {
@@ -487,6 +490,7 @@ pub(crate) fn run(
                 out.hydrograph_times.push(model.start + instant);
                 out.hydrograph_rows.push(row);
             }
+            crate::hydro::publish(&area.name, &output, locations)?;
         }
         record(
             &mut output,

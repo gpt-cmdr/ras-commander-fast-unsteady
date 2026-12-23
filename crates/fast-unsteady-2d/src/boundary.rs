@@ -1,46 +1,134 @@
 //! Boundary-condition lines from the pre-solve Event Conditions tree.
 
 use crate::geometry::{Geometry, rows};
+use crate::hydro::{InflowSeries, Transfer};
 use crate::mesh::Mesh;
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_results::time::{Instant, parse_datetime};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const ROOT: &str = "Event Conditions/Unsteady/Boundary Conditions";
+const LINES: &str = "Geometry/Boundary Condition Lines/Attributes";
+
+/// Key of a boundary condition placed on an internal 2D boundary-condition line (one drawn
+/// inside the area, with internal cells and faces but no perimeter faces). A flow hydrograph
+/// there is read under its opt-in on the standalone diffusion-wave route ([`InternalLine`]);
+/// every other form stays refused.
+pub const INTERNAL_LINE_KEY: &str = "bc.2d_internal_line";
+
+const INTERNAL_CELLS: &str = "Geometry/Boundary Condition Lines/Internal Cells";
+
+/// Whether the geometry stores `line` of `area` as an internal boundary-condition line.
+fn internal_line(bundle: &Bundle, area: &str, line: &str) -> Result<bool, String> {
+    if !bundle.h5.exists(LINES)? {
+        return Ok(false);
+    }
+    Ok(bundle
+        .h5
+        .compound_strings(LINES, &["Name", "SA-2D", "Type"])?
+        .iter()
+        .any(|row| row[0] == line && row[1] == area && row[2] == "Internal"))
+}
+
+/// The boundary conditions placed on internal lines, as `[group, area, line]` per dataset.
+pub fn internal_conditions(bundle: &Bundle) -> Result<Vec<[String; 3]>, String> {
+    if !bundle.h5.exists(ROOT)? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let (groups, _) = bundle.h5.members(ROOT)?;
+    for group in groups {
+        let base = format!("{ROOT}/{group}");
+        let (_, datasets) = bundle.h5.members(&base)?;
+        for dataset in datasets {
+            let attrs = bundle.h5.attrs(&format!("{base}/{dataset}"))?;
+            if attrs.contains_key("Face Indexes") {
+                continue;
+            }
+            if let (Some(area), Some(line)) = (
+                text_attr(&attrs, "2D Flow Area"),
+                text_attr(&attrs, "BC Line"),
+            ) && internal_line(bundle, area, line)?
+            {
+                out.push([group.clone(), area.to_owned(), line.to_owned()]);
+            }
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Debug)]
 pub struct Hydrograph {
     origin_seconds: f64,
     times: Vec<f32>,
-    values: Vec<f32>,
+    values: Ordinates,
+}
+
+#[derive(Debug)]
+enum Ordinates {
+    Table(Vec<f32>),
+    /// Flows other solves of a linked watershed hand over in memory ([`crate::hydro`]).
+    Linked(Arc<InflowSeries>),
+}
+
+impl Ordinates {
+    fn get(&self, row: usize) -> f32 {
+        match self {
+            Self::Table(values) => values[row],
+            Self::Linked(series) => series.flow(row) as f32,
+        }
+    }
 }
 
 impl Hydrograph {
+    /// The hydrograph other solves hand over, with the times its table in a plan HDF would have.
+    pub(crate) fn linked(series: Arc<InflowSeries>, start: Instant) -> Result<Self, String> {
+        Ok(Self {
+            origin_seconds: (series.clock().start - start) as f64,
+            times: series.hours()?,
+            values: Ordinates::Linked(series),
+        })
+    }
+
     /// A hydrograph from hours and values, for tests.
     #[cfg(test)]
     pub(crate) fn from_points(times: Vec<f32>, values: Vec<f32>) -> Self {
         Self {
             origin_seconds: 0.0,
             times,
-            values,
+            values: Ordinates::Table(values),
+        }
+    }
+
+    /// Whether the plan's table holds a negative value. Linked ordinates are not known before the
+    /// solve; a line that refuses them must read its table.
+    fn has_negative_ordinate(&self) -> bool {
+        match &self.values {
+            Ordinates::Table(values) => values.iter().any(|&value| value < 0.0),
+            Ordinates::Linked(_) => false,
         }
     }
 
     /// Calendar-aligned interpolation. The time is in seconds from simulation start.
     pub fn at(&self, seconds: f64) -> f64 {
+        if let Ordinates::Linked(series) = &self.values
+            && series.transfer() == Transfer::F64Native
+        {
+            return series.at(seconds - self.origin_seconds);
+        }
         let time = ((seconds - self.origin_seconds) / 3600.0) as f32;
-        let n = self.values.len();
+        let n = self.times.len();
         let hi = self.times.partition_point(|&t| t < time);
         if hi == 0 {
-            return f64::from(self.values[0]);
+            return f64::from(self.values.get(0));
         }
         if hi == n {
-            return f64::from(self.values[n - 1]);
+            return f64::from(self.values.get(n - 1));
         }
         let lo = hi - 1;
-        let value = self.values[hi]
-            + (self.values[hi] - self.values[lo]) * (self.times[hi] - time)
-                / (self.times[lo] - self.times[hi]);
+        let (from, to) = (self.values.get(lo), self.values.get(hi));
+        let value = to + (to - from) * (self.times[hi] - time) / (self.times[lo] - self.times[hi]);
         f64::from(value)
     }
 }
@@ -71,6 +159,91 @@ pub struct BoundaryLine {
     pub name: String,
     pub kind: BoundaryKind,
     pub faces: Vec<BoundaryFace>,
+}
+
+/// One cell an internal boundary-condition line crosses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InternalCell {
+    pub cell: usize,
+    /// `(Station End - Station Start) / Length` of the line, in binary32 as stored.
+    pub fraction: f32,
+}
+
+/// A flow hydrograph on an internal boundary-condition line ([`INTERNAL_LINE_KEY`]). The line
+/// adds its flow to the cells it crosses as a volume source, each cell its part of the line's
+/// length; it has no faces and does not close the mesh. HEC-RAS 7.0.2 (Silver Creek p10, 14
+/// internal lines) reports each cell's flow as the line flow times that part, the line's stage
+/// as the lowest water surface of its cells, and each cell's water surface in `Stage per Face`.
+#[derive(Debug)]
+pub struct InternalLine {
+    pub name: String,
+    pub series: Hydrograph,
+    pub cells: Vec<InternalCell>,
+}
+
+impl InternalLine {
+    /// Each cell's flow, ft³/s, at `seconds` under the warm-up `weight` (as a flow line).
+    pub fn cell_flows(&self, seconds: f64, weight: Option<f32>) -> impl Iterator<Item = f32> + '_ {
+        let flow = crate::forcing::sampled_flow(&self.series, seconds, 1.0, weight) as f32;
+        self.cells.iter().map(move |cell| flow * cell.fraction)
+    }
+
+    /// The cells of `line` of `area` from `Internal Cells`, whose `BC Line ID` is the row of the
+    /// line in the attributes table. The parts must cover the line.
+    fn cells(
+        bundle: &Bundle,
+        mesh: &Mesh,
+        area: &str,
+        line: &str,
+        path: &str,
+    ) -> Result<Vec<InternalCell>, String> {
+        let rows = bundle.h5.compound_strings(LINES, &["Name", "SA-2D"])?;
+        let id = rows
+            .iter()
+            .position(|row| row[0] == line && row[1] == area)
+            .ok_or_else(|| format!("{path}: no boundary-condition line {line:?}"))?;
+        let length = bundle
+            .h5
+            .compound_f32(LINES, "Length")?
+            .get(id)
+            .copied()
+            .filter(|length| length.is_finite() && *length > 0.0)
+            .ok_or_else(|| format!("{path}: invalid length of line {line:?}"))?;
+        let ids = bundle.h5.compound_number(INTERNAL_CELLS, "BC Line ID")?;
+        let indexes = bundle.h5.compound_number(INTERNAL_CELLS, "Cell Index")?;
+        let starts = bundle.h5.compound_f32(INTERNAL_CELLS, "Station Start")?;
+        let ends = bundle.h5.compound_f32(INTERNAL_CELLS, "Station End")?;
+        if [indexes.len(), starts.len(), ends.len()] != [ids.len(); 3] {
+            return Err(format!("{INTERNAL_CELLS}: mismatched columns"));
+        }
+        let mut cells: Vec<InternalCell> = Vec::new();
+        for row in (0..ids.len()).filter(|&row| ids[row] == id as f64) {
+            let index = indexes[row];
+            let fraction = (ends[row] - starts[row]) / length;
+            if index < 0.0
+                || index.fract() != 0.0
+                || index as usize >= mesh.physical_cell_count
+                || !(fraction > 0.0 && fraction <= 1.0)
+                || cells.iter().any(|cell| cell.cell == index as usize)
+            {
+                return Err(format!(
+                    "{INTERNAL_CELLS}: invalid row {row} of line {line:?}"
+                ));
+            }
+            cells.push(InternalCell {
+                cell: index as usize,
+                fraction,
+            });
+        }
+        let covered: f32 = cells.iter().map(|cell| cell.fraction).sum();
+        if cells.is_empty() || (covered - 1.0).abs() > 1e-4 {
+            return Err(format!(
+                "{INTERNAL_LINE_KEY}: internal line {line:?} of {area:?}: its cells cover \
+                 {covered} of its length"
+            ));
+        }
+        Ok(cells)
+    }
 }
 
 /// Seed physical cells from initial-stage boundary lines, through faces below
@@ -117,15 +290,22 @@ pub fn initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
 }
 
 pub fn read(bundle: &Bundle, geometry: &Geometry) -> Result<Vec<Vec<BoundaryLine>>, String> {
-    read_with_reach(bundle, geometry, false, false)
+    read_with_reach(bundle, geometry, false, false, None)
 }
 
+/// The boundary lines of each area. With `internal`, a flow hydrograph on an internal line is
+/// read into it (one list per area) instead of refused.
 pub(crate) fn read_with_reach(
     bundle: &Bundle,
     geometry: &Geometry,
     coupled: bool,
     area_precipitation_loaded: bool,
+    mut internal: Option<&mut Vec<Vec<InternalLine>>>,
 ) -> Result<Vec<Vec<BoundaryLine>>, String> {
+    if let Some(lines) = internal.as_deref_mut() {
+        lines.clear();
+        lines.resize_with(geometry.areas.len(), Vec::new);
+    }
     let start = parse_datetime(&bundle.summary.plan.simulation_start)?;
     let mut boundaries: Vec<Vec<BoundaryLine>> =
         geometry.areas.iter().map(|_| Vec::new()).collect();
@@ -176,6 +356,30 @@ pub(crate) fn read_with_reach(
             let (Some(Value::Ints(ids)), Some(Value::Floats(fractions))) =
                 (attrs.get("Face Indexes"), attrs.get("Face Fraction"))
             else {
+                if internal_line(bundle, area_name, line_name)? {
+                    if group == "Flow Hydrographs"
+                        && let Some(lines) = internal.as_deref_mut()
+                    {
+                        let mesh = &geometry.areas[index].mesh;
+                        let series = read_hydrograph(bundle, &path, &attrs, start)?;
+                        if series.has_negative_ordinate() {
+                            return Err(format!(
+                                "{INTERNAL_LINE_KEY}: a withdrawal on internal line \
+                                 {line_name:?} of {area_name:?} is not implemented"
+                            ));
+                        }
+                        lines[index].push(InternalLine {
+                            name: line_name.to_owned(),
+                            series,
+                            cells: InternalLine::cells(bundle, mesh, area_name, line_name, &path)?,
+                        });
+                        continue;
+                    }
+                    return Err(format!(
+                        "{INTERNAL_LINE_KEY}: {group} on internal boundary-condition line \
+                         {line_name:?} of {area_name:?} (no perimeter faces)"
+                    ));
+                }
                 return Err(format!("{path}: missing external face mapping"));
             };
             if ids.is_empty() || ids.len() != fractions.len() {
@@ -202,7 +406,10 @@ pub(crate) fn read_with_reach(
             }
             let kind = match group.as_str() {
                 "Flow Hydrographs" => BoundaryKind::Flow {
-                    series: read_hydrograph(bundle, &path, &attrs, start)?,
+                    series: match crate::hydro::inflow(area_name, line_name, &path) {
+                        Some(linked) => Hydrograph::linked(linked, start)?,
+                        None => read_hydrograph(bundle, &path, &attrs, start)?,
+                    },
                     energy_slope: positive(
                         attrs
                             .get("EG Slope For Distributing Flow")
@@ -278,6 +485,37 @@ fn read_hydrograph(
     Ok(Hydrograph {
         origin_seconds: offset,
         times,
-        values: data.iter().map(|r| r[1]).collect(),
+        values: Ordinates::Table(data.iter().map(|r| r[1]).collect()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Silver Creek p10's Subbasin-19 crosses two cells; each takes the line flow times its part
+    /// of the line's length, in binary32, ramped by the warm-up weight as a flow line is.
+    #[test]
+    fn an_internal_line_splits_its_flow_by_length() {
+        let length = 41.95901_f32;
+        let parts = [18.886625_f32 / length, (41.95901_f32 - 18.886625) / length];
+        let line = InternalLine {
+            name: "Subbasin-19".into(),
+            series: Hydrograph::from_points(vec![0.0, 24.0], vec![5.0, 5.0]),
+            cells: vec![
+                InternalCell {
+                    cell: 11467,
+                    fraction: parts[0],
+                },
+                InternalCell {
+                    cell: 11466,
+                    fraction: parts[1],
+                },
+            ],
+        };
+        let flows: Vec<f32> = line.cell_flows(1800.0, None).collect();
+        assert_eq!(flows, [5.0 * parts[0], 5.0 * parts[1]]);
+        let ramped: Vec<f32> = line.cell_flows(0.0, Some(0.25)).collect();
+        assert_eq!(ramped, [1.25 * parts[0], 1.25 * parts[1]]);
+    }
 }

@@ -7,14 +7,14 @@ use super::partial::PartialGrid;
 use super::pressure::{
     ActivePressure, FixedContinuityRow, FrozenFaceMomentum, PartialTransport, apply_correction,
     interior_continuity_target, interior_face_hydraulics, manning_gamma,
-    projected_inverse_distances,
+    projected_inverse_distances, weighted_face_hydraulics,
 };
 use super::terminal::{ActiveTerminalStencils, TerminalVelocities, TerminalVelocityFit};
 use super::velocity::NodeVelocityFit;
 use crate::boundary::{BoundaryLine, initial_stage};
 use crate::coupling::ConnectionStep;
 use crate::dw::{MaxPick, iteration_record};
-use crate::forcing::table_section;
+use crate::forcing::{CutFace, table_section};
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage;
 use crate::native_pow::pow32;
@@ -179,6 +179,9 @@ pub struct SweElm<'a> {
     local_inertia: bool,
     /// Uniform wind forcing of the plan, if any ([`crate::wind`]).
     wind: Option<crate::wind::Wind>,
+    /// Per-face Manning's n multiplier of the step (`sqrt` of a 2D bridge's drag factor, so
+    /// the friction term scales by the factor); empty when no face carries one.
+    roughness_factor: Vec<f64>,
     inverse_distance: Vec<f64>,
     node_fit: NodeVelocityFit,
     terminal_fit: TerminalVelocityFit,
@@ -191,6 +194,14 @@ pub struct SweElm<'a> {
     all_faces: Vec<usize>,
     /// Faces with a ghost cell, in face order: (face, physical cell, ghost cell, face invert).
     ghosts: Vec<(usize, usize, usize, f64)>,
+    /// A dry imposed-flow face's ghost cell is floored at the face invert, as a normal-depth
+    /// face's is ([`set_ghost_stages`]). On only for a plan with opted-in 2D bridges.
+    floor_flow_ghosts: bool,
+    /// Interior faces read through the crest tables of an open same-mesh breach instead of the
+    /// area's own ([`Self::set_cut_faces`]); empty without one.
+    cut_faces: Vec<CutFace>,
+    /// Crest faces carry their velocity through the wetted crest area alone.
+    crest_wetted_area: bool,
     scratch: StepScratch,
     /// Exact per-cell memo of `storage` (perf/2d-analysis): the last stage bits and result,
     /// one slot for prior-stage calls and one for iterate-stage calls.
@@ -226,12 +237,13 @@ impl<'a> SweElm<'a> {
         full_solver: Box<dyn LinearSolver>,
         partial_solver: Box<dyn LinearSolver>,
     ) -> Result<Self, String> {
-        Self::new_from(h5, area, lines, full_solver, partial_solver, None)
+        Self::new_from(h5, area, lines, full_solver, partial_solver, None, false)
     }
 
     /// [`Self::new`] from a given starting state: the physical cells' water surface and every
     /// face's normal velocity (a `Prior WS` startup). The ghost cells and boundaries are set
-    /// from the stage as at a computed start.
+    /// from the stage as at a computed start. `floor_flow_ghosts` floors a dry imposed-flow
+    /// face's ghost cell at the face invert ([`set_ghost_stages`]).
     pub(crate) fn new_from(
         h5: &H5,
         area: &'a FlowArea,
@@ -239,6 +251,7 @@ impl<'a> SweElm<'a> {
         mut full_solver: Box<dyn LinearSolver>,
         partial_solver: Box<dyn LinearSolver>,
         start: Option<(Vec<f64>, Vec<f64>)>,
+        floor_flow_ghosts: bool,
     ) -> Result<Self, String> {
         let parameters = h5.attrs("Plan Data/Plan Parameters")?;
         let gravity = parameters
@@ -282,7 +295,7 @@ impl<'a> SweElm<'a> {
             .collect();
         let mut boundaries = PrescribedBoundaries::new_with_state(area, lines, &stage)?;
         let initial = boundaries.update_with_state(0.0, None, &stage, &[])?;
-        set_ghost_stages(&ghosts, &mut stage, mesh, initial, true);
+        set_ghost_stages(&ghosts, &mut stage, mesh, initial, true, floor_flow_ghosts);
         let state = State {
             stage,
             normal_velocity: velocity.clone(),
@@ -304,6 +317,7 @@ impl<'a> SweElm<'a> {
             coriolis,
             local_inertia: super::local_inertia(&parameters),
             wind: crate::wind::Wind::read(h5)?,
+            roughness_factor: Vec::new(),
             inverse_distance: projected_inverse_distances(mesh)?,
             node_fit: NodeVelocityFit::read(h5, area)?,
             terminal_fit,
@@ -314,6 +328,9 @@ impl<'a> SweElm<'a> {
             workers: None,
             all_faces: (0..mesh.faces.len()).collect(),
             ghosts,
+            floor_flow_ghosts,
+            cut_faces: Vec::new(),
+            crest_wetted_area: false,
             scratch: StepScratch::default(),
             prior_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
             iterate_storage_memo: vec![EMPTY_STORAGE_MEMO; mesh.cells.len()],
@@ -327,8 +344,30 @@ impl<'a> SweElm<'a> {
         self.workers = workers;
     }
 
+    /// Read these interior faces through the crest tables an open same-mesh breach cut, as the
+    /// diffusion-wave forcing does: the face invert is the cut's first knot and the section comes
+    /// from the cut table (`same_mesh_breach`). The next step reads them.
+    pub(crate) fn set_cut_faces(&mut self, faces: Vec<CutFace>) {
+        self.cut_faces = faces;
+    }
+
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// Set the Manning's n multipliers of the next steps: every face listed takes its factor,
+    /// every other face 1. An empty list clears them.
+    pub(crate) fn set_roughness_factors(&mut self, factors: &[(usize, f64)]) {
+        if factors.is_empty() {
+            self.roughness_factor.clear();
+            return;
+        }
+        let faces = self.area.mesh.faces.len();
+        self.roughness_factor.clear();
+        self.roughness_factor.resize(faces, 1.0);
+        for &(face, factor) in factors {
+            self.roughness_factor[face] = factor;
+        }
     }
 
     #[cfg(any(feature = "faer", feature = "mkl-link"))]
@@ -368,7 +407,14 @@ impl<'a> SweElm<'a> {
 
     pub(super) fn record_connection_velocities(&mut self, connection: &ConnectionStep) {
         self.record_connection_group(&connection.wetted_gates, false);
-        self.record_connection_group(&connection.wetted_crests, true);
+        let face_section = !self.crest_wetted_area;
+        self.record_connection_group(&connection.wetted_crests, face_section);
+    }
+
+    /// Carry crest face velocities through the wetted crest area alone
+    /// ([`super::CREST_WETTED_AREA_ENV`]).
+    pub(crate) fn set_crest_wetted_area(&mut self, on: bool) {
+        self.crest_wetted_area = on;
     }
 
     #[cfg(any(feature = "faer", feature = "mkl-link"))]
@@ -416,7 +462,10 @@ impl<'a> SweElm<'a> {
         }
     }
 
-    pub(super) fn track_sections(&mut self, faces: impl Iterator<Item = usize>) {
+    /// Keep the section stage each of these interior faces takes in the last accepted sweep
+    /// ([`Self::reference_stage`]), starting from the current state. Unlike
+    /// [`Self::track_sections`] it keeps no face sections, so the VRAM-resident engine carries it.
+    pub(super) fn track_reference_stages(&mut self, faces: impl Iterator<Item = usize>) {
         for face in faces {
             let geometry = &self.area.mesh.faces[face];
             let elevation = crate::forcing::swe_interior_face_stage(
@@ -428,6 +477,10 @@ impl<'a> SweElm<'a> {
             );
             self.reference_stages.insert(face, elevation);
         }
+    }
+
+    pub(super) fn track_sections(&mut self, faces: impl Iterator<Item = usize>) {
+        self.track_reference_stages(faces);
         self.output_sections = Some(vec![0.0; self.area.mesh.faces.len()]);
     }
 
@@ -627,9 +680,20 @@ impl<'a> SweElm<'a> {
             None => previous.clone(),
         };
         iterate.normal_velocity.clone_from(&self.carry_velocity);
-        set_ghost_stages(&self.ghosts, &mut iterate.stage, mesh, boundary, true);
+        set_ghost_stages(
+            &self.ghosts,
+            &mut iterate.stage,
+            mesh,
+            boundary,
+            true,
+            self.floor_flow_ghosts,
+        );
         // A rainfall source can wet cells outside the prior wet grid and halo, so a step that
         // supplies rain opens on the full grid. Later sweeps select from it as a dry step does.
+        // Every other step, standalone or coupled, opens on the previous-stage selection as
+        // native does, including the first step of a nearly dry mesh: the omitted cells are dry
+        // beyond the five-layer halo, so their faces carry no transport and keep their carried
+        // velocity (zero on the first step).
         let mut grid = if rain_volume.is_empty() {
             PartialGrid::from_previous_stage(
                 mesh,
@@ -642,9 +706,6 @@ impl<'a> SweElm<'a> {
         } else {
             None
         };
-        if grid.is_some() && connection_faces.is_none() {
-            return Err("opening SWE-ELM partial sweep needs a prior momentum state".into());
-        }
         let mut partial_pressure = grid
             .as_ref()
             .map(|grid| ActivePressure::new(mesh, &grid.cells))
@@ -747,7 +808,16 @@ impl<'a> SweElm<'a> {
                 } else {
                     let old = geom.cells.map(|c| previous.stage[c]);
                     let new = geom.cells.map(|c| iterate.stage[c]);
-                    interior_face_hydraulics(self.area, face, old, new, 0.5)
+                    match self.cut_faces.iter().find(|cut| cut.face == face) {
+                        Some(cut) => weighted_face_hydraulics(
+                            self.area,
+                            face,
+                            (cut.invert(), &cut.curve),
+                            [old, new],
+                            0.5,
+                        ),
+                        None => interior_face_hydraulics(self.area, face, old, new, 0.5),
+                    }
                 }
             };
             for (&face, stage) in &mut self.reference_stages {
@@ -870,8 +940,13 @@ impl<'a> SweElm<'a> {
                     } else {
                         previous.terminal.friction_speed(&iterate.terminal, face)
                     };
-                    friction = [friction_radius, friction_section.manning_n, speed];
-                    manning_gamma(power, friction_section.manning_n, speed, gravity_step)
+                    // A 2D bridge face takes the effective roughness n sqrt(lambda).
+                    let roughness = match self.roughness_factor.get(face) {
+                        Some(&factor) if factor != 1.0 => friction_section.manning_n * factor,
+                        _ => friction_section.manning_n,
+                    };
+                    friction = [friction_radius, roughness, speed];
+                    manning_gamma(power, roughness, speed, gravity_step)
                 } else {
                     0.0
                 };
@@ -1081,7 +1156,14 @@ impl<'a> SweElm<'a> {
                 });
             }
             let p_velocity = crate::prof::phase("swe.velocity");
-            set_ghost_stages(&self.ghosts, &mut iterate.stage, mesh, boundary, false);
+            set_ghost_stages(
+                &self.ghosts,
+                &mut iterate.stage,
+                mesh,
+                boundary,
+                false,
+                self.floor_flow_ghosts,
+            );
             // Each face's velocity reads only the corrected stages: an element map over the
             // distinct selected faces.
             let velocities = crate::par::DisjointSlice::new(&mut iterate.normal_velocity);
@@ -1152,7 +1234,14 @@ impl<'a> SweElm<'a> {
                         *stage = stage.max(f64::from(mesh.cells[cell].minimum_elevation));
                     },
                 );
-                set_ghost_stages(&self.ghosts, &mut iterate.stage, mesh, boundary, true);
+                set_ghost_stages(
+                    &self.ghosts,
+                    &mut iterate.stage,
+                    mesh,
+                    boundary,
+                    true,
+                    self.floor_flow_ghosts,
+                );
                 for &(face, ..) in &self.ghosts {
                     let held = prescribed[face].is_none_or(|face| {
                         matches!(face.prescription, Prescription::Connection(_))
@@ -1341,12 +1430,19 @@ fn legacy_boundary_face_stage(
 }
 
 /// `ghosts` lists the faces with a ghost cell in face order (see [`SweElm::ghosts`]).
+///
+/// `floor_flow` floors a dry imposed-flow face's ghost cell at the face invert, as a
+/// normal-depth face's is: HEC-RAS 7.0.2 writes the invert there on the BaldEagle p05 2D bridges
+/// derivative (Upstream Inflow ghost cells 0.8 to 12.3 ft low without it). Off, the ghost takes
+/// the boundary cell's stage, which grades closer on Kalamazoo p52 (no bridges; 0.0251 ft
+/// against 0.0325 ft floored), so the floor is kept to plans with opted-in 2D bridges.
 fn set_ghost_stages(
     ghosts: &[(usize, usize, usize, f64)],
     stage: &mut [f64],
     mesh: &crate::mesh::Mesh,
     boundary: &[PrescribedFace],
     floor_walls: bool,
+    floor_flow: bool,
 ) {
     for &(_, cell, ghost, invert) in ghosts {
         stage[ghost] = if floor_walls {
@@ -1358,11 +1454,11 @@ fn set_ghost_stages(
     for face in boundary {
         let ghost = mesh.faces[face.index].cells[usize::from(face.outward_sign > 0)];
         stage[ghost] = match face.prescription {
-            Prescription::Flow(_) => stage[face.cell],
+            Prescription::Flow(_) if !(floor_walls && floor_flow) => stage[face.cell],
             Prescription::NormalDepth(_) | Prescription::Connection(_) if !floor_walls => {
                 stage[face.cell]
             }
-            Prescription::NormalDepth(_) | Prescription::Connection(_) => {
+            Prescription::Flow(_) | Prescription::NormalDepth(_) | Prescription::Connection(_) => {
                 stage[face.cell].max(f64::from(mesh.faces[face.index].minimum_elevation))
             }
             Prescription::Stage => face.elevation,

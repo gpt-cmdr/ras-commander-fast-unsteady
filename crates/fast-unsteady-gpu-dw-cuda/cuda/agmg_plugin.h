@@ -346,6 +346,12 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle *h,
                                        const FuGpuDwStepInput *in,
                                        FuGpuDwStepOutput *out);
 
+/* As fu_gpu_dw_step, but source_rates contains num_cells gross rates (ft/s)
+ * in original mesh order, not volumetric sources. The uniform rate must be disabled. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_step_gridded(FuGpuDwHandle *h,
+                                               const FuGpuDwStepInput *in,
+                                               FuGpuDwStepOutput *out);
+
 /* Read back current cell stages (length num_cells) and/or face discharges (length num_faces).
  * Either output pointer may be NULL to skip that D2H copy. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_read_state(FuGpuDwHandle *h,
@@ -656,7 +662,8 @@ typedef struct FuGpuSweStepInput {
     const double *rain_volume;      /* P cell rain volumes (ft^3), or NULL */
     /* Coupled step (1): the perimeter faces of a structure connection are wet walls that keep
      * momentum and friction, and the step opens on the selection of the previous wet cells and
-     * the ghosts of the prescribed and structure faces. */
+     * the ghosts of the prescribed and structure faces. A standalone step whose opening selection
+     * is partial is passed as coupled with no structure faces. */
     int32_t coupled;
     int32_t num_structure_faces;
     const int32_t *structure_faces;

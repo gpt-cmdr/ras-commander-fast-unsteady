@@ -41,6 +41,7 @@ mkl-link = [
 ]
 
 [dependencies]
+rayon = "1.12"
 fast-unsteady-h5.workspace = true
 fast-unsteady-bundle.workspace = true
 fast-unsteady-results.workspace = true
@@ -49,11 +50,16 @@ fast-unsteady-fv1d.workspace = true
 fast-unsteady-linalg.workspace = true
 # No default features: the CLI features choose the 2D backends, so a default build keeps the
 # FD 1D configuration unchanged (2D plans are then refused with route.backend_unavailable).
-fast-unsteady-2d = { package = "ras-commander-fast-unsteady-2d", version = "=0.3.0-exp", path = "../fast-unsteady-2d", default-features = false }
+fast-unsteady-2d = { package = "ras-commander-fast-unsteady-2d", version = "=0.4.0-exp", path = "../fast-unsteady-2d", default-features = false }
 fast-unsteady-gpu-dw-cuda = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+# The graph file of solve-dag.
+toml.workspace = true
 
 [dev-dependencies]
 # tests/strip_results.rs refreshes an object-header checksum in a file it rewrites.
 hdf5-reader.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

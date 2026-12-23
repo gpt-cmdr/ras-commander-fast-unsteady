@@ -1,5 +1,5 @@
 # WL test runner: run each expected test ALONE and never count a skip as a pass.
-# Implements receipts/fun-int/WL-SKIP-CHECK.md (S0, sha256 9e89b5a3...): `cargo test` counts a test
+# `cargo test` counts a test
 # that prints a skip line and returns as passed, so this runner reads the test's own output.
 #
 #   powershell -NoProfile -File run-tests.ps1 -BinDir <unpacked wl-binaries artifact> -Plan <plan.json> -Out <new folder>

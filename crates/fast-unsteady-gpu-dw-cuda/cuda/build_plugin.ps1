@@ -9,6 +9,8 @@
 .PARAMETER Arch
     Optional CUDA architecture (e.g. sm_75, sm_86, sm_89). Auto-detected via nvidia-smi if omitted.
     "release" builds the ready-built file: the card list in release_archs.txt (machine code per card, PTX for the newest).
+    "dual" builds the two lab cards (sm_61, sm_75), "cloud" adds Ampere sm_80 and sm_86, Ada sm_89 and Hopper sm_90 with
+    compute_89 PTX, and a list such as "sm_75,sm_86,compute_86" builds exactly those entries.
 #>
 param(
     [string]$Arch = ""
@@ -43,21 +45,48 @@ try {
         $Arch = "sm_$cap"
     }
 
-    # "release" is the card list in release_archs.txt, the same file build_plugin.sh reads, so the Windows and
-    # Linux files carry the same list. Any other value is one architecture: its machine code and PTX.
-    $gencode = @()
+    # The same values as build_plugin.sh: "release" is the card list in release_archs.txt, so the Windows and
+    # Linux files carry the same list; "dual" the two lab cards (sm_61, sm_75, compute_75 PTX); "cloud" the lab
+    # cards plus Ampere sm_80 (A100) and sm_86 (A10, RTX 30xx), Ada sm_89 (L4, L40S, RTX 40xx) and Hopper sm_90
+    # (H100) with compute_89 PTX for newer cards; a list of entries in release_archs.txt syntax separated by
+    # spaces or commas; any other value is one architecture, its machine code and PTX.
+    $entries = @()
     if ($Arch -eq "release") {
         $listFile = Join-Path $ScriptDir "release_archs.txt"
         foreach ($line in (Get-Content -LiteralPath $listFile)) {
             $text = $line.Trim()
             if ($text -eq "" -or $text.StartsWith("#")) { continue }
-            foreach ($tok in ($text -split "\s+")) {
-                if ($tok -match '^sm_(\d+)$') { $gencode += "-gencode=arch=compute_$($Matches[1]),code=$tok" }
-                elseif ($tok -match '^compute_(\d+)$') { $gencode += "-gencode=arch=$tok,code=$tok" }
-                else { throw "release_archs.txt: unknown entry '$tok'" }
+            $entries += ($text -split "\s+")
+        }
+    } elseif ($Arch -eq "dual") {
+        $entries = @("sm_61", "sm_75", "compute_75")
+    } elseif ($Arch -eq "cloud") {
+        $entries = @("sm_61", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "compute_89")
+    } elseif ($Arch -match '[\s,]') {
+        $entries = ($Arch -split '[\s,]+') | Where-Object { $_ -ne "" }
+    }
+    $gencode = @()
+    if ($entries.Count -gt 0 -or $Arch -eq "release") {
+        foreach ($tok in $entries) {
+            if ($tok -match '^sm_(\d+)$') { $gencode += "-gencode=arch=compute_$($Matches[1]),code=$tok" }
+            elseif ($tok -match '^compute_(\d+)$') { $gencode += "-gencode=arch=$tok,code=$tok" }
+            else { throw "unknown architecture entry '$tok' (want sm_NN or compute_NN)" }
+        }
+        if ($gencode.Count -eq 0) { throw "-Arch $Arch names no architecture" }
+        # Every entry must be one this nvcc builds, so an unsupported one stops here with its name.
+        $knownCode = @(& $nvcc.Source --list-gpu-code 2>$null)
+        $knownArch = @(& $nvcc.Source --list-gpu-arch 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $knownCode.Count -gt 0) {
+            $known = @($knownCode + $knownArch | ForEach-Object { $_.Trim() })
+            foreach ($tok in $entries) {
+                $virt = $tok -replace '^sm_', 'compute_'
+                foreach ($want in @($tok, $virt)) {
+                    if ($known -notcontains $want) {
+                        throw "this nvcc cannot build $want. It builds: $($knownCode -join ' ')"
+                    }
+                }
             }
         }
-        if ($gencode.Count -eq 0) { throw "release_archs.txt lists no architecture" }
     } else {
         $gencode = @("-arch=$Arch")
     }
@@ -100,6 +129,18 @@ try {
         & $cl.Source /O2 /EHsc /std:c++17 test_session_scheduler.cpp /link /OUT:test_session_scheduler.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_session_scheduler.exe')"
+        }
+    }
+    if ($cl -and (Test-Path "test_pg_host_cholesky.cpp")) {
+        & $cl.Source /O2 /EHsc /std:c++17 test_pg_host_cholesky.cpp /link /OUT:test_pg_host_cholesky.exe
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "Built: $(Join-Path $ScriptDir 'test_pg_host_cholesky.exe')"
+        }
+    }
+    if ($cl -and (Test-Path "test_rebuild_backoff.cpp")) {
+        & $cl.Source /O2 /EHsc /std:c++17 test_rebuild_backoff.cpp /link /OUT:test_rebuild_backoff.exe
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "Built: $(Join-Path $ScriptDir 'test_rebuild_backoff.exe')"
         }
     }
 }

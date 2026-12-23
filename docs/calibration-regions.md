@@ -9,21 +9,48 @@ regions (`LCMann Region` in the geometry). The fast-unsteady writers cover three
   two-mesh links. `geometry.calibration_region_output` is now refused only when the plan does
   not reach a diffusion-wave 2D route for another reason; the refusal detail says so. The
   former opt-in key `geometry.calibration_region_output.2d_diffusion_wave` is still accepted
-  and changes nothing. Fixed steps with same-mesh gates, storage pools and two-mesh links are
-  graded against HEC-RAS 7.0.2 ([Qualification](#qualification)). The Courant, rain and
-  infiltration forms are not: the only held plan with a region and those forms (stock p06) is
-  refused for its same-mesh gate, so they rest on the rules below.
-- **2D-only SWE-ELM**, fixed steps without pools or two-mesh links, behind
+  and changes nothing. Fixed steps with same-mesh gates, storage pools and two-mesh links, and
+  Courant steps with gridded rain, curve-number infiltration and a same-mesh gate (stock
+  BaldEagle p06), are graded against HEC-RAS 7.0.2 ([Qualification](#qualification)).
+- **2D-only SWE-ELM**, fixed steps, standalone or beside storage-area and same-mesh
+  connections but without two-mesh links, behind
   `--allow-unqualified-feature geometry.calibration_region_output.2d_swe_elm`. The result is
-  marked unqualified: no HEC-RAS SWE-ELM result with regions has been graded.
+  marked unqualified. The perimeter flows are the accepted face discharges, a connection's
+  flow included. A block's first row reports the last warm-up sweep's rates, as on diffusion
+  wave. Stock BaldEagleDamBrk p01 grades it ([SWE-ELM](#swe-elm)).
 
 The regions do not change the hydraulics. On every derived plan below, HEC-RAS 7.0.2 with and
 without the regions wrote bitwise-identical hydraulic datasets (130 on a same-mesh plan, 125 on
-a pool plan, 188 on a two-mesh plan); only the 20 region datasets were added.
+a pool plan, 188 on a two-mesh plan); only the 20 region datasets were added. The same holds for
+stock p06 over its full 120 h: with its region removed, only the 30 region datasets change.
 
 With Courant stepping the tally runs after each accepted step with that step's hours. Base
 Output and DSS Adaptive Hydrograph Output are written from it, and the fixed DSS Hydrograph
 Output block is resampled from the adaptive rows.
+
+## Where the override Manning's n is
+
+A region carries two things in the plan HDF: its shape (the cell and face lists below) and an
+override Manning's n per land-cover class (`Geometry/Land Cover (Manning's n)/Calibration Table`).
+The unsteady solver uses only the shape, for the output group. It takes the roughness from the
+preprocessed face and cell tables (`Geometry/2D Flow Areas/<area>`), like any other plan's. So an
+override acts only once the geometry preprocessor has written it into those tables, and this
+engine reads those tables too: it needs no rule for the override table, and refuses nothing for it.
+
+Three derived BaldEagle p06 plans show it (36 h, one-core HEC-RAS 7.0.2 each):
+
+| Plan | Changed from the control | HEC-RAS results that differ from the control |
+|---|---|---:|
+| k0 | the control: stock p06 cut to 36 h | - |
+| k1 | the region's override table only | 0 of 246 |
+| k2 | the override table and the preprocessed face and cell Manning's n inside the region (both 0.09) | 125 of 246 |
+
+The engine, run with no opt-in, is L2 on both distinct plans: k0 166 and k2 174 of 246 datasets
+bitwise, water surface within 6.1e-5 ft. (k0 also has the inactive breach record removed, which
+changes no native dataset.) In stock p06 the preprocessed faces inside the region
+hold the base roughness, not the override: the stored tables were not built with the override. The
+engine reports what the stored tables give, as HEC-RAS does. To make an override act, run the
+geometry preprocessor again.
 
 ## Layout
 
@@ -125,10 +152,17 @@ at its previous row.
 
 At the first row of each block, the perimeter rates are the latest step's float32 rates, Net
 Inflow - Internal is the negated internal total (`-0`), and Volume Error is zero. After a
-warm-up (the area's initial-condition ramp-up, the combined connection warm-up or the two-mesh
-warm-up) the latest step is the last warm-up step, evaluated at the warm-up's final stage; the
-totals still start at model start. Without a warm-up the rates are zero. HEC-RAS 7.0.2 on
-derived BaldEagle p03 with its region writes 26.25 cfs in and 31.26 cfs out on that row.
+connection warm-up (the combined connection warm-up or the two-mesh warm-up) the latest step is
+the last warm-up step, evaluated at the warm-up's final stage; the totals still start at model
+start. HEC-RAS 7.0.2 on derived BaldEagle p03 with its region writes 26.25 cfs in and 31.26 cfs out
+on that row. On a diffusion-wave area whose only warm-up is its initial-conditions ramp-up, and
+without a warm-up, the rates are zero: HEC-RAS 7.0.2 on derived Silver Creek p10 (a 1 h ramp, no
+connection, 19 regions) writes 0 in every region. The SWE-ELM writer keeps the last warm-up sweep's
+rates (BaldEagle p01).
+
+An internal boundary-condition line (`bc.2d_internal_line`) is a cell source: the flow it puts
+into member cells joins the internal term, so `Net Inflow - Internal` carries it (Silver Creek p10:
+5 or 10 cfs in the regions its lines cross, bitwise).
 
 Every series is rounded to float32 after the float64 arithmetic above.
 
@@ -142,10 +176,9 @@ The Volume Error of a plan with rain can be graded row by row; no whole run has 
 This writer defines it as the storage change plus the net outflow times the interval, from its
 own storage and its own tallies. Rain and infiltration are not booked, so they stay in it. Its
 spikes come from the storage lag described under "Statistics": a row's storage can be one
-correction behind its stage, which shows in one row's error and reverses in a later one. A 10 h
-p06 window of the writer on a trial branch agreed with the HEC-RAS 7.0.2 result within
-9.55 ft³ where that result holds 29,693 ft³; the difference starts where the solved stages
-start to differ. This window result is provisional pending re-verification.
+correction behind its stage, which shows in one row's error and reverses in a later one. On stock
+p06 (rain and infiltration, below) the writer's Volume Error is within 2.7 ft³ of the HEC-RAS
+7.0.2 result on every row of every block.
 
 Reading of HEC-RAS 7.0.2 outputs only (stock p06, 120 h, result sha256
 673c906989b55345cad7887cadc6eb2268aa03736b419c9be911665de9ab6738, one region): the stored
@@ -153,6 +186,19 @@ Volume Error equals storage change plus net outflow times 600 s on all 720 rows,
 spacing. A difference of up to 924 cfs between the stored values and rain minus infiltration
 comes from the stored per-cell cumulative infiltration depth decreasing, not from a Volume Error
 term; the stored value at that row is 0.03 cfs.
+
+### Stock BaldEagle p06 (default on)
+
+Stock p06 (one region, gridded rain, curve-number and percent-impervious layers, the gated
+Sayers Dam, Courant stepping, 120 h) runs with no opt-in. Against its one-core HEC-RAS 7.0.2
+result (Linux build, oneMKL, one thread) the plan is L2 (0.00067 ft) and the 30 region datasets
+of its three blocks (Base Output, DSS Adaptive Hydrograph Output, DSS Hydrograph Output) follow
+it: 5 bitwise (`Flow Roughness Factor` in each block, `WSE Avg` and `WSE Max` in Base Output),
+`WSE Avg`, `WSE Max` and `WSE Min` within 6.1e-5 ft, `Volume` within 4.9e-4 acre-ft (7.6e-8
+relative), perimeter inflow and outflow within 0.125 cfs (2.1e-7 of their maxima),
+`Net Inflow - Perimeter` within 0.048 cfs, `Net Inflow - Internal` within 0.0071 cfs (the gate
+flow's own difference) and `Volume Error` within 2.7 ft³ (6.4e-5 of its largest native value).
+Removing the region from the native changes only those 30 datasets.
 
 ### Derived BaldEagle plans (default on)
 
@@ -167,18 +213,27 @@ the native series maximum (Volume Error: to the native Volume in ft³).
 |---|---|---|---|---|---|---|---|
 | p19, breach off, one region at the dam toe | storage pool, perimeter | 433 / 4,321 | 15 of 20 | 0 (all bitwise) | 5.3e-7 | 0, 5.0e-10 | 6.1e-5 |
 | p18, one region in each area | two-mesh link, perimeter | 1,730 / 8,642 | 5 of 20 | 6.1e-5 | 9.5e-5 | 7.5e-8, 6.3e-8 | 6.1e-5 |
-| p03, breach off, curve-number layer removed, its own region | same-mesh gate, internal | 433 / 4,321 | 2 of 20 | 0.0068 (Base), 0.0118 (DSS) | 3.7e-4 | 4.1e-7, 1.1e-7 | 0.0088 (same-mesh opt-in) |
-| p03 as above, plus a region at the gate | same-mesh gate, internal | 866 / 8,642 | 2 of 20 | 0.0068 (Base), 0.0118 (DSS) | 3.7e-4 | 4.1e-7, 3.1e-7 | 0.0088 (same-mesh opt-in) |
+| p03, breach off, curve-number layer removed, its own region | same-mesh gate, internal | 433 / 4,321 | 2 of 20 | 0.0079 (Base), 0.0096 (DSS) | 2.4e-4 | 1.0e-7, 3.6e-8 | 0.00995 |
+| p03 as above, plus a region at the gate | same-mesh gate, internal | 866 / 8,642 | 2 of 20 | 0.0079 (Base), 0.0096 (DSS) | 2.4e-4 | 1.0e-7, 4.3e-8 | 0.00995 |
 | p19 with its breach (`plan.breach` opt-in), one region | pool and breach, perimeter | 433 / 4,321 | 6 of 20 | 3.7e-4 | 1.9e-4 | 2.4e-5, 2.2e-5 | 0.010437 (breach opt-in) |
 
 On the pool plan, where the plan's hydraulics are bitwise but for two 6.1e-5 ft cell values,
 the region series are bitwise but for `Net Inflow - Perimeter` (32 Base rows, up to 3.8e-6 cfs)
 and `Volume Error` (up to 1.1e-4 ft³): both are differences of float64 totals whose float32
 inflow and outflow match, so they show the last bits of the face sums. Elsewhere the region
-series follow the plan's own hydraulic difference. The p03 DSS `WSE Max` of 0.0118 ft falls at
-one-minute row 88, where the same run's gate tailwater cells differ from native by 0.0129 ft
-between base rows; the region bookkeeping adds nothing to it. `Net Inflow - Internal` follows
-the gate flow difference (0.47 cfs, with the gate flow itself off by up to 0.62 cfs).
+series follow the plan's own hydraulic difference: the p03 region `WSE Max` (0.0096 ft) stays
+inside the plan's cell difference (0.00995 ft), and `Net Inflow - Internal` follows the gate flow
+difference (up to 0.31 cfs, 2.4e-4 of the series maximum). The p03 rows are default solves: the
+gated connection needs no opt-in.
+
+### SWE-ELM
+
+Stock BaldEagleDamBrk p01 (SWE-ELM, 5 s step, 72 h, one region) was run as authored against one-core HEC-RAS 7.0.2 (Linux). The run uses the region opt-in beside the plan's own opt-ins ([p01](2d-breach.md#baldeagledambrk-p01)). Its hydraulics are the same as with the region removed, bit for bit in every graded figure. The region series:
+
+- **6 of 20 datasets bitwise.**
+- **`Inflow - Perimeter` and `Outflow - Perimeter`** within 2.4e-3 of the native series maximum, at the Dam's limit cycle (21.67 h). They match on the time-zero row, the last warm-up sweep's rates (20,400.64 cfs in against 20,400.643).
+- **`Net Inflow - Perimeter`** within 13.5 cfs and **`Volume`** within 1.6 ac-ft. `WSE Avg`, `WSE Min` and `Net Inflow - Internal` follow the plan's own water-surface difference.
+- **`Volume Error`** differs on 20 Base rows from 9.4 to 17.7 h, before the limit cycle. On those rows the HEC-RAS region `Volume` alternates by about 0.23 ac-ft around the engine's, while its net perimeter inflow agrees within 0.01 cfs. Its `Volume Error` therefore swings by about ±10,000 against the engine's steady values below 200.
 
 The opt-in `calibration_region_oracle` test compares all 20 datasets bitwise. Supply the
 pre-solve bundle and matching native HDF through `FAST_UNSTEADY_CALREG_BUNDLE` and

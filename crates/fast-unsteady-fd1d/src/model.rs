@@ -467,7 +467,13 @@ impl Model {
         }
         let comp = time::parse_interval(&s.plan.computation_interval)?;
         let outi = time::parse_interval(&s.plan.output_interval)?;
-        let mut params = Params::from_plan(&s.plan_parameters, comp, outi)?;
+        // The same 1D-only test as `capabilities`, so both give one warm-up theta verdict.
+        let one_d_only = !h
+            .members("Geometry")?
+            .0
+            .iter()
+            .any(|g| g == "2D Flow Areas");
+        let mut params = Params::from_plan_layout(&s.plan_parameters, comp, outi, one_d_only)?;
         let initial_attrs = h.attrs("Event Conditions/Unsteady/Initial Conditions")?;
         let restart_start =
             initial_attrs.get("Startup Mode").and_then(|v| v.as_text()) == Some("Restart File");

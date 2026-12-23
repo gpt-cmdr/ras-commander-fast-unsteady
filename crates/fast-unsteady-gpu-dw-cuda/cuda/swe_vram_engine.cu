@@ -26,10 +26,13 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cctype>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -69,6 +72,10 @@ constexpr int32_t TRACE_LIMIT = 1 << 20;
 constexpr int HALO_LAYERS = 5;
 constexpr double MAX_CELL_FRACTION = 0.3;
 constexpr int BLOCK = 256;
+// Certified stop of the pressure solves: the largest estimated stage error of a correction (ft)
+// and of the face velocities it sets (ft/s). See `step_cert_tol`.
+constexpr double SWE_CERT_TOL = 1e-6;
+constexpr double SWE_CERT_VTOL = 1e-5;
 
 struct ArgMax {
     double value;
@@ -783,9 +790,16 @@ __global__ void k_rain(int P, const double* rain, const uint8_t* row_active, dou
 // The product of the hydraulic matrix with the iterate follows `native_pressure_product`: the
 // row's full-grid upper slots in grouped order, then the reflected slots of the earlier rows in
 // row order. Rows outside the selection become identity rows with a zero right-hand side.
+//
+// With `cert_inv` non-null it also writes the weights of the certified stop
+// (`fu_agmg_internal::set_certified_stop_mode`). The off-diagonals of a row sum to minus its
+// hydraulic diagonal, less the boundary terms (which only add to the diagonal), so the storage
+// slope bounds the row sum from below:
+//  - legacy floor: 1 / max(slope, 0.1 area), the weight of the engine's own residual depth;
+//  - row sum and Schur-Collatz: 1 / (slope - rounding margin), or -1 without a margin.
 __global__ void k_assemble(DevMesh m, const double* iter, const uint8_t* row_active, const double* target,
                            const double* hyd, double* values, double* rhs, double* metric, int32_t* error,
-                           int partial) {
+                           int partial, double* cert_inv, uint8_t* cert_cand, int cert_mode) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m.P) return;
     const int d = m.upper_row_ptr[i];
@@ -795,6 +809,8 @@ __global__ void k_assemble(DevMesh m, const double* iter, const uint8_t* row_act
         values[d] = 1.0;
         rhs[i] = 0.0;
         metric[i] = -1.0;
+        if (cert_inv) cert_inv[i] = 1.0;
+        if (cert_cand) cert_cand[i] = 0;
         return;
     }
     const double s = iter[i];
@@ -816,6 +832,21 @@ __global__ void k_assemble(DevMesh m, const double* iter, const uint8_t* row_act
         metric[i] = fabs(r / fmax(slope, floor_area));
     } else {
         metric[i] = -1.0;
+    }
+    if (cert_inv) {
+        const double cert_floor = RESIDUAL_AREA_FRACTION * static_cast<double>(m.cell_surface[i]);
+        if (cert_mode == fu_agmg_internal::FU_CERT_LEGACY_FLOOR) {
+            const double area = fmax(slope, cert_floor);
+            // A cell without area has no weight: only a zero residual there passes (0 * inf is
+            // counted as a miss by the solver, so the 2-norm test ends that solve).
+            cert_inv[i] = 1.0 / area;
+        } else {
+            const int entries = (end - d) + (m.lower_ptr[i + 1] - m.lower_ptr[i]);
+            const double margin = (2.0 * static_cast<double>(entries) + 32.0) * DBL_EPSILON * fabs(values[d]);
+            const double safe = slope - margin;
+            cert_inv[i] = (safe > 0.0 && isfinite(safe)) ? __drcp_ru(safe) : -1.0;
+            if (cert_cand) cert_cand[i] = (slope < cert_floor && values[d] > 0.0) ? 1 : 0;
+        }
     }
 }
 
@@ -1299,6 +1330,28 @@ struct FuGpuSweHandle {
     int32_t partial = 0;
     int64_t selected_count = 0;
     int64_t active_rows = 0;
+
+    // Certified stop of the pressure solves (`SweCertSettings`). `cert_tol` = 0 is the earlier
+    // solve: the relative 2-norm tolerance only.
+    double cert_tol = 0.0;           // ft
+    double cert_vtol = 0.0;          // ft/s
+    int32_t cert_mode = 0;           // fu_agmg_internal::FU_CERT_*
+    bool inexact = false;
+    double max_inv_dist = 0.0;       // 1 / the shortest cell-to-cell distance of the mesh
+    double* d_cert_inv = nullptr;    // P
+    uint8_t* d_cert_cand = nullptr;  // P, Schur-Collatz only
+
+    // Totals of the run, printed at destroy with FAST_UNSTEADY_DW_DIAG.
+    bool diag = false;
+    uint64_t steps = 0;
+    uint64_t sweeps = 0;
+    uint64_t solves = 0;
+    uint64_t krylov = 0;
+    uint64_t limited_steps = 0;
+    double step_ms = 0.0;
+    double solve_ms = 0.0;
+    double refresh_ms = 0.0;
+    double min_step_tol = 0.0;
 };
 
 namespace {
@@ -1328,6 +1381,24 @@ int32_t dev_upload(FuGpuSweHandle* h, const T** out, const T* src, size_t count)
 void release(FuGpuSweHandle* h) {
     if (!h) return;
     if (h->stream) cudaStreamSynchronize(h->stream);
+    if (h->diag && h->agmg && h->steps > 0) {
+        FuGpuDwSolverStats s{};
+        fu_agmg_internal::policy_stats(h->agmg, &s);
+        std::fprintf(stderr,
+                     "[gpu-swe-diag] steps=%llu sweeps=%llu pressure_solves=%llu krylov=%llu limited_steps=%llu "
+                     "step_ms=%.1f solve_ms=%.1f refresh_ms=%.1f cert_mode=%d cert_tol=%.3e min_step_tol=%.3e "
+                     "min_dist=%.3f inexact=%d cert_stops=%llu accept(norm,cert,both,none)=%llu,%llu,%llu,%llu "
+                     "rebuilds(wet,dt,iters)=%llu,%llu,%llu galerkin=%llu\n",
+                     (unsigned long long)h->steps, (unsigned long long)h->sweeps, (unsigned long long)h->solves,
+                     (unsigned long long)h->krylov, (unsigned long long)h->limited_steps, h->step_ms, h->solve_ms,
+                     h->refresh_ms, h->cert_tol > 0.0 ? h->cert_mode : -1, h->cert_tol, h->min_step_tol,
+                     h->max_inv_dist > 0.0 ? 1.0 / h->max_inv_dist : 0.0, h->inexact ? 1 : 0,
+                     (unsigned long long)fu_agmg_internal::certified_stops(h->agmg),
+                     (unsigned long long)s.accept_norm_only, (unsigned long long)s.accept_cert_only,
+                     (unsigned long long)s.accept_both, (unsigned long long)s.accept_none,
+                     (unsigned long long)s.rebuilds_wet, (unsigned long long)s.rebuilds_dt,
+                     (unsigned long long)s.rebuilds_iters, (unsigned long long)s.galerkin_refreshes);
+    }
     if (h->agmg) fu_gpu_agmg_destroy(h->agmg);
     for (void* p : h->owned) cudaFree(p);
     if (h->h_argmax) cudaFreeHost(h->h_argmax);
@@ -1354,6 +1425,63 @@ int32_t count(FuGpuSweHandle* h, int n, const uint8_t* flags, int64_t& out) {
     return FU_GPU_AGMG_OK;
 }
 
+std::string lower_env(const char* name, bool& present) {
+    const char* e = std::getenv(name);
+    present = e != nullptr && *e != '\0';
+    std::string v(present ? e : "");
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v;
+}
+
+bool is_off(const std::string& v) { return v == "0" || v == "off" || v == "false" || v == "no"; }
+
+bool positive_number(const std::string& v, double& out) {
+    char* end = nullptr;
+    out = std::strtod(v.c_str(), &end);
+    return end != v.c_str() && *end == '\0' && std::isfinite(out) && out > 0.0;
+}
+
+// Settings of the certified stop. A value that cannot be read is refused, so a run never uses a
+// stop other than the one it names.
+bool read_cert_settings(FuGpuSweHandle* h) {
+    bool present = false;
+    std::string v = lower_env("FAST_UNSTEADY_GPU_SWE_CERT_STOP", present);
+    const bool on = !present || !is_off(v);
+    h->cert_tol = on ? SWE_CERT_TOL : 0.0;
+    h->cert_vtol = SWE_CERT_VTOL;
+    h->cert_mode = fu_agmg_internal::default_cert_mode();
+    h->inexact = on;
+    v = lower_env("FAST_UNSTEADY_GPU_SWE_CERT_TOL", present);
+    if (present && on && !positive_number(v, h->cert_tol)) {
+        set_swe_error(&h->last_error, "FAST_UNSTEADY_GPU_SWE_CERT_TOL must be a positive number (ft)");
+        return false;
+    }
+    v = lower_env("FAST_UNSTEADY_GPU_SWE_CERT_VTOL", present);
+    if (present && !positive_number(v, h->cert_vtol)) {
+        set_swe_error(&h->last_error, "FAST_UNSTEADY_GPU_SWE_CERT_VTOL must be a positive number (ft/s)");
+        return false;
+    }
+    v = lower_env("FAST_UNSTEADY_GPU_SWE_CERT_MODE", present);
+    if (present) {
+        if (v == "schur-collatz") {
+            h->cert_mode = fu_agmg_internal::FU_CERT_SCHUR_COLLATZ;
+        } else if (v == "row-sum") {
+            h->cert_mode = fu_agmg_internal::FU_CERT_ROW_SUM;
+        } else if (v == "legacy-floor") {
+            h->cert_mode = fu_agmg_internal::FU_CERT_LEGACY_FLOOR;
+        } else {
+            set_swe_error(&h->last_error,
+                          "FAST_UNSTEADY_GPU_SWE_CERT_MODE must be schur-collatz, row-sum or legacy-floor");
+            return false;
+        }
+    }
+    v = lower_env("FAST_UNSTEADY_GPU_SWE_INEXACT", present);
+    if (present) h->inexact = !is_off(v);
+    v = lower_env("FAST_UNSTEADY_DW_DIAG", present);
+    h->diag = present && !is_off(v);
+    return true;
+}
+
 const char* device_error_text(int32_t code) {
     switch (code) {
         case FU_GPU_SWE_ERR_TRACE_SECTOR: return "characteristic trace MissingNodeSector";
@@ -1363,6 +1491,17 @@ const char* device_error_text(int32_t code) {
         case FU_GPU_SWE_ERR_ROW: return "invalid native SWE continuity row";
         default: return "unknown device error";
     }
+}
+
+// Certified-stop tolerance of a step (ft): the setting, a thousandth of the step's volume
+// tolerance, and the stage error that moves no face velocity by more than `cert_vtol`. A face's
+// velocity is (b - g dt (s1 - s0) / dn) gamma with gamma <= 1, so a stage error of at most `e` in
+// both cells moves it by at most 2 g dt e / dn; the shortest `dn` of the mesh bounds every face.
+double step_cert_tol(const FuGpuSweHandle* h, double volume_tolerance, double seconds) {
+    double tol = std::min(h->cert_tol, 1e-3 * volume_tolerance);
+    const double gain = 2.0 * h->m.gravity * seconds * h->max_inv_dist;
+    if (gain > 0.0) tol = std::min(tol, h->cert_vtol / gain);
+    return tol;
 }
 
 int32_t device_failure(FuGpuSweHandle* h, int32_t code) {
@@ -1477,6 +1616,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const Fu
         release(h);
         return code;
     };
+    if (!read_cert_settings(h)) return fail(FU_GPU_AGMG_ERR_INVALID_ARG);
     int32_t rc = FU_GPU_AGMG_OK;
     FuGpuAgmgConfig agmg_cfg = cfg->agmg;
     rc = fu_gpu_agmg_create(&agmg_cfg, &h->agmg);
@@ -1623,6 +1763,22 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const Fu
     AL(h->d_argmax, 1);
     AL(h->d_count_partial, h->reduce_blocks);
     AL(h->d_count, 1);
+    if (h->cert_tol > 0.0) {
+        for (int32_t f = 0; f < F; ++f) {
+            const double inv = static_cast<double>(mesh->face_inv_dist[f]);
+            if (std::isfinite(inv) && inv > h->max_inv_dist) h->max_inv_dist = inv;
+        }
+        AL(h->d_cert_inv, P);
+        if (h->cert_mode == fu_agmg_internal::FU_CERT_SCHUR_COLLATZ) AL(h->d_cert_cand, P);
+        rc = fu_agmg_internal::set_certified_stop(h->agmg, h->d_cert_inv, h->cert_tol);
+        if (rc == FU_GPU_AGMG_OK) {
+            rc = fu_agmg_internal::set_certified_stop_mode(h->agmg, h->cert_mode, h->d_cert_cand, P);
+        }
+        if (rc != FU_GPU_AGMG_OK) {
+            h->last_error = fu_gpu_agmg_last_error(h->agmg);
+            return fail(rc);
+        }
+    }
 #undef AL
     h->d_row_active = h->d_selected;
     h->d_row_ptr = const_cast<int32_t*>(m.upper_row_ptr);
@@ -1741,9 +1897,10 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
     SWE_TRY(&h->last_error, cudaMemsetAsync(h->d_error, 0, sizeof(int32_t), h->stream));
     const int gc = blocks_for(m.C), gf = blocks_for(m.F), gp = blocks_for(m.P), gn = blocks_for(std::max(m.N, 1));
     k_ghosts<<<gf, BLOCK, 0, h->stream>>>(m, h->d_face_bnd, h->d_bnd, h->d_iter, 1);
-    // A standalone step opens on the full grid (the host refuses a standalone opening partial
-    // selection). A coupled step without rain opens on the selection of the accepted wet cells
-    // and the ghosts of the prescribed and structure faces when it stays under the cap.
+    // A step marked coupled without rain opens on the selection of the accepted wet cells and the
+    // ghosts of the prescribed and structure faces when it stays under the cap. The host marks a
+    // standalone step coupled, with no structure faces, when its own opening selection is partial
+    // (a nearly dry mesh); any other standalone step opens on the full grid.
     h->partial = 0;
     h->selected_count = 0;
     h->active_rows = m.P;
@@ -1755,6 +1912,15 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
     int total_iters = 0;
     double solve_ms = 0.0, refresh_ms = 0.0;
     const double seconds = in->seconds;
+    if (h->cert_tol > 0.0) {
+        const double tol = step_cert_tol(h, in->volume_tolerance, seconds);
+        const int32_t rc = fu_agmg_internal::set_certified_stop(h->agmg, h->d_cert_inv, tol);
+        if (rc != FU_GPU_AGMG_OK) {
+            set_swe_error(&h->last_error, fu_gpu_agmg_last_error(h->agmg));
+            return rc;
+        }
+        if (h->min_step_tol == 0.0 || tol < h->min_step_tol) h->min_step_tol = tol;
+    }
     for (int sweep = 1; sweep <= in->maximum_sweeps; ++sweep) {
         const int partial = h->partial;
         if (nb > 0) {
@@ -1783,7 +1949,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
         ArgMax residual{0.0, -1, 0};
         for (int inner = 0; inner < in->maximum_sweeps; ++inner) {
             k_assemble<<<gp, BLOCK, 0, h->stream>>>(m, h->d_iter, h->d_row_active, h->d_target, h->d_hyd,
-                                                     h->d_values, h->d_rhs, h->d_metric, h->d_error, partial);
+                                                     h->d_values, h->d_rhs, h->d_metric, h->d_error, partial,
+                                                     h->d_cert_inv, h->d_cert_cand, h->cert_mode);
             int32_t rc = argmax(h, m.P, h->d_metric, residual);
             if (rc != FU_GPU_AGMG_OK) return rc;
             if (residual.error != 0) return device_failure(h, residual.error);
@@ -1806,8 +1973,13 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
             int32_t iters = 0, used_k = 0;
             bool converged = false;
             double sms = 0.0, extra = 0.0;
-            rc = fu_agmg_internal::solve_device(h->agmg, h->d_rhs, h->d_values, nullptr, 1.0, kind, iters, used_k,
-                                                converged, sms, extra);
+            // Inexact Newton (the diffusion-wave engine's rule): a solve that starts far above the
+            // volume tolerance is followed by another one, so its 2-norm tolerance is loosened by
+            // the ratio, up to 1000. At the tolerance the full 2-norm tolerance is back.
+            const double tol_scale =
+                h->inexact && above ? std::min(residual.value / in->volume_tolerance, 1000.0) : 1.0;
+            rc = fu_agmg_internal::solve_device(h->agmg, h->d_rhs, h->d_values, nullptr, tol_scale, kind, iters,
+                                                used_k, converged, sms, extra);
             if (rc != FU_GPU_AGMG_OK) {
                 set_swe_error(&h->last_error, fu_gpu_agmg_last_error(h->agmg));
                 return rc;
@@ -1874,6 +2046,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
             out->refresh_ms = refresh_ms;
             out->step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             out->vram_used_bytes = h->vram_bytes + fu_agmg_internal::vram_used_bytes(h->agmg);
+            h->steps += 1;
+            h->sweeps += static_cast<uint64_t>(sweep);
+            h->solves += static_cast<uint64_t>(pressure_solves);
+            h->krylov += static_cast<uint64_t>(total_iters);
+            h->limited_steps += reached ? 1 : 0;
+            h->step_ms += out->step_ms;
+            h->solve_ms += solve_ms;
+            h->refresh_ms += refresh_ms;
             return FU_GPU_AGMG_OK;
         }
         rc = reselect(h, in->stage_tolerance, seconds);

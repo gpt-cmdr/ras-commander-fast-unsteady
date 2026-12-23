@@ -10,7 +10,7 @@
 //      counterexample (a11 = 5, a12 = -(3.75 - 2^-51): 49151, where multiplying by a rounded
 //      1 / a11 stores 49152), on a random batch with exact quotient boundaries, and on an
 //      adversarial batch (near-integer quotients, extreme exponents, m >= d, m > 2^900).
-//      Times the refresh kernel against the OPT-6 per-entry __ddiv_rd rebuild.
+//      Times the refresh kernel against the earlier per-entry __ddiv_rd rebuild.
 //   2. Dry-cell exactness: a dry cell (row sum 0) coupled to a wet one, with nonnegative
 //      residuals, has max |e| equal to the Schur-Collatz bound (ratio 1 to 1e-12), where the
 //      row-sum bound is unbounded and the legacy floor under-estimates.
@@ -44,7 +44,7 @@ namespace cert_rtz_test {
 
 // `mode` 0: the solver's multiply-and-correct floor (`q16_mag_rtz` with the per-row reciprocal
 // 1 / d, as the rebuild kernels call it); 1: the independent directed-rounding reference
-// floor(__ddiv_rd(m, d) * 2^16) clamped to [0, 65535] (the OPT-6 device form, kept as the oracle).
+// floor(__ddiv_rd(m, d) * 2^16) clamped to [0, 65535] (the earlier device form, kept as the oracle).
 __global__ void q16_rd_batch_kernel(int n, const double* m, const double* d, double* out, int mode) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -138,7 +138,7 @@ int test_rtz() {
     // Adversarial batch: the full exponent range of d (1e-299 .. 1e299), weights above 1
     // (clamp), subnormal and zero magnitudes, quotients one ulp around 65535/65536 and 65536,
     // and non-finite inputs.
-    // The host floor is checked against the oracle too: the OPT-6 host twin returned 65535 once
+    // The host floor is checked against the oracle too: the earlier host twin returned 65535 once
     // 65536 m overflowed (m > 2.7e303) even where m / d was far below 1.
     std::vector<double> m2, d2;
     for (int t = 0; t < 120000; ++t) {
@@ -312,7 +312,7 @@ int test_strict_switch() {
     return fails + strict_fails;
 }
 
-// Refresh-kernel cost: the OPT-6 per-entry `__ddiv_rd` Q0.16 rebuild against the
+// Refresh-kernel cost: the earlier per-entry `__ddiv_rd` Q0.16 rebuild against the
 // multiply-and-correct one (`build_q16_m_kernel`), on a 2M-row M-matrix with 6 off-diagonals
 // per row; the outputs must be identical.
 __global__ void legacy_build_q16_m_kernel(int n, const int32_t* __restrict__ row_ptr,

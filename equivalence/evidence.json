@@ -605,7 +605,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "near",
-  "detail": "The 24 h-reset curve-number fixture plus per-class Percent Impervious on the project land-cover layer (set with RASMapperLib), the geometry's % Impervious association pointed at that layer, processed by RasMap.recompute_property_tables. Variants pi_a (mesh classes 0/100/40 percent: 126 cells pervious, 4 impervious, 224 partial) and pi_b (20/55/100 percent: 9 impervious, 345 partial). Against the curve-number base the layer changes native infiltration in 23,940 and 37,170 of 52,393 values (up to 1.2 in) and the water surface by up to 1.6 ft. Parity environment (Intel libm, one thread, oneMKL), HEC-RAS 7.0.2 one-core references on Windows: L2, 68/87 and 69/87; every water-surface and flow series, Cell Cumulative Infiltration Depth and Cell Cumulative Precipitation Depth bitwise; Cell Cumulative Excess Depth bitwise (pi_b) or 3 values within 9.76e-18 in (pi_a). The other differing datasets are the rain-only gap. Build 53c027b (Windows, 2026-12-06). Native results (Chippewa_2D.p02.hdf; mtimes are those of the retained copies): `fx_pi_a_m2` sha256 920d6394ed0f1239f133417b4aa082540edfac93fe3326a4a0a1105c9d719532 and `fx_pi_b_m2` sha256 ebd0988fe6997f704287f1ce3919329bc0b6eee0dcb40d0be29b22931fbbab11 (both 2026-12-06 14:54:44 -0500).",
+  "detail": "The 24 h-reset curve-number fixture plus per-class Percent Impervious on the project land-cover layer (set with RASMapperLib), the geometry's % Impervious association pointed at that layer, processed by RasMap.recompute_property_tables. Variants pi_a (mesh classes 0/100/40 percent: 126 cells pervious, 4 impervious, 224 partial) and pi_b (20/55/100 percent: 9 impervious, 345 partial). Against the curve-number base the layer changes native infiltration in 23,940 and 37,170 of 52,393 values (up to 1.2 in) and the water surface by up to 1.6 ft. Parity environment (Intel libm, one thread, oneMKL), HEC-RAS 7.0.2 one-core references on Windows: L2, 68/87 and 69/87; every water-surface and flow series, Cell Cumulative Infiltration Depth and Cell Cumulative Precipitation Depth bitwise; Cell Cumulative Excess Depth bitwise (pi_b) or 3 values within 9.76e-18 in (pi_a). The other differing datasets are the rain-only gap. Windows build of 2026-12-06. Native results (Chippewa_2D.p02.hdf; mtimes are those of the retained copies): `fx_pi_a_m2` sha256 920d6394ed0f1239f133417b4aa082540edfac93fe3326a4a0a1105c9d719532 and `fx_pi_b_m2` sha256 ebd0988fe6997f704287f1ce3919329bc0b6eee0dcb40d0be29b22931fbbab11 (both 2026-12-06 14:54:44 -0500).",
   "hec_version": "7.0.2",
   "evidence": "docs/2d-infiltration.md",
   "as_of": "2026-12-06"
@@ -644,7 +644,7 @@
   "geom": "g11",
   "stage": "unsteady",
   "status": "near",
-  "detail": "The breach-disabled HEC-RAS 6.6 bundle is from `rain-refs/refs66/6.6/be18_dw_nobreach/bundle` ([1,1] cores per mesh). The one-core HEC-RAS 6.6 native result is from `rain-refs/refs66/6.6/be18_dw_nobreach/native`. Native `BaldEagleDamBrk.p18.hdf` sha256 53189fc62590dc24bb491ca1f25ab03401dc1cc4f4f66d975650fc55ba4a66ad (mtime 2026-12-05 08:39:55 -0500); bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 2f2b236599c5857677b243573857b1740def7a615a7f4df3b6223c661fc42e6c (mtime 2026-12-05 08:38:12 -0500). The candidate quoted here is the `dwqual` run in the same folder, output sha256 9000ad8fc9a14b48c4a6cecd4e4afe1dbc35973f2f96e445aa1550a1d555f834 (Windows, admitted as qualified diffusion wave without the unqualified opt-in). The two 2D diffusion-wave areas are joined by the SA/2D Dam connection. The hecras_6_6 rule set admits this form by default. With the 6.6 Intel math library (`libmmd.dll` of the HEC-RAS 6.6 install, Windows), one worker and oneMKL, the result is L2 with 117/202 bitwise datasets, water surface within 6.1e-5 ft (one float32 ulp), flows within 9.1e-7 relative and volume error as native. The 9.1e-7 flow figure holds only for Windows with the 6.6 Intel library: on Linux, the engine at commit 14331642 with the Rust powf gives L2 with 120/202 bitwise, water surface within 6.1e-5 ft and flows within 2.0e-6 relative (a Linux design check, not a credit). This form uses the 6.6 reader rules for connection connectivity, the gate schedule header and Tailwater Cells. The paired 7.0.2 breach-disabled bundle and native result are from `rain-refs/refs66/7.0.2/be18_dw_nobreach/bundle` ([1,1] cores per mesh) and `rain-refs/refs66/7.0.2/be18_dw_nobreach/native` (one core): bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 bf4a76d112f64643a08ddbec669da552c877dc0814976af3ecb52dc137849f0c (mtime 2026-12-05 08:40:09 -0500), native `BaldEagleDamBrk.p18.hdf` sha256 0f4d9be6bde4a0602827619ce99d09e8c85e1312d4e1ecdf2946d48bb4f3fcec (mtime 2026-12-05 08:42:47 -0500). That pair gives L1, 202/202, under the 7.0 rule set.",
+  "detail": "The breach-disabled HEC-RAS 6.6 bundle is from `rain-refs/refs66/6.6/be18_dw_nobreach/bundle` ([1,1] cores per mesh). The one-core HEC-RAS 6.6 native result is from `rain-refs/refs66/6.6/be18_dw_nobreach/native`. Native `BaldEagleDamBrk.p18.hdf` sha256 53189fc62590dc24bb491ca1f25ab03401dc1cc4f4f66d975650fc55ba4a66ad (mtime 2026-12-05 08:39:55 -0500); bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 2f2b236599c5857677b243573857b1740def7a615a7f4df3b6223c661fc42e6c (mtime 2026-12-05 08:38:12 -0500). The candidate quoted here is the `dwqual` run in the same folder, output sha256 9000ad8fc9a14b48c4a6cecd4e4afe1dbc35973f2f96e445aa1550a1d555f834 (Windows, admitted as qualified diffusion wave without the unqualified opt-in). The two 2D diffusion-wave areas are joined by the SA/2D Dam connection. The hecras_6_6 rule set admits this form by default. With the 6.6 Intel math library (`libmmd.dll` of the HEC-RAS 6.6 install, Windows), one worker and oneMKL, the result is L2 with 117/202 bitwise datasets, water surface within 6.1e-5 ft (one float32 ulp), flows within 9.1e-7 relative and volume error as native. The 9.1e-7 flow figure holds only for Windows with the 6.6 Intel library: on Linux, the engine with the Rust powf gives L2 with 120/202 bitwise, water surface within 6.1e-5 ft and flows within 2.0e-6 relative (a Linux design check, not a credit). This form uses the 6.6 reader rules for connection connectivity, the gate schedule header and Tailwater Cells. The paired 7.0.2 breach-disabled bundle and native result are from `rain-refs/refs66/7.0.2/be18_dw_nobreach/bundle` ([1,1] cores per mesh) and `rain-refs/refs66/7.0.2/be18_dw_nobreach/native` (one core): bundle `BaldEagleDamBrk.p18.tmp.hdf` sha256 bf4a76d112f64643a08ddbec669da552c877dc0814976af3ecb52dc137849f0c (mtime 2026-12-05 08:40:09 -0500), native `BaldEagleDamBrk.p18.hdf` sha256 0f4d9be6bde4a0602827619ce99d09e8c85e1312d4e1ecdf2946d48bb4f3fcec (mtime 2026-12-05 08:42:47 -0500). That pair gives L1, 202/202, under the 7.0 rule set.",
   "hec_version": "6.6",
   "evidence": "docs/rulesets.md",
   "as_of": "2026-12-05"
@@ -709,10 +709,10 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "refused",
-  "detail": "Stock plan refused: structure.lateral_to_2d with active breach data (planned P4C).",
+  "detail": "Stock plan refused under plan.breach: an active breach on lateral structure White|Muncie|13214 into the 2D area. The plan.breach opt-in covers the 1D path and the 2D-only diffusion-wave forms, not a lateral-structure breach into a 2D area. v0.3.0-exp capabilities refuse the stock bundle with no opt-in, with plan.breach, with plan.breach and geometry.same_mesh_experimental, with plan.2d_with_fv1d, and with plan.2d_with_fv1d and plan.breach. The breach-disabled derivative rows hold the parity results.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
-  "as_of": "2026-12-01"
+  "as_of": "2026-12-22"
  },
  {
   "source": "HEC",
@@ -734,11 +734,11 @@
   "plan": "p03",
   "geom": "g09",
   "stage": "unsteady",
-  "status": "refused",
-  "detail": "Stock 2D plan refused: DW breach routing unsupported (same-mesh routing gate).",
+  "status": "near",
+  "detail": "Stock plan (Sayers Dam as a same-mesh structure with its breach) with the default-off opt-ins geometry.same_mesh_experimental and plan.breach. harness/compare.py against the one-core HEC-RAS 7.0.2 result, engine one core and one thread, Linux, Slurm, 2026-12-22: oneMKL L2, 0.00995 ft WSE, 3.0e-5 relative flow, 1.3e-7% volume gap, 0 wet/dry disagreements over 7,822,578 cell-times, 74/167 datasets bitwise; faer not L2 (0.0194 ft WSE, the same flow, 72/167). Solve 285 s (oneMKL).",
   "hec_version": "7.0.2",
-  "evidence": "equivalence/README.md",
-  "as_of": "2026-12-01"
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-22"
  },
  {
   "source": "HEC",
@@ -747,11 +747,11 @@
   "plan": "p04",
   "geom": "g13",
   "stage": "unsteady",
-  "status": "refused",
-  "detail": "Stock 2D plan refused: DW breach routing unsupported (same-mesh routing gate).",
+  "status": "near",
+  "detail": "Stock plan (storage-area Dam breach into the 2D area, 2D levee structure) with the default-off opt-ins geometry.same_mesh_experimental and plan.breach. harness/compare.py against the one-core HEC-RAS 7.0.2 result, engine one core and one thread, Linux, Slurm, 2026-12-22: oneMKL L2, 6.1e-5 ft WSE, 4.0e-7 relative flow, 2.0e-9% volume gap, 0 wet/dry disagreements over 12,424,860 cell-times, 167/294 datasets bitwise; faer the same figures (volume gap 1.6e-8%). Solve 411 s (oneMKL).",
   "hec_version": "7.0.2",
-  "evidence": "equivalence/README.md",
-  "as_of": "2026-12-01"
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-22"
  },
  {
   "source": "HEC",
@@ -812,11 +812,11 @@
   "plan": "p06",
   "geom": "g09",
   "stage": "unsteady",
-  "status": "refused",
-  "detail": "Stock 2D plan refused; the only HEC example with 2D infiltration (curve number plus percent impervious). With the breach off it is still refused for the same-mesh Sayers Dam connection, the land-cover calibration-region output, and Courant stepping with infiltration; its percent-impervious layer has the admitted form. Component checks only (infiltration within 5.53e-9 in). A breach-off, fixed-step derivation is the planned curve-number and percent-impervious qualification case once those are admitted.",
+  "status": "near",
+  "detail": "Stock plan, no opt-in: gridded rain, curve-number and percent-impervious layers (24 h reset in a 120 h run), the gated same-mesh Sayers Dam, one land-cover calibration region, Courant stepping, an inactive breach record. capabilities verdict supported (19 features). harness/compare.py against a one-core Linux HEC-RAS 7.0.2 result: L2, not L1. 0.000671 ft WSE, 5.2e-6 relative flow (0.106 cfs), 3.8e-7% volume gap, 0 wet/dry disagreements, 137/246 datasets bitwise; Cumulative Infiltration and Precipitation bitwise, excess within 3.6e-15; Courant step clock bitwise (7,528 adaptive rows); Sayers Dam Gate Groups and Structure Variables within 0.0071 cfs; the 30 calibration-region datasets 5 bitwise, the rest within the plan's own difference. Derivations, each against its own one-core native: inactive breach record removed (identical result, 246/246 bitwise against the stock run), loss layers removed 0.000305 ft and 121/214, region removed 0.000671 ft and 132/216, fixed 20 s step with the region removed 0.0016 ft (98/156) and without loss layers 6.1e-5 ft (88/154). One core each, oneMKL, Linux, one thread; native compute 759 s, solve 569 s wall.",
   "hec_version": "7.0.2",
-  "evidence": "docs/2d-infiltration.md",
-  "as_of": "2026-12-06"
+  "evidence": "docs/same-mesh-connections.md#parity",
+  "as_of": "2026-12-21"
  },
  {
   "source": "HEC",
@@ -852,10 +852,36 @@
   "geom": "g03",
   "stage": "unsteady",
   "status": "refused",
-  "detail": "Stock 2D plan refused: SWE lane; needs seven 2D bridge openings, same-mesh connections and breach (breach routing unsupported).",
+  "detail": "Stock 2D plan refused: SWE lane. The seven mode-32 bridges refuse under geometry.2d_bridges (opt-in route: docs/2d-bridges.md); the three weir-equation levees and the gated Sayers Dam refuse under geometry.same_mesh_connection (SWE-ELM), and the plan carries active breach records for an absent Dam and a 1D station outside g03. Fresh one-core 7.0.2 Linux reference (RAS Commander, preprocess rebuild, 2026-12-21): BaldEagleDamBrk.p05.hdf sha256 1cb5620cf2780c7b92fecbfe6e99d91cc26406201f74a50a8b60043bd19adb2d, 58 min 34 s.",
   "hec_version": "7.0.2",
-  "evidence": "equivalence/README.md",
-  "as_of": "2026-12-01"
+  "evidence": "docs/2d-bridges.md",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (2D bridges DW derivative)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p05",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D DW, seven mode-32 bridges only (the four mode-1 connections removed, both active breach records off, one core), admitted with --allow-unqualified-feature geometry.2d_bridges. L2 against one-core HEC-RAS 7.0.2 Linux: 114/236 bitwise, WSE within 0.00055 ft (100% of 24,718 cells within 0.01 ft), flows within 3.6e-7 relative, volume gap 2.0e-4 acre-ft (1.1e-7 %), no wet/dry disagreement; 2D Bridges drag within 3e-4 (peak 53.6) and Error HW within 5e-5 ft. Native BaldEagleDamBrk.p05.hdf sha256 d26f3b8d877634143024f5b1a57b1a2e1e7f39c3df2ffbc0c49e54654c1297b4 (32 min 58 s). Release build (oneMKL, Linux, 2026-12-21).",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-bridges.md",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (2D bridges SWE-ELM derivative)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p05",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "2D SWE-ELM, the same bridges-only derivative, admitted with geometry.2d_bridges, bc.2d_normal_depth.swe_elm and geometry.calibration_region_output.2d_swe_elm. Not at parity against one-core HEC-RAS 7.0.2 Linux: 98/236 bitwise, 99.976% of cells within 0.01 ft, six cells above at one wetting front (rows 280 to 282, max 1.76 ft, about 19,000 ft from the nearest bridge deck), flows within 6.4e-5 relative, volume gap 1.6e-6 %; bridge stages within 0.008 ft, drag within 0.19 (peak 43). SWE-ELM controller gains not established. Native BaldEagleDamBrk.p05.hdf sha256 b182f525c553ab2152c619a6fe87cefe8c512a52a512381f4ac732b270e20dfe (44 min 25 s).",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-bridges.md",
+  "as_of": "2026-12-21"
  },
  {
   "source": "HEC",
@@ -877,11 +903,11 @@
   "plan": "p03",
   "geom": "g09",
   "stage": "unsteady",
-  "status": "partial",
-  "detail": "Opt-in same-mesh diffusion-wave routing for Sayers Dam. Compared against its own one-core HEC-RAS 7.0.2 reference with Intel libm and both oneMKL and faer. Each candidate has 58/144 bitwise datasets and matches the connection geometry. Both miss standard L2. The maximum water-surface difference is 0.0423584 ft with oneMKL and 0.0426025 ft with faer (limit 0.01 ft). The second Upstream Inflow column at row 0 is 1,000 cfs in native and 0 cfs in both candidates (1.457% of peak versus a 0.1% limit); later rows match bitwise. The first water-surface difference is 0.0084 ft at row 0, cell 13372, during gate coupling.",
+  "status": "near",
+  "detail": "Gated same-mesh Sayers Dam on a fixed 30 s step after a 20 h initial-condition ramp-up, curve-number layer also removed, admitted by default (no opt-in). harness/compare.py against its own one-core Linux HEC-RAS 7.0.2 result: L2, not L1. 0.00995 ft WSE, 2.0e-5 relative flow (0.815 cfs), 5.1e-8% volume gap, 0 wet/dry disagreements, 73/144 datasets bitwise. The largest differences come from the ramp-up, where HEC-RAS takes one outer iteration per step once the gate flows, by a rule not established. Same plan with its own calibration region, and with a second region at the gate: L2 at 0.00995 ft, 75/164. One core each, oneMKL, Linux, one thread; native compute 587 s, solve 379 s wall.",
   "hec_version": "7.0.2",
-  "evidence": "docs/same-mesh-connections.md",
-  "as_of": "2026-12-06"
+  "evidence": "docs/same-mesh-connections.md#parity",
+  "as_of": "2026-12-21"
  },
  {
   "source": "HEC",
@@ -969,7 +995,7 @@
   "geom": "g01",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 66/66 datasets vs one-core 7.0.2 with Rust-computed starts (composite channel n, commit 03aa739). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, 2026-12-02): L1 66/66, 24/24 attrs. Linux main, max-difference labels (compare f9801a9b, 2026-12-13): 1D L1; max WSE diff 3.05e-5 ft, max flow relative diff 1.42e-5, volume gap 4.4e-5% of inflow, bitwise datasets 31/66.",
+  "detail": "1D FD: whole-file L1 66/66 datasets vs one-core 7.0.2 with Rust-computed starts (composite channel n). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, 2026-12-02): L1 66/66, 24/24 attrs. Linux main, max-difference labels (compare f9801a9b, 2026-12-13): 1D L1; max WSE diff 3.05e-5 ft, max flow relative diff 1.42e-5, volume gap 4.4e-5% of inflow, bitwise datasets 31/66.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -982,7 +1008,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 66/66 datasets vs one-core 7.0.2 with Rust-computed starts (composite channel n, commit 03aa739). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, 2026-12-02): L1 66/66, 24/24 attrs. Linux main, max-difference labels (compare f9801a9b, 2026-12-13): 1D L1; max WSE diff 6.87e-5 ft, max flow relative diff 1.84e-5, volume gap 1.6e-4% of inflow, bitwise datasets 31/66.",
+  "detail": "1D FD: whole-file L1 66/66 datasets vs one-core 7.0.2 with Rust-computed starts (composite channel n). Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, 2026-12-02): L1 66/66, 24/24 attrs. Linux main, max-difference labels (compare f9801a9b, 2026-12-13): 1D L1; max WSE diff 6.87e-5 ft, max flow relative diff 1.84e-5, volume gap 1.6e-4% of inflow, bitwise datasets 31/66.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -1034,7 +1060,7 @@
   "geom": "g02",
   "stage": "unsteady",
   "status": "exact",
-  "detail": "1D FD: whole-file L1 64/64 after min-error-iteration bridge reporting (commit d67a229); the 17:28 build was L2 at 52/64 (one DSS bridge row). Restart start. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, 2026-12-02): L1 64/64, 24/24 attrs. Linux main, max-difference labels (compare f9801a9b, 2026-12-13): 1D L2; max WSE diff 0.0133 ft, max flow relative diff 7.41e-5, volume gap 2.5e-5% of inflow, bitwise datasets 24/64.",
+  "detail": "1D FD: whole-file L1 64/64 after min-error-iteration bridge reporting; the 17:28 build was L2 at 52/64 (one DSS bridge row). Restart start. Release build 0.1.0-exp (oneMKL 2026.1 sequential layer, Windows, 2026-12-02): L1 64/64, 24/24 attrs. Linux main, max-difference labels (compare f9801a9b, 2026-12-13): 1D L2; max WSE diff 0.0133 ft, max flow relative diff 7.41e-5, volume gap 2.5e-5% of inflow, bitwise datasets 24/64.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md",
   "as_of": "2026-12-02"
@@ -1166,18 +1192,18 @@
   "status": "near",
   "detail": "The opt-in coupled FD and SWE-ELM route passes L2 on 289 rows against one-core HEC-RAS 7.0.2. The 1D water-surface series matches exactly on both backends. oneMKL 2026.1 gives maximum WSE difference 0.0015869140625 ft, maximum relative flow difference 1.4659843258910523e-7, volume error 0.0018666097400031824% of native inflow and 126/172 bitwise datasets. faer gives 0.03692626953125 ft, 1.4659843258910523e-7, 0.0018666973540382176% and 121/172. Candidate hydraulic runtimes were 65.843232834 s and 38.040335116 s on a Linux x86_64 node. The native solve job step took 115 s.",
   "hec_version": "7.0.2",
-  "evidence": "NAS P7 receipt and Slurm jobs 105868_0, 106709 and 106713",
+  "evidence": "Retained qualification receipt",
   "as_of": "2026-12-14"
  },
  {
   "source": "HEC",
-  "project": "Muncie",
+  "project": "Muncie (breach-disabled derivative, FV1D + DW opt-in plan.2d_with_fv1d)",
   "prj": "Muncie",
   "plan": "p03",
   "geom": "g02",
   "stage": "unsteady",
   "status": "near",
-  "detail": "Coupled 1D L1 with the default-off plan.2d_with_fv1d opt-in. One-core finite volume and diffusion wave with a 10 s step and 289 aligned outputs. Maximum WSE difference 0.00006103515625 ft, maximum relative discharge difference 8.267195767195767e-8, volume gap 2.375973831460639e-9% of reference inflow, 135/175 bitwise datasets. All saved lateral segment tailwater stages match bitwise. Release oneMKL solve 26.64 s, native compute 93 s.",
+  "detail": "Breach-disabled derivative of the stock plan (the stock plan is refused under plan.breach). Coupled 1D L1 with the default-off plan.2d_with_fv1d opt-in. One-core finite volume and diffusion wave with a 10 s step and 289 aligned outputs. Maximum WSE difference 0.00006103515625 ft, maximum relative discharge difference 8.267195767195767e-8, volume gap 2.375973831460639e-9% of reference inflow, 135/175 bitwise datasets. All saved lateral segment tailwater stages match bitwise. Release oneMKL solve 26.64 s, native compute 93 s.",
   "hec_version": "7.0.2",
   "evidence": "equivalence/README.md#muncie-finite-volume-with-diffusion-wave",
   "as_of": "2026-12-14"
@@ -1359,10 +1385,49 @@
   "geom": "g12",
   "stage": "unsteady",
   "status": "near",
-  "detail": "Storage-to-2D piping breach on fixed-step SWE-ELM behind --allow-unqualified-feature plan.breach, 72 h. harness/compare.py: not at L2. 0.0717773 ft WSE (limit 0.01), 7.2e-6 relative flow, 1.1e-5% volume gap, 0 wet/dry disagreements, 49/139 datasets bitwise; bitwise through the end of piping. One core each, oneMKL, Linux; native compute 148 s, solve 110 s wall.",
+  "detail": "Storage-to-2D piping breach on fixed-step SWE-ELM behind --allow-unqualified-feature plan.breach, 72 h. harness/compare.py: not at L2. 0.210571 ft WSE (limit 0.01), 7.2e-6 relative flow, 1.1e-5% volume gap, 0 wet/dry disagreements, 3410 of 3439 cells within 0.01 ft at every row, 49/139 datasets bitwise; bitwise through the end of piping. The crest-face velocity divides by the wetted crest area by default; FAST_UNSTEADY_SWE_CREST_WETTED_AREA=0 (the earlier area) gives 0.227844 ft, 3396 of 3439 cells. The peak was 0.0717773 ft before the open breach was cut at the crest, a change that makes Breach Flow Area bitwise on 150 of 245 open rows against 36. One core each, oneMKL, Linux; native compute 148 s, solve 110 s wall.",
   "hec_version": "7.0.2",
   "evidence": "docs/2d-breach.md#swe-elm",
-  "as_of": "2026-12-19"
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "HEC",
+  "project": "Chippewa_2D (derived: SWE-ELM, same-mesh weir with a piping breach)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Same-mesh breach on fixed-step SWE-ELM (20 s step, 6 h) behind --allow-unqualified-feature plan.breach, geometry.same_mesh_experimental and geometry.same_mesh_crest_above_last_knot; SeedWeir given a piping breach (station 2600 ft, width 100 ft, bottom 673.42 ft, trigger 680.60 ft). harness/compare.py: not at L2, on the time-zero row of the connection flow alone (1.02 relative), as without the breach. 0.00994873 ft WSE, 354 of 354 cells within 0.01 ft, 1.2e-6% volume gap, 0 wet/dry disagreements beyond tolerance, 66/132 datasets bitwise (no breach record: 0.00994873 ft, 68/129). Breach start, width, bottom and side slopes bitwise on every row; Breach Flow Area within 0.07 ft2; Breach Flow about 40% low, and 0 against 68.6 cfs on the collapse row. One core each, oneMKL, Linux; native 1 s compute step, solve 2 s wall.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-breach.md#same-mesh-breach-on-swe-elm",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleDamBrk (derived: SWE-ELM, breaches off, calibration region removed)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Storage-to-2D Dam beside three same-mesh levees on fixed-step SWE-ELM, 72 h, behind geometry.same_mesh_experimental. The submerged crest and wetted crest area are on by default. harness/compare.py: not at L2. 7.36377 ft WSE, Dam flow within 3902 cfs (4.1% of its peak), levee flow within 2.9e-3 relative, 5.5e-4% volume gap, 30 wet/dry disagreements beyond tolerance, 78892 of 87039 cells within 0.01 ft, 119/271 datasets bitwise. Of cells ever wet, 99.77% stay within 0.1 ft at every row. FAST_UNSTEADY_SWE_CREST_WETTED_AREA=0: 6.15088 ft, 78437 cells, 118/271. FAST_UNSTEADY_SWE_SUBMERGED_CREST=0 stops at 17.83 h (within 0.0043 ft until then). Within 0.0145 ft through 19.15 h. From then on Dam segment 18 runs a two-step limit cycle in HEC-RAS and in the engine, on opposite phases set by round-off. The second native is the same plan over 27 h with output at every 5 s step. Over 19.2-26 h its pool volume change matches the step integral of reported net inflow within 8.65 ac-ft, and the engine's within 8.50 ac-ft (pool change 22022.06 against 22023.29 ac-ft). The 1-minute rows alias the cycle to -715 and +702 ac-ft. One core each, oneMKL, Linux; native compute about 2.6 h, solve about 2.2 h wall.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-breach.md#baldeagledambrk-p01",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleDamBrk (SWE-ELM, stock Dam and Upper Levee breaches; as authored and with the calibration region removed)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Storage-to-2D Dam breach and same-mesh Upper Levee breach on fixed-step SWE-ELM, 72 h, behind plan.breach and geometry.same_mesh_experimental. The submerged crest and wetted crest area are on by default. Calibration region removed, harness/compare.py: not at L2. 7.36377 ft WSE, Dam flow within 3902 cfs (4.1% of its peak), levee flow within 2.1e-3 relative, 5.5e-4% volume gap, 30 wet/dry disagreements beyond tolerance, 78955 of 87039 cells within 0.01 ft, 119/277 datasets bitwise; FAST_UNSTEADY_SWE_CREST_WETTED_AREA=0 6.15088 ft, 76518 cells, 118/277; FAST_UNSTEADY_SWE_SUBMERGED_CREST=0 stops at 17.83 h. Stock p01 as authored (its calibration region kept, behind geometry.calibration_region_output.2d_swe_elm as well): the same hydraulic figures, 125/297 datasets bitwise. Region perimeter inflow and outflow are within 2.4e-3 of the native series maximum and match on the time-zero row; net perimeter inflow is within 13.5 cfs and region volume within 1.6 ac-ft. Native Volume Error spikes on 20 rows where its region volume jitters by about 0.23 ac-ft.The Dam breach does not trigger in either run. Upper Levee breach (both switches): start time, width, bottom and side slopes bitwise on all 382 rows, top on 381, Breach Flow within 0.21%, head and tail water within 0.001 ft. One core each, oneMKL, Linux; native compute about 2.6 h, solve about 2.1 h wall.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-breach.md#baldeagledambrk-p01",
+  "as_of": "2026-12-21"
  },
  {
   "source": "HEC",
@@ -1476,10 +1541,10 @@
   "geom": "g09",
   "stage": "unsteady",
   "status": "near",
-  "detail": "Piping breach of a gated dam inside one 2D area behind --allow-unqualified-feature plan.breach and geometry.same_mesh_experimental, 72 h, 30 s step. harness/compare.py L2 at the stock output interval: 0.0088 ft WSE, 9.8e-6 relative flow, 2.0e-5% volume gap, 0 wet/dry disagreements beyond the WSE tolerance, 69/147 datasets bitwise. compare.py does not grade the stage columns of Breaching Variables: before the breach the reported tail water at the breach station is up to 0.21 ft off. With output at every step it is not at L2: 0.0250 ft in 14 of 5,281 rows, graded by the same rules in row chunks, not by compare.py. One core each, oneMKL, Linux; native compute 435 s, solve 297 s wall.",
+  "detail": "Piping breach of a gated dam inside one 2D area behind --allow-unqualified-feature plan.breach alone (the gated connection is admitted by default since 2026-12-21), 72 h, 30 s step. harness/compare.py L2 at the stock output interval with the 2026-12-21 gate coupling: 0.00995 ft WSE (before the breach), 9.7e-6 relative flow (3.5 cfs), 1.3e-7% volume gap, 0 wet/dry disagreements, 72/147 datasets bitwise (the earlier coupling: 0.0088 ft, 69/147). compare.py does not grade the stage columns of Breaching Variables: before the breach the reported tail water at the breach station is up to 0.21 ft off. With output at every step, on the earlier coupling, it was not at L2: 0.0250 ft in 14 of 5,281 rows, graded by the same rules in row chunks, not by compare.py; not regraded. One core each, oneMKL, Linux; native compute 435 s, solve 268 s wall.",
   "hec_version": "7.0.2",
   "evidence": "docs/2d-breach.md#parity",
-  "as_of": "2026-12-20"
+  "as_of": "2026-12-21"
  },
  {
   "source": "HEC",
@@ -1532,5 +1597,200 @@
   "hec_version": "7.0.2",
   "evidence": "docs/gpu-swe-vram.md",
   "as_of": "2026-12-21"
+ },
+ {
+  "source": "HEC",
+  "project": "UngagedAreaInflows (multi-step warm-up derivative)",
+  "prj": "Ungaged_area",
+  "plan": "p03",
+  "geom": "g02",
+  "stage": "unsteady",
+  "status": "exact",
+  "detail": "1D FD, plan derived with 4 warm-up steps at 1D Theta Warmup 0.8 and 1D Theta 0.6 (the stock plan has one step), admitted by default on a plan without 2D areas. harness/compare.py against a one-core HEC-RAS 7.0.2 run of the same derived plan (Linux Wine build): whole-file L1 48/48; also L1 48/48 with a 25 s computation interval, and the one-step control L1 48/48. Engine one thread, oneMKL, Rust math library, Linux, Slurm. Stepping the warm-up with the warm-up theta instead leaves L1 (0.0016 ft), the evidence that HEC-RAS 7.0.2 does not read the warm-up theta on a 1D-only plan. Fixtures wu_ung03_ctrl, wu_ung03_s4 and wu_ung03_s4_dt25.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "HEC",
+  "project": "JunctionHydraulics (multi-step warm-up derivative)",
+  "prj": "JunctionHydraulics",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "exact",
+  "detail": "1D FD, plan derived with 1D Theta Warmup 0.6 against 1D Theta 1 over its 20 warm-up steps, admitted by default on a plan without 2D areas. harness/compare.py against a one-core HEC-RAS 7.0.2 run of the same derived plan (Linux Wine build): whole-file L1 57/57 (control L1 57/57). Stepping the warm-up with the warm-up theta instead misses L2 at 0.018 ft. A further derivation at 1D Theta 0.8 is L2 48/57 with water surface and flow bitwise; it differs only in Bridge/Culvert Variables. Engine one thread, oneMKL, Rust math library, Linux, Slurm. Fixtures wu_jh01_ctrl, wu_jh01_tw06 and wu_jh01_t08.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (1D storage-area network with breaches)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p08",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Stock plan with the opt-ins geometry.pool_network, plan.breach and structure.inline_gate_regimes (unqualified; without the last it stops under structure.gate_regime_unqualified). harness/compare.py against the one-core HEC-RAS 7.0.2 result: L2, 0.00092 ft WSE, 9.57e-4 relative flow, 1.05e-4% volume gap, 80/325 datasets bitwise. Engine one thread, oneMKL, Rust math library, Linux, Slurm. Stock p11 under the same opt-ins is below L2 (0.0216 ft, 3.97e-3).",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "ScienceBase",
+  "project": "Kalamazoo River MI (USGS ScienceBase, zero 1D-2D warm-up step)",
+  "prj": "kalamazoo_trowbridg",
+  "plan": "p44",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D diffusion wave, 48,124 cells, 6 h with a 6 h initial-conditions ramp, 10 s step; the plan stores 1D-2D Warmup Time Step = 0, refused before this change (route.model_rejected), now run with the ramp at the computation interval. harness/compare.py against a one-core HEC-RAS 7.0.2 recompile, engine one core oneMKL on Linux, 2026-12-21: L2 on the geometry with its two reference points removed (the engine writes no reference-point series), 6.10352e-05 ft WSE, 1.52588e-05 cfs flow (1.00178e-07 relative), 2.98851e-08% volume gap, 0 wet/dry disagreements over 336,868 cell-times, 101/123 datasets bitwise on oneMKL and 100/123 on faer (rerun 2026-12-22 on the v0.3.5 integration build; 97/123 on 2026-12-21). Against the published geometry the same figures, with the 18 reference-point datasets missing. Native 461 s, engine 333 s.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-22"
+ },
+ {
+  "source": "ScienceBase",
+  "project": "Kalamazoo River MI (USGS ScienceBase, zero 1D-2D warm-up step)",
+  "prj": "kalamazoo_trowbridg",
+  "plan": "p52",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "2D SWE-ELM, 48,124 cells, 6 h with a 6 h initial-conditions ramp, 10 s step; the plan stores 1D-2D Warmup Time Step = 0, refused before. The initial-conditions ramp now takes the diffusion-wave step count (2,159 steps of 10 s, one fewer than the quotient; earlier builds took 2,160). harness/compare.py against a one-core HEC-RAS 7.0.2 recompile on the geometry with its two reference points removed, engine oneMKL on Linux (4 threads), 2026-12-22: not at parity. 99.9958% of cells within 0.01 ft (p99.99 0.00601969 ft), two isolated cells above: 0.0250854 ft on the first row only (a cell 0.06 ft deep at the end of the ramp) and 0.0103149 ft on the last row (a pond cell); rows 1 to 5 within 0.00897 ft; first-row cells not bitwise 4,222 (22,313 with the earlier count, whose two-state cell at 0.0324707 ft now follows native's phase); flow within 0.000335693 cfs (1.06118e-06 relative); volume gap 1.14499e-07%; 0 wet/dry disagreements over 336,868 cell-times; 77/126 datasets bitwise, Cell Hydraulic Depth not written, Cell Cumulative Iter Lookup differs in shape. Native 1,023 s, engine 991 s.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "FEMA BLE",
+  "project": "San Gabriel 503 (FEMA BLE 12070205, wet first precipitation ordinate)",
+  "prj": "BLE_LBSG_503",
+  "plan": "p04",
+  "geom": "g04",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "2D diffusion wave, 122,457 cells, 1 h, 30 s step, area precipitation record whose first ordinate is wet (opt-in bc.2d_precipitation_hydrograph). One-core HEC-RAS 7.0.2 reads no depth from that ordinate: with it as compiled, set to 0.5 in, or set to 0, native results are L1 141/141 by harness/compare.py, both with the record one interval after time zero (as published) and shifted to start at time zero; the engine's results are bitwise identical over the same changes. Engine one core oneMKL on Linux against native, 2026-12-21, not at parity: as published, 99.9992% of cells within 0.01 ft (p99.99 0.00012207 ft, one cell 0.0101929 ft), boundary-line flow within 0.0302523 cfs (0.103394 relative on a peak of about 0.3 cfs), volume gap 6.83154e-07%, 0 wet/dry disagreements over 244,914 cell-times, 51/141 datasets bitwise with 44 omitted-output datasets missing; shifted to time zero, every cell within 0.00360107 ft, flow 0.0372879 relative, 53/141 bitwise. Native about 45 s, engine about 36 s. The outlier cell and the boundary-line flow are one isolated cycling sliver: the cell (52 ft2 wetted surface at 0.07 ft) drains through one normal-depth face whose step-start outflow overshoots, and a native run with output every 30 s step (2026-12-22) shows the same period-2 cycle from about 3,300 s, the engine matching it to 6e-5 ft before then and the difference growing about 1.7 times a step after.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-21"
+ },
+ {
+  "source": "Coastal qualification",
+  "project": "GalIsWGalBay (derived, moving stage)",
+  "prj": "GalIsWGalBay",
+  "plan": "p01",
+  "geom": "g05",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "DW, theta 0.6, 60 fixed 30 s steps with area precipitation. HEC-RAS 7.0.2 and faer on one core each. The boundary flow and volume pass the L2 thresholds. WSE fails strict L2. Native 337.16 s, faer 60.93 s. Final line flow 424.441 vs 424.445 cfs, maximum relative flow error 0.000395, volume gap 0.00000682 acre-ft. Maximum WSE difference 0.013477 ft, 1 of 533639 cells above 0.01 ft, 99.999813% within tolerance, p99.99 0.00000763 ft.",
+  "hec_version": "7.0.2",
+  "evidence": "harness/compare.py, retained coastal qualification results",
+  "as_of": "2026-12-22"
+ },
+ {
+  "source": "Coastal qualification",
+  "project": "GalIsWGalBay (derived, constant stage)",
+  "prj": "GalIsWGalBay",
+  "plan": "p01",
+  "geom": "g05",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "DW, theta 0.6, 60 fixed 30 s steps with area precipitation. HEC-RAS 7.0.2 and faer on one core each. The boundary flow and volume pass the L2 thresholds. WSE fails strict L2. Native 458.62 s, faer 100.61 s. Final line flow 51307.898 vs 51307.223 cfs, maximum relative flow error 0.0001225, volume gap 0.002397 acre-ft. Maximum WSE difference 1.449777 ft, 134 of 533639 cells above 0.01 ft, 99.974889% within tolerance, p99.99 0.018092 ft.",
+  "hec_version": "7.0.2",
+  "evidence": "harness/compare.py, retained coastal qualification results",
+  "as_of": "2026-12-22"
+ },
+ {
+  "source": "HEC",
+  "project": "Hydrologic Routing (App Guide Ex 19)",
+  "prj": "ModPulsRoutingTes",
+  "plan": "p03",
+  "geom": "g02",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Stock plan (Modified Puls Upstream Run) with the default-off opt-in geometry.modified_puls_experimental. harness/compare.py against the one-core HEC-RAS 7.0.2 result, engine one core and one thread, Linux, Slurm, 2026-12-22: oneMKL and faer L2, 0.00891 ft WSE, 8.2e-4 relative flow, 0.0052% volume gap, 25/48 datasets bitwise.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-22"
+ },
+ {
+  "source": "HEC",
+  "project": "Bald Eagle Creek (Balde_Eagle_Creek)",
+  "prj": "BaldEagle",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Stock plan (Unsteady with Bridges and Dam), default admission. harness/compare.py against the one-core HEC-RAS 7.0.2 result, engine one core and one thread, Linux, Slurm, 2026-12-22: oneMKL and faer L2, 0.0025 ft WSE (the inline gate initialization residual), 9.7e-4 relative flow, 2.4e-4% volume gap, 25/84 datasets bitwise.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-22"
+ },
+ {
+  "source": "HEC",
+  "project": "Contraction and Expansion",
+  "prj": "ContExp",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Stock plan (Unsteady with Bridges and Dam), default admission. harness/compare.py against the one-core HEC-RAS 7.0.2 result, engine one core and one thread, Linux, Slurm, 2026-12-22: oneMKL and faer L2, 0.0026 ft WSE (the inline gate initialization residual), 3.3e-4 relative flow, 3.3e-5% volume gap, 25/54 datasets bitwise.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-22"
+ },
+ {
+  "source": "HEC",
+  "project": "Contraction and Expansion",
+  "prj": "ContExp",
+  "plan": "p03",
+  "geom": "g02",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Stock plan (Contraction and Expansion Coef On), default admission. harness/compare.py against the one-core HEC-RAS 7.0.2 result, engine one core and one thread, Linux, Slurm, 2026-12-22: oneMKL and faer L2, 0.0025 ft WSE, 1.3e-4 relative flow, 5.0e-4% volume gap, 25/54 datasets bitwise.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-22"
+ },
+ {
+  "source": "HEC",
+  "project": "Baxter (RAS Mapper example)",
+  "prj": "Baxter",
+  "plan": "p02",
+  "geom": "g02",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Stock plan (two lateral weirs into storage areas) with the default-off opt-in geometry.pool_network. harness/compare.py against the one-core HEC-RAS 7.0.2 result, engine one core and one thread, Linux, Slurm, 2026-12-22: oneMKL and faer L2, 0.00043 ft WSE, 1.4e-4 relative flow, 2.7e-7% volume gap, 43/127 datasets bitwise. Before W1 0.0028 ft and 5.8e-3: the reverse-flow lower surface of a crest piece whose two wet parts overlap is now floored at the whole-piece river mean (docs/1d-pool-network.md).",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-22"
+ },
+ {
+  "source": "USGS ScienceBase",
+  "project": "Silver Creek at Scott AFB (derived, internal flow lines)",
+  "prj": "SAFB_RAS2D",
+  "plan": "p10",
+  "geom": "g05",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "2D diffusion wave, 27,125 cells, every SA/2D connection cut, 1 h at 1 s with a 1 h initial-condition ramp, 14 internal boundary-condition lines with constant 5 cfs flow hydrographs and 19 calibration regions (opt-in bc.2d_internal_line). One-core HEC-RAS 7.0.2, 241 s. Engine faer, 2 threads on Linux, 119 s, 2026-12-22: every water surface within 0.0012207 ft (27,125/27,125 cells within 0.01 ft), flow 2.06e-5 relative, volume gap 1.2348e-5 ac-ft (8.8e-5%), 213/266 datasets bitwise, every internal-line dataset (line, Flow per Cell, Stage per Face) bitwise and every calibration-region dataset within tolerance. Not at parity by harness/compare.py only because the 12 reference-point datasets stay omitted (the plan's reference point is not assigned to a 2D area). Refused before.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-23"
+ },
+ {
+  "source": "HEC",
+  "project": "BaldEagleDamBrk (derived, Use WS for Weir Reference = 0)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p06",
+  "geom": "g09",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Stock p06 (gated same-mesh Sayers Dam, gridded rain, curve number and percent impervious, calibration region, 120 h, Courant) with Use WS for Weir Reference set to 0. One-core HEC-RAS 7.0.2 writes results bitwise identical to the same plan with 1 (164/164 datasets), 764 s. Engine faer, 2 threads on Linux, 213 s, under --allow-unqualified-feature geometry.same_mesh_experimental: L2, water surface within 0.000671387 ft, flow 5.21e-6 relative, volume gap 3.5e-7%, 138/246 datasets bitwise. Refused before (gate heads from the energy grade). Derived p05 plans with the flag 0 are bitwise identical to their flag-1 natives as well: dwnb 280/280 (gate up to 1,234 cfs), dwweq 196/196 (weir-equation overflow up to 16,053 cfs), dwcul2 205/205.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/same-mesh-connections.md",
+  "as_of": "2026-12-23"
  }
 ]

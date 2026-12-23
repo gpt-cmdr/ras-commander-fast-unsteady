@@ -55,7 +55,14 @@ fn check(bundle: &Path, index: usize) -> (bool, Vec<ThetaRow>) {
     let opened = Bundle::open(bundle, None).expect("open the bundle");
     let pp = &opened.summary.plan_parameters;
     let finite_volume = pp.get("1D Methodology").and_then(|v| v.as_text()) == Some("Finite Volume");
-    let expected: Vec<ThetaRow> = theta_features(pp, finite_volume)
+    let one_d_only = !opened
+        .h5
+        .members("Geometry")
+        .expect("geometry members")
+        .0
+        .iter()
+        .any(|g| g == "2D Flow Areas");
+    let expected: Vec<ThetaRow> = theta_features(pp, finite_volume, one_d_only)
         .into_iter()
         .map(|f| {
             let refused = matches!(f.support, Support::Refused { .. });

@@ -68,11 +68,7 @@ impl Barrel {
     }
 
     fn inlet_coefficients(&self) -> [f32; 4] {
-        match self.shape {
-            Shape::Circular => [0.0098, 2.0, 0.0398, 0.67],
-            Shape::CircularCmp => [0.0078, 2.0, 0.0379, 0.69],
-            Shape::Rectangular { .. } => [0.026, 1.0, 0.0347, 0.81],
-        }
+        self.inlet
     }
 
     fn critical_depth(&self, flow: f32) -> f32 {

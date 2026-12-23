@@ -17,6 +17,7 @@
 #define FU_GPU_AGMG_EXPORTS
 #include "agmg_plugin.h"
 #include "agmg_internal.h"
+#include "pg_host_cholesky.h"
 #include "session_scheduler.h"
 
 #include <cuda_runtime.h>
@@ -1055,7 +1056,7 @@ __global__ void dw_reduce_finalize_kernel(int num_blocks,
 // In-VRAM Local Partial-Grid Selection, Assembly & Compact Solvers
 // Matches `crates/fast-unsteady-2d/src/dw_partial.rs` (5-hop BFS, 0.3 limit,
 // cut-face balances). Two local iteration rules: `solve`, a fixed local matrix with each local
-// solve one outer iteration, and `outer`, GAP-15's outer iterations with refreshed storage
+// solve one outer iteration, and `outer`, the host's outer iterations with refreshed storage
 // slopes and smaller grids inside the one in use (`try_partial_correction_outer`).
 // ============================================================================
 
@@ -1064,7 +1065,7 @@ static constexpr uint8_t PG_OUTSIDE = 255u;
 static constexpr double PG_FRACTION = 0.3;
 // The local re-solve rule a session takes when FAST_UNSTEADY_GPU_DW_LOCAL_RULE is unset:
 // 0 `solve` (each local solve one outer iteration, the earlier device rule), 1 `outer` (the
-// host rule of GAP-15). It follows the host `dw_partial.rs` rule it ships beside, so the CPU
+// host rule). It follows the host `dw_partial.rs` rule it ships beside, so the CPU
 // and GPU paths take the same rule; `solve` stays available as an opt-out.
 static constexpr int32_t DW_LOCAL_RULE_DEFAULT = 1;
 
@@ -2260,6 +2261,16 @@ __global__ void dw_apply_delta_kernel(int num_cells,
     }
 }
 
+// The prescribed ordinate is fixed during the solve. Both gradients use the
+// current face coefficient, including the explicit part of the step.
+__device__ __forceinline__ double dw_stage_gradient(double theta, double start,
+                                                     double end, double boundary) {
+    const double last = __dsub_rn(end, boundary);
+    if (theta == 1.0) return last;
+    return __dadd_rn(__dmul_rn(theta, last),
+                     __dmul_rn(1.0 - theta, __dsub_rn(start, boundary)));
+}
+
 __global__ void dw_finish_discharge_kernel(int num_faces,
                                            int num_cells,
                                            const int32_t* __restrict__ face_cell_a,
@@ -2269,6 +2280,8 @@ __global__ void dw_finish_discharge_kernel(int num_faces,
                                            const double* __restrict__ face_conductance,
                                            const double* __restrict__ face_bc_val,
                                            const double* __restrict__ stage,
+                                           const double* __restrict__ prev_stage,
+                                           double theta,
                                            double* __restrict__ discharge) {
     int f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= num_faces) return;
@@ -2283,7 +2296,8 @@ __global__ void dw_finish_discharge_kernel(int num_faces,
         int32_t b = face_cell_b[f];
         int32_t cell = (a < num_cells) ? a : b;
         double sign = static_cast<double>(face_boundary_sign[f]);
-        discharge[f] = face_conductance[f] * (__ldg(&stage[cell]) - face_bc_val[f]) * sign;
+        discharge[f] = face_conductance[f] *
+                       dw_stage_gradient(theta, prev_stage[cell], stage[cell], face_bc_val[f]) * sign;
     } else if (ftype == FU_GPU_DW_FACE_FLUX) {
         discharge[f] = face_bc_val[f];
     } else {
@@ -2373,6 +2387,7 @@ __global__ void dw_watch_gather_kernel(int cells,
 __device__ __forceinline__ float dw_output_face_velocity(
     int f,
     int num_cells,
+    double theta,
     double manning_scale,
     double min_face_radius_ft,
     double gradient_root_floor,
@@ -2424,7 +2439,8 @@ __device__ __forceinline__ float dw_output_face_velocity(
         const double inv_out = face_output_inv_dist[f];
         const double line = __dmul_rn(
             face_pressure_factor[f],
-            __dsub_rn(__dmul_rn(stage[cell], inv_out), __dmul_rn(face_bc_val[f], inv_out)));
+            dw_stage_gradient(theta, __dmul_rn(prev_stage[cell], inv_out),
+                              __dmul_rn(stage[cell], inv_out), __dmul_rn(face_bc_val[f], inv_out)));
         return __fdiv_rn(static_cast<float>(__dmul_rn(sign, line)), static_cast<float>(area));
     }
     if (ftype == FU_GPU_DW_FACE_FLUX) {
@@ -2501,6 +2517,7 @@ __global__ void dw_velocity_envelope_update_kernel(
     int num_cells,
     float days,
     int solved,
+    double theta,
     double manning_scale,
     double min_face_radius_ft,
     double gradient_root_floor,
@@ -2541,7 +2558,7 @@ __global__ void dw_velocity_envelope_update_kernel(
     int f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= num_faces) return;
     const float v = dw_output_face_velocity(
-        f, num_cells, manning_scale, min_face_radius_ft, gradient_root_floor,
+        f, num_cells, theta, manning_scale, min_face_radius_ft, gradient_root_floor,
         face_cell_a, face_cell_b, face_boundary_sign, face_is_boundary, face_length,
         face_min_elev, face_inv_dist, face_output_inv_dist, grad_row_ptr, grad_nbr_face,
         grad_weight, fhtab_group_base, fhtab_len, fhtab_z, fhtab_a, fhtab_p, fhtab_n,
@@ -2640,6 +2657,7 @@ __global__ void dw_report_kernel(
     const double* __restrict__ stage,
     const double* __restrict__ discharge,
     const double* __restrict__ prev_discharge,
+    const double* __restrict__ prev_stage,
     DwReportSummary* __restrict__ block_out) {
     int f = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -2660,18 +2678,18 @@ __global__ void dw_report_kernel(
         if (ftype == FU_GPU_DW_FACE_STAGE ||
             (ftype == FU_GPU_DW_FACE_FLUX && face_is_nd[f] != 0u)) {
             double sign = static_cast<double>(face_boundary_sign[f]);
-            double outward;
+            double weighted;
             if (ftype == FU_GPU_DW_FACE_STAGE) {
                 int32_t a = face_cell_a[f];
                 int32_t b = face_cell_b[f];
                 int32_t cell = (a < num_cells) ? a : b;
                 double inv_out = face_output_inv_dist[f];
-                outward = face_pressure_factor[f] *
-                          (__ldg(&stage[cell]) * inv_out - face_bc_val[f] * inv_out);
+                weighted = face_pressure_factor[f] *
+                           dw_stage_gradient(theta, prev_stage[cell] * inv_out,
+                                             stage[cell] * inv_out, face_bc_val[f] * inv_out);
             } else {
-                outward = sign * discharge[f];
+                weighted = theta * (sign * discharge[f]) + (1.0 - theta) * sign * prev_discharge[f];
             }
-            double weighted = theta * outward + (1.0 - theta) * sign * prev_discharge[f];
             double volume = weighted * dt;
             if (volume > 0.0) {
                 vol_out = volume;
@@ -2926,6 +2944,7 @@ struct HostStatics {
     std::vector<int32_t> l_row_ptr, l_col_idx, l_val_slot;
     // The large static arrays as the shared pools know them (shared buffers on).
     std::vector<fu_agmg_internal::SharedDigest> digests;
+    std::map<const void*, size_t> digest_index;
 
     bool build(const FuGpuDwMeshDesc& mesh, bool pooled) {
         const int32_t n = mesh.num_cells, nf = mesh.num_faces;
@@ -2961,6 +2980,7 @@ struct HostStatics {
         };
         digests.clear();
         for (const auto& a : arrays) {
+            digest_index[a.first] = digests.size();
             digests.push_back(fu_agmg_internal::shared_digest(a.first, a.second));
         }
         return true;
@@ -3031,7 +3051,7 @@ __device__ __forceinline__ double dw_block_sum(double v) {
     return sh[0];
 }
 
-__global__ void dw_uniform_rain_kernel(int num_cells, double gross_rate, double dt,
+__global__ void dw_rain_cn_kernel(int num_cells, double uniform_rate, bool gridded, double dt,
                                        int has_cn, double cn_reset_seconds, int cn_native_rounding,
                                        const double* __restrict__ cn_retention,
                                        const double* __restrict__ cn_abstraction,
@@ -3048,6 +3068,8 @@ __global__ void dw_uniform_rain_kernel(int num_cells, double gross_rate, double 
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     double source = 0.0;
     if (i < num_cells) {
+        // Each thread consumes its own gross value before replacing it with ft^3/s.
+        const double gross_rate = gridded ? source_rates[i] : uniform_rate;
         double excess_rate = gross_rate;
         if (has_cn) {
             const double pervious = cn_pervious[i];
@@ -3110,8 +3132,27 @@ __global__ void dw_uniform_rain_kernel(int num_cells, double gross_rate, double 
         source = __dmul_rn(excess_rate, static_cast<double>(cell_surface_area[i]));
         source_rates[i] = source;
     }
+    if (gridded) return;
     double total = dw_block_sum(source);
     if (threadIdx.x == 0) block_sums[blockIdx.x] = total;
+}
+
+// Gridded sources previously used Rust iterator::sum in original cell order.
+// Coalesce the reads, but keep one FP64 add chain (including its initial -0).
+__global__ void dw_ordered_sum(int n, const double* rates, double* result) {
+    __shared__ double tile[256];
+    double sum = -0.0;
+    for (int base = 0; base < n; base += 256) {
+        if (base + threadIdx.x < n) tile[threadIdx.x] = rates[base + threadIdx.x];
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const int count = min(n - base, 256);
+            #pragma unroll 16
+            for (int j = 0; j < count; ++j) sum = __dadd_rn(sum, tile[j]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *result = sum;
 }
 
 __global__ void dw_rain_sum_kernel(int num_blocks, const double* __restrict__ block_sums,
@@ -3157,6 +3198,11 @@ __global__ void dw_region_flow_kernel(int count,
     }
 }
 
+// The exact host factor behind a Tier 3 partial-grid solve that misses its tolerance
+// (`pg_host_cholesky.h`).
+using fu_pg::PG_HOST_CHOLESKY_MAX_ENTRIES;
+using fu_pg::PgHostCholesky;
+
 struct FuGpuDwHandle {
     FuGpuDwConfig cfg{};
     std::string last_error;
@@ -3177,7 +3223,7 @@ struct FuGpuDwHandle {
     bool enable_partial_grid = true;
     // Local re-solve rule (FAST_UNSTEADY_GPU_DW_LOCAL_RULE). `solve` (0): each local solve is
     // one outer iteration and keeps the matrix of the first. `outer` (1): the rule of
-    // `dw_partial.rs` from GAP-15 (4269f3bd), see `try_partial_correction_outer`; the default.
+    // the host's `dw_partial.rs`, see `try_partial_correction_outer`; the default.
     int32_t local_rule = DW_LOCAL_RULE_DEFAULT;
     uint32_t* d_tile_active = nullptr;
 
@@ -3237,6 +3283,14 @@ struct FuGpuDwHandle {
         uint64_t pg_solves = 0;
         uint64_t pg_outers = 0;        // local outer iterations (outer rule)
         uint64_t pg_nested = 0;        // smaller grids that took over (outer rule)
+        uint64_t pg_host_factors = 0;  // Tier 3 grids solved by the exact host factor
+        uint64_t pg_host_solves = 0;   // solves with that factor
+        uint64_t pg_agmg_misses = 0;   // Tier 3 AGMG solves that missed the tolerance
+        uint64_t pg_agmg_builds = 0;   // Tier 3 hierarchies built on the host
+        uint64_t pg_pcg_iters = 0;     // Tier 2 iterations
+        uint64_t pg_pcg_long = 0;      // Tier 2 solves that converged past PG_PCG_CAP_BASE
+        uint64_t pg_pcg_quit = 0;      // Tier 2 solves stopped by their own rate
+        double pg_host_ms = 0.0;       // host factor and solve time (inside pg_ms)
         double pg_ms = 0.0;
         uint64_t outer2_full = 0;      // steps that ran a full-mesh outer 2
         uint64_t outer_ge3 = 0;        // steps that reached outer 3 or later
@@ -3256,6 +3310,18 @@ struct FuGpuDwHandle {
     } diag;
 
     FuGpuAgmgHandle* agmg = nullptr;
+    // The exact host factor of the partial grid whose Tier 3 solve fell back to it.
+    PgHostCholesky pg_host;
+    // Set once a Tier 3 AGMG solve of this run has missed its tolerance: later Tier 3 grids are
+    // factored on the host first (AGMG still takes any grid the factor refuses). A run whose
+    // Tier 3 solves all converge never sets it.
+    bool pg_host_first = false;
+    // Tier 2 iteration cap of a local grid above 4,096 cells (FAST_UNSTEADY_GPU_PG_PCG_CAP). A
+    // higher cap saves the hierarchy Tier 3 builds on the host for one grid, if the PCG converges:
+    // on a 292k-cell plan nearly all grids did, on a 981k-cell one hardly any, so it is opt-in.
+    // A run that has gone to the host factor keeps PG_PCG_CAP_BASE.
+    static constexpr int PG_PCG_CAP_BASE = 32;
+    int pg_pcg_cap = PG_PCG_CAP_BASE;
     // Buffers the local solves' handles pass on to each other.
     fu_agmg_internal::SolverParts* local_parts = nullptr;
     cudaStream_t stream = nullptr;
@@ -3376,6 +3442,7 @@ struct FuGpuDwHandle {
     // Device uniform-rain / curve-number state (allocated at create when CN arrays are
     // present; rain reduction buffers are lazy, like the source buffer).
     double prev_dt = 0.0;
+    double step_theta = 1.0;
     int has_cn = 0;
     double cn_reset_seconds = 0.0;
     int32_t cn_native_rounding = 0;
@@ -3800,7 +3867,8 @@ struct FuGpuDwHandle {
 
     // Solve compact `len x len` SPD system `A_pg * d_pg_delta = d_pg_rhs` using 3-tier solver:
     //   Tier 1 (len <= 256): single-block GPU dense Cholesky (factored once per partial grid)
-    //   Tier 2 (len > 256):  fast in-VRAM FP64 Jacobi-PCG (up to 128 iters <=4k, 32 iters >4k)
+    //   Tier 2 (len > 256):  fast in-VRAM FP64 Jacobi-PCG (up to 128 iters <=4k, `pg_pcg_cap` >4k,
+    //                        where it gives up at 32 iters or later once its rate cannot reach the cap)
     //   Tier 3 (fallback):   secondary FuGpuAgmgHandle on compact upper CSR (reused across inner iters)
     int32_t solve_pg_linear(int32_t len,
                             int32_t pg_nnz,
@@ -3835,6 +3903,26 @@ struct FuGpuDwHandle {
             return FU_GPU_AGMG_OK;
         }
 
+        // A grid whose Tier 3 solve fell back to the exact host factor keeps using that factor
+        // while its matrix stands (`chol_factored` is cleared whenever the matrix changes).
+        if (chol_factored && pg_host.n == len) {
+            h_pg_rhs_buf.resize(static_cast<size_t>(len));
+            h_pg_sol_buf.resize(static_cast<size_t>(len));
+            DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_rhs_buf.data(), d_pg_rhs,
+                                                     static_cast<size_t>(len) * sizeof(double),
+                                                     cudaMemcpyDeviceToHost, stream));
+            DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+            pg_host.solve(h_pg_rhs_buf.data(), h_pg_sol_buf.data());
+            DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_pg_delta, h_pg_sol_buf.data(),
+                                                     static_cast<size_t>(len) * sizeof(double),
+                                                     cudaMemcpyHostToDevice, stream));
+            DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+            ++diag.pg_host_solves;
+            auto t1 = std::chrono::steady_clock::now();
+            solve_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return FU_GPU_AGMG_OK;
+        }
+
         // If Tier 3 AGMG was already built on local inner iter 1, reuse it directly
         // (bitwise identical matrix -> refresh_kind=2 skip, zero setup!).
         if (pg_agmg == nullptr) {
@@ -3859,7 +3947,7 @@ struct FuGpuDwHandle {
             }
             double tol = (std::isfinite(cfg.agmg.tol) && cfg.agmg.tol > 0.0) ? cfg.agmg.tol : 1e-9;
             double target2 = tol * tol * b_norm2;
-            const int max_pcg = (len <= 4096) ? 128 : 32;
+            const int max_pcg = (len <= 4096) ? 128 : (pg_host_first ? PG_PCG_CAP_BASE : pg_pcg_cap);
             const int check_every = 8;
             bool pcg_conv = false;
             int pcg_it = 0;
@@ -3896,9 +3984,22 @@ struct FuGpuDwHandle {
                     if (!std::isfinite(rr) || !std::isfinite(pq) || pq <= 0.0) {
                         break;
                     }
+                    // Past the earlier cap, go on only while the mean rate so far reaches the
+                    // tolerance within the cap: rr / b^2 = q^it, so it takes
+                    // it * log(target2 / b^2) / log(rr / b^2) iterations.
+                    if (len > 4096 && it >= PG_PCG_CAP_BASE && it < max_pcg) {
+                        const double gained = std::log(rr / b_norm2);
+                        const double needed = std::log(target2 / b_norm2);
+                        if (!(gained < 0.0) || needed / gained * it > static_cast<double>(max_pcg)) {
+                            ++diag.pg_pcg_quit;
+                            break;
+                        }
+                    }
                 }
             }
             krylov_iters_acc += pcg_it;
+            diag.pg_pcg_iters += static_cast<uint64_t>(pcg_it);
+            if (pcg_conv && len > 4096 && pcg_it > PG_PCG_CAP_BASE) ++diag.pg_pcg_long;
             if (pcg_conv) {
                 auto t1 = std::chrono::steady_clock::now();
                 solve_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -3943,6 +4044,31 @@ struct FuGpuDwHandle {
                 h_pg_u_rp.push_back(static_cast<int32_t>(h_pg_u_ci.size()));
             }
 
+            if (pg_host_first) {
+                auto th = std::chrono::steady_clock::now();
+                std::string why;
+                if (pg_host.factor(len, h_pg_u_rp, h_pg_u_ci, h_pg_u_val, PG_HOST_CHOLESKY_MAX_ENTRIES, why)) {
+                    h_pg_rhs_buf.resize(static_cast<size_t>(len));
+                    h_pg_sol_buf.resize(static_cast<size_t>(len));
+                    DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_rhs_buf.data(), d_pg_rhs,
+                                                             static_cast<size_t>(len) * sizeof(double),
+                                                             cudaMemcpyDeviceToHost, stream));
+                    DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+                    pg_host.solve(h_pg_rhs_buf.data(), h_pg_sol_buf.data());
+                    DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_pg_delta, h_pg_sol_buf.data(),
+                                                             static_cast<size_t>(len) * sizeof(double),
+                                                             cudaMemcpyHostToDevice, stream));
+                    DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+                    chol_factored = true;
+                    ++diag.pg_host_factors;
+                    ++diag.pg_host_solves;
+                    auto t1 = std::chrono::steady_clock::now();
+                    diag.pg_host_ms += std::chrono::duration<double, std::milli>(t1 - th).count();
+                    solve_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    return FU_GPU_AGMG_OK;
+                }
+            }
+
             FuGpuAgmgConfig pg_cfg = cfg.agmg;
             pg_cfg.use_cuda_graph = 0;
             pg_cfg.max_vram_bytes = 0;
@@ -3952,6 +4078,7 @@ struct FuGpuDwHandle {
                 set_dw_error(&last_error, fu_gpu_agmg_last_error(nullptr));
                 return rc;
             }
+            ++diag.pg_agmg_builds;
             if (!local_parts) local_parts = fu_agmg_internal::create_parts();
             fu_agmg_internal::lend_parts(pg_agmg, local_parts);
             rc = fu_gpu_agmg_analyze(pg_agmg, len, h_pg_u_rp.data(), h_pg_u_ci.data());
@@ -3972,6 +4099,30 @@ struct FuGpuDwHandle {
         FuGpuAgmgSolveInfo pg_info{};
         int32_t rc = fu_gpu_agmg_factor_solve(pg_agmg, h_pg_u_val.data(), h_pg_rhs_buf.data(),
                                               h_pg_sol_buf.data(), &pg_info);
+        if (rc == FU_GPU_AGMG_ERR_NOT_CONVERGED) {
+            // The Krylov solve missed its relative tolerance: solve this grid exactly on the host
+            // instead (`PgHostCholesky`), and keep that factor for the grid's later solves. A
+            // solve that converges never comes here, so its result does not change. Later Tier 3
+            // grids of this run go to the host factor first (`pg_host_first`).
+            ++diag.pg_agmg_misses;
+            auto th = std::chrono::steady_clock::now();
+            std::string why;
+            if (pg_host.factor(len, h_pg_u_rp, h_pg_u_ci, h_pg_u_val, PG_HOST_CHOLESKY_MAX_ENTRIES, why)) {
+                pg_host.solve(h_pg_rhs_buf.data(), h_pg_sol_buf.data());
+                chol_factored = true;
+                pg_host_first = true;
+                fu_gpu_agmg_destroy(pg_agmg);
+                pg_agmg = nullptr;
+                ++diag.pg_host_factors;
+                ++diag.pg_host_solves;
+                diag.pg_host_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th).count();
+                rc = FU_GPU_AGMG_OK;
+            } else {
+                set_dw_error(&last_error, std::string(fu_gpu_agmg_last_error(pg_agmg)) + "; " + why);
+                return rc;
+            }
+        }
         if (rc != FU_GPU_AGMG_OK) {
             set_dw_error(&last_error, fu_gpu_agmg_last_error(pg_agmg));
             return rc;
@@ -4098,7 +4249,7 @@ struct FuGpuDwHandle {
         return FU_GPU_AGMG_OK;
     }
 
-    // The local re-solve under the outer rule, ported from `dw_partial.rs` of GAP-15 (4269f3bd,
+    // The local re-solve under the outer rule, ported from the host's `dw_partial.rs` (
     // `try_correction` / `solve_grid` / `select_next`) without its cell beds and limited
     // withdrawals, which the resident engine does not take:
     //
@@ -4782,9 +4933,6 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         h->booking = FuGpuDwHandle::Booking::Creating;
         h->admit_reserved = agmg_est;
     }
-    // Hierarchy rebuilds on this device wait until the session holds its buffers.
-    std::unique_lock<std::mutex> admit(fu_agmg_internal::vram_mutex(place.device), std::defer_lock);
-    if (pooled) admit.lock();
     if (const cudaError_t e = cudaSetDevice(place.device); e != cudaSuccess) {
         delete h;
         return dw_cuda_fail(nullptr, e, "cudaSetDevice", __LINE__);
@@ -4890,6 +5038,23 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
             return FU_GPU_AGMG_ERR_INVALID_ARG;
         }
     }
+    // Tier 2 cap of a large local grid (unset, 0 or off = 32).
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_PG_PCG_CAP")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "0" || v == "off" || v == "false" || v == "no") {
+            h->pg_pcg_cap = FuGpuDwHandle::PG_PCG_CAP_BASE;
+        } else if (!v.empty()) {
+            char* end = nullptr;
+            const long cap = std::strtol(v.c_str(), &end, 10);
+            if (end == v.c_str() || *end != '\0' || cap < FuGpuDwHandle::PG_PCG_CAP_BASE || cap > 4096) {
+                set_dw_error(nullptr, "FAST_UNSTEADY_GPU_PG_PCG_CAP must be 0, off or an integer from 32 to 4096");
+                delete h;
+                return FU_GPU_AGMG_ERR_INVALID_ARG;
+            }
+            h->pg_pcg_cap = static_cast<int>(cap);
+        }
+    }
     if (const char* e = std::getenv("FAST_UNSTEADY_DW_DIAG")) {
         std::string v(e);
         h->diag.enabled = !(v.empty() || v == "0" || v == "off");
@@ -4977,9 +5142,13 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         static const unsigned char kEmpty[16] = {0};
         const bool have = count_elems > 0 && src != nullptr;
         void* raw = nullptr;
+        const size_t bytes = have ? count_elems * elem_size : elem_size;
+        const auto found = statics->digest_index.find(src);
+        const auto* digest = found == statics->digest_index.end() ? nullptr :
+                             &statics->digests[found->second];
         DW_CUDA_TRY(&h->last_error, fu_agmg_internal::shared_upload(
-                                        &raw, have ? static_cast<const void*>(src) : kEmpty,
-                                        have ? count_elems * elem_size : elem_size));
+            &raw, have ? static_cast<const void*>(src) : kEmpty, bytes, digest ? statics : nullptr,
+            digest && digest->bytes == bytes ? digest : nullptr));
         *d_ptr = static_cast<std::remove_pointer_t<decltype(d_ptr)>>(raw);
         return FU_GPU_AGMG_OK;
     };
@@ -4991,7 +5160,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         if (count_elems > 0 && src != nullptr) {
             DW_CUDA_TRY(&h->last_error, cudaMemcpy(*d_ptr, src, count_elems * elem_size, cudaMemcpyHostToDevice));
         } else {
-            DW_CUDA_TRY(&h->last_error, cudaMemset(*d_ptr, 0, alloc_n * elem_size));
+            DW_CUDA_TRY(&h->last_error, cudaMemsetAsync(*d_ptr, 0, alloc_n * elem_size, h->stream));
         }
         return FU_GPU_AGMG_OK;
     };
@@ -4999,7 +5168,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         size_t elem_size = sizeof(**d_ptr);
         size_t alloc_n = std::max<size_t>(count_elems, 1);
         DW_CUDA_TRY(&h->last_error, cudaMalloc(d_ptr, alloc_n * elem_size));
-        DW_CUDA_TRY(&h->last_error, cudaMemset(*d_ptr, 0, alloc_n * elem_size));
+        DW_CUDA_TRY(&h->last_error, cudaMemsetAsync(*d_ptr, 0, alloc_n * elem_size, h->stream));
         return FU_GPU_AGMG_OK;
     };
 
@@ -5024,6 +5193,9 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_create(const FuGpuDwMeshDesc* mesh,
         return fail_cleanup(dw_cuda_fail(&h->last_error, cudaGetLastError(), "cudaEventCreate", __LINE__));
     }
 
+    // Hierarchy rebuilds on this device wait until the session holds its buffers.
+    std::unique_lock<std::mutex> admit(fu_agmg_internal::vram_mutex(place.device), std::defer_lock);
+    if (pooled) admit.lock();
     // Upload static mesh, CSRs, gradients, AoSoA-32 HTABs, and initial stage ONCE.
     if ((rc = alloc_upload(&h->d_cell_min_elev, mesh->cell_min_elev, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
         (rc = alloc_upload(&h->d_cell_surface_area, mesh->cell_surface_area, static_cast<size_t>(n))) != FU_GPU_AGMG_OK ||
@@ -5181,7 +5353,7 @@ static int32_t dw_finish_dry_step(FuGpuDwHandle* h,
         h->d_face_inv_dist, h->d_face_output_inv_dist,
         h->d_face_type_step, h->d_face_is_nd,
         h->d_face_flow_area, h->d_face_pressure_factor, h->d_face_bc_val,
-        h->d_stage, h->d_discharge, h->d_prev_discharge, h->d_block_report);
+        h->d_stage, h->d_discharge, h->d_prev_discharge, h->d_prev_stage, h->d_block_report);
     dw_report_finalize_kernel<<<1, blk, 0, h->stream>>>(
         h->num_face_blocks, h->d_block_report, h->d_final_report);
     if (h->region_count > 0) {
@@ -5232,9 +5404,8 @@ static int32_t dw_finish_dry_step(FuGpuDwHandle* h,
     return FU_GPU_AGMG_OK;
 }
 
-FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
-                                       const FuGpuDwStepInput* in,
-                                       FuGpuDwStepOutput* out) {
+static int32_t step_impl(FuGpuDwHandle* h, const FuGpuDwStepInput* in,
+                         FuGpuDwStepOutput* out, bool gridded) {
     if (!h || !in) {
         set_dw_error(h ? &h->last_error : nullptr, "fu_gpu_dw_step: null handle or input");
         return FU_GPU_AGMG_ERR_INVALID_ARG;
@@ -5278,8 +5449,12 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
     const int blk = 256;
     const int grd_cells = (n + blk - 1) / blk;
     const int grd_faces = (nf + blk - 1) / blk;
-    const bool device_rain = in->uniform_rain_rate >= 0.0;
-    if (device_rain && (!std::isfinite(in->uniform_rain_rate) || in->source_rates != nullptr)) {
+    if (gridded && (!in->source_rates || !(in->uniform_rain_rate < 0.0))) {
+        set_dw_error(&h->last_error, "gridded rain requires gross rates only");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    const bool device_rain = gridded || in->uniform_rain_rate >= 0.0;
+    if (!gridded && device_rain && (!std::isfinite(in->uniform_rain_rate) || in->source_rates != nullptr)) {
         set_dw_error(&h->last_error, "fu_gpu_dw_step: uniform rain needs a finite rate and no source_rates");
         return FU_GPU_AGMG_ERR_INVALID_ARG;
     }
@@ -5287,6 +5462,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
         fu_agmg_internal::set_warm_scale(h->agmg, in->dt / h->prev_dt);
     }
     h->prev_dt = in->dt;
+    h->step_theta = in->theta;
     const double dt = in->dt;
     const double implicit_dt = in->theta * dt;
     const double explicit_dt = (1.0 - in->theta) * dt;
@@ -5330,14 +5506,18 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
     if (device_rain) {
         int32_t rc = h->ensure_rain_buf();
         if (rc != FU_GPU_AGMG_OK) return rc;
-        dw_uniform_rain_kernel<<<grd_cells, blk, 0, h->stream>>>(
-            n, in->uniform_rain_rate, dt, h->has_cn, h->cn_reset_seconds,
+        dw_rain_cn_kernel<<<grd_cells, blk, 0, h->stream>>>(
+            n, in->uniform_rain_rate, gridded, dt, h->has_cn, h->cn_reset_seconds,
             h->cn_native_rounding, h->d_cn_retention, h->d_cn_abstraction,
             h->d_cn_minimum_rate, h->d_cn_pervious, h->d_cell_surface_area,
             h->d_cn_rainfall, h->d_cn_infiltrated, h->d_cn_excess,
             h->d_cn_dry_seconds, h->d_cn_excess_total, h->d_source_rates,
             h->d_rain_partials);
-        dw_rain_sum_kernel<<<1, blk, 0, h->stream>>>(grd_cells, h->d_rain_partials, h->d_rain_sum);
+        if (gridded) {
+            dw_ordered_sum<<<1, 256, 0, h->stream>>>(n, h->d_source_rates, h->d_rain_sum);
+        } else {
+            dw_rain_sum_kernel<<<1, blk, 0, h->stream>>>(grd_cells, h->d_rain_partials, h->d_rain_sum);
+        }
         DW_CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->h_rain_sum_pinned, h->d_rain_sum,
                                                     sizeof(double), cudaMemcpyDeviceToHost, h->stream));
         d_src_ptr = h->d_source_rates;
@@ -5794,7 +5974,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
     dw_finish_discharge_kernel<<<grd_faces, blk, 0, h->stream>>>(
         nf, n, h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign,
         h->d_face_type_step, h->d_face_conductance, h->d_face_bc_val,
-        h->d_stage, h->d_discharge);
+        h->d_stage, h->d_prev_stage, in->theta, h->d_discharge);
     dw_clamp_stage_kernel<<<grd_cells, blk, 0, h->stream>>>(
         n, h->d_cell_min_elev, h->d_stage);
     DW_CUDA_TRY(&h->last_error, cudaEventRecord(h->ev_finish_end, h->stream));
@@ -5810,7 +5990,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
         h->d_face_inv_dist, h->d_face_output_inv_dist,
         h->d_face_type_step, h->d_face_is_nd,
         h->d_face_flow_area, h->d_face_pressure_factor, h->d_face_bc_val,
-        h->d_stage, h->d_discharge, h->d_prev_discharge, h->d_block_report);
+        h->d_stage, h->d_discharge, h->d_prev_discharge, h->d_prev_stage, h->d_block_report);
     dw_report_finalize_kernel<<<1, blk, 0, h->stream>>>(
         h->num_face_blocks, h->d_block_report, h->d_final_report);
     if (h->region_count > 0) {
@@ -5877,6 +6057,16 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h,
         out->source_vol = device_rain ? (*h->h_rain_sum_pinned * dt) : 0.0;
     }
     return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_step(FuGpuDwHandle* h, const FuGpuDwStepInput* in,
+                                       FuGpuDwStepOutput* out) {
+    return step_impl(h, in, out, false);
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_step_gridded(FuGpuDwHandle* h, const FuGpuDwStepInput* in,
+                                               FuGpuDwStepOutput* out) {
+    return step_impl(h, in, out, true);
 }
 
 FU_GPU_AGMG_API int32_t fu_gpu_dw_read_state(FuGpuDwHandle* h,
@@ -6227,7 +6417,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_velocity_envelope_update(FuGpuDwHandle* h,
     // Stream-ordered after the step whose forcing and state it reads; the next step or readback
     // synchronizes the stream, so no host wait is needed here.
     dw_velocity_envelope_update_kernel<<<(nf + blk - 1) / blk, blk, 0, h->stream>>>(
-        nf, h->num_cells, days, solved != 0 ? 1 : 0, h->cfg.manning_scale,
+        nf, h->num_cells, days, solved != 0 ? 1 : 0, h->step_theta, h->cfg.manning_scale,
         h->cfg.min_face_radius_ft, h->cfg.gradient_root_floor,
         h->d_face_cell_a, h->d_face_cell_b, h->d_face_boundary_sign, h->d_face_is_boundary,
         h->d_face_length, h->d_face_min_elev, h->d_face_inv_dist, h->d_face_output_inv_dist,
@@ -6416,7 +6606,8 @@ FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
                      "o1_solves_hist=[%llu,%llu,%llu,%llu,%llu] o1_stage_conv=%llu o1_accept=%llu "
                      "o1_unmasked[<1e-6=%llu <1e-5=%llu <vol=%llu >=vol=%llu] outer2_skipped=%llu "
                      "stage_face_reevals=%llu pg_calls=%llu pg_accepted=%llu pg_solves=%llu "
-                     "pg_outers=%llu pg_nested=%llu local_rule=%d pg_ms=%.1f "
+                     "pg_outers=%llu pg_nested=%llu pg_host_factors=%llu pg_host_solves=%llu "
+                     "pg_agmg_misses=%llu pg_host_ms=%.1f local_rule=%d pg_ms=%.1f "
                      "outer2_full=%llu outer_ge3=%llu cert_stops=%llu step_ms=%.1f front_ms=%.1f "
                      "rows_ms=%.1f refresh_ms=%.1f finish_ms=%.1f\n",
                      static_cast<unsigned long long>(d.steps),
@@ -6443,7 +6634,10 @@ FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
                      static_cast<unsigned long long>(d.pg_accepted),
                      static_cast<unsigned long long>(d.pg_solves),
                      static_cast<unsigned long long>(d.pg_outers),
-                     static_cast<unsigned long long>(d.pg_nested), h->local_rule, d.pg_ms,
+                     static_cast<unsigned long long>(d.pg_nested),
+                     static_cast<unsigned long long>(d.pg_host_factors),
+                     static_cast<unsigned long long>(d.pg_host_solves),
+                     static_cast<unsigned long long>(d.pg_agmg_misses), d.pg_host_ms, h->local_rule, d.pg_ms,
                      static_cast<unsigned long long>(d.outer2_full),
                      static_cast<unsigned long long>(d.outer_ge3),
                      static_cast<unsigned long long>(fu_agmg_internal::certified_stops(h->agmg)),
@@ -6470,6 +6664,13 @@ FU_GPU_AGMG_API void fu_gpu_dw_destroy(FuGpuDwHandle* h) {
                          static_cast<unsigned long long>(ps.rebuilds_wet),
                          static_cast<unsigned long long>(ps.rebuilds_dt),
                          static_cast<unsigned long long>(ps.rebuilds_iters));
+            std::fprintf(stderr,
+                         "[gpu-dw-diag] local grids: pcg_cap=%d pcg_iters=%llu pcg_past_32=%llu "
+                         "pcg_quit=%llu host_hierarchies=%llu\n",
+                         h->pg_pcg_cap, static_cast<unsigned long long>(d.pg_pcg_iters),
+                         static_cast<unsigned long long>(d.pg_pcg_long),
+                         static_cast<unsigned long long>(d.pg_pcg_quit),
+                         static_cast<unsigned long long>(d.pg_agmg_builds));
         }
         if (h->aspin_enabled) {
             std::fprintf(stderr,

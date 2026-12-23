@@ -138,6 +138,9 @@ pub struct Bundle {
     instance: u64,
     /// The values shared with the other users of a pooled bundle ([`pool`]).
     slots: Option<pool::Slots>,
+    /// The values shared with the pooled bundles whose `Geometry` group is identical to this
+    /// one's ([`Bundle::shared_geometry`]); only in a pool that shares geometry.
+    geometry_slots: Option<std::sync::Arc<pool::Slots>>,
 }
 
 /// Splits `<stem>.p##.tmp.hdf` or `<stem>.p##.hdf` into (stem, plan number, kind).
@@ -384,6 +387,7 @@ impl Bundle {
             summary,
             instance,
             slots: None,
+            geometry_slots: None,
         })
     }
 

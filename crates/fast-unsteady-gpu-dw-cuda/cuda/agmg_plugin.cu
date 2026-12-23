@@ -19,6 +19,7 @@
 #define FU_GPU_AGMG_EXPORTS
 #include "agmg_plugin.h"
 #include "agmg_internal.h"
+#include "rebuild_backoff.h"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -2412,6 +2413,78 @@ __global__ void refresh_diag_coarse_kernel(int n_c,
     }
 }
 
+// The factorization below in shared memory for a coarsest level of at most 64 rows (the default
+// `coarsest_max`): the same steps, operations and order on every entry (zero, scatter the lower
+// triangle, then per pivot k the pivot fix, sqrt, scale of column k and the trailing update in
+// the same index split), with the matrix in a 32 KiB shared array instead of `L_row`, which is
+// written once at the end with `L_col`. The result is bitwise that of the global-memory loop;
+// only the latency of each step changes.
+static constexpr int COARSEST_SHARED_N = 64;
+
+__device__ void coarsest_cholesky_factor_shared(int n,
+                                                const int32_t* __restrict__ row_ptr,
+                                                const int32_t* __restrict__ col_idx,
+                                                const double* __restrict__ val,
+                                                const double* __restrict__ orig_diag,
+                                                double* L_row,
+                                                double* L_col,
+                                                double* inv_diag) {
+    __shared__ double sL[COARSEST_SHARED_N * COARSEST_SHARED_N];
+    __shared__ double s_inv;
+    const int total = n * n;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) sL[idx] = 0.0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
+            int j = col_idx[k];
+            if (j <= i) {
+                sL[i * n + j] = val[k];
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int k = 0; k < n; ++k) {
+        if (threadIdx.x == 0) {
+            double d = sL[k * n + k];
+            double orig_d = fabs(orig_diag[k]);
+            if (!isfinite(d) || d <= 0.0) {
+                d = fmax(1e-15 * orig_d, 1e-30);
+            }
+            double s = sqrt(d);
+            sL[k * n + k] = s;
+            double inv_v = 1.0 / s;
+            inv_diag[k] = inv_v;
+            s_inv = inv_v;
+        }
+        __syncthreads();
+        double inv_k = s_inv;
+        for (int i = k + 1 + threadIdx.x; i < n; i += blockDim.x) {
+            sL[i * n + k] *= inv_k;
+        }
+        __syncthreads();
+        int m = n - (k + 1);
+        int sq = m * m;
+        for (int idx = threadIdx.x; idx < sq; idx += blockDim.x) {
+            int r_off = idx / m;
+            int c_off = idx - r_off * m;
+            if (c_off <= r_off) {
+                int i = k + 1 + r_off;
+                int j = k + 1 + c_off;
+                sL[i * n + j] -= sL[i * n + k] * sL[j * n + k];
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        int i = idx / n;
+        int j = idx % n;
+        L_row[idx] = sL[idx];
+        L_col[j * n + i] = (j <= i) ? sL[i * n + j] : 0.0;
+    }
+}
+
 __global__ void coarsest_cholesky_factor_kernel(int n,
                                                 const int32_t* __restrict__ row_ptr,
                                                 const int32_t* __restrict__ col_idx,
@@ -2422,6 +2495,10 @@ __global__ void coarsest_cholesky_factor_kernel(int n,
                                                 double* inv_diag) {
     __shared__ double s_inv_k;
     int total = n * n;
+    if (n <= COARSEST_SHARED_N) {
+        coarsest_cholesky_factor_shared(n, row_ptr, col_idx, val, orig_diag, L_row, L_col, inv_diag);
+        return;
+    }
     for (int idx = threadIdx.x; idx < total; idx += blockDim.x) L_row[idx] = 0.0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
@@ -2567,6 +2644,68 @@ __device__ void sb_smooth_post(const CoarseLevelDevView& L, int num_sweeps, cons
     }
 }
 
+// The dense coarsest solve (forward with `L_col`, backward with `L_row`) in one warp for
+// n <= 32 * R: lane `l` holds rows l, l + 32, ... in registers and y_j / x_j reach every lane by
+// shuffle, so the solve needs no block barrier and its loads of L can issue ahead of the
+// broadcast. Each row sees exactly the operations of the shared-memory loop it replaces, in the
+// same order (y_j = s_j * inv_diag_j, then s_i -= L_ij * y_j for j = 0, 1, ...), so the result
+// is bitwise the same. Called by the threads of warp 0 only.
+template <int R>
+__device__ void sb_dense_solve_warp(const double* L_col, const double* L_row,
+                                    const double* inv_diag, int n, const double* b_in,
+                                    double* x_out) {
+    const int lane = threadIdx.x;
+    double s[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int i = lane + 32 * r;
+        s[r] = (i < n) ? b_in[i] : 0.0;
+    }
+    for (int j = 0; j < n; ++j) {
+        const int slot = j >> 5;
+        double sj = 0.0;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r == slot) sj = s[r];
+        }
+        double yj = sj * inv_diag[j];
+        yj = __shfl_sync(0xffffffffu, yj, j & 31);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int i = lane + 32 * r;
+            if (i == j) {
+                s[r] = yj;
+            } else if (i > j && i < n) {
+                s[r] -= L_col[j * n + i] * yj;
+            }
+        }
+    }
+    for (int j = n - 1; j >= 0; --j) {
+        const int slot = j >> 5;
+        double sj = 0.0;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r == slot) sj = s[r];
+        }
+        double xj = sj * inv_diag[j];
+        xj = __shfl_sync(0xffffffffu, xj, j & 31);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int i = lane + 32 * r;
+            if (i == j) {
+                s[r] = xj;
+            } else if (i < j) {
+                s[r] -= L_row[j * n + i] * xj;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int i = lane + 32 * r;
+        if (i < n) x_out[i] = s[r];
+    }
+}
+
 __device__ void sb_coarsest_solve(const CoarseSubcycleDesc& desc, const double* b_in, double* x_out) {
     const CoarseLevelDevView& L = desc.lvl[desc.num_levels - 1];
     int n = L.n;
@@ -2582,29 +2721,25 @@ __device__ void sb_coarsest_solve(const CoarseSubcycleDesc& desc, const double* 
         }
         return;
     }
-    __shared__ double s_vec[256];
+    __shared__ double s_vec[1];
     if (n <= 256) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) s_vec[i] = b_in[i];
-        __syncthreads();
-        for (int j = 0; j < n; ++j) {
-            if (threadIdx.x == 0) s_vec[j] *= desc.L_inv_diag[j];
-            __syncthreads();
-            double yj = s_vec[j];
-            for (int i = j + 1 + threadIdx.x; i < n; i += blockDim.x) {
-                s_vec[i] -= desc.L_col[j * n + i] * yj;
+        // One warp, no block barrier inside (see `sb_dense_solve_warp`).
+        if (threadIdx.x < 32) {
+            const double* Lc = desc.L_col;
+            const double* Lr = desc.L_row;
+            const double* id = desc.L_inv_diag;
+            switch ((n + 31) >> 5) {
+                case 0:
+                case 1: sb_dense_solve_warp<1>(Lc, Lr, id, n, b_in, x_out); break;
+                case 2: sb_dense_solve_warp<2>(Lc, Lr, id, n, b_in, x_out); break;
+                case 3: sb_dense_solve_warp<3>(Lc, Lr, id, n, b_in, x_out); break;
+                case 4: sb_dense_solve_warp<4>(Lc, Lr, id, n, b_in, x_out); break;
+                case 5: sb_dense_solve_warp<5>(Lc, Lr, id, n, b_in, x_out); break;
+                case 6: sb_dense_solve_warp<6>(Lc, Lr, id, n, b_in, x_out); break;
+                case 7: sb_dense_solve_warp<7>(Lc, Lr, id, n, b_in, x_out); break;
+                default: sb_dense_solve_warp<8>(Lc, Lr, id, n, b_in, x_out); break;
             }
-            __syncthreads();
         }
-        for (int j = n - 1; j >= 0; --j) {
-            if (threadIdx.x == 0) s_vec[j] *= desc.L_inv_diag[j];
-            __syncthreads();
-            double xj = s_vec[j];
-            for (int i = threadIdx.x; i < j; i += blockDim.x) {
-                s_vec[i] -= desc.L_row[j * n + i] * xj;
-            }
-            __syncthreads();
-        }
-        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = s_vec[i];
         __syncthreads();
         return;
     }
@@ -3109,6 +3244,18 @@ struct FuGpuAgmgHandle {
     uint64_t rebuilds_dt = 0;
     uint64_t rebuilds_iters = 0;
 
+    // Rests the slow-solve rules above while their rebuilds do not make the solves faster (device
+    // refresh path; FAST_UNSTEADY_GPU_REBUILD_BACKOFF=0 restores the plain rules).
+    RebuildBackoff backoff;
+    uint64_t rebuilds_slow = 0;  // rebuilds for slow solves, both rules
+    uint64_t rebuilds_held = 0;  // refreshes on which the rest replaced a rebuild
+    uint64_t rebuilds_joined = 0;  // rebuilds for coupled rows outside the aggregates
+    // Rows the last build left out of the aggregates although they had couplings: the pairwise
+    // aggregation leaves strongly dominant rows to the smoother. `coupled_rows_drifted` counts
+    // only the rows that came on top of these.
+    int32_t outside_at_build = 0;
+    bool count_outside_from_build = false;  // FAST_UNSTEADY_GPU_REBUILD_BACKOFF=1 or rows
+
     // Cumulative Krylov telemetry for this handle (all solves since create, across
     // rebuilds): a histogram of iterations per solve plus setup/solve time sums.
     std::vector<uint64_t> iters_hist;
@@ -3241,6 +3388,7 @@ struct FuGpuAgmgHandle {
     // and cross-Newton slow-mode deflated FCG (subspace recycling).
     uint32_t w_cycle_mask = 0x6u; // default W-top2 (levels 1 and 2 only, V below)
     bool adaptive_use_w = false;
+    int32_t w_regime_iters = 0;  // FAST_UNSTEADY_GPU_AMG_W_REGIME, 0 = off (`note_v_converged`)
     bool w_use_pcg = false;
     bool sticky_k_persist = false;
     bool sb_w_mode = false;
@@ -3378,6 +3526,18 @@ struct FuGpuAgmgHandle {
     // A V-PCG probe escalated to K-top2: latch after two in a row.
     void note_v_escalation() {
         if (++v_fail_streak >= 2) {
+            sticky_k_cycle = true;
+            k_sticky_solves = 0;
+        }
+    }
+
+    // A V-PCG probe converged. With the relaxed-W regime on (`w_regime_iters` > 0), one that took
+    // at least that many iterations makes the next solves run the relaxed W-cycle from the start,
+    // until the latch is released as for K-top2 (`note_sticky_k_solve`) or by a rebuild. The
+    // choice reads this handle's own iteration counts only.
+    void note_v_converged(int iters) {
+        v_fail_streak = 0;
+        if (w_regime_iters > 0 && iters >= w_regime_iters && uses_w_cycle()) {
             sticky_k_cycle = true;
             k_sticky_solves = 0;
         }
@@ -3583,6 +3743,13 @@ struct FuGpuAgmgHandle {
     ~FuGpuAgmgHandle() {
         if (parts) parts->times.add(rebuild_times);
         else rebuild_times.print("gpu-amg");
+        if (rebuilds_slow + rebuilds_held + rebuilds_joined + rebuilds_wet > 0 && std::getenv("FAST_UNSTEADY_GPU_REBUILD_STATS")) {
+            std::fprintf(stderr, "gpu-amg rebuild reasons: slow solves %llu, wetting %llu, rows outside the aggregates %llu, time step %llu; "
+                         "held back %llu\n",
+                         static_cast<unsigned long long>(rebuilds_slow), static_cast<unsigned long long>(rebuilds_wet),
+                         static_cast<unsigned long long>(rebuilds_joined),
+                         static_cast<unsigned long long>(rebuilds_dt), static_cast<unsigned long long>(rebuilds_held));
+        }
         free_gpu();
         if (d_cert_max) { cudaFree(d_cert_max); d_cert_max = nullptr; }
         if (h_cert_pinned) { cudaFreeHost(h_cert_pinned); h_cert_pinned = nullptr; }
@@ -4053,7 +4220,10 @@ struct FuGpuAgmgHandle {
         }
         factor_coarsest();
         CUDA_TRY(&last_error, cudaGetLastError());
+        CUDA_TRY(&last_error, cudaMemcpyAsync(&h_bad_diag_pinned[1], &d_bad_diag[1], sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, stream));
         CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        outside_at_build = count_outside_from_build ? h_bad_diag_pinned[1] : 0;
         clock.mark(RebuildTimes::FINISH);
         if (cfg.use_cuda_graph && !use_diag_precond_only) {
             if (cfg.cycle_mode == FU_GPU_AGMG_CYCLE_KTOP2_FCG1 || use_relaxed_w()) {
@@ -4219,9 +4389,7 @@ struct FuGpuAgmgHandle {
         float ms = 0.0f;
         CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
         gpu_refresh_ms = static_cast<double>(ms);
-        const int32_t wet_thresh = std::max<int32_t>(512, n0 / 50);
-        bad_diag_out = (h_bad_diag_pinned[0] != 0) ||
-                       (h_bad_diag_pinned[1] > wet_thresh) ||
+        bad_diag_out = (h_bad_diag_pinned[0] != 0) || coupled_rows_drifted(n0) ||
                        (h_bad_diag_pinned[2] != 0);
         newly_nonzero_out = h_bad_diag_pinned[3];
         return FU_GPU_AGMG_OK;
@@ -4255,6 +4423,15 @@ struct FuGpuAgmgHandle {
         return FU_GPU_AGMG_OK;
     }
 
+    // Whether more than 2 % of the rows (at least 512) gained couplings outside the aggregates
+    // since the last build. Reads the counters of the refresh that just ended.
+    bool coupled_rows_drifted(int32_t n0) {
+        const int32_t wet_thresh = std::max<int32_t>(512, n0 / 50);
+        const bool drifted = h_bad_diag_pinned[1] - outside_at_build > wet_thresh;
+        if (drifted) ++rebuilds_joined;
+        return drifted;
+    }
+
     int32_t refresh_galerkin(const double* upper_values_host,
                              double& gpu_refresh_ms,
                              bool& bad_diag_out) {
@@ -4276,9 +4453,7 @@ struct FuGpuAgmgHandle {
         float ms = 0.0f;
         CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
         gpu_refresh_ms = static_cast<double>(ms);
-        const int32_t wet_thresh = std::max<int32_t>(512, n0 / 50);
-        bad_diag_out = (h_bad_diag_pinned[0] != 0) ||
-                       (h_bad_diag_pinned[1] > wet_thresh) ||
+        bad_diag_out = (h_bad_diag_pinned[0] != 0) || coupled_rows_drifted(n0) ||
                        (h_bad_diag_pinned[2] != 0);
         return FU_GPU_AGMG_OK;
     }
@@ -5212,6 +5387,13 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmg
         for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         h->adaptive_use_w = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
     }
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_W_REGIME")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 1 && v <= 1000 && h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE) {
+            h->w_regime_iters = static_cast<int32_t>(v);
+            h->adaptive_use_w = true;
+        }
+    }
     if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_W_PCG")) {
         std::string v(e);
         for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -5269,6 +5451,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmg
         std::string v(e);
         for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         h->legacy_degrade = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    h->backoff.enabled = false;  // both rules are opt-in
+    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_REBUILD_BACKOFF")) {
+        std::string v(e);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool both = v == "1" || v == "on" || v == "true" || v == "yes";
+        h->backoff.enabled = both || v == "slow";
+        h->count_outside_from_build = both || v == "rows";
     }
     if (const char* e = std::getenv("FAST_UNSTEADY_GPU_FCG_M")) {
         const long v = std::strtol(e, nullptr, 10);
@@ -5577,7 +5767,7 @@ static int32_t factor_solve_impl(FuGpuAgmgHandle* h,
             total_iters += it_v;
 
             if (converged) {
-                h->v_fail_streak = 0;
+                h->note_v_converged(it_v);
             } else if (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
                        !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
                 // A probe that already reached 1e-11 of ||b||^2 gets a short V-PCG grace
@@ -5783,7 +5973,13 @@ struct DigestOrder {
         return std::tie(a.bytes, a.lo, a.hi) < std::tie(b.bytes, b.lo, b.hi);
     }
 };
+// A device mesh is leased one immutable array at a time. The upload image is
+// retained once per distinct resident buffer, including derived CSR patterns.
+// Independent callers must prove equality even on a digest collision.
 struct SharedEntry {
+    std::vector<unsigned char> image;
+    std::weak_ptr<const void> owner;
+    const void* source = nullptr;
     void* ptr = nullptr;
     uint64_t refs = 0;
 };
@@ -5865,21 +6061,6 @@ SharedDigest shared_digest(const void* src, size_t bytes) {
 
 namespace {
 
-// Whether the device buffer holds exactly the host bytes.
-cudaError_t shared_confirm(const void* d_ptr, const void* src, size_t bytes, bool& same) {
-    const size_t chunk = size_t{4} << 20;
-    std::vector<unsigned char> back(std::min(chunk, bytes));
-    same = true;
-    for (size_t at = 0; at < bytes && same; at += chunk) {
-        const size_t take = std::min(chunk, bytes - at);
-        cudaError_t err = cudaMemcpy(back.data(), static_cast<const unsigned char*>(d_ptr) + at,
-                                     take, cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) return err;
-        same = std::memcmp(back.data(), static_cast<const unsigned char*>(src) + at, take) == 0;
-    }
-    return cudaSuccess;
-}
-
 cudaError_t plain_upload(void** d_ptr, const void* src, size_t bytes) {
     cudaError_t err = cudaMalloc(d_ptr, bytes);
     if (err != cudaSuccess) return err;
@@ -5901,31 +6082,48 @@ std::mutex& vram_mutex(int device) {
 void set_shared_buffers(bool on) { g_shared_on.store(on); }
 bool shared_buffers() { return g_shared_on.load(); }
 
-cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes) {
+cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes,
+                          const std::shared_ptr<const void>& owner, const SharedDigest* known) {
     *d_ptr = nullptr;
     if (!shared_buffers() || bytes == 0) return plain_upload(d_ptr, src, bytes);
     int device = 0;
     cudaError_t err = cudaGetDevice(&device);
     if (err != cudaSuccess) return err;
-    const SharedDigest key = shared_digest(src, bytes);
+    const SharedDigest key = known ? *known : shared_digest(src, bytes);
     DevicePool& pool = device_pool(device);
     std::lock_guard<std::mutex> lock(pool.mutex);
     auto it = pool.entries.find(key);
     if (it != pool.entries.end()) {
-        bool same = false;
-        err = shared_confirm(it->second.ptr, src, bytes, same);
-        if (err != cudaSuccess) return err;
-        // Equal digests over different bytes: keep this array private.
-        if (!same) return plain_upload(d_ptr, src, bytes);
+        auto& entry = it->second;
+        const bool borrowed = owner && entry.source == src && entry.owner.lock() == owner;
+        if (!borrowed) {
+            if (std::memcmp(entry.image.data(), src, bytes) != 0)
+                return plain_upload(d_ptr, src, bytes);
+            entry.owner = owner;
+            entry.source = src;
+        }
+        if (std::getenv("FAST_UNSTEADY_GPU_MESH_STATS"))
+            std::fprintf(stderr, "[mesh] %s bytes=%zu\n", borrowed ? "borrow" : "verified", bytes);
         ++it->second.refs;
         pool.stats.saved += bytes;
         pool.stats.saved_peak = std::max(pool.stats.saved_peak, pool.stats.saved);
         *d_ptr = it->second.ptr;
         return cudaSuccess;
     }
-    err = plain_upload(d_ptr, src, bytes);
+    SharedEntry entry;
+    const auto* data = static_cast<const unsigned char*>(src);
+    try {
+        entry.image.assign(data, data + bytes);
+    } catch (const std::bad_alloc&) {
+        return cudaErrorMemoryAllocation;
+    }
+    err = plain_upload(d_ptr, entry.image.data(), bytes);
     if (err != cudaSuccess) return err;
-    pool.entries[key] = SharedEntry{*d_ptr, 1};
+    entry.owner = owner;
+    entry.source = src;
+    entry.ptr = *d_ptr;
+    entry.refs = 1;
+    pool.entries.emplace(key, std::move(entry));
     pool.by_ptr[*d_ptr] = key;
     pool.stats.resident += bytes;
     pool.stats.resident_peak = std::max(pool.stats.resident_peak, pool.stats.resident);
@@ -6160,6 +6358,22 @@ int32_t refresh_galerkin_device(FuGpuAgmgHandle* h,
                (h->has_base_iters && h->last_iters > std::max(80, 3 * base)))
             : ((h->has_full_base_iters && h->last_full_iters > std::max(32, (3 * base) / 2)) ||
                (h->has_base_iters && h->last_iters > std::max(48, 2 * base)));
+    h->backoff.close_epoch();
+    const bool may_keep = h->uploaded && !force_rebuild && !h->use_diag_precond_only &&
+                          h->cfg.freeze_steps > 0 && h->steps_since_rebuild < h->cfg.freeze_steps;
+    bool slow = iter_degraded || h->force_rebuild_next;
+    if (may_keep && slow && !dt_drifted && h->backoff.holding()) {
+        iter_degraded = false;
+        h->force_rebuild_next = false;
+        slow = false;
+        ++h->rebuilds_held;
+    }
+    if (may_keep && dt_drifted) {
+        h->backoff.clear();
+    } else if (may_keep && slow) {
+        h->backoff.rebuilt_for_slow_solves();
+        ++h->rebuilds_slow;
+    }
     bool can_galerkin = h->uploaded &&
                         !force_rebuild &&
                         !h->force_rebuild_next &&
@@ -6187,7 +6401,10 @@ int32_t refresh_galerkin_device(FuGpuAgmgHandle* h,
             h->rebuild_wet_frac > 0.0 && h->off_nnz0 > 0 &&
             static_cast<double>(newly_nonzero) >
                 h->rebuild_wet_frac * static_cast<double>(h->off_nnz0);
-        if (!bad_diag && wet_drifted) ++h->rebuilds_wet;
+        if (!bad_diag && wet_drifted) {
+            ++h->rebuilds_wet;
+            h->backoff.clear();
+        }
         if (!bad_diag && !wet_drifted) {
             refresh_kind_out = 3;
             h->steps_since_rebuild++;
@@ -6339,7 +6556,7 @@ int32_t solve_device(FuGpuAgmgHandle* h,
             total_iters += it_v;
 
             if (converged) {
-                h->v_fail_streak = 0;
+                h->note_v_converged(it_v);
             } else if (h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE &&
                        !h->use_diag_precond_only && total_iters < h->cfg.max_iters) {
                 bool fast_v_progress = std::isfinite(rr) && (rr <= 1e-11 * b_norm2);
@@ -6444,6 +6661,7 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     }
 
     h->last_iters = total_iters;
+    h->backoff.note_solve(total_iters);
     if (tol_scale <= 1.01) {
         h->last_full_iters = total_iters;
         if (!h->has_full_base_iters) {

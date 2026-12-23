@@ -37,7 +37,7 @@ result's node labels come from the compiled node attributes.
 
 A single area without pools keeps the qualified one-area route unchanged.
 
-### Grade (derived p13d, HEC-RAS 7.0.2 Linux, one core)
+### Grade (derived p13d, HEC-RAS 7.0.2 Linux, one core; 0.3.0-exp)
 
 p13d is stock p13 with the RS 81454 inline dam, its gate series, both breaches, the reservoir
 starting elevation and the LockhavenTo190 connection removed, so the reach, its laterals, the
@@ -61,11 +61,46 @@ HEC-RAS cuts its segments and reports its headwater on that override axis. The e
 the same, so the lateral's 22 segments, headwater river stations and tailwater cells match
 native and its five segment datasets are compared (503 datasets, 140 bitwise; earlier 23
 segments on the default axis left them out). A station-only override, as on Muncie p03, keeps
-the default axis. The lateral's headwater and tailwater match native through output row 62. In
-that interval area cells 1148 and 1149 first wet, and the segment from 2262.9 to 2595.0 ft
-carries 78.374 cfs against native's 78.451. From row 63 the tailwater cells run higher than
-native, and the area 194 departure grows from there. The cause of that first flow difference is
-not yet identified.
+the default axis.
+
+Three rules of HEC-RAS 7.0.2's lateral weirs into an area were then identified on the
+fine-output natives (p13dF32 and p13dF46, output interval = 30 s computation interval):
+
+- **Decay exponent.** The plan's `1D-2D Weir Flow Submergence Decay Exponent` (3 on p13) raises
+  each crest piece's broad-crest submergence factor to that power. The engine had applied 1.
+- **Tailwater line.** A crest piece is split at the midpoint of its tailwater face-point
+  interval. Each half takes the tailwater at its centre, linear between its receiving cell's
+  stage, held at that interval's midpoint, and the stage of the neighbouring interval's cell,
+  held at that interval's midpoint. A dry neighbour leaves the cell's own stage. RS 74000
+  segment 11 (2262.9 to 2595.0 ft) is bitwise through fine row 3719. At 31 h, when cells 1148
+  and 1149 first wet, it enters submergence at 78.4575 cfs against native's 78.4511 (78.2017
+  with the cell's own stage). The reported `Water Surface TW` instead follows the face points
+  (each the mean of its wet adjacent cells), exactly on segments 7 and 13. Using that line for
+  the flow made the onset worse (row 3721) and is not used.
+- **Pieces across a river structure.** A crest piece whose headwater section pair straddles a
+  bridge or another in-reach structure passes no flow. RS 21200's last segment lies between
+  RS 15496 and RS 14914, across the bridge at RS 15127, and HEC-RAS reports zero on it. The
+  engine passed up to 3,400 cfs there.
+
+The XS `Flow Lateral` series now also books the mesh-lateral flow at its sections beside the
+pools.
+
+| Grade (one core, Linux) | Max WSE diff | Rel. flow | Bitwise |
+|---|---|---|---|
+| p13dF32, before (0.3.0-exp) | 0.138 ft | 0.270 | 301 / 503 |
+| p13dF32, 0.4.0-exp | 0.0104 ft | 9.3e-3 | 303 / 503 |
+| p13d (30 min), before | 2.759 ft | 2.5e11 (zero native series) | 140 / 503 |
+| p13d (30 min), 0.4.0-exp | 2.836 ft | 0.841 | 146 / 503 |
+| p13c (30 min), before | 2.759 ft | 2.5e11 | 144 / 509 |
+| p13c (30 min), 0.4.0-exp | 2.836 ft | 0.842 | 150 / 509 |
+
+The largest p13d water-surface difference is the reported RS 74000 segment 6 tailwater
+(output row 92). It follows the area 194 state, which departs from native at cell 1180 from
+about 37 h: 0.3 ft by fine row 4556 and 0.65 ft by row 4800. The first visible departure is
+near level, from fine row 3921 (32.7 h): native segment 9 flow changes sign between
+consecutive 30 s rows (3.8, 0.7, -0.6, 2.5 cfs) at a submergence ratio of 0.98 to 0.995, while
+the engine stays positive. Segment 6 departs by more than 5 cfs from row 4373. The route stays
+opt-in.
 
 ## Still refused
 
