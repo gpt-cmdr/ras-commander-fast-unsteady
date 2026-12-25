@@ -9,7 +9,7 @@
 //! then classifies every plan feature as supported or refused.
 //!
 //! A completed native plan HDF (`<project>.p##.hdf`) is also accepted as input: its pre-solve
-//! groups are the same, and its `Results` are ignored. This is how P0 tests against native
+//! groups are the same, and the groups its run wrote ([`RUN_PRODUCT_GROUPS`]) are ignored. This is how P0 tests against native
 //! baselines that kept no `.tmp.hdf`. The input kind is reported.
 
 pub mod boundary_plan;
@@ -28,6 +28,17 @@ pub mod ruleset;
 pub mod sidecar;
 pub mod storage_connection;
 pub mod theta;
+
+/// The top-level groups a native run writes into the plan HDF: the result tree and the run's own
+/// time series and compute bookkeeping. HEC-RAS 7.0.2 moves the last three under `Results` in some
+/// completed files and leaves them at the root in others. The engine reads none of them as input
+/// and never copies them into its own result.
+pub const RUN_PRODUCT_GROUPS: &[&str] = &[
+    "Results",
+    "Computation Block",
+    "DSS Time Series",
+    "Unsteady Time Series",
+];
 
 use hdf::{H5, Value};
 use ruleset::RuleSet;

@@ -5,11 +5,11 @@
 //! supported is refused. A plan with any refusal produces a [`CapabilityReport`] with verdict
 //! `refused`, and the solver writes no output.
 
-use crate::Bundle;
 use crate::boundary_plan::{BoundaryPlan, Roughness};
 use crate::hdf::{H5, Result, Value};
 use crate::omitted_outputs::OmittedOutputs;
 use crate::ruleset::RuleSet;
+use crate::{Bundle, RUN_PRODUCT_GROUPS};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -742,6 +742,76 @@ fn admitted_group(
     })
 }
 
+/// The input groups are expected, the groups of an earlier run are ignored and reported, and any
+/// other group is refused.
+fn root_group_features(root_groups: &[String]) -> Vec<Feature> {
+    let mut run_products = Vec::new();
+    let mut f = Vec::new();
+    for g in root_groups {
+        match g.as_str() {
+            "Plan Data" | "Geometry" | "Event Conditions" => {}
+            g if RUN_PRODUCT_GROUPS.contains(&g) => run_products.push(g),
+            other => f.push(refuse(
+                "input.unknown_root_group",
+                format!("unrecognised root group '{other}'"),
+                "unknown",
+            )),
+        }
+    }
+    if !run_products.is_empty() {
+        f.push(ok(
+            "input.results_present",
+            format!(
+                "input already holds {}; they are discarded and rewritten",
+                run_products.join(", ")
+            ),
+        ));
+    }
+    f
+}
+
+#[cfg(test)]
+mod root_group_tests {
+    use super::{Support, root_group_features};
+
+    fn groups(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn groups_of_an_earlier_run_are_ignored_and_named() {
+        let inputs = ["Event Conditions", "Geometry", "Plan Data"];
+        assert!(root_group_features(&groups(&inputs)).is_empty());
+        let completed = [&inputs[..], crate::RUN_PRODUCT_GROUPS].concat();
+        let features = root_group_features(&groups(&completed));
+        assert_eq!(features.len(), 1);
+        assert_eq!(features[0].key, "input.results_present");
+        assert!(matches!(features[0].support, Support::Supported));
+        for g in crate::RUN_PRODUCT_GROUPS {
+            assert!(features[0].detail.contains(g), "{}", features[0].detail);
+        }
+    }
+
+    #[test]
+    fn any_other_group_is_still_refused() {
+        // The groups of a sediment run are not on the list.
+        for name in [
+            "Sediment",
+            "Bed Time Series",
+            "Transport Time Series",
+            "Other",
+        ] {
+            let features = root_group_features(&groups(&["Results", name]));
+            let refused: Vec<_> = features
+                .iter()
+                .filter(|f| matches!(f.support, Support::Refused { .. }))
+                .collect();
+            assert_eq!(refused.len(), 1, "{name}");
+            assert_eq!(refused[0].key, "input.unknown_root_group");
+        }
+    }
+}
+
 /// [`assess_with`], also admitting the inputs the caller opted in to.
 pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<CapabilityReport> {
     let h = &b.h5;
@@ -767,20 +837,7 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
     }
 
     // Root groups.
-    for g in &b.summary.root_groups {
-        match g.as_str() {
-            "Plan Data" | "Geometry" | "Event Conditions" => {}
-            "Results" => f.push(ok(
-                "input.results_present",
-                "input already holds Results; they are discarded and rewritten",
-            )),
-            other => f.push(refuse(
-                "input.unknown_root_group",
-                format!("unrecognised root group '{other}'"),
-                "unknown",
-            )),
-        }
-    }
+    f.extend(root_group_features(&b.summary.root_groups));
 
     // Units.
     match b.summary.units_system.as_str() {
