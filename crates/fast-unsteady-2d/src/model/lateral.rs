@@ -9,9 +9,11 @@ use super::exchange::{
 };
 use super::{Model, Output, VolumeTally};
 use fast_unsteady_bundle::Bundle;
-use fast_unsteady_fd1d::{Refusal, engine::Engine, model::Model as River};
+use fast_unsteady_fd1d::{
+    Refusal, engine::Engine, lateral_mesh::LateralMesh, model::Model as River,
+};
 use fast_unsteady_linalg::LinearSolver;
-use fast_unsteady_results::{time::axis, twod::DssIntervals};
+use fast_unsteady_results::{BreachStart, time::axis, twod::DssIntervals};
 use results::{LateralOutputMap, LateralSeries, wetted_weir_faces};
 
 /// A single reach and one or more meshes linked by broad-crested lateral structures. The
@@ -38,6 +40,7 @@ pub struct LateralCoupledOutput {
     /// Additional coupling sweeps performed at each main computation step.
     pub coupling_retries: Vec<u32>,
     lateral_series: Vec<LateralSeries>,
+    breach_starts: Vec<Option<BreachStart>>,
     internal_inflow_ft3: f64,
     internal_outflow_ft3: f64,
     /// Starting and ending area storage and external boundary fluxes, in cubic feet.
@@ -46,12 +49,28 @@ pub struct LateralCoupledOutput {
 
 impl LateralCoupledModel {
     pub fn read(bundle: &Bundle) -> Result<Self, String> {
-        Self::read_equation(bundle, "Diffusion Wave")
+        Self::read_with_breach(bundle, false)
     }
 
-    fn read_equation(bundle: &Bundle, equation: &str) -> Result<Self, String> {
-        let mut river = River::from_coupled_bundle(bundle).map_err(|error| error.to_string())?;
-        let mesh = Model::read_with_reach(bundle, true, equation)?;
+    /// [`Self::read`], admitting the breach of a lateral weir into the area
+    /// (`--allow-unqualified-feature plan.breach`).
+    pub fn read_with_breach(bundle: &Bundle, allow_breach: bool) -> Result<Self, String> {
+        Self::read_equation(bundle, "Diffusion Wave", allow_breach)
+    }
+
+    /// Whether a lateral weir of the plan breaches.
+    pub fn has_breach(&self) -> bool {
+        let mut weirs = self.river.mesh_laterals.iter();
+        weirs.any(|weir| weir.breach_station().is_some())
+    }
+
+    fn read_equation(bundle: &Bundle, equation: &str, allow_breach: bool) -> Result<Self, String> {
+        let mut river = River::from_coupled_bundle_with_breach(bundle, allow_breach)
+            .map_err(|error| error.to_string())?;
+        let mut mesh = Model::read_with_breached_reach(bundle, equation, allow_breach)?;
+        if equation == "Diffusion Wave" {
+            mesh.calibration = super::regions::CalibrationRegions::read(bundle, &mesh.geometry)?;
+        }
         let iterations = CouplingIterations::read(bundle)?;
         for weir in &mut river.mesh_laterals {
             weir.whole_pieces = iterations.maximum > 0;
@@ -70,6 +89,16 @@ impl LateralCoupledModel {
             return Err("lateral coupling retries require a reach without bridges, inline structures or storage".into());
         }
         let several = mesh.geometry.areas.len() > 1;
+        let breach = river
+            .mesh_laterals
+            .iter()
+            .any(|weir| weir.breach_station().is_some());
+        if breach && (several || iterations.maximum > 0) {
+            return Err(
+                "a lateral breach requires one 2D area and zero 1D/2D iterations (plan.breach)"
+                    .into(),
+            );
+        }
         // Pools beside the mesh laterals are admitted with the multi-area form only.
         if !several && river.pool_count() != 0 {
             return Err(
@@ -131,20 +160,20 @@ impl LateralCoupledModel {
     }
 
     /// Sample each lateral's receiving cells from the stages of its own area.
-    fn sample_all(&self, areas: &[super::AreaRun<'_>], tailwater: &mut [Vec<Option<f32>>]) {
+    fn sample_all(
+        &self,
+        receivers: &[Vec<(usize, usize)>],
+        areas: &[super::AreaRun<'_>],
+        tailwater: &mut [Vec<Option<f32>>],
+    ) {
         if let [area] = areas {
-            sample_tailwater(
-                &area.geometry.mesh,
-                &self.receivers,
-                &area.state.stage,
-                tailwater,
-            );
+            sample_tailwater(&area.geometry.mesh, receivers, &area.state.stage, tailwater);
             return;
         }
         for (i, &a) in self.weir_areas.iter().enumerate() {
             sample_tailwater(
                 &areas[a].geometry.mesh,
-                &self.receivers[i..=i],
+                &receivers[i..=i],
                 &areas[a].state.stage,
                 &mut tailwater[i..=i],
             );
@@ -199,6 +228,11 @@ impl LateralCoupledModel {
             area.engine.set_active_boundary_cells(seeds);
             areas.push(area);
         }
+        let mut region_run = model
+            .calibration
+            .as_ref()
+            .map(|geometry| super::regions::RegionRun::new(geometry, &mut areas));
+        let mut region_hours = 0.0_f64;
         let mut scratch = AreaScratch::new(self);
         let mut states: Vec<crate::dw::Step> = Vec::with_capacity(count);
         let mut river = Engine::new(&self.river);
@@ -210,11 +244,11 @@ impl LateralCoupledModel {
             .iter()
             .map(|_| LateralSeries::default())
             .collect();
-        let mut flow_by_piece: Vec<_> = self
-            .receivers
-            .iter()
-            .map(|link| vec![0.0; link.len()])
-            .collect();
+        // The receiving faces and cells of the crest pieces as they stand: an opening breach
+        // changes the pieces of its lateral.
+        let mut receivers = self.receivers.clone();
+        let mut flow_by_piece: Vec<_> =
+            receivers.iter().map(|link| vec![0.0; link.len()]).collect();
         let mut tailwater: Vec<_> = self
             .receivers
             .iter()
@@ -296,7 +330,9 @@ impl LateralCoupledModel {
         let mut relaxed = vec![false; self.receivers.len()];
         let weir_areas = &self.weir_areas;
         let mut record_laterals =
-            |sections: [&[f32]; 2],
+            |river: &Engine<'_>,
+             receivers: &[Vec<(usize, usize)>],
+             sections: [&[f32]; 2],
              areas: &[super::AreaRun<'_>],
              flows: &[Vec<f32>],
              culvert_values: &[Option<[f32; 5]>],
@@ -306,7 +342,7 @@ impl LateralCoupledModel {
                 for (i, (((((series, map), weir), flows), &culvert), gate)) in lateral_series
                     .iter_mut()
                     .zip(&self.lateral_maps)
-                    .zip(&self.river.mesh_laterals)
+                    .zip(river.mesh_laterals())
                     .zip(flows)
                     .zip(culvert_values)
                     .zip(gate_values)
@@ -323,8 +359,8 @@ impl LateralCoupledModel {
                         map,
                         weir,
                         sections,
-                        (&area.geometry.mesh, stages),
-                        (flows, culvert, gate),
+                        (&area.geometry.mesh, stages, &receivers[i]),
+                        (flows, culvert, gate, river.mesh_pipes()[i]),
                         cadence,
                     );
                 }
@@ -341,6 +377,10 @@ impl LateralCoupledModel {
                         area.output.iterations[0] = area.engine.diagnostics();
                         area.record(true, true)?;
                     }
+                    if let Some(regions) = &mut region_run {
+                        regions.write(0, 0.0, &areas);
+                        regions.write(1, 0.0, &areas);
+                    }
                     computation_times.push(model.start);
                     transfers.push(flow_by_piece.clone());
                     let sections = if self.river.params.warmup_steps == 0 {
@@ -349,6 +389,8 @@ impl LateralCoupledModel {
                         [&river.asm.z[..], &river.asm.q[..]]
                     };
                     record_laterals(
+                        river,
+                        &receivers,
                         sections,
                         &areas,
                         &flow_by_piece,
@@ -358,7 +400,22 @@ impl LateralCoupledModel {
                         None,
                     );
                 }
-                self.sample_all(&areas, &mut tailwater);
+                for i in river.advance_mesh_breaches(clock)? {
+                    receivers[i] = piece_receivers(
+                        &self.river.mesh_laterals[i],
+                        &self.receivers[i],
+                        &river.mesh_laterals()[i],
+                    );
+                    flow_by_piece[i] = vec![0.0; receivers[i].len()];
+                    tailwater[i] = vec![None; receivers[i].len()];
+                }
+                self.sample_all(&receivers, &areas, &mut tailwater);
+                // A breach that is still a pipe discharges against the cell behind its station.
+                for (i, pipe) in river.mesh_pipes_mut().iter_mut().enumerate() {
+                    if let Some((_, cell)) = self.lateral_maps[i].breach_outlet {
+                        pipe.tailwater = areas[self.weir_areas[i]].state.stage[cell] as f32;
+                    }
+                }
                 // A culvert discharges against the held stage of its outlet cell.
                 for (state, &(_, a, _, cell)) in culverts.iter_mut().zip(&culvert_outlets) {
                     state.tailwater = areas[a].state.stage[cell] as f32;
@@ -400,7 +457,12 @@ impl LateralCoupledModel {
                             &mut culverts,
                             &mut gates,
                         )?;
-                        scratch.transfers(self, &flow_by_piece, &mut face_totals, &mut face_flows);
+                        scratch.transfers(
+                            &receivers,
+                            &flow_by_piece,
+                            &mut face_totals,
+                            &mut face_flows,
+                        );
                         // The culvert flow enters its outlet cell through the receiving face of
                         // the tailwater interval that holds the barrels.
                         let culvert_faces = culverts
@@ -428,7 +490,16 @@ impl LateralCoupledModel {
                                     })
                             },
                         );
-                        for (a, face, q) in culvert_faces.chain(gate_faces) {
+                        let pipe_faces =
+                            river
+                                .mesh_pipes()
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, pipe)| {
+                                    let (face, _) = self.lateral_maps[i].breach_outlet?;
+                                    Some((self.weir_areas[i], face, pipe.flow))
+                                });
+                        for (a, face, q) in culvert_faces.chain(gate_faces).chain(pipe_faces) {
                             let q = f64::from(q);
                             if q == 0.0 {
                                 continue;
@@ -499,11 +570,10 @@ impl LateralCoupledModel {
                 // feeds it, using the same critical-section bound as storage connections. The
                 // area is the change in the structure's running float32 call-area total across
                 // that face's calls.
-                for (((weir, link), tail), &a) in self
-                    .river
-                    .mesh_laterals
+                for (((weir, link), tail), &a) in river
+                    .mesh_laterals()
                     .iter()
-                    .zip(&self.receivers)
+                    .zip(&receivers)
                     .zip(&tailwater)
                     .zip(&self.weir_areas)
                 {
@@ -517,6 +587,8 @@ impl LateralCoupledModel {
                 if clock.main_step.is_some() && (base || hydrograph || profile) {
                     // Relaxed tailwater is sampled from the single area's trial stages.
                     record_laterals(
+                        river,
+                        &receivers,
                         [&river.asm.z[..], &river.asm.q[..]],
                         &areas,
                         &flow_by_piece,
@@ -527,15 +599,16 @@ impl LateralCoupledModel {
                     );
                 }
                 if clock.main_step.is_some() {
-                    for ((flows, weir), &a) in flow_by_piece
+                    for (((flows, weir), pipe), &a) in flow_by_piece
                         .iter()
-                        .zip(&self.river.mesh_laterals)
+                        .zip(river.mesh_laterals())
+                        .zip(river.mesh_pipes())
                         .zip(&self.weir_areas)
                     {
                         let total = structure_transfer(
                             weir.pieces.iter().map(|piece| piece.tailwater_points),
                             flows,
-                        );
+                        ) + pipe.flow;
                         let volume = f64::from(total) * seconds;
                         if total > 0.0 {
                             areas[a].volume.internal_inflow += volume;
@@ -576,6 +649,20 @@ impl LateralCoupledModel {
                     area.last_step_seconds = seconds;
                     area.forcing.accept_flow_stages();
                 }
+                // A warm-up step sets the rates of the first row but adds nothing to the totals,
+                // as in a 2D-only run.
+                if let Some(regions) = &mut region_run {
+                    let hours = clock.main_step.map_or(0.0, |_| seconds / 3600.0);
+                    region_hours += hours;
+                    regions.step(&areas, hours);
+                    if clock.main_step.is_some() {
+                        for (slot, due) in [base, hydrograph].into_iter().enumerate() {
+                            if due {
+                                regions.write(slot, region_hours, &areas);
+                            }
+                        }
+                    }
+                }
                 if clock.main_step.is_some() {
                     coupling_retries.push(retries);
                     for area in &mut areas {
@@ -596,6 +683,12 @@ impl LateralCoupledModel {
             })
             .map_err(|error| error.to_string())?;
 
+        let breach_starts = (0..self.river.mesh_laterals.len())
+            .map(|i| {
+                let seconds = river.mesh_breach_started_at(i)?;
+                Some(BreachStart::new(model.start, seconds))
+            })
+            .collect();
         // Native sums the areas in float64, in area order.
         let sum = |value: &dyn Fn(&super::AreaRun<'_>) -> f64| {
             areas
@@ -626,7 +719,7 @@ impl LateralCoupledModel {
             same_mesh_steps: Vec::new(),
             pool_results: None,
             areas: outputs,
-            calibration_regions: None,
+            calibration_regions: region_run.map(super::regions::RegionRun::finish),
         };
         Ok(LateralCoupledOutput {
             river: fd_output,
@@ -634,11 +727,33 @@ impl LateralCoupledModel {
             transfers,
             coupling_retries,
             lateral_series,
+            breach_starts,
             internal_inflow_ft3,
             internal_outflow_ft3: 0.0,
             area_volumes,
         })
     }
+}
+
+/// The receiving face and cell of each crest piece of an opened weir. Every piece lies on a
+/// tailwater interval that a piece of the `closed` weir, with receivers `link`, also crosses.
+fn piece_receivers(
+    closed: &LateralMesh,
+    link: &[(usize, usize)],
+    opened: &LateralMesh,
+) -> Vec<(usize, usize)> {
+    let receiver = |points: [usize; 2]| {
+        let i = closed
+            .pieces
+            .iter()
+            .position(|piece| piece.tailwater_points == points)
+            .expect("the closed crest crosses every tailwater interval");
+        link[i]
+    };
+    let pieces = opened.pieces.iter();
+    pieces
+        .map(|piece| receiver(piece.tailwater_points))
+        .collect()
 }
 
 /// The tailwater of one gate opening into a 2D area: the width-weighted stage of the cells its
@@ -708,13 +823,13 @@ impl AreaScratch {
     /// Each area's receiving-face transfers, summed by first encounter in lateral order.
     fn transfers(
         &mut self,
-        model: &LateralCoupledModel,
+        receivers: &[Vec<(usize, usize)>],
         flows: &[Vec<f32>],
         totals: &mut Vec<(usize, f32)>,
         face_flows: &mut [Vec<(usize, f64)>],
     ) {
         if let [only] = face_flows {
-            face_transfers(&model.receivers, flows, totals, only);
+            face_transfers(receivers, flows, totals, only);
             return;
         }
         for (a, out) in face_flows.iter_mut().enumerate() {

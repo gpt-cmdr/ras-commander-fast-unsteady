@@ -1,7 +1,8 @@
 # Structure breaches
 
-`--allow-unqualified-feature plan.breach` covers two routes: breaches of SA/2D connections in 2D
-plans (below) and [1D inline and lateral structures](#1d-inline-and-lateral-structures). Both read
+`--allow-unqualified-feature plan.breach` covers three routes: breaches of SA/2D connections in 2D
+plans (below), [1D inline and lateral structures](#1d-inline-and-lateral-structures) and
+[lateral weirs from a reach into a 2D area](#lateral-weirs-into-a-2d-area). All read
 the same executable record of the boundary sidecar and grow the opening by the same rules
 ([growth of the opening](#growth-of-the-opening)). Without the opt-in an active breach is refused
 under `plan.breach`.
@@ -363,4 +364,45 @@ of submerged lateral weirs or of storage areas, for the reason given in
 opt-in.
 
 The three stock 2D plans that carry 1D breaches (BaldEagleCrkMulti2D p13, p15 and p17) are still
-refused under `plan.breach`: the 1D breach route runs only in plans without 2D areas.
+refused. Their other features keep them off the route below.
+
+## Lateral weirs into a 2D area
+
+On the coupled 1D + 2D diffusion-wave route the same opt-in admits one breach, piping or overtopping,
+of a lateral weir from a river reach into the 2D area.
+
+Refused: more than one 2D area, 1D/2D iterations, more than one breach on a weir, a final breach that
+reaches past the end of the crest, and a gate or culvert group in the breached weir. The SWE-ELM and 1D
+finite-volume coupled routes refuse the breach as well.
+
+The opening grows by the [rules above](#growth-rules). An open breach is cut into the crest pieces,
+which take the breach weir coefficient and are split at the 2D face points like the rest of the
+crest. A pipe discharges into the one cell behind its station, and its flow is part of the
+structure and segment totals only.
+
+**Tailwater in the opening.** Along the closed crest the tailwater runs linearly between the midpoints of
+neighbouring 2D cells. Inside an open breach it follows another line, read from the segment flows
+of three HEC-RAS 7.0.2 runs of Muncie: a cell's own stage at its midpoint, running to the *higher* of the
+two neighbouring stages at the face point they share. With the reported stages this gives the
+submerged segment flows within 0.5 cfs of 3,100 cfs; the closed-crest line is 8 cfs off. While the breach is
+open, `Weir Submergence` is the flow-weighted mean over the pieces and `Weir Max Depth` is measured from the
+higher of crest and tailwater.
+
+**Results.** Stock Muncie p03 and p04 (72-hour event with a piping breach at lateral 13214), and p03 with
+the breach changed to overtopping, each against its own one-core HEC-RAS 7.0.2 run made through RAS
+Commander on Windows:
+
+| Plan | Breach | Grade | Bitwise datasets | Max WSE (ft) | 2D cells within 0.01 ft | Breach flow (relative) | Any flow (relative) | Volume gap (acre-ft) |
+|---|---|---|---|---|---|---|---|---|
+| p03 | Piping | Below L2 | 73 of 175 | 0.0861 | 5,384 of 5,391 | 0.00031 | 0.0032 | 0.97 |
+| p03 changed | Overtopping | Below L2 | 75 of 175 | 0.1038 | 5,383 of 5,391 | 0.00030 | 0.0031 | 0.97 |
+| p04, with its calibration region | Piping | Below L2 | 77 of 195 | 0.0800 | 5,383 of 5,391 | 0.00032 | 0.0034 | 1.09 |
+
+No plan is at L2, so the route stays an opt-in. The start time of the breach and its width, bottom and
+side slopes match on every row, and its flow is within the L2 limit. What misses is elsewhere: 0.34 to
+0.36 cfs in one 105 cfs segment of the unbreached lateral 7300, and the water surface of 7 or 8 cells for
+some rows (largest at cell 1202, while the area fills). Cross sections are within 0.0041 ft and 0.03 %
+of flow. The volume gap is 0.003 % of the inflow.
+
+**Not compared.** A pipe whose outlet cell stands above the pipe bottom uses the storage-to-2D
+submergence rule, which no HEC-RAS result here covers for this route.

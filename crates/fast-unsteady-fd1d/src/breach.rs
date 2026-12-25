@@ -280,6 +280,11 @@ impl Growth {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn table(&self) -> Table {
+        self.table
+    }
+
     pub(crate) fn is_piping(&self) -> bool {
         self.piping
     }

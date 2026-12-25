@@ -12,8 +12,9 @@ pub struct LateralWeirSeries {
     pub gates: Vec<[f32; 6]>,
     pub gate_total: Vec<f32>,
     pub culvert: Vec<[f32; 5]>,
-    /// The `Breaching Variables` row of a weir with a breach.
-    pub breach: Vec<[f32; 9]>,
+    /// The `Breaching Variables` rows of a weir with a breach, one after the other: nine columns,
+    /// and a tenth with the pipe top for a piping breach.
+    pub breach: Vec<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,8 @@ pub struct LateralWeirValues<'a> {
     pub rules: Option<crate::RuleSeries<'a>>,
     /// Centerline station of the weir's breach.
     pub breach_station: Option<f32>,
+    /// The breach starts as a pipe, so its rows carry the pipe top.
+    pub piping_breach: bool,
     pub breach_start: Option<crate::BreachStart>,
 }
 
@@ -157,25 +160,29 @@ impl LateralWeirValues<'_> {
                 ],
             ));
             if let Some(station) = self.breach_station {
+                let mut variables = vec![
+                    ("Stage HW", "ft"),
+                    ("Stage TW", "ft"),
+                    ("Bottom-Width", "ft"),
+                    ("Bottom-Elevation", "ft"),
+                    ("Left Side Slope", "feet/feet"),
+                    ("Right Side Slope", "feet/feet"),
+                    ("Breach Flow", "cfs"),
+                    ("Breach Velocity", "ft/s"),
+                    ("Breach Flow Area", "ft^2"),
+                ];
+                if self.piping_breach {
+                    variables.push(("Top-Elevation", "ft"));
+                }
                 let mut attrs = vec![
                     attr_f32("Centerline Breach", station),
-                    variable_unit(&[
-                        ("Stage HW", "ft"),
-                        ("Stage TW", "ft"),
-                        ("Bottom-Width", "ft"),
-                        ("Bottom-Elevation", "ft"),
-                        ("Left Side Slope", "feet/feet"),
-                        ("Right Side Slope", "feet/feet"),
-                        ("Breach Flow", "cfs"),
-                        ("Breach Velocity", "ft/s"),
-                        ("Breach Flow Area", "ft^2"),
-                    ]),
+                    variable_unit(&variables),
                 ];
                 attrs.extend(self.breach_start.iter().flat_map(|start| start.attrs()));
                 tree.datasets.push(f32_dataset(
                     &format!("{root}/Breaching Variables"),
-                    &[rows, 9],
-                    series.breach.as_flattened(),
+                    &[rows, variables.len() as u64],
+                    &series.breach,
                     attrs,
                 ));
             }

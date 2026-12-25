@@ -322,12 +322,23 @@ impl Model {
     /// Read a finite-difference reach whose structures are lateral weirs to a mesh and the
     /// river bridges that the reach rates itself.
     pub fn from_coupled_bundle(b: &Bundle) -> Result<Self, Refusal> {
+        Self::from_coupled_bundle_with_breach(b, false)
+    }
+
+    /// [`Self::from_coupled_bundle`], admitting the breach of a lateral weir into a 2D area.
+    pub fn from_coupled_bundle_with_breach(
+        b: &Bundle,
+        allow_breach: bool,
+    ) -> Result<Self, Refusal> {
         Self::read(
             b,
             None,
             Layout::MeshLaterals,
             false,
-            Forms::default(),
+            Forms {
+                breach: allow_breach,
+                ..Forms::default()
+            },
             InlineOptIns::default(),
         )
     }
@@ -789,6 +800,7 @@ impl Model {
                 &xs,
                 |node| node_map.is_section(node),
                 Some(params.gravity),
+                forms.breach,
             )?
         } else {
             Vec::new()

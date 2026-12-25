@@ -3,12 +3,17 @@
 use super::{LateralCoupledModel, LateralCoupledOutput};
 use crate::mesh::Mesh;
 use fast_unsteady_bundle::Bundle;
-use fast_unsteady_fd1d::{lateral_mesh::LateralMesh, model::CrossingNode, report};
+use fast_unsteady_fd1d::{
+    lateral_mesh::{LateralMesh, MeshPipe},
+    model::CrossingNode,
+    report,
+};
 use fast_unsteady_h5::build::{
     attr_f32, attr_i32, attr_str, f32_dataset, i32_dataset, string_dataset,
 };
 use fast_unsteady_results::{
-    BASE_TS, CrossingKind, LateralWeirSeries, LateralWeirValues, ResultsTree, UNSTEADY, computed_1d,
+    BASE_TS, BreachStart, CrossingKind, LateralWeirSeries, LateralWeirValues, ResultsTree,
+    UNSTEADY, computed_1d,
 };
 use std::collections::BTreeMap;
 
@@ -16,7 +21,6 @@ use std::collections::BTreeMap;
 pub(in crate::model) struct LateralOutputMap {
     cells: Vec<usize>,
     segment_cells: Vec<usize>,
-    hydraulic_cells: Vec<usize>,
     headwater_stations: Vec<f32>,
     headwater_sections: Vec<usize>,
     /// The receiving face and cell of the tailwater interval that holds the culvert barrels.
@@ -24,6 +28,9 @@ pub(in crate::model) struct LateralOutputMap {
     /// For each gate opening, the receiving face and cell of every tailwater interval its span
     /// crosses, with the width of the span inside it.
     pub(in crate::model) gate_outlets: Vec<Vec<(usize, usize, f32)>>,
+    /// The receiving face and cell of the tailwater interval that holds the breach station: the
+    /// whole flow of a breach that is still a pipe enters there.
+    pub(in crate::model) breach_outlet: Option<(usize, usize)>,
 }
 
 impl LateralOutputMap {
@@ -50,15 +57,6 @@ impl LateralOutputMap {
                 cells[i]
             })
             .collect();
-        let hydraulic_cells = weir
-            .pieces
-            .iter()
-            .map(|piece| {
-                let mut key = piece.tailwater_points;
-                key.sort_unstable();
-                edges[&key].1
-            })
-            .collect();
         let (headwater_sections, headwater_stations) =
             weir.output_headwater.iter().copied().unzip();
         // A culvert or gate opening discharges through the receiving face of the tailwater
@@ -79,6 +77,10 @@ impl LateralOutputMap {
         let culvert_outlet = weir
             .culvert_station()
             .map(|station| outlet(station, "culvert"))
+            .transpose()?;
+        let breach_outlet = weir
+            .breach_station()
+            .map(|station| outlet(station, "breach"))
             .transpose()?;
         // A gate opening is cut at the tailwater face points its span crosses; each piece
         // discharges into the cell behind its own interval.
@@ -105,11 +107,11 @@ impl LateralOutputMap {
         Ok(Self {
             cells,
             segment_cells,
-            hydraulic_cells,
             headwater_stations,
             headwater_sections,
             culvert_outlet,
             gate_outlets,
+            breach_outlet,
         })
     }
 }
@@ -146,14 +148,22 @@ fn at_station(
 /// group's reported row.
 pub(in crate::model) type GateRow<'a> = (&'a [f32], [f32; 6]);
 
+/// The receiving face and cell of each crest piece of one lateral, in piece order.
+pub(in crate::model) type Link = [(usize, usize)];
+
+/// What crosses one lateral in a step: the flow of each crest piece, then the culvert, the gate
+/// openings and the breach pipe.
+pub(in crate::model) type Transfers<'a> =
+    (&'a [f32], Option<[f32; 5]>, Option<GateRow<'a>>, MeshPipe);
+
 impl LateralSeries {
     pub(in crate::model) fn record(
         &mut self,
         map: &LateralOutputMap,
         weir: &LateralMesh,
         [section_stage, section_flow]: [&[f32]; 2],
-        (mesh, stages): (&Mesh, &[f64]),
-        (flow, culvert, gate): (&[f32], Option<[f32; 5]>, Option<GateRow<'_>>),
+        (mesh, stages, link): (&Mesh, &[f64], &Link),
+        (flow, culvert, gate, pipe): Transfers<'_>,
         cadence: [bool; 3],
     ) {
         // `stages` is the start-of-step mesh state, except after a 1D-2D coupling retry: native
@@ -206,11 +216,18 @@ impl LateralSeries {
         let mut wetted_width = 0.0;
         let mut wetted_area = 0.0;
         let mut submergence = 0.0_f32;
-        for ((piece, &transfer), &cell) in weir.pieces.iter().zip(flow).zip(&map.hydraulic_cells) {
+        let [mut breach_flow, mut breach_area] = [0.0_f32; 2];
+        let mut coefficient = weir.coefficient;
+        for ((piece, &transfer), &(_, cell)) in weir.pieces.iter().zip(flow).zip(link) {
             segment_flows[piece.segment] += transfer;
             if transfer == 0.0 {
                 continue;
             }
+            coefficient = piece.coefficient;
+            if piece.breach {
+                breach_flow += transfer;
+            }
+            let area_before = wetted_area;
             let elevation = stage_of(cell);
             let invert = f64::from(mesh.cells[cell].minimum_elevation);
             let tail = (elevation > invert).then_some(elevation as f32);
@@ -226,6 +243,9 @@ impl LateralSeries {
                     max_depth = max_depth.max(left.max(right));
                     wetted_width += span;
                     wetted_area += (0.5 * span) * (left + right);
+                }
+                if piece.breach {
+                    breach_area += wetted_area - area_before;
                 }
                 for [start, end] in native.reported {
                     if wet_start.is_infinite() {
@@ -261,6 +281,9 @@ impl LateralSeries {
             max_depth = max_depth.max(left).max(right);
             wetted_width += end - start;
             wetted_area += 0.5 * (left.max(0.0) + right.max(0.0)) * (end - start);
+            if piece.breach {
+                breach_area += wetted_area - area_before;
+            }
         }
         let weir_total = segment_flows.iter().fold(0.0, |q, flow| q + flow);
         // HEC-RAS books the culvert flow in the segment holding its barrels.
@@ -272,6 +295,10 @@ impl LateralSeries {
             for (segment, &q) in weir.gate_segments().into_iter().zip(flows) {
                 segment_flows[segment] += q;
             }
+        }
+        // The flow of a breach that is still a pipe is part of the total only.
+        if let Some(segment) = weir.breach_segment() {
+            segment_flows[segment] += pipe.flow;
         }
         let total = segment_flows.iter().fold(0.0, |q, flow| q + flow);
         let mut variables = [f32::NAN; 9];
@@ -296,9 +323,21 @@ impl LateralSeries {
                 max_depth,
                 wetted_area / wetted_width,
                 wetted_area,
-                weir.coefficient,
+                coefficient,
                 submergence,
             ]);
+        }
+        if weir.breach_station().is_some() && wetted_width > 0.0 {
+            let tails: Vec<_> = link
+                .iter()
+                .map(|&(_, cell)| {
+                    let wet = stage_of(cell) > f64::from(mesh.cells[cell].minimum_elevation);
+                    wet.then_some(stage_of(cell) as f32)
+                })
+                .collect();
+            if let Some((depth, ratio)) = weir.open_breach_report(section_stage, &tails) {
+                [variables[4], variables[8]] = [depth, ratio];
+            }
         }
         let reference = weir.report_station;
         let reference_cell = weir
@@ -320,9 +359,30 @@ impl LateralSeries {
             left,
             right,
         ];
+        let breach = weir.breach_station().map(|station| {
+            let mut row = [f32::NAN; 10];
+            [row[0], row[1]] = [head_at(station), tail_at(station)];
+            if let Some(opening) = weir.breach_opening() {
+                [row[2], row[3]] = [opening.width, opening.bottom];
+                let (flow, area) = if let Some(top) = opening.top {
+                    row[9] = top;
+                    (pipe.flow, pipe.area)
+                } else {
+                    [row[4], row[5]] = [opening.side_slope; 2];
+                    (breach_flow, breach_area)
+                };
+                let velocity = if area > 0.0 { flow / area } else { 0.0 };
+                row[6..9].copy_from_slice(&[flow, velocity, area]);
+            }
+            row
+        });
         for (index, due) in cadence.into_iter().enumerate() {
             if due {
                 let series = &mut self.common[index];
+                if let Some(row) = &breach {
+                    let columns = if weir.is_piping_breach() { 10 } else { 9 };
+                    series.breach.extend_from_slice(&row[..columns]);
+                }
                 series.segment_flow.extend_from_slice(&segment_flows);
                 series
                     .headwater
@@ -378,6 +438,7 @@ impl LateralCoupledModel {
             geometry: &self.mesh.geometry,
             maps: &self.lateral_maps,
             series: &output.lateral_series,
+            breach_starts: &output.breach_starts,
         };
         // One area without pools keeps the qualified labelling; with several areas or pools
         // the labels come from the compiled node attributes.
@@ -445,7 +506,18 @@ impl LateralCoupledModel {
         ));
         let blocks = lateral_result_blocks();
         debug_assert_eq!(blocks[0], BASE_TS);
-        super::calibration::write_dry_regions(self, bundle, output, &blocks[..2], &mut tree)?;
+        match &output.mesh.calibration_regions {
+            Some(regions) => {
+                crate::model::regions::add_region_series(&mut tree, &blocks[..2], regions)?
+            }
+            None => super::calibration::write_dry_regions(
+                self,
+                bundle,
+                output,
+                &blocks[..2],
+                &mut tree,
+            )?,
+        }
         laterals.write_series(&mut tree);
         Ok(tree)
     }
@@ -457,12 +529,20 @@ pub(in crate::model) struct LateralOutputs<'a> {
     pub geometry: &'a crate::geometry::Geometry,
     pub maps: &'a [LateralOutputMap],
     pub series: &'a [LateralSeries],
+    /// When each lateral's breach started; empty on a route without breaches.
+    pub breach_starts: &'a [Option<BreachStart>],
 }
 
 impl LateralOutputs<'_> {
     pub(in crate::model) fn write_series(&self, tree: &mut ResultsTree) {
         let blocks = lateral_result_blocks();
-        for ((weir, map), series) in self.weirs.iter().zip(self.maps).zip(self.series) {
+        for (id, ((weir, map), series)) in self
+            .weirs
+            .iter()
+            .zip(self.maps)
+            .zip(self.series)
+            .enumerate()
+        {
             let last = weir.stations.len() - 1;
             let stations: Vec<_> = weir
                 .stations
@@ -492,8 +572,9 @@ impl LateralOutputs<'_> {
                 report_station: weir.report_station,
                 cadences: &series.common,
                 rules: None,
-                breach_station: None,
-                breach_start: None,
+                breach_station: weir.breach_station(),
+                piping_breach: weir.is_piping_breach(),
+                breach_start: self.breach_starts.get(id).cloned().flatten(),
             }
             .write(tree, &blocks);
             let face_points: Vec<_> = weir.tailwater_points.iter().map(|&i| i as i32).collect();

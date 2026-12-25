@@ -385,6 +385,7 @@ impl HagerWeir {
             cadences,
             rules: None,
             breach_station: None,
+            piping_breach: false,
             breach_start: None,
         }
     }

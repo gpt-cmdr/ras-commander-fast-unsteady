@@ -7,7 +7,7 @@ use super::lateral::results::{
 use super::{AreaRun, Model, Output, VolumeTally};
 use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_fd1d::engine::Output as RiverOutput;
-use fast_unsteady_fd1d::lateral_mesh::{self, LateralMesh};
+use fast_unsteady_fd1d::lateral_mesh::{self, LateralMesh, MeshPipe};
 use fast_unsteady_fd1d::report::{CoupledAreaVolumes, coupled_volume_error};
 use fast_unsteady_fv1d::boundary::{self, Boundary};
 use fast_unsteady_fv1d::clock::Schedule;
@@ -201,6 +201,7 @@ impl FvLateralModel {
             geometry: &model.geometry,
             maps: &self.maps,
             series: &run.series,
+            breach_starts: &[],
         };
         laterals.write_schematic_nodes(bundle, &mut tree, &[])?;
         laterals.write_series(&mut tree);
@@ -263,19 +264,20 @@ impl MeshLateral for FvMeshRun<'_> {
         };
         self.area.output.iterations[0] = self.area.engine.diagnostics();
         self.area.record(true, true)?;
-        for (((series, weir), map), flows) in self
+        for ((((series, weir), map), flows), receivers) in self
             .series
             .iter_mut()
             .zip(&self.model.weirs)
             .zip(&self.model.maps)
             .zip(&self.warmup_transfers)
+            .zip(&self.model.receivers)
         {
             series.record(
                 map,
                 weir,
                 [stages_ft, flows_cfs],
-                (&self.area.geometry.mesh, &self.area.state.stage),
-                (flows, None, None),
+                (&self.area.geometry.mesh, &self.area.state.stage, receivers),
+                (flows, None, None, MeshPipe::default()),
                 [true; 3],
             );
         }
@@ -412,8 +414,8 @@ impl MeshLateral for FvMeshRun<'_> {
                         &model.maps[index],
                         &model.weirs[index],
                         [&stages, &flows],
-                        (mesh, tail),
-                        (&accepted_flows[index], None, None),
+                        (mesh, tail, &model.receivers[index]),
+                        (&accepted_flows[index], None, None, MeshPipe::default()),
                         cadence,
                     );
                 }

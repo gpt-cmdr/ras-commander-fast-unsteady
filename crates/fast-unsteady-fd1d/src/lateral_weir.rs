@@ -867,6 +867,7 @@ impl LateralWeir {
             },
             cadences,
             breach_station: self.breach.as_ref().map(|breach| breach.station),
+            piping_breach: false,
             breach_start: None,
         }
     }
@@ -1087,7 +1088,7 @@ impl LateralWeir {
         });
         for (s, save) in series.iter_mut().zip(cadences) {
             if save {
-                s.breach.extend(breach);
+                s.breach.extend(breach.iter().flatten());
                 s.segment_flow
                     .extend(lateral[first..last].iter().map(|&spill| 0.0 - spill));
                 s.segment_flow.push(0.0);
@@ -2508,7 +2509,10 @@ mod tests {
         let on = [true, false, false];
         open.record(&mut series, on, &z, &z, &[0.0; 2], spill, 0.0)
             .unwrap();
-        let [hw, tw, .., breach_flow, velocity, area] = series[0].breach[0];
+        let columns = series[0].breach.len();
+        let [hw, tw, .., breach_flow, velocity, area] = series[0].breach[..] else {
+            panic!("{columns} breach columns");
+        };
         assert_eq!([hw, tw], [574.0, 560.0]);
         // Bottom 7.5 ft wide plus two sides of 0.75 ft, 7.5 ft deep.
         assert!((area - (7.5 + 0.75) * 7.5).abs() < 0.01, "{area}");
@@ -2523,7 +2527,11 @@ mod tests {
         // Before the breach only the stages are known.
         weir.record(&mut series, on, &z, &z, &[0.0; 2], spill, 0.0)
             .unwrap();
-        assert!(series[0].breach[1][2..].iter().all(|value| value.is_nan()));
+        assert!(
+            series[0].breach[columns + 2..]
+                .iter()
+                .all(|value| value.is_nan())
+        );
     }
 
     #[test]

@@ -1004,7 +1004,8 @@ fn two_d(
     let mut admitted = Vec::new();
     let mut pre: Vec<Feature> = Vec::new();
     for r in route::precheck_with(b, options.admissions)? {
-        if two_d_only && options.admits_unqualified(r.key) {
+        // A coupled plan is built with its breach too: the route refuses the forms it lacks.
+        if (two_d_only || r.key == route::UNQUALIFIED_BREACH) && options.admits_unqualified(r.key) {
             admitted.push(ok(
                 r.key,
                 format!(
@@ -1099,9 +1100,7 @@ fn two_d(
             // stays when it cannot.
             && !(two_d_only && f.key == GATE_DECAY_EXPONENT)
             && !(two_d_only && f.key == RULESET_66)
-            && !(two_d_only
-                && options.allow_unqualified_breach
-                && f.key == route::UNQUALIFIED_BREACH)
+            && !(options.allow_unqualified_breach && f.key == route::UNQUALIFIED_BREACH)
     });
     let built = if pre.is_empty() && !blocking {
         let build = if admitted
@@ -1164,6 +1163,9 @@ fn two_d(
             }
             if let Some(feature) = two_d_backend_unavailable(options.solver) {
                 features.push(feature);
+            }
+            if !two_d_only && !r.accounts_breach {
+                refuse_unrouted_breach(features, &mut admitted, path);
             }
             if r.engine == route::Engine::CoupledSweElm
                 && let Some(backend) = options
@@ -1343,6 +1345,16 @@ fn two_d(
     Ok(result)
 }
 
+/// Take back an admitted breach that the built route does not model.
+fn refuse_unrouted_breach(features: &mut Vec<Feature>, admitted: &mut Vec<Feature>, path: &str) {
+    let before = admitted.len();
+    admitted.retain(|f| f.key != route::UNQUALIFIED_BREACH);
+    if admitted.len() != before && !features.iter().any(|f| f.key == route::UNQUALIFIED_BREACH) {
+        let detail = format!("the {path} path does not model this breach");
+        features.push(refuse(route::UNQUALIFIED_BREACH, detail, "P4"));
+    }
+}
+
 /// Whether every structure of a built 2D-only diffusion-wave route is a gated connection whose
 /// gates run only the free sluice law: the level-pool storage connection always, a two-mesh
 /// connection with the crest-law switch off. That law has no submergence factor, and a run
@@ -1362,6 +1374,24 @@ fn free_sluice_gates_only(r: &route::Route, crest_laws: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_breach_the_built_route_lacks_is_refused_again() {
+        let breach = || ok(route::UNQUALIFIED_BREACH, "admitted");
+        let mut features = Vec::new();
+        let mut admitted = vec![breach(), ok("event.other", "kept")];
+        refuse_unrouted_breach(&mut features, &mut admitted, "1d_2d_coupled_swe_elm");
+        let keys: Vec<_> = admitted.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["event.other"]);
+        assert_eq!(features.len(), 1);
+        assert_eq!(features[0].key, route::UNQUALIFIED_BREACH);
+        assert!(matches!(features[0].support, Support::Refused { .. }));
+        // An earlier refusal is not repeated, and a plan without a breach gains none.
+        admitted.push(breach());
+        refuse_unrouted_breach(&mut features, &mut admitted, "1d_2d_coupled_swe_elm");
+        refuse_unrouted_breach(&mut features, &mut admitted, "1d_2d_coupled_swe_elm");
+        assert_eq!(features.len(), 1);
+    }
 
     #[test]
     fn the_gate_decay_exponent_is_accepted_only_where_every_gate_runs_free_sluice_flow() {
