@@ -910,6 +910,30 @@ agreement and the isolated outlier count side by side.
   every thread count above 1 was slower
   ([benchmark](benchmarks/2026-12-04-thread-scaling.md)). From 50,000 cells `--threads N` also gives
   `--solver mkl` N oneMKL threads on SWE; no plan of that size is qualified against HEC-RAS.
+- **Multirate screening is unqualified, and its split is limited where fast and slow cells meet.**
+  `--allow-unqualified-feature solver.multirate_screening` steps the fast cells `M` times while the
+  slow cells beside them keep their old stage, then hands those the volume that crossed.
+  - **Why there is a limit.** The hand-over conserves volume but is explicit. Once macro-step x sum
+    of a slow cell's face conductances to fast cells passes twice its wetted area, an error can grow
+    at every step. Builds up to 0.4.0-exp have no limit, so do not rely on their multirate results:
+    a steady channel between flood plains drifted by 5.5 ft with a closed volume balance, and the
+    first 24 h of BaldEagle p06 (dam connection left out) ended in a failed solve.
+  - **What happens now.** Slow cells above half the limit are sub-stepped too. A split that still
+    passes it is dropped and repeated with those cells included. The macro-step runs as fine steps
+    when more than 45 % of the cells would be sub-stepped, or when the dropped splits have cost as
+    much as fine steps. The run summary counts all three (`absorbed_cells`, `interface_retries`,
+    `interface_fallback`).
+  - **What the limit does not cover.** It is derived by hand for a closed basin with theta 1, on any
+    mesh, and rules out growth, not error. Flowing states and theta below 1 rest on tests. On the
+    p06 window the stage is off the single-rate run by up to 2.1 ft (M = 4) and 3.0 ft (M = 8)
+    while the front passes.
+  - **What is left of the speed.** Factored matrix rows against the single-rate run: 0.23 (M = 4) and
+    0.19 (M = 8) on p06, where rain wets every cell; 0.83 (M = 8) on the first 24 h of BaldEagle p03,
+    which stays mostly dry. A deep, connected channel gains nothing: every macro-step there runs as
+    fine steps.
+  - **Open defect.** The coarse solve can end a run with `DW coarse multirate volume balance did not
+    converge`, as on p03 at M = 4 (hour 9.8). It judges whether an old factorization still fits by the
+    whole diagonal, where large conductances hide a change of storage.
 - **AMG solvers (`--solver amg`, `--solver gpu-amg`) are opt-in, experimental and capped at L2.**
   A run with either solver reports an accuracy tier of `unqualified` for now: the earlier L2 entry
   for `gpu-amg` on the diffusion wave came from a build that was never distributed, and it returns

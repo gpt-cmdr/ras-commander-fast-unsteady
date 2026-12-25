@@ -1946,6 +1946,9 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                             "fine_symbolic_rebuilds": mr.fine_symbolic_rebuilds,
                             "fine_symbolic_reuses": mr.fine_symbolic_reuses,
                             "positivity_caps_applied": mr.positivity_caps_applied,
+                            "sum_absorbed_cells": mr.sum_absorbed_cells,
+                            "interface_fallback_steps": mr.interface_fallback_steps,
+                            "interface_retries": mr.interface_retries,
                         });
                     }
                     if let Some(c) = cap_rows {

@@ -13,6 +13,16 @@
 //! - Advance the slow bulk `S` once over the macro-step `dT`, decoupling `A` and injecting the
 //!   exact accumulated flux register `R_j` into each border cell `j in partial S`, conserving
 //!   discrete global water volume to machine precision (`TM.3`).
+//! - Keep the coupling stable, which conservation alone does not: the register is explicit in the
+//!   frozen slow stage over the whole macro-step. With `X_j = sum dt * c_f` over the sub-steps and
+//!   the faces of slow cell `j` in `Gamma`, and `A_j` its wetted area, a macro-step cannot raise
+//!   the potential energy `sum of the integral of z dV` of a closed basin while `X_j <= 2 A_j` at
+//!   every slow cell (`theta = 1`; [`exchange_capacity`] has the general form). This holds for any
+//!   mesh, `M`, partition and nonnegative conductances, and 2 is sharp: a channel between two flood
+//!   plains diverges just above it. The energy depends on neither the partition nor the
+//!   conductances, so both may change every step. The partition absorbs slow cells above
+//!   `X_j = A_j`. A split that still ends past the limit is dropped and retried with those cells in
+//!   `A`, then redone as `M` fine steps. Derived, not Lean-verified.
 //!
 //! Strictly opt-in (`--allow-unqualified-feature solver.multirate_screening`). When disabled,
 //! default regulatory-parity execution is completely untouched.
@@ -33,6 +43,14 @@ use crate::htab::cell_storage;
 use crate::mesh::Mesh;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use std::collections::VecDeque;
+
+/// Interface exchange above which the partition absorbs a slow cell, as a multiple of
+/// [`exchange_capacity`]: up to here, at `theta = 1`, its new stage is a weighted mean of stages.
+const EXCHANGE_SELECT: f64 = 1.0;
+
+/// Exchange above which a finished split step is dropped: the sharp stability limit. The factor
+/// of 2 over [`EXCHANGE_SELECT`] is the room for conductances and wetted areas to move in a step.
+const EXCHANGE_LIMIT: f64 = 2.0;
 
 /// Explicit unqualified-feature opt-in key for the multirate screening engine.
 pub const UNQUALIFIED_MULTIRATE_SCREENING: &str = "solver.multirate_screening";
@@ -193,6 +211,13 @@ pub struct MultirateStats {
     pub fine_symbolic_rebuilds: usize,
     pub fine_symbolic_reuses: usize,
     pub positivity_caps_applied: u64,
+    /// Slow cells the interface guard moved into `A`, summed over the split steps.
+    pub sum_absorbed_cells: u64,
+    /// Fine fallback steps caused by the guard rather than by the size of `F U B`.
+    pub interface_fallback_steps: usize,
+    /// Splits dropped because one of their interfaces passed the stability limit. The macro-step
+    /// is then tried again with more cells in `A`, or taken in fine steps.
+    pub interface_retries: usize,
 }
 
 impl MultirateStats {
@@ -217,7 +242,8 @@ impl MultirateStats {
         format!(
             "multirate-screening ratio={} macro_steps={} split={} coarse_only={} fallback={} \
              fine_substeps={} active_frac_mean={:.4}% active_frac_max={:.4}% \
-             max_active_cells={}/{} fine_sym_rebuilds={} fine_sym_reuses={} positivity_caps={}",
+             max_active_cells={}/{} fine_sym_rebuilds={} fine_sym_reuses={} positivity_caps={} \
+             absorbed_cells={} interface_fallback={} interface_retries={}",
             self.ratio,
             self.macro_steps,
             self.multirate_split_steps,
@@ -231,6 +257,9 @@ impl MultirateStats {
             self.fine_symbolic_rebuilds,
             self.fine_symbolic_reuses,
             self.positivity_caps_applied,
+            self.sum_absorbed_cells,
+            self.interface_fallback_steps,
+            self.interface_retries,
         )
     }
 }
@@ -258,6 +287,8 @@ pub(crate) struct InterfaceFace {
 pub(crate) struct Partition {
     pub fast_count: usize,
     pub buffer_count: usize,
+    /// Slow cells the interface guard added to `A`.
+    pub absorbed_count: usize,
     /// Sorted physical cell indices in `A = F U B`.
     pub active_cells: Vec<usize>,
     /// Physical-cell membership bitmap (`true` for `A = F U B`, `false` for `S`).
@@ -283,26 +314,92 @@ pub(crate) struct Partition {
 pub(crate) enum PartitionKind {
     /// No face exceeds the coarse Courant threshold: run one coarse full-mesh step.
     Empty,
-    /// Active region `A = F U B` exceeds `max_fast_fraction`: fall back to `M` fine steps.
-    TooLarge(usize),
+    /// Active region `A` exceeds `max_fast_fraction`: fall back to `M` fine steps. `stiff` when
+    /// the interface guard, not `F U B`, took it over.
+    TooLarge { cells: usize, stiff: bool },
     /// Non-empty compact active region `A = F U B` ready for `FluxReg-IMR-DW`.
     Split(Box<Partition>),
 }
 
+/// The physical cells sharing a face with `cell`.
+fn neighbors(mesh: &Mesh, cell: usize) -> impl Iterator<Item = usize> + '_ {
+    mesh.cell_faces(cell).iter().filter_map(move |entry| {
+        let [a, b] = mesh.faces[entry.face].cells;
+        let other = if a == cell { b } else { a };
+        (other < mesh.physical_cell_count).then_some(other)
+    })
+}
+
+/// The exchange `X = dT * sum c_f` (ft^2) of slow cell `cell` over its faces with active cells at
+/// the start-of-step conductances, and its capacity `A / (1 + (1 - theta)^2 Y / A)`. `A` is the
+/// wetted area at the first of `stages`, or the mean over the way down when the second is lower.
+/// `Y` is the sum over the cell's other faces, which the coarse step weights by `theta >= 1/2`.
+fn exchange_capacity(
+    area: &FlowArea,
+    terms: &[FaceTerm],
+    is_active: impl Fn(usize) -> bool,
+    cell: usize,
+    stages: [f64; 2],
+    macro_dt: f64,
+    theta: f64,
+) -> (f64, f64) {
+    let mesh = &area.mesh;
+    let (mut interface, mut other) = (0.0, 0.0);
+    for entry in mesh.cell_faces(cell) {
+        if let FaceTerm::Interior { conductance } | FaceTerm::Stage { conductance, .. } =
+            terms[entry.face]
+            && conductance > 0.0
+        {
+            let [a, b] = mesh.faces[entry.face].cells;
+            let across = if a == cell { b } else { a };
+            if across < mesh.physical_cell_count && is_active(across) {
+                interface += macro_dt * conductance;
+            } else {
+                other += macro_dt * conductance;
+            }
+        }
+    }
+    let storage = |stage| {
+        let curve = area.tables.cell_volume.curve(cell);
+        cell_storage(curve, f64::from(mesh.cells[cell].surface_area), stage)
+    };
+    let [from, to] = stages;
+    let (volume, mut wetted) = storage(from);
+    if to < from {
+        // The area only shrinks on the way down, so its end value bounds the mean from below.
+        // That keeps rounding in the volume difference of a tiny fall out of the bound.
+        let (left, lowest) = storage(to);
+        wetted = lowest.max((volume - left) / (from - to));
+    }
+    let explicit = (1.0 - theta).powi(2) * other;
+    let capacity = if wetted > 0.0 {
+        wetted * (wetted / (wetted + explicit))
+    } else {
+        0.0
+    };
+    (interface, capacity)
+}
+
 /// Partition the mesh into Fast Set `F`, 1-ring buffer `B`, coupled fine active set `A = F U B`,
-/// and slow bulk `S = I \ A` from per-face macro-step Courant estimates.
+/// and slow bulk `S = I \ A` from per-face macro-step Courant estimates. `A` also takes every
+/// slow cell whose exchange with it is above [`EXCHANGE_SELECT`] (see [`exchange_capacity`]), and
+/// `stiff_cells`, which passed [`EXCHANGE_LIMIT`] in a dropped split of this macro-step.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_partition(
-    mesh: &Mesh,
+    area: &FlowArea,
     forcing: &FaceForcing<'_>,
-    previous_discharge: &[f64],
+    previous: &Step,
+    theta: f64,
     macro_dt: f64,
     courant_scale: f64,
     c_threshold: f64,
     prev_fast: &[bool],
     buffer_rings: u8,
     max_active: usize,
+    stiff_cells: &[usize],
 ) -> PartitionKind {
+    let mesh = &area.mesh;
+    let previous_discharge = &previous.discharge;
     let n = mesh.physical_cell_count;
     let mut levels = vec![u8::MAX; n];
     let mut queue = VecDeque::new();
@@ -335,7 +432,10 @@ pub(crate) fn select_partition(
         return PartitionKind::Empty;
     }
     if fast_count > max_active {
-        return PartitionKind::TooLarge(fast_count);
+        return PartitionKind::TooLarge {
+            cells: fast_count,
+            stiff: false,
+        };
     }
 
     let mut active_count = fast_count;
@@ -352,13 +452,52 @@ pub(crate) fn select_partition(
                 queue.push_back(other);
                 active_count += 1;
                 if active_count > max_active {
-                    return PartitionKind::TooLarge(active_count);
+                    return PartitionKind::TooLarge {
+                        cells: active_count,
+                        stiff: false,
+                    };
                 }
             }
         }
     }
-
     let buffer_count = active_count - fast_count;
+
+    // Absorb the slow cells with a stiff interface. Absorbing a cell only raises the exchange of
+    // its slow neighbors, so those are checked again.
+    let terms = forcing.terms();
+    for &cell in stiff_cells {
+        active_count += usize::from(levels[cell] == u8::MAX);
+        levels[cell] = levels[cell].min(1);
+    }
+    let mut border: Vec<usize> = (0..n)
+        .filter(|&cell| levels[cell] != u8::MAX)
+        .flat_map(|cell| neighbors(mesh, cell))
+        .collect();
+    while active_count <= max_active
+        && let Some(cell) = border.pop()
+    {
+        if levels[cell] != u8::MAX {
+            continue;
+        }
+        let active = |other: usize| levels[other] != u8::MAX;
+        let stages = [previous.stage[cell]; 2];
+        let (exchange, capacity) =
+            exchange_capacity(area, terms, active, cell, stages, macro_dt, theta);
+        if exchange <= EXCHANGE_SELECT * capacity {
+            continue;
+        }
+        levels[cell] = 1;
+        active_count += 1;
+        border.extend(neighbors(mesh, cell));
+    }
+    if active_count > max_active {
+        return PartitionKind::TooLarge {
+            cells: active_count,
+            stiff: true,
+        };
+    }
+    let absorbed_count = active_count - fast_count - buffer_count;
+
     let mut active_cells = Vec::with_capacity(active_count);
     let mut is_active = vec![false; n];
     let mut is_fast = vec![false; n];
@@ -458,6 +597,7 @@ pub(crate) fn select_partition(
     PartitionKind::Split(Box::new(Partition {
         fast_count,
         buffer_count,
+        absorbed_count,
         active_cells,
         is_active,
         is_fast,
@@ -678,19 +818,54 @@ impl MultirateWorkspace {
 
         let c_threshold = max_courant * config.courant_scale;
         let max_active = ((n as f64) * config.max_fast_fraction).floor() as usize;
-        let partition = select_partition(
-            mesh,
-            forcing,
-            &previous.discharge,
-            macro_dt,
-            courant_scale,
-            c_threshold,
-            &self.prev_fast,
-            config.buffer_rings,
-            max_active,
-        );
-
         let fine_dt = macro_dt / (substeps as f64);
+
+        // A dropped split names the cells that the next one takes in. Once the dropped ones have
+        // cost as many rows as the fine steps would, those are taken instead.
+        let mut stiff_cells = Vec::new();
+        let mut spare_rows = n * substeps;
+        let partition = loop {
+            let partition = select_partition(
+                area,
+                forcing,
+                previous,
+                macro_controls.theta,
+                macro_dt,
+                courant_scale,
+                c_threshold,
+                &self.prev_fast,
+                config.buffer_rings,
+                max_active,
+                &stiff_cells,
+            );
+            let PartitionKind::Split(split) = partition else {
+                break partition;
+            };
+            match self.run_fluxreg_split_step(
+                area,
+                engine,
+                forcing,
+                previous,
+                source_rates,
+                t_start,
+                t_end,
+                macro_dt,
+                substeps,
+                macro_controls,
+                courant_scale,
+                book_withdrawals,
+                &split,
+            )? {
+                Ok(result) => return Ok(result),
+                Err(cells) => stiff_cells.extend(cells),
+            }
+            self.stats.interface_retries += 1;
+            let cells = split.active_cells.len();
+            match spare_rows.checked_sub(cells * substeps + n) {
+                Some(left) => spare_rows = left,
+                None => break PartitionKind::TooLarge { cells, stiff: true },
+            }
+        };
 
         match partition {
             PartitionKind::Empty => {
@@ -730,12 +905,13 @@ impl MultirateWorkspace {
                     boundary_volume,
                 })
             }
-            PartitionKind::TooLarge(count) => {
+            PartitionKind::TooLarge { cells, stiff } => {
                 // Active region exceeds cap: fall back to M standard fine full-mesh steps.
                 self.stats.fine_fallback_steps += 1;
+                self.stats.interface_fallback_steps += usize::from(stiff);
                 self.stats.total_fine_substeps += substeps;
-                self.stats.sum_active_cells += count as u64;
-                self.stats.max_active_cells = self.stats.max_active_cells.max(count);
+                self.stats.sum_active_cells += cells as u64;
+                self.stats.max_active_cells = self.stats.max_active_cells.max(cells);
                 let mut cur_stage = previous.stage.clone();
                 let mut cur_discharge = previous.discharge.clone();
                 let mut total_bv = MacroBoundaryVolume::default();
@@ -801,21 +977,7 @@ impl MultirateWorkspace {
                     boundary_volume: total_bv,
                 })
             }
-            PartitionKind::Split(partition) => self.run_fluxreg_split_step(
-                area,
-                engine,
-                forcing,
-                previous,
-                source_rates,
-                t_start,
-                t_end,
-                macro_dt,
-                substeps,
-                macro_controls,
-                courant_scale,
-                book_withdrawals,
-                &partition,
-            ),
+            PartitionKind::Split(_) => unreachable!("split steps are run above"),
         }
     }
 
@@ -823,6 +985,9 @@ impl MultirateWorkspace {
     /// 1. `M` implicit Casulli fine sub-steps on `A = F U B`, accumulating exact interface flux
     ///    registers `R_f` across `Gamma = partial(A, S)` with `TM.4` positivity protection.
     /// 2. One coarse implicit Casulli macro-step on `S = I \ A` injecting `+R_j` into `partial S`.
+    ///
+    /// `Ok(Err(cells))` names the slow border cells that passed [`EXCHANGE_LIMIT`]. Nothing is
+    /// accepted then, and the caller starts again from `previous`.
     #[allow(clippy::too_many_arguments)]
     fn run_fluxreg_split_step(
         &mut self,
@@ -839,21 +1004,13 @@ impl MultirateWorkspace {
         courant_scale: f64,
         book_withdrawals: bool,
         partition: &Partition,
-    ) -> Result<MacroStepResult, String> {
+    ) -> Result<Result<MacroStepResult, Vec<usize>>, String> {
         let mesh = &area.mesh;
         let len_a = partition.active_cells.len();
         let fine_dt = macro_dt / (substeps as f64);
         let theta = macro_controls.theta;
         let implicit_f = theta * fine_dt;
         let explicit_f = (1.0 - theta) * fine_dt;
-
-        self.stats.multirate_split_steps += 1;
-        self.stats.total_fine_substeps += substeps;
-        self.stats.sum_fast_cells += partition.fast_count as u64;
-        self.stats.sum_buffer_cells += partition.buffer_count as u64;
-        self.stats.sum_active_cells += len_a as u64;
-        self.stats.max_active_cells = self.stats.max_active_cells.max(len_a);
-        self.prev_fast.copy_from_slice(&partition.is_fast);
 
         // Reuse or build the compact fine subdomain solver on A = F U B.
         let p_fine = crate::prof::phase("dw.multirate_fine");
@@ -906,6 +1063,8 @@ impl MultirateWorkspace {
                 v0 + macro_dt * source_rates[cell].max(0.0)
             })
             .collect();
+        // `sum_m dt * c_f` over each slow border cell's interface faces, at the conductances used.
+        let mut slow_exchange = vec![0.0_f64; n_slow_border];
         let mut slow_max_out = vec![0.0_f64; n_slow_border];
         let mut slow_out_scale = vec![1.0_f64; n_slow_border];
         let mut step_dvol_slow = vec![0.0_f64; n_slow_border];
@@ -1184,6 +1343,7 @@ impl MultirateWorkspace {
                     let q_fine_to_slow = conductance
                         * (theta * (stage_a[lf] - z_s) + (1.0 - theta) * (stage_a_prev[lf] - z_s));
                     let dvol = fine_dt * q_fine_to_slow;
+                    slow_exchange[iface.slow_slot] += fine_dt * conductance;
                     flux_reg_slow[iface.slow_slot] += dvol;
                     slow_avail_vol[iface.slow_slot] += dvol;
                     if sub + 1 == substeps {
@@ -1242,6 +1402,28 @@ impl MultirateWorkspace {
         }
         drop(p_fine);
 
+        // The partition estimated the exchange from the start-of-step conductances and wetted
+        // areas. Hold the bound for the ones the step used: first at the start-of-step areas,
+        // which a falling stage only lowers, then at the end stages.
+        let (terms, prepared) = forcing.prepared_terms();
+        let past_limit = |end: &[f64]| -> Vec<usize> {
+            let border = partition.slow_border_cells.iter().zip(&slow_exchange);
+            border
+                .filter(|&(&cell, &exchange)| {
+                    let active = |other: usize| partition.is_active[other];
+                    let stages = [previous.stage[cell], end[cell]];
+                    let (_, capacity) =
+                        exchange_capacity(area, terms, active, cell, stages, macro_dt, theta);
+                    exchange > EXCHANGE_LIMIT * capacity
+                })
+                .map(|(&cell, _)| cell)
+                .collect()
+        };
+        let stiff_cells = past_limit(&previous.stage);
+        if !stiff_cells.is_empty() {
+            return Ok(Err(stiff_cells));
+        }
+
         // Step 2: Advance slow bulk S once over macro_dt, injecting exact flux register R_j!
         let mut fine_end_stage = previous.stage.clone();
         for (i_loc, &cell) in partition.active_cells.iter().enumerate() {
@@ -1254,7 +1436,6 @@ impl MultirateWorkspace {
             .map(|(&cell, &vol)| (cell, vol))
             .collect();
 
-        let (terms, prepared) = forcing.prepared_terms();
         let mut combined = engine.step_coarse_with_flux_register(
             &previous.stage,
             &fine_end_stage,
@@ -1265,6 +1446,19 @@ impl MultirateWorkspace {
             macro_controls,
             Some(prepared),
         )?;
+
+        let stiff_cells = past_limit(&combined.stage);
+        if !stiff_cells.is_empty() {
+            return Ok(Err(stiff_cells));
+        }
+        self.stats.multirate_split_steps += 1;
+        self.stats.total_fine_substeps += substeps;
+        self.stats.sum_fast_cells += partition.fast_count as u64;
+        self.stats.sum_buffer_cells += partition.buffer_count as u64;
+        self.stats.sum_absorbed_cells += partition.absorbed_count as u64;
+        self.stats.sum_active_cells += len_a as u64;
+        self.stats.max_active_cells = self.stats.max_active_cells.max(len_a);
+        self.prev_fast.copy_from_slice(&partition.is_fast);
 
         // Overwrite fine/interface/A-boundary face discharges in the combined step.
         for (k, &face) in partition.interior_faces.iter().enumerate() {
@@ -1302,11 +1496,11 @@ impl MultirateWorkspace {
             &ext_bc_vol_a,
         );
 
-        Ok(MacroStepResult {
+        Ok(Ok(MacroStepResult {
             state: combined,
             fine_courant,
             boundary_volume,
-        })
+        }))
     }
 }
 
@@ -1437,37 +1631,71 @@ mod tests {
     /// Build a synthetic 1D-strip 2D `FlowArea` of `n` rectangular cells with configurable
     /// per-cell widths, bed elevations, and optional right-end normal-depth outlet.
     fn synthetic_strip(widths: &[f64], beds: &[f64], height: f64, manning_n: f32) -> FlowArea {
-        let n = widths.len();
-        assert_eq!(n, beds.len());
-        let mut x = vec![0.0_f64; n + 1];
-        for i in 0..n {
-            x[i + 1] = x[i] + widths[i];
+        assert_eq!(widths.len(), beds.len());
+        synthetic_rows(widths, &[(height, manning_n)], |i, _| beds[i])
+    }
+
+    /// Strips side by side, one per `(height, Manning's n)` in `rows`, joined along their length.
+    /// Cell `(i, j)` is `j * nx + i`; row `j` runs from face `j * (nx + 1)` to `j * (nx + 1) + nx`.
+    fn synthetic_rows(
+        widths: &[f64],
+        rows: &[(f64, f32)],
+        bed: impl Fn(usize, usize) -> f64,
+    ) -> FlowArea {
+        let (nx, ny) = (widths.len(), rows.len());
+        let n = nx * ny;
+        let edges = |sizes: &mut dyn Iterator<Item = f64>| {
+            let mut at = vec![0.0_f64];
+            for size in sizes {
+                at.push(at[at.len() - 1] + size);
+            }
+            at
+        };
+        let x = edges(&mut widths.iter().copied());
+        let y = edges(&mut rows.iter().map(|row| row.0));
+        let face_points: Vec<[f64; 2]> = x
+            .iter()
+            .flat_map(|&x| y.iter().map(move |&y| [x, y]))
+            .collect();
+        let node = |i: usize, j: usize| i * (ny + 1) + j;
+        let cell = |i: usize, j: usize| j * nx + i;
+
+        let mut faces = Vec::new();
+        for (j, row) in rows.iter().enumerate() {
+            for i in 0..=nx {
+                let (left, right) = (i.max(1) - 1, i.min(nx - 1));
+                faces.push(Face {
+                    cells: [
+                        if i == 0 { n + 2 * j } else { cell(left, j) },
+                        if i == nx {
+                            n + 2 * j + 1
+                        } else {
+                            cell(right, j)
+                        },
+                    ],
+                    points: [node(i, j), node(i, j + 1)],
+                    unit_normal: [1.0, 0.0],
+                    length: row.0 as f32,
+                    minimum_elevation: bed(left, j).max(bed(right, j)) as f32,
+                });
+            }
         }
-        let mut faces = Vec::with_capacity(n + 1);
-        for i in 0..=n {
-            let invert = if i == 0 {
-                beds[0]
-            } else if i == n {
-                beds[n - 1]
-            } else {
-                beds[i - 1].max(beds[i])
-            };
-            faces.push(Face {
-                cells: [
-                    if i == 0 { n } else { i - 1 },
-                    if i == n { n + 1 } else { i },
-                ],
-                points: [2 * i, 2 * i + 1],
-                unit_normal: [1.0, 0.0],
-                length: height as f32,
-                minimum_elevation: invert as f32,
-            });
+        let across = faces.len();
+        for j in 1..ny {
+            for (i, &width) in widths.iter().enumerate() {
+                faces.push(Face {
+                    cells: [cell(i, j - 1), cell(i, j)],
+                    points: [node(i + 1, j), node(i, j)],
+                    unit_normal: [0.0, 1.0],
+                    length: width as f32,
+                    minimum_elevation: bed(i, j - 1).max(bed(i, j)) as f32,
+                });
+            }
         }
-        let face_points: Vec<[f64; 2]> =
-            x.iter().flat_map(|&xi| [[xi, 0.0], [xi, height]]).collect();
+
         let mut cell_faces = Vec::new();
         let mut cells = Vec::new();
-        let mut push_cell = |flist: &[(usize, i32)], cx: f64, bed: f64, area: f64| {
+        let mut push_cell = |flist: &[(usize, i32)], center: [f64; 2], bed: f64, area: f64| {
             let start = cell_faces.len();
             cell_faces.extend(
                 flist
@@ -1475,51 +1703,76 @@ mod tests {
                     .map(|&(face, orientation)| OrientedFace { face, orientation }),
             );
             cells.push(Cell {
-                center: [cx, 0.5 * height],
+                center,
                 minimum_elevation: bed as f32,
                 surface_area: area as f32,
                 faces: start..cell_faces.len(),
             });
         };
-        for i in 0..n {
-            push_cell(
-                &[(i, -1), (i + 1, 1)],
-                0.5 * (x[i] + x[i + 1]),
-                beds[i],
-                widths[i] * height,
-            );
+        let middle = |edges: &[f64], k: usize| 0.5 * (edges[k] + edges[k + 1]);
+        for (j, row) in rows.iter().enumerate() {
+            for (i, &width) in widths.iter().enumerate() {
+                let west = j * (nx + 1) + i;
+                let mut flist = vec![(west, -1)];
+                if j > 0 {
+                    flist.push((across + cell(i, j - 1), -1));
+                }
+                flist.push((west + 1, 1));
+                if j + 1 < ny {
+                    flist.push((across + cell(i, j), 1));
+                }
+                push_cell(
+                    &flist,
+                    [middle(&x, i), middle(&y, j)],
+                    bed(i, j),
+                    width * row.0,
+                );
+            }
         }
         // Left and right ghost cells.
-        push_cell(&[(0, 1)], -0.5 * widths[0], beds[0], widths[0] * height);
-        push_cell(
-            &[(n, -1)],
-            x[n] + 0.5 * widths[n - 1],
-            beds[n - 1],
-            widths[n - 1] * height,
-        );
+        for (j, row) in rows.iter().enumerate() {
+            let (first, last) = (widths[0], widths[nx - 1]);
+            let west = j * (nx + 1);
+            push_cell(
+                &[(west, 1)],
+                [-0.5 * first, middle(&y, j)],
+                bed(0, j),
+                first * row.0,
+            );
+            push_cell(
+                &[(west + nx, -1)],
+                [x[nx] + 0.5 * last, middle(&y, j)],
+                bed(nx - 1, j),
+                last * row.0,
+            );
+        }
         let mesh = Mesh::with_edge_vectors(cells, faces, face_points, n, cell_faces);
 
         // Cell volume tables: linear V(z) = surface_area * (z - bed) up to bed + 100 ft.
-        let mut cv_ranges = Vec::with_capacity(n + 2);
+        let mut cv_ranges = Vec::with_capacity(n + 2 * ny);
         let mut cv_values = Vec::with_capacity(n * 2);
-        for i in 0..n {
+        for cell in &mesh.cells[..n] {
             let start = cv_values.len();
-            let area = (widths[i] * height) as f32;
-            let b = beds[i] as f32;
+            let b = cell.minimum_elevation;
             cv_values.push([b, 0.0]);
-            cv_values.push([b + 100.0, 100.0 * area]);
+            cv_values.push([b + 100.0, 100.0 * cell.surface_area]);
             cv_ranges.push(start..cv_values.len());
         }
-        cv_ranges.push(cv_values.len()..cv_values.len());
-        cv_ranges.push(cv_values.len()..cv_values.len());
+        cv_ranges.extend(vec![cv_values.len()..cv_values.len(); 2 * ny]);
 
-        // Face area tables: rectangular cross-section of width `height`.
-        let mut fa_ranges = Vec::with_capacity(n + 1);
-        let mut fa_values = Vec::with_capacity((n + 1) * 3);
-        let w = height as f32;
-        for f in &mesh.faces {
+        // Face area tables: rectangular cross-section as wide as the face, with the roughness of
+        // the rougher row.
+        let mut fa_ranges = Vec::with_capacity(mesh.faces.len());
+        let mut fa_values = Vec::with_capacity(mesh.faces.len() * 3);
+        for (index, f) in mesh.faces.iter().enumerate() {
             let start = fa_values.len();
-            let inv = f.minimum_elevation;
+            let (inv, w) = (f.minimum_elevation, f.length);
+            let manning_n = if index < across {
+                rows[index / (nx + 1)].1
+            } else {
+                let below = (index - across) / nx;
+                rows[below].1.max(rows[below + 1].1)
+            };
             fa_values.push([inv, 0.0, 0.0, manning_n]);
             fa_values.push([inv + 1.0, w, w + 2.0, manning_n]);
             fa_values.push([inv + 100.0, 100.0 * w, w + 200.0, manning_n]);
@@ -1572,8 +1825,8 @@ mod tests {
     #[test]
     fn multirate_flux_register_exact_mass_conservation() {
         // 24 cells: narrow high-Courant core (cells 4..9, dx=10 ft) surrounded by wide
-        // slow floodplain cells (dx=200 ft).
-        let mut widths = vec![200.0; 24];
+        // slow floodplain cells (dx=2000 ft, so that the exchange stays below `EXCHANGE_SELECT`).
+        let mut widths = vec![2000.0; 24];
         for w in &mut widths[4..9] {
             *w = 10.0;
         }
@@ -1672,7 +1925,7 @@ mod tests {
                         macro_dt,
                         ratio,
                         controls,
-                        2.0, // triggers split cleanly on narrow dx=10 ft core while keeping dx=200 ft floodplain slow
+                        2.0, // triggers split cleanly on narrow dx=10 ft core while keeping dx=2000 ft floodplain slow
                         1.0,
                         true,
                         config,
@@ -1887,5 +2140,315 @@ mod tests {
                 "M=1 discharge must be bitwise equal"
             );
         }
+    }
+
+    fn still(area: &FlowArea, stage: Vec<f64>) -> Step {
+        Step {
+            stage,
+            discharge: vec![0.0; area.mesh.faces.len()],
+            iterations: 0,
+            maximum_volume_residual: 0.0,
+        }
+    }
+
+    /// `steps` macro-steps of `seconds` from `state` at `Max Courant = 1`, with `tolerance` on
+    /// stage and volume. The step reads the previous discharge only for the Courant numbers, so
+    /// `fast` can name the fast cells of every step. Returns the end state, the volume (ft^3) that
+    /// came in through the boundaries, and the telemetry.
+    fn march(
+        area: &FlowArea,
+        boundaries: &[BoundaryLine],
+        mut state: Step,
+        fast: Option<&[usize]>,
+        [seconds, theta, tolerance]: [f64; 3],
+        steps: usize,
+        config: ScreeningConfig,
+    ) -> (Step, f64, MultirateStats) {
+        let controls = StepControls {
+            seconds,
+            theta,
+            stage_tolerance: tolerance,
+            volume_tolerance: tolerance,
+            max_iterations: 40,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let sources = vec![0.0; state.stage.len()];
+        let mut engine = DiffusionWave::new(area, test_solver()).unwrap();
+        let mut forcing = FaceForcing::new(area, boundaries).unwrap();
+        let mut ws = MultirateWorkspace::new(area, &forcing, config.ratio);
+        let mut gained = 0.0;
+        for step in 0..steps {
+            if let Some(fast) = fast {
+                for (q, face) in state.discharge.iter_mut().zip(&area.mesh.faces) {
+                    let inside = face.cells.iter().all(|cell| fast.contains(cell));
+                    *q = if inside { 1e9 } else { 0.0 };
+                }
+            }
+            let t = step as f64 * seconds;
+            let result = ws
+                .step_macro(
+                    area,
+                    &mut engine,
+                    &mut forcing,
+                    &state,
+                    &sources,
+                    t,
+                    t + seconds,
+                    seconds,
+                    config.ratio,
+                    controls,
+                    1.0,
+                    1.0,
+                    true,
+                    config,
+                )
+                .unwrap();
+            gained += result.boundary_volume.inflow_ft3 - result.boundary_volume.outflow_ft3;
+            state = result.state;
+        }
+        (state, gained, ws.stats)
+    }
+
+    /// Potential energy of the water: the integral of `z dV`, summed over the cells (ft^4).
+    fn potential_energy(area: &FlowArea, stage: &[f64]) -> f64 {
+        let cell_energy = |(cell, &stage): (usize, &f64)| -> f64 {
+            let curve = area.tables.cell_volume.curve(cell).windows(2);
+            let parts = curve.map(|part| {
+                let [[from, below], [to, above]] = [part[0], part[1]].map(|v| v.map(f64::from));
+                let top = stage.clamp(from, to);
+                0.5 * (above - below) / (to - from) * (top * top - from * from)
+            });
+            parts.sum()
+        };
+        stage.iter().enumerate().map(cell_energy).sum()
+    }
+
+    /// The wetted area at the start holds for a rising stage and the mean area on the way down for
+    /// a falling one. The coarse faces take their share when `theta < 1`.
+    #[test]
+    fn exchange_capacity_follows_the_volume_curve_and_theta() {
+        // Cell 1 is slow, cell 0 active: `dT * c` is 20 ft^2 across the interface and 30 behind it.
+        let mut area = synthetic_strip(&[1.0; 3], &[0.0; 3], 100.0, 0.03);
+        let face = |conductance| FaceTerm::Interior { conductance };
+        let terms = [FaceTerm::Closed, face(2.0), face(3.0), FaceTerm::Closed];
+        let capacity = |area: &FlowArea, stages, theta| {
+            exchange_capacity(area, &terms, |cell| cell == 0, 1, stages, 10.0, theta)
+        };
+        assert_eq!(capacity(&area, [2.0, 3.0], 1.0), (20.0, 100.0));
+        let coupled = 100.0 * (100.0 / 107.5);
+        assert_eq!(capacity(&area, [2.0, 3.0], 0.5), (20.0, coupled));
+        // 10 ft^2 wet up to 1 ft, then 100 ft^2.
+        let tables = std::sync::Arc::make_mut(&mut area.tables.cell_volume);
+        tables.ranges = vec![0..3; 3];
+        tables.values = vec![[0.0, 0.0], [1.0, 10.0], [2.0, 110.0]];
+        assert_eq!(capacity(&area, [0.5, 2.0], 1.0), (20.0, 10.0));
+        assert_eq!(capacity(&area, [2.0, 0.5], 1.0), (20.0, 70.0));
+    }
+
+    /// A deviation from a level pool must never gain energy, whatever the exchange across the
+    /// fast/slow interface. Below the engine's gradient floor the conductances are constant, so the
+    /// step is linear. Without the bound the deviation grows once `dT * c / A_slow` passes 7.0 on
+    /// the strip, 2.0 beside a thin channel and 1.26 between two fast regions.
+    #[test]
+    fn a_stiff_interface_does_not_amplify_a_level_pool_deviation() {
+        let strip: Vec<f64> = (0..24)
+            .map(|i| if (4..9).contains(&i) { 10.0 } else { 200.0 })
+            .collect();
+        // Widths, fast cells, buffer rings, and the slow cell and face that define the exchange.
+        let cases = [
+            (&strip[..], &[4, 5, 6, 7, 8][..], 1, 2, 3),
+            (&[200.0, 5.0, 5.0, 200.0], &[1, 2], 0, 0, 1),
+            (&[100.0, 100.0, 100.0], &[0, 1], 0, 2, 2),
+            (&[50.0, 50.0, 100.0, 50.0, 50.0], &[0, 1, 3, 4], 0, 2, 2),
+        ];
+        for (widths, fast, buffer_rings, slow, face) in cases {
+            let n = widths.len();
+            // Water at rest at stage 0, 1e-4 ft deep.
+            let area = synthetic_strip(widths, &vec![-1e-4; n], 50.0, 1.0);
+            let mut forcing = FaceForcing::new(&area, &[]).unwrap();
+            forcing
+                .update_with_ramp(&vec![0.0; n], 1.0, 1.0, None, 1.0, &[])
+                .unwrap();
+            let FaceTerm::Interior { conductance } = forcing.terms()[face] else {
+                panic!("the pool is wet at face {face}");
+            };
+            let surface = |cell: usize| f64::from(area.mesh.cells[cell].surface_area);
+            let energy =
+                |stage: &[f64]| -> f64 { (0..n).map(|i| surface(i) * stage[i] * stage[i]).sum() };
+            // Every third cell high, the others low, about a zero mean volume.
+            let high = |i: usize| if i % 3 == slow % 3 { 2e-16 } else { -1e-16 };
+            let mean = (0..n).map(|i| surface(i) * high(i)).sum::<f64>()
+                / (0..n).map(surface).sum::<f64>();
+            let start: Vec<f64> = (0..n).map(|i| high(i) - mean).collect();
+            for (theta, ratio) in [(1.0, 4), (1.0, 3), (0.6, 4), (0.6, 3)] {
+                let config = ScreeningConfig {
+                    ratio,
+                    buffer_rings,
+                    max_fast_fraction: 1.0,
+                    ..ScreeningConfig::default()
+                };
+                for lambda in [0.5, 1.5, 2.5, 5.0, 12.0, 60.0] {
+                    let seconds = lambda * surface(slow) / conductance;
+                    let (end, _, stats) = march(
+                        &area,
+                        &[],
+                        still(&area, start.clone()),
+                        Some(fast),
+                        [seconds, theta, 1e-18],
+                        40,
+                        config,
+                    );
+                    let (before, after) = (energy(&start), energy(&end.stage));
+                    assert!(
+                        after <= before,
+                        "{n} cells, theta={theta}, ratio={ratio}, lambda={lambda}: \
+                         deviation energy {before:.2e} grew to {after:.2e}"
+                    );
+                    assert_eq!(stats.multirate_split_steps, 40);
+                }
+            }
+        }
+    }
+
+    /// Water that reaches a dry slow cell within the macro-step: the interface is closed at the
+    /// start, so only the check after the sub-steps sees the exchange. Without it that cell takes
+    /// nearly all the water and stands far higher than the mound did. In the longest step the water
+    /// passes the next partition too, and the retries end in fine steps.
+    #[test]
+    fn a_spill_into_a_dry_slow_cell_gains_no_energy() {
+        let widths = [100.0, 20.0, 20.0, 20.0, 200.0];
+        for (seconds, fallback_steps) in [(40.0, 0), (160.0, 0), (640.0, 1)] {
+            let mut start = vec![0.0; widths.len()];
+            let area = synthetic_strip(&widths, &start, 50.0, 0.03);
+            start[0] = 4.0;
+            let config = ScreeningConfig {
+                ratio: 4,
+                max_fast_fraction: 1.0,
+                ..ScreeningConfig::default()
+            };
+            let (end, _, stats) = march(
+                &area,
+                &[],
+                still(&area, start.clone()),
+                Some(&[0, 1]),
+                [seconds, 1.0, 1e-10],
+                1,
+                config,
+            );
+            let telemetry = stats.summary_line();
+            let (before, after) = (total_volume(&area, &start), total_volume(&area, &end.stage));
+            assert!(
+                (after - before).abs() < 1e-9 * before,
+                "{before} -> {after}"
+            );
+            assert!(
+                potential_energy(&area, &end.stage) <= potential_energy(&area, &start),
+                "{seconds} s: {:?}, {telemetry}",
+                end.stage
+            );
+            assert!(stats.interface_retries > 0, "{seconds} s: {telemetry}");
+            assert_eq!(stats.interface_fallback_steps, fallback_steps);
+        }
+    }
+
+    /// A slow cell that falls into the narrow part of its volume curve: its wetted area carries the
+    /// exchange at the start of the step but not on the way down, which only the check after the
+    /// coarse solve sees. Without it the cell ends at 0.26 ft beside a pool at 0.95 ft.
+    #[test]
+    fn a_slow_cell_that_falls_into_a_slot_gains_no_energy() {
+        let mut area = synthetic_strip(&[200.0, 200.0, 100.0], &[0.0; 3], 50.0, 0.03);
+        // Below 1 ft the slow cell has a tenth of its area.
+        let tables = std::sync::Arc::make_mut(&mut area.tables.cell_volume);
+        tables.ranges = vec![0..2, 0..2, 2..5];
+        tables.values = vec![
+            [0.0, 0.0],
+            [10.0, 1e5],
+            [0.0, 0.0],
+            [1.0, 500.0],
+            [10.0, 45_500.0],
+        ];
+        let start = vec![0.9, 0.9, 1.1];
+        let config = ScreeningConfig {
+            ratio: 4,
+            buffer_rings: 0,
+            max_fast_fraction: 1.0,
+            ..ScreeningConfig::default()
+        };
+        let (end, _, stats) = march(
+            &area,
+            &[],
+            still(&area, start.clone()),
+            Some(&[0, 1]),
+            [10.0, 1.0, 1e-10],
+            1,
+            config,
+        );
+        let telemetry = stats.summary_line();
+        assert!(
+            potential_energy(&area, &end.stage) <= potential_energy(&area, &start),
+            "{:?}, {telemetry}",
+            end.stage
+        );
+        assert_eq!(stats.interface_retries, 1, "{telemetry}");
+    }
+
+    /// Steady flow in a channel between two flood plains stays steady. Without the bound the plains
+    /// swing against each other until they are feet off.
+    #[test]
+    fn a_steady_compound_channel_stays_steady() {
+        let (columns, dx, slope) = (6, 50.0, 0.001);
+        let rows = [0.10, 0.10, 0.035, 0.10, 0.10].map(|n| (50.0, n));
+        let area = synthetic_rows(&vec![dx; columns], &rows, |i, j| {
+            100.0 - slope * dx * i as f64 - if j == 2 { 6.0 } else { 0.0 }
+        });
+        let boundaries = [
+            BoundaryLine {
+                name: "In".to_owned(),
+                faces: vec![BoundaryFace {
+                    index: 2 * (columns + 1),
+                    fraction: 1.0,
+                }],
+                kind: BoundaryKind::Flow {
+                    series: crate::boundary::Hydrograph::from_points(
+                        vec![0.0, 1000.0],
+                        vec![2100.0, 2100.0],
+                    ),
+                    energy_slope: slope,
+                },
+            },
+            BoundaryLine {
+                name: "Out".to_owned(),
+                faces: (0..rows.len())
+                    .map(|j| BoundaryFace {
+                        index: j * (columns + 1) + columns,
+                        fraction: 1.0 / rows.len() as f64,
+                    })
+                    .collect(),
+                kind: BoundaryKind::NormalDepth {
+                    energy_slope: slope,
+                },
+            },
+        ];
+        let run = |start: Step, seconds: f64, ratio: usize, steps: usize| {
+            let config = ScreeningConfig {
+                ratio,
+                max_fast_fraction: 1.0,
+                ..ScreeningConfig::default()
+            };
+            let controls = [seconds, 1.0, 1e-9];
+            march(&area, &boundaries, start, None, controls, steps, config)
+        };
+        let level =
+            (0..columns * rows.len()).map(|cell| 102.0 - slope * dx * (cell % columns) as f64);
+        let (steady, ..) = run(still(&area, level.collect()), 60.0, 1, 300);
+        let (before, stage) = (total_volume(&area, &steady.stage), steady.stage.clone());
+        let (end, gained, stats) = run(steady, 32.0, 4, 100);
+        let drift = (stage.iter().zip(&end.stage))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(drift < 1e-6, "drift {drift} ft, {}", stats.summary_line());
+        let error = total_volume(&area, &end.stage) - before - gained;
+        assert!(error.abs() < 1e-9 * before, "volume error {error} ft^3");
     }
 }

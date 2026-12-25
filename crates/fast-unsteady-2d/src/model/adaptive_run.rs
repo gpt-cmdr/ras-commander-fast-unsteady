@@ -1093,6 +1093,9 @@ impl Model {
             agg.fine_symbolic_rebuilds += ws.stats.fine_symbolic_rebuilds;
             agg.fine_symbolic_reuses += ws.stats.fine_symbolic_reuses;
             agg.positivity_caps_applied += ws.stats.positivity_caps_applied;
+            agg.sum_absorbed_cells += ws.stats.sum_absorbed_cells;
+            agg.interface_fallback_steps += ws.stats.interface_fallback_steps;
+            agg.interface_retries += ws.stats.interface_retries;
         }
         eprintln!("{}", agg.summary_line());
         out.multirate_stats = Some(agg);

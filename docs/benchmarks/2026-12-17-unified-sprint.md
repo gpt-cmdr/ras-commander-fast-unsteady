@@ -66,4 +66,6 @@ remaining gap is the one `docs/known-gaps.md` records for same-mesh connections.
 - The oneMKL subnormal flush stays opt-in, although it is bitwise and 25 % faster on the 980k-cell
   plan. The 292k-cell plan is unchanged by it.
 - Multirate screening stays behind `--allow-unqualified-feature solver.multirate_screening`. It
-  runs 2.7–3.3× faster than faer 8c, but at screening accuracy, not parity.
+  runs 2.7–3.3× faster than faer 8c, but at screening accuracy, not parity. Both multirate rows
+  predate the stability limit at the edge of the fast cells ([known gaps](../known-gaps.md)) and
+  have not been rerun.
