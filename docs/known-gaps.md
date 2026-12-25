@@ -934,9 +934,6 @@ agreement and the isolated outlier count side by side.
     0.19 (M = 8) on p06, where rain wets every cell; 0.83 (M = 8) on the first 24 h of BaldEagle p03,
     which stays mostly dry. A deep, connected channel gains nothing: every macro-step there runs as
     fine steps.
-  - **Open defect.** The coarse solve can end a run with `DW coarse multirate volume balance did not
-    converge`, as on p03 at M = 4 (hour 9.8). It judges whether an old factorization still fits by the
-    whole diagonal, where large conductances hide a change of storage.
 - **AMG solvers (`--solver amg`, `--solver gpu-amg`) are opt-in, experimental and capped at L2.**
   A run with either solver reports an accuracy tier of `unqualified` for now: the earlier L2 entry
   for `gpu-amg` on the diffusion wave came from a build that was never distributed, and it returns

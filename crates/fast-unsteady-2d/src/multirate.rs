@@ -2492,4 +2492,50 @@ mod tests {
         let error = total_volume(&area, &end.stage) - before - gained;
         assert!(error.abs() < 1e-9 * before, "volume error {error} ft^3");
     }
+
+    /// Two equal cells whose storage slope grows tenfold at 1 ft each get 12 ft^3, so nothing flows
+    /// between them and both end at 1.07 ft. With a large conductance the slope is a small part of
+    /// the matrix diagonal, and a factor kept from below 1 ft cannot see it change.
+    #[test]
+    fn coarse_solve_refactors_when_a_storage_slope_jumps() {
+        let mut area = synthetic_strip(&[10.0; 2], &[0.0; 2], 10.0, 0.03);
+        let volumes = std::sync::Arc::make_mut(&mut area.tables.cell_volume);
+        volumes.ranges = vec![0..3, 0..3, 3..3, 3..3];
+        volumes.values = vec![[0.0, 0.0], [1.0, 10.0], [2.0, 110.0]];
+        for conductance in [0.0, 100.0, 2000.0, 20000.0] {
+            let mut engine = DiffusionWave::new(&area, test_solver()).unwrap();
+            let between = if conductance == 0.0 {
+                FaceTerm::Closed
+            } else {
+                FaceTerm::Interior { conductance }
+            };
+            let step = engine
+                .step_coarse_with_flux_register(
+                    &[0.5; 2],
+                    &[0.5; 2],
+                    &[false; 2],
+                    &[],
+                    &[FaceTerm::Closed, between, FaceTerm::Closed],
+                    &[12.0; 2],
+                    StepControls {
+                        seconds: 1.0,
+                        theta: 1.0,
+                        volume_tolerance: 1e-9,
+                        stage_tolerance: 1e-9,
+                        max_iterations: 40,
+                        native_iteration_cap: false,
+                        native_partial_structure_seeds: false,
+                    },
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("conductance {conductance}: {e}"));
+            for stage in &step.stage {
+                assert!(
+                    (stage - 1.07).abs() < 1e-9,
+                    "conductance {conductance}: stages {:?}, not 1.07 ft",
+                    step.stage
+                );
+            }
+        }
+    }
 }

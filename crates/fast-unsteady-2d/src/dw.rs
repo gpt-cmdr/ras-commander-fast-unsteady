@@ -2001,12 +2001,14 @@ impl<'a> DiffusionWave<'a> {
         let mut iterations = 0;
         let mut correction;
         let has_stage_faces = !stage_faces.is_empty();
-        // Spectrally-guarded Fixed-L*L^T PCG (DD.1): reuse the initial coarse Cholesky
-        // factor across inner Newton iterations k >= 1 via 1-3 PCG iterations when only a
-        // small subset of cells cross subgrid elevation knots, falling back to a fresh
-        // factorization whenever the diagonal shift is broad or PCG stalls.
+        // Keep a Cholesky factor over inner Newton iterations while every storage slope stays near
+        // the one it was factored with. The conductances are fixed within an outer iteration, so
+        // `matrix = diag(slope) + P` with one semidefinite `P`, and bounds on the slope ratios
+        // bound the whole matrix. The diagonal itself would hide them: where conductances dominate
+        // it, a slope can jump tenfold and move the diagonal by a few percent.
         let mut has_factor = false;
-        let mut factored_diag = vec![0.0_f64; n];
+        let mut storage_slope = vec![0.0_f64; n];
+        let mut factored_slope = vec![0.0_f64; n];
         let mut full_diag = vec![0.0_f64; n];
         let mut pcg_r = Vec::new();
         let mut pcg_z = Vec::new();
@@ -2059,13 +2061,15 @@ impl<'a> DiffusionWave<'a> {
             // Lock active (fine+buffer) cells to exact identity row with zero RHS so
             // delta[i] = 0.0 identically and S is strictly decoupled from A.
             for (i, &active) in is_active.iter().enumerate() {
+                storage_slope[i] = self.storage.values[i].1;
                 if active {
                     self.matrix.values[diagonal[i]] = 1.0;
                     rhs[i] = 0.0;
                     pressure_diag[i] = 0.0;
+                    storage_slope[i] = 0.0;
                 } else if stage[i] < beds.levels()[i] {
-                    self.matrix.values[diagonal[i]] =
-                        DRAINED_SLOPE_FRACTION * self.storage.values[i].1 + pressure_diag[i];
+                    storage_slope[i] *= DRAINED_SLOPE_FRACTION;
+                    self.matrix.values[diagonal[i]] = storage_slope[i] + pressure_diag[i];
                 }
             }
             drop(p_rows);
@@ -2150,20 +2154,15 @@ impl<'a> DiffusionWave<'a> {
             let mut solved_via_reuse = false;
             if has_factor {
                 let mut max_sym_ratio = 1.0_f64;
-                for i in 0..n {
-                    let d = self.matrix.values[diagonal[i]];
-                    full_diag[i] = d;
-                    if !is_active[i] {
-                        let df = factored_diag[i];
-                        let sym_ratio = if d > 0.0 && df > 0.0 {
-                            (d / df).max(df / d)
-                        } else {
-                            f64::INFINITY
-                        };
-                        if sym_ratio > max_sym_ratio {
-                            max_sym_ratio = sym_ratio;
-                        }
-                    }
+                for (&now, &factored) in storage_slope.iter().zip(&factored_slope) {
+                    let ratio = if now == factored {
+                        1.0
+                    } else if now > 0.0 && factored > 0.0 {
+                        (now / factored).max(factored / now)
+                    } else {
+                        f64::INFINITY
+                    };
+                    max_sym_ratio = max_sym_ratio.max(ratio);
                 }
                 if max_sym_ratio <= 1.50 {
                     // Tight two-sided spectral equivalence (M / 1.5 <= A <= 1.5 M):
@@ -2178,6 +2177,9 @@ impl<'a> DiffusionWave<'a> {
                     // immediate fresh factorization is both faster and quadratically convergent.
                     let b_norm2: f64 = rhs.iter().map(|&x| x * x).sum();
                     if b_norm2 > 0.0 {
+                        for (dst, &slot) in full_diag.iter_mut().zip(diagonal) {
+                            *dst = self.matrix.values[slot];
+                        }
                         pcg_r.resize(n, 0.0);
                         pcg_z.resize(n, 0.0);
                         pcg_p.resize(n, 0.0);
@@ -2257,9 +2259,7 @@ impl<'a> DiffusionWave<'a> {
                 self.solver
                     .factor_solve_analyzed(&self.matrix, rhs, delta)
                     .map_err(|e| e.to_string())?;
-                for (dst, &slot) in factored_diag.iter_mut().zip(diagonal.iter()) {
-                    *dst = self.matrix.values[slot];
-                }
+                factored_slope.copy_from_slice(&storage_slope);
                 has_factor = true;
             }
             drop(p_solve);
