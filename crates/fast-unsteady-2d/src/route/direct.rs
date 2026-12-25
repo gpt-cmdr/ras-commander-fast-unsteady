@@ -125,7 +125,6 @@ pub(super) fn solve(
         same_mesh_cap_rows: None,
         unqualified_used: Vec::new(),
         truncated_hours: None,
-        multirate_stats: None,
     })
 }
 

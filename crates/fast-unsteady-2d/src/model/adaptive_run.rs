@@ -65,8 +65,6 @@ pub struct CourantOutput {
     /// blocks (`blocks[0]`, `blocks[1]`); the fixed block is resampled when the tree is built.
     /// Held here, not per area, because the series span the regions of every area.
     pub calibration_regions: Option<RegionOutput>,
-    /// Telemetry from the opt-in multirate screening engine (`None` in default parity mode).
-    pub multirate_stats: Option<crate::multirate::MultirateStats>,
     /// Rows of every same-mesh connection (area order, as on a fixed step): one at the start
     /// and one after each accepted step, so row `k` is the state of computation row `k`. Empty
     /// without a same-mesh connection; only the diffusion-wave Courant loop steps one.
@@ -76,14 +74,15 @@ pub struct CourantOutput {
 impl Model {
     /// Why the Courant loop refuses this model's connections, if it does. `route::two_d_route`
     /// asks the same question, so `capabilities` and `solve` agree. Same-mesh connections are
-    /// stepped by the diffusion-wave loop; the multirate screening engine and the
-    /// VRAM-resident driver keep refusing them (`courant_connection_refusal_without_same_mesh`).
+    /// stepped by the diffusion-wave loop; the VRAM-resident driver keeps refusing them
+    /// (`courant_connection_refusal_without_same_mesh`).
     pub(crate) fn courant_connection_refusal(&self) -> Result<(), String> {
         courant_connections_refused(self.mesh_links.len(), self.pool_connection.is_some(), 0)
     }
 
-    /// [`Self::courant_connection_refusal`] for the Courant drivers that do not step same-mesh
-    /// connections (the multirate screening engine).
+    /// [`Self::courant_connection_refusal`] for the Courant driver that does not step same-mesh
+    /// connections (the VRAM-resident driver).
+    #[cfg(feature = "gpu-amg")]
     pub(crate) fn courant_connection_refusal_without_same_mesh(&self) -> Result<(), String> {
         courant_connections_refused(
             self.mesh_links.len(),
@@ -127,20 +126,6 @@ impl Model {
         allow_short_step: bool,
         checkpoints: &Checkpoints,
     ) -> Result<Option<CourantOutput>, String> {
-        if let Some(config) = self.screening {
-            if checkpoints.is_active() {
-                return Err("slab checkpoints do not apply to multirate screening".into());
-            }
-            return self
-                .run_native_courant_multirate(
-                    make_solver,
-                    hydrograph_seconds,
-                    profile_interval,
-                    allow_short_step,
-                    config,
-                )
-                .map(Some);
-        }
         let settings = self
             .native_courant
             .ok_or("the plan does not select Courant stepping")?;
@@ -247,7 +232,6 @@ impl Model {
                 .collect(),
             areas: Vec::new(),
             calibration_regions: None,
-            multirate_stats: None,
             same_mesh_steps: Vec::new(),
         };
         // Same-mesh connections: the gates and crest faces run inside `AreaRun::advance` at the
@@ -666,445 +650,6 @@ impl Model {
         }
         Ok(step_courant)
     }
-
-    /// Opt-in `FluxReg-IMR-DW` conservative multirate screening driver (`TM.3` + `TM.4`).
-    /// Only invoked when `self.screening` is explicitly enabled via
-    /// `--allow-unqualified-feature solver.multirate_screening`.
-    fn run_native_courant_multirate(
-        &self,
-        make_solver: fn() -> Box<dyn LinearSolver>,
-        hydrograph_seconds: i64,
-        profile_interval: i64,
-        allow_short_step: bool,
-        config: crate::multirate::ScreeningConfig,
-    ) -> Result<CourantOutput, String> {
-        let settings = self
-            .native_courant
-            .ok_or("multirate screening requires a Courant-stepping plan")?;
-        if self.restart.is_some() {
-            return Err("ic.restart_file: multirate screening does not resume a restart".into());
-        }
-        if self.internal_lines.iter().any(|lines| !lines.is_empty()) {
-            return Err(format!(
-                "{}: multirate screening does not step internal boundary-condition lines",
-                crate::boundary::INTERNAL_LINE_KEY
-            ));
-        }
-        self.courant_connection_refusal_without_same_mesh()?;
-        let accept_native = crate::adaptive::courant_accept_native_from_env()?;
-        let courant_scale = match self.ruleset {
-            RuleSet::Hecras66 => 0.5,
-            RuleSet::Hecras70 => 1.0,
-        };
-        let mut clock = NativeStepController::with_ladder(
-            settings,
-            self.base_step_seconds,
-            self.output_seconds,
-            self.rules,
-            accept_native,
-        )?;
-        let span = self.end - self.start;
-        let end_ticks = clock
-            .ticks(span)
-            .ok_or("the simulation window is off the Courant step grid")?;
-        if hydrograph_seconds <= 0 || span % hydrograph_seconds != 0 {
-            return Err("the hydrograph interval must divide the simulation window".into());
-        }
-        if profile_interval <= 0 || span % profile_interval != 0 {
-            return Err(
-                "the instantaneous profile interval must divide the simulation window".into(),
-            );
-        }
-        let times = axis(self.start, self.end, self.output_seconds)?;
-        let base_ticks = times
-            .iter()
-            .map(|&t| clock.ticks(t - self.start))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("base output instants are off the Courant step grid")?;
-        let instants: Vec<i64> = (0..=span / hydrograph_seconds)
-            .map(|k| k * hydrograph_seconds)
-            .collect();
-        let profile_instants: Vec<i64> = (0..=span / profile_interval)
-            .map(|k| k * profile_interval)
-            .collect();
-        let mut hydrograph_rows = AdaptiveSchedule::new(hydrograph_seconds);
-        let mut profile_rows = AdaptiveSchedule::new(profile_interval);
-
-        let workers = worker_pool(self.hydraulic_threads)?;
-        let mut runs = Vec::with_capacity(self.geometry.areas.len());
-        let mut workspaces = Vec::with_capacity(self.geometry.areas.len());
-        for i in 0..self.geometry.areas.len() {
-            let warm_step = self.areas[i].warm_step_seconds.min(clock.next_seconds());
-            let run = self.start_area_with_warm_step(
-                i,
-                times.len(),
-                make_solver(),
-                true,
-                workers.clone(),
-                None,
-                warm_step,
-            )?;
-            let ws =
-                crate::multirate::MultirateWorkspace::new(run.geometry, &run.forcing, config.ratio);
-            runs.push(run);
-            workspaces.push(ws);
-        }
-        let mut region_run = self
-            .calibration
-            .as_ref()
-            .map(|regions| RegionRun::new(regions, &mut runs));
-        let mut out = CourantOutput {
-            base_times: Vec::with_capacity(times.len()),
-            base_rows: Vec::with_capacity(times.len()),
-            base_steps: Vec::with_capacity(times.len()),
-            computation_seconds: vec![0.0],
-            computation_days: vec![self.start_day()],
-            courant: vec![(0.0, 0, -1)],
-            hydrograph_times: Vec::with_capacity(instants.len()),
-            hydrograph_rows: Vec::with_capacity(instants.len()),
-            adaptive_rows: Vec::new(),
-            adaptive_seconds: Vec::new(),
-            adaptive_days: Vec::new(),
-            adaptive_steps: Vec::new(),
-            profile_seconds: Vec::new(),
-            profile_days: Vec::new(),
-            profile_steps: Vec::new(),
-            short_steps: 0,
-            face_courant: runs
-                .iter()
-                .map(|run| {
-                    let faces = run.geometry.mesh.faces.len();
-                    (vec![0.0; faces], vec![0.0; faces])
-                })
-                .collect(),
-            areas: Vec::new(),
-            calibration_regions: None,
-            multirate_stats: None,
-            same_mesh_steps: Vec::new(),
-        };
-        let mut area_courant = vec![(0.0_f32, 0_i32); runs.len()];
-        let mut ticks = 0_i64;
-        let mut hours = 0.0_f64;
-        let mut row = 0_usize;
-        let mut accepted_step = clock.next_seconds() as f32;
-        let mut next_instant = 0_usize;
-        let mut next_profile = 0_usize;
-        let mut adaptive_written = vec![true];
-        let mut recorded_at = 0_i64;
-
-        for (run, &courant) in runs.iter_mut().zip(&area_courant) {
-            record_adaptive(run, courant)?;
-            copy_adaptive_to_fixed(run, 0)?;
-            run.hand_on()?;
-        }
-        if let Some(regions) = &mut region_run {
-            regions.write(1, 0.0, &runs);
-        }
-        let start_day = self.start_day();
-        push_adaptive_row(&mut out, 0, 0.0, start_day, clock.next_seconds() as f32);
-        push_profile_row(&mut out, 0.0, start_day, clock.next_seconds() as f32);
-        out.hydrograph_times.push(self.start);
-        out.hydrograph_rows.push(0);
-        next_instant += 1;
-        next_profile += 1;
-
-        let tick_seconds = clock.tick_seconds();
-        let max_ladder_ticks = clock.max_ladder_ticks();
-        let max_courant_setting = clock.settings().maximum;
-        let mut progress = Progress::start(span)?;
-
-        for (&output_time, &target) in times.iter().zip(&base_ticks) {
-            while ticks < target {
-                if accept_native && let Err(stop) = short_step_check(hours, clock.next_seconds()) {
-                    if !allow_short_step {
-                        return Err(stop);
-                    }
-                    out.short_steps += 1;
-                }
-                let predicted = clock.predicted_hours();
-                let fine_ticks = clock.next_ticks();
-                let remaining = target - ticks;
-                let (macro_ticks, substeps) = if let Some(target_dt) = config.macro_dt_seconds {
-                    let desired = (target_dt / tick_seconds).round().max(1.0) as i64;
-                    let cap = desired.min(remaining);
-                    let m = (cap / fine_ticks).max(1);
-                    if m * fine_ticks <= remaining {
-                        (m * fine_ticks, m as usize)
-                    } else {
-                        (remaining, 1)
-                    }
-                } else if config.ratio <= 1 {
-                    let mt = fine_ticks.min(remaining);
-                    (mt, 1)
-                } else {
-                    // Multirate macro-step = ratio * fine_ticks, capped at base-output boundary
-                    // and 600s (10 min) so rainfall/hydrograph forcing resolution stays sharp.
-                    let max_macro_ticks =
-                        ((600.0 / tick_seconds).round() as i64).max(max_ladder_ticks);
-                    let cap_ticks = max_macro_ticks.min(remaining);
-                    let m = ((cap_ticks / fine_ticks).max(1) as usize).min(config.ratio.max(1));
-                    let mt = (m as i64) * fine_ticks;
-                    if mt <= remaining {
-                        (mt, m)
-                    } else {
-                        (remaining, 1)
-                    }
-                };
-                let next = ticks + macro_ticks;
-                let next_hours = if next == end_ticks {
-                    span as f64 / 3600.0
-                } else {
-                    hours + (macro_ticks as f64 * tick_seconds) / 3600.0
-                };
-                let step_hours = next_hours - hours;
-                let step_seconds = step_hours * 3600.0;
-                let t0 = hours * 3600.0;
-                let t1 = next_hours * 3600.0;
-
-                let (inside, on_end) = instants_in_step(&clock, &instants, &mut next_instant, next);
-                let (profile_inside, profile_on_end) =
-                    instants_in_step(&clock, &profile_instants, &mut next_profile, next);
-                if accept_native {
-                    let needs_start = inside.iter().any(|&instant| {
-                        let at = instant as f64;
-                        at - t0 <= HYDROGRAPH_SNAP_SECONDS || t1 - at > HYDROGRAPH_SNAP_SECONDS
-                    });
-                    if needs_start && recorded_at != ticks {
-                        for (run, &courant) in runs.iter_mut().zip(&area_courant) {
-                            record_adaptive(run, courant)?;
-                        }
-                        adaptive_written.push(false);
-                        recorded_at = ticks;
-                    }
-                } else {
-                    let skips_start = |instant: &i64| {
-                        let at = *instant as f64;
-                        at - t0 > HYDROGRAPH_SNAP_SECONDS && t1 - at <= ADAPTIVE_START_SKIP_SECONDS
-                    };
-                    if inside.iter().any(|instant| !skips_start(instant)) {
-                        for (run, &courant) in runs.iter_mut().zip(&area_courant) {
-                            record_adaptive(run, courant)?;
-                        }
-                        if let Some(regions) = &mut region_run {
-                            regions.write(1, hours, &runs);
-                        }
-                        push_adaptive_row(&mut out, row, t0, hours / 24.0, accepted_step);
-                    }
-                    if profile_inside.iter().any(|instant| !skips_start(instant)) {
-                        push_profile_row(&mut out, t0, hours / 24.0, accepted_step);
-                    }
-                }
-
-                let mut accepted = Vec::with_capacity(runs.len());
-                let mut step_courant: StepCourant = (0.0, 0, -1);
-                for (i, (area, ws)) in runs.iter_mut().zip(&mut workspaces).enumerate() {
-                    if let Some(rain) = &self.precipitation {
-                        area.rain_sources(rain, i, hours, next_hours, step_seconds)?;
-                        for (rate, cell) in area.sources.iter_mut().zip(&area.geometry.mesh.cells) {
-                            if !rate.is_finite() || *rate < 0.0 {
-                                return Err("rainfall requires finite nonnegative rates".into());
-                            }
-                            *rate *= f64::from(cell.surface_area);
-                        }
-                    }
-                    area.stepped = true;
-                    let result = ws.step_macro(
-                        area.geometry,
-                        &mut area.engine,
-                        &mut area.forcing,
-                        &area.state,
-                        &area.sources,
-                        t0,
-                        t1,
-                        step_seconds,
-                        substeps,
-                        area.controls,
-                        max_courant_setting,
-                        courant_scale,
-                        self.corrections.bc_withdrawal_volume,
-                        config,
-                    )?;
-                    let day = (next_hours as f32) / 24.0;
-                    let (values, days) = &mut out.face_courant[i];
-                    let corrections = self.corrections;
-                    let fine_dt = step_seconds / (substeps as f64);
-                    let _ = area.forcing.visit_face_courants(
-                        fine_dt,
-                        &result.state.discharge,
-                        self.rules
-                            .courant_velocity
-                            .then_some(&result.state.stage[..]),
-                        courant_scale,
-                        |face, courant| {
-                            crate::corrections::update_face_courant(
-                                &mut values[face],
-                                &mut days[face],
-                                courant as f32,
-                                day,
-                                corrections,
-                            );
-                        },
-                    );
-                    let (value, face) = result.fine_courant;
-                    area_courant[i] = (value as f32, face.map_or(0, |f| f as i32));
-                    if let Some(face) = face
-                        && (value as f32 > step_courant.0 || step_courant.2 < 0)
-                    {
-                        step_courant = (value as f32, i as i32 + 1, face as i32);
-                    }
-                    accepted.push((result.state, result.boundary_volume));
-                }
-
-                clock.accept_multirate(next, substeps, f64::from(step_courant.0));
-                for (run, (state, boundary_volume)) in runs.iter_mut().zip(accepted) {
-                    run.volume
-                        .accept_multirate(boundary_volume, &run.sources, step_seconds);
-                    run.state = state;
-                    run.last_step_seconds = step_seconds;
-                    if let Some(depths) = &mut run.rain {
-                        for (total, step) in depths.total.iter_mut().zip(&depths.step) {
-                            *total += step;
-                        }
-                    }
-                    if let Some(loss) = &mut run.loss {
-                        loss.accept_trial();
-                    }
-                    run.forcing.accept_flow_stages();
-                    run.output.iterations.push(run.engine.diagnostics());
-                    run.record_summary_seconds(t1);
-                }
-                if let Some(regions) = &mut region_run {
-                    regions.step(&runs, step_hours);
-                }
-                ticks = next;
-                hours = next_hours;
-                accepted_step = step_seconds as f32;
-                row += 1;
-                progress.step(hours, step_seconds);
-                out.computation_seconds.push(t1);
-                out.computation_days.push(hours / 24.0);
-                out.courant.push(step_courant);
-
-                if accept_native {
-                    let writes_row = hydrograph_rows.writes_row(hours, step_hours, predicted);
-                    if writes_row || !inside.is_empty() || on_end.is_some() {
-                        for (run, &courant) in runs.iter_mut().zip(&area_courant) {
-                            record_adaptive(run, courant)?;
-                        }
-                        adaptive_written.push(writes_row);
-                        recorded_at = ticks;
-                        if writes_row {
-                            if let Some(regions) = &mut region_run {
-                                regions.write(1, hours, &runs);
-                            }
-                            push_adaptive_row(&mut out, row, t1, hours / 24.0, step_seconds as f32);
-                        }
-                    }
-                    if profile_rows.writes_row(hours, step_hours, predicted) {
-                        push_profile_row(&mut out, t1, hours / 24.0, step_seconds as f32);
-                    }
-                } else {
-                    if !inside.is_empty() || on_end.is_some() {
-                        for (run, &courant) in runs.iter_mut().zip(&area_courant) {
-                            record_adaptive(run, courant)?;
-                        }
-                        if let Some(regions) = &mut region_run {
-                            regions.write(1, hours, &runs);
-                        }
-                        push_adaptive_row(&mut out, row, t1, hours / 24.0, step_seconds as f32);
-                    }
-                    if !profile_inside.is_empty() || profile_on_end.is_some() {
-                        push_profile_row(&mut out, t1, hours / 24.0, step_seconds as f32);
-                    }
-                }
-                let span_seconds = t1 - t0;
-                for &instant in &inside {
-                    let at = instant as f64;
-                    let source_row = if at - t0 <= HYDROGRAPH_SNAP_SECONDS {
-                        for run in &mut runs {
-                            copy_adaptive_to_fixed(run, 1)?;
-                        }
-                        row - 1
-                    } else if t1 - at <= HYDROGRAPH_SNAP_SECONDS {
-                        for run in &mut runs {
-                            copy_adaptive_to_fixed(run, 0)?;
-                        }
-                        row
-                    } else {
-                        let weight = (at - t0) / span_seconds;
-                        for run in &mut runs {
-                            interpolate_adaptive_to_fixed(run, weight)?;
-                        }
-                        if weight < 0.5 { row - 1 } else { row }
-                    };
-                    out.hydrograph_times.push(self.start + instant);
-                    out.hydrograph_rows.push(source_row);
-                }
-                if let Some(instant) = on_end {
-                    for run in &mut runs {
-                        copy_adaptive_to_fixed(run, 0)?;
-                    }
-                    out.hydrograph_times.push(self.start + instant);
-                    out.hydrograph_rows.push(row);
-                }
-                for run in &runs {
-                    run.hand_on()?;
-                }
-            }
-            for (run, &courant) in runs.iter_mut().zip(&area_courant) {
-                run.record(true, false)?;
-                if let Some(last) = run.output.computations.last_mut() {
-                    last.courant = Some(courant);
-                }
-            }
-            if let Some(regions) = &mut region_run {
-                regions.write(0, hours, &runs);
-            }
-            out.base_times.push(output_time);
-            out.base_rows.push(row);
-            out.base_steps.push(accepted_step);
-        }
-        progress.finish();
-        out.calibration_regions = region_run.map(RegionRun::finish);
-        if let Some(regions) = &out.calibration_regions {
-            check_region_rows(regions, [out.base_times.len(), out.adaptive_days.len()])?;
-        }
-        if adaptive_written.contains(&false) {
-            for run in &mut runs {
-                keep_written_adaptive(run, &adaptive_written)?;
-            }
-        }
-        // Aggregate telemetry across areas (typically 1 area).
-        let mut agg = crate::multirate::MultirateStats {
-            ratio: config.ratio,
-            ..Default::default()
-        };
-        for ws in &workspaces {
-            agg.total_cells += ws.stats.total_cells;
-            agg.macro_steps = agg.macro_steps.max(ws.stats.macro_steps);
-            agg.multirate_split_steps += ws.stats.multirate_split_steps;
-            agg.coarse_only_steps += ws.stats.coarse_only_steps;
-            agg.fine_fallback_steps += ws.stats.fine_fallback_steps;
-            agg.total_fine_substeps += ws.stats.total_fine_substeps;
-            agg.sum_fast_cells += ws.stats.sum_fast_cells;
-            agg.sum_buffer_cells += ws.stats.sum_buffer_cells;
-            agg.sum_active_cells += ws.stats.sum_active_cells;
-            agg.max_active_cells += ws.stats.max_active_cells;
-            agg.fine_symbolic_rebuilds += ws.stats.fine_symbolic_rebuilds;
-            agg.fine_symbolic_reuses += ws.stats.fine_symbolic_reuses;
-            agg.positivity_caps_applied += ws.stats.positivity_caps_applied;
-        }
-        eprintln!("{}", agg.summary_line());
-        out.multirate_stats = Some(agg);
-        out.areas = runs
-            .into_iter()
-            .map(|mut a| {
-                a.output.volume_accounting = a.volume.finish(a.storage());
-                a.output
-            })
-            .collect();
-        Ok(out)
-    }
 }
 
 /// The instants from `instants[*next..]` strictly inside the step ending at tick `end`, and one
@@ -1337,8 +882,8 @@ pub(crate) fn keep_written_rows(output: &mut AreaOutput, written: &[bool]) -> Re
 /// Refuse every connection a Courant driver does not step: two-mesh links and the storage-area
 /// pool always; same-mesh links only for a driver that passes their count. The diffusion-wave
 /// loop passes 0: same-mesh gates and crest faces run inside `AreaRun::advance` at each step's
-/// own length, and the loop records their rows for the result tree. The multirate screening
-/// engine and the VRAM-resident driver record none, so they pass the count and refuse.
+/// own length, and the loop records their rows for the result tree. The VRAM-resident driver
+/// records none, so it passes the count and refuses.
 fn courant_connections_refused(
     mesh_links: usize,
     pool: bool,
@@ -2402,8 +1947,8 @@ mod courant_loop_tests {
         for (mesh_links, pool, same_mesh, names) in [
             (1, false, 0, "1 two-mesh connection(s)"),
             (0, true, 0, "a storage-area connection"),
-            // Only a driver that records no same-mesh rows (multirate screening, the VRAM
-            // driver) passes a same-mesh count; the diffusion-wave loop passes 0.
+            // Only a driver that records no same-mesh rows (the VRAM driver) passes a
+            // same-mesh count; the diffusion-wave loop passes 0.
             (0, false, 1, "1 same-mesh connection(s)"),
             (
                 2,

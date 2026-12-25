@@ -273,8 +273,6 @@ pub(crate) fn takes_value(flag: &str) -> bool {
             | "--rust-mode"
             | "--spd-cache-mb"
             | "--allow-unqualified-feature"
-            | "--screening-ratio"
-            | "--screening-macro-dt"
             | "--repeat"
     )
 }

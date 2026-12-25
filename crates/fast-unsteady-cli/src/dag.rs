@@ -17,7 +17,7 @@
 
 mod graph;
 
-use crate::ensemble;
+use crate::{ensemble, withdrawn};
 use fast_unsteady_2d::hydro::{
     self, BoundaryEntry, Clock, Handoff, HandoffAborted, HydroChannel, InflowSeries, LineKind,
     Location, Member,
@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-const SCHEMA: &str = "fast-unsteady-dag/v1";
+pub(crate) const SCHEMA: &str = "fast-unsteady-dag/v1";
 /// The refusal key of a node that is not a 2D-only plan.
 const NOT_2D: &str = "dag.node_not_2d";
 const UNKNOWN_OUTFLOW: &str = "dag.unknown_outflow_line";
@@ -435,6 +435,17 @@ fn open_plans(
 /// Reads and checks the graph and every plan it names, and lays out the solves.
 fn prepare(req: &Request) -> Result<Prepared, Stop> {
     let graph = Graph::read(&req.graph)?;
+    // `main` refuses the withdrawn mode on the command line; a node can still ask for it.
+    let asked: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.allow.iter().any(|key| key == withdrawn::MULTIRATE_KEY))
+        .map(|(name, _)| format!("the key {} of node {name:?}", withdrawn::MULTIRATE_KEY))
+        .collect();
+    if let Some(refusal) = withdrawn::multirate_refusal(&asked) {
+        let refusal = Refusal::new(refusal.key, refusal.detail, Vec::new());
+        return Err(Stop::Refused(vec![refusal]));
+    }
     let storms = req.storms(&graph)?;
     let order: Vec<String> = graph
         .order()

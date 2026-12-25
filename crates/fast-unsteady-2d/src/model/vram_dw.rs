@@ -2919,7 +2919,6 @@ impl Model {
             face_courant: vec![(vec![0.0; mesh.faces.len()], vec![0.0; mesh.faces.len()])],
             areas: Vec::new(),
             calibration_regions: None,
-            multirate_stats: None,
             same_mesh_steps: Vec::new(),
         };
         // Slot 0 is the Base Output block and slot 1 the DSS Adaptive Hydrograph Output

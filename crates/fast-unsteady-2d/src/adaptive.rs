@@ -332,47 +332,6 @@ impl NativeStepController {
         self.level > self.settings.max_doublings as i32
     }
 
-    /// The Courant bounds and halving/doubling settings of this controller.
-    pub fn settings(&self) -> NativeCourantControls {
-        self.settings
-    }
-
-    /// The largest step on the controller's ladder, in ticks.
-    pub fn max_ladder_ticks(&self) -> i64 {
-        self.largest_ticks()
-    }
-
-    /// Apply the Courant limits after an opt-in multirate macro-step covering `substeps`
-    /// fine intervals of the current fine step width, ending at `elapsed_ticks`.
-    ///
-    /// Halves at most once if `fine_courant` exceeds the maximum, and counts `substeps` low
-    /// intervals toward doubling (doubling at most once when `elapsed_ticks` aligns with the
-    /// doubled grid).
-    pub fn accept_multirate(&mut self, elapsed_ticks: i64, substeps: usize, fine_courant: f64) {
-        let low = if self.rules.ladder_edges {
-            fine_courant > 0.0 && fine_courant <= f64::from(self.settings.minimum as f32)
-        } else {
-            fine_courant < self.settings.minimum
-        };
-        if low {
-            let add = u32::try_from(substeps.max(1)).unwrap_or(u32::MAX);
-            self.low_courant_steps = self.low_courant_steps.saturating_add(add);
-            let step = self.next_ticks();
-            if self.level < self.top_level
-                && self.low_courant_steps >= self.settings.count_to_double
-                && elapsed_ticks % (2 * step) == 0
-            {
-                self.level += 1;
-                self.low_courant_steps = 0;
-            }
-        } else {
-            self.low_courant_steps = 0;
-            if fine_courant > self.settings.maximum && self.level > self.floor_level() {
-                self.level -= 1;
-            }
-        }
-    }
-
     /// Apply the limits to the following interval. The observed step remains accepted.
     pub fn accept(&mut self, elapsed_ticks: i64, courant: f64) {
         let low = if self.rules.ladder_edges {

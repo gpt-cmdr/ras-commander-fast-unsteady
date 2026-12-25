@@ -1960,9 +1960,6 @@ pub const GPU_SWE_ENV: &str = "FAST_UNSTEADY_GPU_SWE";
 pub fn gpu_swe_env() -> bool {
     std::env::var(GPU_SWE_ENV).is_ok_and(|v| v.trim() == "1")
 }
-/// Opt-in key for the experimental conservative multirate diffusion-wave screening engine
-/// (`FluxReg-IMR-DW`). Unqualified: no regulatory accuracy tier is claimed.
-pub use crate::multirate::UNQUALIFIED_MULTIRATE_SCREENING;
 /// Marks a run that an opt-in slab checkpoint (`model::slab`: a slab started from or ended at
 /// a state file, or a state injected mid-run) altered.
 pub const UNQUALIFIED_SLAB_CHECKPOINT: &str = "run.slab_checkpoint";
@@ -2914,7 +2911,7 @@ fn stash_model(bundle: &Bundle, model: Model) {
 /// routed, planned on the model `build` read (left in place for `solve`): the request, the
 /// refusal if any, and the outputs it will write. `None` for another engine, a plan without a
 /// restart request, or a bundle `build` did not read. A refusal only the run can find (a
-/// multirate screening run, a missing checkpoint) is reported by `solve`.
+/// missing checkpoint) is reported by `solve`.
 pub fn planned_restart_write(
     bundle: &Bundle,
     engine: Engine,
@@ -3120,8 +3117,6 @@ pub struct Solved {
     pub unqualified_used: Vec<&'static str>,
     /// The hours of [`crate::bench_window::STOP_AFTER_HOURS_ENV`] when it cut the run short.
     pub truncated_hours: Option<f64>,
-    /// Telemetry from the opt-in multirate screening engine (`None` in default parity mode).
-    pub multirate_stats: Option<crate::multirate::MultirateStats>,
 }
 
 /// The line-stage warnings of every 2D area of a run.
@@ -3293,9 +3288,6 @@ pub struct Switches {
     /// Step a standalone SWE-ELM / SWE-LIA plan on the VRAM-resident CUDA engine when the
     /// backend is `gpu-amg-vram` ([`UNQUALIFIED_GPU_SWE`]).
     pub gpu_swe: bool,
-    /// Opt-in conservative multirate screening engine (`FluxReg-IMR-DW`), strictly `None` by
-    /// default so regulatory-parity execution is bitwise unchanged.
-    pub screening_multirate: Option<crate::multirate::ScreeningConfig>,
 }
 
 /// The command-line flag for `Switches::unverified_first_row`.
@@ -3429,12 +3421,6 @@ pub fn solve_with(
             crate::bench_window::STOP_AFTER_HOURS_ENV
         ));
     }
-    if switches.screening_multirate.is_some() && engine != Engine::DiffusionWave {
-        return Err(format!(
-            "{UNQUALIFIED_MULTIRATE_SCREENING}: multirate screening applies only to the standalone 2D diffusion-wave engine, not {}",
-            engine.name()
-        ));
-    }
     #[cfg(feature = "mkl-link")]
     let _mkl_threads = (backend == Backend::Mkl)
         .then(|| FixedMklThreads::new(mkl_threads(engine, physical_cells(bundle).ok())));
@@ -3457,14 +3443,6 @@ pub fn solve_with(
             model.set_dw_opt_ins(dw_opt_ins);
             model.unverified_first_row = switches.unverified_first_row;
             model.hydraulic_threads = threads;
-            if let Some(cfg) = switches.screening_multirate {
-                if model.native_courant.is_none() {
-                    return Err(format!(
-                        "{UNQUALIFIED_MULTIRATE_SCREENING}: multirate screening currently requires a Courant-stepping 2D diffusion-wave plan"
-                    ));
-                }
-                model.screening = Some(cfg);
-            }
             // Before any reader of the window (restart targets, clocks, result axes).
             let mut truncated_hours = None;
             if let Some(hours) = stop_after
@@ -3489,7 +3467,6 @@ pub fn solve_with(
                 Vec::new()
             };
             let mut unqualified_used = Vec::new();
-            let mut multirate_stats = None;
             // Slab checkpoints (`model::slab`), all off unless their variables are set.
             // Refused rather than ignored where the hooks are not wired in.
             let checkpoints = crate::model::slab::Checkpoints::from_env()?;
@@ -3627,10 +3604,6 @@ pub fn solve_with(
                 if output.short_steps > 0 {
                     unqualified_used.push(UNQUALIFIED_SHORT_STEP);
                 }
-                if output.multirate_stats.is_some() {
-                    unqualified_used.push(UNQUALIFIED_MULTIRATE_SCREENING);
-                    multirate_stats = output.multirate_stats.clone();
-                }
                 let run_s = start.elapsed().as_secs_f64();
                 let restart_output = writer.map(|writer| {
                     writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
@@ -3683,7 +3656,6 @@ pub fn solve_with(
                 same_mesh_cap_rows: model.same_mesh_cap_rows(),
                 unqualified_used,
                 truncated_hours,
-                multirate_stats,
             })
         }
         Engine::SweElm | Engine::SweLia | Engine::CoupledSweElm => {
@@ -3772,7 +3744,6 @@ pub fn solve_with(
                     .chain(truncated_hours.map(|_| crate::bench_window::TRUNCATED_WINDOW_KEY))
                     .collect(),
                 truncated_hours,
-                multirate_stats: None,
             })
         }
         Engine::CoupledDiffusionWave => {
@@ -3795,7 +3766,6 @@ pub fn solve_with(
                 same_mesh_cap_rows: None,
                 unqualified_used: Vec::new(),
                 truncated_hours: None,
-                multirate_stats: None,
             })
         }
         Engine::CoupledFv1dDiffusionWave => {
@@ -3829,7 +3799,6 @@ pub fn solve_with(
                 same_mesh_cap_rows: None,
                 unqualified_used: vec![Gate::CoupledFv1d.name()],
                 truncated_hours: None,
-                multirate_stats: None,
             })
         }
         Engine::DirectCoupledDiffusionWave => direct::solve(bundle, backend, dw_opt_ins),
