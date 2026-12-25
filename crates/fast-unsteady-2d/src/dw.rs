@@ -31,7 +31,15 @@ pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
 pub(crate) const DRAINED_SLOPE_FRACTION: f64 = 1e-6;
 
 /// Volume tolerance (ft) that the multirate solves aim for, where the plan's own is not tighter.
-pub(crate) const MULTIRATE_TOLERANCE: f64 = 1e-6;
+const MULTIRATE_TOLERANCE: f64 = 1e-6;
+
+/// Corrections that a multirate solve may always take, because it goes further than the plan asks.
+pub(crate) const MULTIRATE_ITERATIONS: usize = 20;
+
+/// What rounding can leave of a balance, as a multiple of `f64::EPSILON` x conductances x stage. A
+/// stage holds no more digits than that, so once a deep pool is nearly level and its faces are
+/// stiff, further corrections only move the residual about, between 1 and 3 on BaldEagle p06.
+const ROUNDING_LEVEL: f64 = 4.0;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TransferMode {
@@ -225,12 +233,44 @@ impl WorstResidual {
             self.volume_ft3 = other.volume_ft3;
         }
     }
+}
 
-    /// Whether every row is within `tolerance` (ft) after `solves` corrections. Without any, all
-    /// rows have to hold exactly.
-    pub(crate) fn accepted(&self, solves: usize, tolerance: f64) -> bool {
-        (solves > 0 || self.volume_ft3 == 0.0) && self.depth_ft < tolerance
+/// The balance of one cell in a multirate solve.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BalanceRow {
+    /// Volume (ft^3) by which it is off.
+    pub residual: f64,
+    /// Area (ft^2) that makes a depth of it, as for [`WorstResidual::depth_ft`].
+    pub area: f64,
+    /// Sum of the conductances (ft^2) in the row.
+    pub conductance: f64,
+    pub stage: f64,
+}
+
+impl BalanceRow {
+    /// The most (ft^3) that a solved row is off. A solve with a kept factor stops just below what
+    /// it is given, so this is well below a loose `tolerance` (ft) of the plan: 1e-6 ft, or the
+    /// level of rounding where that is higher. It is never above the plan's.
+    fn limit(self, tolerance: f64) -> f64 {
+        let rounding = ROUNDING_LEVEL * f64::EPSILON * self.conductance * self.stage.abs();
+        (MULTIRATE_TOLERANCE * self.area)
+            .max(rounding)
+            .min(tolerance * self.area)
     }
+}
+
+/// Whether all `rows` are solved after `solves` corrections, and then the most (ft^3) that their
+/// residuals can add up to. Without any correction, every balance has to hold exactly.
+pub(crate) fn solved_rows(
+    mut rows: impl Iterator<Item = BalanceRow>,
+    solves: usize,
+    tolerance: f64,
+) -> Option<f64> {
+    rows.try_fold(0.0, |allowed, row| {
+        let limit = row.limit(tolerance);
+        let solved = row.residual == 0.0 || solves > 0 && row.residual.abs() <= limit;
+        solved.then_some(allowed + limit)
+    })
 }
 
 /// What the last [`DiffusionWave::step_coarse_with_flux_register`] did (multirate only). The row
@@ -242,7 +282,7 @@ pub(crate) struct CoarseSolve {
     pub outward: Vec<(usize, f64)>,
     /// The worst accepted row.
     pub worst: WorstResidual,
-    /// The most (ft^3) that the residuals of rows within the tolerance can add up to.
+    /// The most (ft^3) that the residuals of solved rows can add up to.
     pub allowed_ft3: f64,
     /// Matrix rows factored.
     pub factored_rows: u64,
@@ -2192,15 +2232,14 @@ impl<'a> DiffusionWave<'a> {
             let worst = WorstResidual::of(rhs, residual_area);
             drop(p_scan);
 
-            // A solve with a kept factor stops just below its tolerance, so aim well below the
-            // plan's own. That one will do in the second half of the iterations: on a deep level
-            // pool, rounding alone can hold the residual above the aim.
-            let tolerance = if 2 * inner_iterations < controls.max_iterations {
-                controls.volume_tolerance.min(MULTIRATE_TOLERANCE)
-            } else {
-                controls.volume_tolerance
-            };
-            if worst.accepted(inner_iterations, tolerance) {
+            let slow_rows = (0..n).filter(|&i| !is_active[i]).map(|i| BalanceRow {
+                residual: rhs[i],
+                area: residual_area[i],
+                conductance: pressure_diag[i],
+                stage: stage[i],
+            });
+            let allowed = solved_rows(slow_rows, inner_iterations, controls.volume_tolerance);
+            if let Some(allowed_ft3) = allowed {
                 // Without StageFace outer-weight changes, once the nonlinear volume balance
                 // residual on S is within tolerance, the discrete conservation equation is
                 // solved; skip redundant outer-2 full-mesh solves.
@@ -2223,11 +2262,7 @@ impl<'a> DiffusionWave<'a> {
                         self.coarse_solve.outward.push((index, before + after));
                     }
                     self.coarse_solve.worst = worst;
-                    let slow_rows = residual_area.iter().zip(is_active);
-                    self.coarse_solve.allowed_ft3 = tolerance
-                        * slow_rows
-                            .filter_map(|(area, active)| (!active).then_some(area))
-                            .sum::<f64>();
+                    self.coarse_solve.allowed_ft3 = allowed_ft3;
                     if let Some(tracked) = self.volume_stage.as_mut() {
                         tracked.copy_from_slice(&stage);
                     }
@@ -2256,7 +2291,7 @@ impl<'a> DiffusionWave<'a> {
                 has_factor = false;
                 continue;
             }
-            if inner_iterations == controls.max_iterations {
+            if inner_iterations == controls.max_iterations.max(MULTIRATE_ITERATIONS) {
                 break;
             }
 
@@ -2937,6 +2972,35 @@ mod tests {
         assert_eq!(on.stage, [101.0, 100.5]);
     }
 
+    /// A row may be off by 1e-6 ft, by the rounding of its terms where that is more, and by the
+    /// plan's tolerance where that is less.
+    #[test]
+    fn a_row_is_solved_to_1e_6_ft_or_to_rounding() {
+        let row = |residual, conductance| BalanceRow {
+            residual,
+            area: 100.0,
+            conductance,
+            stage: -500.0,
+        };
+        let solved = |residual, conductance, tolerance| {
+            solved_rows([row(residual, conductance)].into_iter(), 1, tolerance).is_some()
+        };
+        assert!(solved(-0.99e-4, 0.0, 0.01) && !solved(-1.01e-4, 0.0, 0.01));
+        assert!(solved(0.99e-5, 0.0, 1e-7) && !solved(1.01e-5, 0.0, 1e-7));
+        // 0.11 ft^3, so that four of them are 0.0044 ft.
+        let rounding = f64::EPSILON * 1e12 * 500.0;
+        assert!(solved(3.99 * rounding, 1e12, 0.01) && !solved(4.01 * rounding, 1e12, 0.01));
+        assert!(solved(0.399, 1e12, 0.004) && !solved(0.401, 1e12, 0.004));
+        // Before any correction only exact balances will do. The limits of all rows add up.
+        let rows = [row(0.0, 0.0), row(0.0, 1e12)];
+        let allowed = solved_rows(rows.into_iter(), 0, 0.01).unwrap();
+        assert!(
+            (allowed - (1e-4 + 4.0 * rounding)).abs() < 1e-12,
+            "{allowed}"
+        );
+        assert_eq!(solved_rows([row(1e-9, 0.0)].into_iter(), 0, 0.01), None);
+    }
+
     #[test]
     fn no_row_hides_from_the_worst_residual() {
         let worst = WorstResidual::of(&[0.0, -3.0, 1.0], &[0.0, 100.0, 10.0]);
@@ -2946,10 +3010,6 @@ mod tests {
             volume_ft3: 3.0,
         };
         assert_eq!(worst, expected);
-        assert!(worst.accepted(1, 0.11) && !worst.accepted(1, 0.1));
-        // Before any correction only an exact balance will do.
-        assert!(!worst.accepted(0, 0.11));
-        assert!(WorstResidual::of(&[0.0], &[0.0]).accepted(0, 1e-9));
         // No tolerance takes a row that is not a number, or water without an area.
         for (volume, area) in [
             (f64::NAN, 1.0),
@@ -2959,7 +3019,13 @@ mod tests {
         ] {
             let broken = WorstResidual::of(&[1e9, volume], &[1.0, area]);
             assert_eq!(broken.cell, 1);
-            assert!(!broken.accepted(1, f64::INFINITY));
+            let row = BalanceRow {
+                residual: volume,
+                area,
+                conductance: 0.0,
+                stage: 500.0,
+            };
+            assert_eq!(solved_rows([row].into_iter(), 1, f64::INFINITY), None);
         }
     }
 }

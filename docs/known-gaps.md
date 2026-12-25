@@ -931,10 +931,12 @@ agreement and the isolated outlier count side by side.
     cells included, and the volume error of every step must stay within what such residuals can add
     up to. A split that fails is taken in fine steps of the whole mesh, and a fine step that fails
     in halves, down to 1/64 of it. After that the run stops and says which balance did not close.
-    The tolerance is 1e-6 ft, or the plan's if that is tighter. For slow cells and whole-mesh steps
-    the plan's is enough once half of the iterations are used. The summary reports `unsolved`,
-    `halved`, the worst residual and the volume error. The warm-up and ratio 1 run on the default
-    solver, whose own test leaves out dry cells, and are not in these numbers.
+    The tolerance is 1e-6 ft, or the plan's if that is tighter. In a deep, nearly level pool the
+    digits of a stage end before that, so a row there is solved once it is down to the rounding of
+    its own terms, within the plan's tolerance. A plan that asks for less than rounding leaves is
+    refused. The summary reports `unsolved`, `halved`, the worst residual and the volume error. The
+    warm-up and ratio 1 run on the default solver, whose own test leaves out dry cells, and are not
+    in these numbers.
   - **What the limit does not cover.** It is derived by hand, not machine-checked, for a closed
     basin without rain, inflow or outflow whose balances are solved exactly. There, with theta 1,
     the potential energy of the water cannot rise. With theta below 1 this holds only where wetted
