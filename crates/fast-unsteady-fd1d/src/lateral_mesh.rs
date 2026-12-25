@@ -822,14 +822,27 @@ fn spans(crest: &[[f32; 2]]) -> Vec<[[f32; 2]; 2]> {
 pub(crate) struct BreachRuns {
     pub(crate) weirs: Vec<LateralMesh>,
     pub(crate) pipes: Vec<MeshPipe>,
+    /// `pipes` of the step's minimum-error iteration.
+    best_pipes: Vec<MeshPipe>,
     progress: Vec<Progress>,
 }
 
 impl BreachRuns {
+    /// Keep the pipe flows of the present iteration as the best so far.
+    pub(crate) fn save(&mut self) {
+        self.best_pipes.copy_from_slice(&self.pipes);
+    }
+
+    /// Take back the pipe flows [`Self::save`] kept, as the crest transfers are.
+    pub(crate) fn restore(&mut self) {
+        self.pipes.copy_from_slice(&self.best_pipes);
+    }
+
     pub(crate) fn new(closed: &[LateralMesh]) -> Self {
         Self {
             weirs: closed.to_vec(),
             pipes: vec![MeshPipe::default(); closed.len()],
+            best_pipes: vec![MeshPipe::default(); closed.len()],
             progress: vec![Progress::default(); closed.len()],
         }
     }
@@ -1810,6 +1823,16 @@ mod tests {
         assert!((flow - 61.942886).abs() < 0.01, "{flow}");
         assert!((area - 11.111395).abs() < 1e-3 && slope > 0.0);
         assert!(closed.pipe_flow(&[947.00934; 2], 943.2413).is_none());
+    }
+
+    #[test]
+    fn a_restored_iteration_has_its_own_pipe_flow() {
+        let mut runs = super::BreachRuns::new(&[breached(true)]);
+        runs.pipes[0].flow = 61.9;
+        runs.save();
+        runs.pipes[0].flow = 75.0;
+        runs.restore();
+        assert_eq!(runs.pipes[0].flow, 61.9);
     }
 
     #[test]

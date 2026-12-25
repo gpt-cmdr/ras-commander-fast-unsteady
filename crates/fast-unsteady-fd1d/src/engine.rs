@@ -1084,6 +1084,7 @@ impl<'m> Engine<'m> {
                 self.best_dzc.copy_from_slice(&self.dzc);
                 self.best_dqc.copy_from_slice(&self.dqc);
                 self.pools.save();
+                self.mesh_breaches.save();
                 self.crossing_best.clear();
                 for bridge in m.bridges.values() {
                     let [u, d] = [bridge.upstream, bridge.downstream];
@@ -1111,6 +1112,7 @@ impl<'m> Engine<'m> {
             self.dzc.copy_from_slice(&self.best_dzc);
             self.dqc.copy_from_slice(&self.best_dqc);
             self.pools.restore();
+            self.mesh_breaches.restore();
             if let Some((exchange, best)) = mesh.as_mut().zip(best_transfer.as_ref()) {
                 exchange.transfers.clone_from_slice(best);
             }
