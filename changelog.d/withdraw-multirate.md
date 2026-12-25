@@ -15,8 +15,9 @@
   `FAST_UNSTEADY_2D_FLUXREG_IMR=1` end `capabilities`, `solve`, `time`, `solve-ensemble` and
   `solve-dag` with exit code 3 and a short message, before a plan is opened or a file is written.
   The key in the `allow` list of a `solve-dag` node does the same.
-- **The default solver is unchanged.** Its result files for the public BaldEagle plans p03, p06, p18
-  and p19 are byte-identical to those of the build before this change.
+- **Runs without the mode are unchanged.** For the public BaldEagle plans p03, p06, p18 and p19, whole
+  events, the result files are byte-identical to those of the build before this change (single-rate,
+  faer, one thread). An independent review found the same for p18 and p19 with oneMKL.
 - **The code** is kept for experiments only, on the branch
   `experimental/multirate-not-for-project-use`.
 
