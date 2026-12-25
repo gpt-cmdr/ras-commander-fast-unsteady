@@ -12,9 +12,35 @@ const MULTIRATE_SWITCHES: [&str; 2] = [
     "FAST_UNSTEADY_SCREENING_MULTIRATE",
     "FAST_UNSTEADY_2D_FLUXREG_IMR",
 ];
+/// The options that take a path or a name, which may look like an option: `--out --screening-ratio`
+/// names a file. The value of any other option cannot, so an old option there is still refused.
+const PATH_OPTIONS: [&str; 7] = [
+    "--out",
+    "--out-dir",
+    "--x",
+    "--ic-oracle",
+    "--bundles",
+    "--manifest",
+    "--graph",
+];
+
+/// `args` without the options that take a path or a name and without their values.
+fn without_paths(args: &[String]) -> Vec<&str> {
+    let mut rest = Vec::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        if PATH_OPTIONS.contains(&arg) {
+            it.next();
+        } else {
+            rest.push(arg);
+        }
+    }
+    rest
+}
 
 /// Everything in the arguments and the environment that asks for the mode.
 pub fn multirate_requests(args: &[String], get: Env) -> Vec<String> {
+    let args = without_paths(args);
     let mut found = Vec::new();
     if args
         .windows(2)
@@ -23,7 +49,7 @@ pub fn multirate_requests(args: &[String], get: Env) -> Vec<String> {
         found.push(format!("--allow-unqualified-feature {MULTIRATE_KEY}"));
     }
     for option in MULTIRATE_OPTIONS {
-        if args.iter().any(|a| a == option) {
+        if args.contains(&option) {
             found.push(option.to_owned());
         }
     }
@@ -51,4 +77,51 @@ pub fn multirate_refusal(requests: &[String]) -> Option<SettingRefusal> {
             requests.join(", ")
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requests(args: &[&str]) -> Vec<String> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        multirate_requests(&args, &|_| None)
+    }
+
+    /// A path or a name may look like an option. An old option that follows it still counts.
+    #[test]
+    fn a_path_is_no_request() {
+        let allow = "--allow-unqualified-feature";
+        for option in PATH_OPTIONS {
+            for value in [MULTIRATE_OPTIONS[0], MULTIRATE_OPTIONS[1], allow, option] {
+                let command = ["solve", "x.hdf", option, value];
+                let with = |more: &[&str]| requests(&[&command[..], more].concat());
+                assert!(with(&[]).is_empty(), "{command:?}");
+                for old in MULTIRATE_OPTIONS {
+                    assert_eq!(with(&[old, "4"]), [old], "{command:?}");
+                }
+                let key = format!("{allow} {MULTIRATE_KEY}");
+                assert_eq!(with(&[allow, MULTIRATE_KEY]), [key], "{command:?}");
+            }
+        }
+    }
+
+    /// Any other option stops at such a value, so the old option in its place is still named.
+    #[test]
+    fn an_old_option_in_the_place_of_another_value_is_a_request() {
+        for option in [
+            "--solver",
+            "--threads",
+            "--jobs",
+            "--allow-unqualified-feature",
+        ] {
+            for old in MULTIRATE_OPTIONS {
+                assert_eq!(
+                    requests(&["solve", "x.hdf", option, old, "4"]),
+                    [old],
+                    "{option}"
+                );
+            }
+        }
+    }
 }

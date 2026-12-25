@@ -175,6 +175,26 @@ fn a_graph_node_that_asks_for_the_mode_is_refused() {
     assert_eq!(scratch.names(), ["graph.json"]);
 }
 
+/// `--out --screening-ratio` names a file. The command goes on to the plan, which does not exist.
+/// The option itself is still refused after such a name.
+#[test]
+fn a_file_named_like_an_old_option_is_no_request() {
+    let plain = run(&["solve", PLAN, "--out", "unused.hdf"], None);
+    assert_ne!(plain.status.code(), Some(3));
+    for name in [
+        "--screening-ratio",
+        "--screening-macro-dt",
+        "--allow-unqualified-feature",
+    ] {
+        let args = ["solve", PLAN, "--out", name];
+        let done = run(&args, None);
+        assert_eq!(done.status.code(), plain.status.code(), "{name}");
+        assert_eq!(done.stderr, plain.stderr, "{name}");
+        let both = run(&[&args[..], &["--screening-ratio", "4"]].concat(), None);
+        assert_refused(&both, "Remove --screening-ratio, and run");
+    }
+}
+
 /// A switch that is off, and a variable that only tuned the mode, never turned it on: the command
 /// goes on to the plan, which does not exist.
 #[test]
