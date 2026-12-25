@@ -181,12 +181,70 @@ pub(crate) struct StageFace {
     pub elevation: f64,
 }
 
-/// What the last [`DiffusionWave::step_coarse_with_flux_register`] applied (multirate only).
+/// The worst row of a multirate solve. Dry cells count: a cell that runs dry in the step still has
+/// a balance, and water missing from it would be water made.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WorstResidual {
+    /// Largest volume residual as a depth (ft): over the wetted area of the cell, or a tenth of its
+    /// whole area where that is more. The volume tolerance limits this depth.
+    pub depth_ft: f64,
+    /// The cell of that row.
+    pub cell: usize,
+    /// Largest volume residual (ft^3) of any row.
+    pub volume_ft3: f64,
+}
+
+impl WorstResidual {
+    /// A row that is not a number is the worst of all, so that no tolerance accepts it.
+    pub(crate) fn of(residual: &[f64], residual_area: &[f64]) -> Self {
+        let mut worst = Self::default();
+        for (cell, (volume, area)) in residual.iter().zip(residual_area).enumerate() {
+            let volume_ft3 = volume.abs();
+            let depth_ft = if volume_ft3 == 0.0 {
+                0.0
+            } else {
+                (volume_ft3 / area).abs()
+            };
+            worst.include(Self {
+                depth_ft,
+                cell,
+                volume_ft3,
+            });
+        }
+        worst
+    }
+
+    pub(crate) fn include(&mut self, other: Self) {
+        if other.depth_ft.total_cmp(&self.depth_ft).is_gt() {
+            (self.depth_ft, self.cell) = (other.depth_ft, other.cell);
+        }
+        if other.volume_ft3.total_cmp(&self.volume_ft3).is_gt() {
+            self.volume_ft3 = other.volume_ft3;
+        }
+    }
+
+    /// Whether every row is within `tolerance` (ft) after `solves` corrections. Without any, all
+    /// rows have to hold exactly.
+    pub(crate) fn accepted(&self, solves: usize, tolerance: f64) -> bool {
+        (solves > 0 || self.volume_ft3 == 0.0) && self.depth_ft < tolerance
+    }
+}
+
+/// What the last [`DiffusionWave::step_coarse_with_flux_register`] did (multirate only). The row
+/// counts hold for a solve that failed too, the rest only for an accepted one.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CoarseSolve {
     /// Volume (ft^3) that left through each external boundary face of a slow cell: the terms of the
     /// accepted balance, at the stage the solve reached before it is floored at the bed.
     pub outward: Vec<(usize, f64)>,
+    /// The worst accepted row.
+    pub worst: WorstResidual,
+    /// The most (ft^3) that the residuals of rows within the tolerance can add up to.
+    pub allowed_ft3: f64,
+    /// Matrix rows factored.
+    pub factored_rows: u64,
+    /// Matrix rows solved with a kept factor.
+    pub back_solved_rows: u64,
 }
 
 /// Switch for a rule, on by default: each stage is floored at the cell minimum before the
@@ -821,6 +879,11 @@ impl<'a> DiffusionWave<'a> {
 
     pub(crate) fn coarse_solve(&self) -> &CoarseSolve {
         &self.coarse_solve
+    }
+
+    /// Record the worst row of all solves in a multirate macro-step, not of the last one alone.
+    pub(crate) fn record_worst_residual(&mut self, worst: WorstResidual) {
+        self.diagnostics.residual = (worst.depth_ft as f32, worst.cell as i32);
     }
 
     pub(crate) fn outer_reference(&self) -> &[f64] {
@@ -1933,6 +1996,8 @@ impl<'a> DiffusionWave<'a> {
         stage_faces.clear();
         self.matrix.values.fill(0.0);
         self.coarse_solve.outward.clear();
+        self.coarse_solve.factored_rows = 0;
+        self.coarse_solve.back_solved_rows = 0;
 
         for (index, (&term, face)) in face_terms.iter().zip(&mesh.faces).enumerate() {
             let [a, b] = face.cells;
@@ -2112,7 +2177,7 @@ impl<'a> DiffusionWave<'a> {
             drop(p_product);
 
             let p_scan = crate::prof::phase("dw.residual_scan");
-            let (maximum_volume_residual, all_cells_depth, residual_depth, scanned) = residual_scan(
+            (.., correction) = residual_scan(
                 parallel.map(|(pool, _)| pool),
                 beds.levels(),
                 rhs,
@@ -2121,14 +2186,10 @@ impl<'a> DiffusionWave<'a> {
                 outer_stage,
                 Some(is_active),
             );
-            correction = scanned;
+            let worst = WorstResidual::of(rhs, residual_area);
             drop(p_scan);
 
-            // Every cell counts, unlike in the native test: water missing from a drained cell
-            // would be water made.
-            let converged_inner = (inner_iterations > 0 || maximum_volume_residual == 0.0)
-                && all_cells_depth < controls.volume_tolerance;
-            if converged_inner {
+            if worst.accepted(inner_iterations, controls.volume_tolerance) {
                 // Without StageFace outer-weight changes, once the nonlinear volume balance
                 // residual on S is within tolerance, the discrete conservation equation is
                 // solved; skip redundant outer-2 full-mesh solves.
@@ -2150,6 +2211,12 @@ impl<'a> DiffusionWave<'a> {
                             stage_weight(index, outer_iterations) * (stage[cell] - elevation);
                         self.coarse_solve.outward.push((index, before + after));
                     }
+                    self.coarse_solve.worst = worst;
+                    let slow_rows = residual_area.iter().zip(is_active);
+                    self.coarse_solve.allowed_ft3 = controls.volume_tolerance
+                        * slow_rows
+                            .filter_map(|(area, active)| (!active).then_some(area))
+                            .sum::<f64>();
                     if let Some(tracked) = self.volume_stage.as_mut() {
                         tracked.copy_from_slice(&stage);
                     }
@@ -2157,7 +2224,7 @@ impl<'a> DiffusionWave<'a> {
                     self.diagnostics = dw_iteration_record(
                         iterations,
                         outer_iterations - 1,
-                        residual_depth,
+                        (worst.depth_ft, worst.cell as i32),
                         correction,
                         true,
                         100.0,
@@ -2169,7 +2236,7 @@ impl<'a> DiffusionWave<'a> {
                         stage,
                         face_terms,
                         iterations,
-                        maximum_volume_residual,
+                        worst.volume_ft3,
                     ));
                 }
                 outer_stage.copy_from_slice(&stage);
@@ -2201,6 +2268,7 @@ impl<'a> DiffusionWave<'a> {
                     // 1 exact backsolve (~6x cheaper than refactor, zero SpMV) gives fast
                     // inexact-Newton contraction.
                     self.solver.solve(rhs, delta).map_err(|e| e.to_string())?;
+                    self.coarse_solve.back_solved_rows += n as u64;
                     crate::prof::count("dw.multirate_chord_reuse", 1);
                     solved_via_reuse = true;
                 } else if max_sym_ratio <= 4.0 {
@@ -2221,6 +2289,7 @@ impl<'a> DiffusionWave<'a> {
                         self.solver
                             .solve(&pcg_r, &mut pcg_z)
                             .map_err(|e| e.to_string())?;
+                        self.coarse_solve.back_solved_rows += n as u64;
                         pcg_p.copy_from_slice(&pcg_z);
                         let mut rz: f64 = pcg_r.iter().zip(&pcg_z).map(|(&a, &b)| a * b).sum();
                         let mut ok = rz > 0.0 && rz.is_finite();
@@ -2265,6 +2334,7 @@ impl<'a> DiffusionWave<'a> {
                                 self.solver
                                     .solve(&pcg_r, &mut pcg_z)
                                     .map_err(|e| e.to_string())?;
+                                self.coarse_solve.back_solved_rows += n as u64;
                                 let rz_new: f64 =
                                     pcg_r.iter().zip(&pcg_z).map(|(&a, &b)| a * b).sum();
                                 if !(rz_new > 0.0 && rz_new.is_finite()) {
@@ -2288,6 +2358,7 @@ impl<'a> DiffusionWave<'a> {
             }
             if !solved_via_reuse {
                 crate::prof::count("dw.multirate_fresh_factor", 1);
+                self.coarse_solve.factored_rows += n as u64;
                 self.solver
                     .factor_solve_analyzed(&self.matrix, rhs, delta)
                     .map_err(|e| e.to_string())?;
@@ -2853,6 +2924,32 @@ mod tests {
         // The returned stage is floored either way.
         assert_eq!(off.stage, [101.0, 100.5]);
         assert_eq!(on.stage, [101.0, 100.5]);
+    }
+
+    #[test]
+    fn no_row_hides_from_the_worst_residual() {
+        let worst = WorstResidual::of(&[0.0, -3.0, 1.0], &[0.0, 100.0, 10.0]);
+        let expected = WorstResidual {
+            depth_ft: 0.1,
+            cell: 2,
+            volume_ft3: 3.0,
+        };
+        assert_eq!(worst, expected);
+        assert!(worst.accepted(1, 0.11) && !worst.accepted(1, 0.1));
+        // Before any correction only an exact balance will do.
+        assert!(!worst.accepted(0, 0.11));
+        assert!(WorstResidual::of(&[0.0], &[0.0]).accepted(0, 1e-9));
+        // No tolerance takes a row that is not a number, or water without an area.
+        for (volume, area) in [
+            (f64::NAN, 1.0),
+            (-f64::NAN, 1.0),
+            (1.0, 0.0),
+            (1.0, f64::NAN),
+        ] {
+            let broken = WorstResidual::of(&[1e9, volume], &[1.0, area]);
+            assert_eq!(broken.cell, 1);
+            assert!(!broken.accepted(1, f64::INFINITY));
+        }
     }
 }
 

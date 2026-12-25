@@ -32,8 +32,8 @@
 //! - M. J. Berger & P. Colella (1989), *J. Comput. Phys.* 82(1), 64-84.
 
 use crate::dw::{
-    DRAINED_SLOPE_FRACTION, DiffusionWave, FaceTerm, RESIDUAL_AREA_FRACTION, Step, StepControls,
-    pressure_product,
+    CoarseSolve, DRAINED_SLOPE_FRACTION, DiffusionWave, FaceTerm, RESIDUAL_AREA_FRACTION, Step,
+    StepControls, WorstResidual, pressure_product,
 };
 use crate::dw_partial::variable_pattern_solver;
 use crate::forcing::FaceForcing;
@@ -50,6 +50,12 @@ const EXCHANGE_SELECT: f64 = 1.0;
 /// Exchange above which a finished split step is dropped: the sharp stability limit. The factor
 /// of 2 over [`EXCHANGE_SELECT`] is the room for conductances and wetted areas to move in a step.
 const EXCHANGE_LIMIT: f64 = 2.0;
+
+/// How often a full-mesh step that does not solve is cut in half before the run stops.
+const MAX_HALVINGS: u32 = 6;
+
+/// Rounding in a water balance, as a part of the volumes it adds up.
+const BALANCE_ROUNDING: f64 = 1e-12;
 
 /// Explicit unqualified-feature opt-in key for the multirate screening engine.
 pub const UNQUALIFIED_MULTIRATE_SCREENING: &str = "solver.multirate_screening";
@@ -218,10 +224,50 @@ pub struct MultirateStats {
     /// slow cell held. The macro-step is then tried again with more cells in `A`, or taken in fine
     /// steps.
     pub interface_retries: usize,
+    /// The part of `interface_retries` that only the end stages called for, after the coarse solve.
+    pub late_interface_retries: usize,
+    /// Macro-steps, split or whole, dropped because a solve missed its tolerance in some row or the
+    /// water balance did not close. They are taken in fine steps instead.
+    pub unsolved_macro_steps: usize,
+    /// Full-mesh steps dropped for the same reasons and taken again as two halves.
+    pub halved_steps: usize,
+    /// Why the first of these steps was dropped.
+    pub first_unsolved: Option<String>,
+    /// The worst row of all accepted solves. Like the fields below, not measured for ratio 1, which
+    /// is the default solver.
+    pub worst_residual: WorstResidual,
+    /// Largest volume error (ft^3) of an accepted step: the water its cells gained beyond the
+    /// sources and the net boundary inflow.
+    pub max_volume_error_ft3: f64,
+    /// The volume errors of all accepted steps added up, with their signs (ft^3).
+    pub net_volume_error_ft3: f64,
+    /// Matrix rows factored, for dropped attempts too.
+    pub factored_rows: u64,
+    /// The part of `factored_rows` spent on dropped attempts.
+    pub dropped_rows: u64,
+    /// Matrix rows solved with a factor kept from an earlier iteration.
+    pub back_solved_rows: u64,
 }
 
 impl MultirateStats {
-    /// Mean fraction of physical cells in `A = F U B` across all macro-steps.
+    fn count_rows(&mut self, solve: &CoarseSolve) {
+        self.factored_rows += solve.factored_rows;
+        self.back_solved_rows += solve.back_solved_rows;
+    }
+
+    /// Count an attempt that is not kept and the rows it factored since `before`.
+    fn drop_rows(&mut self, before: u64) {
+        self.dropped_rows += self.factored_rows - before;
+    }
+
+    fn accept(&mut self, worst: WorstResidual, volume_error: f64) {
+        self.worst_residual.include(worst);
+        self.max_volume_error_ft3 = self.max_volume_error_ft3.max(volume_error.abs());
+        self.net_volume_error_ft3 += volume_error;
+    }
+
+    /// Mean fraction of physical cells that took fine steps across all macro-steps: `A` in a split,
+    /// every cell in a fine fallback step and none in a coarse one.
     pub fn mean_active_fraction(&self) -> f64 {
         if self.macro_steps == 0 || self.total_cells == 0 {
             return 0.0;
@@ -229,7 +275,7 @@ impl MultirateStats {
         self.sum_active_cells as f64 / (self.macro_steps as f64 * self.total_cells as f64)
     }
 
-    /// Peak fraction of physical cells in `A = F U B` on any macro-step.
+    /// Peak fraction of physical cells that took fine steps on any macro-step.
     pub fn max_active_fraction(&self) -> f64 {
         if self.total_cells == 0 {
             return 0.0;
@@ -243,7 +289,10 @@ impl MultirateStats {
             "multirate-screening ratio={} macro_steps={} split={} coarse_only={} fallback={} \
              fine_substeps={} active_frac_mean={:.4}% active_frac_max={:.4}% \
              max_active_cells={}/{} fine_sym_rebuilds={} fine_sym_reuses={} positivity_caps={} \
-             absorbed_cells={} interface_fallback={} interface_retries={}",
+             absorbed_cells={} interface_fallback={} interface_retries={} late_retries={} \
+             unsolved={} halved={} worst_residual_ft={:.3e} worst_residual_ft3={:.3e} \
+             max_volume_error_ft3={:.3e} net_volume_error_ft3={:.3e} factored_rows={} \
+             dropped_rows={} back_solved_rows={}",
             self.ratio,
             self.macro_steps,
             self.multirate_split_steps,
@@ -260,6 +309,16 @@ impl MultirateStats {
             self.sum_absorbed_cells,
             self.interface_fallback_steps,
             self.interface_retries,
+            self.late_interface_retries,
+            self.unsolved_macro_steps,
+            self.halved_steps,
+            self.worst_residual.depth_ft,
+            self.worst_residual.volume_ft3,
+            self.max_volume_error_ft3,
+            self.net_volume_error_ft3,
+            self.factored_rows,
+            self.dropped_rows,
+            self.back_solved_rows,
         )
     }
 }
@@ -316,7 +375,7 @@ pub(crate) enum PartitionKind {
     Empty,
     /// Active region `A` exceeds `max_fast_fraction`: fall back to `M` fine steps. `stiff` when
     /// the interface guard, not `F U B`, took it over.
-    TooLarge { cells: usize, stiff: bool },
+    TooLarge { stiff: bool },
     /// Non-empty compact active region `A = F U B` ready for `FluxReg-IMR-DW`.
     Split(Box<Partition>),
 }
@@ -432,10 +491,7 @@ pub(crate) fn select_partition(
         return PartitionKind::Empty;
     }
     if fast_count > max_active {
-        return PartitionKind::TooLarge {
-            cells: fast_count,
-            stiff: false,
-        };
+        return PartitionKind::TooLarge { stiff: false };
     }
 
     let mut active_count = fast_count;
@@ -452,10 +508,7 @@ pub(crate) fn select_partition(
                 queue.push_back(other);
                 active_count += 1;
                 if active_count > max_active {
-                    return PartitionKind::TooLarge {
-                        cells: active_count,
-                        stiff: false,
-                    };
+                    return PartitionKind::TooLarge { stiff: false };
                 }
             }
         }
@@ -491,10 +544,7 @@ pub(crate) fn select_partition(
         border.extend(neighbors(mesh, cell));
     }
     if active_count > max_active {
-        return PartitionKind::TooLarge {
-            cells: active_count,
-            stiff: true,
-        };
+        return PartitionKind::TooLarge { stiff: true };
     }
     let absorbed_count = active_count - fast_count - buffer_count;
 
@@ -711,6 +761,44 @@ pub(crate) struct MacroStepResult {
     pub boundary_volume: MacroBoundaryVolume,
 }
 
+/// Why an attempt at a macro-step was dropped. Nothing of it is kept.
+#[derive(Debug)]
+pub(crate) enum Dropped {
+    /// These slow border cells passed [`EXCHANGE_LIMIT`] or gave more water than they held.
+    Interface(Vec<usize>),
+    /// A solve missed its tolerance in some row, or the water balance did not close.
+    Unsolved(String),
+}
+
+/// The volume error (ft^3) of a step: the water its cells gained beyond the sources and what came
+/// in through the boundary, of which `outward` left on balance. More than `allowed` and rounding is
+/// water from nowhere, whatever the residuals say, for instance from raising a stage to its bed.
+fn volume_error(
+    area: &FlowArea,
+    [start, end]: [&[f64]; 2],
+    source_rates: &[f64],
+    seconds: f64,
+    outward: f64,
+    allowed: f64,
+) -> Result<f64, String> {
+    let (mut error, mut gross) = (outward, outward.abs());
+    for (cell, (&from, &to)) in start.iter().zip(end).enumerate() {
+        let curve = area.tables.cell_volume.curve(cell);
+        let surface = f64::from(area.mesh.cells[cell].surface_area);
+        let [before, after] = [from, to].map(|stage| cell_storage(curve, surface, stage).0);
+        let source = seconds * source_rates[cell];
+        error += (after - before) - source;
+        gross += before + after + source.abs();
+    }
+    if error.abs() <= allowed + BALANCE_ROUNDING * gross {
+        Ok(error)
+    } else {
+        Err(format!(
+            "the water balance is off by {error} ft^3, where the solves allow {allowed} ft^3"
+        ))
+    }
+}
+
 /// Reusable workspace for `FluxReg-IMR-DW` on one 2D flow area.
 pub(crate) struct MultirateWorkspace {
     cached_fine: Option<FineSubdomainSolver>,
@@ -821,6 +909,7 @@ impl MultirateWorkspace {
             self.stats.coarse_only_steps += 1;
             self.prev_fast.fill(false);
             return self.run_full_steps(
+                area,
                 engine,
                 forcing,
                 previous,
@@ -848,11 +937,13 @@ impl MultirateWorkspace {
         let max_active = ((n as f64) * config.max_fast_fraction).floor() as usize;
         let fine_dt = macro_dt / (substeps as f64);
 
-        // A dropped split names the cells that the next one takes in. Once the dropped ones have
-        // cost as many rows as the fine steps would, those are taken instead.
+        // A split dropped at its interface names the cells that the next one takes in. By an
+        // estimate that takes one solve per sub-step, the dropped ones may cost as many rows as the
+        // fine steps, which are taken after that. A solve that fails goes to the fine steps at
+        // once: more cells in `A` would not help it.
         let mut stiff_cells = Vec::new();
         let mut spare_rows = n * substeps;
-        let partition = loop {
+        let stiff = loop {
             let partition = select_partition(
                 area,
                 forcing,
@@ -866,84 +957,105 @@ impl MultirateWorkspace {
                 max_active,
                 &stiff_cells,
             );
-            let PartitionKind::Split(split) = partition else {
-                break partition;
+            let rows_before = self.stats.factored_rows;
+            let (attempt, estimated_rows) = match partition {
+                // Every cell satisfies C_macro <= C_max: one coarse step of the full mesh.
+                PartitionKind::Empty => {
+                    let mut boundary_volume = MacroBoundaryVolume::default();
+                    let step = self.solve_full_step(
+                        area,
+                        engine,
+                        forcing,
+                        previous,
+                        source_rates,
+                        macro_controls,
+                        book_withdrawals,
+                        &mut boundary_volume,
+                    );
+                    let result = step.map(|state| {
+                        self.stats.coarse_only_steps += 1;
+                        self.prev_fast.fill(false);
+                        MacroStepResult {
+                            fine_courant: forcing.visit_face_courants(
+                                fine_dt,
+                                &state.discharge,
+                                None,
+                                courant_scale,
+                                |_, _| {},
+                            ),
+                            state,
+                            boundary_volume,
+                        }
+                    });
+                    (result.map_err(Dropped::Unsolved), n)
+                }
+                PartitionKind::Split(split) => {
+                    let attempt = self.run_fluxreg_split_step(
+                        area,
+                        engine,
+                        forcing,
+                        previous,
+                        source_rates,
+                        t_start,
+                        t_end,
+                        macro_dt,
+                        substeps,
+                        macro_controls,
+                        courant_scale,
+                        book_withdrawals,
+                        &split,
+                    )?;
+                    (attempt, split.active_cells.len() * substeps + n)
+                }
+                PartitionKind::TooLarge { stiff } => break stiff,
             };
-            match self.run_fluxreg_split_step(
-                area,
-                engine,
-                forcing,
-                previous,
-                source_rates,
-                t_start,
-                t_end,
-                macro_dt,
-                substeps,
-                macro_controls,
-                courant_scale,
-                book_withdrawals,
-                &split,
-            )? {
+            let dropped = match attempt {
                 Ok(result) => return Ok(result),
-                Err(cells) => stiff_cells.extend(cells),
-            }
-            self.stats.interface_retries += 1;
-            let cells = split.active_cells.len();
-            match spare_rows.checked_sub(cells * substeps + n) {
-                Some(left) => spare_rows = left,
-                None => break PartitionKind::TooLarge { cells, stiff: true },
+                Err(dropped) => dropped,
+            };
+            self.stats.drop_rows(rows_before);
+            match dropped {
+                Dropped::Interface(cells) => {
+                    self.stats.interface_retries += 1;
+                    if estimated_rows >= spare_rows {
+                        break true;
+                    }
+                    spare_rows -= estimated_rows;
+                    stiff_cells.extend(cells);
+                }
+                Dropped::Unsolved(reason) => {
+                    self.stats.unsolved_macro_steps += 1;
+                    self.note_unsolved(t_end, reason);
+                    break false;
+                }
             }
         };
 
-        match partition {
-            PartitionKind::Empty => {
-                // Every cell satisfies C_macro <= C_max: single coarse macro-step on full mesh!
-                self.stats.coarse_only_steps += 1;
-                self.prev_fast.fill(false);
-                let mut boundary_volume = MacroBoundaryVolume::default();
-                let state = self.solve_full_step(
-                    engine,
-                    forcing,
-                    previous,
-                    source_rates,
-                    macro_controls,
-                    book_withdrawals,
-                    &mut boundary_volume,
-                )?;
-                let fine_courant = forcing.visit_face_courants(
-                    fine_dt,
-                    &state.discharge,
-                    None,
-                    courant_scale,
-                    |_, _| {},
-                );
-                Ok(MacroStepResult {
-                    state,
-                    fine_courant,
-                    boundary_volume,
-                })
-            }
-            PartitionKind::TooLarge { cells, stiff } => {
-                // Active region exceeds cap: fall back to M fine steps of the full mesh.
-                self.stats.fine_fallback_steps += 1;
-                self.stats.interface_fallback_steps += usize::from(stiff);
-                self.stats.total_fine_substeps += substeps;
-                self.stats.sum_active_cells += cells as u64;
-                self.stats.max_active_cells = self.stats.max_active_cells.max(cells);
-                self.run_full_steps(
-                    engine,
-                    forcing,
-                    previous,
-                    source_rates,
-                    [t_start, t_end],
-                    substeps,
-                    macro_controls,
-                    courant_scale,
-                    book_withdrawals,
-                )
-            }
-            PartitionKind::Split(_) => unreachable!("split steps are run above"),
-        }
+        self.stats.fine_fallback_steps += 1;
+        self.stats.interface_fallback_steps += usize::from(stiff);
+        self.stats.total_fine_substeps += substeps;
+        self.stats.sum_active_cells += n as u64;
+        self.stats.max_active_cells = n;
+        self.run_full_steps(
+            area,
+            engine,
+            forcing,
+            previous,
+            source_rates,
+            [t_start, t_end],
+            substeps,
+            macro_controls,
+            courant_scale,
+            book_withdrawals,
+        )
+    }
+
+    /// Keep the reason why the first step was dropped as unsolved, with the time it was to end at.
+    fn note_unsolved(&mut self, end: f64, reason: String) {
+        let hours = end / 3600.0;
+        self.stats
+            .first_unsolved
+            .get_or_insert_with(|| format!("step to {hours:.4} h: {reason}"));
     }
 
     /// Whether the volume tally counts boundary `face`. It leaves out the lines that withdraw water
@@ -953,10 +1065,13 @@ impl MultirateWorkspace {
             || self.boundary_lookup[face].is_none_or(|(line, _)| !forcing.withdrawing()[line])
     }
 
-    /// The macro-step `[from, to]` as `parts` equal steps of the whole mesh.
+    /// The macro-step `[from, to]` as `parts` equal steps of the whole mesh. One that does not solve
+    /// is taken again as two halves, [`MAX_HALVINGS`] times over at most, and then the run stops:
+    /// there is no result to go on from. The next part starts at the full length again.
     #[allow(clippy::too_many_arguments)]
     fn run_full_steps(
         &mut self,
+        area: &FlowArea,
         engine: &mut DiffusionWave<'_>,
         forcing: &mut FaceForcing<'_>,
         previous: &Step,
@@ -967,47 +1082,79 @@ impl MultirateWorkspace {
         courant_scale: f64,
         book_withdrawals: bool,
     ) -> Result<MacroStepResult, String> {
-        let seconds = macro_controls.seconds / parts as f64;
-        let controls = StepControls {
-            seconds,
-            ..macro_controls
-        };
+        let part_seconds = macro_controls.seconds / parts as f64;
         let mut boundary_volume = MacroBoundaryVolume::default();
         let mut fine_courant = (0.0_f64, None);
+        let mut worst = WorstResidual::default();
         let mut state: Option<Step> = None;
         for part in 1..=parts {
-            let start = state.as_ref().unwrap_or(previous);
-            let end = if part == parts {
+            let part_end = if part == parts {
                 to
             } else {
-                from + part as f64 * seconds
+                from + part as f64 * part_seconds
             };
-            let implicit = controls.theta * seconds;
-            forcing.update_with_ramp(&start.stage, end, 1.0, None, implicit, &[])?;
-            forcing.limit_withdrawals(&start.discharge, seconds);
-            let next = self.solve_full_step(
-                engine,
-                forcing,
-                start,
-                source_rates,
-                controls,
-                book_withdrawals,
-                &mut boundary_volume,
-            )?;
-            let courant = forcing.visit_face_courants(
-                seconds,
-                &next.discharge,
-                None,
-                courant_scale,
-                |_, _| {},
-            );
-            if courant.0 > fine_courant.0 || fine_courant.1.is_none() {
-                fine_courant = courant;
+            // The part is taken in `pieces` equal steps, and `left` of them are still to do.
+            let (mut pieces, mut left) = (1_u32, 1_u32);
+            while left > 0 {
+                let seconds = part_seconds / f64::from(pieces);
+                let controls = StepControls {
+                    seconds,
+                    ..macro_controls
+                };
+                let start = state.as_ref().unwrap_or(previous);
+                let end = part_end - f64::from(left - 1) * seconds;
+                let implicit = controls.theta * seconds;
+                forcing.update_with_ramp(&start.stage, end, 1.0, None, implicit, &[])?;
+                forcing.limit_withdrawals(&start.discharge, seconds);
+                let rows_before = self.stats.factored_rows;
+                let step = self.solve_full_step(
+                    area,
+                    engine,
+                    forcing,
+                    start,
+                    source_rates,
+                    controls,
+                    book_withdrawals,
+                    &mut boundary_volume,
+                );
+                let next = match step {
+                    Ok(next) => next,
+                    Err(reason) if pieces < 1 << MAX_HALVINGS => {
+                        self.stats.drop_rows(rows_before);
+                        self.stats.halved_steps += 1;
+                        self.note_unsolved(end, reason);
+                        (pieces, left) = (2 * pieces, 2 * left);
+                        continue;
+                    }
+                    Err(reason) => {
+                        return Err(format!(
+                            "multirate screening: the step to {:.4} h does not solve in steps of \
+                             {seconds} s either: {reason}",
+                            end / 3600.0
+                        ));
+                    }
+                };
+                forcing.accept_flow_stages();
+                worst.include(engine.coarse_solve().worst);
+                let courant = forcing.visit_face_courants(
+                    part_seconds,
+                    &next.discharge,
+                    None,
+                    courant_scale,
+                    |_, _| {},
+                );
+                if courant.0 > fine_courant.0 || fine_courant.1.is_none() {
+                    fine_courant = courant;
+                }
+                state = Some(next);
+                left -= 1;
             }
-            state = Some(next);
         }
+        let mut state = state.expect("at least one part");
+        state.maximum_volume_residual = worst.volume_ft3;
+        engine.record_worst_residual(worst);
         Ok(MacroStepResult {
-            state: state.expect("at least one part"),
+            state,
             fine_courant,
             boundary_volume,
         })
@@ -1015,10 +1162,11 @@ impl MultirateWorkspace {
 
     /// One step of the whole mesh with the forcing prepared for it. The solve is the one for the
     /// slow cells of a split, with every cell slow: it counts the balance of dry cells too, which
-    /// the default solver leaves out.
+    /// the default solver leaves out. An error leaves `boundary_volume` as it was.
     #[allow(clippy::too_many_arguments)]
     fn solve_full_step(
-        &self,
+        &mut self,
+        area: &FlowArea,
         engine: &mut DiffusionWave<'_>,
         forcing: &FaceForcing<'_>,
         previous: &Step,
@@ -1028,7 +1176,7 @@ impl MultirateWorkspace {
         boundary_volume: &mut MacroBoundaryVolume,
     ) -> Result<Step, String> {
         let (terms, prepared) = forcing.prepared_terms();
-        let state = engine.step_coarse_with_flux_register(
+        let step = engine.step_coarse_with_flux_register(
             &previous.stage,
             &previous.stage,
             &vec![false; previous.stage.len()],
@@ -1037,13 +1185,25 @@ impl MultirateWorkspace {
             source_rates,
             controls,
             Some(prepared),
+        );
+        let solve = engine.coarse_solve();
+        self.stats.count_rows(solve);
+        let step = step?;
+        let error = volume_error(
+            area,
+            [&previous.stage, &step.stage],
+            source_rates,
+            controls.seconds,
+            solve.outward.iter().map(|&(_, volume)| volume).sum(),
+            solve.allowed_ft3,
         )?;
-        for &(face, outward) in &engine.coarse_solve().outward {
+        self.stats.accept(solve.worst, error);
+        for &(face, outward) in &solve.outward {
             if self.booked(forcing, face, book_withdrawals) {
                 boundary_volume.cross(outward);
             }
         }
-        Ok(state)
+        Ok(step)
     }
 
     /// Execute the coupled `TM.3` + `TM.4` split macro-step:
@@ -1051,8 +1211,8 @@ impl MultirateWorkspace {
     ///    registers `R_f` across `Gamma = partial(A, S)` with `TM.4` positivity protection.
     /// 2. One coarse implicit Casulli macro-step on `S = I \ A` injecting `+R_j` into `partial S`.
     ///
-    /// `Ok(Err(cells))` names the slow border cells that passed [`EXCHANGE_LIMIT`] or gave more
-    /// water than they held. Nothing is accepted then, and the caller starts again from `previous`.
+    /// `Ok(Err(_))` says why the split is dropped: at its interface, or because a solve or the water
+    /// balance failed. Nothing is accepted then, and the caller starts again from `previous`.
     #[allow(clippy::too_many_arguments)]
     fn run_fluxreg_split_step(
         &mut self,
@@ -1069,7 +1229,7 @@ impl MultirateWorkspace {
         courant_scale: f64,
         book_withdrawals: bool,
         partition: &Partition,
-    ) -> Result<Result<MacroStepResult, Vec<usize>>, String> {
+    ) -> Result<Result<MacroStepResult, Dropped>, String> {
         let mesh = &area.mesh;
         let len_a = partition.active_cells.len();
         let fine_dt = macro_dt / (substeps as f64);
@@ -1116,6 +1276,9 @@ impl MultirateWorkspace {
         let mut eval_terms = vec![FaceTerm::Closed; n_eval];
         let mut eval_areas = vec![0.0_f64; n_eval];
         let mut boundary_volume = MacroBoundaryVolume::default();
+        // The worst fine row, and the most that all of them can add to the volume error.
+        let mut worst = WorstResidual::default();
+        let mut allowed_ft3 = 0.0;
 
         // Exact flux registers across Gamma = partial(A, S) and available volume budget on
         // slow border cells partial S (TM.3 + TM.4 positivity guard).
@@ -1221,6 +1384,7 @@ impl MultirateWorkspace {
                 }
             }
 
+            let mut sub_worst = WorstResidual::default();
             for attempt in 0..3 {
                 // Assemble compact |A|-cell SPD M-matrix and RHS target.
                 fine_solver.matrix.values.fill(0.0);
@@ -1333,35 +1497,46 @@ impl MultirateWorkspace {
                             .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[cell].surface_area));
                     }
                     pressure_product(&fine_solver.matrix, &pressure_diag, &stage_a, &mut pressure);
-                    let mut max_vol_res = 0.0_f64;
-                    let mut max_depth_res = 0.0_f64;
-                    for i_loc in 0..len_a {
-                        rhs[i_loc] -= pressure[i_loc];
-                        let abs_r = rhs[i_loc].abs();
-                        if abs_r > max_vol_res {
-                            max_vol_res = abs_r;
-                        }
-                        // A drained cell counts too, or water missing from it would be made.
-                        max_depth_res = max_depth_res.max(abs_r / residual_area[i_loc]);
+                    for (r, p) in rhs.iter_mut().zip(&pressure) {
+                        *r -= p;
                     }
-                    if (iter > 0 || max_vol_res == 0.0) && max_depth_res < fine_vol_tol {
+                    sub_worst = WorstResidual::of(&rhs, &residual_area);
+                    let row = sub_worst.cell;
+                    sub_worst.cell = partition.active_cells[row];
+                    if sub_worst.accepted(iter, fine_vol_tol) {
                         break;
                     }
+                    // No flux has left this sub-step yet, and without a solution none will.
                     if iter == fine_max_iters {
-                        break;
+                        return Ok(Err(Dropped::Unsolved(format!(
+                            "fine sub-step {} of {substeps} did not converge: cell {}, residual {} \
+                             ft^3, stage {} ft",
+                            sub + 1,
+                            sub_worst.cell,
+                            rhs[row],
+                            stage_a[row]
+                        ))));
                     }
-                    fine_solver
-                        .solver
-                        .factor_solve_analyzed(&fine_solver.matrix, &rhs, &mut delta)
-                        .map_err(|e| e.to_string())?;
-                    for i_loc in 0..len_a {
-                        if !delta[i_loc].is_finite() {
-                            return Err(format!(
-                                "cell {}: non-finite fine multirate stage correction",
-                                partition.active_cells[i_loc]
-                            ));
-                        }
-                        stage_a[i_loc] += delta[i_loc];
+                    self.stats.factored_rows += len_a as u64;
+                    let solved = fine_solver.solver.factor_solve_analyzed(
+                        &fine_solver.matrix,
+                        &rhs,
+                        &mut delta,
+                    );
+                    let reason = match solved {
+                        Err(error) => Some(error.to_string()),
+                        Ok(()) => delta.iter().position(|dz| !dz.is_finite()).map(|row| {
+                            format!("cell {}: no stage correction", partition.active_cells[row])
+                        }),
+                    };
+                    if let Some(reason) = reason {
+                        return Ok(Err(Dropped::Unsolved(format!(
+                            "fine sub-step {} of {substeps}: {reason}",
+                            sub + 1
+                        ))));
+                    }
+                    for (z, dz) in stage_a.iter_mut().zip(&delta) {
+                        *z += dz;
                     }
                 }
 
@@ -1399,6 +1574,9 @@ impl MultirateWorkspace {
                     break;
                 }
             }
+
+            worst.include(sub_worst);
+            allowed_ft3 += fine_vol_tol * residual_area.iter().sum::<f64>();
 
             // Accumulate exact interface flux register R_f (BEFORE flooring stage_a so
             // discrete mass balance holds identically per TM.3!).
@@ -1495,7 +1673,7 @@ impl MultirateWorkspace {
         };
         let stiff_cells = past_limit(&previous.stage);
         if !stiff_cells.is_empty() {
-            return Ok(Err(stiff_cells));
+            return Ok(Err(Dropped::Interface(stiff_cells)));
         }
 
         // Step 2: Advance slow bulk S once over macro_dt, injecting exact flux register R_j!
@@ -1510,7 +1688,7 @@ impl MultirateWorkspace {
             .map(|(&cell, &vol)| (cell, vol))
             .collect();
 
-        let mut combined = engine.step_coarse_with_flux_register(
+        let step = engine.step_coarse_with_flux_register(
             &previous.stage,
             &fine_end_stage,
             &partition.is_active,
@@ -1519,12 +1697,34 @@ impl MultirateWorkspace {
             source_rates,
             macro_controls,
             Some(prepared),
-        )?;
+        );
+        let solve = engine.coarse_solve();
+        self.stats.count_rows(solve);
+        let mut combined = match step {
+            Ok(step) => step,
+            Err(reason) => return Ok(Err(Dropped::Unsolved(reason))),
+        };
 
         let stiff_cells = past_limit(&combined.stage);
         if !stiff_cells.is_empty() {
-            return Ok(Err(stiff_cells));
+            self.stats.late_interface_retries += 1;
+            return Ok(Err(Dropped::Interface(stiff_cells)));
         }
+        let error = match volume_error(
+            area,
+            [&previous.stage, &combined.stage],
+            source_rates,
+            macro_dt,
+            ext_bc_vol_a.iter().sum::<f64>()
+                + solve.outward.iter().map(|&(_, volume)| volume).sum::<f64>(),
+            allowed_ft3 + solve.allowed_ft3,
+        ) {
+            Ok(error) => error,
+            Err(reason) => return Ok(Err(Dropped::Unsolved(reason))),
+        };
+        worst.include(solve.worst);
+        self.stats.accept(worst, error);
+        combined.maximum_volume_residual = worst.volume_ft3;
         self.stats.multirate_split_steps += 1;
         self.stats.total_fine_substeps += substeps;
         self.stats.sum_fast_cells += partition.fast_count as u64;
@@ -1556,11 +1756,12 @@ impl MultirateWorkspace {
             |_, _| {},
         );
 
-        for &(face, outward) in &engine.coarse_solve().outward {
+        for &(face, outward) in &solve.outward {
             if self.booked(forcing, face, book_withdrawals) {
                 boundary_volume.cross(outward);
             }
         }
+        engine.record_worst_residual(worst);
 
         Ok(Ok(MacroStepResult {
             state: combined,
@@ -2178,6 +2379,7 @@ mod tests {
                 .unwrap();
             gained += result.boundary_volume.inflow_ft3 - result.boundary_volume.outflow_ft3;
             state = result.state;
+            forcing.accept_flow_stages();
         }
         (state, gained, ws.stats)
     }
@@ -2556,6 +2758,11 @@ mod tests {
             true,
             config,
         )?;
+        // The iteration record shows the worst row of the whole macro-step, too.
+        let worst = ws.stats.worst_residual;
+        let recorded = engine.diagnostics().residual;
+        assert_eq!(recorded, (worst.depth_ft as f32, worst.cell as i32));
+        assert_eq!(result.state.maximum_volume_residual, worst.volume_ft3);
         Ok((result, ws.stats))
     }
 
@@ -2706,5 +2913,179 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An outlet that would take more than its cells hold within one sub-step. That balance has no
+    /// solution, so the step is dropped before it posts a flux, and shorter ones are taken until
+    /// each has one. Kept instead, the split exports 2,412 ft^3 of the 1,000 and reports no residual.
+    #[test]
+    fn an_outlet_takes_no_more_water_than_there_is() {
+        let mut beds = [3.0; 12];
+        beds[10..].fill(0.0);
+        let area = synthetic_strip(&[10.0; 12], &beds, 50.0, 0.03);
+        let mut outlet = west(BoundaryKind::NormalDepth { energy_slope: 0.01 });
+        outlet[0].faces[0].index = 12;
+        let start: Vec<f64> = beds.iter().map(|z| z.max(1.0)).collect();
+        let fine = "step to 0.0111 h: fine sub-step 1 of 4 did not converge: cell";
+        let whole = "step to 0.0111 h: DW coarse multirate volume balance did not converge: cell";
+        // Fast face, sub-steps, seconds, the steps dropped (macro-steps, then full-mesh ones), and
+        // why the first one was.
+        for (fast, substeps, seconds, dropped, reason) in [
+            (&[11][..], 4, 4.0, [0, 0], ""),
+            (&[11], 4, 40.0, [1, 2], fine),
+            (&[], 4, 40.0, [1, 2], whole),
+            (&[], 1, 40.0, [0, 4], whole),
+        ] {
+            let previous = seeded(&area, start.clone(), fast);
+            for theta in [0.6, 1.0] {
+                let limits = [seconds, theta, 1e-9];
+                let config = ScreeningConfig::default();
+                let (end, stats) = one_step(
+                    &area, &outlet, &previous, &[0.0; 12], limits, substeps, config,
+                )
+                .unwrap();
+                let case = format!(
+                    "{fast:?} {seconds} s, theta {theta}: {}",
+                    stats.summary_line()
+                );
+                let left = total_volume(&area, &end.state.stage);
+                let error = 1000.0 - left - end.boundary_volume.outflow_ft3;
+                assert!(error.abs() < 1e-6, "{error} ft^3 lost, {case}");
+                assert_eq!(
+                    [stats.unsolved_macro_steps, stats.halved_steps],
+                    dropped,
+                    "{case}"
+                );
+                assert_eq!(stats.dropped_rows > 0, dropped != [0, 0], "{case}");
+                let first = stats.first_unsolved.unwrap_or_default();
+                let named = [10, 11].map(|cell| format!("{reason} {cell}, residual"));
+                assert!(
+                    reason.is_empty() || named.iter().any(|text| first.starts_with(text)),
+                    "{first}"
+                );
+                // The dry cells solve exactly, so in a split this is the residual of the fine rows.
+                assert!(end.state.maximum_volume_residual > 0.0, "{case}");
+                assert!(stats.worst_residual.cell >= 10, "{case}");
+            }
+        }
+    }
+
+    /// No step is short enough to take water from a dry cell that none can reach. Every path ends in
+    /// an error that names the cell, not in a result.
+    #[test]
+    fn a_balance_without_a_solution_stops_the_run() {
+        let area = synthetic_strip(&[50.0; 6], &[0.0, 0.0, 0.0, 9.0, 0.0, 0.0], 50.0, 0.03);
+        let start = vec![1.0, 1.0, 1.0, 9.0, 0.0, 0.0];
+        let sink = [0.0, 0.0, 0.0, 0.0, 0.0, -0.5];
+        // The sink in the slow part of a split, in a single step and in fine steps of the mesh.
+        for (fast, substeps, max_fast_fraction) in [
+            (&[1][..], 4, 0.9),
+            (&[], 4, 0.9),
+            (&[1], 4, 0.0),
+            (&[], 1, 0.9),
+        ] {
+            let previous = seeded(&area, start.clone(), fast);
+            let config = ScreeningConfig {
+                max_fast_fraction,
+                ..ScreeningConfig::default()
+            };
+            let limits = [8.0, 1.0, 1e-9];
+            let step = one_step(&area, &[], &previous, &sink, limits, substeps, config);
+            let error = step.err().expect("no step balances the sink");
+            assert!(
+                error.contains("does not solve") && error.contains("cell 5"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Volume tables that start 1 ft below the bed. A cell that drains into that part is raised to
+    /// its bed afterwards, which makes water although every solve met its tolerance.
+    #[test]
+    fn water_made_after_the_solve_is_not_accepted() {
+        let mut area = synthetic_strip(&[10.0, 100.0, 1000.0], &[2.0, 1.0, 0.0], 50.0, 0.03);
+        let tables = std::sync::Arc::make_mut(&mut area.tables.cell_volume);
+        for cell in 0..3 {
+            let first = tables.ranges[cell].start;
+            tables.values[first][0] -= 1.0;
+        }
+        let start = vec![2.5, 1.0, 0.0];
+        let before = total_volume(&area, &start);
+        // Fast face, sub-steps, largest active part, and the steps dropped as above. The cell that
+        // drains is a fast one, a slow one, or in a step of the whole mesh.
+        for (fast, substeps, max_fast_fraction, dropped) in [
+            (&[1][..], 4, 0.9, [1, 2]),
+            (&[2], 4, 0.9, [1, 2]),
+            (&[], 4, 0.9, [1, 2]),
+            (&[1], 4, 0.0, [0, 2]),
+            (&[], 1, 0.9, [0, 4]),
+        ] {
+            let previous = seeded(&area, start.clone(), fast);
+            let config = ScreeningConfig {
+                buffer_rings: 0,
+                max_fast_fraction,
+                ..ScreeningConfig::default()
+            };
+            let limits = [256.0, 1.0, 1e-9];
+            let (end, stats) =
+                one_step(&area, &[], &previous, &[0.0; 3], limits, substeps, config).unwrap();
+            let after = total_volume(&area, &end.state.stage);
+            assert!((after - before).abs() < 1e-6, "{before} -> {after} ft^3");
+            let telemetry = stats.summary_line();
+            assert_eq!(
+                [stats.unsolved_macro_steps, stats.halved_steps],
+                dropped,
+                "{telemetry}"
+            );
+            let reason = stats.first_unsolved.unwrap();
+            assert!(reason.contains("the water balance is off by"), "{reason}");
+        }
+    }
+
+    /// Fine steps on the fallback path are the steps of a run without sub-steps, bit for bit: the
+    /// same times, starts and boundary volumes. The inflow line has two faces, whose shares depend
+    /// on the flow stage kept from the step before.
+    #[test]
+    fn fine_fallback_steps_are_single_steps() {
+        let rows = [(30.0, 0.03), (50.0, 0.06)];
+        let area = synthetic_rows(&[100.0; 8], &rows, |_, j| 0.5 * j as f64);
+        let line = [BoundaryLine {
+            name: "In".to_owned(),
+            faces: [0, 9]
+                .map(|index| BoundaryFace {
+                    index,
+                    fraction: 1.0,
+                })
+                .to_vec(),
+            kind: BoundaryKind::Flow {
+                series: crate::boundary::Hydrograph::from_points(
+                    vec![0.0, 0.01],
+                    vec![90.0, 190.0],
+                ),
+                energy_slope: 0.001,
+            },
+        }];
+        let start: Vec<f64> = (0..16).map(|cell| 1.0 + 0.1 * (cell % 8) as f64).collect();
+        let run = |fast, seconds, steps, max_fast_fraction| {
+            let config = ScreeningConfig {
+                max_fast_fraction,
+                ..ScreeningConfig::default()
+            };
+            let limits = [seconds, 0.75, 1e-9];
+            march(
+                &area,
+                &line,
+                still(&area, start.clone()),
+                Some(fast),
+                limits,
+                steps,
+                config,
+            )
+        };
+        let (single, gained, _) = run(&[], 8.0, 4, 0.45);
+        let (fine, gained_fine, stats) = run(&[2, 3], 32.0, 1, 0.0);
+        assert_eq!(stats.fine_fallback_steps, 1);
+        assert_eq!((gained, single.stage), (gained_fine, fine.stage));
+        assert_eq!(single.discharge, fine.discharge);
     }
 }

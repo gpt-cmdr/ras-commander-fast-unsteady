@@ -1932,6 +1932,8 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                         engine_report["truncated_hours"] = json!(hours);
                     }
                     if let Some(mr) = &solved.multirate_stats {
+                        // Ratio 1 is the default solver, which does not measure these.
+                        let measured = mr.ratio > 1;
                         engine_report["screening_multirate"] = json!({
                             "ratio": mr.ratio,
                             "total_cells": mr.total_cells,
@@ -1949,6 +1951,17 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                             "sum_absorbed_cells": mr.sum_absorbed_cells,
                             "interface_fallback_steps": mr.interface_fallback_steps,
                             "interface_retries": mr.interface_retries,
+                            "late_interface_retries": mr.late_interface_retries,
+                            "unsolved_macro_steps": mr.unsolved_macro_steps,
+                            "halved_steps": mr.halved_steps,
+                            "first_unsolved": mr.first_unsolved,
+                            "worst_residual_ft": measured.then_some(mr.worst_residual.depth_ft),
+                            "worst_residual_ft3": measured.then_some(mr.worst_residual.volume_ft3),
+                            "max_volume_error_ft3": measured.then_some(mr.max_volume_error_ft3),
+                            "net_volume_error_ft3": measured.then_some(mr.net_volume_error_ft3),
+                            "factored_rows": measured.then_some(mr.factored_rows),
+                            "dropped_rows": measured.then_some(mr.dropped_rows),
+                            "back_solved_rows": measured.then_some(mr.back_solved_rows),
                         });
                     }
                     if let Some(c) = cap_rows {

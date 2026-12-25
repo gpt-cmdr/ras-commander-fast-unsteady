@@ -1096,8 +1096,23 @@ impl Model {
             agg.sum_absorbed_cells += ws.stats.sum_absorbed_cells;
             agg.interface_fallback_steps += ws.stats.interface_fallback_steps;
             agg.interface_retries += ws.stats.interface_retries;
+            agg.late_interface_retries += ws.stats.late_interface_retries;
+            agg.unsolved_macro_steps += ws.stats.unsolved_macro_steps;
+            agg.halved_steps += ws.stats.halved_steps;
+            if agg.first_unsolved.is_none() {
+                agg.first_unsolved.clone_from(&ws.stats.first_unsolved);
+            }
+            agg.worst_residual.include(ws.stats.worst_residual);
+            agg.max_volume_error_ft3 = agg.max_volume_error_ft3.max(ws.stats.max_volume_error_ft3);
+            agg.net_volume_error_ft3 += ws.stats.net_volume_error_ft3;
+            agg.factored_rows += ws.stats.factored_rows;
+            agg.dropped_rows += ws.stats.dropped_rows;
+            agg.back_solved_rows += ws.stats.back_solved_rows;
         }
         eprintln!("{}", agg.summary_line());
+        if let Some(reason) = &agg.first_unsolved {
+            eprintln!("multirate-screening first unsolved {reason}");
+        }
         out.multirate_stats = Some(agg);
         out.areas = runs
             .into_iter()
