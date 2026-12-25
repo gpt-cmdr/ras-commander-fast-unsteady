@@ -192,3 +192,25 @@ fn a_switch_that_is_off_changes_nothing() {
         assert_eq!(done.stderr, plain.stderr, "{name}={value}");
     }
 }
+
+/// A variable whose value is not Unicode is set, so it is a request.
+#[test]
+fn a_switch_that_is_not_unicode_is_refused() {
+    #[cfg(windows)]
+    let value = std::os::windows::ffi::OsStringExt::from_wide(&[0xD800]);
+    #[cfg(unix)]
+    let value = std::os::unix::ffi::OsStringExt::from_vec(vec![0xFF]);
+    let value: std::ffi::OsString = value;
+    for switch in SWITCHES {
+        let mut cli = common::cli();
+        for other in SWITCHES {
+            cli.env_remove(other);
+        }
+        let done = cli
+            .env(switch, &value)
+            .args(["solve", PLAN, "--out", "out.hdf"])
+            .output()
+            .expect("start fast-unsteady");
+        assert_refused(&done, switch);
+    }
+}

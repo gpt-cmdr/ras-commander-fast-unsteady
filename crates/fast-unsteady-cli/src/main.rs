@@ -1206,7 +1206,10 @@ fn main() -> ExitCode {
         command,
         "capabilities" | "solve" | "time" | "solve-ensemble" | "solve-dag"
     ) {
-        let asked = withdrawn::multirate_requests(&argv, &solver_env::process_env);
+        // `process_env` takes a value that is not Unicode for unset; here it still is a request.
+        let asked = withdrawn::multirate_requests(&argv, &|name| {
+            std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+        });
         if let Some(refusal) = withdrawn::multirate_refusal(&asked) {
             return setting_refused(command, &refusal);
         }
