@@ -3,7 +3,10 @@
 HEC-RAS 7.0.2 writes a `Calibration Regions` group for each plan with land-cover calibration
 regions (`LCMann Region` in the geometry). The fast-unsteady writers cover three paths:
 
-- **Coupled 1D + 2D diffusion wave**, for a mesh that stays dry (constant series).
+- **Coupled 1D + 2D diffusion wave**, by the same rules as the 2D-only path. Stock Muncie p04 grades it
+  ([lateral weirs into a 2D area](2d-breach.md#lateral-weirs-into-a-2d-area)): region water surface
+  within 0.0048 ft, volume within 0.05 % and perimeter flow within 0.25 %, as the plan's own hydraulics differ. The other coupled
+  routes write it only for a mesh that stays dry (constant series).
 - **2D-only diffusion wave** (the rules below), on by default. It covers fixed and Courant
   stepping, rain, infiltration, same-mesh gate connections, storage-area connections and
   two-mesh links. `geometry.calibration_region_output` is now refused only when the plan does

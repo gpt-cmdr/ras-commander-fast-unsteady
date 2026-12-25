@@ -2871,7 +2871,7 @@ fn build_with_startup(
     } else if options.gates.contains(Gate::DirectInterface) && direct::refusal(bundle)?.is_some() {
         direct::route(bundle)
     } else {
-        coupled::route(bundle, structures)
+        coupled::route(bundle, structures, allow_breach)
     }
 }
 
@@ -3283,6 +3283,8 @@ pub struct Switches {
     pub allow_swe_area_rain: bool,
     /// Route an opted-in storage-connection breach in the SWE driver.
     pub allow_swe_breach: bool,
+    /// Route an opted-in breach of a lateral weir from a river reach into a diffusion-wave area.
+    pub allow_lateral_breach: bool,
     /// Read stepped same-mesh crest faces above their last knot in the SWE driver.
     pub allow_swe_crest_extension: bool,
     /// Step a standalone SWE-ELM / SWE-LIA plan on the VRAM-resident CUDA engine when the
@@ -3748,7 +3750,8 @@ pub fn solve_with(
         }
         Engine::CoupledDiffusionWave => {
             let (make, name) = dw_solver(backend)?;
-            let mut model = LateralCoupledModel::read(bundle)?;
+            let mut model =
+                LateralCoupledModel::read_with_breach(bundle, switches.allow_lateral_breach)?;
             model.mesh.set_dw_opt_ins(dw_opt_ins);
             model.mesh.unverified_first_row = switches.unverified_first_row;
             let started = std::time::Instant::now();

@@ -2,6 +2,7 @@
 
 use crate::Refusal;
 use crate::assemble::Assembler;
+use crate::breach::{Growth, Opening, Progress, Record, crest_at, cut_crest};
 use crate::model::Model;
 use fast_unsteady_bundle::{Bundle, hdf::H5};
 use fast_unsteady_linalg::hec_skyline::SkylineSystem;
@@ -45,6 +46,33 @@ pub struct LateralMesh {
     /// gravity it is solved with. Each opening discharges into the receiving cell of the
     /// tailwater interval holding its station.
     pub(crate) gate: Option<(crate::lateral_gate::Group, f32)>,
+    pub(crate) breach: Option<MeshBreach>,
+}
+
+/// A user-entered breach of a lateral weir into a 2D area.
+#[derive(Debug, Clone)]
+pub(crate) struct MeshBreach {
+    growth: Growth,
+    station: f32,
+    pipe_coefficient: f32,
+    weir_coefficient: f32,
+    two_g: f32,
+    /// The crest without the breach, as `[station, elevation]` points.
+    crest: Vec<[f32; 2]>,
+    /// The headwater stations of the native crest table.
+    axis: Vec<f32>,
+    /// The opening of this copy of the weir.
+    opening: Option<Opening>,
+}
+
+/// One step's flow through a breach that is still a pipe. The caller sets the tailwater, the
+/// stage of the cell behind the breach station, before the step; the step writes the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MeshPipe {
+    pub tailwater: f32,
+    /// cfs, positive into the mesh.
+    pub flow: f32,
+    pub area: f32,
 }
 
 /// One step's state of a lateral gate group into a 2D area. The caller sets one tailwater per
@@ -87,6 +115,10 @@ pub struct LateralPiece {
     /// 7.0.2 passes no flow over such a piece (BaldEagle p13 RS 21200, whose last segment lies
     /// between RS 15496 and RS 14914 across the bridge at RS 15127).
     pub across_structure: bool,
+    /// The weir coefficient of the structure, or of its breach.
+    pub coefficient: f32,
+    /// The piece belongs to an open breach.
+    pub breach: bool,
 }
 
 impl LateralPiece {
@@ -155,7 +187,156 @@ fn water_crest_crossing(x: [f32; 2], water: [f32; 2], crest: [f32; 2]) -> Option
     Some((along + x[0], up + water[0]))
 }
 
+#[cfg(test)]
+impl MeshBreach {
+    fn growth_table(&self) -> crate::breach::Table {
+        self.growth.table()
+    }
+}
+
 impl LateralMesh {
+    fn breach_refusal(&self, detail: &str) -> Refusal {
+        Refusal::unsupported(
+            crate::breach::KEY,
+            format!("lateral structure {}: {detail}", self.name),
+            "P4C",
+        )
+    }
+
+    /// Attach the breach of a sidecar record to this weir. HEC-RAS 7.0.2 then reports the
+    /// structure's stages at the breach station.
+    fn bind_breach(
+        &mut self,
+        record: &Record,
+        crest: &[[f32; 2]],
+        axis: Vec<f32>,
+        gravity: f32,
+    ) -> Result<(), Refusal> {
+        if self.breach.is_some() {
+            return Err(self.breach_refusal("more than one breach record"));
+        }
+        if record.lateral || record.second_flag {
+            return Err(self.breach_refusal("breach controls without a HEC-RAS comparison"));
+        }
+        if self.gate.is_some() || self.culvert.is_some() {
+            return Err(self.breach_refusal("a breach beside a gate or culvert group"));
+        }
+        let spans = spans(crest);
+        let top = crest_at(&spans, record.station)
+            .filter(|&top| top > record.final_invert)
+            .ok_or_else(|| self.breach_refusal("the breach does not cut the crest"))?;
+        self.breach = Some(MeshBreach {
+            growth: record.growth(top),
+            station: record.station,
+            pipe_coefficient: record.pipe_coefficient,
+            weir_coefficient: record.weir_coefficient,
+            two_g: 2.0 * gravity,
+            crest: crest.to_vec(),
+            axis,
+            opening: None,
+        });
+        self.report_station = record.station;
+        let last = Opening {
+            width: record.final_width,
+            bottom: record.final_invert,
+            side_slope: record.side_slope,
+            top: None,
+        };
+        if self.opened(last).is_none() {
+            return Err(self.breach_refusal("the final breach extends past the crest"));
+        }
+        Ok(())
+    }
+
+    /// A copy of this closed weir with `opening` cut into its crest. A pipe leaves the crest whole.
+    fn opened(&self, opening: Opening) -> Option<Self> {
+        let breach = self.breach.as_ref()?;
+        let mut weir = self.clone();
+        weir.breach = Some(MeshBreach {
+            opening: Some(opening),
+            ..breach.clone()
+        });
+        if opening.top.is_some() {
+            return Some(weir);
+        }
+        let cut = cut_crest(&spans(&breach.crest), breach.station, opening)?;
+        let hole = cut.spans.get(cut.breach.clone())?;
+        let rim = [hole.first()?[0][0], hole.last()?[1][0]];
+        let mut crest: Vec<[f32; 2]> = Vec::with_capacity(2 * cut.spans.len());
+        for &[start, end] in &cut.spans {
+            if crest.last() != Some(&start) {
+                crest.push(start);
+            }
+            crest.push(end);
+        }
+        let points = |ids: &[usize], stations: &[f32]| -> Vec<(usize, f32)> {
+            ids.iter().copied().zip(stations.iter().copied()).collect()
+        };
+        weir.pieces = split_crest(
+            &crest,
+            &self.stations,
+            &points(&self.headwater_sections, &self.headwater_stations),
+            &points(&self.tailwater_points, &self.tailwater_stations),
+            &breach.axis,
+        );
+        for piece in &mut weir.pieces {
+            piece.across_structure = self
+                .pieces
+                .iter()
+                .any(|p| p.across_structure && p.headwater_ends[0] == piece.headwater_ends[0]);
+            piece.breach = rim[0] <= piece.station[0] && piece.station[1] <= rim[1];
+            piece.coefficient = if piece.breach {
+                breach.weir_coefficient
+            } else {
+                self.coefficient
+            };
+        }
+        Some(weir)
+    }
+
+    /// Centerline station of the breach, when the plan breaches this structure.
+    pub fn breach_station(&self) -> Option<f32> {
+        self.breach.as_ref().map(|breach| breach.station)
+    }
+
+    /// Whether the breach starts as a pipe.
+    pub fn is_piping_breach(&self) -> bool {
+        self.breach.as_ref().is_some_and(|b| b.growth.is_piping())
+    }
+
+    /// The breach opening of this copy of the weir.
+    pub fn breach_opening(&self) -> Option<Opening> {
+        self.breach.as_ref().and_then(|breach| breach.opening)
+    }
+
+    /// The saved segment that holds the breach station.
+    pub fn breach_segment(&self) -> Option<usize> {
+        self.breach_station()
+            .map(|station| self.piece_at(station).segment)
+    }
+
+    /// Discharge, flow area and stage derivative of a breach that is still a pipe. A tailwater
+    /// above the pipe bottom reduces the weir part by the broad-crested factor, an assumption:
+    /// in the HEC-RAS 7.0.2 references the pipe discharges freely.
+    fn pipe_flow(&self, stages: &[f32], tailwater: f32) -> Option<(f32, f32, f32)> {
+        let breach = self.breach.as_ref()?;
+        let opening = breach.opening?;
+        let (flow, area, [slope, _]) = crate::breach::pipe_discharge(
+            opening,
+            opening.top?,
+            self.stage_at(stages, breach.station),
+            tailwater,
+            [breach.pipe_coefficient, breach.weir_coefficient],
+            breach.two_g,
+            crate::libm::powf,
+            |depth, tail| {
+                let factor = crate::weir_submergence::broad_crest_factor(tail / depth);
+                crate::libm::powf(factor, self.decay)
+            },
+        );
+        Some((flow, area, slope))
+    }
+
     /// The culvert group's name, when the structure has one.
     pub fn culvert_name(&self) -> Option<&str> {
         self.culvert.as_ref().map(|group| group.name.as_str())
@@ -359,7 +540,7 @@ impl LateralMesh {
                 piece.line,
                 line,
                 tail(x),
-                self.coefficient,
+                piece.coefficient,
                 None,
                 self.decay,
             );
@@ -378,7 +559,8 @@ impl LateralMesh {
     /// The tailwater at crest station `x` of piece `index`: linear between the stage of the
     /// piece's receiving cell, held at the midpoint of its tailwater interval, and the stage of
     /// the neighbouring interval's cell on the side of `x`, held at that interval's midpoint.
-    /// A dry or missing neighbour leaves the piece's own cell stage.
+    /// A dry or missing neighbour leaves the piece's own cell stage. A piece of an open breach
+    /// follows another line, see below.
     ///
     /// HEC-RAS 7.0.2 splits a crest piece at its interval midpoint for this reason. With the
     /// rule, BaldEagle p13's RS 74000 segment 11 enters submergence within 0.007 cfs of native
@@ -403,7 +585,53 @@ impl LateralMesh {
             .iter()
             .position(|piece| self.interval(piece.station[0]) == k)
             .and_then(|i| tails[i]);
+        if self.pieces[index].breach {
+            // In an open breach the line runs to the shared face point instead, where it has the
+            // higher of the two cells' stages. The segment flows of three Muncie runs (p03 with a
+            // piping and an overtopping breach, p04) follow this rule within 0.5 cfs of 3,100 cfs
+            // once submerged, against 8 cfs with the line between the midpoints.
+            let point = self.tailwater_stations[if x < m { j } else { j + 1 }];
+            let other = neighbour.map_or(own, |other| other.max(own));
+            return Some((other - own) * (x - m) / (point - m) + own);
+        }
         Some(neighbour.map_or(own, |other| (other - own) * (x - m) / (mk - m) + own))
+    }
+
+    /// The reported maximum depth and submergence of a weir with an open breach: the largest
+    /// headwater depth above the crest or the tailwater, and the flow-weighted mean ratio over
+    /// the evaluated pieces. `None` without an open breach or without flow.
+    pub fn open_breach_report(&self, stages: &[f32], tails: &[Option<f32>]) -> Option<(f32, f32)> {
+        self.breach_opening().filter(|o| o.top.is_none())?;
+        let [mut depth, mut flow, mut weighted] = [0.0_f32; 3];
+        for (index, piece) in self.pieces.iter().enumerate() {
+            if piece.across_structure {
+                continue;
+            }
+            let line = self.water_line(piece, stages);
+            for x in self.halves(piece) {
+                if !self.passes(piece, line, x, tails[index]) {
+                    continue;
+                }
+                let tail = self.tailwater_at(index, 0.5 * (x[0] + x[1]), tails);
+                let (q, _, ratio) = crate::lateral_weir::mesh_discharge_line(
+                    x,
+                    piece.line,
+                    line,
+                    tail,
+                    piece.coefficient,
+                    None,
+                    self.decay,
+                );
+                flow += q.abs();
+                weighted += q.abs() * ratio;
+                for x in x {
+                    let crest = piece.line[0] * x + piece.line[1];
+                    let floor = tail.map_or(crest, |tail| tail.max(crest));
+                    depth = depth.max(line[0] * x + line[1] - floor);
+                }
+            }
+        }
+        (flow > 0.0).then(|| (depth, weighted / flow))
     }
 
     /// The piece, or its two halves when the tailwater midpoint lies strictly inside it.
@@ -496,6 +724,8 @@ struct Connectivity {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble(
     model: &Model,
+    weirs: &[LateralMesh],
+    pipes: &mut [MeshPipe],
     assembler: &Assembler,
     system: &mut SkylineSystem,
     theta: f32,
@@ -506,7 +736,7 @@ pub(crate) fn assemble(
     gates: &mut [MeshGate],
 ) -> Result<(), Refusal> {
     let mut segments = vec![[0.0f32; 2]; model.net.nodes];
-    for ((weir, tailwater), transfers) in model.mesh_laterals.iter().zip(tailwater).zip(transfers) {
+    for ((weir, tailwater), transfers) in weirs.iter().zip(tailwater).zip(transfers) {
         for ((index, piece), transfer) in weir.pieces.iter().enumerate().zip(transfers.iter_mut()) {
             let upstream = piece.headwater_ends[0];
             let (q, slope, _) = weir.hydraulics_in(index, &assembler.z, tailwater);
@@ -515,9 +745,21 @@ pub(crate) fn assemble(
             segments[upstream][1] += slope;
         }
     }
+    // A breach that is still a pipe leaves the reach at the section above the breach station.
+    for (weir, pipe) in weirs.iter().zip(pipes) {
+        let (flow, area, slope) = weir
+            .pipe_flow(&assembler.z, pipe.tailwater)
+            .unwrap_or_default();
+        (pipe.flow, pipe.area) = (flow, area);
+        if let Some(station) = weir.breach_station() {
+            let upstream = weir.control_section(station);
+            segments[upstream][0] += flow;
+            segments[upstream][1] += slope;
+        }
+    }
     // Each culvert leaves the reach at the upstream section of the piece holding its barrels.
     let mut slots = culverts.iter_mut();
-    for weir in &model.mesh_laterals {
+    for weir in weirs {
         let Some(station) = weir.culvert_station() else {
             continue;
         };
@@ -534,7 +776,7 @@ pub(crate) fn assemble(
     }
     // Each gate opening leaves the reach the same way, at the piece holding its station.
     let mut slots = gates.iter_mut();
-    for weir in &model.mesh_laterals {
+    for weir in weirs {
         if weir.gate.is_none() {
             continue;
         }
@@ -569,6 +811,75 @@ pub(crate) fn assemble(
         }
     }
     Ok(())
+}
+
+/// The crest's spans between consecutive points.
+fn spans(crest: &[[f32; 2]]) -> Vec<[[f32; 2]; 2]> {
+    crest.windows(2).map(|pair| [pair[0], pair[1]]).collect()
+}
+
+/// The growth of the mesh laterals' breaches during a run, with each weir as it stands.
+pub(crate) struct BreachRuns {
+    pub(crate) weirs: Vec<LateralMesh>,
+    pub(crate) pipes: Vec<MeshPipe>,
+    /// `pipes` of the step's minimum-error iteration.
+    best_pipes: Vec<MeshPipe>,
+    progress: Vec<Progress>,
+}
+
+impl BreachRuns {
+    /// Keep the pipe flows of the present iteration as the best so far.
+    pub(crate) fn save(&mut self) {
+        self.best_pipes.copy_from_slice(&self.pipes);
+    }
+
+    /// Take back the pipe flows [`Self::save`] kept, as the crest transfers are.
+    pub(crate) fn restore(&mut self) {
+        self.pipes.copy_from_slice(&self.best_pipes);
+    }
+
+    pub(crate) fn new(closed: &[LateralMesh]) -> Self {
+        Self {
+            weirs: closed.to_vec(),
+            pipes: vec![MeshPipe::default(); closed.len()],
+            best_pipes: vec![MeshPipe::default(); closed.len()],
+            progress: vec![Progress::default(); closed.len()],
+        }
+    }
+
+    pub(crate) fn started_at(&self, index: usize) -> Option<f64> {
+        self.progress[index].started_at
+    }
+
+    /// Advance every breach for the step that ends at `hour` and lasts `dt` seconds, from the
+    /// reach stages at its start. Return the laterals whose opening changed.
+    pub(crate) fn advance(
+        &mut self,
+        closed: &[LateralMesh],
+        stages: &[f32],
+        hour: f32,
+        dt: f32,
+    ) -> Result<Vec<usize>, Refusal> {
+        let mut changed = Vec::new();
+        for (index, weir) in closed.iter().enumerate() {
+            let Some(breach) = &weir.breach else {
+                continue;
+            };
+            let progress = &mut self.progress[index];
+            let previous = progress.opening();
+            let stage = weir.stage_at(stages, breach.station);
+            let opening = breach.growth.advance(progress, hour, dt, stage);
+            if let Some(opening) = opening
+                && previous != Some(opening)
+            {
+                self.weirs[index] = weir
+                    .opened(opening)
+                    .ok_or_else(|| weir.breach_refusal("the opening does not fit the crest"))?;
+                changed.push(index);
+            }
+        }
+        Ok(changed)
+    }
 }
 
 fn unsupported(detail: impl Into<String>) -> Refusal {
@@ -807,6 +1118,8 @@ fn split_crest(
                 tailwater_points: [tailwater[tw].0, tailwater[tw + 1].0],
                 segment: stations.partition_point(|&value| value <= left) - 1,
                 across_structure: false,
+                coefficient: 0.0,
+                breach: false,
             }
         })
         .collect()
@@ -828,7 +1141,26 @@ pub fn read_geometry(bundle: &Bundle, xs: &[[String; 4]]) -> Result<Vec<LateralM
     if section_nodes.len() != xs.len() {
         return Err(Refusal::invalid("missing cross-section schematic nodes"));
     }
-    read(bundle, xs, |node| section_nodes.contains(&node), None)
+    read(
+        bundle,
+        xs,
+        |node| section_nodes.contains(&node),
+        None,
+        false,
+    )
+}
+
+/// The executable breach records of the boundary sidecar. An active breach without one refuses.
+fn breach_records(bundle: &Bundle) -> Result<Vec<Record>, Refusal> {
+    let refusal = |detail: String| Refusal::unsupported(crate::breach::KEY, detail, "P4C");
+    let sidecar = std::fs::read(&bundle.summary.boundary_sidecar.path)
+        .map_err(|err| Refusal::invalid(format!("boundary sidecar: {err}")))?;
+    let records =
+        crate::breach::read_records(&String::from_utf8_lossy(&sidecar)).map_err(refusal)?;
+    if records.is_empty() && fast_unsteady_bundle::breach::requires_routing(bundle) {
+        return Err(refusal("active or unresolved breach".into()));
+    }
+    Ok(records)
 }
 
 /// Read the lateral structures into 2D areas. With `culvert_gravity` a lateral may carry one
@@ -839,6 +1171,7 @@ pub(crate) fn read(
     xs: &[[String; 4]],
     schematic_is_section: impl Fn(usize) -> bool,
     culvert_gravity: Option<f32>,
+    allow_breach: bool,
 ) -> Result<Vec<LateralMesh>, Refusal> {
     let h = &bundle.h5;
     let Some(shape) = h.shape(ATTRIBUTES)? else {
@@ -852,9 +1185,17 @@ pub(crate) fn read(
     if count == 0 {
         return Ok(Vec::new());
     }
-    if fast_unsteady_bundle::breach::requires_routing(bundle) {
-        return Err(unsupported("active breach data in lateral-to-2D plan"));
-    }
+    let breaches = match culvert_gravity {
+        Some(gravity) if allow_breach => breach_records(bundle)?
+            .into_iter()
+            .map(|record| (record, gravity))
+            .collect(),
+        _ if fast_unsteady_bundle::breach::requires_routing(bundle) => {
+            return Err(unsupported("active breach data in lateral-to-2D plan"));
+        }
+        _ => Vec::new(),
+    };
+    let mut bound = 0;
 
     let count = usize::try_from(count).map_err(|_| Refusal::invalid("too many structures"))?;
     let decay = match bundle
@@ -1179,6 +1520,7 @@ pub(crate) fn read(
         let mut pieces = split_crest(crest, &stations, &headwater, &tailwater, &axis_stations);
         for piece in &mut pieces {
             piece.across_structure = structure_sections.contains(&piece.headwater_ends[0]);
+            piece.coefficient = coefficient;
         }
         let output_headwater = headwater_sections(source, &fields[8..10], xs)?;
         let culvert = match culvert_gravity {
@@ -1204,7 +1546,7 @@ pub(crate) fn read(
         };
         let (headwater_sections, headwater_stations) = headwater.into_iter().unzip();
         let (tailwater_points, tailwater_stations) = tailwater.into_iter().unzip();
-        result.push(LateralMesh {
+        let mut weir = LateralMesh {
             name: fields[5..8].join(" "),
             area: fields[11].clone(),
             node,
@@ -1222,7 +1564,13 @@ pub(crate) fn read(
             decay,
             culvert,
             gate,
-        });
+            breach: None,
+        };
+        for (record, gravity) in breaches.iter().filter(|(r, _)| r.node == node + 1) {
+            weir.bind_breach(record, crest, axis_stations.clone(), *gravity)?;
+            bound += 1;
+        }
+        result.push(weir);
         recognized[node] = true;
     }
     if node2ibc
@@ -1232,6 +1580,13 @@ pub(crate) fn read(
     {
         return Err(unsupported(
             "unrecognized internal boundary in lateral-to-2D plan",
+        ));
+    }
+    if bound != breaches.len() {
+        return Err(Refusal::unsupported(
+            crate::breach::KEY,
+            "a breach record matches no lateral structure into a 2D area",
+            "P4C",
         ));
     }
     Ok(result)
@@ -1318,6 +1673,8 @@ mod tests {
             tailwater_points: [0, 1],
             segment: 0,
             across_structure: false,
+            coefficient: 1.0,
+            breach: false,
         };
         LateralMesh {
             name: String::new(),
@@ -1337,6 +1694,7 @@ mod tests {
             decay: 1.0,
             culvert: None,
             gate: None,
+            breach: None,
         }
     }
 
@@ -1354,6 +1712,175 @@ mod tests {
         assert_eq!(weir.tailwater_at(0, 2.5, &tails), Some(1.0));
         // A dry receiving cell has no tailwater.
         assert_eq!(weir.tailwater_at(2, 25.0, &tails), None);
+    }
+
+    #[test]
+    fn a_breach_sees_the_higher_cell_at_a_shared_face_point() {
+        let mut weir = three_intervals();
+        weir.pieces.iter_mut().for_each(|piece| piece.breach = true);
+        let tails = [Some(1.0), Some(2.0), Some(1.5)];
+        // The lower cell's line climbs from its midpoint to the higher cell at the face point.
+        assert_eq!(weir.tailwater_at(0, 5.0, &tails), Some(1.0));
+        assert_eq!(weir.tailwater_at(0, 7.5, &tails), Some(1.5));
+        assert_eq!(weir.tailwater_at(0, 10.0, &tails), Some(2.0));
+        assert_eq!(weir.tailwater_at(2, 22.5, &tails), Some(1.75));
+        // The higher cell keeps its own stage on both sides.
+        assert_eq!(weir.tailwater_at(1, 12.5, &tails), Some(2.0));
+        assert_eq!(weir.tailwater_at(1, 17.5, &tails), Some(2.0));
+        // A dry neighbour leaves the own stage.
+        let dry = [Some(1.0), None, Some(1.5)];
+        assert_eq!(weir.tailwater_at(0, 7.5, &dry), Some(1.0));
+    }
+
+    /// Muncie p03: a breach at station 600 of a crest falling from 952.2 to 952 ft.
+    fn breached(piping: bool) -> LateralMesh {
+        let [method, start] = if piping { ["T", "945"] } else { ["F", ""] };
+        let row = |fields: &[&str]| -> String {
+            let row: String = fields.iter().map(|field| format!("{field:>8}")).collect();
+            row + "\n"
+        };
+        let sidecar = [
+            "Breach Data\n".to_owned(),
+            row(&["1"]),
+            row(&[
+                "19", "600", ".5", "T", "F", "", "", "", "2.6", "0", "T", "T", "", "0",
+            ]),
+            row(&["100", "942.8", "", ".2", ".2", method, "F", "1"]),
+            row(&["947", "0.", "2", start, "T", "F", "F", "", "", "F", "F"]),
+            row(&["2"]),
+            row(&["0", "0", "1", "1"]),
+            "Hydrograph Data\n".to_owned(),
+        ]
+        .concat();
+        let record = crate::breach::read_records(&sidecar).unwrap().remove(0);
+        let crest = [[0.0, 952.2], [1018.36, 952.0]];
+        let points = [532.0, 582.57, 632.92, 715.2];
+        let mut weir = three_intervals();
+        weir.coefficient = 2.0;
+        weir.decay = 3.0;
+        weir.stations = vec![0.0, 532.0, 582.57, 632.92, 715.2, 1018.36];
+        weir.headwater_stations = vec![0.0, 1018.36];
+        weir.tailwater_points = vec![0, 1, 2, 3, 4, 5];
+        weir.tailwater_stations = [&[0.0], &points[..], &[1018.36]].concat();
+        weir.pieces = super::split_crest(
+            &crest,
+            &weir.stations,
+            &[(0, 0.0), (1, 1018.36)],
+            &(0..6)
+                .zip(weir.tailwater_stations.clone())
+                .collect::<Vec<_>>(),
+            &[0.0, 1018.36],
+        );
+        for piece in &mut weir.pieces {
+            piece.coefficient = 2.0;
+        }
+        weir.bind_breach(&record, &crest, vec![0.0, 1018.36], 32.174)
+            .unwrap();
+        weir
+    }
+
+    #[test]
+    fn an_open_breach_replaces_the_crest_it_cuts() {
+        let closed = breached(false);
+        let opening = crate::breach::Opening {
+            width: 100.0,
+            bottom: 942.8,
+            side_slope: 0.2,
+            top: None,
+        };
+        let open = closed.opened(opening).unwrap();
+        let hole: Vec<_> = open.pieces.iter().filter(|piece| piece.breach).collect();
+        // Two side slopes, and the bottom cut at the two face points inside it.
+        assert_eq!(hole.len(), 5);
+        assert!(hole.iter().all(|piece| piece.coefficient == 2.6));
+        assert_eq!([hole[0].station[1], hole[4].station[0]], [550.0, 650.0]);
+        assert_eq!(hole[2].crest, [942.8; 2]);
+        let outside = open.pieces.iter().filter(|piece| !piece.breach);
+        assert!(outside.clone().all(|piece| piece.coefficient == 2.0));
+        assert!(outside.flat_map(|piece| piece.crest).all(|z| z > 951.9));
+        // The crest is whole and contiguous, and every piece keeps its saved segment.
+        assert!(
+            open.pieces
+                .windows(2)
+                .all(|p| p[0].station[1] == p[1].station[0] && p[0].segment <= p[1].segment)
+        );
+    }
+
+    /// HEC-RAS 7.0.2, Muncie p03 at 03:00, with the pipe 3.33 ft wide: 61.942886 cfs.
+    #[test]
+    fn a_pipe_passes_the_native_flow() {
+        let closed = breached(true);
+        let opening = crate::breach::Opening {
+            width: 3.333378,
+            bottom: 943.3333,
+            side_slope: 0.0,
+            top: Some(946.6667),
+        };
+        let pipe = closed.opened(opening).unwrap();
+        assert_eq!(pipe.pieces.len(), closed.pieces.len());
+        assert!(pipe.pieces.iter().all(|piece| !piece.breach));
+        let (flow, area, slope) = pipe.pipe_flow(&[947.00934; 2], 943.2413).unwrap();
+        assert!((flow - 61.942886).abs() < 0.01, "{flow}");
+        assert!((area - 11.111395).abs() < 1e-3 && slope > 0.0);
+        assert!(closed.pipe_flow(&[947.00934; 2], 943.2413).is_none());
+    }
+
+    #[test]
+    fn a_restored_iteration_has_its_own_pipe_flow() {
+        let mut runs = super::BreachRuns::new(&[breached(true)]);
+        runs.pipes[0].flow = 61.9;
+        runs.save();
+        runs.pipes[0].flow = 75.0;
+        runs.restore();
+        assert_eq!(runs.pipes[0].flow, 61.9);
+    }
+
+    #[test]
+    fn breaches_outside_the_compared_form_are_refused() {
+        let mut twice = breached(false);
+        let crest = [[0.0, 952.2], [1018.36, 952.0]];
+        let record = crate::breach::Record {
+            node: 19,
+            station: 600.0,
+            pipe_coefficient: 0.5,
+            weir_coefficient: 2.6,
+            pipe_center: None,
+            second_flag: false,
+            lateral: false,
+            final_width: 100.0,
+            final_invert: 942.8,
+            side_slope: 0.2,
+            trigger: 947.0,
+            formation_seconds: 7200.0,
+            table: breached(false).breach.unwrap().growth_table(),
+        };
+        let bind = |weir: &mut LateralMesh, record: &crate::breach::Record| {
+            weir.bind_breach(record, &crest, vec![0.0, 1018.36], 32.174)
+        };
+        assert!(bind(&mut twice, &record).is_err());
+        let mut fresh = breached(false);
+        fresh.breach = None;
+        assert!(bind(&mut fresh.clone(), &record).is_ok());
+        for bad in [
+            crate::breach::Record {
+                second_flag: true,
+                ..record
+            },
+            crate::breach::Record {
+                lateral: true,
+                ..record
+            },
+            crate::breach::Record {
+                final_invert: 960.0,
+                ..record
+            },
+            crate::breach::Record {
+                station: 20.0,
+                ..record
+            },
+        ] {
+            assert!(bind(&mut fresh.clone(), &bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

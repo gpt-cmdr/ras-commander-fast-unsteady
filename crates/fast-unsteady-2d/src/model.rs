@@ -1125,6 +1125,23 @@ impl Model {
         )
     }
 
+    /// [`Self::read_with_reach`] for a reach that may breach a lateral weir.
+    fn read_with_breached_reach(
+        bundle: &Bundle,
+        equation: &str,
+        allow_breach: bool,
+    ) -> Result<Self, String> {
+        Self::read_with_options(
+            bundle,
+            true,
+            equation,
+            false,
+            allow_breach,
+            false,
+            StartupAdmission::Admitted(Admissions::default()),
+        )
+    }
+
     fn read_with_reach_options(
         bundle: &Bundle,
         coupled: bool,
@@ -1183,6 +1200,9 @@ impl Model {
         if authored_breach && !allow_breach {
             return Err("2D breach routing needs its opt-in".into());
         }
+        // In a coupled plan the reach reader binds every breach record to a lateral weir, or
+        // refuses the plan; the mesh itself has no breach.
+        let authored_breach = authored_breach && !coupled;
         let (event_groups, event_sets) = h.members("Event Conditions/Unsteady")?;
         if !event_sets.is_empty()
             || event_groups.iter().any(|group| {

@@ -168,6 +168,7 @@ pub struct Output {
 
 /// Mutable state of a run; allocated once.
 pub struct Engine<'m> {
+    mesh_breaches: crate::lateral_mesh::BreachRuns,
     pub m: &'m Model,
     pub zold: Vec<f32>,
     /// Stage state kept in double precision across time steps (the native step-end update
@@ -466,6 +467,7 @@ impl<'m> Engine<'m> {
             lateral_initial_ratio: 0.0,
             rule_flow_history: vec![Vec::new(); m.inline_overflows.len()],
             discarded_sweeps: Vec::new(),
+            mesh_breaches: crate::lateral_mesh::BreachRuns::new(&m.mesh_laterals),
             mesh_lateral: if m.mesh_laterals.is_empty() {
                 Vec::new()
             } else {
@@ -629,6 +631,38 @@ impl<'m> Engine<'m> {
         self.step_with_mesh_exchange(clock, tailwater, transfers, &mut [], &mut [])
     }
 
+    /// The laterals into 2D areas as they stand, with every breach opened so far.
+    pub fn mesh_laterals(&self) -> &[crate::lateral_mesh::LateralMesh] {
+        &self.mesh_breaches.weirs
+    }
+
+    /// One state per lateral into a 2D area for the flow through a breach that is still a pipe.
+    /// The caller sets each tailwater before the step.
+    pub fn mesh_pipes_mut(&mut self) -> &mut [crate::lateral_mesh::MeshPipe] {
+        &mut self.mesh_breaches.pipes
+    }
+
+    pub fn mesh_pipes(&self) -> &[crate::lateral_mesh::MeshPipe] {
+        &self.mesh_breaches.pipes
+    }
+
+    /// Elapsed seconds at which the breach of a lateral into a 2D area started.
+    pub fn mesh_breach_started_at(&self, lateral: usize) -> Option<f64> {
+        self.mesh_breaches.started_at(lateral)
+    }
+
+    /// Advance the breaches of the laterals into 2D areas for the step `clock`, before its
+    /// tailwaters are sampled. Return the laterals whose opening, and so whose crest pieces,
+    /// changed.
+    pub fn advance_mesh_breaches(&mut self, clock: CoupledStep) -> Result<Vec<usize>, Refusal> {
+        self.mesh_breaches.advance(
+            &self.m.mesh_laterals,
+            &self.zold,
+            clock.boundary_hour,
+            clock.seconds,
+        )
+    }
+
     /// [`Self::step_with_mesh_tailwater`] with one [`MeshCulvert`](crate::lateral_mesh::MeshCulvert)
     /// per lateral that carries a culvert group and one [`MeshGate`](crate::lateral_mesh::MeshGate)
     /// per lateral that carries a gate group, each in lateral order: their outlet-cell tailwater
@@ -641,7 +675,7 @@ impl<'m> Engine<'m> {
         culverts: &mut [crate::lateral_mesh::MeshCulvert],
         gates: &mut [crate::lateral_mesh::MeshGate],
     ) -> Result<StepReport, Refusal> {
-        let weirs = &self.m.mesh_laterals;
+        let weirs = &self.mesh_breaches.weirs;
         let culverted = weirs.iter().filter(|weir| weir.culvert.is_some()).count();
         if culverts.len() != culverted || culverts.iter().any(|c| !c.tailwater.is_finite()) {
             return Err(Refusal::invalid("lateral culvert tailwater shape"));
@@ -915,6 +949,8 @@ impl<'m> Engine<'m> {
             if let Some(exchange) = &mut mesh {
                 crate::lateral_mesh::assemble(
                     m,
+                    &self.mesh_breaches.weirs,
+                    &mut self.mesh_breaches.pipes,
                     &self.asm,
                     &mut self.sys,
                     theta,
@@ -1048,6 +1084,7 @@ impl<'m> Engine<'m> {
                 self.best_dzc.copy_from_slice(&self.dzc);
                 self.best_dqc.copy_from_slice(&self.dqc);
                 self.pools.save();
+                self.mesh_breaches.save();
                 self.crossing_best.clear();
                 for bridge in m.bridges.values() {
                     let [u, d] = [bridge.upstream, bridge.downstream];
@@ -1075,6 +1112,7 @@ impl<'m> Engine<'m> {
             self.dzc.copy_from_slice(&self.best_dzc);
             self.dqc.copy_from_slice(&self.best_dqc);
             self.pools.restore();
+            self.mesh_breaches.restore();
             if let Some((exchange, best)) = mesh.as_mut().zip(best_transfer.as_ref()) {
                 exchange.transfers.clone_from_slice(best);
             }
@@ -1116,7 +1154,16 @@ impl<'m> Engine<'m> {
             self.mesh_lateral.fill(0.0);
             let mut culverts = exchange.culverts.iter();
             let mut gates = exchange.gates.iter();
-            for (weir, transfers) in m.mesh_laterals.iter().zip(exchange.transfers.iter()) {
+            let breaches = &self.mesh_breaches;
+            for ((weir, pipe), transfers) in breaches
+                .weirs
+                .iter()
+                .zip(&breaches.pipes)
+                .zip(exchange.transfers.iter())
+            {
+                if let Some(station) = weir.breach_station() {
+                    self.mesh_lateral[weir.control_section(station)] -= pipe.flow;
+                }
                 for (piece, &flow) in weir.pieces.iter().zip(transfers) {
                     self.mesh_lateral[piece.headwater_ends[0]] -= flow;
                 }

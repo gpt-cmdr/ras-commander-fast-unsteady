@@ -11,8 +11,12 @@ use fast_unsteady_bundle::Bundle;
 
 /// Build the coupled route for a plan with `structures` rows in `Geometry/Structures`. A model
 /// the reader rejects is a `route.model_rejected` refusal.
-pub(super) fn route(bundle: &Bundle, structures: u64) -> Result<Result<Route, Refusal>, String> {
-    let model = match LateralCoupledModel::read(bundle) {
+pub(super) fn route(
+    bundle: &Bundle,
+    structures: u64,
+    allow_breach: bool,
+) -> Result<Result<Route, Refusal>, String> {
+    let model = match LateralCoupledModel::read_with_breach(bundle, allow_breach) {
         Ok(model) => model,
         Err(error) => {
             return Ok(Err(model_rejection(Engine::CoupledDiffusionWave, error)));
@@ -76,7 +80,7 @@ fn build(
         accounts_storage_areas: false,
         accounts_lateral_inflows: false,
         accounts_calibration_regions: engine.writes_calibration_regions(),
-        accounts_breach: false,
+        accounts_breach: model.has_breach(),
         counts: RouteCounts {
             laterals,
             ..RouteCounts::default()

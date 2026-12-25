@@ -20,7 +20,9 @@ use crate::swe_elm::model::{VolumeTally, record, record_summary, total_storage};
 use crate::swe_elm::step::SweElm;
 use fast_unsteady_bundle::Bundle;
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
-use fast_unsteady_fd1d::{Refusal, engine::Engine, report::CoupledAreaVolumes};
+use fast_unsteady_fd1d::{
+    Refusal, engine::Engine, lateral_mesh::MeshPipe, report::CoupledAreaVolumes,
+};
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 use fast_unsteady_linalg::LinearSolver;
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
@@ -29,7 +31,7 @@ use std::collections::BTreeSet;
 
 impl LateralCoupledModel {
     pub(crate) fn read_swe(bundle: &Bundle) -> Result<Self, String> {
-        let model = Self::read_equation(bundle, "SWE-ELM")?;
+        let model = Self::read_equation(bundle, "SWE-ELM", false)?;
         if model.mesh.geometry.areas.len() != 1 || model.river.pool_count() != 0 {
             return Err("coupled SWE-ELM requires one 2D area and no storage areas".into());
         }
@@ -143,8 +145,8 @@ impl LateralCoupledModel {
                     map,
                     weir,
                     sections,
-                    (mesh, stages),
-                    (transfers, None, None),
+                    (mesh, stages, &self.receivers[i]),
+                    (transfers, None, None, MeshPipe::default()),
                     cadence,
                 );
             }
@@ -394,6 +396,7 @@ impl LateralCoupledModel {
             transfers,
             coupling_retries,
             lateral_series: series,
+            breach_starts: Vec::new(),
             internal_inflow_ft3,
             internal_outflow_ft3,
             area_volumes,

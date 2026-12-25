@@ -15,7 +15,9 @@ under `plan.breach`. These details appear in the JSON reports. The solver
 writes the native HDF layout. With `--allow-unqualified-feature plan.breach` a
 1D finite-difference plan reports its active breaches as supported and marks
 the run unqualified; the model reader still refuses the
-[forms it does not implement](2d-breach.md#1d-inline-and-lateral-structures).
+[forms it does not implement](2d-breach.md#1d-inline-and-lateral-structures). The coupled
+diffusion-wave route does the same for a breach of a
+[lateral weir into its 2D area](2d-breach.md#lateral-weirs-into-a-2d-area).
 
 ## Stock Bald Eagle p18
 

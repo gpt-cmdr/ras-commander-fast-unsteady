@@ -145,7 +145,8 @@ USAGE:
       geometry.same_mesh_experimental (same-mesh SA/2D routing outside the default form) or
       plan.breach.
       On a finite-difference 1D plan, plan.breach admits breaches of inline structures (piping or
-      overtopping) and of lateral weirs into a storage area (overtopping), and
+      overtopping) and of lateral weirs into a storage area (overtopping). On a coupled 1D + 2D
+      diffusion-wave plan it admits one breach of a lateral weir into the 2D area. On a 1D plan,
       structure.inline_gate_centerline admits inline gates with opening-centerline head.
       plan.weir_submergence_decay_exponent admits a non-default 1D-2D weir submergence decay
       exponent on a 2D-only diffusion-wave plan whose SA/2D connections all route overflow
@@ -503,6 +504,7 @@ impl Args {
             swe_gates: options.gates,
             allow_swe_area_rain: options.admissions.precipitation_hydrograph,
             allow_swe_breach: options.allow_unqualified_breach,
+            allow_lateral_breach: options.allow_unqualified_breach,
             allow_swe_crest_extension: options.allow_unqualified_crest_extension,
             gpu_swe: options.allow_unqualified_gpu_swe,
             ..self.switches
