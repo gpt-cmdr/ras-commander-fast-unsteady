@@ -30,6 +30,9 @@ pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
 /// solve creeps. What is left keeps the matrix regular.
 pub(crate) const DRAINED_SLOPE_FRACTION: f64 = 1e-6;
 
+/// Volume tolerance (ft) that the multirate solves aim for, where the plan's own is not tighter.
+pub(crate) const MULTIRATE_TOLERANCE: f64 = 1e-6;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TransferMode {
     ReplaceFace,
@@ -2189,7 +2192,15 @@ impl<'a> DiffusionWave<'a> {
             let worst = WorstResidual::of(rhs, residual_area);
             drop(p_scan);
 
-            if worst.accepted(inner_iterations, controls.volume_tolerance) {
+            // A solve with a kept factor stops just below its tolerance, so aim well below the
+            // plan's own. That one will do in the second half of the iterations: on a deep level
+            // pool, rounding alone can hold the residual above the aim.
+            let tolerance = if 2 * inner_iterations < controls.max_iterations {
+                controls.volume_tolerance.min(MULTIRATE_TOLERANCE)
+            } else {
+                controls.volume_tolerance
+            };
+            if worst.accepted(inner_iterations, tolerance) {
                 // Without StageFace outer-weight changes, once the nonlinear volume balance
                 // residual on S is within tolerance, the discrete conservation equation is
                 // solved; skip redundant outer-2 full-mesh solves.
@@ -2213,7 +2224,7 @@ impl<'a> DiffusionWave<'a> {
                     }
                     self.coarse_solve.worst = worst;
                     let slow_rows = residual_area.iter().zip(is_active);
-                    self.coarse_solve.allowed_ft3 = controls.volume_tolerance
+                    self.coarse_solve.allowed_ft3 = tolerance
                         * slow_rows
                             .filter_map(|(area, active)| (!active).then_some(area))
                             .sum::<f64>();

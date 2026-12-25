@@ -32,8 +32,8 @@
 //! - M. J. Berger & P. Colella (1989), *J. Comput. Phys.* 82(1), 64-84.
 
 use crate::dw::{
-    CoarseSolve, DRAINED_SLOPE_FRACTION, DiffusionWave, FaceTerm, RESIDUAL_AREA_FRACTION, Step,
-    StepControls, WorstResidual, pressure_product,
+    CoarseSolve, DRAINED_SLOPE_FRACTION, DiffusionWave, FaceTerm, MULTIRATE_TOLERANCE,
+    RESIDUAL_AREA_FRACTION, Step, StepControls, WorstResidual, pressure_product,
 };
 use crate::dw_partial::variable_pattern_solver;
 use crate::forcing::FaceForcing;
@@ -1316,7 +1316,7 @@ impl MultirateWorkspace {
         let mut pressure = vec![0.0_f64; len_a];
         let mut residual_area = vec![0.0_f64; len_a];
         let diagonal = &fine_solver.matrix.pattern.row_ptr[..len_a];
-        let fine_vol_tol = macro_controls.volume_tolerance.min(1e-6);
+        let fine_vol_tol = macro_controls.volume_tolerance.min(MULTIRATE_TOLERANCE);
         let fine_max_iters = macro_controls.max_iterations.max(20);
 
         for sub in 0..substeps {
@@ -2688,36 +2688,9 @@ mod tests {
     /// the matrix diagonal, and a factor kept from below 1 ft cannot see it change.
     #[test]
     fn coarse_solve_refactors_when_a_storage_slope_jumps() {
-        let mut area = synthetic_strip(&[10.0; 2], &[0.0; 2], 10.0, 0.03);
-        let volumes = std::sync::Arc::make_mut(&mut area.tables.cell_volume);
-        volumes.ranges = vec![0..3, 0..3, 3..3, 3..3];
-        volumes.values = vec![[0.0, 0.0], [1.0, 10.0], [2.0, 110.0]];
+        let area = kinked_cells(2, 10.0, [10.0, 110.0]);
         for conductance in [0.0, 100.0, 2000.0, 20000.0] {
-            let mut engine = DiffusionWave::new(&area, test_solver()).unwrap();
-            let between = if conductance == 0.0 {
-                FaceTerm::Closed
-            } else {
-                FaceTerm::Interior { conductance }
-            };
-            let step = engine
-                .step_coarse_with_flux_register(
-                    &[0.5; 2],
-                    &[0.5; 2],
-                    &[false; 2],
-                    &[],
-                    &[FaceTerm::Closed, between, FaceTerm::Closed],
-                    &[12.0; 2],
-                    StepControls {
-                        seconds: 1.0,
-                        theta: 1.0,
-                        volume_tolerance: 1e-9,
-                        stage_tolerance: 1e-9,
-                        max_iterations: 40,
-                        native_iteration_cap: false,
-                        native_partial_structure_seeds: false,
-                    },
-                    None,
-                )
+            let (step, _) = whole_mesh_step(&area, conductance, 12.0, 1e-9, 40)
                 .unwrap_or_else(|e| panic!("conductance {conductance}: {e}"));
             for stage in &step.stage {
                 assert!(
@@ -2727,6 +2700,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A strip of `count` cells, 10 ft by `height`, with the volume `at_1_ft` and `at_2_ft` (ft^3).
+    fn kinked_cells(count: usize, height: f64, [at_1_ft, at_2_ft]: [f32; 2]) -> FlowArea {
+        let mut area = synthetic_strip(&vec![10.0; count], &vec![0.0; count], height, 0.03);
+        let volumes = std::sync::Arc::make_mut(&mut area.tables.cell_volume);
+        volumes.ranges = vec![0..3; count];
+        volumes.ranges.extend([3..3, 3..3]);
+        volumes.values = vec![[0.0, 0.0], [1.0, at_1_ft], [2.0, at_2_ft]];
+        area
+    }
+
+    /// One second of the whole mesh from a level 0.5 ft, with the same `inflow` (ft^3/s) into both
+    /// cells of `area`.
+    fn whole_mesh_step(
+        area: &FlowArea,
+        conductance: f64,
+        inflow: f64,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<(Step, CoarseSolve), String> {
+        let between = if conductance == 0.0 {
+            FaceTerm::Closed
+        } else {
+            FaceTerm::Interior { conductance }
+        };
+        let controls = StepControls {
+            seconds: 1.0,
+            theta: 1.0,
+            volume_tolerance: tolerance,
+            stage_tolerance: tolerance,
+            max_iterations,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let mut engine = DiffusionWave::new(area, test_solver()).unwrap();
+        let step = engine.step_coarse_with_flux_register(
+            &[0.5; 2],
+            &[0.5; 2],
+            &[false; 2],
+            &[],
+            &[FaceTerm::Closed, between, FaceTerm::Closed],
+            &[inflow; 2],
+            controls,
+            None,
+        )?;
+        Ok((step, engine.coarse_solve().clone()))
+    }
+
+    /// A solve can stop just below the tolerance it is given, with a kept factor above all. So that a
+    /// loose one of the plan does not open the water balance, the solves go on to 1e-6 ft, the one
+    /// for slow cells for half of its iterations.
+    #[test]
+    fn solves_go_well_past_a_loose_tolerance() {
+        // Both cells fill from 0.5 to 1.36 ft, past a kink where the factor is kept.
+        let area = kinked_cells(2, 1000.0, [1e4, 2.4e4]);
+        let volume = 2.0 * 1.5e4;
+        for (max_iterations, depth) in [(40, 1e-6), (6, 0.01)] {
+            let (step, solve) = whole_mesh_step(&area, 100.0, 1e4, 0.01, max_iterations).unwrap();
+            assert_eq!(solve.factored_rows, 2, "the factor is kept");
+            assert!(solve.worst.depth_ft < depth, "{:?}", solve.worst);
+            assert!(solve.worst.depth_ft > 0.01 * depth, "{:?}", solve.worst);
+            let error = total_volume(&area, &step.stage) - volume;
+            assert!(error.abs() < 2.0 * 1.4e4 * depth, "{error} ft^3");
+            assert!(solve.allowed_ft3 >= error.abs(), "{error} ft^3");
+        }
+        // A split so short that its interface is not stiff. The last sub-step takes the fast cells
+        // 0.01 ft past the kink, where the first correction leaves 0.004 ft.
+        let area = kinked_cells(6, 1000.0, [1e4, 2.4e4]);
+        let previous = seeded(&area, vec![0.5; 6], &[1]);
+        let limits = [1e-6, 1.0, 0.01];
+        let config = ScreeningConfig {
+            max_fast_fraction: 0.5,
+            ..ScreeningConfig::default()
+        };
+        let (_, stats) = one_step(&area, &[], &previous, &[5.1e9; 6], limits, 2, config).unwrap();
+        assert_eq!(stats.multirate_split_steps, 1, "{}", stats.summary_line());
+        assert!(
+            stats.worst_residual.depth_ft < 1e-6,
+            "{}",
+            stats.summary_line()
+        );
+    }
+
+    /// Rain on a deep pool with stiff faces. Rounding in the large terms of its balance holds the
+    /// residual above that aim, but below the plan's tolerance. The step takes no more iterations
+    /// than it has to and is not cut.
+    #[test]
+    fn rounding_on_a_deep_pool_does_not_stop_a_step() {
+        let widths = [10.0, 13.0, 17.0, 11.0, 19.0, 7.0];
+        let area = synthetic_strip(&widths, &[900.0; 6], 10.0, 0.03);
+        let previous = seeded(&area, vec![990.1; 6], &[]);
+        let mut highest = 0.0_f64;
+        for seconds in [10.0, 30.0, 100.0] {
+            let rain = widths.map(|width| 0.001 * 10.0 * width / seconds);
+            let config = ScreeningConfig::default();
+            let limits = [seconds, 1.0, 0.01];
+            let (end, stats) = one_step(&area, &[], &previous, &rain, limits, 1, config).unwrap();
+            let telemetry = stats.summary_line();
+            assert_eq!(stats.halved_steps, 0, "{telemetry}");
+            assert!(end.state.iterations <= 20, "{telemetry}");
+            for stage in &end.state.stage {
+                assert!((stage - 990.101).abs() < 0.01, "{:?}", end.state.stage);
+            }
+            highest = highest.max(stats.worst_residual.depth_ft);
+        }
+        assert!(highest > MULTIRATE_TOLERANCE, "{highest} ft");
     }
 
     /// At rest but for `fast` faces, whose discharge puts their cells in the fast set.
