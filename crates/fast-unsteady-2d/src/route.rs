@@ -3296,6 +3296,20 @@ pub struct Switches {
     /// Opt-in conservative multirate screening engine (`FluxReg-IMR-DW`), strictly `None` by
     /// default so regulatory-parity execution is bitwise unchanged.
     pub screening_multirate: Option<crate::multirate::ScreeningConfig>,
+    /// The caller has already printed [`multirate_warning`]. Unset, [`solve_with`] prints it on
+    /// stderr before it computes.
+    pub multirate_warning_printed: bool,
+}
+
+/// The warning every run with the multirate mode prints once.
+pub fn multirate_warning(config: &crate::multirate::ScreeningConfig) -> String {
+    format!(
+        "fast-unsteady: WARNING: multirate stepping is on (ratio={}, macro_dt={:?}, \
+         buffer_rings={}). It is an experiment and not for project use: slow cells may take \
+         longer steps than the plan asks for, so the results can differ from those of the plan \
+         as it is. See EXPERIMENTAL-MULTIRATE.md.",
+        config.ratio, config.macro_dt_seconds, config.buffer_rings
+    )
 }
 
 /// The command-line flag for `Switches::unverified_first_row`.
@@ -3462,6 +3476,9 @@ pub fn solve_with(
                     return Err(format!(
                         "{UNQUALIFIED_MULTIRATE_SCREENING}: multirate screening currently requires a Courant-stepping 2D diffusion-wave plan"
                     ));
+                }
+                if !switches.multirate_warning_printed {
+                    eprintln!("{}", multirate_warning(&cfg));
                 }
                 model.screening = Some(cfg);
             }

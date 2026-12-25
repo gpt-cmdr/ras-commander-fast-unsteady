@@ -10,6 +10,9 @@
 
 mod common;
 
+use fast_unsteady_2d::multirate::ScreeningConfig;
+use fast_unsteady_2d::route::{self, Backend, Engine, Switches};
+use fast_unsteady_bundle::Bundle;
 use fast_unsteady_bundle::hdf::H5;
 use fast_unsteady_h5::build::{
     F32, I32, attr_f32, attr_i32, attr_str, attr_str_array, compound_strings_dataset,
@@ -18,7 +21,7 @@ use fast_unsteady_h5::build::{
 use fast_unsteady_h5::{Attr, Dataset, File, H5Type, write_new};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 const RELEASE: &str = "HEC-RAS 7.0.2 October 2026";
 const AREA: &str = "Mesh";
@@ -941,4 +944,82 @@ fn a_failed_node_stops_its_branch_only() {
         assert!(!out.join("b/storm-0.hdf").exists());
         assert!(out.join("c/storm-0.hdf").exists());
     }
+}
+
+// The warning about the multirate mode, on both ways into a solve. The tests are here because this
+// file builds whole plans.
+
+/// A plan the multirate mode takes: diffusion wave with Courant steps.
+fn courant_plan() -> File {
+    let mut file = plan(&wave(900.0));
+    for (path, attrs) in &mut file.group_attrs {
+        if path == "Plan Data/Plan Parameters" {
+            attrs.push(i32_attr("2D Advanced Convergence", &[0]));
+            attrs.push(text_attr("2D Boundary Condition Volume Check", "False"));
+        } else if path == "Plan Data/Plan Information" {
+            let method = "Representative Length/Velocity";
+            attrs.extend([
+                attr_str("Computation Time Courant Method", method),
+                attr_f32("Computation Time Step Min Courant", 0.4),
+                attr_f32("Computation Time Step Max Courant", 1.0),
+                attr_i32("Computation Time Step Count To Double", 4),
+                attr_i32("Computation Time Step Max Doubling", 2),
+                attr_i32("Computation Time Step Max Halving", 3),
+            ]);
+        }
+    }
+    file
+}
+
+/// How often a run that ended well printed the warning about the multirate mode.
+fn warnings(done: &Output) -> usize {
+    let stderr = String::from_utf8_lossy(&done.stderr);
+    assert!(matches!(done.status.code(), Some(0 | 4)), "{stderr}");
+    stderr.matches("WARNING: multirate stepping is on").count()
+}
+
+/// The command line prints the warning before it reads the plan; the solve does not repeat it.
+/// The key alone only permits the mode.
+#[test]
+fn a_multirate_solve_on_the_command_line_warns_once() {
+    let scratch = Scratch::new("multirate-command");
+    let plan = &write_plan(&scratch.path("a"), &courant_plan());
+    let key = ["--allow-unqualified-feature", "solver.multirate_screening"];
+    let ratio = [&key[..], &["--screening-ratio", "4"]].concat();
+    for (more, on) in [(&[][..], false), (&key, false), (&ratio, true)] {
+        let out = &scratch.path(&format!("{}-options.hdf", more.len()));
+        let args = ["solve", text(plan), "--out", text(out), "--solver", "faer"];
+        let done = command(&[&args, more].concat());
+        assert_eq!(warnings(&done), usize::from(on), "{more:?}");
+        let report = String::from_utf8_lossy(&done.stdout);
+        assert_eq!(report.contains("\"screening_multirate\""), on, "{more:?}");
+    }
+}
+
+/// A Rust program that switches the mode on through the library gets the same warning. To read
+/// what the library prints, the test starts itself again and solves in that second process.
+#[test]
+fn a_multirate_solve_through_the_library_warns_once() {
+    const PLAN: &str = "FU_TEST_MULTIRATE_PLAN";
+    if let Some(plan) = std::env::var_os(PLAN) {
+        let bundle = Bundle::open(Path::new(&plan), None).unwrap();
+        let switches = Switches {
+            screening_multirate: Some(ScreeningConfig::default()),
+            ..Switches::default()
+        };
+        let (engine, backend) = (Engine::DiffusionWave, Backend::Faer);
+        let (corrections, opt_ins) = Default::default();
+        let solved = route::solve_with(&bundle, engine, backend, 1, corrections, opt_ins, switches);
+        assert!(solved.unwrap().multirate_stats.is_some(), "the mode is off");
+        return;
+    }
+    let scratch = Scratch::new("multirate-library");
+    let plan = write_plan(&scratch.path("a"), &courant_plan());
+    let name = "a_multirate_solve_through_the_library_warns_once";
+    let done = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(PLAN, &plan)
+        .output()
+        .unwrap();
+    assert_eq!(warnings(&done), 1);
 }

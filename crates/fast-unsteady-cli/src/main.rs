@@ -507,7 +507,8 @@ impl Args {
         self.route_switches_with(None)
     }
 
-    /// [`Self::route_switches`] with an explicit opt-in multirate screening configuration.
+    /// [`Self::route_switches`] with an explicit opt-in multirate screening configuration, whose
+    /// warning the command has printed.
     fn route_switches_with(
         &self,
         screening_multirate: Option<fast_unsteady_2d::multirate::ScreeningConfig>,
@@ -522,6 +523,7 @@ impl Args {
             allow_swe_crest_extension: options.allow_unqualified_crest_extension,
             gpu_swe: options.allow_unqualified_gpu_swe,
             screening_multirate,
+            multirate_warning_printed: screening_multirate.is_some(),
             ..self.switches
         }
     }
@@ -1374,14 +1376,9 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
             },
         );
     }
-    if let Some(cfg) = screening_multirate {
-        eprintln!(
-            "fast-unsteady: WARNING: multirate stepping is on (ratio={}, macro_dt={:?}, \
-             buffer_rings={}). It is an experiment and not for project use: slow cells may take \
-             longer steps than the plan asks for, so the results can differ from those of the plan \
-             as it is. See EXPERIMENTAL-MULTIRATE.md.",
-            cfg.ratio, cfg.macro_dt_seconds, cfg.buffer_rings
-        );
+    // Printed here, ahead of any refusal of the plan; `route_switches_with` tells the solve.
+    if let Some(cfg) = &screening_multirate {
+        eprintln!("{}", fast_unsteady_2d::route::multirate_warning(cfg));
     }
     let require_intel_libm = match libm::intel_required_by_env() {
         Ok(by_env) => args.require_intel_libm || by_env,
