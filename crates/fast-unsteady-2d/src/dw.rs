@@ -1873,8 +1873,8 @@ impl<'a> DiffusionWave<'a> {
 
     /// Advance the slow bulk `S = {i | !is_active[i]}` over a multirate macro-step `dt`,
     /// holding fine+buffer cells `A = {i | is_active[i]}` fixed at `fine_end_stage` and
-    /// injecting the exact accumulated interface flux register `slow_flux_register` (`(cell, R_j)`)
-    /// into slow border cells per `TM.3`.
+    /// injecting the accumulated interface flux register `slow_flux_register` (`(cell, R_j)`)
+    /// into slow border cells.
     ///
     /// Reuses the already-analyzed full-mesh sparse matrix pattern so zero symbolic re-analysis
     /// occurs. Only called by the opt-in screening multirate driver (`multirate.rs`).
@@ -1984,7 +1984,7 @@ impl<'a> DiffusionWave<'a> {
                 }
             })),
         }
-        // Inject exact accumulated flux register volume R_j into slow border cells j in S.
+        // Inject the accumulated flux register volume R_j into slow border cells j in S.
         for &(cell, reg_volume) in slow_flux_register {
             debug_assert!(
                 !is_active[cell],
@@ -2283,7 +2283,7 @@ impl<'a> DiffusionWave<'a> {
                     crate::prof::count("dw.multirate_chord_reuse", 1);
                     solved_via_reuse = true;
                 } else if max_sym_ratio <= 4.0 {
-                    // Moderate spectral distortion: at most 2 DD.1 Fixed-LLT PCG iterations
+                    // Moderate spectral distortion: at most 2 PCG iterations with the kept LLT factor
                     // (~2.7x cheaper than a fresh Cholesky factorization); beyond this, an
                     // immediate fresh factorization is both faster and quadratically convergent.
                     let b_norm2: f64 = rhs.iter().map(|&x| x * x).sum();

@@ -667,7 +667,7 @@ impl Model {
         Ok(step_courant)
     }
 
-    /// Opt-in `FluxReg-IMR-DW` conservative multirate screening driver (`TM.3` + `TM.4`).
+    /// Opt-in `FluxReg-IMR-DW` conservative multirate screening driver.
     /// Only invoked when `self.screening` is explicitly enabled via
     /// `--allow-unqualified-feature solver.multirate_screening`.
     fn run_native_courant_multirate(

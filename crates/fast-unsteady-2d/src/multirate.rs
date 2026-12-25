@@ -1,28 +1,36 @@
 //! Opt-in conservative multirate diffusion-wave screening engine (`FluxReg-IMR-DW`).
 //!
-//! Implements the Lean-verified two-rate flux-register conservation (`TM.3`) and coupled 1-ring
-//! implicit buffer positivity (`TM.4`) architecture for 2D subgrid Casulli diffusion-wave flows:
+//! A two-rate scheme for 2D subgrid Casulli diffusion-wave flows:
 //!
 //! - Partition physical cells into a high-Courant **Fast Set** `F` (`C_macro > C_max`), its
-//!   **1-ring neighbor buffer** `B` (`TM.4`), giving the coupled fine active region `A = F U B`,
-//!   and the complementary **Slow Floodplain Set** `S = I \ A`.
-//! - Advance `A = F U B` through `M` fine implicit Casulli sub-steps of width `dt = dT / M`,
-//!   accumulating exact skew-symmetric interface fluxes across `Gamma = partial(A, S)` into a
-//!   double-precision flux register `R_f = sum_{m=0}^{M-1} dt * Q_f^{(m)}` while enforcing a
-//!   volume-budget positivity guard on slow border cells `partial S`.
+//!   **1-ring neighbor buffer** `B`, giving the coupled fine active region `A = F U B`, and the
+//!   complementary **Slow Floodplain Set** `S = I \ A`.
+//! - Advance `A = F U B` through `M` fine implicit Casulli sub-steps of width `dt = dT / M` against
+//!   the frozen stages of `S`, adding up the interface fluxes across `Gamma = partial(A, S)` in a
+//!   flux register `R_f = sum_{m=0}^{M-1} dt * Q_f^{(m)}`. A cap keeps a slow border cell of
+//!   `partial S` from giving more water than it has.
 //! - Advance the slow bulk `S` once over the macro-step `dT`, decoupling `A` and injecting the
-//!   exact accumulated flux register `R_j` into each border cell `j in partial S`, conserving
-//!   discrete global water volume to machine precision (`TM.3`).
+//!   register `R_j` into each border cell `j in partial S`. What leaves `A` enters `S`, so the
+//!   macro-step keeps the water volume as well as its solves close their balances.
+//! - Keep only what was solved. A step counts when every solve meets the volume tolerance in every
+//!   row, dry cells included, and the volume balance of the returned stages closes. Otherwise it is
+//!   dropped and taken in shorter steps of the whole mesh, and without a solution the run stops.
 //! - Keep the coupling stable, which conservation alone does not: the register is explicit in the
 //!   frozen slow stage over the whole macro-step. With `X_j = sum dt * c_f` over the sub-steps and
-//!   the faces of slow cell `j` in `Gamma`, and `A_j` its wetted area, a macro-step cannot raise
-//!   the potential energy `sum of the integral of z dV` of a closed basin while `X_j <= 2 A_j` at
-//!   every slow cell (`theta = 1`; [`exchange_capacity`] has the general form). This holds for any
-//!   mesh, `M`, partition and nonnegative conductances, and 2 is sharp: a channel between two flood
-//!   plains diverges just above it. The energy depends on neither the partition nor the
-//!   conductances, so both may change every step. The partition absorbs slow cells above
+//!   the faces of slow cell `j` in `Gamma`, and `A_j` its wetted area, the limit is `X_j <= 2 A_j`
+//!   at every slow cell ([`exchange_capacity`] has the form for `theta < 1`). It is sharp: a channel
+//!   between two flood plains diverges just above it. The partition absorbs slow cells above
 //!   `X_j = A_j`. A split that still ends past the limit is dropped and retried with those cells in
-//!   `A`, then redone as `M` fine steps. Derived, not Lean-verified.
+//!   `A`, then redone as `M` fine steps.
+//!
+//! Within the limit no macro-step raises the potential energy `sum of the integral of z dV` of a
+//! closed basin without sources, if every balance is solved exactly and no slow cell gives more
+//! than it holds: on any mesh, for any `M`, partition and nonnegative conductances, which may all
+//! change from step to step. This holds for `theta = 1` when the wetted areas grow with the stage.
+//! For `theta < 1` it holds for constant wetted areas only: a filling cell with a curved volume
+//! table can gain energy without any interface. The limit bounds neither the error of a step nor
+//! the distance between two flowing states. It is derived by hand. No proof assistant has checked
+//! it or this code.
 //!
 //! Strictly opt-in (`--allow-unqualified-feature solver.multirate_screening`). When disabled,
 //! default regulatory-parity execution is completely untouched.
@@ -44,7 +52,8 @@ use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use std::collections::VecDeque;
 
 /// Interface exchange above which the partition absorbs a slow cell, as a multiple of
-/// [`exchange_capacity`]: up to here, at `theta = 1`, its new stage is a weighted mean of stages.
+/// [`exchange_capacity`]: up to here, at `theta = 1` and with constant wetted areas, its new stage
+/// is a weighted mean of old ones.
 const EXCHANGE_SELECT: f64 = 1.0;
 
 /// Exchange above which a finished split step is dropped: the sharp stability limit. The factor
@@ -73,19 +82,19 @@ pub const SCREENING_MACRO_DT_ENV: &str = "FAST_UNSTEADY_SCREENING_MACRO_DT";
 /// Environment override for the Courant threshold multiplier (`> 0`, default `1.0`).
 pub const SCREENING_COURANT_SCALE_ENV: &str = "FAST_UNSTEADY_SCREENING_COURANT_SCALE";
 
-/// Environment override for the coupled buffer ring depth (`>= 1`, default `1` per `TM.4`).
+/// Environment override for the coupled buffer ring depth (`>= 1`, default `1`).
 pub const SCREENING_BUFFER_RINGS_ENV: &str = "FAST_UNSTEADY_SCREENING_BUFFER_RINGS";
 
 /// Configuration for the opt-in `FluxReg-IMR-DW` multirate screening engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreeningConfig {
-    /// Sub-stepping ratio `M = dT / dt_fine` (`1` runs exact single-rate steps).
+    /// Sub-stepping ratio `M = dT / dt_fine` (`1` runs the default solver).
     pub ratio: usize,
     /// Optional explicit macro step cap/target in seconds.
     pub macro_dt_seconds: Option<f64>,
     /// Multiplier on the plan's `Max Courant` when selecting the fast set `F` (default `1.0`).
     pub courant_scale: f64,
-    /// Number of neighbor rings in buffer `B` around `F` (default `1` per `TM.4`).
+    /// Number of neighbor rings in buffer `B` around `F` (default `1`).
     pub buffer_rings: u8,
     /// Maximum fraction of physical cells allowed in `A = F U B` before falling back to `M`
     /// standard full-mesh fine steps (default `0.45`).
@@ -393,6 +402,8 @@ fn neighbors(mesh: &Mesh, cell: usize) -> impl Iterator<Item = usize> + '_ {
 /// the start-of-step conductances, and its capacity `A / (1 + (1 - theta)^2 Y / A)`. `A` is the
 /// wetted area at the first of `stages`, or the mean over the way down when the second is lower.
 /// `Y` is the sum over the cell's other faces, which the coarse step weights by `theta >= 1/2`.
+/// It is read from `terms`: at a stage boundary, a later outer iteration of the coarse solve can
+/// use another weight.
 fn exchange_capacity(
     area: &FlowArea,
     terms: &[FaceTerm],
@@ -1206,9 +1217,9 @@ impl MultirateWorkspace {
         Ok(step)
     }
 
-    /// Execute the coupled `TM.3` + `TM.4` split macro-step:
-    /// 1. `M` implicit Casulli fine sub-steps on `A = F U B`, accumulating exact interface flux
-    ///    registers `R_f` across `Gamma = partial(A, S)` with `TM.4` positivity protection.
+    /// Execute the split macro-step:
+    /// 1. `M` implicit Casulli fine sub-steps on `A = F U B`, adding up the interface fluxes in
+    ///    registers `R_f` across `Gamma = partial(A, S)`, capped by what the slow cells have.
     /// 2. One coarse implicit Casulli macro-step on `S = I \ A` injecting `+R_j` into `partial S`.
     ///
     /// `Ok(Err(_))` says why the split is dropped: at its interface, or because a solve or the water
@@ -1280,8 +1291,8 @@ impl MultirateWorkspace {
         let mut worst = WorstResidual::default();
         let mut allowed_ft3 = 0.0;
 
-        // Exact flux registers across Gamma = partial(A, S) and available volume budget on
-        // slow border cells partial S (TM.3 + TM.4 positivity guard).
+        // Flux registers across Gamma = partial(A, S), and what each slow border cell can still
+        // give: its volume, its rain in the macro-step and what the register brought it.
         let mut flux_reg_slow = vec![0.0_f64; n_slow_border];
         let mut slow_avail_vol: Vec<f64> = partition
             .slow_border_cells
@@ -1303,7 +1314,7 @@ impl MultirateWorkspace {
         let mut step_dvol_slow = vec![0.0_f64; n_slow_border];
         let mut raw_if_conductance = vec![0.0_f64; n_if];
 
-        // Exact external boundary volumes on boundary faces touching A.
+        // External boundary volumes on boundary faces touching A.
         let mut ext_bc_vol_a = vec![0.0_f64; n_bc];
         let mut last_int_q = vec![0.0_f64; n_int];
         let mut last_if_q = vec![0.0_f64; n_if];
@@ -1356,9 +1367,9 @@ impl MultirateWorkspace {
                 };
             }
 
-            // Initial TM.4 positivity estimate using actual head drop (z_s - z_f) rather than
-            // pessimistic (z_s - z_min_f), preventing false-positive throttling on steep wet
-            // hillslopes while guaranteeing V_j(z^n) + dT*s_j + R_j >= 0 via exact post-check.
+            // First estimate of the cap from the actual head drop (z_s - z_f) rather than the
+            // pessimistic (z_s - z_min_f), which would throttle steep wet hillslopes for nothing.
+            // The check after the solve is the one that holds V_j(z^n) + dT*s_j + R_j >= 0.
             slow_max_out.fill(0.0);
             slow_out_scale.fill(1.0);
             for (k, iface) in partition.interface_faces.iter().enumerate() {
@@ -1420,7 +1431,7 @@ impl MultirateWorkspace {
                     }
                 }
 
-                // 2. Interface Gamma = A x S faces (coupled to z^n on S with TM.4 guard).
+                // 2. Interface Gamma = A x S faces (coupled to z^n on S, with the cap).
                 for (k, iface) in partition.interface_faces.iter().enumerate() {
                     let raw_c = raw_if_conductance[k];
                     if raw_c > 0.0 {
@@ -1540,7 +1551,7 @@ impl MultirateWorkspace {
                     }
                 }
 
-                // Verify exact TM.4 positivity on every slow border cell before committing.
+                // Check what every slow border cell has left before committing.
                 step_dvol_slow.fill(0.0);
                 for (k, iface) in partition.interface_faces.iter().enumerate() {
                     if let FaceTerm::Interior { conductance } = eval_terms[n_int + k]
@@ -1578,8 +1589,8 @@ impl MultirateWorkspace {
             worst.include(sub_worst);
             allowed_ft3 += fine_vol_tol * residual_area.iter().sum::<f64>();
 
-            // Accumulate exact interface flux register R_f (BEFORE flooring stage_a so
-            // discrete mass balance holds identically per TM.3!).
+            // Add the interface fluxes to the registers BEFORE flooring stage_a: these are the
+            // terms of the balance that was solved.
             for (k, iface) in partition.interface_faces.iter().enumerate() {
                 if let FaceTerm::Interior { conductance } = eval_terms[n_int + k]
                     && conductance > 0.0
@@ -1614,7 +1625,7 @@ impl MultirateWorkspace {
                 }
             }
 
-            // Accumulate exact external boundary volume on boundary faces touching A.
+            // Add up the external boundary volume on boundary faces touching A.
             for (k, &face) in partition.boundary_faces.iter().enumerate() {
                 let Some((cell, sign)) = mesh.boundary_cell(face) else {
                     continue;
@@ -1639,7 +1650,7 @@ impl MultirateWorkspace {
                 }
             }
 
-            // Floor fine stages at cell minimum elevation (exact 0 volume change since V = 0
+            // Floor fine stages at cell minimum elevation (no volume change, since V = 0
             // for z <= z_min) and advance sub-step state.
             for (i_loc, &cell) in partition.active_cells.iter().enumerate() {
                 let z_min = f64::from(mesh.cells[cell].minimum_elevation);
@@ -1676,7 +1687,7 @@ impl MultirateWorkspace {
             return Ok(Err(Dropped::Interface(stiff_cells)));
         }
 
-        // Step 2: Advance slow bulk S once over macro_dt, injecting exact flux register R_j!
+        // Step 2: Advance slow bulk S once over macro_dt, injecting the flux register R_j.
         let mut fine_end_stage = previous.stage.clone();
         for (i_loc, &cell) in partition.active_cells.iter().enumerate() {
             fine_end_stage[cell] = stage_a[i_loc];
@@ -1992,7 +2003,7 @@ mod tests {
         }
     }
 
-    /// (a) Exact discrete mass conservation (`< 1e-13` relative error, `TM.3`) across
+    /// (a) Mass conservation (`< 1e-13` relative error with solves to `1e-11` ft) across
     /// closed-basin and forced rainfall + normal-depth outflow runs for `M = 4, 8` and
     /// `theta = 1.0, 0.6`.
     #[test]
@@ -2124,13 +2135,13 @@ mod tests {
             let rel_err = (end_vol - expected).abs() / denom;
             assert!(
                 rel_err < 1e-13,
-                "TM.3 conservation failed (theta={theta}, ratio={ratio}, outlet={with_outlet}): \
+                "volume not conserved (theta={theta}, ratio={ratio}, outlet={with_outlet}): \
                  end={end_vol}, expected={expected}, rel_err={rel_err:.3e}"
             );
         }
     }
 
-    /// (b) Positivity / zero negative depth on rapidly draining buffer & slow border cells (`TM.4`).
+    /// (b) Positivity / zero negative depth on rapidly draining buffer & slow border cells.
     #[test]
     fn multirate_coupled_buffer_preserves_positivity_on_steep_draining_bank() {
         // Steep bank drop: high shallow slow cells (0..6, bed=10 ft, depth=0.05 ft) draining
@@ -2241,7 +2252,7 @@ mod tests {
         let rel_err = (v_end - v_start).abs() / v_start;
         assert!(
             rel_err < 1e-13,
-            "TM.4 draining bank broke mass conservation: v_start={v_start}, v_end={v_end}, rel_err={rel_err:.3e}"
+            "the draining bank broke mass conservation: v_start={v_start}, v_end={v_end}, rel_err={rel_err:.3e}"
         );
     }
 

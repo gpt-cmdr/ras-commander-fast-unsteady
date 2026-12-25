@@ -21,7 +21,7 @@ Output `Maximum Water Surface`.
 | mkl 8c + flush (`FAST_UNSTEADY_MKL_FLUSH_SUBNORMALS=1`) | 1261.9 | 3.50 | 0.84 | 6.96 | 3.487 | 4.3e-7 | 0.0 | 0 | 0.012 |
 | faer 8c (default) | 646.6 | 6.84 | 1.63 | 6.22 | 2.998 | 4.3e-7 | 0.0 | 0 | 0.014 |
 | faer 8c + `FAST_UNSTEADY_FAER_ZERO_PRUNE=1` | 675.3 | 6.55 | 1.56 | 6.28 | 2.998 | 4.3e-7 | 0.0 | 0 | 0.014 |
-| faer 8c + multirate screening M=8 (opt-in) | 241.7 | 18.3 | 4.37 | 4.74 | 8.275 | 0.41 | 2.57 | 269 | 28.2 |
+| faer 8c + multirate screening M=8 (opt-in), before the stability limit (see the end) | 241.7 | 18.3 | 4.37 | 4.74 | 8.275 | 0.41 | 2.57 | 269 | 28.2 |
 | gpu-amg-vram, GTX 1660 Ti | 330.5 | 13.4 | 3.20 | 4.20 (1888 MiB VRAM) | 0.954 | 4.3e-7 | 0.0 | 0 | 1.80 |
 | gpu-amg-vram, Quadro P2200 | 516.3 | 8.57 | 2.05 | 4.12 | 0.954 | 4.3e-7 | 0.0 | 0 | 1.80 |
 
@@ -40,7 +40,7 @@ over the output rows), which the CPU solvers do not show (known gap).
 | mkl 8c + flush | 116.3 | 2.13 | 0.74 | 4.21 | 0.003052 | 8.4e-5 | 4e-6 | 0 | 0.0007 |
 | faer 8c (default) | 71.4 | 3.47 | 1.20 | 3.26 | 0.003052 | 8.4e-5 | 4e-6 | 0 | 0.0007 |
 | faer 8c + zero pruning | 61.9 | 4.01 | 1.39 | 3.24 | 0.003052 | 8.4e-5 | 4e-6 | 0 | 0.0007 |
-| faer 8c + multirate screening M=8 (opt-in) | 25.7 | 9.65 | 3.35 | 1.94 | 1.952 | 1.13 | 0.0022 | 588 | 1.95 |
+| faer 8c + multirate screening M=8 (opt-in), before the stability limit (see the end) | 25.7 | 9.65 | 3.35 | 1.94 | 1.952 | 1.13 | 0.0022 | 588 | 1.95 |
 | gpu-amg-vram, GTX 1660 Ti | 58.9 | 4.21 | 1.46 | 2.20 (890 MiB VRAM) | 0.003052 | 8.4e-5 | 4e-6 | 0 | 0.137 |
 | gpu-amg-vram, Quadro P2200 | 83.4 | 2.97 | 1.03 | 2.12 | 0.003052 | 8.4e-5 | 4e-6 | 0 | 0.137 |
 
@@ -65,7 +65,7 @@ remaining gap is the one `docs/known-gaps.md` records for same-mesh connections.
   bitwise the serial solve and gives no measurable gain at 8 threads.
 - The oneMKL subnormal flush stays opt-in, although it is bitwise and 25 % faster on the 980k-cell
   plan. The 292k-cell plan is unchanged by it.
-- Multirate screening stays behind `--allow-unqualified-feature solver.multirate_screening`. It
-  runs 2.7–3.3× faster than faer 8c, but at screening accuracy, not parity. Both multirate rows
-  predate the stability limit at the edge of the fast cells ([known gaps](../known-gaps.md)) and
-  have not been rerun.
+- Multirate screening stays behind `--allow-unqualified-feature solver.multirate_screening`. Its two
+  rows are a record of that day's engine. It had no stability limit at the edge of the fast cells
+  and did not check the balance of every cell ([known gaps](../known-gaps.md)). Later builds step
+  differently, so neither the times nor the differences hold for them. The rows have not been rerun.

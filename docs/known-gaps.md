@@ -913,26 +913,42 @@ agreement and the isolated outlier count side by side.
 - **Multirate screening is unqualified, and its split is limited where fast and slow cells meet.**
   `--allow-unqualified-feature solver.multirate_screening` steps the fast cells `M` times while the
   slow cells beside them keep their old stage, then hands those the volume that crossed.
-  - **Why there is a limit.** The hand-over conserves volume but is explicit. Once macro-step x sum
-    of a slow cell's face conductances to fast cells passes twice its wetted area, an error can grow
-    at every step. Builds up to 0.4.0-exp have no limit, so do not rely on their multirate results:
-    a steady channel between flood plains drifted by 5.5 ft with a closed volume balance, and the
-    first 24 h of BaldEagle p06 (dam connection left out) ended in a failed solve.
+  - **Why there is a limit.** The hand-over conserves volume if every balance is solved, but it is
+    explicit. Once macro-step x sum of a slow cell's face conductances to fast cells passes twice
+    its wetted area, an error can grow at every step. Builds up to 0.4.0-exp have no limit, so do
+    not rely on their multirate results: a steady channel between flood plains drifted by 5.5 ft
+    with a closed volume balance, and the first 24 h of BaldEagle p06 (dam connection left out)
+    ended in a failed solve.
   - **What happens now.** Slow cells above half the limit are sub-stepped too. A split that still
     passes it is dropped and repeated with those cells included. The macro-step runs as fine steps
-    when more than 45 % of the cells would be sub-stepped, or when the dropped splits have cost as
-    much as fine steps. The run summary counts all three (`absorbed_cells`, `interface_retries`,
-    `interface_fallback`).
-  - **Cells that drain within a step.** Builds up to 0.4.0-exp did not check the balance of a cell
-    that ends below its bed, so a step could make or lose water. Both solves now check every cell.
-    A fast sub-step that reaches its iteration limit is still accepted without a message.
-  - **What the limit does not cover.** It is derived by hand for a closed basin with theta 1, on any
-    mesh, and rules out growth, not error. Flowing states and theta below 1 rest on tests. On the
-    p06 window the stage is off the single-rate run by up to 2.1 ft (M = 4) and 3.0 ft (M = 8)
-    while the front passes.
-  - **What is left of the speed.** Factored matrix rows against the single-rate run: 0.23 (M = 4) and
-    0.19 (M = 8) on p06, where rain wets every cell; 0.83 (M = 8) on the first 24 h of BaldEagle p03,
-    which stays mostly dry. A deep, connected channel gains nothing: every macro-step there runs as
+    of the whole mesh when more than 45 % of the cells would be sub-stepped, or when the dropped
+    splits may have cost as much as fine steps, by an estimate of one solve per sub-step. The run
+    summary counts all three (`absorbed_cells`, `interface_retries`, `interface_fallback`) and the
+    factored matrix rows with the part that was dropped (`factored_rows`, `dropped_rows`).
+  - **What counts as solved.** Builds up to 0.4.0-exp did not check the balance of a cell that ends
+    below its bed, and kept a fast sub-step that reached its iteration limit, so a step could make
+    or lose water without a message. Now every row of every solve must meet the tolerance, dry
+    cells included, and the volume error of every step must stay within what such residuals can add
+    up to. A split that fails is taken in fine steps of the whole mesh, and a fine step that fails
+    in halves, down to 1/64 of it. After that the run stops and says which balance did not close.
+    The tolerance is 1e-6 ft, or the plan's if that is tighter. For slow cells and whole-mesh steps
+    the plan's is enough once half of the iterations are used. The summary reports `unsolved`,
+    `halved`, the worst residual and the volume error. The warm-up and ratio 1 run on the default
+    solver, whose own test leaves out dry cells, and are not in these numbers.
+  - **What the limit does not cover.** It is derived by hand, not machine-checked, for a closed
+    basin without rain, inflow or outflow whose balances are solved exactly. There, with theta 1,
+    the potential energy of the water cannot rise. With theta below 1 this holds only where wetted
+    areas are constant: two cells with a curved volume table gain energy at theta 0.6 without any
+    interface. The limit bounds no error and does not keep two flowing states together. On the
+    windows below, single cells are off the single-rate run by up to 2.0 ft (M = 4) and 3.0 ft
+    (M = 8) on p06 and by up to 2.7 ft and 1.7 ft on p03, mostly while the front passes.
+  - **What is left of the speed.** Factored matrix rows against the single-rate run, on both sides
+    over the first 24 h and any warm-up: 0.29 (M = 4) and 0.24 (M = 8) on BaldEagle p06, where rain
+    wets every cell, and 1.09 and 0.88 on p03, which stays mostly dry. Both plans ran without their
+    dam connection, and p03 also without its breach and with Courant steps in place of its fixed
+    30 s. More than half of the saving on p06 comes from kept factors, not from the split: fine
+    steps of the whole mesh take 0.58 there. Rows are not time, which also goes into back-solves,
+    assembly and output. A deep, connected channel gains nothing: every macro-step there runs as
     fine steps.
 - **AMG solvers (`--solver amg`, `--solver gpu-amg`) are opt-in, experimental and capped at L2.**
   A run with either solver reports an accuracy tier of `unqualified` for now: the earlier L2 entry
