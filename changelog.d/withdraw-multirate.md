@@ -21,9 +21,10 @@
 - **The code** is kept for experiments only, on the branch
   `experimental/multirate-not-for-project-use`.
 
-### Known gap recorded: cells that empty within a step (diffusion wave)
+### Known gap recorded: steps accepted with a cell outside the balance tolerance (diffusion wave)
 
-- The default solver does not test the balance of a cell that drains completely within a step, a rule
-  taken from HEC-RAS, and such a step can add water without a message. The behaviour is not
-  new and has not changed. [Known gaps](docs/known-gaps.md#solvers-and-platforms) gives the figures:
-  58 ft³ in one of 71,157 steps of four public plans.
+- Across four public plans, 2 of 71,157 audited area steps ended with a cell outside the plan's
+  balance tolerance. On p03 a cell drained and its balance was off by 58 ft³. On p18 a cell stayed
+  wet and was off by 324 ft³ after the last correction. The solver accepted that correction without
+  checking the new balance again. No message reports such a step. The behaviour is not new and has
+  not changed. See the [known gaps](docs/known-gaps.md#solvers-and-platforms).
