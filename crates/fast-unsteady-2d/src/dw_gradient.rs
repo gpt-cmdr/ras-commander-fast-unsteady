@@ -115,6 +115,7 @@ impl FaceGradients {
     }
 
     /// The tangential fit of `face`: (neighbouring face, weight), faces ascending.
+    #[cfg(feature = "gpu-amg")]
     pub(crate) fn tangent(&self, face: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
         let range = self.tangent_range(face);
         self.tangent_face[range.clone()]

@@ -14,6 +14,7 @@ mod dispatch;
 mod ensemble;
 mod opt_in_hints;
 mod solver_env;
+mod withdrawn;
 
 use dispatch::Route;
 use fast_unsteady_2d::RuleSwitches;
@@ -220,8 +221,7 @@ USAGE:
       the extra assessments.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N] [--allow-unqualified-ruleset] [--require-intel-libm]
-        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|geometry.2d_bridges|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.multirate_screening]...
-        [--screening-ratio M] [--screening-macro-dt SECONDS]
+        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|geometry.2d_bridges|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram]...
         [--correct-face-courant-record] [--correct-bc-withdrawal-volume] [--experimental-first-row-rule]
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
@@ -415,8 +415,6 @@ struct Args {
     corrections: fast_unsteady_2d::corrections::Corrections,
     switches: fast_unsteady_2d::route::Switches,
     require_intel_libm: bool,
-    screening_ratio: Option<usize>,
-    screening_macro_dt: Option<f64>,
     /// `--rain-scale`: the opt-in storm multiplier on the 2D rain.
     rain_scale: Option<f64>,
 }
@@ -502,16 +500,7 @@ impl Args {
     }
 
     /// The switches a 2D solve runs with, including the explicit admission opt-ins.
-    #[cfg(test)]
     fn route_switches(&self) -> fast_unsteady_2d::route::Switches {
-        self.route_switches_with(None)
-    }
-
-    /// [`Self::route_switches`] with an explicit opt-in multirate screening configuration.
-    fn route_switches_with(
-        &self,
-        screening_multirate: Option<fast_unsteady_2d::multirate::ScreeningConfig>,
-    ) -> fast_unsteady_2d::route::Switches {
         let options = self.dispatch_options();
         fast_unsteady_2d::route::Switches {
             allow_short_step: options.allow_unqualified_short_step,
@@ -521,15 +510,8 @@ impl Args {
             allow_swe_breach: options.allow_unqualified_breach,
             allow_swe_crest_extension: options.allow_unqualified_crest_extension,
             gpu_swe: options.allow_unqualified_gpu_swe,
-            screening_multirate,
             ..self.switches
         }
-    }
-
-    fn allows_multirate_screening(&self) -> bool {
-        self.allow_unqualified
-            .iter()
-            .any(|k| k == fast_unsteady_2d::route::UNQUALIFIED_MULTIRATE_SCREENING)
     }
 }
 
@@ -553,8 +535,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
         corrections: Default::default(),
         switches: Default::default(),
         require_intel_libm: false,
-        screening_ratio: None,
-        screening_macro_dt: None,
         rain_scale: None,
     };
     let mut it = args.iter();
@@ -659,28 +639,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("--faer-threads must be at least 1".into());
                 }
                 a.faer_threads = Some(n);
-            }
-            "--screening-ratio" => {
-                let m: usize = it
-                    .next()
-                    .ok_or("--screening-ratio needs an integer >= 1")?
-                    .parse()
-                    .map_err(|_| "--screening-ratio needs an integer >= 1")?;
-                if m == 0 {
-                    return Err("--screening-ratio must be at least 1".into());
-                }
-                a.screening_ratio = Some(m);
-            }
-            "--screening-macro-dt" => {
-                let dt: f64 = it
-                    .next()
-                    .ok_or("--screening-macro-dt needs a positive number of seconds")?
-                    .parse()
-                    .map_err(|_| "--screening-macro-dt needs a finite positive number")?;
-                if !dt.is_finite() || dt <= 0.0 {
-                    return Err("--screening-macro-dt must be finite and positive".into());
-                }
-                a.screening_macro_dt = Some(dt);
             }
             "--output-profile" => {
                 a.switches.envelope_only = match it.next().map(String::as_str) {
@@ -992,9 +950,10 @@ fn refused_at_solve(libm: &Option<serde_json::Value>, route: Route, detail: Stri
     ExitCode::from(3)
 }
 
-/// A solver setting that cannot be used, or a request for the VRAM-resident path: refused before
-/// the model is read, exit 3, nothing written. `solve` and `capabilities` print the typed entry
-/// in their usual report shape; `time` follows its other refusals (a line on stderr).
+/// A solver setting that cannot be used, a request for the VRAM-resident path or for the withdrawn
+/// multirate mode: refused before the model is read, exit 3, nothing written. `solve`,
+/// `capabilities` and `solve-dag` print the typed entry in their usual report shape; `time` and
+/// `solve-ensemble` follow their other refusals (a line on stderr).
 fn setting_refused(cmd: &str, refusal: &solver_env::SettingRefusal) -> ExitCode {
     let entry = json!({
         "key": refusal.key,
@@ -1017,6 +976,12 @@ fn setting_refused(cmd: &str, refusal: &solver_env::SettingRefusal) -> ExitCode 
             "verdict": "refused",
             "output_written": false,
             "libm": null,
+            "refusals": [entry],
+        })),
+        "solve-dag" => print(&json!({
+            "schema": dag::SCHEMA,
+            "verdict": "refused",
+            "output_written": false,
             "refusals": [entry],
         })),
         _ => {}
@@ -1236,14 +1201,27 @@ fn gpu_amg_notice(s: &fast_unsteady_gpu_dw_cuda::GpuAmgStats, min_n: usize) -> O
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().map(String::as_str) == Some("solve-ensemble") {
+    let command = argv.first().map_or("", String::as_str);
+    if matches!(
+        command,
+        "capabilities" | "solve" | "time" | "solve-ensemble" | "solve-dag"
+    ) {
+        // `process_env` takes a value that is not Unicode for unset; here it still is a request.
+        let asked = withdrawn::multirate_requests(&argv, &|name| {
+            std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+        });
+        if let Some(refusal) = withdrawn::multirate_refusal(&asked) {
+            return setting_refused(command, &refusal);
+        }
+    }
+    if command == "solve-ensemble" {
         return ensemble::run(
             &argv[1..],
             run_with_writer,
             ExitCode::from(omitted_outputs::WARNING_EXIT_CODE),
         );
     }
-    if argv.first().map(String::as_str) == Some("solve-dag") {
+    if command == "solve-dag" {
         return dag::run(
             &argv[1..],
             run,
@@ -1256,7 +1234,7 @@ fn main() -> ExitCode {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    if repeat > 1 && argv.first().map(String::as_str) == Some("solve") {
+    if repeat > 1 && command == "solve" {
         let out = argv
             .iter()
             .position(|a| a == "--out")
@@ -1351,36 +1329,6 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
         },
         None => None,
     };
-    let screening_multirate = match fast_unsteady_2d::multirate::screening_config_from_env(
-        args.screening_ratio,
-        args.screening_macro_dt,
-    ) {
-        Ok(cfg) => cfg,
-        Err(e) => return fail(2, e),
-    };
-    if screening_multirate.is_some()
-        && !args.allows_multirate_screening()
-        && matches!(cmd.as_str(), "capabilities" | "solve" | "time")
-    {
-        return setting_refused(
-            cmd,
-            &solver_env::SettingRefusal {
-                key: fast_unsteady_2d::route::UNQUALIFIED_MULTIRATE_SCREENING,
-                detail: format!(
-                    "multirate screening requires explicit opt-in --allow-unqualified-feature {}; \
-                     nothing was run and default regulatory-parity mode was not altered",
-                    fast_unsteady_2d::route::UNQUALIFIED_MULTIRATE_SCREENING
-                ),
-            },
-        );
-    }
-    if let Some(cfg) = screening_multirate {
-        eprintln!(
-            "fast-unsteady: note: opt-in multirate screening (FluxReg-IMR-DW) enabled: \
-             ratio={}, macro_dt={:?}, buffer_rings={} (unqualified)",
-            cfg.ratio, cfg.macro_dt_seconds, cfg.buffer_rings
-        );
-    }
     let require_intel_libm = match libm::intel_required_by_env() {
         Ok(by_env) => args.require_intel_libm || by_env,
         Err(e) => return fail(2, e),
@@ -1796,7 +1744,7 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                             args.threads,
                             args.corrections,
                             dw_opt_ins,
-                            args.route_switches_with(screening_multirate),
+                            args.route_switches(),
                         )
                     };
                     let solved = match if let Some((stage, _, _)) = &staged {
@@ -1930,23 +1878,6 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                     });
                     if let Some(hours) = truncated_hours {
                         engine_report["truncated_hours"] = json!(hours);
-                    }
-                    if let Some(mr) = &solved.multirate_stats {
-                        engine_report["screening_multirate"] = json!({
-                            "ratio": mr.ratio,
-                            "total_cells": mr.total_cells,
-                            "macro_steps": mr.macro_steps,
-                            "multirate_split_steps": mr.multirate_split_steps,
-                            "coarse_only_steps": mr.coarse_only_steps,
-                            "fine_fallback_steps": mr.fine_fallback_steps,
-                            "total_fine_substeps": mr.total_fine_substeps,
-                            "mean_active_fraction": mr.mean_active_fraction(),
-                            "max_active_fraction": mr.max_active_fraction(),
-                            "max_active_cells": mr.max_active_cells,
-                            "fine_symbolic_rebuilds": mr.fine_symbolic_rebuilds,
-                            "fine_symbolic_reuses": mr.fine_symbolic_reuses,
-                            "positivity_caps_applied": mr.positivity_caps_applied,
-                        });
                     }
                     if let Some(c) = cap_rows {
                         engine_report["same_mesh_cap_rows"] = json!({
@@ -3068,33 +2999,6 @@ mod tests {
         assert_eq!(solver_ran(Backend::Amg), "amg");
         assert_eq!(solver_ran(Backend::Mkl), "mkl");
         assert_eq!(solver_ran(Backend::Faer), "faer");
-    }
-
-    #[test]
-    fn multirate_screening_is_strictly_opt_in() {
-        let plain = parse(&["solve".into()]).unwrap();
-        assert!(plain.screening_ratio.is_none());
-        assert!(plain.screening_macro_dt.is_none());
-        assert!(!plain.allows_multirate_screening());
-
-        let with_ratio = parse(&["--screening-ratio".into(), "4".into()]).unwrap();
-        assert_eq!(with_ratio.screening_ratio, Some(4));
-        assert!(!with_ratio.allows_multirate_screening());
-
-        let opted_in = parse(&[
-            "--allow-unqualified-feature".into(),
-            "solver.multirate_screening".into(),
-            "--screening-ratio".into(),
-            "8".into(),
-            "--screening-macro-dt".into(),
-            "120".into(),
-        ])
-        .unwrap();
-        assert!(opted_in.allows_multirate_screening());
-        assert_eq!(opted_in.screening_ratio, Some(8));
-        assert_eq!(opted_in.screening_macro_dt, Some(120.0));
-        assert!(parse(&["--screening-ratio".into(), "0".into()]).is_err());
-        assert!(parse(&["--screening-macro-dt".into(), "-5".into()]).is_err());
     }
 
     #[cfg(not(feature = "gpu-amg"))]

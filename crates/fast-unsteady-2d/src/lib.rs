@@ -27,7 +27,6 @@ pub mod infiltration;
 pub mod mesh;
 pub mod mesh_connection;
 pub mod model;
-pub mod multirate;
 mod native_pow;
 pub mod par;
 mod plan_gravity;

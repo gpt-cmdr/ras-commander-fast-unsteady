@@ -564,8 +564,7 @@ native. A plan that starts with an initial-condition ramp-up needs
 `--allow-unqualified-feature geometry.same_mesh_experimental` (`same_mesh::COURANT_AFTER_RAMP`;
 derived p03, [Parity](#parity)). A weir-only connection under Courant stepping needs that opt-in
 and `plan.2d_adaptive_time_step`. Two-mesh and storage-area connections are still refused under
-Courant stepping (`route.model_rejected`), and so is any connection under the multirate screen
-and the VRAM-resident driver.
+Courant stepping (`route.model_rejected`), and so is any connection under the VRAM-resident driver.
 
 The step clock is bitwise on the graded plans (stock p06: `Time` and `Time Step` of all 7528
 adaptive rows and of the computation block; derived p03: 4321 of 4321 adaptive rows). The grades are in the [Parity](#parity) table.

@@ -146,8 +146,6 @@ pub struct Model {
     /// Threads of the diffusion-wave hydraulic loops in a Courant-stepping run, the calling
     /// thread included (1: serial). Results do not depend on it.
     pub(crate) hydraulic_threads: usize,
-    /// Opt-in multirate screening configuration (`None` by default; regulatory parity untouched).
-    pub(crate) screening: Option<crate::multirate::ScreeningConfig>,
     pub native_courant: Option<NativeCourantControls>,
     /// Land-cover calibration regions of a 2D-only plan (`None` without regions).
     pub(crate) calibration: Option<regions::CalibrationRegions>,
@@ -578,7 +576,6 @@ impl Model {
             self.areas[0].step.theta == 1.0,
             infiltration && !(curve_number && self.native_courant.is_none()),
             self.additional.any(),
-            self.screening.is_some(),
         ) {
             return Err(WriteRefusal::new("restart.write_2d_scope", reason));
         }
@@ -1738,7 +1735,6 @@ impl Model {
             plan_warmup_count: plan_warmup_count.unwrap_or(0),
             unverified_first_row: false,
             hydraulic_threads: 1,
-            screening: None,
             native_courant,
             calibration,
             ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
@@ -3976,23 +3972,6 @@ impl VolumeTally {
         self.flux_in += self.line_inflow * step.seconds;
     }
 
-    fn accept_multirate(
-        &mut self,
-        boundary: crate::multirate::MacroBoundaryVolume,
-        sources: &[f64],
-        seconds: f64,
-    ) {
-        let _p = crate::prof::phase("model.volume");
-        self.flux_in += boundary.inflow_ft3;
-        self.flux_out += boundary.outflow_ft3;
-        book_sources(
-            &mut self.source_volume,
-            sources,
-            seconds,
-            self.cell_order_rain,
-        );
-    }
-
     fn finish(&self, end: f64) -> VolumeAccounting {
         let inflow = self.flux_in + self.internal_inflow;
         let outflow = self.flux_out + self.internal_outflow;
@@ -4273,7 +4252,6 @@ fn restart_write_refusal(
     fully_implicit: bool,
     unqualified_loss: bool,
     additional_outputs: bool,
-    multirate: bool,
 ) -> Option<&'static str> {
     if !fully_implicit {
         Some("2D restart output requires theta = 1")
@@ -4284,8 +4262,6 @@ fn restart_write_refusal(
         )
     } else if additional_outputs {
         Some("2D restart output with additional output variables is unqualified")
-    } else if multirate {
-        Some("2D restart output is not captured by multirate screening")
     } else {
         None
     }
@@ -4323,14 +4299,13 @@ pub(crate) mod tests {
     /// The writer refuses what it cannot encode exactly, each by name.
     #[test]
     fn a_restart_write_refuses_state_it_cannot_encode() {
-        assert_eq!(restart_write_refusal(true, false, false, false), None);
+        assert_eq!(restart_write_refusal(true, false, false), None);
         for (args, word) in [
-            ((false, false, false, false), "theta"),
-            ((true, true, false, false), "infiltration"),
-            ((true, false, true, false), "additional output"),
-            ((true, false, false, true), "multirate"),
+            ((false, false, false), "theta"),
+            ((true, true, false), "infiltration"),
+            ((true, false, true), "additional output"),
         ] {
-            let reason = restart_write_refusal(args.0, args.1, args.2, args.3).unwrap();
+            let reason = restart_write_refusal(args.0, args.1, args.2).unwrap();
             assert!(reason.contains(word), "{reason}");
         }
     }
@@ -4415,7 +4390,6 @@ pub(crate) mod tests {
             plan_warmup_count: 0,
             unverified_first_row: false,
             hydraulic_threads: 1,
-            screening: None,
             native_courant: None,
             calibration: None,
             ruleset: RuleSet::Hecras70,
@@ -4516,7 +4490,6 @@ pub(crate) mod tests {
             plan_warmup_count,
             unverified_first_row: false,
             hydraulic_threads: 1,
-            screening: None,
             native_courant: None,
             calibration: None,
             ruleset: RuleSet::Hecras70,

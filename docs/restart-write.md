@@ -17,7 +17,7 @@ overwritten: an existing file of the same name stops the solve before anything i
 | Key | Reason |
 |---|---|
 | `restart.write_2d_version` | a release other than `HEC-RAS 7.0.2 October 2026`, other units, or the 6.6 rule set |
-| `restart.write_2d_scope` | more than one area, a storage pool, a mesh link, a same-mesh connection, a bridge, a run started from a restart, theta other than 1, an infiltration layer other than a curve-number layer without percent impervious on a fixed step, additional output variables, or multirate screening |
+| `restart.write_2d_scope` | more than one area, a storage pool, a mesh link, a same-mesh connection, a bridge, a run started from a restart, theta other than 1, an infiltration layer other than a curve-number layer without percent impervious on a fixed step, or additional output variables |
 | `restart.write_time_unaligned` | a fixed-step write time off the computation grid, or a Courant write time that is not a whole multiple of the ladder's largest step (the window's end is always written) |
 | `restart.write_time_range`, `restart.write_recurrence`, `restart.write_time_name` | as for the 1D writer |
 | `restart.write_2d_missing_step` | the run did not reach a planned write (the prototype Courant driver, a shortened benchmark window) |
