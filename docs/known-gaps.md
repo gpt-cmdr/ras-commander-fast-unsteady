@@ -937,6 +937,13 @@ agreement and the isolated outlier count side by side.
     refused. The summary reports `unsolved`, `halved`, the worst residual and the volume error. The
     warm-up and ratio 1 run on the default solver, whose own test leaves out dry cells, and are not
     in these numbers.
+  - **Inflow is read once per macro-step.** A flow hydrograph keeps its value at the end of the
+    macro-step throughout it, so a rising one brings more water than in the single-rate run: 0.08 %
+    (M = 4) and 0.15 % (M = 8) more in the first 24 h of BaldEagle p06, 0.09 % and 0.18 % in those
+    of p03. Only fine steps of the whole mesh read it at each step. A precipitation hydrograph is
+    read once even then. Gridded rain keeps its volume. The volume error does not show the
+    difference, because it compares with the water that was let in. Fast cells read a stage boundary
+    at every sub-step.
   - **What the limit does not cover.** It is derived by hand, not machine-checked, for a closed
     basin without rain, inflow or outflow whose balances are solved exactly. There, with theta 1,
     the potential energy of the water cannot rise. With theta below 1 this holds only where wetted
@@ -948,10 +955,13 @@ agreement and the isolated outlier count side by side.
     over the first 24 h and any warm-up: 0.29 (M = 4) and 0.24 (M = 8) on BaldEagle p06, where rain
     wets every cell, and 1.09 and 0.88 on p03, which stays mostly dry. Both plans ran without their
     dam connection, and p03 also without its breach and with Courant steps in place of its fixed
-    30 s. More than half of the saving on p06 comes from kept factors, not from the split: fine
-    steps of the whole mesh take 0.58 there. Rows are not time, which also goes into back-solves,
-    assembly and output. A deep, connected channel gains nothing: every macro-step there runs as
-    fine steps.
+    30 s. Rows are not time. Over the whole events, on one thread, M = 4 and M = 8 took 0.63 and
+    0.51 of the single-rate time on p06 (120 h), but 1.31 and 1.01 on p03 (72 h), where half of the
+    macro-steps run as fine steps of the whole mesh. Longer steps are the simpler way to save time:
+    with doubled Courant limits the single-rate run took 0.66 on p06 and 0.79 on p03. In rms stage
+    it also stayed closer to a run with half the time step: 0.0035 ft against 0.0038 and 0.0048 on
+    p06, 0.017 ft against 0.032 and 0.022 on p03. So the mode is no choice for river floods, nor
+    for deep, connected channels, where every macro-step runs as fine steps.
 - **AMG solvers (`--solver amg`, `--solver gpu-amg`) are opt-in, experimental and capped at L2.**
   A run with either solver reports an accuracy tier of `unqualified` for now: the earlier L2 entry
   for `gpu-amg` on the diffusion wave came from a build that was never distributed, and it returns
