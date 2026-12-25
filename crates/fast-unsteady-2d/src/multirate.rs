@@ -1997,17 +1997,10 @@ mod tests {
     /// `theta = 1.0, 0.6`.
     #[test]
     fn multirate_flux_register_exact_mass_conservation() {
-        // 24 cells: narrow high-Courant core (cells 4..9, dx=10 ft) surrounded by wide
-        // slow floodplain cells (dx=2000 ft, so that the exchange stays below `EXCHANGE_SELECT`).
-        let mut widths = vec![2000.0; 24];
-        for w in &mut widths[4..9] {
-            *w = 10.0;
-        }
         let mut beds = vec![0.0; 24];
         for (i, b) in beds.iter_mut().enumerate() {
             *b = 5.0 - 0.15 * (i as f64);
         }
-        let area = synthetic_strip(&widths, &beds, 50.0, 0.03);
         let boundaries = vec![BoundaryLine {
             name: "Outlet".to_owned(),
             faces: vec![BoundaryFace {
@@ -2019,13 +2012,22 @@ mod tests {
             },
         }];
 
-        for &(theta, ratio, with_outlet) in &[
-            (1.0, 4, false),
-            (1.0, 8, false),
-            (0.6, 4, false),
-            (1.0, 4, true),
-            (1.0, 8, true),
+        // 24 cells: a narrow high-Courant core (cells 4..9, dx=10 ft) between wide slow floodplain
+        // cells. The exchange with cells of 2000 ft stays below `EXCHANGE_SELECT`. With cells of
+        // 200 ft and M = 8 it does not, and `A` would outgrow its share of the mesh: every one of
+        // the 6 macro-steps runs as fine steps.
+        for &(plain, theta, ratio, with_outlet, fallback_steps) in &[
+            (2000.0, 1.0, 4, false, 0),
+            (2000.0, 1.0, 8, false, 0),
+            (2000.0, 0.6, 4, false, 0),
+            (2000.0, 1.0, 4, true, 0),
+            (2000.0, 1.0, 8, true, 0),
+            (200.0, 1.0, 8, false, 6),
+            (200.0, 1.0, 8, true, 6),
         ] {
+            let mut widths = vec![plain; 24];
+            widths[4..9].fill(10.0);
+            let area = synthetic_strip(&widths, &beds, 50.0, 0.03);
             let bcs: &[BoundaryLine] = if with_outlet { &boundaries } else { &[] };
             let mut engine = DiffusionWave::new(&area, test_solver()).unwrap();
             let mut forcing = FaceForcing::new(&area, bcs).unwrap();
@@ -2110,9 +2112,11 @@ mod tests {
                 state = res.state;
                 t += macro_dt;
             }
-            assert!(
-                ws.stats.multirate_split_steps > 0,
-                "expected active split steps (theta={theta}, ratio={ratio})"
+            assert_eq!(
+                (ws.stats.fine_fallback_steps, ws.stats.unsolved_macro_steps),
+                (fallback_steps, 0),
+                "{}",
+                ws.stats.summary_line()
             );
             let end_vol = total_volume(&area, &state.stage);
             let expected = start_after_prime + cum_src + cum_in - cum_out;
@@ -2522,6 +2526,7 @@ mod tests {
                 end.stage
             );
             assert!(stats.interface_retries > 0, "{seconds} s: {telemetry}");
+            assert_eq!(stats.late_interface_retries, 0, "{seconds} s: {telemetry}");
             assert_eq!(stats.interface_fallback_steps, fallback_steps);
         }
     }
@@ -2564,7 +2569,8 @@ mod tests {
             "{:?}, {telemetry}",
             end.stage
         );
-        assert_eq!(stats.interface_retries, 1, "{telemetry}");
+        let retries = (stats.interface_retries, stats.late_interface_retries);
+        assert_eq!(retries, (1, 1), "{telemetry}");
     }
 
     /// A cell that runs dry within a step gives the water it held, no more. Both solves have to meet
@@ -2572,10 +2578,18 @@ mod tests {
     #[test]
     fn a_draining_cell_gives_only_the_water_it_held() {
         let (stairs, steep, ridge) = ([2.0, 1.0, 0.0], [4.0, 2.0, 0.0], [1.0, 2.0, 0.0]);
-        for (case, first, beds, depths, fast, buffer_rings) in [
-            ("fast", 50.0, stairs, [2.0, 0.0, 0.0], &[0, 1, 2][..], 1),
-            ("slow", 50.0, steep, [0.5, 0.0, 0.0], &[], 1),
-            ("fast above dry", 2000.0, ridge, [0.0, 2.0, 0.0], &[1, 2], 0),
+        for (case, first, beds, depths, fast, buffer_rings, retries) in [
+            ("fast", 50.0, stairs, [2.0, 0.0, 0.0], &[0, 1, 2][..], 1, 0),
+            ("slow", 50.0, steep, [0.5, 0.0, 0.0], &[], 1, 0),
+            (
+                "fast above dry",
+                2000.0,
+                ridge,
+                [0.0, 2.0, 0.0],
+                &[1, 2],
+                0,
+                1,
+            ),
         ] {
             let area = synthetic_strip(&[first, 50.0, 1000.0], &beds, 50.0, 0.03);
             let start: Vec<f64> = beds.iter().zip(depths).map(|(z, h)| z + h).collect();
@@ -2595,10 +2609,17 @@ mod tests {
                 config,
             );
             let (before, after) = (total_volume(&area, &start), total_volume(&area, &end.stage));
+            let telemetry = stats.summary_line();
             assert!(
                 (after - before).abs() < 1e-7 * before,
-                "{case}: {before} -> {after} ft3, {}",
-                stats.summary_line()
+                "{case}: {before} -> {after} ft3, {telemetry}"
+            );
+            // Neither the balance check nor the second look at the interface had to step in.
+            assert_eq!(stats.interface_retries, retries, "{case}: {telemetry}");
+            assert_eq!(
+                stats.late_interface_retries + stats.unsolved_macro_steps + stats.halved_steps,
+                0,
+                "{case}: {telemetry}"
             );
         }
     }
@@ -3009,6 +3030,12 @@ mod tests {
             let first = tables.ranges[cell].start;
             tables.values[first][0] -= 1.0;
         }
+        // A steady inflow at the lower end: a dropped step must not leave it in the books.
+        let mut inflow = west(BoundaryKind::Flow {
+            series: crate::boundary::Hydrograph::from_points(vec![0.0, 1.0], vec![0.5, 0.5]),
+            energy_slope: 0.001,
+        });
+        inflow[0].faces[0].index = 3;
         let start = vec![2.5, 1.0, 0.0];
         let before = total_volume(&area, &start);
         // Fast face, sub-steps, largest active part, and the steps dropped as above. The cell that
@@ -3027,10 +3054,16 @@ mod tests {
                 ..ScreeningConfig::default()
             };
             let limits = [256.0, 1.0, 1e-9];
-            let (end, stats) =
-                one_step(&area, &[], &previous, &[0.0; 3], limits, substeps, config).unwrap();
+            let (end, stats) = one_step(
+                &area, &inflow, &previous, &[0.0; 3], limits, substeps, config,
+            )
+            .unwrap();
             let after = total_volume(&area, &end.state.stage);
-            assert!((after - before).abs() < 1e-6, "{before} -> {after} ft^3");
+            assert_eq!(end.boundary_volume.inflow_ft3, 128.0);
+            assert!(
+                (after - before - 128.0).abs() < 1e-6,
+                "{before} -> {after} ft^3"
+            );
             let telemetry = stats.summary_line();
             assert_eq!(
                 [stats.unsolved_macro_steps, stats.halved_steps],
@@ -3087,5 +3120,145 @@ mod tests {
         assert_eq!(stats.fine_fallback_steps, 1);
         assert_eq!((gained, single.stage), (gained_fine, fine.stage));
         assert_eq!(single.discharge, fine.discharge);
+    }
+
+    /// The partition of a step of `seconds` with the cells of the fast faces of `previous` and the
+    /// `forced` ones in the active part.
+    fn split_for(
+        area: &FlowArea,
+        forcing: &FaceForcing<'_>,
+        previous: &Step,
+        [seconds, theta]: [f64; 2],
+        forced: &[usize],
+    ) -> Box<Partition> {
+        let n = previous.stage.len();
+        let kind = select_partition(
+            area,
+            forcing,
+            previous,
+            theta,
+            seconds,
+            1.0,
+            1.0,
+            &[],
+            0,
+            n,
+            forced,
+        );
+        let PartitionKind::Split(split) = kind else {
+            panic!("no split");
+        };
+        split
+    }
+
+    /// One split step straight from the kernel, which neither takes in cells nor tries again. Its
+    /// partition is the one for a step 1000 times shorter, so no interface counts as stiff.
+    fn split_step(
+        area: &FlowArea,
+        start: &[f64],
+        [fast, forced]: [&[usize]; 2],
+        [seconds, theta, tolerance]: [f64; 3],
+        substeps: usize,
+    ) -> Result<(Step, MultirateStats), Dropped> {
+        let previous = seeded(area, start.to_vec(), fast);
+        let mut engine = DiffusionWave::new(area, test_solver()).unwrap();
+        let mut forcing = FaceForcing::new(area, &[]).unwrap().with_theta(theta);
+        forcing
+            .update_with_ramp(start, seconds, 1.0, None, theta * seconds, &[])
+            .unwrap();
+        let partition = split_for(area, &forcing, &previous, [0.001 * seconds, theta], forced);
+        let controls = StepControls {
+            seconds,
+            theta,
+            stage_tolerance: tolerance,
+            volume_tolerance: tolerance,
+            max_iterations: 40,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let mut ws = MultirateWorkspace::new(area, &forcing, substeps);
+        let step = ws.run_fluxreg_split_step(
+            area,
+            &mut engine,
+            &mut forcing,
+            &previous,
+            &vec![0.0; start.len()],
+            0.0,
+            seconds,
+            seconds,
+            substeps,
+            controls,
+            1.0,
+            true,
+            &partition,
+        );
+        step.unwrap().map(|step| (step.state, ws.stats))
+    }
+
+    /// Two slow plains with one active cell between them, level but for a tiny opposite deviation.
+    /// A step multiplies it by `1 - X / A`: a split just below `X = 2 A` is kept, and one just above
+    /// it, which would gain energy, is dropped. The partition takes the plains in from `X = A`.
+    #[test]
+    fn a_split_is_kept_up_to_the_stability_limit_and_not_past_it() {
+        // Behind a dry ridge, cells 4 and 5 hold the fast face that a split needs.
+        let depth = 1.0 / 1024.0;
+        let beds = [-depth, -depth, -depth, 1.0, -depth, -depth];
+        let area = synthetic_strip(&[100.0; 6], &beds, 100.0, 0.03);
+        let start = [1e-11, 0.0, -1e-11, 1.0, 0.0, 0.0];
+        let mut forcing = FaceForcing::new(&area, &[]).unwrap();
+        forcing
+            .update_with_ramp(&start, 1.0, 1.0, None, 1.0, &[])
+            .unwrap();
+        let FaceTerm::Interior { conductance } = forcing.terms()[1] else {
+            panic!("the plains are wet");
+        };
+        let seconds = |exchange: f64| exchange * 1e4 / conductance;
+        let previous = seeded(&area, start.to_vec(), &[5]);
+        for (theta, substeps) in [(1.0, 4), (0.6, 3), (1.0, 2)] {
+            let step = |exchange| {
+                let limits = [seconds(exchange), theta, 1e-16];
+                split_step(&area, &start, [&[5], &[1]], limits, substeps)
+            };
+            let (end, _) = step(1.998).unwrap();
+            let gain = (end.stage[0] - end.stage[2]) / 2e-11;
+            assert!((gain + 0.998).abs() < 1e-4, "theta {theta}: gain {gain}");
+            let dropped = step(2.002).err();
+            assert!(
+                matches!(&dropped, Some(Dropped::Interface(cells)) if cells == &[0, 2]),
+                "theta {theta}: {dropped:?}"
+            );
+            for (exchange, active) in [(0.999, &[1, 4, 5][..]), (1.001, &[0, 1, 2, 4, 5])] {
+                let limits = [seconds(exchange), theta];
+                let split = split_for(&area, &forcing, &previous, limits, &[1]);
+                assert_eq!(
+                    split.active_cells, active,
+                    "theta {theta}, X = {exchange} A"
+                );
+            }
+        }
+    }
+
+    /// A thin bank that runs dry into a channel. It cannot give more than it holds, so its
+    /// conductance is cut down, and the exchange that counts is the one with the cut. With the full
+    /// conductance it would be 40 times the wetted area, and the split would be dropped for nothing.
+    #[test]
+    fn a_capped_exchange_counts_as_it_is_applied() {
+        let area = synthetic_strip(&[10.0, 100.0, 100.0], &[2.0, 0.0, 0.0], 20.0, 0.03);
+        let start = [3.0, 0.5, 0.5];
+        let mut forcing = FaceForcing::new(&area, &[]).unwrap();
+        forcing
+            .update_with_ramp(&start, 1.0, 1.0, None, 1.0, &[])
+            .unwrap();
+        let FaceTerm::Interior { conductance } = forcing.terms()[1] else {
+            panic!("the bank is wet");
+        };
+        let seconds = 1024.0;
+        assert!(seconds * conductance > 40.0 * 200.0);
+        let limits = [seconds, 1.0, 1e-9];
+        let (end, stats) = split_step(&area, &start, [&[2], &[]], limits, 4).unwrap();
+        assert!(stats.positivity_caps_applied > 0);
+        for (stage, level) in end.stage.iter().zip([2.0, 0.55, 0.55]) {
+            assert!((stage - level).abs() < 1e-6, "{:?}", end.stage);
+        }
     }
 }
