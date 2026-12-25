@@ -332,6 +332,16 @@ impl NativeStepController {
         self.level > self.settings.max_doublings as i32
     }
 
+    /// The Courant bounds and halving/doubling settings of this controller.
+    pub fn settings(&self) -> NativeCourantControls {
+        self.settings
+    }
+
+    /// The largest step on the controller's ladder, in ticks.
+    pub fn max_ladder_ticks(&self) -> i64 {
+        self.largest_ticks()
+    }
+
     /// Apply the limits to the following interval. The observed step remains accepted.
     pub fn accept(&mut self, elapsed_ticks: i64, courant: f64) {
         let low = if self.rules.ladder_edges {
