@@ -154,3 +154,7 @@ The key `solver.multirate_screening` only permits the mode. One of these turns i
 The mode takes 2D diffusion-wave plans with Courant steps. It refuses connections, internal boundary
 lines and restarts. With the mode off, this branch wrote the same result files as `main`, byte for
 byte, for the whole events of p03, p06, p18 and p19 as published (faer, one thread).
+
+From Rust, set `route::Switches::screening_multirate`. Code that lists every field of `Switches` must
+add `multirate_warning_printed: false`, so that the solve prints the warning. Set it to `true` only
+if your program has already printed it for that solve.
