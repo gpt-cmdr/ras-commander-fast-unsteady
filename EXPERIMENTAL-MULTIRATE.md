@@ -10,7 +10,8 @@ work. For real models use `main` and its default solver, which keeps the plan's 
   it back. They were fixed afterwards, and the fixes have not been reviewed.
 - **No result of this branch has been compared with HEC-RAS.** The version in the releases was, once,
   and it was far off (see below).
-- **The mode is off by default.** When a command switches it on, the program prints a warning.
+- **The mode is off by default.** When a command or a Rust program switches it on, a warning is
+  printed.
 
 ## What multirate stepping is
 
@@ -22,7 +23,8 @@ cells decide how long it may be. Multirate stepping treats fast and slow cells d
 2. The slow cells then take one step that is M times as long, and receive the water that has crossed
    over in the meantime.
 
-Where only few cells are fast, this saves work.
+Where only few cells are fast, this can save work. It did on p06, but not on p03, the one river flood
+that was timed (see [Speed](#speed)).
 
 ## Why it does not meet the goal
 
@@ -33,17 +35,21 @@ code has no error.
 its dam connection, and p03, p18 and p19, for their fixed time steps. (The default solver runs p03
 and p19 only when breaches are allowed.)
 
-### Against the default solver at the same settings
+### Against single-rate stepping at the same settings
+
+*Single-rate* means one time step for all cells, as in every run without the mode. All runs in this
+section and under [Speed](#speed) used the linear solver faer on one thread. oneMKL, the default of a
+build that is linked against it, was not part of them.
 
 To get any numbers, two of these plans had to be changed until the mode accepted them. p06 ran without
 its dam connection. p03 ran without its dam connection and its breach, and with Courant steps in place
-of its fixed 30 s. Both solvers then ran the same changed plan with the same step settings, which on
-p06 are the published ones. The runs cover the whole events (120 h and 72 h) on a mesh of 18,066
-cells, and the stages of all cells were compared every 10 minutes.
+of its fixed 30 s. Each changed plan then ran with and without the mode at the same step settings,
+which on p06 are the published ones. The runs cover the whole events (120 h and 72 h) on a mesh of
+18,066 cells, and the stages of all cells were compared every 10 minutes.
 
 | | p06, M = 4 | p06, M = 8 | p03, M = 4 | p03, M = 8 |
 |---|---:|---:|---:|---:|
-| Mean time step (default solver: 21 s on p06, 11 s on p03) | 77 s | 151 s | 42 s | 81 s |
+| Mean time step (single-rate: 21 s on p06, 11 s on p03) | 77 s | 151 s | 42 s | 81 s |
 | Largest difference in stage | 2.06 ft | 2.98 ft | 8.33 ft | 6.83 ft |
 | Root mean square of all stage differences | 0.0040 ft | 0.0057 ft | 0.032 ft | 0.022 ft |
 | Cells that were ever more than 1 ft off | 17 | 34 | 547 | 194 |
@@ -56,23 +62,25 @@ On p03, a river flood, the water arrives late: by more than an hour in 94 (M = 4
 
 ### Against a run with half the time step
 
-This is a different question: how close is each solver to a run with finer steps? The reference is the
-default solver with half the time step. These numbers do not say whether a solver gives the same answer
+This is a different question: how close is a run to one with finer steps? The reference is the
+single-rate run with half the time step. These numbers do not say whether a run gives the same answer
 as the plan as it is.
 
 | Largest difference in stage / root mean square / largest difference in peak stage | p06 | p03 |
 |---|---:|---:|
-| Default solver | 2.27 / 0.0028 / 0.01 ft | 2.12 / 0.0023 / 0.005 ft |
+| Single-rate | 2.27 / 0.0028 / 0.01 ft | 2.12 / 0.0023 / 0.005 ft |
 | Multirate, M = 4 | 2.06 / 0.0038 / 0.11 ft | 8.33 / 0.032 / 0.74 ft |
 | Multirate, M = 8 | 1.01 / 0.0048 / 0.24 ft | 6.82 / 0.022 / 0.52 ft |
 
 ### Against HEC-RAS
 
 Only the version in the releases was compared, once, with M = 8, on two larger plans
-([benchmark page](docs/benchmarks/2026-12-17-unified-sprint.md)). Nothing here says that this branch
-does better.
+([benchmark page](docs/benchmarks/2026-12-17-unified-sprint.md)). Both runs of a pair used faer on 8
+threads. With oneMKL, the single-rate run of the 980k-cell plan was off by 3.5 ft in stage and by
+0.012 ft in maximum water surface. Nothing here says that this branch does better than the version in
+the releases.
 
-| Multirate / default solver, against HEC-RAS 7.0.2 | 980k-cell plan, first 3 h | 292k-cell plan, first 6 h |
+| Multirate / single-rate, against HEC-RAS 7.0.2 | 980k-cell plan, first 3 h | 292k-cell plan, first 6 h |
 |---|---:|---:|
 | Largest difference in stage | 8.3 / 3.0 ft | 1.95 / 0.003 ft |
 | Largest difference in maximum water surface | 28.2 / 0.014 ft | 1.95 / 0.0007 ft |
@@ -103,7 +111,7 @@ its limit does not cover.
 
 ## Speed
 
-Processor time over the whole event, as a share of the default solver's time at the same settings (one
+Processor time over the whole event, as a share of the single-rate time at the same settings (faer, one
 thread, two runs each, shared workstation):
 
 | | M = 4 | M = 8 |
@@ -111,9 +119,11 @@ thread, two runs each, shared workstation):
 | p06, rain on the whole mesh | 0.63 | 0.51 |
 | p03, river flood | 1.31 | 1.01 |
 
-Background only: longer time steps **change the answer**, so they are no way to save time here. The
-default solver with 2, 3 and 4 times the plan's Courant limits and base step took 0.66, 0.45 and 0.37
-of its time on p06, and 0.79, 0.53 and 0.37 on p03.
+So no gain was seen on p03. That is one flood, timed twice, and does not settle it for other floods.
+
+Background only: longer time steps **change the answer**, so they are no way to save time here.
+Single-rate runs with 2, 3 and 4 times the plan's Courant limits and base step took 0.66, 0.45 and
+0.37 of the time on p06, and 0.79, 0.53 and 0.37 on p03 (also faer, one thread).
 
 ## What must happen before it could return to `main`
 
@@ -137,6 +147,10 @@ Being faster than a run with longer time steps does not count.
 fast-unsteady solve <plan.hdf> --out <result.hdf> --allow-unqualified-feature solver.multirate_screening --screening-ratio 4
 ```
 
+The key `solver.multirate_screening` only permits the mode. One of these turns it on:
+`--screening-ratio`, `--screening-macro-dt`, `FAST_UNSTEADY_SCREENING_MULTIRATE=1` or
+`FAST_UNSTEADY_2D_FLUXREG_IMR=1`. With the key alone, the run is single-rate.
+
 The mode takes 2D diffusion-wave plans with Courant steps. It refuses connections, internal boundary
 lines and restarts. With the mode off, this branch wrote the same result files as `main`, byte for
-byte, for p03, p06, p18 and p19 as published.
+byte, for the whole events of p03, p06, p18 and p19 as published (faer, one thread).

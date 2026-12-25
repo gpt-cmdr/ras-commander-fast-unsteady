@@ -911,8 +911,10 @@ agreement and the isolated outlier count side by side.
   ([benchmark](benchmarks/2026-12-04-thread-scaling.md)). From 50,000 cells `--threads N` also gives
   `--solver mkl` N oneMKL threads on SWE; no plan of that size is qualified against HEC-RAS.
 - **Multirate screening is unqualified, and its split is limited where fast and slow cells meet.**
-  `--allow-unqualified-feature solver.multirate_screening` steps the fast cells `M` times while the
-  slow cells beside them keep their old stage, then hands those the volume that crossed.
+  The mode steps the fast cells `M` times while the slow cells beside them keep their old stage, then
+  hands those the volume that crossed. `--allow-unqualified-feature solver.multirate_screening` only
+  permits it. A ratio (`--screening-ratio`), a macro duration (`--screening-macro-dt`) or a switch
+  variable (`FAST_UNSTEADY_SCREENING_MULTIRATE=1`, `FAST_UNSTEADY_2D_FLUXREG_IMR=1`) turns it on.
   - **Not for project use.** The mode does not run a plan as it is: slow cells take longer steps
     than the plan asks for, and that changes the answer.
     [EXPERIMENTAL-MULTIRATE.md](../EXPERIMENTAL-MULTIRATE.md) gives the differences and says what
@@ -960,10 +962,10 @@ agreement and the isolated outlier count side by side.
     over the first 24 h and any warm-up: 0.29 (M = 4) and 0.24 (M = 8) on BaldEagle p06, where rain
     wets every cell, and 1.09 and 0.88 on p03, which stays mostly dry. Both plans ran without their
     dam connection, and p03 also without its breach and with Courant steps in place of its fixed
-    30 s. Rows are not time. Over the whole events, on one thread, M = 4 and M = 8 took 0.63 and
-    0.51 of the single-rate time on p06 (120 h), but 1.31 and 1.01 on p03 (72 h), where half of the
-    macro-steps run as fine steps of the whole mesh. So the mode saves nothing on river floods, nor
-    in deep, connected channels, where every macro-step runs as fine steps.
+    30 s. Rows are not time. Over the whole events, with faer on one thread, M = 4 and M = 8 took
+    0.63 and 0.51 of the single-rate time on p06 (120 h), but 1.31 and 1.01 on p03 (72 h), where half
+    of the macro-steps run as fine steps of the whole mesh. So the mode can reduce the work, but no
+    gain was seen on p03. That is one river flood, timed twice, and does not settle it for others.
 - **AMG solvers (`--solver amg`, `--solver gpu-amg`) are opt-in, experimental and capped at L2.**
   A run with either solver reports an accuracy tier of `unqualified` for now: the earlier L2 entry
   for `gpu-amg` on the diffusion wave came from a build that was never distributed, and it returns
