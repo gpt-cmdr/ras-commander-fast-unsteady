@@ -913,6 +913,10 @@ agreement and the isolated outlier count side by side.
 - **Multirate screening is unqualified, and its split is limited where fast and slow cells meet.**
   `--allow-unqualified-feature solver.multirate_screening` steps the fast cells `M` times while the
   slow cells beside them keep their old stage, then hands those the volume that crossed.
+  - **Not for project use.** The mode does not run a plan as it is: slow cells take longer steps
+    than the plan asks for, and that changes the answer.
+    [EXPERIMENTAL-MULTIRATE.md](../EXPERIMENTAL-MULTIRATE.md) gives the differences and says what
+    would have to happen before the mode could return to `main`.
   - **Why there is a limit.** The hand-over conserves volume if every balance is solved, but it is
     explicit. Once macro-step x sum of a slow cell's face conductances to fast cells passes twice
     its wetted area, an error can grow at every step. Builds up to 0.4.0-exp have no limit, so do
@@ -948,20 +952,18 @@ agreement and the isolated outlier count side by side.
     basin without rain, inflow or outflow whose balances are solved exactly. There, with theta 1,
     the potential energy of the water cannot rise. With theta below 1 this holds only where wetted
     areas are constant: two cells with a curved volume table gain energy at theta 0.6 without any
-    interface. The limit bounds no error and does not keep two flowing states together. On the
-    windows below, single cells are off the single-rate run by up to 2.0 ft (M = 4) and 3.0 ft
-    (M = 8) on p06 and by up to 2.7 ft and 1.7 ft on p03, mostly while the front passes.
+    interface. The limit bounds no error and does not keep two flowing states together. Over the
+    whole events of the plans below, single cells are off the single-rate run by up to 2.1 ft
+    (M = 4) and 3.0 ft (M = 8) on p06, and by up to 8.3 ft and 6.8 ft on p03, where the water
+    arrives late.
   - **What is left of the speed.** Factored matrix rows against the single-rate run, on both sides
     over the first 24 h and any warm-up: 0.29 (M = 4) and 0.24 (M = 8) on BaldEagle p06, where rain
     wets every cell, and 1.09 and 0.88 on p03, which stays mostly dry. Both plans ran without their
     dam connection, and p03 also without its breach and with Courant steps in place of its fixed
     30 s. Rows are not time. Over the whole events, on one thread, M = 4 and M = 8 took 0.63 and
     0.51 of the single-rate time on p06 (120 h), but 1.31 and 1.01 on p03 (72 h), where half of the
-    macro-steps run as fine steps of the whole mesh. Longer steps are the simpler way to save time:
-    with doubled Courant limits the single-rate run took 0.66 on p06 and 0.79 on p03. In rms stage
-    it also stayed closer to a run with half the time step: 0.0035 ft against 0.0038 and 0.0048 on
-    p06, 0.017 ft against 0.032 and 0.022 on p03. So the mode is no choice for river floods, nor
-    for deep, connected channels, where every macro-step runs as fine steps.
+    macro-steps run as fine steps of the whole mesh. So the mode saves nothing on river floods, nor
+    in deep, connected channels, where every macro-step runs as fine steps.
 - **AMG solvers (`--solver amg`, `--solver gpu-amg`) are opt-in, experimental and capped at L2.**
   A run with either solver reports an accuracy tier of `unqualified` for now: the earlier L2 entry
   for `gpu-amg` on the diffusion wave came from a build that was never distributed, and it returns

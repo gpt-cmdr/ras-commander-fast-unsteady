@@ -1376,8 +1376,10 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
     }
     if let Some(cfg) = screening_multirate {
         eprintln!(
-            "fast-unsteady: note: opt-in multirate screening (FluxReg-IMR-DW) enabled: \
-             ratio={}, macro_dt={:?}, buffer_rings={} (unqualified)",
+            "fast-unsteady: WARNING: multirate stepping is on (ratio={}, macro_dt={:?}, \
+             buffer_rings={}). It is an experiment and not for project use: slow cells may take \
+             longer steps than the plan asks for, so the results can differ from those of the plan \
+             as it is. See EXPERIMENTAL-MULTIRATE.md.",
             cfg.ratio, cfg.macro_dt_seconds, cfg.buffer_rings
         );
     }

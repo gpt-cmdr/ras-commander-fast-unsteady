@@ -1,5 +1,10 @@
 # ras-commander-fast-unsteady
 
+> **Experimental branch. Not for project use.** This branch keeps the multirate time-stepping
+> experiment, which was taken off `main`. The mode does not run a plan as it is: it changes the
+> answer. For real models use `main`. Read [EXPERIMENTAL-MULTIRATE.md](EXPERIMENTAL-MULTIRATE.md)
+> first.
+
 <p align="center"><img src="docs/images/logo/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="450"></p>
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange)
