@@ -25,6 +25,11 @@ mod parallel;
 
 pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
 
+/// Storage slope of a cell below its bed in the multirate Newton solves, as a part of the first
+/// slope of its volume table. Its volume no longer changes there, and with the whole slope the
+/// solve creeps. What is left keeps the matrix regular.
+pub(crate) const DRAINED_SLOPE_FRACTION: f64 = 1e-6;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TransferMode {
     ReplaceFace,
@@ -2058,6 +2063,9 @@ impl<'a> DiffusionWave<'a> {
                     self.matrix.values[diagonal[i]] = 1.0;
                     rhs[i] = 0.0;
                     pressure_diag[i] = 0.0;
+                } else if stage[i] < beds.levels()[i] {
+                    self.matrix.values[diagonal[i]] =
+                        DRAINED_SLOPE_FRACTION * self.storage.values[i].1 + pressure_diag[i];
                 }
             }
             drop(p_rows);
@@ -2082,7 +2090,7 @@ impl<'a> DiffusionWave<'a> {
             drop(p_product);
 
             let p_scan = crate::prof::phase("dw.residual_scan");
-            let (maximum_volume_residual, _, residual_depth, scanned) = residual_scan(
+            let (maximum_volume_residual, all_cells_depth, residual_depth, scanned) = residual_scan(
                 parallel.map(|(pool, _)| pool),
                 beds.levels(),
                 rhs,
@@ -2094,8 +2102,10 @@ impl<'a> DiffusionWave<'a> {
             correction = scanned;
             drop(p_scan);
 
+            // Every cell counts, unlike in the native test: water missing from a drained cell
+            // would be water made.
             let converged_inner = (inner_iterations > 0 || maximum_volume_residual == 0.0)
-                && residual_depth.0 < controls.volume_tolerance;
+                && all_cells_depth < controls.volume_tolerance;
             if converged_inner {
                 // Without StageFace outer-weight changes, once the nonlinear volume balance
                 // residual on S is within tolerance, the discrete conservation equation is

@@ -923,6 +923,9 @@ agreement and the isolated outlier count side by side.
     when more than 45 % of the cells would be sub-stepped, or when the dropped splits have cost as
     much as fine steps. The run summary counts all three (`absorbed_cells`, `interface_retries`,
     `interface_fallback`).
+  - **Cells that drain within a step.** Builds up to 0.4.0-exp did not check the balance of a cell
+    that ends below its bed, so a step could make or lose water. Both solves now check every cell.
+    A fast sub-step that reaches its iteration limit is still accepted without a message.
   - **What the limit does not cover.** It is derived by hand for a closed basin with theta 1, on any
     mesh, and rules out growth, not error. Flowing states and theta below 1 rest on tests. On the
     p06 window the stage is off the single-rate run by up to 2.1 ft (M = 4) and 3.0 ft (M = 8)

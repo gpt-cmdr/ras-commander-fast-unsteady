@@ -33,8 +33,8 @@
 
 use crate::boundary::BoundaryKind;
 use crate::dw::{
-    DiffusionWave, FaceTerm, RESIDUAL_AREA_FRACTION, Step, StepControls, face_discharge,
-    pressure_product,
+    DRAINED_SLOPE_FRACTION, DiffusionWave, FaceTerm, RESIDUAL_AREA_FRACTION, Step, StepControls,
+    face_discharge, pressure_product,
 };
 use crate::dw_partial::variable_pattern_solver;
 use crate::forcing::FaceForcing;
@@ -215,8 +215,9 @@ pub struct MultirateStats {
     pub sum_absorbed_cells: u64,
     /// Fine fallback steps caused by the guard rather than by the size of `F U B`.
     pub interface_fallback_steps: usize,
-    /// Splits dropped because one of their interfaces passed the stability limit. The macro-step
-    /// is then tried again with more cells in `A`, or taken in fine steps.
+    /// Splits dropped because an interface passed the stability limit or took more water than its
+    /// slow cell held. The macro-step is then tried again with more cells in `A`, or taken in fine
+    /// steps.
     pub interface_retries: usize,
 }
 
@@ -383,7 +384,7 @@ fn exchange_capacity(
 /// Partition the mesh into Fast Set `F`, 1-ring buffer `B`, coupled fine active set `A = F U B`,
 /// and slow bulk `S = I \ A` from per-face macro-step Courant estimates. `A` also takes every
 /// slow cell whose exchange with it is above [`EXCHANGE_SELECT`] (see [`exchange_capacity`]), and
-/// `stiff_cells`, which passed [`EXCHANGE_LIMIT`] in a dropped split of this macro-step.
+/// `stiff_cells`, for which a split of this macro-step was dropped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_partition(
     area: &FlowArea,
@@ -986,8 +987,8 @@ impl MultirateWorkspace {
     ///    registers `R_f` across `Gamma = partial(A, S)` with `TM.4` positivity protection.
     /// 2. One coarse implicit Casulli macro-step on `S = I \ A` injecting `+R_j` into `partial S`.
     ///
-    /// `Ok(Err(cells))` names the slow border cells that passed [`EXCHANGE_LIMIT`]. Nothing is
-    /// accepted then, and the caller starts again from `previous`.
+    /// `Ok(Err(cells))` names the slow border cells that passed [`EXCHANGE_LIMIT`] or gave more
+    /// water than they held. Nothing is accepted then, and the caller starts again from `previous`.
     #[allow(clippy::too_many_arguments)]
     fn run_fluxreg_split_step(
         &mut self,
@@ -1250,7 +1251,13 @@ impl MultirateWorkspace {
                             stage_a[i_loc],
                         );
                         rhs[i_loc] = target[i_loc] - vol;
-                        let diag = wet_area + pressure_diag[i_loc];
+                        let bed = f64::from(mesh.cells[cell].minimum_elevation);
+                        let slope = if stage_a[i_loc] < bed {
+                            DRAINED_SLOPE_FRACTION * wet_area
+                        } else {
+                            wet_area
+                        };
+                        let diag = slope + pressure_diag[i_loc];
                         fine_solver.matrix.values[diagonal[i_loc]] = if diag == 0.0 {
                             f64::from(mesh.cells[cell].surface_area)
                         } else {
@@ -1268,13 +1275,8 @@ impl MultirateWorkspace {
                         if abs_r > max_vol_res {
                             max_vol_res = abs_r;
                         }
-                        let cell = partition.active_cells[i_loc];
-                        if stage_a[i_loc] > f64::from(mesh.cells[cell].minimum_elevation) {
-                            let d = abs_r / residual_area[i_loc];
-                            if d > max_depth_res {
-                                max_depth_res = d;
-                            }
-                        }
+                        // A drained cell counts too, or water missing from it would be made.
+                        max_depth_res = max_depth_res.max(abs_r / residual_area[i_loc]);
                     }
                     if (iter > 0 || max_vol_res == 0.0) && max_depth_res < fine_vol_tol {
                         break;
@@ -1404,17 +1406,20 @@ impl MultirateWorkspace {
 
         // The partition estimated the exchange from the start-of-step conductances and wetted
         // areas. Hold the bound for the ones the step used: first at the start-of-step areas,
-        // which a falling stage only lowers, then at the end stages.
+        // which a falling stage only lowers, then at the end stages. A register that takes more
+        // than the slow cell holds drops the split too: a fast cell that drains below its bed
+        // draws on a lower one, dry or not.
         let (terms, prepared) = forcing.prepared_terms();
         let past_limit = |end: &[f64]| -> Vec<usize> {
-            let border = partition.slow_border_cells.iter().zip(&slow_exchange);
+            let border = partition.slow_border_cells.iter();
             border
-                .filter(|&(&cell, &exchange)| {
+                .zip(slow_exchange.iter().zip(&slow_avail_vol))
+                .filter(|&(&cell, (&exchange, &volume))| {
                     let active = |other: usize| partition.is_active[other];
                     let stages = [previous.stage[cell], end[cell]];
                     let (_, capacity) =
                         exchange_capacity(area, terms, active, cell, stages, macro_dt, theta);
-                    exchange > EXCHANGE_LIMIT * capacity
+                    exchange > EXCHANGE_LIMIT * capacity || volume < -1e-12
                 })
                 .map(|(&cell, _)| cell)
                 .collect()
@@ -2391,6 +2396,42 @@ mod tests {
             end.stage
         );
         assert_eq!(stats.interface_retries, 1, "{telemetry}");
+    }
+
+    /// A cell that runs dry within a step gives the water it held, no more. Both solves have to meet
+    /// its balance, and a fast cell that drains below its bed must not draw on a lower dry one.
+    #[test]
+    fn a_draining_cell_gives_only_the_water_it_held() {
+        let (stairs, steep, ridge) = ([2.0, 1.0, 0.0], [4.0, 2.0, 0.0], [1.0, 2.0, 0.0]);
+        for (case, first, beds, depths, fast, buffer_rings) in [
+            ("fast", 50.0, stairs, [2.0, 0.0, 0.0], &[0, 1, 2][..], 1),
+            ("slow", 50.0, steep, [0.5, 0.0, 0.0], &[], 1),
+            ("fast above dry", 2000.0, ridge, [0.0, 2.0, 0.0], &[1, 2], 0),
+        ] {
+            let area = synthetic_strip(&[first, 50.0, 1000.0], &beds, 50.0, 0.03);
+            let start: Vec<f64> = beds.iter().zip(depths).map(|(z, h)| z + h).collect();
+            let config = ScreeningConfig {
+                ratio: 4,
+                buffer_rings,
+                max_fast_fraction: 1.0,
+                ..ScreeningConfig::default()
+            };
+            let (end, _, stats) = march(
+                &area,
+                &[],
+                still(&area, start.clone()),
+                Some(fast),
+                [640.0, 1.0, 1e-9],
+                1,
+                config,
+            );
+            let (before, after) = (total_volume(&area, &start), total_volume(&area, &end.stage));
+            assert!(
+                (after - before).abs() < 1e-7 * before,
+                "{case}: {before} -> {after} ft3, {}",
+                stats.summary_line()
+            );
+        }
     }
 
     /// Steady flow in a channel between two flood plains stays steady. Without the bound the plains
