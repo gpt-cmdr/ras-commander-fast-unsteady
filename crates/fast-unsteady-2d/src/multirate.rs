@@ -31,10 +31,9 @@
 //! - V. Casulli (2009), *Int. J. Numer. Meth. Fluids* 60(4), 391-408.
 //! - M. J. Berger & P. Colella (1989), *J. Comput. Phys.* 82(1), 64-84.
 
-use crate::boundary::BoundaryKind;
 use crate::dw::{
     DRAINED_SLOPE_FRACTION, DiffusionWave, FaceTerm, RESIDUAL_AREA_FRACTION, Step, StepControls,
-    face_discharge, pressure_product,
+    pressure_product,
 };
 use crate::dw_partial::variable_pattern_solver;
 use crate::forcing::FaceForcing;
@@ -684,11 +683,23 @@ impl FineSubdomainSolver {
     }
 }
 
-/// Exact external boundary volumes (ft^3) for `VolumeTally` after a multirate macro-step.
+/// External boundary volumes (ft^3) for `VolumeTally` after a multirate macro-step. Each boundary
+/// face and solve counts by its own direction, so a flow that turns within the macro-step shows up
+/// on both sides.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MacroBoundaryVolume {
     pub inflow_ft3: f64,
     pub outflow_ft3: f64,
+}
+
+impl MacroBoundaryVolume {
+    fn cross(&mut self, outward: f64) {
+        if outward > 0.0 {
+            self.outflow_ft3 += outward;
+        } else {
+            self.inflow_ft3 -= outward;
+        }
+    }
 }
 
 /// Result of one multirate macro-step on a 2D area.
@@ -696,7 +707,7 @@ pub(crate) struct MacroStepResult {
     pub state: Step,
     /// Maximum fine-step Courant number (scaled to `fine_dt = macro_dt / substeps`) and face.
     pub fine_courant: (f64, Option<usize>),
-    /// Exact external boundary inflow and outflow volumes over the macro-step.
+    /// Boundary inflow and outflow over the macro-step, as the solves applied them.
     pub boundary_volume: MacroBoundaryVolume,
 }
 
@@ -762,8 +773,8 @@ impl MultirateWorkspace {
             ..controls
         };
 
-        // Ratio 1 or single substep: run exact standard DW step (100% parity).
-        if substeps <= 1 {
+        // Ratio 1 is the default solver, bit for bit.
+        if substeps <= 1 && config.ratio <= 1 {
             self.stats.coarse_only_steps += 1;
             self.prev_fast.fill(false);
             forcing.update_with_ramp(
@@ -804,6 +815,22 @@ impl MultirateWorkspace {
                 fine_courant,
                 boundary_volume,
             });
+        }
+        // A macro-step cut to one fine step, at an output time or where the steps are long.
+        if substeps <= 1 {
+            self.stats.coarse_only_steps += 1;
+            self.prev_fast.fill(false);
+            return self.run_full_steps(
+                engine,
+                forcing,
+                previous,
+                source_rates,
+                [t_start, t_end],
+                1,
+                macro_controls,
+                courant_scale,
+                book_withdrawals,
+            );
         }
 
         // Evaluate start-of-macro-step forcing once for the full mesh.
@@ -873,17 +900,15 @@ impl MultirateWorkspace {
                 // Every cell satisfies C_macro <= C_max: single coarse macro-step on full mesh!
                 self.stats.coarse_only_steps += 1;
                 self.prev_fast.fill(false);
-                let is_active = vec![false; n];
-                let (terms, prepared) = forcing.prepared_terms();
-                let state = engine.step_coarse_with_flux_register(
-                    &previous.stage,
-                    &previous.stage,
-                    &is_active,
-                    &[],
-                    terms,
+                let mut boundary_volume = MacroBoundaryVolume::default();
+                let state = self.solve_full_step(
+                    engine,
+                    forcing,
+                    previous,
                     source_rates,
                     macro_controls,
-                    Some(prepared),
+                    book_withdrawals,
+                    &mut boundary_volume,
                 )?;
                 let fine_courant = forcing.visit_face_courants(
                     fine_dt,
@@ -892,14 +917,6 @@ impl MultirateWorkspace {
                     courant_scale,
                     |_, _| {},
                 );
-                let boundary_volume = standard_boundary_volume(
-                    forcing,
-                    previous,
-                    &state,
-                    t_end,
-                    macro_controls,
-                    book_withdrawals,
-                );
                 Ok(MacroStepResult {
                     state,
                     fine_courant,
@@ -907,79 +924,126 @@ impl MultirateWorkspace {
                 })
             }
             PartitionKind::TooLarge { cells, stiff } => {
-                // Active region exceeds cap: fall back to M standard fine full-mesh steps.
+                // Active region exceeds cap: fall back to M fine steps of the full mesh.
                 self.stats.fine_fallback_steps += 1;
                 self.stats.interface_fallback_steps += usize::from(stiff);
                 self.stats.total_fine_substeps += substeps;
                 self.stats.sum_active_cells += cells as u64;
                 self.stats.max_active_cells = self.stats.max_active_cells.max(cells);
-                let mut cur_stage = previous.stage.clone();
-                let mut cur_discharge = previous.discharge.clone();
-                let mut total_bv = MacroBoundaryVolume::default();
-                let mut best_courant = (0.0_f64, None);
-                let fine_controls = StepControls {
-                    seconds: fine_dt,
-                    ..controls
-                };
-                let mut last_state = None;
-                for s in 0..substeps {
-                    let t_sub = t_start + ((s + 1) as f64) * fine_dt;
-                    forcing.update_with_ramp(
-                        &cur_stage,
-                        t_sub,
-                        1.0,
-                        None,
-                        fine_controls.theta * fine_dt,
-                        &[],
-                    )?;
-                    forcing.limit_withdrawals(&cur_discharge, fine_dt);
-                    let prev_tmp = Step {
-                        stage: cur_stage.clone(),
-                        discharge: cur_discharge.clone(),
-                        iterations: 0,
-                        maximum_volume_residual: 0.0,
-                    };
-                    let (terms, prepared) = forcing.prepared_terms();
-                    let next_state = engine.step_weighted(
-                        &cur_stage,
-                        terms,
-                        source_rates,
-                        fine_controls,
-                        Some(prepared),
-                        None,
-                    )?;
-                    let c = forcing.visit_face_courants(
-                        fine_dt,
-                        &next_state.discharge,
-                        None,
-                        courant_scale,
-                        |_, _| {},
-                    );
-                    if c.0 > best_courant.0 || best_courant.1.is_none() {
-                        best_courant = c;
-                    }
-                    let bv = standard_boundary_volume(
-                        forcing,
-                        &prev_tmp,
-                        &next_state,
-                        t_sub,
-                        fine_controls,
-                        book_withdrawals,
-                    );
-                    total_bv.inflow_ft3 += bv.inflow_ft3;
-                    total_bv.outflow_ft3 += bv.outflow_ft3;
-                    cur_stage.clone_from(&next_state.stage);
-                    cur_discharge.clone_from(&next_state.discharge);
-                    last_state = Some(next_state);
-                }
-                Ok(MacroStepResult {
-                    state: last_state.expect("substeps >= 2"),
-                    fine_courant: best_courant,
-                    boundary_volume: total_bv,
-                })
+                self.run_full_steps(
+                    engine,
+                    forcing,
+                    previous,
+                    source_rates,
+                    [t_start, t_end],
+                    substeps,
+                    macro_controls,
+                    courant_scale,
+                    book_withdrawals,
+                )
             }
             PartitionKind::Split(_) => unreachable!("split steps are run above"),
         }
+    }
+
+    /// Whether the volume tally counts boundary `face`. It leaves out the lines that withdraw water
+    /// unless `book_withdrawals` is set, as the default path does.
+    fn booked(&self, forcing: &FaceForcing<'_>, face: usize, book_withdrawals: bool) -> bool {
+        book_withdrawals
+            || self.boundary_lookup[face].is_none_or(|(line, _)| !forcing.withdrawing()[line])
+    }
+
+    /// The macro-step `[from, to]` as `parts` equal steps of the whole mesh.
+    #[allow(clippy::too_many_arguments)]
+    fn run_full_steps(
+        &mut self,
+        engine: &mut DiffusionWave<'_>,
+        forcing: &mut FaceForcing<'_>,
+        previous: &Step,
+        source_rates: &[f64],
+        [from, to]: [f64; 2],
+        parts: usize,
+        macro_controls: StepControls,
+        courant_scale: f64,
+        book_withdrawals: bool,
+    ) -> Result<MacroStepResult, String> {
+        let seconds = macro_controls.seconds / parts as f64;
+        let controls = StepControls {
+            seconds,
+            ..macro_controls
+        };
+        let mut boundary_volume = MacroBoundaryVolume::default();
+        let mut fine_courant = (0.0_f64, None);
+        let mut state: Option<Step> = None;
+        for part in 1..=parts {
+            let start = state.as_ref().unwrap_or(previous);
+            let end = if part == parts {
+                to
+            } else {
+                from + part as f64 * seconds
+            };
+            let implicit = controls.theta * seconds;
+            forcing.update_with_ramp(&start.stage, end, 1.0, None, implicit, &[])?;
+            forcing.limit_withdrawals(&start.discharge, seconds);
+            let next = self.solve_full_step(
+                engine,
+                forcing,
+                start,
+                source_rates,
+                controls,
+                book_withdrawals,
+                &mut boundary_volume,
+            )?;
+            let courant = forcing.visit_face_courants(
+                seconds,
+                &next.discharge,
+                None,
+                courant_scale,
+                |_, _| {},
+            );
+            if courant.0 > fine_courant.0 || fine_courant.1.is_none() {
+                fine_courant = courant;
+            }
+            state = Some(next);
+        }
+        Ok(MacroStepResult {
+            state: state.expect("at least one part"),
+            fine_courant,
+            boundary_volume,
+        })
+    }
+
+    /// One step of the whole mesh with the forcing prepared for it. The solve is the one for the
+    /// slow cells of a split, with every cell slow: it counts the balance of dry cells too, which
+    /// the default solver leaves out.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_full_step(
+        &self,
+        engine: &mut DiffusionWave<'_>,
+        forcing: &FaceForcing<'_>,
+        previous: &Step,
+        source_rates: &[f64],
+        controls: StepControls,
+        book_withdrawals: bool,
+        boundary_volume: &mut MacroBoundaryVolume,
+    ) -> Result<Step, String> {
+        let (terms, prepared) = forcing.prepared_terms();
+        let state = engine.step_coarse_with_flux_register(
+            &previous.stage,
+            &previous.stage,
+            &vec![false; previous.stage.len()],
+            &[],
+            terms,
+            source_rates,
+            controls,
+            Some(prepared),
+        )?;
+        for &(face, outward) in &engine.coarse_solve().outward {
+            if self.booked(forcing, face, book_withdrawals) {
+                boundary_volume.cross(outward);
+            }
+        }
+        Ok(state)
     }
 
     /// Execute the coupled `TM.3` + `TM.4` split macro-step:
@@ -1012,6 +1076,10 @@ impl MultirateWorkspace {
         let theta = macro_controls.theta;
         let implicit_f = theta * fine_dt;
         let explicit_f = (1.0 - theta) * fine_dt;
+
+        let booked: Vec<bool> = (partition.boundary_faces.iter())
+            .map(|&face| self.booked(forcing, face, book_withdrawals))
+            .collect();
 
         // Reuse or build the compact fine subdomain solver on A = F U B.
         let p_fine = crate::prof::phase("dw.multirate_fine");
@@ -1047,6 +1115,7 @@ impl MultirateWorkspace {
         let mut stage_a_prev = stage_a.clone();
         let mut eval_terms = vec![FaceTerm::Closed; n_eval];
         let mut eval_areas = vec![0.0_f64; n_eval];
+        let mut boundary_volume = MacroBoundaryVolume::default();
 
         // Exact flux registers across Gamma = partial(A, S) and available volume budget on
         // slow border cells partial S (TM.3 + TM.4 positivity guard).
@@ -1088,35 +1157,32 @@ impl MultirateWorkspace {
         let fine_max_iters = macro_controls.max_iterations.max(20);
 
         for sub in 0..substeps {
-            let t_sub = t_start + ((sub + 1) as f64) * fine_dt;
-            if sub == 0 {
-                let full_terms = forcing.terms();
-                let full_areas = forcing.flow_areas();
-                for (slot, &face) in partition.eval_faces.iter().enumerate() {
-                    eval_terms[slot] = full_terms[face];
-                    eval_areas[slot] = full_areas[face];
-                }
+            // The first sub-step refreshes its terms too: `forcing` holds the stage boundaries at
+            // the end of the macro-step. A flow hydrograph keeps that end value in every sub-step.
+            let t_sub = if sub + 1 == substeps {
+                t_end
             } else {
-                let local_index = &partition.local_index;
-                let prev_stage = &previous.stage;
-                forcing.refresh_subset_terms(
-                    |cell| {
-                        let loc = local_index[cell];
-                        if loc != usize::MAX {
-                            stage_a_prev[loc]
-                        } else {
-                            prev_stage[cell]
-                        }
-                    },
-                    t_sub,
-                    &partition.eval_faces,
-                    &partition.grad_faces,
-                    &self.boundary_lookup,
-                    &mut self.grad_overlay,
-                    &mut eval_terms,
-                    &mut eval_areas,
-                );
-            }
+                t_start + ((sub + 1) as f64) * fine_dt
+            };
+            let local_index = &partition.local_index;
+            let prev_stage = &previous.stage;
+            forcing.refresh_subset_terms(
+                |cell| {
+                    let loc = local_index[cell];
+                    if loc != usize::MAX {
+                        stage_a_prev[loc]
+                    } else {
+                        prev_stage[cell]
+                    }
+                },
+                t_sub,
+                &partition.eval_faces,
+                &partition.grad_faces,
+                &self.boundary_lookup,
+                &mut self.grad_overlay,
+                &mut eval_terms,
+                &mut eval_areas,
+            );
 
             // Save unscaled interface conductances so we can retry with a tighter positivity
             // cap only on the rare draining-bank sub-steps that actually exceed slow_avail_vol.
@@ -1390,6 +1456,9 @@ impl MultirateWorkspace {
                     FaceTerm::Interior { .. } => 0.0,
                 };
                 ext_bc_vol_a[k] += fine_dt * q_out;
+                if booked[k] {
+                    boundary_volume.cross(fine_dt * q_out);
+                }
             }
 
             // Floor fine stages at cell minimum elevation (exact 0 volume change since V = 0
@@ -1487,19 +1556,11 @@ impl MultirateWorkspace {
             |_, _| {},
         );
 
-        // Exact external boundary volume accounting across both A (fine sub-stepped) and S (coarse).
-        let boundary_volume = split_boundary_volume(
-            mesh,
-            forcing,
-            previous,
-            &combined,
-            t_end,
-            macro_controls,
-            book_withdrawals,
-            &partition.is_active,
-            &partition.boundary_faces,
-            &ext_bc_vol_a,
-        );
+        for &(face, outward) in &engine.coarse_solve().outward {
+            if self.booked(forcing, face, book_withdrawals) {
+                boundary_volume.cross(outward);
+            }
+        }
 
         Ok(Ok(MacroStepResult {
             state: combined,
@@ -1509,7 +1570,7 @@ impl MultirateWorkspace {
     }
 }
 
-/// Compute exact external boundary inflow/outflow volumes for a single-rate step.
+/// The boundary volumes of a ratio-1 step, booked as the default path books them.
 fn standard_boundary_volume(
     forcing: &FaceForcing<'_>,
     previous: &Step,
@@ -1525,109 +1586,15 @@ fn standard_boundary_volume(
         sample_time,
         step,
         book_withdrawals,
-        |outward| {
-            if outward > 0.0 {
-                bv.outflow_ft3 += outward;
-            } else {
-                bv.inflow_ft3 -= outward;
-            }
-        },
+        |outward| bv.cross(outward),
     );
-    bv
-}
-
-/// Compute exact external boundary inflow/outflow volumes for a split multirate step:
-/// boundary faces touching `A` use their exact accumulated fine sub-step volumes `ext_bc_vol_a`,
-/// and boundary faces touching `S` use their exact coarse-step volumes.
-#[allow(clippy::too_many_arguments)]
-fn split_boundary_volume(
-    mesh: &Mesh,
-    forcing: &FaceForcing<'_>,
-    previous: &Step,
-    current: &Step,
-    sample_time: f64,
-    step: StepControls,
-    book_withdrawals: bool,
-    is_active: &[bool],
-    boundary_faces_a: &[usize],
-    ext_bc_vol_a: &[f64],
-) -> MacroBoundaryVolume {
-    let mut bv = MacroBoundaryVolume::default();
-    let mut add = |outward: f64| {
-        if outward > 0.0 {
-            bv.outflow_ft3 += outward;
-        } else {
-            bv.inflow_ft3 -= outward;
-        }
-    };
-    let StepControls { seconds, theta, .. } = step;
-    let terms = forcing.terms();
-
-    for (line, &withdrawing) in forcing.boundaries().iter().zip(forcing.withdrawing()) {
-        if let BoundaryKind::Flow { series, .. } = &line.kind {
-            if withdrawing {
-                if !book_withdrawals {
-                    continue;
-                }
-                let mut taken_vol = 0.0;
-                for entry in &line.faces {
-                    let face = entry.index;
-                    let (cell, direction) = mesh.boundary_cell(face).unwrap();
-                    if is_active[cell] {
-                        let pos = boundary_faces_a
-                            .binary_search(&face)
-                            .expect("active boundary face recorded");
-                        taken_vol += ext_bc_vol_a[pos];
-                    } else {
-                        taken_vol += f64::from(direction) * current.discharge[face] * seconds;
-                    }
-                }
-                add(taken_vol.abs());
-            } else {
-                // Non-withdrawing flow hydrograph: distributed rate is held constant across M
-                // sub-steps, so total line inflow over dT is identically series.at(t_end) * dT.
-                add(-series.at(sample_time) * seconds);
-            }
-            continue;
-        }
-
-        for entry in &line.faces {
-            let face = entry.index;
-            let (cell, direction) = mesh.boundary_cell(face).unwrap();
-            if is_active[cell] {
-                let pos = boundary_faces_a
-                    .binary_search(&face)
-                    .expect("active boundary face recorded");
-                add(ext_bc_vol_a[pos]);
-            } else {
-                let sign = f64::from(direction);
-                let vol = match terms[face] {
-                    FaceTerm::Stage {
-                        conductance,
-                        elevation,
-                    } => {
-                        let q_end = conductance * (current.stage[cell] - elevation);
-                        let q_prev = conductance * (previous.stage[cell] - elevation);
-                        (theta * q_end + (1.0 - theta) * q_prev) * seconds
-                    }
-                    FaceTerm::Flux { discharge } => sign * discharge * seconds,
-                    _ => {
-                        let q_end = sign * face_discharge(mesh, &current.stage, face, terms[face]);
-                        let q_prev = sign * previous.discharge[face];
-                        (theta * q_end + (1.0 - theta) * q_prev) * seconds
-                    }
-                };
-                add(vol);
-            }
-        }
-    }
     bv
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boundary::{BoundaryFace, BoundaryLine};
+    use crate::boundary::{BoundaryFace, BoundaryKind, BoundaryLine};
     use crate::geometry::FlowArea;
     use crate::htab::{HydraulicTables, Tables, cell_storage};
     use crate::mesh::{Cell, Face, Mesh, OrientedFace};
@@ -2534,6 +2501,208 @@ mod tests {
                     (stage - 1.07).abs() < 1e-9,
                     "conductance {conductance}: stages {:?}, not 1.07 ft",
                     step.stage
+                );
+            }
+        }
+    }
+
+    /// At rest but for `fast` faces, whose discharge puts their cells in the fast set.
+    fn seeded(area: &FlowArea, stage: Vec<f64>, fast: &[usize]) -> Step {
+        let mut state = still(area, stage);
+        for &face in fast {
+            state.discharge[face] = 1e12;
+        }
+        state
+    }
+
+    /// One macro-step from time 0 in `substeps` parts at `Max Courant = 1`, with `tolerance` on
+    /// stage and volume.
+    fn one_step(
+        area: &FlowArea,
+        boundaries: &[BoundaryLine],
+        previous: &Step,
+        sources: &[f64],
+        [seconds, theta, tolerance]: [f64; 3],
+        substeps: usize,
+        config: ScreeningConfig,
+    ) -> Result<(MacroStepResult, MultirateStats), String> {
+        let controls = StepControls {
+            seconds,
+            theta,
+            stage_tolerance: tolerance,
+            volume_tolerance: tolerance,
+            max_iterations: 40,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let mut engine = DiffusionWave::new(area, test_solver()).unwrap();
+        let mut forcing = FaceForcing::new(area, boundaries)
+            .unwrap()
+            .with_theta(theta);
+        let mut ws = MultirateWorkspace::new(area, &forcing, config.ratio);
+        let result = ws.step_macro(
+            area,
+            &mut engine,
+            &mut forcing,
+            previous,
+            sources,
+            0.0,
+            seconds,
+            seconds,
+            substeps,
+            controls,
+            1.0,
+            1.0,
+            true,
+            config,
+        )?;
+        Ok((result, ws.stats))
+    }
+
+    /// A boundary line on the west end of a strip.
+    fn west(kind: BoundaryKind) -> [BoundaryLine; 1] {
+        [BoundaryLine {
+            name: "West".to_owned(),
+            faces: vec![BoundaryFace {
+                index: 0,
+                fraction: 1.0,
+            }],
+            kind,
+        }]
+    }
+
+    /// Whatever path a macro-step takes, the boundary volumes it books and the rain are what the
+    /// cells gained. A normal-depth outlet runs at one rate for the whole step, so its volume must
+    /// not be blended with the previous discharge when `theta < 1`.
+    #[test]
+    fn booked_boundary_volumes_close_the_balance_on_every_path() {
+        let area = synthetic_strip(&[1000.0; 16], &[0.0; 16], 25.0, 0.035);
+        let start: Vec<f64> = (0..16).map(|i| 1.0 + 0.01 * i as f64).collect();
+        let rain = [0.002; 16];
+        let series =
+            |from, to| crate::boundary::Hydrograph::from_points(vec![0.0, 10.0], vec![from, to]);
+        let lines = [
+            west(BoundaryKind::NormalDepth {
+                energy_slope: 0.001,
+            }),
+            west(BoundaryKind::Flow {
+                series: series(1.0, 2.0),
+                energy_slope: 0.001,
+            }),
+            west(BoundaryKind::Stage {
+                series: series(1.2, 1.5),
+                use_initial_stage: false,
+            }),
+        ];
+        // Fast face, sub-steps, largest active part, and the steps taken: one, split, fine.
+        let paths: [(&[usize], usize, f64, [usize; 3]); 5] = [
+            (&[], 4, 0.45, [1, 0, 0]),
+            (&[], 1, 0.45, [1, 0, 0]),
+            (&[8], 4, 0.45, [0, 1, 0]),
+            (&[1], 4, 0.45, [0, 1, 0]),
+            (&[1], 4, 0.0, [0, 0, 1]),
+        ];
+        for (line, theta) in lines.iter().flat_map(|line| [(line, 0.6), (line, 1.0)]) {
+            for (fast, substeps, max_fast_fraction, taken) in paths {
+                let previous = seeded(&area, start.clone(), fast);
+                let config = ScreeningConfig {
+                    max_fast_fraction,
+                    ..ScreeningConfig::default()
+                };
+                let limits = [4.0, theta, 1e-10];
+                let (end, stats) =
+                    one_step(&area, line, &previous, &rain, limits, substeps, config).unwrap();
+                let steps = [
+                    stats.coarse_only_steps,
+                    stats.multirate_split_steps,
+                    stats.fine_fallback_steps,
+                ];
+                assert_eq!(steps, taken, "{}", stats.summary_line());
+                let gained = total_volume(&area, &end.state.stage) - total_volume(&area, &start);
+                let booked = end.boundary_volume.inflow_ft3 - end.boundary_volume.outflow_ft3
+                    + 4.0 * rain.iter().sum::<f64>();
+                assert!(
+                    (gained - booked).abs() < 1e-7,
+                    "{:?}, theta {theta}, path {taken:?}: gained {gained} ft^3, booked {booked}",
+                    line[0].kind
+                );
+            }
+        }
+    }
+
+    /// A stage boundary that moves within the macro-step: every fine sub-step reads it at its own
+    /// end, the first one too, and water that comes in and leaves again counts on both sides. Fine
+    /// steps of the whole mesh are the reference.
+    #[test]
+    fn sub_steps_follow_a_stage_boundary_that_moves() {
+        let area = synthetic_strip(&[1000.0; 16], &[0.0; 16], 25.0, 0.035);
+        let start = (0..16).map(|i| 1.0 + 0.01 * i as f64).collect();
+        let previous = seeded(&area, start, &[1]);
+        // The stage at 0 to 4 s, for four sub-steps of 1 s.
+        for levels in [
+            [1.0, 1.5, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.5, 0.5, 1.0],
+            [1.0, 1.0, 1.0, 1.0, 1.5],
+        ] {
+            let hours = (0..5).map(|second| second as f32 / 3600.0).collect();
+            let line = west(BoundaryKind::Stage {
+                series: crate::boundary::Hydrograph::from_points(hours, levels.to_vec()),
+                use_initial_stage: false,
+            });
+            let run = |max_fast_fraction| {
+                let config = ScreeningConfig {
+                    max_fast_fraction,
+                    ..ScreeningConfig::default()
+                };
+                let limits = [4.0, 1.0, 1e-10];
+                one_step(&area, &line, &previous, &[0.0; 16], limits, 4, config).unwrap()
+            };
+            let ((split, taken), (fine, fallen)) = (run(0.45), run(0.0));
+            assert_eq!(
+                (taken.multirate_split_steps, fallen.fine_fallback_steps),
+                (1, 1)
+            );
+            let volumes = |step: &MacroStepResult| {
+                let MacroBoundaryVolume {
+                    inflow_ft3,
+                    outflow_ft3,
+                } = step.boundary_volume;
+                [inflow_ft3, outflow_ft3]
+            };
+            let (split, fine) = (volumes(&split), volumes(&fine));
+            assert!(
+                split.iter().zip(&fine).all(|(a, b)| (a - b).abs() < 1e-5),
+                "{levels:?}: in and out {split:?} ft^3, with fine steps {fine:?}"
+            );
+        }
+    }
+
+    /// A full-mesh step answers for the cells that run dry in it, on the fine-step path and in a
+    /// macro-step cut to one step. The default solver leaves the balance of a dry cell out: its
+    /// steps make between 1,418 and 2,217 ft^3 of the 1,000 in these strips.
+    #[test]
+    fn full_mesh_steps_keep_the_water_of_draining_cells() {
+        for (first, beds, seconds) in [
+            (1000.0, [3.0, 2.0, 1.0], 64.0),
+            (200.0, [0.0, 2.0, 3.0], 128.0),
+        ] {
+            let area = synthetic_strip(&[first, 10.0, 1000.0], &beds, 50.0, 0.03);
+            let start = vec![beds[0], beds[1] + 2.0, beds[2]];
+            let before = total_volume(&area, &start);
+            for (fast, substeps) in [(&[1, 2][..], 4), (&[][..], 1)] {
+                let previous = seeded(&area, start.clone(), fast);
+                let config = ScreeningConfig {
+                    max_fast_fraction: 0.0,
+                    ..ScreeningConfig::default()
+                };
+                let limits = [seconds, 1.0, 1e-9];
+                let (end, stats) =
+                    one_step(&area, &[], &previous, &[0.0; 3], limits, substeps, config).unwrap();
+                assert_eq!(stats.multirate_split_steps, 0);
+                let after = total_volume(&area, &end.state.stage);
+                assert!(
+                    (after - before).abs() < 1e-7 * before,
+                    "beds {beds:?}, {substeps} steps: {before} -> {after} ft^3"
                 );
             }
         }

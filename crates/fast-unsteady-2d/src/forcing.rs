@@ -1710,10 +1710,6 @@ impl<'a> FaceForcing<'a> {
         self.gradients
     }
 
-    pub(crate) fn flow_areas(&self) -> &[f64] {
-        &self.flow_area
-    }
-
     pub(crate) fn boundaries(&self) -> &[BoundaryLine] {
         self.boundaries
     }

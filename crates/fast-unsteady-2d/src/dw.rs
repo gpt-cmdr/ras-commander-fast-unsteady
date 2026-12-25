@@ -181,6 +181,14 @@ pub(crate) struct StageFace {
     pub elevation: f64,
 }
 
+/// What the last [`DiffusionWave::step_coarse_with_flux_register`] applied (multirate only).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CoarseSolve {
+    /// Volume (ft^3) that left through each external boundary face of a slow cell: the terms of the
+    /// accepted balance, at the stage the solve reached before it is floored at the bed.
+    pub outward: Vec<(usize, f64)>,
+}
+
 /// Switch for a rule, on by default: each stage is floored at the cell minimum before the
 /// reported face discharges are formed, not only after. `0` restores the earlier rule.
 ///
@@ -474,6 +482,8 @@ pub struct DiffusionWave<'a> {
     /// Stage of native's last cell-volume evaluation per physical cell, when tracked
     /// (calibration-region storage). `None` when not tracked.
     volume_stage: Option<Vec<f64>>,
+    /// Left by the last coarse multirate solve; the default path never touches it.
+    coarse_solve: CoarseSolve,
     last_solve_seconds: Option<f64>,
     /// Assumption switch, off by default (`FAST_UNSTEADY_IMPOSED_GHOSTS_DO_NOT_SEED`): a
     /// ghost with an imposed stage does not seed the local re-solve grid.
@@ -713,6 +723,7 @@ impl<'a> DiffusionWave<'a> {
             scratch: DwScratch::default(),
             storage: StorageCache::new(n),
             volume_stage: None,
+            coarse_solve: CoarseSolve::default(),
             last_solve_seconds: None,
             imposed_ghosts_do_not_seed: imposed_ghosts_do_not_seed_from_env()?,
             discharge_after_floor: discharge_after_floor_from_env()?,
@@ -806,6 +817,10 @@ impl<'a> DiffusionWave<'a> {
 
     pub(crate) fn diagnostics(&self) -> AreaIteration {
         self.diagnostics
+    }
+
+    pub(crate) fn coarse_solve(&self) -> &CoarseSolve {
+        &self.coarse_solve
     }
 
     pub(crate) fn outer_reference(&self) -> &[f64] {
@@ -1917,6 +1932,7 @@ impl<'a> DiffusionWave<'a> {
         let face_weights = zeroed(face_weights, mesh.faces.len());
         stage_faces.clear();
         self.matrix.values.fill(0.0);
+        self.coarse_solve.outward.clear();
 
         for (index, (&term, face)) in face_terms.iter().zip(&mesh.faces).enumerate() {
             let [a, b] = face.cells;
@@ -1964,7 +1980,9 @@ impl<'a> DiffusionWave<'a> {
                     match mesh.boundary_cell(index) {
                         Some((cell, sign)) => {
                             if !is_active[cell] {
-                                target[cell] -= dt * f64::from(sign) * discharge;
+                                let volume = dt * f64::from(sign) * discharge;
+                                target[cell] -= volume;
+                                self.coarse_solve.outward.push((index, volume));
                             }
                         }
                         None => {
@@ -2014,6 +2032,10 @@ impl<'a> DiffusionWave<'a> {
         let mut pcg_z = Vec::new();
         let mut pcg_p = Vec::new();
         let mut pcg_ap = Vec::new();
+        let stage_weight = |index: usize, outer: usize| match prepared {
+            Some(p) if outer > 1 => p.outer_stage_weights[index],
+            _ => face_weights[index],
+        };
 
         loop {
             let p_rows = crate::prof::phase("dw.rows");
@@ -2025,11 +2047,7 @@ impl<'a> DiffusionWave<'a> {
                 elevation,
             } in stage_faces.iter()
             {
-                let weight = if outer_iterations > 1 {
-                    prepared.map_or(face_weights[index], |p| p.outer_stage_weights[index])
-                } else {
-                    face_weights[index]
-                };
+                let weight = stage_weight(index, outer_iterations);
                 pressure_diag[cell] += weight;
                 target_with_stage[cell] += weight * elevation;
             }
@@ -2118,6 +2136,20 @@ impl<'a> DiffusionWave<'a> {
                     && outer_iterations == 1
                     && correction.0 >= controls.stage_tolerance;
                 if !need_outer || outer_iterations >= controls.max_iterations {
+                    for &StageFace {
+                        index,
+                        cell,
+                        elevation,
+                    } in stage_faces.iter()
+                    {
+                        let FaceTerm::Stage { conductance, .. } = face_terms[index] else {
+                            continue;
+                        };
+                        let before = explicit * conductance * (previous_stage[cell] - elevation);
+                        let after =
+                            stage_weight(index, outer_iterations) * (stage[cell] - elevation);
+                        self.coarse_solve.outward.push((index, before + after));
+                    }
                     if let Some(tracked) = self.volume_stage.as_mut() {
                         tracked.copy_from_slice(&stage);
                     }
