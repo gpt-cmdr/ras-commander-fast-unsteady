@@ -26,7 +26,7 @@ use fast_unsteady_bundle::capability::{
     POOL_NETWORK_KEY, REACH_PUMP_KEY,
 };
 use fast_unsteady_bundle::omitted_outputs::{self, OmittedOutputs, RestartWritten};
-use fast_unsteady_bundle::{Bundle, BundleError};
+use fast_unsteady_bundle::{Bundle, BundleError, RUN_PRODUCT_GROUPS};
 use fast_unsteady_fd1d::{LateralWeirSwitches, engine::Engine, libm, model::Model, report};
 use fast_unsteady_fv1d::plan::PlanResult;
 use fast_unsteady_results::{PLACEHOLDER_SOLUTION, PRODUCER, computed_1d, placeholder_1d};
@@ -363,18 +363,6 @@ USAGE:
       decode does not stop the command). Derives a pre-solve-shaped HDF from a
       completed native run, for testing.
 ";
-
-/// The top-level groups a native run writes into the plan HDF and `strip-results` drops: the result
-/// tree and the run's own copies of its inputs and compute bookkeeping. The engine reads none of
-/// them from the plan HDF, so `strip-results` skips them unread instead of decoding them. A dataset
-/// in them that the copier cannot decode (a filter pipeline it does not support, as the Wine
-/// natives write for `DSS Time Series/Time`) therefore no longer stops the command.
-const RUN_PRODUCT_GROUPS: &[&str] = &[
-    "Results",
-    "Computation Block",
-    "DSS Time Series",
-    "Unsteady Time Series",
-];
 
 fn fail(code: u8, msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("fast-unsteady: {msg}");
@@ -1670,7 +1658,10 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
             let mut staged = None;
             fn read_template(b: &Bundle) -> fast_unsteady_h5::Result<Arc<fast_unsteady_h5::File>> {
                 b.shared("h5.image", || {
-                    fast_unsteady_h5::image::read_open_image_passthrough(&b.h5.file, &["Results"])
+                    fast_unsteady_h5::image::read_open_image_passthrough(
+                        &b.h5.file,
+                        RUN_PRODUCT_GROUPS,
+                    )
                 })
             }
             let tree = match route {
@@ -2287,6 +2278,9 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
             let [input, output] = args.positional.as_slice() else {
                 return fail(2, USAGE);
             };
+            // Skipped unread: a dataset in them that the copier cannot decode (a filter pipeline it
+            // does not support, as the Wine natives write for `DSS Time Series/Time`) does not
+            // stop the command.
             let mut image = match fast_unsteady_h5::image::read_image_excluding(
                 Path::new(input),
                 RUN_PRODUCT_GROUPS,
