@@ -1,0 +1,120 @@
+//! `describe`: what this build of the CLI can do, as JSON, for programs that drive it.
+//!
+//! The solvers, opt-in keys and version are read from the code that uses them, so the report
+//! cannot name a solver this build lacks or miss a key it accepts. It opens no plan.
+
+use crate::dispatch;
+use fast_unsteady_2d::route::{Backend, UNQUALIFIED_GPU_DW_VRAM, UNQUALIFIED_GPU_SWE};
+use fast_unsteady_bundle::omitted_outputs::WARNING_EXIT_CODE;
+use serde_json::{Value, json};
+
+pub const SCHEMA: &str = "fast-unsteady-describe/v1";
+
+/// Every command, with what it does.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("inspect", "Validate a plan HDF and its sidecars"),
+    (
+        "capabilities",
+        "Classify every plan feature as supported or refused",
+    ),
+    ("solve", "Run a plan and write a results HDF"),
+    ("solve-ensemble", "Run several storms or plans on one mesh"),
+    ("solve-dag", "Run linked 2D plans"),
+    ("time", "Time repeated runs of a 1D plan"),
+    (
+        "strip-results",
+        "Copy a plan HDF without the groups a run wrote",
+    ),
+    ("describe", "Print this report"),
+];
+
+const SOLVERS: [Backend; 5] = [
+    Backend::Mkl,
+    Backend::Faer,
+    Backend::Amg,
+    Backend::GpuAmg,
+    Backend::GpuAmgVram,
+];
+
+/// Whether the CUDA plugin loads here. It is a separate file, so a build with the GPU solvers
+/// may still lack it.
+#[cfg(feature = "gpu-amg")]
+fn gpu_plugin() -> Value {
+    match fast_unsteady_gpu_dw_cuda::loader::AgmgLibrary::global() {
+        Ok(_) => json!({"loads": true}),
+        Err(e) => json!({"loads": false, "detail": e.to_string()}),
+    }
+}
+
+#[cfg(not(feature = "gpu-amg"))]
+fn gpu_plugin() -> Value {
+    json!({"loads": false, "detail": "this build has no gpu-amg feature"})
+}
+
+fn solver(backend: Backend) -> Value {
+    let opt_in: &[&str] = match backend {
+        Backend::GpuAmgVram => &[UNQUALIFIED_GPU_DW_VRAM, UNQUALIFIED_GPU_SWE],
+        _ => &[],
+    };
+    json!({
+        "name": backend.name(),
+        "in_build": backend.available(),
+        "default": Backend::default_available() == Some(backend),
+        "experimental": backend.is_amg(),
+        "two_d_only": backend.is_amg(),
+        "needs_gpu_plugin": matches!(backend, Backend::GpuAmg | Backend::GpuAmgVram),
+        // One of these must be given with it, by equation set.
+        "opt_in_keys": opt_in,
+    })
+}
+
+pub fn report() -> Value {
+    json!({
+        "schema": SCHEMA,
+        "version": env!("CARGO_PKG_VERSION"),
+        "commands": COMMANDS
+            .iter()
+            .map(|(name, summary)| json!({"name": name, "summary": summary}))
+            .collect::<Vec<_>>(),
+        "solvers": SOLVERS.map(solver),
+        "gpu_plugin": gpu_plugin(),
+        "opt_in_keys": dispatch::UNQUALIFIED_FEATURE_KEYS,
+        "exit_codes": {
+            "0": "success",
+            "1": "I/O or runtime error",
+            "2": "invalid input",
+            "3": "refused; nothing was written",
+            (WARNING_EXIT_CODE.to_string()):
+                "completed; outputs the plan asks for were omitted",
+        },
+        "progress_schema": fast_unsteady_2d::bench_window::PROGRESS_SCHEMA,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_solver_is_listed_once_and_one_built_solver_is_the_default() {
+        let report = report();
+        let solvers = report["solvers"].as_array().unwrap();
+        for s in solvers {
+            let name = s["name"].as_str().unwrap();
+            let backend = Backend::parse(name).unwrap();
+            assert_eq!(s["in_build"], backend.available(), "{name}");
+        }
+        let defaults = solvers.iter().filter(|s| s["default"] == true).count();
+        assert_eq!(
+            defaults,
+            usize::from(Backend::default_available().is_some())
+        );
+        for key in solvers
+            .iter()
+            .flat_map(|s| s["opt_in_keys"].as_array().unwrap())
+        {
+            let key = key.as_str().unwrap();
+            assert!(dispatch::UNQUALIFIED_FEATURE_KEYS.contains(&key), "{key}");
+        }
+    }
+}
