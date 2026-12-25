@@ -10,6 +10,7 @@
 
 mod accuracy_tier;
 mod dag;
+mod describe;
 mod dispatch;
 mod ensemble;
 mod opt_in_hints;
@@ -266,6 +267,9 @@ USAGE:
       Benchmark switches, off by default, 2D diffusion wave only: FAST_UNSTEADY_STOP_AFTER_HOURS
       ends the simulation after that many hours (a whole number of output intervals); such a run
       records truncated_hours and is unqualified, and other engines of a 2D plan are refused.
+      --progress prints one JSON line a second to stderr while a 2D-only diffusion-wave plan steps:
+      simulated and total hours, steps, step and wall seconds (schema fast-unsteady-progress/v1).
+      Other plans run without such lines. The results are the same with and without it.
       FAST_UNSTEADY_PROGRESS=1 prints steps, simulated hours and ms per step to stderr about
       once a minute.
       --spd-cache-mb sets the per-thread byte budget of the SPD pattern cache (0: off).
@@ -357,6 +361,9 @@ USAGE:
   fast-unsteady time <PLAN_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--repeat N] [--x XNN]
         [--require-intel-libm]
       Load once, run the engine N times (default 20) and print wall-time statistics (JSON).
+  fast-unsteady describe
+      Print, as JSON, what this build can do: version, commands, solvers (and whether each is in
+      the build), whether the CUDA plugin loads, opt-in keys and exit codes. Opens no plan.
   fast-unsteady strip-results <PLAN_HDF> <OUT_TMP_HDF>
       Copy a plan HDF without the groups a native run writes (Results, Computation Block, DSS
       Time Series, Unsteady Time Series; skipped unread, so a dataset in them that the copy cannot
@@ -533,6 +540,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--placeholder" => a.placeholder = true,
             "--allow-unqualified-ruleset" => a.allow_unqualified_ruleset = true,
             "--no-opt-in-hints" => a.no_opt_in_hints = true,
+            "--progress" => fast_unsteady_2d::bench_window::request_json_progress(),
             fast_unsteady_2d::corrections::CORRECT_FACE_COURANT_RECORD => {
                 a.corrections.face_courant_record = true
             }
@@ -1201,6 +1209,10 @@ fn main() -> ExitCode {
         if let Some(refusal) = withdrawn::multirate_refusal(&asked) {
             return setting_refused(command, &refusal);
         }
+    }
+    // The lines name no plan, so several solves in one process could not be told apart.
+    if command != "solve" && argv.iter().any(|a| a == "--progress") {
+        return fail(2, "--progress is for solve");
     }
     if command == "solve-ensemble" {
         return ensemble::run(
@@ -2272,6 +2284,13 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                 "steps": model.steps + model.params.warmup_steps as usize,
                 "us_per_solve_median": sorted[sorted.len() / 2] * 1e6 / solves.max(1) as f64,
             }));
+            ExitCode::SUCCESS
+        }
+        "describe" => {
+            if !args.positional.is_empty() {
+                return fail(2, USAGE);
+            }
+            print(&describe::report());
             ExitCode::SUCCESS
         }
         "strip-results" => {
