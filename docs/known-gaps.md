@@ -910,6 +910,17 @@ agreement and the isolated outlier count side by side.
   every thread count above 1 was slower
   ([benchmark](benchmarks/2026-12-04-thread-scaling.md)). From 50,000 cells `--threads N` also gives
   `--solver mkl` N oneMKL threads on SWE; no plan of that size is qualified against HEC-RAS.
+- **Diffusion wave: the balance of a cell that empties within a step is not tested.** The default
+  solver tests the balance of wet cells only, a rule taken from HEC-RAS. A cell that drains
+  completely within a step can end below its bed. Raising it back to the bed adds water, and no
+  message says so.
+  - Over the whole events of four public BaldEagle plans (p03, p06, p18, p19), one of 71,157 steps
+    left such a cell off by more than the plan's tolerance: 58 ft³ on p03. The volume error of
+    each run is within 0.01 acre-ft of the one in its HEC-RAS 7.0.2 result.
+  - In 1,500 random basins built as a stress test, 97 of 18,645 steps did (0.5 %). The worst
+    single step of that test made 31 % of the water its nearly empty basin held (993 of
+    3,227 ft³). Two cells emptied in it, and with a tolerance of 1e-7 ft instead of 0.01 ft it
+    still made 24 %. That is one step of one artificial basin, not of a real plan.
 - **Multirate stepping was withdrawn.** This opt-in mode (`solver.multirate_screening`) could
   return wrong results without a message. A command, a `solve-dag` node or an environment that
   still asks for it is refused with exit code 3, before a plan is opened or a file is written. Run

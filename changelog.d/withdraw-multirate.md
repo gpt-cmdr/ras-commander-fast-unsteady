@@ -19,3 +19,10 @@
   and p19 are byte-identical to those of the build before this change.
 - **The code** is kept for experiments only, on the branch
   `experimental/multirate-not-for-project-use`.
+
+### Known gap recorded: cells that empty within a step (diffusion wave)
+
+- The default solver does not test the balance of a cell that drains completely within a step, a rule
+  taken from HEC-RAS, and such a step can add water without a message. The behaviour is not
+  new and has not changed. [Known gaps](docs/known-gaps.md#solvers-and-platforms) gives the figures:
+  58 ft³ in one of 71,157 steps of four public plans.
