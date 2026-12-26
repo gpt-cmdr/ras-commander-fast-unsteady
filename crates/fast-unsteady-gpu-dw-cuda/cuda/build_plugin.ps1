@@ -112,33 +112,35 @@ try {
 
     Write-Host "Built: $(Join-Path $ScriptDir 'fast_unsteady_gpu_agmg.dll')"
 
+    # /MD here too: test_c_abi and test_dw_vram change the plugin's settings with _putenv_s, and a program with its own
+    # static C runtime has its own copy of the environment, so the plugin would not see the change.
     $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
     if ($cl -and (Test-Path "test_c_abi.cpp") -and (Test-Path "fast_unsteady_gpu_agmg.lib")) {
-        & $cl.Source /O2 /EHsc /std:c++17 test_c_abi.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_c_abi.exe
+        & $cl.Source /MD /O2 /EHsc /std:c++17 test_c_abi.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_c_abi.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_c_abi.exe')"
         }
     }
     if ($cl -and (Test-Path "test_dw_vram.cpp") -and (Test-Path "fast_unsteady_gpu_agmg.lib")) {
-        & $cl.Source /O2 /EHsc /std:c++17 test_dw_vram.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_dw_vram.exe
+        & $cl.Source /MD /O2 /EHsc /std:c++17 test_dw_vram.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_dw_vram.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_dw_vram.exe')"
         }
     }
     if ($cl -and (Test-Path "test_session_scheduler.cpp")) {
-        & $cl.Source /O2 /EHsc /std:c++17 test_session_scheduler.cpp /link /OUT:test_session_scheduler.exe
+        & $cl.Source /MD /O2 /EHsc /std:c++17 test_session_scheduler.cpp /link /OUT:test_session_scheduler.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_session_scheduler.exe')"
         }
     }
     if ($cl -and (Test-Path "test_pg_host_cholesky.cpp")) {
-        & $cl.Source /O2 /EHsc /std:c++17 test_pg_host_cholesky.cpp /link /OUT:test_pg_host_cholesky.exe
+        & $cl.Source /MD /O2 /EHsc /std:c++17 test_pg_host_cholesky.cpp /link /OUT:test_pg_host_cholesky.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_pg_host_cholesky.exe')"
         }
     }
     if ($cl -and (Test-Path "test_rebuild_backoff.cpp")) {
-        & $cl.Source /O2 /EHsc /std:c++17 test_rebuild_backoff.cpp /link /OUT:test_rebuild_backoff.exe
+        & $cl.Source /MD /O2 /EHsc /std:c++17 test_rebuild_backoff.cpp /link /OUT:test_rebuild_backoff.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_rebuild_backoff.exe')"
         }
