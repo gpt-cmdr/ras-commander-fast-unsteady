@@ -14,11 +14,16 @@
 //   2. Dry-cell exactness: a dry cell (row sum 0) coupled to a wet one, with nonnegative
 //      residuals, has max |e| equal to the Schur-Collatz bound (ratio 1 to 1e-12), where the
 //      row-sum bound is unbounded and the legacy floor under-estimates.
-//   3. Soundness: random sparse M-matrices with dry, sliver and wet rows across conductance
+//   3. A row with no margin is never certified, also with no residual (3-cell counterexample).
+//   4. Soundness: random sparse M-matrices with dry, sliver and wet rows across conductance
 //      scales 1 .. 1e9: the Schur-Collatz bound is never below max |e| of a dense FP64 solve;
 //      reports the median tightness and how often the legacy floor fell below max |e|.
+//   4. Enclosure check: independently refuses a no-margin 3-cell system with an
+//      error of 1.8e9 ft; never accepts a solution of random systems whose error reaches the
+//      tolerance; and passes, counted, in solves that run through `solve_device`.
 
 #include "agmg_plugin.cu"
+#include "step_audit.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -199,16 +204,72 @@ void set_strict(const char* value) {
 #endif
 }
 
+double inv_s_like_engine(double s, double d, int row_nnz);
+
+// `solves` device solves in the enclosure mode: each must converge, pass the check and be counted, and
+// lie within the tolerance of a second solve to a tolerance 1e4 times tighter.
+bool solve_with_enclosure(FuGpuAgmgHandle* h, int n, const std::vector<double>& shift,
+                          const std::vector<double>& diag, const std::vector<int32_t>& rp,
+                          const std::vector<double>& val, int solves) {
+    using namespace fu_agmg_internal;
+    const double tol = 1e-6;
+    std::vector<double> inv(n), b(n), x(n), y(n);
+    for (int i = 0; i < n; ++i) inv[i] = inv_s_like_engine(shift[i], diag[i], 5);
+    double *dinv, *drhs, *dval;
+    uint8_t* dcand;
+    T_CUDA(cudaMalloc(&dinv, n * sizeof(double)));
+    T_CUDA(cudaMalloc(&drhs, n * sizeof(double)));
+    T_CUDA(cudaMalloc(&dval, val.size() * sizeof(double)));
+    T_CUDA(cudaMalloc(&dcand, n));
+    T_CUDA(cudaMemcpy(dinv, inv.data(), n * sizeof(double), cudaMemcpyHostToDevice));
+    T_CUDA(cudaMemcpy(dval, val.data(), val.size() * sizeof(double), cudaMemcpyHostToDevice));
+    T_CUDA(cudaMemset(dcand, 0, n));
+    bool ok = static_cast<int>(rp.size()) == n + 1 &&
+              set_certified_stop_mode(h, FU_CERT_ENCLOSURE, dcand, n) == FU_GPU_AGMG_OK;
+    std::mt19937_64 rng(11);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    double worst = 0.0;
+    for (int t = 0; ok && t < solves; ++t) {
+        for (double& v : b) v = u01(rng) - 0.5;
+        T_CUDA(cudaMemcpy(drhs, b.data(), n * sizeof(double), cudaMemcpyHostToDevice));
+        for (int pass = 0; ok && pass < 2; ++pass) {
+            int32_t kind = 3, iters = 0, used_k = 0;
+            bool converged = false;
+            double ms = 0.0, extra = 0.0;
+            ok = set_certified_stop(h, dinv, pass == 0 ? tol : 1e-4 * tol) == FU_GPU_AGMG_OK &&
+                 solve_device(h, drhs, dval, nullptr, 1.0, kind, iters, used_k, converged, ms, extra) ==
+                     FU_GPU_AGMG_OK && converged;
+            T_CUDA(cudaMemcpy(pass == 0 ? x.data() : y.data(), get_solution_device_ptr(h),
+                              n * sizeof(double), cudaMemcpyDeviceToHost));
+        }
+        for (int i = 0; i < n; ++i) worst = std::max(worst, std::fabs(x[i] - y[i]));
+    }
+    const EnclosureStats s = enclosure_stats(h);
+    FuGpuDwSolverStats p{};
+    policy_stats(h, &p);
+    ok = ok && s.shown == 2ULL * solves && s.not_shown == 0 && worst < tol * (1.0 + 1e-3) &&
+         p.cert_mode == FU_GPU_DW_CERT_ENCLOSURE;
+    std::printf("  [%s] enclosure in solve_device: %llu shown, %llu not shown, %llu extra iterations; "
+                "largest change under a tighter solve %.3g ft of %.0e\n", ok ? "PASS" : "FAIL",
+                static_cast<unsigned long long>(s.shown), static_cast<unsigned long long>(s.not_shown),
+                static_cast<unsigned long long>(s.extra_iters), worst, tol);
+    set_certified_stop(h, nullptr, 0.0);
+    cudaFree(dinv); cudaFree(drhs); cudaFree(dval); cudaFree(dcand);
+    return ok;
+}
+
 // Solve one system through the C ABI under the current environment and compare every stored
 // level-0 smoother weight with the exact floor. `over` counts weights above it. Returns false
 // when the solve itself fails or no Q0.16 level was built.
-bool solve_and_check_weights(bool want_strict, size_t& differ, size_t& over, size_t& total) {
+bool solve_and_check_weights(bool want_strict, size_t& differ, size_t& over, size_t& total,
+                             int enclosure_solves = 0) {
     // A shuffled-conductance grid Laplacian plus a positive shift, upper CSR.
     const int nx = 160, ny = 160, n = nx * ny;
     std::mt19937_64 rng(5);
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     std::vector<double> diag(n);
     for (double& d : diag) d = 0.05 + u01(rng);
+    const std::vector<double> shift = diag; // the row sums
     std::vector<int32_t> rp{0}, ci;
     std::vector<double> val;
     for (int i = 0; i < n; ++i) {
@@ -277,6 +338,7 @@ bool solve_and_check_weights(bool want_strict, size_t& differ, size_t& over, siz
             }
         }
     }
+    if (ok && enclosure_solves > 0) ok = solve_with_enclosure(h, n, shift, diag, rp, val, enclosure_solves);
     fu_gpu_agmg_destroy(h);
     return ok;
 }
@@ -614,6 +676,17 @@ CertCase assemble(int n, const std::vector<std::pair<int, int>>& edges, const st
     return c;
 }
 
+int test_zero_margin_rejection() {
+    // Rows 0 and 1 have no margin and cannot both be in S. Row 1 receives
+    // zero residual from row 0. Its zero numerator does not certify the solve.
+    const auto c = assemble(3, {{0,1}, {1,2}}, {1.0, 1.0}, {0.0, 0.0, 2.0},
+                            {1.0, 1.0, 1.0}, {0.0, 0.0, 1e-8});
+    const auto b = run_cert_kernels(c);
+    const bool ok = b.schur >= 1e307 && b.row_sum >= 1e307;
+    std::printf("  [%s] reject zero-residual complement without margin\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_dry_cell_exactness() {
     // Cell 0 dry (row sum 0, conductance 7 to cell 1), cell 1 wet (row sum 3), cell 2 an
     // isolated dry cell with zero diagonal (the engine floors it to its area).
@@ -629,6 +702,52 @@ int test_dry_cell_exactness() {
                 "row-sum=%s, legacy-floor=%.3g (%.1fx under)\n",
                 ok ? "PASS" : "FAIL", e_max, b.schur, ratio, b.row_sum >= 1e307 ? "unbounded" : "finite",
                 b.legacy, e_max / b.legacy);
+    return ok ? 0 : 1;
+}
+
+// Two touching dry rows with a zero residual beside a wet one. Only one of them can be in S, and
+// the other has no margin: neither bound may be finite, although every residual term there is zero.
+int test_no_margin_zero_residual() {
+    const double c01 = 1.5, c12 = 1e-17, s2 = 3.0, r2 = 1e-3;
+    CertCase c = assemble(3, {{0, 1}, {1, 2}}, {c01, c12}, {0.0, 0.0, s2}, {100.0, 100.0, 10.0},
+                          {0.0, 0.0, r2});
+    int bad = 0;
+    // The stored diagonals as assembled, and one rounding step to either side of the coupling.
+    for (int k = 0; k < 3; ++k) {
+        for (int i = 0; i < 2; ++i) {
+            const double d = (k == 0) ? c01 : std::nextafter(c01, ((k == 1) == (i == 0)) ? 2.0 : 1.0);
+            c.diag[i] = d;
+            for (int p = c.rp[i]; p < c.rp[i + 1]; ++p) {
+                if (c.ci[p] == i) c.val[p] = d;
+            }
+        }
+        const CertResult b = run_cert_kernels(c);
+        if (!(b.schur >= 1e307) || !(b.row_sum >= 1e307)) {
+            ++bad;
+            std::fprintf(stderr, "    case %d: schur-collatz %.3e, row-sum %.3e\n", k, b.schur, b.row_sum);
+        }
+    }
+    std::printf("  [%s] rows without margin at a zero residual give no bound\n", bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : 1;
+}
+
+// A chain of three cells with conductances 1 and 2^-54 and row sums 0, 0, 1. FP64 absorbs the
+// small conductance in the diagonal of cell 1, so the row sum of the stored matrix is -2^-54
+// there and its solution for r = (0, 0, 1e-7) is e = (-1.8e9, -1.8e9, 0). Cell 0 is the sliver
+// set; cell 1 is in the complement with no margin, no residual and no transfer. Accepting it
+// certified 1e-7 ft.
+int test_no_margin_row() {
+    const double eps = std::ldexp(1.0, -54);
+    const CertCase c =
+        assemble(3, {{0, 1}, {1, 2}}, {1.0, eps}, {0.0, 0.0, 1.0}, {1.0, 1.0, 1.0}, {0.0, 0.0, 1e-7});
+    const bool absorbed = c.diag[1] == 1.0 && c.diag[2] == 1.0;
+    const CertResult b = run_cert_kernels(c);
+    const double e_max = dense_max_err(c);
+    const double exact = 1e-7 / eps;
+    const bool ok = absorbed && std::fabs(e_max - exact) <= 1e-12 * exact && b.schur >= 1e307 && b.row_sum >= 1e307;
+    std::printf("  [%s] row with no margin and no residual: max|e|=%.6g, schur-collatz=%.3g, row-sum=%.3g "
+                "(both must be unbounded)\n",
+                ok ? "PASS" : "FAIL", e_max, b.schur, b.row_sum);
     return ok ? 0 : 1;
 }
 
@@ -707,6 +826,157 @@ int test_random_soundness() {
     return ok ? 0 : 1;
 }
 
+// The two kernels of the enclosure check after the Schur-Collatz stop's, as `check_enclosure` runs them.
+// Returns the rows not shown; `schur` gets the Schur-Collatz bound for the residual `c.r`.
+unsigned int run_enclosure(const CertCase& c, const std::vector<double>& rhs, const std::vector<double>& x,
+                           double tol, double& schur) {
+    const int n = c.n, grd = (n + 255) / 256;
+    std::vector<double> inv(n);
+    std::vector<uint8_t> cand(n);
+    for (int i = 0; i < n; ++i) {
+        inv[i] = inv_s_like_engine(c.row_sum[i], c.diag[i], c.rp[i + 1] - c.rp[i]);
+        cand[i] = (c.row_sum[i] < 0.1 * c.area[i] && c.diag[i] > 0.0) ? 1u : 0u;
+    }
+    std::vector<void*> owned;
+    auto up = [&](const auto& v) {
+        using T = typename std::decay_t<decltype(v)>::value_type;
+        T* p = nullptr;
+        T_CUDA(cudaMalloc(&p, v.size() * sizeof(T)));
+        T_CUDA(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        owned.push_back(p);
+        return p;
+    };
+    const auto rp = up(c.rp), ci = up(c.ci);
+    const auto val = up(c.val), diag = up(c.diag), dinv = up(inv), r = up(c.r), b = up(rhs), dx = up(x);
+    const auto part = up(std::vector<double>(2 * grd)), out = up(std::vector<double>(2));
+    const auto dcand = up(cand), mask = up(cand);
+    const auto count = up(std::vector<unsigned long long>(1, 0ULL));
+    const auto failed = up(std::vector<unsigned int>(1, 0u));
+    cert_select_indep_slivers_kernel<<<grd, 256>>>(n, rp, ci, val, diag, dinv, dcand, mask, count);
+    cert_schur_collatz_partial_kernel<<<grd, 256>>>(n, rp, ci, val, diag, dinv, mask, r, part, part + grd);
+    cert_schur_collatz_final_kernel<<<1, 256>>>(grd, part, part + grd, out);
+    cert_enclosure_base_kernel<<<1, 256>>>(grd, part + grd, tol, out + 1);
+    cert_enclosure_kernel<<<grd, 256>>>(n, rp, ci, val, diag, mask, b, dx, r, tol, out + 1, failed);
+    T_CUDA(cudaGetLastError());
+    unsigned int bad = 1;
+    T_CUDA(cudaMemcpy(&schur, out, sizeof(double), cudaMemcpyDeviceToHost));
+    T_CUDA(cudaMemcpy(&bad, failed, sizeof(bad), cudaMemcpyDeviceToHost));
+    for (void* p : owned) cudaFree(p);
+    return bad;
+}
+
+int test_enclosure() {
+    const double tol = 1e-6;
+    int fails = 0;
+    // Cells 0 and 1 have no margin even though the residual of row 1 is exactly 0.
+    {
+        const double w = 0x1p-54;
+        CertCase c;
+        c.n = 3;
+        c.rp = {0, 2, 5, 7};
+        c.ci = {0, 1, 0, 1, 2, 1, 2};
+        c.val = {1, -1, -1, 1 + w, -w, -w, 1 + w};
+        c.diag = {1, 1 + w, 1 + w};
+        c.row_sum = {0, 0, 1};
+        c.area = {1, 1, 1};
+        c.r = {0, 0, 1e-7};
+        double schur = 0.0;
+        const unsigned int bad = run_enclosure(c, c.r, {0, 0, 0}, tol, schur);
+        // The no-margin guard now refuses this same counterexample independently
+        // (see test_no_margin_row). Both safeguards must reject it.
+        const bool ok = schur >= 1e307 && bad > 0;
+        fails += !ok;
+        std::printf("  [%s] enclosure: no-margin system with Schur-Collatz bound %.3g ft (error 1.8e9 ft) "
+                    "has %u of 3 rows not shown\n", ok ? "PASS" : "FAIL", schur, bad);
+    }
+    std::mt19937_64 rng(1226);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    int shown = 0, wrong = 0, refused = 0, stopped = 0, stopped_shown = 0;
+    const int trials = 1500;
+    for (int t = 0; t < trials; ++t) {
+        const int nx = 3 + static_cast<int>(u01(rng) * 5.0), ny = 3 + static_cast<int>(u01(rng) * 5.0), n = nx * ny;
+        const double fo = std::pow(10.0, u01(rng) * 6.0);
+        std::vector<std::pair<int, int>> edges;
+        std::vector<double> cond, s(n), area(n), x(n), rhs(n);
+        for (int i = 0; i < n; ++i) {
+            if (i % nx + 1 < nx) { edges.push_back({i, i + 1}); cond.push_back(fo * (0.05 + u01(rng))); }
+            if (i + nx < n) { edges.push_back({i, i + nx}); cond.push_back(fo * (0.05 + u01(rng))); }
+            area[i] = 10.0 + 990.0 * u01(rng);
+            // Every other cell of the grid is wet, so slivers and dry cells never touch.
+            const double kind = ((i % nx + i / nx) & 1) ? 1.0 : u01(rng);
+            s[i] = kind < 0.2 ? 0.0 : kind < 0.45 ? area[i] * 1e-6 * u01(rng) : area[i] * (0.1 + u01(rng));
+            x[i] = 10.0 * (u01(rng) - 0.5);
+        }
+        CertCase c = assemble(n, edges, cond, s, area, rhs);
+        // Residuals from far below the tolerance to above it.
+        const double size = tol * std::pow(10.0, 4.0 * u01(rng) - 3.0);
+        for (int i = 0; i < n; ++i) {
+            long double q = 0.0L;
+            for (int p = c.rp[i]; p < c.rp[i + 1]; ++p) q += static_cast<long double>(c.val[p]) * x[c.ci[p]];
+            rhs[i] = static_cast<double>(q + static_cast<long double>((u01(rng) - 0.5) * size * area[i]));
+            c.r[i] = static_cast<double>(rhs[i] - q);
+        }
+        double schur = 0.0;
+        const bool ok = run_enclosure(c, rhs, x, tol, schur) == 0;
+        const double err = dense_max_err(c);
+        if (ok) ++shown; else ++refused;
+        if (ok && !(err < tol * (1.0 + 1e-9))) ++wrong;
+        if (schur <= 0.99 * tol) { ++stopped; stopped_shown += ok; }
+    }
+    // The check may refuse a good solution (the sums carry the rounding of terms up to 1e7), but seldom.
+    const bool ok = wrong == 0 && shown > trials / 10 && refused > trials / 10 && 10 * stopped_shown >= 9 * stopped;
+    fails += !ok;
+    std::printf("  [%s] enclosure on random systems: %d shown, %d of them wrong, %d refused; shown on %d of %d "
+                "the Schur-Collatz stop accepts\n", ok ? "PASS" : "FAIL", shown, wrong, refused, stopped_shown,
+                stopped);
+    size_t differ = 0, over = 0, total = 0;
+    if (!solve_and_check_weights(true, differ, over, total, 5)) {
+        std::printf("  [FAIL] enclosure in solve_device\n");
+        ++fails;
+    }
+    return fails;
+}
+
+struct AuditFixture {
+    int count;
+    __device__ double volume(int, double z) const { return z * z; }
+    __device__ double outflow(int i) const { return i == 0 ? -3.0 : 2.0; }
+    // A source on the last, dry cell must survive the unmasked reduction.
+    __device__ double source(int i) const { return i == 512 ? 4.0 : 0.0; }
+};
+
+int test_step_balance() {
+    constexpr int n = 513;
+    const int blocks = fu_step::blocks(n);
+    double* stage = nullptr;
+    fu_step::Balance* balance = nullptr;
+    fu_step::Terms* terms = nullptr;
+    T_CUDA(cudaMalloc(&stage, 2 * n * sizeof(double)));
+    T_CUDA(cudaMalloc(&balance, sizeof(*balance)));
+    T_CUDA(cudaMalloc(&terms, blocks * sizeof(*terms)));
+    T_CUDA(cudaMemset(balance, 0, sizeof(*balance)));
+    std::vector<double> z(2 * n, 0);
+    z[0] = 1;
+    z[n] = 2;
+    T_CUDA(cudaMemcpy(stage, z.data(), z.size() * sizeof(double), cudaMemcpyHostToDevice));
+    for (int t = 0; t < 2; ++t) {
+        fu_step::audit<<<blocks, 256>>>(AuditFixture{2}, n, stage + t * n,
+            stage + (1 - t) * n, terms, balance);
+        T_CUDA(cudaGetLastError());
+    }
+    fu_step::Balance got{};
+    T_CUDA(cudaMemcpy(&got, balance, sizeof(got), cudaMemcpyDeviceToHost));
+    T_CUDA(cudaFree(terms));
+    T_CUDA(cudaFree(balance));
+    T_CUDA(cudaFree(stage));
+    // Each step takes in 3 + 4 and lets out 2; the storage goes from 1 to 4 and back.
+    const bool ok = got.steps == 2 && got.arrived == 0 && got.storage == 1 && got.last == -8 &&
+                    got.cumulative == -10 && got.worst == 8;
+    std::printf("[%s] all-cell balance: dry sources, boundaries and counter reset\n",
+                ok ? "PASS" : "FAIL");
+    return !ok;
+}
+
 } // namespace cert_rtz_test
 
 int main() {
@@ -718,11 +988,16 @@ int main() {
     }
     std::printf("=== RTZ Q0.16 and certified-stop bound tests ===\n");
     int fails = 0;
+    fails += test_step_balance();
     fails += test_strict_switch();
     fails += test_rtz();
     fails += test_refresh_cost();
+    fails += test_zero_margin_rejection();
     fails += test_dry_cell_exactness();
+    fails += test_no_margin_zero_residual();
+    fails += test_no_margin_row();
     fails += test_random_soundness();
+    fails += test_enclosure();
     std::printf("%s (%d failing)\n", fails == 0 ? "ALL PASS" : "FAILURES", fails);
     return fails == 0 ? 0 : 1;
 }

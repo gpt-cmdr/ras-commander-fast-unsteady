@@ -48,6 +48,117 @@ impl Ineffective {
     }
 }
 
+/// Ground elevation at `station`; the left face of a vertical segment.
+fn ground(x: &[f32], y: &[f32], station: f32) -> f32 {
+    let k = x.partition_point(|&s| s < station).clamp(1, x.len() - 1);
+    if x[k] == station || x[k] == x[k - 1] {
+        y[k]
+    } else {
+        y[k - 1] + (y[k] - y[k - 1]) * (station - x[k - 1]) / (x[k] - x[k - 1])
+    }
+}
+
+/// Whether a ground segment between the bank stations is steeper than the default 5H:1V
+/// composite slope.
+fn steep_bank(x: &[f32], y: &[f32], left: f32, right: f32) -> bool {
+    x.windows(2)
+        .zip(y.windows(2))
+        .any(|(x, y)| left <= x[0] && x[1] <= right && (y[1] - y[0]).abs() * 5.0 > x[1] - x[0])
+}
+
+/// Manning's n by elevation: one row of values per elevation, one value per n break station.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerticalN {
+    elevations: Vec<f32>,
+    rows: Vec<Vec<f32>>,
+}
+
+impl VerticalN {
+    /// The n values at water surface `ws`: linear between the tabulated elevations and constant
+    /// beyond them.
+    pub fn at(&self, ws: f32, out: &mut Vec<f32>) {
+        out.clear();
+        let z = &self.elevations;
+        let above = z.partition_point(|&e| e < ws);
+        if above == 0 {
+            out.extend_from_slice(&self.rows[0]);
+        } else if above == z.len() {
+            out.extend_from_slice(&self.rows[above - 1]);
+        } else {
+            let (low, high) = (&self.rows[above - 1], &self.rows[above]);
+            let interpolate = |(&a, &b): (&f32, &f32)| {
+                super::hydpar::line_interp(z[above - 1], z[above], ws, a, b)
+            };
+            out.extend(low.iter().zip(high).map(interpolate));
+        }
+    }
+
+    /// Reads the table under a `Section - XS Manning's` header whose vertical option is set: a
+    /// flow option, the break stations, the elevations, then the values of each station.
+    /// Returns the stations, the table and the next line.
+    fn read(
+        lines: &[&str],
+        at: usize,
+        stations: usize,
+        elevations: usize,
+    ) -> Result<(Vec<f32>, Self, usize), Refusal> {
+        if lines.get(at).map(|line| line.trim()) != Some("F") {
+            return Err(Refusal::unsupported(
+                "geometry.mannings_n_mode",
+                "Manning's n varies with flow",
+                "P2",
+            ));
+        }
+        let mut next = at + 1;
+        let mut block = |count: usize| -> Result<Vec<f32>, Refusal> {
+            let mut values = Vec::with_capacity(count);
+            while values.len() < count {
+                let line = lines.get(next).ok_or_else(|| bad("vertical n truncated"))?;
+                for field in fields8(line) {
+                    values.push(f32_field(field)?);
+                }
+                next += 1;
+            }
+            if values.len() != count {
+                return Err(bad("vertical n row length"));
+            }
+            Ok(values)
+        };
+        let breaks = block(stations)?;
+        let z = block(elevations)?;
+        let columns = (0..stations)
+            .map(|_| block(elevations))
+            .collect::<Result<Vec<_>, _>>()?;
+        if z.is_empty()
+            || breaks.is_empty()
+            || !z.windows(2).all(|pair| pair[0] < pair[1])
+            || columns.iter().flatten().any(|&n| n.is_nan() || n <= 0.0)
+        {
+            return Err(bad("vertical n elevations or values"));
+        }
+        let rows = (0..elevations)
+            .map(|k| columns.iter().map(|column| column[k]).collect())
+            .collect();
+        let table = Self {
+            elevations: z,
+            rows,
+        };
+        Ok((breaks, table, next))
+    }
+}
+
+/// The ineffective flow areas of cross section `section` (zero-based, in node order) of a 6.6
+/// execution sidecar.
+pub(crate) fn ineffective_areas(text: &str, section: usize) -> Result<Vec<Ineffective>, Refusal> {
+    let geometry = XGeometry::parse_options(text, true, true, true)?;
+    geometry
+        .nodes
+        .into_iter()
+        .nth(section)
+        .map(|node| node.ineffective)
+        .ok_or_else(|| bad("inline structure upstream section"))
+}
+
 /// One cross-section node of the execution sidecar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct XsNode {
@@ -60,6 +171,13 @@ pub struct XsNode {
     /// Manning's n break stations and values (the value applies from its station rightwards).
     pub n_sta: Vec<f32>,
     pub n_val: Vec<f32>,
+    /// Whether a main channel with several n values is subdivided at its n breaks instead of
+    /// taking a composite n (6.6 only; the 7.0 rule set refuses that case).
+    pub(super) subdivided: bool,
+    /// The start profile solves the section once per range between ineffective-flow levels.
+    pub(super) by_level: bool,
+    /// Manning's n that varies with elevation; `n_val` then holds its lowest row.
+    pub vertical_n: Option<VerticalN>,
     pub bank_left: f32,
     pub bank_right: f32,
     pub contraction: f32,
@@ -142,19 +260,16 @@ impl XGeometry {
         Self::read_options(path, crossings, lateral, false)
     }
 
-    pub(crate) fn read_placeholder(path: &Path, allow_zero_pilot: bool) -> Result<Self, Refusal> {
-        Self::read_options(path, false, false, allow_zero_pilot)
-    }
-
-    fn read_options(
+    /// Reads the sidecar; `hecras_6_6` admits the card forms qualified for that release alone.
+    pub(crate) fn read_options(
         path: &Path,
         crossings: bool,
         lateral: bool,
-        allow_zero_pilot: bool,
+        hecras_6_6: bool,
     ) -> Result<Self, Refusal> {
         let raw = std::fs::read(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
         let text = String::from_utf8_lossy(&raw);
-        Self::parse_options(&text, crossings, lateral, allow_zero_pilot)
+        Self::parse_options(&text, crossings, lateral, hecras_6_6)
     }
 
     pub fn parse(text: &str) -> Result<Self, Refusal> {
@@ -165,7 +280,7 @@ impl XGeometry {
         text: &str,
         crossings: bool,
         lateral: bool,
-        allow_zero_pilot: bool,
+        hecras_6_6: bool,
     ) -> Result<Self, Refusal> {
         let lines: Vec<&str> = text.split(['\r', '\n']).filter(|l| !l.is_empty()).collect();
         let mut junctions = Vec::new();
@@ -245,7 +360,7 @@ impl XGeometry {
                 continue;
             }
             if l.starts_with("NODE") {
-                if crossings && matches!(l.get(4..8).map(str::trim), Some("2" | "3" | "5")) {
+                if crossings && matches!(l.get(4..8).map(str::trim), Some("2" | "3" | "4" | "5")) {
                     i += 1;
                     while i < lines.len()
                         && !lines[i].starts_with("NODE")
@@ -255,7 +370,7 @@ impl XGeometry {
                     }
                     continue;
                 }
-                let (node, next) = Self::node(&lines, i, allow_zero_pilot)?;
+                let (node, next) = Self::node(&lines, i, hecras_6_6)?;
                 nodes.push(node);
                 ordinals.push(node_count - 1);
                 i = next;
@@ -317,7 +432,7 @@ impl XGeometry {
         Ok((values, i))
     }
 
-    fn node(lines: &[&str], at: usize, allow_zero_pilot: bool) -> Result<(XsNode, usize), Refusal> {
+    fn node(lines: &[&str], at: usize, hecras_6_6: bool) -> Result<(XsNode, usize), Refusal> {
         let h = lines[at];
         let kind: i32 = h
             .get(4..8)
@@ -377,7 +492,12 @@ impl XGeometry {
             .first()
             .and_then(|t| t.parse().ok())
             .ok_or_else(|| bad("n count"))?;
-        if mh.get(1) != Some(&"F") || mh.get(2) != Some(&"F") || mh.get(3) != Some(&"0") {
+        let vertical = match mh.get(1..4) {
+            Some(["F", "F", "0"]) => None,
+            Some(["F", "T", count]) if hecras_6_6 => Some(count.parse().unwrap_or(0)),
+            _ => Some(0),
+        };
+        if vertical == Some(0) {
             return Err(Refusal::unsupported(
                 "geometry.mannings_n_mode",
                 format!("node {station}: Manning's n options {:?}", &mh[1..]),
@@ -385,16 +505,23 @@ impl XGeometry {
             ));
         }
         i += 1;
-        let mut v = Vec::with_capacity(2 * nn);
-        while v.len() < 2 * nn {
-            let line = lines.get(i).ok_or_else(|| bad("n values truncated"))?;
-            for f in fields8(line) {
-                v.push(f32_field(f)?);
+        let (n_sta, n_val, vertical_n) = if let Some(elevations) = vertical {
+            let (n_sta, table, next) = VerticalN::read(lines, i, nn, elevations)?;
+            i = next;
+            (n_sta, table.rows[0].clone(), Some(table))
+        } else {
+            let mut v = Vec::with_capacity(2 * nn);
+            while v.len() < 2 * nn {
+                let line = lines.get(i).ok_or_else(|| bad("n values truncated"))?;
+                for f in fields8(line) {
+                    v.push(f32_field(f)?);
+                }
+                i += 1;
             }
-            i += 1;
-        }
-        let n_sta: Vec<f32> = (0..nn).map(|k| v[2 * k]).collect();
-        let n_val: Vec<f32> = (0..nn).map(|k| v[2 * k + 1]).collect();
+            let n_sta: Vec<f32> = (0..nn).map(|k| v[2 * k]).collect();
+            let n_val: Vec<f32> = (0..nn).map(|k| v[2 * k + 1]).collect();
+            (n_sta, n_val, None)
+        };
         let b = lines.get(i).ok_or_else(|| bad("bank line"))?;
         let field = |k: usize| b.get(k * 8..k * 8 + 8).map_or("", str::trim);
         if field(8) != "F" || field(9) != "F" {
@@ -471,7 +598,7 @@ impl XGeometry {
             };
             let (invert, width, roughness) =
                 (f32_field(invert)?, f32_field(width)?, f32_field(roughness)?);
-            if allow_zero_pilot && invert == 0.0 && width == 0.0 && roughness == 0.0 {
+            if hecras_6_6 && invert == 0.0 && width == 0.0 && roughness == 0.0 {
                 // HEC-RAS 6.6 writes an inactive `0 T` + `0 0 0` pilot card on placeholder
                 // Fake Reach nodes where 7.0.2 writes `0 F`.
                 pilot_channel = false;
@@ -506,18 +633,31 @@ impl XGeometry {
             }
             super::obstruction::apply(&mut x, &mut y, [left, right, top]);
         }
-        // Several n values in the main channel select the composite channel n. That is qualified only where a channel bank is steeper than the default
-        // 5H:1V composite slope; the flatter case is refused.
+        // Several n values in the main channel select the composite channel n where a channel bank
+        // is steeper than the default 5H:1V composite slope. The flatter case, a channel
+        // subdivided at its n breaks, is qualified against 6.6 property tables only.
         let channel_regions = (0..nn)
             .filter(|&k| {
                 n_sta.get(k + 1).copied().unwrap_or(f32::INFINITY) > bank_left
                     && n_sta[k] < bank_right
             })
             .count();
-        let steep_bank = x.windows(2).zip(y.windows(2)).any(|(xw, yw)| {
-            bank_left <= xw[0] && xw[1] <= bank_right && (yw[1] - yw[0]).abs() * 5.0 > xw[1] - xw[0]
-        });
-        if channel_regions > 1 && !steep_bank {
+        // HEC-RAS 6.6 measures the side slope between adjacent n breaks and bank stations.
+        let subdivided = hecras_6_6 && channel_regions > 1 && {
+            let ends = n_sta
+                .iter()
+                .copied()
+                .filter(|&s| bank_left < s && s < bank_right)
+                .chain([bank_right]);
+            let mut from = bank_left;
+            !ends.into_iter().any(|to| {
+                let rise = (ground(&x, &y, to) - ground(&x, &y, from)).abs();
+                let run = to - from;
+                from = to;
+                rise * 5.0 > run
+            })
+        };
+        if channel_regions > 1 && !hecras_6_6 && !steep_bank(&x, &y, bank_left, bank_right) {
             return Err(Refusal::unsupported(
                 "geometry.channel_composite_n",
                 format!(
@@ -535,6 +675,9 @@ impl XGeometry {
                 y,
                 n_sta,
                 n_val,
+                subdivided,
+                by_level: hecras_6_6,
+                vertical_n,
                 bank_left,
                 bank_right,
                 contraction,
@@ -551,7 +694,21 @@ impl XGeometry {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ineffective, XGeometry};
+    use super::{Ineffective, VerticalN, XGeometry};
+
+    #[test]
+    fn vertical_n_is_linear_between_its_elevations_and_constant_beyond() {
+        let table = VerticalN {
+            elevations: vec![10.0, 20.0],
+            rows: vec![vec![0.10, 0.04], vec![0.06, 0.04]],
+        };
+        let mut n = Vec::new();
+        for (stage, expected) in [(5.0, 0.10), (10.0, 0.10), (15.0, 0.08), (25.0, 0.06)] {
+            table.at(stage, &mut n);
+            assert!((n[0] - expected).abs() < 1e-7, "{stage}: {n:?}");
+            assert_eq!(n[1], 0.04);
+        }
+    }
 
     #[test]
     fn minor_loss_fields_are_positional_with_blank_as_zero() {

@@ -93,6 +93,7 @@ pub(crate) struct Progress {
 impl Progress {
     /// Start the loop clock; call after the warm-up, just before the first modeled step.
     pub(crate) fn start(total_seconds: i64) -> Result<Self, String> {
+        crate::step_stats::start()?;
         let now = Instant::now();
         let json = JSON_PROGRESS.load(Ordering::Relaxed);
         let progress = Self {
@@ -117,9 +118,11 @@ impl Progress {
     }
 
     /// Count one accepted step that reached `sim_hours`.
-    pub(crate) fn step(&mut self, sim_hours: f64, step_seconds: f64) {
+    /// The error is [`crate::step_stats`]'s step limit.
+    pub(crate) fn step(&mut self, sim_hours: f64, step_seconds: f64) -> Result<(), String> {
+        crate::step_stats::accepted(sim_hours, step_seconds)?;
         if !self.on {
-            return;
+            return Ok(());
         }
         self.steps += 1;
         self.sim_hours = sim_hours;
@@ -134,16 +137,19 @@ impl Progress {
                 eprintln!("{}", self.line(wall_s));
             }
         }
+        Ok(())
     }
 
-    /// Print the closing line with the loop totals.
-    pub(crate) fn finish(&self) {
+    /// Print the closing line with the loop totals. The error is that of a probe, which has no
+    /// output even at the end of the plan ([`crate::step_stats::finish`]).
+    pub(crate) fn finish(&self) -> Result<(), String> {
         if self.json {
             let wall_s = self.started.elapsed().as_secs_f64();
             eprintln!("{}", self.json_line(wall_s, true));
         } else if self.on && self.steps > 0 {
             eprintln!("{} done", self.line(self.started.elapsed().as_secs_f64()));
         }
+        crate::step_stats::finish()
     }
 
     /// Every number is finite, so the text is JSON without an encoder.

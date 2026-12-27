@@ -63,7 +63,7 @@ mod simd_width {
 
     #[cold]
     fn detect() -> u8 {
-        let host = if cfg!(stable_avx512) && std::arch::is_x86_feature_detected!("avx512f") {
+        let host = if std::arch::is_x86_feature_detected!("avx512f") {
             AVX512
         } else if std::arch::is_x86_feature_detected!("avx2") {
             AVX2
@@ -139,7 +139,7 @@ unsafe fn forward_supernode_avx2(
 
 /// [`forward_supernode`] compiled for AVX-512F (no FMA).
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(stable_avx512, target_feature(enable = "avx512f"))]
+#[target_feature(enable = "avx512f")]
 unsafe fn forward_supernode_avx512(
     ls: MatRef<'_, f64>,
     start: usize,
@@ -343,7 +343,7 @@ unsafe fn backward_supernode_avx2(
 
 /// [`backward_supernode`] compiled for AVX-512F (no FMA).
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(stable_avx512, target_feature(enable = "avx512f"))]
+#[target_feature(enable = "avx512f")]
 unsafe fn backward_supernode_avx512(
     ls: MatRef<'_, f64>,
     start: usize,
@@ -358,8 +358,10 @@ unsafe fn backward_supernode_avx512(
 /// Two independent four-accumulator dots in one FP64 vector. The triangle
 /// still consumes the two results in descending column order. Duplicating
 /// the four RHS entries keeps the original reduction tree in each half.
-#[cfg(all(target_arch = "x86_64", stable_avx512))]
-#[clippy::msrv = "1.89.0"] // Only compiled with stable_avx512 (build.rs).
+///
+/// # Safety
+/// The calling CPU must support AVX-512F.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn pair_dot(a: &[f64], b: &[f64], rhs: &[f64]) -> [f64; 2] {
     use std::arch::x86_64::*;
@@ -478,7 +480,7 @@ unsafe fn backward_impl<const PAIRED: bool>(
         x_top[j] = (x_top[j] - bot_sum - sub_sum) / col[j];
     };
     let mut remaining = size;
-    #[cfg(all(target_arch = "x86_64", stable_avx512))]
+    #[cfg(target_arch = "x86_64")]
     if PAIRED && pat_len >= 16 {
         let column = |j: usize| ls.col(j).try_as_col_major().unwrap().as_slice();
         while remaining >= 2 {
@@ -3356,6 +3358,9 @@ mod plan {
         }
     }
 
+    /// # Safety
+    /// `x` must cover the initialized solution vector. The caller owns the
+    /// exclusive range `start..start + ls.ncols()` for this call.
     #[inline]
     #[allow(clippy::needless_range_loop)]
     unsafe fn solve_diag_only(ls: MatRef<'_, f64>, start: usize, x: *mut f64) {
@@ -3368,6 +3373,9 @@ mod plan {
         }
     }
 
+    /// # Safety
+    /// `x` must cover the initialized solution vector. The caller owns the
+    /// exclusive range `start..start + ls.ncols()` for this call.
     #[inline]
     #[allow(clippy::needless_range_loop)]
     unsafe fn forward_top_only(ls: MatRef<'_, f64>, start: usize, x: *mut f64) {
@@ -3395,6 +3403,9 @@ mod plan {
         }
     }
 
+    /// # Safety
+    /// `x` must cover the initialized solution vector. The caller owns the
+    /// exclusive range `start..start + ls.ncols()` for this call.
     #[inline]
     #[allow(clippy::needless_range_loop)]
     unsafe fn backward_top_only(ls: MatRef<'_, f64>, start: usize, x: *mut f64) {
@@ -3425,6 +3436,12 @@ mod plan {
     /// 32x32 tile-skipping (and Rayon-parallel when `par_threads > 1`) forward solve for a
     /// tiled supernode (`size >= 32, pat_len >= 32`): skips every zero/dropped 32x32 tile
     /// without reading it from DRAM.
+    /// # Safety
+    /// `x` must cover the initialized solution vector. The caller owns the
+    /// exclusive range `start..start + ls.ncols()` for this call.
+    /// The first `inside` pattern rows must also be exclusively writable,
+    /// disjoint from the columns. `out` must hold the remaining contributions
+    /// without aliasing the solution, scratch or factor storage.
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     unsafe fn forward_supernode_tiled(
         raw_block: &[f64],
@@ -3494,6 +3511,11 @@ mod plan {
     /// 32x32 tile-skipping (and Rayon-parallel when `par_threads > 1`) backward solve for a
     /// tiled supernode (`size >= 32, pat_len >= 32`): skips every zero/dropped 32x32 tile
     /// without reading it from DRAM.
+    /// # Safety
+    /// `x` must cover the initialized solution vector. The caller owns the
+    /// exclusive range `start..start + ls.ncols()` for this call.
+    /// Pattern rows are in bounds, already solved, disjoint from these
+    /// columns and read-only until the parallel work has joined.
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     unsafe fn backward_supernode_tiled(
         raw_block: &[f64],
@@ -3527,25 +3549,21 @@ mod plan {
                 let r0 = rt * TILE;
                 let r1 = (r0 + TILE).min(pat_len);
                 let t_slice = &t_ro[r0..r1];
-                let rlen = r1 - r0;
+                let (rhs, rhs_tail) = t_slice.as_chunks::<4>();
                 for (lj, xj) in x_chunk.iter_mut().enumerate() {
                     let j = c0 + lj;
                     let col = &raw_block[j * nrows + size + r0..j * nrows + size + r1];
-                    let mut s0 = 0.0;
-                    let mut s1 = 0.0;
-                    let mut s2 = 0.0;
-                    let mut s3 = 0.0;
-                    let chunks = rlen / 4;
-                    for k in 0..chunks {
-                        let i = k * 4;
-                        s0 += col[i] * t_slice[i];
-                        s1 += col[i + 1] * t_slice[i + 1];
-                        s2 += col[i + 2] * t_slice[i + 2];
-                        s3 += col[i + 3] * t_slice[i + 3];
+                    let (blocks, tail) = col.as_chunks::<4>();
+                    let mut lanes = [0.0; 4];
+                    for (a, b) in blocks.iter().zip(rhs) {
+                        for lane in 0..4 {
+                            lanes[lane] += a[lane] * b[lane];
+                        }
                     }
+                    let [s0, s1, s2, s3] = lanes;
                     let mut acc = (s0 + s1) + (s2 + s3);
-                    for i in chunks * 4..rlen {
-                        acc += col[i] * t_slice[i];
+                    for (&a, &b) in tail.iter().zip(rhs_tail) {
+                        acc += a * b;
                     }
                     *xj -= acc;
                 }
@@ -3563,6 +3581,57 @@ mod plan {
         }
         // SAFETY: caller owns these columns.
         unsafe { backward_top_only(ls, start, x) };
+    }
+
+    #[test]
+    fn tiled_backward_keeps_four_accumulators_and_scalar_tail() {
+        let size = TILE;
+        for len in TILE..=2 * TILE {
+            let stride = size + len;
+            let mut block = vec![0.0; size * stride];
+            let mut x: Vec<_> = (0..stride).map(|i| (i as f64 + 0.25) / 9.0).collect();
+            let pat: Vec<_> = (size..stride).map(|i| i as u32).collect();
+            let mask = [AtomicU8::new(1), AtomicU8::new(1)];
+            let mut expected = x.clone();
+            for (j, col) in block.chunks_exact_mut(stride).enumerate() {
+                col[j] = 1.0;
+                for (i, value) in col[size..].iter_mut().enumerate() {
+                    *value = ((i * 17 + j) % 29) as f64 / 7.0 - 2.0;
+                }
+                for start in (size..stride).step_by(TILE) {
+                    let end = (start + TILE).min(stride);
+                    let tail = start + (end - start) / 4 * 4;
+                    let mut lanes = [0.0; 4];
+                    for i in start..tail {
+                        lanes[(i - start) % 4] += col[i] * x[i];
+                    }
+                    let [a, b, c, d] = lanes;
+                    let mut sum = (a + b) + (c + d);
+                    for i in tail..end {
+                        sum += col[i] * x[i];
+                    }
+                    expected[j] -= sum;
+                }
+            }
+            let ls = MatRef::from_column_major_slice(&block, stride, size);
+            // SAFETY: the identity top is exclusive, pat covers only the
+            // initialized tail of x, and no other thread accesses x.
+            unsafe {
+                backward_supernode_tiled(
+                    &block,
+                    ls,
+                    0,
+                    &pat,
+                    &mask,
+                    x.as_mut_ptr(),
+                    &mut vec![0.0; len],
+                    1,
+                )
+            };
+            for (got, want) in x.iter().zip(expected) {
+                assert_eq!(got.to_bits(), want.to_bits(), "len {len}");
+            }
+        }
     }
 
     impl SubtreePlan {
@@ -4149,7 +4218,7 @@ mod simd_tests {
         if std::arch::is_x86_feature_detected!("avx2") {
             widths.push(("avx2", forward_supernode_avx2, backward_supernode_avx2));
         }
-        if cfg!(stable_avx512) && std::arch::is_x86_feature_detected!("avx512f") {
+        if std::arch::is_x86_feature_detected!("avx512f") {
             widths.push((
                 "avx512",
                 forward_supernode_avx512,

@@ -26,10 +26,26 @@ const PARALLEL_MIN_BYTES: usize = 1 << 20;
 thread_local! {
     static INFLATE: std::cell::RefCell<Option<flate2::Decompress>> =
         const { std::cell::RefCell::new(None) };
+    #[cfg(feature = "simd-deflate")]
+    static LIBDEFLATE_INFLATE: std::cell::RefCell<Option<libdeflater::Decompressor>> =
+        const { std::cell::RefCell::new(None) };
+    static UNSHUFFLE_BUF: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Inflates one zlib stream into `out`, which must be filled exactly.
 fn inflate_into(stored: &[u8], out: &mut [u8]) -> Option<()> {
+    #[cfg(feature = "simd-deflate")]
+    {
+        let ok = LIBDEFLATE_INFLATE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let z = slot.get_or_insert_with(libdeflater::Decompressor::new);
+            matches!(z.zlib_decompress(stored, out), Ok(n) if n == out.len())
+        });
+        if ok {
+            return Some(());
+        }
+    }
     INFLATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let z = slot.get_or_insert_with(|| flate2::Decompress::new(true));
@@ -41,6 +57,39 @@ fn inflate_into(stored: &[u8], out: &mut [u8]) -> Option<()> {
     })
 }
 
+fn unshuffle_fixed<const N: usize>(src: &[u8], dst: &mut [u8]) {
+    let count = src.len() / N;
+    let body_len = count * N;
+    let (dst_elems, dst_tail) = dst.as_chunks_mut::<N>();
+    dst_tail.copy_from_slice(&src[body_len..]);
+    for k in 0..N {
+        let lane = &src[k * count..(k + 1) * count];
+        for (out, &byte) in dst_elems.iter_mut().zip(lane) {
+            out[k] = byte;
+        }
+    }
+}
+
+fn unshuffle_into(src: &[u8], dst: &mut [u8], width: usize) {
+    if width <= 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    match width {
+        4 => unshuffle_fixed::<4>(src, dst),
+        8 => unshuffle_fixed::<8>(src, dst),
+        _ => {
+            let count = src.len() / width;
+            for i in 0..count {
+                for k in 0..width {
+                    dst[i * width + k] = src[k * count + i];
+                }
+            }
+            dst[count * width..].copy_from_slice(&src[count * width..]);
+        }
+    }
+}
+
 struct Layout {
     btree: u64,
     /// The layout message's dimensions, as the B-tree keys are sized by them.
@@ -48,6 +97,7 @@ struct Layout {
     chunk: Vec<u64>,
     element: usize,
     deflate: bool,
+    shuffle: Option<usize>,
 }
 
 fn layout(file: &Hdf5File, dataset: &RDataset) -> Option<Layout> {
@@ -61,6 +111,7 @@ fn layout(file: &Hdf5File, dataset: &RDataset) -> Option<Layout> {
     .ok()?;
     let mut found = None;
     let mut deflate = false;
+    let mut shuffle = None;
     let mut pipelines = 0;
     for message in header.messages {
         match message {
@@ -75,14 +126,17 @@ fn layout(file: &Hdf5File, dataset: &RDataset) -> Option<Layout> {
             },
             HdfMessage::FilterPipeline(p) => {
                 pipelines += 1;
+                if pipelines > 1 || p.filters.len() > 2 {
+                    return None;
+                }
                 for f in &p.filters {
                     match (f.id, f.client_data.as_slice()) {
-                        (1, [_]) => deflate = true,
+                        (2, [w]) if shuffle.is_none() && !deflate && *w > 0 => {
+                            shuffle = Some(*w as usize);
+                        }
+                        (1, [_]) if !deflate => deflate = true,
                         _ => return None,
                     }
-                }
-                if p.filters.len() > 1 || pipelines > 1 {
-                    return None;
                 }
             }
             HdfMessage::ExternalFiles(_) => return None,
@@ -101,6 +155,7 @@ fn layout(file: &Hdf5File, dataset: &RDataset) -> Option<Layout> {
         chunk,
         element: element as usize,
         deflate,
+        shuffle,
     })
 }
 
@@ -136,7 +191,7 @@ pub fn read_v1_deflate(file: &Hdf5File, dataset: &RDataset) -> Option<Vec<u8>> {
         return None;
     }
     // Each chunk's row-major index, its stored address and size; every index exactly once.
-    let mut chunks = Vec::with_capacity(leaves.len());
+    let mut chunks = vec![(0u64, 0usize); expected];
     let mut seen = vec![false; expected];
     for (key, address) in leaves {
         let BTreeV1Key::RawData {
@@ -161,59 +216,109 @@ pub fn read_v1_deflate(file: &Hdf5File, dataset: &RDataset) -> Option<Vec<u8>> {
         if std::mem::replace(&mut seen[index], true) {
             return None;
         }
-        chunks.push((offsets[..rank].to_vec(), address, chunk_size as usize));
+        chunks[index] = (address, chunk_size as usize);
     }
     let chunk_elems = usize::try_from(layout.chunk.iter().product::<u64>()).ok()?;
-    let chunk_bytes = chunk_elems * elem;
+    let chunk_bytes = chunk_elems.checked_mul(elem)?;
     let storage = file.storage();
-    let decode = |&(_, address, size): &(Vec<u64>, u64, usize)| -> Option<Vec<u8>> {
+    let decode = |&(address, size): &(u64, usize), dst: &mut [u8]| -> Option<()> {
         let stored = storage.read_range(address, size).ok()?;
-        let mut out = vec![0u8; chunk_bytes];
-        if layout.deflate {
-            inflate_into(&stored, &mut out)?;
-        } else if stored.len() == chunk_bytes {
-            out.copy_from_slice(&stored);
-        } else {
-            return None;
+        match (layout.deflate, layout.shuffle) {
+            (true, Some(w)) => {
+                UNSHUFFLE_BUF.with(|cell| {
+                    let mut tmp = cell.borrow_mut();
+                    if tmp.len() < chunk_bytes {
+                        tmp.resize(chunk_bytes, 0);
+                    }
+                    inflate_into(&stored, &mut tmp[..chunk_bytes])?;
+                    unshuffle_into(&tmp[..chunk_bytes], dst, w);
+                    Some(())
+                })?;
+            }
+            (true, None) => {
+                inflate_into(&stored, dst)?;
+            }
+            (false, Some(w)) if stored.len() == chunk_bytes => {
+                unshuffle_into(&stored, dst, w);
+            }
+            (false, None) if stored.len() == chunk_bytes => {
+                dst.copy_from_slice(&stored);
+            }
+            _ => return None,
         }
-        Some(out)
+        Some(())
     };
     #[cfg(feature = "parallel")]
-    let decoded: Option<Vec<Vec<u8>>> = match crate::codec_pool() {
-        Some(pool) if total >= PARALLEL_MIN_BYTES && chunks.len() > 1 => {
+    let pool = crate::codec_pool().filter(|_| total >= PARALLEL_MIN_BYTES && chunks.len() > 1);
+    let decode_batch = |batch: &[(u64, usize)], dst: &mut [u8]| -> Option<()> {
+        #[cfg(feature = "parallel")]
+        if let Some(pool) = &pool {
             use rayon::prelude::*;
-            pool.install(|| chunks.par_iter().map(decode).collect())
+            return pool.install(|| {
+                batch
+                    .par_iter()
+                    .zip(dst.par_chunks_exact_mut(chunk_bytes))
+                    .try_for_each(|(chunk, dst)| decode(chunk, dst))
+            });
         }
-        _ => chunks.iter().map(decode).collect(),
+        batch
+            .iter()
+            .zip(dst.chunks_exact_mut(chunk_bytes))
+            .try_for_each(|(chunk, dst)| decode(chunk, dst))
     };
-    #[cfg(not(feature = "parallel"))]
-    let decoded: Option<Vec<Vec<u8>>> = chunks.iter().map(decode).collect();
-    let decoded = decoded?;
-    // Copy each chunk's rows (innermost runs) into place, clipping at the dataset's edges.
+
     let mut out = vec![0u8; total];
+    if layout.chunk[1..] == shape[1..] {
+        // Full-width slabs have disjoint, contiguous destinations. Only the
+        // last slab may have trailing padding outside the logical dataset.
+        let full = total / chunk_bytes;
+        let (body, tail) = out.split_at_mut(full * chunk_bytes);
+        decode_batch(&chunks[..full], body)?;
+        if !tail.is_empty() {
+            let mut scratch = vec![0; chunk_bytes];
+            decode(&chunks[full], &mut scratch)?;
+            tail.copy_from_slice(&scratch[..tail.len()]);
+        }
+        return Some(out);
+    }
+
+    // Tiles can interleave in the destination. Reuse a bounded batch of
+    // decoded bytes and scatter clipped inner runs in row-major order.
+    let batch_len = ((4 << 20) / chunk_bytes).max(1).min(expected);
+    let mut scratch = vec![0; batch_len * chunk_bytes];
     let inner = layout.chunk[rank - 1] as usize;
     let rows = chunk_elems / inner;
     let mut pos = vec![0u64; rank];
-    for ((origin, _, _), bytes) in chunks.iter().zip(&decoded) {
-        let n = (shape[rank - 1] - origin[rank - 1]).min(inner as u64) as usize;
-        for r in 0..rows {
-            let mut rr = r;
-            let mut inside = true;
-            pos[rank - 1] = origin[rank - 1];
-            for i in (0..rank - 1).rev() {
-                pos[i] = origin[i] + (rr as u64 % layout.chunk[i]);
-                rr /= layout.chunk[i] as usize;
-                inside &= pos[i] < shape[i];
+    let mut origin = vec![0u64; rank];
+    for (batch_no, batch) in chunks.chunks(batch_len).enumerate() {
+        let decoded = &mut scratch[..batch.len() * chunk_bytes];
+        decode_batch(batch, decoded)?;
+        for (local, bytes) in decoded.chunks_exact(chunk_bytes).enumerate() {
+            let mut index = batch_no * batch_len + local;
+            for i in (0..rank).rev() {
+                origin[i] = (index as u64 % counts[i]) * layout.chunk[i];
+                index /= counts[i] as usize;
             }
-            if !inside {
-                continue;
+            let n = (shape[rank - 1] - origin[rank - 1]).min(inner as u64) as usize;
+            for r in 0..rows {
+                let mut rr = r;
+                let mut inside = true;
+                pos[rank - 1] = origin[rank - 1];
+                for i in (0..rank - 1).rev() {
+                    pos[i] = origin[i] + (rr as u64 % layout.chunk[i]);
+                    rr /= layout.chunk[i] as usize;
+                    inside &= pos[i] < shape[i];
+                }
+                if !inside {
+                    continue;
+                }
+                let start = pos
+                    .iter()
+                    .zip(&shape)
+                    .fold(0usize, |at, (p, s)| at * *s as usize + *p as usize);
+                out[start * elem..(start + n) * elem]
+                    .copy_from_slice(&bytes[r * inner * elem..(r * inner + n) * elem]);
             }
-            let start = pos
-                .iter()
-                .zip(&shape)
-                .fold(0usize, |at, (p, s)| at * *s as usize + *p as usize);
-            out[start * elem..(start + n) * elem]
-                .copy_from_slice(&bytes[r * inner * elem..(r * inner + n) * elem]);
         }
     }
     Some(out)

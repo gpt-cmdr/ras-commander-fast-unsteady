@@ -1,6 +1,6 @@
 //! Barrel geometry and direct-step energy profiles.
 
-use super::{Barrel, CIRCLE_PI, Shape};
+use super::{Barrel, CIRCLE_PI, Control, Shape};
 use crate::{
     libm::{asinf, cosf, powf},
     structure_path::interpolate,
@@ -261,13 +261,18 @@ impl Barrel {
             let entrance = self.entrance_loss * velocity_head;
             let mut exit = self.exit_loss * velocity_head;
             if critical >= self.diameter {
-                exit = exit.max((self.outlet_invert + self.diameter) - tailwater);
+                let above_tail = (self.outlet_invert + self.diameter) - tailwater;
+                if !self.head_above_crown {
+                    exit = exit.max(above_tail);
+                } else if above_tail > 0.0 {
+                    exit = exit.max(above_tail + velocity_head);
+                }
             }
             let friction = self.friction_coefficient * velocity_head;
             let full_grade = ((exit + friction) + entrance) + tailwater;
             let water_at_inlet = (full_grade - entrance) - velocity_head;
             let crown = self.outlet_invert + self.diameter;
-            if critical >= self.diameter
+            if (critical >= self.diameter && self.control != Control::OutletAfterJump)
                 || (((exit + friction) + tailwater) - velocity_head - self.diameter) - self.invert
                     >= 0.0
             {
@@ -291,7 +296,7 @@ impl Barrel {
             let inlet_depth = self.direct_step(flow, outlet_depth, self.bed_slope, critical, None);
             self.open_grade(flow, inlet_depth, outlet_depth)
         };
-        let inlet_control = !self.force_outlet && inlet_grade > outlet_grade;
+        let inlet_control = self.control == Control::Either && inlet_grade > outlet_grade;
         Grade {
             stage: if inlet_control {
                 inlet_grade

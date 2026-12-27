@@ -31,6 +31,8 @@ pub(crate) struct Bridge {
     /// [`LOW_TAILWATER_LOOKUP_ENV`] as it was when the crossing was read.
     #[serde(skip)]
     low_tailwater_lookup: bool,
+    /// HEC-RAS 6.6 rules: a reversed trial flow may stand on the free-flow curve.
+    hecras_6_6: bool,
 }
 
 /// Assumption switch, on by default: below the lowest submerged curve of its rating family a
@@ -70,6 +72,9 @@ pub(crate) const VALIDATED_LATERALS: &[i32] = &[3];
 /// The boundary types of a storage-area network: inline structures, lateral weirs and
 /// linear-routing connections between storage areas.
 pub(crate) const VALIDATED_NETWORK: &[i32] = &[2, 3, 8];
+/// The same for the HEC-RAS 6.6 structure network, which adds rated connections between
+/// storage areas.
+pub(crate) const VALIDATED_NETWORK_66: &[i32] = &[2, 3, 8, 9];
 
 impl Bridge {
     pub(crate) fn read(bundle: &Bundle, net: &Network) -> Result<BTreeMap<usize, Self>, Refusal> {
@@ -138,6 +143,7 @@ impl Bridge {
             let kind = match info[3].as_str() {
                 "Bridge" => fast_unsteady_results::CrossingKind::Bridge,
                 "Culvert" => fast_unsteady_results::CrossingKind::Culvert,
+                "Multiple Opening" => fast_unsteady_results::CrossingKind::MultipleOpening,
                 _ => {
                     return Err(Refusal::unsupported(
                         "geometry.internal_boundary",
@@ -157,6 +163,8 @@ impl Bridge {
                 kind,
                 family,
                 low_tailwater_lookup,
+                hecras_6_6: bundle.summary.ruleset
+                    == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66),
             };
             if out.insert(bridge.upstream, bridge).is_some() {
                 return Err(Refusal::invalid("multiple structure rows for a section"));
@@ -288,7 +296,13 @@ impl Bridge {
             self.low_tailwater_lookup,
         );
         let Some(s) = submerged.filter(|s| s.elevation > free) else {
-            return (!reverse).then_some(([free_slope, -1.0, 0.0, 0.0], zu - free));
+            return if !reverse {
+                Some(([free_slope, -1.0, 0.0, 0.0], zu - free))
+            } else {
+                // The free-flow curve gives the stage of the section the flow comes from.
+                self.hecras_6_6
+                    .then_some(([-free_slope, 0.0, 0.0, -1.0], zu - free))
+            };
         };
         if length <= 0.0 {
             return None;
@@ -402,6 +416,7 @@ mod tests {
             kind: fast_unsteady_results::CrossingKind::Bridge,
             family: RatingFamily::gap_example(),
             low_tailwater_lookup,
+            hecras_6_6: false,
         };
         let bridges = BTreeMap::from([(3, bridge)]);
         check_accepted_crossings(&bridges, &[stages], |i| flows[i - 3], hour)

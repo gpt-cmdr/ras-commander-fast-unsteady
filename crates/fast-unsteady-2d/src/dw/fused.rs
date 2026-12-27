@@ -69,11 +69,7 @@ impl Columns {
     pub(super) fn refresh(&mut self, pool: &ThreadPool, values: &[f64]) {
         self.values.resize(self.index.len(), 0.0);
         let run = run_length(pool, self.index.len());
-        let parts: Vec<_> = self
-            .values
-            .chunks_mut(run)
-            .zip(self.index.chunks(run))
-            .collect();
+        let parts = self.values.chunks_mut(run).zip(self.index.chunks(run));
         run_parts(pool, parts, |(out, index)| {
             for (out, &index) in out.iter_mut().zip(index) {
                 *out = values[index as usize];
@@ -208,20 +204,21 @@ pub(super) fn rows_parallel(
     pool: &ThreadPool,
     input: &RowInputs<'_>,
     columns: &Columns,
+    scans: &mut Vec<ResidualScan>,
     values: &mut [f64],
     rhs: &mut [f64],
     residual_area: &mut [f64],
 ) -> ResidualScan {
     let row_ptr = &input.pattern.row_ptr;
     let run = run_length(pool, rhs.len());
-    let mut scans = vec![ResidualScan::EMPTY; rhs.len().div_ceil(run)];
-    let parts: Vec<_> = rhs
+    scans.clear();
+    scans.resize(rhs.len().div_ceil(run), ResidualScan::EMPTY);
+    let parts = rhs
         .chunks_mut(run)
         .zip(residual_area.chunks_mut(run))
         .zip(split_rows(values, row_ptr, run))
         .zip(scans.iter_mut())
-        .enumerate()
-        .collect();
+        .enumerate();
     run_parts(
         pool,
         parts,
@@ -245,7 +242,7 @@ pub(super) fn rows_parallel(
             }
         },
     );
-    let mut scans = scans.into_iter();
+    let mut scans = scans.iter().copied();
     let first = scans.next().unwrap_or(ResidualScan::EMPTY);
     scans.fold(first, ResidualScan::join)
 }

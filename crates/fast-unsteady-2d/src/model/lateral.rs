@@ -194,6 +194,7 @@ impl LateralCoupledModel {
         make_solver: fn() -> Box<dyn LinearSolver>,
         threads: usize,
     ) -> Result<LateralCoupledOutput, String> {
+        crate::volume_balance::refuse("a plan that couples a 2D area to a 1D reach")?;
         let model = &self.mesh;
         let times = axis(model.start, model.end, model.output_seconds)?;
         let workers = super::worker_pool(threads)?;
@@ -720,6 +721,7 @@ impl LateralCoupledModel {
             pool_results: None,
             areas: outputs,
             calibration_regions: region_run.map(super::regions::RegionRun::finish),
+            warmup: None,
         };
         Ok(LateralCoupledOutput {
             river: fd_output,

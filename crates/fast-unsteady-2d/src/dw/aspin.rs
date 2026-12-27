@@ -52,10 +52,6 @@ impl Default for AspinConfig {
 impl AspinConfig {
     pub(super) fn from_env() -> Self {
         let d = Self::default();
-        let on = |name: &str, default: bool| match std::env::var(name) {
-            Err(_) => default,
-            Ok(v) => !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off")),
-        };
         let parse_usize = |name: &str, default: usize| {
             std::env::var(name)
                 .ok()
@@ -70,7 +66,7 @@ impl AspinConfig {
                 .unwrap_or(default)
         };
         Self {
-            enabled: on("FAST_UNSTEADY_DW_ASPIN", d.enabled),
+            enabled: fast_unsteady_linalg::settings::switch("FAST_UNSTEADY_DW_ASPIN", d.enabled),
             hops: parse_usize("FAST_UNSTEADY_DW_ASPIN_HOPS", d.hops),
             max_iters: parse_usize("FAST_UNSTEADY_DW_ASPIN_MAX_ITERS", d.max_iters).max(1),
             max_cells: parse_usize("FAST_UNSTEADY_DW_ASPIN_MAX_CELLS", d.max_cells),
@@ -121,7 +117,7 @@ impl AspinWorkspace {
         self.config.polish_tol
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "faer"))]
     pub(super) fn set_enabled(&mut self, enabled: bool) {
         self.config.enabled = enabled;
     }

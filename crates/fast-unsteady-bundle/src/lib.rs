@@ -15,6 +15,7 @@
 pub mod boundary_plan;
 pub mod breach;
 pub mod capability;
+pub mod execution_nodes;
 pub mod hdf;
 pub mod lateral_inflow;
 pub mod lateral_weir;
@@ -28,6 +29,7 @@ pub mod ruleset;
 pub mod sidecar;
 pub mod storage_connection;
 pub mod theta;
+pub mod units;
 
 /// The top-level groups a native run writes into the plan HDF: the result tree and the run's own
 /// time series and compute bookkeeping. HEC-RAS 7.0.2 moves the last three under `Results` in some
@@ -213,6 +215,20 @@ impl Bundle {
     /// Opens the bundle around a plan HDF. `geometry_token` is the solver's `x##` argument
     /// (`x03` or `03`); when `None`, it comes from `Plan Information/Geometry Filename`.
     pub fn open(hdf: &Path, geometry_token: Option<&str>) -> Result<Self, BundleError> {
+        Self::open_with_mode(hdf, geometry_token, false)
+    }
+
+    /// As [`Bundle::open`], reading the plan HDF fully into memory so no file handle or mapping
+    /// remains open on `hdf` (used by `--in-place` so `hdf` can be atomically replaced on Windows).
+    pub fn open_in_memory(hdf: &Path, geometry_token: Option<&str>) -> Result<Self, BundleError> {
+        Self::open_with_mode(hdf, geometry_token, true)
+    }
+
+    fn open_with_mode(
+        hdf: &Path,
+        geometry_token: Option<&str>,
+        in_memory: bool,
+    ) -> Result<Self, BundleError> {
         if !hdf.is_file() {
             return Err(BundleError::Missing(hdf.to_owned()));
         }
@@ -222,9 +238,18 @@ impl Bundle {
             .unwrap_or_default();
         let (stem, plan_number, input_kind) = parse_plan_hdf_name(&name)?;
         let dir = hdf.parent().unwrap_or(Path::new("."));
-        let h5 = H5::open(hdf)?;
+        let mut h5 = if in_memory {
+            H5::open_in_memory(hdf)?
+        } else {
+            H5::open(hdf)?
+        };
 
         let root = h5.attrs("")?;
+        // HEC-RAS computes an SI plan in US Customary units; every read below and by the engines
+        // sees the plan as HEC-RAS does after it converts it ([`units`]).
+        if text(&root, "Units System") == units::SI {
+            h5.present_si_as_us_customary();
+        }
         let (root_groups, _) = h5.members("")?;
         let info = h5.attrs("Plan Data/Plan Information")?;
         let plan_parameters = h5.attrs("Plan Data/Plan Parameters")?;
@@ -393,6 +418,7 @@ impl Bundle {
         }
         static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let instance = NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        h5.verify_source()?;
         Ok(Self {
             h5,
             summary,

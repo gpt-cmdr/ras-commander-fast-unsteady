@@ -124,6 +124,9 @@ pub struct NativeStepController {
     /// whose step is the ladder period `D`.
     top_level: i32,
     low_courant_steps: u32,
+    /// Whether a step in which nothing moves restarts the count to double
+    /// ([`Self::restart_count_on_still_steps`]).
+    still_steps_restart_count: bool,
     /// The assumption switches; the ladder reads two of them.
     rules: AssumedRules,
 }
@@ -212,8 +215,17 @@ impl NativeStepController {
             start_level,
             top_level,
             low_courant_steps: 0,
+            still_steps_restart_count: false,
             rules,
         })
+    }
+
+    /// Set whether a step with a Courant number of 0 restarts the count of low steps instead of
+    /// adding to it: the HEC-RAS 6.6 rule. eBFE MIDG02 starts dry, with a count to double of 5 and
+    /// steps of 37.5 s. HEC-RAS 6.6 takes four steps in which nothing moves, and doubles after the
+    /// tenth step (375 s), not after the sixth (225 s).
+    pub(crate) fn restart_count_on_still_steps(&mut self, on: bool) {
+        self.still_steps_restart_count = on;
     }
 
     /// The ladder's state between steps: level and count of low-Courant steps (a slab
@@ -349,7 +361,7 @@ impl NativeStepController {
             // not low and restarts the count.
             courant > 0.0 && courant <= f64::from(self.settings.minimum as f32)
         } else {
-            courant < self.settings.minimum
+            courant < self.settings.minimum && (courant > 0.0 || !self.still_steps_restart_count)
         };
         if low {
             self.low_courant_steps = self.low_courant_steps.saturating_add(1);
@@ -456,6 +468,33 @@ mod tests {
                 "base {base} mapping {mapping} doublings {doublings}"
             );
         }
+    }
+
+    /// The first Courant numbers of the HEC-RAS 6.6 result of eBFE MIDG02 (1 min base step, 15 min
+    /// mapping, two doublings) and the steps it took.
+    #[test]
+    fn a_still_step_restarts_the_count_to_double_under_hecras66() {
+        let courant = [
+            0.0, 0.0, 0.0, 0.0, 0.0003674, 0.0656216, 0.0182536, 0.0999086, 0.0325600, 0.1155584,
+            0.0909143,
+        ];
+        let steps = |hecras66: bool| {
+            let mut clock = NativeStepController::new(controls(2, 2), 60, 900).unwrap();
+            clock.restart_count_on_still_steps(hecras66);
+            let mut ticks = 0;
+            courant.map(|value| {
+                let step = clock.next_seconds();
+                ticks += clock.next_ticks();
+                clock.accept(ticks, value);
+                step
+            })
+        };
+        let native = steps(true);
+        assert_eq!(native[..10], [37.5; 10]);
+        assert_eq!(native[10], 75.0);
+        // The HEC-RAS 7.0 rule set is unchanged: still steps count as low.
+        let before = steps(false);
+        assert_eq!((before[5], before[6]), (37.5, 75.0));
     }
 
     /// Chippewa_2D p02 Courant controls: 2 min mapping, four doublings, two halvings, count to

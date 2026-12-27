@@ -1,7 +1,7 @@
 //! Optional 2D result variables a plan names in `HDF Additional Output Variables`.
 //!
 //! The fixed-step and Courant routes of a standalone diffusion-wave or SWE-ELM area write the
-//! five named below; they were graded against HEC-RAS 7.0.2 natives of both solvers. A route
+//! seven named below; they were graded against HEC-RAS 7.0.2 natives of both solvers. A route
 //! that does not write a name (a SWE-ELM area laterally coupled to a 1D river) leaves it in the
 //! omitted-outputs record, as does a name without a writer: the CLI drops a name from that record
 //! only once the results tree holds its datasets in every 2D area.
@@ -29,6 +29,12 @@ pub struct AdditionalOutputs {
     /// `Cell Velocity - Velocity X` / `- Y` (ft/s): the weighted least-squares fit of the face
     /// velocities, only where [`crate::cell_velocity::refusal`] finds none.
     pub cell_velocity: bool,
+    /// `Cell Water Surface Error` (ft): signed final outer-iteration stage correction per cell
+    /// (`stage - outer_reference_stage`, ghost cells zero, initial row zero).
+    pub cell_water_surface_error: bool,
+    /// `Face Courant` (dimensionless): per-face Courant number `|V_f| * dt / dx_f` at each
+    /// output step (initial row zero).
+    pub face_courant: bool,
 }
 
 impl AdditionalOutputs {
@@ -41,6 +47,8 @@ impl AdditionalOutputs {
             face_eddy_viscosity: has("Face Eddy Viscosity"),
             summary_face_shear: has("Face Shear Stress"),
             cell_velocity: has("Cell Velocity"),
+            cell_water_surface_error: has("Cell Water Surface Error"),
+            face_courant: has("Face Courant"),
         }
     }
 
@@ -68,6 +76,25 @@ impl AdditionalOutputs {
             || self.face_eddy_viscosity
             || self.summary_face_shear
             || self.cell_velocity
+            || self.cell_water_surface_error
+            || self.face_courant
+    }
+
+    /// Whether any requested additional output requires host per-step DW state rather than
+    /// output-interval readback on the VRAM-resident diffusion-wave path.
+    #[cfg(any(feature = "gpu-amg", test))]
+    pub(crate) fn needs_host_dw(self) -> bool {
+        self.face_flow
+            || self.face_water_surface
+            || self.face_eddy_viscosity
+            || self.summary_face_shear
+            || self.cell_velocity
+    }
+
+    /// Whether any requested additional output needs SWE-ELM accepted face section / friction
+    /// tracking (`SweElm::track_face_outputs`).
+    pub(crate) fn needs_swe_face_tracking(self) -> bool {
+        self.face_flow || self.face_water_surface || self.summary_face_shear || self.cell_velocity
     }
 }
 
@@ -127,6 +154,13 @@ mod tests {
         let rest = AdditionalOutputs::from_names(&["Face Eddy Viscosity", "Face Shear Stress"]);
         assert!(rest.face_eddy_viscosity && rest.summary_face_shear && !rest.face_flow);
         assert!(AdditionalOutputs::from_names(&["Cell Velocity"]).cell_velocity);
+        let ras_agent =
+            AdditionalOutputs::from_names(&["cell water surface error", "FACE COURANT"]);
+        assert!(ras_agent.cell_water_surface_error && ras_agent.face_courant);
+        assert!(ras_agent.any());
+        assert!(!ras_agent.needs_host_dw());
+        assert!(!ras_agent.needs_swe_face_tracking());
+        assert!(both.needs_host_dw() && both.needs_swe_face_tracking());
         assert!(!AdditionalOutputs::from_names::<&str>(&[]).any());
     }
 
@@ -140,11 +174,14 @@ mod tests {
                 "Face Water Surface".to_owned(),
                 "Face Eddy Viscosity".to_owned(),
                 "Face Shear Stress".to_owned(),
+                "Cell Water Surface Error".to_owned(),
+                "Face Courant".to_owned(),
             ]),
         );
         let written = AdditionalOutputs::from_plan_parameters(&params);
         assert!(written.face_flow && written.face_water_surface);
         assert!(written.face_eddy_viscosity && written.summary_face_shear);
+        assert!(written.cell_water_surface_error && written.face_courant);
         assert!(!written.cell_velocity);
     }
 }

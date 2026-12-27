@@ -520,6 +520,7 @@ fn solve_plan(
         row_hours: &[],
         base_rows: &[],
         row_step_s: &[],
+        node_names: &[],
         start_wse: [&out.start_wse[0], &out.start_wse[1]],
         start_q: [&out.start_q[0], &out.start_q[1]],
         max_ws: envelope(&out.max_ws),

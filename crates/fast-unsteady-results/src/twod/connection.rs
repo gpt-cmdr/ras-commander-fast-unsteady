@@ -22,7 +22,7 @@ pub struct PoolGeometry {
     pub gate_cells: Vec<i32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PoolSample {
     pub accepted_stage: f32,
     pub pool: [f32; 6],
@@ -37,7 +37,7 @@ pub struct PoolSample {
 }
 
 /// Volumes in cubic feet. The connection transfer is internal to the model.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PoolVolume {
     pub storage_start: f64,
     pub storage_end: f64,

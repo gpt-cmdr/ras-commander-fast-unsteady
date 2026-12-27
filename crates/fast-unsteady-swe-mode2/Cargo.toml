@@ -1,0 +1,24 @@
+[package]
+name = "ras-commander-fast-unsteady-swe-mode2"
+description = "Opt-in, non-parity Mode 2 conservative shallow-water engines (swe-hll-tsg, swe-sx) for the RAS Commander fast-unsteady solver (experimental, never regulatory)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+
+[lib]
+name = "fast_unsteady_swe_mode2"
+
+[dependencies]
+# HDF reading (geometry, saved rows) and writing (the non-parity provenance group). The crate does
+# not depend on the Mode 1 solver crates: nothing here can change a regulatory result.
+fast-unsteady-bundle.workspace = true
+fast-unsteady-h5.workspace = true
+fast-unsteady-results.workspace = true
+serde_json.workspace = true

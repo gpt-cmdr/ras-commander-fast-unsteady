@@ -1,18 +1,242 @@
 //! Preprocessed hydraulic property tables, retained in their native float32 precision.
 
-use std::ops::Range;
+pub mod certify;
+
+use std::marker::PhantomData;
+use std::ops::{Deref, Range};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
+/// Zero-copy read-only typed slice backed by a page-aligned [`memmap2::Mmap`] region.
+#[derive(Clone)]
+pub(crate) struct MmapArray<T: Copy> {
+    mmap: Arc<memmap2::Mmap>,
+    byte_offset: usize,
+    len: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T: Copy> MmapArray<T> {
+    pub(crate) fn new(
+        mmap: Arc<memmap2::Mmap>,
+        byte_offset: usize,
+        len: usize,
+    ) -> Result<Self, String> {
+        let elem = std::mem::size_of::<T>();
+        let align = std::mem::align_of::<T>();
+        let byte_len = len
+            .checked_mul(elem)
+            .ok_or_else(|| "mmap array byte length overflow".to_owned())?;
+        let end = byte_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| "mmap array offset overflow".to_owned())?;
+        if end > mmap.len() {
+            return Err(format!(
+                "mmap array range {byte_offset}..{end} exceeds file length {}",
+                mmap.len()
+            ));
+        }
+        if len > 0 && !(mmap.as_ptr() as usize + byte_offset).is_multiple_of(align) {
+            return Err(format!(
+                "mmap array offset {byte_offset} is not aligned to {align} bytes"
+            ));
+        }
+        Ok(Self {
+            mmap,
+            byte_offset,
+            len,
+            _marker: PhantomData,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: Constructor verified bounds (`byte_offset + len * size_of::<T>() <= mmap.len()`)
+        // and alignment for `T`. The underlying `Arc<Mmap>` outlives the returned borrow, and
+        // `MmapArray` is only constructed for POD numeric types where all bit patterns are valid.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.byte_offset).cast::<T>(),
+                self.len,
+            )
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl<T: Copy + std::fmt::Debug> std::fmt::Debug for MmapArray<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MmapArray(len={})", self.len)
+    }
+}
+
+/// Backing storage for curve ranges: either owned `Vec<Range<usize>>` or zero-copy `mmap`ed
+/// prefix-sum offsets (`u32`, length `count + 1`).
+#[derive(Debug, Clone)]
+pub(crate) enum TableRanges {
+    Owned(Vec<Range<usize>>),
+    Mapped(MmapArray<u32>),
+}
+
+impl TableRanges {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Mapped(a) => a.len().saturating_sub(1),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn range(&self, index: usize) -> Range<usize> {
+        match self {
+            Self::Owned(v) => v[index].clone(),
+            Self::Mapped(a) => {
+                let s = a.as_slice();
+                (s[index] as usize)..(s[index + 1] as usize)
+            }
+        }
+    }
+
+    pub(crate) fn iter(&self) -> TableRangesIter<'_> {
+        TableRangesIter {
+            ranges: self,
+            index: 0,
+            len: self.len(),
+        }
+    }
+
+    pub(crate) fn set(&mut self, index: usize, range: Range<usize>) {
+        self.to_owned_mut()[index] = range;
+    }
+
+    fn to_owned_mut(&mut self) -> &mut Vec<Range<usize>> {
+        if let Self::Mapped(a) = self {
+            let s = a.as_slice();
+            let owned: Vec<Range<usize>> = s
+                .windows(2)
+                .map(|w| (w[0] as usize)..(w[1] as usize))
+                .collect();
+            *self = Self::Owned(owned);
+        }
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(_) => unreachable!(),
+        }
+    }
+}
+
+pub(crate) struct TableRangesIter<'a> {
+    ranges: &'a TableRanges,
+    index: usize,
+    len: usize,
+}
+
+impl Iterator for TableRangesIter<'_> {
+    type Item = Range<usize>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.len {
+            return None;
+        }
+        let r = self.ranges.range(self.index);
+        self.index += 1;
+        Some(r)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.len - self.index;
+        (rem, Some(rem))
+    }
+}
+
+/// Backing storage for curve knot rows: either owned `Vec<[f32; COLS]>` or zero-copy `mmap`.
+#[derive(Debug, Clone)]
+pub(crate) enum TableValues<const COLS: usize> {
+    Owned(Vec<[f32; COLS]>),
+    Mapped(MmapArray<[f32; COLS]>),
+}
+
+impl<const COLS: usize> TableValues<COLS> {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[[f32; COLS]] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped(a) => a.as_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, row: [f32; COLS]) {
+        self.to_owned_mut().push(row);
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, rows: &[[f32; COLS]]) {
+        self.to_owned_mut().extend_from_slice(rows);
+    }
+
+    fn to_owned_mut(&mut self) -> &mut Vec<[f32; COLS]> {
+        if let Self::Mapped(a) = self {
+            let owned = a.as_slice().to_vec();
+            *self = Self::Owned(owned);
+        }
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(_) => unreachable!(),
+        }
+    }
+}
+
+impl<const COLS: usize> Deref for TableValues<COLS> {
+    type Target = [[f32; COLS]];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Tables<const COLS: usize> {
-    pub(crate) ranges: Vec<Range<usize>>,
-    pub(crate) values: Vec<[f32; COLS]>,
+    pub(crate) ranges: TableRanges,
+    pub(crate) values: TableValues<COLS>,
 }
 
 impl<const COLS: usize> Tables<COLS> {
+    pub(crate) fn from_owned(ranges: Vec<Range<usize>>, values: Vec<[f32; COLS]>) -> Self {
+        Self {
+            ranges: TableRanges::Owned(ranges),
+            values: TableValues::Owned(values),
+        }
+    }
+
+    pub(crate) fn from_mapped(offsets: MmapArray<u32>, values: MmapArray<[f32; COLS]>) -> Self {
+        Self {
+            ranges: TableRanges::Mapped(offsets),
+            values: TableValues::Mapped(values),
+        }
+    }
+
+    #[inline]
     pub fn curve(&self, index: usize) -> &[[f32; COLS]] {
-        &self.values[self.ranges[index].clone()]
+        &self.values.as_slice()[self.ranges.range(index)]
+    }
+
+    pub(crate) fn curve_mut(&mut self, index: usize) -> &mut [[f32; COLS]] {
+        let range = self.ranges.range(index);
+        &mut self.values.to_owned_mut()[range]
+    }
+
+    pub(crate) fn set_range(&mut self, index: usize, range: Range<usize>) {
+        self.ranges.set(index, range);
     }
 }
 
@@ -149,6 +373,41 @@ pub(crate) fn cell_storage_hinted(
     cell_storage_with(curve, surface_area, elevation, |curve, z| {
         hinted(curve, z, hint)
     })
+}
+
+/// Rebuild a volume table around neighboring rows that share an elevation, as HEC-RAS 7.0.2 does
+/// when it reads one. Its preprocessor writes such pairs when two elevations round to one float32
+/// (eBFE Spring: 48 of 343,014 cells).
+///
+/// The lower row of the pair moves down to halfway between the row below and the pair, on the line
+/// between those two. From there up to the pair the slope is the mean of the slope below the pair
+/// and the slope above it (`surface_area` above the last row), and every higher row keeps its
+/// distance in volume from the pair. Found by experiment: the repaired table gives native's stages,
+/// bit for bit in single cells and within one float32 step with a pair in each of 12,926 cells.
+///
+/// A pair in the first two rows and three rows at one elevation stay as they are, and the reader
+/// refuses them. Native doesn't fill the cell of the first and goes unstable on the second.
+pub(crate) fn repair_repeats(curve: &mut [[f32; 2]], surface_area: f64) {
+    if curve.windows(2).all(|w| w[0][0] != w[1][0]) {
+        return;
+    }
+    let raw: Vec<_> = curve.iter().map(|row| row.map(f64::from)).collect();
+    let slope = |low: [f64; 2], high: [f64; 2]| (high[1] - low[1]) / (high[0] - low[0]);
+    let mut shift = 0.0;
+    for upper in 2..raw.len() {
+        let [below, low, high] = [raw[upper - 2], raw[upper - 1], raw[upper]];
+        let above = raw.get(upper + 1).copied();
+        if below[0] < low[0] && low[0] == high[0] && above.is_none_or(|row| row[0] > high[0]) {
+            let slope_below = slope(below, low);
+            let slope_above = above.map_or(surface_area, |row| slope(high, row));
+            let middle = f64::from((0.5 * (below[0] + low[0])) as f32);
+            let volume = below[1] + slope_below * (middle - below[0]);
+            curve[upper - 1] = [middle as f32, (volume + shift) as f32];
+            let mean = 0.5 * (slope_below + slope_above);
+            shift += volume + mean * (high[0] - middle) - high[1];
+        }
+        curve[upper][1] = (high[1] + shift) as f32;
+    }
 }
 
 /// The first row at or above `elevation`. Table elevations increase strictly (checked when the
@@ -304,6 +563,68 @@ fn hydraulic_radius([_, area, perimeter, _]: [f32; 4]) -> f64 {
 #[cfg(test)]
 mod hint_tests {
     use super::*;
+
+    /// Tables that HEC-RAS 7.0.2 was given in a closed cell with a constant inflow, and the volumes
+    /// that its stages show it used.
+    #[test]
+    fn repeated_elevations_are_repaired_as_native_does() {
+        let start = [
+            [0.0, 0.0],
+            [0.5, 20_000.0],
+            [1.0, 45_000.0],
+            [1.5, 75_000.0],
+        ];
+        let mend = |rows: &[[f32; 2]]| {
+            let mut curve = [&start, rows].concat();
+            repair_repeats(&mut curve, 100_000.0);
+            curve
+        };
+        // Slopes 60,000 below the pair and 75,000 above it.
+        assert_eq!(
+            mend(&[[1.5, 75_001.0], [2.5, 150_001.0], [3.0, 195_001.0]])[3..],
+            [
+                [1.25, 60_000.0],
+                [1.5, 76_875.0],
+                [2.5, 151_875.0],
+                [3.0, 196_875.0]
+            ]
+        );
+        // The step in volume at the pair is dropped.
+        assert_eq!(
+            mend(&[[1.5, 80_000.0], [2.5, 150_000.0]])[3..],
+            [[1.25, 60_000.0], [1.5, 76_250.0], [2.5, 146_250.0]]
+        );
+        // Above the last row the slope is the cell's surface area.
+        assert_eq!(
+            mend(&[[1.5, 75_000.0]])[3..],
+            [[1.25, 60_000.0], [1.5, 80_000.0]]
+        );
+        // Two pairs: the second one's shift adds to the first one's.
+        assert_eq!(
+            mend(&[
+                [1.5, 75_000.0],
+                [2.5, 150_000.0],
+                [2.5, 150_000.0],
+                [3.5, 245_000.0]
+            ])[4..],
+            [
+                [1.5, 76_875.0],
+                [2.0, 114_375.0],
+                [2.5, 156_875.0],
+                [3.5, 251_875.0]
+            ]
+        );
+        // Left alone: no pair, a pair in the first rows, three rows at one elevation.
+        for rows in [
+            vec![[0.0, 0.0], [1.0, 2.0], [2.0, 5.0]],
+            vec![[0.0, 0.0], [0.0, 1.0], [2.0, 5.0]],
+            vec![[0.0, 0.0], [1.0, 2.0], [1.0, 3.0], [1.0, 4.0], [2.0, 5.0]],
+        ] {
+            let mut curve = rows.clone();
+            repair_repeats(&mut curve, 10.0);
+            assert_eq!(curve, rows);
+        }
+    }
 
     /// Every hint, right, wrong or out of range, gives the searched bracket and the same bits,
     /// below, on, between and above the knots.

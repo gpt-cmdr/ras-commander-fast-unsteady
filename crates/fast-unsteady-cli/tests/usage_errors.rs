@@ -54,6 +54,18 @@ fn usage_errors_exit_2() {
         (&["solve"], "USAGE:"),
         (&["solve", "in.hdf"], "solve needs --out"),
         (&["solve", "in.hdf", "--out"], "--out needs a value"),
+        (
+            &["solve", "in.hdf", "--out", "a.hdf", "--out", "b.hdf"],
+            "--out is given more than once",
+        ),
+        (
+            &["solve", "in.hdf", "--physics", "swe"],
+            "--physics accepts auto, hecras-702, swe-hll-tsg, swe-sx, not swe",
+        ),
+        (
+            &["solve", "in.hdf", "--threads", "1", "--threads", "2"],
+            "--threads is given more than once",
+        ),
         (&["solve", "in.hdf", "--no-such-flag"], "unknown flag"),
         (
             &["solve", "in.hdf", "--solver", "other"],
@@ -112,4 +124,135 @@ fn an_existing_output_still_exits_1() {
     assert!(stderr.contains("refusing to overwrite"), "{stderr}");
     assert_eq!(std::fs::read(&out).expect("read back"), b"keep");
     std::fs::remove_file(&out).expect("remove the scratch file");
+}
+
+/// A profile repeat never touches a file it did not write: an existing `--out` is refused, a
+/// second `--out` is a usage error, and both files keep their contents.
+#[test]
+fn profile_repeat_keeps_existing_files() {
+    let dir = std::env::temp_dir().join(format!("fast-unsteady-repeat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let files = ["a.hdf", "b.hdf", "a.hdf.omitted_outputs.json"];
+    for name in files {
+        std::fs::write(path(name), "mine").unwrap();
+    }
+    let run = |repeat: &str, args: &[&str]| {
+        common::cli()
+            .env("FAST_UNSTEADY_PROFILE_REPEAT", repeat)
+            .args(args)
+            .output()
+            .expect("start fast-unsteady")
+    };
+    let (a, b, new) = (path("a.hdf"), path("b.hdf"), path("new.hdf"));
+    for (repeat, args, code, text) in [
+        (
+            "3",
+            &["solve", "in.hdf", "--out", &a][..],
+            1,
+            "refusing to overwrite",
+        ),
+        (
+            "3",
+            &["solve", "in.hdf", "--out", &new, "--out", &b],
+            2,
+            "more than once",
+        ),
+        ("3", &["solve", "in.hdf", "--out", &new], 2, ""),
+        ("two", &["solve", "in.hdf", "--out", &new], 2, "at least 1"),
+    ] {
+        let result = run(repeat, args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(text), "{args:?}: {stderr}");
+        if !text.is_empty() {
+            assert_eq!(result.status.code(), Some(code), "{args:?}: {stderr}");
+        }
+        assert!(!result.status.success());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len());
+        for name in files {
+            assert_eq!(
+                std::fs::read_to_string(path(name)).unwrap(),
+                "mine",
+                "{name}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The refusal a command prints for `--physics` before it opens the plan, which does not exist.
+fn physics_refusal(command: &[&str], flags: &[&str]) -> Option<String> {
+    let result = run(&[command, flags].concat());
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    let refused = stderr.split("refused: ").nth(1)?.split(": ").next()?;
+    assert_eq!(
+        result.status.code(),
+        Some(3),
+        "{command:?} {flags:?}: {stderr}"
+    );
+    Some(refused.to_owned())
+}
+
+/// Research modes require their own grant. Only a standalone swe-sx solve can run one.
+#[test]
+fn research_physics_requires_a_grant_and_a_supported_command() {
+    let dir = std::env::temp_dir().join(format!("fu-physics-{}", std::process::id()));
+    let out_dir = dir.to_str().unwrap();
+    let commands: &[&[&str]] = &[
+        &["capabilities", "missing-input.p01.tmp.hdf"],
+        &["solve", "missing-input.p01.tmp.hdf", "--out", "unused.hdf"],
+        &["time", "missing-input.p01.tmp.hdf"],
+        &["advise", "missing-input.p01.tmp.hdf"],
+        &[
+            "solve-ensemble",
+            "missing-input.p01.tmp.hdf",
+            "--rain-scales",
+            "1,2",
+            "--out-dir",
+            out_dir,
+        ],
+        &["solve-dag", "--graph", "missing.toml", "--out-dir", out_dir],
+    ];
+    let grants = [
+        "--allow-unqualified-feature",
+        "physics.swe_hll_tsg",
+        "--allow-unqualified-feature",
+        "physics.swe_sx",
+    ];
+    for command in commands {
+        for (mode, key, other) in [
+            ("swe-hll-tsg", "physics.swe_hll_tsg", "physics.swe_sx"),
+            ("swe-sx", "physics.swe_sx", "physics.swe_hll_tsg"),
+        ] {
+            let ask = ["--physics", mode];
+            let refused = |extra: &[&str]| physics_refusal(command, &[&ask, extra].concat());
+            assert_eq!(refused(&[]).as_deref(), Some(key), "{command:?}");
+            let wrong = refused(&["--allow-unqualified-feature", other]);
+            assert_eq!(wrong.as_deref(), Some(key), "{command:?}");
+            if command[0] == "solve" && mode == "swe-sx" {
+                let result =
+                    run(&[&command[..], &ask, &["--allow-unqualified-feature", key]].concat());
+                let v: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+                assert!(!result.status.success());
+                assert_eq!(v["physics"], mode);
+                assert_eq!(v["regulatory_parity_qualified"], false);
+                assert_eq!(v["output_written"], false);
+                continue;
+            }
+            let granted = refused(&["--allow-unqualified-feature", key]);
+            assert_eq!(granted.as_deref(), Some("physics.not_wired"), "{command:?}");
+        }
+        assert!(!dir.exists(), "{command:?}");
+        for flags in [
+            &["--physics", "auto"][..],
+            &["--physics", "hecras-702"],
+            &[],
+        ] {
+            let refused = physics_refusal(command, &[flags, &grants].concat());
+            assert_eq!(refused, None, "{command:?} {flags:?}");
+        }
+        // An accepted ensemble creates its directory before it opens the plan.
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

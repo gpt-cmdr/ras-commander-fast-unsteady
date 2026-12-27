@@ -1,7 +1,7 @@
 //! Read the preprocessed geometry embedded in a plan HDF, or the standalone geometry HDF.
 
 use crate::dw_gradient::FaceGradients;
-use crate::htab::{HydraulicTables, Tables};
+use crate::htab::{HydraulicTables, Tables, repair_repeats};
 use crate::mesh::{Cell, Face, Mesh, OrientedFace};
 use fast_unsteady_bundle::{Bundle, hdf::H5};
 use std::sync::{Arc, OnceLock};
@@ -28,6 +28,10 @@ pub(crate) struct Derived {
     /// The arrays a VRAM-resident session uploads, kept only while a session is being created.
     #[cfg(feature = "gpu-amg")]
     pub(crate) upload: std::sync::Mutex<std::sync::Weak<crate::model::vram_dw::StaticUpload>>,
+    /// Likewise for the SWE engine.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) swe_upload:
+        std::sync::Mutex<std::sync::Weak<fast_unsteady_gpu_dw_cuda::SweVramMesh>>,
 }
 
 impl std::fmt::Debug for Derived {
@@ -44,14 +48,21 @@ pub struct Geometry {
 impl Geometry {
     /// The geometry of the bundle's plan. Solves that share a pooled bundle, or pooled bundles
     /// with identical `Geometry` groups ([`Bundle::shared_geometry`]), share one read of it: it
-    /// is read from that group alone.
+    /// is read from that group alone. When `--mesh-cache` / `FAST_UNSTEADY_MESH_CACHE` is active,
+    /// loads from (or populates) a SHA-256-keyed `.fumesh` mmap snapshot.
     pub fn from_bundle(bundle: &Bundle) -> Result<Self, String> {
+        let read_with_cache = || {
+            if let Some(cache_dir) = crate::mesh_cache::cache_dir() {
+                let (geom, _) = crate::mesh_cache::load_snapshot(&cache_dir, &bundle.h5)?;
+                return Ok(geom);
+            }
+            Self::read(&bundle.h5)
+        };
         if !bundle.is_shared() {
-            return Self::read(&bundle.h5);
+            return read_with_cache();
         }
-        let read = bundle.shared_geometry("2d.geometry", || {
-            Self::read(&bundle.h5).map(Self::without_memos)
-        })?;
+        let read =
+            bundle.shared_geometry("2d.geometry", || read_with_cache().map(Self::without_memos))?;
         Ok(read.share())
     }
 
@@ -95,6 +106,7 @@ impl Geometry {
         if areas.is_empty() {
             return Err(format!("{attributes}: no 2D flow areas"));
         }
+        h5.verify_source()?;
         Ok(Self { areas })
     }
 }
@@ -272,8 +284,13 @@ impl FlowArea {
             return Err("a face is missing from its adjacent cells".into());
         }
 
-        let cell_volume = table(h5, &path("Cells Volume Elevation"), cell_count)?;
-        let face_area = table(h5, &path("Faces Area Elevation"), face_count)?;
+        let cell_volume = table(
+            h5,
+            &path("Cells Volume Elevation"),
+            cell_count,
+            |cell, curve| repair_repeats(curve, f64::from(cells[cell].surface_area)),
+        )?;
+        let face_area = table(h5, &path("Faces Area Elevation"), face_count, |_, _| ())?;
         for cell in 0..cell_count {
             if cell_volume.curve(cell).is_empty() == (cell < physical_cell_count) {
                 return Err(format!("cell {cell}: unexpected volume curve length"));
@@ -298,7 +315,9 @@ impl FlowArea {
             face_memo: crate::htab::FaceMemo::new(face_area.ranges.len()),
             face_area: Arc::new(face_area),
         };
-        Ok(Self::new(name.to_owned(), mesh, tables))
+        let area = Self::new(name.to_owned(), mesh, tables);
+        crate::htab::certify::audit_or_enforce_from_env(&area)?;
+        Ok(area)
     }
 }
 
@@ -364,8 +383,14 @@ pub(crate) fn ranges(
     Ok(ranges)
 }
 
-fn table<const N: usize>(h5: &H5, path: &str, count: usize) -> Result<Tables<N>, String> {
-    let values = rows::<N, _>(h5.f32_array(&format!("{path} Values"))?, path)?;
+/// The tables at `path`, each passed through `repair` before it is checked.
+fn table<const N: usize>(
+    h5: &H5,
+    path: &str,
+    count: usize,
+    repair: impl Fn(usize, &mut [[f32; N]]),
+) -> Result<Tables<N>, String> {
+    let mut values = rows::<N, _>(h5.f32_array(&format!("{path} Values"))?, path)?;
     let ranges = ranges(
         h5.i32_array(&format!("{path} Info"))?,
         count,
@@ -373,12 +398,13 @@ fn table<const N: usize>(h5: &H5, path: &str, count: usize) -> Result<Tables<N>,
         path,
     )?;
     for (index, range) in ranges.iter().enumerate() {
-        let curve = &values[range.clone()];
+        let curve = &mut values[range.clone()];
+        repair(index, curve);
         if curve.iter().flatten().any(|x| !x.is_finite())
             || curve.windows(2).any(|w| w[0][0] >= w[1][0])
         {
             return Err(format!("{path}: invalid curve in row {index}"));
         }
     }
-    Ok(Tables { ranges, values })
+    Ok(Tables::from_owned(ranges, values))
 }

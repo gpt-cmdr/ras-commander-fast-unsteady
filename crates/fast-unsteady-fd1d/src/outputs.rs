@@ -20,7 +20,7 @@
 use crate::Refusal;
 use crate::htab::XsTable;
 use crate::structure_input::SectionIndex;
-use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_results::time;
 
 /// Output controls read from the `.b##` job-control block.
@@ -39,6 +39,8 @@ pub struct OutputSpec {
     pub fdist: Vec<FlowDist>,
     /// Number of flow-distribution slices (table width).
     pub slices: usize,
+    /// River, reach, station and name of every schematic node (6.6 rule set; otherwise empty).
+    pub node_names: Vec<[String; 4]>,
 }
 
 /// One cross section's velocity flow-distribution table.
@@ -230,7 +232,19 @@ impl OutputSpec {
                 });
             }
         }
+        let node_names = if b.summary.ruleset == Some(RuleSet::Hecras66) {
+            b.h5.compound_strings(
+                "Geometry/GeomPreprocess/Node Info/Node Attributes",
+                &["River", "Reach", "Station", "Name"],
+            )?
+            .into_iter()
+            .filter_map(|row| <[String; 4]>::try_from(row).ok())
+            .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
+            node_names,
             hydro_nodes,
             hydro_pointers,
             hydro_sections,

@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 pub enum CrossingKind {
     Bridge,
     Culvert,
+    MultipleOpening,
 }
 
 impl CrossingKind {
@@ -16,6 +17,7 @@ impl CrossingKind {
         match self {
             Self::Bridge => ("Bridges", "Bridge Variables", "BR"),
             Self::Culvert => ("Culverts", "Culvert Variables", "CV"),
+            Self::MultipleOpening => ("Multiple Openings", "Multiple Opening Variables", "MO"),
         }
     }
 }

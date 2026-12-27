@@ -20,10 +20,13 @@
 // cheb2), residual fused into the restriction, prolongation fused into the first post sweep, and
 // an explicit dense inverse of each storm's coarsest operator (built on the host at update time).
 
+#ifndef FU_GPU_AGMG_EXPORTS
 #define FU_GPU_AGMG_EXPORTS
+#endif
 #include "agmg_plugin.h"
 
 #include <cuda_runtime.h>
+#include "cuda_device_scope.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -68,6 +71,13 @@ static int32_t ens_cuda_fail(std::string* slot, cudaError_t err, const char* exp
     ens_set_error(slot, buf);
     return FU_GPU_AGMG_ERR_CUDA;
 }
+
+// Propagate a checked nested launch without discarding the original diagnostic.
+#define GPU_RETURN_IF_ERROR(call)                  \
+    do {                                           \
+        const int32_t rc__ = (call);               \
+        if (rc__ != FU_GPU_AGMG_OK) return rc__;   \
+    } while (0)
 
 #define ENS_TRY(slot_ptr, call)                                       \
     do {                                                              \
@@ -309,7 +319,11 @@ static std::vector<EnsHostLevel> ens_build_hierarchy(EnsCsr&& fine, double beta,
             std::vector<int32_t> p_ptr, p_mem;
             EnsCsr half = ens_galerkin(Af, agg1, n1, p_ptr, p_mem, nullptr, nullptr);
             std::vector<int32_t> agg2;
-            const int32_t n2 = ens_pairwise(half, beta, mu_max, agg2);
+            int32_t n2 = ens_pairwise(half, beta, mu_max, agg2);
+            // An aggregate without neighbours keeps its coarse row, as in `agmg_plugin.cu`.
+            for (int32_t& id : agg2) {
+                if (id < 0) id = n2++;
+            }
             if (n2 > 0 && n2 < static_cast<int32_t>(0.85 * n1)) {
                 for (int32_t i = 0; i < Af.n; ++i) agg_final[i] = agg1[i] >= 0 ? agg2[agg1[i]] : -1;
                 n_c = n2;
@@ -850,6 +864,7 @@ static void ens_drop_graphs(FuGpuEnsHandle* h) {
 }
 
 static void ens_free_device(FuGpuEnsHandle* h) {
+    if (h->stream) cudaStreamSynchronize(h->stream);
     ens_drop_graphs(h);
     for (void* p : h->allocs) cudaFree(p);
     h->allocs.clear();
@@ -869,20 +884,23 @@ static inline unsigned grid_for(long long count, int block) {
     do {                                                                                  \
         if ((h)->layout == 0) kern<0><<<(grid), (block), (smem), (h)->stream>>>(__VA_ARGS__); \
         else kern<1><<<(grid), (block), (smem), (h)->stream>>>(__VA_ARGS__);                  \
+        ENS_TRY(&(h)->last_error, cudaPeekAtLastError());                                  \
         (h)->kernels++;                                                                   \
         (h)->launches++;                                                                  \
     } while (0)
 
-static void ens_finalize(FuGpuEnsHandle* h, int mode) {
+static int32_t ens_finalize(FuGpuEnsHandle* h, int mode) {
     k_finalize<<<h->B, kFinThreads, 0, h->stream>>>(h->ntiles, h->partial, mode, h->cfg.tol, h->active,
                                                      h->iters, h->alpha, h->beta, h->rz, h->bnorm,
                                                      h->rr, h->breakdown);
+    ENS_TRY(&h->last_error, cudaPeekAtLastError());
     h->kernels++;
     h->launches++;
+    return FU_GPU_AGMG_OK;
 }
 
 // z = M r (V-cycle on the active storms); on exit h->partial holds the r . z tile partials.
-static void ens_vcycle(FuGpuEnsHandle* h) {
+static int32_t ens_vcycle(FuGpuEnsHandle* h) {
     const int B = h->B;
     const int blk = kTile * B;
     const size_t red = static_cast<size_t>(kTile) * B * sizeof(double);
@@ -893,7 +911,7 @@ static void ens_vcycle(FuGpuEnsHandle* h) {
                    h->r, h->z, h->active);
         ENS_LAUNCH(h, k_dot, grid_for(h->n, kTile), blk, red, h->n, B, h->r, h->z, h->active, h->partial,
                    h->ntiles);
-        return;
+        return FU_GPU_AGMG_OK;
     }
     for (int l = 0; l + 1 < nl; ++l) {
         EnsDevLevel& f = h->lv[l];
@@ -920,6 +938,7 @@ static void ens_vcycle(FuGpuEnsHandle* h) {
                    f.col_idx, f.val, f.inv, f.b, f.y, h->w1, f.x, h->active, fine ? h->r : nullptr,
                    fine ? h->partial : nullptr, h->ntiles);
     }
+    return FU_GPU_AGMG_OK;
 }
 
 // Graph 1 body: q = A p, alpha, x/r update, convergence, active flags to the host.
@@ -930,21 +949,22 @@ static int32_t ens_body1(FuGpuEnsHandle* h) {
     const EnsDevLevel& f = h->lv[0];
     ENS_LAUNCH(h, k_spmv_dot, grid_for(h->n, kTile), blk, red, h->n, B, f.nnz, f.row_ptr, f.col_idx, f.val,
                h->p, h->q, h->active, h->partial, h->ntiles);
-    ens_finalize(h, FIN_ALPHA);
+    GPU_RETURN_IF_ERROR(ens_finalize(h, FIN_ALPHA));
     ENS_LAUNCH(h, k_axpy_dot, grid_for(h->n, kTile), blk, red, h->n, B, h->xs, h->r, h->p, h->q, h->alpha,
                h->active, h->partial, h->ntiles);
-    ens_finalize(h, FIN_CONV);
+    GPU_RETURN_IF_ERROR(ens_finalize(h, FIN_CONV));
     ENS_TRY(&h->last_error, cudaMemcpyAsync(h->h_active, h->active, sizeof(int32_t) * B,
                                             cudaMemcpyDeviceToHost, h->stream));
     return FU_GPU_AGMG_OK;
 }
 
 // Graph 2 body: z = M r, beta, p = z + beta p.
-static void ens_body2(FuGpuEnsHandle* h) {
-    ens_vcycle(h);
-    ens_finalize(h, FIN_BETA);
+static int32_t ens_body2(FuGpuEnsHandle* h) {
+    GPU_RETURN_IF_ERROR(ens_vcycle(h));
+    GPU_RETURN_IF_ERROR(ens_finalize(h, FIN_BETA));
     ENS_LAUNCH(h, k_update_p, grid_for(h->n, kTile), kTile * h->B, 0, h->n, h->B, h->z, h->p, h->beta,
                h->active);
+    return FU_GPU_AGMG_OK;
 }
 
 static int32_t ens_capture(FuGpuEnsHandle* h, int which, cudaGraphExec_t* out, int64_t* nodes) {
@@ -952,7 +972,7 @@ static int32_t ens_capture(FuGpuEnsHandle* h, int which, cudaGraphExec_t* out, i
     ENS_TRY(&h->last_error, cudaStreamBeginCapture(h->stream, cudaStreamCaptureModeThreadLocal));
     int32_t rc = FU_GPU_AGMG_OK;
     if (which == 1) rc = ens_body1(h);
-    else ens_body2(h);
+    else rc = ens_body2(h);
     cudaGraph_t graph = nullptr;
     cudaError_t err = cudaStreamEndCapture(h->stream, &graph);
     if (rc != FU_GPU_AGMG_OK) {
@@ -986,8 +1006,7 @@ static int32_t ens_run_body2(FuGpuEnsHandle* h) {
         h->launches++;
         return FU_GPU_AGMG_OK;
     }
-    ens_body2(h);
-    return FU_GPU_AGMG_OK;
+    return ens_body2(h);
 }
 
 static double ms_since(std::chrono::steady_clock::time_point t0) {
@@ -1023,7 +1042,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_create(const FuGpuEnsConfig* cfg, FuGpuEnsHan
         return FU_GPU_AGMG_ERR_NO_DEVICE;
     }
     const int dev = cfg->device_id >= 0 && cfg->device_id < count ? cfg->device_id : 0;
-    if (cudaSetDevice(dev) != cudaSuccess) {
+    const DeviceScope selected_device(dev);
+    if (selected_device.status() != cudaSuccess) {
         ens_set_error(nullptr, "fu_gpu_ens_create: cudaSetDevice failed");
         return FU_GPU_AGMG_ERR_NO_DEVICE;
     }
@@ -1045,6 +1065,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_create(const FuGpuEnsConfig* cfg, FuGpuEnsHan
     if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreate(&h->ev0) != cudaSuccess || cudaEventCreate(&h->ev1) != cudaSuccess) {
         ens_set_error(nullptr, "fu_gpu_ens_create: stream/event creation failed");
+        if (h->ev0) cudaEventDestroy(h->ev0);
+        if (h->ev1) cudaEventDestroy(h->ev1);
         if (h->stream) cudaStreamDestroy(h->stream);
         delete h;
         return FU_GPU_AGMG_ERR_CUDA;
@@ -1062,7 +1084,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_setup(FuGpuEnsHandle* h, int32_t n, const int
         return FU_GPU_AGMG_ERR_INVALID_ARG;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    cudaSetDevice(h->cfg.device_id);
+    const DeviceScope selected_device(h->cfg.device_id);
+    ENS_TRY(&h->last_error, selected_device.status());
     ens_free_device(h);
 
     // Validate the upper pattern and locate each row's diagonal.
@@ -1071,12 +1094,15 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_setup(FuGpuEnsHandle* h, int32_t n, const int
         return FU_GPU_AGMG_ERR_PATTERN;
     }
     const int32_t unnz = row_ptr[n];
-    std::vector<int32_t> udiag(n, -1);
+    // Validate every offset before using any of them to index the caller's column array.
     for (int32_t i = 0; i < n; ++i) {
-        if (row_ptr[i + 1] < row_ptr[i]) {
-            ens_set_error(&h->last_error, "row_ptr must be non-decreasing");
+        if (row_ptr[i + 1] <= row_ptr[i] || row_ptr[i + 1] > unnz) {
+            ens_set_error(&h->last_error, "row_ptr must be strictly increasing within nnz");
             return FU_GPU_AGMG_ERR_PATTERN;
         }
+    }
+    std::vector<int32_t> udiag(n, -1);
+    for (int32_t i = 0; i < n; ++i) {
         for (int32_t k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
             const int32_t j = col_idx[k];
             if (j < i || j >= n) {
@@ -1256,6 +1282,10 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_setup(FuGpuEnsHandle* h, int32_t n, const int
         }
     }
 #undef ENS_RC
+    // The pageable setup copies above run on the default stream and may
+    // return after staging. Publish only once the nonblocking update stream
+    // can safely consume every level and the active mask.
+    ENS_TRY(&h->last_error, cudaStreamSynchronize(nullptr));
     h->operator_complexity = nnz_sum / static_cast<double>(h->lv[0].nnz);
     h->ready = true;
     if (info) {
@@ -1278,7 +1308,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_update(FuGpuEnsHandle* h, const double* value
     }
     const auto t0 = std::chrono::steady_clock::now();
     const int B = h->B;
-    cudaSetDevice(h->cfg.device_id);
+    const DeviceScope selected_device(h->cfg.device_id);
+    ENS_TRY(&h->last_error, selected_device.status());
     for (int b = 0; b < B; ++b) {
         const double* v = values + static_cast<size_t>(b) * h->unnz;
         for (int32_t i = 0; i < h->n; ++i) {
@@ -1347,7 +1378,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_solve(FuGpuEnsHandle* h, const double* rhs, d
         ens_set_error(&h->last_error, "fu_gpu_ens_solve: call fu_gpu_ens_setup and fu_gpu_ens_update first");
         return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
     }
-    cudaSetDevice(h->cfg.device_id);
+    const DeviceScope selected_device(h->cfg.device_id);
+    ENS_TRY(&h->last_error, selected_device.status());
     const auto t0 = std::chrono::steady_clock::now();
     const int B = h->B;
     const int n = h->n;
@@ -1374,7 +1406,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_solve(FuGpuEnsHandle* h, const double* rhs, d
     ENS_TRY(&h->last_error, cudaMemcpyAsync(h->active, h->ones, sizeof(int32_t) * B, cudaMemcpyDeviceToDevice,
                                             h->stream));
     ENS_LAUNCH(h, k_dot, grid_for(n, kTile), blk, red, n, B, h->rhs, h->rhs, h->active, h->partial, h->ntiles);
-    ens_finalize(h, FIN_NORM);
+    GPU_RETURN_IF_ERROR(ens_finalize(h, FIN_NORM));
     ENS_TRY(&h->last_error, cudaMemcpyAsync(h->r, h->rhs, sizeof(double) * vn, cudaMemcpyDeviceToDevice, h->stream));
 
     std::vector<double> rr_h(B), bn_h(B);
@@ -1383,8 +1415,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_solve(FuGpuEnsHandle* h, const double* rhs, d
     int32_t rounds_used = 0;
     for (int round = 0; round <= h->cfg.polish_rounds; ++round) {
         // Start (or restart from the true residual): z = M r, rz = r . z, p = z.
-        ens_vcycle(h);
-        ens_finalize(h, FIN_RZ0);
+        GPU_RETURN_IF_ERROR(ens_vcycle(h));
+        GPU_RETURN_IF_ERROR(ens_finalize(h, FIN_RZ0));
         ENS_LAUNCH(h, k_copy_active, grid_for(n, kTile), blk, 0, n, B, h->z, h->p, h->active);
         while (loop_iters < h->cfg.max_iters) {
             int32_t rc = ens_run_body1(h);
@@ -1401,7 +1433,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_solve(FuGpuEnsHandle* h, const double* rhs, d
         const EnsDevLevel& f = h->lv[0];
         ENS_LAUNCH(h, k_residual, grid_for(n, kTile), blk, red, n, B, f.nnz, f.row_ptr, f.col_idx, f.val, h->xs,
                    h->rhs, h->r, h->partial, h->ntiles);
-        ens_finalize(h, FIN_TRUE);
+        GPU_RETURN_IF_ERROR(ens_finalize(h, FIN_TRUE));
         ENS_TRY(&h->last_error, cudaMemcpyAsync(rr_h.data(), h->rr, sizeof(double) * B, cudaMemcpyDeviceToHost,
                                                 h->stream));
         ENS_TRY(&h->last_error, cudaMemcpyAsync(bn_h.data(), h->bnorm, sizeof(double) * B, cudaMemcpyDeviceToHost,
@@ -1472,7 +1504,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_ens_solve(FuGpuEnsHandle* h, const double* rhs, d
 
 FU_GPU_AGMG_API void fu_gpu_ens_destroy(FuGpuEnsHandle* h) {
     if (!h) return;
-    cudaSetDevice(h->cfg.device_id);
+    const DeviceScope selected_device(h->cfg.device_id);
     ens_free_device(h);
     if (h->ev0) cudaEventDestroy(h->ev0);
     if (h->ev1) cudaEventDestroy(h->ev1);

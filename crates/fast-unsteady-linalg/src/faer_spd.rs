@@ -37,6 +37,7 @@ use crate::faer_subtree::{self, FactorConfig, SubtreePlan};
 use crate::fp_mode;
 use crate::nd_order;
 pub use crate::nd_order::NdParams;
+use crate::settings;
 use crate::spd_reuse::{self, Lru};
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
@@ -164,11 +165,6 @@ impl ReuseOptions {
 
     pub fn from_env() -> Self {
         let d = Self::default();
-        let on = |name: &str, default: bool| {
-            std::env::var(name).map_or(default, |v| {
-                !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off"))
-            })
-        };
         let parse_usize = |name: &str, default: usize| {
             std::env::var(name)
                 .ok()
@@ -183,14 +179,14 @@ impl ReuseOptions {
                 .unwrap_or(default)
         };
         Self {
-            enabled: on("FAST_UNSTEADY_FAER_REUSE", d.enabled),
+            enabled: settings::switch("FAST_UNSTEADY_FAER_REUSE", d.enabled),
             min_rows: parse_usize("FAST_UNSTEADY_FAER_REUSE_MIN_ROWS", d.min_rows),
             tau: parse_f64("FAST_UNSTEADY_FAER_REUSE_TAU", d.tau),
             cross_rmax: parse_f64("FAST_UNSTEADY_FAER_REUSE_CROSS_RMAX", d.cross_rmax),
             within_step_tau: parse_f64("FAST_UNSTEADY_FAER_REUSE_WITHIN_TAU", d.within_step_tau),
             within_rmax: parse_f64("FAST_UNSTEADY_FAER_REUSE_WITHIN_RMAX", d.within_rmax),
             within_max_gt2: parse_usize("FAST_UNSTEADY_FAER_REUSE_WITHIN_GT2", d.within_max_gt2),
-            diag_scale: on("FAST_UNSTEADY_FAER_REUSE_DIAG_SCALE", d.diag_scale),
+            diag_scale: settings::switch("FAST_UNSTEADY_FAER_REUSE_DIAG_SCALE", d.diag_scale),
             max_iters: parse_usize("FAST_UNSTEADY_FAER_REUSE_MAX_ITERS", d.max_iters).max(1),
             abort_iter1: parse_f64("FAST_UNSTEADY_FAER_REUSE_ABORT1", d.abort_iter1),
             abort_iter2: parse_f64("FAST_UNSTEADY_FAER_REUSE_ABORT2", d.abort_iter2),
@@ -239,17 +235,46 @@ impl Default for WoodburyOptions {
     }
 }
 
+/// `FAST_UNSTEADY_FAER_WOODBURY`: a switch, or the largest rank as a number.
+pub(crate) fn woodbury_rank(get: settings::Env) -> Result<Option<usize>, settings::InvalidSetting> {
+    settings::read(
+        get,
+        "FAST_UNSTEADY_FAER_WOODBURY",
+        "a switch (on is a rank of 128) or the largest rank, an integer",
+        |s| match settings::flag(s) {
+            Some(true) => Some(DEFAULT_WOODBURY_RANK),
+            Some(false) => Some(0),
+            None => s.parse().ok(),
+        },
+    )
+}
+
+/// `FAST_UNSTEADY_FAER_COMP_SPLIT`: a switch, `oneshot` or `all`.
+pub(crate) fn comp_split(
+    get: settings::Env,
+) -> Result<Option<CompSplitMode>, settings::InvalidSetting> {
+    settings::read(
+        get,
+        "FAST_UNSTEADY_FAER_COMP_SPLIT",
+        "off, oneshot (or partial), or all (or on)",
+        |s| match s.to_ascii_lowercase().as_str() {
+            "oneshot" | "partial" => Some(CompSplitMode::OneShot),
+            "all" => Some(CompSplitMode::All),
+            other => settings::flag(other).map(|on| {
+                if on {
+                    CompSplitMode::All
+                } else {
+                    CompSplitMode::Off
+                }
+            }),
+        },
+    )
+}
+
 impl WoodburyOptions {
     pub fn from_env() -> Self {
         let d = Self::default();
-        let max_rank = std::env::var("FAST_UNSTEADY_FAER_WOODBURY").map_or(d.max_rank, |v| {
-            let v = v.trim();
-            if v.eq_ignore_ascii_case("on") || v == "1" {
-                DEFAULT_WOODBURY_RANK
-            } else {
-                v.parse::<usize>().unwrap_or(0)
-            }
-        });
+        let max_rank = settings::or_default(woodbury_rank(&settings::process_env), d.max_rank);
         let number = |name: &str, default: f64| {
             std::env::var(name)
                 .ok()
@@ -267,7 +292,7 @@ impl WoodburyOptions {
             refine_tol: number("FAST_UNSTEADY_FAER_WOODBURY_REFINE_TOL", d.refine_tol),
             max_amplification: number("FAST_UNSTEADY_FAER_WOODBURY_AMP", d.max_amplification),
             shadow: spd_reuse::STATS
-                && std::env::var("FAST_UNSTEADY_FAER_WOODBURY_SHADOW").is_ok_and(|v| v == "1"),
+                && settings::switch("FAST_UNSTEADY_FAER_WOODBURY_SHADOW", d.shadow),
             ..d
         }
     }
@@ -398,11 +423,6 @@ impl Default for FaerOptions {
 impl FaerOptions {
     pub fn from_env() -> Self {
         let d = Self::default();
-        let on = |name: &str, default: bool| {
-            std::env::var(name).map_or(default, |v| {
-                !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off"))
-            })
-        };
         let supernodal = std::env::var("FAST_UNSTEADY_FAER_SUPERNODAL")
             .ok()
             .and_then(|v| match v.as_str() {
@@ -501,51 +521,41 @@ impl FaerOptions {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(d.small_update);
-        let comp_split =
-            std::env::var("FAST_UNSTEADY_FAER_COMP_SPLIT")
-                .ok()
-                .map_or(d.comp_split, |v| {
-                    let s = v.trim();
-                    if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("off") {
-                        CompSplitMode::Off
-                    } else if s.eq_ignore_ascii_case("oneshot") || s.eq_ignore_ascii_case("partial")
-                    {
-                        CompSplitMode::OneShot
-                    } else {
-                        CompSplitMode::All
-                    }
-                });
+        let comp_split = settings::or_default(comp_split(&settings::process_env), d.comp_split);
         Self {
-            direct: on("FAST_UNSTEADY_FAER_DIRECT", d.direct),
+            direct: settings::switch("FAST_UNSTEADY_FAER_DIRECT", d.direct),
             supernodal,
-            small_rhs: on("FAST_UNSTEADY_FAER_SMALL_RHS", d.small_rhs),
+            small_rhs: settings::switch("FAST_UNSTEADY_FAER_SMALL_RHS", d.small_rhs),
             ordering,
             nd,
-            tuned_relax: on("FAST_UNSTEADY_FAER_TUNED_RELAX", d.tuned_relax),
-            fast_1rhs_solve: on("FAST_UNSTEADY_FAER_FAST_1RHS", d.fast_1rhs_solve),
+            tuned_relax: settings::switch("FAST_UNSTEADY_FAER_TUNED_RELAX", d.tuned_relax),
+            fast_1rhs_solve: settings::switch("FAST_UNSTEADY_FAER_FAST_1RHS", d.fast_1rhs_solve),
             threads,
             par_min_rows,
-            subtree: on("FAST_UNSTEADY_FAER_SUBTREE", d.subtree),
-            top_parallel: on("FAST_UNSTEADY_FAER_TOP_PARALLEL", d.top_parallel),
-            top_chunked: on("FAST_UNSTEADY_FAER_TOP_CHUNKED", d.top_chunked),
+            subtree: settings::switch("FAST_UNSTEADY_FAER_SUBTREE", d.subtree),
+            top_parallel: settings::switch("FAST_UNSTEADY_FAER_TOP_PARALLEL", d.top_parallel),
+            top_chunked: settings::switch("FAST_UNSTEADY_FAER_TOP_CHUNKED", d.top_chunked),
             small_update,
-            flush_subnormals: on("FAST_UNSTEADY_FAER_FLUSH_SUBNORMALS", d.flush_subnormals),
-            strip_diag: on("FAST_UNSTEADY_FAER_STRIP_DIAG", d.strip_diag),
+            flush_subnormals: settings::switch(
+                "FAST_UNSTEADY_FAER_FLUSH_SUBNORMALS",
+                d.flush_subnormals,
+            ),
+            strip_diag: settings::switch("FAST_UNSTEADY_FAER_STRIP_DIAG", d.strip_diag),
             strip_min_rows,
             strip_max_frac,
             strip_halo,
-            strip_induced: on("FAST_UNSTEADY_FAER_STRIP_INDUCED", d.strip_induced),
-            zero_prune: on("FAST_UNSTEADY_FAER_ZERO_PRUNE", d.zero_prune),
-            block_sparse: on("FAST_UNSTEADY_FAER_BLOCK_SPARSE", d.block_sparse),
-            par_top_solve: on("FAST_UNSTEADY_FAER_PAR_TOP_SOLVE", d.par_top_solve),
+            strip_induced: settings::switch("FAST_UNSTEADY_FAER_STRIP_INDUCED", d.strip_induced),
+            zero_prune: settings::switch("FAST_UNSTEADY_FAER_ZERO_PRUNE", d.zero_prune),
+            block_sparse: settings::switch("FAST_UNSTEADY_FAER_BLOCK_SPARSE", d.block_sparse),
+            par_top_solve: settings::switch("FAST_UNSTEADY_FAER_PAR_TOP_SOLVE", d.par_top_solve),
             comp_split,
             tile_ic_delta,
             tile_ic_tol,
             tile_ic_max_iters,
-            diag: on("FAST_UNSTEADY_FAER_DIAG", d.diag),
+            diag: settings::switch("FAST_UNSTEADY_FAER_DIAG", d.diag),
             reuse: ReuseOptions::from_env(),
             woodbury: WoodburyOptions::from_env(),
-            path_refactor: on("FAST_UNSTEADY_FAER_PATH_REFACTOR", d.path_refactor),
+            path_refactor: settings::switch("FAST_UNSTEADY_FAER_PATH_REFACTOR", d.path_refactor),
         }
     }
 
@@ -675,6 +685,8 @@ pub struct FaerSpdSolver {
     /// The caller's [`LinearSolver::hint_next_solve`] for the next solve: the matrix is the
     /// last one with new diagonal entries only (a later Newton iterate of the same step).
     diag_only_hint: bool,
+    /// The reuse counters of the solve this solver belongs to.
+    counters: spd_reuse::HandleCounters,
     #[cfg(feature = "solver-stats")]
     shadow: Option<shadow::Candidates>,
 }
@@ -872,6 +884,19 @@ struct Analysis {
 }
 
 impl Analysis {
+    /// Make the solvers kept inside this analysis count for the solve that now holds it.
+    fn count_in(&mut self, counters: &spd_reuse::HandleCounters) {
+        if let Some(stripped) = &mut self.stripped {
+            stripped.sub_solver.counters = counters.clone();
+        }
+        if let Some(split) = &mut self.comp_split {
+            let blocks = split.blocks.iter_mut().map(|block| &mut block.solver);
+            for solver in blocks.chain(split.cache.values_mut()) {
+                solver.counters = counters.clone();
+            }
+        }
+    }
+
     fn path_refactor(&self) -> bool {
         self.base_options.path_refactor
             && self.pattern.n >= PATH_REFACTOR_MIN_ROWS
@@ -1164,9 +1189,16 @@ impl FaerSpdSolver {
             one_shot_comp: None,
             own_options: Some(options),
             diag_only_hint: false,
+            counters: spd_reuse::HandleCounters::default(),
             #[cfg(feature = "solver-stats")]
             shadow: None,
         }
+    }
+
+    /// The reuse counters this solver adds to: its own, or those of the
+    /// [`spd_reuse::Counters::install`] scope it was built in.
+    pub fn reuse_stats(&self) -> spd_reuse::CacheStats {
+        self.counters.stats()
     }
 
     /// The factor values of the last factorization.
@@ -1265,7 +1297,10 @@ impl FaerSpdSolver {
             let key = spd_reuse::csr_key(&analysis.pattern);
             let bytes = analysis.bytes();
             let options = spd_reuse::options();
-            let evicted = PARKED.with(|p| p.borrow_mut().put(key, analysis, bytes, options));
+            let evicted = PARKED.with(|p| {
+                p.borrow_mut()
+                    .put(key, analysis, bytes, options, &self.counters)
+            });
             for _ in evicted {
                 spd_reuse::count("faer.cache_evict");
             }
@@ -1360,7 +1395,7 @@ impl FaerSpdSolver {
         if !a.reuse_active && track && a.factored && spd_reuse::bitwise_equal(&a.input, values) {
             spd_reuse::count("faer.values_equal_last_factor");
             if options.skip_equal {
-                spd_reuse::note_skipped_factorization();
+                self.counters.note_skipped_factorization();
                 return Ok(());
             }
         }
@@ -1568,7 +1603,7 @@ impl FaerSpdSolver {
         // Fast bitwise-equal shortcut against the factored matrix.
         if spd_reuse::options().skip_equal && spd_reuse::bitwise_equal(&a.input, values) {
             spd_reuse::count("faer.values_equal_last_factor");
-            spd_reuse::note_skipped_factorization();
+            self.counters.note_skipped_factorization();
             a.reuse_active = false;
             let _timer = spd_reuse::timer("faer.solve");
             let _flush = fp_mode::Scope::new(a.flush, a.factor_threads > 1);
@@ -1675,7 +1710,7 @@ impl FaerSpdSolver {
                 });
                 spd_reuse::count_by("faer.reuse.pcg_iters", iters as u64);
                 spd_reuse::count_by("faer.reuse.pcg_hit_iters", iters as u64);
-                spd_reuse::note_skipped_factorization();
+                self.counters.note_skipped_factorization();
                 a.reuse_chain += 1;
                 a.reuse_active = true;
                 remember(&mut a.current_values, values, true);
@@ -1871,7 +1906,7 @@ impl FaerSpdSolver {
         });
         spd_reuse::count_by("faer.woodbury.rank_sum", rank as u64);
         spd_reuse::count_by("faer.woodbury.path_cols", a.woodbury.path_cols() as u64);
-        spd_reuse::note_skipped_factorization();
+        self.counters.note_skipped_factorization();
         Ok(true)
     }
 
@@ -3527,7 +3562,7 @@ impl LinearSolver for FaerSpdSolver {
                 let key = spd_reuse::csr_key(pattern);
                 spd_reuse::pattern("faer", key);
                 spd_reuse::count("faer.cache_hit");
-                spd_reuse::note_hit(true);
+                self.counters.note_hit(true);
             }
             return Ok(());
         }
@@ -3539,16 +3574,18 @@ impl LinearSolver for FaerSpdSolver {
             spd_reuse::pattern("faer", key);
             if cached {
                 self.park();
-                if let Some(found) =
+                if let Some(mut found) =
                     PARKED.with(|p| p.borrow_mut().take(key, |a| &a.pattern == pattern))
                 {
                     spd_reuse::count("faer.cache_hit");
-                    spd_reuse::note_hit(true);
+                    self.counters.note_hit(true);
+                    // The solve that parked it may be another one.
+                    found.count_in(&self.counters);
                     self.analysis = Some(found);
                     return Ok(());
                 }
                 spd_reuse::count("faer.cache_miss");
-                spd_reuse::note_hit(false);
+                self.counters.note_hit(false);
             }
         }
         let _timer = spd_reuse::timer("faer.symbolic");
@@ -4068,6 +4105,7 @@ mod tests {
             one_shot_comp: None,
             own_options: None,
             diag_only_hint: false,
+            counters: Default::default(),
             #[cfg(feature = "solver-stats")]
             shadow: None,
         };
@@ -4163,6 +4201,7 @@ mod tests {
             one_shot_comp: None,
             own_options: None,
             diag_only_hint: false,
+            counters: Default::default(),
             #[cfg(feature = "solver-stats")]
             shadow: None,
         };
@@ -4229,6 +4268,64 @@ mod tests {
         solver.factor(matrix).unwrap();
         solver.solve(&rhs, &mut x).unwrap();
         (solver.factor_values_slice().unwrap().to_vec(), x)
+    }
+
+    /// Two solves that run at once, step for step, each report their own counts alone; a later
+    /// solve on one of the threads reuses its parked analysis and starts from zero.
+    #[test]
+    fn solves_at_once_do_not_count_into_each_other() {
+        let step = std::sync::Barrier::new(2);
+        let solve = |side: usize, repeats: u64| {
+            let counters = std::sync::Arc::new(spd_reuse::Counters::default());
+            counters.install(|| {
+                let (a, b) = (grid(side, 1), grid(side + 1, 2));
+                let mut solver = FaerSpdSolver::default();
+                for round in 0..40 {
+                    step.wait();
+                    // Two new patterns, then the parked one of each in turn.
+                    let matrix = if round % 2 == 0 { &a } else { &b };
+                    solver.analyze(&matrix.pattern).unwrap();
+                    for _ in 0..=repeats {
+                        run(&mut solver, matrix);
+                    }
+                }
+                assert_eq!(solver.reuse_stats(), counters.stats());
+            });
+            counters.stats()
+        };
+        let expected = |repeats: u64, stats: spd_reuse::CacheStats| spd_reuse::CacheStats {
+            hits: 38,
+            misses: 2,
+            // A parked factor keeps its values, so only the first factor of each pattern is new.
+            skipped_factorizations: 40 * (repeats + 1) - 2,
+            peak_bytes: stats.peak_bytes,
+            ..Default::default()
+        };
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| solve(6, 0));
+            let other = scope.spawn(|| solve(20, 3));
+            let (one, other) = (one.join().unwrap(), other.join().unwrap());
+            assert_eq!(one, expected(0, one));
+            assert_eq!(other, expected(3, other));
+            assert!(0 < one.peak_bytes && one.peak_bytes < other.peak_bytes);
+        });
+
+        let matrix = grid(9, 5);
+        let count = || {
+            let counters = std::sync::Arc::new(spd_reuse::Counters::default());
+            counters.install(|| run(&mut analysed(&matrix), &matrix));
+            counters.stats()
+        };
+        let (first, second) = (count(), count());
+        assert_eq!((first.hits, first.misses), (0, 1));
+        assert_eq!((second.hits, second.misses), (1, 0));
+        assert_eq!(second.skipped_factorizations, 1);
+    }
+
+    fn analysed(matrix: &CsrMatrix) -> FaerSpdSolver {
+        let mut solver = FaerSpdSolver::default();
+        solver.analyze(&matrix.pattern).unwrap();
+        solver
     }
 
     fn supernodal_options(threads: usize, subtree: bool) -> FaerOptions {

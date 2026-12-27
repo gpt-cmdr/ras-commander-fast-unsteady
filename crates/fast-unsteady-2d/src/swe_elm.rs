@@ -7,15 +7,23 @@
 pub mod advection;
 pub mod boundary;
 pub(crate) mod courant;
+mod internal_lines;
 pub mod model;
 pub mod partial;
 pub mod pressure;
+#[cfg(feature = "gpu-amg")]
+mod resident;
 pub mod step;
 pub mod terminal;
+#[cfg(all(test, feature = "faer"))]
+pub(crate) mod test_strip;
 pub mod velocity;
+pub mod warmup_fork;
+mod weir;
 
 // One-core Windows products use four terms per group and add the scalar tail
 // in descending position order.
+#[inline(always)]
 fn ordered_row_product(start: usize, end: usize, term: impl Fn(usize) -> f64) -> f64 {
     let tail = end - (end - start) % 4;
     let mut dot = 0.0;
@@ -32,6 +40,7 @@ fn ordered_row_product(start: usize, end: usize, term: impl Fn(usize) -> f64) ->
 
 /// Project a reconstructed Cartesian velocity onto the face normal and its
 /// counterclockwise tangent. The normal points from face cell 0 to cell 1.
+#[inline(always)]
 pub fn face_velocity_components(velocity: [f64; 2], normal: [f64; 2]) -> [f64; 2] {
     let [u, v] = velocity;
     let [nx, ny] = normal;

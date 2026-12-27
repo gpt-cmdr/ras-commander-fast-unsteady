@@ -161,6 +161,49 @@ pub struct InlineOptIns {
     pub gate_regimes: bool,
 }
 
+/// Gives each pool without a starting level the level [`LateralWeir::start_level`] finds from the
+/// lateral structure that is open to it, and leaves it at its minimum when none is. A pool that
+/// two structures would set, or that a reach end needs before the profile exists, is refused.
+///
+/// [`LateralWeir::start_level`]: crate::lateral_weir::LateralWeir::start_level
+fn set_unset_levels<'a>(
+    pools: &mut [crate::storage::Pool],
+    net: &Network,
+    laterals: impl Iterator<Item = &'a crate::lateral_weir::LateralWeir> + Clone,
+    steady: Option<&SteadyModel>,
+    ic: &InitialState,
+) -> Result<(), Refusal> {
+    for (index, pool) in pools.iter_mut().enumerate().filter(|(_, pool)| pool.unset) {
+        let attached = net.reaches.iter().any(|reach| {
+            [&reach.upstream, &reach.downstream]
+                .into_iter()
+                .any(|end| matches!(end, EndKind::StorageStage { .. }))
+        });
+        let mut levels = Vec::new();
+        for weir in laterals
+            .clone()
+            .filter(|weir| weir.pool_index() == Some(index))
+        {
+            let steady = steady.ok_or_else(|| Refusal::invalid("missing steady geometry"))?;
+            levels.extend(weir.start_level(steady, &ic.z, &ic.q, pool.minimum)?);
+        }
+        if attached || levels.len() > 1 {
+            return Err(Refusal::unsupported(
+                "storage.unset_level",
+                format!(
+                    "the plan gives pool {:?} no starting level and more than one is possible",
+                    pool.name
+                ),
+                "P2",
+            ));
+        }
+        if let [level] = levels[..] {
+            pool.start_at(level);
+        }
+    }
+    Ok(())
+}
+
 impl Model {
     /// Attaches the Modified Puls region of the execution sidecar, when it has one (opt-in,
     /// unqualified). Routed sections start at their rating stage for the initial flow. A plan
@@ -437,9 +480,13 @@ impl Model {
         let upstream_mesh = direct_end == Some(direct::DirectEnd::Upstream);
         let downstream_mesh = direct_end == Some(direct::DirectEnd::Downstream);
         let s = &b.summary;
-        // The 1D engine and the 1D + 2D coupling are qualified under the 7.0 rule set only. The
-        // CLI refuses other rule sets first; this keeps direct library callers from solving them.
-        if s.ruleset != Some(RuleSet::Hecras70) {
+        // The river layout is qualified under both rule sets, the 1D + 2D coupling under the 7.0
+        // rule set only. The CLI refuses the others first; this keeps direct library callers from
+        // solving them.
+        let admitted = s
+            .ruleset
+            .is_some_and(|rules| layout == Layout::River || rules.admits_coupled());
+        if !admitted {
             let key = match s.ruleset {
                 Some(RuleSet::Hecras66) => "ruleset.hecras_6_6",
                 _ => "ruleset.unsupported",
@@ -447,7 +494,7 @@ impl Model {
             return Err(Refusal::unsupported(
                 key,
                 format!(
-                    "{}: the 1D engine is qualified under the HEC-RAS 7.0 rule set only",
+                    "{}: the 1D engine is not qualified under this rule set and layout",
                     s.file_version
                 ),
                 "out of scope",
@@ -485,6 +532,10 @@ impl Model {
             .iter()
             .any(|g| g == "2D Flow Areas");
         let mut params = Params::from_plan_layout(&s.plan_parameters, comp, outi, one_d_only)?;
+        if one_d_only && s.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66) {
+            params.enter_warmup_step();
+            params.overflow_ends_step = true;
+        }
         let initial_attrs = h.attrs("Event Conditions/Unsteady/Initial Conditions")?;
         let restart_start =
             initial_attrs.get("Startup Mode").and_then(|v| v.as_text()) == Some("Restart File");
@@ -584,24 +635,29 @@ impl Model {
         let gated_pool_pair = fast_unsteady_bundle::storage_connection::inline_with_gated_pair(h)?;
         let storage_weir_family =
             compound || gated_pool_pair || fast_unsteady_bundle::storage_connection::supported(h)?;
-        // Rated crossings beside several pool laterals, only when the caller opted in.
-        let pool_network = if forms.pool_network && layout == Layout::River && !storage_weir_family
-        {
-            fast_unsteady_bundle::lateral_weir::pool_network(h)?
+        // Rated crossings beside several pool laterals, only when the caller opted in; under the
+        // 6.6 rule set, any structure network no dedicated form covers.
+        let pool_network = if layout == Layout::River && !storage_weir_family {
+            fast_unsteady_bundle::lateral_weir::network(h, s.ruleset, forms.pool_network)?
         } else {
             None
         };
         // End type 5: a storage area heads the reach.
         let pool_head = pool_network.is_some() && upstream_type.contains(&5);
+        // 6.6 numbers the storage rows among the section rows, so the network binds them by table.
+        let hecras_6_6 = s.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66);
+        let interior_pools =
+            pool_network.is_some() && hecras_6_6 && storage_rows.iter().any(|&row| row != 0);
+        let pools_by_table = compound || pool_head || interior_pools;
         let sa = "Geometry/GeomPreprocess/Storage Areas";
         let nsac = if bound_pools {
             vec![0; storage_rows.len()]
-        } else if compound || pool_head {
+        } else if pools_by_table {
             i32s(&format!("{sa}/NSAC"))?
         } else {
             Vec::new()
         };
-        let nsacon = if compound || pool_head {
+        let nsacon = if pools_by_table && nsac.iter().any(|&count| count != 0) {
             i32s(&format!("{sa}/NSACON"))?
         } else {
             Vec::new()
@@ -621,7 +677,7 @@ impl Model {
             &f32s(&format!("{RC}/QSIGNU"))?,
             &f32s(&format!("{RC}/QSIGND"))?,
             width,
-            if compound || pool_head || bound_pools {
+            if pools_by_table || bound_pools {
                 storage_rows
             } else {
                 &[]
@@ -672,6 +728,9 @@ impl Model {
         let pool_links = pool_network
             .as_ref()
             .map_or(&[][..], |net| net.links.as_slice());
+        let rated_links = pool_network
+            .as_ref()
+            .map_or(&[][..], |net| net.rated.as_slice());
         let mut additional_lateral_weirs = Vec::new();
         let mut lateral_weir = if let Some(ids) = listed_laterals {
             let network = pool_network.is_some();
@@ -749,7 +808,7 @@ impl Model {
                     served.entry(pool).or_insert(0);
                 }
             }
-            for &link in pool_links {
+            for &link in pool_links.iter().chain(rated_links) {
                 for pool in crate::storage_connection::link_pools(h, link)? {
                     served.entry(pool).or_insert(0);
                 }
@@ -763,6 +822,7 @@ impl Model {
         pool_rows.sort_unstable();
         if nrow != 2 * nodes + pool_rows.len()
             || (!compound
+                && !interior_pools
                 && !pool_rows
                     .iter()
                     .map(|&r| r as usize)
@@ -825,10 +885,19 @@ impl Model {
             inline_opt_ins,
             params.gravity,
         )?;
-        if inline_opt_ins.gate_trials {
+        // HEC-RAS 6.6 starts the headwater search from these trials (BaldEagle p01, ContExp p01,
+        // p03 and p04: the start profile is bitwise with them, 0.0025 ft off without).
+        if inline_opt_ins.gate_trials || hecras_6_6 {
             inline_overflows
                 .iter_mut()
                 .for_each(crate::structure_path::InlineOverflow::use_gate_trials);
+        }
+        // The start rows of BaldEagleDamBrk p03 to p11 (6.6) come from a search that begins at the
+        // gate sill.
+        if hecras_6_6 {
+            inline_overflows
+                .iter_mut()
+                .for_each(crate::structure_path::InlineOverflow::use_sill_start);
         }
         if forms.breach && layout == Layout::River {
             let refusal = |detail: String| Refusal::unsupported(crate::breach::KEY, detail, "P2");
@@ -928,7 +997,10 @@ impl Model {
         // The lateral reader has accepted every internal boundary of a coupled layout, so its
         // lateral rows may sit beside the rated crossings, as in the direct mesh layout.
         let validated = if pool_network.is_some() {
-            crate::structure_bridge::VALIDATED_NETWORK
+            match s.ruleset {
+                Some(RuleSet::Hecras66) => crate::structure_bridge::VALIDATED_NETWORK_66,
+                _ => crate::structure_bridge::VALIDATED_NETWORK,
+            }
         } else if coupled || direct_mesh_inflow {
             crate::structure_bridge::VALIDATED_LATERALS
         } else {
@@ -1072,10 +1144,12 @@ impl Model {
         } else if bound_pools {
             // Pools bound beside a mesh may be unauthored; they start empty at their minimum.
             UnsetLevel::Empty
+        } else if hecras_6_6 && (pool_network.is_some() || lateral_weir.is_some()) {
+            UnsetLevel::River
         } else {
             UnsetLevel::Refuse
         };
-        let storage = crate::storage::read(
+        let mut storage = crate::storage::read(
             b,
             active_storage_rows,
             pool_inflows,
@@ -1106,7 +1180,7 @@ impl Model {
                 || pump.station.has_ramps()
                 || core_switches.pump_switch_accepted_stage
         });
-        if (storage_weir_family || lateral_pool.is_some())
+        if (storage_weir_family || lateral_pool.is_some() || !rated_links.is_empty())
             && (!params.zsatol.is_finite() || params.zsatol <= 0.0)
         {
             return Err(Refusal::invalid(
@@ -1120,6 +1194,7 @@ impl Model {
                 &profile,
                 params.gravity,
                 gated_pool_pair,
+                None,
             )?;
             if storage.iter().enumerate().any(|(i, pool)| {
                 pool.row.is_some() && !weirs.iter().any(|weir| weir.pools.contains(&i))
@@ -1132,7 +1207,21 @@ impl Model {
             }
             weirs
         } else {
-            crate::storage_connection::read_links(b, &storage, &profile, pool_links)?
+            let mut links =
+                crate::storage_connection::read_links(b, &storage, &profile, pool_links)?;
+            if !rated_links.is_empty() {
+                links.extend(crate::storage_connection::read(
+                    b,
+                    &storage,
+                    &profile,
+                    params.gravity,
+                    false,
+                    Some(rated_links),
+                )?);
+                // Results list a pool's connections in geometry order.
+                links.sort_by_key(|link| link.structure);
+            }
+            links
         };
         let rules = inline_overflows
             .iter()
@@ -1259,8 +1348,7 @@ impl Model {
                 &net,
                 &stations,
                 &params,
-                has_crossings,
-                has_laterals,
+                [has_crossings, has_laterals, hecras_6_6],
             )
             .map(|mut steady| {
                 // Mesh laterals need the lateral sidecar records but not the finite-difference
@@ -1269,7 +1357,7 @@ impl Model {
                 Some(steady)
             })
         } else if bridges.is_empty() {
-            SteadyModel::build(sidecar, &net, &stations, &params).map(Some)
+            SteadyModel::build(sidecar, &net, &stations, &params, hecras_6_6).map(Some)
         } else {
             Ok(None)
         };
@@ -1296,13 +1384,17 @@ impl Model {
                 .as_ref()
                 .is_some_and(|weir| weir.pool_index().is_some() && weir.uses_initial_ratio());
         let startup_weir = lateral_weir.as_ref().filter(|_| {
-            !direct_mesh_inflow
+            // HEC-RAS 6.6 with warm-up steps leaves every lateral exchange to them, however
+            // large it is (LatMultXS p01 with its crest cut below the river at the start).
+            !(hecras_6_6 && params.warmup_steps > 0)
+                && !direct_mesh_inflow
                 && !compound
                 && pump.is_none()
                 && !lateral_warmup
                 && lateral_rules.is_none()
         });
         let mut restart = None;
+        let mut prescribed_start = false;
         let (ic, steady, steady_state, initial_pool_spill, inline_starts) = match ic_oracle {
             None if restart_start => {
                 if !storage.is_empty() || !inline_overflows.is_empty() || lateral_weir.is_some() {
@@ -1341,6 +1433,7 @@ impl Model {
                     q: saved.flow,
                     source: crate::initial::IcSource::RestartFile,
                     flows_match_oracle: None,
+                    entered: None,
                 };
                 restart = Some(RestartStages {
                     sections: saved.stage,
@@ -1396,12 +1489,21 @@ impl Model {
                     stage,
                     &storage,
                 )?;
+                prescribed_start = prof.prescribed;
                 (ic, Some(steady), prof.state, spill, prof.inline_starts)
             }
         };
+        set_unset_levels(
+            &mut storage,
+            &net,
+            lateral_weir.iter().chain(&additional_lateral_weirs),
+            steady.as_ref(),
+            &ic,
+        )?;
         // The computed start checks only the first lateral weir for flow at time zero. In the
         // pool network, hold every further weir to the same test.
         if pool_network.is_some()
+            && !prescribed_start
             && startup_weir.is_some()
             && additional_lateral_weirs
                 .iter()

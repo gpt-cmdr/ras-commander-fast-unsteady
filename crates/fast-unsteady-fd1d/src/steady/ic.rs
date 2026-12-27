@@ -258,13 +258,16 @@ pub fn read_network_boundaries(
     text: &str,
     net: &Network,
 ) -> Result<(Vec<IcBoundary>, Vec<IcRating>), Refusal> {
-    read_network_boundaries_with_pools(text, net, &[])
+    read_network_boundaries_with_pools(text, net, &[], false)
 }
 
+/// [`read_network_boundaries`] with the pools the reach ends attach to. `prescribed` says that the
+/// start stage of every section is given, so an upstream end may carry a known-stage card.
 pub(crate) fn read_network_boundaries_with_pools(
     text: &str,
     net: &Network,
     pools: &[crate::storage::Pool],
+    prescribed: bool,
 ) -> Result<(Vec<IcBoundary>, Vec<IcRating>), Refusal> {
     let (cards, ratings) = read_ic_cards(text, external_cards(net), !net.downstream_mesh)?;
     let mut cards = cards.into_iter();
@@ -272,7 +275,10 @@ pub(crate) fn read_network_boundaries_with_pools(
     for (r, reach) in net.reaches.iter().enumerate() {
         if reach.upstream == EndKind::External
             && !(r == 0 && net.upstream_mesh)
-            && cards.next() != Some(IcBoundary::Junction)
+            && !matches!(
+                (cards.next(), prescribed),
+                (Some(IcBoundary::Junction), _) | (Some(IcBoundary::KnownWs { .. }), true)
+            )
         {
             return Err(Refusal::unsupported(
                 "ic.upstream_type",
@@ -313,6 +319,8 @@ pub(crate) fn read_network_boundaries_with_pools(
 /// The computed initial profile.
 #[derive(Debug, Clone)]
 pub struct IcProfile {
+    /// The plan prescribes the start stage of every section above the external downstream ends.
+    pub(crate) prescribed: bool,
     pub z: Vec<f32>,
     /// Standard-step iterations per node (`-1` at a normal-depth boundary).
     pub iterations: Vec<i32>,
@@ -589,7 +597,9 @@ pub(crate) fn compute_pass(
                     known_ws: None,
                     junction_ratio: Some(junction_ratio(q[d], q[b])),
                 };
-                let res = if mixed {
+                // With prescribed starts the critical depth of the end section comes first.
+                let critical_first = mixed || xs[b].prescribed.is_some();
+                let res = if critical_first {
                     ctx.initial_step(&mut st, &jxs, q[b], &dn, opts)?
                 } else {
                     ctx.step(&mut st, &jxs, q[b], &dn, opts)?
@@ -602,7 +612,7 @@ pub(crate) fn compute_pass(
                 hyd[b] = Some(h);
                 if let Some(controls) = &mut controls {
                     controls[b] = res.critical.is_some_and(|(ws, _)| h.ws == ws);
-                } else {
+                } else if !critical_first {
                     let _ = ctx.critical(&mut st, &xs[b], q[b]);
                 }
             }
@@ -621,6 +631,19 @@ pub(crate) fn compute_pass(
                     "zero initial flow",
                     "P1",
                 ));
+            }
+            if let Some(ws) = xs[i].prescribed {
+                // The section on the upstream side of a structure keeps its stage. Elsewhere
+                // critical depth replaces a stage below it or close to critical flow.
+                let structure = bridges.contains_key(&i) || inline.iter().any(|s| s.upstream == i);
+                let (crit, critical_hyd, _) = ctx.critical(&mut st, &xs[i], q[i])?;
+                let mut h = ctx.hyd(&xs[i], ws, q[i]);
+                if !structure && (ws < crit || 0.85 <= h.froude) {
+                    h = critical_hyd;
+                }
+                z[i] = h.ws;
+                hyd[i] = Some(h);
+                continue;
             }
             if let Some(spillway) = inline.iter().find(|s| s.upstream == i) {
                 if spillway.prescribed_start_stage.is_some() {
@@ -743,6 +766,7 @@ pub(crate) fn compute_pass(
     }
     Ok(IcProfile {
         inline_starts,
+        prescribed: xs.iter().any(|x| x.prescribed.is_some()),
         z,
         iterations: its,
         state: st,

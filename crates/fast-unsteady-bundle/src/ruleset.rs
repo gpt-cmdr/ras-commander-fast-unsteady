@@ -9,12 +9,13 @@
 //! | Rule set | `File Version` prefix | Routes | Status |
 //! |---|---|---|---|
 //! | [`RuleSet::Hecras70`] | `HEC-RAS 7.0` | all | qualified (see `equivalence/evidence.json`) |
-//! | [`RuleSet::Hecras66`] | `HEC-RAS 6.6` (whole word) | 2D only | diffusion wave qualified; SWE-ELM qualified on the oneMKL 2021.3 runtime (the HEC-RAS 6.6 build) |
+//! | [`RuleSet::Hecras66`] | `HEC-RAS 6.6` (whole word) | 2D only, FD 1D | FD 1D and diffusion wave qualified; SWE-ELM qualified on the oneMKL 2021.3 runtime (the HEC-RAS 6.6 build) |
 //!
-//! The 6.6 rule set is scoped to 2D routes. The 1D engines, the restart reader and the
-//! sidecar-driven 1D paths stay 7.0-only, and the capability report refuses a 6.6 plan on them.
+//! The 6.6 rule set covers the 2D-only routes and the finite-difference 1D engine. The
+//! finite-volume 1D engine, the coupled 1D + 2D route and the restart reader stay 7.0-only, and the
+//! capability report refuses a 6.6 plan on them.
 //!
-//! A rule set is not a tolerance. Where the 6.6 and 7.0 2D solvers differ, the difference is
+//! A rule set is not a tolerance. Where the 6.6 and 7.0 solvers differ, the difference is
 //! implemented as an explicit rule selected by [`RuleSet`], documented in `docs/rulesets.md` and
 //! qualified against 6.6 reference runs. Qualification is per 2D equation set
 //! ([`TwoDEquations`]) and, for SWE-ELM, per oneMKL runtime: a 6.6 diffusion-wave plan is
@@ -114,8 +115,13 @@ impl RuleSet {
         }
     }
 
-    /// Whether the 1D routes (FD, FV, coupled 1D + 2D) may run under this rule set.
-    pub fn admits_1d(self) -> bool {
+    /// Whether the finite-volume 1D route may run under this rule set.
+    pub fn admits_finite_volume_1d(self) -> bool {
+        matches!(self, Self::Hecras70)
+    }
+
+    /// Whether the coupled 1D + 2D routes may run under this rule set.
+    pub fn admits_coupled(self) -> bool {
         matches!(self, Self::Hecras70)
     }
 }
@@ -155,7 +161,9 @@ mod tests {
         assert_eq!(RuleSet::Hecras66.name(), "hecras_6_6");
         use TwoDEquations::*;
         let (new, old) = (Some((2026, 1)), Some(HECRAS66_MKL));
-        assert!(RuleSet::Hecras70.admits_1d() && !RuleSet::Hecras66.admits_1d());
+        assert!(RuleSet::Hecras70.admits_finite_volume_1d());
+        assert!(!RuleSet::Hecras66.admits_finite_volume_1d());
+        assert!(RuleSet::Hecras70.admits_coupled() && !RuleSet::Hecras66.admits_coupled());
         for mkl in [new, old, None] {
             assert!(RuleSet::Hecras70.qualified_2d(DiffusionWave, mkl));
             assert!(RuleSet::Hecras66.qualified_2d(DiffusionWave, mkl));

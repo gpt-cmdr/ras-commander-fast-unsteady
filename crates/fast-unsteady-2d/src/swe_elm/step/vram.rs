@@ -8,24 +8,32 @@
 //! hydrographs, uploads the step's prescribed faces and rain, and reads the accepted state back
 //! once per step for the outputs and the next step's boundary sampling.
 //!
+//! A run whose outputs the device keeps itself ([`SweElm::start_resident_steps`]) reads back only
+//! the stages and velocities its boundary lines sample, which come over with the step; the host
+//! state is then that of the last [`SweElm::sync_state`] everywhere else.
+//!
 //! On a step coupled to a storage-area connection the host evaluates the structure, prescribes
 //! its flows on the connection faces and names the structure's perimeter faces; the connection
 //! velocities it records after the step go back to the device before the next one. A crest under
 //! tail water reads the section stages of its tail-water faces in the accepted sweep; the host
 //! forms them from the cell stages that sweep started from, which it reads back with the state.
 //!
-//! The device does not carry Coriolis, wind, the HEC-RAS 6.6 rules, reference lines,
-//! calibration regions, breaches or the additional face outputs; [`SweElm::enable_device`]
-//! refuses an engine that uses any of them.
+//! Shear tracking optionally retains three friction inputs per face. Legacy rules
+//! require hybrid pressure solves. A changing mesh crest (an open same-mesh breach)
+//! uploads its cut faces' crest tables to the device (`fu_gpu_swe_set_cut_faces`)
+//! before the step that reads them, in the order the breach cut them.
 
 use super::{MINIMUM_RADIUS, StepControls, StepOutcome, SweElm, interior_face_hydraulics};
 use crate::dw::iteration_record;
 use crate::geometry::FlowArea;
 use crate::swe_elm::boundary::{PrescribedFace, Prescription};
 use crate::swe_elm::partial::PartialGrid;
+use std::sync::Arc;
+
 use fast_unsteady_gpu_dw_cuda::{
-    CudaSweBoundaryFace, GpuVramSweSession, SWE_BC_CONNECTION, SWE_BC_FLOW, SWE_BC_NORMAL,
-    SWE_BC_STAGE, SweVramControls, SweVramMesh, SweVramState, options as gpu_amg_options,
+    CudaSweBoundaryFace, GpuVramSweSession, IoRing, SWE_BC_CONNECTION, SWE_BC_FLOW, SWE_BC_NORMAL,
+    SWE_BC_STAGE, SweEnvelope, SweSnapshotLayout, SweVramControls, SweVramMesh, SweVramState,
+    SweWatch, options as gpu_amg_options,
 };
 
 const TAG: &str = "[gpu-amg-vram] SWE";
@@ -38,8 +46,21 @@ pub(super) struct Device {
     structure: Vec<i32>,
     /// Carried velocities the host set after the last step (connection velocities), uploaded
     /// before the next one.
+    drag_active: bool,
     pending_faces: Vec<i32>,
     pending_velocity: Vec<f64>,
+    /// The cut faces last uploaded (`fu_gpu_swe_set_cut_faces`), compared each step.
+    cut_uploaded: Vec<crate::forcing::CutFace>,
+    resident: Option<Resident>,
+}
+
+/// The cells and faces a resident run reads after each step.
+struct Resident {
+    cells: Vec<usize>,
+    faces: Vec<usize>,
+    watch: SweWatch,
+    /// Whether the device has stepped since the host state was read.
+    behind: bool,
 }
 
 impl Device {
@@ -59,6 +80,28 @@ fn unsupported<T>(what: &str) -> Result<T, String> {
 
 fn index(value: usize) -> Result<i32, String> {
     i32::try_from(value).map_err(|_| format!("{TAG}: the mesh exceeds the i32 index range"))
+}
+
+/// The flat `fu_gpu_swe_set_cut_faces` arguments of the given cut faces, in order:
+/// face indices, the end row of each face, and every crest row (4 floats per row).
+/// The flat u_gpu_swe_set_cut_faces arguments: faces, row ends, crest rows.
+type CutFaceArrays = (Vec<i32>, Vec<i32>, Vec<f32>);
+
+fn cut_face_arrays(cut_faces: &[crate::forcing::CutFace]) -> Result<CutFaceArrays, String> {
+    let mut faces = Vec::with_capacity(cut_faces.len());
+    let mut row_ends = Vec::with_capacity(cut_faces.len());
+    let mut rows: Vec<f32> = Vec::new();
+    for cut in cut_faces {
+        faces.push(index(cut.face)?);
+        for row in &cut.curve {
+            rows.extend_from_slice(row);
+        }
+        row_ends.push(
+            i32::try_from(rows.len() / 4)
+                .map_err(|_| format!("{TAG}: the cut-face tables exceed the i32 row range"))?,
+        );
+    }
+    Ok((faces, row_ends, rows))
 }
 
 /// The section stage of `face` in the accepted sweep, as the CPU sweep forms it: `previous` are
@@ -91,43 +134,299 @@ fn accepted_section_stage(
     }
 }
 
+struct Prefix {
+    state: fast_unsteady_gpu_dw_cuda::GpuSweSnapshot,
+    history: crate::swe_elm::boundary::GpuBoundaryHistory,
+    manifest: crate::swe_elm::warmup_fork::Manifest,
+    key: String,
+}
+
+/// Scoped to one CLI ensemble of a single immutable plan. Rain scaling only affects
+/// the main time loop. Never reuse the scope for a different plan or forcing.
+#[derive(Default, Clone)]
+pub struct GpuWarmup(Arc<std::sync::OnceLock<Result<Prefix, String>>>);
+
+thread_local! {
+    static FORK: std::cell::RefCell<Option<GpuWarmup>> = const { std::cell::RefCell::new(None) };
+}
+
+impl GpuWarmup {
+    /// Scope one storm's solve to this ensemble, including panic cleanup.
+    pub fn run<T>(&self, solve: impl FnOnce() -> T) -> T {
+        struct Restore(Option<GpuWarmup>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FORK.set(self.0.take());
+            }
+        }
+        let _restore = Restore(FORK.replace(Some(self.clone())));
+        solve()
+    }
+
+    pub(crate) fn current() -> Option<Self> {
+        FORK.with_borrow(Clone::clone)
+    }
+
+    /// Only the builder can have a partially advanced engine on failure. Every
+    /// follower still has its initial state and can execute its own full warm-up.
+    fn prefix(
+        &self,
+        build: impl FnOnce() -> Result<Prefix, String>,
+    ) -> Result<Option<(&Prefix, bool)>, String> {
+        let mut leader = false;
+        let saved = self.0.get_or_init(|| {
+            leader = true;
+            build()
+        });
+        match saved {
+            Ok(prefix) => Ok(Some((prefix, leader))),
+            Err(error) if leader => Err(error.clone()),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn share(
+        &self,
+        engine: &mut SweElm<'_>,
+        steps: usize,
+        controls: StepControls,
+        ramp_hours: f32,
+        manifest: crate::swe_elm::warmup_fork::Manifest,
+    ) -> Result<bool, String> {
+        let key = manifest.key();
+        let mut offered = Some(manifest);
+        let Some((saved, leader)) = self.prefix(|| {
+            let step_hours = (controls.seconds / 3600.0) as f32;
+            // Replay the final step in each storm. Its boundary samples and iteration
+            // record feed the first output block.
+            for step in 1..steps {
+                let weight = if ramp_hours > 0.0 {
+                    (step as f32 * step_hours / ramp_hours).min(1.0)
+                } else {
+                    1.0
+                };
+                engine.step(0.0, Some(weight), controls)?;
+            }
+            let dev = engine
+                .device
+                .as_mut()
+                .ok_or("SWE fork requires a CUDA session")?;
+            let state = dev.session.export_state()?;
+            eprintln!("[gpu-swe-fork] exported {} warm-up steps", steps - 1);
+            Ok(Prefix {
+                state,
+                manifest: offered.take().expect("single prefix builder"),
+                key: key.clone(),
+                history: engine.boundaries.gpu_history(),
+            })
+        })?
+        else {
+            return Ok(false);
+        };
+        // The digest is a prefilter. A collision must never authorize an import.
+        if !leader && (saved.key != key || offered.as_ref() != Some(&saved.manifest)) {
+            return Ok(false);
+        }
+        if !leader {
+            let dev = engine
+                .device
+                .as_mut()
+                .ok_or("SWE fork requires a CUDA session")?;
+            dev.session.import_state(&saved.state)?;
+            engine.read_device_state()?;
+            engine.boundaries.restore_gpu_history(&saved.history);
+            eprintln!("[gpu-swe-fork] restored {} warm-up steps", steps - 1);
+        }
+        Ok(true)
+    }
+}
+
 impl SweElm<'_> {
+    /// Called only for device runs when shear stress was not requested.
+    pub(crate) fn omit_device_friction_output(&mut self) {
+        self.output_friction = None;
+    }
+
     /// Run every later step of this engine on the CUDA device, starting from its current state.
     /// Call it after the output tracking is set up; it refuses an engine whose plan uses a
     /// feature the device does not carry.
     pub(crate) fn enable_device(&mut self) -> Result<(), String> {
         self.check_device_features()?;
-        let input = self.device_mesh()?;
-        let session = GpuVramSweSession::new(&input, *gpu_amg_options())
-            .map_err(|e| format!("{TAG}: {e}"))?;
+        let input = self.shared_device_mesh()?;
+        let session = GpuVramSweSession::new(
+            &input,
+            &self.state.stage,
+            &self.carry_velocity,
+            *gpu_amg_options(),
+        )
+        .map_err(|e| format!("{TAG}: {e}"))?;
+        if self.output_sections.is_some() && !session.has_sections() {
+            return unsupported("section output with a plugin lacking fu_gpu_swe_read_sections");
+        }
         self.device = Some(Device {
             session,
             accepted: SweVramState::default(),
             faces: Vec::new(),
             structure: Vec::new(),
+            drag_active: false,
             pending_faces: Vec::new(),
             pending_velocity: Vec::new(),
+            cut_uploaded: Vec::new(),
+            resident: None,
         });
         Ok(())
+    }
+
+    /// Leave the state on the device from the next step on; false when the plugin cannot. The
+    /// caller asks for the full state ([`Self::sync_state`]) before it reads any of it, and
+    /// steps the engine without a storage-area connection.
+    pub(in crate::swe_elm) fn start_resident_steps(&mut self) -> Result<bool, String> {
+        let mesh = &self.area.mesh;
+        let (mut cells, mut faces) = (Vec::new(), Vec::new());
+        for face in self.boundaries.faces() {
+            cells.push(face.cell);
+            if matches!(face.prescription, Prescription::Stage) {
+                faces.push(face.index);
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        debug_assert!(cells.iter().all(|&cell| cell < mesh.physical_cell_count));
+        let ids = |list: &[usize]| {
+            list.iter()
+                .map(|&id| index(id))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let (cell_ids, face_ids) = (ids(&cells)?, ids(&faces)?);
+        let Some(device) = self.device.as_mut() else {
+            return Ok(false);
+        };
+        if !device.session.has_io() || !self.reference_stages.is_empty() {
+            return Ok(false);
+        }
+        device
+            .session
+            .set_watch(&cell_ids, &face_ids)
+            .map_err(|e| format!("{TAG}: {e}"))?;
+        device.resident = Some(Resident {
+            cells,
+            faces,
+            watch: SweWatch::default(),
+            behind: false,
+        });
+        Ok(true)
+    }
+
+    /// Read the state back after every step again.
+    pub(in crate::swe_elm) fn stop_resident_steps(&mut self) -> Result<(), String> {
+        self.sync_state()?;
+        if let Some(device) = &mut self.device {
+            device.resident = None;
+        }
+        Ok(())
+    }
+
+    /// Bring the host state up to the last accepted step.
+    pub(in crate::swe_elm) fn sync_state(&mut self) -> Result<(), String> {
+        let behind = |device: &mut Device| {
+            let resident = device.resident.as_mut()?;
+            Some(std::mem::take(&mut resident.behind))
+        };
+        if self.device.as_mut().and_then(behind) == Some(true) {
+            self.read_device_state()?;
+        }
+        Ok(())
+    }
+
+    fn read_device_state(&mut self) -> Result<(), String> {
+        self.device_session()?;
+        if let Some(device) = &mut self.device {
+            device
+                .session
+                .read_state(&mut device.accepted)
+                .map_err(|e| format!("{TAG}: {e}"))?;
+        }
+        self.adopt_accepted();
+        Ok(())
+    }
+
+    /// Take over the state just read back.
+    fn adopt_accepted(&mut self) {
+        let Some(device) = &mut self.device else {
+            return;
+        };
+        let accepted = &mut device.accepted;
+        // The buffers go round: the next read-back overwrites what it gets here.
+        std::mem::swap(&mut self.state.stage, &mut accepted.stage);
+        std::mem::swap(
+            &mut self.state.normal_velocity,
+            &mut accepted.normal_velocity,
+        );
+        std::mem::swap(&mut self.carry_velocity, &mut accepted.carry_velocity);
+        std::mem::swap(
+            &mut self.outer_reference_stage,
+            &mut accepted.reference_stage,
+        );
+        let carry = &self.carry_velocity;
+        self.reported_velocity.resize(carry.len(), 0.0);
+        crate::par::each_run(
+            self.workers.as_deref(),
+            crate::par::Cost::Light,
+            &mut self.reported_velocity,
+            |start, run| run.copy_from_slice(&carry[start..start + run.len()]),
+        );
+    }
+
+    fn device_session(&mut self) -> Result<&mut GpuVramSweSession, String> {
+        self.device
+            .as_mut()
+            .map(|device| &mut device.session)
+            .ok_or_else(|| format!("{TAG}: no device session"))
+    }
+
+    pub(in crate::swe_elm) fn start_envelope(
+        &mut self,
+        seed: &mut SweEnvelope,
+    ) -> Result<(), String> {
+        let session = self.device_session()?;
+        session.envelope_start(seed).map_err(|e| e.to_string())
+    }
+
+    pub(in crate::swe_elm) fn update_envelope(&mut self, days: f32) -> Result<(), String> {
+        let session = self.device_session()?;
+        session.envelope_update(days).map_err(|e| e.to_string())
+    }
+
+    pub(in crate::swe_elm) fn read_envelope(
+        &mut self,
+        out: &mut SweEnvelope,
+    ) -> Result<(), String> {
+        let session = self.device_session()?;
+        session.envelope_read(out).map_err(|e| e.to_string())
+    }
+
+    pub(in crate::swe_elm) fn output_ring(&mut self) -> Result<IoRing, String> {
+        self.device_session()?.io_ring().map_err(|e| e.to_string())
+    }
+
+    pub(in crate::swe_elm) fn output_layout(&self) -> SweSnapshotLayout {
+        SweSnapshotLayout {
+            cells: self.area.mesh.cells.len(),
+            faces: self.area.mesh.faces.len(),
+        }
+    }
+
+    /// Queue the accepted stage of every cell and velocity of every face into `ring`.
+    pub(in crate::swe_elm) fn queue_output(&mut self, ring: &IoRing) -> Result<u64, String> {
+        let session = self.device_session()?;
+        session.snapshot(ring).map_err(|e| e.to_string())
     }
 
     /// Refuse, by name, what this engine uses and the device does not carry.
     pub(super) fn check_device_features(&self) -> Result<(), String> {
         let mesh = &self.area.mesh;
-        if self.coriolis != 0.0 {
-            return unsupported("Coriolis");
-        }
-        if self.wind.is_some() {
-            return unsupported("wind forcing");
-        }
         if mesh.legacy_swe {
             return unsupported("the HEC-RAS 6.6 SWE rules");
-        }
-        if self.output_sections.is_some() || self.output_face_stage.is_some() {
-            return unsupported(
-                "face section output (reference lines, calibration regions, same-mesh \
-                 connections, breaches or additional face outputs)",
-            );
         }
         let mut seen = vec![false; mesh.faces.len()];
         for face in self.boundaries.faces() {
@@ -138,7 +437,27 @@ impl SweElm<'_> {
         Ok(())
     }
 
-    /// The mesh, tables, stencils and current state in the flat layout of the device engine.
+    /// [`Self::device_mesh`]: the copy another session of this area is being created from, or a
+    /// new one. The area fixes everything in it but the plan's gravity and equation set.
+    fn shared_device_mesh(&self) -> Result<Arc<SweVramMesh>, String> {
+        let mut slot = self
+            .area
+            .derived()
+            .swe_upload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mesh) = slot.upgrade().filter(|mesh| {
+            mesh.gravity.to_bits() == self.gravity.to_bits()
+                && mesh.local_inertia == self.local_inertia
+        }) {
+            return Ok(mesh);
+        }
+        let mesh = Arc::new(self.device_mesh()?);
+        *slot = Arc::downgrade(&mesh);
+        Ok(mesh)
+    }
+
+    /// The mesh, tables and stencils in the flat layout of the device engine.
     fn device_mesh(&self) -> Result<SweVramMesh, String> {
         let area = self.area;
         let mesh = &area.mesh;
@@ -164,8 +483,6 @@ impl SweElm<'_> {
             cell_vol_ptr: vec![0],
             ring_ptr: vec![0],
             face_tab_ptr: vec![0],
-            initial_stage: self.state.stage.clone(),
-            initial_velocity: self.carry_velocity.clone(),
             face_inv_dist: self.inverse_distance.clone(),
             ..SweVramMesh::default()
         };
@@ -303,6 +620,10 @@ impl SweElm<'_> {
                         return Err(format!("invalid prescribed SWE-ELM face {face}"));
                     }
                 }
+            } else if self.device.as_ref().is_some_and(|d| d.resident.is_some()) {
+                // The host does not hold the previous stages. The device makes the same selection
+                // and opens on the full grid where the host's is not partial.
+                open_partial = true;
             } else {
                 open_partial = PartialGrid::from_previous_stage(
                     mesh,
@@ -324,12 +645,33 @@ impl SweElm<'_> {
             device.pending_faces.clear();
             device.pending_velocity.clear();
         }
+        // A breach that opened since the last step changed the crest tables of its
+        // cut faces: hand the device the new tables before this step reads them.
+        if self.cut_faces != device.cut_uploaded {
+            if !device.session.has_cut_faces() {
+                return unsupported(
+                    "a changing mesh crest (same-mesh breach) with a plugin lacking \
+                     fu_gpu_swe_set_cut_faces",
+                );
+            }
+            let (faces, row_ends, rows) = cut_face_arrays(&self.cut_faces)?;
+            device
+                .session
+                .set_cut_faces(&faces, &row_ends, &rows)
+                .map_err(|e| format!("{TAG}: {e}"))?;
+            device.cut_uploaded.clone_from(&self.cut_faces);
+        }
         device.structure.clear();
         for &face in connection_faces.into_iter().flatten() {
             device.structure.push(index(face)?);
         }
         device.faces.clear();
         for face in boundary.iter() {
+            if face.zero_slope {
+                return Err(format!(
+                    "{TAG}: an energy slope of 0 for distributing the flow is not in the device step"
+                ));
+            }
             let (kind, discharge, energy_slope) = match face.prescription {
                 Prescription::Flow(discharge) => (SWE_BC_FLOW, discharge, 0.0),
                 Prescription::NormalDepth(discharge) => {
@@ -372,14 +714,57 @@ impl SweElm<'_> {
             None if open_partial => Some(&[][..]),
             None => None,
         };
+        if self.coriolis != 0.0
+            || self.wind.is_some()
+            || self.output_friction.is_some()
+            || device.drag_active
+            || self.floor_flow_ghosts
+            || !self.roughness_factor.is_empty()
+        {
+            // Project the Rust rotation on the two unit vectors once per step.
+            let rotate = |uv| {
+                crate::swe_elm::coriolis_normal_velocity(uv, 1.0, controls.seconds, self.coriolis)
+            };
+            let rotation = [rotate([1.0, 0.0]), rotate([0.0, 1.0])];
+            let wind = self
+                .wind
+                .as_ref()
+                .filter(|_| warmup_ramp.is_none())
+                .map_or([0.0; 2], |w| w.kinematic_stress(sample_seconds));
+            device
+                .session
+                .set_momentum(
+                    rotation,
+                    wind,
+                    self.floor_flow_ghosts,
+                    &self.roughness_factor,
+                    self.output_friction.is_some(),
+                )
+                .map_err(|e| format!("{TAG}: {e}"))?;
+            device.drag_active = !self.roughness_factor.is_empty();
+        }
         let (out, normal_stage) = device
             .session
             .step(device_controls, &device.faces, rain, structure)
             .map_err(|e| format!("{TAG}: {e}"))?;
-        device
-            .session
-            .read_state(&mut device.accepted)
-            .map_err(|e| format!("{TAG}: {e}"))?;
+        crate::step_stats::device(out.pressure_solves, out.krylov_iters, out.solve_ms);
+        if let Some(resident) = &mut device.resident {
+            if connection_faces.is_some() {
+                return Err(format!(
+                    "{TAG}: a coupled step cannot leave its state resident"
+                ));
+            }
+            resident.behind = true;
+            device
+                .session
+                .read_watch(&mut resident.watch)
+                .map_err(|e| format!("{TAG}: {e}"))?;
+        } else {
+            device
+                .session
+                .read_state(&mut device.accepted)
+                .map_err(|e| format!("{TAG}: {e}"))?;
+        }
 
         // A normal-depth face reports the section of the accepted sweep.
         for (face, &stage) in boundary.iter_mut().zip(&normal_stage) {
@@ -391,6 +776,14 @@ impl SweElm<'_> {
                     ));
                 }
                 face.update_normal_depth(area, stage, slope);
+            } else if face.zero_flow_stage.is_some() {
+                if !stage.is_finite() {
+                    return Err(format!(
+                        "{TAG}: no accepted stage for zero-flow face {}",
+                        face.index
+                    ));
+                }
+                face.zero_flow_stage = Some(stage as f32);
             }
         }
         let accepted = &device.accepted;
@@ -404,14 +797,56 @@ impl SweElm<'_> {
                 &accepted.reference_stage,
             );
         }
-        self.state.stage.clone_from(&accepted.stage);
-        self.state
-            .normal_velocity
-            .clone_from(&accepted.normal_velocity);
-        self.carry_velocity.clone_from(&accepted.carry_velocity);
-        self.reported_velocity.clone_from(&accepted.carry_velocity);
-        self.outer_reference_stage
-            .clone_from(&accepted.reference_stage);
+        if let Some(sections) = &mut self.output_sections {
+            device
+                .session
+                .read_sections(sections, self.output_friction.as_deref_mut())
+                .map_err(|e| format!("{TAG}: {e}"))?;
+            // Preserve the host order: normal velocity times area first, followed
+            // by the prescribed discharges below. The carried velocity differs.
+            for ((flow, &v), &section) in self
+                .output_discharge
+                .iter_mut()
+                .zip(&accepted.normal_velocity)
+                .zip(sections.iter())
+            {
+                *flow = v * section;
+            }
+        }
+        if let Some(stages) = &mut self.output_face_stage {
+            // Index only for requested face output. Avoid a boundary search per face.
+            let mut prescribed = vec![None; stages.len()];
+            let mut structure = vec![false; stages.len()];
+            for face in boundary.iter() {
+                prescribed[face.index] = Some(face);
+            }
+            for &face in connection_faces.into_iter().flatten() {
+                structure[face] = true;
+            }
+            for (face, stage) in stages.iter_mut().enumerate() {
+                *stage = accepted_section_stage(
+                    area,
+                    face,
+                    prescribed[face],
+                    structure[face],
+                    &self.state.stage,
+                    &accepted.reference_stage,
+                );
+            }
+        }
+        // Accepted stage and reference stage of the correction cell of a resident step.
+        let mut correction = None;
+        if let Some(resident) = &device.resident {
+            for (&cell, &stage) in resident.cells.iter().zip(&resident.watch.stage) {
+                self.state.stage[cell] = stage;
+            }
+            for (&face, &velocity) in resident.faces.iter().zip(&resident.watch.velocity) {
+                self.state.normal_velocity[face] = velocity;
+            }
+            correction = Some(resident.watch.correction);
+        } else {
+            self.adopt_accepted();
+        }
         // Prescribed faces take their prescribed section in every sweep.
         for face in boundary.iter() {
             let section = face.section.area;
@@ -441,10 +876,9 @@ impl SweElm<'_> {
         );
         if let Ok(cell) = usize::try_from(out.correction_cell) {
             let invert = f64::from(mesh.cells[cell].minimum_elevation);
-            diagnostic.trimmed_correction = Some(
-                (self.state.stage[cell] - self.outer_reference_stage[cell].max(invert)).abs()
-                    as f32,
-            );
+            let [stage, reference] = correction
+                .unwrap_or_else(|| [self.state.stage[cell], self.outer_reference_stage[cell]]);
+            diagnostic.trimmed_correction = Some((stage - reference.max(invert)).abs() as f32);
         }
         diagnostic.sampled_status = (out.reached_limit != 0).then_some(-1);
         Ok(StepOutcome {
@@ -460,221 +894,8 @@ impl SweElm<'_> {
 #[cfg(all(test, feature = "faer"))]
 mod tests {
     use super::*;
-    use crate::boundary::{BoundaryFace, BoundaryKind, BoundaryLine};
-    use crate::htab::{FaceMemo, HydraulicTables, Tables};
-    use crate::mesh::{Cell, Face, Mesh, OrientedFace};
-    use fast_unsteady_bundle::hdf::H5;
-    use fast_unsteady_h5::build::{attr_f32, i32_dataset};
-    use fast_unsteady_h5::{File, write_new};
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    const CELLS: usize = 6;
-    const SIDE: f64 = 10.0;
-    /// Faces: `CELLS - 1` interior ones from low to high x, then bottom, top, west and east.
-    const FACES: usize = 3 * CELLS + 1;
-    const WEST: usize = FACES - 2;
-    const EAST: usize = FACES - 1;
-
-    fn ghost(face: usize) -> usize {
-        CELLS + face - (CELLS - 1)
-    }
-
-    /// A walled strip of ten-foot square cells at bed zero.
-    fn strip() -> FlowArea {
-        let mut cells: Vec<Cell> = (0..CELLS)
-            .map(|i| Cell {
-                center: [SIDE * (i as f64 + 0.5), 0.5 * SIDE],
-                minimum_elevation: 0.0,
-                surface_area: 100.0,
-                faces: 4 * i..4 * i + 4,
-            })
-            .collect();
-        cells.extend((CELLS - 1..FACES).map(|_| Cell {
-            center: [0.0, 0.0],
-            minimum_elevation: 0.0,
-            surface_area: 0.0,
-            faces: 4 * CELLS..4 * CELLS,
-        }));
-        // Points: the bottom row, then the top row.
-        let top = |i: usize| CELLS + 1 + i;
-        let face = |cells, points, unit_normal| Face {
-            cells,
-            points,
-            unit_normal,
-            length: SIDE as f32,
-            minimum_elevation: 0.0,
-        };
-        let mut faces: Vec<Face> = (1..CELLS)
-            .map(|i| face([i - 1, i], [i, top(i)], [1.0, 0.0]))
-            .collect();
-        for i in 0..CELLS {
-            faces.push(face([i, ghost(faces.len())], [i, i + 1], [0.0, -1.0]));
-        }
-        for i in 0..CELLS {
-            let points = [top(i + 1), top(i)];
-            faces.push(face([i, ghost(faces.len())], points, [0.0, 1.0]));
-        }
-        faces.push(face([0, ghost(WEST)], [top(0), 0], [-1.0, 0.0]));
-        let points = [CELLS, top(CELLS)];
-        faces.push(face([CELLS - 1, ghost(EAST)], points, [1.0, 0.0]));
-        let ring = (0..CELLS)
-            .flat_map(|i| {
-                let east = if i + 1 < CELLS { i } else { EAST };
-                let (west, inward) = if i > 0 { (i - 1, -1) } else { (WEST, 1) };
-                [
-                    (CELLS - 1 + i, 1),
-                    (east, 1),
-                    (2 * CELLS - 1 + i, 1),
-                    (west, inward),
-                ]
-            })
-            .map(|(face, orientation)| OrientedFace { face, orientation })
-            .collect();
-        let points = [0.0, SIDE]
-            .into_iter()
-            .flat_map(|y| (0..=CELLS).map(move |i| [SIDE * i as f64, y]))
-            .collect();
-        FlowArea::new(
-            "Strip".into(),
-            Mesh::with_edge_vectors(cells, faces, points, CELLS, ring),
-            HydraulicTables {
-                cell_volume: Arc::new(Tables {
-                    // The device layout wants a range per cell; a ghost cell's is empty.
-                    ranges: (0..=ghost(EAST))
-                        .map(|c| if c < CELLS { 2 * c..2 * c + 2 } else { 0..0 })
-                        .collect(),
-                    values: [[0.0, 0.0], [10.0, 1000.0]].repeat(CELLS),
-                }),
-                face_area: Arc::new(Tables {
-                    ranges: (0..FACES).map(|f| 2 * f..2 * f + 2).collect(),
-                    values: [[0.0, 0.0, 10.0, 0.03], [10.0, 100.0, 10.0, 0.03]].repeat(FACES),
-                }),
-                face_memo: FaceMemo::default(),
-            },
-        )
-    }
-
-    /// The plan HDF objects the engine reads beside the area: gravity and the face-point fans,
-    /// each clockwise from the outside of the mesh.
-    fn write_plan(name: &str) -> PathBuf {
-        let (bottom, top) = (|i: usize| CELLS - 1 + i, |i: usize| 2 * CELLS - 1 + i);
-        let mut fans: Vec<(Vec<[usize; 2]>, Vec<usize>)> = Vec::new();
-        for i in 0..=CELLS {
-            let (mut faces, mut cells) = (Vec::new(), Vec::new());
-            if i > 0 {
-                faces.push([bottom(i - 1), 0]);
-                cells.extend([ghost(bottom(i - 1)), i - 1]);
-            } else {
-                cells.push(ghost(WEST));
-            }
-            faces.push(match i {
-                0 => [WEST, 0],
-                CELLS => [EAST, 1],
-                _ => [i - 1, 1],
-            });
-            if i < CELLS {
-                faces.push([bottom(i), 1]);
-                cells.extend([i, ghost(bottom(i))]);
-            } else {
-                cells.push(ghost(EAST));
-            }
-            fans.push((faces, cells));
-        }
-        for i in 0..=CELLS {
-            let (mut faces, mut cells) = (Vec::new(), Vec::new());
-            if i < CELLS {
-                faces.push([top(i), 0]);
-                cells.extend([ghost(top(i)), i]);
-            } else {
-                cells.push(ghost(EAST));
-            }
-            faces.push(match i {
-                0 => [WEST, 1],
-                CELLS => [EAST, 0],
-                _ => [i - 1, 0],
-            });
-            if i > 0 {
-                faces.push([top(i - 1), 1]);
-                cells.extend([i - 1, ghost(top(i - 1))]);
-            } else {
-                cells.push(ghost(WEST));
-            }
-            fans.push((faces, cells));
-        }
-        let (mut faces, mut face_info) = (Vec::new(), Vec::new());
-        let (mut cells, mut cell_info) = (Vec::new(), Vec::new());
-        for (fan, around) in &fans {
-            face_info.extend([faces.len() as i32 / 2, fan.len() as i32]);
-            for &[face, starts] in fan {
-                faces.extend([face as i32, if starts == 1 { 1 } else { -1 }]);
-            }
-            cell_info.extend([cells.len() as i32, around.len() as i32]);
-            cells.extend(around.iter().map(|&cell| cell as i32));
-        }
-        let points = fans.len() as u64;
-        let dataset = |name: &str, shape: &[u64], values: &[i32]| {
-            let path = format!("Geometry/2D Flow Areas/Strip/FacePoints {name}");
-            i32_dataset(&path, shape, values, vec![])
-        };
-        let image = File {
-            group_attrs: vec![(
-                "Plan Data/Plan Parameters".into(),
-                vec![attr_f32("Gravity", 32.174)],
-            )],
-            datasets: vec![
-                dataset(
-                    "Face and Orientation Values",
-                    &[faces.len() as u64 / 2, 2],
-                    &faces,
-                ),
-                dataset("Face and Orientation Info", &[points, 2], &face_info),
-                dataset("Cell Index Values", &[cells.len() as u64], &cells),
-                dataset("Cell Info", &[points, 2], &cell_info),
-                dataset("Is Perimeter", &[points], &vec![1; points as usize]),
-            ],
-            ..File::default()
-        };
-        let path = std::env::temp_dir().join(format!("swe-{name}-{}.hdf", std::process::id()));
-        write_new(&image, &path).expect("write strip HDF");
-        path
-    }
-
-    /// The strip's HDF, removed when the test ends.
-    struct Plan(PathBuf, H5);
-
-    impl Plan {
-        fn new(name: &str) -> Self {
-            let path = write_plan(name);
-            let h5 = H5::open(&path).unwrap();
-            Self(path, h5)
-        }
-
-        /// An engine whose water stands higher in the west.
-        fn engine<'a>(&self, area: &'a FlowArea) -> SweElm<'a> {
-            self.engine_with(area, &[])
-        }
-
-        fn engine_with<'a>(&self, area: &'a FlowArea, lines: &'a [BoundaryLine]) -> SweElm<'a> {
-            let stage = (0..CELLS).map(|cell| 3.0 - 0.2 * cell as f64).collect();
-            SweElm::new_from(
-                &self.1,
-                area,
-                lines,
-                crate::dw::faer_solver(),
-                crate::dw::faer_solver(),
-                Some((stage, vec![0.0; FACES])),
-                false,
-            )
-            .unwrap()
-        }
-    }
-
-    impl Drop for Plan {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
+    use crate::boundary::{BoundaryFace, BoundaryKind, BoundaryLine, Hydrograph};
+    use crate::swe_elm::test_strip::{CELLS, EAST, FACES, Plan, WEST, strip};
 
     /// A step with a structure inflow through the east wall; the wall below it belongs to the
     /// structure too.
@@ -755,10 +976,9 @@ mod tests {
         }
     }
 
-    /// A storage-area crest alone (BaldEagle p19 without its breach) runs on the device; what
-    /// needs the sections or friction of the sweep is refused by name.
+    /// Section tracking uses an optional export. Shear needs extra momentum inputs.
     #[test]
-    fn a_storage_crest_is_admitted_and_section_output_is_refused() {
+    fn sections_and_optional_friction_are_admitted() {
         let (plan, area) = (Plan::new("admission"), strip());
         let mut crest = plan.engine(&area);
         crest.track_reference_stages(CREST_FACES.into_iter());
@@ -768,9 +988,368 @@ mod tests {
         reference_line.track_sections([1].into_iter());
         let mut face_outputs = plan.engine(&area);
         face_outputs.track_face_outputs();
-        for engine in [reference_line, face_outputs] {
-            let refused = engine.check_device_features().unwrap_err();
-            assert!(refused.contains("face section output"), "{refused}");
+        assert_eq!(reference_line.check_device_features(), Ok(()));
+        assert_eq!(face_outputs.check_device_features(), Ok(()));
+        face_outputs.omit_device_friction_output();
+        assert_eq!(face_outputs.check_device_features(), Ok(()));
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device and the section readback extension"]
+    fn vram_accepted_sections_and_discharge_match_faer() {
+        let (plan, area, lines) = (Plan::new("section-readback"), strip(), outlet());
+        let [mut host, mut gpu] = [(); 2].map(|()| plan.engine_with(&area, &lines));
+        for engine in [&mut host, &mut gpu] {
+            engine.track_sections(CREST_FACES.into_iter());
+            engine.track_face_outputs();
+        }
+
+        gpu.enable_device().unwrap();
+        for k in 1..=5 {
+            step(&mut host, k);
+            step(&mut gpu, k);
+            let shear = |e: &SweElm<'_>| e.output_shear_stress(|_| None).unwrap();
+            for (a, b) in shear(&host).iter().zip(shear(&gpu)) {
+                assert!((a - b).abs() < 1e-4, "shear, step {k}: {a} vs {b}");
+            }
+            for (left, right) in [
+                (host.output_sections(), gpu.output_sections()),
+                (host.output_discharge(), gpu.output_discharge()),
+                (
+                    host.output_face_stage().unwrap(),
+                    gpu.output_face_stage().unwrap(),
+                ),
+            ] {
+                assert_eq!(left.len(), right.len());
+                for (a, b) in left.iter().zip(right) {
+                    assert!((a - b).abs() < 1e-4, "step {k}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    /// A hydrograph line over the west and outlet walls that carries `flow` cfs.
+    fn inflow(flow: f32) -> [BoundaryLine; 1] {
+        [BoundaryLine {
+            name: "Inflow".into(),
+            kind: BoundaryKind::Flow {
+                series: Hydrograph::from_points(vec![0.0, 1.0], vec![flow, flow]),
+                energy_slope: 0.001,
+            },
+            faces: [WEST, OUTLET]
+                .map(|index| BoundaryFace {
+                    index,
+                    fraction: 1.0,
+                })
+                .to_vec(),
+        }]
+    }
+
+    fn zero_flow_stages(engine: &SweElm<'_>) -> Vec<Option<f32>> {
+        engine
+            .boundary_samples()
+            .flat_map(|(_, faces)| faces.iter().map(|face| face.zero_flow_stage))
+            .collect()
+    }
+
+    /// The faces of a line with zero flow report the last sweep's boundary section stage: midway
+    /// between the start-of-step stage and the stage of the first cell, here the cell of both.
+    #[test]
+    fn a_zero_flow_line_reports_the_last_sweeps_section_stage() {
+        let (plan, area) = (Plan::new("zero-flow"), strip());
+        let lines = inflow(0.0);
+        let mut engine = plan.engine_with(&area, &lines);
+        for k in 1..=20 {
+            let previous = engine.state().stage[0];
+            step(&mut engine, k);
+            let middle = 0.5 * (previous + engine.state().stage[0]);
+            for stage in zero_flow_stages(&engine) {
+                let stage = f64::from(stage.expect("a zero-flow face"));
+                assert!((stage - middle).abs() < 1e-5, "step {k}: {stage}, {middle}");
+            }
+        }
+        let lines = inflow(3.0);
+        let mut engine = plan.engine_with(&area, &lines);
+        step(&mut engine, 1);
+        assert_eq!(zero_flow_stages(&engine), [None, None]);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device and the momentum extension"]
+    fn vram_coriolis_wind_and_bridge_drag_match_faer() {
+        let (plan, area, lines) = (Plan::new("vram-forcing"), strip(), outlet());
+        for case in 0..4 {
+            let [mut host, mut gpu] = [(); 2].map(|()| plan.engine_with(&area, &lines));
+            for engine in [&mut host, &mut gpu] {
+                if case == 0 || case == 3 {
+                    engine.coriolis = -0.0001;
+                }
+                if case == 1 || case == 3 {
+                    engine.wind = Some(crate::wind::Wind::test_record());
+                }
+                if case >= 2 {
+                    engine.floor_flow_ghosts = true;
+                }
+            }
+            gpu.enable_device().unwrap();
+            for k in 1..=8 {
+                for engine in [&mut host, &mut gpu] {
+                    if case >= 2 && k < 5 {
+                        engine.set_roughness_factors(&[(1, 1.8)]);
+                    } else {
+                        engine.set_roughness_factors(&[]);
+                    }
+                    step(engine, k);
+                }
+                for (a, b) in host.state().stage.iter().zip(&gpu.state().stage) {
+                    assert!((a - b).abs() < 1e-5, "case {case}, step {k}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device and the AGMG plugin"]
+    fn vram_hybrid_pressure_tracks_faer_with_coriolis_and_structure_inflow() {
+        use fast_unsteady_gpu_dw_cuda::{GpuAmgOptions, GpuAmgSpdSolver};
+        let (plan, area, lines) = (Plan::new("hybrid-pressure"), strip(), outlet());
+        let mut host = plan.engine_with(&area, &lines);
+        let make = || {
+            Box::new(GpuAmgSpdSolver::with_options(GpuAmgOptions {
+                min_n: 1,
+                ..Default::default()
+            }))
+        };
+        let stage = (0..CELLS).map(|cell| 3.0 - 0.2 * cell as f64).collect();
+        let mut hybrid = SweElm::new_from(
+            &plan.1,
+            &area,
+            &lines,
+            make(),
+            make(),
+            Some((stage, vec![0.0; FACES])),
+            false,
+        )
+        .unwrap();
+        for engine in [&mut host, &mut hybrid] {
+            engine.coriolis = 0.0001;
+            engine.track_reference_stages(CREST_FACES.into_iter());
+            engine.track_face_outputs();
+        }
+        let before = fast_unsteady_gpu_dw_cuda::stats().solves;
+        for k in 1..=5 {
+            step(&mut host, k);
+            step(&mut hybrid, k);
+            for face in CREST_FACES {
+                let (a, b) = (host.reference_stage(face), hybrid.reference_stage(face));
+                assert!((a - b).abs() < 1e-5, "step {k}, face {face}: {a} and {b}");
+            }
+        }
+        assert!(fast_unsteady_gpu_dw_cuda::stats().solves > before);
+    }
+
+    /// The device reports the same zero-flow stages. Runs where the CUDA plugin loads.
+    #[test]
+    fn the_device_reports_the_zero_flow_stages_of_the_host() {
+        if !fast_unsteady_gpu_dw_cuda::vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let (plan, area) = (Plan::new("device-zero-flow"), strip());
+        for (flow, reported) in [(0.0, true), (3.0, false)] {
+            let lines = inflow(flow);
+            let [mut host, mut device] = [(); 2].map(|()| plan.engine_with(&area, &lines));
+            device.enable_device().unwrap();
+            for k in 1..=20 {
+                step(&mut host, k);
+                step(&mut device, k);
+                for (a, b) in zero_flow_stages(&host)
+                    .into_iter()
+                    .zip(zero_flow_stages(&device))
+                {
+                    assert_eq!((a.is_some(), b.is_some()), (reported, reported));
+                    let (a, b) = (a.unwrap_or(0.0), b.unwrap_or(0.0));
+                    assert!((a - b).abs() < 1e-5, "step {k}: {a} and {b}");
+                }
+            }
+        }
+    }
+
+    /// An engine that leaves its state on the device gives, bit for bit, the boundary samples,
+    /// iteration records, output rows, summary and final state of one read back every step. Runs
+    /// where the CUDA plugin loads.
+    #[test]
+    fn a_resident_run_gives_the_bits_of_a_run_read_back_every_step() {
+        for compact in [false, true] {
+            compare_resident(compact);
+        }
+    }
+
+    /// Flow, normal-depth and stage lines under rain that comes and goes.
+    fn open_ends() -> [BoundaryLine; 3] {
+        let series = |from, to| Hydrograph::from_points(vec![0.0, 1.0], vec![from, to]);
+        let line = |name: &str, kind, index| BoundaryLine {
+            name: name.into(),
+            kind,
+            faces: vec![BoundaryFace {
+                index,
+                fraction: 1.0,
+            }],
+        };
+        let (energy_slope, use_initial_stage) = (0.001, false);
+        let flow = BoundaryKind::Flow {
+            series: series(3.0, 90.0),
+            energy_slope,
+        };
+        let stage = BoundaryKind::Stage {
+            series: series(2.0, 1.0),
+            use_initial_stage,
+        };
+        [
+            line("In", flow, WEST),
+            line("Out", BoundaryKind::NormalDepth { energy_slope }, OUTLET),
+            line("Tide", stage, EAST),
+        ]
+    }
+
+    fn compare_resident(compact: bool) {
+        use crate::swe_elm::model::record_summary_at;
+        use crate::swe_elm::resident::{seed, store};
+        use fast_unsteady_results::twod::{AreaIteration, AreaSummary};
+        if !fast_unsteady_gpu_dw_cuda::vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let (plan, area, lines) = (Plan::new("device-resident"), strip(), open_ends());
+        let [mut synced, mut resident] = [(); 2].map(|()| {
+            let mut engine = plan.engine_with(&area, &lines);
+            engine.enable_device().unwrap();
+            engine
+        });
+        assert!(resident.start_resident_steps().unwrap());
+        let ring = resident.output_ring().unwrap();
+        let layout = resident.output_layout();
+        let [mut expected, mut kept] =
+            [(); 2].map(|()| AreaSummary::new(area.mesh.cells.len(), FACES));
+        let [mut started, mut started_kept] = [(); 2].map(|()| vec![false; FACES]);
+        let none = AreaIteration::default();
+        record_summary_at(&mut expected, &area, &synced, 0.0, none, &mut started);
+        record_summary_at(&mut kept, &area, &resident, 0.0, none, &mut started_kept);
+        let mut envelope = seed(&kept, &area, &started_kept, !compact);
+        if compact {
+            // As `ResidentRun::start` seeds a compact run, before the first step.
+            envelope.min_stage.fill(f32::INFINITY);
+            resident.start_envelope(&mut envelope).unwrap();
+        }
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for k in 1..=40 {
+            let time = 2.0 * k as f64;
+            let controls = StepControls {
+                seconds: 2.0,
+                stage_tolerance: 1e-7,
+                volume_tolerance: 1e-7,
+                maximum_sweeps: 20,
+            };
+            let rain = [if k % 3 == 0 { 0.5 } else { 0.0 }; CELLS];
+            let [a, b] = [&mut synced, &mut resident]
+                .map(|engine| engine.step_with_rain(time, controls, &rain).unwrap());
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "step {k}");
+            let samples = |engine: &SweElm<'_>| {
+                let faces: Vec<_> = engine.boundary_samples().collect();
+                let flows = [WEST, OUTLET, EAST].map(|f| engine.output_discharge()[f].to_bits());
+                format!("{faces:?} {flows:?}")
+            };
+            assert_eq!(samples(&synced), samples(&resident), "step {k}");
+            let now = &mut started;
+            record_summary_at(&mut expected, &area, &synced, time, a.diagnostic, now);
+            if k == 1 && !compact {
+                resident.sync_state().unwrap();
+                let now = &mut started_kept;
+                record_summary_at(&mut kept, &area, &resident, time, b.diagnostic, now);
+                envelope = seed(&kept, &area, &started_kept, true);
+                resident.start_envelope(&mut envelope).unwrap();
+            } else {
+                let days = ((time / 3600.0) as f32) / 24.0;
+                resident.update_envelope(days).unwrap();
+            }
+            let ticket = resident.queue_output(&ring).unwrap();
+            let row = ring.wait(ticket).unwrap();
+            let (stage, velocity) = layout.fields(&row).unwrap();
+            assert_eq!(bits(stage), bits(&synced.state.stage), "step {k}");
+            let written = synced
+                .output_velocity()
+                .iter()
+                .map(|&v| (v as f32).to_bits());
+            assert!(velocity.iter().map(|v| v.to_bits()).eq(written), "step {k}");
+        }
+        resident.read_envelope(&mut envelope).unwrap();
+        store(&envelope, &mut kept);
+        let records = |summary: &AreaSummary| {
+            let detail = (!compact).then_some((&summary.minimum_velocity, &summary.maximum_error));
+            format!(
+                "{:?} {:?} {:?} {detail:?}",
+                summary.maximum_stage, summary.minimum_stage, summary.maximum_velocity
+            )
+        };
+        assert_eq!(records(&expected), records(&kept));
+        assert!(
+            expected
+                .maximum_velocity
+                .iter()
+                .any(|peak| peak.value != 0.0)
+        );
+        resident.sync_state().unwrap();
+        let state = |engine: &SweElm<'_>| {
+            [
+                bits(&engine.state.stage),
+                bits(&engine.state.normal_velocity),
+                bits(&engine.carry_velocity),
+                bits(&engine.reported_velocity),
+                bits(&engine.outer_reference_stage),
+            ]
+        };
+        assert_eq!(state(&synced), state(&resident));
+    }
+
+    /// Concurrent sessions of one area upload from one copy of the mesh and hold one copy of it on
+    /// the device. Their results are, bit for bit, those of a session of its own. Runs where the
+    /// CUDA plugin loads.
+    #[test]
+    fn sessions_that_share_the_mesh_give_the_bits_of_one_session() {
+        use fast_unsteady_gpu_dw_cuda::{set_concurrent_sessions, vram_swe_available};
+        let (plan, area, lines) = (Plan::new("device-shared"), strip(), outlet());
+        let alone = plan.engine_with(&area, &lines);
+        let first = alone.shared_device_mesh().unwrap();
+        let second = alone.shared_device_mesh().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        drop((alone, first, second));
+        if !vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let run = |engines: &mut [SweElm<'_>]| {
+            for engine in &mut *engines {
+                engine.enable_device().unwrap();
+            }
+            for k in 1..=20 {
+                for engine in &mut *engines {
+                    step(engine, k);
+                }
+            }
+            engines
+                .iter()
+                .map(|e| {
+                    let values = [&e.state.stage, &e.carry_velocity, &e.reported_velocity];
+                    values.map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>()
+        };
+        let own = run(&mut [plan.engine_with(&area, &lines)]);
+        set_concurrent_sessions(true);
+        let shared = run(&mut [(); 3].map(|()| plan.engine_with(&area, &lines)));
+        set_concurrent_sessions(false);
+        for engine in shared {
+            assert_eq!(engine, own[0]);
         }
     }
 
@@ -798,5 +1377,164 @@ mod tests {
             }
         }
         assert_ne!(start, CREST_FACES.map(|face| device.reference_stage(face)));
+    }
+
+    /// SWE VRAM reference line sampling, `Cell Water Surface Error`, and `Face Courant` match the
+    /// CPU SWE engine. Runs where the CUDA plugin with the SWE exports loads; skipped elsewhere.
+    #[test]
+    fn the_device_reference_lines_and_wse_error_courant_match_cpu() {
+        use crate::additional_outputs::AdditionalOutputs;
+        use crate::model::AreaOutput;
+        use crate::reference_output::{Locations, Samples};
+        use crate::swe_elm::model::record;
+        if !fast_unsteady_gpu_dw_cuda::vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let (plan, area, lines) = (Plan::new("device-ref-addvars"), strip(), outlet());
+        let locations = Locations::synthetic("SWE Centerline", &[(CREST_FACES[0], 1.0)], &[0, 2]);
+        let additional = AdditionalOutputs {
+            cell_water_surface_error: true,
+            face_courant: true,
+            ..Default::default()
+        };
+        let [mut host, mut device] = [(); 2].map(|()| plan.engine_with(&area, &lines));
+        for engine in [&mut host, &mut device] {
+            engine.track_sections(locations.lines.iter().flat_map(|l| l.face_indices()));
+        }
+        device.enable_device().unwrap();
+        let mut cpu_out = AreaOutput::for_run(&area.mesh, &lines, 9, false);
+        let mut gpu_out = AreaOutput::for_run(&area.mesh, &lines, 9, false);
+        cpu_out.reference = Some(Samples::new(
+            &locations,
+            &area.mesh,
+            crate::reference_output::Start::State,
+        ));
+        gpu_out.reference = Some(Samples::new(
+            &locations,
+            &area.mesh,
+            crate::reference_output::Start::State,
+        ));
+        for k in 0..9 {
+            if k > 0 {
+                step(&mut host, k);
+                step(&mut device, k);
+            }
+            for (engine, out) in [(&host, &mut cpu_out), (&device, &mut gpu_out)] {
+                if let Some(samples) = out.reference.as_mut() {
+                    samples.record_swe(&locations, &area, engine, k == 0, true, true);
+                }
+                record(
+                    out,
+                    &area,
+                    engine,
+                    additional,
+                    2.0,
+                    true,
+                    true,
+                    k == 0,
+                    None,
+                );
+            }
+        }
+        let (ra, rb) = (
+            cpu_out.reference.as_ref().unwrap(),
+            gpu_out.reference.as_ref().unwrap(),
+        );
+        assert!(ra.line_base(0).iter().any(|row| row[0].abs() > 0.0));
+        for (x, y) in ra.line_base(0).iter().zip(rb.line_base(0)) {
+            assert!(
+                (x[0] - y[0]).abs() < 1e-4,
+                "SWE ref line flow {x:?} vs {y:?}"
+            );
+            assert!(
+                (x[1] - y[1]).abs() < 1e-4,
+                "SWE ref line stage {x:?} vs {y:?}"
+            );
+        }
+        for p in 0..2 {
+            for (x, y) in ra.point_base(p).iter().zip(rb.point_base(p)) {
+                assert!(
+                    (x[0] - y[0]).abs() < 1e-4,
+                    "SWE ref point {p} {x:?} vs {y:?}"
+                );
+            }
+        }
+        for (x, y) in cpu_out
+            .cell_water_surface_error
+            .iter()
+            .zip(&gpu_out.cell_water_surface_error)
+        {
+            assert!((x - y).abs() < 1e-4, "SWE wse error {x} vs {y}");
+        }
+        assert!(gpu_out.face_courant.iter().any(|&v| v > 0.0));
+        for (x, y) in cpu_out.face_courant.iter().zip(&gpu_out.face_courant) {
+            assert!((x - y).abs() < 1e-4, "SWE face courant {x} vs {y}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cut_face_tests {
+    use super::*;
+
+    #[test]
+    fn cut_face_arrays_flatten_crests_in_order() {
+        let cuts = vec![
+            crate::forcing::CutFace {
+                face: 7,
+                curve: vec![[600.0, 0.0, 0.0, 0.03], [610.0, 50.0, 20.0, 0.03]],
+            },
+            crate::forcing::CutFace {
+                face: 3,
+                curve: vec![[590.0, 0.0, 0.0, 0.04]],
+            },
+        ];
+        let (faces, ends, rows) = cut_face_arrays(&cuts).unwrap();
+        assert_eq!(faces, [7, 3]);
+        assert_eq!(ends, [2, 3]);
+        assert_eq!(rows.len(), 12);
+        assert_eq!(&rows[0..4], &[600.0, 0.0, 0.0, 0.03]);
+        assert_eq!(&rows[8..12], &[590.0, 0.0, 0.0, 0.04]);
+        assert_eq!(cut_face_arrays(&[]).unwrap(), (vec![], vec![], vec![]));
+    }
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::*;
+
+    #[test]
+    fn failed_warmup_only_fails_its_builder() {
+        let fork = GpuWarmup::default();
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                workers.push(scope.spawn(|| {
+                    gate.wait();
+                    match fork.prefix(|| Err("failed GPU export".into())) {
+                        Err(e) => {
+                            assert_eq!(e, "failed GPU export");
+                            1
+                        }
+                        Ok(None) => 0,
+                        Ok(Some(_)) => panic!("no snapshot was exported"),
+                    }
+                }));
+            }
+            assert_eq!(
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .sum::<usize>(),
+                1
+            );
+        });
+        assert!(
+            fork.prefix(|| panic!("a follower cannot rebuild the shared prefix"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

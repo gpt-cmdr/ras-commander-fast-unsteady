@@ -15,10 +15,13 @@
 //! - The connection reports the face-point stages at the first point of the interval as its breach
 //!   stages, with the same weights; without a gate or a pipe in the step, those of the step's
 //!   start.
-//! - The step in which the pipe reaches the head water carries no breach flow.
+//! - The pipe opens in the step in which it reaches the head water, or the crest where that lies
+//!   lower. That step moves no water through the breach.
 //! - From the next step on the opening is cut into the crest profile and the affected faces take
 //!   new crest tables by the ordinary knot rule, so the mesh faces carry the breach flow. A step
 //!   reads the opening the step before ended with and reports its own.
+//! - The breach reports the flow and the flow area of every face its present opening reaches, each
+//!   as the step read it: a face the opening has only just reached counts whole and uncut.
 //! - A cell beside a face cut below its bed takes the cut as its bed (`cell_beds`), already in
 //!   the volume reported for the step that ends with that opening.
 
@@ -28,9 +31,7 @@ use crate::dw::{Transfer, TransferMode};
 use crate::forcing::CutFace;
 use crate::geometry::FlowArea;
 use crate::same_mesh_layout::SameMeshLayout;
-use crate::same_mesh_link::{
-    clip_profile, crest_at, face_crest_table, point_stages, prepare_crest, section,
-};
+use crate::same_mesh_link::{crest_at, face_crest_table, point_stages, prepare_crest};
 
 /// Weights of the current heads and of the step's starting heads.
 const HEAD_WEIGHTS: [f32; 2] = [0.9, 0.1];
@@ -41,6 +42,8 @@ pub(crate) struct LinkBreach {
     pub(crate) input: Input,
     /// The face interval that holds the breach station.
     interval: usize,
+    /// The crest at the breach station.
+    crest: f32,
     /// The ogee crest's design head; not positive (NaN) on a broad crest.
     design_head: f32,
 }
@@ -71,7 +74,8 @@ impl LinkBreach {
                 "{name}: the breach station is off the crest profile"
             ));
         }
-        let input = input.with_crest(crest_at(&layout.crest, station, true));
+        let crest = crest_at(&layout.crest, station, true);
+        let input = input.with_crest(crest);
         let full = Opening {
             width: input.growth.final_width,
             bottom: input.growth.final_invert,
@@ -83,7 +87,7 @@ impl LinkBreach {
             .iter()
             .filter(|p| (p[0] - station).abs() <= 0.5 * full.width)
             .map(|p| p[1])
-            .fold(crest_at(&layout.crest, station, true), f32::min);
+            .fold(crest, f32::min);
         if low <= input.pipe_center() || cut_profile(&layout.crest, station, full).is_none() {
             return Err(format!(
                 "{name}: the full breach does not lie within the crest profile, above the pipe \
@@ -93,6 +97,7 @@ impl LinkBreach {
         Ok(Self {
             interval: layout.interval(station),
             input,
+            crest,
             design_head,
         })
     }
@@ -137,14 +142,14 @@ impl LinkBreach {
         if let Some(cut) = state.next_cut.take() {
             state.cut = Some(cut);
         }
-        for face in state.cut.iter_mut().flat_map(|cut| &mut cut.faces) {
-            let [a, b] = area.mesh.faces[face.table.face].cells;
-            face.take_share(stage[a].max(stage[b]));
-        }
         let [headwater, _] = self.cells(layout);
-        (state.progress, state.opening) =
-            self.input
-                .trial(state.progress, elapsed, step_start, stage[headwater] as f32);
+        (state.progress, state.opening) = self.input.trial_under(
+            state.progress,
+            elapsed,
+            step_start,
+            stage[headwater] as f32,
+            self.crest,
+        );
         if let Some(open) = state.opening.filter(|opening| opening.top.is_none())
             && state.cut.as_ref().is_none_or(|cut| cut.opening != open)
         {
@@ -179,12 +184,8 @@ impl LinkBreach {
                 .ok_or_else(invalid)?;
             let (_, curve) =
                 face_crest_table(&prepared.profile, start, end, roughness).ok_or_else(invalid)?;
-            let inside = [start.max(extent[0]), end.min(extent[1])];
             faces.push(CutSection {
                 interval: k,
-                whole: clip_profile(&prepared.profile, start, end),
-                breach: clip_profile(&prepared.profile, inside[0], inside[1]),
-                share: 1.0,
                 table: CutFace { face, curve },
             });
         }
@@ -224,7 +225,7 @@ impl LinkBreach {
             discharge: f64::from(flow),
             slope: 0.0,
             mode: TransferMode::AddBetweenCells {
-                downstream_slope: 0.0,
+                cells: area.mesh.faces[face].cells,
             },
             evaluated: flow,
             open_area: 0.0,
@@ -278,23 +279,19 @@ impl LinkBreach {
             return (values, 0.0);
         };
         let mut pipe_flow = 0.0;
-        let [discharge, wetted] = match (opening.top, &state.cut) {
-            (Some(top), _) => {
-                let (q, wetted, _) = self.pipe(opening, top, heads);
-                pipe_flow = q;
-                [q, wetted]
+        let [discharge, wetted] = if let Some(top) = opening.top {
+            let (q, wetted, _) = self.pipe(opening, top, heads);
+            pipe_flow = q;
+            [q, wetted]
+        } else {
+            // The opening the step ended with decides the faces; the step's own reads, the flows.
+            let mut total = [0.0_f64; 2];
+            for face in state.present_cut().iter().flat_map(|cut| &cut.faces) {
+                let [q, wetted] = flow(face.interval);
+                total[0] += q;
+                total[1] += wetted;
             }
-            (None, Some(cut)) => {
-                let mut total = [0.0_f64; 2];
-                for face in &cut.faces {
-                    let [q, wetted] = flow(face.interval);
-                    total[0] += q * face.share;
-                    total[1] += wetted * face.share;
-                }
-                total.map(|v| v as f32)
-            }
-            // The step in which the pipe collapses.
-            (None, None) => [0.0; 2],
+            total.map(|v| v as f32)
         };
         let side_slope = opening.top.map_or(opening.side_slope, |_| f32::NAN);
         values[2..].copy_from_slice(&[
@@ -352,6 +349,11 @@ impl BreachState {
         })
     }
 
+    /// The cut of the opening the last step ended with, whether or not that step read it.
+    fn present_cut(&self) -> Option<&Cut> {
+        self.next_cut.as_ref().or(self.cut.as_ref())
+    }
+
     /// The tables the faces under the open breach are read through.
     pub(crate) fn cut_faces(&self) -> impl Iterator<Item = &CutFace> {
         self.cut
@@ -385,24 +387,7 @@ struct Cut {
 #[derive(Debug)]
 struct CutSection {
     interval: usize,
-    /// The crest section of the face, and the part of it inside the breach.
-    whole: Vec<[f64; 2]>,
-    breach: Vec<[f64; 2]>,
-    /// The part of the face's flow area that lies in the breach in the last step: 1 unless the
-    /// water also covered crest beside it.
-    share: f64,
     table: CutFace,
-}
-
-impl CutSection {
-    fn take_share(&mut self, water: f64) {
-        let whole = section(&self.whole, water).0;
-        self.share = if whole > 0.0 {
-            section(&self.breach, water).0 / whole
-        } else {
-            1.0
-        };
-    }
 }
 
 /// The crest with the trapezoid cut into it, and the stations where its sides meet the crest.

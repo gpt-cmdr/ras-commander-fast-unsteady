@@ -64,26 +64,10 @@ impl SteadyModel {
         net: &Network,
         stations: &[String],
         p: &Params,
+        hecras_6_6: bool,
     ) -> Result<Self, Refusal> {
         Self::from_geometry(
-            XGeometry::read(x_path)?,
-            net,
-            stations,
-            p.gravity,
-            p.friction,
-            false,
-        )
-    }
-
-    pub(crate) fn build_placeholder(
-        x_path: &std::path::Path,
-        net: &Network,
-        stations: &[String],
-        p: &Params,
-        allow_zero_pilot: bool,
-    ) -> Result<Self, Refusal> {
-        Self::from_geometry(
-            XGeometry::read_placeholder(x_path, allow_zero_pilot)?,
+            XGeometry::read_options(x_path, false, false, hecras_6_6)?,
             net,
             stations,
             p.gravity,
@@ -97,11 +81,10 @@ impl SteadyModel {
         net: &Network,
         stations: &[String],
         p: &Params,
-        crossings: bool,
-        lateral: bool,
+        [crossings, lateral, hecras_6_6]: [bool; 3],
     ) -> Result<Self, Refusal> {
         Self::from_geometry(
-            XGeometry::read_structures(x_path, crossings, lateral)?,
+            XGeometry::read_options(x_path, crossings, lateral, hecras_6_6)?,
             net,
             stations,
             p.gravity,

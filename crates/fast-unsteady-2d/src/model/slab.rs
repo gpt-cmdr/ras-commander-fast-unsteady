@@ -123,11 +123,13 @@ impl Checkpoints {
     }
 
     /// Whether any hook is set (a state dump included).
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
     pub(crate) fn is_active(&self) -> bool {
         self.dump.is_some() || self.alters_results()
     }
 
     /// Whether a hook changes the trajectory or replaces the run. A state dump does neither.
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
     pub(crate) fn alters_results(&self) -> bool {
         !self.inject.is_empty() || self.slab.is_some()
     }
@@ -403,7 +405,8 @@ impl March<'_, '_, '_> {
         let mut rows = slab.state_out.as_os_str().to_owned();
         rows.push(".rows");
         publish(Path::new(&rows), &encode_samples(&samples))?;
-        println!(
+        // Stdout is the caller's: the command line prints its receipt there.
+        eprintln!(
             "slab hours={:.6}..{:.6} steps={steps} seconds={:.3}",
             start.hours(),
             state.hours(),

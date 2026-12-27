@@ -50,7 +50,7 @@
 //! singled out. The other three are assumptions: they give the same bits as the default forms
 //! on every native reference held.
 
-use fast_unsteady_bundle::hdf::H5;
+use fast_unsteady_bundle::{hdf::H5, ruleset::RuleSet};
 
 /// The one property of the qualified curve-number layer.
 pub const RESET_PROPERTY: &str = "SCS Initial Loss Reset Time";
@@ -232,6 +232,108 @@ struct CellState {
     excess_rate: f64,
 }
 
+/// The part of a [`CellState`] a curve-number layer changes. A step of a large mesh reads and
+/// writes the state of every cell, dry ones included, at the speed of the memory, so the fields
+/// of the other methods are not kept beside these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CurveNumberState {
+    rainfall: f64,
+    infiltrated: f64,
+    excess: f64,
+    dry_seconds: f64,
+    excess_total: f64,
+    rate: f64,
+    excess_rate: f64,
+}
+
+/// How the state of a cell is held.
+trait Stored: Copy + Send + Sync {
+    fn of(state: CellState) -> Self;
+    fn state(self) -> CellState;
+}
+
+impl Stored for CellState {
+    fn of(state: CellState) -> Self {
+        state
+    }
+
+    fn state(self) -> CellState {
+        self
+    }
+}
+
+impl Stored for CurveNumberState {
+    #[inline]
+    fn of(s: CellState) -> Self {
+        Self {
+            rainfall: s.rainfall,
+            infiltrated: s.infiltrated,
+            excess: s.excess,
+            dry_seconds: s.dry_seconds,
+            excess_total: s.excess_total,
+            rate: s.rate,
+            excess_rate: s.excess_rate,
+        }
+    }
+
+    #[inline]
+    fn state(self) -> CellState {
+        CellState {
+            rainfall: self.rainfall,
+            infiltrated: self.infiltrated,
+            excess: self.excess,
+            dry_seconds: self.dry_seconds,
+            excess_total: self.excess_total,
+            rate: self.rate,
+            excess_rate: self.excess_rate,
+            ..CellState::default()
+        }
+    }
+}
+
+/// The states of an area's cells.
+#[derive(Clone, Debug, PartialEq)]
+enum Cells {
+    CurveNumber(Vec<CurveNumberState>),
+    Soil(Vec<CellState>),
+}
+
+impl Cells {
+    fn len(&self) -> usize {
+        match self {
+            Self::CurveNumber(cells) => cells.len(),
+            Self::Soil(cells) => cells.len(),
+        }
+    }
+
+    fn at(&self, cell: usize) -> CellState {
+        match self {
+            Self::CurveNumber(cells) => cells[cell].state(),
+            Self::Soil(cells) => cells[cell],
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = CellState> + '_ {
+        (0..self.len()).map(|cell| self.at(cell))
+    }
+
+    /// Change the state of every cell. `change` takes the cell's number.
+    fn try_update(
+        &mut self,
+        mut change: impl FnMut(usize, &mut CellState) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for cell in 0..self.len() {
+            let mut state = self.at(cell);
+            change(cell, &mut state)?;
+            match self {
+                Self::CurveNumber(cells) => cells[cell] = Stored::of(state),
+                Self::Soil(cells) => cells[cell] = state,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Per-cell curve-number parameters for a device evaluation of the loss (depths in ft, rates
 /// in ft/s).
 #[cfg(feature = "gpu-amg")]
@@ -247,8 +349,8 @@ pub(crate) struct CurveNumberArrays {
 /// A tentative solve can route losses without changing the accepted storm state.
 pub struct LossState<'a> {
     loss: &'a InfiltrationLoss,
-    accepted: Vec<CellState>,
-    trial: Vec<CellState>,
+    accepted: Cells,
+    trial: Cells,
 }
 
 impl Parameters {
@@ -428,7 +530,7 @@ impl CurveNumberLoss {
         }
         let native_rounding = cn_rounding_native_from_env()?;
         Ok(Some(Self(InfiltrationLoss {
-            method: read_curve_number(h5, &path, cells, native_rounding)?,
+            method: read_curve_number(h5, &path, cells, native_rounding, native_rounding)?,
             pervious: vec![1.0; cells],
             native_rounding,
         })))
@@ -476,7 +578,12 @@ impl InfiltrationLoss {
     /// layer (initial and maximum deficits in inches, potential percolation rates in in/hr).
     /// `None` when the area has no infiltration layer. The capability guard admits only these
     /// forms; anything else is an error here.
-    pub fn read(h5: &H5, area: &str, cells: usize) -> Result<Option<Self>, String> {
+    pub fn read(
+        h5: &H5,
+        area: &str,
+        cells: usize,
+        ruleset: RuleSet,
+    ) -> Result<Option<Self>, String> {
         let path = format!("Geometry/2D Flow Areas/{area}/Infiltration");
         if !h5.exists(&path)? {
             return Ok(None);
@@ -511,8 +618,9 @@ impl InfiltrationLoss {
                 native_rounding,
             }));
         }
+        let unset_rate_is_no_floor = negative_rate_sets_no_floor(ruleset, native_rounding);
         Ok(Some(Self {
-            method: read_curve_number(h5, &path, cells, native_rounding)?,
+            method: read_curve_number(h5, &path, cells, native_rounding, unset_rate_is_no_floor)?,
             pervious: pervious_fractions(h5, area, cells, native_rounding)?,
             native_rounding,
         }))
@@ -555,15 +663,19 @@ impl InfiltrationLoss {
 
     pub fn state(&self) -> LossState<'_> {
         let accepted = match &self.method {
-            Method::CurveNumber { cells, .. } => vec![CellState::default(); cells.len()],
-            Method::GreenAmpt { cells } => vec![CellState::default(); cells.len()],
-            Method::DeficitConstant { cells } => cells
-                .iter()
-                .map(|p| CellState {
-                    deficit: p.initial,
-                    ..CellState::default()
-                })
-                .collect(),
+            Method::CurveNumber { cells, .. } => {
+                Cells::CurveNumber(vec![Stored::of(CellState::default()); cells.len()])
+            }
+            Method::GreenAmpt { cells } => Cells::Soil(vec![CellState::default(); cells.len()]),
+            Method::DeficitConstant { cells } => Cells::Soil(
+                cells
+                    .iter()
+                    .map(|p| CellState {
+                        deficit: p.initial,
+                        ..CellState::default()
+                    })
+                    .collect(),
+            ),
         };
         LossState {
             trial: accepted.clone(),
@@ -587,6 +699,7 @@ fn read_curve_number(
     path: &str,
     cells: usize,
     native_rounding: bool,
+    unset_rate_is_no_floor: bool,
 ) -> Result<Method, String> {
     let numbers = cell_values(h5, path, "Curve Number", cells)?;
     let ratios = cell_values(h5, path, "Abstraction Ratio", cells)?;
@@ -594,7 +707,7 @@ fn read_curve_number(
     let reset_hours = reset_hours(h5, path)?;
     let mut params = Vec::with_capacity(cells);
     for (index, ((cn, ratio), rate)) in numbers.into_iter().zip(ratios).zip(rates).enumerate() {
-        let rate = minimum_rate_in_per_hour(rate, native_rounding);
+        let rate = minimum_rate_in_per_hour(rate, unset_rate_is_no_floor);
         if !(0.0..=100.0).contains(&cn) || !(0.0..=1.0).contains(&ratio) || rate < 0.0 {
             return Err(format!(
                 "{path}: invalid curve-number values for cell {index} (curve number {cn}, \
@@ -686,10 +799,17 @@ fn pervious_fractions(
         .collect())
 }
 
-/// The no-data rules of a curve-number layer, taken only under [`CN_ROUNDING_NATIVE_ENV`] (our
-/// assumptions, ungraded): a negative minimum rate marks no data and sets no floor (`0`).
-fn minimum_rate_in_per_hour(rate: f32, assumed: bool) -> f32 {
-    if assumed && rate < 0.0 { 0.0 } else { rate }
+/// Whether a negative minimum rate (HEC-RAS writes -9999 where the layer leaves it empty) sets no
+/// floor. Graded under the HEC-RAS 6.6 rule set (eBFE MIDG02); under the 7.0 one it stays an
+/// assumption that [`CN_ROUNDING_NATIVE_ENV`] switches on.
+fn negative_rate_sets_no_floor(ruleset: RuleSet, native_rounding: bool) -> bool {
+    ruleset == RuleSet::Hecras66 || native_rounding
+}
+
+/// The minimum rate that the losses use: a negative one is `0` where `no_floor` holds, and
+/// otherwise stays negative, which the reader refuses.
+fn minimum_rate_in_per_hour(rate: f32, no_floor: bool) -> f32 {
+    if no_floor && rate < 0.0 { 0.0 } else { rate }
 }
 
 /// The reset time (hours) a `Properties` value gives. Under [`CN_ROUNDING_NATIVE_ENV`] a `NaN`
@@ -927,11 +1047,67 @@ impl CellState {
     }
 }
 
+impl InfiltrationLoss {
+    /// Route one step of `seconds` on every cell from the `accepted` state into `trial`:
+    /// [`LossState::route_trial_drying_in`].
+    fn route<S: Stored>(
+        &self,
+        workers: Option<&rayon::ThreadPool>,
+        seconds: f64,
+        rates: &mut [f64],
+        soil: Option<&[f64]>,
+        accepted: &[S],
+        trial: &mut [S],
+    ) {
+        let route = |first: usize, rates: &mut [f64], trial: &mut [S]| {
+            for (offset, (rain, trial)) in rates.iter_mut().zip(trial).enumerate() {
+                let index = first + offset;
+                let mut state = accepted[index].state();
+                let pervious = self.pervious[index];
+                let infiltration = match &self.method {
+                    _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
+                    Method::CurveNumber {
+                        cells,
+                        reset_seconds,
+                    } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
+                    Method::DeficitConstant { cells } => {
+                        let p = &cells[index];
+                        let infiltration = state.deficit_step(p, pervious, *rain, seconds);
+                        if let Some(soil) = soil {
+                            state.deficit = (state.deficit + soil[index] * seconds)
+                                .min(p.maximum.max(state.deficit));
+                        }
+                        infiltration
+                    }
+                    Method::GreenAmpt { cells } => {
+                        state.green_ampt_step(&cells[index], pervious, *rain, seconds)
+                    }
+                };
+                let excess = excess_rate(*rain, pervious, infiltration);
+                state.rate = infiltration;
+                state.excess_rate = excess;
+                *trial = S::of(state);
+                *rain = excess;
+            }
+        };
+        match crate::par::pool_for(workers, rates.len(), crate::par::Cost::Light) {
+            Some(pool) => {
+                let run = crate::par::run_length(pool, rates.len());
+                let parts = rates.chunks_mut(run).zip(trial.chunks_mut(run)).enumerate();
+                crate::par::run_parts(pool, parts, |(part, (rates, trial))| {
+                    route(part * run, rates, trial)
+                });
+            }
+            None => route(0, rates, trial),
+        }
+    }
+}
+
 impl LossState<'_> {
     /// Write the accepted state of every cell (a slab checkpoint).
     pub(crate) fn save(&self, out: &mut crate::checkpoint::Writer) {
         out.u64(self.accepted.len() as u64);
-        for s in &self.accepted {
+        for s in self.accepted.iter() {
             for value in [
                 s.rainfall,
                 s.infiltrated,
@@ -961,7 +1137,7 @@ impl LossState<'_> {
         if input.u64()? != self.accepted.len() as u64 {
             return Err("state file infiltration cell count differs".into());
         }
-        for s in &mut self.accepted {
+        self.accepted.try_update(|_, s| {
             s.rainfall = input.f64()?;
             s.infiltrated = input.f64()?;
             s.excess = input.f64()?;
@@ -980,8 +1156,8 @@ impl LossState<'_> {
                 2 => Fronts::Second,
                 code => return Err(format!("state file has wetting-front code {code}")),
             };
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Replace gross rainfall rates (ft/s) of a step of `seconds` with the excess rates that
@@ -1043,52 +1219,16 @@ impl LossState<'_> {
         {
             return Err("invalid infiltration time step or rainfall rates".into());
         }
-        let loss = self.loss;
-        let accepted = &self.accepted;
-        let route = |first: usize, rates: &mut [f64], trial: &mut [CellState]| {
-            for (offset, (rain, trial)) in rates.iter_mut().zip(trial).enumerate() {
-                let index = first + offset;
-                let mut state = accepted[index];
-                let pervious = loss.pervious[index];
-                let infiltration = match &loss.method {
-                    _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
-                    Method::CurveNumber {
-                        cells,
-                        reset_seconds,
-                    } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
-                    Method::DeficitConstant { cells } => {
-                        let p = &cells[index];
-                        let infiltration = state.deficit_step(p, pervious, *rain, seconds);
-                        if let Some(soil) = soil {
-                            state.deficit = (state.deficit + soil[index] * seconds)
-                                .min(p.maximum.max(state.deficit));
-                        }
-                        infiltration
-                    }
-                    Method::GreenAmpt { cells } => {
-                        state.green_ampt_step(&cells[index], pervious, *rain, seconds)
-                    }
-                };
-                let excess = excess_rate(*rain, pervious, infiltration);
-                state.rate = infiltration;
-                state.excess_rate = excess;
-                *trial = state;
-                *rain = excess;
+        match (&self.accepted, &mut self.trial) {
+            (Cells::CurveNumber(accepted), Cells::CurveNumber(trial)) => {
+                self.loss
+                    .route(workers, seconds, rates, soil, accepted, trial);
             }
-        };
-        match crate::par::pool_for(workers, rates.len(), crate::par::Cost::Light) {
-            Some(pool) => {
-                let run = crate::par::run_length(pool, rates.len());
-                let parts: Vec<_> = rates
-                    .chunks_mut(run)
-                    .zip(self.trial.chunks_mut(run))
-                    .enumerate()
-                    .collect();
-                crate::par::run_parts(pool, parts, |(part, (rates, trial))| {
-                    route(part * run, rates, trial)
-                });
+            (Cells::Soil(accepted), Cells::Soil(trial)) => {
+                self.loss
+                    .route(workers, seconds, rates, soil, accepted, trial);
             }
-            None => route(0, rates, &mut self.trial),
+            _ => unreachable!("the trial state is a copy of the accepted one"),
         }
         Ok(())
     }
@@ -1111,7 +1251,7 @@ impl LossState<'_> {
         {
             return None;
         }
-        let field = |f: fn(&CellState) -> f64| self.accepted.iter().map(f).collect();
+        let field = |f: fn(&CellState) -> f64| self.accepted.iter().map(|c| f(&c)).collect();
         Some(CurveNumberRestart {
             infiltration_rate: field(|c| c.rate),
             infiltrated: field(|c| c.infiltrated),
@@ -1176,13 +1316,9 @@ impl LossState<'_> {
                 self.accepted.len()
             ));
         }
-        for (i, ((state, total), excess_rate)) in self
-            .accepted
-            .iter_mut()
-            .zip(saved.excess_total())
-            .zip(saved.excess_rate())
-            .enumerate()
-        {
+        let mut totals = saved.excess_total().zip(saved.excess_rate());
+        self.accepted.try_update(|i, state| {
+            let (total, excess_rate) = totals.next().ok_or("the restart ends before its cells")?;
             state.rainfall = saved.rainfall[i];
             state.infiltrated = saved.infiltrated[i];
             state.excess = saved.excess[i];
@@ -1190,8 +1326,8 @@ impl LossState<'_> {
             state.excess_total = total;
             state.rate = saved.infiltration_rate[i];
             state.excess_rate = excess_rate;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Replace the accepted curve-number state with a device evaluation's, per physical cell.
@@ -1217,14 +1353,33 @@ impl LossState<'_> {
         {
             return Err("device infiltration state disagrees with the cell count".into());
         }
-        for (i, state) in self.accepted.iter_mut().enumerate() {
+        self.accepted.try_update(|i, state| {
             state.rainfall = rainfall[i];
             state.infiltrated = infiltrated[i];
             state.excess = excess[i];
             state.dry_seconds = dry_seconds[i];
             state.excess_total = excess_total[i];
+            Ok(())
+        })
+    }
+
+    /// Replace the accepted curve-number last-step rates (infiltration and excess, ft/s) with a
+    /// device evaluation's, per physical cell, for restart checkpoint writing.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn set_accepted_curve_number_rates(
+        &mut self,
+        rate: &[f64],
+        excess_rate: &[f64],
+    ) -> Result<(), String> {
+        let n = self.accepted.len();
+        if rate.len() != n || excess_rate.len() != n {
+            return Err("device infiltration rates disagree with the cell count".into());
         }
-        Ok(())
+        self.accepted.try_update(|i, state| {
+            state.rate = rate[i];
+            state.excess_rate = excess_rate[i];
+            Ok(())
+        })
     }
 
     /// Infiltrated depth since the last reset, per physical cell, ft.
@@ -1295,7 +1450,7 @@ mod tests {
     /// part of the restored state).
     fn restart_record(state: &LossState<'_>) -> fast_unsteady_bundle::restart::CurveNumberRestart {
         use fast_unsteady_bundle::restart::CurveNumberRestart;
-        let field = |f: fn(&CellState) -> f64| state.accepted.iter().map(f).collect();
+        let field = |f: fn(&CellState) -> f64| state.accepted.iter().map(|c| f(&c)).collect();
         CurveNumberRestart {
             infiltration_rate: vec![0.0; state.accepted.len()],
             infiltrated: field(|c| c.infiltrated),
@@ -1351,7 +1506,7 @@ mod tests {
                 rates
             })
             .collect();
-        assert!(states[7][0].rainfall > 0.0 && states[8][0].rainfall == 0.0);
+        assert!(states[7].at(0).rainfall > 0.0 && states[8].at(0).rainfall == 0.0);
 
         // Saved after step 6, 1200 s into the pause.
         let saved_at = 7;
@@ -1426,7 +1581,7 @@ mod tests {
         let area = [6.0e4, 2.5e4];
         let record = state.curve_number_restart(&depth, &area).unwrap();
         for cell in 0..2 {
-            let s = state.accepted[cell];
+            let s = state.accepted.at(cell);
             assert!(s.rate > 0.0 && excess[cell] > 0.0);
             assert_eq!(record.infiltration_rate[cell], s.rate);
             assert_eq!(
@@ -1651,8 +1806,8 @@ mod tests {
             assert_eq!(rates, [0.0; 2]);
             state.accept_trial();
         }
-        assert!((state.accepted[0].deficit - 1.1 / 12.0).abs() < 1e-15);
-        assert_eq!(state.accepted[1].deficit, 0.5 * INCHES_TO_FEET);
+        assert!((state.accepted.at(0).deficit - 1.1 / 12.0).abs() < 1e-15);
+        assert_eq!(state.accepted.at(1).deficit, 0.5 * INCHES_TO_FEET);
         assert!(state.accepted.iter().all(|cell| cell.percolated == 0.0));
 
         let curve = InfiltrationLoss::fully_pervious_curve_numbers(&[70.0, 70.0]);
@@ -1962,6 +2117,17 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_minimum_rate_sets_no_floor_under_hecras66() {
+        let rate = |ruleset, rounding| {
+            minimum_rate_in_per_hour(-9999.0, negative_rate_sets_no_floor(ruleset, rounding))
+        };
+        assert_eq!(rate(RuleSet::Hecras66, false), 0.0);
+        // HEC-RAS 7.0 plans keep their refusal unless the assumption is switched on.
+        assert_eq!(rate(RuleSet::Hecras70, false), -9999.0);
+        assert_eq!(rate(RuleSet::Hecras70, true), 0.0);
+    }
+
+    #[test]
     fn no_data_rules_apply_only_under_the_assumption_switch() {
         // A negative minimum rate: refused (kept negative) by default, no floor when assumed.
         assert_eq!(minimum_rate_in_per_hour(-9999.0, false), -9999.0);
@@ -2021,7 +2187,7 @@ mod tests {
             let mut rates = [rain];
             state.route_trial(DT, &mut rates).unwrap();
             state.accept_trial();
-            assert_eq!(state.accepted[0], reference);
+            assert_eq!(state.accepted.at(0), reference);
             assert_eq!(rates[0].to_bits(), expected.to_bits());
         }
         let inches: Vec<f32> = state.cumulative_infiltration_inches().collect();
@@ -2041,17 +2207,20 @@ mod tests {
         state.route_trial(DT, &mut rates).unwrap();
         state.accept_trial();
         // The pervious part sees the gross rain: the loss state matches the fully pervious cell.
-        assert_eq!(state.accepted[1].infiltrated, state.accepted[0].infiltrated);
+        assert_eq!(
+            state.accepted.at(1).infiltrated,
+            state.accepted.at(0).infiltrated
+        );
         assert_eq!(rates[0], rain - rate);
         assert_eq!(rates[1], rain - 0.25 * rate);
         // Fully impervious cells skip the loss: all of the rain is excess.
         for cell in [2, 3] {
             assert_eq!(rates[cell], rain);
-            assert_eq!(state.accepted[cell].infiltrated, 0.0);
-            assert_eq!(state.accepted[cell].excess_total, rain * DT);
+            assert_eq!(state.accepted.at(cell).infiltrated, 0.0);
+            assert_eq!(state.accepted.at(cell).excess_total, rain * DT);
         }
         let inches: Vec<f32> = state.cumulative_infiltration_inches().collect();
-        let depth = state.accepted[0].infiltrated;
+        let depth = state.accepted.at(0).infiltrated;
         assert_eq!(inches[1], ((0.25 * 12.0) * depth) as f32);
         assert_eq!(inches[2], 0.0);
     }
@@ -2181,7 +2350,7 @@ mod rounding_form_tests {
             state.accept_trial();
             let inches: Vec<f32> = state.cumulative_infiltration_inches().collect();
             for (cell, &f) in loss.pervious.iter().enumerate() {
-                let depth = state.accepted[cell].infiltrated;
+                let depth = state.accepted.at(cell).infiltrated;
                 let expected = if native_rounding {
                     (depth * 12.0) * f
                 } else {

@@ -18,7 +18,7 @@ pub(crate) struct Navigation {
     initial: f32,
     opening_rate: f32,
     closing_rate: f32,
-    openings: u32,
+    openings: Option<u32>,
     stages: [f32; 9],
     flow_factors: [f32; 6],
     gate_height: f32,
@@ -101,8 +101,17 @@ impl Navigation {
         {
             return Err(refuse());
         }
-        let [node, openings] = numbers::<2>(lines.next())?;
-        if node < 1.0 || node.fract() != 0.0 || openings <= 0.0 || openings.fract() != 0.0 {
+        // HEC-RAS 6.6 writes the node alone; the openings are then those of the gate itself.
+        let (node, openings) = if crate::structure_gate::written_by_6_6(text) {
+            (numbers::<1>(lines.next())?[0], None)
+        } else {
+            let [node, openings] = numbers::<2>(lines.next())?;
+            (node, Some(openings))
+        };
+        if node < 1.0
+            || node.fract() != 0.0
+            || openings.is_some_and(|count| count <= 0.0 || count.fract() != 0.0)
+        {
             return Err(refuse());
         }
         if node != inline_node as f32 {
@@ -170,7 +179,7 @@ impl Navigation {
             initial,
             opening_rate,
             closing_rate,
-            openings: openings as u32,
+            openings: openings.map(|count| count as u32),
             stages,
             flow_factors,
             gate_height: 0.0,
@@ -178,7 +187,7 @@ impl Navigation {
     }
 
     pub(crate) fn with_gate(mut self, height: f32, count: u32) -> Result<Self, Refusal> {
-        if self.maximum > height || self.openings != count {
+        if self.maximum > height || self.openings.is_some_and(|openings| openings != count) {
             return Err(refuse());
         }
         self.gate_height = height;

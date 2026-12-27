@@ -10,6 +10,10 @@ stripped and the volatile `Engine wall time (s): ...` line masked. That dataset 
 differ in its fixed-length storage width (a wall time that gains a digit widens the string);
 any other change in it, and any change anywhere else, is reported as DIFFERS.
 
+That line is the whole list of allowed differences. docs/results-schema.md ("Repeated runs")
+documents it, and crates/fast-unsteady-cli/tests/solve_repeat.rs checks that repeated solves
+differ in nothing else.
+
 The gate fails closed. Exit code 0 only when at least one file was compared, every pair passes,
 and the reference and candidate hold the same *.hdf files (none missing from, none extra in the
 candidate); 1 for any difference, missing or extra file. When either argument is not an existing

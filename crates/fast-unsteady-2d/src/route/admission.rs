@@ -2,8 +2,8 @@
 //!
 //! A slot turns its part on in its own pull request and only after its native comparison passes.
 //! In the switch matrix only the gated same-mesh cells are on (stock BaldEagle p06 and its
-//! components); [`solver_refusal`] refuses the opt-in AMG solvers outside the diffusion-wave
-//! engines.
+//! components). [`solver_refusal`] limits CPU AMG and resident GPU routes.
+//! Hybrid GPU AMG works on the assembled pressure systems of all 2D engines.
 //!
 //! - [`Gate`] and [`GateSet`]: an opt-in that waives one tagged refusal, never a whole key, and
 //!   that also works on coupled (1D + 2D) plans.
@@ -13,7 +13,7 @@
 //! - [`RouteCounts`]: what a built route represents, by structure kind.
 //! - [`solver_refusal`]: the one place a solver backend is refused for an engine.
 
-use super::{Backend, Engine, Refusal, STRUCTURES, refusal, rows};
+use super::{Backend, Engine, ExecutionTarget, Refusal, STRUCTURES, refusal, rows};
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_results::time::{parse_datetime, parse_interval};
 
@@ -51,6 +51,8 @@ pub enum Gate {
     SweRegions,
     /// Use the existing SWE normal-depth boundary on a structure-free area.
     SweNormalDepth,
+    /// Local nonlinear face solves for oscillating cells in CPU SWE-ELM.
+    NepinFace,
     /// Three or more diffusion-wave 2D flow areas joined only by qualified SA/2D connections.
     /// Two such areas are admitted by default; no HEC-RAS result with three or more has been
     /// compared.
@@ -79,7 +81,7 @@ pub enum Gate {
 
 impl Gate {
     /// Every gate, in declaration order.
-    pub const ALL: [Gate; 20] = [
+    pub const ALL: [Gate; 21] = [
         Self::CoupledBridges,
         Self::DirectInterface,
         Self::CoupledSweElm,
@@ -92,6 +94,7 @@ impl Gate {
         Self::SweCurveNumber,
         Self::SweRegions,
         Self::SweNormalDepth,
+        Self::NepinFace,
         Self::MultipleAreas,
         Self::GreenAmpt,
         Self::PriorWaterSurface,
@@ -116,6 +119,7 @@ impl Gate {
             Self::CalibrationRegions2d => "geometry.calibration_region_output.2d_diffusion_wave",
             Self::SweCurveNumber => "geometry.2d_infiltration.swe_elm",
             Self::SweRegions => "geometry.calibration_region_output.2d_swe_elm",
+            Self::NepinFace => "solver.nepin_face",
             Self::SweNormalDepth => "bc.2d_normal_depth.swe_elm",
             Self::MultipleAreas => "geometry.2d_multiple_areas",
             Self::GreenAmpt => super::INFILTRATION_GREEN_AMPT,
@@ -414,53 +418,39 @@ impl RouteCounts {
 /// Refusal key for an AMG solver (`amg`, `gpu-amg`) on a route it is not qualified for.
 pub const AMG_ROUTE_UNQUALIFIED: &str = "solver.amg_route_unqualified";
 
-/// The engines an AMG solver is admitted on: the two diffusion-wave engines, where the CPU AMG
-/// and the CUDA AGMG hybrid reach L2 against native. It is a positive list: an engine added
-/// later (or `DirectCoupledDiffusionWave`, which the direct 1D/2D slot builds) is refused until
-/// its own native comparison puts it here.
+/// CPU AMG retains its original qualification boundary. CUDA hybrid solves only
+/// the 2D SPD system. The river keeps its own solver and retry checkpoints.
+/// SWE additionally requires the GPU SWE opt-in in dispatch and solve_with.
 const AMG_ADMITTED_ENGINES: [Engine; 2] = [Engine::DiffusionWave, Engine::CoupledDiffusionWave];
 
-/// The refusal for a solver backend that the engine cannot run, or `None`. It is not waived by
-/// any gate or opt-in. `solve` calls it first and the dispatcher calls it once the route is
-/// built, so `capabilities --solver X` and `solve --solver X` give one verdict.
-///
-/// The FV lateral engine requires a compiled mkl or faer backend. An AMG backend
-/// (`amg`, `gpu-amg`) is refused on every engine outside [`AMG_ADMITTED_ENGINES`].
-/// SWE-ELM is outside it: its AMG
-/// comparisons (Chippewa p02 off by 0.371 ft, BE19 SWE failing at a 1e-6 tolerance) are outside
-/// L2, so no tier is claimed there and the solve does not start.
-///
-/// The VRAM-resident backend (`gpu-amg-vram`) has its own drivers: standalone diffusion wave,
-/// and standalone SWE-ELM / SWE-LIA, which runs only under its opt-in
-/// ([`super::UNQUALIFIED_GPU_SWE`], checked by the dispatcher and `solve`).
 pub fn solver_refusal(engine: Engine, backend: Backend) -> Option<Refusal> {
-    // The VRAM-resident drivers step one standalone area only; the coupled engines the other
-    // AMG solvers admit are outside their form.
-    if backend == Backend::GpuAmgVram {
-        if matches!(
+    if backend == Backend::GpuAmg
+        && matches!(
             engine,
-            Engine::DiffusionWave | Engine::SweElm | Engine::SweLia
-        ) {
-            return None;
-        }
-        return Some(refusal(
-            AMG_ROUTE_UNQUALIFIED,
-            format!(
-                "--solver {} is not qualified on {}; use mkl (the default) or faer",
-                backend.name(),
-                engine.name()
-            ),
-            "P4b",
-        ));
+            Engine::SweElm
+                | Engine::SweLia
+                | Engine::CoupledSweElm
+                | Engine::CoupledFv1dDiffusionWave
+                | Engine::DirectCoupledDiffusionWave
+        )
+    {
+        return None;
     }
-    if engine == Engine::CoupledFv1dDiffusionWave && !backend.is_amg() && !backend.available() {
+    // The VRAM-resident drivers step one standalone area only; the coupled engines the other
+    // AMG solvers admit are outside their form. On the host the method decides.
+    let method = backend.method();
+    let admitted = match backend.target() {
+        ExecutionTarget::CudaResident => engine.standalone(),
+        ExecutionTarget::Host => !method.is_amg() || AMG_ADMITTED_ENGINES.contains(&engine),
+    };
+    if engine == Engine::CoupledFv1dDiffusionWave && !method.is_amg() && !method.available() {
         return Some(refusal(
             "route.backend_unavailable",
             format!("{} is unavailable for {}", backend.name(), engine.name()),
             "build",
         ));
     }
-    (backend.is_amg() && !AMG_ADMITTED_ENGINES.contains(&engine)).then(|| {
+    (!admitted).then(|| {
         refusal(
             AMG_ROUTE_UNQUALIFIED,
             format!(
@@ -476,12 +466,12 @@ pub fn solver_refusal(engine: Engine, backend: Backend) -> Option<Refusal> {
 /// Key of the [`straddling_step`] refusal.
 pub const STRADDLING_STEP: &str = crate::precipitation::STRADDLING_STEP;
 
-/// The refusal for a fixed computation step that straddles a rain record time where the rain
+/// The refusal for a fixed computation step that straddles an interior time where the rain
 /// rate changes, in the rain-with-structures cell: a plan with gridded rain and structure rows
 /// whose rain and Courant scope `gap` is `None` or only [`WITH_STRUCTURES`].
 ///
-/// The engine splits such a step exactly by time, as in every other plan. No HEC-RAS run with
-/// structures confirms it, so the cell refuses the step unless the caller opts in by the same key
+/// HEC-RAS confirms the split at the leading and trailing edges. An interior rate change
+/// still requires the caller to opt in by the same key
 /// ([`Gate::RainStraddlingStep`]). Under Courant stepping the steps are known only at run time,
 /// where `GriddedRain::step_rates` stops the run (exit 3, nothing written) unless the caller
 /// opted in. Plans without structures keep their behaviour.
@@ -513,7 +503,7 @@ pub fn straddling_step(
             STRADDLING_STEP,
             format!(
                 "2D gridded rainfall with structures: the {step} s computation step from \
-                 {begin} h to {end} h straddles the rain record time {record} h, where the rate \
+                 {begin} h to {end} h straddles the interior rain record time {record} h, where the rate \
                  changes (no HEC-RAS run with structures confirms the split of such a step)"
             ),
             "P4",
@@ -827,11 +817,11 @@ mod amg_solver_tests {
         Engine::DirectCoupledDiffusionWave,
     ];
 
-    /// The positive list: both diffusion-wave engines admit both AMG solvers; every other engine
-    /// (SWE-ELM, the direct 1D/2D engine) refuses both with one key and no gate.
+    /// CPU AMG stays within the original qualification boundary.
     #[test]
     fn amg_is_admitted_on_the_diffusion_wave_engines_only() {
-        for backend in AMG {
+        {
+            let backend = Backend::Amg;
             for engine in [Engine::DiffusionWave, Engine::CoupledDiffusionWave] {
                 assert_eq!(
                     solver_refusal(engine, backend),
@@ -872,7 +862,8 @@ mod amg_solver_tests {
                 let admitted = solver_refusal(engine, backend).is_none();
                 assert_eq!(
                     admitted,
-                    matches!(engine, Engine::DiffusionWave | Engine::CoupledDiffusionWave),
+                    backend == Backend::GpuAmg
+                        || matches!(engine, Engine::DiffusionWave | Engine::CoupledDiffusionWave),
                     "{} on {}",
                     backend.name(),
                     engine.name()
@@ -900,6 +891,52 @@ mod amg_solver_tests {
             if !admitted {
                 let refused = solver_refusal(engine, Backend::GpuAmgVram).unwrap();
                 assert_eq!(refused.key, AMG_ROUTE_UNQUALIFIED);
+            }
+        }
+    }
+
+    /// Method and target are independent choices, and a name is one pair of them. The verdict of
+    /// every engine and backend is written out, so the two cannot trade places unnoticed.
+    #[test]
+    fn a_backend_is_one_method_on_one_target() {
+        use crate::route::{ExecutionTarget as Target, LinearMethod as Method};
+        const ADMITTED: [(Backend, Method, Target, [bool; 7]); 5] = {
+            // In the order of `ENGINES`: DW, SWE-ELM, SWE-LIA, DW and SWE coupled to FD 1D, DW
+            // coupled to FV 1D, direct 1D/2D.
+            const ALL: [bool; 7] = [true; 7];
+            const DW: [bool; 7] = [true, false, false, true, false, false, false];
+            const STANDALONE: [bool; 7] = [true, true, true, false, false, false, false];
+            [
+                (Backend::Faer, Method::Faer, Target::Host, ALL),
+                (Backend::Mkl, Method::Mkl, Target::Host, ALL),
+                (Backend::Amg, Method::Amg, Target::Host, DW),
+                (Backend::GpuAmg, Method::GpuAmg, Target::Host, ALL),
+                (
+                    Backend::GpuAmgVram,
+                    Method::GpuAmg,
+                    Target::CudaResident,
+                    STANDALONE,
+                ),
+            ]
+        };
+        for (i, (backend, method, target, admitted)) in ADMITTED.into_iter().enumerate() {
+            assert_eq!((backend.method(), backend.target()), (method, target));
+            assert_eq!(backend.is_resident(), target == Target::CudaResident);
+            assert_eq!(backend.available(), method.available());
+            for (other, ..) in &ADMITTED[..i] {
+                assert_ne!((other.method(), other.target()), (method, target));
+            }
+            for (engine, admitted) in ENGINES.into_iter().zip(admitted) {
+                let refused = solver_refusal(engine, backend).map(|r| r.key);
+                let expected = if !admitted {
+                    Some(AMG_ROUTE_UNQUALIFIED)
+                } else {
+                    (engine == Engine::CoupledFv1dDiffusionWave
+                        && !method.is_amg()
+                        && !method.available())
+                    .then_some("route.backend_unavailable")
+                };
+                assert_eq!(refused, expected, "{} on {}", backend.name(), engine.name());
             }
         }
     }
@@ -951,7 +988,8 @@ mod amg_solver_tests {
             Engine::CoupledSweElm,
             Engine::DirectCoupledDiffusionWave,
         ] {
-            for backend in AMG {
+            {
+                let backend = Backend::Amg;
                 let err = solve(
                     &bundle,
                     engine,

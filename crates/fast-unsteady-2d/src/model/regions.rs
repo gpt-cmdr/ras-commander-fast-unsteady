@@ -9,9 +9,14 @@
 //! adaptive rows after the run ([`RegionOutput::resample_fixed`]).
 
 use super::AreaRun;
-use crate::dw::FaceTerm;
+use crate::boundary::InternalLine;
+#[cfg(feature = "gpu-amg")]
+use crate::cell_beds::CellBeds;
+use crate::dw::{FaceTerm, Transfer};
 use crate::geometry::{FlowArea, Geometry};
 use crate::htab::cell_storage;
+use crate::mesh::Mesh;
+use crate::same_mesh_link::SameMeshLink;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_h5::build::{attr_str, f32_dataset};
 use fast_unsteady_results::ResultsTree;
@@ -55,6 +60,20 @@ struct Region {
     faces: Vec<(usize, f64)>,
     /// Lowest cell minimum elevation of the members, ft.
     reference: f64,
+}
+
+impl Region {
+    /// Take the flow (ft³/s) that `lines` put into member cells off the internal net outflow.
+    fn book_lines(&self, lines: &[InternalLine], flows: &[f32], internal: &mut f64) {
+        let mut flows = flows.iter();
+        for line in lines {
+            for (cell, &flow) in line.cells.iter().zip(flows.by_ref()) {
+                if self.member[cell.cell] {
+                    *internal -= f64::from(flow);
+                }
+            }
+        }
+    }
 }
 
 impl CalibrationRegions {
@@ -353,19 +372,22 @@ impl<'a> RegionRun<'a> {
             .collect()
     }
 
-    /// [`Self::step`] for an area without gates, from the perimeter face values already
-    /// evaluated at the accepted stage, in the order of [`Self::perimeter_faces`].
+    /// [`Self::step`] from the perimeter face values already evaluated at the accepted stage, in
+    /// the order of [`Self::perimeter_faces`], and the [`applied_gates`] of the step.
     #[cfg(feature = "gpu-amg")]
-    pub(crate) fn book_perimeter(&mut self, hours: f64, flows: &[f64]) {
+    pub(crate) fn book_perimeter(&mut self, hours: f64, flows: &[f64], gates: &[GateFlow]) {
         let mut at = 0;
         for (region, tally) in self.geometry.regions.iter().zip(&mut self.tallies) {
-            let (mut inflow, mut outflow) = (0.0_f64, 0.0_f64);
+            let (mut inflow, mut outflow, mut internal) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for &(flow, cells) in gates {
+                book_gate(flow, cells, &region.member, &mut internal);
+            }
             let end = at + region.faces.len();
             for (&(_, sign), &discharge) in region.faces.iter().zip(&flows[at..end]) {
                 book_face(sign * discharge, &mut inflow, &mut outflow);
             }
             at = end;
-            tally.book([inflow, outflow, 0.0], hours);
+            tally.book([inflow, outflow, internal], hours);
         }
     }
 
@@ -382,33 +404,19 @@ impl<'a> RegionRun<'a> {
             // is an ordinary face flow, booked on the perimeter. Ungraded. HEC-RAS 7.0.2 p06
             // result: `Net Inflow - Internal` follows the total gate flow and leaves the weir
             // flow out.
-            let gate_faces: Vec<usize> = run
-                .same_mesh
-                .iter()
-                .flat_map(|link| link.gate_faces())
-                .collect();
             if run.gate_stage.len() == stage.len() {
-                for t in run
-                    .gate_applied
-                    .iter()
-                    .filter(|t| gate_faces.contains(&t.face))
+                let links = run.same_mesh.iter().copied();
+                let stages = [stage, &run.gate_stage[..]];
+                for (flow, cells) in
+                    applied_gates(links, &run.gate_applied, &run.geometry.mesh, stages)
                 {
-                    let cells = run.geometry.mesh.faces[t.face].cells;
-                    let flow = t.discharge + t.slope * (stage[t.cell] - run.gate_stage[t.cell]);
-                    book_gate(t.sign * flow, cells, &region.member, &mut internal);
+                    book_gate(flow, cells, &region.member, &mut internal);
                 }
             }
             // Internal boundary-condition lines are cell sources: the flow they put into
             // member cells enters the internal term (Silver Creek p10, 7.0.2: each region's
             // `Net Inflow - Internal` is the flow of the lines through its cells).
-            let mut flows = run.line_flows.iter();
-            for line in run.internal {
-                for (cell, &flow) in line.cells.iter().zip(flows.by_ref()) {
-                    if region.member[cell.cell] {
-                        internal -= f64::from(flow);
-                    }
-                }
-            }
+            region.book_lines(run.internal, &run.line_flows, &mut internal);
             for &(face, sign) in &region.faces {
                 // Region accounting evaluates the final face conductance at the accepted
                 // stage after the dry-cell clamp. The solver discharge uses the pre-clamp stage.
@@ -429,8 +437,17 @@ impl<'a> RegionRun<'a> {
     }
 
     /// Standalone SWE uses the accepted momentum flux on each perimeter face.
-    pub(crate) fn step_swe(&mut self, discharge: &[f64], seconds: f64) {
+    /// `lines` are the internal boundary-condition lines with the flow of each of their cells.
+    pub(crate) fn step_swe(
+        &mut self,
+        discharge: &[f64],
+        (lines, flows): (&[InternalLine], &[f32]),
+        seconds: f64,
+    ) {
         for (region, tally) in self.geometry.regions.iter().zip(&mut self.tallies) {
+            let mut internal = 0.0;
+            region.book_lines(lines, flows, &mut internal);
+            tally.cumulative[2] += internal * seconds;
             let (mut inflow, mut outflow) = (0.0, 0.0);
             for &(face, sign) in &region.faces {
                 book_face(sign * discharge[face], &mut inflow, &mut outflow);
@@ -469,11 +486,13 @@ impl<'a> RegionRun<'a> {
         slot: usize,
         hours: f64,
         area: &FlowArea,
+        beds: &CellBeds,
         stage: &[f64],
         volume_stage: &[f64],
     ) {
+        let table_stage = |cell, z| beds.table_stage(cell, z);
         self.write_rows(slot, hours, |region, tally| {
-            statistics(region, tally, area, stage, volume_stage, |_, z| z);
+            statistics(region, tally, area, stage, volume_stage, table_stage);
         });
     }
 
@@ -540,6 +559,28 @@ fn book_face(q: f64, inflow: &mut f64, outflow: &mut f64) {
     } else if q > 0.0 {
         *outflow += q;
     }
+}
+
+/// A gate's flow (ft³/s, positive from the first cell of its face to the second) and those cells.
+pub(crate) type GateFlow = (f64, [usize; 2]);
+
+/// The gate flows among the transfers `taken` by a step: each held flow plus its upstream tangent
+/// from the stage of its evaluation to the accepted one (`[accepted, evaluated]`).
+pub(crate) fn applied_gates<'t>(
+    links: impl Iterator<Item = &'t SameMeshLink>,
+    taken: &[Transfer],
+    mesh: &Mesh,
+    [stage, gate_stage]: [&[f64]; 2],
+) -> Vec<GateFlow> {
+    let gate_faces: Vec<usize> = links.flat_map(|link| link.gate_faces()).collect();
+    taken
+        .iter()
+        .filter(|t| gate_faces.contains(&t.face))
+        .map(|t| {
+            let flow = t.discharge + t.slope * (stage[t.cell] - gate_stage[t.cell]);
+            (t.sign * flow, mesh.faces[t.face].cells)
+        })
+        .collect()
 }
 
 /// Book a gate transfer `q` (ft³/s, positive from the face's first cell to its second) in the
@@ -795,15 +836,43 @@ mod tests {
         let stage = [101., 100.5];
         run.write_swe(0, 0., &area, &stage);
         run.write_swe(1, 0., &area, &stage);
-        run.step_swe(&[3., 0., 1.], 30.);
+        run.step_swe(&[3., 0., 1.], (&[], &[]), 30.);
         run.write_swe(1, 30. / 3600., &area, &stage);
-        run.step_swe(&[-1., 0., 0.], 30.);
+        run.step_swe(&[-1., 0., 0.], (&[], &[]), 30.);
         run.write_swe(0, 60. / 3600., &area, &stage);
         let result = run.finish();
         assert_eq!(result.blocks[0].series[1], [0., 1.5]);
         assert_eq!(result.blocks[0].series[4], [0., 1.]);
         assert_eq!(result.blocks[1].series[3], [0., 2.]);
         assert_eq!(result.blocks[1].series[7], [101., 101.]);
+    }
+
+    #[cfg(feature = "gpu-amg")]
+    #[test]
+    fn a_resident_step_books_its_gate_flows_in_the_internal_term() {
+        let area = crate::forcing::tests::two_cell_area();
+        let geometry = CalibrationRegions {
+            regions: vec![Region {
+                area: 0,
+                cells: vec![0],
+                member: vec![true, false, false, false],
+                faces: vec![(0, -1.), (2, 1.)],
+                reference: 100.,
+            }],
+        };
+        let mut run = RegionRun::detached(&geometry);
+        let stage = [101., 100.5];
+        run.write_swe(0, 0., &area, &stage);
+        // A gate takes 5 ft³/s from cell 0, a member, to cell 1; another one stays outside.
+        run.book_perimeter(1., &[3., 1.], &[(5., [0, 1]), (7., [1, 2])]);
+        run.write_swe(0, 1., &area, &stage);
+        let row = |name| {
+            let series = SERIES.iter().position(|(series, _)| *series == name);
+            run.output.blocks[0].series[series.unwrap()][1]
+        };
+        assert_eq!(row("Net Inflow - Internal"), -5.);
+        assert_eq!(row("Inflow - Perimeter"), 3.);
+        assert_eq!(row("Outflow - Perimeter"), 1.);
     }
 
     #[test]

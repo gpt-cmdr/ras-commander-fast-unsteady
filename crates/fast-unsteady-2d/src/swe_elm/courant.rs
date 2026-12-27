@@ -23,8 +23,8 @@ use crate::model::adaptive_run::{
 };
 use crate::model::{AreaOutput, Model};
 use crate::reference_output::Samples;
+use crate::volume_balance::VolumeBalance;
 use fast_unsteady_bundle::Bundle;
-use fast_unsteady_bundle::ruleset::RuleSet;
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::axis;
 use fast_unsteady_results::twod::{AreaIteration, DssIntervals};
@@ -48,14 +48,6 @@ pub(crate) fn preconditions(model: &Model) -> Result<(), String> {
         .any(|loss| loss.is_deficit_constant() || loss.is_green_ampt())
     {
         return Err("SWE-ELM Courant stepping runs curve-number infiltration only".into());
-    }
-    if model
-        .precipitation
-        .as_ref()
-        .is_some_and(|rain| rain.warmup_rate().is_some_and(|rate| rate != 0.0))
-        && model.areas[0].warm_seconds > 0
-    {
-        return Err("SWE-ELM area precipitation during warmup is unsupported".into());
     }
     Ok(())
 }
@@ -130,7 +122,7 @@ pub(crate) fn run(
     intervals: &DssIntervals,
     make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
     workers: Option<Arc<ThreadPool>>,
-    allow_short_step: bool,
+    switches: crate::route::Switches,
     device: bool,
 ) -> Result<CourantOutput, String> {
     let settings = model
@@ -139,10 +131,7 @@ pub(crate) fn run(
     preconditions(model)?;
     let accept_native = crate::adaptive::courant_accept_native_from_env()?;
     // As on the diffusion-wave route: the 6.6 rule set halves the reported face number.
-    let courant_scale = match model.ruleset {
-        RuleSet::Hecras66 => 0.5,
-        RuleSet::Hecras70 => 1.0,
-    };
+    let courant_scale = crate::model::adaptive_run::courant_scale(model.ruleset);
     let mut clock = NativeStepController::with_ladder(
         settings,
         model.base_step_seconds,
@@ -180,23 +169,30 @@ pub(crate) fn run(
     let area = &model.geometry.areas[0];
     let boundaries = &model.boundaries[0];
     let setup = &model.areas[0];
-    let mut engine = SweElm::new(
+    let mut engine = SweElm::new_from(
         &bundle.h5,
         area,
         boundaries,
         make_solver(false),
         make_solver(true),
+        super::step::off_centred_start(setup.step.theta, area, boundaries),
+        setup.step.theta != 1.0,
     )?;
-    engine.set_workers(workers);
-    if model.additional.any() {
+    if model.corrections.si_swe_gravity {
+        engine.solve_with_plan_gravity();
+    }
+    engine.set_workers(workers.clone());
+    engine.theta = model.areas[0].step.theta;
+    if model.additional.needs_swe_face_tracking() {
         engine.track_face_outputs();
     }
-    let mut output = AreaOutput::new(&area.mesh, boundaries, times.len(), true);
+    let mut output =
+        AreaOutput::for_run(&area.mesh, boundaries, times.len(), switches.envelope_only);
     if let Some(locations) = model.reference_locations.first().filter(|l| !l.is_empty()) {
         output.reference = Some(Samples::new(
             locations,
             &area.mesh,
-            locations.initial_elevation,
+            model.reference_start(locations.initial_elevation),
         ));
         engine.track_sections(locations.lines.iter().flat_map(|line| line.face_indices()));
     }
@@ -218,7 +214,9 @@ pub(crate) fn run(
     let step_hours = (warm.seconds / 3600.0) as f32;
     let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
     let mut diagnostic = AreaIteration::default();
-    for step in 1..=warm_steps {
+    for step in
+        crate::step_stats::first_warmup_step(warm_steps, engine.state().stage.len())..=warm_steps
+    {
         let weight = if ramp_hours > 0.0 {
             (step as f32 * step_hours / ramp_hours).min(1.0)
         } else {
@@ -227,15 +225,17 @@ pub(crate) fn run(
         diagnostic = engine.step(0.0, Some(weight), warm)?.diagnostic;
     }
 
-    let mut rain = model
-        .precipitation
-        .as_ref()
-        .map(|forcing| RainRun::new(area, forcing, model.infiltration[0].as_deref()));
+    let mut rain = model.precipitation.as_ref().map(|forcing| {
+        let mut r = RainRun::new(area, forcing, model.infiltration[0].as_deref());
+        r.set_workers(workers.clone());
+        r
+    });
     let mut volume = VolumeTally {
         start: total_storage(area, &engine.state().stage),
         rain_area: rain.as_ref().map(|rain| rain.cell_areas.iter().sum()),
         ..VolumeTally::default()
     };
+    let mut balance = VolumeBalance::start(&area.name, || volume.start)?;
     let mut velocity_started = vec![false; area.mesh.faces.len()];
     let faces = area.mesh.faces.len();
     let start_day = model.start_day();
@@ -261,6 +261,12 @@ pub(crate) fn run(
         calibration_regions: None,
         same_mesh_steps: Vec::new(),
     };
+    // HEC-RAS 7.0.2 forms the SWE-ELM face Courant number from the mean of the velocities at the
+    // two ends of the step (1.1M-cell coastal plan, theta 0.6: exactly half of the new velocity's
+    // number on a face that starts from rest; Chippewa_2D p02, theta 1). With theta 1 the
+    // qualified form keeps the new velocity, whose results are graded and stay as they were.
+    let mean_velocity = engine.theta != 1.0;
+    let mut prior_velocity = vec![0.0; if mean_velocity { faces } else { 0 }];
     let mut area_courant = (0.0_f32, 0_i32);
     let mut ticks = 0_i64;
     let mut hours = 0.0_f64;
@@ -307,10 +313,11 @@ pub(crate) fn run(
     let locations = model.reference_locations.first();
     crate::hydro::publish(&area.name, &output, locations)?;
 
+    crate::step_stats::start()?;
     for (&output_time, &target) in times.iter().zip(&base_ticks) {
         while ticks < target {
             if accept_native && let Err(stop) = short_step_check(hours, clock.next_seconds()) {
-                if !allow_short_step {
+                if !switches.allow_short_step {
                     return Err(stop);
                 }
                 out.short_steps += 1;
@@ -371,13 +378,16 @@ pub(crate) fn run(
 
             // The hydraulic step.
             let step_controls = controls(step.seconds);
+            if mean_velocity {
+                prior_velocity.clone_from_slice(engine.output_velocity());
+            }
             let result = if let Some(rain) = &mut rain {
-                rain.sample_to(step.end_hours, step.seconds)
+                rain.sample_to(engine.workers(), step.end_hours, step.seconds)
                     .map_err(|e| format!("SWE-ELM rainfall at t={t1} s: {e}"))?;
                 let result = engine
                     .step_with_rain(t1, step_controls, &rain.volumes)
                     .map_err(|e| format!("SWE-ELM at t={t1} s: {e}"))?;
-                volume.rain += rain.accept();
+                volume.rain += rain.accept(engine.workers());
                 result
             } else {
                 engine
@@ -386,12 +396,25 @@ pub(crate) fn run(
             };
             diagnostic = result.diagnostic;
             volume.accept(area, boundaries, &engine, t1, step.seconds);
+            if let Some(balance) = &mut balance {
+                let storage = total_storage(area, &engine.state().stage);
+                balance.step(t1, storage, volume.net_in())?;
+            }
 
             // The face Courant numbers of the accepted state, the summary record and the ladder.
             let day = (step.end_hours as f32) / 24.0;
+            if mean_velocity {
+                for (velocity, &new) in prior_velocity.iter_mut().zip(engine.output_velocity()) {
+                    *velocity = super::step::mean_velocity(0.5, new, *velocity);
+                }
+            }
             let (values, days) = &mut out.face_courant[0];
             let (value, face) = visit_face_courants(
-                engine.output_velocity(),
+                if mean_velocity {
+                    &prior_velocity
+                } else {
+                    engine.output_velocity()
+                },
                 engine.courant_inverse_distance(),
                 step.seconds,
                 courant_scale,
@@ -420,11 +443,15 @@ pub(crate) fn run(
                 diagnostic,
                 &mut velocity_started,
             );
+            if let Some((locations, samples)) = locations.zip(output.reference.as_mut()) {
+                samples.advance(locations, engine.output_discharge(), step.seconds);
+            }
             ticks = next;
             hours = step.end_hours;
             accepted_step = step.seconds as f32;
             taken_hours = Some(step.hours);
             row += 1;
+            crate::step_stats::accepted(hours, step.seconds)?;
             out.computation_seconds.push(t1);
             out.computation_days.push(hours / 24.0);
             out.courant.push(step_courant);
@@ -506,15 +533,19 @@ pub(crate) fn run(
         if let Some(last) = output.computations.last_mut() {
             last.courant = Some(area_courant);
         }
-        if let Some(rain) = &rain {
+        if let Some(rain) = rain.as_ref().filter(|_| !switches.envelope_only) {
             rain.record(&mut output);
         }
         out.base_times.push(output_time);
         out.base_rows.push(row);
         out.base_steps.push(accepted_step);
     }
+    crate::step_stats::finish()?;
     if adaptive_written.contains(&false) {
         keep_written_rows(&mut output, &adaptive_written)?;
+    }
+    if let Some(balance) = &balance {
+        balance.report(0.0);
     }
     output.volume_accounting = volume.finish(total_storage(area, &engine.state().stage));
     out.areas = vec![output];

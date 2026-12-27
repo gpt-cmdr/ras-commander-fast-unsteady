@@ -25,10 +25,13 @@ mod parallel;
 
 pub(crate) const RESIDUAL_AREA_FRACTION: f64 = 0.1;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferMode {
     ReplaceFace,
-    AddBetweenCells { downstream_slope: f64 },
+    /// Beside the flux of its face, between two cells: a positive face flow leaves the first.
+    AddBetweenCells {
+        cells: [usize; 2],
+    },
 }
 
 /// One same-mesh structure transfer as evaluated at one stage.
@@ -59,6 +62,14 @@ pub(crate) struct Transfer {
 }
 
 impl Transfer {
+    /// The two cells the flow joins, in the direction of [`Self::sign`].
+    pub(crate) fn cells(&self, mesh: &crate::mesh::Mesh) -> [usize; 2] {
+        match self.mode {
+            TransferMode::AddBetweenCells { cells } => cells,
+            TransferMode::ReplaceFace => mesh.faces[self.face].cells,
+        }
+    }
+
     /// The flow from head water to tail water, negative when it runs the other way.
     pub(crate) fn headwater_flow(&self) -> f32 {
         (self.toward * self.sign * self.discharge) as f32
@@ -107,11 +118,8 @@ fn apply_transfers(
     let mut faces: Vec<(usize, f64)> = Vec::with_capacity(held.len());
     for (index, t) in held.iter().enumerate() {
         let upstream_flow = t.discharge + t.slope * (stage[t.cell] - entry[t.cell]);
-        if let TransferMode::AddBetweenCells { downstream_slope } = t.mode {
-            let [a, b] = mesh.faces[t.face].cells;
-            let downstream = if t.cell == a { b } else { a };
-            let flow = upstream_flow + downstream_slope * (stage[downstream] - entry[downstream]);
-            let face_flow = t.sign * flow;
+        if let TransferMode::AddBetweenCells { cells: [a, b] } = t.mode {
+            let face_flow = t.sign * upstream_flow;
             let delta = dt * (face_flow - added[index]);
             target[a] -= delta;
             target[b] += delta;
@@ -380,8 +388,7 @@ struct DwDiag {
 
 impl DwDiag {
     fn from_env() -> Self {
-        let enabled = std::env::var("FAST_UNSTEADY_DW_DIAG")
-            .is_ok_and(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off")));
+        let enabled = fast_unsteady_linalg::settings::switch("FAST_UNSTEADY_DW_DIAG", false);
         Self {
             enabled,
             ..Self::default()
@@ -483,6 +490,8 @@ pub struct DiffusionWave<'a> {
     rain_last: bool,
     /// Unmasked outer-2 skip policy ([`OUTER2_SKIP_ENV`]).
     outer2_skip: Outer2Skip,
+    /// Dry cells count in the volume test ([`Self::set_strict_volume`]).
+    strict_volume: bool,
     /// Optional outer-loop diagnostic counters (`FAST_UNSTEADY_DW_DIAG=1`).
     diag: DwDiag,
     /// The opt-in Fenchel dual gate's `kappa` ([`FENCHEL_GATE_ENV`]); `None` when off.
@@ -521,6 +530,8 @@ struct DwScratch {
     outer_stage: Vec<f64>,
     /// Volume each face moves over the explicit part of the step (parallel assembly only).
     face_volume: Vec<f64>,
+    face_parts: Vec<parallel::FacePart>,
+    scans: Vec<ResidualScan>,
 }
 
 /// A cell's balance with the source that has not joined it yet: the source volume of the
@@ -657,34 +668,7 @@ impl<'a> DiffusionWave<'a> {
     pub fn new(area: &'a FlowArea, mut solver: Box<dyn LinearSolver>) -> Result<Self, String> {
         let mesh = &area.mesh;
         let n = mesh.physical_cell_count;
-        let mut row_ptr = vec![0];
-        let mut col_idx = Vec::with_capacity(n + mesh.faces.len());
-        let mut face_slots = vec![None; mesh.faces.len()];
-        let mut columns = Vec::new();
-        for cell in 0..n {
-            col_idx.push(cell);
-            columns.clear();
-            for entry in mesh.cell_faces(cell) {
-                let [a, b] = mesh.faces[entry.face].cells;
-                let other = if a == cell { b } else { a };
-                if other > cell && other < n {
-                    columns.push((other, entry.face));
-                }
-            }
-            columns.sort_unstable();
-            for &(other, face) in &columns {
-                if col_idx.last() != Some(&other) {
-                    col_idx.push(other);
-                }
-                face_slots[face] = Some(col_idx.len() - 1);
-            }
-            row_ptr.push(col_idx.len());
-        }
-        let pattern = CsrPattern {
-            n,
-            row_ptr,
-            col_idx,
-        };
+        let (pattern, face_slots) = crate::features::pressure_pattern(mesh);
         solver.analyze(&pattern).map_err(|e| e.to_string())?;
         let columns = fused::Columns::new(&pattern)?;
         let matrix = CsrMatrix {
@@ -714,6 +698,7 @@ impl<'a> DiffusionWave<'a> {
             dry_step_skip: dry_step_skip_from_env()?,
             rain_last: false,
             outer2_skip: outer2_skip_from_env()?,
+            strict_volume: false,
             diag: DwDiag::from_env(),
             fenchel: fenchel_gate_from_env()?,
             fenchel_counts: FenchelCounts::default(),
@@ -738,6 +723,18 @@ impl<'a> DiffusionWave<'a> {
             self.storage.bits[cell] = StorageCache::EMPTY;
         }
         self.beds = beds;
+    }
+
+    /// Whether dry cells count in the volume test ([`STRICT_VOLUME_ENV`]). Off, as in HEC-RAS,
+    /// unless the caller asks: the engine reads no variable for it.
+    pub fn set_strict_volume(&mut self, on: bool) {
+        self.strict_volume = on;
+    }
+
+    /// Take the HEC-RAS 6.6 ending of a step on an empty local grid
+    /// ([`PartialWorkspace::set_empty_grid_ends_step`]). Off under the 7.0 rule set.
+    pub(crate) fn set_empty_grid_ends_step(&mut self, on: bool) {
+        self.partial_work.set_empty_grid_ends_step(on);
     }
 
     /// Configure the unmasked outer-2 skip policy (`DD.6`) on this engine.
@@ -835,6 +832,10 @@ impl<'a> DiffusionWave<'a> {
         prepared: Option<PreparedFaces<'_>>,
         interior: Option<&dyn InteriorFlux>,
     ) -> Result<Step, String> {
+        if crate::step_stats::on() {
+            let beds = self.beds.levels();
+            crate::step_stats::wetness(previous_stage, |i| beds[i]);
+        }
         let mut scratch = std::mem::take(&mut self.scratch);
         let result = self.step_weighted_with(
             &mut scratch,
@@ -929,6 +930,8 @@ impl<'a> DiffusionWave<'a> {
             residual_area,
             outer_stage,
             face_volume,
+            face_parts,
+            scans,
         } = scratch;
         // The storage entries now match `previous_stage`, the starting `stage`. Only the stage
         // update below changes a cell's stage, and it refreshes the entry there.
@@ -993,6 +996,7 @@ impl<'a> DiffusionWave<'a> {
                 face_weights,
                 face_volume,
                 stage_faces,
+                face_parts,
             )?;
         } else {
             let conductance_sum = zeroed(conductance_sum, n);
@@ -1179,6 +1183,7 @@ impl<'a> DiffusionWave<'a> {
                     pool,
                     &inputs,
                     &self.columns,
+                    scans,
                     &mut self.matrix.values,
                     rhs,
                     residual_area,
@@ -1230,6 +1235,7 @@ impl<'a> DiffusionWave<'a> {
                     *b -= p;
                 }
                 residual_scan(
+                    scans,
                     parallel.map(|(pool, _)| pool),
                     beds.levels(),
                     rhs,
@@ -1242,13 +1248,13 @@ impl<'a> DiffusionWave<'a> {
             // pressure product reads the pressure diagonal, which they do not change.
             for transfer in &held {
                 self.matrix.values[diagonal[transfer.cell]] += dt * transfer.slope;
-                if let TransferMode::AddBetweenCells { downstream_slope } = transfer.mode {
-                    let [a, b] = mesh.faces[transfer.face].cells;
-                    let downstream = if transfer.cell == a { b } else { a };
-                    self.matrix.values[diagonal[downstream]] -= dt * downstream_slope;
-                }
             }
             let (maximum_volume_residual, unmasked_residual_depth, residual_depth, scanned) = scan;
+            let residual_depth = if self.strict_volume {
+                all_cell_residual(rhs, residual_area)
+            } else {
+                residual_depth
+            };
             correction = scanned;
             // Native tests the residual evaluated before each solve. When the
             // unconditional first solve of an outer iteration starts within tolerance,
@@ -1499,9 +1505,7 @@ impl<'a> DiffusionWave<'a> {
                 // Native evaluates a local grid at the start of every later outer iteration, also
                 // while the structure flows still move: the local iterations carry them on.
                 let p_partial = crate::prof::phase("dw.partial");
-                if controls.theta == 1.0
-                    && let Some(prepared) = prepared
-                {
+                if let Some(prepared) = prepared {
                     if let Some(d) = self.newton_diag.as_mut() {
                         d.note_partial_attempt();
                     }
@@ -1533,6 +1537,26 @@ impl<'a> DiffusionWave<'a> {
                     {
                         d.note_partial_select_none();
                     }
+                    // HEC-RAS 6.6: from the third outer iteration on an empty grid ends the step
+                    // at this stage and with these transfers. It counts as one more solve.
+                    if selected.is_none()
+                        && outer_iterations > 1
+                        && interior.is_some()
+                        && self.partial_work.empty_grid_ends_step()
+                    {
+                        self.outer_reference.copy_from_slice(&stage);
+                        self.diagnostics = empty_grid_record(iterations + 1, outer_iterations);
+                        self.active_cache.park(active.take());
+                        self.report_storage(evaluations_before);
+                        return Ok(self.finish_step(
+                            previous_stage,
+                            controls.theta,
+                            stage,
+                            &terms,
+                            iterations,
+                            maximum_volume_residual,
+                        ));
+                    }
                     if let Some(cells) = selected {
                         let cell_count = cells.len();
                         let active_pct = (100.0 * (cell_count as f64 / n as f64)) as f32;
@@ -1545,6 +1569,7 @@ impl<'a> DiffusionWave<'a> {
                                 full: &self.matrix,
                                 stage_faces,
                                 prepared,
+                                previous_stage,
                                 base_target,
                                 late_sources,
                                 face_terms: &terms,
@@ -1559,6 +1584,7 @@ impl<'a> DiffusionWave<'a> {
                                 structures,
                                 controls,
                                 solves_before: iterations,
+                                strict_volume: self.strict_volume,
                             },
                             &stage,
                             |i, z| self.storage.get(flow_area, beds, i, z),
@@ -1605,14 +1631,20 @@ impl<'a> DiffusionWave<'a> {
                             if let Some(tracked) = self.volume_stage.as_mut() {
                                 tracked.copy_from_slice(&partial.reference);
                             }
-                            self.diagnostics = dw_iteration_record(
-                                iterations + partial.solves,
-                                outer_iterations + partial.outers - 1,
-                                partial.residual,
-                                partial.correction,
-                                !partial.capped,
-                                active_pct,
-                            );
+                            let solves = iterations + partial.solves;
+                            let outer = outer_iterations + partial.outers - 1;
+                            self.diagnostics = if partial.empty {
+                                empty_grid_record(solves, outer)
+                            } else {
+                                dw_iteration_record(
+                                    solves,
+                                    outer,
+                                    partial.residual,
+                                    partial.correction,
+                                    !partial.capped,
+                                    active_pct,
+                                )
+                            };
                             self.active_cache.park(active.take());
                             self.report_storage(evaluations_before);
                             let replaced = replaced_fluxes(&partial.held);
@@ -1689,6 +1721,14 @@ impl<'a> DiffusionWave<'a> {
             if inner_iterations == 0 && residual_depth.0 < controls.volume_tolerance {
                 accepted_before_correction = Some(residual_depth);
             }
+            let record = crate::step_stats::on();
+            if record && outer_iterations == 1 && inner_iterations == 0 {
+                crate::step_stats::coupling(&self.matrix);
+            }
+            if record {
+                crate::step_stats::sample(&self.matrix, rhs, residual_area.iter().copied());
+            }
+            let solve_started = record.then(std::time::Instant::now);
             let p_solve = crate::prof::phase("dw.solve");
             let solved_active = if let Some(grid) = active.as_mut() {
                 grid.solve(&self.matrix, rhs, delta)?
@@ -1738,6 +1778,9 @@ impl<'a> DiffusionWave<'a> {
                 full_solve_done = true;
             }
             drop(p_solve);
+            if let Some(started) = solve_started {
+                crate::step_stats::solve(started.elapsed());
+            }
             let p_update = crate::prof::phase("dw.update_stage");
             if let Some((pool, _)) = parallel {
                 parallel::update_stage(
@@ -1822,7 +1865,7 @@ impl<'a> DiffusionWave<'a> {
             match pool_for(workers, stage.len(), Cost::Light) {
                 Some(pool) if stage.len() == beds.len() => {
                     let run = crate::par::run_length(pool, stage.len());
-                    let parts: Vec<_> = stage.chunks_mut(run).zip(beds.chunks(run)).collect();
+                    let parts = stage.chunks_mut(run).zip(beds.chunks(run));
                     crate::par::run_parts(pool, parts, |(stage, beds)| clamp(stage, beds));
                 }
                 _ => clamp(stage, beds),
@@ -1925,21 +1968,32 @@ fn row_product_at(
 ) -> f64 {
     let start = pattern.row_ptr[row];
     let end = pattern.row_ptr[row + 1];
-    let product = |index| {
-        let coefficient = if index == start {
-            diagonal[row]
-        } else {
-            values[index - base]
-        };
-        coefficient * stage[pattern.col_idx[index]]
+    let cols = &pattern.col_idx[start..end];
+    let coeffs = &values[start - base..end - base];
+    let (columns, tail_cols) = cols.as_chunks::<4>();
+    let (blocks, tail) = coeffs.as_chunks::<4>();
+    // Preserve the native (0+2)+(1+3) tree and reversed scalar tail.
+    // The stored diagonal includes storage, but this product excludes it.
+    let group = |v: &[f64; 4], c: &[usize; 4]| {
+        (v[0] * stage[c[0]] + v[2] * stage[c[2]]) + (v[1] * stage[c[1]] + v[3] * stage[c[3]])
     };
-    let tail = start + (end - start) / 4 * 4;
     let mut sum = 0.0;
-    for i in (start..tail).step_by(4) {
-        sum += (product(i) + product(i + 2)) + (product(i + 1) + product(i + 3));
-    }
-    for i in (tail..end).rev() {
-        sum += product(i);
+    let mut groups = blocks.iter().zip(columns);
+    if let Some((first, c)) = groups.next() {
+        let mut first = *first;
+        first[0] = diagonal[row];
+        sum += group(&first, c);
+        for (v, c) in groups {
+            sum += group(v, c);
+        }
+        for (&v, &c) in tail.iter().zip(tail_cols).rev() {
+            sum += v * stage[c];
+        }
+    } else if let Some((&c, rest)) = tail_cols.split_first() {
+        for (&v, &c) in tail[1..].iter().zip(rest).rev() {
+            sum += v * stage[c];
+        }
+        sum += diagonal[row] * stage[c];
     }
     sum
 }
@@ -2059,12 +2113,11 @@ impl MaxPick {
 
     #[inline]
     pub(crate) fn offer(&mut self, value: f64, cell: usize) {
-        if self.first.1 < 0 {
-            self.first = (value, cell as i32);
-        }
-        if !value.is_nan() && (self.best.1 < 0 || value > self.best.0) {
-            self.best = (value, cell as i32);
-        }
+        use core::hint::select_unpredictable;
+        let candidate = (value, cell as i32);
+        self.first = select_unpredictable(self.first.1 < 0, candidate, self.first);
+        let take = !value.is_nan() && (self.best.1 < 0 || value > self.best.0);
+        self.best = select_unpredictable(take, candidate, self.best);
     }
 
     /// `self` covers the cells before `later`.
@@ -2126,6 +2179,7 @@ const SCAN_CHUNK: usize = 16_384;
 /// indices are the serial loop's.
 #[allow(clippy::too_many_arguments)]
 fn residual_scan(
+    scans: &mut Vec<ResidualScan>,
     pool: Option<&ThreadPool>,
     beds: &[f64],
     rhs: &[f64],
@@ -2161,13 +2215,13 @@ fn residual_scan(
     let total = match pool.filter(|_| n > SCAN_CHUNK) {
         Some(pool) => {
             use rayon::prelude::*;
-            let parts: Vec<ResidualScan> = pool.install(|| {
+            pool.install(|| {
                 (0..n.div_ceil(SCAN_CHUNK))
                     .into_par_iter()
                     .map(|c| scan(c * SCAN_CHUNK..n.min((c + 1) * SCAN_CHUNK)))
-                    .collect()
+                    .collect_into_vec(scans)
             });
-            let mut parts = parts.into_iter();
+            let mut parts = scans.iter().copied();
             let first = parts.next().expect("at least one chunk");
             parts.fold(first, ResidualScan::join)
         }
@@ -2232,6 +2286,66 @@ pub(crate) fn dw_iteration_record(
     record
 }
 
+/// The record of a step that an empty local grid ended (HEC-RAS 6.6): status 7, no residual or
+/// correction cell, and no active cell.
+fn empty_grid_record(solves: usize, outer: usize) -> AreaIteration {
+    AreaIteration {
+        status: 7,
+        ..iteration_record(solves, outer, (0.0, -1), (0.0, -1), true, 0.0)
+    }
+}
+
+/// `1` ends a diffusion-wave step only when the volume residual of every cell is within the
+/// tolerance. HEC-RAS, and this engine by default, test the cells whose water stands above
+/// their bed: a cell that drains or receives water while dry can keep a larger residual. Not
+/// native parity: it changes results, so it acts only together with the opt-in
+/// `route::UNQUALIFIED_STRICT_VOLUME`, which a run then records, and is refused without it. The
+/// standalone diffusion-wave loops on the host have it; every other route refuses it.
+pub const STRICT_VOLUME_ENV: &str = "FAST_UNSTEADY_STRICT_VOLUME";
+
+/// Whether [`STRICT_VOLUME_ENV`] asks for the strict test.
+pub fn strict_volume_from_env() -> Result<bool, String> {
+    parse_strict_volume(&std::env::var(STRICT_VOLUME_ENV).unwrap_or_default())
+}
+
+/// The volume test of a model that was opted in or not (`opted_in`). The variable without the
+/// opt-in is an error, so no result of the strict test goes unmarked and no run with the variable
+/// set passes for one.
+pub(crate) fn strict_volume(opted_in: bool) -> Result<bool, String> {
+    if opted_in || !strict_volume_from_env()? {
+        return Ok(opted_in);
+    }
+    Err(format!(
+        "{key}: {STRICT_VOLUME_ENV}=1 also tests the dry cells for convergence, which changes \
+         results; it needs the opt-in {key}",
+        key = crate::route::UNQUALIFIED_STRICT_VOLUME
+    ))
+}
+
+fn parse_strict_volume(value: &str) -> Result<bool, String> {
+    match value.trim() {
+        "" | "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{STRICT_VOLUME_ENV} must be 0 or 1, not {value:?}")),
+    }
+}
+
+/// The largest residual depth of all cells, dry ones included, and its cell. A NaN is returned as
+/// it stands, so it never passes the test.
+fn all_cell_residual(rhs: &[f64], residual_area: &[f64]) -> (f64, i32) {
+    let mut largest = (0.0, -1);
+    for (cell, (balance, area)) in rhs.iter().zip(residual_area).enumerate() {
+        let depth = balance.abs() / area;
+        if depth.is_nan() {
+            return (depth, cell as i32);
+        }
+        if depth > largest.0 {
+            largest = (depth, cell as i32);
+        }
+    }
+    largest
+}
+
 fn valid_conductance(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }
@@ -2242,11 +2356,46 @@ pub fn faer_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::default())
 }
 
+/// Settings of [`jacobi_solver`] in this process ([`fast_unsteady_linalg::jacobi`]).
+#[cfg(feature = "faer")]
+pub(crate) static JACOBI: std::sync::OnceLock<fast_unsteady_linalg::jacobi::JacobiOptions> =
+    std::sync::OnceLock::new();
+
+/// Opt-in diagonal-preconditioned conjugate gradients, with faer made only for a solve that does
+/// not converge.
+#[cfg(feature = "faer")]
+pub(crate) fn jacobi_solver() -> Box<dyn LinearSolver> {
+    let options = JACOBI.get().copied().unwrap_or_default();
+    Box::new(fast_unsteady_linalg::jacobi::JacobiPcgSolver::new(
+        options,
+        Box::new(faer_solver),
+    ))
+}
+
+/// Share the physics workers and defer the backend-specific factorization until fallback.
+#[cfg(any(feature = "faer", feature = "mkl-link"))]
+pub(crate) fn jacobi_solver_with_pool(
+    options: fast_unsteady_linalg::jacobi::JacobiOptions,
+    direct: fast_unsteady_linalg::jacobi::MakeDirect,
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+) -> Box<dyn LinearSolver> {
+    use fast_unsteady_linalg::jacobi::JacobiPcgSolver;
+    #[cfg(feature = "faer-parallel")]
+    {
+        Box::new(JacobiPcgSolver::with_pool(options, direct, pool))
+    }
+    #[cfg(not(feature = "faer-parallel"))]
+    {
+        let _ = pool;
+        Box::new(JacobiPcgSolver::new(options, direct))
+    }
+}
+
 /// Opt-in double-pairwise aggregation AMG-FCG backend (`--solver amg`). Experimental, capped at
 /// L2, and never the default. Nothing routes to it in this tree: the CLI option and the refusal of
 /// the SWE-ELM route (`solver.amg_route_unqualified`) arrive with the routing change.
 pub fn amg_solver() -> Box<dyn LinearSolver> {
-    Box::new(fast_unsteady_linalg::amg::AmgSpdSolver::default())
+    Box::new(fast_unsteady_linalg::amg::AmgSpdSolver::for_diffusion_wave())
 }
 
 /// The CUDA AGMG hybrid solver (`--solver gpu-amg`): systems of at least
@@ -2269,6 +2418,57 @@ mod tests {
     use super::*;
     use crate::forcing::tests::two_cell_area;
     use fast_unsteady_linalg::skyline::SkylineSolver;
+
+    #[test]
+    fn hydraulic_row_preserves_group_order_at_every_tail_and_base() {
+        let stage: Vec<_> = (0..25).map(|i| (i as f64 + 1.0) / 3.0).collect();
+        let diagonal = [0.0, 1.0e16];
+        for width in 1..=24 {
+            let pattern = CsrPattern {
+                n: 2,
+                row_ptr: vec![0, 1, width + 1],
+                col_idx: (0..=width).collect(),
+            };
+            let mut values: Vec<_> = (0..=width)
+                .map(|i| [1.0, -0.5, 2.0, -5.0e15][i % 4])
+                .collect();
+            values[1] = f64::NAN; // The stored diagonal must never enter this product.
+            let term = |i: usize| {
+                let v = if i == 1 { diagonal[1] } else { values[i] };
+                v * stage[i]
+            };
+            let mut expected = 0.0;
+            let tail = 1 + width / 4 * 4;
+            for i in (1..tail).step_by(4) {
+                expected += (term(i) + term(i + 2)) + (term(i + 1) + term(i + 3));
+            }
+            for i in (tail..=width).rev() {
+                expected += term(i);
+            }
+            for base in [0, 1] {
+                let actual = row_product_at(&pattern, &values[base..], base, &diagonal, &stage, 1);
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "width {width}, base {base}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maximum_keeps_first_nan_signed_zero_and_ties() {
+        for samples in [[f64::NAN, 9.0, 9.0], [-0.0, 0.0, f64::NAN], [1.0, 2.0, 2.0]] {
+            let mut pick = MaxPick::NONE;
+            for (i, x) in samples.into_iter().enumerate() {
+                pick.offer(x, i);
+            }
+            let expected = usize::from(samples[0] == 1.0);
+            let (value, index) = pick.result();
+            assert_eq!(index, expected as i32);
+            assert_eq!(value.to_bits(), samples[expected].to_bits());
+        }
+    }
 
     #[test]
     fn the_floor_switch_changes_the_discharge_from_a_stage_below_the_bed() {
@@ -2477,9 +2677,9 @@ mod native_iteration_cap_tests {
     /// fraction: 101.953125, 102.90625, 103.8125, 104.625, 105.25 and last 105.5 ft.
     fn stepped_area() -> FlowArea {
         let mut area = two_cell_area();
-        area.tables.cell_volume = std::sync::Arc::new(Tables {
-            ranges: vec![0..7, 7..10, 10..10, 10..10],
-            values: vec![
+        area.tables.cell_volume = std::sync::Arc::new(Tables::from_owned(
+            vec![0..7, 7..10, 10..10, 10..10],
+            vec![
                 [100.0, 0.0],
                 [101.0, 1024.0],
                 [102.0, 1536.0],
@@ -2491,7 +2691,7 @@ mod native_iteration_cap_tests {
                 [101.5, 100.0],
                 [102.5, 200.0],
             ],
-        });
+        ));
         area
     }
 
@@ -2570,6 +2770,23 @@ mod native_iteration_cap_tests {
     }
 
     #[test]
+    fn strict_volume_counts_the_dry_cells() {
+        // Cell 1 holds the largest residual depth; the default test skips it while it is dry.
+        assert_eq!(
+            all_cell_residual(&[1.0, -8.0, 2.0], &[10.0, 4.0, 10.0]),
+            (2.0, 1)
+        );
+        assert_eq!(all_cell_residual(&[0.0; 2], &[1.0; 2]), (0.0, -1));
+        let (depth, cell) = all_cell_residual(&[5.0, f64::NAN, 9.0], &[1.0; 3]);
+        assert!(depth.is_nan() && cell == 1);
+        assert_eq!(
+            ["", "0", " 1 "].map(parse_strict_volume),
+            [Ok(false), Ok(false), Ok(true)]
+        );
+        assert!(parse_strict_volume("yes").is_err());
+    }
+
+    #[test]
     fn a_step_within_the_limit_is_unchanged_by_the_cap() {
         for max_iterations in [6, 20] {
             for cap in [false, true] {
@@ -2632,9 +2849,7 @@ mod interior_flux_tests {
             group: 0,
             discharge: 2.0,
             slope: 0.0,
-            mode: TransferMode::AddBetweenCells {
-                downstream_slope: 0.0,
-            },
+            mode: TransferMode::AddBetweenCells { cells: [0, 1] },
             evaluated: 2.0,
             open_area: 0.0,
             submergence: 0.0,
@@ -2778,9 +2993,7 @@ mod interior_flux_tests {
             group: 0,
             discharge: 1.5,
             slope: 0.0,
-            mode: TransferMode::AddBetweenCells {
-                downstream_slope: 0.0,
-            },
+            mode: TransferMode::AddBetweenCells { cells: [a, b] },
             evaluated: 1.5,
             open_area: 0.0,
             submergence: 0.0,
@@ -2855,6 +3068,73 @@ mod interior_flux_tests {
         let last = calls[calls.len() - 1][0];
         let held = applied[applied.len() - 1] + 2.0 * (last - 100.0) * (step.stage[0] - last);
         assert!((step.discharge[2] - held).abs() < 1e-6);
+    }
+
+    /// BaldEagle p06 at its first gated steps: HEC-RAS 6.6 reports outer iteration 2 (0-based)
+    /// with status 7, no cell and 0 % active, where HEC-RAS 7.0.2 iterates until the gate settles.
+    #[test]
+    fn under_hecras66_an_empty_local_grid_ends_the_step_while_a_gate_moves() {
+        let area = two_cell_area();
+        let controls = StepControls {
+            seconds: 10.0,
+            theta: 1.0,
+            // The first iteration moves a cell by more than this, the second by less.
+            stage_tolerance: 0.2,
+            volume_tolerance: 1e-6,
+            max_iterations: 20,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let previous = [101.8, 100.6];
+        let terms = [
+            FaceTerm::Closed,
+            FaceTerm::Closed,
+            FaceTerm::Flux {
+                discharge: 1.8 * 1.8,
+            },
+        ];
+        let pressure = [FacePressure {
+            factor: 0.0,
+            inverse_distance: 0.0,
+        }; 3];
+        let run = |hecras66: bool| {
+            let prepared = PreparedFaces {
+                weights: &[0.0; 3],
+                outer_stage_weights: &[0.0; 3],
+                pressure: &pressure,
+            };
+            let gates = Relaxed {
+                spill: Spill(RefCell::default()),
+                applied: RefCell::default(),
+                hold_until: 6,
+            };
+            let mut engine = DiffusionWave::new(&area, faer_solver()).unwrap();
+            engine.set_empty_grid_ends_step(hecras66);
+            let step = engine
+                .step_weighted(
+                    &previous,
+                    &terms,
+                    &[0.0; 2],
+                    controls,
+                    Some(prepared),
+                    Some(&gates),
+                )
+                .unwrap();
+            let applied = gates.applied.borrow().clone();
+            (engine.diagnostics(), step, applied)
+        };
+        let (record, _, applied) = run(false);
+        assert!(record.outer >= 6, "{}", record.outer);
+        assert_eq!(record.percent_active, 100.0);
+        assert_eq!(applied.len(), record.outer as usize + 1);
+
+        let (record, step, applied) = run(true);
+        assert_eq!((record.outer, record.status), (2, 7));
+        assert_eq!(record.percent_active, 0.0);
+        assert_eq!((record.residual, record.correction), ((0.0, -1), (0.0, -1)));
+        // The third evaluation is the step's flow; no solve follows it.
+        assert_eq!(applied.len(), 3);
+        assert!((step.discharge[2] - applied[2]).abs() < 1e-12);
     }
 }
 
@@ -3003,14 +3283,8 @@ mod amg_parity_tests {
         let face_count = faces.len();
         let mesh = Mesh::with_edge_vectors(cells, faces, face_points, phys, flat_cell_faces);
         let tables = HydraulicTables {
-            cell_volume: std::sync::Arc::new(Tables {
-                ranges: vol_ranges,
-                values: vol_values,
-            }),
-            face_area: std::sync::Arc::new(Tables {
-                ranges: vec![0..0; face_count],
-                values: Vec::new(),
-            }),
+            cell_volume: std::sync::Arc::new(Tables::from_owned(vol_ranges, vol_values)),
+            face_area: std::sync::Arc::new(Tables::from_owned(vec![0..0; face_count], Vec::new())),
             face_memo: FaceMemo::new(face_count),
         };
         (
@@ -3275,9 +3549,9 @@ mod amg_parity_tests {
     #[test]
     fn aspin_collapses_multi_bracket_htab_kinks_to_one_global_solve() {
         let mut area = crate::forcing::tests::two_cell_area();
-        area.tables.cell_volume = std::sync::Arc::new(crate::htab::Tables {
-            ranges: vec![0..7, 7..10, 10..10, 10..10],
-            values: vec![
+        area.tables.cell_volume = std::sync::Arc::new(crate::htab::Tables::from_owned(
+            vec![0..7, 7..10, 10..10, 10..10],
+            vec![
                 [100.0, 0.0],
                 [101.0, 1024.0],
                 [102.0, 1536.0],
@@ -3289,7 +3563,7 @@ mod amg_parity_tests {
                 [101.5, 100.0],
                 [102.5, 200.0],
             ],
-        });
+        ));
         let controls = StepControls {
             seconds: 1.0,
             theta: 1.0,

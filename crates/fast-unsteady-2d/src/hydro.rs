@@ -27,6 +27,7 @@ use fast_unsteady_bundle::{Bundle, hdf::Value};
 use fast_unsteady_h5::build::attr_str;
 use fast_unsteady_h5::{Dataset, File};
 use fast_unsteady_results::time::{self, Instant};
+use fast_unsteady_results::twod::LineColumn;
 use fast_unsteady_results::twod::{DSS_HYDROGRAPH, DssIntervals};
 use fast_unsteady_results::{ResultsTree, UNSTEADY};
 use std::cell::RefCell;
@@ -711,6 +712,41 @@ fn current() -> Option<Arc<Handoff>> {
     CURRENT.with(|current| current.borrow().clone())
 }
 
+/// Refuse a probe on a thread that is in a handoff: its flows are not those of the plan. A solve
+/// that waits for them is told why.
+pub(crate) fn refuse_probe() -> Result<(), String> {
+    let Some(handoff) = current() else {
+        return Ok(());
+    };
+    let reason = format!(
+        "{}: a probe neither gives flow to a linked solve nor takes any from one",
+        crate::route::PROBE_ROUTE_KEY
+    );
+    handoff.fail(&reason);
+    Err(reason)
+}
+
+/// Refuse an SI plan on a thread that is in a handoff: linked flows pass between solves in the
+/// US Customary units they are computed in and are checked against the result tree bit for bit,
+/// and the results of an SI plan are converted ([`fast_unsteady_results::si`]).
+#[cfg(any(feature = "faer", feature = "mkl-link"))]
+pub(crate) fn refuse_si() -> Result<(), String> {
+    let Some(handoff) = current() else {
+        return Ok(());
+    };
+    let reason = format!(
+        "{}: linked solves do not hand on the flows of an SI Units plan",
+        fast_unsteady_bundle::capability::SI_UNITS_KEY
+    );
+    handoff.fail(&reason);
+    Err(reason)
+}
+
+/// Whether the calling thread's solve hands flows on or takes them from another solve.
+pub(crate) fn linked() -> bool {
+    current().is_some()
+}
+
 /// The linked inflow of a line, which the plan HDF gives as `path`.
 pub(crate) fn inflow(area: &str, line: &str, path: &str) -> Option<Arc<InflowSeries>> {
     let handoff = current()?;
@@ -757,7 +793,7 @@ pub(crate) fn publish(
                 if let Some((locations, samples)) = locations.zip(output.reference.as_ref())
                     && let Some(k) = locations.lines.iter().position(|l| l.name == source.line)
                 {
-                    channel.catch_up(samples.line_hydrograph(k), 0)?;
+                    channel.catch_up(samples.line_hydrograph(k), LineColumn::Flow as usize)?;
                 }
             }
         }

@@ -12,19 +12,34 @@ categories.workspace = true
 readme = "../../README.md"
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 name = "fast_unsteady_h5"
 
 [features]
-default = ["parallel"]
+default = ["parallel", "simd-deflate"]
 # Inflate and compress the chunks of large datasets on a codec pool (FAST_UNSTEADY_IO_THREADS
 # threads, default every CPU the process may use). The bytes do not depend on the thread count
 # (every chunk is an independent zlib stream).
 parallel = ["dep:rayon"]
+# SIMD block-oriented RFC-1950 zlib codec via libdeflater (C/SIMD integer kernels, 0 FMA).
+# Disable for a 100% pure-Rust build using zlib-rs / miniz_oxide fallback.
+simd-deflate = ["dep:libdeflater"]
 
 [dependencies]
 hdf5-reader.workspace = true
 flate2.workspace = true
-# The writer's deflate: miniz_oxide called directly (flate2 itself is built with zlib-rs).
+# The writer's default `full` profile deflate: miniz_oxide called directly so `--output-profile full`
+# stays 100% bitwise identical across versions.
 miniz_oxide = "0.9"
+libdeflater = { version = "1.27", optional = true }
 rayon = { version = "1.12", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[[example]]
+name = "codec_bench"
+required-features = ["parallel"]

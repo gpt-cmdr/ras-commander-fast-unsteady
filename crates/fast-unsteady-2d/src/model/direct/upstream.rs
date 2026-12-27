@@ -185,6 +185,7 @@ impl DirectUpstreamModel {
     }
 
     /// Apply the opted-in diffusion-wave rules to the 2D area (see [`Model::set_dw_opt_ins`]).
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
     pub(crate) fn set_dw_opt_ins(&mut self, opt_ins: crate::dw::DwOptIns) {
         self.mesh.set_dw_opt_ins(opt_ins);
     }
@@ -257,6 +258,7 @@ impl DirectUpstreamModel {
         make_solver: fn() -> Box<dyn LinearSolver>,
         threads: usize,
     ) -> Result<DirectUpstreamOutput, String> {
+        crate::volume_balance::refuse("a plan that couples a 2D area to a 1D reach")?;
         let mesh = &self.mesh;
         let times = axis(mesh.start, mesh.end, mesh.output_seconds)?;
         let mut river = Engine::new(&self.river);
@@ -381,6 +383,7 @@ impl DirectUpstreamModel {
             pool_results: None,
             areas: vec![area.output],
             calibration_regions: None,
+            warmup: None,
         };
         Ok(DirectUpstreamOutput {
             river,
@@ -419,19 +422,8 @@ impl DirectUpstreamModel {
         }
         let mut tree = computed_1d(&bundle.summary, &self.river.xs, &river)?;
         write_pool_laterals(bundle, &river, &mut tree)?;
-        let mesh = self.mesh.fixed_step_result_tree(bundle, &out.mesh)?;
-        let mesh_path = |name: &str| {
-            [
-                "/2D Flow Areas",
-                "/2D Global",
-                "/Geometry Info/2D Area(s)",
-                "/Volume Accounting 2D",
-            ]
-            .into_iter()
-            .any(|part| name.contains(part))
-        };
-        tree.groups
-            .extend(mesh.groups.into_iter().filter(|(name, _)| mesh_path(name)));
+        let mut mesh = self.mesh.fixed_step_result_tree(bundle, &out.mesh)?;
+        merge_mesh_groups(&mut tree, &mut mesh);
         let area = &self.mesh.geometry.areas[0].name;
         let area_result = &out.mesh.areas[0];
         add_area_volume_attributes(
@@ -440,22 +432,7 @@ impl DirectUpstreamModel {
             &area_result.volume_accounting,
             area_result.split_volume,
         );
-        let boundary_path = format!("/2D Flow Areas/{area}/Boundary Conditions/");
-        for dataset in mesh
-            .datasets
-            .into_iter()
-            .filter(|dataset| mesh_path(&dataset.name))
-        {
-            if let Some((root, name)) = dataset.name.split_once(&boundary_path) {
-                let group = format!("{root}/Boundary Conditions");
-                if tree.groups.iter().all(|(path, _)| path != &group) {
-                    tree.groups.push((group.clone(), Vec::new()));
-                }
-                tree.hard_links
-                    .push((format!("{group}/{name}"), dataset.name.clone()));
-            }
-            tree.datasets.push(dataset);
-        }
+        merge_mesh_datasets(&mut tree, mesh, area);
         let nodes = schematic_nodes(bundle)?;
         let node_path = format!("{UNSTEADY}/Geometry Info/Node Info");
         tree.datasets.retain(|dataset| dataset.name != node_path);
@@ -489,6 +466,7 @@ impl DirectUpstreamModel {
                 attr_str("Vol Accounting in", "Acre Feet"),
             ],
         ));
+        fast_unsteady_results::twod::add_compute_messages(&mut tree);
         Ok(tree)
     }
 
@@ -920,9 +898,118 @@ mod replay {
     }
 }
 
+/// Whether a path of the fixed-step mesh tree belongs to the 2D side of the merged results.
+fn mesh_path(name: &str) -> bool {
+    [
+        "/2D Flow Areas",
+        "/2D Global",
+        "/Geometry Info/2D Area(s)",
+        "/Volume Accounting 2D",
+    ]
+    .into_iter()
+    .any(|part| name.contains(part))
+}
+
+/// Move the 2D groups of the mesh tree into `tree`, and the mesh series streamed to the HDF
+/// stage with them: their datasets follow in [`merge_mesh_datasets`].
+fn merge_mesh_groups(tree: &mut ResultsTree, mesh: &mut ResultsTree) {
+    tree.groups.extend(
+        std::mem::take(&mut mesh.groups)
+            .into_iter()
+            .filter(|(name, _)| mesh_path(name)),
+    );
+    tree.streamed.extend(
+        std::mem::take(&mut mesh.streamed)
+            .into_iter()
+            .filter(|streamed| mesh_path(&streamed.path)),
+    );
+}
+
+/// Move the 2D datasets of the mesh tree into `tree`, linking each boundary-condition series of
+/// `area` under its group.
+fn merge_mesh_datasets(tree: &mut ResultsTree, mesh: ResultsTree, area: &str) {
+    let boundary_path = format!("/2D Flow Areas/{area}/Boundary Conditions/");
+    for dataset in mesh
+        .datasets
+        .into_iter()
+        .filter(|dataset| mesh_path(&dataset.name))
+    {
+        if let Some((root, name)) = dataset.name.split_once(&boundary_path) {
+            let group = format!("{root}/Boundary Conditions");
+            if tree.groups.iter().all(|(path, _)| path != &group) {
+                tree.groups.push((group.clone(), Vec::new()));
+            }
+            tree.hard_links
+                .push((format!("{group}/{name}"), dataset.name.clone()));
+        }
+        tree.datasets.push(dataset);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{check_theta, dw_step_seconds, handover_stage};
+
+    /// A streamed 2D series keeps its `Streamed` entry through the 1D/2D merge, beside its
+    /// valueless dataset; the mesh tree's 1D series, streamed or not, are dropped.
+    #[test]
+    fn streamed_mesh_series_survive_the_merge_beside_their_datasets() {
+        use super::{merge_mesh_datasets, merge_mesh_groups};
+        use fast_unsteady_h5::build::{f32_dataset, f32_streamed_dataset};
+        use fast_unsteady_h5::stage::Streamed;
+        use fast_unsteady_results::{BASE_TS, ResultsTree};
+        let area = format!("{BASE_TS}/2D Flow Areas/A");
+        let (ws, velocity) = (
+            format!("{area}/Water Surface"),
+            format!("{area}/Face Velocity"),
+        );
+        let boundary = format!("{area}/Boundary Conditions/Upstream");
+        let river = format!("{BASE_TS}/Cross Sections/Water Surface");
+        let streamed = |path: &str, generation| Streamed {
+            path: path.into(),
+            generation,
+            rows: 3,
+            width: 50_000,
+        };
+        let mut tree = ResultsTree::default();
+        tree.datasets
+            .push(f32_dataset(&river, &[1], &[1.0], Vec::new()));
+        let mut mesh = ResultsTree {
+            groups: vec![
+                (area.clone(), Vec::new()),
+                (format!("{BASE_TS}/Cross Sections"), Vec::new()),
+            ],
+            datasets: vec![
+                f32_streamed_dataset(&ws, &[3, 50_000], Vec::new()),
+                f32_streamed_dataset(&velocity, &[3, 50_000], Vec::new()),
+                f32_dataset(&boundary, &[3], &[1.0, 2.0, 3.0], Vec::new()),
+                f32_dataset(&river, &[1], &[9.0], Vec::new()),
+            ],
+            hard_links: Vec::new(),
+            streamed: vec![
+                streamed(&ws, 4),
+                streamed(&river, 5),
+                streamed(&velocity, 6),
+            ],
+        };
+        merge_mesh_groups(&mut tree, &mut mesh);
+        merge_mesh_datasets(&mut tree, mesh, "A");
+        assert_eq!(tree.streamed, [streamed(&ws, 4), streamed(&velocity, 6)]);
+        for entry in &tree.streamed {
+            let dataset = tree.datasets.iter().find(|d| d.name == entry.path).unwrap();
+            assert_eq!(dataset.shape.as_deref(), Some(&[3, 50_000][..]));
+            assert!(dataset.data.is_empty(), "{}", entry.path);
+        }
+        assert_eq!(tree.datasets.iter().filter(|d| d.name == river).count(), 1);
+        assert_eq!(tree.groups.len(), 2, "{:?}", tree.groups);
+        assert_eq!(
+            tree.hard_links,
+            [(
+                format!("{BASE_TS}/Boundary Conditions/Upstream"),
+                boundary.clone()
+            )]
+        );
+    }
 
     #[test]
     fn the_handover_form_adds_the_weighted_change_to_the_step_start_stage() {

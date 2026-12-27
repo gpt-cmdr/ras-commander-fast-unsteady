@@ -17,7 +17,9 @@
 
 mod graph;
 
-use crate::{ensemble, withdrawn};
+use crate::ensemble::{self, cpu, cpu::Packing};
+use crate::provenance::{self, RunProvenance};
+use crate::withdrawn;
 use fast_unsteady_2d::hydro::{
     self, BoundaryEntry, Clock, Handoff, HandoffAborted, HydroChannel, InflowSeries, LineKind,
     Location, Member,
@@ -41,8 +43,6 @@ const UNKNOWN_OUTFLOW: &str = "dag.unknown_outflow_line";
 const UNKNOWN_INFLOW: &str = "dag.unknown_inflow_line";
 const AMBIGUOUS: &str = "dag.ambiguous_line";
 const DUPLICATE_TARGET: &str = graph::DUPLICATE_TARGET;
-/// The VRAM-resident engine does not sample reference lines.
-const REFERENCE_ON_VRAM: &str = "dag.reference_line_on_vram";
 
 /// The most solves (nodes times storms) one command runs.
 const MAX_SOLVES: usize = 256;
@@ -73,6 +73,8 @@ struct Request {
     /// The value of `--rain-scales`.
     scales: Option<Vec<f64>>,
     gpu_devices: Option<String>,
+    /// `--cpu-workers` and its companions: the lanes the solves run on.
+    cpu: Option<Packing>,
     check: bool,
     /// The flags passed on to every `solve`.
     rest: Vec<String>,
@@ -85,6 +87,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let mut jobs = None;
     let mut scales = None;
     let mut gpu_devices = None;
+    let mut cpu = cpu::Options::default();
     let mut check = false;
     let mut rest = Vec::new();
     let mut it = args.iter();
@@ -94,6 +97,9 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 .cloned()
                 .ok_or_else(|| format!("{a} needs a value"))
         };
+        if cpu.take(a, &mut value)? {
+            continue;
+        }
         match a.as_str() {
             "--graph" => graph = Some(PathBuf::from(value()?)),
             "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
@@ -162,6 +168,14 @@ fn parse(args: &[String]) -> Result<Request, String> {
     if mode == Mode::Sequential && jobs.is_some_and(|n| n > 1) {
         return Err("--dag-mode sequential runs one solve at a time; drop --jobs".into());
     }
+    if cpu.is_set() && cpu.workers.is_none() {
+        return Err("solve-dag needs --cpu-workers with the other CPU worker options".into());
+    }
+    let on_gpu = gpu_devices.is_some();
+    let cpu = cpu.finish(MAX_SOLVES, mode != Mode::Sequential, on_gpu, &mut rest)?;
+    if cpu.is_some() && jobs.is_some() {
+        return Err("--cpu-workers sets how many solves run at once; drop --jobs".into());
+    }
     Ok(Request {
         graph: graph.ok_or("solve-dag needs --graph")?,
         out_dir: out_dir.ok_or("solve-dag needs --out-dir")?,
@@ -169,6 +183,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         jobs,
         scales,
         gpu_devices,
+        cpu,
         check,
         rest,
     })
@@ -189,6 +204,9 @@ impl Request {
     fn jobs(&self, solves: usize) -> usize {
         if self.mode == Mode::Sequential {
             return 1;
+        }
+        if let Some(cpu) = &self.cpu {
+            return cpu.lanes().clamp(1, solves.max(1));
         }
         let default = if self.on_vram() {
             solves
@@ -417,7 +435,9 @@ fn open_plans(
                             Vec::new(),
                         ));
                     }
-                    Arc::new(Plan::read(path, &bundle).map_err(wrong)?)
+                    let plan = Plan::read(path, &bundle).map_err(wrong)?;
+                    bundle.h5.verify_source().map_err(wrong)?;
+                    Arc::new(plan)
                 }
             };
             read.insert(path, plan.clone());
@@ -501,16 +521,6 @@ fn prepare(req: &Request) -> Result<Prepared, Stop> {
             }
             let mut members = Vec::new();
             for edge in edges {
-                if edge.kind() == LineKind::Reference && req.on_vram() {
-                    refuse(Refusal::new(
-                        REFERENCE_ON_VRAM,
-                        "--solver gpu-amg-vram does not sample reference lines; take the flow of \
-                         a boundary-condition line, or solve on the CPU"
-                            .into(),
-                        vec![edge.name()],
-                    ));
-                    continue;
-                }
                 let source = &plans[&(edge.from.clone(), storm)];
                 let location = match source.outflow(edge) {
                     Ok(location) => location,
@@ -614,6 +624,26 @@ enum Outcome {
         reason: String,
     },
     Panicked,
+    /// The solve's threads could not be made or bound.
+    Lane(String),
+}
+
+/// Where the solves run.
+#[derive(Clone, Copy)]
+enum Lanes<'a> {
+    /// This many at once, on threads the machine schedules.
+    Jobs(usize),
+    /// One on each lane of a packing, with CPUs and a Rayon pool of its own.
+    Packed(&'a Packing),
+}
+
+impl Lanes<'_> {
+    fn jobs(self) -> usize {
+        match self {
+            Self::Jobs(jobs) => jobs,
+            Self::Packed(packing) => packing.lanes(),
+        }
+    }
 }
 
 struct TaskRun {
@@ -622,39 +652,42 @@ struct TaskRun {
     began: f64,
     ended: f64,
     gpu_device: Option<i32>,
+    /// What the solve recorded of itself, when it had results.
+    provenance: Option<RunProvenance>,
 }
 
 /// The job slots. Of the solves that are ready, the one furthest upstream goes first.
 struct Slots {
-    state: Mutex<(usize, BTreeSet<usize>)>,
+    /// The free slots, and the solves that wait for one.
+    state: Mutex<(BTreeSet<usize>, BTreeSet<usize>)>,
     changed: Condvar,
 }
 
 impl Slots {
     fn new(jobs: usize) -> Self {
         Self {
-            state: Mutex::new((jobs, BTreeSet::new())),
+            state: Mutex::new(((0..jobs).collect(), BTreeSet::new())),
             changed: Condvar::new(),
         }
     }
 
-    /// Runs `work` in a slot.
-    fn run<T>(&self, task: usize, work: impl FnOnce() -> T) -> T {
+    /// Runs `work` in a slot, whose number it is given.
+    fn run<T>(&self, task: usize, work: impl FnOnce(usize) -> T) -> T {
         let lock = || self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = lock();
         state.1.insert(task);
-        while state.0 == 0 || state.1.first() != Some(&task) {
+        while state.0.is_empty() || state.1.first() != Some(&task) {
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        state.0 -= 1;
+        let slot = state.0.pop_first().expect("a slot is free");
         state.1.remove(&task);
         drop(state);
         self.changed.notify_all();
-        let done = work();
-        lock().0 += 1;
+        let done = work(slot);
+        lock().0.insert(slot);
         self.changed.notify_all();
         done
     }
@@ -665,12 +698,16 @@ fn run_tasks(
     tasks: &[Task],
     pools: Vec<Arc<Pool>>,
     stream: bool,
-    jobs: usize,
+    lanes: Lanes<'_>,
     solve: &(impl Fn(&[String]) -> ExitCode + Sync),
     good: &(impl Fn(ExitCode) -> bool + Sync),
 ) -> Vec<TaskRun> {
     let started = Instant::now();
-    let slots = Slots::new(jobs);
+    let slots = Slots::new(lanes.jobs());
+    // The storms of a node share the fill-reducing ordering of its mesh.
+    #[cfg(feature = "faer")]
+    let orderings: Vec<Arc<fast_unsteady_linalg::faer_spd::SharedOrdering>> =
+        pools.iter().map(|_| Arc::default()).collect();
     // A node's plan is dropped when its last storm is done.
     let users: Vec<AtomicUsize> = (0..pools.len())
         .map(|pool| AtomicUsize::new(tasks.iter().filter(|t| t.pool == pool).count()))
@@ -706,16 +743,35 @@ fn run_tasks(
                 began: at,
                 ended: at,
                 gpu_device: None,
+                provenance: None,
             };
         }
-        slots.run(k, || {
+        slots.run(k, |slot| {
             let began = elapsed();
             let pool = pool_of(task).clone().expect("the pool outlives its solves");
-            let _pooled = pool.enter();
-            let _linked = task.handoff.enter();
-            let outcome = match catch_unwind(AssertUnwindSafe(|| solve(&task.argv))) {
-                Ok(code) => Outcome::Ran(code),
-                Err(payload) => match payload.downcast::<HandoffAborted>() {
+            let work = || {
+                let _pooled = pool.enter();
+                let _linked = task.handoff.enter();
+                let (code, provenance) = provenance::collect(|| solve(&task.argv));
+                (code, ensemble::storm_device(), provenance)
+            };
+            let ended = match lanes {
+                Lanes::Jobs(_) => Ok(catch_unwind(AssertUnwindSafe(work))),
+                Lanes::Packed(packing) => {
+                    let name = format!("{}-{}", task.node, task.storm.name);
+                    #[cfg(feature = "faer")]
+                    let work = || orderings[task.pool].install(work);
+                    packing.on_lane(slot, &name, work)
+                }
+            };
+            let (mut gpu_device, mut provenance) = (None, None);
+            let outcome = match ended {
+                Err(lane) => Outcome::Lane(lane),
+                Ok(Ok((code, device, run))) => {
+                    (gpu_device, provenance) = (device, run);
+                    Outcome::Ran(code)
+                }
+                Ok(Err(payload)) => match payload.downcast::<HandoffAborted>() {
                     Ok(aborted) => Outcome::Upstream {
                         started: true,
                         reason: aborted.0,
@@ -727,7 +783,8 @@ fn run_tasks(
                 outcome,
                 began,
                 ended: elapsed(),
-                gpu_device: ensemble::storm_device(),
+                gpu_device,
+                provenance,
             }
         })
     };
@@ -748,6 +805,7 @@ fn run_tasks(
                             Outcome::Ran(code) if good(*code) => "handed on no hydrograph".into(),
                             Outcome::Ran(_) => "failed".into(),
                             Outcome::Panicked => "panicked".into(),
+                            Outcome::Lane(reason) => format!("did not run: {reason}"),
                             Outcome::Upstream { reason, .. } => format!("did not run: {reason}"),
                         };
                         task.handoff
@@ -815,6 +873,9 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
         Ok(req) => req,
         Err(e) => return invalid(&e),
     };
+    if let Some(refusal) = crate::batch_physics_refusal(&req.rest) {
+        return crate::setting_refused("solve-dag", &refusal);
+    }
     let prepared = match prepare(&req) {
         Ok(prepared) => prepared,
         Err(Stop::Invalid(e)) => return invalid(&e),
@@ -839,6 +900,9 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
         pools,
     } = prepared;
     let jobs = req.jobs(tasks.len());
+    if let Some(refusal) = ensemble::shared_file(jobs) {
+        return crate::setting_refused("solve-dag", &refusal);
+    }
     if req.check {
         let solves: Vec<_> = tasks
             .iter()
@@ -857,12 +921,19 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
         return ExitCode::SUCCESS;
     }
     let devices = ensemble::Request {
+        #[cfg(feature = "gpu-amg")]
+        warmup_fork: false,
         cpu: None,
         plans: vec![String::new(); tasks.len()],
         scales: vec![None; tasks.len()],
         out_dir: PathBuf::new(),
         concurrent: jobs > 1,
+        cluster_storms: false,
+        cpu_fork: false,
         gpu_devices: req.gpu_devices.clone(),
+        campaign_pack: None,
+        writer_threads: None,
+        stage_dir: None,
         rest: req.rest.clone(),
     };
     if let Err(e) = ensemble::prepare_gpu(&devices) {
@@ -884,7 +955,8 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
     let good = |code: ExitCode| code == ExitCode::SUCCESS || code == warning;
     let started = Instant::now();
     let stream = req.mode == Mode::Stream;
-    let runs = run_tasks(&tasks, pools, stream, jobs, &solve, &good);
+    let lanes = req.cpu.as_ref().map_or(Lanes::Jobs(jobs), Lanes::Packed);
+    let runs = run_tasks(&tasks, pools, stream, lanes, &solve, &good);
     let wall = started.elapsed().as_secs_f64();
     // A streaming solve can end before its upstream solve has checked the last rows.
     let sound = |task: &Task, run: &TaskRun| {
@@ -909,6 +981,7 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
                 ),
                 Outcome::Ran(code) => ("failed", Some(format!("{code:?}"))),
                 Outcome::Panicked => ("panicked", None),
+                Outcome::Lane(reason) => ("failed", Some(reason.clone())),
                 Outcome::Upstream { started, reason } => (
                     if *started { "stopped" } else { "skipped" },
                     Some(reason.clone()),
@@ -920,22 +993,30 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
                 .iter()
                 .map(|series| series.waited())
                 .fold((0, 0.0), |sum, (n, s)| (sum.0 + n, sum.1 + s));
-            json!({
+            let exit_code = match run.outcome {
+                Outcome::Ran(code) => provenance::exit_number(code),
+                Outcome::Panicked => Some(101),
+                Outcome::Lane(_) | Outcome::Upstream { .. } => None,
+            };
+            let mut entry = json!({
                 "node": task.node,
                 "storm": task.storm.name,
-                "rain_scale": task.storm.rain_scale,
                 "plan": task.plan,
                 "out": task.out,
                 "status": status,
                 "detail": detail,
                 "ok": sound(task, run),
+                "exit_code": exit_code,
                 "start_seconds": run.began,
                 "end_seconds": run.ended,
                 "wall_seconds": run.ended - run.began,
                 "inflow_waits": waits,
                 "inflow_wait_seconds": waited,
                 "gpu_device": run.gpu_device,
-            })
+            });
+            let asked = task.storm.rain_scale;
+            provenance::record_in_batch(&mut entry, run.provenance.as_ref(), asked);
+            entry
         })
         .collect();
     println!(
@@ -945,6 +1026,7 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
                 "schema": SCHEMA,
                 "mode": req.mode.name(),
                 "jobs": jobs,
+                "cpu_packing": req.cpu,
                 "order": order,
                 "storms": storms.iter().map(|s| &s.name).collect::<Vec<_>>(),
                 "solves": tasks.len(),
@@ -1090,7 +1172,7 @@ mod tests {
             hydro_close(task);
             ExitCode::SUCCESS
         };
-        let runs = run_tasks(tasks, pools, stream, jobs, &solve, &|c| {
+        let runs = run_tasks(tasks, pools, stream, Lanes::Jobs(jobs), &solve, &|c| {
             c == ExitCode::SUCCESS
         });
         (runs, log.into_inner().unwrap())

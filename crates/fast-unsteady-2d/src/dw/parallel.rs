@@ -81,18 +81,16 @@ fn grouped<T: Copy + Default, I: Iterator<Item = (usize, T)>>(
 /// Split a matrix's stored values at the row boundaries of runs of `run` rows.
 pub(super) fn split_rows<'v>(
     mut values: &'v mut [f64],
-    row_ptr: &[usize],
+    row_ptr: &'v [usize],
     run: usize,
-) -> Vec<&'v mut [f64]> {
+) -> impl Iterator<Item = &'v mut [f64]> {
     let rows = row_ptr.len() - 1;
-    let mut parts = Vec::with_capacity(rows.div_ceil(run));
-    for first in (0..rows).step_by(run) {
+    (0..rows).step_by(run).map(move |first| {
         let end = (first + run).min(rows);
-        let (head, tail) = values.split_at_mut(row_ptr[end] - row_ptr[first]);
-        parts.push(head);
+        let (head, tail) = std::mem::take(&mut values).split_at_mut(row_ptr[end] - row_ptr[first]);
         values = tail;
-    }
-    parts
+        head
+    })
 }
 
 /// The stored volume of every cell at the step's start, plus the step's source volume
@@ -114,13 +112,12 @@ pub(super) fn initial_target(
     let run = run_length(pool, n);
     let enabled = storage.enabled;
     let evaluations = AtomicU64::new(0);
-    let parts: Vec<_> = target
+    let parts = target
         .chunks_mut(run)
         .zip(storage.bits.chunks_mut(run))
         .zip(storage.values.chunks_mut(run))
         .zip(storage.brackets.chunks_mut(run))
-        .enumerate()
-        .collect();
+        .enumerate();
     run_parts(
         pool,
         parts,
@@ -219,6 +216,13 @@ impl Faces<'_> {
     }
 }
 
+/// Stage faces and the first error of one contiguous face partition.
+#[derive(Default)]
+pub(super) struct FacePart {
+    stages: Vec<StageFace>,
+    error: Option<String>,
+}
+
 /// The face loop and the conductance sums: per face first, then each cell gathers its
 /// faces in face order. Every entry of `face_weights`, `conductance_sum` and `values` is
 /// written here, each matrix row cleared to zeros before its faces subtract their weights,
@@ -235,43 +239,44 @@ pub(super) fn assemble(
     face_weights: &mut [f64],
     face_volume: &mut Vec<f64>,
     stage_faces: &mut Vec<StageFace>,
+    found: &mut Vec<FacePart>,
 ) -> Result<(), String> {
     let mesh = faces.mesh;
     let count = mesh.faces.len();
     face_volume.resize(count, 0.0);
     let run = run_length(pool, count);
-    let mut found: Vec<(Vec<StageFace>, Result<(), String>)> = (0..count.div_ceil(run))
-        .map(|_| (Vec::new(), Ok(())))
-        .collect();
-    let parts: Vec<_> = face_weights
+    found.resize_with(count.div_ceil(run), FacePart::default);
+    let parts = face_weights
         .chunks_mut(run)
         .zip(face_volume.chunks_mut(run))
         .zip(found.iter_mut())
-        .enumerate()
-        .collect();
+        .enumerate();
     run_parts(pool, parts, |(part, ((weights, volumes), found))| {
+        found.stages.clear();
+        found.error = None;
         let first = part * run;
         for (offset, (weight, volume)) in weights.iter_mut().zip(volumes).enumerate() {
-            found.1 = faces.evaluate(first + offset, weight, volume, &mut found.0);
-            if found.1.is_err() {
+            if let Err(error) = faces.evaluate(first + offset, weight, volume, &mut found.stages) {
+                found.error = Some(error);
                 break;
             }
         }
     });
     // Parts are in face order, so the first failed part holds the lowest failing face.
-    for (part, result) in found {
-        result?;
-        stage_faces.extend(part);
+    for part in found {
+        if let Some(error) = part.error.take() {
+            return Err(error);
+        }
+        stage_faces.append(&mut part.stages);
     }
 
     let n = mesh.physical_cell_count;
     let run = run_length(pool, n);
-    let parts: Vec<_> = target
+    let parts = target
         .chunks_mut(run)
         .zip(conductance_sum.chunks_mut(run))
         .zip(split_rows(values, row_ptr, run))
-        .enumerate()
-        .collect();
+        .enumerate();
     let (terms, face_weights, face_volume) = (faces.terms, &*face_weights, &*face_volume);
     let face_slots = faces.face_slots;
     run_parts(pool, parts, |(part, ((target, sums), values))| {
@@ -342,12 +347,11 @@ pub(super) fn rows(
     residual_area: &mut [f64],
 ) {
     let run = run_length(pool, rhs.len());
-    let parts: Vec<_> = rhs
+    let parts = rhs
         .chunks_mut(run)
         .zip(residual_area.chunks_mut(run))
         .zip(split_rows(values, row_ptr, run))
-        .enumerate()
-        .collect();
+        .enumerate();
     run_parts(pool, parts, |(part, ((rhs, residual_area), values))| {
         let first = part * run;
         let base = row_ptr[first];
@@ -378,7 +382,7 @@ pub(super) fn pressure_product(
     out: &mut [f64],
 ) {
     let run = run_length(pool, out.len());
-    let parts: Vec<_> = out.chunks_mut(run).enumerate().collect();
+    let parts = out.chunks_mut(run).enumerate();
     run_parts(pool, parts, |(part, out)| {
         for (offset, out) in out.iter_mut().enumerate() {
             let row = part * run + offset;
@@ -407,13 +411,12 @@ pub(super) fn update_stage(
     let run = run_length(pool, stage.len());
     let enabled = storage.enabled;
     let evaluations = AtomicU64::new(0);
-    let parts: Vec<_> = stage
+    let parts = stage
         .chunks_mut(run)
         .zip(storage.bits.chunks_mut(run))
         .zip(storage.values.chunks_mut(run))
         .zip(storage.brackets.chunks_mut(run))
-        .enumerate()
-        .collect();
+        .enumerate();
     run_parts(
         pool,
         parts,
@@ -449,7 +452,7 @@ pub(super) fn discharges(
 ) -> Vec<f64> {
     let mut out = vec![0.0; faces];
     let run = run_length(pool, out.len());
-    let parts: Vec<_> = out.chunks_mut(run).enumerate().collect();
+    let parts = out.chunks_mut(run).enumerate();
     run_parts(pool, parts, |(part, out)| {
         for (offset, out) in out.iter_mut().enumerate() {
             let face = part * run + offset;

@@ -1348,6 +1348,15 @@ impl PoolRun<'_> {
         Ok(step)
     }
 
+    /// The result sample of the initial conditions at `tailwater`: the first warm-up row.
+    pub(crate) fn start_sample(&self, tailwater: &[f64]) -> Result<PoolSample, String> {
+        let start = Self {
+            model: self.model,
+            accepted: self.initial_conditions(tailwater)?,
+        };
+        Ok(start.result_sample())
+    }
+
     pub(crate) fn trial(
         &self,
         elapsed: f64,

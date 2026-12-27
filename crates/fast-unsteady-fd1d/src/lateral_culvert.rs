@@ -3,7 +3,7 @@
 mod profile;
 
 use crate::{Refusal, lateral_gate::Transfer, libm::powf, structure_path::interpolate};
-use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use profile::Grade;
 
 const GEOMETRY: &str = "Geometry/Structures/Attributes";
@@ -20,6 +20,20 @@ enum Shape {
     Circular,
     CircularCmp,
     Rectangular { width: f32 },
+}
+
+/// Which end of a barrel may control its flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    /// The end with the higher grade line.
+    Either,
+    /// The outlet: the second solve of a 1D inline barrel its tailwater drowned.
+    Outlet,
+    /// The outlet, after the jump of a drowned 2D connection barrel out of inlet control. A steep
+    /// barrel whose critical depth fills it then enters at its own crown, also where the
+    /// full-barrel grade line passes below it (native 7.0.2, the projecting pipe of
+    /// `docs/same-mesh-connections.md`). No 1D result shows that rule, so 1D barrels do not take it.
+    OutletAfterJump,
 }
 
 #[derive(Debug, Clone)]
@@ -40,8 +54,11 @@ struct Barrel {
     /// The downstream water surface where it differs from the tailwater the flow is solved
     /// against (an inline structure); `None` for a level pool.
     tail_surface: Option<f32>,
-    /// Take the outlet-control grade whatever the inlet grade is.
-    force_outlet: bool,
+    control: Control,
+    /// Whether a full barrel that ends above its tailwater leaves with its velocity head on top of
+    /// its crown, as a 2D connection barrel does (native 7.0.2, `docs/same-mesh-connections.md`).
+    /// No 1D result was compared with that rule, so 1D barrels keep the crown alone.
+    head_above_crown: bool,
     /// FHWA HDS-5 form 1 inlet-control coefficients `[K, M, c, Y]` of the entrance.
     inlet: [f32; 4],
 }
@@ -170,7 +187,8 @@ impl Barrel {
             double_gravity: gravity + gravity,
             bed_slope: fall / (length * length - fall * fall).sqrt(),
             tail_surface: None,
-            force_outlet: false,
+            control: Control::Either,
+            head_above_crown: false,
             inlet: match shape {
                 Shape::Circular => [0.0098, 2.0, 0.0398, 0.67],
                 Shape::CircularCmp => [0.0078, 2.0, 0.0379, 0.69],
@@ -190,7 +208,21 @@ impl Barrel {
         barrels: f32,
         tolerance: f32,
     ) -> Flow {
-        let [seed, upper_seed] = self.seed_flows(headwater, tailwater, barrels);
+        let seeds = self.seed_flows(headwater, tailwater, barrels);
+        self.discharge_from(headwater, tailwater, barrels, tolerance, seeds)
+    }
+
+    /// The root search of [`Self::discharge_with_tolerance`] from the flows `[seed, upper_seed]`.
+    /// It accepts the first trial within `tolerance`, so the start decides which flow of that
+    /// band it returns.
+    fn discharge_from(
+        &self,
+        headwater: f32,
+        tailwater: f32,
+        barrels: f32,
+        tolerance: f32,
+        [seed, upper_seed]: [f32; 2],
+    ) -> Flow {
         let grade = |flow| self.required_grade(flow / barrels, tailwater);
         let seed_grade = grade(seed);
         if (headwater - seed_grade.stage).abs() <= tolerance {
@@ -283,6 +315,35 @@ impl Barrel {
         }
         Flow::new(final_flow, slope, flow_grade, outlet_control)
     }
+
+    /// [`Self::discharge_with_tolerance`], solved again under the outlet control `again` when that
+    /// result is inlet-controlled and `drowned` finds the barrel filled from its tailwater. The test
+    /// reads the inlet-controlled flow, so the flow can fall as the headwater rises past it.
+    ///
+    /// A 2D connection barrel starts the second solve from that flow, as native does (the 208 drowned
+    /// rows of the Bald Eagle projecting pipe stay within 0.0072 cfs; from the first estimate, 0.52
+    /// cfs). No 1D result shows that start, and it moves some 1D boxes to another root, so a 1D
+    /// inline barrel keeps the first estimate.
+    fn discharge_unless(
+        &self,
+        [headwater, tailwater]: [f32; 2],
+        barrels: f32,
+        tolerance: f32,
+        again: Control,
+        drowned: impl Fn(&Self, &Flow) -> bool,
+    ) -> Flow {
+        let flow = self.discharge_with_tolerance(headwater, tailwater, barrels, tolerance);
+        if !(flow.inlet_control && drowned(self, &flow)) {
+            return flow;
+        }
+        let mut barrel = self.clone();
+        barrel.control = again;
+        let mut seeds = barrel.seed_flows(headwater, tailwater, barrels);
+        if again == Control::OutletAfterJump {
+            seeds[0] = flow.total;
+        }
+        barrel.discharge_from(headwater, tailwater, barrels, tolerance, seeds)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -369,16 +430,21 @@ impl Group {
     }
 }
 
+/// The culvert group of lateral structure `structure_id`. Under the 6.6 rule set a group into a
+/// storage area (`level_pool`) may have its outlet at another crest station, because the pool is
+/// level, and may take entrance scales 2 and 3.
 pub(crate) fn read(
     b: &Bundle,
     stations: &[f32],
     gravity: f32,
     structure_id: usize,
+    level_pool: bool,
 ) -> Result<Option<Group>, Refusal> {
     let h = &b.h5;
     if h.compound_number(GEOMETRY, "Culvert Groups")?[structure_id] == 0.0 {
         return Ok(None);
     }
+    let wider = level_pool && b.summary.ruleset == Some(RuleSet::Hecras66);
     let identifiers = h.compound_number(GROUPS, "Structure ID")?;
     let mut matching = identifiers
         .iter()
@@ -424,7 +490,7 @@ pub(crate) fn read(
     let mut stations_in_group = Vec::new();
     for (i, &group) in barrel_groups.iter().enumerate() {
         if group == index as f64 && barrel_structures[i] == structure_id as f64 {
-            if river_stations[i] != pool_stations[i] {
+            if river_stations[i] != pool_stations[i] && !wider {
                 return Err(Refusal::unsupported(
                     "structure.lateral_culvert_station",
                     "culvert barrel stations differ at the two ends",
@@ -454,16 +520,19 @@ pub(crate) fn read(
             "P2",
         )
     };
-    let shape = match code(GROUPS, "Chart")? {
+    let chart = code(GROUPS, "Chart")?;
+    let scale = code(GROUPS, "Scale")?;
+    let shape = match chart {
         1 => Shape::Circular,
         2 => Shape::CircularCmp,
         _ => return Err(unsupported()),
     };
+    let inlet = form_one_inlet(shape, chart, scale).ok_or_else(unsupported)?;
     if name.is_empty()
         || flap > 2
         || code(GROUPS, "Shape")? != 1
-        || code(GROUPS, "Scale")? != 1
-        || code(GROUPS, "Use Momentum")? != 0
+        || (scale != 1 && !wider)
+        || h.momentum_option(GROUPS)?.get(index) != Some(&0.0)
         || number("Span")? != diameter
         || number("Mann Bottom")? != roughness
         || number("Depth for Bottom Mann")? != 0.0
@@ -494,8 +563,9 @@ pub(crate) fn read(
         .partition_point(|&s| s < station)
         .clamp(1, stations.len() - 1)
         - 1;
-    let barrels = [[invert, outlet_invert], [outlet_invert, invert]].map(|z| {
-        Barrel::new(
+    let barrels = [[invert, outlet_invert], [outlet_invert, invert]].map(|z| Barrel {
+        inlet,
+        ..Barrel::new(
             z,
             diameter,
             length,
@@ -568,25 +638,19 @@ impl InlineCulvert {
         }
         let mut barrel = barrel.clone();
         barrel.tail_surface = Some(stages.down_stage);
-        let solve = |barrel: &Barrel| {
-            barrel.discharge_with_tolerance(
-                stages.up_energy,
-                stages.down_stage,
-                self.count,
-                LIVE_HEAD_TOLERANCE,
-            )
-        };
-        let mut flow = solve(&barrel);
         // Assumption: an inlet-controlled result is solved again under outlet control when
         // the downstream stage is at or above the energy at the barrel's inlet depth.
-        if flow.inlet_control
-            && stages.down_stage
-                >= barrel.outlet_invert
-                    + barrel.energy_at(flow.total / self.count, flow.inlet_depth)
-        {
-            barrel.force_outlet = true;
-            flow = solve(&barrel);
-        }
+        let flow = barrel.discharge_unless(
+            [stages.up_energy, stages.down_stage],
+            self.count,
+            LIVE_HEAD_TOLERANCE,
+            Control::Outlet,
+            |barrel, flow| {
+                stages.down_stage
+                    >= barrel.outlet_invert
+                        + barrel.energy_at(flow.total / self.count, flow.inlet_depth)
+            },
+        );
         let per_barrel = flow.total / self.count;
         let [up_slope, down_slope] = flow.slopes;
         if !(flow.total.is_finite() && up_slope.is_finite() && down_slope.is_finite()) {
@@ -655,7 +719,7 @@ pub(crate) fn read_inline(
             _ => return Err(unsupported()),
         };
         if code("Scale")? != 1.0
-            || code("Use Momentum")? != 0.0
+            || h.momentum_option(GROUPS)?.get(i) != Some(&0.0)
             || number("Mann Bottom")? != n
             || number("Depth for Bottom Mann")? != 0.0
             || number("Depth Blocked")? != 0.0
@@ -794,9 +858,39 @@ pub struct ConnectionCulvertGroup {
     pub name: String,
     /// The station of each barrel along the connection, in barrel-table order.
     pub stations: Vec<f32>,
+    /// Per barrel, the mesh cells its headwater and its tailwater opening stand in, each with the
+    /// opening width inside it (ft). Empty where the geometry holds no such table.
+    pub openings: Vec<[Vec<(usize, f32)>; 2]>,
     /// The barrel from headwater to tailwater, and turned end for end.
     barrels: [Barrel; 2],
     flap: u32,
+}
+
+/// The mesh cells under one end of every barrel, as `(row of the barrel table, cell, opening width)`.
+/// None where the geometry holds no such table.
+fn barrel_cells(
+    h: &fast_unsteady_bundle::hdf::H5,
+    table: &str,
+) -> Result<Vec<(usize, usize, f32)>, Refusal> {
+    let path = format!("Geometry/Structures/Culvert Groups/Barrels/{table}");
+    if !h.exists(&path)? {
+        return Ok(Vec::new());
+    }
+    let index = |field: &str| h.compound_number(&path, field);
+    let (barrels, cells) = (index("Barrel ID")?, index("Cell Index")?);
+    let starts = h.compound_f32(&path, "Station Start")?;
+    let ends = h.compound_f32(&path, "Station End")?;
+    let mut rows = Vec::with_capacity(barrels.len());
+    for (((&barrel, &cell), start), end) in barrels.iter().zip(&cells).zip(starts).zip(ends) {
+        let width = end - start;
+        if barrel < 0.0 || cell < 0.0 || !width.is_finite() || width < 0.0 {
+            return Err(Refusal::invalid(format!("{path}: invalid row")));
+        }
+        if width > 0.0 {
+            rows.push((barrel as usize, cell as usize, width));
+        }
+    }
+    Ok(rows)
 }
 
 impl ConnectionCulvertGroup {
@@ -830,6 +924,10 @@ impl ConnectionCulvertGroup {
         let barrel_structures = h.compound_number(BARRELS, "Structure ID")?;
         let up_stations = h.compound_f32(BARRELS, "US Station")?;
         let down_stations = h.compound_f32(BARRELS, "DS Station")?;
+        let openings = [
+            barrel_cells(h, "Upstream Cells")?,
+            barrel_cells(h, "Downstream Cells")?,
+        ];
         let mut groups = Vec::new();
         for (i, _) in ids
             .iter()
@@ -911,6 +1009,7 @@ impl ConnectionCulvertGroup {
                 return Err(refuse("invalid barrel dimensions or losses".into()));
             }
             let mut stations = Vec::new();
+            let mut cells = Vec::new();
             for (k, &group) in barrel_groups.iter().enumerate() {
                 if group != i as f64 || barrel_structures.get(k) != Some(&(structure as f64)) {
                     continue;
@@ -922,6 +1021,12 @@ impl ConnectionCulvertGroup {
                     ));
                 }
                 stations.push(a);
+                cells.push(openings.each_ref().map(|side| {
+                    side.iter()
+                        .filter(|(barrel, _, _)| *barrel == k)
+                        .map(|&(_, cell, width)| (cell, width))
+                        .collect()
+                }));
             }
             if stations.len() != count as usize {
                 return Err(Refusal::invalid(format!(
@@ -933,11 +1038,13 @@ impl ConnectionCulvertGroup {
                 let mut barrel = Barrel::new(inverts, rise, length, n, entrance, shape, gravity);
                 barrel.exit_loss = exit;
                 barrel.inlet = inlet;
+                barrel.head_above_crown = true;
                 barrel
             });
             groups.push(Self {
                 name,
                 stations,
+                openings: cells,
                 barrels,
                 flap,
             });
@@ -965,7 +1072,17 @@ impl ConnectionCulvertGroup {
         if blocked || headwater <= tailwater || headwater <= barrel.invert {
             return Ok(LevelCulvertFlow::default());
         }
-        let flow = barrel.discharge_with_tolerance(headwater, tailwater, 1.0, HEAD_TOLERANCE);
+        // Native 7.0.2 tests the tailwater against the energy of the full barrel at its outlet
+        // (`docs/same-mesh-connections.md`).
+        let flow = barrel.discharge_unless(
+            [headwater, tailwater],
+            1.0,
+            HEAD_TOLERANCE,
+            Control::OutletAfterJump,
+            |barrel, flow| {
+                tailwater >= barrel.outlet_invert + barrel.energy_at(flow.total, barrel.diameter)
+            },
+        );
         oriented(&flow, reverse)
     }
 }
@@ -1016,7 +1133,7 @@ impl StartupBox {
         if groups.next().is_some()
             || barrels.iter().filter(|&&g| g == i as f64).count() != 1
             || code("Scale")? != 1.0
-            || code("Use Momentum")? != 0.0
+            || h.momentum_option(GROUPS)?.get(i) != Some(&0.0)
             || number("Mann Bottom")? != n
             || number("Depth for Bottom Mann")? != 0.0
             || number("Depth Blocked")? != 0.0
@@ -1125,6 +1242,7 @@ mod tests {
         let group = ConnectionCulvertGroup {
             name: "c".into(),
             stations: vec![0.0],
+            openings: Vec::new(),
             barrels: [barrel([100.0; 2]), barrel([100.0; 2])],
             flap: 0,
         };
@@ -1164,6 +1282,165 @@ mod tests {
             closed_forward.evaluate([103.0, 99.5]).unwrap().discharge,
             0.0
         );
+    }
+
+    /// Rows of the projecting metal pipe of a derived BaldEagle connection in native HEC-RAS 7.0.2
+    /// (one core): `[headwater, tailwater, flow]`. The barrel stays drowned by the tailwater until
+    /// the full-barrel energy of the inlet-controlled flow passes it, and then drops to the inlet
+    /// capacity.
+    #[test]
+    fn a_connection_barrel_drowned_by_its_tailwater_leaves_inlet_control() {
+        let barrel = |z| {
+            let mut barrel = Barrel::new(z, 5.0, 120.0, 0.024, 0.9, Shape::CircularCmp, 32.174_05);
+            barrel.inlet = form_one_inlet(Shape::CircularCmp, 2, 3).unwrap();
+            barrel
+        };
+        let group = ConnectionCulvertGroup {
+            name: "projecting".into(),
+            stations: vec![0.0],
+            openings: Vec::new(),
+            barrels: [barrel([615.6, 602.7]), barrel([602.7, 615.6])],
+            flap: 0,
+        };
+        let drowned = [
+            [627.9558, 610.78394, 309.7611],
+            [628.8241, 610.85126, 327.611],
+            [629.3668, 610.8915, 338.2567],
+        ];
+        let inlet = [
+            [629.394, 610.70276, 281.46713],
+            [630.4566, 610.73145, 294.1887],
+            [631.29297, 610.7685, 303.93127],
+        ];
+        // The second solve starts from the inlet-controlled flow: from the first estimate it
+        // stops at another flow of the 0.02 ft band, 0.35 to 0.52 cfs away.
+        for [hw, tw, native] in [
+            [624.4908, 610.41693, 222.16246],
+            [624.6558, 610.4406, 226.78473],
+            [624.76587, 610.45605, 229.82692],
+            [625.697_63, 610.5677, 255.36006],
+        ] {
+            let flow = group.evaluate([hw, tw]).unwrap().discharge;
+            assert!(
+                (flow - native).abs() < 0.01,
+                "{hw} {tw}: {flow} against {native}"
+            );
+        }
+        for (rows, forced) in [(&drowned[..], true), (&inlet[..], false)] {
+            for &[hw, tw, native] in rows {
+                let flow = group.evaluate([hw, tw]).unwrap();
+                assert!(
+                    (flow.discharge - native).abs() < 0.3,
+                    "{hw} {tw}: {} against {native}",
+                    flow.discharge
+                );
+                let plain =
+                    group.barrels[0].discharge_with_tolerance(hw, tw, 1.0, super::HEAD_TOLERANCE);
+                assert!(plain.inlet_control, "{hw} {tw}");
+                assert_eq!(plain.total < 0.95 * native, forced, "{hw} {tw}");
+            }
+        }
+        // A concrete pipe of the same run whose tailwater passes the energy at its critical depth
+        // but not the full-barrel energy: native keeps inlet control.
+        let pipe = |z| Barrel::new(z, 6.0, 120.0, 0.013, 0.5, Shape::Circular, 32.174_05);
+        let group = ConnectionCulvertGroup {
+            barrels: [pipe([624.3, 615.2]), pipe([615.2, 624.3])],
+            ..group
+        };
+        let [hw, tw, native] = [634.1201_f32, 623.17, 347.9256];
+        let plain = group.barrels[0].discharge_with_tolerance(hw, tw, 1.0, super::HEAD_TOLERANCE);
+        assert!(
+            plain.inlet_control
+                && tw - 615.2 > pipe([0.0; 2]).energy_at(plain.total, plain.inlet_depth)
+        );
+        let flow = group.evaluate([hw, tw]).unwrap().discharge;
+        assert!((flow - native).abs() < 0.3, "{flow} against {native}");
+    }
+
+    /// Rows of two long full barrels of a two-mesh connection (derived BaldEagle Dam) in native
+    /// HEC-RAS 7.0.2: `[headwater, tailwater, flow of one barrel]`. They leave above their
+    /// tailwater, with the velocity head on top of the crown; the crown alone gives 8 to 9 ft less
+    /// head and 16% more flow. The last row of each is drowned at its outlet.
+    #[test]
+    fn a_connection_barrel_leaves_with_its_velocity_head_above_the_crown() {
+        let barrel = |z, d, shape| {
+            let mut barrel = Barrel::new(z, d, 820.0, 0.013, 0.5, shape, 32.174_05);
+            barrel.head_above_crown = true;
+            barrel
+        };
+        let pipe = |z| barrel(z, 6.0, Shape::Circular);
+        let culvert = |z| barrel(z, 8.0, Shape::Rectangular { width: 6.0 });
+        let cases = [
+            (
+                [pipe([594.0, 592.0]), pipe([592.0, 594.0])],
+                [
+                    [629.9929, 586.0769, 653.4551],
+                    [649.4141, 589.8964, 828.38105],
+                    [669.9736, 599.454, 970.0999],
+                ],
+            ),
+            (
+                [culvert([591.0, 590.0]), culvert([590.0, 591.0])],
+                [
+                    [629.9929, 586.6387, 1169.084],
+                    [649.4141, 589.8244, 1482.0426],
+                    [669.9736, 599.4451, 1735.7709],
+                ],
+            ),
+        ];
+        for (barrels, rows) in cases {
+            let group = ConnectionCulvertGroup {
+                name: "long".into(),
+                openings: Vec::new(),
+                stations: vec![0.0],
+                barrels,
+                flap: 0,
+            };
+            for (k, [hw, tw, native]) in rows.into_iter().enumerate() {
+                let flow = group.evaluate([hw, tw]).unwrap().discharge;
+                assert!(
+                    (flow - native).abs() < 0.3,
+                    "{hw} {tw}: {flow} against {native}"
+                );
+                let mut crown = group.clone();
+                crown.barrels[0].head_above_crown = false;
+                let flow = crown.evaluate([hw, tw]).unwrap().discharge;
+                assert_eq!(flow > 1.05 * native, k < 2, "{hw} {tw}: {flow}");
+            }
+        }
+    }
+
+    /// A steep 1D inline pipe that its tailwater drowns is solved again under outlet control, and
+    /// a critical depth that fills it still gives the full-barrel grade: the jump of a 2D
+    /// connection barrel does not reach the 1D evaluator. Flow and slopes are those of the
+    /// evaluator before that jump was added, bit for bit.
+    #[test]
+    fn a_drowned_inline_barrel_keeps_its_full_barrel_grade() {
+        // Both are solved again under outlet control. The box also shows where that solve starts:
+        // from the flow under inlet control it ends at 277 cfs.
+        let barrels = [
+            (Shape::Circular, 106.0, 115.0),
+            (Shape::Rectangular { width: 5.0 }, 115.0, 123.0),
+        ];
+        let flows = barrels.map(|(shape, invert, up_energy)| {
+            let barrel = Barrel::new([invert, 100.0], 5.0, 120.0, 0.013, 0.5, shape, 32.174_05);
+            let group = InlineCulvert {
+                name: "culvert".into(),
+                barrel,
+                count: 1.0,
+                flap: 0,
+            };
+            group.evaluate(InlineStages {
+                up_energy,
+                up_stage: up_energy - 0.25,
+                down_stage: 107.0,
+            })
+        });
+        let expected = [
+            [319.902_37, 19.698_519, -19.698_519],
+            [576.026_73, 17.735_19, -17.735_19],
+        ];
+        assert_eq!(flows, expected.map(Ok));
     }
 
     #[test]

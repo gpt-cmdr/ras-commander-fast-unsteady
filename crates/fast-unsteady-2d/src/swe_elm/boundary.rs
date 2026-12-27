@@ -30,10 +30,29 @@ pub struct PrescribedFace {
     /// Stage for the face hydraulic lookup, in feet.
     pub elevation: f64,
     pub(crate) output_elevation: f32,
+    /// Set on the faces of a flow-hydrograph line that carries zero flow: the boundary section
+    /// stage of the last sweep ([`sweep_ghost_stage`]), which native reports for the face.
+    pub(crate) zero_flow_stage: Option<f32>,
+    /// The line's energy slope is zero: the face reports a dry section and takes no velocity
+    /// from its flow (HEC-RAS 7.0.2, USGS Millstone p08, p19, p23 and p24).
+    pub(crate) zero_slope: bool,
     pub(super) normal_depth_slope: Option<f64>,
     pub section: FaceHydraulics,
     pub radius: f64,
     pub prescription: Prescription,
+}
+
+/// The boundary section stage of an outer sweep, for a face whose ghost follows its cell: the
+/// start-of-step cell stage floored at the face invert on the first sweep, then the mean of that
+/// value and the iterate's cell stage. The iterate is not floored, so the mean can lie below the
+/// invert.
+pub(super) fn sweep_ghost_stage(sweep: usize, previous: f64, iterate: f64, invert: f64) -> f64 {
+    let old_ghost = previous.max(invert);
+    if sweep == 1 {
+        old_ghost
+    } else {
+        0.5 * old_ghost + 0.5 * iterate
+    }
 }
 
 impl PrescribedFace {
@@ -92,7 +111,81 @@ pub struct PrescribedBoundaries<'a> {
     faces: Vec<PrescribedFace>,
 }
 
+/// The part of [`PrescribedBoundaries`] that earlier steps wrote, without the forcing itself.
+#[derive(Clone, Debug)]
+pub(super) struct BoundaryHistory {
+    initial_flow_stage: Vec<Option<f32>>,
+    flow_stage: Vec<Option<f32>>,
+    flow_face_stages: Vec<f32>,
+    faces: Vec<PrescribedFace>,
+}
+
+impl BoundaryHistory {
+    /// Append every value; `Debug` prints a float's shortest exact form.
+    pub(super) fn encode(&self, out: &mut crate::checkpoint::Writer) {
+        out.bytes(format!("{self:?}").as_bytes());
+    }
+}
+
 impl<'a> PrescribedBoundaries<'a> {
+    pub(super) fn history(&self) -> BoundaryHistory {
+        BoundaryHistory {
+            initial_flow_stage: self.initial_flow_stage.clone(),
+            flow_stage: self.flow_stage.clone(),
+            flow_face_stages: self.flow_face_stages.clone(),
+            faces: self.faces.clone(),
+        }
+    }
+
+    /// Whether [`Self::set_history`] can take `history`: the same lines on the same faces.
+    pub(super) fn accepts(&self, history: &BoundaryHistory) -> bool {
+        let face = |f: &PrescribedFace| {
+            let slope = f.normal_depth_slope.map(f64::to_bits);
+            (f.index, f.cell, f.outward_sign, slope)
+        };
+        self.initial_flow_stage.len() == history.initial_flow_stage.len()
+            && self.flow_stage.len() == history.flow_stage.len()
+            && self.flow_face_stages.len() == history.flow_face_stages.len()
+            && self
+                .faces
+                .iter()
+                .map(face)
+                .eq(history.faces.iter().map(face))
+    }
+
+    /// Take what the steps of another run wrote; the lines and their forcing stay this run's.
+    pub(super) fn set_history(&mut self, history: &BoundaryHistory) {
+        self.initial_flow_stage
+            .clone_from(&history.initial_flow_stage);
+        self.flow_stage.clone_from(&history.flow_stage);
+        self.flow_face_stages.clone_from(&history.flow_face_stages);
+        self.faces.clone_from(&history.faces);
+    }
+}
+
+#[cfg(feature = "gpu-amg")]
+pub(super) struct GpuBoundaryHistory {
+    stage: Vec<Option<f32>>,
+    face_stages: Vec<f32>,
+}
+
+impl<'a> PrescribedBoundaries<'a> {
+    // The final prefix step is replayed by every storm. It rebuilds faces, but zero
+    // flow can leave the previous line and per-face stages in place.
+    #[cfg(feature = "gpu-amg")]
+    pub(super) fn gpu_history(&self) -> GpuBoundaryHistory {
+        GpuBoundaryHistory {
+            stage: self.flow_stage.clone(),
+            face_stages: self.flow_face_stages.clone(),
+        }
+    }
+
+    #[cfg(feature = "gpu-amg")]
+    pub(super) fn restore_gpu_history(&mut self, saved: &GpuBoundaryHistory) {
+        self.flow_stage.clone_from(&saved.stage);
+        self.flow_face_stages.clone_from(&saved.face_stages);
+    }
+
     pub(super) fn faces(&self) -> &[PrescribedFace] {
         &self.faces
     }
@@ -171,38 +264,44 @@ impl<'a> PrescribedBoundaries<'a> {
         self.faces.clear();
         let flow_face_stages = &mut self.flow_face_stages;
         // A flow face passes the per-face stage to store (`None` keeps the stored one).
-        let mut push =
-            |index, elevation: f64, face_stage: Option<f32>, prescription, normal_depth_slope| {
-                let (cell, outward_sign) = mesh.boundary_cell(index).unwrap();
-                let output_elevation = match prescription {
-                    Prescription::Flow(_) => {
-                        if let Some(face_stage) = face_stage {
-                            flow_face_stages[index] = face_stage;
-                        }
-                        flow_face_stages[index]
+        let mut push = |index,
+                        elevation: f64,
+                        face_stage: Option<f32>,
+                        [zero_flow, zero_slope]: [bool; 2],
+                        prescription,
+                        normal_depth_slope| {
+            let (cell, outward_sign) = mesh.boundary_cell(index).unwrap();
+            let output_elevation = match prescription {
+                Prescription::Flow(_) => {
+                    if let Some(face_stage) = face_stage {
+                        flow_face_stages[index] = face_stage;
                     }
-                    Prescription::Stage
-                    | Prescription::NormalDepth(_)
-                    | Prescription::Connection(_) => elevation as f32,
-                };
-                let elevation = elevation.max(f64::from(mesh.faces[index].minimum_elevation));
-                let (section, radius) = table_section(area, index, elevation);
-                let mut face = PrescribedFace {
-                    index,
-                    cell,
-                    outward_sign,
-                    elevation,
-                    output_elevation,
-                    normal_depth_slope,
-                    section,
-                    radius,
-                    prescription,
-                };
-                if let Some(slope) = normal_depth_slope {
-                    face.set_normal_depth_discharge(slope);
+                    flow_face_stages[index]
                 }
-                self.faces.push(face);
+                Prescription::Stage
+                | Prescription::NormalDepth(_)
+                | Prescription::Connection(_) => elevation as f32,
             };
+            let elevation = elevation.max(f64::from(mesh.faces[index].minimum_elevation));
+            let (section, radius) = table_section(area, index, elevation);
+            let mut face = PrescribedFace {
+                index,
+                cell,
+                outward_sign,
+                elevation,
+                output_elevation,
+                zero_flow_stage: zero_flow.then_some(output_elevation),
+                zero_slope,
+                normal_depth_slope,
+                section,
+                radius,
+                prescription,
+            };
+            if let Some(slope) = normal_depth_slope {
+                face.set_normal_depth_discharge(slope);
+            }
+            self.faces.push(face);
+        };
         for (i, line) in self.lines.iter().enumerate() {
             match &line.kind {
                 BoundaryKind::Flow {
@@ -237,6 +336,7 @@ impl<'a> PrescribedBoundaries<'a> {
                                 face,
                                 elevation,
                                 face_stage,
+                                [flow == 0.0, *energy_slope == 0.0],
                                 Prescription::Flow(discharge),
                                 None,
                             );
@@ -250,6 +350,7 @@ impl<'a> PrescribedBoundaries<'a> {
                             face.index,
                             stage[cell],
                             None,
+                            [false; 2],
                             Prescription::NormalDepth(0.0),
                             Some(*energy_slope),
                         );
@@ -261,7 +362,14 @@ impl<'a> PrescribedBoundaries<'a> {
                 } => {
                     let elevation = sampled_stage(series, seconds, *use_initial_stage, warmup_ramp);
                     for face in &line.faces {
-                        push(face.index, elevation, None, Prescription::Stage, None);
+                        push(
+                            face.index,
+                            elevation,
+                            None,
+                            [false; 2],
+                            Prescription::Stage,
+                            None,
+                        );
                     }
                 }
             }
@@ -278,6 +386,7 @@ impl<'a> PrescribedBoundaries<'a> {
                 face,
                 stage[cell],
                 None,
+                [false; 2],
                 Prescription::connection(inflow, sign),
                 None,
             );
@@ -288,7 +397,23 @@ impl<'a> PrescribedBoundaries<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FaceContinuityFlux, FaceHydraulics, PrescribedFace, Prescription};
+    use super::{
+        FaceContinuityFlux, FaceHydraulics, PrescribedFace, Prescription, sweep_ghost_stage,
+    };
+
+    /// HEC-RAS 7.0.2 SWE-ELM, the zero-flow line of `m1512k`: the first sweep takes the
+    /// start-of-step cell stage floored at the face invert; a later one averages that with the
+    /// iterate, which is not floored.
+    #[test]
+    fn the_ghost_stage_follows_the_cell_from_the_second_sweep() {
+        let (invert, wet, dry) = (100.0, 103.0, 99.0);
+        assert_eq!(sweep_ghost_stage(1, wet, 104.0, invert), 103.0);
+        assert_eq!(sweep_ghost_stage(1, dry, 104.0, invert), 100.0);
+        for sweep in [2, 7] {
+            assert_eq!(sweep_ghost_stage(sweep, wet, 104.0, invert), 103.5);
+            assert_eq!(sweep_ghost_stage(sweep, dry, 98.0, invert), 99.0);
+        }
+    }
 
     #[test]
     fn lateral_connection_supplies_the_same_volume_to_either_dry_face_orientation() {
@@ -304,6 +429,8 @@ mod tests {
                     outward_sign: sign,
                     elevation: 100.0,
                     output_elevation: 100.0,
+                    zero_flow_stage: None,
+                    zero_slope: false,
                     normal_depth_slope: None,
                     section: FaceHydraulics {
                         area: 0.0,

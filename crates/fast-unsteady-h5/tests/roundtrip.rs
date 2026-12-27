@@ -213,7 +213,7 @@ fn an_open_file_image_shares_its_chunks_and_writes_the_same_file() {
 
 #[test]
 fn staged_prefix_roundtrips_and_linked_replacements_win() {
-    use fast_unsteady_h5::stage::{self, Row, Stage};
+    use fast_unsteady_h5::stage::{Row, Sink, Stage, Streamed};
     let input = scratch("source.hdf");
     let out = scratch("stream.hdf");
     write_new(&sample(), &input).unwrap();
@@ -224,14 +224,22 @@ fn staged_prefix_roundtrips_and_linked_replacements_win() {
     let mut values = vec![-0.0f32; width];
     values[17] = f32::from_bits(0x7fc0_1234);
     let name = "Results/Unsteady/Cells";
-    stage.during(|| {
-        stage::submit(|| vec![Row::latest(name.into(), width, &values).unwrap()]);
+    let generation = stage.during(|| {
+        let sink = Sink::current().unwrap();
+        sink.send(vec![Row::new(name.into(), 0, &values).unwrap()]);
         values.extend((0..width).map(|k| k as f32));
-        stage::submit(|| vec![Row::latest(name.into(), width, &values).unwrap()]);
+        sink.send(vec![Row::new(name.into(), 1, &values[width..]).unwrap()]);
+        sink.generation()
     });
     image
         .datasets
-        .push(f32_dataset(name, &[2, width as u64], &values, vec![]));
+        .push(f32_streamed_dataset(name, &[2, width as u64], vec![]));
+    let streamed = [Streamed {
+        path: name.into(),
+        generation,
+        rows: 2,
+        width,
+    }];
     let changed = image
         .datasets
         .iter_mut()
@@ -240,7 +248,7 @@ fn staged_prefix_roundtrips_and_linked_replacements_win() {
     changed.raw_chunks = None;
     changed.data = [55i32.to_le_bytes(), 123i32.to_le_bytes()].concat();
     assert!(!out.exists());
-    stage.finish(&image).unwrap();
+    stage.finish(&image, &streamed).unwrap();
     let decoded = read_image(&out).unwrap();
     let get = |suffix: &str| {
         decoded
@@ -251,7 +259,8 @@ fn staged_prefix_roundtrips_and_linked_replacements_win() {
             .data
             .as_slice()
     };
-    assert_eq!(get("Cells"), image.datasets.last().unwrap().data);
+    let cells: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(get("Cells"), cells);
     assert_eq!(
         get("Iter"),
         [55i32.to_le_bytes(), 123i32.to_le_bytes()].concat()
@@ -262,6 +271,24 @@ fn staged_prefix_roundtrips_and_linked_replacements_win() {
 }
 
 #[test]
+fn a_stage_is_active_only_on_the_thread_running_its_solve() {
+    use fast_unsteady_h5::stage::{Sink, Stage, is_active};
+    let out = scratch("active.hdf");
+    let stage = Stage::start(Arc::new(sample()), &out).unwrap();
+    assert!(!is_active());
+    stage.during(|| {
+        assert!(is_active());
+        // Asking leaves the sink to take.
+        assert!(Sink::current().is_some());
+        assert!(is_active());
+        assert!(!std::thread::spawn(is_active).join().unwrap());
+    });
+    assert!(!is_active());
+    drop(stage);
+    assert!(!out.exists());
+}
+
+#[test]
 fn staged_abort_cleans_up_and_never_overwrites() {
     use fast_unsteady_h5::stage::Stage;
     let out = scratch("abort.hdf");
@@ -269,7 +296,7 @@ fn staged_abort_cleans_up_and_never_overwrites() {
     drop(Stage::start(template.clone(), &out).unwrap());
     let retry = Stage::start(template.clone(), &out).unwrap();
     std::fs::write(&out, b"keep").unwrap();
-    assert!(retry.finish(&template).is_err());
+    assert!(retry.finish(&template, &[]).is_err());
     assert_eq!(std::fs::read(&out).unwrap(), b"keep");
     std::fs::remove_file(out).unwrap();
 }
@@ -277,27 +304,33 @@ fn staged_abort_cleans_up_and_never_overwrites() {
 /// A storm with a pool of its own holds one of its threads during the solve and the final write.
 /// With a pool of one thread, staging must not wait for that pool. The bytes are those of a stage
 /// that compresses on the shared pool.
+#[cfg(feature = "parallel")]
 #[test]
 fn staging_beside_a_one_thread_storm_pool_ends_with_the_same_bytes() {
-    use fast_unsteady_h5::stage::{self, Row, Stage};
+    use fast_unsteady_h5::stage::{Row, Sink, Stage, Streamed};
     fn write(out: &std::path::Path) -> Vec<u8> {
         let template = Arc::new(sample());
         let stage = Stage::start(template.clone(), out).unwrap();
         let (width, name) = (50_000, "Results/Unsteady/Cells");
-        let mut values = Vec::new();
-        stage.during(|| {
+        let generation = stage.during(|| {
+            let sink = Sink::current().unwrap();
             for row in 0..6 {
-                values.extend((0..width).map(|k| (row * k) as f32 * 0.5));
-                stage::submit(|| vec![Row::latest(name.into(), width, &values).unwrap()]);
+                let values: Vec<f32> = (0..width).map(|k| (row * k) as f32 * 0.5).collect();
+                sink.send(vec![Row::new(name.into(), row, &values).unwrap()]);
             }
+            sink.generation()
         });
         let mut image = template.as_ref().clone();
-        let mut cells = f32_dataset(name, &[6, width as u64], &values, vec![]);
-        cells.storage.chunks = Some(vec![1, width as u64]);
-        cells.storage.deflate = Some(1);
-        cells.storage.shuffle = false;
-        image.datasets.push(cells);
-        assert_eq!(stage.finish(&image).unwrap().rows, 6);
+        image
+            .datasets
+            .push(f32_streamed_dataset(name, &[6, width as u64], vec![]));
+        let streamed = [Streamed {
+            path: name.into(),
+            generation,
+            rows: 6,
+            width,
+        }];
+        assert_eq!(stage.finish(&image, &streamed).unwrap().rows, 6);
         let bytes = std::fs::read(out).unwrap();
         std::fs::remove_file(out).unwrap();
         bytes
@@ -318,4 +351,31 @@ fn staging_beside_a_one_thread_storm_pool_ends_with_the_same_bytes() {
         .recv_timeout(std::time::Duration::from_secs(120))
         .expect("the stage waited for the storm's only thread");
     assert!(own == write(&scratch("shared-pool.hdf")));
+}
+
+#[test]
+fn external_link_encodes_valid_hdf5_message_header() {
+    let mut f = File::default();
+    f.attrs.push(attr_str("Schema", "test-extlink"));
+    f.external_links.push((
+        "Geometry".into(),
+        "shared_geom.hdf".into(),
+        "/Geometry".into(),
+    ));
+    f.datasets.push(f32_dataset(
+        "Results/Data",
+        &[2, 2],
+        &[1.0, 2.0, 3.0, 4.0],
+        Vec::new(),
+    ));
+    let path = scratch("extlink.hdf");
+    write_new(&f, &path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    // External link payload carries version 0 + filename\0 + /Geometry\0
+    let needle = b"\x00shared_geom.hdf\x00/Geometry\x00";
+    assert!(
+        bytes.windows(needle.len()).any(|w| w == needle),
+        "external link payload not found in encoded HDF5"
+    );
+    std::fs::remove_file(&path).unwrap();
 }

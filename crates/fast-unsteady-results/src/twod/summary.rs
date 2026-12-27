@@ -1,11 +1,114 @@
 //! End-of-run fields and spatial envelopes for a 2D flow area.
 
 use super::{PoolVolume, ResultsTree};
-use crate::{BASE_SUMMARY, UNSTEADY, VolumeAccounting};
-use fast_unsteady_h5::Attr;
+use crate::{BASE_SUMMARY, PRODUCER, PRODUCER_ATTR, UNSTEADY, VolumeAccounting};
 use fast_unsteady_h5::build::{
-    attr_f32, attr_i32, attr_str, attr_str_array, f32_dataset, i32_dataset,
+    attr_f32, attr_i32, attr_str, attr_str_array, f32_dataset, i32_dataset, string_dataset,
 };
+use fast_unsteady_h5::{Attr, Values};
+
+/// Path of the compute-messages text dataset read by HEC-RAS and downstream QA probes.
+pub const COMPUTE_MESSAGES_PATH: &str = "Results/Summary/Compute Messages (text)";
+
+fn read_f32_attr(attrs: &[Attr], name: &str) -> Option<f32> {
+    let attr = attrs.iter().find(|a| a.name == name)?;
+    let Values::Bytes(bytes) = &attr.values else {
+        return None;
+    };
+    let arr: [u8; 4] = bytes.as_slice().try_into().ok()?;
+    Some(f32::from_le_bytes(arr))
+}
+
+fn format_accounting_f32(value: f32) -> String {
+    if !value.is_finite() {
+        return format!("{value}");
+    }
+    let clean = if value == 0.0 { 0.0 } else { value };
+    if clean == 0.0 {
+        "0.0000".to_owned()
+    } else {
+        format!("{clean}")
+    }
+}
+
+/// Emit or update `Results/Summary/Compute Messages (text)` on 2D and coupled result trees.
+///
+/// Reads the final `Error` and `Error Percent` attributes from
+/// `Results/Unsteady/Summary/Volume Accounting` so the logged percentage always matches the
+/// HDF volume accounting group verbatim. Emits explicit `Fast Unsteady Producer` provenance
+/// alongside standard completion lines (`Finished Unsteady Flow Simulation`, `Complete Process`).
+pub fn add_compute_messages(tree: &mut ResultsTree) {
+    let va_path = format!("{UNSTEADY}/Summary/Volume Accounting");
+    let (error_af, error_pct) = tree
+        .groups
+        .iter()
+        .rev()
+        .find(|(path, _)| path == &va_path)
+        .map(|(_, attrs)| {
+            (
+                read_f32_attr(attrs, "Error").unwrap_or(0.0),
+                read_f32_attr(attrs, "Error Percent").unwrap_or(0.0),
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+
+    let err_str = format_accounting_f32(error_af);
+    let pct_str = format_accounting_f32(error_pct);
+
+    if !tree
+        .groups
+        .iter()
+        .any(|(path, _)| path == "Results/Summary")
+    {
+        tree.group("Results/Summary", Vec::new());
+    }
+
+    let existing = tree
+        .datasets
+        .iter()
+        .position(|d| d.name == COMPUTE_MESSAGES_PATH)
+        .map(|idx| {
+            let ds = tree.datasets.remove(idx);
+            let end = ds
+                .data
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(ds.data.len());
+            String::from_utf8_lossy(&ds.data[..end]).into_owned()
+        });
+
+    let msg = match existing {
+        Some(mut text) => {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push_str("\r\n");
+            }
+            if !text.contains(PRODUCER_ATTR) {
+                text.push_str(&format!("{PRODUCER_ATTR}: {PRODUCER}\r\n"));
+            }
+            text.push_str(&format!(
+                "Overall Volume Accounting Error in Acre Feet: {err_str}\r\n\
+                 Overall Volume Accounting Error as percentage: {pct_str}\r\n\
+                 Finished Unsteady Flow Simulation\r\n\
+                 Complete Process\r\n"
+            ));
+            text
+        }
+        None => format!(
+            "{PRODUCER_ATTR}: {PRODUCER}\r\n\
+             2D Unsteady Flow Simulation (fast-unsteady)\r\n\
+             Overall Volume Accounting Error in Acre Feet: {err_str}\r\n\
+             Overall Volume Accounting Error as percentage: {pct_str}\r\n\
+             Finished Unsteady Flow Simulation\r\n\
+             Complete Process\r\n"
+        ),
+    };
+    tree.datasets.push(string_dataset(
+        COMPUTE_MESSAGES_PATH,
+        msg.len().max(1) as u32,
+        std::slice::from_ref(&msg),
+        true,
+    ));
+}
 
 /// Append the completed-run summary and native volume accounting attributes.
 pub fn add_run_summary(tree: &mut ResultsTree, cores: i32, areas: &[(&str, VolumeAccounting)]) {
@@ -197,6 +300,76 @@ mod pool_tests {
                 assert_eq!(bytes.as_slice(), expected.to_le_bytes());
             }
         }
+    }
+
+    #[test]
+    fn compute_messages_emit_provenance_volume_error_and_completion() {
+        let mut tree = ResultsTree::default();
+        let volume = VolumeAccounting {
+            error: 0.0125,
+            error_percent: 0.0004,
+            flux_in: 100.0,
+            flux_out: 90.0,
+            volume_start: 10.0,
+            volume_end: 20.0125,
+            ..VolumeAccounting::default()
+        };
+        add_run_summary(&mut tree, 1, &[("Area", volume)]);
+        add_compute_messages(&mut tree);
+        assert!(
+            tree.groups
+                .iter()
+                .any(|(path, _)| path == "Results/Summary")
+        );
+        let ds = tree
+            .datasets
+            .iter()
+            .find(|d| d.name == COMPUTE_MESSAGES_PATH)
+            .expect("Compute Messages dataset");
+        let text = String::from_utf8(ds.data.clone()).unwrap();
+        assert!(text.contains(&format!("{PRODUCER_ATTR}: {PRODUCER}")));
+        assert!(text.contains("Overall Volume Accounting Error as percentage: 0.0004"));
+        assert!(text.contains("Finished Unsteady Flow Simulation"));
+        assert!(text.contains("Complete Process"));
+        let lower = text.to_ascii_lowercase();
+        for forbidden in ["unstable", "negative depth", "fatal error", "not converge"] {
+            assert!(
+                !lower.contains(forbidden),
+                "unexpected {forbidden} in {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_messages_append_to_coupled_1d_messages_without_duplicating() {
+        let mut tree = ResultsTree::default();
+        tree.group("Results/Summary", Vec::new());
+        let initial = format!("{PRODUCER}\r\n1D Unsteady Finite Difference Numerical Solution\r\n");
+        tree.datasets.push(string_dataset(
+            COMPUTE_MESSAGES_PATH,
+            initial.len() as u32,
+            std::slice::from_ref(&initial),
+            true,
+        ));
+        let volume = VolumeAccounting {
+            error: -0.0,
+            error_percent: -0.0,
+            ..VolumeAccounting::default()
+        };
+        add_run_summary(&mut tree, 1, &[("Area", volume)]);
+        add_compute_messages(&mut tree);
+        let matches: Vec<_> = tree
+            .datasets
+            .iter()
+            .filter(|d| d.name == COMPUTE_MESSAGES_PATH)
+            .collect();
+        assert_eq!(matches.len(), 1);
+        let text = String::from_utf8(matches[0].data.clone()).unwrap();
+        assert!(text.contains("1D Unsteady Finite Difference Numerical Solution"));
+        assert!(text.contains(&format!("{PRODUCER_ATTR}: {PRODUCER}")));
+        assert!(text.contains("Overall Volume Accounting Error as percentage: 0.0000"));
+        assert!(text.contains("Finished Unsteady Flow Simulation"));
+        assert!(text.contains("Complete Process"));
     }
 }
 

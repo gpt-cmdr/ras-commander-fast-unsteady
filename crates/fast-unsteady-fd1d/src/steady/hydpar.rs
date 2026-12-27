@@ -106,6 +106,9 @@ pub struct XsSteady {
     pub y: Vec<f32>,
     pub n_sta: Vec<f32>,
     pub n_val: Vec<f32>,
+    vertical_n: Option<super::xgeom::VerticalN>,
+    /// Water surface the start profile takes here instead of a computed step.
+    pub(crate) prescribed: Option<f32>,
     pub bank_left: f32,
     pub bank_right: f32,
     pub contraction: f32,
@@ -127,6 +130,10 @@ pub struct XsSteady {
     pub zmin01: f32,
     /// Main-channel conveyance uses the composite channel n.
     pub composite: bool,
+    /// The main channel is subdivided at its n breaks: several n values and no steep bank.
+    subdivided: bool,
+    /// See [`XsSteady::between_levels`].
+    by_level: bool,
 }
 
 #[derive(Default)]
@@ -140,6 +147,8 @@ struct Scratch {
     np: Vec<f32>,
     /// Wetted perimeter of each piece in `segs` (0 for an inactive piece).
     pp: Vec<f32>,
+    /// Manning's n of each region at the water surface.
+    roughness: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +194,38 @@ impl XsSteady {
 
     pub(super) fn stage_breaks(&self) -> &[f32] {
         &self.stage_breaks
+    }
+
+    /// The levels at which ineffective areas of this section start to carry flow, lowest first,
+    /// where the start profile solves the section once per range between them (HEC-RAS 6.6).
+    pub(super) fn flow_levels(&self) -> Vec<f32> {
+        let mut levels: Vec<f32> = self
+            .ineffective
+            .iter()
+            .filter(|a| self.by_level && !a.permanent && self.zmin01 < a.elev && a.elev <= 3e38)
+            .map(|a| a.elev)
+            .collect();
+        levels.sort_unstable_by(f32::total_cmp);
+        levels.dedup();
+        levels
+    }
+
+    /// This section with its ineffective areas at or below `level` carrying flow at every stage
+    /// and the others at none, so that its geometry does not change with the stage.
+    pub(super) fn between_levels(&self, level: Option<f32>) -> Self {
+        let mut fixed = self.clone();
+        for area in fixed.ineffective.iter_mut().filter(|a| !a.permanent) {
+            area.elev = if level.is_some_and(|z| area.elev <= z) {
+                f32::MIN
+            } else {
+                f32::MAX
+            };
+            fixed
+                .stage_breaks
+                .retain(|&z| self.levees.crests().any(|c| c == z));
+        }
+        fixed.by_level = false;
+        fixed
     }
 
     pub(super) fn lowest_effective_stage(&self) -> f32 {
@@ -266,6 +307,8 @@ impl XsSteady {
             y: y.clone(),
             n_sta: n.n_sta.clone(),
             n_val: n.n_val.clone(),
+            vertical_n: n.vertical_n.clone(),
+            prescribed: None,
             bank_left: n.bank_left,
             bank_right: n.bank_right,
             contraction: n.contraction,
@@ -281,8 +324,13 @@ impl XsSteady {
             zmax,
             zmin01,
             composite: false,
+            subdivided: false,
+            by_level: n.by_level,
         };
-        xs.composite = xs.channel_regions() > 1;
+        if xs.channel_regions() > 1 {
+            xs.composite = !n.subdivided;
+            xs.subdivided = n.subdivided;
+        }
         xs.levees = xs.levees.with_ground(|station| xs.ground_at(station).0);
         xs
     }
@@ -492,25 +540,31 @@ impl XsSteady {
     /// Manning's n of the region containing station `xs` (ordered search with the
     /// equality adjustment, clamped to the table).
     #[inline]
-    fn n_at(&self, xs: f32) -> f32 {
+    fn n_at(&self, roughness: &[f32], xs: f32) -> f32 {
         let (k, eq) = first_at_or_above(&self.n_sta, xs);
         let j = (usize::from(eq) + k)
             .saturating_sub(1)
             .clamp(1, self.n_sta.len());
-        self.n_val[j - 1]
+        roughness[j - 1]
     }
 
     /// Search over the n break stations: n of the last region starting at or left
     /// of `xs`.
     #[inline]
-    fn n_left_of(&self, xs: f32) -> f32 {
+    fn n_left_of(&self, roughness: &[f32], xs: f32) -> f32 {
         let k = self.n_sta.iter().rposition(|&s| s <= xs).unwrap_or(0);
-        self.n_val[k]
+        roughness[k]
     }
 
     /// The composite main-channel n `(sum P n^1.5 / sum P)^(2/3)` over the
     /// effective channel pieces, clamped to the range of the contributing n values.
-    fn composite_n(&self, segs: &[[f32; 2]], ineff: &[EffectiveFlow], pp: &[f32]) -> f32 {
+    fn composite_n(
+        &self,
+        roughness: &[f32],
+        segs: &[[f32; 2]],
+        ineff: &[EffectiveFlow],
+        pp: &[f32],
+    ) -> f32 {
         let (lb, rb) = (self.bank_left, self.bank_right);
         let lefts = segs.iter().map(|s| s[0]);
         let first = lefts
@@ -524,7 +578,7 @@ impl XsSteady {
             .min(segs.len());
         if last <= first {
             let s = segs[first - 1];
-            return self.n_left_of((s[0] + s[1]) * HALF);
+            return self.n_left_of(roughness, (s[0] + s[1]) * HALF);
         }
         let (mut lo, mut hi) = (BIG, -BIG);
         let (mut spn, mut sp) = (0.0f32, 0.0f32);
@@ -533,7 +587,7 @@ impl XsSteady {
             if matches!(ineff[k - 1], EffectiveFlow::Inactive) || !(rb > s[0]) || !(s[1] > lb) {
                 continue;
             }
-            let n = self.n_left_of((s[0] + s[1]) * HALF);
+            let n = self.n_left_of(roughness, (s[0] + s[1]) * HALF);
             lo = lo.min(n);
             hi = hi.max(n);
             spn += pp[k - 1] * powf(n, 1.5);
@@ -545,6 +599,47 @@ impl XsSteady {
         } else {
             nc
         }
+    }
+
+    /// Main-channel conveyance summed over the n regions of a channel without a steep bank.
+    fn subdivided_conveyance(
+        &self,
+        ws: f32,
+        roughness: &[f32],
+        segs: &[[f32; 2]],
+        ineff: &[EffectiveFlow],
+        pp: &[f32],
+    ) -> f32 {
+        let region = |s: &[f32; 2]| {
+            let mid = (s[0] + s[1]) * HALF;
+            self.n_sta.iter().rposition(|&b| b <= mid).unwrap_or(0)
+        };
+        let conveyance = |k: usize, area: f32, perimeter: f32| {
+            if area <= 0.0 || perimeter <= 0.0 {
+                0.0
+            } else {
+                (C_MANN / roughness[k]) * crate::libm::two_thirds(area / perimeter) * area
+            }
+        };
+        let (mut total, mut area, mut perimeter) = (0.0f32, 0.0f32, 0.0f32);
+        let mut current = 0;
+        for ((s, &flow), &p) in segs.iter().zip(ineff).zip(pp) {
+            let mid = (s[0] + s[1]) * HALF;
+            if mid <= self.bank_left
+                || self.bank_right < mid
+                || matches!(flow, EffectiveFlow::Inactive)
+            {
+                continue;
+            }
+            let k = region(s);
+            if k != current {
+                total += conveyance(current, area, perimeter);
+                (current, area, perimeter) = (k, 0.0, 0.0);
+            }
+            area += self.walk(ws, s[0], s[1], flow).0;
+            perimeter += p;
+        }
+        total + conveyance(current, area, perimeter)
     }
 
     /// Hydraulic properties at water surface `ws` and flow `q`; `g` is the plan gravity.
@@ -564,7 +659,14 @@ impl XsSteady {
             na,
             np,
             pp,
+            roughness,
         } = sc;
+        let roughness: &[f32] = if let Some(table) = &self.vertical_n {
+            table.at(ws, roughness);
+            roughness
+        } else {
+            &self.n_val
+        };
         self.wet(ws, wet);
         self.nsections(wet, nsec, tmp);
         segs.clear();
@@ -573,7 +675,7 @@ impl XsSteady {
             split_at(segs, s[0]);
             split_at(segs, s[1]);
         }
-        if self.composite {
+        if self.composite || self.subdivided {
             for &b in &self.n_sta {
                 if lb < b && b < rb {
                     split_at(segs, b);
@@ -677,7 +779,9 @@ impl XsSteady {
         p4[0] = (p4[1] + p4[2]) + p4[3];
         // Channel conveyance.
         let mut k4 = [0.0f32; 4];
-        if a4[2] > 0.0 {
+        if a4[2] > 0.0 && self.subdivided {
+            k4[2] = self.subdivided_conveyance(ws, roughness, segs, ineff, pp);
+        } else if a4[2] > 0.0 {
             let mut xn94 = BIG;
             for s in segs.iter() {
                 if lb <= s[0] {
@@ -689,9 +793,9 @@ impl XsSteady {
                 xn94 = (lb + rb) * HALF;
             }
             let nch = if self.composite {
-                self.composite_n(segs, ineff, pp)
+                self.composite_n(roughness, segs, ineff, pp)
             } else {
-                self.n_at(xn94)
+                self.n_at(roughness, xn94)
             };
             let r = if p4[2] > 0.0 {
                 crate::libm::two_thirds(a4[2] / p4[2])
@@ -707,7 +811,7 @@ impl XsSteady {
                 let kk = if pr <= 0.0 || ar <= 0.0 {
                     0.0
                 } else {
-                    let n = self.n_at(s[0]);
+                    let n = self.n_at(roughness, s[0]);
                     (C_MANN / n) * crate::libm::two_thirds(ar / pr) * ar
                 };
                 let i = if xr <= lb { 1 } else { 3 };

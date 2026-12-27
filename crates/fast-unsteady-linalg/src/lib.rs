@@ -15,11 +15,14 @@
 //! | `faer_backend::FaerSolver` | `faer` | Pure-Rust sparse LU, candidate default after the capture-and-replay benchmark. |
 //! | `faer_spd::FaerSpdSolver` | `faer` | Pure-Rust sparse Cholesky for upper-triangular SPD systems. Default for Q1D; also used by the 2D engines. |
 //! | [`amg::AmgSpdSolver`] | always | Opt-in, experimental pure-Rust $O(N)$ double-pairwise aggregation AMG-FCG (Notay 2010, full FP64) for upper-triangular SPD systems (`--solver amg`). Never the default; capped at L2; refused on the 2D SWE-ELM route. |
+//! | [`jacobi::JacobiPcgSolver`] | always | Opt-in, experimental diagonal-preconditioned conjugate gradients for the SWE-ELM pressure systems (`FAST_UNSTEADY_CPU_SWE_JACOBI=1`), with faer behind it for a solve that does not converge. Never the default. |
 //!
 //! The interchange format is zero-based CSR ([`CsrPattern`], [`CsrMatrix`]).
 
 pub mod amg;
 pub mod hec_skyline;
+pub mod jacobi;
+pub mod settings;
 pub mod skyline;
 pub mod spd_reuse;
 
@@ -66,10 +69,7 @@ pub fn request_mkl_threads(threads: usize) {
 /// is on, and run only oneMKL work.
 pub fn mkl_flush_subnormals() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("FAST_UNSTEADY_MKL_FLUSH_SUBNORMALS")
-            .is_ok_and(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off")))
-    })
+    *ON.get_or_init(|| settings::switch("FAST_UNSTEADY_MKL_FLUSH_SUBNORMALS", false))
 }
 
 /// The threads a solve that opts in may use: the requested count if oneMKL took a threaded

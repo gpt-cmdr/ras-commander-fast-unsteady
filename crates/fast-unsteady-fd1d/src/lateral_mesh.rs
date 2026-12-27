@@ -1525,7 +1525,7 @@ pub(crate) fn read(
         let output_headwater = headwater_sections(source, &fields[8..10], xs)?;
         let culvert = match culvert_gravity {
             Some(gravity) if culvert_groups[id] != 0.0 => {
-                crate::lateral_culvert::read(bundle, &stations, gravity, id)?
+                crate::lateral_culvert::read(bundle, &stations, gravity, id, false)?
             }
             _ => None,
         };

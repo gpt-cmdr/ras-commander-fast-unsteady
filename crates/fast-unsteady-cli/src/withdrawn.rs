@@ -1,7 +1,8 @@
 //! The multirate mode was withdrawn. A command that still asks for it stops before anything is read
 //! or written, so that an old script cannot get another solver's result without a word.
 
-use crate::solver_env::{Env, SettingRefusal};
+use crate::solver_env::SettingRefusal;
+use fast_unsteady_linalg::settings::Env;
 
 /// The opt-in key of the withdrawn mode; its refusal keeps the name.
 pub const MULTIRATE_KEY: &str = "solver.multirate_screening";

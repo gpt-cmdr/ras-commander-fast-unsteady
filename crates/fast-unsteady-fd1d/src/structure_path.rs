@@ -58,9 +58,92 @@ pub(crate) struct InlineOverflow {
     /// Opt-in: the critical-stage and gates-only starting trials, with standard gravity in
     /// the gate law.
     gate_trials: bool,
+    /// Gates that cannot pass the flow below the top of the embankment start the headwater search
+    /// from their sill, without the trial at the crest (6.6 rule set).
+    #[serde(skip)]
+    sill_start: bool,
+    /// Partly and fully submerged flow over a broad crest (6.6 rule set).
+    #[serde(skip)]
+    submerged: Option<SubmergedCrest>,
+    /// The plan's inline structure stability factor: scales the slopes of the structure row and
+    /// leaves its discharge alone (6.6 rule set).
+    stability: f32,
     #[serde(skip)]
     culverts: Vec<InlineCulvert>,
     pub(crate) breach: Option<InlineBreach>,
+}
+
+/// A broad-crested embankment that HEC-RAS 6.6 may run submerged.
+#[derive(Debug, Clone)]
+struct SubmergedCrest {
+    /// The plan's weir submergence decay exponent, a power on each piece's submergence factor.
+    exponent: f32,
+    /// For each embankment piece, the elevation up to which the upstream section's ineffective
+    /// flow area keeps it out of the weir (infinite for a permanent area, negative infinity
+    /// outside every area).
+    blocked_to: Vec<f32>,
+}
+
+/// The plan's weir and gate submergence decay exponents under the 6.6 rule set. HEC-RAS 6.6
+/// applies both to 1D structures, whatever the parameter names say.
+pub(crate) fn decay_exponents(bundle: &Bundle) -> Result<[f32; 2], Refusal> {
+    if bundle.summary.ruleset != Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66) {
+        return Ok([1.0; 2]);
+    }
+    let read = |name: &str| match bundle.summary.plan_parameters.get(name) {
+        None => Ok(1.0),
+        Some(value) => value
+            .as_f64()
+            .map(|value| value as f32)
+            .filter(|value| (1.0..=3.0).contains(value))
+            .ok_or_else(|| Refusal::invalid(format!("invalid {name}"))),
+    };
+    Ok([
+        read("1D-2D Weir Flow Submergence Decay Exponent")?,
+        read("1D-2D Gate Flow Submergence Decay Exponent")?,
+    ])
+}
+
+/// Splits the embankment at the ineffective areas of the upstream section and gives each piece
+/// the elevation up to which it passes no weir flow.
+fn split_at_ineffective(
+    embankment: &[[[f32; 2]; 2]],
+    areas: &[crate::steady::xgeom::Ineffective],
+) -> (Vec<[[f32; 2]; 2]>, Vec<f32>) {
+    let mut pieces = Vec::with_capacity(embankment.len());
+    let mut blocked_to = Vec::with_capacity(embankment.len());
+    for &[start, end] in embankment {
+        let mut from = start;
+        let mut cuts: Vec<f32> = areas
+            .iter()
+            .flat_map(|area| [area.x_left, area.x_right])
+            .filter(|&x| start[0] < x && x < end[0])
+            .collect();
+        cuts.sort_unstable_by(f32::total_cmp);
+        cuts.dedup();
+        let ends = cuts
+            .into_iter()
+            .map(|x| [x, interpolate(start[0], end[0], x, start[1], end[1])])
+            .chain([end]);
+        for to in ends {
+            let mid = (from[0] + to[0]) * 0.5;
+            let blocked = areas
+                .iter()
+                .filter(|area| area.x_left <= mid && mid <= area.x_right)
+                .map(|area| {
+                    if area.permanent {
+                        f32::INFINITY
+                    } else {
+                        area.elev
+                    }
+                })
+                .fold(f32::NEG_INFINITY, f32::max);
+            pieces.push([from, to]);
+            blocked_to.push(blocked);
+            from = to;
+        }
+    }
+    (pieces, blocked_to)
 }
 
 /// A breach of the embankment beside the gates.
@@ -133,8 +216,12 @@ impl InlineOverflow {
         // A pump between cross sections beside one inline structure, when the caller opted in.
         let with_pump = forms.reach_pump && types == [7, 2];
         // Beside the crossings, pool laterals and pool links of an opted-in storage-area network.
-        let in_network =
-            forms.pool_network && fast_unsteady_bundle::lateral_weir::pool_network(h)?.is_some();
+        let in_network = fast_unsteady_bundle::lateral_weir::network(
+            h,
+            bundle.summary.ruleset,
+            forms.pool_network,
+        )?
+        .is_some();
         if types.contains(&2)
             && types != [2]
             && !with_lateral
@@ -186,6 +273,21 @@ impl InlineOverflow {
         gravity: f32,
     ) -> Result<Self, Refusal> {
         let h = &bundle.h5;
+        let hecras_6_6 =
+            bundle.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66);
+        let [weir_exponent, gate_exponent] = decay_exponents(bundle)?;
+        let stability = if hecras_6_6 {
+            bundle
+                .summary
+                .plan_parameters
+                .get("1D-2D IS Stablity Factor")
+                .map_or(Some(1.0), |value| value.as_f64())
+                .map(|value| value as f32)
+                .filter(|value| (1.0..=3.0).contains(value))
+                .ok_or_else(|| Refusal::invalid("invalid inline structure stability factor"))?
+        } else {
+            1.0
+        };
         let xs = |field| -> Result<usize, Refusal> {
             let ids = h.i32_array(&format!("{IBC}/{field}"))?.1;
             match ids.get(ibc).filter(|_| ids.len() == types.len()) {
@@ -387,7 +489,12 @@ impl InlineOverflow {
                 "wrong gate group count for inline structure",
             ));
         }
-        let momentum = numbers("Use Momentum")?;
+        let momentum: Vec<f64> = if bare {
+            Vec::new()
+        } else {
+            let options = h.momentum_option(GATES)?;
+            group_ids.iter().map(|&i| options[i]).collect()
+        };
         let head_references = numbers("Head Reference")?;
         if momentum.iter().any(|&value| value != 0.0)
             || head_references.iter().any(|&reference| {
@@ -512,6 +619,7 @@ impl InlineOverflow {
                     GateMode::CenterlineSluice(CenterlineSluice {
                         free_coefficient: sluice[i],
                         submerged_coefficient: orifice,
+                        energy_tail: hecras_6_6,
                     })
                 }
                 _ if head_references[i] != 0.0 => {
@@ -525,6 +633,7 @@ impl InlineOverflow {
                 0.0 if name[1] == "Broad Crested"
                     && method == SharpCrestCoefficient::Specified
                     && (rules.is_none() || opt_ins.gate_regimes)
+                    && (gate_exponent == 1.0 || hecras_6_6)
                     && controls.is_none()
                     && navigation.is_none()
                     && observed.is_none() =>
@@ -532,8 +641,9 @@ impl InlineOverflow {
                     if !sluice[i].is_finite() || sluice[i] <= 0.0 {
                         return Err(Refusal::invalid("invalid broad sluice coefficient"));
                     }
-                    // The regime opt-in also takes the orifice coefficient of the group.
-                    let orifice_coefficient = if opt_ins.gate_regimes {
+                    // The regime laws also take the orifice coefficient of the group.
+                    let regimes = opt_ins.gate_regimes || hecras_6_6;
+                    let orifice_coefficient = if regimes {
                         let orifice = floats("Orifice Coef")?[i];
                         if !orifice.is_finite() || orifice <= 0.0 {
                             return Err(Refusal::invalid(
@@ -548,8 +658,20 @@ impl InlineOverflow {
                         free_coefficient: sluice[i],
                         standard_gravity: false,
                         orifice_coefficient,
-                        regimes: opt_ins.gate_regimes,
+                        regimes,
+                        decay: gate_exponent,
+                        energy_tail: hecras_6_6,
                     })
+                }
+                _ if gate_exponent != 1.0 => {
+                    return Err(Refusal::unsupported(
+                        "plan.gate_submergence_decay_exponent",
+                        format!(
+                            "{label} gate {}: only a broad-crested sluice takes a gate submergence decay exponent of {gate_exponent}",
+                            name[0]
+                        ),
+                        "P2",
+                    ));
                 }
                 0.0 if name[1] == "Ogee"
                     && rules
@@ -577,6 +699,7 @@ impl InlineOverflow {
                             design_head: ogee_gate_heads[i],
                         },
                         exponents: None,
+                        energy_tail: hecras_6_6,
                     })
                 }
                 1.0 if name[1] == "Ogee" && method == SharpCrestCoefficient::Specified => {
@@ -617,6 +740,7 @@ impl InlineOverflow {
                         orifice: orifice[i],
                         sill: Ogee { design_head },
                         exponents,
+                        energy_tail: hecras_6_6,
                     })
                 }
                 3.0 if name[1] == "Sharp Crested" => GateMode::OpenAir(method),
@@ -688,7 +812,26 @@ impl InlineOverflow {
         let text = std::fs::read_to_string(path)
             .map_err(|err| Refusal::invalid(format!("execution sidecar: {err}")))?;
         let profile = weir_profile(&text, reach, station, gate_count)?;
-        let embankment = remove_gate_widths(&profile.points, &blocked)?;
+        let mut embankment = remove_gate_widths(&profile.points, &blocked)?;
+        let submerged = if hecras_6_6 && ogee.is_none() && user_curves.is_empty() {
+            let areas = crate::steady::xgeom::ineffective_areas(&text, upstream)?;
+            let (pieces, blocked_to) = split_at_ineffective(&embankment, &areas);
+            embankment = pieces;
+            Some(SubmergedCrest {
+                exponent: weir_exponent,
+                blocked_to,
+            })
+        } else if weir_exponent != 1.0 {
+            return Err(Refusal::unsupported(
+                "plan.weir_submergence_decay_exponent",
+                format!(
+                    "{label}: only a broad-crested inline weir takes a weir submergence decay exponent of {weir_exponent}"
+                ),
+                "P2",
+            ));
+        } else {
+            None
+        };
         let crest_floor = embankment
             .iter()
             .flat_map(|seg| seg.iter().map(|p| p[1]))
@@ -748,6 +891,9 @@ impl InlineOverflow {
             ogee,
             observed,
             gate_trials: false,
+            sill_start: false,
+            submerged,
+            stability,
             culverts,
             breach: None,
         })
@@ -812,6 +958,35 @@ impl InlineOverflow {
                 sluice.standard_gravity = true;
             }
         }
+    }
+
+    /// Start the headwater search from the gate sill when the gates alone fall short.
+    pub(crate) fn use_sill_start(&mut self) {
+        self.sill_start = true;
+    }
+
+    /// Whether every gate group is a free broad-crested sluice and all of them together pass less
+    /// than `flow` at the stage `top`.
+    fn gates_fall_short(&self, flow: f32, top: f32) -> bool {
+        let root = standard_gravity_root();
+        let mut capacity = 0.0_f32;
+        for (gate, schedule, mode) in &self.gates {
+            let opening = schedule.opening_at(0.0);
+            let (coefficient, datum) = match mode {
+                GateMode::SluiceBroad(sluice) => (sluice.free_coefficient, gate.invert),
+                GateMode::CenterlineSluice(sluice) => {
+                    (sluice.free_coefficient, gate.invert + opening * 0.5)
+                }
+                _ => return false,
+            };
+            if opening.is_nan() || opening <= 0.0 || top <= datum {
+                return false;
+            }
+            capacity += gate.count as f32
+                * (coefficient * gate.width * opening * root)
+                * (top - datum).sqrt();
+        }
+        !self.gates.is_empty() && capacity < flow
     }
 
     /// The stage at which the free gates alone pass `flow`, when every gate group is an
@@ -1050,7 +1225,9 @@ impl InlineOverflow {
             };
             state.openings[0] = opening;
         }
-        if self.user_curve_only() && z[j] >= z[i] {
+        let mirrored =
+            self.submerged.is_some() && self.breach.is_none() && self.culverts.is_empty();
+        if (self.user_curve_only() && z[j] >= z[i]) || (mirrored && tail_energy >= energy) {
             return self.assemble_reversed(
                 m,
                 [z, q],
@@ -1109,6 +1286,18 @@ impl InlineOverflow {
                 } else {
                     tail_energy
                 };
+                if mirrored && down_energy >= up_energy {
+                    // A sample beyond the reversal takes the mirrored law with its sign.
+                    let flow = self.evaluate_openings(
+                        state.openings.iter().copied(),
+                        down_energy,
+                        up,
+                        up_energy,
+                        g,
+                        |_, _| {},
+                    )?;
+                    return Some(-flow.total.discharge);
+                }
                 let flow = self.evaluate_openings_noting(
                     opening,
                     state.openings.iter().copied(),
@@ -1150,8 +1339,8 @@ impl InlineOverflow {
         state.flow = Some(result);
         let total = result.total;
         sys.a[mq] = theta;
-        sys.a[mz] = -(theta * total.upstream_slope);
-        sys.a[mt] = -(theta * result.downstream_slope);
+        sys.a[mz] = -(theta * (total.upstream_slope * self.stability));
+        sys.a[mt] = -(theta * (result.downstream_slope * self.stability));
         sys.rhs[row] = total.discharge - q[i];
         true
     }
@@ -1200,12 +1389,10 @@ impl InlineOverflow {
             let step = (result.gradient_head / 10.0).clamp(0.01, 0.25);
             let shifted = |section: usize, flow: f32, shift: f32| {
                 let stage = z[section] + shift;
-                Some((
-                    stage,
-                    Self::energy(m, section, stage, flow, &m.tables[section].eval(stage)?),
-                ))
+                let table = m.tables[section].eval(stage)?;
+                Some([stage, Self::energy(m, section, stage, flow, &table)])
             };
-            let (Some((_, head_hi)), Some((_, head_lo)), Some(tail_hi), Some(tail_lo)) = (
+            let (Some(head_hi), Some(head_lo), Some(tail_hi), Some(tail_lo)) = (
                 shifted(j, q[j], step),
                 shifted(j, q[j], -step),
                 shifted(i, q[i], step),
@@ -1213,7 +1400,21 @@ impl InlineOverflow {
             ) else {
                 return false;
             };
-            let sample = |head: f32, tail: f32, tail_energy: f32| {
+            // A user curve has no flow against its direction; the other laws are mirrored for a
+            // sample beyond the reversal.
+            let signed = self.submerged.is_some();
+            let sample = |[head_stage, head]: [f32; 2], [tail, tail_energy]: [f32; 2]| {
+                if signed && tail_energy > head {
+                    let flow = self.evaluate_openings(
+                        state.openings.iter().copied(),
+                        tail_energy,
+                        head_stage,
+                        head,
+                        g,
+                        |_, _| {},
+                    )?;
+                    return Some(-flow.total.discharge);
+                }
                 Some(
                     self.evaluate_openings(
                         state.openings.iter().copied(),
@@ -1228,10 +1429,10 @@ impl InlineOverflow {
                 )
             };
             let (Some(up_hi), Some(up_lo), Some(down_hi), Some(down_lo)) = (
-                sample(head_hi, z[i], tail_energy),
-                sample(head_lo, z[i], tail_energy),
-                sample(head, tail_hi.0, tail_hi.1),
-                sample(head, tail_lo.0, tail_lo.1),
+                sample(head_hi, [z[i], tail_energy]),
+                sample(head_lo, [z[i], tail_energy]),
+                sample([z[j], head], tail_hi),
+                sample([z[j], head], tail_lo),
             ) else {
                 return false;
             };
@@ -1241,8 +1442,8 @@ impl InlineOverflow {
         state.flow = Some(result);
         sys.a[mq] = 0.0;
         sys.a[mqj] = theta;
-        sys.a[mz] = theta * result.downstream_slope;
-        sys.a[mt] = theta * result.total.upstream_slope;
+        sys.a[mz] = theta * (result.downstream_slope * self.stability);
+        sys.a[mt] = theta * (result.total.upstream_slope * self.stability);
         // The residual keeps the upstream flow although the unit coefficient moved to the
         // downstream flow (TU05 solve 6: -Q - q_i, one ulp from -Q - q_j).
         sys.rhs[row] = -result.total.discharge - q[i];
@@ -1462,6 +1663,9 @@ impl InlineOverflow {
                 direct,
                 threshold: (self.crest_floor + 0.01) - (critical.eg - critical.ws),
             })
+        } else if self.sill_start && self.gates_fall_short(flow, highest_crest) {
+            let _ = context.critical(state, xs, flow);
+            None
         } else if crest_trial && gate_sill < self.crest_floor {
             // The first trial is the embankment energy threshold using the upstream
             // critical-section velocity head before bracketing the combined flow.
@@ -1661,7 +1865,8 @@ impl InlineOverflow {
         mut gate_output: impl FnMut(f32, f32),
         stop: &Cell<Option<String>>,
     ) -> Option<InlineFlow> {
-        let user_curves = self.user_curve_only();
+        // The laws with a submergence factor on each broad-crested piece.
+        let user_curves = self.user_curve_only() || self.submerged.is_some();
         if !user_curves
             && (headwater <= tailwater || (self.ogee.is_none() && tailwater >= self.crest_floor))
         {
@@ -1705,13 +1910,19 @@ impl InlineOverflow {
             if headwater <= invert {
                 continue;
             }
+            if cut.is_none()
+                && let Some(crest) = &self.submerged
+                && headwater <= crest.blocked_to[piece]
+            {
+                continue;
+            }
             let wet_edge = |x, z, left_dry: bool| {
                 if z <= headwater {
                     x
-                } else if self.ogee.is_some() || (self.user_curve_only() && left_dry) {
-                    // Interpolation anchored at x1. On the all-user-curve form the wet edge
-                    // is anchored at the segment's wet end: x1 for a dry left end, x0 for a
-                    // dry right end (TU05 native results at solves 28 and 136; the other
+                } else if self.ogee.is_some() || (user_curves && left_dry) {
+                    // Interpolation anchored at x1. On the all-user-curve form, and on every
+                    // broad crest of HEC-RAS 6.6, the wet edge is anchored at the segment's
+                    // wet end: x1 for a dry left end, x0 for a dry right end (TU05 native results at solves 28 and 136; the other
                     // anchor is one ulp off, 18.306221 against 18.306223 at solve 28).
                     interpolate(z0, z1, headwater, x0, x1)
                 } else {
@@ -1760,7 +1971,12 @@ impl InlineOverflow {
                 let crest = (zl + zr) * 0.5;
                 let submergence =
                     crate::weir_submergence::blended_ratio(crest, head, tailwater, tail_energy);
-                let factor = crate::weir_submergence::broad_crest_factor(submergence);
+                let mut factor = crate::weir_submergence::broad_crest_factor(submergence);
+                if let Some(crest) = &self.submerged
+                    && crest.exponent != 1.0
+                {
+                    factor = powf(factor, crest.exponent);
+                }
                 let q = ((factor * self.weir_coefficient) * w) * power;
                 weighted_submergence += submergence * q;
                 weighted_head += head.min(headwater - tailwater) * q;
@@ -2196,6 +2412,8 @@ mod tests {
                     standard_gravity: false,
                     orifice_coefficient: 0.8,
                     regimes: false,
+                    decay: 1.0,
+                    energy_tail: false,
                 }),
             )],
             user_curves: Vec::new(),
@@ -2211,6 +2429,9 @@ mod tests {
             ogee: None,
             observed: None,
             gate_trials: false,
+            sill_start: false,
+            submerged: None,
+            stability: 1.0,
             culverts: Vec::new(),
             breach: None,
         }
@@ -2330,6 +2551,21 @@ mod tests {
 
     /// The switch is off on a structure as read, and turning it on marks every sluice group.
     #[test]
+    fn upstream_ineffective_areas_split_and_block_the_embankment() {
+        let area = |x_left, x_right, elev, permanent| crate::steady::xgeom::Ineffective {
+            x_left,
+            x_right,
+            elev,
+            permanent,
+        };
+        let areas = [area(0.0, 40.0, 12.0, false), area(90.0, 200.0, 11.0, true)];
+        let (pieces, blocked) = split_at_ineffective(&[[[0.0, 10.0], [100.0, 20.0]]], &areas);
+        let ends: Vec<_> = pieces.iter().map(|piece| piece[1]).collect();
+        assert_eq!(ends, [[40.0, 14.0], [90.0, 19.0], [100.0, 20.0]]);
+        assert_eq!(blocked, [12.0, f32::NEG_INFINITY, f32::INFINITY]);
+    }
+
+    #[test]
     fn the_gate_trials_are_off_until_asked() {
         let standard = |inline: &InlineOverflow| match inline.gates[0].2 {
             GateMode::SluiceBroad(sluice) => sluice.standard_gravity,
@@ -2415,6 +2651,21 @@ mod tests {
         assert_eq!(inline.direct_gate_stage(2000.0), Some(610.851_56));
     }
 
+    /// BaldEagleDamBrk p04 passes 1,000 cfs with its gates open 1 ft, less than the gates take
+    /// even at the top of the dam. Its 6.6 start row holds the search from the sill.
+    #[test]
+    fn gates_that_fall_short_at_the_top_are_told_from_gates_that_do_not() {
+        let mut inline = sluice_structure();
+        inline.gates[0].1 = GateSchedule::constant(6.0);
+        // These gates pass 2,000 cfs at 610.85 ft.
+        assert!(inline.gates_fall_short(2000.0, 610.8));
+        assert!(!inline.gates_fall_short(2000.0, 610.9));
+        inline.gates[0].1 = GateSchedule::constant(0.0);
+        assert!(!inline.gates_fall_short(2000.0, 610.8));
+        inline.gates.clear();
+        assert!(!inline.gates_fall_short(2000.0, 610.8));
+    }
+
     /// An out-of-domain evaluation records the structure, the gate and the failed test, and
     /// the engine adds the step: together they are the `structure.gate_regime_unqualified`
     /// detail.
@@ -2478,6 +2729,17 @@ mod tests {
              gate openings (broad-crested sill regime) (opening 4 ft, headwater 593 ft, \
              tailwater 589 ft); the broad-crested sluice is qualified for free flow only; \
              result not produced (step 12 of 480, simulation hour 3.0000)"
+        );
+    }
+
+    /// A step without a finite solution is reported with the step and hour it happened at.
+    #[test]
+    fn a_step_without_a_finite_solution_is_dated() {
+        let refusal = crate::Refusal::unsupported("engine.nonfinite_solution", "no solution", "P1");
+        let refusal = crate::engine::date_stop(refusal, 3, 10, 0.5);
+        assert_eq!(
+            refusal.detail,
+            "no solution (step 3 of 10, simulation hour 0.5000)"
         );
     }
 

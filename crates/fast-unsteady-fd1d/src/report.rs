@@ -61,6 +61,7 @@ pub fn values<'a>(m: &'a Model, out: &'a Output, wall_s: f64) -> Values1d<'a> {
         row_hours: &out.row_hours,
         base_rows: &out.base_rows,
         row_step_s: &out.row_step_s,
+        node_names: &m.outputs.node_names,
         start_wse: [&out.start_wse[0], &out.start_wse[1]],
         start_q: [&out.start_q[0], &out.start_q[1]],
         max_ws: env(&out.max_ws),

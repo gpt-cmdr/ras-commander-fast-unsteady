@@ -294,11 +294,13 @@ pub(crate) fn structure_flow_refusal(stop: Option<String>) -> Refusal {
     }
 }
 
-/// A run-time stop dated with the step and simulation hour the run reached it at. An abort and
-/// the two structure stops are run-time stops; any other refusal passes through unchanged.
+/// A run-time stop dated with the step and simulation hour the run reached it at. An abort, a
+/// step without a finite solution and the two structure stops are run-time stops; any other
+/// refusal passes through unchanged.
 pub(crate) fn date_stop(mut refusal: Refusal, step: usize, steps: usize, hour: f64) -> Refusal {
     if refusal.feature == "engine.abort"
         || refusal.feature == "engine.structure_flow"
+        || refusal.feature == "engine.nonfinite_solution"
         || refusal.feature == "structure.gate_regime_unqualified"
     {
         refusal.detail = at_step(&refusal.detail, step, steps, hour);
@@ -1042,6 +1044,19 @@ impl<'m> Engine<'m> {
                     }
                 }
             }
+            // The iterations of an unstable step can grow until the elimination leaves the range of
+            // binary32. The step then keeps its best iteration, as it does at the iteration limit.
+            let overflow = p.overflow_ends_step && !self.x.iter().all(|x| x.is_finite());
+            if overflow {
+                if k == 0 {
+                    return Err(Refusal::unsupported(
+                        "engine.nonfinite_solution",
+                        "the first iteration of a step has no finite solution",
+                        "P1",
+                    ));
+                }
+                zerr = f32::NAN;
+            }
             let (sa_error, pool) = self.pools.update_deltas(&self.x, k == 0);
             let ratio = zerr.abs() / p.ztol;
             let sa_ratio = pool.map_or(0.0, |_| sa_error / p.zsatol);
@@ -1058,7 +1073,7 @@ impl<'m> Engine<'m> {
                 p.max_iter_without_improvement,
             );
             last = StepReport {
-                iterations: k,
+                iterations: if overflow { p.max_iter } else { k },
                 zerr,
                 qerr,
                 zerr_node: zn,
@@ -1098,7 +1113,7 @@ impl<'m> Engine<'m> {
                     best.clone_from_slice(exchange.transfers);
                 }
             }
-            if converged || stop_stalled {
+            if converged || stop_stalled || overflow {
                 break;
             }
         }
@@ -1424,7 +1439,12 @@ impl<'m> Engine<'m> {
             .map(|(r, _)| r.last)
             .collect();
         let dt_h = p.dt_whole_s as f64 / 3600.0;
-        let dt64 = 3600.0 * dt_h;
+        let warmup_dt_h = if p.river_warmup_dt_s < p.dt_s {
+            f64::from(p.river_warmup_dt_s) / 3600.0
+        } else {
+            dt_h
+        };
+        let warmup_dt64 = 3600.0 * warmup_dt_h;
         // A single initialization solve is the time-zero solve and enters volume accounting.
         // For a multi-step warm-up, accounting starts after the warm-up finishes.
         let account_time_zero = p.warmup_steps == 1;
@@ -1453,14 +1473,16 @@ impl<'m> Engine<'m> {
                 self,
                 CoupledStep {
                     main_step: None,
-                    seconds: p.dt_s,
+                    seconds: p.river_warmup_dt_s,
                     theta: p.theta,
                     boundary_hour: 0.0,
                 },
             )?;
-            let sa_in = self.pools.step(0.0, dt64, account_time_zero.then_some(0));
+            let sa_in = self
+                .pools
+                .step(0.0, warmup_dt64, account_time_zero.then_some(0));
             if account_time_zero {
-                out.sa_hydro_ft3 += dt64 * sa_in;
+                out.sa_hydro_ft3 += warmup_dt64 * sa_in;
             }
             if !first_done {
                 out.start_wse[1] = self.zold.clone();
@@ -1474,7 +1496,8 @@ impl<'m> Engine<'m> {
             }
             row0 = Some(r);
             if account_time_zero {
-                self.account_step(&mut out, (dt_h, p.dt_s), 0.0, &inflow, &outflow);
+                let step = (warmup_dt_h, p.river_warmup_dt_s);
+                self.account_step(&mut out, step, 0.0, &inflow, &outflow);
             }
         }
         self.lateral_initial_ratio = 0.0;
@@ -1509,8 +1532,9 @@ impl<'m> Engine<'m> {
             } else {
                 (&self.asm.z, &self.asm.q)
             };
+            let levels = weir.levels(m, report_z, report_q);
             weir.record(
-                samples, [true; 3], report_z, report_q, &run.flow, run.spill, 0.0,
+                samples, [true; 3], &levels, report_q, &run.flow, run.spill, 0.0,
             )?;
         }
         let mut env_init = false;
@@ -1543,7 +1567,13 @@ impl<'m> Engine<'m> {
         let mut t_h = 0.0f64;
         out.row_hours.push(0.0);
         out.base_rows.push(0);
-        out.row_step_s.push(p.dt_whole_s as f32);
+        // Row 0 carries the step that ended there: a shorter warm-up step where one was run.
+        out.row_step_s
+            .push(if p.warmup_steps > 0 && p.river_warmup_dt_s < p.dt_s {
+                p.river_warmup_dt_s
+            } else {
+                p.dt_whole_s as f32
+            });
         let slicing = crate::time_slice::enabled(m);
         let restart = m.restart_write.as_ref().and_then(|w| w.active());
         let mut clock = restart.map_or(0.0, |(_, start)| start);
@@ -1688,6 +1718,8 @@ impl<'m> Engine<'m> {
                 .zip(&self.laterals)
                 .zip(&mut out.lateral_weirs)
             {
+                let [stage, discharge] = [&self.lateral_state[0], &self.lateral_state[1]];
+                let levels = weir.levels(m, stage, discharge);
                 run.breach.weir(weir).record(
                     samples,
                     [
@@ -1695,8 +1727,8 @@ impl<'m> Engine<'m> {
                         s % os.hydro_stride == 0,
                         s % os.profile_stride == 0,
                     ],
-                    &self.lateral_state[0],
-                    &self.lateral_state[1],
+                    &levels,
+                    discharge,
                     &run.flow,
                     run.spill,
                     t_bc,

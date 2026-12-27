@@ -10,6 +10,10 @@ pub const CORRECT_FACE_COURANT_RECORD: &str = "--correct-face-courant-record";
 /// The CLI flag that books 2D flow-hydrograph withdrawals as outflow (native defect ND-2).
 pub const CORRECT_BC_WITHDRAWAL_VOLUME: &str = "--correct-bc-withdrawal-volume";
 
+/// The CLI flag that solves the SWE-ELM equations of an SI plan with the plan's gravity as the
+/// interface wrote it, 32.174 ft/s^2 (native defect ND-3).
+pub const CORRECT_SI_SWE_GRAVITY: &str = "--correct-si-swe-gravity";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Corrections {
     /// ND-1: keep the largest face Courant number in the summary record. Native replaces the
@@ -18,6 +22,10 @@ pub struct Corrections {
     /// ND-2: book the volume a 2D flow-hydrograph line withdraws (negative flow) as area
     /// outflow. Native books it nowhere, so the reported volume error absorbs it.
     pub bc_withdrawal_volume: bool,
+    /// ND-3: solve the SWE-ELM equations of an SI plan with the plan's gravity, 32.174 ft/s^2.
+    /// Native converts that value from metres to feet a second time and solves with
+    /// 105.558 ft/s^2 (32.174 m/s^2).
+    pub si_swe_gravity: bool,
 }
 
 impl Corrections {
@@ -29,6 +37,9 @@ impl Corrections {
         }
         if self.bc_withdrawal_volume {
             out.push("ND-2 flow-hydrograph withdrawals booked as outflow");
+        }
+        if self.si_swe_gravity {
+            out.push("ND-3 SWE-ELM of an SI plan solved with the plan's gravity");
         }
         out
     }
@@ -96,6 +107,18 @@ mod tests {
         assert_eq!(
             fix.applied(),
             ["ND-2 flow-hydrograph withdrawals booked as outflow"]
+        );
+    }
+
+    #[test]
+    fn si_swe_gravity_correction_is_listed() {
+        let fix = Corrections {
+            si_swe_gravity: true,
+            ..Corrections::default()
+        };
+        assert_eq!(
+            fix.applied(),
+            ["ND-3 SWE-ELM of an SI plan solved with the plan's gravity"]
         );
     }
 }

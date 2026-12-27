@@ -17,8 +17,10 @@ pub(crate) struct Pool {
     pub(crate) name: String,
     pub(crate) row: Option<usize>,
     shape: Shape,
-    minimum: f32,
+    pub(crate) minimum: f32,
     pub(crate) initial: f32,
+    /// The plan gives no starting level and the start profile sets it (`UnsetLevel::River`).
+    pub(crate) unset: bool,
     pub(crate) inflows: Vec<Vec<(f32, f32)>>,
 }
 
@@ -160,6 +162,8 @@ pub(crate) enum UnsetLevel<'a> {
     Empty,
     /// The boundary sidecar lists a level for every pool, in geometry order.
     Listed(&'a [f32]),
+    /// The river's start stage at the lateral structures sets the level (6.6 rule set).
+    River,
 }
 
 pub(crate) fn read(
@@ -180,12 +184,20 @@ pub(crate) fn read(
     let data = h.compound_strings(GEOM, &["Name", "Mode"])?;
     let areas = h.compound_f32(GEOM, "Avg Area")?;
     let minimums = h.compound_f32(GEOM, "Min Elev")?;
-    let (shape, initial) = h.f32_array(&format!("{INITIAL}/Storage Area Elevations"))?;
-    let fixed = h
-        .dataset(&format!("{INITIAL}/Storage Area Fixed"))?
-        .ok_or_else(|| Refusal::invalid("missing Storage Area Fixed flags"))?
-        .read_raw_bytes()
-        .map_err(|e| Refusal::invalid(e.to_string()))?;
+    let levels = format!("{INITIAL}/Storage Area Elevations");
+    let none_listed = matches!(unset, UnsetLevel::River) && h.dataset(&levels)?.is_none();
+    let (shape, initial, fixed) = if none_listed {
+        // A plan that sets no level at all has none of the three datasets.
+        (vec![0], Vec::new(), Vec::new())
+    } else {
+        let (shape, initial) = h.f32_array(&levels)?;
+        let fixed = h
+            .dataset(&format!("{INITIAL}/Storage Area Fixed"))?
+            .ok_or_else(|| Refusal::invalid("missing Storage Area Fixed flags"))?
+            .read_raw_bytes()
+            .map_err(|e| Refusal::invalid(e.to_string()))?;
+        (shape, initial, fixed)
+    };
     let n = rows.len();
     if [data.len(), areas.len(), minimums.len()]
         .iter()
@@ -198,7 +210,11 @@ pub(crate) fn read(
             "inconsistent storage-area geometry or initial conditions",
         ));
     }
-    let initial_indices = initial_indices(h, &data, initial.len(), allow_unset)?;
+    let initial_indices = if none_listed {
+        vec![None; n]
+    } else {
+        initial_indices(h, &data, initial.len(), allow_unset)?
+    };
     let mut tables = if data.iter().any(|r| r[1] == "Elev Vol RC") {
         read_tables(h, n)?
     } else {
@@ -277,6 +293,7 @@ pub(crate) fn read(
             shape,
             minimum,
             initial,
+            unset: initial_index.is_none() && matches!(unset, UnsetLevel::River),
             inflows: Vec::new(),
         });
     }
@@ -325,8 +342,14 @@ impl Pool {
             shape: Shape::Constant(area),
             minimum,
             initial: minimum,
+            unset: false,
             inflows: Vec::new(),
         }
+    }
+
+    /// Starts the pool at `level`, or empty when that lies below its bottom.
+    pub(crate) fn start_at(&mut self, level: f32) {
+        self.initial = level.max(self.minimum);
     }
 
     pub(crate) fn initial_state(&self) -> PoolState {

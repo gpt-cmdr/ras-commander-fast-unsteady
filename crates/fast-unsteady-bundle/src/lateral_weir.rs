@@ -1,6 +1,7 @@
 //! Ordinary lateral-weir bundle classification.
 
 use crate::hdf::H5;
+use crate::ruleset::RuleSet;
 
 const ATTR: &str = "Geometry/Structures/Attributes";
 
@@ -23,7 +24,8 @@ fn supported_first(h: &H5, gate_and_culvert: bool) -> Result<bool, String> {
     if !paired_inline && kinds[1..].iter().any(|kind| kind[0] != "Connection") {
         return Ok(false);
     }
-    supports_attributes(h, &kinds[0], 0, paired_inline, gate_and_culvert)
+    let reference = StageReference::WaterSurface;
+    supports_attributes(h, &kinds[0], 0, reference, paired_inline, gate_and_culvert)
 }
 
 pub fn supported_at(h: &H5, structure_id: usize) -> Result<bool, String> {
@@ -31,7 +33,15 @@ pub fn supported_at(h: &H5, structure_id: usize) -> Result<bool, String> {
         return Ok(false);
     }
     let kinds = h.compound_strings(ATTR, &["Type", "Mode", "US Type", "DS Type", "Weir Shape"])?;
-    supports_attributes(h, &kinds[structure_id], structure_id, false, false)
+    let reference = StageReference::WaterSurface;
+    supports_attributes(
+        h,
+        &kinds[structure_id],
+        structure_id,
+        reference,
+        false,
+        false,
+    )
 }
 
 /// The routing mode of a storage-area connection that moves water in proportion to the storage
@@ -47,6 +57,78 @@ pub struct PoolNetwork {
     pub inlines: Vec<usize>,
     /// Linear-routing connections between two storage areas.
     pub links: Vec<usize>,
+    /// Weir and culvert connections between two storage areas, solved from their rating
+    /// tables. Only the 6.6 rule set lists them here.
+    pub rated: Vec<usize>,
+}
+
+/// The structure network of a plan under its rule set: [`network_66`] for HEC-RAS 6.6, and for
+/// other releases [`pool_network`] when the caller opted in.
+pub fn network(
+    h: &H5,
+    ruleset: Option<RuleSet>,
+    opted_in: bool,
+) -> Result<Option<PoolNetwork>, String> {
+    if ruleset == Some(RuleSet::Hecras66) {
+        network_66(h)
+    } else if opted_in {
+        pool_network(h)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The structures of a HEC-RAS 6.6 river plan that no dedicated form covers: rated crossings
+/// (bridges, culverts and multiple openings), inline structures, lateral structures out of the
+/// system or into storage areas or another reach, and connections between storage areas, in any
+/// geometry order. `None` when a dedicated form covers the plan or a structure is outside the
+/// layout.
+pub fn network_66(h: &H5) -> Result<Option<PoolNetwork>, String> {
+    use crate::storage_connection as pools;
+    if h.shape(ATTR)?.and_then(|s| s.first().copied()).unwrap_or(0) == 0
+        || supported(h)?
+        || pools::supported(h)?
+        || pools::compound_river_storage_supported(h)?
+        || pools::inline_with_gated_pair(h)?
+    {
+        return Ok(None);
+    }
+    let kinds = h.compound_strings(ATTR, &["Type", "Mode", "US Type", "DS Type", "Weir Shape"])?;
+    let gates = h.compound_number(ATTR, "Gate Groups")?;
+    let mut found = PoolNetwork::default();
+    for (id, kind) in kinds.iter().enumerate() {
+        let river = kind[2] == "XS" && kind[3] == "XS";
+        // 6.6 leaves the end types of some storage-area connections as `--`; the reader
+        // resolves both end names against the storage areas.
+        let pools = kind[2..4]
+            .iter()
+            .all(|end| matches!(end.as_str(), "SA" | "--"));
+        match kind[0].as_str() {
+            "Bridge" | "Culvert" | "Multiple Opening" if river => {}
+            "Inline" if river => found.inlines.push(id),
+            "Lateral"
+                if supports_attributes(h, kind, id, StageReference::Either, false, false)? =>
+            {
+                found.laterals.push(id);
+            }
+            "Connection" if pools && kind[1] == LINEAR_ROUTING => found.links.push(id),
+            "Connection" if pools && kind[1] == "Weir/Gate/Culverts" && gates[id] == 0.0 => {
+                found.rated.push(id);
+            }
+            _ => return Ok(None),
+        }
+    }
+    let river_only = found.laterals.is_empty() && found.links.is_empty() && found.rated.is_empty();
+    Ok((!river_only).then_some(found))
+}
+
+/// Which values of `Use WS for Weir Reference` a form accepts on a lateral weir.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageReference {
+    /// The water surface only.
+    WaterSurface,
+    /// The water surface or the energy grade line.
+    Either,
 }
 
 /// Rated river crossings (`Bridge` rows) beside two or more lateral weirs into storage areas, in
@@ -75,7 +157,8 @@ pub fn pool_network(h: &H5) -> Result<Option<PoolNetwork>, String> {
 
 /// A supported lateral that is a broad-crested weir with a fixed coefficient and nothing else.
 fn plain_weir(h: &H5, kind: &[String], id: usize) -> Result<bool, String> {
-    Ok(supports_attributes(h, kind, id, false, false)?
+    let reference = StageReference::WaterSurface;
+    Ok(supports_attributes(h, kind, id, reference, false, false)?
         && h.compound_f32(ATTR, "Hagers Weir Coef")?[id].is_nan()
         && h.compound_number(ATTR, "Gate Groups")?[id] == 0.0
         && h.compound_number(ATTR, "Culvert Groups")?[id] == 0.0)
@@ -85,6 +168,7 @@ fn supports_attributes(
     h: &H5,
     k: &[String],
     structure_id: usize,
+    reference: StageReference,
     paired_inline: bool,
     gate_and_culvert: bool,
 ) -> Result<bool, String> {
@@ -117,7 +201,7 @@ fn supports_attributes(
     }
     Ok(
         (standard || (matches!(k[3].as_str(), "--" | "SA") && hager.is_finite()))
-            && stage_ref == 1.0
+            && (stage_ref == 1.0 || (reference == StageReference::Either && stage_ref == 0.0))
             && (gates == 0.0 || (gates > 0.0 && pool))
             && (culverts == 0.0
                 || (culverts == 1.0
@@ -229,6 +313,7 @@ mod tests {
             laterals: vec![0, 3],
             inlines: vec![2],
             links: vec![4, 5],
+            rated: Vec::new(),
         };
         assert_eq!(classify("links", &rows), Some(expected));
     }

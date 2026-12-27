@@ -1,7 +1,7 @@
 //! Safe RAII wrapper for the Full VRAM-Resident Semi-Implicit 2D Diffusion Wave CUDA engine
 //! (`fu_gpu_dw_*` in `libfast_unsteady_gpu_agmg.{so,dll}`).
 //!
-//! Keeps 100% of 7.0.2 DW face forcing, warp-coalesced `AoSoA-32` subgrid HTAB lookups,
+//! Keeps 100% of 7.0.2 DW face forcing, CSR subgrid HTAB lookups,
 //! atomic-free CSR matrix assembly, zero-H2D frozen-$\mathbf{P}$ Galerkin refresh, Casulli
 //! inner volume-balance Newton iterations, and AGMG Krylov solves inside GPU VRAM in FP64.
 //!
@@ -12,13 +12,15 @@
 //! unset) leaves the explicit selection in force and never enables it on its own.
 
 use crate::devices;
+use crate::io_ring::{Fields, IoRing, IoRow, record_blocking_read};
 use crate::loader::{
     AgmgLibrary, CudaDwConfig, CudaDwFluxBc, CudaDwMeshDesc, CudaDwNormalDepthBc,
-    CudaDwSolverStats, CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, DW_ABI_VERSION, FfiStatus,
-    GpuDwHandle,
+    CudaDwSolverStats, CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput, CudaDwVolumeAudit,
+    CudaEnclosureStats, DW_ABI_VERSION, DwLinkEvaluation, DwSections, FfiStatus, GpuDwHandle,
 };
 use crate::solver::{GpuAmgOptions, record_device_meta};
 use fast_unsteady_accel_abi::{ABI_VERSION, AccelError, DeviceCapabilities};
+use fast_unsteady_linalg::settings;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 
@@ -60,7 +62,7 @@ pub struct GpuVramDwStats {
     /// How the summary face-velocity extremes were formed: `device` (every accepted step, on the
     /// device), `readback` (only at the steps read back, an older plugin), or empty.
     pub face_velocity_envelope: &'static str,
-    /// Certified-stop mode of the last session (`schur-collatz`, `row-sum`, `legacy-floor`,
+    /// Certified-stop mode of the last session (`enclosure`, `schur-collatz`, `row-sum`, `legacy-floor`,
     /// `off`), or empty before any session or on a plugin without `fu_gpu_dw_solver_stats`.
     pub cert_mode: &'static str,
     /// A12 three-way acceptance of armed solve checks, summed over sessions: the residual
@@ -71,6 +73,11 @@ pub struct GpuVramDwStats {
     pub cert_accept_none: u64,
     /// Cells eliminated as 1-ring Schur slivers, summed over certificate arms.
     pub cert_sliver_cells: u64,
+    /// In mode `enclosure`, summed over sessions: solutions that passed the enclosure check,
+    /// solutions accepted without it, and iterations spent after a first failed check.
+    pub enclosure_shown: u64,
+    pub enclosure_not_shown: u64,
+    pub enclosure_extra_iters: u64,
     /// Full hierarchy rebuilds by reason: wet-front pattern change, time-step drift, and
     /// iteration degradation.
     pub rebuilds_wet: u64,
@@ -84,6 +91,9 @@ static STAT_ACCEPT_CERT_ONLY: AtomicU64 = AtomicU64::new(0);
 static STAT_ACCEPT_BOTH: AtomicU64 = AtomicU64::new(0);
 static STAT_ACCEPT_NONE: AtomicU64 = AtomicU64::new(0);
 static STAT_SLIVER_CELLS: AtomicU64 = AtomicU64::new(0);
+static STAT_ENCLOSURE_SHOWN: AtomicU64 = AtomicU64::new(0);
+static STAT_ENCLOSURE_NOT_SHOWN: AtomicU64 = AtomicU64::new(0);
+static STAT_ENCLOSURE_EXTRA_ITERS: AtomicU64 = AtomicU64::new(0);
 static STAT_REBUILDS_WET: AtomicU64 = AtomicU64::new(0);
 static STAT_REBUILDS_DT: AtomicU64 = AtomicU64::new(0);
 static STAT_REBUILDS_ITERS: AtomicU64 = AtomicU64::new(0);
@@ -154,6 +164,9 @@ pub fn vram_dw_stats() -> GpuVramDwStats {
         cert_accept_both: STAT_ACCEPT_BOTH.load(Ordering::Relaxed),
         cert_accept_none: STAT_ACCEPT_NONE.load(Ordering::Relaxed),
         cert_sliver_cells: STAT_SLIVER_CELLS.load(Ordering::Relaxed),
+        enclosure_shown: STAT_ENCLOSURE_SHOWN.load(Ordering::Relaxed),
+        enclosure_not_shown: STAT_ENCLOSURE_NOT_SHOWN.load(Ordering::Relaxed),
+        enclosure_extra_iters: STAT_ENCLOSURE_EXTRA_ITERS.load(Ordering::Relaxed),
         rebuilds_wet: STAT_REBUILDS_WET.load(Ordering::Relaxed),
         rebuilds_dt: STAT_REBUILDS_DT.load(Ordering::Relaxed),
         rebuilds_iters: STAT_REBUILDS_ITERS.load(Ordering::Relaxed),
@@ -268,25 +281,15 @@ pub fn record_velocity_envelope_mode(mode: VelocityEnvelopeMode) {
 }
 
 /// Whether `FAST_UNSTEADY_GPU_DW_VRAM` leaves an explicit VRAM-resident selection in force:
-/// `false` only for an off value (`0`, `false` or `off`). Unset is not a selection.
+/// `false` only for an off value (`0`, `false`, `off` or `no`). Unset is not a selection.
 pub fn vram_dw_env_enabled() -> bool {
-    match std::env::var("FAST_UNSTEADY_GPU_DW_VRAM") {
-        Ok(v) => {
-            let s = v.trim();
-            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
-        }
-        Err(_) => true,
-    }
+    !crate::vram::off_value(settings::process_env(crate::VRAM_RESIDENT_ENV).as_deref())
 }
 
 /// Whether `FAST_UNSTEADY_GPU_DW_VRAM` explicitly forces the VRAM path even on small grids.
 pub fn vram_dw_env_forced() -> bool {
-    std::env::var("FAST_UNSTEADY_GPU_DW_VRAM")
-        .ok()
-        .is_some_and(|v| {
-            let s = v.trim();
-            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("force")
-        })
+    settings::process_env(crate::VRAM_RESIDENT_ENV)
+        .is_some_and(|v| settings::flag(&v) == Some(true) || v.trim().eq_ignore_ascii_case("force"))
 }
 
 /// Whether the dynamically loaded CUDA plugin is present and exports `fu_gpu_dw_*`.
@@ -328,6 +331,9 @@ pub struct DwVramMeshInput<'a> {
     pub face_htab_manning_n: &'a [f32],
     /// SCS curve-number loss evaluated on the device under uniform rainfall, when wanted.
     pub curve_number: Option<DwVramCurveNumber<'a>>,
+    /// The bed each cell had before a connection crest lowered it to `cell_min_elev`; the bed
+    /// step of a face runs between these. `None` where no crest lowered any.
+    pub cell_own_bed: Option<&'a [f32]>,
 }
 
 /// Per-cell SCS curve-number parameters for the device loss step (each `len == num_cells`).
@@ -364,6 +370,7 @@ pub struct GpuVramDwSession {
     handle: GpuDwHandle,
     /// Last cumulative solver-policy counters folded into the process totals.
     policy_seen: CudaDwSolverStats,
+    enclosure_seen: CudaEnclosureStats,
     num_cells: usize,
     num_faces: usize,
     device: DeviceCapabilities,
@@ -375,15 +382,25 @@ pub struct GpuVramDwSession {
 }
 
 impl GpuVramDwSession {
-    /// Upload static 2D mesh geometry, CSRs, `dw_gradient` stencils, `AoSoA-32` HTABs, and initial
+    /// Upload static 2D mesh geometry, CSRs, `dw_gradient` stencils, CSR HTABs, and initial
     /// stage into GPU VRAM once, enforcing `MemoryBudget` before allocation.
     pub fn new(mesh: &DwVramMeshInput<'_>, opts: GpuAmgOptions) -> Result<Self, AccelError> {
+        Self::with_breach_stop(mesh, opts, false)
+    }
+
+    /// Select the Schur-Collatz stop for a breach on this session alone.
+    pub fn with_breach_stop(
+        mesh: &DwVramMeshInput<'_>,
+        opts: GpuAmgOptions,
+        breach_cert: bool,
+    ) -> Result<Self, AccelError> {
         let n = mesh.num_cells;
         let nf = mesh.num_faces;
         if n == 0 || nf == 0 {
             return Err(AccelError::Backend("VRAM DW mesh must be non-empty".into()));
         }
         if mesh.cell_min_elev.len() != n
+            || mesh.cell_own_bed.is_some_and(|beds| beds.len() != n)
             || mesh.cell_surface_area.len() != n
             || mesh.initial_stage.len() != n
             || mesh.upper_row_ptr.len() != n + 1
@@ -464,6 +481,7 @@ impl GpuVramDwSession {
             }
         }
 
+        crate::solver::settings_usable().map_err(AccelError::Unavailable)?;
         let lib = AgmgLibrary::global()?;
         if !lib.has_vram_dw() {
             return Err(AccelError::Unavailable(
@@ -474,6 +492,7 @@ impl GpuVramDwSession {
         let first = &candidates.devices[0];
         let cfg = CudaDwConfig {
             abi_version: DW_ABI_VERSION,
+            breach_cert: i32::from(breach_cert),
             agmg: crate::loader::CudaSolveConfig {
                 abi_version: ABI_VERSION,
                 device_id: first.id,
@@ -532,6 +551,7 @@ impl GpuVramDwSession {
                 .as_ref()
                 .map_or(0, |c| i32::from(c.native_rounding)),
             _pad_cn: 0,
+            cell_own_bed: mesh.cell_own_bed.map_or(std::ptr::null(), <[f32]>::as_ptr),
         };
 
         // SAFETY: all slice lengths were validated above and remain live for the duration of `create_dw`.
@@ -558,6 +578,7 @@ impl GpuVramDwSession {
         Ok(Self {
             handle,
             policy_seen: CudaDwSolverStats::default(),
+            enclosure_seen: CudaEnclosureStats::default(),
             num_cells: n,
             num_faces: nf,
             device,
@@ -571,6 +592,15 @@ impl GpuVramDwSession {
     /// iteration cap and the per-step watch of connection cells and faces.
     pub fn has_connections(&self) -> bool {
         self.handle.has_connections()
+    }
+
+    /// Replace the interior bridge multipliers. The plugin validates the face
+    /// indices and factors before the next step. An empty iterator clears them.
+    pub fn set_bridges(
+        &mut self,
+        drag: impl Iterator<Item = (usize, f64)>,
+    ) -> Result<(), AccelError> {
+        self.handle.set_bridges(drag).map_err(map_dw_err)
     }
 
     /// Turn the native iteration cap on or off for later steps: an outer iteration also ends
@@ -647,7 +677,118 @@ impl GpuVramDwSession {
             ));
         }
         self.handle
-            .read_cn_state(rainfall, infiltrated, excess, dry_seconds, excess_total)
+            .read_cn_state(
+                Some(rainfall),
+                Some(infiltrated),
+                Some(excess),
+                Some(dry_seconds),
+                Some(excess_total),
+            )
+            .map_err(map_dw_err)?;
+        STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether this session carries device curve-number state.
+    pub fn has_curve_number(&self) -> bool {
+        self.has_curve_number
+    }
+
+    /// Whether the loaded plugin exports device curve-number state seeding.
+    pub fn has_cn_set_state(&self) -> bool {
+        self.handle.has_cn_set_state()
+    }
+
+    /// Whether the loaded plugin exports device curve-number rate readback.
+    pub fn has_cn_rates(&self) -> bool {
+        self.handle.has_cn_rates()
+    }
+
+    /// Whether the loaded plugin exports outer-iteration reference stage readback.
+    pub fn has_outer_stage(&self) -> bool {
+        self.handle.has_outer_stage()
+    }
+
+    /// Seed the device curve-number state from a restart file (each slice `len == num_cells`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_cn_state(
+        &mut self,
+        rainfall: &[f64],
+        infiltrated: &[f64],
+        excess: &[f64],
+        dry_seconds: &[f64],
+        excess_total: &[f64],
+        rate: &[f64],
+        excess_rate: &[f64],
+    ) -> Result<(), AccelError> {
+        if !self.has_curve_number {
+            return Err(AccelError::Backend(
+                "VRAM DW session has no device curve-number state".into(),
+            ));
+        }
+        let n = self.num_cells;
+        if [
+            rainfall.len(),
+            infiltrated.len(),
+            excess.len(),
+            dry_seconds.len(),
+            excess_total.len(),
+            rate.len(),
+            excess_rate.len(),
+        ]
+        .iter()
+        .any(|&len| len != n)
+        {
+            return Err(AccelError::Backend(
+                "VRAM DW set_cn_state slice disagrees with num_cells".into(),
+            ));
+        }
+        self.handle
+            .set_cn_state(
+                rainfall,
+                infiltrated,
+                excess,
+                dry_seconds,
+                excess_total,
+                rate,
+                excess_rate,
+            )
+            .map_err(map_dw_err)
+    }
+
+    /// Read back last-step device curve-number infiltration and excess rates (each `len == num_cells`).
+    pub fn read_cn_rates(
+        &mut self,
+        rate: &mut [f64],
+        excess_rate: &mut [f64],
+    ) -> Result<(), AccelError> {
+        if !self.has_curve_number {
+            return Err(AccelError::Backend(
+                "VRAM DW session has no device curve-number state".into(),
+            ));
+        }
+        let n = self.num_cells;
+        if rate.len() != n || excess_rate.len() != n {
+            return Err(AccelError::Backend(
+                "VRAM DW read_cn_rates slice disagrees with num_cells".into(),
+            ));
+        }
+        self.handle
+            .read_cn_rates(rate, excess_rate)
+            .map_err(map_dw_err)?;
+        STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Read back the cell stages at the start of the last accepted outer iteration (`len == num_cells`).
+    pub fn read_outer_stage(&mut self, out_stage: &mut [f64]) -> Result<(), AccelError> {
+        if out_stage.len() != self.num_cells {
+            return Err(AccelError::Backend(
+                "VRAM DW read_outer_stage slice disagrees with num_cells".into(),
+            ));
+        }
+        self.handle
+            .read_outer_stage(out_stage)
             .map_err(map_dw_err)?;
         STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -659,7 +800,7 @@ impl GpuVramDwSession {
 
     /// Execute one full HEC-RAS 7.0.2 semi-implicit 2D DW timestep 100% in VRAM.
     pub fn step(&mut self, input: &DwVramStepInput<'_>) -> Result<CudaDwStepOutput, AccelError> {
-        self.step_kind(input, false)
+        self.step_with(input, false, None)
     }
 
     /// Send gross precipitation in ft/s instead of volumetric cell sources.
@@ -667,22 +808,63 @@ impl GpuVramDwSession {
         &mut self,
         input: &DwVramStepInput<'_>,
     ) -> Result<CudaDwStepOutput, AccelError> {
-        if input.uniform_rain_rate.is_some()
-            || input
-                .source_rates
-                .is_none_or(|r| r.iter().any(|v| !v.is_finite() || *v < 0.0))
-        {
-            return Err(AccelError::Backend(
-                "gridded rain requires finite nonnegative rates".into(),
-            ));
-        }
-        self.step_kind(input, true)
+        check_gridded_rates(input)?;
+        self.step_with(input, true, None)
     }
 
-    fn step_kind(
+    /// Whether the loaded plugin exports the same-mesh structure entry points.
+    pub fn has_structures(&self) -> bool {
+        self.handle.has_structures()
+    }
+
+    /// One step with structure flows between cells of this mesh. `evaluate` gives at most
+    /// `capacity` of them at the start of the step and entering every later outer iteration, from
+    /// the stages of the watched cells; an error it returns stops the step. `gridded` takes the
+    /// source rates as [`Self::step_gridded`] does.
+    pub fn step_linked(
         &mut self,
         input: &DwVramStepInput<'_>,
         gridded: bool,
+        capacity: usize,
+        evaluate: &mut DwLinkEvaluation<'_>,
+    ) -> Result<CudaDwStepOutput, AccelError> {
+        if gridded {
+            check_gridded_rates(input)?;
+        }
+        self.step_with(input, gridded, Some((capacity, evaluate)))
+    }
+
+    /// Read these faces another way, and lower these beds, from the next step on. The faces
+    /// replace the last list; a bed that has been lowered stays so.
+    pub fn set_sections(&mut self, sections: &DwSections) -> Result<(), AccelError> {
+        let ends = &sections.row_ends;
+        if sections.kinds.len() != sections.faces.len()
+            || ends.len() != sections.faces.len()
+            || !ends.is_sorted()
+            || ends.last().map_or(0, |&end| end as usize) != sections.rows.len()
+        {
+            return Err(AccelError::Backend(
+                "VRAM DW section lists disagree in length".into(),
+            ));
+        }
+        self.handle.set_sections(sections).map_err(map_dw_err)
+    }
+
+    /// The flow areas the velocities of the step just accepted are reported over at `faces`.
+    pub fn set_face_areas(&mut self, faces: &[i32], areas: &[f64]) -> Result<(), AccelError> {
+        if faces.len() != areas.len() {
+            return Err(AccelError::Backend(
+                "VRAM DW face areas disagree with their faces".into(),
+            ));
+        }
+        self.handle.set_face_areas(faces, areas).map_err(map_dw_err)
+    }
+
+    fn step_with(
+        &mut self,
+        input: &DwVramStepInput<'_>,
+        gridded: bool,
+        links: Option<(usize, &mut DwLinkEvaluation<'_>)>,
     ) -> Result<CudaDwStepOutput, AccelError> {
         if let Some(src) = input.source_rates
             && src.len() != self.num_cells
@@ -733,8 +915,17 @@ impl GpuVramDwSession {
             uniform_rain_rate: input.uniform_rain_rate.unwrap_or(-1.0),
         };
 
-        // SAFETY: all input slices remain valid for the duration of `handle.step`.
-        let out = unsafe { self.handle.step_kind(&c_in, gridded) }.map_err(map_dw_err)?;
+        // SAFETY: all input slices remain valid for the duration of the step.
+        let out = unsafe {
+            match links {
+                None => self.handle.step_kind(&c_in, gridded),
+                Some((capacity, evaluate)) => {
+                    self.handle
+                        .step_linked(&c_in, gridded, self.watch.0, capacity, evaluate)
+                }
+            }
+        }
+        .map_err(map_dw_err)?;
         STAT_STEPS.fetch_add(1, Ordering::Relaxed);
         if out.refresh_kind == DRY_STEP_REFRESH_KIND {
             STAT_DRY_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -771,6 +962,13 @@ impl GpuVramDwSession {
             record_solver_policy(&self.policy_seen, &p);
             self.policy_seen = p;
         }
+        if let Some(e) = self.handle.enclosure_stats() {
+            let seen = std::mem::replace(&mut self.enclosure_seen, e);
+            STAT_ENCLOSURE_SHOWN.fetch_add(e.shown - seen.shown, Ordering::Relaxed);
+            STAT_ENCLOSURE_NOT_SHOWN.fetch_add(e.not_shown - seen.not_shown, Ordering::Relaxed);
+            STAT_ENCLOSURE_EXTRA_ITERS
+                .fetch_add(e.extra_iters - seen.extra_iters, Ordering::Relaxed);
+        }
         Ok(out)
     }
 
@@ -795,11 +993,38 @@ impl GpuVramDwSession {
                 "VRAM DW read_state discharge slice disagrees with num_faces".into(),
             ));
         }
+        let bytes = 8
+            * (out_stage.as_ref().map_or(0, |s| s.len())
+                + out_discharge.as_ref().map_or(0, |q| q.len()));
+        let started = std::time::Instant::now();
         self.handle
             .read_state(out_stage, out_discharge)
             .map_err(map_dw_err)?;
+        record_blocking_read(bytes, started);
         STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether the plugin has the asynchronous output rows.
+    pub fn has_io(&self) -> bool {
+        self.handle.has_io()
+    }
+
+    /// A ring for this session's output rows.
+    pub fn io_ring(&mut self) -> Result<IoRing, AccelError> {
+        self.handle.io_ring().map_err(map_dw_err)
+    }
+
+    /// Queue a copy of the last accepted step; the row is read with [`Self::snapshot_layout`].
+    pub fn snapshot(&mut self, ring: &IoRing) -> Result<u64, AccelError> {
+        self.handle.snapshot(ring).map_err(map_dw_err)
+    }
+
+    pub fn snapshot_layout(&self) -> DwSnapshotLayout {
+        DwSnapshotLayout {
+            cells: self.num_cells,
+            faces: self.num_faces,
+        }
     }
 
     /// Register calibration-region perimeter faces and start tracking the stage of the last
@@ -879,9 +1104,11 @@ impl GpuVramDwSession {
                 "VRAM DW read_envelope slice disagrees with num_cells".into(),
             ));
         }
+        let begun = std::time::Instant::now();
         self.handle
             .read_envelope(maximum, maximum_days, minimum, minimum_days)
             .map_err(map_dw_err)?;
+        record_blocking_read(24 * maximum.len(), begun);
         STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -933,11 +1160,24 @@ impl GpuVramDwSession {
                 "VRAM DW read_velocity_envelope slice disagrees with num_faces".into(),
             ));
         }
+        let begun = std::time::Instant::now();
         self.handle
             .read_velocity_envelope(maximum, maximum_days, minimum, minimum_days, started)
             .map_err(map_dw_err)?;
+        record_blocking_read(17 * maximum.len(), begun);
         STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Sum the water balance of every step from here on over all cells, on the device. `false`
+    /// when the plugin cannot.
+    pub fn start_volume_audit(&mut self) -> Result<bool, AccelError> {
+        self.handle.start_volume_audit().map_err(map_dw_err)
+    }
+
+    /// The balance since [`Self::start_volume_audit`]; `None` when the plugin has none.
+    pub fn read_volume_audit(&mut self) -> Result<Option<CudaDwVolumeAudit>, AccelError> {
+        self.handle.read_volume_audit().map_err(map_dw_err)
     }
 
     /// Apply the dry-step rule on the device when `on` and the plugin can; report the mode
@@ -966,9 +1206,30 @@ impl GpuVramDwSession {
                 "VRAM DW read_prev_stage slice disagrees with num_cells".into(),
             ));
         }
+        let started = std::time::Instant::now();
         self.handle.read_prev_stage(out_stage).map_err(map_dw_err)?;
+        record_blocking_read(8 * out_stage.len(), started);
         STAT_READBACKS.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+/// Where a snapshot of a session keeps its fields, in device order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DwSnapshotLayout {
+    pub cells: usize,
+    pub faces: usize,
+}
+
+impl DwSnapshotLayout {
+    /// The accepted stage, the stage the step started from, and the discharge.
+    pub fn fields<'a>(&self, row: &'a IoRow<'_>) -> Result<[&'a [f64]; 3], String> {
+        let mut fields = Fields::of(row);
+        Ok([
+            fields.f64s(self.cells)?,
+            fields.f64s(self.cells)?,
+            fields.f64s(self.faces)?,
+        ])
     }
 }
 
@@ -981,6 +1242,18 @@ fn cn_ptr<'a>(
         .map_or(std::ptr::null(), |c| field(c).as_ptr())
 }
 
+fn check_gridded_rates(input: &DwVramStepInput<'_>) -> Result<(), AccelError> {
+    let rates = input.source_rates;
+    if input.uniform_rain_rate.is_some()
+        || rates.is_none_or(|r| r.iter().any(|v| !v.is_finite() || *v < 0.0))
+    {
+        return Err(AccelError::Backend(
+            "gridded rain requires finite nonnegative rates".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn map_dw_err((status, msg): (FfiStatus, String)) -> AccelError {
     match status {
         FfiStatus::NoDevice => AccelError::Unavailable(msg),
@@ -989,5 +1262,24 @@ fn map_dw_err((status, msg): (FfiStatus, String)) -> AccelError {
             found: 0,
         },
         _ => AccelError::Backend(msg),
+    }
+}
+
+#[cfg(test)]
+mod dry_step_tests {
+    use super::*;
+
+    #[test]
+    fn dry_step_modes_round_trip_their_stats_codes() {
+        for mode in [
+            DryStepMode::Device,
+            DryStepMode::Off,
+            DryStepMode::Unsupported,
+        ] {
+            assert_eq!(DryStepMode::from_code(mode.code()), Some(mode));
+        }
+        assert_eq!(DryStepMode::from_code(0), None);
+        assert_eq!(DryStepMode::Device.name(), "device");
+        assert_eq!(DRY_STEP_REFRESH_KIND, -1);
     }
 }

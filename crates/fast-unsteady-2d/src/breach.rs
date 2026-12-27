@@ -200,6 +200,19 @@ impl Input {
         self.growth.trial(previous, elapsed, step_start, headwater)
     }
 
+    /// [`Self::trial`] for a breach whose pipe also opens where it reaches the crest at `crest`.
+    pub(crate) fn trial_under(
+        &self,
+        previous: Progress,
+        elapsed: f64,
+        step_start: f64,
+        headwater: f32,
+        crest: f32,
+    ) -> (Progress, Option<Opening>) {
+        self.growth
+            .trial_under(previous, elapsed, step_start, headwater, crest)
+    }
+
     /// Positive discharge moves water from the head water to the tail water. A design head that is
     /// not positive (NaN on a broad crest) takes no ogee correction (derived BaldEagle p04, a
     /// levee breach slowed to 40 hours: the free factor is 1 to 1e-4). The tail water then reduces
@@ -293,6 +306,11 @@ impl Input {
             let crest_grade = (high - low) / (hi - lo);
             let mut left_crest = low + (left - lo) * crest_grade;
             let mut right_crest = low + (right - lo) * crest_grade;
+            // The tail water of a side is read at the ends of its whole length in this half-face,
+            // also where its upper part is dry, as HEC-RAS 7.0.2 does on every crest piece
+            // (docs/2d-breach.md, "Tail water of a partly dry side").
+            let tail_stage = |station| station * tail_grade + tail_intercept;
+            let [left_tail, right_tail] = [tail_stage(left), tail_stage(right)];
             // Clip a side slope where it rises out of the water.
             if crest_grade != 0.0 && (left_crest > stage || right_crest > stage) {
                 let wet_edge = lo + (stage - low) / crest_grade;
@@ -325,9 +343,6 @@ impl Input {
                     coefficient * (pow32(left_depth, 1.5) - pow32(right_depth, 1.5)) / crest_grade;
                 (free, slope)
             };
-            let tail_stage = |station| station * tail_grade + tail_intercept;
-            let left_tail = tail_stage(left);
-            let right_tail = tail_stage(right);
             let mean_tail = 0.5 * (left_tail + right_tail);
             let ratio = (stage - mean_tail) / mean_depth;
             let drowned = if ratio >= 1.0 {
@@ -517,6 +532,43 @@ pub(crate) mod tests {
         assert!(progress.opening().unwrap().top.unwrap() > 700.0);
     }
 
+    /// The pipe opens in the step in which its last top plus the step's whole growth reaches a
+    /// crest under water (HEC-RAS 7.0.2, derived Chippewa_2D p02). It starts at 630 ft and grows
+    /// 200/360 ft a step, half of it upward.
+    #[test]
+    fn a_pipe_under_a_drowned_crest_opens_where_it_reaches_the_crest() {
+        let input = read(&record(), TWO_G).unwrap().unwrap();
+        let steps_as_a_pipe = |crest: f32| {
+            let mut progress = Progress::default();
+            (0..60).find(|&step| {
+                let start = f64::from(step * 20);
+                let (next, opening) =
+                    input.trial_under(progress, start + 20.0, start, 661.0, crest);
+                progress = next;
+                opening.unwrap().top.is_none()
+            })
+        };
+        // The tops are 630.2778, 630.5556, ...: the seventh would be 631.9444.
+        assert_eq!(steps_as_a_pipe(632.0), Some(6));
+        assert_eq!(steps_as_a_pipe(630.5), Some(0));
+        assert_eq!(steps_as_a_pipe(f32::INFINITY), None);
+    }
+
+    /// A pipe that would grow past the crest stops there, and its bottom takes the rest of the
+    /// growth: HEC-RAS 7.0.2 opens a pipe around 674.1 ft that grows 0.83333 ft in its first step,
+    /// under a crest at 674.42 ft, with its bottom at 673.58667 ft (derived Chippewa_2D p02).
+    #[test]
+    fn the_growth_a_crest_stops_goes_to_the_bottom() {
+        let input = read(&record(), TWO_G).unwrap().unwrap();
+        let bottom = |crest: f32| {
+            let (_, opening) = input.trial_under(Progress::default(), 20.0, 0.0, 661.0, crest);
+            opening.unwrap().bottom
+        };
+        // 0.55556 ft of growth around 630 ft: 0.27778 ft each way under a crest it does not pass.
+        assert!((bottom(630.5) - 629.722_2).abs() < 1e-3);
+        assert!((bottom(630.2) - 629.644_4).abs() < 1e-3);
+    }
+
     #[test]
     fn unsupported_executable_records_remain_visible_to_the_guard() {
         let sidecar = record();
@@ -665,6 +717,39 @@ pub(crate) mod tests {
             input.open_piece(opening, 610.0, 610.0, 20.0, face, [590.0; 2], &mut flat);
         }
         assert_eq!(flat[1], 200.0);
+    }
+
+    #[test]
+    fn a_side_slope_reads_the_tail_water_over_its_whole_length() {
+        let input = read(&record(), TWO_G).unwrap().unwrap();
+        let opening = Opening {
+            width: 10.0,
+            bottom: 600.0,
+            side_slope: 1.0,
+            top: None,
+        };
+        // The left side runs from station 412 (683 ft) to 495 (600 ft); water at 610 wets
+        // 485..495. The tail water falls from 609 ft at 412 to 604.85 ft at 495: 606.925 ft at
+        // the middle of the side, 605.1 ft at the middle of its wet part.
+        let tail = |station: f32| 609.0 - (station - 412.0) * 0.05;
+        let mut running = [0.0; 2];
+        let side = input.open_piece(
+            opening,
+            610.0,
+            683.0,
+            20.0,
+            [412.0, 495.0],
+            [tail(412.0), tail(495.0)],
+            &mut running,
+        );
+        let free = 0.4 * input.weir_coefficient() * super::pow32(10.0, 2.5);
+        let expected = free
+            * crate::mesh_connection::ogee_submergence((610.0 - 606.925) / 5.0)
+            * crate::mesh_connection::ogee_ratio(5.0 / 20.0);
+        assert!((side.discharge - expected).abs() < 1e-3 * expected);
+        assert_eq!(side.area, 50.0);
+        let submergence = side.weighted_submergence / side.discharge;
+        assert!((submergence - (606.925 - 605.0) / 5.0).abs() < 1e-3);
     }
 
     #[test]

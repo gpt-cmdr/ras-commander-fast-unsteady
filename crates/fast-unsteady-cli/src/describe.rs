@@ -20,6 +20,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("solve", "Run a plan and write a results HDF"),
     ("solve-ensemble", "Run several storms or plans on one mesh"),
     ("solve-dag", "Run linked 2D plans"),
+    (
+        "advise",
+        "Predict the machine, solver and packing for a plan",
+    ),
     ("time", "Time repeated runs of a 1D plan"),
     (
         "strip-results",

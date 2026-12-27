@@ -4,8 +4,8 @@ use super::{MAX_STORMS, STORM_STACK_BYTES, StormRun};
 use fast_unsteady_bundle::pool::Pool;
 use std::sync::Arc;
 
-#[derive(Default)]
-pub(super) struct Options {
+#[derive(Debug, Default)]
+pub(crate) struct Options {
     pub workers: Option<usize>,
     pub threads: Option<usize>,
     pub pin: Option<String>,
@@ -19,6 +19,30 @@ pub(crate) struct Packing {
 }
 
 impl Options {
+    pub fn is_set(&self) -> bool {
+        self.workers.is_some() || self.threads.is_some() || self.pin.is_some()
+    }
+
+    /// Takes the value of `flag` when it is one of these options.
+    pub fn take(
+        &mut self,
+        flag: &str,
+        value: &mut dyn FnMut() -> Result<String, String>,
+    ) -> Result<bool, String> {
+        let mut count = |what: &str| {
+            let v = value()?;
+            v.parse()
+                .map_err(|_| format!("{what} needs a positive integer, got {v}"))
+        };
+        match flag {
+            "--cpu-workers" => self.workers = Some(count(flag)?),
+            "--cpu-threads-per-worker" => self.threads = Some(count(flag)?),
+            "--cpu-pin" => self.pin = Some(value()?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     pub fn finish(
         self,
         storms: usize,
@@ -26,7 +50,7 @@ impl Options {
         gpu: bool,
         rest: &mut Vec<String>,
     ) -> Result<Option<Packing>, String> {
-        if self.workers.is_none() && self.threads.is_none() && self.pin.is_none() {
+        if !self.is_set() {
             return Ok(None);
         }
         let args = crate::parse(rest)?;
@@ -73,8 +97,9 @@ impl Options {
             return Err("FAST_UNSTEADY_MKL_THREADS exceeds threads per worker".into());
         }
         if args.backend.as_deref() == Some("amg") {
-            let options = crate::solver_env::amg_options(&crate::solver_env::process_env)
-                .map_err(|e| e.detail)?;
+            let options =
+                crate::solver_env::amg_options(&fast_unsteady_linalg::settings::process_env)
+                    .map_err(|e| e.detail)?;
             if options.threads == 0 || options.threads > threads {
                 return Err(
                     "set FAST_UNSTEADY_AMG_THREADS to a positive count within the worker budget"
@@ -258,6 +283,51 @@ mod platform {
 }
 
 impl Packing {
+    pub(crate) fn lanes(&self) -> usize {
+        self.masks.len()
+    }
+
+    fn bind(mask: &[usize]) -> Result<(), String> {
+        if mask.is_empty() {
+            return Ok(());
+        }
+        platform::bind(mask)
+    }
+
+    /// Run `work` on a Rayon pool of its own, named after `name`: fresh driver TLS even when a
+    /// lane runs several solves, and all faer joins and parallel iterators execute in this
+    /// private registry. The pool inherits the affinity of the calling thread.
+    fn on_threads<T: Send>(
+        &self,
+        name: &str,
+        work: impl FnOnce() -> T + Send,
+    ) -> Result<std::thread::Result<T>, String> {
+        let name = name.to_owned();
+        let threads = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(self.threads_per_worker)
+                .stack_size(STORM_STACK_BYTES)
+                .thread_name(move |i| format!("{name}-{i}"))
+                .build()
+                .map_err(|e| e.to_string())?,
+        );
+        Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || threads.install(|| fast_unsteady_h5::with_codec_pool(threads.clone(), work)),
+        )))
+    }
+
+    /// Run `work` on the CPUs and with the threads of `lane`. The calling thread must be one of
+    /// this solve's own: it stays bound to the lane.
+    pub(crate) fn on_lane<T: Send>(
+        &self,
+        lane: usize,
+        name: &str,
+        work: impl FnOnce() -> T + Send,
+    ) -> Result<std::thread::Result<T>, String> {
+        Self::bind(&self.masks[lane])?;
+        self.on_threads(name, work)
+    }
+
     pub(super) fn run(
         &self,
         storms: usize,
@@ -285,31 +355,14 @@ impl Packing {
                     std::thread::Builder::new()
                         .name(format!("cpu-{lane}"))
                         .spawn_scoped(scope, move || {
-                            if !mask.is_empty() {
-                                platform::bind(mask)?;
-                            }
+                            Self::bind(mask)?;
                             let mut runs = Vec::new();
                             for k in (lane..storms).step_by(workers) {
-                                // Fresh driver TLS even when a lane runs several storms. All faer
-                                // joins and parallel iterators execute in this private registry.
-                                let threads = Arc::new(
-                                    rayon::ThreadPoolBuilder::new()
-                                        .num_threads(self.threads_per_worker)
-                                        .stack_size(STORM_STACK_BYTES)
-                                        .thread_name(move |i| format!("storm-{k}-{i}"))
-                                        .build()
-                                        .map_err(|e| e.to_string())?,
-                                );
-                                let run =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        threads.install(|| {
-                                            let _entered = pool.enter();
-                                            fast_unsteady_h5::with_codec_pool(
-                                                threads.clone(),
-                                                || one(k),
-                                            )
-                                        })
-                                    }))
+                                let run = self
+                                    .on_threads(&format!("storm-{k}"), || {
+                                        let _entered = pool.enter();
+                                        one(k)
+                                    })?
                                     .unwrap_or_else(|_| StormRun::panicked());
                                 runs.push((k, run));
                             }
@@ -352,6 +405,7 @@ mod tests {
                     code: std::process::ExitCode::SUCCESS,
                     seconds: k as f64,
                     gpu_device: None,
+                    provenance: None,
                 }
             })
             .unwrap();

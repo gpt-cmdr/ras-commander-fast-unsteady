@@ -1,14 +1,17 @@
 //! Sampling of accepted 2D states at preprocessed reference locations.
+//!
+//! The reference line formulas were read off HEC-RAS 7.0.2 results written at every computational
+//! step (`docs/omitted-outputs.md`, "Reference lines and points").
 
 use crate::dw::Step;
-use crate::forcing::FaceForcing;
+use crate::forcing::{FaceForcing, table_section};
 use crate::geometry::{FlowArea, Geometry};
 use crate::mesh::Mesh;
 use crate::model::AreaOutput;
 use fast_unsteady_bundle::hdf::H5;
 use fast_unsteady_results::twod::{
-    DSS_ADAPTIVE_HYDROGRAPH, DSS_HYDROGRAPH, ReferenceLineSeries, ReferencePointSeries,
-    add_reference_lines, add_reference_points,
+    DSS_ADAPTIVE_HYDROGRAPH, DSS_HYDROGRAPH, LINE_COLUMNS, LineColumn, ReferenceLineSeries,
+    ReferencePointSeries, add_reference_lines, add_reference_points,
 };
 use fast_unsteady_results::{BASE_TS, ResultsTree, UNSTEADY};
 use std::collections::BTreeSet;
@@ -17,6 +20,17 @@ pub(crate) const SWITCH: &str = "FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT";
 const LINES: &str = "Geometry/Reference Lines/Attributes";
 const POINTS: &str = "Geometry/Reference Points/Attributes";
 const LINE_FACES: &str = "Geometry/Reference Lines/Internal Faces";
+
+/// A face whose station span on the line is below this fraction of its length (it stands more
+/// than 45 degrees off the line) joins its wider neighbour in one unit.
+const NARROW_FRACTION: f64 = std::f64::consts::FRAC_1_SQRT_2;
+/// Line flows below this magnitude (cfs) report no velocity.
+const MINIMUM_LINE_FLOW: f64 = 1e-4;
+/// The flow magnitude (cfs) over all faces from which it weights the line's stage.
+const MINIMUM_WEIGHTING_FLOW: f64 = 1e-5;
+/// A face enters the section series above this hydraulic radius (ft).
+const MINIMUM_FACE_RADIUS: f64 = 1e-4;
+const SQUARE_FEET_PER_ACRE: f64 = 43_560.0;
 
 #[derive(Debug, Default)]
 pub(crate) struct Locations {
@@ -27,15 +41,57 @@ pub(crate) struct Locations {
     pub initial_elevation: Option<f32>,
 }
 
-/// Whether this solve samples reference locations: the environment asks for their output, or a
-/// linked solve takes the flow of one of its reference lines.
+/// Whether this solve samples reference locations: default-on (unless opted out with
+/// `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT=0`), or whenever a linked solve takes the flow of one
+/// of its reference lines.
 pub(crate) fn requested() -> Result<bool, String> {
+    Ok(crate::env_switch_default_on(SWITCH)? || crate::hydro::needs_reference_lines())
+}
+
+/// Whether the caller explicitly demanded reference output (`FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT=1`)
+/// or a linked `solve-dag` run requires a reference line's flow.
+pub(crate) fn explicitly_requested() -> Result<bool, String> {
     Ok(crate::env_switch(SWITCH)? || crate::hydro::needs_reference_lines())
 }
 
 impl Locations {
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty() && self.points.is_empty()
+    }
+
+    #[cfg(all(test, feature = "gpu-amg"))]
+    pub(crate) fn synthetic(
+        line_name: &str,
+        faces: &[(usize, f64)],
+        point_cells: &[usize],
+    ) -> Self {
+        let faces: Vec<_> = faces
+            .iter()
+            .map(|&(index, direction)| LineFace {
+                index,
+                direction,
+                fraction: 1.0,
+                span: 1.0,
+            })
+            .collect();
+        Self {
+            lines: vec![Line {
+                ordinal: 0,
+                name: line_name.into(),
+                units: units(&faces),
+                faces,
+            }],
+            points: point_cells
+                .iter()
+                .enumerate()
+                .map(|(ordinal, &cell)| Point {
+                    ordinal,
+                    name: format!("Point {ordinal}"),
+                    cell,
+                })
+                .collect(),
+            initial_elevation: None,
+        }
     }
 }
 
@@ -44,6 +100,7 @@ pub(crate) struct Line {
     pub ordinal: usize,
     pub name: String,
     faces: Vec<LineFace>,
+    units: Vec<Unit>,
 }
 
 #[derive(Debug)]
@@ -57,6 +114,128 @@ pub(crate) struct Point {
 struct LineFace {
     index: usize,
     direction: f64,
+    /// Station span over face length: the share of the face section the line crosses.
+    fraction: f64,
+    /// Station span, ft.
+    span: f64,
+}
+
+/// Consecutive faces HEC-RAS reports as one: a face with the narrow faces that join it.
+#[derive(Debug, Clone, PartialEq)]
+struct Unit {
+    faces: std::ops::Range<usize>,
+    /// The widest member; the unit is dry while it is.
+    parent: usize,
+}
+
+/// Groups the faces of a line, in line order, into units.
+fn units(faces: &[LineFace]) -> Vec<Unit> {
+    // `joined[k]`: faces k and k + 1 belong to one unit.
+    let mut joined = vec![false; faces.len().saturating_sub(1)];
+    for (k, face) in faces.iter().enumerate() {
+        if face.fraction >= NARROW_FRACTION {
+            continue;
+        }
+        let before = k.checked_sub(1).map(|j| faces[j].span);
+        let after = faces.get(k + 1).map(|next| next.span);
+        match (before, after) {
+            (Some(before), after) if after.is_none_or(|after| before >= after) => {
+                joined[k - 1] = true;
+            }
+            (_, Some(_)) => joined[k] = true,
+            _ => {}
+        }
+    }
+    let mut units = Vec::new();
+    let mut start = 0;
+    for end in 1..=faces.len() {
+        if end < faces.len() && joined[end - 1] {
+            continue;
+        }
+        let parent = (start..end).fold(start, |best, k| {
+            if faces[k].span > faces[best].span {
+                k
+            } else {
+                best
+            }
+        });
+        units.push(Unit {
+            faces: start..end,
+            parent,
+        });
+        start = end;
+    }
+    units
+}
+
+/// The flow and section of one face of a line at a recorded state.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FaceState {
+    /// Flow along the face normal, cfs.
+    pub discharge: f64,
+    pub stage: f64,
+    /// The section at `stage`: area (ft2), top width (ft), hydraulic radius (ft), conveyance
+    /// (cfs) and depth above the face's lowest point (ft).
+    pub area: f64,
+    pub width: f64,
+    pub radius: f64,
+    pub conveyance: f64,
+    pub depth: f64,
+}
+
+impl FaceState {
+    fn is_wet(&self) -> bool {
+        self.radius > MINIMUM_FACE_RADIUS
+    }
+
+    pub fn new(area: &FlowArea, face: usize, discharge: f64, stage: f64) -> Self {
+        let geometry = &area.mesh.faces[face];
+        let (section, radius) = table_section(area, face, stage);
+        let conveyance = if section.manning_n > 0.0 && radius > 0.0 {
+            // The roughness carries the English scale, so Manning's constant is one here.
+            section.area * crate::native_pow::pow(radius, 2.0 / 3.0) / section.manning_n
+        } else {
+            0.0
+        };
+        Self {
+            discharge,
+            stage,
+            area: section.area,
+            width: top_width(
+                area.tables.face_area.curve(face),
+                f64::from(geometry.length),
+                stage,
+            ),
+            radius,
+            conveyance,
+            depth: (stage - f64::from(geometry.minimum_elevation)).max(0.0),
+        }
+    }
+}
+
+/// The top width of a face at `stage`: each table row carries the width of the interval above it
+/// (the area slope; the face length above the last row), linear in elevation between the rows.
+fn top_width(curve: &[[f32; 4]], length: f64, stage: f64) -> f64 {
+    let Some(first) = curve.first() else {
+        return 0.0;
+    };
+    if stage <= f64::from(first[0]) {
+        return 0.0;
+    }
+    let upper = curve.partition_point(|row| f64::from(row[0]) < stage);
+    if upper == curve.len() {
+        return length;
+    }
+    let width = |row: usize| match (curve[row], curve.get(row + 1)) {
+        (low, Some(next)) => {
+            (f64::from(next[1]) - f64::from(low[1])) / (f64::from(next[0]) - f64::from(low[0]))
+        }
+        (_, None) => length,
+    };
+    let (low, high) = (f64::from(curve[upper - 1][0]), f64::from(curve[upper][0]));
+    let fraction = (stage - low) / (high - low);
+    let bottom = width(upper - 1);
+    bottom + (width(upper) - bottom) * fraction
 }
 
 fn index(value: f64, bound: usize, label: &str) -> Result<usize, String> {
@@ -108,6 +287,11 @@ pub(crate) fn read(hdf: &H5, geometry: &Geometry) -> Result<Vec<Locations>, Stri
                 return Err("reference point identities and cells have different lengths".into());
             }
             for (ordinal, (row, cell)) in names.into_iter().zip(cells).enumerate() {
+                // HEC-RAS 7.0.2 leaves a point outside every 2D area out of the output
+                // (USGS Silver Creek p10: 19 of 21 points).
+                if row[1].is_empty() && cell < 0.0 {
+                    continue;
+                }
                 let area = area_index(geometry, &row[1])?;
                 valid_name(&row[0])?;
                 let cell = index(cell, geometry.areas[area].mesh.physical_cell_count, "cell")?;
@@ -146,6 +330,7 @@ fn read_lines(
                     ordinal,
                     name: row[0].clone(),
                     faces: Vec::new(),
+                    units: Vec::new(),
                 },
             ))
         })
@@ -200,7 +385,8 @@ fn read_lines(
                 line.name
             ));
         }
-        let fraction = (station_end - station_start).abs() / f64::from(face.length);
+        let span = (station_end - station_start).abs();
+        let fraction = span / f64::from(face.length);
         if !fraction.is_finite() || fraction == 0.0 {
             return Err(format!(
                 "reference line {:?}: invalid face stations",
@@ -210,15 +396,18 @@ fn read_lines(
         line.faces.push(LineFace {
             index: face_index,
             direction: orientation.signum(),
+            fraction,
+            span,
         });
     }
-    for (area, line) in lines {
+    for (area, mut line) in lines {
         if line.faces.is_empty() {
             return Err(format!(
                 "reference line {:?} has no assigned faces",
                 line.name
             ));
         }
+        line.units = units(&line.faces);
         locations[area].lines.push(line);
     }
     Ok(())
@@ -229,40 +418,209 @@ impl Line {
         self.faces.iter().map(|face| face.index)
     }
 
+    /// The series of the line at a recorded state. The starting row holds the starting stage and
+    /// no flow or section.
     pub fn sample(
         &self,
-        discharge: &[f64],
-        face_stage: impl Fn(usize) -> f64,
+        state: impl Fn(usize) -> FaceState,
         initial: bool,
         initial_elevation: Option<f64>,
-    ) -> [f32; 2] {
-        let (mut flow, mut weight, mut stage) = (0.0, 0.0, 0.0);
-        let mut lowest = f64::INFINITY;
-        for face in &self.faces {
-            let q = if initial {
-                0.0
-            } else {
-                face.direction * discharge[face.index]
-            };
-            let magnitude = q.abs();
-            let elevation = face_stage(face.index);
-            flow += q;
-            lowest = lowest.min(elevation);
-            if magnitude > 0.0 {
-                stage += magnitude * elevation;
-                weight += magnitude;
-            }
-        }
-        let surface = if weight > 0.0 {
-            stage / weight
-        } else if initial && let Some(elevation) = initial_elevation {
-            elevation
-        } else {
-            // At zero transport a dry high bank must not raise the section stage.
-            lowest
-        };
-        [flow as f32, surface as f32]
+        volume: f64,
+    ) -> LineSample {
+        self.sample_with_minimum(state, initial, initial_elevation, volume, false)
     }
+
+    fn sample_with_minimum(
+        &self,
+        state: impl Fn(usize) -> FaceState,
+        initial: bool,
+        initial_elevation: Option<f64>,
+        volume: f64,
+        include_dry_minimum: bool,
+    ) -> LineSample {
+        let faces: Vec<FaceState> = self
+            .faces
+            .iter()
+            .map(|face| {
+                let mut state = state(face.index);
+                state.discharge = if initial {
+                    0.0
+                } else {
+                    face.direction * state.discharge
+                };
+                state
+            })
+            .collect();
+        let (flow, surface) = flow_and_stage(&faces, initial, initial_elevation);
+        let mut row = [0.0_f32; LINE_COLUMNS];
+        let mut set = |column: LineColumn, value: f64| row[column as usize] = value as f32;
+        set(LineColumn::Flow, flow);
+        set(LineColumn::WaterSurface, surface);
+        set(LineColumn::WaterSurfaceMax, surface);
+        set(LineColumn::WaterSurfaceMin, surface);
+        set(LineColumn::VolumeCumulative, volume);
+        if initial {
+            return row;
+        }
+        // A dry high bank cannot set the maximum. In SWE-ELM the minimum
+        // includes a dry low face even when a higher face carries water.
+        // DW takes both extremes from faces with a section.
+        let stages = || {
+            faces
+                .iter()
+                .filter(|face| face.area > 0.0)
+                .map(|face| face.stage)
+        };
+        if let Some(highest) = stages().reduce(f64::max) {
+            set(LineColumn::WaterSurfaceMax, highest);
+        }
+        let minimum = if include_dry_minimum {
+            faces.iter().map(|face| face.stage).reduce(f64::min)
+        } else {
+            stages().reduce(f64::min)
+        };
+        if let Some(lowest) = minimum {
+            set(LineColumn::WaterSurfaceMin, lowest);
+        }
+        let mut depth = 0.0_f64;
+        let (mut area, mut width, mut depth_area) = (0.0, 0.0, 0.0);
+        let (mut transport, mut conveyance) = (0.0, 0.0);
+        for (face, state) in self.faces.iter().zip(&faces) {
+            if !state.is_wet() {
+                continue;
+            }
+            depth = depth.max(state.depth);
+            let share = face.fraction;
+            area += state.area * share;
+            width += state.width * share;
+            depth_area += state.area * share * state.area / state.width;
+            transport += state.discharge.abs() * share;
+            conveyance += state.conveyance * share;
+        }
+        if area <= 0.0 {
+            return row;
+        }
+        set(LineColumn::DepthMax, depth);
+        set(LineColumn::Area, area);
+        set(LineColumn::TopWidth, width);
+        set(LineColumn::DepthHydraulic, depth_area / area);
+        if conveyance > 0.0 {
+            set(LineColumn::FrictionSlope, (transport / conveyance).powi(2));
+        }
+        if flow.abs() >= MINIMUM_LINE_FLOW {
+            set(LineColumn::Velocity, flow / area);
+        }
+        let units = self.unit_states(&faces);
+        let fastest = units.iter().fold(0.0_f64, |best, unit| {
+            if unit.velocity.abs() > best.abs() {
+                unit.velocity
+            } else {
+                best
+            }
+        });
+        set(LineColumn::VelocityMax, fastest);
+        if let Some(unit) = unit_face(&units) {
+            set(LineColumn::VelocityUnit, units[unit].velocity);
+            set(LineColumn::DepthUnit, units[unit].depth);
+            // Native reports the first face of the unit after it.
+            let next = self.units[unit + 1].faces.start;
+            set(LineColumn::FaceUnit, self.faces[next].index as f64);
+        }
+        row
+    }
+
+    /// The velocity and hydraulic depth of every unit; zero while its widest face is dry.
+    fn unit_states(&self, faces: &[FaceState]) -> Vec<UnitState> {
+        self.units
+            .iter()
+            .map(|unit| {
+                if !faces[unit.parent].is_wet() {
+                    return UnitState::default();
+                }
+                let (mut discharge, mut area, mut width) = (0.0, 0.0, 0.0);
+                for k in unit.faces.clone() {
+                    let share = self.faces[k].fraction;
+                    discharge += faces[k].discharge;
+                    area += faces[k].area * share;
+                    width += faces[k].width * share;
+                }
+                UnitState {
+                    velocity: discharge / area,
+                    depth: area / width,
+                    wet: true,
+                }
+            })
+            .collect()
+    }
+
+    /// The flow along the line, cfs, as [`Self::sample`] reports it.
+    fn flow(&self, discharge: &[f64]) -> f64 {
+        self.faces
+            .iter()
+            .map(|face| face.direction * discharge[face.index])
+            .sum()
+    }
+}
+
+/// The columns of one line at one output row, by [`LineColumn`].
+pub(crate) type LineSample = [f32; LINE_COLUMNS];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct UnitState {
+    velocity: f64,
+    depth: f64,
+    wet: bool,
+}
+
+/// The unit HEC-RAS 7.0.2 reports as the unit face: the largest forward flow per width among the
+/// wet units whose neighbours are wet, never the last one; without one, among those followed by a
+/// wet unit. An every-step native (San Gabriel p03, three lines) gives it on 333 of 357 rows; the
+/// others are films of 0.001 ft or less while the lines first wet.
+fn unit_face(units: &[UnitState]) -> Option<usize> {
+    let wet = |k: usize| units.get(k).is_some_and(|unit| unit.wet);
+    let largest = |both: bool| {
+        (0..units.len())
+            .filter(|&k| wet(k) && wet(k + 1) && (!both || k == 0 || wet(k - 1)))
+            .map(|k| (k, units[k].velocity * units[k].depth))
+            .fold(None, |best: Option<(usize, f64)>, (k, value)| {
+                if value > best.map_or(0.0, |(_, best)| best) {
+                    Some((k, value))
+                } else {
+                    best
+                }
+            })
+            .map(|(k, _)| k)
+    };
+    largest(true).or_else(|| largest(false))
+}
+
+/// The flow through the faces and their stage weighted by the flow magnitude. The lowest stage
+/// stands in for the weighted one where the flow is negligible.
+fn flow_and_stage(
+    faces: &[FaceState],
+    initial: bool,
+    initial_elevation: Option<f64>,
+) -> (f64, f64) {
+    let (mut flow, mut weight, mut stage) = (0.0, 0.0, 0.0);
+    let mut lowest = f64::INFINITY;
+    for face in faces {
+        let magnitude = face.discharge.abs();
+        flow += face.discharge;
+        lowest = lowest.min(face.stage);
+        if magnitude > 0.0 {
+            stage += magnitude * face.stage;
+            weight += magnitude;
+        }
+    }
+    let surface = if weight > MINIMUM_WEIGHTING_FLOW {
+        stage / weight
+    } else if initial && let Some(elevation) = initial_elevation {
+        elevation
+    } else {
+        // At zero transport a dry high bank must not raise the section stage.
+        lowest
+    };
+    (flow, surface)
 }
 
 impl Point {
@@ -386,20 +744,57 @@ pub(crate) enum Resample<'a> {
     Keep(&'a [bool]),
 }
 
+/// The state the starting row reports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Start {
+    /// The authored initial elevation, or dry cells without one. HEC-RAS 7.0.2 reports it even
+    /// where a warm-up changed the state (Kalamazoo p44: 5,046 points at their cells' minimum).
+    Level(Option<f32>),
+    /// The solver state: a start from a saved state or from initial-condition points, for which
+    /// no native result was compared.
+    State,
+    /// The state the combined 1D-2D warm-up steps reached, with its flows and sections: after
+    /// them HEC-RAS 7.0.2 reports the first row like every later one, and the volume counts the
+    /// combined steps (Chippewa_2D p02 with four of them, diffusion wave and SWE-ELM).
+    Stepped,
+}
+
 #[derive(Debug)]
 pub(crate) struct Samples {
-    lines: Vec<Series<2>>,
+    lines: Vec<Series<LINE_COLUMNS>>,
     points: Vec<Series<3>>,
-    /// The water surface each line and point reports on the starting row, where the plan authors
-    /// an initial elevation.
+    /// The volume each line has passed since the start, ft3.
+    volumes: Vec<f64>,
+    /// The water surface each line and point reports on the starting row under [`Start::Level`].
     starting_lines: Vec<Option<f64>>,
     starting_points: Vec<Option<f64>>,
+    /// The starting row is reported as a later one ([`Start::Stepped`]).
+    stepped: bool,
 }
 
 impl Samples {
-    /// The hydrograph output rows of line `line` recorded so far: flow and water surface.
-    pub fn line_hydrograph(&self, line: usize) -> &[[f32; 2]] {
+    /// The hydrograph output rows of line `line` recorded so far; column [`LineColumn::Flow`]
+    /// holds its flow.
+    pub fn line_hydrograph(&self, line: usize) -> &[LineSample] {
         &self.lines[line].hydrograph
+    }
+
+    #[cfg(all(test, feature = "gpu-amg"))]
+    pub(crate) fn line_base(&self, line: usize) -> &[LineSample] {
+        &self.lines[line].base
+    }
+
+    #[cfg(all(test, feature = "gpu-amg"))]
+    pub(crate) fn point_base(&self, point: usize) -> &[[f32; 3]] {
+        &self.points[point].base
+    }
+
+    /// Book the flow of an accepted step of `seconds`; every step after the start is booked once.
+    /// The volume takes the flow at the step's end over the whole step.
+    pub fn advance(&mut self, locations: &Locations, discharge: &[f64], seconds: f64) {
+        for (line, volume) in locations.lines.iter().zip(&mut self.volumes) {
+            *volume += line.flow(discharge) * seconds;
+        }
     }
 
     pub fn resample(&mut self, action: Resample<'_>) -> Result<(), String> {
@@ -416,7 +811,7 @@ impl Samples {
     /// whichever is higher, and no motion. A point reports its cell and a line its lowest face
     /// stage (HEC-RAS 7.0.2 Chippewa_2D p02, diffusion wave and SWE-ELM: 679 ft across the
     /// channel, the dry face stage on a line above that level).
-    pub fn new(locations: &Locations, mesh: &Mesh, initial_elevation: Option<f32>) -> Self {
+    pub fn new(locations: &Locations, mesh: &Mesh, start: Start) -> Self {
         let invert = |cell: usize| f64::from(mesh.cells[cell].minimum_elevation);
         let line_stage = |line: &Line, elevation: f64| {
             line.face_indices()
@@ -431,10 +826,15 @@ impl Samples {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        let elevation = initial_elevation.map(f64::from);
+        let elevation = match start {
+            Start::Level(level) => Some(level.map_or(f64::NEG_INFINITY, f64::from)),
+            Start::State | Start::Stepped => None,
+        };
         Self {
             lines: locations.lines.iter().map(|_| Series::empty()).collect(),
             points: locations.points.iter().map(|_| Series::empty()).collect(),
+            volumes: vec![0.0; locations.lines.len()],
+            stepped: start == Start::Stepped,
             starting_lines: locations
                 .lines
                 .iter()
@@ -457,18 +857,22 @@ impl Samples {
         base: bool,
         hydrograph: bool,
     ) {
+        let initial = initial && !self.stepped;
         let stage = &engine.state().stage;
-        for ((line, series), &starting) in locations
+        for (((line, series), &starting), &volume) in locations
             .lines
             .iter()
             .zip(&mut self.lines)
             .zip(&self.starting_lines)
+            .zip(&self.volumes)
         {
-            let sample = line.sample(
-                engine.output_discharge(),
-                |face| engine.reference_stage(face),
+            let discharge = engine.output_discharge();
+            let sample = line.sample_with_minimum(
+                |face| FaceState::new(area, face, discharge[face], engine.reference_stage(face)),
                 initial,
                 starting,
+                volume / SQUARE_FEET_PER_ACRE,
+                true,
             );
             series.push(sample, base, hydrograph);
         }
@@ -492,21 +896,30 @@ impl Samples {
     pub fn record(
         &mut self,
         locations: &Locations,
-        row: AcceptedRow<'_, '_>,
+        mut row: AcceptedRow<'_, '_>,
         base: bool,
         hydrograph: bool,
     ) {
-        for ((line, series), &starting) in locations
+        row.initial &= !self.stepped;
+        for (((line, series), &starting), &volume) in locations
             .lines
             .iter()
             .zip(&mut self.lines)
             .zip(&self.starting_lines)
+            .zip(&self.volumes)
         {
             let sample = line.sample(
-                &row.state.discharge,
-                |face| row.forcing.output_face_stage_exact(face),
+                |face| {
+                    FaceState::new(
+                        row.area,
+                        face,
+                        row.state.discharge[face],
+                        row.forcing.output_face_stage_exact(face),
+                    )
+                },
                 row.initial,
                 starting,
+                volume / SQUARE_FEET_PER_ACRE,
             );
             series.push(sample, base, hydrograph);
         }
@@ -659,22 +1072,254 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_single_face_keeps_its_stage_and_drawn_flow_sign() {
-        let line = Line {
+    /// Faces wholly across the line, one unit each.
+    fn line(faces: &[(usize, f64)]) -> Line {
+        spanning(
+            &faces
+                .iter()
+                .map(|&(index, direction)| (index, direction, 1.0, 10.0))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A line of (face, direction, fraction, span).
+    fn spanning(faces: &[(usize, f64, f64, f64)]) -> Line {
+        let faces: Vec<_> = faces
+            .iter()
+            .map(|&(index, direction, fraction, span)| LineFace {
+                index,
+                direction,
+                fraction,
+                span,
+            })
+            .collect();
+        Line {
             ordinal: 0,
             name: "Line".into(),
-            faces: vec![LineFace {
-                index: 0,
-                direction: -1.0,
-            }],
+            units: units(&faces),
+            faces,
+        }
+    }
+
+    fn dry(discharge: f64, stage: f64) -> FaceState {
+        FaceState {
+            discharge,
+            stage,
+            ..FaceState::default()
+        }
+    }
+
+    /// A rectangular section 10 ft wide that carries `velocity` at `depth`.
+    fn wet(velocity: f64, depth: f64) -> FaceState {
+        let area = 10.0 * depth;
+        FaceState {
+            discharge: velocity * area,
+            stage: 50.0 + depth,
+            area,
+            width: 10.0,
+            radius: depth,
+            conveyance: 4.0 * area,
+            depth,
+        }
+    }
+
+    fn at(row: &LineSample, column: LineColumn) -> f32 {
+        row[column as usize]
+    }
+
+    fn flow_and_surface(row: LineSample) -> [f32; 2] {
+        [
+            at(&row, LineColumn::Flow),
+            at(&row, LineColumn::WaterSurface),
+        ]
+    }
+
+    #[test]
+    fn a_single_face_keeps_its_stage_and_drawn_flow_sign() {
+        let line = line(&[(0, -1.0)]);
+        let sample = |discharge, initial, elevation| {
+            flow_and_surface(line.sample(|_| dry(discharge, 78.0), initial, elevation, 0.0))
         };
-        assert_eq!(line.sample(&[12.0], |_| 78.0, false, None), [-12.0, 78.0]);
-        assert_eq!(line.sample(&[0.0], |_| 78.0, false, None), [0.0, 78.0]);
+        assert_eq!(sample(12.0, false, None), [-12.0, 78.0]);
+        assert_eq!(sample(0.0, false, None), [0.0, 78.0]);
+        assert_eq!(sample(12.0, true, Some(77.0)), [0.0, 77.0]);
+    }
+
+    #[test]
+    fn the_first_row_holds_only_the_starting_stage() {
+        let row = line(&[(0, 1.0)]).sample(|_| wet(2.0, 3.0), true, Some(60.0), 0.0);
+        assert_eq!(row.len(), LINE_COLUMNS);
+        for (column, &value) in row.iter().enumerate() {
+            let stage = [
+                LineColumn::WaterSurface,
+                LineColumn::WaterSurfaceMax,
+                LineColumn::WaterSurfaceMin,
+            ]
+            .map(|column| column as usize);
+            let expected = if stage.contains(&column) { 60.0 } else { 0.0 };
+            assert_eq!(value, expected, "column {column}");
+        }
+    }
+
+    #[test]
+    fn narrow_faces_join_the_wider_neighbour() {
+        // San Gabriel p03, line FIS_BERRY_CR: faces 2 and 3, and 15 and 16, report one velocity
+        // (HEC-RAS 7.0.2).
+        let faces: Vec<_> = [
+            (0.98, 114.7),
+            (0.52, 7.2),
+            (0.98, 92.0),
+            (0.94, 55.6),
+            (0.45, 24.5),
+            (0.95, 49.0),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, &(fraction, span))| (index, 1.0, fraction, span))
+        .collect();
+        let grouped: Vec<_> = spanning(&faces)
+            .units
+            .iter()
+            .map(|unit| (unit.faces.clone(), unit.parent))
+            .collect();
+        assert_eq!(grouped, [(0..2, 0), (2..3, 2), (3..5, 3), (5..6, 5)]);
+        // Alone, a narrow face stays its own unit.
+        assert_eq!(spanning(&[(0, 1.0, 0.3, 5.0)]).units.len(), 1);
+    }
+
+    #[test]
+    fn swe_line_can_have_a_dry_minimum_below_a_wet_section() {
+        let line = line(&[(0, 1.0), (1, 1.0), (2, 1.0)]);
+        let states = [dry(0.0, 40.0), wet(1.0, 2.0), dry(0.0, 90.0)];
+        let sample =
+            |initial| line.sample_with_minimum(|face| states[face], initial, Some(44.0), 0.0, true);
+        assert_eq!(at(&sample(true), LineColumn::WaterSurfaceMin), 44.0);
+        let row = sample(false);
+        assert_eq!(at(&row, LineColumn::WaterSurfaceMin), 40.0);
+        assert_eq!(at(&row, LineColumn::WaterSurfaceMax), 52.0);
+        assert_eq!(at(&row, LineColumn::WaterSurface), 52.0);
+        let dw = line.sample(|face| states[face], false, None, 0.0);
+        assert_eq!(at(&dw, LineColumn::WaterSurfaceMin), 52.0);
+    }
+
+    #[test]
+    fn section_series_weigh_the_crossed_share_of_every_wet_face() {
+        let line = spanning(&[(0, 1.0, 0.5, 5.0), (1, 1.0, 1.0, 10.0), (2, 1.0, 1.0, 10.0)]);
+        let states = [wet(1.0, 2.0), wet(3.0, 4.0), dry(0.0, 90.0)];
+        let row = line.sample(|face| states[face], false, None, 7.0);
+        // Areas 20 and 40 ft2, the first crossed over half its length.
+        assert_eq!(at(&row, LineColumn::Flow), 140.0);
+        assert_eq!(at(&row, LineColumn::Area), 50.0);
+        assert_eq!(at(&row, LineColumn::Velocity), 2.8);
+        assert_eq!(at(&row, LineColumn::TopWidth), 15.0);
+        assert_eq!(at(&row, LineColumn::DepthHydraulic), 3.6);
+        assert_eq!(at(&row, LineColumn::DepthMax), 4.0);
+        // The dry bank at 90 ft is not a stage of the line.
+        assert_eq!(at(&row, LineColumn::WaterSurfaceMax), 54.0);
+        assert_eq!(at(&row, LineColumn::WaterSurfaceMin), 52.0);
+        assert_eq!(at(&row, LineColumn::VolumeCumulative), 7.0);
+        // Flow and conveyance both take the crossed share: (10 + 120) / (40 + 160).
         assert_eq!(
-            line.sample(&[12.0], |_| 78.0, true, Some(77.0)),
-            [0.0, 77.0]
+            at(&row, LineColumn::FrictionSlope),
+            (0.65_f64 * 0.65) as f32
         );
+        // The narrow first face and its neighbour are one unit.
+        assert_eq!(at(&row, LineColumn::VelocityMax), 2.8);
+    }
+
+    #[test]
+    fn a_trickle_reports_no_velocity() {
+        let line = line(&[(0, 1.0)]);
+        let sample = |flow: f64| {
+            let state = FaceState {
+                discharge: flow,
+                ..wet(0.0, 1.0)
+            };
+            at(
+                &line.sample(|_| state, false, None, 0.0),
+                LineColumn::Velocity,
+            )
+        };
+        assert_eq!(sample(0.9e-4), 0.0);
+        assert_eq!(sample(1.1e-4), 1.1e-5);
+    }
+
+    #[test]
+    fn films_leave_the_section_and_a_trickle_does_not_weigh_the_stage() {
+        let line = line(&[(0, 1.0), (1, 1.0)]);
+        let film = FaceState {
+            stage: 70.0,
+            ..wet(0.01, 0.9e-4)
+        };
+        let states = [film, wet(0.0, 2.0)];
+        let row = line.sample(|face| states[face], false, None, 0.0);
+        assert_eq!(at(&row, LineColumn::Area), 20.0);
+        assert_eq!(at(&row, LineColumn::TopWidth), 10.0);
+        // The film's 9e-6 cfs is below the weighting flow, and its stage is still an extreme.
+        assert_eq!(at(&row, LineColumn::WaterSurface), 52.0);
+        assert_eq!(at(&row, LineColumn::WaterSurfaceMax), 70.0);
+    }
+
+    #[test]
+    fn the_unit_face_lies_between_wet_units() {
+        let line = line(&[(3, 1.0), (4, 1.0), (5, 1.0), (6, 1.0), (7, 1.0)]);
+        let report = |states: [FaceState; 5]| {
+            let row = line.sample(|face| states[face - 3], false, None, 0.0);
+            (
+                at(&row, LineColumn::VelocityUnit),
+                at(&row, LineColumn::FaceUnit),
+            )
+        };
+        // The last unit carries the most and is never taken; the face id is the next unit's.
+        let states = [
+            wet(1.0, 1.0),
+            wet(2.0, 1.0),
+            wet(3.0, 1.0),
+            wet(2.0, 1.0),
+            wet(9.0, 1.0),
+        ];
+        assert_eq!(report(states), (3.0, 6.0));
+        // A dry neighbour rules out units 1 and 3; without any candidate between wet units the
+        // following unit alone has to be wet.
+        let mut gap = states;
+        gap[2] = dry(0.0, 50.0);
+        assert_eq!(report(gap), (1.0, 4.0));
+        gap[0] = dry(0.0, 50.0);
+        assert_eq!(report(gap), (2.0, 7.0));
+        // Reverse flow names no unit.
+        assert_eq!(report([wet(-1.0, 1.0); 5]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_top_width_is_linear_between_the_interval_slopes() {
+        // Chippewa_2D, reference line "One face": the first two table intervals.
+        let curve = [
+            [0.0, 0.0, 0.0, 0.07],
+            [0.2, 18.0, 160.0, 0.07],
+            [0.4, 54.0, 197.0, 0.07],
+        ];
+        let width = |stage| top_width(&curve, 198.0, stage);
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-4, "{a} {b}");
+        assert_eq!(width(0.0), 0.0);
+        close(width(1e-9), 90.0);
+        close(width(0.1), 135.0);
+        close(width(0.2), 180.0);
+        close(width(0.3), 189.0);
+        assert_eq!(width(0.5), 198.0);
+    }
+
+    #[test]
+    fn the_volume_takes_the_end_flow_of_each_step() {
+        let locations = Locations {
+            lines: vec![line(&[(0, 1.0), (1, -1.0)])],
+            points: Vec::new(),
+            initial_elevation: None,
+        };
+        let mesh = Mesh::with_edge_vectors(Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
+        let mut samples = Samples::new(&locations, &mesh, Start::State);
+        samples.advance(&locations, &[30.0, 10.0], 60.0);
+        samples.advance(&locations, &[5.0, 10.0], 30.0);
+        assert_eq!(samples.volumes, [20.0 * 60.0 - 5.0 * 30.0]);
     }
 
     #[test]
@@ -699,61 +1344,38 @@ mod tests {
             4,
             Vec::new(),
         );
-        let line = |faces: &[usize]| Line {
-            ordinal: 0,
-            name: "Line".into(),
-            faces: faces
-                .iter()
-                .map(|&index| LineFace {
-                    index,
-                    direction: 1.0,
-                })
-                .collect(),
-        };
         let point = |cell| Point {
             ordinal: 0,
             name: "Point".into(),
             cell,
         };
         let locations = Locations {
-            lines: vec![line(&[0, 1]), line(&[1])],
+            lines: vec![line(&[(0, 1.0), (1, 1.0)]), line(&[(1, 1.0)])],
             points: vec![point(0), point(2)],
             initial_elevation: None,
         };
         // Across the channel the line starts at the level; wholly above it, at the dry face
         // stage, which is the higher cell's minimum and not the face's.
-        let samples = Samples::new(&locations, &mesh, Some(15.0));
+        let samples = Samples::new(&locations, &mesh, Start::Level(Some(15.0)));
         assert_eq!(samples.starting_lines, [Some(15.0), Some(21.0)]);
         assert_eq!(samples.starting_points, [Some(15.0), Some(20.0)]);
-        let samples = Samples::new(&locations, &mesh, None);
+        // Without an authored level every cell starts dry, whatever a warm-up left.
+        let samples = Samples::new(&locations, &mesh, Start::Level(None));
+        assert_eq!(samples.starting_lines, [Some(12.0), Some(21.0)]);
+        assert_eq!(samples.starting_points, [Some(10.0), Some(20.0)]);
+        let samples = Samples::new(&locations, &mesh, Start::State);
         assert_eq!(samples.starting_lines, [None; 2]);
         assert_eq!(samples.starting_points, [None; 2]);
     }
 
     #[test]
     fn reversing_one_face_changes_total_flow_without_cancelling_stage_weights() {
-        let line = Line {
-            ordinal: 0,
-            name: "Line".into(),
-            faces: vec![
-                LineFace {
-                    index: 0,
-                    direction: 1.0,
-                },
-                LineFace {
-                    index: 1,
-                    direction: -1.0,
-                },
-            ],
+        let line = line(&[(0, 1.0), (1, -1.0)]);
+        let sample = |flows: [f64; 2], stages: [f64; 2]| {
+            flow_and_surface(line.sample(|face| dry(flows[face], stages[face]), false, None, 0.0))
         };
-        assert_eq!(
-            line.sample(&[10.0, 30.0], |face| [20.0, 24.0][face], false, None),
-            [-20.0, 23.0]
-        );
-        assert_eq!(
-            line.sample(&[0., 0.], |face| [24., 20.][face], false, None),
-            [0., 20.]
-        );
+        assert_eq!(sample([10.0, 30.0], [20.0, 24.0]), [-20.0, 23.0]);
+        assert_eq!(sample([0., 0.], [24., 20.]), [0., 20.]);
     }
 
     #[test]
@@ -773,14 +1395,8 @@ mod tests {
                 Vec::new(),
             ),
             HydraulicTables {
-                cell_volume: std::sync::Arc::new(Tables {
-                    ranges: Vec::new(),
-                    values: Vec::new(),
-                }),
-                face_area: std::sync::Arc::new(Tables {
-                    ranges: Vec::new(),
-                    values: Vec::new(),
-                }),
+                cell_volume: std::sync::Arc::new(Tables::from_owned(Vec::new(), Vec::new())),
+                face_area: std::sync::Arc::new(Tables::from_owned(Vec::new(), Vec::new())),
                 face_memo: FaceMemo::new(0),
             },
         );

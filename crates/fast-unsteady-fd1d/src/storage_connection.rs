@@ -147,6 +147,8 @@ impl PoolTransfer {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Weir {
+    /// Row of the structure table.
+    pub(crate) structure: usize,
     pub(crate) name: String,
     pub(crate) pools: [usize; 2],
     pub(crate) rows: [usize; 2],
@@ -322,16 +324,20 @@ impl Weir {
     }
 }
 
+/// Weir and culvert connections between two pools. `network` lists the structure rows to read in
+/// a HEC-RAS 6.6 structure network, where the rating table covers any crest and barrel; without
+/// it every connection is read and held to the forms qualified on their own.
 pub(crate) fn read(
     b: &Bundle,
     pools: &[Pool],
     skyline: &SkylineProfile,
     gravity: f32,
     gated_pair: bool,
+    network: Option<&[usize]>,
 ) -> Result<Vec<Weir>, Refusal> {
     let h = &b.h5;
     let compound = fast_unsteady_bundle::storage_connection::compound_river_storage_supported(h)?;
-    let schematic_nodes = if compound {
+    let schematic_nodes = if compound || network.is_some() {
         h.compound_number(ATTR, "SNN ID")?
     } else {
         Vec::new()
@@ -369,7 +375,7 @@ pub(crate) fn read(
         let [kind, name, up, down]: [String; 4] = m
             .try_into()
             .map_err(|_| Refusal::invalid("missing pool weir fields"))?;
-        if kind != "Connection" {
+        if kind != "Connection" || network.is_some_and(|rows| !rows.contains(&i)) {
             continue;
         }
         let find_pool = |n: &str| -> Result<usize, Refusal> {
@@ -392,9 +398,12 @@ pub(crate) fn read(
             .get(at..at.saturating_add(n))
             .filter(|v| v.len() >= 2)
             .ok_or_else(|| Refusal::invalid(format!("invalid crest profile for weir {name:?}")))?;
-        let crest = p[0][1];
         let width = p[p.len() - 1][0] - p[0][0];
-        if p.iter().any(|[x, z]| !x.is_finite() || *z != crest)
+        // The rating table of a culvert connection holds the flow over its crest too.
+        let rated = network.is_some() && culverts[i] != 0.0 && flaps[i] == 0.0;
+        let crest = p.iter().map(|row| row[1]).fold(p[0][1], f32::min);
+        if p.iter()
+            .any(|[x, z]| !x.is_finite() || !z.is_finite() || (*z != crest && !rated))
             || !crest.is_finite()
             || !width.is_finite()
             || width <= 0.0
@@ -411,6 +420,27 @@ pub(crate) fn read(
             Hydraulic::DryGated(read_prescribed_gate(b, i)?)
         } else if culverts[i] == 0.0 {
             Hydraulic::Weir(Curve::read(h, &name)?)
+        } else if rated {
+            let family =
+                read_pool_family(h, &name, node_number(schematic_nodes[i], &name)?, ends[0])?;
+            let mut rating = Hydraulic::Rated {
+                startup: 0.0,
+                reverse_invert: 0.0,
+                dry_crest_only: false,
+                group: culvert_group_name(h, i)?,
+                reversible: true,
+                family,
+            };
+            let initial = ends.map(|i| pools[i].initial);
+            let [high, low] = [initial[0].max(initial[1]), initial[0].min(initial[1])];
+            if let Hydraulic::Rated {
+                family, startup, ..
+            } = &mut rating
+                && let Some((q, _)) = family.pool_discharge(high, low)
+            {
+                *startup = if initial[1] > initial[0] { -q } else { q };
+            }
+            rating
         } else {
             let barrel = StartupBox::read(h, i, gravity)?;
             let initial = ends.map(|i| pools[i].initial);
@@ -437,14 +467,7 @@ pub(crate) fn read(
                 Hydraulic::Flap(flap::FlapCulvert::new(barrel, flaps[i] == 2.0, initial))
             } else {
                 let family = if compound {
-                    let node = schematic_nodes[i];
-                    let native = node as i32;
-                    if f64::from(native) != node {
-                        return Err(Refusal::invalid(format!(
-                            "invalid schematic node for pool connection {name:?}"
-                        )));
-                    }
-                    read_pool_family(h, &name, native, ends[0])?
+                    read_pool_family(h, &name, node_number(schematic_nodes[i], &name)?, ends[0])?
                 } else {
                     read_family(h, &name)?
                 };
@@ -461,6 +484,7 @@ pub(crate) fn read(
         let rows = ends.map(|i| pools[i].row.unwrap());
         let slots = matrix_slots(skyline, &name, rows)?;
         let weir = Weir {
+            structure: i,
             name,
             pools: ends,
             rows,
@@ -477,6 +501,36 @@ pub(crate) fn read(
         weirs.push(weir);
     }
     Ok(weirs)
+}
+
+/// The one-based schematic node of connection `name`, as the lookup tables store it.
+fn node_number(value: f64, name: &str) -> Result<i32, Refusal> {
+    let node = value as i32;
+    if f64::from(node) != value {
+        return Err(Refusal::invalid(format!(
+            "invalid schematic node for pool connection {name:?}"
+        )));
+    }
+    Ok(node)
+}
+
+/// The name of the one culvert group of connection row `structure`.
+fn culvert_group_name(h: &H5, structure: usize) -> Result<String, Refusal> {
+    const GROUPS: &str = "Geometry/Structures/Culvert Groups/Attributes";
+    let owners = h.compound_number(GROUPS, "Structure ID")?;
+    let names = h.compound_strings(GROUPS, &["Name"])?;
+    let mut found = owners
+        .iter()
+        .zip(names)
+        .filter(|(owner, _)| **owner == structure as f64);
+    match (found.next(), found.next()) {
+        (Some((_, name)), None) => Ok(name[0].clone()),
+        _ => Err(Refusal::unsupported(
+            "structure.storage_culvert_groups",
+            "a rated pool connection needs one culvert group",
+            "P2",
+        )),
+    }
 }
 
 fn matrix_slots(
@@ -560,6 +614,7 @@ pub(crate) fn read_links(
                 ));
             }
             Ok(Weir {
+                structure: id,
                 pools: ends,
                 rows,
                 slots: matrix_slots(skyline, &name, rows)?,

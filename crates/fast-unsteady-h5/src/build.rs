@@ -23,6 +23,25 @@ fn fixed(s: &str, width: usize) -> Vec<u8> {
     b
 }
 
+fn fixed_space(s: &str, width: usize) -> Vec<u8> {
+    let mut b = s.as_bytes().to_vec();
+    b.truncate(width);
+    b.resize(width, b' ');
+    b
+}
+
+/// A fixed-width, space-padded ASCII string datatype (`H5T_STR_SPACEPAD`), matching HEC-RAS
+/// native `Reference Lines/Name` and `Reference Points/Name` datasets.
+pub fn space_padded_str(width: u32) -> H5Type {
+    let width = width.max(1);
+    let mut message = Vec::with_capacity(8);
+    // Class 3 (string), version 1, padding = 2 (H5T_STR_SPACEPAD), cset = 0 (ASCII).
+    message.push(3 | (1 << 4));
+    message.extend_from_slice(&[2, 0, 0]);
+    message.extend_from_slice(&width.to_le_bytes());
+    H5Type::Encoded { message, width }
+}
+
 /// A scalar fixed-width string attribute exactly as long as `s`.
 pub fn attr_str(name: &str, s: &str) -> Attr {
     Attr::text(name, s)
@@ -148,6 +167,13 @@ pub fn f32_dataset(path: &str, shape: &[u64], values: &[f32], attrs: Vec<Attr>) 
     result_dataset(path, F32, shape, le_bytes(values, f32::to_le_bytes), attrs)
 }
 
+/// A result series of `shape` whose values are not in memory: its rows were streamed to the
+/// staging file ([`crate::stage`]), and the stage places them under it. Same storage as
+/// [`f32_dataset`].
+pub fn f32_streamed_dataset(path: &str, shape: &[u64], attrs: Vec<Attr>) -> Dataset {
+    result_dataset(path, F32, shape, Vec::new(), attrs)
+}
+
 pub fn f64_dataset(path: &str, shape: &[u64], values: &[f64], attrs: Vec<Attr>) -> Dataset {
     assert_eq!(values.len() as u64, shape.iter().product::<u64>());
     result_dataset(path, F64, shape, le_bytes(values, f64::to_le_bytes), attrs)
@@ -169,6 +195,22 @@ pub fn string_dataset(path: &str, width: u32, values: &[String], chunked: bool) 
         result_dataset(path, H5Type::Str { len: width }, &shape, data, Vec::new())
     } else {
         contiguous(path, H5Type::Str { len: width }, &shape, data)
+    }
+}
+
+/// A one-dimensional dataset of fixed-width, space-padded ASCII strings (`H5T_STR_SPACEPAD`).
+pub fn space_string_dataset(path: &str, width: u32, values: &[String], chunked: bool) -> Dataset {
+    let width = width.max(1);
+    let data: Vec<u8> = values
+        .iter()
+        .flat_map(|s| fixed_space(s, width as usize))
+        .collect();
+    let shape = [values.len() as u64];
+    let dtype = space_padded_str(width);
+    if chunked {
+        result_dataset(path, dtype, &shape, data, Vec::new())
+    } else {
+        contiguous(path, dtype, &shape, data)
     }
 }
 

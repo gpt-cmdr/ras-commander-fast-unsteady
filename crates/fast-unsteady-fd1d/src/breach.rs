@@ -297,6 +297,23 @@ impl Growth {
         step_start: f64,
         headwater: f32,
     ) -> (Progress, Option<Opening>) {
+        self.trial_under(previous, elapsed, step_start, headwater, f32::INFINITY)
+    }
+
+    /// [`Self::trial`] under a crest at `crest`: a pipe also opens in the step in which its last
+    /// top plus the whole growth of the step reaches the crest, however deep the crest lies under
+    /// water. Read off HEC-RAS 7.0.2 on five slow pipes of derived Chippewa_2D p02, whose top
+    /// itself was still up to 0.15 ft below the crest when they opened. A top that would pass the
+    /// crest stays at it, and the bottom takes the rest of the growth (same plan, pipes that open
+    /// in their first step).
+    pub fn trial_under(
+        &self,
+        previous: Progress,
+        elapsed: f64,
+        step_start: f64,
+        headwater: f32,
+        crest: f32,
+    ) -> (Progress, Option<Opening>) {
         let mut state = previous;
         if state.started_at.is_none() && elapsed > 0.0 && headwater >= self.trigger {
             // The water level just used for assembly belongs to the start of
@@ -351,6 +368,8 @@ impl Growth {
                     top: None,
                 }
             } else {
+                let last_top = state.opening.and_then(|opening| opening.top);
+                let reach = last_top.unwrap_or(self.start) + growth_inc;
                 state.lower_offset += 0.5 * growth_inc;
                 let bottom = self.start - state.lower_offset;
                 // The pipe grows evenly about its center until the bottom reaches its final
@@ -360,7 +379,14 @@ impl Growth {
                 } else {
                     (bottom, self.start + state.lower_offset)
                 };
-                let top = if top >= headwater {
+                let (bottom, top) = if top > crest {
+                    let bottom = (crest - state.reached).max(self.final_invert);
+                    state.lower_offset = self.start - bottom;
+                    (bottom, crest)
+                } else {
+                    (bottom, top)
+                };
+                let top = if top >= headwater || reach >= crest {
                     let remaining = hours * (1.0 - reached);
                     state.open_growth = Some(OpenGrowth {
                         invert_rate: (bottom - self.final_invert) / remaining,

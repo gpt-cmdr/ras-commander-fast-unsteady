@@ -11,6 +11,8 @@ pub struct Mesh {
     /// HEC-RAS 6.6 rules: set for a 6.6 geometry (see `docs/rulesets.md`). Covers the
     /// SWE-ELM rules and the 6.6 volume report.
     pub(crate) legacy_swe: bool,
+    /// Cells whose bed a connection crest lowered, each once, with the bed they had before.
+    pub(crate) own_beds: Vec<(usize, f32)>,
     pub(crate) cell_faces: Vec<OrientedFace>,
     /// Oriented edge vector of each `cell_faces` entry: end minus start point of the face,
     /// negated when the orientation is negative (the SWE characteristic trace's subtraction).
@@ -73,6 +75,7 @@ impl Mesh {
             face_points,
             physical_cell_count,
             legacy_swe: false,
+            own_beds: Vec::new(),
             cell_faces,
             cell_edge_vectors: Vec::new(),
         };
@@ -142,13 +145,19 @@ impl Mesh {
         face: &Face,
         centers: &[[f64; 2]],
     ) -> [[f64; 2]; 2] {
+        // Native ghost centroids use the midpoint of the final face geometry.
+        let [[x0, y0], [x1, y1]] = face.points.map(|point| self.face_points[point]);
+        let midpoint = [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
+        let external = face.cells.iter().any(|&cell| !self.is_physical_cell(cell));
         face.cells.map(|cell| {
-            if self.is_physical_cell(cell) {
-                centers[cell]
+            if !self.is_physical_cell(cell) {
+                midpoint
+            } else if external && centers[cell] == midpoint {
+                // A two-face cell lies on its own perimeter face, which leaves no distance to
+                // the ghost cell: its stored center gives one (an assumption).
+                self.cells[cell].center
             } else {
-                // Native ghost centroids use the midpoint of the final face geometry.
-                let [[x0, y0], [x1, y1]] = face.points.map(|point| self.face_points[point]);
-                [(x0 + x1) * 0.5, (y0 + y1) * 0.5]
+                centers[cell]
             }
         })
     }
@@ -205,9 +214,19 @@ fn cell_centroid(mesh: &Mesh, cell: usize) -> Option<[f64; 2]> {
         return None;
     }
     if double_area == 0.0 {
-        // A collapsed cell: its face ring doubles back on itself and encloses nothing, so
-        // the stored center is the only position it has.
-        return (x.is_finite() && y.is_finite()).then_some([x, y]);
+        // A collapsed cell: its face ring doubles back on itself and encloses nothing. HEC-RAS
+        // 7.0.2 places it at the mean of its face points, on the chord of a two-face cell, not
+        // at the stored center (a 300,219-cell rain plan: the three such cells, from their face
+        // velocities).
+        let ring = mesh.cell_faces(cell);
+        let mut sum = [0.0, 0.0];
+        for entry in ring {
+            let [start, end] = mesh.faces[entry.face].points;
+            let point = mesh.face_points[if entry.orientation < 0 { end } else { start }];
+            sum = [sum[0] + point[0], sum[1] + point[1]];
+        }
+        let center = sum.map(|total| total / ring.len() as f64);
+        return center.iter().all(|c| c.is_finite()).then_some(center);
     }
     let area_factor = 3.0 * double_area;
     Some([x + center[0] / area_factor, y + center[1] / area_factor])
@@ -253,13 +272,45 @@ mod tests {
     }
 
     #[test]
-    fn a_collapsed_cell_keeps_its_stored_center() {
+    fn a_collapsed_cell_lies_on_its_chord() {
         // Two faces over the same pair of points, traversed there and back.
         let mesh = ring_mesh(
-            vec![[10.0, 30.0], [10.0, 10.0]],
+            vec![[16.0, 30.0], [16.0, 10.0]],
             &[(0, [0, 1]), (1, [1, 0])],
         );
-        assert_eq!(cell_centroid(&mesh, 0), Some([10.0, 20.0]));
+        assert_eq!(cell_centroid(&mesh, 0), Some([16.0, 20.0]));
+        // Its perimeter face still has a distance, to the stored center.
+        let mut face = mesh.faces[1].clone();
+        face.cells = [0, 1];
+        assert_eq!(
+            mesh.hydraulic_face_centers(&face, &[[16.0, 20.0]]),
+            [[10.0, 20.0], [16.0, 20.0]]
+        );
+    }
+
+    #[test]
+    fn a_collapsed_cell_is_half_as_far_from_its_neighbour() {
+        // a 300,219-cell rain plan, cell 47852 and its one neighbour 48069 (feet from the stored
+        // center).
+        let points = vec![
+            [-17.164876461960375, -217.16487646201858],
+            [231.10237515019253, 31.102375150221633],
+        ];
+        let mut mesh = ring_mesh(points, &[(0, [0, 1]), (1, [1, 0])]);
+        let normal = [
+            std::f64::consts::FRAC_1_SQRT_2,
+            -std::f64::consts::FRAC_1_SQRT_2,
+        ];
+        let [x, y] = cell_centroid(&mesh, 0).expect("center");
+        let neighbour = [
+            x + 101.30714880840269 * normal[0],
+            y + 101.30714880840269 * normal[1],
+        ];
+        mesh.physical_cell_count = 2;
+        let distance = mesh
+            .projected_distance(0, &[[x, y], neighbour], normal)
+            .expect("distance");
+        assert!((distance - 101.30714880840269).abs() < 1e-9);
     }
 
     #[test]

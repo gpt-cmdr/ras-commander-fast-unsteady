@@ -24,14 +24,19 @@
 //! no device waits there until another storm ends (`fast_unsteady_gpu_dw_cuda::devices`). The
 //! storms of all devices share the one host copy of the plan.
 
-mod cpu;
-use fast_unsteady_bundle::{Bundle, pool::Pool};
+pub(crate) mod cpu;
+use crate::provenance::{self, RunProvenance};
+use crate::solver_env::SettingRefusal;
+use fast_unsteady_2d::{step_stats, volume_balance};
+use fast_unsteady_bundle::{Bundle, RUN_PRODUCT_GROUPS, pool::Pool};
 #[cfg(feature = "gpu-amg")]
 use fast_unsteady_gpu_dw_cuda::SessionDevices;
+use fast_unsteady_h5::campaign::{AreaPeakRow, CampaignPack, PackGeometry, StormMeta};
+use fast_unsteady_h5::flush::{AsyncFlusher, allocate_stage_path, flush_staged_file};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 /// Stack of each storm thread: the solve runs as it does on the main thread.
@@ -48,11 +53,23 @@ pub struct Request {
     pub scales: Vec<Option<f64>>,
     pub out_dir: PathBuf,
     pub concurrent: bool,
+    /// Prefer storms of similar intensity together on the shared mesh.
+    /// Default on for VRAM-resident runs, off otherwise.
+    pub cluster_storms: bool,
+    pub(crate) cpu_fork: bool,
     /// The value of `--gpu-devices`.
     pub gpu_devices: Option<String>,
     pub(crate) cpu: Option<cpu::Packing>,
+    /// Optional single-file multi-storm campaign pack (`--campaign-pack` / `--envelope-pack`).
+    pub campaign_pack: Option<PathBuf>,
+    /// Optional override for the async writer thread pool (`--writer-threads N`).
+    pub writer_threads: Option<usize>,
+    /// Optional local NVMe staging directory for async 16 MiB contiguous flush (`--stage-dir`).
+    pub stage_dir: Option<PathBuf>,
     /// The flags passed on to every `solve`.
     pub rest: Vec<String>,
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) warmup_fork: bool,
 }
 
 /// A finite positive rain scale.
@@ -131,12 +148,22 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
     let mut scales: Option<Vec<f64>> = None;
     let mut out_dir = None;
     let mut concurrent = true;
+    let mut cluster_storms = None;
+    let mut fork_request = None;
     let mut gpu_devices = None;
+    let mut campaign_pack = None;
+    let mut writer_threads = None;
+    let mut stage_dir = None;
     let mut cpu = cpu::Options::default();
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--warmup-fork" | "--no-warmup-fork" => {
+                if fork_request.replace(a == "--warmup-fork").is_some() {
+                    return Err("choose one warm-up fork setting".into());
+                }
+            }
             "--rain-scales" => {
                 let list = it
                     .next()
@@ -173,20 +200,49 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
                     _ => return Err("--ensemble-mode must be concurrent or sequential".into()),
                 }
             }
-            "--cpu-workers" | "--cpu-threads-per-worker" => {
-                let value = it
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| format!("{a} needs a positive integer"))?;
-                if a == "--cpu-workers" {
-                    cpu.workers = Some(value)
-                } else {
-                    cpu.threads = Some(value)
+            "--cpu-workers" | "--cpu-threads-per-worker" | "--cpu-pin" => {
+                let mut value = || {
+                    it.next()
+                        .cloned()
+                        .ok_or_else(|| format!("{a} needs a value"))
+                };
+                cpu.take(a, &mut value)?;
+            }
+            "--cluster-storms" | "--no-cluster-storms" => {
+                if cluster_storms.replace(a == "--cluster-storms").is_some() {
+                    return Err("choose one storm clustering setting".into());
                 }
             }
-            "--cpu-pin" => cpu.pin = Some(it.next().ok_or("--cpu-pin needs a mode")?.clone()),
             "--gpu-devices" => {
                 gpu_devices = Some(it.next().ok_or("--gpu-devices needs a value")?.clone());
+            }
+            "--campaign-pack" | "--envelope-pack" => {
+                campaign_pack = Some(PathBuf::from(
+                    it.next().ok_or(format!("{a} needs a file path"))?,
+                ));
+            }
+            "--writer-threads" => {
+                let n: usize = it
+                    .next()
+                    .ok_or("--writer-threads needs a positive integer")?
+                    .parse()
+                    .map_err(|_| "--writer-threads needs a positive integer")?;
+                if n == 0 || n > 16 {
+                    return Err("--writer-threads must be between 1 and 16".into());
+                }
+                writer_threads = Some(n);
+            }
+            "--stage-dir" => {
+                let dir = it
+                    .next()
+                    .ok_or("--stage-dir needs a local staging directory path")?;
+                if dir.trim().is_empty() {
+                    return Err("--stage-dir path must not be empty".into());
+                }
+                stage_dir = Some(PathBuf::from(dir));
+                // Also forward to each storm's `solve` so it writes locally before async flush.
+                rest.push("--stage-dir".to_owned());
+                rest.push(dir.clone());
             }
             "--out" | "--rain-scale" => {
                 return Err(format!(
@@ -246,35 +302,94 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
     if plans.is_empty() || plans.len() > MAX_STORMS {
         return Err(format!("solve-ensemble needs 1 to {MAX_STORMS} storms"));
     }
+    // The pool verifies the common mesh before starting any solve. Both forks
+    // compare the complete warm-up manifest before adopting a snapshot.
+    let resident = rest.windows(2).any(|a| a == ["--solver", "gpu-amg-vram"]);
+    let enabled = fork_request.unwrap_or(true);
+    let gpu_eligible = cfg!(feature = "gpu-amg")
+        && rest
+            .windows(2)
+            .any(|a| a == ["--allow-unqualified-feature", "solver.gpu_swe"]);
+    if resident && fork_request == Some(true) && !gpu_eligible {
+        return Err("--warmup-fork on the GPU needs a GPU build and solver.gpu_swe".into());
+    }
+    #[cfg(feature = "gpu-amg")]
+    let warmup_fork = resident && enabled && gpu_eligible;
+    let cpu_fork = enabled && !resident;
+    let cluster_storms = cluster_storms.unwrap_or(resident);
     let cpu = cpu.finish(plans.len(), concurrent, gpu_devices.is_some(), &mut rest)?;
+    // When `--campaign-pack` is requested with no explicit `--output-profile`, default each
+    // storm to `envelope-only` so the pack writes one contiguous `[N_storms, N_cells]` matrix
+    // without emitting N redundant full plan HDFs.
+    if campaign_pack.is_some() && !rest.iter().any(|flag| flag == "--output-profile") {
+        rest.push("--output-profile".to_owned());
+        rest.push("envelope-only".to_owned());
+    }
     Ok(Request {
         cpu,
         plans,
         scales,
         out_dir: out_dir.ok_or("solve-ensemble needs --out-dir")?,
         concurrent,
+        cluster_storms,
+        cpu_fork,
         gpu_devices,
+        #[cfg(feature = "gpu-amg")]
+        warmup_fork,
+        campaign_pack,
+        writer_threads,
+        stage_dir,
         rest,
     })
 }
 
 /// The `solve` flags that take a value.
 pub(crate) fn takes_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--x"
-            | "--ic-oracle"
-            | "--backend"
-            | "--fv-backend"
-            | "--solver"
-            | "--output-profile"
-            | "--threads"
-            | "--faer-threads"
-            | "--rust-mode"
-            | "--spd-cache-mb"
-            | "--allow-unqualified-feature"
-            | "--repeat"
-    )
+    crate::VALUE_FLAGS.contains(&flag)
+}
+
+/// Preferred maximum intensity ratio within a wave, subject to feeding every device.
+pub const HOMOGENEITY_RATIO: f64 = 1.5;
+
+impl Request {
+    fn cluster_width(&self) -> usize {
+        #[cfg(feature = "gpu-amg")]
+        if self.flag_value("--solver") == Some("gpu-amg-vram") {
+            let configured = std::env::var("FAST_UNSTEADY_GPU_AMG_DEVICE").ok();
+            return match self.session_devices(configured.as_deref()) {
+                Ok(SessionDevices::Listed(ids)) => ids.len(),
+                Ok(SessionDevices::Visible) => fast_unsteady_gpu_dw_cuda::AgmgLibrary::global()
+                    .ok()
+                    .and_then(|lib| lib.dw_device_count())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(1)
+                    .max(1),
+                _ => 1,
+            };
+        }
+        1
+    }
+
+    /// The mesh is shared regardless of path. Order by intensity, retaining the
+    /// input order for ties. Avoid stranding a short final wave on multiple GPUs.
+    fn cluster_waves(&self, width: usize) -> Vec<Vec<usize>> {
+        let mut order: Vec<_> = (0..self.storms()).collect();
+        let peak = |k: usize| self.scales[k].unwrap_or(1.0);
+        order.sort_by(|&a, &b| peak(a).total_cmp(&peak(b)));
+        let mut waves: Vec<Vec<usize>> = Vec::new();
+        for (pos, k) in order.into_iter().enumerate() {
+            if let Some(wave) = waves.last_mut()
+                && (wave.len() < width
+                    || self.storms() - pos < width
+                    || peak(k) <= peak(wave[0]) * HOMOGENEITY_RATIO)
+            {
+                wave.push(k);
+            } else {
+                waves.push(vec![k]);
+            }
+        }
+        waves
+    }
 }
 
 impl Request {
@@ -291,6 +406,9 @@ impl Request {
             argv.extend(["--rain-scale".to_owned(), format!("{scale:?}")]);
         }
         argv.extend(self.rest.iter().cloned());
+        if self.cpu_fork {
+            argv.push("--warmup-fork".into());
+        }
         argv
     }
 
@@ -310,9 +428,28 @@ impl Request {
         self.rest.get(at + 1).map(String::as_str)
     }
 
+    fn flag_value(&self, flag: &str) -> Option<&str> {
+        let at = self.rest.iter().position(|a| a == flag)?;
+        self.rest.get(at + 1).map(String::as_str)
+    }
+
+    /// True when `--campaign-pack` replaces per-storm HDF writes (`envelope-only` profile).
+    fn pack_only(&self) -> bool {
+        self.campaign_pack.is_some() && self.flag_value("--output-profile") == Some("envelope-only")
+    }
+
     /// Whether storms run beside each other.
     fn at_once(&self) -> bool {
         self.concurrent && self.storms() > 1
+    }
+
+    /// How many storms run beside each other at most.
+    fn lanes(&self) -> usize {
+        match &self.cpu {
+            Some(cpu) => cpu.lanes().min(self.storms()),
+            None if self.concurrent => self.storms(),
+            None => 1,
+        }
     }
 
     /// The devices of the storms' sessions. `solver_device` is the value of
@@ -339,6 +476,28 @@ impl Request {
         }
         SessionDevices::parse(list).map_err(|e| format!("--gpu-devices: {e}"))
     }
+}
+
+/// The refusal of a diagnostic file named in the environment when `solves` run at once: each opens
+/// it for itself, and their rows would run into each other.
+pub(crate) fn shared_file(solves: usize) -> Option<SettingRefusal> {
+    let rows = matches!(volume_balance::request(), volume_balance::Request::Rows(_));
+    let steps = std::env::var_os(step_stats::STEP_STATS_ENV).is_some_and(|v| !v.is_empty());
+    let (key, name) = match (rows, steps) {
+        (true, _) => (
+            volume_balance::VOLUME_BALANCE_KEY,
+            volume_balance::VOLUME_BALANCE_ENV,
+        ),
+        (false, true) => (step_stats::STEP_STATS_KEY, step_stats::STEP_STATS_ENV),
+        (false, false) => return None,
+    };
+    (solves > 1).then(|| SettingRefusal {
+        key,
+        detail: format!(
+            "{name} names one file, and {solves} solves at once would write their rows into each \
+             other; run one solve at a time (sequential mode, or one worker or job)"
+        ),
+    })
 }
 
 /// Tells the GPU engine where the storms' sessions run and whether they run at once.
@@ -413,6 +572,8 @@ struct StormRun {
     code: ExitCode,
     seconds: f64,
     gpu_device: Option<i32>,
+    /// What the solve recorded of itself, when it had results.
+    provenance: Option<RunProvenance>,
 }
 
 impl StormRun {
@@ -421,6 +582,7 @@ impl StormRun {
             code: ExitCode::from(101),
             seconds: f64::NAN,
             gpu_device: None,
+            provenance: None,
         }
     }
 }
@@ -460,20 +622,41 @@ fn run_storms(
     })
 }
 
-/// Opens every plan of a multi-plan ensemble in `pool` (which shares geometry) and refuses
-/// plans whose `Geometry` group differs from the first plan's, before any storm starts.
-fn check_one_mesh(req: &Request, pool: &Arc<Pool>) -> Result<(), String> {
+/// Validate the output policy and compare all readable plans on a shared mesh.
+fn preflight(req: &Request, pool: &Arc<Pool>) -> Result<(), String> {
+    use fast_unsteady_bundle::units::UnitSystem;
+    let full = req
+        .flag_value("--output-profile")
+        .is_none_or(|p| p == "full");
+    let in_place = req.rest.iter().any(|flag| flag == "--in-place");
+    let pack = req.campaign_pack.is_some();
+    crate::check_output_policy(full, in_place, pack, false)?;
+    if in_place {
+        return Err("solve-ensemble assigns its own outputs and cannot use --in-place".into());
+    }
+    if !req.several_plans() && full && !pack {
+        return Ok(());
+    }
     let _entered = pool.enter();
     let mut opened: Vec<(&str, Arc<Bundle>)> = Vec::new();
     for plan in &req.plans {
         if opened.iter().any(|(p, _)| *p == plan.as_str()) {
             continue;
         }
-        let bundle = Bundle::open_shared(Path::new(plan), req.geometry_token())
-            .map_err(|e| format!("{plan}: {e}"))?;
+        let bundle = match Bundle::open_shared(Path::new(plan), req.geometry_token()) {
+            Ok(bundle) => bundle,
+            // A missing or malformed bundle fails its own solve. The other storms
+            // can still produce a useful pack, as long as their meshes agree.
+            Err(_) if pack || !req.several_plans() => continue,
+            Err(e) => return Err(format!("{plan}: {e}")),
+        };
+        let si = UnitSystem::of(&bundle.summary.units_system) == Some(UnitSystem::Si);
+        crate::check_output_policy(full, in_place, pack, si)?;
         opened.push((plan, bundle));
     }
-    let (first, mesh) = &opened[0];
+    let Some((first, mesh)) = opened.first() else {
+        return Ok(());
+    };
     for (plan, bundle) in &opened[1..] {
         if !bundle.shares_geometry_with(mesh) {
             let why = match mesh.h5.mesh_difference(&bundle.h5, "Geometry") {
@@ -491,19 +674,135 @@ fn check_one_mesh(req: &Request, pool: &Arc<Pool>) -> Result<(), String> {
 }
 
 type WriteJob = Box<dyn FnOnce() -> ExitCode + Send>;
-type Pending = (usize, Instant, WriteJob);
+type Pending = (usize, Instant, WriteJob, WriterPermit);
+
+/// A permit counts the retained byte estimate until the writer *finishes*
+/// (including a panic or disconnect). Admit one oversized result in isolation.
+#[derive(Default)]
+struct Usage {
+    bytes: usize,
+    peak: usize,
+}
+struct WriterBudget {
+    limit: usize,
+    usage: Mutex<Usage>,
+    changed: Condvar,
+}
+struct WriterPermit {
+    budget: Arc<WriterBudget>,
+    bytes: usize,
+}
+impl WriterBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            usage: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+    fn reserve(self: &Arc<Self>, bytes: usize) -> WriterPermit {
+        let bytes = bytes.max(1);
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        while usage.bytes > 0 && bytes > self.limit.saturating_sub(usage.bytes) {
+            usage = self.changed.wait(usage).unwrap_or_else(|e| e.into_inner());
+        }
+        usage.bytes += bytes;
+        usage.peak = usage.peak.max(usage.bytes);
+        WriterPermit {
+            budget: self.clone(),
+            bytes,
+        }
+    }
+    fn peak(&self) -> usize {
+        self.usage.lock().unwrap_or_else(|e| e.into_inner()).peak
+    }
+}
+impl Drop for WriterPermit {
+    fn drop(&mut self) {
+        let mut usage = self.budget.usage.lock().unwrap_or_else(|e| e.into_inner());
+        usage.bytes -= self.bytes;
+        self.budget.changed.notify_all();
+    }
+}
+
+/// Payloads retained by a completed solve. The template's shared chunks and
+/// streamed rows already on disk do not need a per-writer reservation.
+pub fn retained_bytes(
+    tree: &fast_unsteady_results::ResultsTree,
+    envelopes: &[fast_unsteady_2d::route::AreaEnvelope],
+) -> usize {
+    let data = tree
+        .datasets
+        .iter()
+        .map(|d| d.data.capacity().saturating_add(size_of_val(d)));
+    let peaks = envelopes.iter().map(|env| {
+        let n = env.maximum_water_surface.len();
+        n.saturating_mul(if env.maximum_incident_speed.is_some() {
+            24
+        } else {
+            20
+        })
+    });
+    data.chain(peaks).fold(0usize, usize::saturating_add)
+}
+
+pub type Receipt = Arc<Mutex<serde_json::Value>>;
+
+/// Shared collector for `--campaign-pack`: storms push their in-memory peak envelopes here.
+#[derive(Clone)]
+pub struct CampaignCollector {
+    pub pack: Arc<Mutex<CampaignPack>>,
+    /// When true, storms skip writing per-storm `.hdf` files and only populate the pack.
+    pub pack_only: bool,
+    pub path: PathBuf,
+}
+
+impl CampaignCollector {
+    pub fn record_storm(&self, meta: StormMeta, areas: Vec<AreaPeakRow>) -> Result<(), String> {
+        let mut pack = self.pack.lock().unwrap_or_else(|e| e.into_inner());
+        pack.push_storm(meta, areas).map_err(|e| e.to_string())
+    }
+}
 
 /// Finalizers share the HDF codec pool. The bounded queue applies backpressure
 /// after GPU sessions have dropped, independently of the live row sinks.
 pub struct Writer<'a> {
-    queue: &'a std::sync::mpsc::SyncSender<Pending>,
+    queue: Option<&'a std::sync::mpsc::SyncSender<Pending>>,
+    budget: &'a Arc<WriterBudget>,
+    pub receipt: Receipt,
     storm: usize,
     started: Instant,
+    collector: Option<CampaignCollector>,
+    flusher: Option<Arc<AsyncFlusher>>,
 }
 
 impl Writer<'_> {
-    pub fn submit(&self, write: impl FnOnce() -> ExitCode + Send + 'static) -> ExitCode {
-        match self.queue.send((self.storm, self.started, Box::new(write))) {
+    pub fn storm_index(&self) -> usize {
+        self.storm
+    }
+
+    pub fn campaign_collector(&self) -> Option<&CampaignCollector> {
+        self.collector.as_ref()
+    }
+
+    pub fn campaign_path(&self) -> Option<&Path> {
+        self.collector.as_ref().map(|c| c.path.as_path())
+    }
+
+    pub fn async_flusher(&self) -> Option<&Arc<AsyncFlusher>> {
+        self.flusher.as_ref()
+    }
+
+    pub fn submit(
+        &self,
+        bytes: usize,
+        write: impl FnOnce() -> ExitCode + Send + 'static,
+    ) -> ExitCode {
+        let Some(queue) = self.queue else {
+            return write();
+        };
+        let permit = self.budget.reserve(bytes);
+        match queue.send((self.storm, self.started, Box::new(write), permit)) {
             Ok(()) => ExitCode::SUCCESS, // provisional until the writer joins
             Err(_) => ExitCode::FAILURE,
         }
@@ -514,12 +813,63 @@ type Jobs = Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Pending>>>;
 fn write_results(queue: Jobs) -> Vec<(usize, ExitCode, f64)> {
     // Release the receiver lock before encoding, also on a writer panic.
     std::iter::from_fn(|| queue.lock().unwrap().recv().ok())
-        .map(|(k, start, write)| {
-            let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write))
-                .unwrap_or(ExitCode::from(101));
+        .map(|(k, start, write, _permit)| {
+            // Batch context is thread-local. An async encoder must not emit another
+            // top-level document unless the caller requested NDJSON events.
+            let (code, _) = provenance::collect(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(write))
+                    .unwrap_or(ExitCode::from(101))
+            });
             (k, code, start.elapsed().as_secs_f64())
         })
         .collect()
+}
+
+fn mark_failed(receipt: &mut serde_json::Value, run: &mut StormRun, error: String) {
+    run.code = ExitCode::FAILURE;
+    receipt["verdict"] = json!("failed");
+    receipt["exit_code"] = json!(1);
+    receipt["error"] = json!(error);
+}
+
+/// An omitted-output record belongs beside a published file only.
+fn finalize_flush(
+    receipt: &mut serde_json::Value,
+    report: &fast_unsteady_h5::flush::FlushReport,
+) -> Result<(), String> {
+    if receipt["verdict"] != "staged" {
+        return Err(format!(
+            "{} was flushed but its staged receipt is missing",
+            report.destination.display()
+        ));
+    }
+    receipt["output_bytes"] = json!(report.bytes);
+    receipt["stage_flush"]["method"] = json!(report.method);
+    receipt["stage_flush"]["flush_ms"] = json!(report.flush_ms);
+    receipt["stage_flush"]["throughput_mbs"] = json!(report.throughput_mbs);
+    if receipt["omitted_outputs"]["entries"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+    {
+        use std::io::Write;
+        let path = crate::omitted_outputs_path(&report.destination);
+        let record = serde_json::to_string_pretty(&receipt["omitted_outputs"]).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| writeln!(f, "{record}"))
+            .map_err(|e| {
+                format!(
+                    "published {}, but writing {} failed: {e}",
+                    report.destination.display(),
+                    path.display()
+                )
+            })?;
+        receipt["omitted_outputs_file"] = json!(path);
+    }
+    receipt["verdict"] = json!("written");
+    Ok(())
 }
 
 /// Runs the ensemble with `solve` as the per-storm command and prints the JSON summary.
@@ -535,6 +885,11 @@ pub fn run(
             return ExitCode::from(2);
         }
     };
+    if let Some(refusal) =
+        crate::batch_physics_refusal(&req.rest).or_else(|| shared_file(req.lanes()))
+    {
+        return crate::setting_refused("solve-ensemble", &refusal);
+    }
     if let Err(e) = std::fs::create_dir_all(&req.out_dir) {
         eprintln!(
             "fast-unsteady: cannot create {}: {e}",
@@ -549,23 +904,71 @@ pub fn run(
         Pool::new()
     };
     let started = Instant::now();
-    if req.several_plans()
-        && let Err(e) = check_one_mesh(&req, &pool)
-    {
+    if let Err(e) = preflight(&req, &pool) {
         eprintln!("fast-unsteady: {e}");
         return ExitCode::from(2);
     }
+    if let Some(pack_path) = &req.campaign_pack {
+        if pack_path.exists() {
+            eprintln!(
+                "fast-unsteady: refusing to overwrite {}",
+                pack_path.display()
+            );
+            return ExitCode::from(1);
+        }
+        if let Some(parent) = pack_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("fast-unsteady: cannot create {}: {e}", parent.display());
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(cache_dir) = req.flag_value("--mesh-cache") {
+        fast_unsteady_2d::mesh_cache::set_cache_dir(Some(PathBuf::from(cache_dir)));
+    }
+    let deflate_level = req
+        .flag_value("--slim-deflate-level")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1);
+    let quantize_ft = req
+        .flag_value("--slim-quantize")
+        .and_then(|v| v.parse::<f32>().ok());
+    let collector = req.campaign_pack.as_ref().map(|path| CampaignCollector {
+        path: path.clone(),
+        pack: Arc::new(Mutex::new(
+            CampaignPack::new(fast_unsteady_results::PRODUCER)
+                .with_deflate_level(deflate_level)
+                .with_quantize_ft(quantize_ft),
+        )),
+        pack_only: req.pack_only(),
+    });
+    let effective_stage_dir = req.stage_dir.clone().or_else(|| {
+        std::env::var_os("FAST_UNSTEADY_STAGE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     // No extra compressor pool per storm. Cap simultaneous final images
     // even on large hosts, where each may contain gigabytes of series.
-    // CPU workers (`cpu`) write their own files on their own cores.
-    let workers = if req.cpu.is_some() {
+    // At most one eighth of host RAM, capped at 1 GiB. The byte limit also
+    // covers the jobs being encoded, independently of the queue slot count.
+    let host_gib = crate::advise::local_memory_gib().unwrap_or(4.0);
+    let budget = WriterBudget::new(((host_gib * (1 << 27) as f64) as usize).min(1 << 30));
+    let receipts: Vec<Receipt> = (0..storms).map(|_| Receipt::default()).collect();
+    let workers = if let Some(n) = req.writer_threads {
+        n.min(storms)
+    } else if req.cpu.is_some() {
         0
     } else if req.concurrent {
         fast_unsteady_h5::writer_count().min(storms)
     } else {
         1
     };
-    let (queue, jobs) = std::sync::mpsc::sync_channel(workers.max(1));
+    let flusher = effective_stage_dir
+        .as_ref()
+        .map(|_| Arc::new(AsyncFlusher::new(2, (workers * 2).max(4))));
+    let queue_depth = workers.max(1);
+    let (queue, jobs) = std::sync::mpsc::sync_channel(queue_depth);
     let jobs = Arc::new(std::sync::Mutex::new(jobs));
     let writers: Vec<_> = (0..workers)
         .map(|i| {
@@ -578,26 +981,68 @@ pub fn run(
         })
         .collect();
     drop(jobs);
+    #[cfg(feature = "gpu-amg")]
+    let fork = req
+        .warmup_fork
+        .then(fast_unsteady_2d::swe_elm::step::GpuWarmup::default);
     let one = |k: usize| {
         let t = Instant::now();
-        let code = solve(
-            &req.storm_argv(k),
-            req.cpu.is_none().then_some(Writer {
-                queue: &queue,
-                storm: k,
-                started: t,
-            }),
-        );
+        let (code, provenance) = provenance::collect(|| {
+            let run = || {
+                solve(
+                    &req.storm_argv(k),
+                    Some(Writer {
+                        queue: (workers > 0).then_some(&queue),
+                        budget: &budget,
+                        receipt: receipts[k].clone(),
+                        storm: k,
+                        started: t,
+                        collector: collector.clone(),
+                        flusher: flusher.clone(),
+                    }),
+                )
+            };
+            #[cfg(feature = "gpu-amg")]
+            if let Some(fork) = &fork {
+                fork.run(run)
+            } else {
+                run()
+            }
+            #[cfg(not(feature = "gpu-amg"))]
+            run()
+        });
         StormRun {
             code,
             seconds: t.elapsed().as_secs_f64(),
             gpu_device: storm_device(),
+            provenance,
         }
     };
-    let runs = match &req.cpu {
-        Some(cpu) => cpu.run(storms, &pool, one),
-        None => Ok(run_storms(storms, req.concurrent, &pool, one)),
+    let waves = if req.cluster_storms && req.concurrent {
+        req.cluster_waves(req.cluster_width())
+    } else {
+        vec![(0..storms).collect()]
     };
+    let runs = (|| {
+        let mut placed: Vec<Option<StormRun>> = Vec::new();
+        placed.resize_with(storms, || None);
+        for wave in &waves {
+            let run = |at: usize| one(wave[at]);
+            let wave_runs = match &req.cpu {
+                Some(cpu) => cpu.run(wave.len(), &pool, run)?,
+                None => run_storms(wave.len(), req.concurrent, &pool, run),
+            };
+            for (&k, run) in wave.iter().zip(wave_runs) {
+                placed[k] = Some(run);
+            }
+        }
+        Ok::<Vec<_>, String>(
+            placed
+                .into_iter()
+                .map(|run| run.expect("storm ran in a wave"))
+                .collect(),
+        )
+    })();
     drop(queue);
     let writes: Vec<_> = writers
         .into_iter()
@@ -614,23 +1059,194 @@ pub fn run(
         results[k].code = code;
         results[k].seconds = seconds;
     }
-    let wall = started.elapsed().as_secs_f64();
     let ok = |c: &ExitCode| *c == ExitCode::SUCCESS || *c == warning;
-    let all_ok = results.iter().all(|r| ok(&r.code));
+    let mut receipts: Vec<_> = receipts
+        .into_iter()
+        .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+        .collect();
+    let mut stage_flush_report = serde_json::Value::Null;
+    let mut pool_error = false;
+    if let Some(flusher) = flusher {
+        // The storm and writer threads have all joined, releasing their Arc clones.
+        let flusher = Arc::try_unwrap(flusher).unwrap_or_else(|_| unreachable!("writers joined"));
+        let mut reports = Vec::new();
+        let mut failures = Vec::new();
+        for outcome in flusher.finish_all() {
+            let Some(k) = outcome.storm else {
+                eprintln!(
+                    "fast-unsteady: unassigned flush outcome: {:?}",
+                    outcome.result
+                );
+                pool_error = true;
+                continue;
+            };
+            let outcome = match outcome.result {
+                Ok(report) => {
+                    let result = finalize_flush(&mut receipts[k], &report);
+                    reports.push(report);
+                    result
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(error) = outcome {
+                eprintln!("fast-unsteady: storm {k}: {error}");
+                failures.push(k);
+                mark_failed(&mut receipts[k], &mut results[k], error);
+            }
+        }
+        for (k, receipt) in receipts.iter_mut().enumerate() {
+            if receipt["verdict"] == "staged" {
+                let error = format!(
+                    "missing flush outcome for storm {k}, check {}",
+                    receipt["stage_flush"]["staged_path"]
+                );
+                eprintln!("fast-unsteady: {error}");
+                failures.push(k);
+                mark_failed(receipt, &mut results[k], error);
+            }
+        }
+        failures.sort_unstable();
+        stage_flush_report = json!({
+            "stage_dir": effective_stage_dir,
+            "files_flushed": reports.len(),
+            "failed_storms": failures,
+            "total_bytes": reports.iter().map(|r| r.bytes).sum::<u64>(),
+            "sum_flush_ms": reports.iter().map(|r| r.flush_ms).sum::<f64>(),
+            "max_flush_ms": reports.iter().map(|r| r.flush_ms).fold(0.0f64, f64::max),
+        });
+    }
+    let failed: Vec<_> = (0..storms).filter(|&k| !ok(&results[k].code)).collect();
+    let mut all_ok = !pool_error && failed.is_empty();
+    let mut campaign_pack_report = serde_json::Value::Null;
+    if let (Some(pack_path), Some(collector)) = (&req.campaign_pack, &collector)
+        && let Some(first) = results.iter().position(|r| ok(&r.code))
+    {
+        let t_pack = Instant::now();
+        let write_res = (|| -> fast_unsteady_h5::Result<_> {
+            use fast_unsteady_h5::Error;
+            let mut pack = collector.pack.lock().unwrap_or_else(|e| e.into_inner());
+            pack.retain_storms(|meta| ok(&results[meta.storm_index as usize].code));
+            let _entered = pool.enter();
+            let b = Bundle::open_shared(Path::new(&req.plans[first]), req.geometry_token())
+                .map_err(|e| Error::new(e.to_string()))?;
+            pack.geometry = if let Some(shared) = req.flag_value("--shared-geometry") {
+                PackGeometry::ExternalLink(shared.to_owned())
+            } else {
+                let image = b.shared_geometry("h5.minimal_geometry", || {
+                    fast_unsteady_h5::image::read_open_minimal_geometry(
+                        &b.h5.file,
+                        RUN_PRODUCT_GROUPS,
+                    )
+                })?;
+                PackGeometry::Embedded(image.as_ref().clone())
+            };
+            // Attach bed elevations for lossless dry canonicalization.
+            let (meshes, _) = b.h5.members("Geometry/2D Flow Areas").map_err(Error::new)?;
+            for m in meshes {
+                let p = format!("Geometry/2D Flow Areas/{m}/Cells Minimum Elevation");
+                if let Ok((_, v)) = b.h5.f32_array(&p) {
+                    pack.bed_elevations.insert(m, v);
+                }
+            }
+            b.h5.verify_source().map_err(Error::new)?;
+            if let Some(ref sdir) = effective_stage_dir {
+                let staged_pack = allocate_stage_path(sdir, pack_path)?;
+                let stats = pack.write_to(&staged_pack)?;
+                if collector.pack_only && crate::NDJSON.load(std::sync::atomic::Ordering::Relaxed) {
+                    for receipt in &mut receipts {
+                        if receipt["verdict"] == "collected" {
+                            receipt["verdict"] = json!("staged");
+                            receipt["output_bytes"] = json!(stats.output_bytes);
+                            receipt["stage_flush"] =
+                                json!({"staged_path": staged_pack, "bytes":stats.output_bytes});
+                            crate::print(receipt);
+                        }
+                    }
+                }
+                let report = flush_staged_file(&staged_pack, pack_path, false)?;
+                if collector.pack_only {
+                    for receipt in &mut receipts {
+                        if !receipt.is_null() {
+                            receipt["stage_flush"] = json!({
+                                "mode": "campaign", "bytes": report.bytes,
+                                "method": report.method, "flush_ms": report.flush_ms,
+                            });
+                        }
+                    }
+                }
+                Ok(stats)
+            } else {
+                pack.write_to(pack_path)
+            }
+        })();
+        match write_res {
+            Ok(stats) => {
+                if collector.pack_only {
+                    for receipt in &mut receipts {
+                        if matches!(receipt["verdict"].as_str(), Some("collected" | "staged")) {
+                            receipt["verdict"] = json!("written");
+                            receipt["output_bytes"] = json!(stats.output_bytes);
+                        }
+                    }
+                }
+                campaign_pack_report = json!({
+                    "failed_storms": failed,
+                    "storm_indices": (0..storms).filter(|k| !failed.contains(k)).collect::<Vec<_>>(),
+                    "path": pack_path,
+                    "storms": stats.storms,
+                    "output_bytes": stats.output_bytes,
+                    "write_seconds": t_pack.elapsed().as_secs_f64(),
+                    "geometry_mode": stats.geometry_mode,
+                    "areas": stats.areas.iter().map(|(a, n)| json!({"area": a, "cells": n})).collect::<Vec<_>>(),
+                });
+            }
+            Err(e) => {
+                eprintln!("fast-unsteady: campaign pack {}: {e}", pack_path.display());
+                if collector.pack_only {
+                    for (receipt, run) in receipts.iter_mut().zip(&mut results) {
+                        if ok(&run.code) {
+                            mark_failed(receipt, run, e.to_string());
+                        }
+                    }
+                }
+                campaign_pack_report =
+                    json!({"path": pack_path, "error": e.to_string(), "storms": 0});
+                all_ok = false;
+            }
+        }
+    }
+    // Existing bundle/manifest clients correlate top-level solve documents by
+    // output path. Emit the final receipts in input order, after publication.
+    let emit_receipts = crate::NDJSON.load(std::sync::atomic::Ordering::Relaxed)
+        || args.iter().any(|a| a == "--bundles" || a == "--manifest");
+    if emit_receipts {
+        for receipt in &receipts {
+            if !receipt.is_null() {
+                crate::print(receipt);
+            }
+        }
+    }
+    let wall = started.elapsed().as_secs_f64();
     let per_storm: Vec<_> = results
         .iter()
         .enumerate()
         .map(|(k, r)| {
-            json!({
+            let mut entry = json!({
                 "storm": k,
                 "plan": req.plans[k],
-                "rain_scale": req.scales[k],
-                "out": req.storm_argv(k)[3],
+                "out": if req.pack_only() { json!(req.campaign_pack) } else { json!(req.storm_argv(k)[3]) },
+                "verdict": receipts[k]["verdict"].as_str().unwrap_or(if r.code == ExitCode::from(3) { "refused" } else { "failed" }),
+                "output_bytes": receipts[k]["output_bytes"],
+                "stage_flush": receipts[k]["stage_flush"],
+                "error": receipts[k]["error"],
                 "ok": ok(&r.code),
                 "exit": format!("{:?}", r.code),
+                "exit_code": provenance::exit_number(r.code),
                 "wall_seconds": r.seconds,
                 "gpu_device": r.gpu_device,
-            })
+            });
+            provenance::record_in_batch(&mut entry, r.provenance.as_ref(), req.scales[k]);
+            entry
         })
         .collect();
     let host = pool.stats();
@@ -639,6 +1255,8 @@ pub fn run(
         json!({
             "solve_ensemble": {
                 "mode": if req.concurrent { "concurrent" } else { "sequential" },
+                "cluster_storms": req.cluster_storms,
+                "storm_clusters": waves,
                 "storms": storms,
                 "cpu_packing": req.cpu,
                 "wall_seconds": wall,
@@ -654,6 +1272,11 @@ pub fn run(
                     "values_reused": host.values_reused,
                     "meshes": if req.several_plans() { json!(host.geometries) } else { json!(1) },
                 },
+                "writer_threads": workers,
+                "writer_budget_bytes": budget.limit,
+                "peak_queued_bytes": budget.peak(),
+                "stage_flush": stage_flush_report,
+                "campaign_pack": campaign_pack_report,
                 "per_storm": per_storm,
                 "unqualified": true,
             }
@@ -675,21 +1298,156 @@ mod tests {
     }
 
     #[test]
+    fn cluster_storms_partitions_a_heterogeneous_atlas14_ladder() {
+        // 2-yr through 500-yr style ladder on one plan: no wave mixes storms whose
+        // peaks differ by more than HOMOGENEITY_RATIO, and every storm runs once.
+        let req = parse(&s(&[
+            "plan.hdf",
+            "--rain-scales",
+            "0.4,0.55,0.8,1.0,1.6,2.4,3.6,5.4",
+            "--out-dir",
+            "out",
+            "--cluster-storms",
+        ]))
+        .unwrap();
+        assert!(req.cluster_storms);
+        let waves = req.cluster_waves(1);
+        assert!(waves.len() > 1, "the ladder must split: {waves:?}");
+        let mut seen: Vec<usize> = waves.iter().flatten().copied().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..req.storms()).collect::<Vec<_>>());
+        for wave in &waves {
+            let peaks: Vec<f64> = wave.iter().map(|&k| req.scales[k].unwrap()).collect();
+            let (lo, hi) = (
+                peaks.iter().copied().fold(f64::INFINITY, f64::min),
+                peaks.iter().copied().fold(0.0, f64::max),
+            );
+            assert!(hi <= lo * HOMOGENEITY_RATIO, "mixed wave {peaks:?}");
+        }
+        // Clustering never rewrites a storm: its command line is the unclustered one.
+        let plain = parse(&s(&[
+            "plan.hdf",
+            "--rain-scales",
+            "0.4,0.55,0.8,1.0,1.6,2.4,3.6,5.4",
+            "--out-dir",
+            "out",
+        ]))
+        .unwrap();
+        for k in 0..req.storms() {
+            assert_eq!(req.storm_argv(k), plain.storm_argv(k), "storm {k}");
+        }
+    }
+
+    #[test]
+    fn cluster_storms_keeps_homogeneous_storms_and_plans_together() {
+        let one_wave = parse(&s(&[
+            "plan.hdf",
+            "--rain-scales",
+            "1.0,1.1,1.2,1.4",
+            "--out-dir",
+            "out",
+            "--cluster-storms",
+        ]))
+        .unwrap();
+        assert_eq!(one_wave.cluster_waves(1).len(), 1);
+        // Plan paths do not split the common mesh into separate waves.
+        let two_plans = parse(&s(&[
+            "--bundles",
+            "a.hdf,b.hdf",
+            "--rain-scales",
+            "1.0,1.0",
+            "--out-dir",
+            "out",
+            "--cluster-storms",
+        ]))
+        .unwrap();
+        assert_eq!(two_plans.cluster_waves(1), [vec![0, 1]]);
+    }
+
+    #[test]
+    fn clustering_defaults_to_resident_only_and_fills_devices() {
+        let base = s(&[
+            "--bundles",
+            "a,b,c,d,e",
+            "--out-dir",
+            "out",
+            "--rain-scales",
+            "1,2,4,8,16",
+        ]);
+        let mut gpu = base.clone();
+        gpu.extend(s(&["--solver", "gpu-amg-vram"]));
+        assert!(!parse(&base).unwrap().cluster_storms);
+        let req = parse(&gpu).unwrap();
+        assert!(req.cluster_storms);
+        assert_eq!(req.cluster_waves(2), [vec![0, 1], vec![2, 3, 4]]);
+        assert!(
+            parse(&[base.clone(), s(&["--cluster-storms"])].concat())
+                .unwrap()
+                .cluster_storms
+        );
+        assert!(
+            !parse(&[gpu, s(&["--no-cluster-storms"])].concat())
+                .unwrap()
+                .cluster_storms
+        );
+        assert!(parse(&base).unwrap().cpu_fork);
+        assert!(
+            !parse(&[base, s(&["--no-warmup-fork"])].concat())
+                .unwrap()
+                .cpu_fork
+        );
+    }
+
+    #[test]
+    fn gpu_fork_uses_the_checked_mesh_and_consumes_its_flag() {
+        let args = |plans| {
+            s(&[
+                "--bundles",
+                plans,
+                "--warmup-fork",
+                "--solver",
+                "gpu-amg-vram",
+                "--allow-unqualified-feature",
+                "solver.gpu_swe",
+                "--out-dir",
+                "out",
+            ])
+        };
+        let request = parse(&args("a,b"));
+        #[cfg(feature = "gpu-amg")]
+        {
+            let request = request.unwrap();
+            assert!(request.warmup_fork);
+            assert!(!request.storm_argv(0).iter().any(|v| v == "--warmup-fork"));
+        }
+        #[cfg(not(feature = "gpu-amg"))]
+        assert!(request.is_err());
+    }
+
+    #[test]
     fn the_writer_drains_and_attributes_failures_to_the_right_storm() {
         let (queue, jobs) = std::sync::mpsc::sync_channel(1);
         let worker =
             std::thread::spawn(move || write_results(Arc::new(std::sync::Mutex::new(jobs))));
+        let budget = WriterBudget::new(32);
         for k in [2, 0, 1] {
             let writer = Writer {
-                queue: &queue,
+                queue: Some(&queue),
+                budget: &budget,
+                receipt: Receipt::default(),
                 storm: k,
                 started: Instant::now(),
+                collector: None,
+                flusher: None,
             };
             assert_eq!(
-                writer.submit(move || match k {
-                    2 => ExitCode::FAILURE,
-                    0 => panic!("encoder failed"),
-                    _ => ExitCode::from(4),
+                writer.submit(24, move || {
+                    assert!(crate::provenance::in_batch());
+                    match k {
+                        2 => ExitCode::FAILURE,
+                        0 => panic!("encoder failed"),
+                        _ => ExitCode::from(4),
+                    }
                 }),
                 ExitCode::SUCCESS
             );
@@ -709,6 +1467,25 @@ mod tests {
                 (1, ExitCode::from(4))
             ]
         );
+    }
+
+    #[test]
+    fn writer_budget_admits_an_oversized_result_only_in_isolation() {
+        let budget = WriterBudget::new(100);
+        let permit = budget.reserve(80);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let budget = &budget;
+            scope.spawn(move || tx.send(budget.reserve(120)).unwrap());
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(30))
+                    .is_err()
+            );
+            drop(permit);
+            drop(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        });
+        assert_eq!(budget.peak(), 120);
+        assert_eq!(budget.usage.lock().unwrap().bytes, 0);
     }
 
     #[test]
@@ -739,6 +1516,66 @@ mod tests {
                 .switches
                 .envelope_only
         );
+        let slim = parse(&s(&[
+            "plan",
+            "--out-dir",
+            "out",
+            "--rain-scales",
+            "1,2",
+            "--output-profile",
+            "fim-slim",
+            "--shared-geometry",
+            "geom.hdf",
+            "--slim-deflate-level",
+            "1",
+            "--extra-series",
+            "Face Cumulative Volume",
+            "--writer-threads",
+            "4",
+        ]))
+        .unwrap();
+        assert_eq!(slim.writer_threads, Some(4));
+        let parsed = super::super::parse(&slim.storm_argv(0)[1..]).unwrap();
+        assert_eq!(parsed.output_profile, super::super::OutputProfile::FimSlim);
+        assert_eq!(parsed.shared_geometry.as_deref(), Some("geom.hdf"));
+        assert_eq!(parsed.slim_deflate_level, Some(1));
+        assert_eq!(parsed.extra_series, vec!["Face Cumulative Volume"]);
+
+        let pack = parse(&s(&[
+            "plan",
+            "--out-dir",
+            "out",
+            "--rain-scales",
+            "1,2",
+            "--campaign-pack",
+            "out/pack.h5",
+        ]))
+        .unwrap();
+        assert_eq!(pack.campaign_pack, Some(PathBuf::from("out/pack.h5")));
+        assert!(pack.pack_only());
+        assert!(
+            super::super::parse(&pack.storm_argv(0)[1..])
+                .unwrap()
+                .switches
+                .envelope_only
+        );
+    }
+
+    #[test]
+    fn the_warm_up_fork_defaults_on_and_can_be_disabled() {
+        let base = ["plan", "--out-dir", "out", "--rain-scales", "1,2"];
+        for (flags, on) in [
+            (&["--warmup-fork"][..], true),
+            (&[][..], true),
+            (&["--no-warmup-fork"][..], false),
+        ] {
+            let r = parse(&s(&[&base[..], flags].concat())).unwrap();
+            for k in 0..2 {
+                let argv = r.storm_argv(k);
+                let switches = super::super::parse(&argv[1..]).unwrap().switches;
+                assert_eq!(switches.warmup_fork, on);
+            }
+        }
     }
 
     #[test]
@@ -861,6 +1698,7 @@ mod tests {
                     code: ExitCode::SUCCESS,
                     seconds: k as f64,
                     gpu_device: None,
+                    provenance: None,
                 }
             });
             let codes: Vec<_> = results.iter().map(|r| r.code).collect();
@@ -898,7 +1736,8 @@ mod tests {
                 "--out",
                 &out.to_string_lossy(),
                 "--x",
-                "x01"
+                "x01",
+                "--warmup-fork"
             ])
         );
         let scaled = parse(&s(&[
@@ -911,7 +1750,10 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(scaled.scales, [Some(1.0), Some(0.5)]);
-        assert_eq!(scaled.storm_argv(1)[4..], s(&["--rain-scale", "0.5"]));
+        assert_eq!(
+            scaled.storm_argv(1)[4..],
+            s(&["--rain-scale", "0.5", "--warmup-fork"])
+        );
         let wrong_count = ["--bundles", "a,b", "--rain-scales", "1", "--out-dir", "d"];
         assert!(parse(&s(&wrong_count)).is_err());
         assert!(parse(&s(&["p", "--bundles", "a,b", "--out-dir", "d"])).is_err());

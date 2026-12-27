@@ -8,8 +8,8 @@
 //! loop.
 
 use rayon::ThreadPool;
-use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Items per parallel task and per reduction chunk. Fixed, so chunk boundaries
 /// never depend on the thread count.
@@ -19,17 +19,20 @@ pub(crate) const GRAIN: usize = 256;
 /// a loop runs in parallel only when it has enough items to repay that.
 #[derive(Clone, Copy)]
 pub(crate) enum Cost {
-    /// Characteristic traces and velocity fits: 100 ns or more per item.
+    /// Characteristic traces and face hydraulics: ~200+ ns per item.
     Heavy,
-    /// Diffusion-wave assembly: a few nanoseconds per face or cell.
+    /// Assembly, velocity fits, and continuity rows: ~20-80 ns per item.
     Light,
+    /// Sequential copies, fills, and streaming reductions: a few ns per item.
+    Memory,
 }
 
 impl Cost {
     fn minimum_items(self) -> usize {
         match self {
-            Cost::Heavy => 512,
+            Cost::Heavy => 8192,
             Cost::Light => 8192,
+            Cost::Memory => 65_536,
         }
     }
 }
@@ -43,7 +46,11 @@ pub(crate) fn run_length(pool: &ThreadPool, len: usize) -> usize {
 /// Run `body` on every part, the first on the calling thread and the rest on the pool.
 /// Parts own disjoint data, so the result does not depend on where or when each runs.
 /// The calling thread stays the driver, with its thread-local solver settings.
-pub(crate) fn run_parts<T: Send>(pool: &ThreadPool, parts: Vec<T>, body: impl Fn(T) + Sync) {
+pub(crate) fn run_parts<T: Send>(
+    pool: &ThreadPool,
+    parts: impl IntoIterator<Item = T>,
+    body: impl Fn(T) + Sync,
+) {
     let body = &body;
     pool.in_place_scope(|scope| {
         let mut parts = parts.into_iter();
@@ -80,6 +87,56 @@ pub(crate) fn pool_for(
     workers.filter(|_| len >= minimum)
 }
 
+/// Chunk size for dynamic work-stealing over `len` items across `pool` plus the caller.
+#[inline]
+fn work_chunk(pool: &ThreadPool, cost: Cost, len: usize) -> usize {
+    if FORCE_PARALLEL.load(Ordering::Relaxed) {
+        return GRAIN;
+    }
+    let threads = pool.current_num_threads() + 1;
+    let max_chunk = match cost {
+        Cost::Heavy => 1024,
+        Cost::Light => 4096,
+        Cost::Memory => 16_384,
+    };
+    len.div_ceil(threads * 8).clamp(GRAIN, max_chunk)
+}
+
+/// Run `body(start..end)` over disjoint ranges covering `0..len`, using the calling thread plus
+/// the pool's threads with lock-free dynamic chunk claiming and zero heap allocation.
+pub(crate) fn for_chunks(
+    workers: Option<&ThreadPool>,
+    cost: Cost,
+    len: usize,
+    body: impl Fn(Range<usize>) + Sync + Send,
+) {
+    if len == 0 {
+        return;
+    }
+    match pool_for(workers, len, cost) {
+        Some(pool) => {
+            let chunk = work_chunk(pool, cost, len);
+            let next = AtomicUsize::new(0);
+            let body = &body;
+            let worker = || loop {
+                let start = next.fetch_add(chunk, Ordering::Relaxed);
+                if start >= len {
+                    break;
+                }
+                let end = (start + chunk).min(len);
+                body(start..end);
+            };
+            pool.in_place_scope(|scope| {
+                for _ in 0..pool.current_num_threads() {
+                    scope.spawn(|_| worker());
+                }
+                worker();
+            });
+        }
+        None => body(0..len),
+    }
+}
+
 /// Apply `body(index, item)` to every item.
 pub(crate) fn each_mut<T: Send>(
     workers: Option<&ThreadPool>,
@@ -87,19 +144,42 @@ pub(crate) fn each_mut<T: Send>(
     items: &mut [T],
     body: impl Fn(usize, &mut T) + Sync + Send,
 ) {
-    match pool_for(workers, items.len(), cost) {
-        Some(pool) => pool.install(|| {
-            items
-                .par_iter_mut()
-                .with_min_len(GRAIN)
-                .enumerate()
-                .for_each(|(i, item)| body(i, item));
-        }),
+    let len = items.len();
+    match pool_for(workers, len, cost) {
+        Some(pool) => {
+            let out = DisjointSlice::new(items);
+            let body = &body;
+            for_chunks(Some(pool), cost, len, |range| {
+                // SAFETY: `for_chunks` yields disjoint ranges inside `0..len`.
+                let slice = unsafe { out.range_mut(range.clone()) };
+                for (offset, item) in slice.iter_mut().enumerate() {
+                    body(range.start + offset, item);
+                }
+            });
+        }
         None => {
             for (i, item) in items.iter_mut().enumerate() {
                 body(i, item);
             }
         }
+    }
+}
+
+/// Apply `body(start, run)` to consecutive runs that cover `items`; `start` is the index of the
+/// run's first item. Without a pool there is one run, so a plain loop over it is the serial loop.
+pub(crate) fn each_run<T: Send>(
+    workers: Option<&ThreadPool>,
+    cost: Cost,
+    items: &mut [T],
+    body: impl Fn(usize, &mut [T]) + Sync,
+) {
+    match pool_for(workers, items.len(), cost) {
+        Some(pool) => {
+            let length = run_length(pool, items.len());
+            let runs = items.chunks_mut(length).enumerate();
+            run_parts(pool, runs, |(i, run)| body(i * length, run));
+        }
+        None => body(0, items),
     }
 }
 
@@ -112,7 +192,14 @@ pub(crate) fn for_each<K: Sync>(
     body: impl Fn(&K) + Sync + Send,
 ) {
     match pool_for(workers, keys.len(), cost) {
-        Some(pool) => pool.install(|| keys.par_iter().with_min_len(GRAIN).for_each(body)),
+        Some(pool) => {
+            let body = &body;
+            for_chunks(Some(pool), cost, keys.len(), |range| {
+                for key in &keys[range] {
+                    body(key);
+                }
+            });
+        }
         None => keys.iter().for_each(body),
     }
 }
@@ -126,7 +213,14 @@ pub(crate) fn for_range(
     body: impl Fn(usize) + Sync + Send,
 ) {
     match pool_for(workers, len, cost) {
-        Some(pool) => pool.install(|| (0..len).into_par_iter().with_min_len(GRAIN).for_each(body)),
+        Some(pool) => {
+            let body = &body;
+            for_chunks(Some(pool), cost, len, |range| {
+                for i in range {
+                    body(i);
+                }
+            });
+        }
         None => (0..len).for_each(body),
     }
 }
@@ -166,6 +260,7 @@ impl<'a, T> DisjointSlice<'a, T> {
     /// # Safety
     /// While the returned reference lives, no other call may use the same `index`.
     #[allow(clippy::mut_from_ref)]
+    #[inline]
     pub(crate) unsafe fn element(&self, index: usize) -> &'a mut T {
         assert!(
             index < self.len,
@@ -174,6 +269,22 @@ impl<'a, T> DisjointSlice<'a, T> {
         );
         // SAFETY: in bounds, and exclusive per the contract.
         unsafe { &mut *self.start.add(index) }
+    }
+
+    /// Disjoint sub-slice `range`.
+    ///
+    /// # Safety
+    /// While the returned slice lives, no other call may overlap `range`.
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    pub(crate) unsafe fn range_mut(&self, range: Range<usize>) -> &'a mut [T] {
+        assert!(
+            range.start <= range.end && range.end <= self.len,
+            "disjoint slice range {range:?} out of {}",
+            self.len
+        );
+        // SAFETY: in bounds, and exclusive per the contract.
+        unsafe { std::slice::from_raw_parts_mut(self.start.add(range.start), range.len()) }
     }
 }
 
@@ -190,16 +301,31 @@ pub(crate) fn ordered_scan<T: Send>(
     const CHUNK: usize = GRAIN * 16;
     match pool_for(workers, len, cost).filter(|_| len > CHUNK) {
         Some(pool) => {
-            let chunks: Vec<_> = (0..len.div_ceil(CHUNK)).collect();
-            let parts: Vec<T> = pool.install(|| {
-                chunks
-                    .par_iter()
-                    .map(|&c| scan(c * CHUNK..((c + 1) * CHUNK).min(len)))
-                    .collect()
+            let chunk_count = len.div_ceil(CHUNK);
+            let mut parts: Vec<Option<T>> = (0..chunk_count).map(|_| None).collect();
+            let out = DisjointSlice::new(&mut parts);
+            let next = AtomicUsize::new(0);
+            let scan = &scan;
+            let worker = || loop {
+                let c = next.fetch_add(1, Ordering::Relaxed);
+                if c >= chunk_count {
+                    break;
+                }
+                let start = c * CHUNK;
+                let end = (start + CHUNK).min(len);
+                let value = scan(start..end);
+                // SAFETY: each chunk index `c` is claimed at most once.
+                *unsafe { out.element(c) } = Some(value);
+            };
+            pool.in_place_scope(|scope| {
+                for _ in 0..pool.current_num_threads() {
+                    scope.spawn(|_| worker());
+                }
+                worker();
             });
-            let mut parts = parts.into_iter();
-            let first = parts.next().expect("at least one chunk");
-            parts.fold(first, join)
+            let mut iter = parts.into_iter().map(|slot| slot.expect("scanned chunk"));
+            let first = iter.next().expect("at least one chunk");
+            iter.fold(first, join)
         }
         None => scan(0..len),
     }

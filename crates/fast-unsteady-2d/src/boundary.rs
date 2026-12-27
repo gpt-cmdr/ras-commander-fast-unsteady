@@ -110,6 +110,11 @@ impl Hydrograph {
         }
     }
 
+    /// Start the series `seconds` later: time zero then takes the ordinate of that time.
+    fn advance(&mut self, seconds: f64) {
+        self.origin_seconds -= seconds;
+    }
+
     /// Calendar-aligned interpolation. The time is in seconds from simulation start.
     pub fn at(&self, seconds: f64) -> f64 {
         if let Ordinates::Linked(series) = &self.values
@@ -246,9 +251,22 @@ impl InternalLine {
     }
 }
 
-/// Seed physical cells from initial-stage boundary lines, through faces below
-/// the prescribed stage. Unconnected cells start at their bed inverts.
+/// Seed each cell on an initial-stage line up to the prescribed level, even
+/// behind a raised perimeter face (a 1.13M-cell estuary plan). Only propagation
+/// from those cells into the mesh requires a submerged connecting face.
 pub fn initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
+    seeded_stage(mesh, boundaries, false)
+}
+
+/// [`initial_stage`] with every cell along a line seeded, also behind a boundary face whose
+/// invert is above the stage: HEC-RAS 7.0.2 starts all 27 such cells of a 1.1M-cell plan at the
+/// coast stage. Two of them have no lower face to a seeded neighbour, so [`initial_stage`] leaves
+/// them dry. In use for SWE-ELM with theta below one; the other forms keep their graded starts.
+pub(crate) fn whole_line_initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
+    seeded_stage(mesh, boundaries, true)
+}
+
+fn seeded_stage(mesh: &Mesh, boundaries: &[BoundaryLine], whole_line: bool) -> Vec<f64> {
     let mut stage: Vec<_> = mesh.cells[..mesh.physical_cell_count]
         .iter()
         .map(|cell| f64::from(cell.minimum_elevation))
@@ -265,9 +283,8 @@ pub fn initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
         let water_surface = series.at(0.0);
         for face in &boundary.faces {
             let (cell, _) = mesh.boundary_cell(face.index).unwrap();
-            if water_surface > f64::from(mesh.faces[face.index].minimum_elevation)
-                && water_surface > stage[cell]
-            {
+            let open = water_surface > f64::from(mesh.faces[face.index].minimum_elevation);
+            if (whole_line || open) && water_surface > stage[cell] {
                 stage[cell] = water_surface;
                 pending.push(cell);
             }
@@ -287,6 +304,25 @@ pub fn initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
         }
     }
     stage
+}
+
+/// Start every hydrograph `seconds` later ([`Hydrograph::advance`]).
+pub(crate) fn advance(
+    boundaries: &mut [Vec<BoundaryLine>],
+    internal: &mut [Vec<InternalLine>],
+    seconds: f64,
+) {
+    for line in boundaries.iter_mut().flatten() {
+        match &mut line.kind {
+            BoundaryKind::Flow { series, .. } | BoundaryKind::Stage { series, .. } => {
+                series.advance(seconds);
+            }
+            BoundaryKind::NormalDepth { .. } => {}
+        }
+    }
+    for line in internal.iter_mut().flatten() {
+        line.series.advance(seconds);
+    }
 }
 
 pub fn read(bundle: &Bundle, geometry: &Geometry) -> Result<Vec<Vec<BoundaryLine>>, String> {
@@ -410,12 +446,12 @@ pub(crate) fn read_with_reach(
                         Some(linked) => Hydrograph::linked(linked, start)?,
                         None => read_hydrograph(bundle, &path, &attrs, start)?,
                     },
-                    energy_slope: positive(
-                        attrs
-                            .get("EG Slope For Distributing Flow")
-                            .and_then(Value::as_f64),
-                    )
-                    .ok_or_else(|| format!("{path}: missing or invalid energy slope"))?,
+                    // Zero splits the flow equally (`forcing::distribute_flow`).
+                    energy_slope: attrs
+                        .get("EG Slope For Distributing Flow")
+                        .and_then(Value::as_f64)
+                        .filter(|slope| slope.is_finite() && *slope >= 0.0)
+                        .ok_or_else(|| format!("{path}: missing or invalid energy slope"))?,
                 },
                 "Stage Hydrographs" => BoundaryKind::Stage {
                     series: read_hydrograph(bundle, &path, &attrs, start)?,
@@ -492,6 +528,51 @@ fn read_hydrograph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::{Cell, Face, OrientedFace};
+
+    /// Cell 0 lies behind a boundary face at 5 ft and next to cell 1 across a face at 2 ft. A
+    /// stage of 4 ft starts it, and the cell beyond, only with the whole line seeded.
+    #[test]
+    fn a_whole_line_start_seeds_cells_behind_high_faces() {
+        let cell = |faces| Cell {
+            center: [0.0; 2],
+            minimum_elevation: 1.0,
+            surface_area: 1.0,
+            faces,
+        };
+        let face = |cells, minimum_elevation| Face {
+            cells,
+            points: [0, 1],
+            unit_normal: [1.0, 0.0],
+            length: 1.0,
+            minimum_elevation,
+        };
+        let entry = |face, orientation| OrientedFace { face, orientation };
+        let mesh = Mesh::with_edge_vectors(
+            vec![cell(0..2), cell(2..3), cell(3..3)],
+            vec![face([0, 2], 5.0), face([0, 1], 2.0)],
+            vec![[0.0, 0.0], [0.0, 1.0]],
+            2,
+            vec![entry(0, 1), entry(1, 1), entry(1, -1)],
+        );
+        let line = |stage: f32| BoundaryLine {
+            name: "Coast".into(),
+            kind: BoundaryKind::Stage {
+                series: Hydrograph::from_points(vec![0.0, 24.0], vec![stage, stage]),
+                use_initial_stage: true,
+            },
+            faces: vec![BoundaryFace {
+                index: 0,
+                fraction: 1.0,
+            }],
+        };
+        assert_eq!(initial_stage(&mesh, &[line(4.0)]), [1.0, 1.0]);
+        assert_eq!(whole_line_initial_stage(&mesh, &[line(4.0)]), [4.0, 4.0]);
+        // Above the boundary face the two starts agree, and below the bed neither wets.
+        assert_eq!(initial_stage(&mesh, &[line(6.0)]), [6.0, 6.0]);
+        assert_eq!(whole_line_initial_stage(&mesh, &[line(6.0)]), [6.0, 6.0]);
+        assert_eq!(whole_line_initial_stage(&mesh, &[line(0.5)]), [1.0, 1.0]);
+    }
 
     /// Silver Creek p10's Subbasin-19 crosses two cells; each takes the line flow times its part
     /// of the line's length, in binary32, ramped by the warm-up weight as a flow line is.

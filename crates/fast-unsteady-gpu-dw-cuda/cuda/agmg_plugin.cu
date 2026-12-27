@@ -16,12 +16,17 @@
 //     coarsest dense Cholesky (100% immune to FP32 diagonal absorption at 1e16x contrast).
 //   - Pre-allocation VRAM MemoryBudget enforcement with clean error reporting (never exits).
 
+#ifndef FU_GPU_AGMG_EXPORTS
 #define FU_GPU_AGMG_EXPORTS
+#endif
 #include "agmg_plugin.h"
 #include "agmg_internal.h"
+#include "env_settings.h"
 #include "rebuild_backoff.h"
+#include "cert_enclosure.h"
 
 #include <cuda_runtime.h>
+#include "cuda_device_scope.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -33,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <string>
@@ -163,6 +169,13 @@ static int32_t cuda_fail(std::string* slot, cudaError_t err, const char* expr, i
     return FU_GPU_AGMG_ERR_CUDA;
 }
 
+// Propagate a checked nested launch without discarding the original diagnostic.
+#define GPU_RETURN_IF_ERROR(call)                  \
+    do {                                           \
+        const int32_t rc__ = (call);               \
+        if (rc__ != FU_GPU_AGMG_OK) return rc__;   \
+    } while (0)
+
 #define CUDA_TRY(slot_ptr, call)                                  \
     do {                                                          \
         cudaError_t err__ = (call);                               \
@@ -177,27 +190,33 @@ static inline uint64_t f64_bits(double v) {
     return b;
 }
 
-// Wall time of each stage of the host hierarchy rebuilds of one handle. Printed when the handle is
-// destroyed if FAST_UNSTEADY_GPU_REBUILD_STATS is set.
+// Wall time of each stage of the hierarchy rebuilds of one handle. Printed when the handle is
+// destroyed if FAST_UNSTEADY_GPU_REBUILD_STATS is set. In a rebuild on the device, LISTS is the
+// device's part of the pairing with its download, PAIRWISE the host's greedy loop, and GALERKIN the
+// device products (`agmg_setup.cuh`).
 struct RebuildTimes {
-    enum Stage { READBACK, EXPAND, PAIRWISE, GALERKIN, LOCK, RELEASE, UPLOAD, FINISH, STAGES };
+    enum Stage { READBACK, EXPAND, LISTS, PAIRWISE, GALERKIN, LOCK, RELEASE, UPLOAD, FINISH, STAGES };
     double ms[STAGES] = {};
     uint64_t rebuilds = 0;
+    uint64_t on_device = 0;
 
     void add(const RebuildTimes& other) {
         for (int s = 0; s < STAGES; ++s) ms[s] += other.ms[s];
         rebuilds += other.rebuilds;
+        on_device += other.on_device;
     }
 
     void print(const char* label) const {
-        if (rebuilds == 0 || !std::getenv("FAST_UNSTEADY_GPU_REBUILD_STATS")) return;
+        if (rebuilds == 0 || !fu_env::flag_on("FAST_UNSTEADY_GPU_REBUILD_STATS")) return;
         double total = 0.0;
         for (double v : ms) total += v;
         std::fprintf(stderr,
-                     "%s rebuilds: %llu, %.1f ms total; readback %.1f, expand %.1f, pairwise "
-                     "%.1f, galerkin %.1f, lock %.1f, release %.1f, upload %.1f, finish %.1f\n",
-                     label, static_cast<unsigned long long>(rebuilds), total, ms[READBACK], ms[EXPAND],
-                     ms[PAIRWISE], ms[GALERKIN], ms[LOCK], ms[RELEASE], ms[UPLOAD], ms[FINISH]);
+                     "%s rebuilds: %llu (%llu on the device), %.1f ms total; readback %.1f, expand "
+                     "%.1f, lists %.1f, pairwise %.1f, galerkin %.1f, lock %.1f, release %.1f, "
+                     "upload %.1f, finish %.1f\n",
+                     label, static_cast<unsigned long long>(rebuilds),
+                     static_cast<unsigned long long>(on_device), total, ms[READBACK], ms[EXPAND],
+                     ms[LISTS], ms[PAIRWISE], ms[GALERKIN], ms[LOCK], ms[RELEASE], ms[UPLOAD], ms[FINISH]);
     }
 };
 
@@ -206,10 +225,11 @@ struct RebuildClock {
     RebuildTimes* times;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     explicit RebuildClock(RebuildTimes* t) : times(t) {}
+    // STAGES drops the time: another clock has charged it.
     void mark(RebuildTimes::Stage stage) {
         if (!times) return;
         const auto now = std::chrono::steady_clock::now();
-        times->ms[stage] += std::chrono::duration<double, std::milli>(now - last).count();
+        if (stage != RebuildTimes::STAGES) times->ms[stage] += std::chrono::duration<double, std::milli>(now - last).count();
         last = now;
     }
 };
@@ -237,10 +257,8 @@ class HostTeam {
     explicit HostTeam(int32_t rows) {
         const int active = live().fetch_add(1) + 1;
         int n = (rows < 16384) ? 1 : std::min(8, std::max(1, host_cpus() / active));
-        if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_HOST_THREADS")) {
-            const long v = std::strtol(e, nullptr, 10);
-            if (v >= 1 && v <= 64) n = static_cast<int>(v);
-        }
+        fu_env::Reader env;
+        read_size(env, n);
         size_ = n;
         for (int w = 1; w < n; ++w) workers_.emplace_back([this, w] { work(w); });
     }
@@ -257,6 +275,11 @@ class HostTeam {
     HostTeam& operator=(const HostTeam&) = delete;
 
     int size() const { return size_; }
+
+    // The team size of the environment. A handle is not created when it is unusable.
+    static void read_size(fu_env::Reader& env, int& n) {
+        env.integer("FAST_UNSTEADY_GPU_AMG_HOST_THREADS", 1, 64, n);
+    }
 
     // Calls f(part, worker) once for every part in [0, parts), then returns.
     void run(int parts, const std::function<void(int, int)>& f) {
@@ -349,6 +372,10 @@ struct HostLevel {
     std::vector<int32_t> coarse_src_ptr;
     std::vector<int32_t> coarse_src_idx;
     int32_t n_coarse = 0;
+    // Lengths of `agg_members` and `coarse_src_idx`. A level built on the device has these and the
+    // sizes in `A`, and empty arrays.
+    int32_t n_members = 0;
+    int32_t n_src = 0;
 };
 
 static void populate_csr_diags(HostCsr& M, HostTeam& team) {
@@ -791,8 +818,22 @@ static int32_t single_pairwise_pass(const HostCsr& A,
     return n_agg;
 }
 
+// Give every pass-1 aggregate the second pass left out (-1) its own coarse row. A pair of cells
+// joined only to each other has no neighbour after the first pass; left out of the coarse grid, its
+// common mode has only the fine smoother, which damps it by storage over conductance a sweep (the
+// host's `keep_isolated_aggregates`, `amg.rs`). Both rebuilds, host and device, call this.
+static int32_t keep_isolated_aggregates(int32_t* agg2, int32_t n1, int32_t count) {
+    for (int32_t i = 0; i < n1; ++i) {
+        if (agg2[i] < 0) agg2[i] = count++;
+    }
+    return count;
+}
+
 // Most polish passes after a solve whose true residual misses tolerance.
 static constexpr int POLISH_ROUNDS = 8;
+// Rounds, and iterations in each, that a solution failing the enclosure check gets to pass it.
+static constexpr int ENCLOSURE_ROUNDS = 3;
+static constexpr int ENCLOSURE_ITERS = 8;
 
 static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
                                                    double beta,
@@ -828,6 +869,7 @@ static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
         if (n1 > coarsest_max) {
             std::vector<int32_t> agg2;
             int32_t n2 = single_pairwise_pass(Ahalf, beta, mu_max, agg2, team);
+            n2 = keep_isolated_aggregates(agg2.data(), n1, n2);
             if (n2 > 0 && n2 < static_cast<int32_t>(0.85 * n1)) {
                 agg_final.resize(Af.n);
                 for (int32_t i = 0; i < Af.n; ++i) {
@@ -850,12 +892,14 @@ static std::vector<HostLevel> build_agmg_hierarchy(HostCsr&& fine_a,
         levels[l].agg = std::move(agg_final);
         levels[l].agg_ptr = std::move(agg_ptr);
         levels[l].agg_members = std::move(agg_members);
+        levels[l].n_members = static_cast<int32_t>(levels[l].agg_members.size());
         levels[l].n_coarse = n_coarse;
 
         HostLevel next_lvl;
         next_lvl.A = std::move(Ac);
         next_lvl.coarse_src_ptr = std::move(coarse_src_ptr);
         next_lvl.coarse_src_idx = std::move(coarse_src_idx);
+        next_lvl.n_src = static_cast<int32_t>(next_lvl.coarse_src_idx.size());
         levels.push_back(std::move(next_lvl));
     }
     return levels;
@@ -1224,8 +1268,10 @@ __global__ void cert_wmax_final_kernel(int num_blocks,
 //   rho = max_{k not in S} (|r_k| + sum_{j in S} (-A_kj) delta_j) / s_k,
 // the barrier b = rho on the complement and rho + delta_j on S satisfies A b >= |r|, so
 // |e_i| <= rho + max_j delta_j for every i, also where s_j = 0 (machine-checked:
-// `schur_collatz_sliver_bound`). A row of the complement with no margin is accepted only when
-// its own residual and transfer are exactly zero (then (A b)_k >= 0 = |r_k| holds there).
+// `schur_collatz_sliver_bound`). A row of the complement with no margin gives 1e308, also when its
+// residual and transfer are zero: the row sum of the stored matrix can be negative there, and then
+// (A b)_k >= 0 does not hold. (Accepting such a row certified 1e-7 ft on a 3-cell
+// chain whose error is 1.8e9 ft: `test_no_margin_row` in test_cert_rtz.cu.)
 // Fix 1 is the same bound with S empty. Non-finite terms and a positive off-diagonal (A not
 // a Z-matrix) give 1e308, which no tolerance accepts.
 // ----------------------------------------------------------------------------
@@ -1307,7 +1353,7 @@ __global__ void cert_schur_collatz_partial_kernel(int n,
         } else {
             const double w = inv_s[i];
             if (w < 0.0) {
-                v_rho = (ri == 0.0 && transfer == 0.0) ? 0.0 : 1.0e308;
+                v_rho = 1.0e308;
             } else {
                 const double t = (ri + transfer) * w;
                 v_rho = isfinite(t) ? t : 1.0e308;
@@ -1358,6 +1404,43 @@ __global__ void cert_schur_collatz_final_kernel(int num_blocks,
         double c = (rho >= 1.0e308 || del >= 1.0e308) ? 1.0e308 : (rho + del) * (1.0 + 1e-12);
         *out = isfinite(c) ? c : 1.0e308;
     }
+}
+
+// The enclosure check (`cert_enclosure.h`), run on the solution a solve is about to return. The half
+// width to try off the slivers is what the largest sliver lift leaves of the tolerance.
+__global__ void cert_enclosure_base_kernel(int num_blocks, const double* __restrict__ in_delta,
+                                           double tol, double* __restrict__ base) {
+    __shared__ double s_del[256];
+    double a = 0.0;
+    for (int k = threadIdx.x; k < num_blocks; k += blockDim.x) a = fmax(a, in_delta[k]);
+    s_del[threadIdx.x] = a;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (static_cast<int>(threadIdx.x) < stride) {
+            s_del[threadIdx.x] = fmax(s_del[threadIdx.x], s_del[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *base = (tol - s_del[0]) * 0.999;
+}
+
+// `failed` (zeroed before) counts the rows not shown; 0 certifies `x`. About one product's memory traffic.
+__global__ void cert_enclosure_kernel(int n,
+                                      const int32_t* __restrict__ row_ptr,
+                                      const int32_t* __restrict__ col_idx,
+                                      const double* __restrict__ val,
+                                      const double* __restrict__ diag,
+                                      const uint8_t* __restrict__ sliver_mask,
+                                      const double* __restrict__ rhs,
+                                      const double* __restrict__ x,
+                                      const double* __restrict__ r,
+                                      double tol,
+                                      const double* __restrict__ base,
+                                      unsigned int* __restrict__ failed) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    const fu_enclosure::Bounds b{x, r, diag, sliver_mask, *base};
+    if (!fu_enclosure::one(k, n, row_ptr, col_idx, val, rhs, tol, b)) atomicAdd(failed, 1u);
 }
 
 // Ping-pong FCG(1) orthogonalization: d_cur = w - (wq / gamma_prev) * d_prev
@@ -2413,6 +2496,8 @@ __global__ void refresh_diag_coarse_kernel(int n_c,
     }
 }
 
+#include "agmg_setup.cuh"
+
 // The factorization below in shared memory for a coarsest level of at most 64 rows (the default
 // `coarsest_max`): the same steps, operations and order on every entry (zero, scatter the lower
 // triangle, then per pivot k the pivot fix, sqrt, scale of column k and the trailing update in
@@ -3041,6 +3126,32 @@ class BufferPool {
         spare_.clear();
     }
 
+    // As `take`, for a buffer handed back within the same rebuild: any spare that is large enough.
+    template <class T>
+    cudaError_t borrow(T** out, size_t count) {
+        const size_t bytes = std::max<size_t>(count, 1) * sizeof(T);
+        size_t best = spare_.size();
+        for (size_t s = 0; s < spare_.size(); ++s) {
+            if (spare_[s].bytes >= bytes &&
+                (best == spare_.size() || spare_[s].bytes < spare_[best].bytes)) {
+                best = s;
+            }
+        }
+        if (best == spare_.size()) return take(out, count);
+        const Block b = spare_[best];
+        spare_[best] = spare_.back();
+        spare_.pop_back();
+        live_[b.ptr] = b.bytes;
+        *out = static_cast<T*>(b.ptr);
+        return cudaSuccess;
+    }
+
+    size_t live_bytes() const {
+        size_t total = 0;
+        for (const auto& b : live_) total += b.second;
+        return total;
+    }
+
     size_t spare_bytes() const {
         size_t total = 0;
         for (const Block& b : spare_) total += b.bytes;
@@ -3222,6 +3333,26 @@ struct FuGpuAgmgHandle {
     int32_t galerkin_refreshes = 0;
     RebuildTimes rebuild_times;
 
+    // Rebuilds from device values of a matrix with at least `device_setup_min` rows run on the
+    // device, down to the first level with at most `device_setup_tail` rows; the host builds the
+    // rest. Both sides give the same hierarchy, bit for bit, so the choice is one of time only:
+    // SETUP_AUTO takes the device while this process has one storm on the card. Several storms keep
+    // a card busy, and then a rebuild on the host runs beside the work of the others instead of in
+    // front of it. FAST_UNSTEADY_GPU_AMG_SETUP=device or host settles it.
+    enum SetupSide { SETUP_AUTO, SETUP_ON_DEVICE, SETUP_ON_HOST };
+    SetupSide setup_side = SETUP_AUTO;
+    bool counted_storm = false; // in `storms_on`
+    int32_t device_setup_min = 16384;
+    int32_t device_setup_tail = 4096;
+    int32_t* d_setup_flags = nullptr;
+    int32_t* h_setup_flags = nullptr;
+    PairRec* h_setup_rec = nullptr;
+    uint32_t* h_setup_entries = nullptr;
+    size_t h_setup_entries_cap = 0;
+    int32_t* h_setup_agg = nullptr;
+    std::vector<PairNode> setup_nodes;
+    int32_t setup_scan_passes = 0; // pairings of the last rebuild with rows the device could not rank
+
     // Frozen-P staleness guards of the device (VRAM) Galerkin refresh. The pairwise aggregates
     // and their quality bound are built for one operator; a refresh reuses them only while the
     // operator stays close to it:
@@ -3316,6 +3447,16 @@ struct FuGpuAgmgHandle {
     int fuse_start_level = 0;
     int coarsest_mode = 0; // 0 = dense Cholesky, 1 = exact diagonal, 2 = iterative cheb
     bool use_diag_precond_only = false;
+    // Point-Jacobi PCG (`fu_agmg_internal::set_jacobi`). `jacobi_only` says whether the levels on
+    // the device are the fine one alone; it is off while a fallback holds the hierarchy.
+    static constexpr int64_t JACOBI_HOLD = 60;
+    bool jacobi_wanted = false;
+    bool jacobi_only = false;
+    bool jacobi_uncapped = false; // no memory for the hierarchy: run on to `cfg.max_iters`
+    fu_agmg_internal::JacobiOptions jacobi_opts{};
+    fu_agmg_internal::JacobiStats jacobi_counts{};
+    int64_t jacobi_hold = 0;      // matrix refreshes left before Jacobi is tried again
+    int64_t jacobi_hold_len = JACOBI_HOLD;
     bool sticky_k_cycle = false;
     int32_t v_fail_streak = 0;
     // Sticky K-top2 solves since the latch; after `k_reprobe_interval` of them (or one that
@@ -3348,6 +3489,7 @@ struct FuGpuAgmgHandle {
     // True when `d_x` holds the previous solve's solution on this pattern, usable
     // as the next solve's warm-start guess.
     bool has_prev_x = false;
+    std::unique_ptr<fu_agmg_internal::JacobiSeed> pending_seed;
     // Per-iteration Krylov scalars of the current host-check batch (8 iterations x
     // [rr, gamma, rz]), written directly by `sum_block_partials_mirror_kernel` and
     // read back once per batch by the batched PCG/FCG convergence checks.
@@ -3445,6 +3587,38 @@ struct FuGpuAgmgHandle {
     uint64_t accept_cert_only = 0;
     uint64_t accept_both = 0;
     uint64_t accept_none = 0;
+    // Enclosure check of each accepted certified solve (FU_CERT_ENCLOSURE; `cert_mode` is then
+    // FU_CERT_SCHUR_COLLATZ, which proposes when to stop). Buffers live outside `free_gpu`.
+    bool cert_enclosure = false;
+    double* d_enclosure_base = nullptr;
+    unsigned int* d_enclosure_failed = nullptr;
+    unsigned int* h_enclosure_failed_pinned = nullptr;
+    uint64_t enclosure_shown = 0;
+    uint64_t enclosure_not_shown = 0;
+    uint64_t enclosure_extra_iters = 0;
+
+    // Is `d_x` within `tol` of every exact solution of A y = d_b_in, in every cell? (one sync).
+    // Needs `d_r` = d_b_in - A d_x and the sliver lifts `enqueue_cert_max` left for that `d_r`.
+    int32_t check_enclosure(int n, const double* d_b_in, double tol, bool& shown) {
+        shown = false;
+        const DevLevel& L = levels[0];
+        const int blk = 256, grd = (n + blk - 1) / blk;
+        cert_enclosure_base_kernel<<<1, blk, 0, stream>>>(grd, d_partials + grd, tol, d_enclosure_base);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
+        CUDA_TRY(&last_error, cudaMemsetAsync(d_enclosure_failed, 0, sizeof(unsigned int), stream));
+        cert_enclosure_kernel<<<grd, blk, 0, stream>>>(n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag,
+                                                       d_sliver_mask, d_b_in, d_x, d_r, tol,
+                                                       d_enclosure_base, d_enclosure_failed);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
+        // A launch that failed would leave the count at 0, which means "shown".
+        CUDA_TRY(&last_error, cudaGetLastError());
+        *h_enclosure_failed_pinned = 1u;
+        CUDA_TRY(&last_error, cudaMemcpyAsync(h_enclosure_failed_pinned, d_enclosure_failed,
+                                              sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
+        CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        shown = *h_enclosure_failed_pinned == 0u;
+        return FU_GPU_AGMG_OK;
+    }
 
     bool cert_enabled() const {
         return cert_w != nullptr && cert_tol > 0.0 && d_cert_max != nullptr &&
@@ -3452,18 +3626,20 @@ struct FuGpuAgmgHandle {
     }
 
     // Pick this solve's independent sliver set from the current level-0 operator (Fix 2).
-    void select_cert_slivers(int n) {
-        if (cert_mode != 2 || !d_sliver_mask || !cert_cand || levels.empty() || n > sliver_mask_n) return;
+    int32_t select_cert_slivers(int n) {
+        if (cert_mode != 2 || !d_sliver_mask || !cert_cand || levels.empty() || n > sliver_mask_n) return FU_GPU_AGMG_OK;
         const DevLevel& L = levels[0];
         int blk = 256, grd = (n + blk - 1) / blk;
         cert_select_indep_slivers_kernel<<<grd, blk, 0, stream>>>(
             n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag, cert_w, cert_cand, d_sliver_mask,
             d_sliver_count);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
         if (d_sliver_count && h_sliver_count_pinned) {
             cudaMemcpyAsync(h_sliver_count_pinned, d_sliver_count, sizeof(unsigned long long),
                             cudaMemcpyDeviceToHost, stream);
         }
         ++sliver_selections;
+        return FU_GPU_AGMG_OK;
     }
 
     // Enqueue the certificate bound of the current `d_r` into `d_cert_max` and its async copy
@@ -3475,13 +3651,18 @@ struct FuGpuAgmgHandle {
             cert_schur_collatz_partial_kernel<<<grd, blk, 0, stream>>>(
                 n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag, cert_w,
                 (cert_mode == 2) ? d_sliver_mask : nullptr, d_r, d_partials, d_partials + grd);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             cert_schur_collatz_final_kernel<<<1, blk, 0, stream>>>(grd, d_partials, d_partials + grd,
                                                                    d_cert_max);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         } else if (grd > 1) {
             cert_wmax_partial_kernel<<<grd, blk, 0, stream>>>(n, d_r, cert_w, d_partials);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             cert_wmax_final_kernel<<<1, blk, 0, stream>>>(grd, d_partials, d_cert_max);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         } else {
             cert_wmax_partial_kernel<<<1, blk, 0, stream>>>(n, d_r, cert_w, d_cert_max);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
         CUDA_TRY(&last_error, cudaMemcpyAsync(h_cert_pinned, d_cert_max, sizeof(double),
                                               cudaMemcpyDeviceToHost, stream));
@@ -3514,6 +3695,9 @@ struct FuGpuAgmgHandle {
     // Adaptive-cycle escalation policy. `cfg.max_iters` is a cap and nothing else: none of
     // these depends on it, so two caps that are never reached give bitwise identical solves.
     int adaptive_probe_limit() const {
+        if (jacobi_only) {
+            return jacobi_uncapped ? cfg.max_iters : std::min(cfg.max_iters, jacobi_opts.max_iters);
+        }
         return (cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE && !use_diag_precond_only)
                    ? std::min(cfg.max_iters, cfg.adaptive_switch_iters)
                    : cfg.max_iters;
@@ -3586,6 +3770,7 @@ struct FuGpuAgmgHandle {
     }
 
     int alloc_hist_pairs() const {
+        if (jacobi_only) return 1;
         const bool need_fcg =
             (cfg.cycle_mode != FU_GPU_AGMG_CYCLE_V_PCG) || (deflate_k > 0) || (pod_k > 0);
         if (vram_active && !need_fcg) return 1;
@@ -3672,6 +3857,7 @@ struct FuGpuAgmgHandle {
         for (int j = 0; j < 4; ++j) buffers.give(d_pod_u[j]);
         buffers.give(d_upper_val);
         buffers.give(d_bad_diag);
+        buffers.give(d_setup_flags);
         def_count = 0;
         def_active = 0;
         def_next = 0;
@@ -3714,6 +3900,12 @@ struct FuGpuAgmgHandle {
         pinned_buffers.give(h_io_pinned);
         pinned_buffers.give(h_upper_pinned);
         pinned_buffers.give(h_bad_diag_pinned);
+        pinned_buffers.give(h_setup_flags);
+        pinned_buffers.give(h_setup_rec);
+        pinned_buffers.give(h_setup_entries);
+        h_setup_entries_cap = 0;
+        pinned_buffers.give(h_setup_agg);
+        setup_nodes = std::vector<PairNode>();
         if (holds_parts) {
             for (BufferPool* pool : {&buffers, &pinned_buffers}) {
                 if (pool->spare_bytes() > fu_agmg_internal::SolverParts::KEEP_BYTES) pool->trim();
@@ -3741,9 +3933,12 @@ struct FuGpuAgmgHandle {
     }
 
     ~FuGpuAgmgHandle() {
+        const DeviceScope selected_device(cfg.device_id);
+        if (stream) cudaStreamSynchronize(stream);
+        if (counted_storm) storms_on(cfg.device_id).fetch_sub(1);
         if (parts) parts->times.add(rebuild_times);
         else rebuild_times.print("gpu-amg");
-        if (rebuilds_slow + rebuilds_held + rebuilds_joined + rebuilds_wet > 0 && std::getenv("FAST_UNSTEADY_GPU_REBUILD_STATS")) {
+        if (rebuilds_slow + rebuilds_held + rebuilds_joined + rebuilds_wet > 0 && fu_env::flag_on("FAST_UNSTEADY_GPU_REBUILD_STATS")) {
             std::fprintf(stderr, "gpu-amg rebuild reasons: slow solves %llu, wetting %llu, rows outside the aggregates %llu, time step %llu; "
                          "held back %llu\n",
                          static_cast<unsigned long long>(rebuilds_slow), static_cast<unsigned long long>(rebuilds_wet),
@@ -3756,6 +3951,9 @@ struct FuGpuAgmgHandle {
         if (d_sliver_mask) { cudaFree(d_sliver_mask); d_sliver_mask = nullptr; }
         if (d_sliver_count) { cudaFree(d_sliver_count); d_sliver_count = nullptr; }
         if (h_sliver_count_pinned) { cudaFreeHost(h_sliver_count_pinned); h_sliver_count_pinned = nullptr; }
+        if (d_enclosure_base) { cudaFree(d_enclosure_base); d_enclosure_base = nullptr; }
+        if (d_enclosure_failed) { cudaFree(d_enclosure_failed); d_enclosure_failed = nullptr; }
+        if (h_enclosure_failed_pinned) { cudaFreeHost(h_enclosure_failed_pinned); h_enclosure_failed_pinned = nullptr; }
     }
 
     uint64_t compute_required_vram(const std::vector<HostLevel>& host_levels,
@@ -3769,12 +3967,12 @@ struct FuGpuAgmgHandle {
             bytes += (n + 1) * 4 + nnz * 4 + nnz * 8 + n * 8 * 3 + n * 4;
             if (l + 1 < nl) {
                 uint64_t nc = static_cast<uint64_t>(host_levels[l].n_coarse);
-                uint64_t nm = static_cast<uint64_t>(host_levels[l].agg_members.size());
+                uint64_t nm = static_cast<uint64_t>(host_levels[l].n_members);
                 bytes += n * 4 + (nc + 1) * 4 + nm * 4;
             }
             if (l > 0) {
-                uint64_t sp = static_cast<uint64_t>(host_levels[l].coarse_src_ptr.size());
-                uint64_t si = static_cast<uint64_t>(host_levels[l].coarse_src_idx.size());
+                uint64_t sp = nnz + 1;
+                uint64_t si = static_cast<uint64_t>(host_levels[l].n_src);
                 bytes += sp * 4 + si * 4;
             }
             // d_x, d_tmp, d_b, d_r, d_delta_d (delta aliased to d_tmp under vram_active
@@ -3782,7 +3980,7 @@ struct FuGpuAgmgHandle {
             bool sep_delta = !vram_active ||
                              (uses_w_cycle() &&
                               (w_at_level(l, nl) || (sb_w_mode && l >= f_start && l < nl - 1)));
-            bytes += n * 8 * (sep_delta ? 5 : 4);
+            bytes += n * 8 * (jacobi_only ? 1 : (sep_delta ? 5 : 4));
             if (cfg.cycle_mode != FU_GPU_AGMG_CYCLE_V_PCG && !uses_w_cycle() &&
                 (l == 1 || l == 2) && (l < nl - 1)) {
                 bytes += n * 8 * 5 + 5 * 8;
@@ -3854,7 +4052,7 @@ struct FuGpuAgmgHandle {
         clock.mark(RebuildTimes::EXPAND);
         std::vector<HostLevel> host_levels =
             build_agmg_hierarchy(std::move(host_fine), cfg.beta, cfg.mu_max, cfg.coarsest_max,
-                                 MAX_LEVELS, team, &rebuild_times);
+                                 jacobi_only ? 1 : MAX_LEVELS, team, &rebuild_times);
         rc = upload_hierarchy(host_levels, u_val, d_upper_src);
         host_fine = std::move(host_levels[0].A);
         return rc;
@@ -3893,12 +4091,501 @@ struct FuGpuAgmgHandle {
         return *p ? cudaSuccess : pinned_buffers.take(p, count);
     }
 
-    int32_t upload_hierarchy(const std::vector<HostLevel>& host_levels, const double* u_val,
-                             const double* d_upper_src) {
+    // ---- Rebuild on the device (`agmg_setup.cuh`) ---------------------------------------------
+    //
+    // The functions below return false when anything stands in the way (memory, a value the host
+    // refuses, counts beyond their types). The caller then builds on the host, which gives the same
+    // hierarchy or the error to report.
+
+#define SETUP_TRY(call)                          \
+    do {                                         \
+        if ((call) != cudaSuccess) return false; \
+    } while (0)
+
+    // Device memory of one step of the rebuild, back in the pool at the end of the scope. Everything
+    // runs on `stream`, so work already queued on a buffer precedes that of its next user.
+    class Scratch {
+      public:
+        explicit Scratch(FuGpuAgmgHandle& h) : h_(h) {}
+        ~Scratch() {
+            for (void* p : held_) h_.buffers.give(p);
+        }
+        Scratch(const Scratch&) = delete;
+        Scratch& operator=(const Scratch&) = delete;
+        template <class T>
+        cudaError_t take(T** p, size_t count) {
+            const auto lock = h_.vram_lock();
+            const cudaError_t err = h_.buffers.borrow(p, count);
+            if (err == cudaSuccess) held_.push_back(*p);
+            return err;
+        }
+
+      private:
+        FuGpuAgmgHandle& h_;
+        std::vector<void*> held_;
+    };
+
+    // Held while a concurrent storm's memory check must not see an allocation half done.
+    std::unique_lock<std::mutex> vram_lock() const {
+        std::unique_lock<std::mutex> lock(fu_agmg_internal::vram_mutex(cfg.device_id),
+                                          std::defer_lock);
+        if (fu_agmg_internal::shared_buffers()) lock.lock();
+        return lock;
+    }
+
+    // A buffer of the hierarchy itself.
+    template <class T>
+    cudaError_t take_level(T** p, size_t count) {
+        const auto lock = vram_lock();
+        return buffers.take(p, count);
+    }
+
+    struct SetupMatrix {
+        int32_t n, nnz;
+        const int32_t* row_ptr;
+        const int32_t* col_idx;
+        const double* val;
+        const double* diag;
+    };
+
+    static int blocks(int32_t n) { return (n + 255) / 256; }
+
+    // Exclusive prefix sum of `in[0 .. n]`, with `in[n]` = 0, so that `out[n]` is the total.
+    bool launch_scan(int32_t n, const int32_t* d_in, int32_t* d_out) {
+        struct Pass { int32_t n; const int32_t* in; int32_t* out; };
+        Scratch scratch(*this);
+        std::vector<Pass> passes{{n + 1, d_in, d_out}};
+        while (passes.back().n > SCAN_CHUNK) {
+            const Pass p = passes.back();
+            const int32_t chunks = (p.n + SCAN_CHUNK - 1) / SCAN_CHUNK;
+            int32_t* d_sums = nullptr;
+            SETUP_TRY(scratch.take(&d_sums, static_cast<size_t>(chunks)));
+            scan_chunk_sums_kernel<<<chunks, SCAN_CHUNK, 0, stream>>>(p.n, p.in, d_sums);
+            SETUP_TRY(cudaPeekAtLastError());
+            passes.push_back({chunks, d_sums, d_sums});
+        }
+        for (size_t k = passes.size(); k-- > 0;) {
+            const Pass& p = passes[k];
+            scan_chunks_kernel<<<(p.n + SCAN_CHUNK - 1) / SCAN_CHUNK, SCAN_CHUNK, 0, stream>>>(
+                p.n, p.in, k + 1 < passes.size() ? passes[k + 1].out : nullptr, p.out);
+            SETUP_TRY(cudaPeekAtLastError());
+        }
+        return true;
+    }
+
+    cudaError_t zero(int32_t* d_p, size_t count) {
+        return cudaMemsetAsync(d_p, 0, count * sizeof(int32_t), stream);
+    }
+
+    // Waits for the queued work and reads single integers from the device.
+    bool read_counts(std::initializer_list<const int32_t*> d_src, int32_t* const* out) {
+        int k = 0;
+        for (const int32_t* d_p : d_src) {
+            SETUP_TRY(cudaMemcpyAsync(&h_setup_flags[SETUP_FLAGS + k++], d_p, sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost, stream));
+        }
+        SETUP_TRY(cudaStreamSynchronize(stream));
+        SETUP_TRY(cudaGetLastError());
+        for (int j = 0; j < k; ++j) *out[j] = h_setup_flags[SETUP_FLAGS + j];
+        return true;
+    }
+
+    // One pass of `single_pairwise_pass`. The pair numbers arrive in `h_agg`.
+    bool device_pairwise(const SetupMatrix& A, double beta, double mu_max, int32_t* h_agg,
+                         int32_t& n_agg, bool& m_matrix, RebuildClock& clock) {
+        const size_t n = static_cast<size_t>(A.n);
+        Scratch scratch(*this);
+        double *d_strong = nullptr, *d_row_sum = nullptr;
+        int32_t *d_cnt = nullptr, *d_deg = nullptr;
+        PairRec* d_rec = nullptr;
+        uint32_t* d_entries = nullptr;
+        SETUP_TRY(scratch.take(&d_strong, n));
+        SETUP_TRY(scratch.take(&d_row_sum, n));
+        SETUP_TRY(scratch.take(&d_cnt, n + 1));
+        SETUP_TRY(scratch.take(&d_deg, n));
+        SETUP_TRY(scratch.take(&d_rec, n));
+        SETUP_TRY(zero(d_setup_flags, SETUP_FLAGS));
+        SETUP_TRY(zero(d_deg, n));
+        SETUP_TRY(zero(d_cnt + n, 1));
+        const int grid = blocks(A.n);
+        pair_stats_kernel<<<grid, 256, 0, stream>>>(A.n, beta, A.row_ptr, A.col_idx, A.val, A.diag,
+                                                    d_strong, d_row_sum, d_setup_flags);
+        SETUP_TRY(cudaPeekAtLastError());
+        pair_count_kernel<<<grid, 256, 0, stream>>>(A.n, A.row_ptr, A.col_idx, A.val, d_strong,
+                                                    d_cnt, d_deg);
+        SETUP_TRY(cudaPeekAtLastError());
+        if (!launch_scan(A.n, d_cnt, d_cnt)) return false;
+        int32_t n_entries = 0;
+        {
+            int32_t* const out[] = {&n_entries};
+            if (!read_counts({d_cnt + n}, out)) return false;
+        }
+        SETUP_TRY(scratch.take(&d_entries, static_cast<size_t>(n_entries)));
+        pair_rank_kernel<<<grid, 256, 0, stream>>>(A.n, mu_max, A.row_ptr, A.col_idx, A.val, A.diag,
+                                                   d_row_sum, d_strong, d_cnt, d_deg, d_entries,
+                                                   d_rec, d_setup_flags);
+        SETUP_TRY(cudaPeekAtLastError());
+        const size_t want = static_cast<size_t>(std::max(n_entries, 1));
+        if (h_setup_entries_cap < want) {
+            pinned_buffers.give(h_setup_entries);
+            pinned_buffers.trim();
+            h_setup_entries_cap = 0;
+            const size_t room = std::min<size_t>(want + want / 8, static_cast<size_t>(A.nnz));
+            SETUP_TRY(pinned_buffers.take(&h_setup_entries, std::max(want, room)));
+            h_setup_entries_cap = std::max(want, room);
+        }
+        SETUP_TRY(cudaMemcpyAsync(h_setup_rec, d_rec, n * sizeof(PairRec), cudaMemcpyDeviceToHost,
+                                  stream));
+        SETUP_TRY(cudaMemcpyAsync(h_setup_entries, d_entries,
+                                  static_cast<size_t>(n_entries) * sizeof(uint32_t),
+                                  cudaMemcpyDeviceToHost, stream));
+        SETUP_TRY(cudaMemcpyAsync(h_setup_flags, d_setup_flags, SETUP_FLAGS * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, stream));
+        SETUP_TRY(cudaStreamSynchronize(stream));
+        SETUP_TRY(cudaGetLastError());
+        if (h_setup_flags[SETUP_BAD_VALUE] || h_setup_flags[SETUP_TOO_WIDE]) return false;
+        m_matrix = !h_setup_flags[SETUP_NOT_M];
+        std::vector<double> mu_w;
+        if (h_setup_flags[SETUP_SCAN_ROWS]) {
+            ++setup_scan_passes;
+            double* d_mu_w = nullptr;
+            mu_w.resize(2 * want);
+            SETUP_TRY(scratch.take(&d_mu_w, mu_w.size()));
+            pair_scan_values_kernel<<<grid, 256, 0, stream>>>(A.n, A.row_ptr, A.col_idx, A.val,
+                                                              A.diag, d_row_sum, d_strong, d_cnt,
+                                                              d_mu_w);
+            SETUP_TRY(cudaPeekAtLastError());
+            SETUP_TRY(cudaMemcpyAsync(mu_w.data(), d_mu_w, mu_w.size() * sizeof(double),
+                                      cudaMemcpyDeviceToHost, stream));
+            SETUP_TRY(cudaStreamSynchronize(stream));
+            SETUP_TRY(cudaGetLastError());
+        }
+        clock.mark(RebuildTimes::LISTS);
+        n_agg = pair_rows_from_lists(A.n, h_setup_rec, h_setup_entries, mu_w.data(), setup_nodes,
+                                     h_agg);
+        clock.mark(RebuildTimes::PAIRWISE);
+        return true;
+    }
+
+    // Members of every aggregate, ascending, and the room the product kernels need for long rows.
+    bool device_members(const SetupMatrix& A, const int32_t* d_agg, int32_t n_c, int32_t* d_agg_ptr,
+                        int32_t** d_members, bool keep, int32_t& n_members, int32_t* d_room_ptr,
+                        Scratch& scratch) {
+        const size_t nc = static_cast<size_t>(n_c);
+        SETUP_TRY(zero(d_room_ptr, nc + 1));
+        count_members_kernel<<<blocks(A.n), 256, 0, stream>>>(A.n, d_agg, d_room_ptr);
+        SETUP_TRY(cudaPeekAtLastError());
+        if (!launch_scan(n_c, d_room_ptr, d_agg_ptr)) return false;
+        int32_t* const out[] = {&n_members};
+        if (!read_counts({d_agg_ptr + nc}, out)) return false;
+        const size_t nm = static_cast<size_t>(n_members);
+        SETUP_TRY(keep ? take_level(d_members, nm) : scratch.take(d_members, nm));
+        SETUP_TRY(zero(d_room_ptr, nc + 1));
+        place_members_kernel<<<blocks(A.n), 256, 0, stream>>>(A.n, d_agg, d_agg_ptr, d_room_ptr,
+                                                              *d_members);
+        SETUP_TRY(cudaPeekAtLastError());
+        sort_members_kernel<<<blocks(n_c), 256, 0, stream>>>(n_c, d_agg_ptr, A.row_ptr, *d_members,
+                                                             d_room_ptr, d_setup_flags);
+        SETUP_TRY(cudaPeekAtLastError());
+        return launch_scan(n_c, d_room_ptr, d_room_ptr);
+    }
+
+    // The matrix between the two pairings of a level, in `scratch`.
+    bool device_half_product(const SetupMatrix& A, const int32_t* d_agg, int32_t n_c,
+                             SetupMatrix& out, Scratch& scratch) {
+        const size_t nc = static_cast<size_t>(n_c);
+        int32_t *d_row_ptr = nullptr, *d_col = nullptr;
+        double *d_val = nullptr, *d_diag = nullptr;
+        SETUP_TRY(scratch.take(&d_row_ptr, nc + 1));
+        Scratch local(*this);
+        int32_t *d_agg_ptr = nullptr, *d_members = nullptr, *d_room_ptr = nullptr;
+        uint64_t* d_room = nullptr;
+        SETUP_TRY(local.take(&d_agg_ptr, nc + 1));
+        SETUP_TRY(local.take(&d_room_ptr, nc + 1));
+        int32_t n_members = 0, n_room = 0, too_wide = 0;
+        if (!device_members(A, d_agg, n_c, d_agg_ptr, &d_members, false, n_members, d_room_ptr, local))
+            return false;
+        int32_t* const room_out[] = {&n_room, &too_wide};
+        if (!read_counts({d_room_ptr + nc, d_setup_flags + SETUP_TOO_WIDE}, room_out) || too_wide)
+            return false;
+        SETUP_TRY(local.take(&d_room, static_cast<size_t>(n_room)));
+        const int grid = blocks(n_c);
+        SETUP_TRY(zero(d_row_ptr + nc, 1));
+        const ProductIn in{d_agg_ptr, d_members, A.row_ptr, A.col_idx, d_agg};
+        half_count_kernel<<<grid, 256, 0, stream>>>(n_c, in, A.val, d_room_ptr, d_room, d_row_ptr);
+        SETUP_TRY(cudaPeekAtLastError());
+        if (!launch_scan(n_c, d_row_ptr, d_row_ptr)) return false;
+        int32_t nnz = 0;
+        int32_t* const nnz_out[] = {&nnz};
+        if (!read_counts({d_row_ptr + nc}, nnz_out)) return false;
+        SETUP_TRY(scratch.take(&d_col, static_cast<size_t>(nnz)));
+        SETUP_TRY(scratch.take(&d_val, static_cast<size_t>(nnz)));
+        SETUP_TRY(scratch.take(&d_diag, nc));
+        half_values_kernel<<<grid, 256, 0, stream>>>(n_c, in, A.val, d_room_ptr, d_room, d_row_ptr,
+                                                     d_col, d_val, d_diag);
+        SETUP_TRY(cudaPeekAtLastError());
+        out = SetupMatrix{n_c, nnz, d_row_ptr, d_col, d_val, d_diag};
+        return true;
+    }
+
+    // The next level and the aggregate lists of `fine`, in buffers of the hierarchy.
+    bool device_coarse_level(const SetupMatrix& A, int32_t n_c, DevLevel& fine, DevLevel& coarse,
+                             HostLevel& fine_sizes, HostLevel& coarse_sizes) {
+        const size_t nc = static_cast<size_t>(n_c);
+        Scratch local(*this);
+        int32_t *d_room_ptr = nullptr, *d_src_begin = nullptr, *d_row_ptr = nullptr;
+        uint64_t* d_room = nullptr;
+        SETUP_TRY(take_level(&fine.d_agg_ptr, nc + 1));
+        SETUP_TRY(local.take(&d_room_ptr, nc + 1));
+        if (!device_members(A, fine.d_agg, n_c, fine.d_agg_ptr, &fine.d_agg_members, true,
+                            fine_sizes.n_members, d_room_ptr, local))
+            return false;
+        int32_t n_room = 0, too_wide = 0;
+        int32_t* const room_out[] = {&n_room, &too_wide};
+        if (!read_counts({d_room_ptr + nc, d_setup_flags + SETUP_TOO_WIDE}, room_out) || too_wide)
+            return false;
+        SETUP_TRY(local.take(&d_room, static_cast<size_t>(n_room)));
+        SETUP_TRY(take_level(&d_row_ptr, nc + 1));
+        coarse.d_row_ptr = d_row_ptr;
+        SETUP_TRY(local.take(&d_src_begin, nc + 1));
+        SETUP_TRY(zero(d_row_ptr + nc, 1));
+        SETUP_TRY(zero(d_src_begin + nc, 1));
+        const int grid = blocks(n_c);
+        const ProductIn in{fine.d_agg_ptr, fine.d_agg_members, A.row_ptr, A.col_idx, fine.d_agg};
+        map_count_kernel<<<grid, 256, 0, stream>>>(n_c, in, d_room_ptr, d_room, d_row_ptr,
+                                                   d_src_begin);
+        SETUP_TRY(cudaPeekAtLastError());
+        if (!launch_scan(n_c, d_row_ptr, d_row_ptr) || !launch_scan(n_c, d_src_begin, d_src_begin))
+            return false;
+        int32_t nnz = 0, n_src = 0;
+        int32_t* const out[] = {&nnz, &n_src};
+        if (!read_counts({d_row_ptr + nc, d_src_begin + nc}, out)) return false;
+
+        int32_t *d_col = nullptr, *d_diag_pos = nullptr;
+        SETUP_TRY(take_level(&d_col, static_cast<size_t>(nnz)));
+        coarse.d_col_idx = d_col;
+        SETUP_TRY(take_level(&d_diag_pos, nc));
+        coarse.d_diag_pos = d_diag_pos;
+        SETUP_TRY(take_level(&coarse.d_src_ptr, static_cast<size_t>(nnz) + 1));
+        SETUP_TRY(take_level(&coarse.d_src_idx, static_cast<size_t>(n_src)));
+        SETUP_TRY(take_level(&coarse.d_val, static_cast<size_t>(nnz)));
+        SETUP_TRY(take_level(&coarse.d_diag, nc));
+        SETUP_TRY(take_level(&coarse.d_jac_inv_d, nc));
+        SETUP_TRY(take_level(&coarse.d_l1_inv_d, nc));
+        coarse.n = n_c;
+        coarse.nnz = nnz;
+        coarse.src_idx_len = n_src;
+        SETUP_TRY(zero(coarse.d_src_ptr, 1));
+        map_fill_kernel<<<grid, 256, 0, stream>>>(n_c, in, d_room_ptr, d_room, d_row_ptr,
+                                                  d_src_begin, d_col, d_diag_pos, coarse.d_src_ptr,
+                                                  coarse.d_src_idx);
+        SETUP_TRY(cudaPeekAtLastError());
+        // The next pairing checks every diagonal itself; the flag of this kernel is not read.
+        refresh_coarse_galerkin_kernel<<<grid, 256, 0, stream>>>(
+            n_c, coarse.d_row_ptr, coarse.d_col_idx, coarse.d_src_ptr, coarse.d_src_idx, A.val,
+            coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d, nullptr,
+            &d_setup_flags[SETUP_FLAGS]);
+        SETUP_TRY(cudaPeekAtLastError());
+        coarse_sizes.A.n = n_c;
+        coarse_sizes.A.nnz = nnz;
+        coarse_sizes.n_src = n_src;
+        fine_sizes.n_coarse = n_c;
+        return true;
+    }
+
+    // Copies a level to the host.
+    bool download_level(const DevLevel& dl, HostCsr& A) {
+        A.n = dl.n;
+        A.nnz = dl.nnz;
+        A.row_ptr.resize(static_cast<size_t>(dl.n) + 1);
+        A.col_idx.resize(static_cast<size_t>(dl.nnz));
+        A.val.resize(static_cast<size_t>(dl.nnz));
+        SETUP_TRY(cudaMemcpyAsync(A.row_ptr.data(), dl.d_row_ptr, A.row_ptr.size() * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, stream));
+        SETUP_TRY(cudaMemcpyAsync(A.col_idx.data(), dl.d_col_idx, A.col_idx.size() * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, stream));
+        SETUP_TRY(cudaMemcpyAsync(A.val.data(), dl.d_val, A.val.size() * sizeof(double),
+                                  cudaMemcpyDeviceToHost, stream));
+        SETUP_TRY(cudaStreamSynchronize(stream));
+        SETUP_TRY(cudaGetLastError());
+        return true;
+    }
+
+    // `build_agmg_hierarchy` on the device, from the upper-triangle values `d_upper_src`.
+    bool build_on_device(const double* d_upper_src, std::vector<HostLevel>& host,
+                         std::vector<DevLevel>& dev, RebuildClock& clock) {
+        const size_t n0 = static_cast<size_t>(host_fine.n);
+        const size_t nnz0 = static_cast<size_t>(host_fine.nnz);
+        setup_scan_passes = 0;
+        dev.reserve(MAX_LEVELS); // references into it stay valid
+        host.reserve(MAX_LEVELS);
+        dev.emplace_back();
+        host.emplace_back();
+        SETUP_TRY(pinned(&h_setup_flags, SETUP_FLAGS + 4));
+        SETUP_TRY(pinned(&h_setup_rec, n0));
+        SETUP_TRY(pinned(&h_setup_agg, 2 * n0));
+        SETUP_TRY(take_level(&d_setup_flags, SETUP_FLAGS + 1));
+        {
+            DevLevel& dl = dev[0];
+            dl.n = host_fine.n;
+            dl.nnz = host_fine.nnz;
+            dl.d_row_ptr = d_fine_row_ptr;
+            dl.d_col_idx = d_fine_col_idx;
+            dl.d_diag_pos = d_fine_diag_pos;
+            host[0].A.n = dl.n;
+            host[0].A.nnz = dl.nnz;
+            SETUP_TRY(take_level(&dl.d_val, nnz0));
+            SETUP_TRY(take_level(&dl.d_diag, n0));
+            SETUP_TRY(take_level(&dl.d_jac_inv_d, n0));
+            SETUP_TRY(take_level(&dl.d_l1_inv_d, n0));
+            refresh_lvl0_from_upper_kernel<<<blocks(dl.n), 256, 0, stream>>>(
+                dl.n, dl.d_row_ptr, dl.d_col_idx, d_full_from_upper, d_upper_src, nullptr, dl.d_val,
+                dl.d_diag, dl.d_jac_inv_d, dl.d_l1_inv_d, nullptr, nullptr, nullptr, nullptr);
+            SETUP_TRY(cudaPeekAtLastError());
+        }
+        for (int32_t l = 0; l < MAX_LEVELS - 1; ++l) {
+            DevLevel& fine = dev[l];
+            if (fine.n <= std::max(device_setup_tail, cfg.coarsest_max)) {
+                HostCsr A;
+                if (!download_level(fine, A)) return false;
+                clock.mark(RebuildTimes::LISTS);
+                HostTeam team(A.n);
+                populate_csr_diags(A, team);
+                std::vector<HostLevel> tail =
+                    build_agmg_hierarchy(std::move(A), cfg.beta, cfg.mu_max, cfg.coarsest_max,
+                                         MAX_LEVELS - l, team, &rebuild_times);
+                tail[0].n_src = host[l].n_src;
+                host[l] = std::move(tail[0]);
+                // On the device already.
+                for (auto* v : {&host[l].A.row_ptr, &host[l].A.col_idx, &host[l].A.diag_pos}) v->clear();
+                for (size_t t = 1; t < tail.size(); ++t) host.push_back(std::move(tail[t]));
+                clock = RebuildClock(&rebuild_times);
+                return true;
+            }
+            const size_t n = static_cast<size_t>(fine.n);
+            const SetupMatrix A{fine.n, fine.nnz, fine.d_row_ptr, fine.d_col_idx, fine.d_val,
+                                fine.d_diag};
+            const int32_t most = static_cast<int32_t>(0.90 * A.n);
+            int32_t* const h_agg1 = h_setup_agg;
+            int32_t n1 = 0;
+            bool m_matrix = false;
+            if (!device_pairwise(A, cfg.beta, cfg.mu_max, h_agg1, n1, m_matrix, clock)) return false;
+            host[l].A.m_matrix = m_matrix;
+            if (n1 <= 0 || n1 >= most) {
+                if (!device_pairwise(A, 0.10, 10.0, h_agg1, n1, m_matrix, clock)) return false;
+                if (n1 <= 0 || n1 >= most) return true;
+            }
+            SETUP_TRY(take_level(&fine.d_agg, n));
+            SETUP_TRY(cudaMemcpyAsync(fine.d_agg, h_agg1, n * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, stream));
+            int32_t n_coarse = n1;
+            if (n1 > cfg.coarsest_max) {
+                Scratch scratch(*this);
+                SetupMatrix half{};
+                if (!device_half_product(A, fine.d_agg, n1, half, scratch)) return false;
+                clock.mark(RebuildTimes::GALERKIN);
+                int32_t* const h_agg2 = h_setup_agg + n;
+                int32_t n2 = 0;
+                if (!device_pairwise(half, cfg.beta, cfg.mu_max, h_agg2, n2, m_matrix, clock))
+                    return false;
+                n2 = keep_isolated_aggregates(h_agg2, n1, n2);
+                if (n2 > 0 && n2 < static_cast<int32_t>(0.85 * n1)) {
+                    int32_t* d_agg2 = nullptr;
+                    SETUP_TRY(scratch.take(&d_agg2, static_cast<size_t>(n1)));
+                    SETUP_TRY(cudaMemcpyAsync(d_agg2, h_agg2,
+                                              static_cast<size_t>(n1) * sizeof(int32_t),
+                                              cudaMemcpyHostToDevice, stream));
+                    compose_aggregates_kernel<<<blocks(A.n), 256, 0, stream>>>(A.n, d_agg2,
+                                                                               fine.d_agg);
+                    SETUP_TRY(cudaPeekAtLastError());
+                    n_coarse = n2;
+                }
+            }
+            dev.emplace_back();
+            host.emplace_back();
+            // Ends with a wait for the queue, so the host buffers are free for the next level.
+            if (!device_coarse_level(A, n_coarse, fine, dev[l + 1], host[l], host[l + 1]))
+                return false;
+            clock.mark(RebuildTimes::GALERKIN);
+        }
+        // The deepest level allowed: only its smoother form is still open.
+        HostCsr A;
+        if (!download_level(dev.back(), A)) return false;
+        HostTeam team(A.n);
+        populate_csr_diags(A, team);
+        host.back().A.m_matrix = A.m_matrix;
+        return true;
+    }
+
+    // Handles on a device that rebuild a large hierarchy from device values: one per storm.
+    static std::atomic<int>& storms_on(int device) {
+        static std::atomic<int> count[64];
+        return count[static_cast<unsigned>(device) % 64];
+    }
+
+    // Whether the next rebuild from device values runs on the device.
+    bool wants_device_setup() {
+        if (jacobi_only) return false;
+        if (upper_n < device_setup_min || upper_n >= PAIR_MAX_ROWS || parts) return false;
+        if (!counted_storm) {
+            counted_storm = true;
+            storms_on(cfg.device_id).fetch_add(1);
+        }
+        if (setup_side != SETUP_AUTO) return setup_side == SETUP_ON_DEVICE;
+        return storms_on(cfg.device_id).load() == 1;
+    }
+
+    // Rebuilds the hierarchy from the upper-triangle values `d_upper_src` on the device; needs the
+    // fine pattern in `host_fine`. `done` stays false when the host has to build instead.
+    int32_t rebuild_on_device(const double* d_upper_src, bool& done) {
+        done = false;
+        const DeviceScope selected_device(cfg.device_id);
+        CUDA_TRY(&last_error, selected_device.status());
+        if (external_stream) stream = external_stream;
+        else if (!stream) CUDA_TRY(&last_error, cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        int32_t rc = FU_GPU_AGMG_OK;
+        {
+            const auto lock = vram_lock();
+            rc = upload_fine_pattern(host_fine);
+        }
+        if (rc != FU_GPU_AGMG_OK) return rc;
         RebuildClock clock(&rebuild_times);
-        CUDA_TRY(&last_error, cudaSetDevice(cfg.device_id));
+        CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        clock.mark(RebuildTimes::READBACK);
+        recycle();
+        clock.mark(RebuildTimes::RELEASE);
+        std::vector<HostLevel> host;
+        std::vector<DevLevel> dev;
+        if (!build_on_device(d_upper_src, host, dev, clock)) {
+            // Whatever was built goes back to the pool. A CUDA fault that lasts comes up again on
+            // the host path.
+            cudaStreamSynchronize(stream);
+            cudaGetLastError();
+            levels = std::move(dev);
+            recycle();
+            return FU_GPU_AGMG_OK;
+        }
+        rc = upload_hierarchy(host, nullptr, d_upper_src, std::move(dev));
+        done = rc == FU_GPU_AGMG_OK;
+        if (done) ++rebuild_times.on_device;
+        return rc;
+    }
+#undef SETUP_TRY
+
+    // `built` holds the buffers a rebuild on the device has filled already; the rest of each level is
+    // allocated and, where `host_levels` has arrays for it, uploaded here.
+    int32_t upload_hierarchy(const std::vector<HostLevel>& host_levels, const double* u_val,
+                             const double* d_upper_src,
+                             std::vector<DevLevel>&& built = {}) {
+        RebuildClock clock(&rebuild_times);
+        const DeviceScope selected_device(cfg.device_id);
+        CUDA_TRY(&last_error, selected_device.status());
         if (stream) CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
         recycle();
+        // Owned by `levels` from here on, so that a refusal below cannot lose the buffers.
+        const bool adopted = !built.empty();
+        const int built_levels = adopted ? static_cast<int>(built.size()) - 1 : 0;
+        levels = std::move(built);
         clock.mark(RebuildTimes::RELEASE);
 
         int nl = static_cast<int>(host_levels.size());
@@ -3920,6 +4607,10 @@ struct FuGpuAgmgHandle {
             c_mode = 2; // Safeguard: never allocate O(n^2) dense Cholesky for >512
             if (nl == 1) diag_only = true;
         }
+        if (jacobi_only) { // no coarse factor, whatever the size
+            c_mode = 2;
+            diag_only = true;
+        }
 
         uint64_t req_bytes = compute_required_vram(host_levels, f_start, c_mode);
         if (cfg.max_vram_bytes > 0 && req_bytes > cfg.max_vram_bytes) {
@@ -3940,7 +4631,7 @@ struct FuGpuAgmgHandle {
 
         const size_t n0 = static_cast<size_t>(host_levels[0].A.n);
         const size_t nnz0 = static_cast<size_t>(host_levels[0].A.nnz);
-        const uint64_t held = buffers.spare_bytes() +
+        const uint64_t held = buffers.spare_bytes() + (adopted ? buffers.live_bytes() : 0) +
                               (d_full_from_upper ? (2 * n0 + 1 + 2 * nnz0) * sizeof(int32_t) : 0);
         size_t free_vram = 0, total_vram = 0;
         CUDA_TRY(&last_error, cudaMemGetInfo(&free_vram, &total_vram));
@@ -3969,7 +4660,7 @@ struct FuGpuAgmgHandle {
         if (external_stream) {
             stream = external_stream;
         } else if (!stream) {
-            CUDA_TRY(&last_error, cudaStreamCreate(&stream));
+            CUDA_TRY(&last_error, cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         }
         {
             int32_t rc = upload_fine_pattern(host_levels[0].A);
@@ -3990,28 +4681,33 @@ struct FuGpuAgmgHandle {
                 dl.d_row_ptr = d_fine_row_ptr;
                 dl.d_col_idx = d_fine_col_idx;
                 dl.d_diag_pos = d_fine_diag_pos;
-            } else {
-                dl.src_idx_len = static_cast<int32_t>(hl.coarse_src_idx.size());
+            } else if (!dl.d_row_ptr) {
+                dl.src_idx_len = hl.n_src;
                 CUDA_TRY(&last_error, buffers.take(&dl.d_row_ptr, n + 1));
                 CUDA_TRY(&last_error, buffers.take(&dl.d_col_idx, nnz));
                 CUDA_TRY(&last_error, buffers.take(&dl.d_diag_pos, n));
-                CUDA_TRY(&last_error, buffers.take(&dl.d_src_ptr, hl.coarse_src_ptr.size()));
-                CUDA_TRY(&last_error, buffers.take(&dl.d_src_idx, hl.coarse_src_idx.size()));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_src_ptr, nnz + 1));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_src_idx, hl.n_src));
             }
-            CUDA_TRY(&last_error, buffers.take(&dl.d_val, nnz));
-            CUDA_TRY(&last_error, buffers.take(&dl.d_diag, n));
-            CUDA_TRY(&last_error, buffers.take(&dl.d_jac_inv_d, n));
-            CUDA_TRY(&last_error, buffers.take(&dl.d_l1_inv_d, n));
-            if (l + 1 < num_levels) {
+            if (!dl.d_val) {
+                CUDA_TRY(&last_error, buffers.take(&dl.d_val, nnz));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_diag, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_jac_inv_d, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_l1_inv_d, n));
+            }
+            if (l + 1 < num_levels && !dl.d_agg) {
                 CUDA_TRY(&last_error, buffers.take(&dl.d_agg, n));
-                CUDA_TRY(&last_error, buffers.take(&dl.d_agg_ptr, hl.agg_ptr.size()));
-                CUDA_TRY(&last_error, buffers.take(&dl.d_agg_members, hl.agg_members.size()));
+                CUDA_TRY(&last_error,
+                         buffers.take(&dl.d_agg_ptr, static_cast<size_t>(hl.n_coarse) + 1));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_agg_members, hl.n_members));
             }
 
-            CUDA_TRY(&last_error, buffers.take(&dl.d_x, n));
-            CUDA_TRY(&last_error, buffers.take(&dl.d_tmp, n));
-            CUDA_TRY(&last_error, buffers.take(&dl.d_b, n));
-            CUDA_TRY(&last_error, buffers.take(&dl.d_r, n));
+            CUDA_TRY(&last_error, buffers.take(&dl.d_tmp, n)); // also `d_delta_d` of a diagonal refresh
+            if (!jacobi_only) { // vectors of the multigrid cycle
+                CUDA_TRY(&last_error, buffers.take(&dl.d_x, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_b, n));
+                CUDA_TRY(&last_error, buffers.take(&dl.d_r, n));
+            }
             bool sep_delta = !vram_active ||
                              (uses_w_cycle() &&
                               (w_at_level(l, num_levels) ||
@@ -4212,13 +4908,14 @@ struct FuGpuAgmgHandle {
         // add the same numbers in the same order as `build_galerkin_boolean`.
         CUDA_TRY(&last_error,
                  cudaMemsetAsync(d_bad_diag, 0, BAD_DIAG_SLOTS * sizeof(int32_t), stream));
-        launch_level_values(d_upper_src, false);
+        GPU_RETURN_IF_ERROR(launch_level_values(d_upper_src, false, built_levels));
         {
             const int words = static_cast<int>((nnz0 + 31) / 32);
             mark_zero_entries_kernel<<<(words + 255) / 256, 256, 0, stream>>>(
                 words, static_cast<int>(nnz0), levels[0].d_val, d_built_zero_bits);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
-        factor_coarsest();
+        GPU_RETURN_IF_ERROR(factor_coarsest());
         CUDA_TRY(&last_error, cudaGetLastError());
         CUDA_TRY(&last_error, cudaMemcpyAsync(&h_bad_diag_pinned[1], &d_bad_diag[1], sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, stream));
@@ -4246,37 +4943,45 @@ struct FuGpuAgmgHandle {
         return (grd > 1) ? d_partials : out;
     }
 
-    void sum_partials(int grd, int num_values, double* out) {
+    int32_t sum_partials(int grd, int num_values, double* out) {
         if (grd > 1) {
             sum_block_partials_kernel<<<1, 256, 0, stream>>>(grd, num_values, d_partials, out);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
+        return FU_GPU_AGMG_OK;
     }
 
-    void sum_partials_mirror(int grd, int num_values, double* out, double* mirror0_a,
+    int32_t sum_partials_mirror(int grd, int num_values, double* out, double* mirror0_a,
                              double* mirror0_b = nullptr) {
         sum_block_partials_mirror_kernel<<<1, 256, 0, stream>>>(
             grd, num_values, d_partials, out, mirror0_a, mirror0_b);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
+        return FU_GPU_AGMG_OK;
     }
 
-    void launch_dot(int n, const double* a, const double* b, double* out) {
+    int32_t launch_dot(int n, const double* a, const double* b, double* out) {
         int blk = 256, grd = (n + blk - 1) / blk;
         dot_kernel<<<grd, blk, 0, stream>>>(n, a, b, partial_dest(grd, out));
-        sum_partials(grd, 1, out);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
+        GPU_RETURN_IF_ERROR(sum_partials(grd, 1, out));
+        return FU_GPU_AGMG_OK;
     }
 
-    void launch_dot_mirror(int n, const double* a, const double* b, double* out,
+    int32_t launch_dot_mirror(int n, const double* a, const double* b, double* out,
                            double* mirror0_a, double* mirror0_b = nullptr) {
         int blk = 256, grd = (n + blk - 1) / blk;
         dot_kernel<<<grd, blk, 0, stream>>>(n, a, b, d_partials);
-        sum_partials_mirror(grd, 1, out, mirror0_a, mirror0_b);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
+        GPU_RETURN_IF_ERROR(sum_partials_mirror(grd, 1, out, mirror0_a, mirror0_b));
+        return FU_GPU_AGMG_OK;
     }
 
     // Rebuild the RTZ Q0.16 smoother values and the 32-row active-tile masks from
     // the current FP64 level values. Every value-changing path (upload, diagonal
     // refresh, Galerkin refresh) funnels through `factor_coarsest`, which calls
     // this first.
-    void refresh_q16_and_tiles(int32_t* d_non_m_flag = nullptr) {
-        if (!use_q16() && !vram_active) return;
+    int32_t refresh_q16_and_tiles(int32_t* d_non_m_flag = nullptr) {
+        if (!use_q16() && !vram_active) return FU_GPU_AGMG_OK;
         int blk = 256;
         for (int l = 0; l < num_levels; ++l) {
             if (!level_uses_f32(l)) continue;
@@ -4287,10 +4992,12 @@ struct FuGpuAgmgHandle {
                     build_packed_q16_m_kernel<<<grd, blk, 0, stream>>>(
                         dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_diag, dl.d_jac_inv_d,
                         rtz_exact, dl.d_off_packed, d_non_m_flag);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 } else if (dl.q16_is_m_matrix) {
                     build_q16_m_kernel<<<grd, blk, 0, stream>>>(
                         dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_diag, dl.d_jac_inv_d,
                         rtz_exact, dl.d_val_q16, d_non_m_flag);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 } else {
                     cudaMemsetAsync(dl.d_val_sign, 0,
                                     static_cast<size_t>((dl.nnz + 31) / 32) * sizeof(uint32_t),
@@ -4298,6 +5005,7 @@ struct FuGpuAgmgHandle {
                     build_q16_kernel<<<grd, blk, 0, stream>>>(
                         dl.n, dl.d_row_ptr, dl.d_val, dl.d_diag, dl.d_jac_inv_d, rtz_exact,
                         dl.d_val_q16, dl.d_val_sign);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 }
             }
             if (vram_active && dl.d_tile_active) {
@@ -4306,16 +5014,20 @@ struct FuGpuAgmgHandle {
                                 stream);
                 tile_mask_kernel<<<grd, blk, 0, stream>>>(
                     dl.n, dl.d_row_ptr, dl.d_col_idx, dl.d_val, dl.d_tile_active);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
             }
         }
+        return FU_GPU_AGMG_OK;
     }
 
-    void factor_coarsest(int32_t* d_non_m_flag = nullptr) {
-        refresh_q16_and_tiles(d_non_m_flag);
-        if (coarsest_mode != 0) return;
+    int32_t factor_coarsest(int32_t* d_non_m_flag = nullptr) {
+        GPU_RETURN_IF_ERROR(refresh_q16_and_tiles(d_non_m_flag));
+        if (coarsest_mode != 0) return FU_GPU_AGMG_OK;
         const DevLevel& L = levels[num_levels - 1];
         coarsest_cholesky_factor_kernel<<<1, 256, 0, stream>>>(
             L.n, L.d_row_ptr, L.d_col_idx, L.d_val, L.d_diag, d_L_row, d_L_col, d_L_inv_diag);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
+        return FU_GPU_AGMG_OK;
     }
 
     int32_t refresh_diagonals(const double* new_diag_host, double& gpu_refresh_ms) {
@@ -4329,6 +5041,7 @@ struct FuGpuAgmgHandle {
             n0, d_new_diag, levels[0].d_diag_pos, levels[0].d_row_ptr,
             levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
             levels[0].d_delta_d, levels[0].d_val_norm_f32);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
         for (int l = 0; l + 1 < num_levels; ++l) {
             int nc = levels[l + 1].n;
             refresh_diag_coarse_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
@@ -4337,8 +5050,9 @@ struct FuGpuAgmgHandle {
                 levels[l + 1].d_val, levels[l + 1].d_diag,
                 levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
                 levels[l + 1].d_val_norm_f32);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
-        factor_coarsest();
+        GPU_RETURN_IF_ERROR(factor_coarsest());
         CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
         CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
         float ms = 0.0f;
@@ -4350,7 +5064,8 @@ struct FuGpuAgmgHandle {
     // Values and inverse diagonals of every level, from the upper-triangle values `d_upper_src`.
     // `count_new` adds up in `d_bad_diag[3]` the level-0 off-diagonals that are nonzero now and
     // were exactly zero at the last build.
-    void launch_level_values(const double* d_upper_src, bool count_new) {
+    // Levels 1 to `built` hold their FP64 values already and keep them.
+    int32_t launch_level_values(const double* d_upper_src, bool count_new, int built = 0) {
         int n0 = levels[0].n;
         int blk = 256;
         refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
@@ -4358,15 +5073,31 @@ struct FuGpuAgmgHandle {
             levels[0].d_agg, levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d,
             levels[0].d_l1_inv_d, levels[0].d_val_norm_f32, &d_bad_diag[1],
             count_new ? d_built_zero_bits : nullptr, count_new ? &d_bad_diag[3] : nullptr);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
         for (int l = 0; l + 1 < num_levels; ++l) {
             const DevLevel& fine = levels[l];
             DevLevel& coarse = levels[l + 1];
+            if (l + 1 <= built && !coarse.d_val_norm_f32) continue;
             int nc = coarse.n;
             refresh_coarse_galerkin_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
                 nc, coarse.d_row_ptr, coarse.d_col_idx, coarse.d_src_ptr, coarse.d_src_idx,
                 fine.d_val, coarse.d_val, coarse.d_diag, coarse.d_jac_inv_d, coarse.d_l1_inv_d,
                 coarse.d_val_norm_f32, &d_bad_diag[0]);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
+        return FU_GPU_AGMG_OK;
+    }
+
+    // Jacobi only: the new matrix values and their inverse diagonal.
+    int32_t refresh_jacobi_values(const double* d_upper_src, double& gpu_refresh_ms) {
+        CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
+        GPU_RETURN_IF_ERROR(launch_level_values(d_upper_src, false));
+        CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
+        CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_TRY(&last_error, cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        gpu_refresh_ms = static_cast<double>(ms);
+        return FU_GPU_AGMG_OK;
     }
 
     // `newly_nonzero_out`: level-0 off-diagonals nonzero now that were exactly zero at the
@@ -4379,8 +5110,8 @@ struct FuGpuAgmgHandle {
         CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
         CUDA_TRY(&last_error,
                  cudaMemsetAsync(d_bad_diag, 0, BAD_DIAG_SLOTS * sizeof(int32_t), stream));
-        launch_level_values(d_upper_src, true);
-        factor_coarsest(&d_bad_diag[2]);
+        GPU_RETURN_IF_ERROR(launch_level_values(d_upper_src, true));
+        GPU_RETURN_IF_ERROR(factor_coarsest(&d_bad_diag[2]));
         CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag,
                                               BAD_DIAG_SLOTS * sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, stream));
@@ -4405,6 +5136,7 @@ struct FuGpuAgmgHandle {
             n0, d_upper_src, d_upper_row_ptr, levels[0].d_diag_pos, levels[0].d_row_ptr,
             levels[0].d_val, levels[0].d_diag, levels[0].d_jac_inv_d, levels[0].d_l1_inv_d,
             levels[0].d_delta_d, levels[0].d_val_norm_f32);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
         for (int l = 0; l + 1 < num_levels; ++l) {
             int nc = levels[l + 1].n;
             refresh_diag_coarse_kernel<<<(nc + blk - 1) / blk, blk, 0, stream>>>(
@@ -4413,8 +5145,9 @@ struct FuGpuAgmgHandle {
                 levels[l + 1].d_val, levels[l + 1].d_diag,
                 levels[l + 1].d_jac_inv_d, levels[l + 1].d_l1_inv_d, levels[l + 1].d_delta_d,
                 levels[l + 1].d_val_norm_f32);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
-        factor_coarsest();
+        GPU_RETURN_IF_ERROR(factor_coarsest());
         CUDA_TRY(&last_error, cudaEventRecord(ev_stop, stream));
         CUDA_TRY(&last_error, cudaEventSynchronize(ev_stop));
         float ms = 0.0f;
@@ -4443,8 +5176,8 @@ struct FuGpuAgmgHandle {
                                               cudaMemcpyHostToDevice, stream));
         CUDA_TRY(&last_error,
                  cudaMemsetAsync(d_bad_diag, 0, BAD_DIAG_SLOTS * sizeof(int32_t), stream));
-        launch_level_values(d_upper_val, false);
-        factor_coarsest(&d_bad_diag[2]);
+        GPU_RETURN_IF_ERROR(launch_level_values(d_upper_val, false));
+        GPU_RETURN_IF_ERROR(factor_coarsest(&d_bad_diag[2]));
         CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag,
                                               BAD_DIAG_SLOTS * sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, stream));
@@ -4458,32 +5191,37 @@ struct FuGpuAgmgHandle {
         return FU_GPU_AGMG_OK;
     }
 
-    void launch_smooth_pre(int l, const SmootherParams& sp, const double* b_in, double* x_out) {
+    int32_t launch_smooth_pre(int l, const SmootherParams& sp, const double* b_in, double* x_out) {
         const DevLevel& L = levels[l];
         int blk = 256, grd = (L.n + blk - 1) / blk;
         if (level_uses_q16(l)) {
             if (sp.num_pre == 2) {
                 scale_b_only_f32_kernel<<<grd, blk, 0, stream>>>(L.n, L.d_jac_inv_d, b_in, L.d_b_f32);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
                 float w_sum = static_cast<float>(sp.pre_omegas[0] + sp.pre_omegas[1]);
                 float w_prod = static_cast<float>(sp.pre_omegas[0] * sp.pre_omegas[1]);
                 if (L.d_off_packed) {
                     smooth_pre_cheb2_q16_packed_kernel<<<grd, blk, 0, stream>>>(
                         L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_diag_pos, L.d_off_packed,
                         L.d_b_f32, L.d_x_f32, L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 } else if (L.q16_is_m_matrix) {
                     smooth_pre_cheb2_q16_m_kernel<<<grd, blk, 0, stream>>>(
                         L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_val_q16,
                         L.d_b_f32, L.d_x_f32, L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 } else {
                     smooth_pre_cheb2_q16_kernel<<<grd, blk, 0, stream>>>(
                         L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_val_q16, L.d_val_sign,
                         L.d_b_f32, L.d_x_f32, L.d_diag_pos, L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 }
-                return;
+                return FU_GPU_AGMG_OK;
             }
             float* dst = (sp.num_pre % 2 == 1) ? L.d_x_f32 : L.d_tmp_f32;
             scale_f64_to_f32_kernel<<<grd, blk, 0, stream>>>(
                 L.n, L.d_jac_inv_d, b_in, L.d_b_f32, dst, static_cast<float>(sp.pre_omegas[0]));
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             float* cur = dst;
             float* nxt = (cur == L.d_x_f32) ? L.d_tmp_f32 : L.d_x_f32;
             for (int s = 1; s < sp.num_pre; ++s) {
@@ -4491,52 +5229,62 @@ struct FuGpuAgmgHandle {
                     smooth_step_q16_packed_kernel<<<grd, blk, 0, stream>>>(
                         L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
                         L.d_diag_pos, L.d_off_packed, L.d_b_f32, cur, nxt, L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 } else if (L.q16_is_m_matrix) {
                     smooth_step_q16_m_kernel<<<grd, blk, 0, stream>>>(
                         L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
                         L.d_val_q16, L.d_b_f32, cur, nxt, L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 } else {
                     smooth_step_q16_kernel<<<grd, blk, 0, stream>>>(
                         L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
                         L.d_val_q16, L.d_val_sign, L.d_b_f32, cur, nxt, L.d_diag_pos,
                         L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 }
                 std::swap(cur, nxt);
             }
-            return;
+            return FU_GPU_AGMG_OK;
         }
         if (level_uses_f32(l)) {
             if (sp.num_pre == 2) {
                 scale_b_only_f32_kernel<<<grd, blk, 0, stream>>>(L.n, L.d_jac_inv_d, b_in, L.d_b_f32);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
                 float w_sum = static_cast<float>(sp.pre_omegas[0] + sp.pre_omegas[1]);
                 float w_prod = static_cast<float>(sp.pre_omegas[0] * sp.pre_omegas[1]);
                 smooth_pre_cheb2_mp_safe_f32_kernel<<<grd, blk, 0, stream>>>(
                     L.n, w_sum, w_prod, L.d_row_ptr, L.d_col_idx, L.d_val_norm_f32, L.d_b_f32, L.d_x_f32,
                     L.d_diag_pos, L.d_tile_active);
-                return;
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
+                return FU_GPU_AGMG_OK;
             }
             float* dst = (sp.num_pre % 2 == 1) ? L.d_x_f32 : L.d_tmp_f32;
             scale_f64_to_f32_kernel<<<grd, blk, 0, stream>>>(
                 L.n, L.d_jac_inv_d, b_in, L.d_b_f32, dst, static_cast<float>(sp.pre_omegas[0]));
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             float* cur = dst;
             float* nxt = (cur == L.d_x_f32) ? L.d_tmp_f32 : L.d_x_f32;
             for (int s = 1; s < sp.num_pre; ++s) {
                 smooth_step_mp_safe_f32_kernel<<<grd, blk, 0, stream>>>(
                     L.n, static_cast<float>(sp.pre_omegas[s]), L.d_row_ptr, L.d_col_idx,
                     L.d_val_norm_f32, L.d_b_f32, cur, nxt, L.d_diag_pos, L.d_tile_active);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
                 std::swap(cur, nxt);
             }
-            return;
+            return FU_GPU_AGMG_OK;
         }
         double* dst = (sp.num_pre % 2 == 1) ? x_out : L.d_tmp;
         smooth_init_f64_kernel<<<grd, blk, 0, stream>>>(L.n, sp.pre_omegas[0], L.d_jac_inv_d, b_in, dst);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
         double* cur = dst;
         double* nxt = (cur == x_out) ? L.d_tmp : x_out;
         for (int s = 1; s < sp.num_pre; ++s) {
             smooth_step_f64_kernel<<<grd, blk, 0, stream>>>(
                 L.n, sp.pre_omegas[s], L.d_row_ptr, L.d_col_idx, L.d_val, L.d_jac_inv_d, b_in, cur, nxt);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             std::swap(cur, nxt);
         }
+        return FU_GPU_AGMG_OK;
     }
 
     int32_t launch_smooth_post(int l, const SmootherParams& sp, const double* b_in, double* x_io) {
@@ -4550,15 +5298,18 @@ struct FuGpuAgmgHandle {
                     smooth_step_q16_packed_kernel<<<grd, blk, 0, stream>>>(
                         L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
                         L.d_diag_pos, L.d_off_packed, L.d_b_f32, cur, nxt, L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 } else if (L.q16_is_m_matrix) {
                     smooth_step_q16_m_kernel<<<grd, blk, 0, stream>>>(
                         L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
                         L.d_val_q16, L.d_b_f32, cur, nxt, L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 } else {
                     smooth_step_q16_kernel<<<grd, blk, 0, stream>>>(
                         L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
                         L.d_val_q16, L.d_val_sign, L.d_b_f32, cur, nxt, L.d_diag_pos,
                         L.d_tile_active);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 }
                 std::swap(cur, nxt);
             }
@@ -4567,14 +5318,17 @@ struct FuGpuAgmgHandle {
                 smooth_step_q16_packed_to_f64_kernel<<<grd, blk, 0, stream>>>(
                     L.n, w_last, L.d_row_ptr, L.d_col_idx, L.d_diag_pos, L.d_off_packed,
                     L.d_b_f32, cur, x_io, L.d_tile_active);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
             } else if (L.q16_is_m_matrix) {
                 smooth_step_q16_m_to_f64_kernel<<<grd, blk, 0, stream>>>(
                     L.n, w_last, L.d_row_ptr, L.d_col_idx, L.d_val_q16,
                     L.d_b_f32, cur, x_io, L.d_tile_active);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
             } else {
                 smooth_step_q16_to_f64_kernel<<<grd, blk, 0, stream>>>(
                     L.n, w_last, L.d_row_ptr, L.d_col_idx, L.d_val_q16, L.d_val_sign,
                     L.d_b_f32, cur, x_io, L.d_diag_pos, L.d_tile_active);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
             }
             return FU_GPU_AGMG_OK;
         }
@@ -4585,12 +5339,14 @@ struct FuGpuAgmgHandle {
                 smooth_step_mp_safe_f32_kernel<<<grd, blk, 0, stream>>>(
                     L.n, static_cast<float>(sp.post_omegas[s]), L.d_row_ptr, L.d_col_idx,
                     L.d_val_norm_f32, L.d_b_f32, cur, nxt, L.d_diag_pos, L.d_tile_active);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
                 std::swap(cur, nxt);
             }
             float w_last = static_cast<float>(sp.post_omegas[sp.num_post - 1]);
             smooth_step_mp_safe_f32_to_f64_kernel<<<grd, blk, 0, stream>>>(
                 L.n, w_last, L.d_row_ptr, L.d_col_idx, L.d_val_norm_f32, L.d_b_f32, cur, x_io,
                 L.d_diag_pos, L.d_tile_active);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             return FU_GPU_AGMG_OK;
         }
         double* cur = x_io;
@@ -4598,6 +5354,7 @@ struct FuGpuAgmgHandle {
         for (int s = 0; s < sp.num_post; ++s) {
             smooth_step_f64_kernel<<<grd, blk, 0, stream>>>(
                 L.n, sp.post_omegas[s], L.d_row_ptr, L.d_col_idx, L.d_val, L.d_jac_inv_d, b_in, cur, nxt);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             std::swap(cur, nxt);
         }
         if (cur != x_io) {
@@ -4612,6 +5369,7 @@ struct FuGpuAgmgHandle {
             int n0 = levels[0].n;
             int blk = 256, grd = (n0 + blk - 1) / blk;
             smooth_init_f64_kernel<<<grd, blk, 0, stream>>>(n0, 1.0, levels[0].d_jac_inv_d, b_in, x_out);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             return FU_GPU_AGMG_OK;
         }
         if (l >= fuse_start_level) {
@@ -4620,6 +5378,7 @@ struct FuGpuAgmgHandle {
             const CoarseSubcycleDesc& sb =
                 k_mode ? (uses_w_cycle() ? w_sb_desc : k_sb_desc) : v_sb_desc;
             coarse_subcycle_single_block_kernel<<<1, 256, 0, stream>>>(sb, b_in, x_out);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             return FU_GPU_AGMG_OK;
         }
 
@@ -4633,7 +5392,7 @@ struct FuGpuAgmgHandle {
         int grd = (L.n + blk - 1) / blk;
         int grd_c = (Lc.n + blk - 1) / blk;
 
-        launch_smooth_pre(l, sp, b_in, x_out);
+        GPU_RETURN_IF_ERROR(launch_smooth_pre(l, sp, b_in, x_out));
         if (level_uses_f32(l)) {
             if (use_v_fp32()) {
                 if (level_uses_q16(l)) {
@@ -4641,34 +5400,42 @@ struct FuGpuAgmgHandle {
                         residual_q16_packed_scaled_kernel<<<grd, blk, 0, stream>>>(
                             L.n, L.d_row_ptr, L.d_col_idx, L.d_diag_pos, L.d_off_packed,
                             L.d_b_f32, L.d_x_f32, L.d_diag, L.d_r_f32, L.d_tile_active);
+                        CUDA_TRY(&last_error, cudaPeekAtLastError());
                     } else if (L.q16_is_m_matrix) {
                         residual_q16_m_scaled_kernel<<<grd, blk, 0, stream>>>(
                             L.n, L.d_row_ptr, L.d_col_idx, L.d_val_q16, L.d_b_f32, L.d_x_f32,
                             L.d_diag, L.d_r_f32, L.d_tile_active);
+                        CUDA_TRY(&last_error, cudaPeekAtLastError());
                     } else {
                         residual_q16_scaled_kernel<<<grd, blk, 0, stream>>>(
                             L.n, L.d_row_ptr, L.d_col_idx, L.d_val_q16, L.d_val_sign, L.d_b_f32,
                             L.d_x_f32, L.d_diag, L.d_r_f32);
+                        CUDA_TRY(&last_error, cudaPeekAtLastError());
                     }
                 } else {
                     residual_f32_scaled_kernel<<<grd, blk, 0, stream>>>(
                         L.n, L.d_row_ptr, L.d_col_idx, L.d_val_norm_f32, L.d_b_f32, L.d_x_f32,
                         L.d_diag, L.d_r_f32);
+                    CUDA_TRY(&last_error, cudaPeekAtLastError());
                 }
             } else {
                 residual_f64_from_f32x_kernel<<<grd, blk, 0, stream>>>(
                     L.n, L.d_row_ptr, L.d_col_idx, L.d_val, b_in, L.d_x_f32, L.d_r);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
             }
         } else {
             residual_f64_kernel<<<grd, blk, 0, stream>>>(
                 L.n, L.d_row_ptr, L.d_col_idx, L.d_val, b_in, x_out, L.d_r);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
         if (use_v_fp32() && level_uses_f32(l)) {
             restrict_f32_to_f64_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, L.d_agg_ptr, L.d_agg_members, L.d_r_f32, Lc.d_b);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         } else {
             restrict_f64_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, L.d_agg_ptr, L.d_agg_members, L.d_r, Lc.d_b);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
 
         bool w_on_next = w_mode && w_at_level(l + 1, num_levels);
@@ -4681,9 +5448,11 @@ struct FuGpuAgmgHandle {
             if (rc != FU_GPU_AGMG_OK) return rc;
             residual_f64_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_b, Lc.d_x, Lc.d_delta_d);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             rc = launch_cycle(l + 1, k_mode, Lc.d_delta_d, Lc.d_b);
             if (rc != FU_GPU_AGMG_OK) return rc;
             axpy_f64_kernel<<<grd_c, blk, 0, stream>>>(Lc.n, 1.0, Lc.d_b, Lc.d_x);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         } else if (!k_on_next) {
             int32_t rc = launch_cycle(l + 1, k_mode, Lc.d_b, Lc.d_x);
             if (rc != FU_GPU_AGMG_OK) return rc;
@@ -4693,25 +5462,31 @@ struct FuGpuAgmgHandle {
             spmv_and_2dots_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_c1, Lc.d_b, Lc.d_v1,
                 partial_dest(grd_c, Lc.d_dots1));
-            sum_partials(grd_c, 2, Lc.d_dots1);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
+            GPU_RETURN_IF_ERROR(sum_partials(grd_c, 2, Lc.d_dots1));
             kcycle_step1_res_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, Lc.d_dots1, Lc.d_b, Lc.d_v1, Lc.d_t);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
 
             rc = launch_cycle(l + 1, k_mode, Lc.d_t, Lc.d_c2);
             if (rc != FU_GPU_AGMG_OK) return rc;
             spmv_and_3dots_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, Lc.d_row_ptr, Lc.d_col_idx, Lc.d_val, Lc.d_c2, Lc.d_v1, Lc.d_t, Lc.d_v2,
                 partial_dest(grd_c, Lc.d_dots2));
-            sum_partials(grd_c, 3, Lc.d_dots2);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
+            GPU_RETURN_IF_ERROR(sum_partials(grd_c, 3, Lc.d_dots2));
             kcycle_combine_kernel<<<grd_c, blk, 0, stream>>>(
                 Lc.n, Lc.d_dots1, Lc.d_dots2, Lc.d_c1, Lc.d_c2, Lc.d_x);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
 
         const double om_c = w_mode ? w_omega_c : (k_mode ? 1.0 : v_omega_c);
         if (level_uses_f32(l)) {
             prolong_add_f64_to_f32_kernel<<<grd, blk, 0, stream>>>(L.n, om_c, L.d_agg, Lc.d_x, L.d_x_f32);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         } else {
             prolong_add_f64_kernel<<<grd, blk, 0, stream>>>(L.n, om_c, L.d_agg, Lc.d_x, x_out);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
         return launch_smooth_post(l, sp, b_in, x_out);
     }
@@ -4831,6 +5606,7 @@ struct FuGpuAgmgHandle {
         if (has_prev_x && warm_scale_pending != 1.0) {
             int blk0 = 256, grd0 = (n + blk0 - 1) / blk0;
             scale_vector_f64_kernel<<<grd0, blk0, 0, stream>>>(n, warm_scale_pending, d_x);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
         }
         warm_scale_pending = 1.0;
         if (pod_k > 0 && pod_count > 0 && !use_diag_precond_only && d_pod_u[0]) {
@@ -4847,14 +5623,15 @@ struct FuGpuAgmgHandle {
                 spmv_f64_kernel<<<grd, blk, 0, stream>>>(
                     n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
                     d_pod_u[j], d_Q_hist[j]);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
             }
             for (int i2 = 0; i2 < m; ++i2) {
                 for (int j = 0; j < m; ++j) {
-                    launch_dot(n, d_pod_u[i2], d_Q_hist[j], &d_scalars_hist[i2 * 4 + j]);
+                    GPU_RETURN_IF_ERROR(launch_dot(n, d_pod_u[i2], d_Q_hist[j], &d_scalars_hist[i2 * 4 + j]));
                 }
             }
             for (int j = 0; j < m; ++j) {
-                launch_dot(n, d_pod_u[j], d_rhs_vec, &d_scalars_hist[16 + j]);
+                GPU_RETURN_IF_ERROR(launch_dot(n, d_pod_u[j], d_rhs_vec, &d_scalars_hist[16 + j]));
             }
             CUDA_TRY(&last_error, cudaMemcpyAsync(h_scalars_pinned, d_scalars_hist,
                                                   20 * sizeof(double),
@@ -4906,10 +5683,12 @@ struct FuGpuAgmgHandle {
                 pod_combine_kernel<<<grd, blk, 0, stream>>>(
                     n, coef[0], coef[1], coef[2], coef[3], d_pod_u[0], d_pod_u[1],
                     d_pod_u[2], d_pod_u[3], d_x);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
                 residual_and_norm2_kernel<<<grd, blk, 0, stream>>>(
                     n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
                     d_rhs_vec, d_x, d_r, partial_dest(grd, d_rr));
-                sum_partials(grd, 1, d_rr);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
+                GPU_RETURN_IF_ERROR(sum_partials(grd, 1, d_rr));
                 warm_guess_select_kernel<<<grd, blk, 0, stream>>>(n, d_rr, b_norm2,
                                                                   d_rhs_vec, d_x, d_r);
                 CUDA_TRY(&last_error, cudaGetLastError());
@@ -4921,7 +5700,8 @@ struct FuGpuAgmgHandle {
             residual_and_norm2_kernel<<<grd, blk, 0, stream>>>(
                 n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
                 d_rhs_vec, d_x, d_r, partial_dest(grd, d_rr));
-            sum_partials(grd, 1, d_rr);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
+            GPU_RETURN_IF_ERROR(sum_partials(grd, 1, d_rr));
             warm_guess_select_kernel<<<grd, blk, 0, stream>>>(n, d_rr, b_norm2, d_rhs_vec,
                                                               d_x, d_r);
             CUDA_TRY(&last_error, cudaGetLastError());
@@ -4953,6 +5733,7 @@ struct FuGpuAgmgHandle {
         }
         spmv_multi_f64_kernel<<<grd, blk, 0, stream>>>(
             n, c, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val, U_pack, Q_mut);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
 
         int offset = 0;
         for (int a = 0; a < c; ++a) {
@@ -4961,8 +5742,10 @@ struct FuGpuAgmgHandle {
             for (int b = a; b < c; ++b) Q_sub.p[m_row++] = d_def_Q[b];
             Q_sub.p[m_row++] = d_r;
             fcg_multi_dots_kernel<<<grd, blk, 0, stream>>>(n, m_row, d_def_U[a], Q_sub, d_partials);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             sum_block_partials_parallel_kernel<<<m_row, 256, 0, stream>>>(
                 grd, d_partials, &d_def_gram[offset]);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
             offset += m_row;
         }
         CUDA_TRY(&last_error, cudaMemcpyAsync(h_def_pinned, d_def_gram,
@@ -5130,20 +5913,23 @@ struct FuGpuAgmgHandle {
             int slot = it - batch_start;
             double* rz_cur = &d_rz_pair[it & 1];
             double* rz_prv = &d_rz_pair[(it - 1) & 1];
-            launch_dot_mirror(n, d_r, d_w, rz_cur, &d_scalars_hist[16 + slot]);
+            GPU_RETURN_IF_ERROR(launch_dot_mirror(n, d_r, d_w, rz_cur, &d_scalars_hist[16 + slot]));
             if (it == 1) {
                 CUDA_TRY(&last_error, cudaMemcpyAsync(d_D_hist[0], d_w, n * sizeof(double),
                                                       cudaMemcpyDeviceToDevice, stream));
             } else {
                 pcg_p_update_dev_kernel<<<grd, blk, 0, stream>>>(n, d_w, rz_cur, rz_prv, d_D_hist[0]);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
             }
             spmv_and_2dots_kernel<<<grd, blk, 0, stream>>>(
                 n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
                 d_D_hist[0], d_r, d_Q_hist[0], d_partials);
-            sum_partials_mirror(grd, 2, d_dots, &d_scalars_hist[8 + slot]);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
+            GPU_RETURN_IF_ERROR(sum_partials_mirror(grd, 2, d_dots, &d_scalars_hist[8 + slot]));
             fcg_update_xr_norm_kernel<<<grd, blk, 0, stream>>>(
                 n, d_dots, d_D_hist[0], d_Q_hist[0], d_x, d_r, d_partials);
-            sum_partials_mirror(grd, 1, d_rr, &d_scalars_hist[slot]);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
+            GPU_RETURN_IF_ERROR(sum_partials_mirror(grd, 1, d_rr, &d_scalars_hist[slot]));
 
             if (slot != batch_len - 1 && it != max_it) continue;
             bool bad = false;
@@ -5197,19 +5983,24 @@ struct FuGpuAgmgHandle {
                     den_idx.v[num_prev + d] = -1;
                 }
                 fcg_multi_dots_kernel<<<grd, blk, 0, stream>>>(n, m_tot, d_w, Q_pack, d_partials);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
                 sum_block_partials_parallel_kernel<<<m_tot, 256, 0, stream>>>(
                     grd, d_partials, d_ortho_num);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
                 fcg_multi_ortho_kernel<<<grd, blk, 0, stream>>>(
                     n, m_tot, d_w, D_pack, d_ortho_num, d_gamma_hist, den_idx, d_cur);
+                CUDA_TRY(&last_error, cudaPeekAtLastError());
             }
             int slot = it - batch_start;
             spmv_and_2dots_kernel<<<grd, blk, 0, stream>>>(
                 n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val,
                 d_cur, d_r, q_cur, d_partials);
-            sum_partials_mirror(grd, 2, d_dots, &d_gamma_hist[cur], &d_scalars_hist[8 + slot]);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
+            GPU_RETURN_IF_ERROR(sum_partials_mirror(grd, 2, d_dots, &d_gamma_hist[cur], &d_scalars_hist[8 + slot]));
             fcg_update_xr_norm_kernel<<<grd, blk, 0, stream>>>(
                 n, d_dots, d_cur, q_cur, d_x, d_r, d_partials);
-            sum_partials_mirror(grd, 1, d_rr, &d_scalars_hist[slot], &d_scalars_hist[16 + slot]);
+            CUDA_TRY(&last_error, cudaPeekAtLastError());
+            GPU_RETURN_IF_ERROR(sum_partials_mirror(grd, 1, d_rr, &d_scalars_hist[slot], &d_scalars_hist[16 + slot]));
 
             if (slot != batch_len - 1 && it != max_it) continue;
             bool bad = false;
@@ -5229,7 +6020,8 @@ struct FuGpuAgmgHandle {
         residual_and_norm2_kernel<<<grd, blk, 0, stream>>>(
             n, levels[0].d_row_ptr, levels[0].d_col_idx, levels[0].d_val, d_b_in, d_x, d_r,
             partial_dest(grd, d_rr));
-        sum_partials(grd, 1, d_rr);
+        CUDA_TRY(&last_error, cudaPeekAtLastError());
+        GPU_RETURN_IF_ERROR(sum_partials(grd, 1, d_rr));
         CUDA_TRY(&last_error, cudaMemcpyAsync(&h_scalars_pinned[2], d_rr, sizeof(double),
                                               cudaMemcpyDeviceToHost, stream));
         CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
@@ -5251,7 +6043,8 @@ struct FuGpuAgmgHandle {
 // check the first launch fails deep inside a solve with a bare CUDA error. A card or driver that
 // cannot run the file is "no device" to the engine, which refuses the run and prints the message.
 static int32_t device_ready(int dev_id, std::string* slot) {
-    cudaError_t err = cudaSetDevice(dev_id);
+    const DeviceScope selected_device(dev_id);
+    cudaError_t err = selected_device.status();
     if (err == cudaSuccess) {
         cudaFuncAttributes attr{};
         err = cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(dot_kernel));
@@ -5262,6 +6055,82 @@ static int32_t device_ready(int dev_id, std::string* slot) {
     set_error(slot, why);
     (void)cudaGetLastError();
     return FU_GPU_AGMG_ERR_NO_DEVICE;
+}
+
+// Overrides the defaults of `h` with the environment. False, with the message, when a set variable
+// cannot be used.
+static bool read_env_settings(FuGpuAgmgHandle* h, std::string& invalid) {
+    using fu_env::Low;
+    constexpr double ANY = std::numeric_limits<double>::max();
+    fu_env::Reader env;
+    // Coarsening stops at or below this many rows. The upper bound is the largest
+    // coarsest level that is factored densely.
+    env.integer("FAST_UNSTEADY_GPU_AMG_COARSEST_MAX", 8, 512, h->cfg.coarsest_max);
+    env.integer("FAST_UNSTEADY_GPU_POD_K", 0, 4, h->pod_k);
+    env.flag("FAST_UNSTEADY_GPU_VRAM_ACTIVE", h->vram_active);
+    env.flag("FAST_UNSTEADY_GPU_PACKED_Q16", h->use_packed_q16);
+    env.integer("FAST_UNSTEADY_GPU_AMG_FUSE_THRESHOLD", 64, 8192, h->cfg.fuse_threshold);
+    env.integer("FAST_UNSTEADY_GPU_AMG_W_MASK", 0, 0xFFFF, h->w_cycle_mask, 0);
+    env.flag("FAST_UNSTEADY_GPU_AMG_ADAPTIVE_W", h->adaptive_use_w);
+    int32_t w_regime = 0;
+    env.integer("FAST_UNSTEADY_GPU_AMG_W_REGIME", 0, 1000, w_regime);
+    if (w_regime > 0 && h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE) {
+        h->w_regime_iters = w_regime;
+        h->adaptive_use_w = true;
+    }
+    env.flag("FAST_UNSTEADY_GPU_AMG_W_PCG", h->w_use_pcg);
+    env.flag("FAST_UNSTEADY_GPU_AMG_STICKY_PERSIST", h->sticky_k_persist);
+    env.flag("FAST_UNSTEADY_GPU_AMG_SB_W", h->sb_w_mode);
+    env.real("FAST_UNSTEADY_GPU_AMG_OMEGA_C", Low::Excluded, 0.0, 1.95, h->w_omega_c);
+    env.real("FAST_UNSTEADY_GPU_AMG_V_OMEGA_C", Low::Excluded, 0.0, 1.95, h->v_omega_c);
+    env.integer("FAST_UNSTEADY_GPU_AMG_SWITCH_ITERS", 4, 1000, h->cfg.adaptive_switch_iters);
+    std::string word;
+    // Setup is a case-sensitive backend name, matching GpuAmgOptions::resolve.
+    if (const char* raw = std::getenv("FAST_UNSTEADY_GPU_AMG_SETUP")) {
+        std::string side(raw);
+        const auto first = side.find_first_not_of(" \t\r\n\v\f");
+        if (first != std::string::npos)
+            side = side.substr(first, side.find_last_not_of(" \t\r\n\v\f") - first + 1);
+        if (side == "host") h->setup_side = FuGpuAgmgHandle::SETUP_ON_HOST;
+        else if (side == "device") h->setup_side = FuGpuAgmgHandle::SETUP_ON_DEVICE;
+        else if (side == "auto") h->setup_side = FuGpuAgmgHandle::SETUP_AUTO;
+        else env.refuse("FAST_UNSTEADY_GPU_AMG_SETUP", "auto, host or device");
+    }
+    if (env.text("FAST_UNSTEADY_GPU_AMG_SMOOTHER", word)) {
+        const bool jacobi = word == "jac1" || word == "1" || word == "damped-jacobi";
+        if (jacobi || word == "cheb2" || word == "chebyshev" || word == "0") {
+            h->use_jac1_smoother = jacobi;
+        } else {
+            env.refuse("FAST_UNSTEADY_GPU_AMG_SMOOTHER", "cheb2 (default) or jac1");
+        }
+    }
+    env.real("FAST_UNSTEADY_GPU_AMG_JAC_OMEGA", Low::Excluded, 0.0, 1.2, h->jac1_omega);
+    env.integer("FAST_UNSTEADY_GPU_AMG_V_GRACE", 0, 1000, h->v_grace_iters);
+    env.flag("FAST_UNSTEADY_GPU_AMG_CERT_STRICT", h->rtz_exact);
+    env.integer("FAST_UNSTEADY_GPU_AMG_K_REPROBE", 0, 100000, h->k_reprobe_interval);
+    env.real("FAST_UNSTEADY_GPU_AMG_REBUILD_WET_FRAC", Low::Included, 0.0, 1.0, h->rebuild_wet_frac);
+    env.real("FAST_UNSTEADY_GPU_AMG_REBUILD_DT_RATIO", Low::Included, 0.0, ANY, h->rebuild_dt_ratio);
+    env.flag("FAST_UNSTEADY_GPU_AMG_LEGACY_DEGRADE", h->legacy_degrade);
+    if (env.text("FAST_UNSTEADY_GPU_REBUILD_BACKOFF", word)) {
+        bool both = false;
+        if (fu_env::parse_flag(word, both) || word == "slow" || word == "rows") {
+            h->backoff.enabled = both || word == "slow";
+            h->count_outside_from_build = both || word == "rows";
+        } else {
+            env.refuse("FAST_UNSTEADY_GPU_REBUILD_BACKOFF", "0, 1, slow or rows");
+        }
+    }
+    env.integer("FAST_UNSTEADY_GPU_FCG_M", 1, MAX_FCG_M, h->fcg_m);
+    env.integer("FAST_UNSTEADY_GPU_DEFLATE_K", 0, MAX_DEFLATE_K, h->deflate_k);
+    env.integer("FAST_UNSTEADY_GPU_DEFLATE_MIN_ITERS", 1, 1000, h->deflate_min_iters);
+    // Read where they are used; refused here.
+    int threads = 1;
+    HostTeam::read_size(env, threads);
+    bool stats = false;
+    env.flag("FAST_UNSTEADY_GPU_REBUILD_STATS", stats);
+    env.flag("FAST_UNSTEADY_GPU_MESH_STATS", stats);
+    invalid = env.error();
+    return env.ok();
 }
 
 extern "C" {
@@ -5294,7 +6163,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_probe(FuGpuAgmgDeviceInfo* out) {
     double peak_bw_gbs = 2.0 * static_cast<double>(mem_clock_khz) * (static_cast<double>(mem_bus_bits) / 8.0) / 1e6;
 
     size_t free_vram = 0, total_vram = prop.totalGlobalMem;
-    if (cudaSetDevice(dev_id) == cudaSuccess) {
+    const DeviceScope selected_device(dev_id);
+    if (selected_device.status() == cudaSuccess) {
         cudaMemGetInfo(&free_vram, &total_vram);
     }
 
@@ -5346,7 +6216,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmg
     FuGpuAgmgHandle* h = new FuGpuAgmgHandle();
     h->cfg = *cfg;
     if (!std::isfinite(h->cfg.tol) || h->cfg.tol <= 0.0) h->cfg.tol = 1e-9;
-    if (h->cfg.max_iters <= 0) h->cfg.max_iters = 100;
+    if (h->cfg.max_iters <= 0) h->cfg.max_iters = 1000;
     // V-PCG -> K-top2 escalation threshold, independent of `max_iters` (a cap only). It used
     // to be 160 silently clamped to max(16, max_iters / 2), so max_iters = 100 and 1000 took
     // different solver paths even where neither cap was reached. 160 keeps the trajectory the
@@ -5354,123 +6224,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_create(const FuGpuAgmgConfig* cfg, FuGpuAgmg
     // the costlier K-top2 cycle and slowed every multi-hour 1660 Ti benchmark (1.07-2.1x).
     if (h->cfg.adaptive_switch_iters <= 0) h->cfg.adaptive_switch_iters = 160;
     if (h->cfg.coarsest_max <= 0) h->cfg.coarsest_max = 64;
-    // Coarsening stops at or below this many rows. The upper bound is the largest
-    // coarsest level that is factored densely.
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_COARSEST_MAX")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 8 && v <= 512) h->cfg.coarsest_max = static_cast<int32_t>(v);
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_POD_K")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 0 && v <= 4) h->pod_k = static_cast<int32_t>(v);
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_VRAM_ACTIVE")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        h->vram_active = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_PACKED_Q16")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        h->use_packed_q16 = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_FUSE_THRESHOLD")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 64 && v <= 8192) h->cfg.fuse_threshold = static_cast<int32_t>(v);
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_W_MASK")) {
-        const unsigned long v = std::strtoul(e, nullptr, 0);
-        if (v <= 0xFFFFul) h->w_cycle_mask = static_cast<uint32_t>(v);
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_ADAPTIVE_W")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        h->adaptive_use_w = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_W_REGIME")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 1 && v <= 1000 && h->cfg.cycle_mode == FU_GPU_AGMG_CYCLE_ADAPTIVE) {
-            h->w_regime_iters = static_cast<int32_t>(v);
-            h->adaptive_use_w = true;
-        }
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_W_PCG")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        h->w_use_pcg = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_STICKY_PERSIST")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        h->sticky_k_persist = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_SB_W")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        h->sb_w_mode = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_OMEGA_C")) {
-        const double v = std::strtod(e, nullptr);
-        if (std::isfinite(v) && v > 0.0 && v <= 1.95) h->w_omega_c = v;
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_V_OMEGA_C")) {
-        const double v = std::strtod(e, nullptr);
-        if (std::isfinite(v) && v > 0.0 && v <= 1.95) h->v_omega_c = v;
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_SWITCH_ITERS")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 4 && v <= 1000) h->cfg.adaptive_switch_iters = static_cast<int32_t>(v);
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_SMOOTHER")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        h->use_jac1_smoother = (v == "jac1" || v == "1" || v == "damped-jacobi");
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_JAC_OMEGA")) {
-        const double v = std::strtod(e, nullptr);
-        if (std::isfinite(v) && v > 0.0 && v <= 1.2) h->jac1_omega = v;
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_V_GRACE")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 0 && v <= 1000) h->v_grace_iters = static_cast<int32_t>(v);
-    }
-    h->rtz_exact = fu_agmg_internal::cert_strict();
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_K_REPROBE")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 0 && v <= 100000) h->k_reprobe_interval = static_cast<int32_t>(v);
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_REBUILD_WET_FRAC")) {
-        const double v = std::strtod(e, nullptr);
-        if (std::isfinite(v) && v >= 0.0 && v <= 1.0) h->rebuild_wet_frac = v;
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_REBUILD_DT_RATIO")) {
-        const double v = std::strtod(e, nullptr);
-        if (std::isfinite(v) && v >= 0.0) h->rebuild_dt_ratio = v;
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_LEGACY_DEGRADE")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        h->legacy_degrade = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
-    }
     h->backoff.enabled = false;  // both rules are opt-in
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_REBUILD_BACKOFF")) {
-        std::string v(e);
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        const bool both = v == "1" || v == "on" || v == "true" || v == "yes";
-        h->backoff.enabled = both || v == "slow";
-        h->count_outside_from_build = both || v == "rows";
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_FCG_M")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 1 && v <= MAX_FCG_M) h->fcg_m = static_cast<int32_t>(v);
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DEFLATE_K")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 0 && v <= MAX_DEFLATE_K) h->deflate_k = static_cast<int32_t>(v);
-    }
-    if (const char* e = std::getenv("FAST_UNSTEADY_GPU_DEFLATE_MIN_ITERS")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 1 && v <= 1000) h->deflate_min_iters = static_cast<int32_t>(v);
+    {
+        std::string invalid;
+        if (!read_env_settings(h, invalid)) {
+            set_error(nullptr, invalid);
+            delete h;
+            return FU_GPU_AGMG_ERR_INVALID_ARG;
+        }
     }
     if (h->cfg.fuse_threshold <= 0) h->cfg.fuse_threshold = 2048;
     if (h->cfg.freeze_steps < 0) h->cfg.freeze_steps = 60;
@@ -5515,6 +6276,9 @@ FU_GPU_AGMG_API int32_t fu_gpu_agmg_analyze(FuGpuAgmgHandle* h,
         }
     }
 
+    const DeviceScope selected_device(h->cfg.device_id);
+    CUDA_TRY(&h->last_error, selected_device.status());
+    if (h->stream) CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
     h->free_gpu();
     if (h->parts) h->swap_parts();
     h->sticky_k_cycle = false;
@@ -5549,7 +6313,8 @@ static int32_t factor_solve_impl(FuGpuAgmgHandle* h,
         return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
     }
 
-    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const DeviceScope selected_device(h->cfg.device_id);
+    CUDA_TRY(&h->last_error, selected_device.status());
 
     const int32_t n = h->upper_n;
     const int32_t nnz = h->upper_nnz;
@@ -5674,7 +6439,7 @@ static int32_t factor_solve_impl(FuGpuAgmgHandle* h,
     std::memcpy(h->h_io_pinned, rhs, static_cast<size_t>(n) * sizeof(double));
     CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_b, h->h_io_pinned, n * sizeof(double),
                                              cudaMemcpyHostToDevice, h->stream));
-    h->launch_dot(n, h->d_b, h->d_b, h->d_rr);
+    GPU_RETURN_IF_ERROR(h->launch_dot(n, h->d_b, h->d_b, h->d_rr));
     CUDA_TRY(&h->last_error, cudaMemcpyAsync(&h->h_scalars_pinned[2], h->d_rr, sizeof(double),
                                              cudaMemcpyDeviceToHost, h->stream));
     CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
@@ -6064,7 +6829,9 @@ namespace {
 cudaError_t plain_upload(void** d_ptr, const void* src, size_t bytes) {
     cudaError_t err = cudaMalloc(d_ptr, bytes);
     if (err != cudaSuccess) return err;
+    // Publish a shared allocation only after its upload is visible to nonblocking streams.
     err = cudaMemcpy(*d_ptr, src, bytes, cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(nullptr);
     if (err != cudaSuccess) {
         cudaFree(*d_ptr);
         *d_ptr = nullptr;
@@ -6102,7 +6869,7 @@ cudaError_t shared_upload(void** d_ptr, const void* src, size_t bytes,
             entry.owner = owner;
             entry.source = src;
         }
-        if (std::getenv("FAST_UNSTEADY_GPU_MESH_STATS"))
+        if (fu_env::flag_on("FAST_UNSTEADY_GPU_MESH_STATS"))
             std::fprintf(stderr, "[mesh] %s bytes=%zu\n", borrowed ? "borrow" : "verified", bytes);
         ++it->second.refs;
         pool.stats.saved += bytes;
@@ -6188,6 +6955,51 @@ void set_vram_active(FuGpuAgmgHandle* h, bool active) {
     h->vram_active = active;
 }
 
+void set_jacobi(FuGpuAgmgHandle* h, const JacobiOptions& opts) {
+    if (!h) return;
+    h->jacobi_wanted = h->jacobi_only = true;
+    h->jacobi_opts = opts;
+}
+
+static bool can_fork_jacobi(FuGpuAgmgHandle* h) {
+    // Multigrid levels and recycled subspaces are not part of a Jacobi snapshot.
+    return h->jacobi_only && !h->jacobi_uncapped && !h->jacobi_counts.fallbacks &&
+           !h->pod_k && !h->deflate_k;
+}
+
+int32_t export_jacobi_seed(FuGpuAgmgHandle* h, JacobiSeed& out) {
+    if (!can_fork_jacobi(h)) return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    if (h->has_prev_x) {
+        out.x.resize(h->upper_n);
+        CUDA_TRY(&h->last_error, cudaMemcpyAsync(out.x.data(), h->d_x, out.x.size() * sizeof(double),
+                                                 cudaMemcpyDeviceToHost, h->stream));
+        CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    }
+    out.last = h->last_iters;
+    out.last_full = h->last_full_iters;
+    out.base = h->base_iters;
+    out.has_base = h->has_base_iters;
+    out.has_full_base = h->has_full_base_iters;
+    out.sticky = h->sticky_k_cycle;
+    out.failures = h->v_fail_streak;
+    out.sticky_solves = h->k_sticky_solves;
+    out.scale = h->warm_scale_pending;
+    return FU_GPU_AGMG_OK;
+}
+
+int32_t import_jacobi_seed(FuGpuAgmgHandle* h, const JacobiSeed& in) {
+    if (!can_fork_jacobi(h) || h->uploaded || (!in.x.empty() && in.x.size() != size_t(h->upper_n)))
+        return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
+    try {
+        h->pending_seed = std::make_unique<JacobiSeed>(in);
+    } catch (const std::bad_alloc&) {
+        return FU_GPU_AGMG_ERR_BUDGET_EXCEEDED;
+    }
+    return FU_GPU_AGMG_OK;
+}
+
+JacobiStats jacobi_stats(const FuGpuAgmgHandle* h) { return h ? h->jacobi_counts : JacobiStats{}; }
+
 int32_t set_certified_stop(FuGpuAgmgHandle* h, const double* d_inv_weight, double tol) {
     if (!h) return FU_GPU_AGMG_ERR_INVALID_ARG;
     if (!d_inv_weight || !(std::isfinite(tol) && tol > 0.0)) {
@@ -6195,7 +7007,8 @@ int32_t set_certified_stop(FuGpuAgmgHandle* h, const double* d_inv_weight, doubl
         h->cert_tol = 0.0;
         return FU_GPU_AGMG_OK;
     }
-    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const DeviceScope selected_device(h->cfg.device_id);
+    CUDA_TRY(&h->last_error, selected_device.status());
     if (!h->d_cert_max) {
         CUDA_TRY(&h->last_error, cudaMalloc(&h->d_cert_max, sizeof(double)));
     }
@@ -6207,16 +7020,28 @@ int32_t set_certified_stop(FuGpuAgmgHandle* h, const double* d_inv_weight, doubl
     return FU_GPU_AGMG_OK;
 }
 
-bool cert_strict() {
-    const char* e = std::getenv("FAST_UNSTEADY_GPU_AMG_CERT_STRICT");
-    if (!e) return false;
-    std::string v(e);
-    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+bool cert_strict() { return fu_env::flag_on("FAST_UNSTEADY_GPU_AMG_CERT_STRICT"); }
+
+void read_cert_mode(fu_env::Reader& env, const char* name, int32_t& mode) {
+    std::string v;
+    if (!env.text(name, v)) return;
+    if (v == "schur-collatz" || v == "schur" || v == "fix2") {
+        mode = FU_CERT_SCHUR_COLLATZ;
+    } else if (v == "enclosure") {
+        mode = FU_CERT_ENCLOSURE;
+    } else if (v == "row-sum" || v == "collatz" || v == "fix1") {
+        mode = FU_CERT_ROW_SUM;
+    } else if (v == "legacy-floor" || v == "legacy") {
+        mode = FU_CERT_LEGACY_FLOOR;
+    } else {
+        env.refuse(name, "schur-collatz, enclosure, row-sum or legacy-floor");
+    }
 }
 
 int32_t set_certified_stop_mode(FuGpuAgmgHandle* h, int32_t mode, const uint8_t* d_cand, int32_t n) {
     if (!h) return FU_GPU_AGMG_ERR_INVALID_ARG;
+    const bool enclosure = mode == FU_CERT_ENCLOSURE;
+    if (enclosure) mode = FU_CERT_SCHUR_COLLATZ;
     if (mode != FU_CERT_LEGACY_FLOOR && mode != FU_CERT_ROW_SUM && mode != FU_CERT_SCHUR_COLLATZ) {
         set_error(&h->last_error, "set_certified_stop_mode: unknown mode");
         return FU_GPU_AGMG_ERR_INVALID_ARG;
@@ -6225,22 +7050,33 @@ int32_t set_certified_stop_mode(FuGpuAgmgHandle* h, int32_t mode, const uint8_t*
         set_error(&h->last_error, "set_certified_stop_mode: schur-collatz needs candidate flags");
         return FU_GPU_AGMG_ERR_INVALID_ARG;
     }
-    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const DeviceScope selected_device(h->cfg.device_id);
+    CUDA_TRY(&h->last_error, selected_device.status());
     if (mode == FU_CERT_SCHUR_COLLATZ && n > h->sliver_mask_n) {
         if (h->d_sliver_mask) { cudaFree(h->d_sliver_mask); h->d_sliver_mask = nullptr; }
         h->sliver_mask_n = 0;
         CUDA_TRY(&h->last_error, cudaMalloc(&h->d_sliver_mask, static_cast<size_t>(n)));
-        CUDA_TRY(&h->last_error, cudaMemset(h->d_sliver_mask, 0, static_cast<size_t>(n)));
+        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_sliver_mask, 0, static_cast<size_t>(n), h->stream));
         h->sliver_mask_n = n;
     }
     if (mode == FU_CERT_SCHUR_COLLATZ && !h->d_sliver_count) {
         CUDA_TRY(&h->last_error, cudaMalloc(&h->d_sliver_count, sizeof(unsigned long long)));
-        CUDA_TRY(&h->last_error, cudaMemset(h->d_sliver_count, 0, sizeof(unsigned long long)));
+        CUDA_TRY(&h->last_error, cudaMemsetAsync(h->d_sliver_count, 0, sizeof(unsigned long long), h->stream));
     }
     if (mode == FU_CERT_SCHUR_COLLATZ && !h->h_sliver_count_pinned) {
         CUDA_TRY(&h->last_error, cudaMallocHost(&h->h_sliver_count_pinned, sizeof(unsigned long long)));
         *h->h_sliver_count_pinned = 0ULL;
     }
+    if (enclosure && !h->d_enclosure_base) {
+        CUDA_TRY(&h->last_error, cudaMalloc(&h->d_enclosure_base, sizeof(double)));
+    }
+    if (enclosure && !h->d_enclosure_failed) {
+        CUDA_TRY(&h->last_error, cudaMalloc(&h->d_enclosure_failed, sizeof(unsigned int)));
+    }
+    if (enclosure && !h->h_enclosure_failed_pinned) {
+        CUDA_TRY(&h->last_error, cudaMallocHost(&h->h_enclosure_failed_pinned, sizeof(unsigned int)));
+    }
+    h->cert_enclosure = enclosure;
     h->cert_mode = mode;
     h->cert_cand = (mode == FU_CERT_SCHUR_COLLATZ) ? d_cand : nullptr;
     return FU_GPU_AGMG_OK;
@@ -6250,7 +7086,9 @@ void policy_stats(const FuGpuAgmgHandle* h, FuGpuDwSolverStats* out) {
     if (!out) return;
     std::memset(out, 0, sizeof(*out));
     if (!h) return;
-    out->cert_mode = h->cert_armed || h->cert_w ? h->cert_mode : -1;
+    out->cert_mode = !(h->cert_armed || h->cert_w) ? -1
+                     : h->cert_enclosure           ? FU_CERT_ENCLOSURE
+                                                   : h->cert_mode;
     out->adaptive_switch_iters = h->cfg.adaptive_switch_iters;
     out->accept_norm_only = h->accept_norm_only;
     out->accept_cert_only = h->accept_cert_only;
@@ -6264,6 +7102,11 @@ void policy_stats(const FuGpuAgmgHandle* h, FuGpuDwSolverStats* out) {
     out->rebuilds_dt = h->rebuilds_dt;
     out->rebuilds_iters = h->rebuilds_iters;
     out->galerkin_refreshes = static_cast<uint64_t>(h->galerkin_refreshes);
+}
+
+EnclosureStats enclosure_stats(const FuGpuAgmgHandle* h) {
+    if (!h) return {};
+    return {h->enclosure_shown, h->enclosure_not_shown, h->enclosure_extra_iters};
 }
 
 uint64_t certified_stops(const FuGpuAgmgHandle* h) {
@@ -6297,28 +7140,49 @@ const double* get_solution_device_ptr(const FuGpuAgmgHandle* h) {
     return h ? h->d_x : nullptr;
 }
 
+// The producer must order d_upper_values before reads on h->stream. The
+// resident engines share that stream, so rebuilds need no default-stream fence.
 static int32_t rebuild_from_device_upper(FuGpuAgmgHandle* h,
                                          const double* d_upper_values,
                                          double& out_ms) {
     auto t0 = std::chrono::steady_clock::now();
-    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const DeviceScope selected_device(h->cfg.device_id);
+    CUDA_TRY(&h->last_error, selected_device.status());
     const int32_t nnz = h->upper_nnz;
     RebuildClock clock(&h->rebuild_times);
     h->rebuild_times.rebuilds++;
-    std::vector<double> host_upper(static_cast<size_t>(nnz));
-    if (h->stream) {
+    std::vector<double> host_upper;
+    auto read_back = [&]() -> int32_t {
+        if (!host_upper.empty()) return FU_GPU_AGMG_OK;
+        host_upper.resize(static_cast<size_t>(nnz));
         CUDA_TRY(&h->last_error, cudaMemcpyAsync(host_upper.data(), d_upper_values,
                                                  static_cast<size_t>(nnz) * sizeof(double),
                                                  cudaMemcpyDeviceToHost, h->stream));
         CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
-    } else {
-        CUDA_TRY(&h->last_error, cudaMemcpy(host_upper.data(), d_upper_values,
-                                            static_cast<size_t>(nnz) * sizeof(double),
-                                            cudaMemcpyDeviceToHost));
+        clock.mark(RebuildTimes::READBACK);
+        return FU_GPU_AGMG_OK;
+    };
+    bool done = false;
+    if (h->wants_device_setup()) {
+        if (h->host_full_from_upper.empty()) {
+            // The first build of a mesh: the host works out the fine pattern once.
+            int32_t rc = read_back();
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            HostTeam team(h->upper_n);
+            rc = h->load_fine_matrix(host_upper.data(), team);
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            clock.mark(RebuildTimes::EXPAND);
+        }
+        const int32_t rc = h->rebuild_on_device(d_upper_values, done);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        clock.mark(RebuildTimes::STAGES);
     }
-    clock.mark(RebuildTimes::READBACK);
-    int32_t rc = h->rebuild(host_upper.data(), d_upper_values);
-    if (rc != FU_GPU_AGMG_OK) return rc;
+    if (!done) {
+        int32_t rc = read_back();
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        rc = h->rebuild(host_upper.data(), d_upper_values);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+    }
     h->steps_since_rebuild = 0;
     h->has_base_iters = false;
     h->has_full_base_iters = false;
@@ -6344,7 +7208,17 @@ int32_t refresh_galerkin_device(FuGpuAgmgHandle* h,
         set_error(&h->last_error, "refresh_galerkin_device called before analyze");
         return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
     }
-    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const DeviceScope selected_device(h->cfg.device_id);
+    CUDA_TRY(&h->last_error, selected_device.status());
+
+    if (h->jacobi_wanted && !h->jacobi_only && --h->jacobi_hold <= 0) {
+        h->jacobi_only = true; // the fallback has run its time: back to the fine level alone
+        force_rebuild = true;
+    }
+    if (h->jacobi_only && h->uploaded && !force_rebuild) {
+        refresh_kind_out = 3;
+        return h->refresh_jacobi_values(d_upper_values, refresh_ms_out);
+    }
 
     // Frozen-P staleness guards (see `rebuild_wet_frac` on the handle).
     const double r = h->rebuild_dt_ratio;
@@ -6429,7 +7303,8 @@ int32_t refresh_diag_from_upper_device(FuGpuAgmgHandle* h,
         set_error(&h->last_error, "refresh_diag_from_upper_device called before hierarchy upload");
         return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
     }
-    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const DeviceScope selected_device(h->cfg.device_id);
+    CUDA_TRY(&h->last_error, selected_device.status());
     return h->refresh_diagonals_from_upper_device(d_upper_values, d_upper_row_ptr, refresh_ms_out);
 }
 
@@ -6452,7 +7327,8 @@ int32_t solve_device(FuGpuAgmgHandle* h,
         set_error(&h->last_error, "solve_device called before hierarchy upload");
         return FU_GPU_AGMG_ERR_OUT_OF_ORDER;
     }
-    CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.device_id));
+    const DeviceScope selected_device(h->cfg.device_id);
+    CUDA_TRY(&h->last_error, selected_device.status());
 
     const int32_t n = h->upper_n;
     const int blk = 256, grd = (n + blk - 1) / blk;
@@ -6462,10 +7338,33 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     used_k_out = 0;
     converged_out = false;
 
+    // The first refresh builds the level and resets its Krylov history. Restore
+    // only now, before even a zero-RHS solve can overwrite the retained vector.
+    if (h->pending_seed) {
+        const auto& seed = *h->pending_seed;
+        if (!seed.x.empty()) {
+            CUDA_TRY(&h->last_error, cudaMemcpyAsync(h->d_x, seed.x.data(), seed.x.size() * sizeof(double),
+                                                     cudaMemcpyHostToDevice, h->stream));
+            CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+        }
+        h->has_prev_x = !seed.x.empty();
+        h->last_iters = seed.last;
+        h->last_full_iters = seed.last_full;
+        h->base_iters = seed.base;
+        h->has_base_iters = seed.has_base;
+        h->has_full_base_iters = seed.has_full_base;
+        h->sticky_k_cycle = seed.sticky;
+        h->v_fail_streak = seed.failures;
+        h->k_sticky_solves = seed.sticky_solves;
+        h->warm_scale_pending = seed.scale;
+        h->pending_seed.reset();
+    }
+
     // Two-pass deterministic reduction, as in `launch_dot`: `dot_kernel` writes one partial
     // per block, so it must not write into the single-double `d_rr` directly.
     dot_kernel<<<grd, blk, 0, h->stream>>>(n, d_rhs, d_rhs, h->partial_dest(grd, h->d_rr));
-    h->sum_partials(grd, 1, h->d_rr);
+    CUDA_TRY(&h->last_error, cudaPeekAtLastError());
+    GPU_RETURN_IF_ERROR(h->sum_partials(grd, 1, h->d_rr));
     CUDA_TRY(&h->last_error, cudaMemcpyAsync(&h->h_scalars_pinned[2], h->d_rr, sizeof(double),
                                              cudaMemcpyDeviceToHost, h->stream));
     CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
@@ -6487,7 +7386,9 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     double tol_scale = (std::isfinite(tol_scale_in) && tol_scale_in > 1.0)
                              ? std::min(tol_scale_in, 1000.0)
                              : 1.0;
+    // A relative residual below 1e-12 is round-off, not accuracy.
     double eff_tol = h->cfg.tol * tol_scale;
+    if (h->jacobi_only) eff_tol = std::min(eff_tol, std::max(eff_tol * h->jacobi_opts.tighten, 1e-12));
     double target2 = eff_tol * eff_tol * b_norm2;
     int total_iters = 0;
     bool converged = false;
@@ -6499,13 +7400,18 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     // Arm the certified test for this solve only; disarmed on every return below.
     struct CertArm {
         FuGpuAgmgHandle* h;
-        CertArm(FuGpuAgmgHandle* hh, int32_t nn) : h(hh) {
+        double tol;
+        CertArm(FuGpuAgmgHandle* hh, int32_t nn) : h(hh), tol(hh->cert_tol) {
             h->cert_armed = h->cert_enabled();
             h->cert_n = nn;
-            if (h->cert_armed) h->select_cert_slivers(nn);
+            if (h->jacobi_only) h->cert_tol = tol * h->jacobi_opts.tighten;
         }
-        ~CertArm() { h->cert_armed = false; }
+        ~CertArm() {
+            h->cert_armed = false;
+            h->cert_tol = tol;
+        }
     } cert_arm(h, n);
+    if (h->cert_armed) GPU_RETURN_IF_ERROR(h->select_cert_slivers(n));
 
     auto run_krylov_device = [&]() -> int32_t {
         total_iters = 0;
@@ -6623,7 +7529,43 @@ int32_t solve_device(FuGpuAgmgHandle* h,
                 rc = check_cert();
                 if (rc != FU_GPU_AGMG_OK) return rc;
             }
-            const bool norm_ok = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+            bool norm_ok = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+            // Enclosure check of the solution to be returned. Where it isn't shown, iterate on against
+            // tighter stops; a solve still not shown rests on the tests above and is counted.
+            if (h->cert_armed && h->cert_enclosure && (norm_ok || cert_ok)) {
+                const double full_target2 = target2, full_tol = h->cert_tol;
+                bool shown = false;
+                rc = h->check_enclosure(n, d_rhs, full_tol, shown);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+                double tighter = 1.0;
+                for (int round = 0; round < ENCLOSURE_ROUNDS && !shown && std::isfinite(true_rr) &&
+                                    total_iters < h->cfg.max_iters;
+                     ++round) {
+                    tighter *= 0.1;
+                    target2 = full_target2 * tighter * tighter;
+                    h->cert_tol = full_tol * tighter;
+                    int it_e = 0;
+                    bool e_conv = false;
+                    rc = run_phase(used_k && !h->use_diag_precond_only,
+                                   std::min(ENCLOSURE_ITERS, h->cfg.max_iters - total_iters), it_e,
+                                   e_conv, true_rr);
+                    target2 = full_target2;
+                    h->cert_tol = full_tol;
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    total_iters += it_e;
+                    h->enclosure_extra_iters += static_cast<uint64_t>(it_e);
+                    rc = h->compute_true_residual_norm2_with_b(n, d_rhs, true_rr);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    rc = check_cert();
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                    rc = h->check_enclosure(n, d_rhs, full_tol, shown);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                }
+                norm_ok = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+                ++(shown ? h->enclosure_shown : h->enclosure_not_shown);
+                // A shown solution is within the tolerance, whatever the residual norm says.
+                cert_ok = cert_ok || shown;
+            }
             if (cert_ok && !norm_ok) ++h->cert_stop_count;
             // A12 three-way acceptance telemetry (certified solves only).
             if (h->cert_armed) {
@@ -6651,8 +7593,40 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     int32_t rc = run_krylov_device();
     if (rc != FU_GPU_AGMG_OK) return rc;
 
+    int capped_iters = 0; // Jacobi iterations of a solve the hierarchy took over
+    if (h->jacobi_only) {
+        auto& c = h->jacobi_counts;
+        ++c.solves;
+        c.iters += static_cast<uint64_t>(total_iters);
+        c.max_iters = std::max(c.max_iters, static_cast<uint64_t>(total_iters));
+        if (!converged && !h->jacobi_uncapped) {
+            ++c.fallbacks;
+            capped_iters = total_iters;
+            eff_tol = h->cfg.tol * tol_scale;
+            target2 = eff_tol * eff_tol * b_norm2;
+            h->cert_tol = cert_arm.tol;
+            h->jacobi_only = false;
+            rc = rebuild_from_device_upper(h, d_upper_values, extra_rebuild_ms_out);
+            if (rc == FU_GPU_AGMG_OK) {
+                h->jacobi_hold = h->jacobi_hold_len;
+                h->jacobi_hold_len *= 2;
+            } else {
+                ++c.no_memory;
+                (void)cudaGetLastError();
+                h->jacobi_only = h->jacobi_uncapped = true;
+                double again_ms = 0.0;
+                rc = rebuild_from_device_upper(h, d_upper_values, again_ms);
+                if (rc != FU_GPU_AGMG_OK) return rc;
+                extra_rebuild_ms_out += again_ms;
+            }
+            refresh_kind_io = 0;
+            rc = run_krylov_device();
+            if (rc != FU_GPU_AGMG_OK) return rc;
+        }
+    }
+
     // Adaptive fallback if frozen-P Galerkin or diagonal refresh failed to converge
-    if ((refresh_kind_io == 3 || refresh_kind_io == 1) && !converged) {
+    if (!h->jacobi_only && (refresh_kind_io == 3 || refresh_kind_io == 1) && !converged) {
         rc = rebuild_from_device_upper(h, d_upper_values, extra_rebuild_ms_out);
         if (rc != FU_GPU_AGMG_OK) return rc;
         refresh_kind_io = 0;
@@ -6695,7 +7669,7 @@ int32_t solve_device(FuGpuAgmgHandle* h,
         h->deflate_record(n, total_iters, ran_fcg, last_fcg_iters);
     }
     h->record_solve_stats(total_iters, extra_rebuild_ms_out, solve_ms_out);
-    iters_out = total_iters;
+    iters_out = total_iters + capped_iters;
     used_k_out = used_k ? 1 : 0;
     converged_out = converged;
 

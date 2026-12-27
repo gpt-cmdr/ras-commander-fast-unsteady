@@ -47,6 +47,12 @@ pub struct Params {
     /// Warm-up step size in seconds: `1D-2D Warmup Time Step (hours)` when inside
     /// (0, 3.4e38), else the computation interval.
     pub warmup_dt_s: f32,
+    /// Warm-up step size of a run without 2D areas: the computation interval, except that
+    /// HEC-RAS 6.6 takes a shorter entered warm-up step ([`Self::enter_warmup_step`]).
+    pub river_warmup_dt_s: f32,
+    /// An iteration whose solution is not finite ends the step, which keeps its best iteration
+    /// (6.6 rule set). Otherwise the run stops in the next assembly.
+    pub overflow_ends_step: bool,
     /// Computation interval in seconds (float32, as the native clock).
     pub dt_s: f32,
     /// Computation interval in whole seconds (for the time axis).
@@ -119,6 +125,13 @@ fn solver_settings(
 }
 
 impl Params {
+    /// Applies the HEC-RAS 6.6 rule for the entered warm-up step on a river: it counts when it is
+    /// shorter than the computation interval, and a longer one is ignored. HEC-RAS 7.0.2 ignores
+    /// both.
+    pub(crate) fn enter_warmup_step(&mut self) {
+        self.river_warmup_dt_s = self.warmup_dt_s.min(self.dt_s);
+    }
+
     /// Reads and checks the parameters. `computation_interval` and `output_interval` are the
     /// `Plan Information` strings (e.g. `5MIN`, `1HOUR`), already parsed to seconds.
     /// The warm-up theta verdict is the one of a plan with 2D areas; see
@@ -223,6 +236,8 @@ impl Params {
             dz_abort,
             warmup_steps: warmup_steps_value as u32,
             warmup_dt_s,
+            river_warmup_dt_s: dt_s,
+            overflow_ends_step: false,
             dt_s,
             dt_whole_s: computation_interval_s,
             output_whole_s: output_interval_s,

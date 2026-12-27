@@ -1,9 +1,7 @@
 //! Solver settings from the environment, read strictly, and the refusal of the VRAM-resident path.
 //!
 //! The AMG solvers read their settings from `FAST_UNSTEADY_AMG_*` (CPU) and
-//! `FAST_UNSTEADY_GPU_AMG_*` (GPU hybrid). The solver crates fall back to a default for a value
-//! they cannot use, so a mistyped tolerance or iteration limit would change a run without a word.
-//! Here, before the model is read, every such variable that applies to the chosen solver is
+//! `FAST_UNSTEADY_GPU_AMG_*` (GPU hybrid). Here, before the model is read, every such variable that applies to the chosen solver is
 //! parsed; a value that cannot be used is a typed refusal (exit 3, no result file) and never a
 //! default. A parsed set is then installed with the crates' own `configure`, so the values a run
 //! reports are the values its solver used, not a second parse.
@@ -14,12 +12,14 @@
 //! it — a `--solver` value that names an AMG solver and that path without the opt-in, or
 //! `FAST_UNSTEADY_GPU_DW_VRAM` beside an AMG solver — is refused here, never run and never
 //! replaced by the hybrid path.
-//! The direct solvers (mkl, faer and the build's default) read no variable from this module, so
-//! a run without `--solver amg` or `--solver gpu-amg` behaves as it did before the AMG solvers
-//! existed, environment included. (The GPU solver crate also refuses a request, inside
+//! For the direct solvers (mkl, faer and the build's default) only the switches of
+//! [`check_switches`] are checked. (The GPU solver crate also refuses a request, inside
 //! `analyze`, for any caller that skips the CLI.)
 
-use fast_unsteady_linalg::amg::{AmgOptions, AmgSmoother, parse_flag};
+use fast_unsteady_linalg::amg::{AmgOptions, AmgSmoother};
+use fast_unsteady_linalg::settings::{
+    self, Env, InvalidSetting, any_usize, positive_f64, positive_usize, read,
+};
 
 /// Refusal key for any request for the VRAM-resident path.
 pub const VRAM_RESIDENT_UNAVAILABLE: &str = "solver.vram_resident_unavailable";
@@ -35,58 +35,21 @@ pub struct SettingRefusal {
     pub detail: String,
 }
 
-/// An environment lookup (`std::env::var(..).ok()` in production; a table in tests).
-pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
-
-/// The process environment.
-pub fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
-}
-
-fn invalid(variable: &str, value: &str, expected: &str) -> SettingRefusal {
-    SettingRefusal {
-        key: SETTING_INVALID,
-        detail: format!(
-            "{variable}={value:?} cannot be used: expected {expected}; unset it to use the default"
-        ),
+impl From<InvalidSetting> for SettingRefusal {
+    fn from(e: InvalidSetting) -> Self {
+        Self {
+            key: SETTING_INVALID,
+            detail: e.to_string(),
+        }
     }
 }
 
-/// `None` when the variable is unset; the parsed value when it is set and usable; a refusal when
-/// it is set and not usable (an empty value included).
-fn read<T>(
-    get: Env,
-    variable: &'static str,
-    expected: &str,
-    parse: impl Fn(&str) -> Option<T>,
-) -> Result<Option<T>, SettingRefusal> {
-    match get(variable) {
-        None => Ok(None),
-        Some(raw) => parse(raw.trim())
-            .map(Some)
-            .ok_or_else(|| invalid(variable, &raw, expected)),
-    }
-}
-
-fn positive_f64(s: &str) -> Option<f64> {
-    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
-}
-
-fn positive_usize(s: &str) -> Option<usize> {
-    s.parse::<usize>().ok().filter(|&v| v > 0)
-}
-
-fn any_usize(s: &str) -> Option<usize> {
-    s.parse::<usize>().ok()
-}
-
-#[cfg(feature = "gpu-amg")]
-fn flag(s: &str) -> Option<bool> {
-    match s.to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => Some(true),
-        "0" | "false" | "off" | "no" => Some(false),
-        _ => None,
-    }
+/// Refuses a switch of the solvers that is set to something other than a switch value, whatever
+/// solver runs: the engine would keep the default, which is not what was asked for.
+pub fn check_switches(get: Env) -> Result<(), SettingRefusal> {
+    settings::check_switches(get, settings::SWITCHES)?;
+    settings::check_switches(get, fast_unsteady_2d::SOLVER_SWITCHES)?;
+    Ok(())
 }
 
 /// The CPU AMG settings: defaults, overridden by
@@ -132,8 +95,8 @@ pub fn amg_options(get: Env) -> Result<AmgOptions, SettingRefusal> {
         v_fp32: read(
             get,
             "FAST_UNSTEADY_AMG_V_FP32",
-            "1, 0, true, false, on, off, yes or no",
-            parse_flag,
+            settings::FLAG_VALUES,
+            settings::flag,
         )?
         .unwrap_or(d.v_fp32),
         cheb_degree: read(
@@ -154,136 +117,23 @@ pub fn amg_options(get: Env) -> Result<AmgOptions, SettingRefusal> {
     })
 }
 
-/// The GPU hybrid settings: defaults, overridden by `FAST_UNSTEADY_GPU_AMG_*`.
+/// The GPU hybrid settings, read by the solver crate's own reader.
 #[cfg(feature = "gpu-amg")]
 pub fn gpu_amg_options(
     get: Env,
 ) -> Result<fast_unsteady_gpu_dw_cuda::GpuAmgOptions, SettingRefusal> {
-    use fast_unsteady_gpu_dw_cuda::GpuAmgOptions;
-    use fast_unsteady_gpu_dw_cuda::loader::{CYCLE_ADAPTIVE, CYCLE_KTOP2_FCG1, CYCLE_V_PCG};
-    let d = GpuAmgOptions::default();
-    let v_fp32_flag = read(
-        get,
-        "FAST_UNSTEADY_GPU_AMG_V_FP32",
-        "one of 1, true, on, yes, 0, false, off, no",
-        flag,
-    )?
-    .unwrap_or(d.v_fp32);
-    let prec_choice = read(
-        get,
-        "FAST_UNSTEADY_GPU_AMG_PRECISION",
-        "rtz-q16, rtz-q16-v32, v-fp32 or default",
-        |s| match s.to_ascii_lowercase().as_str() {
-            "rtz-q16" => Some((true, false)),
-            "rtz-q16-v32" => Some((true, true)),
-            "v-fp32" => Some((false, true)),
-            "default" => Some((false, false)),
-            _ => None,
-        },
-    )?;
-    let rtz_q16 = prec_choice.map_or(d.rtz_q16, |(q, _)| q);
-    let v_fp32 = v_fp32_flag || prec_choice.is_some_and(|(_, v)| v);
-    // Read by the CUDA plugin itself, which ignores a value it cannot use: only checked here.
-    read(
-        get,
-        "FAST_UNSTEADY_GPU_AMG_HOST_THREADS",
-        "an integer from 1 to 64",
-        |s| s.parse::<usize>().ok().filter(|v| (1..=64).contains(v)),
-    )?;
-    Ok(GpuAmgOptions {
-        tol: read(
-            get,
-            "FAST_UNSTEADY_GPU_AMG_TOL",
-            "a finite number above 0, for example 1e-9",
-            positive_f64,
-        )?
-        .unwrap_or(d.tol),
-        max_iters: read(
-            get,
-            "FAST_UNSTEADY_GPU_AMG_MAX_ITERS",
-            "an integer of at least 1",
-            positive_usize,
-        )?
-        .unwrap_or(d.max_iters),
-        min_n: read(
-            get,
-            "FAST_UNSTEADY_GPU_AMG_MIN_N",
-            "an integer (systems under this size go to the CPU AMG solver; 0 sends every system to the GPU)",
-            any_usize,
-        )?
-        .unwrap_or(d.min_n),
-        device_id: read(
-            get,
-            "FAST_UNSTEADY_GPU_AMG_DEVICE",
-            "a CUDA device number, an integer of at least 0",
-            |s| s.parse::<i32>().ok().filter(|&v| v >= 0),
-        )?
-        .unwrap_or(d.device_id),
-        cycle_mode: read(
-            get,
-            "FAST_UNSTEADY_GPU_AMG_CYCLE",
-            "adaptive, v (v-pcg, vpcg), k (k-top2, ktop2, fcg) or relaxed-w",
-            |s| match s.to_ascii_lowercase().as_str() {
-                "adaptive" => Some(CYCLE_ADAPTIVE),
-                "v" | "vpcg" | "v-pcg" => Some(CYCLE_V_PCG),
-                "k" | "ktop2" | "k-top2" | "fcg" => Some(CYCLE_KTOP2_FCG1),
-                "relaxed-w" | "relaxed_w" => {
-                    Some(fast_unsteady_gpu_dw_cuda::loader::CYCLE_RELAXED_W)
-                }
-                _ => None,
-            },
-        )?
-        .unwrap_or(d.cycle_mode),
-        use_fp64_smoothers: read(
-            get,
-            "FAST_UNSTEADY_GPU_AMG_FP64",
-            "one of 1, true, on, yes, 0, false, off, no",
-            flag,
-        )?
-        .unwrap_or(d.use_fp64_smoothers),
-        v_fp32,
-        rtz_q16,
-        pod_k: read(
-            get,
-            "FAST_UNSTEADY_GPU_POD_K",
-            "an integer from 0 to 4 (0 turns the POD predictor off)",
-            |s| s.parse::<usize>().ok().filter(|&v| v <= 4),
-        )?
-        .unwrap_or(d.pod_k),
-        vram_active: read(
-            get,
-            "FAST_UNSTEADY_GPU_VRAM_ACTIVE",
-            "one of 1, true, on, yes, 0, false, off, no",
-            flag,
-        )?
-        .unwrap_or(d.vram_active),
-        freeze_steps: read(
-            get,
-            "FAST_UNSTEADY_GPU_AMG_FREEZE_STEPS",
-            "an integer (0 turns frozen-aggregation reuse off)",
-            any_usize,
-        )?
-        .unwrap_or(d.freeze_steps),
-        max_vram_mb: read(
-            get,
-            "FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB",
-            "an integer of at least 1 (megabytes); unset it for no cap",
-            positive_usize,
-        )?
-        .or(d.max_vram_mb),
-    })
+    Ok(fast_unsteady_gpu_dw_cuda::GpuAmgOptions::resolve(get)?)
 }
 
 /// The refusal for a request for the VRAM-resident path, by a `--solver` value that names it or
 /// by `FAST_UNSTEADY_GPU_DW_VRAM`. The variable is a request when it is set to anything but `0`,
-/// `false` or `off` (trimmed, case ignored; an empty value counts), as the solver crate reads it.
+/// `false`, `off` or `no` (trimmed, case ignored; an empty value counts), as the solver crate reads it.
 pub fn vram_request(solver_value: Option<&str>, get: Env) -> Option<SettingRefusal> {
     let by = if let Some(value) = solver_value {
         format!("--solver {value}")
     } else {
         let raw = get(VRAM_RESIDENT_ENV)?;
-        let v = raw.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "0" | "false" | "off") {
+        if settings::flag(&raw) == Some(false) {
             return None;
         }
         format!("{VRAM_RESIDENT_ENV}={raw:?}")
@@ -431,6 +281,24 @@ mod tests {
         assert_eq!(o.smoother, AmgSmoother::Chebyshev);
         assert!(o.v_fp32);
         assert_eq!((o.cheb_degree, o.cheb_ratio), (3, 6.5));
+    }
+
+    #[test]
+    fn a_solver_switch_must_be_a_switch_value() {
+        assert!(check_switches(&env(&[])).is_ok());
+        for value in ["1", "0", "FALSE", " off "] {
+            let pairs = [
+                ("FAST_UNSTEADY_FAER_DIRECT", value),
+                ("FAST_UNSTEADY_DW_DIAG", value),
+            ];
+            let set = env(&pairs);
+            assert!(check_switches(&set).is_ok(), "{value:?}");
+        }
+        for variable in ["FAST_UNSTEADY_SPD_SKIP_EQUAL", "FAST_UNSTEADY_DW_ASPIN"] {
+            let pairs = [(variable, "flase")];
+            let set = env(&pairs);
+            refused(check_switches(&set), variable);
+        }
     }
 
     /// One case per CPU AMG variable: unparsable text, an out-of-range number and an empty value
@@ -595,14 +463,13 @@ mod gpu_tests {
             ("FAST_UNSTEADY_GPU_AMG_MIN_N", "0"),
             ("FAST_UNSTEADY_GPU_AMG_DEVICE", "1"),
             ("FAST_UNSTEADY_GPU_AMG_CYCLE", "K-Top2"),
-            ("FAST_UNSTEADY_GPU_AMG_FP64", "TRUE"),
-            ("FAST_UNSTEADY_GPU_AMG_V_FP32", "1"),
             ("FAST_UNSTEADY_GPU_AMG_PRECISION", "rtz-q16"),
             ("FAST_UNSTEADY_GPU_POD_K", "4"),
             ("FAST_UNSTEADY_GPU_VRAM_ACTIVE", "on"),
             ("FAST_UNSTEADY_GPU_AMG_FREEZE_STEPS", "0"),
             ("FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB", "2048"),
             ("FAST_UNSTEADY_GPU_AMG_HOST_THREADS", "4"),
+            ("FAST_UNSTEADY_GPU_AMG_SETUP", "host"),
         ]))
         .unwrap();
         assert_eq!(o.tol, 1e-8);
@@ -610,9 +477,7 @@ mod gpu_tests {
         assert_eq!(o.min_n, 0);
         assert_eq!(o.device_id, 1);
         assert_eq!(o.cycle_mode, CYCLE_KTOP2_FCG1);
-        assert!(o.use_fp64_smoothers);
-        assert!(o.v_fp32);
-        assert!(o.rtz_q16);
+        assert_eq!(o.precision, fast_unsteady_gpu_dw_cuda::GpuPrecision::RtzQ16);
         assert_eq!(o.pod_k, 4);
         assert!(o.vram_active);
         assert_eq!(o.freeze_steps, 0);
@@ -635,7 +500,8 @@ mod gpu_tests {
     /// each refused with the variable's name; the solver crate would have used the default.
     #[test]
     fn every_gpu_variable_refuses_what_it_cannot_use() {
-        let cases: [(&str, &[&str]); 13] = [
+        let cases: [(&str, &[&str]); 14] = [
+            ("FAST_UNSTEADY_GPU_AMG_SETUP", &["cpu", "gpu", "Host", ""]),
             (
                 "FAST_UNSTEADY_GPU_AMG_HOST_THREADS",
                 &["all", "0", "65", "-1", "4x", ""],
@@ -675,12 +541,29 @@ mod gpu_tests {
         }
     }
 
+    /// The command line and a direct Rust caller run the same precision for the same settings.
+    #[test]
+    fn the_precision_settings_mean_the_same_at_every_entry_point() {
+        use fast_unsteady_gpu_dw_cuda::precision::PRECISION_TABLE;
+        for (table, code) in PRECISION_TABLE {
+            let get = env(table);
+            let mode = match check(Family::GpuAmgVram, None, &get) {
+                Ok(settings) => settings.gpu.map(|o| o.precision_mode()),
+                Err(refusal) => {
+                    assert_eq!(refusal.key, SETTING_INVALID);
+                    None
+                }
+            };
+            assert_eq!(mode, *code, "{table:?}");
+        }
+    }
+
     /// The CLI's reading of `FAST_UNSTEADY_GPU_DW_VRAM` and the solver crate's agree, so the early
     /// refusal and the one inside `analyze` can never disagree about what a request is.
     #[test]
     fn the_cli_and_the_crate_agree_on_what_a_vram_request_is() {
         for value in [
-            "0", "false", "off", " OFF ", "False", "1", "true", "force", "on", "", " ", "x",
+            "0", "false", "off", " OFF ", "False", "no", "1", "true", "force", "on", "", " ", "x",
         ] {
             let by_cli = vram_request(None, &env(&[(VRAM_RESIDENT_ENV, value)])).is_some();
             let by_crate = fast_unsteady_gpu_dw_cuda::vram_resident_request_in(|name| {

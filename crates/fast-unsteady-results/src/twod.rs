@@ -19,7 +19,9 @@ mod diagnostics;
 mod mesh_link;
 mod reference;
 mod rows;
+mod series;
 mod summary;
+mod warmup;
 pub use boundary::{BoundarySamples, BoundarySeries, add_boundary_lines};
 pub use bridge::{BRIDGE_VARIABLES, BridgeSample, BridgeSeries, add_2d_bridges};
 pub use connection::{PoolGeometry, PoolResult, PoolSample, PoolVolume, add_pool_connection};
@@ -32,21 +34,24 @@ pub use mesh_link::{
     add_same_mesh_connection,
 };
 pub use reference::{
-    ReferenceLineSeries, ReferencePointSeries, add_reference_lines, add_reference_points,
-    wrote_reference_output,
+    LINE_COLUMNS, LineColumn, ReferenceLineSeries, ReferencePointSeries, add_reference_lines,
+    add_reference_points, wrote_reference_output,
 };
 pub use rows::BlockRows;
+pub use series::{Extremes, SeriesValues, StreamedRows};
 pub use summary::{
-    AreaSummary, Extremum, add_area_summary, add_coupled_run_summary, add_restarted_area_summary,
-    add_run_summary,
+    AreaSummary, COMPUTE_MESSAGES_PATH, Extremum, add_area_summary, add_compute_messages,
+    add_coupled_run_summary, add_restarted_area_summary, add_run_summary,
 };
+
+pub use warmup::{prepend_base_rows, warmup_days};
 
 pub struct AreaSeries<'a> {
     pub name: &'a str,
     pub cell_count: usize,
     pub face_count: usize,
-    pub water_surface: &'a [f32],
-    pub face_velocity: &'a [f32],
+    pub water_surface: SeriesValues<'a>,
+    pub face_velocity: SeriesValues<'a>,
 }
 
 pub const DSS_HYDROGRAPH: &str = "DSS Hydrograph Output";
@@ -331,6 +336,16 @@ pub fn fixed_step_series_through(
     Ok(tree)
 }
 
+/// The Base Output series of the combined warm-up rows, on their own clock ([`warmup_days`]).
+pub fn warmup_series(
+    times: &[time::Instant],
+    days: &[f64],
+    step_seconds: &[f32],
+    areas: &[AreaSeries<'_>],
+) -> Result<ResultsTree, String> {
+    prototype_with_days(times, days, step_seconds, areas)
+}
+
 fn prototype_with_days(
     times: &[time::Instant],
     days: &[f64],
@@ -376,32 +391,33 @@ fn prototype_with_days(
             return Err(format!("invalid or duplicate 2D area name {:?}", area.name));
         }
         let root = format!("{BASE_TS}/2D Flow Areas/{}", area.name);
-        if times.len().checked_mul(area.cell_count) != Some(area.water_surface.len())
-            || times.len().checked_mul(area.face_count) != Some(area.face_velocity.len())
+        if !area.water_surface.has_shape(times.len(), area.cell_count)
+            || !area.face_velocity.has_shape(times.len(), area.face_count)
         {
             return Err(format!("{root}: incorrect 2D result array size"));
         }
         let mut stage_attrs = spatial_attrs("Water Surface", "Cells", "Scalar", "ft");
         let mut vel_attrs = spatial_attrs("Velocity", "Faces", "Normal", "ft/s");
-        let finite_max = |v: &[f32]| v.iter().copied().filter(|x| x.is_finite()).reduce(f32::max);
-        if let Some(value) = finite_max(area.water_surface) {
+        if let Some(value) = area.water_surface.extremes().max {
             stage_attrs.push(attr_f32("Maximum Value of Data Set", value));
         }
-        if let Some(value) = finite_max(area.face_velocity) {
+        if let Some(value) = area.face_velocity.extremes().max {
             vel_attrs.push(attr_f32("Maximum Value of Data Set", value));
         }
-        tree.datasets.push(f32_dataset(
-            &format!("{root}/Water Surface"),
-            &[times.len() as u64, area.cell_count as u64],
-            area.water_surface,
+        area.water_surface.push(
+            &mut tree,
+            format!("{root}/Water Surface"),
+            times.len(),
+            area.cell_count,
             stage_attrs,
-        ));
-        tree.datasets.push(f32_dataset(
-            &format!("{root}/Face Velocity"),
-            &[times.len() as u64, area.face_count as u64],
-            area.face_velocity,
+        );
+        area.face_velocity.push(
+            &mut tree,
+            format!("{root}/Face Velocity"),
+            times.len(),
+            area.face_count,
             vel_attrs,
-        ));
+        );
     }
     Ok(tree)
 }
@@ -449,19 +465,19 @@ fn series_time_axes(
 
 /// Append `Cell Cumulative Precipitation Depth` (inches, base-output rows by all cells, ghost
 /// cells zero) in the native 7.0.2 attribute set.
-pub fn add_cumulative_precipitation(
+pub fn add_cumulative_precipitation<'a>(
     tree: &mut ResultsTree,
     area: &str,
     rows: usize,
     cells: usize,
-    depth_inches: &[f32],
+    depth_inches: impl Into<SeriesValues<'a>>,
 ) -> Result<(), String> {
     add_cumulative_depth(
         tree,
         area,
         rows,
         cells,
-        depth_inches,
+        depth_inches.into(),
         "Cumulative Precipitation Depth",
         false,
     )
@@ -469,14 +485,15 @@ pub fn add_cumulative_precipitation(
 
 /// Write `Cell Cumulative Excess Depth` and `Cell Cumulative Infiltration Depth` (inches,
 /// rows x all cells) for an area with curve-number infiltration. Nothing when both are empty.
-pub fn add_cumulative_losses(
+pub fn add_cumulative_losses<'a>(
     tree: &mut ResultsTree,
     area: &str,
     rows: usize,
     cells: usize,
-    infiltration_inches: &[f32],
-    excess_inches: &[f32],
+    infiltration_inches: impl Into<SeriesValues<'a>>,
+    excess_inches: impl Into<SeriesValues<'a>>,
 ) -> Result<(), String> {
+    let (infiltration_inches, excess_inches) = (infiltration_inches.into(), excess_inches.into());
     if infiltration_inches.is_empty() && excess_inches.is_empty() {
         return Ok(());
     }
@@ -490,19 +507,19 @@ pub fn add_cumulative_losses(
 }
 
 /// Append base-output cumulative percolation depth in inches for deficit-and-constant.
-pub fn add_cumulative_percolation(
+pub fn add_cumulative_percolation<'a>(
     tree: &mut ResultsTree,
     area: &str,
     rows: usize,
     cells: usize,
-    depth_inches: &[f32],
+    depth_inches: impl Into<SeriesValues<'a>>,
 ) -> Result<(), String> {
     add_cumulative_depth(
         tree,
         area,
         rows,
         cells,
-        depth_inches,
+        depth_inches.into(),
         "Cumulative Percolation Depth",
         true,
     )
@@ -510,19 +527,19 @@ pub fn add_cumulative_percolation(
 
 /// Append base-output cumulative evapotranspiration depth in inches: the water taken from standing
 /// water, not from the soil.
-pub fn add_cumulative_evapotranspiration(
+pub fn add_cumulative_evapotranspiration<'a>(
     tree: &mut ResultsTree,
     area: &str,
     rows: usize,
     cells: usize,
-    depth_inches: &[f32],
+    depth_inches: impl Into<SeriesValues<'a>>,
 ) -> Result<(), String> {
     add_cumulative_depth(
         tree,
         area,
         rows,
         cells,
-        depth_inches,
+        depth_inches.into(),
         "Cumulative Evapotranspiration Depth",
         true,
     )
@@ -535,14 +552,14 @@ fn add_cumulative_depth(
     area: &str,
     rows: usize,
     cells: usize,
-    depth_inches: &[f32],
+    depth_inches: SeriesValues<'_>,
     name: &str,
     loss_series: bool,
 ) -> Result<(), String> {
-    if rows.checked_mul(cells) != Some(depth_inches.len()) {
+    if !depth_inches.has_shape(rows, cells) {
         return Err(format!("{area}: incorrect {name} size"));
     }
-    let finite = || depth_inches.iter().copied().filter(|x| x.is_finite());
+    let extremes = depth_inches.extremes();
     let mut attrs = Vec::new();
     if loss_series {
         attrs.push(attr_str("Can Interpolate", "False"));
@@ -553,10 +570,10 @@ fn add_cumulative_depth(
         attr_str("Coverage", "Average"),
         attr_str("Location", "Cell"),
     ]);
-    if let Some(value) = finite().reduce(f32::max) {
+    if let Some(value) = extremes.max {
         attrs.push(attr_f32("Maximum Value of Data Set", value));
     }
-    if let Some(value) = finite().reduce(f32::min) {
+    if let Some(value) = extremes.min {
         attrs.push(attr_f32("Minimum Value of Data Set", value));
     }
     attrs.extend([
@@ -565,24 +582,25 @@ fn add_cumulative_depth(
         attr_str("Rows", "Time"),
         attr_str("Units", "in"),
     ]);
-    tree.datasets.push(f32_dataset(
-        &format!("{BASE_TS}/2D Flow Areas/{area}/Cell {name}"),
-        &[rows as u64, cells as u64],
-        depth_inches,
+    depth_inches.push(
+        tree,
+        format!("{BASE_TS}/2D Flow Areas/{area}/Cell {name}"),
+        rows,
+        cells,
         attrs,
-    ));
+    );
     Ok(())
 }
 
 /// Append the `Face Flow` series (cfs, base-output rows by faces) in the native 7.0.2
 /// attribute set: dataset name `Face Flow`, attribute `Name` `Flow`, normal orientation, and a
 /// NaN `Maximum Value of Data Set` (native does not compute it for this series).
-pub fn add_face_flow(
+pub fn add_face_flow<'a>(
     tree: &mut ResultsTree,
     area: &str,
     rows: usize,
     faces: usize,
-    flow_cfs: &[f32],
+    flow_cfs: impl Into<SeriesValues<'a>>,
 ) -> Result<(), String> {
     add_face_series(
         tree,
@@ -593,18 +611,18 @@ pub fn add_face_flow(
         "cfs",
         rows,
         faces,
-        flow_cfs,
+        flow_cfs.into(),
     )
 }
 
 /// Append the `Face Water Surface` series (ft, base-output rows by faces); attribute `Name`
 /// `Face Water Surface`, scalar orientation, NaN `Maximum Value of Data Set`.
-pub fn add_face_water_surface(
+pub fn add_face_water_surface<'a>(
     tree: &mut ResultsTree,
     area: &str,
     rows: usize,
     faces: usize,
-    stage_ft: &[f32],
+    stage_ft: impl Into<SeriesValues<'a>>,
 ) -> Result<(), String> {
     add_face_series(
         tree,
@@ -615,19 +633,19 @@ pub fn add_face_water_surface(
         "ft",
         rows,
         faces,
-        stage_ft,
+        stage_ft.into(),
     )
 }
 
 /// Append the `Face Shear Stress` series (lb/ft², base-output rows by faces); attribute `Name`
 /// `Shear Stress`, normal orientation (signed with the face velocity), NaN
 /// `Maximum Value of Data Set`, as HEC-RAS 7.0.2 writes it.
-pub fn add_face_shear_stress(
+pub fn add_face_shear_stress<'a>(
     tree: &mut ResultsTree,
     area: &str,
     rows: usize,
     faces: usize,
-    shear: &[f32],
+    shear: impl Into<SeriesValues<'a>>,
 ) -> Result<(), String> {
     add_face_series(
         tree,
@@ -638,8 +656,69 @@ pub fn add_face_shear_stress(
         "lb/ft^2",
         rows,
         faces,
-        shear,
+        shear.into(),
     )
+}
+
+/// Append the `Cell Water Surface Error` series (ft, base-output rows by all cells, ghost cells
+/// zero) in the native HEC-RAS 7.0.2 attribute set: dataset name `Cell Water Surface Error`,
+/// attribute `Name` `Water Surface Error`, scalar orientation, NaN `Maximum Value of Data Set`.
+pub fn add_cell_water_surface_error<'a>(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    cells: usize,
+    error_ft: impl Into<SeriesValues<'a>>,
+) -> Result<(), String> {
+    let values = error_ft.into();
+    if !values.has_shape(rows, cells) {
+        return Err(format!("{area}: incorrect Cell Water Surface Error size"));
+    }
+    let mut attrs = spatial_attrs("Water Surface Error", "Cells", "Scalar", "ft");
+    attrs.push(attr_f32("Maximum Value of Data Set", f32::NAN));
+    values.push(
+        tree,
+        format!("{BASE_TS}/2D Flow Areas/{area}/Cell Water Surface Error"),
+        rows,
+        cells,
+        attrs,
+    );
+    Ok(())
+}
+
+/// Append the `Face Courant` series (dimensionless, base-output rows by faces) in the native
+/// HEC-RAS 7.0.2 attribute set: dataset name `Face Courant`, attribute `Name` `Face Courant`,
+/// normal orientation, NaN `Maximum Value of Data Set`, and no `Units` attribute.
+pub fn add_face_courant<'a>(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    faces: usize,
+    courant: impl Into<SeriesValues<'a>>,
+) -> Result<(), String> {
+    let values = courant.into();
+    if !values.has_shape(rows, faces) {
+        return Err(format!("{area}: incorrect Face Courant size"));
+    }
+    let attrs = vec![
+        attr_str("Can Interpolate", "True"),
+        attr_str("Can Plot", "True"),
+        attr_str("Columns", "Faces"),
+        attr_str("Coverage", "Wet"),
+        attr_str("Location", "Faces"),
+        attr_f32("Maximum Value of Data Set", f32::NAN),
+        attr_str("Name", "Face Courant"),
+        attr_str("Orientation", "Normal"),
+        attr_str("Rows", "Times"),
+    ];
+    values.push(
+        tree,
+        format!("{BASE_TS}/2D Flow Areas/{area}/Face Courant"),
+        rows,
+        faces,
+        attrs,
+    );
+    Ok(())
 }
 
 /// Whether `tree` answers the additional-output request `name` (any case) in every 2D area of the
@@ -655,6 +734,8 @@ pub fn wrote_additional_output(tree: &ResultsTree, name: &str) -> bool {
             "Cell Eddy Viscosity - Eddy Viscosity Y",
         ],
         "cell velocity" => &["Cell Velocity - Velocity X", "Cell Velocity - Velocity Y"],
+        "cell water surface error" => &["Cell Water Surface Error"],
+        "face courant" => &["Face Courant"],
         _ => return false,
     };
     let prefix = format!("{BASE_TS}/2D Flow Areas/");
@@ -683,19 +764,20 @@ fn add_face_series(
     units: &str,
     rows: usize,
     faces: usize,
-    values: &[f32],
+    values: SeriesValues<'_>,
 ) -> Result<(), String> {
-    if rows.checked_mul(faces) != Some(values.len()) {
+    if !values.has_shape(rows, faces) {
         return Err(format!("{area}: incorrect {dataset} size"));
     }
     let mut attrs = spatial_attrs(name, "Faces", orientation, units);
     attrs.push(attr_f32("Maximum Value of Data Set", f32::NAN));
-    tree.datasets.push(f32_dataset(
-        &format!("{BASE_TS}/2D Flow Areas/{area}/{dataset}"),
-        &[rows as u64, faces as u64],
-        values,
+    values.push(
+        tree,
+        format!("{BASE_TS}/2D Flow Areas/{area}/{dataset}"),
+        rows,
+        faces,
         attrs,
-    ));
+    );
     Ok(())
 }
 
@@ -940,6 +1022,61 @@ mod face_series_tests {
     fn a_wrong_size_is_an_error_not_a_short_dataset() {
         let mut tree = ResultsTree::default();
         assert!(add_face_flow(&mut tree, "Area", 2, 3, &[0.0; 5]).is_err());
+        assert!(add_cell_water_surface_error(&mut tree, "Area", 2, 3, &[0.0; 5]).is_err());
+        assert!(add_face_courant(&mut tree, "Area", 2, 3, &[0.0; 5]).is_err());
         assert!(tree.datasets.is_empty());
+    }
+
+    #[test]
+    fn cell_water_surface_error_and_face_courant_carry_native_attributes() {
+        let mut tree = ResultsTree::default();
+        // Need Water Surface dataset so wrote_additional_output recognizes the area.
+        tree.datasets.push(f32_dataset(
+            &format!("{BASE_TS}/2D Flow Areas/Area/Water Surface"),
+            &[2, 3],
+            &[10.0; 6],
+            Vec::new(),
+        ));
+        add_cell_water_surface_error(&mut tree, "Area", 2, 3, &[0.0, 0.0, 0.0, -0.01, 0.02, 0.0])
+            .unwrap();
+        add_face_courant(&mut tree, "Area", 2, 4, &[0.0; 8]).unwrap();
+        let err_ds = &tree.datasets[1];
+        let cfl_ds = &tree.datasets[2];
+        assert_eq!(
+            err_ds.name,
+            format!("{BASE_TS}/2D Flow Areas/Area/Cell Water Surface Error")
+        );
+        assert_eq!(err_ds.shape.as_deref(), Some(&[2, 3][..]));
+        assert_eq!(text(err_ds, "Name").as_deref(), Some("Water Surface Error"));
+        assert_eq!(text(err_ds, "Location").as_deref(), Some("Cells"));
+        assert_eq!(text(err_ds, "Columns").as_deref(), Some("Cells"));
+        assert_eq!(text(err_ds, "Orientation").as_deref(), Some("Scalar"));
+        assert_eq!(text(err_ds, "Units").as_deref(), Some("ft"));
+        assert!(
+            err_ds
+                .attrs
+                .iter()
+                .any(|a| a.name == "Maximum Value of Data Set")
+        );
+
+        assert_eq!(
+            cfl_ds.name,
+            format!("{BASE_TS}/2D Flow Areas/Area/Face Courant")
+        );
+        assert_eq!(cfl_ds.shape.as_deref(), Some(&[2, 4][..]));
+        assert_eq!(text(cfl_ds, "Name").as_deref(), Some("Face Courant"));
+        assert_eq!(text(cfl_ds, "Location").as_deref(), Some("Faces"));
+        assert_eq!(text(cfl_ds, "Columns").as_deref(), Some("Faces"));
+        assert_eq!(text(cfl_ds, "Orientation").as_deref(), Some("Normal"));
+        assert!(text(cfl_ds, "Units").is_none());
+        assert!(
+            cfl_ds
+                .attrs
+                .iter()
+                .any(|a| a.name == "Maximum Value of Data Set")
+        );
+        assert!(wrote_additional_output(&tree, "Cell Water Surface Error"));
+        assert!(wrote_additional_output(&tree, "face courant"));
+        assert!(!wrote_additional_output(&tree, "Face Flow"));
     }
 }

@@ -9,8 +9,12 @@
 //! No libhdf5 and no C compression library are linked.
 
 pub mod build;
+pub mod campaign;
 pub mod chunked;
+pub mod clone;
+pub mod flush;
 pub mod image;
+pub mod slim;
 pub mod stage;
 pub mod writer;
 
@@ -148,14 +152,25 @@ pub fn writer_count() -> usize {
 }
 
 /// Collects the many small stored chunks of a results file into few system calls.
-const WRITE_BUFFER_BYTES: usize = 1 << 20;
+/// 4 MiB reduces SMB/NAS round-trips while remaining tiny in memory and preserving identical bytes.
+const WRITE_BUFFER_BYTES: usize = 4 << 20;
 
 /// Encodes an image and writes it to `path`, which must not exist. The bytes are written to a
 /// sibling temporary file first and renamed into place, so a failed write never leaves a partial
 /// file at `path`. They are written as they are encoded: no copy of the whole file is held.
 pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
+    write_impl(image, path, false)
+}
+
+/// As [`write_new`], but atomically replaces `path` when it already exists (for `--in-place`).
+pub fn write_replace(image: &File, path: &std::path::Path) -> Result<()> {
+    write_impl(image, path, true)
+}
+
+fn write_impl(image: &File, path: &std::path::Path, overwrite: bool) -> Result<()> {
     use std::io::Write as _;
-    if path.exists() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if !overwrite && path.exists() {
         return Err(Error::new(format!(
             "refusing to overwrite existing file {}",
             path.display()
@@ -166,28 +181,25 @@ pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
         .ok_or_else(|| Error::new("output path has no file name"))?
         .to_string_lossy()
         .into_owned();
-    let staging = path.with_file_name(format!(".{name}.partial-{}", std::process::id()));
-    {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)?;
-        // No fsync: it cost about 3 ms of a 30 ms solve on the Windows test host, and HDF5 (native HEC-RAS)
-        // does not sync either. The staging-then-rename still keeps a failed or interrupted
-        // write from leaving a partial file at `path`.
-        let mut f = std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, f);
-        writer::encode_to(image, &mut f)?;
-        f.flush()?;
-    }
-    if path.exists() {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = path.with_file_name(format!(".{name}.partial-{}-{seq}", std::process::id()));
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)?;
+    // No fsync: it cost about 3 ms of a 30 ms solve on the Windows test host, and HDF5 (native HEC-RAS)
+    // does not sync either. The staging-then-rename still keeps a failed or interrupted
+    // write from leaving a partial file at `path`.
+    let mut f = std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, f);
+    let written = writer::encode_to(image, &mut f).and_then(|()| f.flush());
+    drop(f);
+    if let Err(e) = written {
+        // A refused or failed encode leaves no staging file either.
         let _ = std::fs::remove_file(&staging);
-        return Err(Error::new(format!(
-            "destination appeared during write: {}",
-            path.display()
-        )));
+        return Err(e.into());
     }
-    std::fs::rename(&staging, path)?;
-    Ok(())
+    clone::publish_temp(&staging, path, overwrite)
 }
 
 #[cfg(all(test, feature = "parallel"))]

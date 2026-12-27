@@ -5,6 +5,10 @@ use super::*;
 use crate::breach::tests::small_breach;
 use crate::dw::InteriorFlux;
 
+/// The time step (s). `small_breach` forms in an hour and grows 5 ft in it, so its pipe reaches
+/// 103.5 ft in the first step, below the crest, and the crest in the second.
+const STEP: f64 = 1800.0;
+
 /// The connection under a level crest at 104 ft that `small_breach` opens.
 fn breached(gated: bool) -> (SameMeshLink, FlowArea) {
     let (mut link, area) = link(104.0, false, gated);
@@ -28,7 +32,7 @@ fn piping_step_at(gated: bool, fraction: f32) -> (Vec<Transfer>, MeshLinkSample)
     let (link, area) = breached(gated);
     let beds = CellBeds::of(&area.mesh);
     let mut states = [BreachState::default()];
-    link.begin_breach_step(&mut states[0], (&area, &beds), &STAGE, [0.0, 3600.0])
+    link.begin_breach_step(&mut states[0], (&area, &beds), &STAGE, [0.0, STEP])
         .unwrap();
     assert!(states[0].piping());
     let transfers = StructureFlux {
@@ -36,6 +40,7 @@ fn piping_step_at(gated: bool, fraction: f32) -> (Vec<Transfer>, MeshLinkSample)
         breaches: &states,
         area: &area,
         beds: &beds,
+        start: &STAGE,
         hour: 1.0,
         last: Default::default(),
         tolerance: None,
@@ -47,7 +52,7 @@ fn piping_step_at(gated: bool, fraction: f32) -> (Vec<Transfer>, MeshLinkSample)
     let sample = link
         .result_sample(
             (&area, &beds),
-            &STAGE,
+            [&STAGE; 2],
             &STAGE,
             &STAGE,
             &[0.0; 3],
@@ -108,8 +113,8 @@ fn a_face_the_breach_has_cut_does_not_stop_above_its_last_knot() {
     link.crest[0].stepped = true;
     let beds = CellBeds::of(&area.mesh);
     let mut state = BreachState::default();
-    let mut stops = [0.0, 3600.0, 7200.0].map(|start| {
-        link.begin_breach_step(&mut state, (&area, &beds), &STAGE, [start, start + 3600.0])
+    let mut stops = [0.0, STEP, 2.0 * STEP].map(|start| {
+        link.begin_breach_step(&mut state, (&area, &beds), &STAGE, [start, start + STEP])
             .unwrap();
         link.check_crest_reads((&area, &beds), &STAGE, 1.0, &state)
             .is_err()
@@ -124,6 +129,35 @@ fn a_face_the_breach_has_cut_does_not_stop_above_its_last_knot() {
     assert_eq!(stops, [true; 3]);
 }
 
+/// In the step in which the pipe collapses the breach reports its face as the step read it,
+/// uncut: HEC-RAS 7.0.2 reports 68.56 cfs over 1,174.08 ft2 there on derived Chippewa_2D p02, the
+/// whole face's velocity times its area.
+#[test]
+fn the_collapse_step_reports_the_uncut_face() {
+    let (link, area) = breached(false);
+    let beds = CellBeds::of(&area.mesh);
+    let mut state = BreachState::default();
+    for start in [0.0, STEP] {
+        link.begin_breach_step(&mut state, (&area, &beds), &STAGE, [start, start + STEP])
+            .unwrap();
+    }
+    assert!(!state.piping() && state.cut_faces().next().is_none());
+    let sample = link
+        .result_sample(
+            (&area, &beds),
+            [&STAGE; 2],
+            &STAGE,
+            &STAGE,
+            &[0.0, 0.0, 21.0],
+            2.0,
+            &[],
+            &state,
+            &|_| 7.0,
+        )
+        .unwrap();
+    assert_eq!(sample.breach.unwrap().values[6..9], [21.0, 3.0, 7.0]);
+}
+
 /// The opening a step ends with is cut into the crest for the next one, and is known before it
 /// so that the volume of the step's output counts the lowered beds.
 #[test]
@@ -131,16 +165,15 @@ fn the_crest_is_cut_one_step_after_the_opening() {
     let (link, area) = breached(false);
     let beds = CellBeds::of(&area.mesh);
     let mut state = BreachState::default();
-    let mut step = |hours: [f64; 2]| {
-        let seconds = hours.map(|h| h * 3600.0);
-        link.begin_breach_step(&mut state, (&area, &beds), &STAGE, seconds)
+    let mut step = |start: f64| {
+        link.begin_breach_step(&mut state, (&area, &beds), &STAGE, [start, start + STEP])
             .unwrap();
         let read = state.cut_faces().map(|cut| (cut.face, cut.invert()));
         let next = state.new_cut().collect::<Vec<_>>();
         (state.piping(), read.collect::<Vec<_>>(), next)
     };
-    assert_eq!(step([0.0, 1.0]), (true, vec![], vec![]));
+    assert_eq!(step(0.0), (true, vec![], vec![]));
     let opening = vec![(2, 99.0)];
-    assert_eq!(step([1.0, 2.0]), (false, vec![], opening.clone()));
-    assert_eq!(step([2.0, 3.0]), (false, opening, vec![]));
+    assert_eq!(step(STEP), (false, vec![], opening.clone()));
+    assert_eq!(step(2.0 * STEP), (false, opening, vec![]));
 }
