@@ -1791,6 +1791,7 @@ pub(crate) mod tests {
     }
 
     /// The grid in use ends at cell 125. One around cell 124 would reach 129 on the whole mesh.
+    #[allow(clippy::needless_range_loop)]
     #[test]
     fn the_next_grid_does_not_grow_past_the_edge_of_the_one_in_use() {
         let mesh = strip_of(200);

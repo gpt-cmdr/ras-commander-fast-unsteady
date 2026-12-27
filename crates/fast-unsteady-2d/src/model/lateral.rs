@@ -763,6 +763,7 @@ fn piece_receivers(
 /// all of them when none is. On Muncie RS 7300 an 8 ft opening at 3600 (3.85 ft over cell 538,
 /// 4.15 ft over cell 591) reports HEC-RAS 7.0.2's tailwater within 0.001 ft (median), and cell
 /// 538 alone while cell 591 is below the 929.5 ft invert.
+#[allow(clippy::unnecessary_lazy_evaluations)]
 fn opening_tailwater(
     pieces: &[(usize, usize, f32)],
     stage: impl Fn(usize) -> f32,

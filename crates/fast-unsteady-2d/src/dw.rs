@@ -850,7 +850,7 @@ impl<'a> DiffusionWave<'a> {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::unnecessary_lazy_evaluations)]
     fn step_weighted_with(
         &mut self,
         scratch: &mut DwScratch,

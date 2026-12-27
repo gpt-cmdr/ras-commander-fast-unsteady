@@ -147,6 +147,7 @@ impl PartialGrid {
         Self::after_sweep_in(mesh, None, before, after, tolerance, previous, &mut scratch)
     }
 
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     pub(super) fn after_sweep_in(
         mesh: &Mesh,
         workers: Option<&ThreadPool>,

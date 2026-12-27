@@ -165,6 +165,7 @@ pub(super) struct Faces<'a> {
 impl Faces<'_> {
     /// The face's matrix weight, the volume it moves over the explicit part of the step and,
     /// for a stage face, its record.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     fn evaluate(
         &self,
         index: usize,

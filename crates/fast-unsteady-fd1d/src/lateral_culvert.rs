@@ -215,6 +215,7 @@ impl Barrel {
     /// The root search of [`Self::discharge_with_tolerance`] from the flows `[seed, upper_seed]`.
     /// It accepts the first trial within `tolerance`, so the start decides which flow of that
     /// band it returns.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     fn discharge_from(
         &self,
         headwater: f32,

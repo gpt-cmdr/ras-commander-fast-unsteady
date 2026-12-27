@@ -271,108 +271,6 @@ pub fn add_coupled_run_summary(
     tree.group(&format!("{root}/Volume Accounting 1D"), one_d);
 }
 
-#[cfg(test)]
-mod pool_tests {
-    use super::*;
-    use fast_unsteady_h5::Values;
-
-    #[test]
-    fn pool_error_percent_counts_only_positive_storage_release() {
-        let acre_foot = 43_560.0;
-        for (storage_end, mesh_end, expected_percent) in [(2.0, 6.0, 50.0_f32), (5.0, 3.0, 100.0)] {
-            let mut tree = ResultsTree::default();
-            let pool = PoolVolume {
-                storage_start: 4.0 * acre_foot,
-                storage_end: storage_end * acre_foot,
-                external_inflow: acre_foot,
-                mesh_start: acre_foot,
-                mesh_end: mesh_end * acre_foot,
-                ..Default::default()
-            };
-            add_coupled_run_summary(&mut tree, 1, &[], Some(&pool), 0.0);
-            let path = format!("{UNSTEADY}/Summary/Volume Accounting");
-            let (_, attrs) = tree.groups.iter().find(|(name, _)| name == &path).unwrap();
-            for (name, expected) in [("Error", 2.0), ("Error Percent", expected_percent)] {
-                let attr = attrs.iter().find(|attr| attr.name == name).unwrap();
-                let Values::Bytes(bytes) = &attr.values else {
-                    panic!("{name} must store a float32");
-                };
-                assert_eq!(bytes.as_slice(), expected.to_le_bytes());
-            }
-        }
-    }
-
-    #[test]
-    fn compute_messages_emit_provenance_volume_error_and_completion() {
-        let mut tree = ResultsTree::default();
-        let volume = VolumeAccounting {
-            error: 0.0125,
-            error_percent: 0.0004,
-            flux_in: 100.0,
-            flux_out: 90.0,
-            volume_start: 10.0,
-            volume_end: 20.0125,
-            ..VolumeAccounting::default()
-        };
-        add_run_summary(&mut tree, 1, &[("Area", volume)]);
-        add_compute_messages(&mut tree);
-        assert!(
-            tree.groups
-                .iter()
-                .any(|(path, _)| path == "Results/Summary")
-        );
-        let ds = tree
-            .datasets
-            .iter()
-            .find(|d| d.name == COMPUTE_MESSAGES_PATH)
-            .expect("Compute Messages dataset");
-        let text = String::from_utf8(ds.data.clone()).unwrap();
-        assert!(text.contains(&format!("{PRODUCER_ATTR}: {PRODUCER}")));
-        assert!(text.contains("Overall Volume Accounting Error as percentage: 0.0004"));
-        assert!(text.contains("Finished Unsteady Flow Simulation"));
-        assert!(text.contains("Complete Process"));
-        let lower = text.to_ascii_lowercase();
-        for forbidden in ["unstable", "negative depth", "fatal error", "not converge"] {
-            assert!(
-                !lower.contains(forbidden),
-                "unexpected {forbidden} in {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn compute_messages_append_to_coupled_1d_messages_without_duplicating() {
-        let mut tree = ResultsTree::default();
-        tree.group("Results/Summary", Vec::new());
-        let initial = format!("{PRODUCER}\r\n1D Unsteady Finite Difference Numerical Solution\r\n");
-        tree.datasets.push(string_dataset(
-            COMPUTE_MESSAGES_PATH,
-            initial.len() as u32,
-            std::slice::from_ref(&initial),
-            true,
-        ));
-        let volume = VolumeAccounting {
-            error: -0.0,
-            error_percent: -0.0,
-            ..VolumeAccounting::default()
-        };
-        add_run_summary(&mut tree, 1, &[("Area", volume)]);
-        add_compute_messages(&mut tree);
-        let matches: Vec<_> = tree
-            .datasets
-            .iter()
-            .filter(|d| d.name == COMPUTE_MESSAGES_PATH)
-            .collect();
-        assert_eq!(matches.len(), 1);
-        let text = String::from_utf8(matches[0].data.clone()).unwrap();
-        assert!(text.contains("1D Unsteady Finite Difference Numerical Solution"));
-        assert!(text.contains(&format!("{PRODUCER_ATTR}: {PRODUCER}")));
-        assert!(text.contains("Overall Volume Accounting Error as percentage: 0.0000"));
-        assert!(text.contains("Finished Unsteady Flow Simulation"));
-        assert!(text.contains("Complete Process"));
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Extremum {
     pub value: f64,
@@ -668,4 +566,106 @@ fn summary_attrs(
         attr_i32("Row", 0),
         attr_str("Units", units),
     ]
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use fast_unsteady_h5::Values;
+
+    #[test]
+    fn pool_error_percent_counts_only_positive_storage_release() {
+        let acre_foot = 43_560.0;
+        for (storage_end, mesh_end, expected_percent) in [(2.0, 6.0, 50.0_f32), (5.0, 3.0, 100.0)] {
+            let mut tree = ResultsTree::default();
+            let pool = PoolVolume {
+                storage_start: 4.0 * acre_foot,
+                storage_end: storage_end * acre_foot,
+                external_inflow: acre_foot,
+                mesh_start: acre_foot,
+                mesh_end: mesh_end * acre_foot,
+                ..Default::default()
+            };
+            add_coupled_run_summary(&mut tree, 1, &[], Some(&pool), 0.0);
+            let path = format!("{UNSTEADY}/Summary/Volume Accounting");
+            let (_, attrs) = tree.groups.iter().find(|(name, _)| name == &path).unwrap();
+            for (name, expected) in [("Error", 2.0), ("Error Percent", expected_percent)] {
+                let attr = attrs.iter().find(|attr| attr.name == name).unwrap();
+                let Values::Bytes(bytes) = &attr.values else {
+                    panic!("{name} must store a float32");
+                };
+                assert_eq!(bytes.as_slice(), expected.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn compute_messages_emit_provenance_volume_error_and_completion() {
+        let mut tree = ResultsTree::default();
+        let volume = VolumeAccounting {
+            error: 0.0125,
+            error_percent: 0.0004,
+            flux_in: 100.0,
+            flux_out: 90.0,
+            volume_start: 10.0,
+            volume_end: 20.0125,
+            ..VolumeAccounting::default()
+        };
+        add_run_summary(&mut tree, 1, &[("Area", volume)]);
+        add_compute_messages(&mut tree);
+        assert!(
+            tree.groups
+                .iter()
+                .any(|(path, _)| path == "Results/Summary")
+        );
+        let ds = tree
+            .datasets
+            .iter()
+            .find(|d| d.name == COMPUTE_MESSAGES_PATH)
+            .expect("Compute Messages dataset");
+        let text = String::from_utf8(ds.data.clone()).unwrap();
+        assert!(text.contains(&format!("{PRODUCER_ATTR}: {PRODUCER}")));
+        assert!(text.contains("Overall Volume Accounting Error as percentage: 0.0004"));
+        assert!(text.contains("Finished Unsteady Flow Simulation"));
+        assert!(text.contains("Complete Process"));
+        let lower = text.to_ascii_lowercase();
+        for forbidden in ["unstable", "negative depth", "fatal error", "not converge"] {
+            assert!(
+                !lower.contains(forbidden),
+                "unexpected {forbidden} in {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_messages_append_to_coupled_1d_messages_without_duplicating() {
+        let mut tree = ResultsTree::default();
+        tree.group("Results/Summary", Vec::new());
+        let initial = format!("{PRODUCER}\r\n1D Unsteady Finite Difference Numerical Solution\r\n");
+        tree.datasets.push(string_dataset(
+            COMPUTE_MESSAGES_PATH,
+            initial.len() as u32,
+            std::slice::from_ref(&initial),
+            true,
+        ));
+        let volume = VolumeAccounting {
+            error: -0.0,
+            error_percent: -0.0,
+            ..VolumeAccounting::default()
+        };
+        add_run_summary(&mut tree, 1, &[("Area", volume)]);
+        add_compute_messages(&mut tree);
+        let matches: Vec<_> = tree
+            .datasets
+            .iter()
+            .filter(|d| d.name == COMPUTE_MESSAGES_PATH)
+            .collect();
+        assert_eq!(matches.len(), 1);
+        let text = String::from_utf8(matches[0].data.clone()).unwrap();
+        assert!(text.contains("1D Unsteady Finite Difference Numerical Solution"));
+        assert!(text.contains(&format!("{PRODUCER_ATTR}: {PRODUCER}")));
+        assert!(text.contains("Overall Volume Accounting Error as percentage: 0.0000"));
+        assert!(text.contains("Finished Unsteady Flow Simulation"));
+        assert!(text.contains("Complete Process"));
+    }
 }

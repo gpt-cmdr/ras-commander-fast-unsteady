@@ -538,6 +538,7 @@ fn peak_start(onset: &Trace, storm: Option<&Storm>, window: Window) -> Option<f6
     (wanted && start > 0.0 && start >= onset.span_s()).then_some(start)
 }
 
+#[allow(clippy::unnecessary_lazy_evaluations)]
 fn probe_report(trace: &Trace) -> Value {
     let solving = trace.solving();
     let count = solving.clone().count();

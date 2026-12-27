@@ -31,6 +31,7 @@ pub(super) struct Columns {
 }
 
 impl Columns {
+    #[allow(clippy::needless_range_loop)]
     pub(super) fn new(pattern: &CsrPattern) -> Result<Self, String> {
         let n = pattern.n;
         if u32::try_from(pattern.nnz()).is_err() || u32::try_from(n).is_err() {

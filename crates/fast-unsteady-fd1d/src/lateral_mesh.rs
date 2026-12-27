@@ -600,6 +600,7 @@ impl LateralMesh {
     /// The reported maximum depth and submergence of a weir with an open breach: the largest
     /// headwater depth above the crest or the tailwater, and the flow-weighted mean ratio over
     /// the evaluated pieces. `None` without an open breach or without flow.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     pub fn open_breach_report(&self, stages: &[f32], tails: &[Option<f32>]) -> Option<(f32, f32)> {
         self.breach_opening().filter(|o| o.top.is_none())?;
         let [mut depth, mut flow, mut weighted] = [0.0_f32; 3];
