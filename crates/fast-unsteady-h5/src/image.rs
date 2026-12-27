@@ -64,40 +64,44 @@ fn validate_fixed_type(datatype: &Datatype, what: &str) -> Result<()> {
     }
 }
 
+fn decode_attributes(owner: &str, attrs: Vec<RawAttribute>) -> Result<Vec<Attr>> {
+    attrs
+        .into_iter()
+        .map(|item| {
+            let (msg, datatype) = item.into_parts();
+            let what = format!("{owner}@{}", msg.name);
+            validate_fixed_type(&msg.datatype, &what)?;
+            if msg.dataspace.dataspace_type == DataspaceType::Null {
+                return Err(Error::new(format!("{what}: null attribute dataspace")));
+            }
+            let shape = (msg.dataspace.dataspace_type == DataspaceType::Simple)
+                .then_some(msg.dataspace.dims.clone());
+            let count = shape.as_deref().unwrap_or_default().iter().product::<u64>() as usize;
+            let dtype = encoded(&datatype, &what)?;
+            let width = match &dtype {
+                H5Type::Encoded { width, .. } => *width as usize,
+                _ => unreachable!(),
+            };
+            let expected = count
+                .checked_mul(width)
+                .ok_or_else(|| Error::new(format!("{what}: oversized attribute")))?;
+            let bytes = msg
+                .raw_data
+                .get(..expected)
+                .ok_or_else(|| Error::new(format!("{what}: short attribute payload")))?;
+            Ok(Attr {
+                name: msg.name,
+                dtype,
+                shape,
+                values: Values::Bytes(bytes.to_vec()),
+            })
+        })
+        .collect()
+}
+
 impl Reader<'_> {
     fn attributes(&self, owner: &str, attrs: Vec<RawAttribute>) -> Result<Vec<Attr>> {
-        attrs
-            .into_iter()
-            .map(|item| {
-                let (msg, datatype) = item.into_parts();
-                let what = format!("{owner}@{}", msg.name);
-                validate_fixed_type(&msg.datatype, &what)?;
-                if msg.dataspace.dataspace_type == DataspaceType::Null {
-                    return Err(Error::new(format!("{what}: null attribute dataspace")));
-                }
-                let shape = (msg.dataspace.dataspace_type == DataspaceType::Simple)
-                    .then_some(msg.dataspace.dims.clone());
-                let count = shape.as_deref().unwrap_or_default().iter().product::<u64>() as usize;
-                let dtype = encoded(&datatype, &what)?;
-                let width = match &dtype {
-                    H5Type::Encoded { width, .. } => *width as usize,
-                    _ => unreachable!(),
-                };
-                let expected = count
-                    .checked_mul(width)
-                    .ok_or_else(|| Error::new(format!("{what}: oversized attribute")))?;
-                let bytes = msg
-                    .raw_data
-                    .get(..expected)
-                    .ok_or_else(|| Error::new(format!("{what}: short attribute payload")))?;
-                Ok(Attr {
-                    name: msg.name,
-                    dtype,
-                    shape,
-                    values: Values::Bytes(bytes.to_vec()),
-                })
-            })
-            .collect()
+        decode_attributes(owner, attrs)
     }
 
     /// Records the object's address; returns false (and records a hard link) when the object was
@@ -373,6 +377,14 @@ pub fn read_open_minimal_geometry(file: &Hdf5File, exclude: &[&str]) -> Result<F
 pub fn read_minimal_geometry(path: &Path, exclude: &[&str]) -> Result<File> {
     let bytes = std::fs::read(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
     read_open_minimal_geometry(&Hdf5File::from_vec(bytes)?, exclude)
+}
+
+/// Reads only the root group's attributes from an already-open HDF5 file, preserving each
+/// attribute's exact raw datatype message, shape, and payload bytes (e.g. `File Type`,
+/// `File Version`, `Units System`, `Projection`).
+pub fn read_open_root_attributes(file: &Hdf5File) -> Result<Vec<Attr>> {
+    let root = file.root_group()?;
+    decode_attributes("", root.raw_attributes()?)
 }
 
 /// Build a tiny plan-metadata shell with an HDF5 External Link `Geometry -> shared_geometry:/Geometry`

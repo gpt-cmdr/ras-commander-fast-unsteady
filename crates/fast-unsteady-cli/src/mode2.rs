@@ -127,7 +127,13 @@ fn drive(
         .first()
         .ok_or_else(|| Mode2Error::Input("no final Mode 2 state".into()))?;
     loaded.verify_source()?;
-    output::write_results(out, &native.driven.mesh, state, &provenance)?;
+    output::write_results_with_root_attrs(
+        out,
+        &native.driven.mesh,
+        state,
+        &provenance,
+        &loaded.root_attrs,
+    )?;
     Ok(
         json!({"physics":"swe-sx", "execution_target":engine, "output_written":true, "out":out,
               "provenance":provenance.receipt(),"regulatory_parity_qualified":false,

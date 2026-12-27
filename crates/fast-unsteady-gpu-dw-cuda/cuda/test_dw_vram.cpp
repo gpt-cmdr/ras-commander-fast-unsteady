@@ -1879,6 +1879,86 @@ static int run_dry_step_test() {
     return 0;
 }
 
+// The step-start active grid (fu_gpu_dw_set_active_seeds) against a host search over the same
+// mesh: a pond alone, a dry boundary cell besides (one hop out), a dry structure cell (at the
+// distance of a wet one), one cell in both lists, and a grid above the limit.
+static int run_active_grid_test() {
+    std::printf("\n--- Test 1f: Step-Start Active Grid (40x40 mesh) ---\n");
+    const int32_t nx = 40, ny = 40;
+    int32_t failures = 0;
+    struct Case { const char* name; int32_t pond; bool boundary, structure; };
+    for (const Case& c : {Case{"pond", 2, false, false}, Case{"pond and boundary", 2, true, false},
+                          Case{"pond and structure", 2, false, true},
+                          Case{"pond, structure and boundary", 2, true, true},
+                          Case{"wide pond", 20, true, false}}) {
+        DwTestMesh mesh = build_synthetic_dw_mesh(nx, ny, 50.0, 12, false);
+        const int32_t n = mesh.num_cells, nf = mesh.num_faces;
+        for (int32_t i = 0; i < n; ++i) mesh.initial_stage[i] = static_cast<double>(mesh.cell_min_elev[i]);
+        for (int32_t y = 18; y < 18 + c.pond && y < ny; ++y) {
+            for (int32_t x = 18; x < 18 + c.pond && x < nx; ++x) mesh.initial_stage[y * nx + x] += 0.5;
+        }
+        // Dry cells on the west edge.
+        std::vector<int32_t> boundary, structure;
+        if (c.boundary) boundary.push_back(3 * nx);
+        if (c.structure) structure = {3 * nx, 36 * nx};
+        // Host search over physical and ghost cells.
+        int32_t cells = n;
+        for (int32_t f = 0; f < nf; ++f) {
+            cells = std::max(cells, std::max(mesh.face_cell_a[f], mesh.face_cell_b[f]) + 1);
+        }
+        std::vector<int32_t> level(static_cast<size_t>(cells), 99);
+        for (int32_t s : boundary) level[s] = 1;
+        for (int32_t s : structure) level[s] = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            if (mesh.initial_stage[i] > static_cast<double>(mesh.cell_min_elev[i])) level[i] = 0;
+        }
+        for (int32_t hop = 0; hop < 5; ++hop) {
+            for (int32_t f = 0; f < nf; ++f) {
+                const int32_t a = mesh.face_cell_a[f], b = mesh.face_cell_b[f];
+                if (a >= n || b >= n) continue;
+                if (level[a] == hop && level[b] == 99) level[b] = hop + 1;
+                if (level[b] == hop && level[a] == 99) level[a] = hop + 1;
+            }
+        }
+        int32_t want = 0;
+        for (int32_t i = 0; i < n; ++i) want += level[i] != 99;
+        std::vector<uint8_t> ghost(static_cast<size_t>(cells), 0);
+        for (int32_t f = 0; f < nf; ++f) {
+            const int32_t a = mesh.face_cell_a[f], b = mesh.face_cell_b[f];
+            if (a < n && b >= n && level[a] != 99) ghost[b] = 1;
+            if (b < n && a >= n && level[b] != 99) ghost[a] = 1;
+        }
+        int32_t total = want;
+        for (uint8_t g : ghost) total += g;
+        if (total > static_cast<int32_t>(cells * 0.3)) want = 0;
+
+        FuGpuDwMeshDesc mdesc = mesh.desc();
+        FuGpuDwConfig cfg = default_dw_cfg(1e-11);
+        FuGpuDwHandle* h = nullptr;
+        FuGpuDwStepInput in{};
+        in.uniform_rain_rate = -1.0;
+        in.dt = 1.0;
+        in.theta = 1.0;
+        in.stage_tolerance = 100.0;  // the first outer iteration ends the step: no local grid
+        in.volume_tolerance = 0.005;
+        in.max_iterations = 20;
+        FuGpuDwStepOutput out{};
+        const bool ran = fu_gpu_dw_create(&mdesc, &cfg, &h) == FU_GPU_AGMG_OK &&
+                         fu_gpu_dw_set_active_seeds(
+                             h, static_cast<int32_t>(structure.size()), structure.data(),
+                             static_cast<int32_t>(boundary.size()), boundary.data()) ==
+                             FU_GPU_AGMG_OK &&
+                         fu_gpu_dw_step(h, &in, &out) == FU_GPU_AGMG_OK;
+        const bool ok = ran && out.active_cells == want;
+        std::printf("  [%s] %s: %d active cells, host search %d (%d with ghosts, of %d)\n",
+                    ok ? "PASS" : "FAIL", c.name, out.active_cells, want, total, cells);
+        if (!ran) std::fprintf(stderr, "  %s\n", fu_gpu_dw_last_error(h));
+        fu_gpu_dw_destroy(h);
+        failures += ok ? 0 : 1;
+    }
+    return failures;
+}
+
 static int run_500k_benchmark(double agmg_tol, const DwTestMesh& mesh) {
     FuGpuDwMeshDesc mdesc = mesh.desc();
     FuGpuDwConfig cfg = default_dw_cfg(agmg_tol);
@@ -2692,6 +2772,7 @@ int main() {
     failures += run_envelope_test();
     failures += run_velocity_envelope_test();
     failures += run_dry_step_test();
+    failures += run_active_grid_test();
     failures += run_structure_test();
 
     // 2. Build 500,000-cell (800x625 = 500,000 cells, 1,001,425 faces) 30-knot wetting-front mesh

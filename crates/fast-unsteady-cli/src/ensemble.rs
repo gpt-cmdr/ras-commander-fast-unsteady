@@ -1129,6 +1129,7 @@ pub fn run(
             let _entered = pool.enter();
             let b = Bundle::open_shared(Path::new(&req.plans[first]), req.geometry_token())
                 .map_err(|e| Error::new(e.to_string()))?;
+            pack.root_attrs = fast_unsteady_h5::image::read_open_root_attributes(&b.h5.file)?;
             pack.geometry = if let Some(shared) = req.flag_value("--shared-geometry") {
                 PackGeometry::ExternalLink(shared.to_owned())
             } else {

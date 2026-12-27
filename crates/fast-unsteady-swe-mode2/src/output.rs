@@ -56,6 +56,18 @@ pub fn write_results(
     st: &State,
     provenance: &Mode2Provenance,
 ) -> Result<(), Mode2Error> {
+    write_results_with_root_attrs(path, mesh, st, provenance, &[])
+}
+
+/// As [`write_results`], also preserving input root HDF5 attributes (such as `Projection`,
+/// `Units System`, `File Version`) byte-for-byte while keeping Mode 2's quarantine `File Type`.
+pub fn write_results_with_root_attrs(
+    path: &Path,
+    mesh: &Mesh,
+    st: &State,
+    provenance: &Mode2Provenance,
+    root_attrs: &[Attr],
+) -> Result<(), Mode2Error> {
     if st.vol.len() != mesh.nc || st.u.len() != mesh.nf {
         return Err(Mode2Error::Input("the state does not fit the mesh".into()));
     }
@@ -75,8 +87,17 @@ pub fn write_results(
         1,
         st.step.to_le_bytes().to_vec(),
     ));
+    let mut file_attrs = vec![Attr::text("File Type", FILE_TYPE)];
+    for attr in root_attrs {
+        // Keep Mode 2's explicit non-regulatory `File Type` quarantine marker.
+        if attr.name == "File Type" {
+            continue;
+        }
+        file_attrs.retain(|a| a.name != attr.name);
+        file_attrs.push(attr.clone());
+    }
     let file = File {
-        attrs: vec![Attr::text("File Type", FILE_TYPE)],
+        attrs: file_attrs,
         datasets: vec![
             doubles("Water Surface", &st.eta),
             doubles("Cell Volume", &st.vol),

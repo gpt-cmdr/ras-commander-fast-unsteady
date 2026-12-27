@@ -103,6 +103,15 @@ it reports the host keeps:
   iteration cap on by default for these plans; the device step then follows the host cap
   rules (solves count toward `max_iterations + 1`, the state at the limit is kept, and a
   local re-solve grid counts its solves toward the same limit).
+- **Active grid** (`fu_gpu_dw_set_active_seeds`): each step of the fixed-step driver for one area
+  first chooses the host's step-start active grid: the wet cells, the cells beside gates, culverts
+  and weir equations, and all cells within five hops of them, with the boundary-condition cells one
+  hop out. A connection whose overflow is left to the mesh faces adds no cells, as in HEC-RAS (see
+  [same-mesh connections](same-mesh-connections.md#method)). A grid above 30 percent of the mesh is
+  dropped for the whole mesh. Only cells of this grid seed a local re-solve grid, which may hold 30
+  percent of it, and `Percent Active Cells` reports the grid that solved the step. The Courant
+  driver and the driver for several areas do not choose it yet: they take 30 percent of the whole
+  mesh and report 100 percent.
 - **Local grid solve**: up to 256 rows the local system is factored densely on the device;
   above that it is solved by Jacobi-PCG and then by the AMG solver to the 1e-9 relative
   tolerance. When the AMG solve misses that tolerance, the grid is factored exactly on the

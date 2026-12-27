@@ -386,18 +386,99 @@ fn active_2d_infiltration(h: &H5) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether the members of a top-level `Geometry/Infiltration` group are only the table of layer
-/// parameters edited in the geometry, in a plan compiled by HEC-RAS 6.6.
+/// Datasets HEC-RAS 7.0 writes in `Geometry/Infiltration` for a layer with override regions.
+const OVERRIDE_REGION_DATASETS: [&str; 5] = [
+    "Attributes",
+    "Base Overrides",
+    "Polygon Info",
+    "Polygon Parts",
+    "Polygon Points",
+];
+
+/// The curve-number parameters: one dataset each under `Variables` (a row per override region),
+/// and one per-cell dataset each in a 2D area's compiled `Infiltration` group.
+const CURVE_NUMBER_VARIABLES: [&str; 3] = [
+    "Abstraction Ratio",
+    "Curve Number",
+    "Minimum Infiltration Rate",
+];
+
+/// Whether `found` holds exactly the `expected` names, in any order.
+fn exactly(found: &[String], expected: &[&str]) -> bool {
+    found.len() == expected.len() && expected.iter().all(|e| found.iter().any(|f| f == e))
+}
+
+/// Whether the members of a top-level `Geometry/Infiltration` group are only layer parameters
+/// edited in the geometry, in a form checked against the HEC-RAS version of the rule set.
+/// `variables` holds the groups and datasets of its `Variables` group.
 ///
-/// HEC-RAS compiles `Base Overrides` (one row per land-cover and soil class) into the per-cell
-/// datasets of each 2D area, which are what the solver reads, so the table itself changes nothing.
-/// Any other member, such as a calibration region, still refuses.
+/// HEC-RAS compiles these into the per-cell datasets of each 2D area, which are what the solver
+/// reads, so the layer itself changes nothing. The forms are `Base Overrides` alone (one row per
+/// land-cover and soil class) under 6.6, and the complete curve-number override-region layer under
+/// 7.0: `Base Overrides`, the region names and polygons, and the region values in `Variables`.
+/// A missing or additional member refuses.
 fn compiled_infiltration_overrides(
     ruleset: Option<RuleSet>,
-    groups: &[String],
-    sets: &[String],
+    (groups, sets): (&[String], &[String]),
+    variables: (&[String], &[String]),
 ) -> bool {
-    ruleset == Some(RuleSet::Hecras66) && groups.is_empty() && sets == ["Base Overrides"]
+    match ruleset {
+        Some(RuleSet::Hecras66) => groups.is_empty() && exactly(sets, &["Base Overrides"]),
+        Some(RuleSet::Hecras70) => {
+            exactly(groups, &["Variables"])
+                && exactly(sets, &OVERRIDE_REGION_DATASETS)
+                && variables.0.is_empty()
+                && exactly(variables.1, &CURVE_NUMBER_VARIABLES)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every 2D flow area holds the per-cell curve-number datasets HEC-RAS compiles.
+fn curve_numbers_compiled(h: &H5) -> Result<bool> {
+    const AREAS: &str = "Geometry/2D Flow Areas";
+    let (areas, _) = h.members(AREAS)?;
+    for area in &areas {
+        if !h
+            .members(&format!("{AREAS}/{area}"))?
+            .0
+            .iter()
+            .any(|g| g == "Infiltration")
+        {
+            return Ok(false);
+        }
+        let (_, sets) = h.members(&format!("{AREAS}/{area}/Infiltration"))?;
+        if !CURVE_NUMBER_VARIABLES
+            .iter()
+            .all(|v| sets.iter().any(|s| s == v))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!areas.is_empty())
+}
+
+/// The supported feature of a top-level `Geometry/Infiltration` group that HEC-RAS has already
+/// compiled into the 2D areas, or `None` where the group keeps its refusal.
+fn infiltration_overrides(h: &H5, ruleset: Option<RuleSet>) -> Result<Option<Feature>> {
+    const LAYER: &str = "Geometry/Infiltration";
+    let (groups, sets) = h.members(LAYER)?;
+    let variables = if groups.iter().any(|g| g == "Variables") {
+        h.members(&format!("{LAYER}/Variables"))?
+    } else {
+        Default::default()
+    };
+    if !compiled_infiltration_overrides(ruleset, (&groups, &sets), (&variables.0, &variables.1)) {
+        return Ok(None);
+    }
+    let detail = if groups.is_empty() {
+        "layer parameters edited in the geometry; HEC-RAS compiled them into the 2D areas' per-cell datasets"
+    } else if curve_numbers_compiled(h)? {
+        "layer parameters and override regions edited in the geometry; HEC-RAS compiled them into the 2D areas' per-cell datasets"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(ok("geometry.infiltration_base_overrides", detail)))
 }
 
 /// A group with no members whose attributes are all `True`/`False` text flags.
@@ -1045,15 +1126,12 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
             ));
             continue;
         }
-        if g == "Infiltration" && two_d_geometry {
-            let (groups, sets) = h.members("Geometry/Infiltration")?;
-            if compiled_infiltration_overrides(b.summary.ruleset, &groups, &sets) {
-                f.push(ok(
-                    "geometry.infiltration_base_overrides",
-                    "layer parameters edited in the geometry; HEC-RAS compiled them into the 2D areas' per-cell datasets",
-                ));
-                continue;
-            }
+        if g == "Infiltration"
+            && two_d_geometry
+            && let Some(feature) = infiltration_overrides(h, b.summary.ruleset)?
+        {
+            f.push(feature);
+            continue;
         }
         if g == "AutoUpdateParameters" && no_cross_sections && is_flag_metadata(h, g)? {
             f.push(ok(
@@ -2268,15 +2346,15 @@ fn inline_and_river_crossings(h: &crate::hdf::H5, count: u64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Admissions, AuthoringFacts, ENCROACHMENT_PLAN_GROUP, ENCROACHMENT_PLAN_KEY,
-        ENCROACHMENT_TABLE_KEY, ENCROACHMENT_TABLE_MARKER, GEOMETRY_PLANNED, IC_POINT_FIXED,
-        IC_POINTS, INEFFECTIVE_AREAS, InitialConditionsMembers, MESH_AUTHORING,
-        MESH_AUTHORING_GROUPS, MESH_AUTHORING_UNBUILT, REFERENCE_OUTPUT,
+        Admissions, AuthoringFacts, CURVE_NUMBER_VARIABLES, ENCROACHMENT_PLAN_GROUP,
+        ENCROACHMENT_PLAN_KEY, ENCROACHMENT_TABLE_KEY, ENCROACHMENT_TABLE_MARKER, GEOMETRY_PLANNED,
+        IC_POINT_FIXED, IC_POINTS, INEFFECTIVE_AREAS, InitialConditionsMembers, MESH_AUTHORING,
+        MESH_AUTHORING_GROUPS, MESH_AUTHORING_UNBUILT, OVERRIDE_REGION_DATASETS, REFERENCE_OUTPUT,
         SAME_MESH_CONNECTION_LINES, Support, admitted_group, authoring_feature,
         boundary_plan_refusals, calibration_region_refusal, compiled_infiltration_overrides,
         decay_exponent_refusals, encroachment_features, encroachment_features_with,
-        extra_command_refusals, is_encroachment_key, nonzero_minor_losses, pump_rule_refusal,
-        pump_rules_admissible, theta_features, unread_plan_key_refusals,
+        extra_command_refusals, infiltration_overrides, is_encroachment_key, nonzero_minor_losses,
+        pump_rule_refusal, pump_rules_admissible, theta_features, unread_plan_key_refusals,
         unread_plan_key_refusals_with, unread_sidecar_refusals,
     };
     use crate::boundary_plan::parse;
@@ -3187,12 +3265,12 @@ Extra Commands
 
     #[test]
     fn a_hecras66_infiltration_override_table_is_already_compiled() {
-        let table = names(&["Base Overrides"]);
-        let admit = |ruleset, groups: &[&str], sets: &[String]| {
-            compiled_infiltration_overrides(ruleset, &names(groups), sets)
+        let admit = |ruleset, groups: &[&str], sets: &[&str]| {
+            compiled_infiltration_overrides(ruleset, (&names(groups), &names(sets)), (&[], &[]))
         };
+        let table = ["Base Overrides"];
         assert!(admit(Some(RuleSet::Hecras66), &[], &table));
-        // HEC-RAS 7.0 plans keep their refusal, and so does every other member.
+        // HEC-RAS 7.0 plans keep their refusal of the table alone, and so does every other member.
         assert!(!admit(Some(RuleSet::Hecras70), &[], &table));
         assert!(!admit(None, &[], &table));
         assert!(!admit(Some(RuleSet::Hecras66), &["Regions"], &table));
@@ -3200,8 +3278,108 @@ Extra Commands
         assert!(!admit(
             Some(RuleSet::Hecras66),
             &[],
-            &names(&["Base Overrides", "Region Overrides"])
+            &["Base Overrides", "Region Overrides"]
         ));
+    }
+
+    /// A geometry with the 7.0 override-region layer. `skip` leaves one dataset out and `extra`
+    /// adds datasets; both are full paths.
+    fn override_region_hdf(tag: &str, skip: &str, extra: &[&str]) -> Scratch {
+        const LAYER: &str = "Geometry/Infiltration";
+        const CELLS: &str = "Geometry/2D Flow Areas/Area/Infiltration";
+        let path =
+            std::env::temp_dir().join(format!("fu-overrides-{}-{tag}.hdf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut paths: Vec<String> = OVERRIDE_REGION_DATASETS
+            .iter()
+            .map(|set| format!("{LAYER}/{set}"))
+            .chain(
+                CURVE_NUMBER_VARIABLES
+                    .iter()
+                    .flat_map(|v| [format!("{LAYER}/Variables/{v}"), format!("{CELLS}/{v}")]),
+            )
+            .filter(|p| p != skip)
+            .collect();
+        paths.extend(names(extra));
+        let mut file = File {
+            attrs: vec![attr_str("File Type", "HEC-RAS Results")],
+            ..Default::default()
+        };
+        let mut groups = std::collections::BTreeSet::new();
+        for p in &paths {
+            groups.extend(p.match_indices('/').map(|(end, _)| p[..end].to_owned()));
+        }
+        for group in groups {
+            file.group_attrs.push((group, Vec::new()));
+        }
+        for p in &paths {
+            file.datasets.push(f32_dataset(p, &[1], &[1.0], Vec::new()));
+        }
+        write_new(&file, &path).expect("write scratch HDF");
+        let h5 = H5::open(&path).expect("open scratch HDF");
+        Scratch { h5: Some(h5), path }
+    }
+
+    #[test]
+    fn a_hecras70_override_region_layer_is_already_compiled() {
+        let h = override_region_hdf("complete", "", &[]);
+        let feature = infiltration_overrides(&h, Some(RuleSet::Hecras70))
+            .unwrap()
+            .expect("the complete layer is admitted");
+        assert_eq!(feature.key, "geometry.infiltration_base_overrides");
+        assert_eq!(feature.support, Support::Supported);
+        // Only HEC-RAS 7.0 was checked with regions.
+        for ruleset in [Some(RuleSet::Hecras66), None] {
+            assert!(infiltration_overrides(&h, ruleset).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn any_other_hecras70_infiltration_member_is_refused() {
+        let refused = |tag: &str, skip: &str, extra: &[&str]| {
+            let h = override_region_hdf(tag, skip, extra);
+            infiltration_overrides(&h, Some(RuleSet::Hecras70))
+                .unwrap()
+                .is_none()
+        };
+        for (i, extra) in [
+            "Geometry/Infiltration/Region Overrides",
+            "Geometry/Infiltration/Regions/Curve Number",
+            "Geometry/Infiltration/Variables/Wetting Front Suction",
+            "Geometry/Infiltration/Variables/Seasonal/Curve Number",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(refused(&format!("extra{i}"), "", &[extra]), "{extra}");
+        }
+        for (i, skip) in [
+            "Geometry/Infiltration/Attributes",
+            "Geometry/Infiltration/Base Overrides",
+            "Geometry/Infiltration/Polygon Info",
+            "Geometry/Infiltration/Polygon Parts",
+            "Geometry/Infiltration/Polygon Points",
+            "Geometry/Infiltration/Variables/Curve Number",
+            // Not compiled into the cells: nothing carries the edited values to the solver.
+            "Geometry/2D Flow Areas/Area/Infiltration/Curve Number",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(refused(&format!("skip{i}"), skip, &[]), "{skip}");
+        }
+        // A second 2D area without per-cell parameters.
+        assert!(refused(
+            "area",
+            "",
+            &["Geometry/2D Flow Areas/Other/Cells Center Coordinate"]
+        ));
+        // The refused group reports the planned key.
+        assert!(
+            GEOMETRY_PLANNED
+                .iter()
+                .any(|(g, key, _)| *g == "Infiltration" && *key == "geometry.2d_infiltration")
+        );
     }
 
     fn names(v: &[&str]) -> Vec<String> {

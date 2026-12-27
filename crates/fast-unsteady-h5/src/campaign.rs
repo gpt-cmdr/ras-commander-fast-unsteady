@@ -62,6 +62,9 @@ pub struct CampaignPack {
     pub time_chunk_storms: u64,
     pub space_chunk_cells: u64,
     pub geometry: PackGeometry,
+    /// Root attributes preserved from the input plan HDF (e.g. `Projection`, `Units System`,
+    /// `File Type`, `File Version`), copied byte-for-byte before the pack's own metadata keys.
+    pub root_attrs: Vec<crate::Attr>,
     /// Optional per-area cell minimum elevations (`bed_min`) for lossless canonical-dry packing.
     pub bed_elevations: std::collections::BTreeMap<String, Vec<f32>>,
     /// Strictly opt-in mantissa quantization tolerance in feet (`None` by default = lossless).
@@ -94,6 +97,7 @@ impl CampaignPack {
             time_chunk_storms: DEFAULT_TIME_CHUNK_STEPS,
             space_chunk_cells: DEFAULT_SPACE_CHUNK_SIZE,
             geometry: PackGeometry::None,
+            root_attrs: Vec::new(),
             bed_elevations: std::collections::BTreeMap::new(),
             quantize_ft: None,
             storms: Vec::new(),
@@ -107,6 +111,11 @@ impl CampaignPack {
 
     pub fn with_geometry(mut self, geometry: PackGeometry) -> Self {
         self.geometry = geometry;
+        self
+    }
+
+    pub fn with_root_attrs(mut self, root_attrs: Vec<crate::Attr>) -> Self {
+        self.root_attrs = root_attrs;
         self
     }
 
@@ -199,11 +208,15 @@ impl CampaignPack {
             .collect();
         let area_names: Vec<&str> = area_defs.iter().map(|(n, _)| n.as_str()).collect();
 
-        // Root attributes (append/replace cleanly without duplicating embedded keys).
+        // Root attributes (preserve input plan metadata byte-for-byte, then set pack metadata
+        // cleanly without duplicating keys).
         let set_attr = |attrs: &mut Vec<crate::Attr>, attr: crate::Attr| {
             attrs.retain(|a| a.name != attr.name);
             attrs.push(attr);
         };
+        for attr in &self.root_attrs {
+            set_attr(&mut file.attrs, attr.clone());
+        }
         set_attr(&mut file.attrs, attr_str("Schema", CAMPAIGN_PACK_SCHEMA));
         set_attr(&mut file.attrs, attr_str("Producer", &self.producer));
         set_attr(&mut file.attrs, attr_i32("Storm Count", n_storms as i32));

@@ -250,6 +250,7 @@ fn library(hinted: bool) -> &'static AgmgLibrary {
             fn_read: dw_velocity_envelope,
         }),
         fn_dw_set_dry_step_skip: None,
+        fn_dw_set_active_seeds: None,
         dw_volume_audit_syms: None,
         dw_connection_syms: Some(DwConnectionSymbols {
             fn_set_iteration_cap: dw_flag,

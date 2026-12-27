@@ -220,7 +220,8 @@ pub struct CudaDwStepOutput {
     pub finish_ms: f64,
     pub max_courant: f64,
     pub max_courant_face: i32,
-    pub _pad1: i32,
+    /// Physical cells of the grid the step solved last; 0 is the whole mesh.
+    pub active_cells: i32,
     pub boundary_vol_in: f64,
     pub boundary_vol_out: f64,
     pub source_vol: f64,
@@ -809,6 +810,8 @@ struct DwDeviceSymbols {
     fn_stats: DwDeviceStatsFn,
 }
 
+type DwSetActiveSeedsFn =
+    unsafe extern "C" fn(*mut FuGpuDwHandle, i32, *const i32, i32, *const i32) -> i32;
 type DwSetIterationCapFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
 type DwSetWatchFn =
     unsafe extern "C" fn(*mut FuGpuDwHandle, i32, *const i32, i32, *const i32) -> i32;
@@ -1086,6 +1089,7 @@ pub struct AgmgLibrary {
     dw_envelope_syms: Option<DwEnvelopeSymbols>,
     dw_velocity_envelope_syms: Option<DwVelocityEnvelopeSymbols>,
     fn_dw_set_dry_step_skip: Option<DwSetDryStepSkipFn>,
+    fn_dw_set_active_seeds: Option<DwSetActiveSeedsFn>,
     dw_volume_audit_syms: Option<DwVolumeAuditSymbols>,
     dw_connection_syms: Option<DwConnectionSymbols>,
     dw_structure_syms: Option<DwStructureSymbols>,
@@ -1474,6 +1478,9 @@ impl AgmgLibrary {
                 _ => None,
             }
         };
+        // SAFETY: signature matches `fu_gpu_dw_set_active_seeds` in the header.
+        let fn_dw_set_active_seeds =
+            unsafe { load_sym_opt::<DwSetActiveSeedsFn>(lib.handle, "fu_gpu_dw_set_active_seeds") };
         // SAFETY: signature matches `fu_gpu_dw_set_dry_step_skip` in the header.
         let fn_dw_set_dry_step_skip = unsafe {
             load_sym_opt::<DwSetDryStepSkipFn>(lib.handle, "fu_gpu_dw_set_dry_step_skip")
@@ -1711,6 +1718,7 @@ impl AgmgLibrary {
             dw_envelope_syms,
             dw_velocity_envelope_syms,
             fn_dw_set_dry_step_skip,
+            fn_dw_set_active_seeds,
             dw_volume_audit_syms,
             dw_connection_syms,
             dw_structure_syms,
@@ -2695,6 +2703,26 @@ impl GpuDwHandle {
         self.check(rc)?;
         self.watch = (cells.len(), faces.len());
         Ok(())
+    }
+
+    /// Choose the step-start active grid of later steps from the wet cells, these structure cells
+    /// and these boundary-condition cells (once). `false` without the export.
+    pub fn set_active_seeds(
+        &mut self,
+        structures: &[i32],
+        boundaries: &[i32],
+    ) -> Result<bool, (FfiStatus, String)> {
+        let Some(f) = self.lib.fn_dw_set_active_seeds else {
+            return Ok(false);
+        };
+        let count = |cells: &[i32]| {
+            i32::try_from(cells.len())
+                .map_err(|_| (FfiStatus::InvalidArg, "seed list exceeds i32".to_owned()))
+        };
+        let [ns, nb] = [count(structures)?, count(boundaries)?];
+        // SAFETY: each slice holds its count of indices; the plugin range-checks them.
+        let rc = unsafe { f(self.raw, ns, structures.as_ptr(), nb, boundaries.as_ptr()) };
+        self.check(rc).map(|()| true)
     }
 
     /// Whether the plugin exports the dry-step rule switch.

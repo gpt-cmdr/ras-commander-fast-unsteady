@@ -610,6 +610,19 @@ impl GpuVramDwSession {
         self.handle.set_iteration_cap(on).map_err(map_dw_err)
     }
 
+    /// Choose the step-start active grid of later steps as the host does, from the wet cells,
+    /// these structure cells and these boundary-condition cells (once). `false` when the plugin
+    /// has no such entry point; it then bounds local grids by the whole mesh.
+    pub fn set_active_seeds(
+        &mut self,
+        structures: &[i32],
+        boundaries: &[i32],
+    ) -> Result<bool, AccelError> {
+        self.handle
+            .set_active_seeds(structures, boundaries)
+            .map_err(map_dw_err)
+    }
+
     /// Register the cells and faces whose state every later step gathers (once): the accepted
     /// and step-start stage of each cell and the discharge of each face.
     pub fn set_watch(&mut self, cells: &[i32], faces: &[i32]) -> Result<(), AccelError> {

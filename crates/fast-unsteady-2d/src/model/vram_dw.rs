@@ -732,6 +732,35 @@ impl VramSession {
         self.inner.set_iteration_cap(on).map_err(|e| e.to_string())
     }
 
+    /// Choose the step-start active grid on the device as the host engine does, from the wet
+    /// cells, these structure cells and these boundary-condition cells (host numbering).
+    fn set_active_seeds(
+        &mut self,
+        structures: Vec<usize>,
+        boundaries: Vec<usize>,
+    ) -> Result<(), String> {
+        let h = self.hilbert.as_ref();
+        let [structures, boundaries] = [structures, boundaries].map(|mut cells| {
+            cells.sort_unstable();
+            cells.dedup();
+            cells
+                .into_iter()
+                .map(|c| h.map_or(c, |h| h.cell_perm[c]) as i32)
+                .collect::<Vec<_>>()
+        });
+        if !self
+            .inner
+            .set_active_seeds(&structures, &boundaries)
+            .map_err(|e| e.to_string())?
+        {
+            eprintln!(
+                "[gpu-amg-vram] the loaded CUDA plugin has no active-grid export: local grids \
+                 are bounded by the whole mesh (the host bounds them by the step's active grid)"
+            );
+        }
+        Ok(())
+    }
+
     /// Register the cells and faces (host numbering) the device gathers after every step.
     /// Values come back in registration order, so only the indices are permuted.
     fn set_watch(&mut self, cells: &[usize], faces: &[usize]) -> Result<(), String> {
@@ -2022,7 +2051,12 @@ fn print_vram_hierarchy_summary() {
     }
 }
 
-fn iteration_from_vram(out: &CudaDwStepOutput) -> AreaIteration {
+/// `cells` is the area's physical cell count: the record holds the solved grid's share of it.
+fn iteration_from_vram(out: &CudaDwStepOutput, cells: usize) -> AreaIteration {
+    let percent_active = match out.active_cells {
+        1.. => (100.0 * (f64::from(out.active_cells) / cells as f64)) as f32,
+        _ => 100.0,
+    };
     crate::step_stats::device(out.iterations, out.total_krylov_iters, out.solve_ms);
     dw_iteration_record(
         out.iterations.max(0) as usize,
@@ -2030,7 +2064,7 @@ fn iteration_from_vram(out: &CudaDwStepOutput) -> AreaIteration {
         (out.max_res_depth, out.max_res_cell),
         (out.max_correction, out.max_corr_cell),
         out.converged != 0,
-        100.0,
+        percent_active,
     )
 }
 
@@ -2287,6 +2321,19 @@ impl Model {
         if iteration_cap {
             session.set_iteration_cap(true)?;
         }
+        // The cells beside gates, culverts and weir equations and those of the boundary-condition
+        // lines, as the host engine seeds them.
+        let structures = self
+            .same_mesh_links
+            .iter()
+            .flat_map(crate::same_mesh_link::SameMeshLink::active_grid_seeds)
+            .collect();
+        let boundaries = bc
+            .iter()
+            .flat_map(|line| line.faces.iter())
+            .filter_map(|face| mesh.boundary_cell(face.index).map(|(cell, _)| cell))
+            .collect();
+        session.set_active_seeds(structures, boundaries)?;
 
         let base = self.base_step_seconds;
         // A restart window may end between output intervals; the tail advances to the end
@@ -2499,7 +2546,7 @@ impl Model {
                 None => session.step(&step_in, false, None),
             }
             .map_err(|e| step_error(&area.name, &format!("warmup step {step}"), e))?;
-            last_diag = iteration_from_vram(&step_out);
+            last_diag = iteration_from_vram(&step_out, mesh.physical_cell_count);
             if let Some(rate) = warm_rain {
                 // The warm-up depth joins the cumulative rain total, not the volume tally.
                 let depth = rate * setup.warm_step_seconds;
@@ -2835,7 +2882,7 @@ impl Model {
                     balance.step(&mut session, area, beds!(), next as f64, volume.net_in())?;
                 }
 
-                last_diag = iteration_from_vram(&step_out);
+                last_diag = iteration_from_vram(&step_out, mesh.physical_cell_count);
                 output.iterations.push(last_diag);
                 if let Some(summary) = &mut output.summary
                     && let Ok(cell) = usize::try_from(last_diag.correction.1)
@@ -3454,7 +3501,7 @@ impl Model {
             if !resident_warmup || opts.vram_active {
                 forcing.accept_flow_stages();
             }
-            last_diag = iteration_from_vram(&step_out);
+            last_diag = iteration_from_vram(&step_out, mesh.physical_cell_count);
         }
         if resident_warmup && warm_steps > 0 {
             session
@@ -3945,7 +3992,7 @@ impl Model {
                 if let Some(regions) = &mut regions {
                     regions.step(&mut session, step.hours, None)?;
                 }
-                last_diag = iteration_from_vram(&step_out);
+                last_diag = iteration_from_vram(&step_out, mesh.physical_cell_count);
                 output.iterations.push(last_diag);
                 if let Some(summary) = &mut output.summary
                     && let Ok(cell) = usize::try_from(last_diag.correction.1)
@@ -4907,7 +4954,7 @@ impl DeviceArea {
             uniform_rain_rate: None,
         };
         let out = self.session.step(&input, false, None)?;
-        self.diagnostics = iteration_from_vram(&out);
+        self.diagnostics = iteration_from_vram(&out, self.session.cells);
         let mut state = Step {
             stage: vec![0.0; self.session.cells],
             discharge: vec![0.0; self.session.faces],

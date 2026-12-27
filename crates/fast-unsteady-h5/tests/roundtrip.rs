@@ -379,3 +379,128 @@ fn external_link_encodes_valid_hdf5_message_header() {
     );
     std::fs::remove_file(&path).unwrap();
 }
+
+/// Realistic 569-byte public EPSG:2277 WKT1 CRS string matching HEC-RAS `Projection` length.
+const PUBLIC_EPSG_2277_WKT1: &str = r#"PROJCS["NAD83 / Texas Central (ftUS)",GEOGCS["NAD83",DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","6269"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4269"]],PROJECTION["Lambert_Conformal_Conic_2SP"],PARAMETER["latitude_of_origin",29.6666666666667],PARAMETER["central_meridian",-100.333333333333],PARAMETER["standard_parallel_1",31.8833333333333],PARAMETER["standard_parallel_2",30.1166666666667],PARAMETER["false_easting",2296583.333],PARAMETER["false_northing",9842500],UNIT["US survey foot",0.304800609601219,AUTHORITY["EPSG","9003"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","2277"]]"#;
+
+/// Fixed-length NUL-padded ASCII string attribute (`H5T_STR_NULLPAD`), matching HEC-RAS native
+/// root attributes (`File Type`, `File Version`, `Projection`, `Units System`).
+fn hecras_nullpad_str_attr(name: &str, value: &str) -> fast_unsteady_h5::Attr {
+    let width = value.len() as u32;
+    let mut message = Vec::with_capacity(8);
+    // Class 3 (string), version 1, padding = 1 (H5T_STR_NULLPAD), cset = 0 (ASCII).
+    message.push(3 | (1 << 4));
+    message.extend_from_slice(&[1, 0, 0]);
+    message.extend_from_slice(&width.to_le_bytes());
+    fast_unsteady_h5::Attr {
+        name: name.into(),
+        dtype: H5Type::Encoded { message, width },
+        shape: None,
+        values: Values::Bytes(value.as_bytes().to_vec()),
+    }
+}
+
+#[test]
+fn root_projection_attr_round_trips_byte_for_byte_across_all_h5_readers_and_campaign_pack() {
+    use fast_unsteady_h5::campaign::{AreaPeakRow, CampaignPack, PackGeometry, StormMeta};
+    use fast_unsteady_h5::image::{
+        read_open_external_geometry_shell, read_open_minimal_geometry, read_open_root_attributes,
+    };
+
+    assert!(
+        PUBLIC_EPSG_2277_WKT1.len() > 512,
+        "realistic >512-byte WKT1 string"
+    );
+    let mut plan = sample();
+    plan.attrs = vec![
+        hecras_nullpad_str_attr("File Type", "HEC-RAS Results"),
+        hecras_nullpad_str_attr("File Version", "HEC-RAS 7.0.2 October 2026"),
+        hecras_nullpad_str_attr("Projection", PUBLIC_EPSG_2277_WKT1),
+        hecras_nullpad_str_attr("Units System", "US Customary"),
+    ];
+    let src = scratch("proj-src.hdf");
+    write_new(&plan, &src).unwrap();
+
+    let h5 = hdf5_reader::Hdf5File::from_vec(std::fs::read(&src).unwrap()).unwrap();
+    let root_attrs = read_open_root_attributes(&h5).unwrap();
+    let check_projection = |attrs: &[fast_unsteady_h5::Attr], label: &str| {
+        let proj = attrs
+            .iter()
+            .find(|a| a.name == "Projection")
+            .unwrap_or_else(|| panic!("{label}: missing root Projection attribute"));
+        assert_eq!(proj.shape, None, "{label}: scalar dataspace");
+        match &proj.dtype {
+            H5Type::Encoded { message, width } => {
+                assert_eq!(*width as usize, PUBLIC_EPSG_2277_WKT1.len(), "{label}");
+                assert_eq!(message[0], 3 | (1 << 4), "{label}: string v1");
+                assert_eq!(message[1], 1, "{label}: H5T_STR_NULLPAD preserved");
+            }
+            other => panic!("{label}: unexpected Projection dtype {other:?}"),
+        }
+        match &proj.values {
+            Values::Bytes(b) => {
+                assert_eq!(b.as_slice(), PUBLIC_EPSG_2277_WKT1.as_bytes(), "{label}");
+            }
+            other => panic!("{label}: unexpected Projection values {other:?}"),
+        }
+    };
+    check_projection(&root_attrs, "read_open_root_attributes");
+
+    // Minimal embedded geometry and external-link geometry shell both preserve Projection.
+    let min_img = read_open_minimal_geometry(&h5, &["Results"]).unwrap();
+    check_projection(&min_img.attrs, "read_open_minimal_geometry");
+    let ext_img = read_open_external_geometry_shell(&h5, &["Results"], "shared.hdf").unwrap();
+    check_projection(&ext_img.attrs, "read_open_external_geometry_shell");
+
+    // CampaignPack preserves Projection across Embedded, ExternalLink, and None geometry modes.
+    for (tag, geom) in [
+        ("embedded", PackGeometry::Embedded(min_img.clone())),
+        ("extlink", PackGeometry::ExternalLink("shared.hdf".into())),
+        ("none", PackGeometry::None),
+    ] {
+        let mut pack = CampaignPack::new("test-producer")
+            .with_deflate_level(1)
+            .with_geometry(geom)
+            .with_root_attrs(root_attrs.clone());
+        pack.push_storm(
+            StormMeta {
+                storm_index: 0,
+                plan: "plan.hdf".into(),
+                rain_scale: 1.0,
+                exit_code: 0,
+                wall_seconds: 1.0,
+            },
+            vec![AreaPeakRow {
+                area: "Mesh".into(),
+                max_wse: vec![100.0; 8],
+                max_days: vec![0.1; 8],
+                max_depth: vec![1.0; 8],
+                max_speed: None,
+            }],
+        )
+        .unwrap();
+        let pack_path = scratch(&format!("proj-pack-{tag}.h5"));
+        pack.write_to(&pack_path).unwrap();
+        let reread = read_image(&pack_path).unwrap();
+        check_projection(&reread.attrs, &format!("campaign_pack:{tag}"));
+        assert!(reread.attrs.iter().any(|a| a.name == "Schema"), "{tag}");
+        assert!(
+            reread.attrs.iter().any(|a| a.name == "Units System"),
+            "{tag}"
+        );
+        std::fs::remove_file(&pack_path).unwrap();
+    }
+
+    // Input without Projection writes no Projection attribute.
+    let no_proj_src = scratch("no-proj-src.hdf");
+    write_new(&sample(), &no_proj_src).unwrap();
+    let h5_no_proj = hdf5_reader::Hdf5File::from_vec(std::fs::read(&no_proj_src).unwrap()).unwrap();
+    let no_proj_attrs = read_open_root_attributes(&h5_no_proj).unwrap();
+    assert!(
+        !no_proj_attrs.iter().any(|a| a.name == "Projection"),
+        "must not synthesize Projection when absent"
+    );
+
+    std::fs::remove_file(&src).unwrap();
+    std::fs::remove_file(&no_proj_src).unwrap();
+}

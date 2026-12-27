@@ -51,6 +51,8 @@ pub struct Loaded {
     pub boundary_cells: Vec<u32>,
     /// Cells of the flow area that are not ghosts.
     pub cells: usize,
+    /// Root HDF5 attributes preserved from the input plan HDF (e.g. `Projection`, `Units System`).
+    pub root_attrs: Vec<fast_unsteady_h5::Attr>,
     /// The faces on the edge of the area, walls in the mesh, by their place in the file.
     edges: Vec<EdgeFace>,
     path: std::path::PathBuf,
@@ -91,6 +93,8 @@ pub fn load(path: &Path) -> Result<Loaded, Mode2Error> {
     let p = counts[0] as usize;
     let g = format!("Geometry/2D Flow Areas/{}", report.area);
     let root = h.attrs("").map_err(refuse)?;
+    let root_attrs = fast_unsteady_h5::image::read_open_root_attributes(&h.file)
+        .map_err(|e| refuse(e.to_string()))?;
     report.units = root
         .get("Units System")
         .and_then(|v| v.as_text())
@@ -350,6 +354,7 @@ pub fn load(path: &Path) -> Result<Loaded, Mode2Error> {
         native_sign,
         boundary_cells,
         cells: p,
+        root_attrs,
         edges,
         path: path.to_path_buf(),
         mapped_input,

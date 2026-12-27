@@ -1410,6 +1410,24 @@ __global__ void dw_pg_expand_hop_kernel(int nf,
     }
 }
 
+// Seeds of the step-start active grid (`dw_active.rs`, `select`): wet cells and structure cells at
+// level 0, then the boundary-condition cells that are neither at level 1.
+__global__ void dw_active_seed_wet_kernel(int n,
+                                          const float* __restrict__ cell_min_elev,
+                                          const double* __restrict__ stage,
+                                          uint8_t* __restrict__ levels) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && stage[i] > static_cast<double>(cell_min_elev[i])) levels[i] = 0u;
+}
+
+__global__ void dw_active_seed_list_kernel(int count,
+                                           uint8_t level,
+                                           const int32_t* __restrict__ cells,
+                                           uint8_t* __restrict__ levels) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < count && levels[cells[k]] > level) levels[cells[k]] = level;
+}
+
 __global__ void dw_pg_mark_fringe_ghosts_kernel(int nf,
                                                 int n,
                                                 const int32_t* __restrict__ face_cell_a,
@@ -3744,6 +3762,17 @@ struct FuGpuDwHandle {
     // max_iterations + 1 solves, and the step ends once all of its solves reach that count.
     bool iteration_cap = false;
 
+    // Step-start active grid (fu_gpu_dw_set_active_seeds): the levels of this step's grid, its
+    // physical and ghost cells and its physical ones (both 0 = the whole mesh), and the physical
+    // cells of the local grid chosen first in this step.
+    uint8_t* d_active_levels = nullptr;
+    int32_t* d_active_seeds = nullptr;  // structure cells, then boundary-condition cells
+    int32_t active_structures = 0;
+    int32_t active_boundary = 0;
+    int32_t active_total = 0;
+    int32_t active_cells = 0;
+    int32_t pg_first_cells = 0;
+
     // Watched cells and faces (fu_gpu_dw_set_watch): after every step the accepted stage and
     // the step-start stage of each watched cell and the discharge of each watched face are
     // gathered into one small pinned buffer, laid out [stage | start stage | discharge].
@@ -3954,6 +3983,8 @@ struct FuGpuDwHandle {
         cf(d_face_nd_report);
         cf(d_dry_flag);
         cfh(h_dry_flag_pinned);
+        cf(d_active_levels);
+        cf(d_active_seeds);
         cf(d_watch_cell_idx);
         cf(d_watch_face_idx);
         cf(d_watch_values);
@@ -4458,15 +4489,67 @@ struct FuGpuDwHandle {
         return FU_GPU_AGMG_OK;
     }
 
+    // Choose the step-start active grid from the stages the step starts from (`dw_active.rs`,
+    // `select`): seeds, five hops, the ghosts of its cells, and the size limit.
+    int32_t select_active_grid() {
+        active_total = 0;
+        active_cells = 0;
+        if (!d_active_levels) return FU_GPU_AGMG_OK;
+        const int32_t n = num_cells;
+        const int32_t n_tot = num_total_cells;
+        const int32_t nf = num_faces;
+        const int blk = 256;
+        const int grd_cells = (n + blk - 1) / blk;
+        const int grd_faces = (nf + blk - 1) / blk;
+        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_active_levels, 0xFF, static_cast<size_t>(n_tot), stream));
+        DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_counts, 0, 2 * sizeof(int32_t), stream));
+        dw_active_seed_wet_kernel<<<grd_cells, blk, 0, stream>>>(
+            n, beds(), d_prev_stage, d_active_levels);
+        DW_CUDA_TRY(&last_error, cudaPeekAtLastError());
+        if (active_structures > 0) {
+            dw_active_seed_list_kernel<<<(active_structures + blk - 1) / blk, blk, 0, stream>>>(
+                active_structures, static_cast<uint8_t>(0), d_active_seeds, d_active_levels);
+            DW_CUDA_TRY(&last_error, cudaPeekAtLastError());
+        }
+        if (active_boundary > 0) {
+            dw_active_seed_list_kernel<<<(active_boundary + blk - 1) / blk, blk, 0, stream>>>(
+                active_boundary, static_cast<uint8_t>(1), d_active_seeds + active_structures,
+                d_active_levels);
+            DW_CUDA_TRY(&last_error, cudaPeekAtLastError());
+        }
+        for (uint8_t hop = 0; hop < PG_FRINGE; ++hop) {
+            dw_pg_expand_hop_kernel<<<grd_faces, blk, 0, stream>>>(
+                nf, hop, d_face_cell_a, d_face_cell_b, nullptr, d_active_levels);
+            DW_CUDA_TRY(&last_error, cudaPeekAtLastError());
+        }
+        dw_pg_mark_fringe_ghosts_kernel<<<grd_faces, blk, 0, stream>>>(
+            nf, n, d_face_cell_a, d_face_cell_b, nullptr, d_active_levels);
+        DW_CUDA_TRY(&last_error, cudaPeekAtLastError());
+        dw_pg_count_marked_kernel<<<(n_tot + blk - 1) / blk, blk, 0, stream>>>(
+            n_tot, n, grd_cells, d_active_levels, d_pg_block_counts, d_pg_counts);
+        DW_CUDA_TRY(&last_error, cudaPeekAtLastError());
+        DW_CUDA_TRY(&last_error, cudaMemcpyAsync(h_pg_counts_pinned, d_pg_counts,
+                                                 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        DW_CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+        const int32_t limit = static_cast<int32_t>(static_cast<double>(n_tot) * PG_FRACTION);
+        if (h_pg_counts_pinned[0] <= limit) {
+            active_total = h_pg_counts_pinned[0];
+            active_cells = h_pg_counts_pinned[1];
+        }
+        return FU_GPU_AGMG_OK;
+    }
+
     // Mark a local grid into `levels` (`dw_partial.rs`, `grow`): the cells whose stage moved
     // from `outer_stage` by more than the tolerance and the ghosts of such cells seed it, and it
-    // grows five hops. With `cur` (the levels of the grid in use) only that grid's cells seed and
-    // join. Returns the marked physical and ghost cells and the physical ones; it also leaves the
-    // per-block physical counts that `pg_build` compacts.
+    // grows five hops. With `within` (the levels of the grid in use) only that grid's cells seed;
+    // with `cur` it also grows only through the faces that grid solves for. Returns the marked
+    // physical and ghost cells and the physical ones; it also leaves the per-block physical counts
+    // that `pg_build` compacts.
     int32_t pg_select(double stage_tol,
                       bool first_outer,
                       const double* stage,
                       const double* outer_stage,
+                      const uint8_t* within,
                       const uint8_t* cur,
                       uint8_t* levels,
                       int32_t& total_out,
@@ -4481,12 +4564,12 @@ struct FuGpuDwHandle {
         DW_CUDA_TRY(&last_error, cudaMemsetAsync(levels, 0xFF, static_cast<size_t>(n_tot), stream));
         DW_CUDA_TRY(&last_error, cudaMemsetAsync(d_pg_counts, 0, 2 * sizeof(int32_t), stream));
         dw_pg_seed_cells_kernel<<<grd_cells, blk, 0, stream>>>(
-            n, stage_tol, stage, outer_stage, cur, levels);
+            n, stage_tol, stage, outer_stage, within, levels);
         DW_CUDA_TRY(&last_error, cudaPeekAtLastError());
         dw_pg_seed_ghosts_kernel<<<grd_faces, blk, 0, stream>>>(
             nf, n, first_outer ? 1 : 0, stage_tol,
             d_face_cell_a, d_face_cell_b, d_face_min_elev,
-            stage, outer_stage, d_prev_stage, cur, levels);
+            stage, outer_stage, d_prev_stage, within, levels);
         DW_CUDA_TRY(&last_error, cudaPeekAtLastError());
         for (uint8_t hop = 0; hop < PG_FRINGE; ++hop) {
             dw_pg_expand_hop_kernel<<<grd_faces, blk, 0, stream>>>(
@@ -4626,16 +4709,19 @@ struct FuGpuDwHandle {
         const int32_t n_tot = num_total_cells;
         const int blk = 256;
         const size_t stage_bytes = static_cast<size_t>(n) * sizeof(double);
-        const int32_t pg_limit = static_cast<int32_t>(static_cast<double>(n_tot) * PG_FRACTION);
+        const int32_t pg_limit = static_cast<int32_t>(
+            static_cast<double>(active_total > 0 ? active_total : n_tot) * PG_FRACTION);
         if (pg_limit <= 0) return FU_GPU_AGMG_OK;
 
         int32_t grid_total = 0, len = 0;
         int32_t rc = pg_select(in->stage_tolerance, outer_iterations == 1, d_stage, d_outer_stage,
-                               nullptr, d_pg_levels, grid_total, len);
+                               active_total > 0 ? d_active_levels : nullptr, nullptr, d_pg_levels,
+                               grid_total, len);
         if (rc != FU_GPU_AGMG_OK) return rc;
         if (grid_total <= 0 || grid_total > pg_limit || len <= 0) {
             return FU_GPU_AGMG_OK;
         }
+        pg_first_cells = len;
         rc = ensure_pg_outer_bufs();
         if (rc != FU_GPU_AGMG_OK) return rc;
         DW_CUDA_TRY(&last_error, cudaMemcpyAsync(d_pg_state, d_stage, stage_bytes,
@@ -4821,8 +4907,8 @@ struct FuGpuDwHandle {
 
                 // A smaller grid around the cells that still move (`select_next`).
                 int32_t next_total = 0, next_len = 0;
-                rc = pg_select(in->stage_tolerance, false, d_pg_state, d_pg_before, levels, spare,
-                               next_total, next_len);
+                rc = pg_select(in->stage_tolerance, false, d_pg_state, d_pg_before, levels, levels,
+                               spare, next_total, next_len);
                 if (rc != FU_GPU_AGMG_OK) return fail(rc);
                 const int32_t next_limit =
                     static_cast<int32_t>(static_cast<double>(grid_total) * PG_FRACTION);
@@ -4896,17 +4982,20 @@ struct FuGpuDwHandle {
         const int32_t n = num_cells;
         const int32_t n_tot = num_total_cells;
         const int blk = 256;
-        const int32_t pg_limit = static_cast<int32_t>(static_cast<double>(n_tot) * PG_FRACTION);
+        const int32_t pg_limit = static_cast<int32_t>(
+            static_cast<double>(active_total > 0 ? active_total : n_tot) * PG_FRACTION);
         if (pg_limit <= 0) return FU_GPU_AGMG_OK;
 
         // 1. 5-hop BFS selection over physical + ghost cells.
         int32_t total_marked = 0, len = 0;
         int32_t rc = pg_select(in->stage_tolerance, outer_iterations == 1, d_stage, d_outer_stage,
-                               nullptr, d_pg_levels, total_marked, len);
+                               active_total > 0 ? d_active_levels : nullptr, nullptr, d_pg_levels,
+                               total_marked, len);
         if (rc != FU_GPU_AGMG_OK) return rc;
         if (total_marked <= 0 || total_marked > pg_limit || len <= 0) {
             return FU_GPU_AGMG_OK;
         }
+        pg_first_cells = len;
 
         // 2-3. Sorted compaction, local assembly and initial residual.
         const int grd_pg = (len + blk - 1) / blk;
@@ -6278,6 +6367,8 @@ static int32_t step_impl(FuGpuDwHandle* h, const FuGpuDwStepInput* in,
     bool step_converged = false;
     int32_t aspin_passes = 0;
     bool need_aspin_polish = false;
+    if (const int32_t rc = h->select_active_grid(); rc != FU_GPU_AGMG_OK) return rc;
+    int32_t solved_cells = h->active_cells;
 
     while (true) {
         // The host evaluates cell volumes with each residual, except the one repeated after an
@@ -6446,6 +6537,7 @@ static int32_t step_impl(FuGpuDwHandle* h, const FuGpuDwStepInput* in,
                     summary.max_correction = pg_max_corr;
                     summary.max_corr_cell = pg_corr_cell;
                     step_converged = !pg_capped;
+                    if (h->d_active_levels) solved_cells = h->pg_first_cells;
                     break;
                 }
                 // The full mesh goes on from this stage with the flows held here.
@@ -6719,6 +6811,7 @@ static int32_t step_impl(FuGpuDwHandle* h, const FuGpuDwStepInput* in,
         out->finish_ms = finish_ms;
         out->max_courant = report.max_courant;
         out->max_courant_face = report.max_courant_face;
+        out->active_cells = solved_cells;
         out->boundary_vol_in = report.vol_in;
         out->boundary_vol_out = report.vol_out;
         out->source_vol = device_rain ? (*h->h_rain_sum_pinned * dt) : 0.0;
@@ -7321,6 +7414,43 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_set_iteration_cap(FuGpuDwHandle* h, int32_t on
         return FU_GPU_AGMG_ERR_INVALID_ARG;
     }
     h->iteration_cap = on != 0;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_active_seeds(FuGpuDwHandle* h,
+                                                   int32_t structure_cells,
+                                                   const int32_t* structure_idx,
+                                                   int32_t boundary_cells,
+                                                   const int32_t* boundary_idx) {
+    if (!h) {
+        set_dw_error(nullptr, "fu_gpu_dw_set_active_seeds: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (structure_cells < 0 || (structure_cells > 0 && !structure_idx) || boundary_cells < 0 ||
+        (boundary_cells > 0 && !boundary_idx) || h->d_active_levels) {
+        set_dw_error(&h->last_error,
+                     "fu_gpu_dw_set_active_seeds: needs two cell lists, registered once");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    std::vector<int32_t> seeds(structure_idx, structure_idx + structure_cells);
+    seeds.insert(seeds.end(), boundary_idx, boundary_idx + boundary_cells);
+    if (std::any_of(seeds.begin(), seeds.end(),
+                    [h](int32_t cell) { return cell < 0 || cell >= h->num_cells; })) {
+        set_dw_error(&h->last_error, "fu_gpu_dw_set_active_seeds: cell index out of range");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    DW_CUDA_TRY(&h->last_error, cudaSetDevice(h->cfg.agmg.device_id));
+    const size_t list = seeds.size() * sizeof(int32_t);
+    if (!seeds.empty()) {
+        DW_CUDA_TRY(&h->last_error, cudaMalloc(&h->d_active_seeds, list));
+        DW_CUDA_TRY(&h->last_error,
+                    cudaMemcpy(h->d_active_seeds, seeds.data(), list, cudaMemcpyHostToDevice));
+    }
+    h->active_structures = structure_cells;
+    h->active_boundary = boundary_cells;
+    DW_CUDA_TRY(&h->last_error,
+                cudaMalloc(&h->d_active_levels, static_cast<size_t>(h->num_total_cells)));
+    h->dw_vram_bytes += list + static_cast<size_t>(h->num_total_cells);
     return FU_GPU_AGMG_OK;
 }
 

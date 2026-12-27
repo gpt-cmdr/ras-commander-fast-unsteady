@@ -23,6 +23,37 @@ See [output and ensemble options](docs/output-and-ensembles.md) for examples and
   breach stop (DW ABI 5). Concurrent waits on a single DMA ticket are rejected.
 - The experimental Fenchel gate requires an explicit feature grant. Reference lines and points
   written by default no longer appear among omitted outputs.
+- HEC-RAS 7.0 plans with compiled `Geometry/Infiltration` overrides use the per-cell values. Unknown layer members still stop the run.
+- Plan outputs and campaign packs preserve the input `Projection` and units, including when geometry is shared.
+- HEC-RAS 7.0 treats a minimum infiltration rate of `-9999` as zero and skips blank, empty calibration regions beside valid regions.
+
+### Step-start active grid in the device-resident diffusion-wave driver
+
+- **`Percent Active Cells` of `gpu-amg-vram` was 100 on every row.** The driver never chose the step-start active
+  grid of the host engine, so neither the wet cells nor the levee rule limited it, and a local re-solve grid could
+  hold 30 percent of the whole mesh. The fixed-step driver for one area now chooses that grid on the device, from
+  the wet cells, the cells beside gates, culverts and weir equations, and the boundary-condition cells. Dry connections
+  without outlets add no cells, as on the CPU and in HEC-RAS.
+- **Effect:** the reported active cells equal those of HEC-RAS 7.0.2 on all 3,121 one-minute rows of a derived
+  BaldEagle p05 with four mesh-overflow connections (before: 211), and on all 433 rows of p03 with its gated dam, with
+  and without the breach (before: 345 and 350). In two runs of that p05 with ten times the inflow they differ on one row
+  of 2,642, by 5 cells. The water surface is unchanged bit for bit in all five.
+- The Courant driver and the driver for several areas still take the whole mesh and report 100.
+- The plugin has one new optional export, `fu_gpu_dw_set_active_seeds`. An older plugin still loads; the engine says
+  that it bounds local grids by the whole mesh.
+
+### Reverse flow through a breach that is still a pipe
+
+- **Fixed: runs no longer stop when the tail water rises above the head water at a piping breach** of a connection inside
+  one 2D area, on diffusion wave and SWE-ELM. The pipe flows back by the same law, and `Breach Flow` and velocity are
+  negative, as in HEC-RAS 7.0.2. Beside a gate the pipe moves that water; without one the flow is only reported.
+- **Fixed: which water starts such a breach and opens its pipe.** It is the higher of the two cells at the breach, on
+  either side of the connection. The engine always read the head-water side.
+- **Fixed: such a breach no longer starts in the first step of the run**, also when the water starts above the trigger.
+- **Fixed: the pipe's area is reported at level water.** It was zero.
+- **Changed: beside a gate, a pipe that draws from a cell that has run dry stops the run**, in either direction. Forward
+  flow went on before, with wrong results (`docs/2d-breach.md`, "Reverse flow through a pipe").
+- Reverse flow through a two-mesh breach stops the run, as before. `plan.breach` stays an opt-in.
 
 ### The GPU plugin's Windows tests see the settings they change
 
@@ -44,7 +75,6 @@ the plugin did not see settings the test had changed. The plugin itself is uncha
 - **Fixed: when a pipe under a drowned crest opens.** It opens in the step in which it would reach the crest, not only
   when it reaches the head water, and its top never passes the crest. Many of these plans used to stop with `reverse flow
   through a piping breach`. This applies to same-mesh breaches only.
-- Reverse flow through a breach that is still a pipe stops the run, as before.
 - `plan.breach` stays an opt-in.
 
 ### Repeated solves write the same file, except for the measured run time
@@ -211,9 +241,10 @@ the plugin did not see settings the test had changed. The plugin itself is uncha
 
 ### `--physics`, and one record of what a run did
 
-- **`--physics auto|hecras-702|swe-hll-tsg|swe-sx`.** `auto`, the default, is the HEC-RAS 7.0.2 mode on
-  every plan. The two research modes need `physics.swe_hll_tsg` or `physics.swe_sx`, and no build has
-  their engines yet, so with the key they are refused as `physics.not_wired`.
+- **`--physics`** defaults to the native parity path. Experimental Mode 2 requires
+  `--physics swe-sx --allow-unqualified-feature physics.swe_sx` and a result with a saved initial
+  state and output times. Local time stepping uses the CPU by default. A GPU-enabled build with
+  the matching plugin can run CUDA LTS at L5 and CFL 0.7. The CLI still refuses `swe-hll-tsg`.
 - **The receipt, the result HDF and the batch summaries agree.** All three are written from one record:
   physics, linear solver, execution target, granted keys, unqualified features used, assumption
   switches and rain scale ([docs/results-schema.md](docs/results-schema.md#marks-of-a-run)). The
@@ -495,7 +526,7 @@ the plugin did not see settings the test had changed. The plugin itself is uncha
   The results do not change. `FAST_UNSTEADY_HTAB_STRICT=1` with `FAST_UNSTEADY_STRICT_VOLUME=1`
   refuses a table that fails.
 - **SWE-ELM reference that converges.** The published Bald Eagle p19 without its breach is L2 with
-  `faer` and on the GPU, at 0.0066 ft over 72 h (`docs/swe-elm-parity.md`).
+  `faer` and on the GPU, at 0.0066 ft over 72 h.
 
 ### Stop rain at the end of a short storm
 

@@ -130,7 +130,13 @@ fn run(args: &Args) -> Result<Value, Mode2Error> {
         let token =
             fast_unsteady_swe_mode2::UnqualifiedMode2Token::i_accept_results_that_are_not_regulatory(args.spec.mode);
         let provenance = fast_unsteady_swe_mode2::Mode2Provenance::new(&token, "cpu");
-        output::write_results(path, &loaded.mesh, &outcome.state, &provenance)?;
+        output::write_results_with_root_attrs(
+            path,
+            &loaded.mesh,
+            &outcome.state,
+            &provenance,
+            &loaded.root_attrs,
+        )?;
         record["saved"] = json!(path.display().to_string());
     }
     Ok(record)

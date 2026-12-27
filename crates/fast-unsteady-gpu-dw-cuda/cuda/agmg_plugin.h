@@ -329,7 +329,9 @@ typedef struct FuGpuDwStepOutput {
      * spacing over every face) and its face (-1 when every face is dry). */
     double max_courant;
     int32_t max_courant_face;
-    int32_t _pad1;
+    /* Physical cells of the grid the step solved last: its accepted local grid, else its
+     * step-start active grid. 0 = the whole mesh, or fu_gpu_dw_set_active_seeds not called. */
+    int32_t active_cells;
     /* This step's boundary inflow / outflow volumes (ft^3, both >= 0) over the stage and
      * normal-depth boundary faces, theta-weighted between the previous and current face
      * discharges exactly as the host volume tally books them. Imposed-flow lines are not
@@ -502,6 +504,18 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_set_bridges(FuGpuDwHandle *h, int32_t count, c
  * once all of its solves (local-grid solves included) reach that count, accepted there instead of
  * failing. Optional export. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_set_iteration_cap(FuGpuDwHandle *h, int32_t on);
+
+/* Choose a step-start active grid in every later step, as the host does: the wet cells, the
+ * registered structure cells and everything within five hops of them, with the registered
+ * boundary-condition cells one hop out.
+ * A grid above 0.3 of the mesh (ghosts included) is dropped for the whole mesh. The grid bounds
+ * the local re-solve: only its cells seed a local grid, which may hold 0.3 of its cells. Optional
+ * export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_active_seeds(FuGpuDwHandle *h,
+                                                   int32_t structure_cells,
+                                                   const int32_t *structure_idx,
+                                                   int32_t boundary_cells,
+                                                   const int32_t *boundary_idx);
 
 /* Register watched cells and faces (once). After every fu_gpu_dw_step the accepted stage and the
  * step-start stage of each watched cell and the discharge of each watched face are gathered into

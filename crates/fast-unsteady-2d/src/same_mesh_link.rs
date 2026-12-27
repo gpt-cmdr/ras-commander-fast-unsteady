@@ -391,7 +391,8 @@ impl SameMeshLink {
         }
     }
 
-    /// Stop the run when a piping breach ended the step in reverse.
+    /// Stop the run when a pipe beside a gate ended the step drawing from a dry cell.
+    /// Without a gate the pipe moves no water, so there is nothing to stop for.
     pub(crate) fn check_breach(
         &self,
         state: &BreachState,
@@ -399,8 +400,10 @@ impl SameMeshLink {
         stage: &[f64],
     ) -> Result<(), String> {
         match &self.breach {
-            Some(breach) => breach.check_pipe(state, &self.layout, beds, stage),
-            None => Ok(()),
+            Some(breach) if self.gate.is_some() => {
+                breach.check_pipe(state, &self.layout, beds, stage)
+            }
+            _ => Ok(()),
         }
     }
 

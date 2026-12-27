@@ -522,7 +522,8 @@ impl GreenAmptParameters {
 
 impl CurveNumberLoss {
     /// Read the area's curve-number parameters. Returns `None` when the area has no
-    /// infiltration layer. As in the original API, all cells are treated as pervious.
+    /// infiltration layer. As in the original API, all cells are treated as pervious and the
+    /// HEC-RAS 7.0 rules apply.
     pub fn read(h5: &H5, area: &str, cells: usize) -> Result<Option<Self>, String> {
         let path = format!("Geometry/2D Flow Areas/{area}/Infiltration");
         if !h5.exists(&path)? {
@@ -530,7 +531,7 @@ impl CurveNumberLoss {
         }
         let native_rounding = cn_rounding_native_from_env()?;
         Ok(Some(Self(InfiltrationLoss {
-            method: read_curve_number(h5, &path, cells, native_rounding, native_rounding)?,
+            method: read_curve_number(h5, &path, cells, native_rounding, RuleSet::Hecras70)?,
             pervious: vec![1.0; cells],
             native_rounding,
         })))
@@ -618,9 +619,8 @@ impl InfiltrationLoss {
                 native_rounding,
             }));
         }
-        let unset_rate_is_no_floor = negative_rate_sets_no_floor(ruleset, native_rounding);
         Ok(Some(Self {
-            method: read_curve_number(h5, &path, cells, native_rounding, unset_rate_is_no_floor)?,
+            method: read_curve_number(h5, &path, cells, native_rounding, ruleset)?,
             pervious: pervious_fractions(h5, area, cells, native_rounding)?,
             native_rounding,
         }))
@@ -699,7 +699,7 @@ fn read_curve_number(
     path: &str,
     cells: usize,
     native_rounding: bool,
-    unset_rate_is_no_floor: bool,
+    ruleset: RuleSet,
 ) -> Result<Method, String> {
     let numbers = cell_values(h5, path, "Curve Number", cells)?;
     let ratios = cell_values(h5, path, "Abstraction Ratio", cells)?;
@@ -707,7 +707,7 @@ fn read_curve_number(
     let reset_hours = reset_hours(h5, path)?;
     let mut params = Vec::with_capacity(cells);
     for (index, ((cn, ratio), rate)) in numbers.into_iter().zip(ratios).zip(rates).enumerate() {
-        let rate = minimum_rate_in_per_hour(rate, unset_rate_is_no_floor);
+        let rate = minimum_rate_in_per_hour(rate, ruleset, native_rounding);
         if !(0.0..=100.0).contains(&cn) || !(0.0..=1.0).contains(&ratio) || rate < 0.0 {
             return Err(format!(
                 "{path}: invalid curve-number values for cell {index} (curve number {cn}, \
@@ -799,17 +799,19 @@ fn pervious_fractions(
         .collect())
 }
 
-/// Whether a negative minimum rate (HEC-RAS writes -9999 where the layer leaves it empty) sets no
-/// floor. Graded under the HEC-RAS 6.6 rule set (eBFE MIDG02); under the 7.0 one it stays an
-/// assumption that [`CN_ROUNDING_NATIVE_ENV`] switches on.
-fn negative_rate_sets_no_floor(ruleset: RuleSet, native_rounding: bool) -> bool {
-    ruleset == RuleSet::Hecras66 || native_rounding
-}
+/// What HEC-RAS writes for a minimum rate the layer leaves empty.
+const EMPTY_MINIMUM_RATE: f32 = -9999.0;
 
-/// The minimum rate that the losses use: a negative one is `0` where `no_floor` holds, and
-/// otherwise stays negative, which the reader refuses.
-fn minimum_rate_in_per_hour(rate: f32, no_floor: bool) -> f32 {
-    if no_floor && rate < 0.0 { 0.0 } else { rate }
+/// The minimum rate that the losses use. An empty one sets no floor (`0`) under both rule sets:
+/// graded on eBFE MIDG02 for 6.6, and HEC-RAS 7.0.2 gives bitwise the same BaldEagle p06 results
+/// for -9999 as for 0. Any other negative rate is `0` under 6.6 or [`CN_ROUNDING_NATIVE_ENV`]
+/// (an assumption) and otherwise stays negative, which the reader refuses.
+fn minimum_rate_in_per_hour(rate: f32, ruleset: RuleSet, native_rounding: bool) -> f32 {
+    let no_floor = match ruleset {
+        RuleSet::Hecras66 => rate < 0.0,
+        RuleSet::Hecras70 => rate == EMPTY_MINIMUM_RATE || (native_rounding && rate < 0.0),
+    };
+    if no_floor { 0.0 } else { rate }
 }
 
 /// The reset time (hours) a `Properties` value gives. Under [`CN_ROUNDING_NATIVE_ENV`] a `NaN`
@@ -2117,22 +2119,25 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_minimum_rate_sets_no_floor_under_hecras66() {
-        let rate = |ruleset, rounding| {
-            minimum_rate_in_per_hour(-9999.0, negative_rate_sets_no_floor(ruleset, rounding))
-        };
-        assert_eq!(rate(RuleSet::Hecras66, false), 0.0);
-        // HEC-RAS 7.0 plans keep their refusal unless the assumption is switched on.
-        assert_eq!(rate(RuleSet::Hecras70, false), -9999.0);
-        assert_eq!(rate(RuleSet::Hecras70, true), 0.0);
+    fn an_empty_minimum_rate_sets_no_floor() {
+        for ruleset in [RuleSet::Hecras66, RuleSet::Hecras70] {
+            for rounding in [false, true] {
+                let rate = |rate| minimum_rate_in_per_hour(rate, ruleset, rounding);
+                assert_eq!(rate(-9999.0), 0.0);
+                assert_eq!(rate(0.0), 0.0);
+                assert_eq!(rate(0.25), 0.25);
+            }
+        }
     }
 
     #[test]
     fn no_data_rules_apply_only_under_the_assumption_switch() {
-        // A negative minimum rate: refused (kept negative) by default, no floor when assumed.
-        assert_eq!(minimum_rate_in_per_hour(-9999.0, false), -9999.0);
-        assert_eq!(minimum_rate_in_per_hour(-9999.0, true), 0.0);
-        assert_eq!(minimum_rate_in_per_hour(0.25, true), 0.25);
+        // A negative minimum rate that is not the empty value: refused (kept negative) by default
+        // under 7.0, no floor when assumed.
+        for bad in [-0.5, -9998.0, -10000.0] {
+            assert_eq!(minimum_rate_in_per_hour(bad, RuleSet::Hecras70, false), bad);
+            assert_eq!(minimum_rate_in_per_hour(bad, RuleSet::Hecras70, true), 0.0);
+        }
         // A NaN reset time: refused by default, never reached when assumed.
         assert_eq!(assumed_reset_hours(f32::NAN, false), None);
         assert_eq!(assumed_reset_hours(f32::NAN, true), Some(f32::INFINITY));

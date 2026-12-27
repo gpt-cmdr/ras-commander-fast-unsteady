@@ -424,14 +424,6 @@ impl<'a> OverflowRows<'a> {
         Ok(())
     }
 
-    /// Stop the run when a piping breach ended the step at `stage` in reverse.
-    fn end_step(&self, stage: &[f64]) -> Result<(), String> {
-        for (link, breach) in self.links.iter().zip(&self.breaches) {
-            link.check_breach(breach, &self.beds, stage)?;
-        }
-        Ok(())
-    }
-
     /// The rows of the accepted state at `hour`.
     fn record(&mut self, area: &FlowArea, engine: &SweElm<'_>, hour: f32) -> Result<(), String> {
         if self.links.is_empty() {
@@ -1108,9 +1100,6 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                 let storage = total_storage(area, &engine.state().stage);
                 balance.step(time as f64, storage, volume.net_in())?;
             }
-            overflow
-                .end_step(&engine.state().stage)
-                .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
             crate::step_stats::accepted(time as f64 / 3600.0, dt as f64)?;
             if let Some((locations, samples)) = locations.zip(output.reference.as_mut()) {
                 samples.advance(locations, engine.output_discharge(), dt as f64);

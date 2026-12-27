@@ -460,6 +460,81 @@ fn every_result_says_it_is_not_parity_qualified() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn mode2_output_preserves_root_projection_and_keeps_quarantine_file_type() {
+    use fast_unsteady_bundle::hdf::H5;
+    use fast_unsteady_h5::Attr;
+
+    const WKT1: &str = r#"PROJCS["NAD83 / Texas Central (ftUS)",GEOGCS["NAD83",DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","6269"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4269"]],PROJECTION["Lambert_Conformal_Conic_2SP"],PARAMETER["latitude_of_origin",29.6666666666667],PARAMETER["central_meridian",-100.333333333333],PARAMETER["standard_parallel_1",31.8833333333333],PARAMETER["standard_parallel_2",30.1166666666667],PARAMETER["false_easting",2296583.333],PARAMETER["false_northing",9842500],UNIT["US survey foot",0.304800609601219,AUTHORITY["EPSG","9003"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","2277"]]"#;
+
+    let (mesh, eta) = strip(12, 5.0, 1.0);
+    let tk = token(HLL);
+    let st = State::from_stage(&mesh, &eta, &vec![0.0; mesh.nf], None).unwrap();
+    let mut engine = Engine::cpu(&tk, mesh.clone(), Config::new(&tk, 9.81), st).unwrap();
+    engine.step(0.05).unwrap();
+    let provenance: Mode2Provenance = engine.provenance().clone();
+    let state = engine.state().unwrap();
+
+    let dir = std::env::temp_dir().join(format!("fu-mode2-proj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // With Projection in input root attrs: preserved byte-for-byte; File Type stays Mode 2 quarantine.
+    let with_proj = dir.join("with_proj.hdf");
+    let input_root_attrs = vec![
+        Attr::text("File Type", "HEC-RAS Results"),
+        Attr::text("File Version", "HEC-RAS 7.0.2 October 2026"),
+        Attr::text("Projection", WKT1),
+        Attr::text("Units System", "US Customary"),
+    ];
+    output::write_results_with_root_attrs(
+        &with_proj,
+        &mesh,
+        &state,
+        &provenance,
+        &input_root_attrs,
+    )
+    .unwrap();
+    let h = H5::open(&with_proj).unwrap();
+    let root = h.attrs("").unwrap();
+    assert_eq!(
+        root.get("File Type").and_then(|v| v.as_text()),
+        Some(output::FILE_TYPE)
+    );
+    assert_eq!(root.get("Projection").and_then(|v| v.as_text()), Some(WKT1));
+    assert_eq!(
+        root.get("Units System").and_then(|v| v.as_text()),
+        Some("US Customary")
+    );
+    assert_eq!(
+        root.get("File Version").and_then(|v| v.as_text()),
+        Some("HEC-RAS 7.0.2 October 2026")
+    );
+
+    // Without Projection in input root attrs: no Projection attribute added.
+    let without_proj = dir.join("without_proj.hdf");
+    let no_proj_attrs = vec![
+        Attr::text("File Type", "HEC-RAS Results"),
+        Attr::text("Units System", "US Customary"),
+    ];
+    output::write_results_with_root_attrs(
+        &without_proj,
+        &mesh,
+        &state,
+        &provenance,
+        &no_proj_attrs,
+    )
+    .unwrap();
+    let h2 = H5::open(&without_proj).unwrap();
+    let root2 = h2.attrs("").unwrap();
+    assert!(!root2.contains_key("Projection"));
+    assert_eq!(
+        root2.get("File Type").and_then(|v| v.as_text()),
+        Some(output::FILE_TYPE)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// CPU against the CUDA library, bit for bit: the final states of separate runs, and then every
 /// half step of both engines driven in lockstep. Needs the library: set
 /// `FAST_UNSTEADY_GPU_MODE2_LIB`. Runs on the library's host reference, and on the device named

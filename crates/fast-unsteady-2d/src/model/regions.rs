@@ -18,6 +18,7 @@ use crate::htab::cell_storage;
 use crate::mesh::Mesh;
 use crate::same_mesh_link::SameMeshLink;
 use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::hdf::H5;
 use fast_unsteady_h5::build::{attr_str, f32_dataset};
 use fast_unsteady_results::ResultsTree;
 
@@ -78,36 +79,48 @@ impl Region {
 
 impl CalibrationRegions {
     /// Read the regions of the land-cover group; `None` when the plan has none.
+    ///
+    /// A region with a blank area name and no cells or faces is left out: HEC-RAS 7.0.2 writes no
+    /// column for it and its other results do not change (`docs/calibration-regions.md`). A blank
+    /// name on a region that owns a cell or a face, on which 7.0.2 stops, and a named region
+    /// without cells, for which it writes a column, are refused.
     pub(crate) fn read(bundle: &Bundle, geometry: &Geometry) -> Result<Option<Self>, String> {
+        Self::read_from(&bundle.h5, geometry)
+    }
+
+    fn read_from(h5: &H5, geometry: &Geometry) -> Result<Option<Self>, String> {
         let attributes = format!("{LAND_COVER}/Attributes");
-        if !bundle.h5.exists(&attributes)? {
+        if !h5.exists(&attributes)? {
             return Ok(None);
         }
-        let names = bundle.h5.compound_strings(&attributes, &["2D Area Name"])?;
+        let names = h5.compound_strings(&attributes, &["2D Area Name"])?;
         if names.is_empty() {
             return Ok(None);
         }
         let mut regions = Vec::with_capacity(names.len());
         for name in &names {
+            if name[0].trim().is_empty() {
+                regions.push(None);
+                continue;
+            }
             let area = geometry
                 .areas
                 .iter()
                 .position(|area| area.name == name[0])
                 .ok_or_else(|| format!("calibration region names unknown 2D area {:?}", name[0]))?;
-            regions.push(Region {
+            regions.push(Some(Region {
                 area,
                 cells: Vec::new(),
                 member: vec![false; geometry.areas[area].mesh.cells.len()],
                 faces: Vec::new(),
                 reference: SENTINEL,
-            });
+            }));
         }
-        let count = regions.len();
         let membership = format!("{LAND_COVER}/Internal Cells");
-        let ids = bundle.h5.compound_number(&membership, "Region ID")?;
-        let cells = bundle.h5.compound_number(&membership, "Cell Index")?;
+        let ids = h5.compound_number(&membership, "Region ID")?;
+        let cells = h5.compound_number(&membership, "Cell Index")?;
         for (id, cell) in ids.into_iter().zip(cells) {
-            let region = &mut regions[index(id, count)?];
+            let region = named(&mut regions, id)?;
             let area = &geometry.areas[region.area];
             let cell = index(cell, area.mesh.physical_cell_count)?;
             if area.tables.cell_volume.curve(cell).is_empty() {
@@ -126,10 +139,10 @@ impl CalibrationRegions {
             };
         }
         let perimeter = format!("{LAND_COVER}/External Faces");
-        let ids = bundle.h5.compound_number(&perimeter, "Region ID")?;
-        let faces = bundle.h5.compound_number(&perimeter, "Face Index")?;
+        let ids = h5.compound_number(&perimeter, "Region ID")?;
+        let faces = h5.compound_number(&perimeter, "Face Index")?;
         for (id, face) in ids.into_iter().zip(faces) {
-            let region = &mut regions[index(id, count)?];
+            let region = named(&mut regions, id)?;
             let mesh = &geometry.areas[region.area].mesh;
             let face = index(face, mesh.faces.len())?;
             // The first member (in membership order) on either side of the face orients it.
@@ -145,11 +158,26 @@ impl CalibrationRegions {
                 .faces
                 .push((face, if *member == left { 1.0 } else { -1.0 }));
         }
+        if regions.iter().any(Option::is_none) {
+            let interior = format!("{LAND_COVER}/Internal Faces");
+            for id in h5.compound_number(&interior, "Region ID")? {
+                named(&mut regions, id)?;
+            }
+        }
+        let regions: Vec<Region> = regions.into_iter().flatten().collect();
         if regions.iter().any(|region| region.cells.is_empty()) {
             return Err("calibration region has no physical cells".into());
         }
-        Ok(Some(Self { regions }))
+        Ok((!regions.is_empty()).then_some(Self { regions }))
     }
+}
+
+/// The region a membership row belongs to; an error when that region names no 2D area.
+fn named(regions: &mut [Option<Region>], id: f64) -> Result<&mut Region, String> {
+    let row = index(id, regions.len())?;
+    regions[row]
+        .as_mut()
+        .ok_or_else(|| "calibration region names unknown 2D area \"\"".into())
 }
 
 fn index(value: f64, count: usize) -> Result<usize, String> {
@@ -738,6 +766,100 @@ fn wet_area(curve: &[[f32; 2]], surface_area: f64, z: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fast_unsteady_h5::build::{compound_strings_dataset, compound_type, contiguous};
+    use fast_unsteady_h5::{File, H5Type, write_new};
+
+    /// The regions read from a two-cell mesh. `names` are the 2D area names, and the tables hold
+    /// (region, index) rows: internal cells, external faces and internal faces.
+    fn read_regions(
+        tag: &str,
+        names: &[&str],
+        tables: [&[[i32; 2]]; 3],
+    ) -> Result<Option<CalibrationRegions>, String> {
+        let path = std::env::temp_dir().join(format!("fu-calreg-{}-{tag}.hdf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut file = File::default();
+        for group in ["Geometry", LAND_COVER] {
+            file.group_attrs.push((group.into(), Vec::new()));
+        }
+        let rows: Vec<_> = names.iter().map(|name| vec![(*name).to_owned()]).collect();
+        file.datasets.push(compound_strings_dataset(
+            &format!("{LAND_COVER}/Attributes"),
+            &[("2D Area Name", 11)],
+            &rows,
+        ));
+        for ((table, index), rows) in [
+            ("Internal Cells", "Cell Index"),
+            ("External Faces", "Face Index"),
+            ("Internal Faces", "Face Index"),
+        ]
+        .into_iter()
+        .zip(tables)
+        {
+            let int = H5Type::Int {
+                size: 4,
+                signed: true,
+            };
+            file.datasets.push(contiguous(
+                &format!("{LAND_COVER}/{table}"),
+                compound_type(&[("Region ID", int.clone()), (index, int)]),
+                &[rows.len() as u64],
+                rows.iter()
+                    .flatten()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            ));
+        }
+        write_new(&file, &path).expect("write scratch HDF");
+        let area = crate::forcing::tests::two_cell_area();
+        let geometry = Geometry { areas: vec![area] };
+        let regions = CalibrationRegions::read_from(&H5::open(&path).unwrap(), &geometry);
+        let _ = std::fs::remove_file(&path);
+        regions
+    }
+
+    #[test]
+    fn a_blank_region_without_members_is_left_out() {
+        let area = crate::forcing::tests::two_cell_area().name;
+        // The other region keeps its row number in the membership tables.
+        for (tag, names, id) in [
+            ("alone", vec![area.as_str()], 0),
+            ("first", vec!["", &area], 1),
+            ("last", vec![&area, ""], 0),
+            ("around", vec!["", &area, "  "], 1),
+        ] {
+            let tables: [&[[i32; 2]]; 3] = [&[[id, 0]], &[[id, 0], [id, 2]], &[]];
+            let read = read_regions(tag, &names, tables).unwrap().unwrap();
+            assert_eq!(read.regions.len(), 1, "{tag}");
+            assert_eq!(read.regions[0].cells, [0], "{tag}");
+            assert_eq!(read.regions[0].faces, [(0, 1.0), (2, 1.0)], "{tag}");
+        }
+    }
+
+    #[test]
+    fn every_other_empty_or_unnamed_region_is_refused() {
+        let area = crate::forcing::tests::two_cell_area().name;
+        let cells: &[[i32; 2]] = &[[1, 0]];
+        let unnamed = "calibration region names unknown 2D area";
+        let empty = "calibration region has no physical cells";
+        for (tag, names, tables, message) in [
+            // A blank name on a region that owns a cell, a perimeter face or an interior face.
+            (
+                "cell",
+                ["", &area],
+                [&[[0, 1], [1, 0]][..], &[], &[]],
+                unnamed,
+            ),
+            ("face", ["", &area], [cells, &[[0, 1]], &[]], unnamed),
+            ("inner", ["", &area], [cells, &[], &[[0, 2]]], unnamed),
+            // A name that no 2D area has, and a named region without cells.
+            ("other", ["Elsewhere", &area], [cells, &[], &[]], unnamed),
+            ("named", [&area, &area], [cells, &[], &[]], empty),
+        ] {
+            let error = read_regions(tag, &names, tables).unwrap_err();
+            assert!(error.contains(message), "{tag}: {error}");
+        }
+    }
 
     #[test]
     fn adaptive_and_fixed_region_blocks_keep_their_independent_shapes() {

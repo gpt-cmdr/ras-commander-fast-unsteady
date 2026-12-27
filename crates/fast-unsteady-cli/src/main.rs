@@ -2802,7 +2802,15 @@ fn run_command(
                 // image; a storm's copy of it holds the same stored chunks.
                 let mut image = match args.output_profile {
                     OutputProfile::EnvelopeOnly => {
-                        let mut f = fast_unsteady_h5::File::default();
+                        let mut f = fast_unsteady_h5::File {
+                            attrs: match fast_unsteady_h5::image::read_open_root_attributes(
+                                &b.h5.file,
+                            ) {
+                                Ok(attrs) => attrs,
+                                Err(e) => return fail(1, e),
+                            },
+                            ..fast_unsteady_h5::File::default()
+                        };
                         if let Some(shared) = &args.shared_geometry {
                             f.external_links.push((
                                 "Geometry".to_owned(),
@@ -2817,10 +2825,19 @@ fn run_command(
                             Some(shared) => read_external_template(&b, shared),
                             None => read_minimal_template(&b),
                         };
-                        match tpl {
+                        let mut image = match tpl {
                             Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
                             Err(e) => return fail(1, e),
-                        }
+                        };
+                        // Refresh root attributes from this bundle's own plan HDF so a pooled
+                        // geometry template always carries this plan's exact root metadata
+                        // (including `Projection`, `File Type`, `File Version`, `Units System`).
+                        image.attrs =
+                            match fast_unsteady_h5::image::read_open_root_attributes(&b.h5.file) {
+                                Ok(attrs) => attrs,
+                                Err(e) => return fail(1, e),
+                            };
+                        image
                     }
                     OutputProfile::Full | OutputProfile::FimSlimFullGeom => {
                         let mut image = match prepared.map(Ok).unwrap_or_else(|| read_template(&b))
