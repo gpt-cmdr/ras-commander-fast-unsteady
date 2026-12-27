@@ -28,7 +28,7 @@ repository = "https://github.com/gpt-cmdr/ras-commander-fast-unsteady"
 [workspace.dependencies]
 # The pure-Rust HDF5 reader. Pinned to the same version as ras-commander-fast-hdf
 # 0.5.x so that one copy is built when both are in a dependency graph.
-hdf5-reader = { version = "=0.12.1", default-features = false }
+hdf5-reader = { version = "=0.13.1", default-features = false }
 # DEFLATE for the HDF writer and, through feature unification, the reader's inflate:
 # zlib-rs (pure Rust, selected over miniz_oxide when both are enabled), no C zlib.
 flate2 = { version = "1", default-features = false, features = ["rust_backend", "zlib-rs"] }

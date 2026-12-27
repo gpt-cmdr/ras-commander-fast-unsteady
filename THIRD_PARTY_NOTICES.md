@@ -142,7 +142,6 @@ applies where available.
 | Crate | Version | License |
 |---|---|---|
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
-| `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 |
 | `atomic-wait` | 1.1.0 | BSD-2-Clause |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
 | `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
@@ -178,16 +177,15 @@ applies where available.
 | `gemm-f64` | 0.19.0 | MIT |
 | `generativity` | 1.2.1 | MIT OR Apache-2.0 |
 | `half` | 2.7.1 | MIT OR Apache-2.0 |
-| `hashbrown` | 0.16.1 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
-| `hdf5-core` | 0.12.1 | MIT OR Apache-2.0 |
-| `hdf5-reader` | 0.12.1 | MIT OR Apache-2.0 |
+| `hdf5-core` | 0.13.1 | MIT OR Apache-2.0 |
+| `hdf5-reader` | 0.13.1 | MIT OR Apache-2.0 |
 | `indexmap` | 2.15.0 | Apache-2.0 OR MIT |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |
 | `libm` | 0.2.16 | MIT |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 |
-| `lru` | 0.16.4 | MIT |
+| `lru` | 0.19.2 | MIT |
 | `matrixmultiply` | 0.3.11 | MIT/Apache-2.0 |
 | `memchr` | 2.8.3 | Unlicense OR MIT |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 |
