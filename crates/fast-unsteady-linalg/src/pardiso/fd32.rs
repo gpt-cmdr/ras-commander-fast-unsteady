@@ -94,6 +94,11 @@ mod tests {
 
     #[test]
     fn local_thread_count_is_restored_on_unwind() {
+        // This test bypasses PardisoSolver::new and may be the first MKL call in the process.
+        assert_eq!(
+            crate::mkl_sequential_layer(),
+            Some(crate::MKL_THREADING_SEQUENTIAL)
+        );
         let _outer = LocalThreads::set(1);
         let panic = std::panic::catch_unwind(|| {
             let _inner = LocalThreads::set(2);
