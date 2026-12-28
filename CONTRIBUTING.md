@@ -19,7 +19,7 @@ claims to be exact.
 
 ## Checks
 
-Pull requests must pass, on the CLB self-hosted runners:
+Pull requests must pass these checks, which CI runs on GitHub-hosted runners in the public repository:
 
 ```sh
 cargo fmt --all --check
