@@ -184,7 +184,7 @@ applies where available.
 | `half` | 2.7.1 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
 | `hdf5-core` | 0.13.1 | MIT OR Apache-2.0 |
-| `hdf5-reader` | 0.13.0 | MIT OR Apache-2.0 |
+| `hdf5-reader` | 0.13.1 | MIT OR Apache-2.0 |
 | `indexmap` | 2.15.0 | Apache-2.0 OR MIT |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |

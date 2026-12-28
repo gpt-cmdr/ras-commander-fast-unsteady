@@ -36,7 +36,7 @@ missing_safety_doc = "deny"
 
 [workspace.dependencies]
 # The 0.13 reader uses a patched lru release.
-hdf5-reader = { version = "=0.13.0", default-features = false }
+hdf5-reader = { version = "=0.13.1", default-features = false }
 # DEFLATE for the HDF writer and, through feature unification, the reader's inflate:
 # zlib-rs (pure Rust, selected over miniz_oxide when both are enabled), no C zlib.
 flate2 = { version = "1", default-features = false, features = ["rust_backend", "zlib-rs"] }
