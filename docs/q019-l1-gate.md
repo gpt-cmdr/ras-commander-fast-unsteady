@@ -9,9 +9,9 @@ executable.
 
 ## Runners
 
-The job uses the same `runs-on` labels as the Windows qualification jobs in `ci.yml`
-(`[self-hosted, Windows, X64, clb-ci-windows]`). The self-hosted Windows runners carry exactly
-those labels.
+The job runs in the private development repository only, on CLB's self-hosted Windows runners
+(`[self-hosted, Windows, X64, clb-ci-windows]`). Those runners carry exactly these labels. In the
+public repository the job is skipped.
 
 ## Input probe: skipped, not passed
 

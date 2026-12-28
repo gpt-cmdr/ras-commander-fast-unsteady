@@ -1,7 +1,7 @@
 name: release
 
-# Builds the shipped CLI (oneMKL + faer in one binary) on CLB self-hosted runners only and
-# attaches the archives to a DRAFT GitHub prerelease. A maintainer reviews and publishes it.
+# Builds the shipped CLI (oneMKL + faer in one binary) and attaches the archives to a DRAFT
+# GitHub prerelease. A maintainer reviews and publishes it.
 #
 # - Tag push `v*`: build, smoke-test, package, and upload to the draft release.
 # - Manual run: build, smoke-test and package only (no release), unless `publish_crates` is set;
@@ -10,7 +10,10 @@ name: release
 # oneMKL comes from the pinned PyPI wheels (scripts/fetch-onemkl.py checks SHA-256). Each platform
 # ships two builds: the standard build (oneMKL 2026.1.0) and the HEC-RAS 6.6 build, linked to the
 # oneMKL 2021.3.0 runtime HEC-RAS 6.6 ships, which 6.6 SWE-ELM parity requires (docs/rulesets.md).
-# Nothing here uses GitHub-hosted runners or remote reusable workflows.
+#
+# Runners depend on the repository, as in ci.yml: GitHub-hosted in the public repository, CLB's
+# self-hosted runners in the private one. The Linux build stays on ubuntu-24.04, because the
+# binary needs the glibc of the machine that links it. Release builds restore no Cargo cache.
 on:
   push:
     tags: ["v*"]
@@ -45,7 +48,7 @@ jobs:
   prepare:
     name: draft release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +65,7 @@ jobs:
     name: windows x86-64 (${{ matrix.build.name }})
     needs: [prepare]
     if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
-    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'windows-latest' || fromJSON('["self-hosted", "Windows", "X64", "clb-ci-windows"]') }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -160,7 +163,7 @@ jobs:
     name: windows x86-64 upload
     needs: [windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -181,7 +184,7 @@ jobs:
     name: linux x86-64 (${{ matrix.build.name }})
     needs: [prepare]
     if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'ubuntu-24.04' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -254,7 +257,7 @@ jobs:
     # otherwise skip this job too.
     if: always() && github.event_name == 'workflow_dispatch' && inputs.publish_crates && needs.windows.result == 'success' && needs.linux.result == 'success'
     needs: [windows, linux]
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     environment: crates-io
     timeout-minutes: 90
     steps:

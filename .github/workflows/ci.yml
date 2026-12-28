@@ -1,7 +1,10 @@
 name: ci
 
-# Self-hosted CLB runners only, as in the sibling fast-* repositories. Pull requests from
-# forks do not run; a maintainer re-runs them from a branch in this repository.
+# Runners depend on the repository, so this file is the same in the public repository and in the
+# private development repository. Public: standard jobs run on GitHub-hosted runners. Private:
+# every job runs on CLB's self-hosted runners. The q019, wl and cuda plugin jobs need CLB
+# runners and run in the private repository only. Pull requests from forks do not run; a
+# maintainer re-runs them from a branch in this repository.
 on:
   push:
     branches: [main]
@@ -69,7 +72,7 @@ jobs:
   fast:
     name: PR checks
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -87,8 +90,15 @@ jobs:
             rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
           fi
           echo "toolchain: $tc"; rustup run "$tc" rustc --version
+
+      # GitHub-hosted runners start empty; the CLB runners keep their own caches.
+      - name: Cargo cache (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+
       - name: Restore Cargo build artifacts
         id: restore-target
+        if: runner.environment == 'self-hosted'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # Cargo needs its marker to clean a restored target directory.
@@ -131,6 +141,12 @@ jobs:
           python3 -I scripts/third-party-crates.py --check THIRD_PARTY_NOTICES.md
           python3 -I scripts/check-faer-features.py
 
+      # The pinned h5py and numpy have no wheels for the Python 3.14 of ubuntu-latest.
+      - uses: actions/setup-python@v6
+        if: runner.environment == 'github-hosted'
+        with:
+          python-version: '3.13'
+
       - name: Harness Python dependencies
         run: |
           # The volume and HDF5 pair tests must run, not skip: install pinned h5py/numpy into a
@@ -154,7 +170,7 @@ jobs:
 
       - name: Check Cargo cache size
         id: target-size
-        if: steps.restore-target.outputs.cache-hit != 'true'
+        if: runner.environment == 'self-hosted' && steps.restore-target.outputs.cache-hit != 'true'
         shell: bash
         run: |
           size=$(du --apparent-size -sm -- target/ci | cut -f1)
@@ -174,7 +190,8 @@ jobs:
 
       - &clean-target
         name: Remove job-local Cargo build artifacts
-        if: always()
+        # Not on GitHub-hosted runners: they are discarded, and the Cargo cache is saved after this step.
+        if: always() && runner.environment == 'self-hosted'
         shell: bash
         run: |
           if [[ -d target ]]; then
@@ -184,12 +201,12 @@ jobs:
   rust:
     name: windows / ${{ matrix.features }}
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualify)
-    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'windows-latest' || fromJSON('["self-hosted", "Windows", "X64", "clb-ci-windows"]') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      # One at a time: the Windows jobs share a runner host and its rustup home.
-      max-parallel: 1
+      # One at a time on the CLB runners: those jobs share a runner host and its rustup home.
+      max-parallel: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 3 || 1 }}
       matrix:
         include:
           - features: default
@@ -228,6 +245,13 @@ jobs:
           rustc --version --verbose
           cargo --version
 
+      # GitHub-hosted runners start empty; the CLB runners keep their own caches.
+      - name: Cargo cache (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features }}
+
       - name: cargo fmt
         if: matrix.features == 'default'
         run: cargo fmt --all -- --check
@@ -262,16 +286,18 @@ jobs:
   release-config:
     name: release config / ${{ matrix.os }}
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualify)
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && matrix.hosted || fromJSON(matrix.self_hosted) }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows
-            runner: [self-hosted, Windows, X64, clb-ci-windows]
+            hosted: windows-latest
+            self_hosted: '["self-hosted", "Windows", "X64", "clb-ci-windows"]'
           - os: linux
-            runner: [self-hosted, Linux, X64, clb-ci-linux]
+            hosted: ubuntu-24.04 # as in release.yml: the glibc the shipped binary is linked to
+            self_hosted: '["self-hosted", "Linux", "X64", "clb-ci-linux"]'
     steps:
       - uses: actions/checkout@v4
 
@@ -319,6 +345,13 @@ jobs:
           python3 -I scripts/fetch-onemkl.py build/onemkl
           echo "RUSTFLAGS=-L native=$(realpath build/onemkl/lib) -C link-arg=-Wl,-rpath,\$ORIGIN" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$(realpath build/onemkl/runtime)" >> "$GITHUB_ENV"
+
+      # GitHub-hosted runners start empty; the CLB runners keep their own caches.
+      - name: Cargo cache (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
 
       - name: cargo clippy (release features)
         run: |
@@ -373,8 +406,8 @@ jobs:
   # native with harness/compare.py. It never starts HEC-RAS or Ras.exe. Inputs are read only,
   # staged into the runner temp folder, and checked by SHA-256 before the copy and after it
   # against a manifest whose own SHA-256 is a dispatch input; model data never enters the repo
-  # and is never uploaded as an artifact. The runs-on labels are those of the Windows qualify jobs
-  # above (the self-hosted Windows runners carry them).
+  # and is never uploaded as an artifact. Private repository only, on CLB's self-hosted Windows
+  # runners, as the Windows qualify jobs above are there.
   # The first check is the Intel libm: its path and SHA-256 against the manifest pin, before any
   # build. docs/q019-l1-gate.md is the design note.
   # Input probe for the Q-019 gate. Presence only (the gate itself checks every SHA-256 and fails
@@ -386,7 +419,7 @@ jobs:
   # runners boot one template image, so what this job finds holds for the gate job too.
   q019-inputs:
     name: q019 L1 gate / input probe
-    if: github.event_name == 'workflow_dispatch' && inputs.q019_l1
+    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.q019_l1
     runs-on: [self-hosted, Windows, X64, clb-ci-windows]
     timeout-minutes: 10
     outputs:
@@ -452,7 +485,7 @@ jobs:
   q019-l1:
     name: q019 L1 gate / windows
     needs: q019-inputs
-    if: github.event_name == 'workflow_dispatch' && inputs.q019_l1 && needs.q019-inputs.outputs.available == 'true'
+    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.q019_l1 && needs.q019-inputs.outputs.available == 'true'
     runs-on: [self-hosted, Windows, X64, clb-ci-windows]
     timeout-minutes: 60
     env:
@@ -527,7 +560,7 @@ jobs:
   # queued or running, and the build job runs one at a time.
   wl-gate:
     name: wl gate / wait for Windows qualify
-    if: github.event_name == 'workflow_dispatch' && inputs.wl_build
+    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.wl_build
     runs-on: [self-hosted, Linux, X64, clb-ci-linux]
     timeout-minutes: 55
     permissions:
@@ -554,7 +587,7 @@ jobs:
   wl-build:
     name: wl build / windows
     needs: wl-gate
-    if: github.event_name == 'workflow_dispatch' && inputs.wl_build
+    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.wl_build
     runs-on: [self-hosted, Windows, X64, clb-ci-windows]
     timeout-minutes: 120
     concurrency:
@@ -704,7 +737,7 @@ jobs:
   gpu-amg-windows:
     name: windows / faer + gpu-amg
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.qualify || inputs.gpu_amg_windows))
-    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'windows-latest' || fromJSON('["self-hosted", "Windows", "X64", "clb-ci-windows"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -730,6 +763,11 @@ jobs:
         run: |
           rustc --version --verbose
           cargo --version
+
+      # GitHub-hosted runners start empty; the CLB runners keep their own caches.
+      - name: Cargo cache (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
 
       - name: cargo clippy (faer, gpu-amg)
         run: cargo clippy --locked --release --workspace --all-targets --features faer,gpu-amg -- -D warnings

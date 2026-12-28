@@ -8,7 +8,7 @@
 - **No model data in git.** HDF, DSS and sidecar files stay outside the repository.
 - **Never run `Ras.exe` or `RasUnsteady.exe` directly.** Reference runs go through RAS Commander's APIs.
 - **Gates:** `cargo fmt --check`; clippy `-D warnings` on the default, `faer`, `mkl-link` and `release` feature sets; the workspace tests; no FMA in the default and MKL-only binaries; `scripts/third-party-crates.py --check THIRD_PARTY_NOTICES.md`.
-- CI and releases run only on CLB self-hosted runners. Feature work goes on branches with a pull request.
+- In the public repository, standard CI and release jobs run on GitHub-hosted runners. In the private development repository every job runs on CLB self-hosted runners. The workflow files are the same in both and choose the runner by `github.repository`. Jobs that need a GPU, CUDA, network shares or HEC-RAS files stay self-hosted and private. Feature work goes on branches with a pull request.
 - **PR CI budget:** Finish the default checks in 5 minutes or less, with a target of about 2 minutes. Fix CI slowdowns in the PR that introduces them. Keep heavy fixture and oracle suites in manual or scheduled jobs or in the parity harness.
 - **Release qualification:** The CI workflow runs the full Windows and Linux release-configuration checks on each push to main and supports manual qualification. Confirm both jobs are green for the release commit before creating a release tag. The tag workflow also checks the built binaries and bundles before upload.
 
