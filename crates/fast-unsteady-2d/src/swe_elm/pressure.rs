@@ -780,6 +780,7 @@ impl ActivePressure {
 
 /// Build the strict lower-triangle transpose CSR of an upper-triangular pattern (diagonal first
 /// per row). For each row `j`, entries arrive in strictly ascending source-row `i` order.
+#[allow(clippy::needless_range_loop)]
 fn build_lower_gather(pattern: &CsrPattern) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let n = pattern.n;
     let mut ptr = vec![0u32; n + 1];

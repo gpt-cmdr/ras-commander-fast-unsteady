@@ -355,6 +355,7 @@ pub fn open_flow(
 
 /// Flow from the storage area into the 2D area through link face `k` (its place in `specials`), with
 /// `opened` the opening of each gate schedule and `breach` the opening of each structure.
+#[allow(clippy::needless_range_loop)]
 #[inline(always)]
 pub fn link_flow(
     m: &Mesh,

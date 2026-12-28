@@ -410,6 +410,7 @@ impl<'a> FaceForcing<'a> {
 
     /// The conveyance-weighted water surface of the wet cells behind `faces`, each face weighed
     /// by its conveyance at its cell's stage; `None` when every cell is at or below its face.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     pub(crate) fn interface_stage(&self, faces: &[usize], stage: &[f64]) -> Option<f64> {
         let mesh = &self.area.mesh;
         let mut weighted = 0.0;

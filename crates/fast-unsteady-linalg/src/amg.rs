@@ -1135,6 +1135,7 @@ fn greedy_color(a: &SymCsr) -> (Vec<u32>, Vec<u32>, Vec<usize>) {
 /// - Two-sided strong coupling `-a_ij >= beta * max(max_neg[i], max_neg[j])` keeps high-contrast
 ///   channel, sliver, floodplain, and fringe zones cleanly separated (preventing a weak floodplain
 ///   or fringe cell from stealing a strong channel/sliver cell across $10^5\times$ jumps).
+#[allow(clippy::needless_range_loop)]
 fn pairwise_aggregate(a: &SymCsr, beta: f64) -> (Vec<u32>, usize) {
     let n = a.n;
     let mut agg = vec![u32::MAX; n];
@@ -3193,6 +3194,7 @@ impl LinearSolver for AmgSpdSolver {
         Ok(())
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn factor(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError> {
         let opts = self.active_options();
         let pattern = self

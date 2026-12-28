@@ -110,6 +110,7 @@ struct Faces {
     ghosts: usize,
 }
 
+#[allow(clippy::needless_range_loop)]
 fn faces(grid: Grid) -> Faces {
     let Grid { long, wide } = grid;
     let cell = |i: usize, j: usize| (i + long * j) as i32;

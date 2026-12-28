@@ -17,6 +17,7 @@ pub(super) struct SymTranspose {
 }
 
 impl SymTranspose {
+    #[allow(clippy::needless_range_loop)]
     pub(super) fn new(pattern: &CsrPattern) -> Option<Self> {
         let n = pattern.n;
         if n > u32::MAX as usize || pattern.nnz() > u32::MAX as usize {

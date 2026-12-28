@@ -216,6 +216,7 @@ struct Adjacency {
 
 impl Adjacency {
     /// Refill from an upper pattern (diagonal first in every row).
+    #[allow(clippy::needless_range_loop)]
     fn rebuild(&mut self, pattern: &CsrPattern) {
         let n = pattern.n;
         self.ptr.clear();

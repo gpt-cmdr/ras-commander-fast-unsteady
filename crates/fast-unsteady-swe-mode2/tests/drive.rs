@@ -525,9 +525,9 @@ fn a_stage_line_brings_the_area_to_its_stage() {
         .state(0.0, &vec![1.0; 48], &vec![0.0; a.mesh.nf], &[])
         .unwrap();
     let e = march(&LtsOnCpu, &d, &local(3), &st, &vec![0.0; 48], 3_000.0);
-    for c in 0..48 {
+    for &eta in &e.state.eta[..48] {
         // The end of the rise leaves the area swinging by its rate over 2 pi, times the period.
-        assert!((e.state.eta[c] - 2.0).abs() < 0.02, "{}", e.state.eta[c]);
+        assert!((eta - 2.0).abs() < 0.02, "{eta}");
     }
 }
 

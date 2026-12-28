@@ -233,6 +233,7 @@ pub(crate) fn local_memory_gib() -> Option<f64> {
 }
 
 /// This machine's memory, GiB.
+#[allow(clippy::unnecessary_lazy_evaluations)]
 #[cfg(windows)]
 pub(crate) fn local_memory_gib() -> Option<f64> {
     /// `MEMORYSTATUSEX`.
