@@ -10,13 +10,14 @@ members = [
     "crates/fast-unsteady-2d",
     "crates/fast-unsteady-fd1d",
     "crates/fast-unsteady-fv1d",
+    "crates/fast-unsteady-swe-mode2",
     "crates/fast-unsteady-cli",
 ]
 
 [workspace.package]
-version = "0.4.0-exp"
+version = "0.6.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["William M. Katzenmeyer"]
 license = "MIT"
 homepage = "https://rascommander.info/"
@@ -25,9 +26,16 @@ keywords = ["hydraulics", "unsteady-flow", "flood", "ras-commander"]
 categories = ["science", "command-line-utilities"]
 repository = "https://github.com/gpt-cmdr/ras-commander-fast-unsteady"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_unsafe_on_extern = "deny"
+unexpected_cfgs = "warn"
+
+[workspace.lints.clippy]
+missing_safety_doc = "deny"
+
 [workspace.dependencies]
-# The pure-Rust HDF5 reader. Pinned to the same version as ras-commander-fast-hdf
-# 0.5.x so that one copy is built when both are in a dependency graph.
+# The 0.13 reader uses a patched lru release.
 hdf5-reader = { version = "=0.13.1", default-features = false }
 # DEFLATE for the HDF writer and, through feature unification, the reader's inflate:
 # zlib-rs (pure Rust, selected over miniz_oxide when both are enabled), no C zlib.
@@ -36,14 +44,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
-fast-unsteady-h5 = { package = "ras-commander-fast-unsteady-h5", version = "=0.4.0-exp", path = "crates/fast-unsteady-h5" }
-fast-unsteady-bundle = { package = "ras-commander-fast-unsteady-bundle", version = "=0.4.0-exp", path = "crates/fast-unsteady-bundle" }
-fast-unsteady-results = { package = "ras-commander-fast-unsteady-results", version = "=0.4.0-exp", path = "crates/fast-unsteady-results" }
-fast-unsteady-linalg = { package = "ras-commander-fast-unsteady-linalg", version = "=0.4.0-exp", path = "crates/fast-unsteady-linalg" }
-fast-unsteady-accel-abi = { package = "ras-commander-fast-unsteady-accel-abi", version = "=0.4.0-exp", path = "crates/fast-unsteady-accel-abi" }
-fast-unsteady-gpu-dw-cuda = { package = "ras-commander-fast-unsteady-gpu-dw-cuda", version = "=0.4.0-exp", path = "crates/fast-unsteady-gpu-dw-cuda" }
-fast-unsteady-fd1d = { package = "ras-commander-fast-unsteady-fd1d", version = "=0.4.0-exp", path = "crates/fast-unsteady-fd1d" }
-fast-unsteady-fv1d = { package = "ras-commander-fast-unsteady-fv1d", version = "=0.4.0-exp", path = "crates/fast-unsteady-fv1d", default-features = false }
+fast-unsteady-h5 = { package = "ras-commander-fast-unsteady-h5", version = "=0.6.0", path = "crates/fast-unsteady-h5" }
+fast-unsteady-bundle = { package = "ras-commander-fast-unsteady-bundle", version = "=0.6.0", path = "crates/fast-unsteady-bundle" }
+fast-unsteady-results = { package = "ras-commander-fast-unsteady-results", version = "=0.6.0", path = "crates/fast-unsteady-results" }
+fast-unsteady-linalg = { package = "ras-commander-fast-unsteady-linalg", version = "=0.6.0", path = "crates/fast-unsteady-linalg" }
+fast-unsteady-accel-abi = { package = "ras-commander-fast-unsteady-accel-abi", version = "=0.6.0", path = "crates/fast-unsteady-accel-abi" }
+fast-unsteady-gpu-dw-cuda = { package = "ras-commander-fast-unsteady-gpu-dw-cuda", version = "=0.6.0", path = "crates/fast-unsteady-gpu-dw-cuda" }
+fast-unsteady-fd1d = { package = "ras-commander-fast-unsteady-fd1d", version = "=0.6.0", path = "crates/fast-unsteady-fd1d" }
+fast-unsteady-fv1d = { package = "ras-commander-fast-unsteady-fv1d", version = "=0.6.0", path = "crates/fast-unsteady-fv1d", default-features = false }
 
 # Fast PR checks keep development assertions and omit debug info and LTO.
 [profile.ci]
@@ -54,10 +62,26 @@ incremental = false
 codegen-units = 32
 
 [profile.release]
+# Ensemble workers catch panics to isolate failed solves.
+panic = "unwind"
 overflow-checks = true
 # Cross-crate inlining (linalg, 2d, h5); results are bitwise those without it. CI builds the
 # release-profile test binaries with CARGO_PROFILE_RELEASE_LTO=false (see ci.yml).
-lto = "thin"
+lto = "fat"
+codegen-units = 1
+
+# Only the numerical kernels opt out. File readers and the CLI keep checked arithmetic.
+[profile.release.package.ras-commander-fast-unsteady-linalg]
+overflow-checks = false
+
+[profile.release.package.ras-commander-fast-unsteady-2d]
+overflow-checks = false
+
+[profile.release.package.ras-commander-fast-unsteady-fd1d]
+overflow-checks = false
+
+[profile.release.package.ras-commander-fast-unsteady-fv1d]
+overflow-checks = false
 
 # Release code with full debug info, for sampling profilers (samply).
 [profile.profiling]

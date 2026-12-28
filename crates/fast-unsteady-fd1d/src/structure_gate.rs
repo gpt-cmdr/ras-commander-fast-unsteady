@@ -40,6 +40,15 @@ impl GateSchedule {
     }
 }
 
+/// Whether HEC-RAS 6.6 wrote this boundary sidecar. Its gate records are shorter than those of
+/// HEC-RAS 7.0.2.
+pub(crate) fn written_by_6_6(sidecar: &str) -> bool {
+    sidecar
+        .lines()
+        .next()
+        .is_some_and(|line| line.trim_start().starts_with("HEC-RAS 6.6"))
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub(crate) struct ElevationControl {
     open_stage: f32,
@@ -143,12 +152,19 @@ pub(crate) fn read_elevation_controls(
         }
         let flags = lines.next().ok_or_else(unsupported)?;
         let flags: Vec<_> = flags.split_whitespace().collect();
-        if flags.len() < 8
-            || flags[..2] != ["F", "F"]
-            || flags[2..flags.len() - 4].iter().any(|&field| field != "0")
-            || flags[flags.len() - 4..] != ["F", "F", "F", "F"]
-            || !lines.next().is_some_and(|line| line.trim().is_empty())
-        {
+        let plain = if written_by_6_6(sidecar) {
+            // The reference flags and offsets only: no 7.0.2 reference-location flags or names.
+            flags.len() > 2
+                && flags[..2] == ["F", "F"]
+                && flags[2..].iter().all(|&field| field == "0")
+        } else {
+            flags.len() >= 8
+                && flags[..2] == ["F", "F"]
+                && flags[2..flags.len() - 4].iter().all(|&field| field == "0")
+                && flags[flags.len() - 4..] == ["F", "F", "F", "F"]
+                && lines.next().is_some_and(|line| line.trim().is_empty())
+        };
+        if !plain {
             return Err(unsupported());
         }
         let control = ElevationControl {
@@ -229,6 +245,8 @@ pub fn read_gate_schedules(sidecar: &str) -> Result<GateSchedules, Refusal> {
     let samples = next_count(&mut counts).ok_or_else(|| invalid("invalid ordinate count"))?;
     let locations = next_count(&mut counts).ok_or_else(|| invalid("invalid location count"))?;
     let other = next_count(&mut counts).ok_or_else(|| invalid("invalid control count"))?;
+    // HEC-RAS 6.6 writes 0 as the ordinate total and gives each length on its own gate's line.
+    let uncounted = samples == 0 && written_by_6_6(sidecar);
     if other != 0 {
         return Err(Refusal::unsupported(
             "bc.gate_control",
@@ -271,7 +289,7 @@ pub fn read_gate_schedules(sidecar: &str) -> Result<GateSchedules, Refusal> {
             let n = lines
                 .next()
                 .and_then(|line| line.trim().parse::<usize>().ok())
-                .filter(|&n| n > 0 && n <= samples.saturating_sub(read_samples))
+                .filter(|&n| n > 0 && (uncounted || n <= samples.saturating_sub(read_samples)))
                 .ok_or_else(|| invalid("invalid group ordinate count"))?;
             let schedule = read_schedule(&mut lines, n)
                 .ok_or_else(|| invalid("malformed time/opening data"))?;
@@ -288,7 +306,7 @@ pub fn read_gate_schedules(sidecar: &str) -> Result<GateSchedules, Refusal> {
     // The header ordinate total is an allocation bound, not an exact sum: HEC-RAS 7.0.2 also
     // counts the `.u##` series of gate groups the geometry does not define (BaldEDmbrk p01 writes
     // `1 252 1 0` above one 126-ordinate group because its `.u02` carries a second, absent gate).
-    if read_groups != groups || read_samples > samples {
+    if read_groups != groups || (read_samples > samples && !uncounted) {
         return Err(invalid("counts disagree with the series"));
     }
     Ok(schedules)
@@ -368,5 +386,10 @@ Gate:Gate #1     \n\
         assert!(read_gate_schedules(&short).is_err());
         let groups = format!("{head}       2       4       1       0\n{block}{rows}");
         assert!(read_gate_schedules(&groups).is_err());
+        // HEC-RAS 6.6 writes 0 as the total; only its own header makes that total acceptable.
+        let zero = format!("{head}       1       0       1       0\n{block}{rows}");
+        assert!(read_gate_schedules(&zero).is_err());
+        let data = read_gate_schedules(&format!("HEC-RAS 6.6 September 2024\n{zero}")).unwrap();
+        assert_eq!(data[&78]["Gate #1"].opening_at(1.0), 6.23);
     }
 }

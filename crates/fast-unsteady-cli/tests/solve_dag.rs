@@ -1,544 +1,28 @@
 //! `solve-dag` on synthetic linked plans, against the same chain run through files.
 //!
-//! Every plan is a small sloping channel built here from numbers alone: an inflow line `In`, a
-//! normal-depth outlet `Out` and a reference line `Mid`. The baseline solves the upstream plan,
-//! reads the outlet flow from its result file, builds the downstream plan with that flow as its
-//! table, and solves it: the hand-off HEC-RAS makes through a DSS file. Its `Results` and those of
-//! `solve-dag` must be identical, dataset by dataset and attribute by attribute.
+//! Every plan is the small channel of `common/channel.rs`: an inflow line `In`, a normal-depth
+//! outlet `Out` and a reference line `Mid`. The baseline solves the upstream plan, reads the outlet
+//! flow from its result file, builds the downstream plan with that flow as its table, and solves
+//! it: the hand-off HEC-RAS makes through a DSS file. Its `Results` and those of `solve-dag` must
+//! be identical, dataset by dataset and attribute by attribute.
 
 #![cfg(feature = "faer")]
 
+#[path = "common/channel.rs"]
+mod channel;
 mod common;
 
+use channel::{ROWS, SWE_KEY, Scratch, courant, plan, swe, text, wave, write_plan};
 use fast_unsteady_bundle::hdf::H5;
-use fast_unsteady_h5::build::{
-    F32, I32, attr_f32, attr_i32, attr_str, attr_str_array, compound_strings_dataset,
-    compound_type, contiguous, f32_dataset, f64_dataset, i32_dataset,
-};
-use fast_unsteady_h5::{Attr, Dataset, File, H5Type, write_new};
+use fast_unsteady_h5::build::attr_str;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-const RELEASE: &str = "HEC-RAS 7.0.2 October 2026";
-const AREA: &str = "Mesh";
-const FLOWS: &str = "Event Conditions/Unsteady/Boundary Conditions/Flow Hydrographs";
 const HYDROGRAPHS: &str = "Results/Unsteady/Output/Output Blocks/DSS Hydrograph Output/Unsteady Time Series/2D Flow Areas/Mesh";
-/// Hydrograph rows of the two-hour window.
-const ROWS: usize = 25;
-const INTERVAL: f64 = 300.0;
-
-/// Cells along and across the channel, and their size in feet.
-const LONG: usize = 10;
-const WIDE: usize = 2;
-const SIZE: f64 = 100.0;
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("fu-solve-dag-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn numbers(name: &str, dtype: H5Type, values: usize, bytes: Vec<u8>) -> Attr {
-    Attr::numbers(name, dtype, values, bytes)
-}
-
-fn f32_attr(name: &str, values: &[f32]) -> Attr {
-    let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    numbers(name, F32, values.len(), bytes)
-}
-
-fn i32_attr(name: &str, values: &[i32]) -> Attr {
-    let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    numbers(name, I32, values.len(), bytes)
-}
-
-fn text_attr(name: &str, value: &str) -> Attr {
-    attr_str_array(name, value.len() as u32, &[1], &[value])
-}
-
-/// A dataset of records with one text column of 16 characters and further numeric columns.
-fn records(
-    path: &str,
-    texts: &[&str],
-    columns: &[(&str, H5Type)],
-    rows: &[Vec<Vec<u8>>],
-) -> Dataset {
-    let mut fields: Vec<(&str, H5Type)> = texts
-        .iter()
-        .map(|name| (*name, H5Type::Str { len: 16 }))
-        .collect();
-    fields.extend(columns.iter().cloned());
-    let data = rows.iter().flatten().flatten().copied().collect();
-    contiguous(path, compound_type(&fields), &[rows.len() as u64], data)
-}
-
-fn padded(text: &str) -> Vec<u8> {
-    let mut bytes = text.as_bytes().to_vec();
-    bytes.resize(16, 0);
-    bytes
-}
-
-/// The faces of the channel mesh: cells, face points and normal of each.
-struct Faces {
-    cells: Vec<[i32; 2]>,
-    points: Vec<[i32; 2]>,
-    normals: Vec<[f32; 3]>,
-    /// The faces across the channel at each cell boundary along it, left to right.
-    across: Vec<Vec<i32>>,
-    ghosts: usize,
-}
-
-fn faces() -> Faces {
-    let cell = |i: usize, j: usize| (i + LONG * j) as i32;
-    let point = |i: usize, j: usize| (i + (LONG + 1) * j) as i32;
-    let mut out = Faces {
-        cells: Vec::new(),
-        points: Vec::new(),
-        normals: Vec::new(),
-        across: vec![Vec::new(); LONG + 1],
-        ghosts: 0,
-    };
-    let mut add = |a: Option<i32>, b: Option<i32>, points, normal: [f32; 2]| {
-        let mut side = |cell: Option<i32>| {
-            cell.unwrap_or_else(|| {
-                out.ghosts += 1;
-                (LONG * WIDE + out.ghosts - 1) as i32
-            })
-        };
-        out.cells.push([side(a), side(b)]);
-        out.points.push(points);
-        out.normals.push([normal[0], normal[1], SIZE as f32]);
-        out.cells.len() as i32 - 1
-    };
-    for i in 0..=LONG {
-        for j in 0..WIDE {
-            let left = (i > 0).then(|| cell(i - 1, j));
-            let right = (i < LONG).then(|| cell(i, j));
-            let id = add(left, right, [point(i, j), point(i, j + 1)], [1.0, 0.0]);
-            out.across[i].push(id);
-        }
-    }
-    let mut add = |a: Option<i32>, b: Option<i32>, points| {
-        let mut side = |cell: Option<i32>| {
-            cell.unwrap_or_else(|| {
-                out.ghosts += 1;
-                (LONG * WIDE + out.ghosts - 1) as i32
-            })
-        };
-        out.cells.push([side(a), side(b)]);
-        out.points.push(points);
-        out.normals.push([0.0, 1.0, SIZE as f32]);
-    };
-    for j in 0..=WIDE {
-        for i in 0..LONG {
-            let below = (j > 0).then(|| cell(i, j - 1));
-            let above = (j < WIDE).then(|| cell(i, j));
-            add(below, above, [point(i + 1, j), point(i, j)]);
-        }
-    }
-    out
-}
-
-/// The bed of a cell column.
-fn bed(i: usize) -> f32 {
-    100.0 - 0.3 * i as f32
-}
-
-fn mesh(file: &mut File) -> Faces {
-    let faces = faces();
-    let physical = LONG * WIDE;
-    let cells = physical + faces.ghosts;
-    let root = format!("Geometry/2D Flow Areas/{AREA}");
-    let path = |name: &str| format!("{root}/{name}");
-    let bed_of = |cell: i32| (cell < physical as i32).then(|| bed(cell as usize % LONG));
-
-    let mut centers = Vec::new();
-    for j in 0..WIDE {
-        for i in 0..LONG {
-            centers.extend([(i as f64 + 0.5) * SIZE, (j as f64 + 0.5) * SIZE]);
-        }
-    }
-    let points: Vec<f64> = (0..=WIDE)
-        .flat_map(|j| (0..=LONG).flat_map(move |i| [i as f64 * SIZE, j as f64 * SIZE]))
-        .collect();
-    // A ghost sits on its face.
-    for ghost in physical..cells {
-        let face = faces.cells.iter().position(|c| c.contains(&(ghost as i32)));
-        let [a, b] = faces.points[face.unwrap()].map(|p| p as usize);
-        centers.extend([0, 1].map(|d| (points[2 * a + d] + points[2 * b + d]) / 2.0));
-    }
-    let count = |n: usize| n as u64;
-    file.datasets.extend([
-        records(
-            "Geometry/2D Flow Areas/Attributes",
-            &["Name"],
-            &[("Cell Count", I32)],
-            &[vec![padded(AREA), (physical as i32).to_le_bytes().to_vec()]],
-        ),
-        f64_dataset(
-            &path("Cells Center Coordinate"),
-            &[count(cells), 2],
-            &centers,
-            Vec::new(),
-        ),
-        f64_dataset(
-            &path("FacePoints Coordinate"),
-            &[count(points.len() / 2), 2],
-            &points,
-            Vec::new(),
-        ),
-        i32_dataset(
-            &path("Faces Cell Indexes"),
-            &[count(faces.cells.len()), 2],
-            faces.cells.as_flattened(),
-            Vec::new(),
-        ),
-        i32_dataset(
-            &path("Faces FacePoint Indexes"),
-            &[count(faces.cells.len()), 2],
-            faces.points.as_flattened(),
-            Vec::new(),
-        ),
-        f32_dataset(
-            &path("Faces NormalUnitVector and Length"),
-            &[count(faces.cells.len()), 3],
-            faces.normals.as_flattened(),
-            Vec::new(),
-        ),
-    ]);
-
-    let (mut low, mut size) = (Vec::new(), Vec::new());
-    let (mut face_info, mut face_rows) = (Vec::new(), Vec::new());
-    let (mut volume_info, mut volumes) = (Vec::new(), Vec::new());
-    for cell in 0..cells as i32 {
-        let bottom = bed_of(cell);
-        low.push(bottom.unwrap_or(f32::NAN));
-        size.push(bottom.map_or(0.0, |_| (SIZE * SIZE) as f32));
-        let start = face_rows.len() as i32 / 2;
-        for (id, sides) in faces.cells.iter().enumerate() {
-            for (side, orientation) in [(0, 1), (1, -1)] {
-                if sides[side] == cell {
-                    face_rows.extend([id as i32, orientation]);
-                }
-            }
-        }
-        face_info.extend([start, face_rows.len() as i32 / 2 - start]);
-        let start = volumes.len() as i32 / 2;
-        if let Some(z) = bottom {
-            volumes.extend([z, 0.0, z + 40.0, 40.0 * (SIZE * SIZE) as f32]);
-        }
-        volume_info.extend([start, volumes.len() as i32 / 2 - start]);
-    }
-    let (mut crest, mut area_info, mut areas) = (Vec::new(), Vec::new(), Vec::new());
-    let width = SIZE as f32;
-    for sides in &faces.cells {
-        let z = sides
-            .iter()
-            .filter_map(|&c| bed_of(c))
-            .fold(f32::MIN, f32::max);
-        crest.push(z);
-        area_info.extend([areas.len() as i32 / 4, 3]);
-        for (depth, perimeter) in [(0.0, 0.0), (0.01, width), (40.0, width + 0.1)] {
-            areas.extend([z + depth, depth * width, perimeter, 0.05]);
-        }
-    }
-    let ints = |name: &str, values: &[i32]| {
-        i32_dataset(
-            &path(name),
-            &[count(values.len() / 2), 2],
-            values,
-            Vec::new(),
-        )
-    };
-    let column = |name: &str, values: &[f32]| {
-        f32_dataset(&path(name), &[count(values.len())], values, vec![])
-    };
-    file.datasets.extend([
-        column("Cells Minimum Elevation", &low),
-        column("Cells Surface Area", &size),
-        column("Faces Minimum Elevation", &crest),
-        ints("Cells Face and Orientation Info", &face_info),
-        ints("Cells Face and Orientation Values", &face_rows),
-        ints("Cells Volume Elevation Info", &volume_info),
-        ints("Faces Area Elevation Info", &area_info),
-        f32_dataset(
-            &path("Cells Volume Elevation Values"),
-            &[count(volumes.len() / 2), 2],
-            &volumes,
-            Vec::new(),
-        ),
-        f32_dataset(
-            &path("Faces Area Elevation Values"),
-            &[count(areas.len() / 4), 4],
-            &areas,
-            Vec::new(),
-        ),
-    ]);
-    // The faces and cells around each face point, in turn; SWE-ELM reads them. A point on the
-    // edge of the mesh has a ghost cell at either end of its row.
-    let (mut face_ring_info, mut face_ring) = (Vec::new(), Vec::new());
-    let (mut cell_ring_info, mut cell_ring) = (Vec::new(), Vec::new());
-    let mut perimeter = Vec::new();
-    for point in 0..points.len() as i32 / 2 {
-        let mut around: Vec<usize> = (0..faces.points.len())
-            .filter(|&id| faces.points[id].contains(&point))
-            .collect();
-        let count = around.len() as i32;
-        let ghost = |cell: i32| cell >= physical as i32;
-        let edge = around
-            .iter()
-            .flat_map(|&id| faces.cells[id])
-            .find(|&cell| ghost(cell));
-        let mut cell = edge.unwrap_or(faces.cells[around[0]][0]);
-        face_ring_info.extend([face_ring.len() as i32 / 2, count]);
-        cell_ring_info.extend([cell_ring.len() as i32, count + i32::from(edge.is_some())]);
-        perimeter.push(if edge.is_some() { -1 } else { 0 });
-        cell_ring.push(cell);
-        while let Some(k) = around
-            .iter()
-            .position(|&id| faces.cells[id].contains(&cell))
-        {
-            let id = around.remove(k);
-            let next = usize::from(faces.cells[id][0] == cell);
-            cell = faces.cells[id][next];
-            face_ring.extend([id as i32, if next == 1 { 1 } else { -1 }]);
-            if edge.is_some() || !around.is_empty() {
-                cell_ring.push(cell);
-            }
-        }
-        assert!(around.is_empty());
-    }
-    file.datasets.extend([
-        ints("FacePoints Face and Orientation Info", &face_ring_info),
-        ints("FacePoints Face and Orientation Values", &face_ring),
-        ints("FacePoints Cell Info", &cell_ring_info),
-        i32_dataset(
-            &path("FacePoints Cell Index Values"),
-            &[count(cell_ring.len())],
-            &cell_ring,
-            Vec::new(),
-        ),
-        i32_dataset(
-            &path("FacePoints Is Perimeter"),
-            &[count(perimeter.len())],
-            &perimeter,
-            Vec::new(),
-        ),
-    ]);
-    faces
-}
-
-/// The boundary lines and the reference line, as the geometry lists them.
-fn lines(file: &mut File, faces: &Faces) {
-    let external = |name: &str| vec![name.into(), AREA.into(), "External".into()];
-    file.datasets.push(compound_strings_dataset(
-        "Geometry/Boundary Condition Lines/Attributes",
-        &[("Name", 32), ("SA-2D", 16), ("Type", 8)],
-        &[external("In"), external("Out")],
-    ));
-    file.datasets.push(records(
-        "Geometry/Reference Lines/Attributes",
-        &["Name", "SA-2D"],
-        &[],
-        &[vec![padded("Mid"), padded(AREA)]],
-    ));
-    let rows: Vec<Vec<Vec<u8>>> = faces.across[LONG / 2]
-        .iter()
-        .enumerate()
-        .map(|(k, &face)| {
-            let [a, b] = faces.points[face as usize];
-            let stations = [k as f32 * SIZE as f32, (k + 1) as f32 * SIZE as f32];
-            // The end point first gives the line the direction of the channel.
-            let mut row: Vec<_> = [0, face, b, a]
-                .map(|v: i32| v.to_le_bytes().to_vec())
-                .into();
-            row.extend(stations.map(|v| v.to_le_bytes().to_vec()));
-            row
-        })
-        .collect();
-    file.datasets.push(records(
-        "Geometry/Reference Lines/Internal Faces",
-        &[],
-        &[
-            ("Reference Line ID", I32),
-            ("Face Index", I32),
-            ("FP Start Index", I32),
-            ("FP End Index", I32),
-            ("Station Start", F32),
-            ("Station End", F32),
-        ],
-        &rows,
-    ));
-}
-
-fn days(row: usize) -> f32 {
-    (row as f64 * INTERVAL / 86400.0) as f32
-}
-
-/// A plan whose inflow line carries `flow`, one value per hydrograph interval.
-fn plan(flow: &[f32]) -> File {
-    let mut file = File {
-        attrs: vec![
-            attr_str("File Type", "HEC-RAS Results"),
-            attr_str("File Version", RELEASE),
-            attr_str("Units System", "US Customary"),
-        ],
-        ..File::default()
-    };
-    let group = |file: &mut File, path: &str, attrs: Vec<Attr>| {
-        file.group_attrs.push((path.into(), attrs));
-    };
-    group(
-        &mut file,
-        "Plan Data/Plan Information",
-        vec![
-            attr_str("Plan Name", "Channel"),
-            attr_str("Plan ShortID", "CHANNEL"),
-            attr_str("Geometry Filename", "Channel.g01"),
-            attr_str("Simulation Start Time", "01Jan2020 00:00:00"),
-            attr_str("Simulation End Time", "01Jan2020 02:00:00"),
-            attr_str("Computation Time Step Base", "30SEC"),
-            attr_str("Base Output Interval", "10MIN"),
-        ],
-    );
-    group(
-        &mut file,
-        "Plan Data/Plan Parameters",
-        vec![
-            attr_str("1D Methodology", "Finite Difference"),
-            attr_f32("1D Theta", 1.0),
-            attr_i32("1D Cores", 1),
-            attr_i32("1D-2D Number of Warmup Steps", 0),
-            attr_f32("1D-2D Warmup Time Step (hours)", 0.0),
-            attr_f32("Gravity", 32.17405),
-            attr_str("2D Only", "True"),
-            attr_str("2D Coriolis", "False"),
-            text_attr("2D Names", AREA),
-            text_attr("2D Equation Set", "Diffusion Wave"),
-            text_attr("2D Matrix Solver", "PARDISO"),
-            text_attr("2D Turbulence Formulation", "None"),
-            i32_attr("2D Number of Time Slices", &[1]),
-            i32_attr("2D Maximum Iterations", &[20]),
-            i32_attr("2D Cores (per mesh)", &[1]),
-            f32_attr("2D Water Surface Tolerance", &[0.001]),
-            f32_attr("2D Volume Tolerance", &[0.001]),
-            f32_attr("2D Theta", &[1.0]),
-            f32_attr("2D Theta Warmup", &[1.0]),
-            f32_attr("2D Boundary Condition Ramp Up Fraction", &[0.1]),
-            f32_attr("2D Initial Conditions Ramp Up Time (hrs)", &[0.0]),
-        ],
-    );
-    group(
-        &mut file,
-        "Geometry",
-        vec![attr_str("Complete Geometry", "True")],
-    );
-    group(&mut file, "Geometry/GeomPreprocess", Vec::new());
-    group(
-        &mut file,
-        "Event Conditions",
-        vec![attr_str("Completed Successfully", "True")],
-    );
-    group(
-        &mut file,
-        "Event Conditions/Unsteady/Initial Conditions",
-        vec![attr_str("Startup Mode", "Computed")],
-    );
-    // No 1D reach stands beside the mesh.
-    let reach = "Geometry/GeomPreprocess/Reach Connections/ICSU";
-    file.datasets
-        .push(i32_dataset(reach, &[1], &[0], Vec::new()));
-    let faces = mesh(&mut file);
-    lines(&mut file, &faces);
-    let line = |name: &str, ids: &[i32]| {
-        vec![
-            attr_str("2D Flow Area", AREA),
-            attr_str("BC Line", name),
-            attr_str("Check TW Stage", "False"),
-            i32_attr("Face Indexes", ids),
-            f32_attr("Face Fraction", &vec![1.0; ids.len()]),
-        ]
-    };
-    let mut inflow = line("In", &faces.across[0]);
-    inflow.extend([
-        attr_str("Data Type", "INST-VAL"),
-        attr_str("Interval", "Days"),
-        attr_f32("EG Slope For Distributing Flow", 0.003),
-        attr_str("Start Date", "31Dec2019 2400"),
-        attr_str("End Date", "01Jan2020 0200"),
-    ]);
-    let table: Vec<f32> = flow
-        .iter()
-        .enumerate()
-        .flat_map(|(row, &q)| [days(row), q])
-        .collect();
-    file.datasets.push(f32_dataset(
-        &format!("{FLOWS}/2D: Mesh BCLine: In"),
-        &[flow.len() as u64, 2],
-        &table,
-        inflow,
-    ));
-    file.datasets.push(f32_dataset(
-        "Event Conditions/Unsteady/Boundary Conditions/Normal Depths/2D: Mesh BCLine: Out",
-        &[1],
-        &[0.003],
-        line("Out", &faces.across[LONG]),
-    ));
-    file
-}
-
-fn write_plan(dir: &Path, file: &File) -> PathBuf {
-    std::fs::create_dir_all(dir).unwrap();
-    let hdf = dir.join("Channel.p01.tmp.hdf");
-    write_new(file, &hdf).unwrap();
-    let header = format!(
-        "{RELEASE}\r\nInitial Conditions Flow Information\r\n1\r\n\
-         Flow and Seasonal Roughness Flag (plan)\r\nF F\r\n2 0 0\r\n3.1E+38\r\n1 1 0 0\r\n\
-         Project Title, Plan Title and Plan ShortID\r\nChannel\r\nChannel\r\nCHANNEL\r\n\
-         Job Control Information\r\n  Computation Interval  = 30SEC\r\n\
-         \x20 Instantaneous Profile = 10MIN\r\n  Hydrograph Interval   = 5MIN\r\n"
-    );
-    std::fs::write(dir.join("Channel.b01"), header).unwrap();
-    std::fs::write(
-        dir.join("Channel.x01"),
-        format!("{RELEASE}\r\nSection - Arrays Sizes\r\nCHANNEL\r\n 1 2\r\n"),
-    )
-    .unwrap();
-    hdf
-}
-
-/// A flood wave of the given peak.
-fn wave(peak: f32) -> Vec<f32> {
-    (0..ROWS)
-        .map(|k| {
-            let x = (k as f32 - 8.0) / 4.0;
-            20.0 + peak / (1.0 + x * x)
-        })
-        .collect()
-}
 
 fn command(args: &[&str]) -> Output {
     common::cli().args(args).output().unwrap()
-}
-
-fn text(path: &Path) -> &str {
-    path.to_str().unwrap()
 }
 
 fn solve(plan: &Path, out: &Path) {
@@ -668,38 +152,16 @@ fn a_chain_gives_the_results_of_a_chain_through_files() {
 #[test]
 fn every_time_loop_hands_on_its_flows() {
     let scratch = Scratch::new("loops");
-    let keys = ["bc.2d_normal_depth.swe_elm"];
-    let allow: Vec<&str> = keys
-        .iter()
-        .flat_map(|key| ["--allow-unqualified-feature", key])
-        .collect();
-    for (equation, courant) in [
-        ("Diffusion Wave", true),
-        ("SWE-ELM", false),
-        ("SWE-ELM", true),
-    ] {
-        let name = format!("{}-{courant}", &equation[..3]);
+    let allow = ["--allow-unqualified-feature", SWE_KEY];
+    for (equation, by_courant) in [("dw", true), ("swe", false), ("swe", true)] {
+        let name = format!("{equation}-{by_courant}");
         let variant = |flow: &[f32]| {
             let mut file = plan(flow);
-            for (path, attrs) in &mut file.group_attrs {
-                if path == "Plan Data/Plan Parameters" {
-                    attrs.retain(|a| a.name != "2D Equation Set");
-                    attrs.push(text_attr("2D Equation Set", equation));
-                    attrs.push(i32_attr("2D Advanced Convergence", &[0]));
-                    attrs.push(text_attr("2D Boundary Condition Volume Check", "False"));
-                } else if path == "Plan Data/Plan Information" && courant {
-                    attrs.extend([
-                        attr_str(
-                            "Computation Time Courant Method",
-                            "Representative Length/Velocity",
-                        ),
-                        attr_f32("Computation Time Step Min Courant", 0.4),
-                        attr_f32("Computation Time Step Max Courant", 1.0),
-                        attr_i32("Computation Time Step Count To Double", 4),
-                        attr_i32("Computation Time Step Max Doubling", 2),
-                        attr_i32("Computation Time Step Max Halving", 3),
-                    ]);
-                }
+            if equation == "swe" {
+                swe(&mut file);
+            }
+            if by_courant {
+                courant(&mut file);
             }
             file
         };
@@ -717,7 +179,7 @@ fn every_time_loop_hands_on_its_flows() {
         let file = graph(&scratch, &format!("{name}.toml"), &text);
         for mode in ["wave", "stream"] {
             let out = scratch.path(&format!("{name}-{mode}"));
-            let more = [&["--dag-mode", mode], &*allow].concat();
+            let more = [["--dag-mode", mode], allow].concat();
             let (code, report) = dag(&file, &out, &more);
             assert_eq!(code, Some(0), "{name}: {report:#}");
             let hand_off = &report["solve_dag"]["hand_offs"][0];
@@ -836,10 +298,10 @@ fn a_reference_line_can_feed_a_plan() {
         let expected = from_file(&scratch, mode, &mid);
         assert_same(&out.join("b/storm-0.hdf"), &expected);
     }
-    let vram = ["--solver", "gpu-amg-vram"];
+    let vram = ["--solver", "gpu-amg-vram", "--check"];
     let (code, report) = dag(&file, &scratch.path("vram"), &vram);
-    assert_eq!(code, Some(3));
-    assert_eq!(report["refusals"][0]["key"], "dag.reference_line_on_vram");
+    assert_eq!(code, Some(0), "{report:#}");
+    assert_eq!(report["hand_offs"][0]["rows"], ROWS);
 }
 
 /// Two models that feed each other are refused before anything runs.
@@ -941,4 +403,56 @@ fn a_failed_node_stops_its_branch_only() {
         assert!(!out.join("b/storm-0.hdf").exists());
         assert!(out.join("c/storm-0.hdf").exists());
     }
+}
+
+/// Solves on lanes with threads of their own hand on and store the flows of solves without them.
+#[test]
+fn packed_lanes_change_no_result() {
+    let scratch = Scratch::new("lanes");
+    let up = write_plan(&scratch.path("up"), &plan(&wave(40.0)));
+    let down = write_plan(&scratch.path("down"), &plan(&wave(1.0)));
+    let graph = scratch.path("chain.toml");
+    std::fs::write(
+        &graph,
+        format!(
+            "[nodes.up]\nplan = {:?}\n[nodes.down]\nplan = {:?}\n\
+             [[edges]]\nfrom = \"up\"\nline = \"Out\"\nto = \"down\"\nto_line = \"In\"\n",
+            text(&up),
+            text(&down)
+        ),
+    )
+    .unwrap();
+    let plain = scratch.path("plain");
+    let (code, _) = dag(&graph, &plain, &["--dag-mode", "sequential"]);
+    assert!(matches!(code, Some(0 | 4)), "{code:?}");
+    for mode in ["wave", "stream"] {
+        let packed = scratch.path(mode);
+        let flags = ["--dag-mode", mode, "--cpu-pin", "auto"];
+        let lanes = ["--cpu-workers", "2", "--cpu-threads-per-worker", "1"];
+        let (code, report) = dag(&graph, &packed, &[flags, lanes].concat());
+        assert!(matches!(code, Some(0 | 4)), "{mode}: {code:?}\n{report}");
+        let report = &report["solve_dag"];
+        assert_eq!(report["jobs"], 2, "{mode}");
+        assert_eq!(report["cpu_packing"]["threads_per_worker"], 1, "{mode}");
+        for node in ["up", "down"] {
+            let result = Path::new(node).join("storm-0.hdf");
+            assert_same(&plain.join(&result), &packed.join(&result));
+        }
+    }
+    // The lanes decide how many solves run at once.
+    let refused = |more: &[&str]| {
+        let out = scratch.path("refused");
+        let args = [
+            "solve-dag",
+            "--graph",
+            text(&graph),
+            "--out-dir",
+            text(&out),
+        ];
+        let done = command(&[&args, more].concat());
+        assert_eq!(done.status.code(), Some(2), "{more:?}");
+        String::from_utf8(done.stderr).unwrap()
+    };
+    assert!(refused(&["--cpu-workers", "2", "--jobs", "2"]).contains("drop --jobs"));
+    assert!(refused(&["--cpu-pin", "none"]).contains("needs --cpu-workers"));
 }

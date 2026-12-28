@@ -1,7 +1,11 @@
 {
   "schema": "fast-unsteady-accuracy-tiers/v1",
-  "rule": "One entry per (route, solver, platform). The tier is the weakest native-HEC-RAS verdict (L1 bitwise, L2 within the L2 criteria) across the cited qualification rows for that combination. A combination without an entry, or with tier unqualified, reports unqualified. A solve that uses any unqualified feature reports unqualified whatever its entry says. Every entry cites at least one evidence record by SHA-256.",
+  "rule": "One entry per (route, solver, platform). The tier is the weakest native-HEC-RAS verdict (L1 bitwise, L2 within the L2 criteria) across the cited qualification rows for that combination. A combination without an entry, or with tier unqualified, reports unqualified. A solve that uses any unqualified feature reports unqualified whatever its entry says. Every entry cites at least one evidence record by SHA-256. An entry may list the capability keys of the rows it counts (features) and the keys a graded row used without reaching the tier (excluded, each with its reason); a solve that uses an excluded key, or a key outside the list, reports unqualified.",
   "evidence": {
+    "certified-pcg-20261227": {
+      "sha256": "8bc1ac7ff63eee63523d52d7a0263acae5b25e496ec7ba9a641176301e8ff420",
+      "description": "Strict native comparison reports and metrics for certified standalone CPU SWE-ELM in accuracy_tier_rows_pcg.json. Independent feature grants still lower the reported tier."
+    },
     "rescore-ce73515": {
       "sha256": "7eae40d2c1f13d368a09dbcbfe4d3270fef6512891fe711bbef846748bf9c9ba",
       "description": "Windows release-matrix native verdicts: 107 compare reports from the full gate of 2026-12-09, rescored with compare.py. 0 errors; 102 L1 / 5 L2 (BE17DirectOnly, fd-3r-pardiso-faer, fd-jh-pardiso-faer, fv-jh04-faer, fv-jh04-mkl). accuracy_tier_rows.json lists every report with the route and solver the CLI recorded for it."
@@ -25,9 +29,67 @@
     "aq-addendum": {
       "sha256": "9386c621b0c08b1c28ee296a507f50a0fb80bb8c312df65fac19f54ae7e8dfa9",
       "description": "Accelerator qualification (AQ) addendum, closed 2026-12-09, Linux x86_64 (oneMKL). SWE-ELM Chippewa p02: the Linux oneMKL CPU path is not at parity with native HEC-RAS (0.165771 ft, 314 wet/dry changes); the GPU AMG path is not qualified. Diffusion-wave GPU AMG qualified at L2."
+    },
+    "linux-dw-qualification": {
+      "sha256": "48b35142d4801fcb5b4fb08c46b90b480ebf6daf44799d642c7230085916856c",
+      "description": "Linux x86_64 qualification of the 2D-only diffusion wave: 18 rows (9 US Customary plans, oneMKL and faer, two threads, Rust math library) graded by compare.py against the HEC-RAS 7.0.2 Linux solver on one core, run through RAS Commander. 14 L2, 4 not at parity (rain on grid on an 87k-cell watershed mesh). accuracy_tier_rows_linux.json lists every row with its verdict and capability keys."
     }
   },
   "entries": [
+    {
+      "route": "2d_swe_elm",
+      "solver": "jacobi-pcg",
+      "platform": "windows-x86_64",
+      "tier": "L2",
+      "evidence": [
+        "certified-pcg-20261227"
+      ],
+      "basis": "1 rows graded L2 against native HEC-RAS 7.0.2 with the default certified settings. 702_A_swe",
+      "features": [
+        "bc.flow_hydrographs",
+        "bc.stage_hydrographs",
+        "engine.2d_swe_elm",
+        "event.2d_rainfall",
+        "event.gridded_precipitation",
+        "geometry.2d_flow_areas",
+        "geometry.bc_lines",
+        "geometry.no_cross_sections",
+        "ic.computed",
+        "plan.1d_finite_difference",
+        "plan.2d_only",
+        "ruleset.hecras_7_0",
+        "units.us_customary"
+      ]
+    },
+    {
+      "route": "2d_swe_elm",
+      "solver": "jacobi-pcg",
+      "platform": "linux-x86_64",
+      "tier": "L2",
+      "evidence": [
+        "certified-pcg-20261227"
+      ],
+      "basis": "2 rows graded L2 against native HEC-RAS 7.0.2 with the default certified settings. mid-2-10-5, mid-2-36-4",
+      "features": [
+        "bc.2d_normal_depth.swe_elm",
+        "bc.normal_depths",
+        "engine.2d_swe_elm",
+        "event.2d_rainfall",
+        "event.gridded_precipitation",
+        "geometry.2d_flow_areas",
+        "geometry.2d_infiltration.swe_elm",
+        "geometry.2d_mesh_authoring",
+        "geometry.2d_reference_output",
+        "geometry.auto_update_parameters",
+        "geometry.bc_lines",
+        "geometry.no_cross_sections",
+        "ic.computed",
+        "plan.1d_finite_difference",
+        "plan.2d_only",
+        "ruleset.hecras_7_0",
+        "units.us_customary"
+      ]
+    },
     {
       "route": "fd1d",
       "solver": "native-skyline",
@@ -123,6 +185,70 @@
       "tier": "unqualified",
       "evidence": ["aq-addendum"],
       "basis": "Unqualified for now. The earlier L2 for diffusion-wave GPU AMG came from the AQ addendum, on a build that was never distributed. It returns to L2 only with the release grade of the exact shipped plugin file, and the entry must then cite that receipt. Opt-in and experimental, capped at L2 once graded. A gpu-amg request in which the GPU solved no system reads amg, which has no entry and also reports unqualified. Needs a build with the gpu-amg feature."
+    },
+    {
+      "route": "2d_diffusion_wave",
+      "solver": "faer",
+      "platform": "linux-x86_64",
+      "tier": "L2",
+      "evidence": ["linux-dw-qualification"],
+      "basis": "6 rows: be18, chippewa-courant, chippewa, chippewa-usview, inflow78k, weise-usview, all L2. Not counted, because they use excluded keys: be06 (L2), rain87k-b (not at parity), rain87k (not at parity).",
+      "features": [
+        "bc.flow_hydrographs",
+        "bc.normal_depths",
+        "bc.stage_hydrographs",
+        "engine.2d_diffusion_wave",
+        "geometry.2d_flow_areas",
+        "geometry.2d_mesh_authoring",
+        "geometry.auto_update_parameters",
+        "geometry.bc_lines",
+        "geometry.no_cross_sections",
+        "geometry.structures",
+        "ic.computed",
+        "plan.1d_finite_difference",
+        "plan.2d_adaptive_time_step",
+        "plan.2d_only",
+        "plan.breach_ignored",
+        "ruleset.hecras_7_0",
+        "units.us_customary"
+      ],
+      "excluded": {
+        "event.2d_rainfall": "rain on grid is not qualified on Linux x86_64 with faer: two events on an 87k-cell watershed mesh differ from HEC-RAS 7.0.2 by more than 0.01 ft in 102 of 87,096 and 28 of 87,097 cells (flow and volume are within L2), while BaldEagle p06 is L2 (docs/linux-qualification.md)",
+        "event.gridded_precipitation": "rain on grid is not qualified on Linux x86_64 with faer: two events on an 87k-cell watershed mesh differ from HEC-RAS 7.0.2 by more than 0.01 ft in 102 of 87,096 and 28 of 87,097 cells (flow and volume are within L2), while BaldEagle p06 is L2 (docs/linux-qualification.md)",
+        "geometry.2d_reference_output": "reference lines and points are not qualified on Linux x86_64: the earlier qualification build omitted their series, and a missing water-surface or flow dataset is below L2 (6 water-surface and 2 flow datasets on the graded watershed plans) (docs/linux-qualification.md)"
+      }
+    },
+    {
+      "route": "2d_diffusion_wave",
+      "solver": "mkl",
+      "platform": "linux-x86_64",
+      "tier": "L2",
+      "evidence": ["linux-dw-qualification"],
+      "basis": "6 rows: be18, chippewa-courant, chippewa, chippewa-usview, inflow78k, weise-usview, all L2. Not counted, because they use excluded keys: be06 (L2), rain87k-b (not at parity), rain87k (not at parity).",
+      "features": [
+        "bc.flow_hydrographs",
+        "bc.normal_depths",
+        "bc.stage_hydrographs",
+        "engine.2d_diffusion_wave",
+        "geometry.2d_flow_areas",
+        "geometry.2d_mesh_authoring",
+        "geometry.auto_update_parameters",
+        "geometry.bc_lines",
+        "geometry.no_cross_sections",
+        "geometry.structures",
+        "ic.computed",
+        "plan.1d_finite_difference",
+        "plan.2d_adaptive_time_step",
+        "plan.2d_only",
+        "plan.breach_ignored",
+        "ruleset.hecras_7_0",
+        "units.us_customary"
+      ],
+      "excluded": {
+        "event.2d_rainfall": "rain on grid is not qualified on Linux x86_64 with mkl: two events on an 87k-cell watershed mesh differ from HEC-RAS 7.0.2 by more than 0.01 ft in 95 of 87,096 and 32 of 87,097 cells (flow and volume are within L2), while BaldEagle p06 is L2 (docs/linux-qualification.md)",
+        "event.gridded_precipitation": "rain on grid is not qualified on Linux x86_64 with mkl: two events on an 87k-cell watershed mesh differ from HEC-RAS 7.0.2 by more than 0.01 ft in 95 of 87,096 and 32 of 87,097 cells (flow and volume are within L2), while BaldEagle p06 is L2 (docs/linux-qualification.md)",
+        "geometry.2d_reference_output": "reference lines and points are not qualified on Linux x86_64: the earlier qualification build omitted their series, and a missing water-surface or flow dataset is below L2 (6 water-surface and 2 flow datasets on the graded watershed plans) (docs/linux-qualification.md)"
+      }
     }
   ]
 }

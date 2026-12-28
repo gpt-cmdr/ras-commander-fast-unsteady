@@ -110,6 +110,17 @@ pub struct Wind {
 }
 
 impl Wind {
+    #[cfg(test)]
+    pub(crate) fn test_record() -> Self {
+        Self {
+            times: vec![0.0, 100.0],
+            vx: vec![0.0, 10.0],
+            vy: vec![-2.0, -2.0],
+            density_ratio: 1.225e-3,
+            drag: DragLaw::Garratt,
+        }
+    }
+
     /// The plan's wind record, `None` when the plan has none. An `Err` names the part of the
     /// record outside the supported form: a raster with more than one cell, a reference frame
     /// other than Eulerian, an unknown drag law, an air density other than one constant.
@@ -274,13 +285,7 @@ mod tests {
 
     #[test]
     fn the_record_is_linear_in_time_and_held_beyond_its_rows() {
-        let wind = Wind {
-            times: vec![0.0, 100.0],
-            vx: vec![0.0, 10.0],
-            vy: vec![-2.0, -2.0],
-            density_ratio: 1.225e-3,
-            drag: DragLaw::Garratt,
-        };
+        let wind = Wind::test_record();
         assert_eq!(wind.velocity(-5.0), [0.0, -2.0]);
         assert_eq!(wind.velocity(50.0), [5.0, -2.0]);
         assert_eq!(wind.velocity(500.0), [10.0, -2.0]);

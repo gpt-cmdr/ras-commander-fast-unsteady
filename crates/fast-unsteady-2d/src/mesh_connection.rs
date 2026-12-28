@@ -4,20 +4,28 @@
 //! merges both maps' interior stations inside the centerline profile, and each segment and gate
 //! opening reports the perimeter cell that holds its start on each side.
 
+mod culvert;
+
 use crate::breach::{Input, Opening, Progress};
 use crate::coupling::dry_weir_variables;
 use crate::geometry::{FlowArea, Geometry};
 use crate::plan_gravity::plan_two_g;
-use crate::same_mesh_link::GateCoefficients;
+use crate::same_mesh_link::{GateCoefficients, lowest_run_middle};
 use crate::weir_connectivity::WeirConnectivityTable;
 use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_results::twod::{BreachRow, MeshLinkGeometry, MeshLinkSample};
+
+use culvert::CulvertFlows;
+pub(crate) use culvert::Culverts;
 
 const STRUCTURES: &str = "Geometry/Structures";
 const PROFILE: &str = "Geometry/Structures/Profile Data";
 const TABLES: &str = "Geometry/Structures/Table Info";
 const GATES: &str = "Geometry/Structures/Gate Groups/Attributes";
 const OPENINGS: &str = "Geometry/Structures/Gate Groups/Openings/Attributes";
+
+/// `Weir Shape` of a broad crest; the other form is `Ogee`.
+const BROAD_CRESTED: &str = "Broad Crested";
 
 /// Recorded as an unqualified feature by a 2D solve with [`TWO_MESH_CREST_LAWS_ENV`] on.
 pub const TWO_MESH_CREST_LAWS_FEATURE: &str = "output.two_mesh_crest_laws_unverified";
@@ -131,7 +139,7 @@ impl GateGroup {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct MeshConnection {
     pub name: String,
     pub node_pointer: i32,
@@ -152,6 +160,7 @@ pub struct MeshConnection {
     /// Headwater and tailwater cell of each saved segment.
     pub segment_cells: Vec<[usize; 2]>,
     pub gates: Vec<GateGroup>,
+    pub(crate) culverts: Option<Culverts>,
     /// [`TWO_MESH_CREST_LAWS_ENV`] is on.
     pub crest_laws: bool,
     /// [`TWO_MESH_DRY_HEAD_STOP_ENV`] is on.
@@ -251,6 +260,7 @@ impl MeshConnection {
             real("Weir Design EG Head")?,
         );
         let nodes = number("SNN ID")?;
+        let culvert_groups = number("Culvert Groups")?;
         let weir_decay_exponent = weir_decay_exponent(bundle)?;
         let mut result = Vec::new();
         for (id, item) in fields.iter().enumerate() {
@@ -355,6 +365,18 @@ impl MeshConnection {
                     openings,
                 });
             }
+            let culverts = if culvert_groups[id] != 0.0 {
+                Some(Culverts::read(
+                    bundle,
+                    geometry,
+                    &name,
+                    id,
+                    [&headwater, &tailwater],
+                    0.5 * two_g,
+                )?)
+            } else {
+                None
+            };
             result.push(MeshConnection {
                 name,
                 node_pointer: i32::try_from(nodes[id] as i64)
@@ -371,6 +393,7 @@ impl MeshConnection {
                 segment_stations,
                 segment_cells,
                 gates,
+                culverts,
                 crest_laws,
                 dry_head_stop,
             });
@@ -421,6 +444,8 @@ pub struct MeshExchange {
     pub headwater_areas: Vec<(usize, f32)>,
     pub tailwater_areas: Vec<(usize, f32)>,
     pub gate_cfs: f32,
+    /// What the culvert barrels move.
+    pub(crate) culverts: CulvertFlows,
     pub weir_cfs: f32,
     /// Transfer the headwater area books as outflow: the crest transfers of the headwater
     /// faces summed in float32, in face order, then the gate flow added (BaldEagle p18 Upper, 12,480 of 12,480 captured Windows 7.0.2 steps).
@@ -503,6 +528,15 @@ pub(crate) struct ExchangeBreach {
 }
 
 impl MeshExchange {
+    /// Flow of the gates, or of the culverts of a connection without gates.
+    pub(crate) fn outlet_cfs(&self) -> f32 {
+        if self.culverts.rows.is_empty() {
+            self.gate_cfs
+        } else {
+            self.culverts.total()
+        }
+    }
+
     /// Flow of a piping breach. The flow of an open one is in `weir_cfs`.
     pub(crate) fn pipe_cfs(&self) -> f32 {
         self.breach
@@ -632,6 +666,7 @@ impl MeshConnection {
     pub fn crest_pieces(&self) -> Result<Vec<CrestPiece>, String> {
         let crest = &self.crest;
         if !self.crest_laws
+            && !self.is_ungated_broad_crest()
             && crest
                 .windows(2)
                 .any(|pair| pair[0][0] != pair[1][0] && pair[0][1] != pair[1][1])
@@ -880,8 +915,15 @@ impl MeshConnection {
         lines[interval][usize::from((piece.start + piece.end) * 0.5 >= split)]
     }
 
+    /// Whether this is a broad crest without a gate group: with an ogee crest of approach ratio
+    /// 0.6, the crest forms compared with HEC-RAS 7.0.2 (`docs/linked-watersheds-dag.md`). A
+    /// gated one waits behind [`TWO_MESH_CREST_LAWS_ENV`].
+    pub(crate) fn is_ungated_broad_crest(&self) -> bool {
+        self.weir_shape == BROAD_CRESTED && self.gates.is_empty()
+    }
+
     fn crest_law(&self) -> CrestLaw {
-        if self.weir_shape == "Broad Crested" {
+        if self.weir_shape == BROAD_CRESTED {
             CrestLaw::BroadCrested
         } else {
             CrestLaw::Ogee {
@@ -1033,6 +1075,16 @@ impl MeshConnection {
                 MeshExchange::push(&mut gate_flows, hw, tw, q, area);
             }
         }
+        if let Some(culverts) = &self.culverts {
+            result.culverts = culverts.flows(
+                &self.name,
+                [&result.headwater_cells, &result.tailwater_cells],
+            )?;
+            for &(_, [hw, tw], q) in &result.culverts.barrels {
+                let (hw, tw) = (self.headwater.faces[hw], self.tailwater.faces[tw]);
+                MeshExchange::push(&mut gate_flows, hw, tw, q, 0.0);
+            }
+        }
         // The head-water faces count only crest and open-breach area for their velocity: on
         // BaldEagle p18 with the Dam breached (HEC-RAS 7.0.2), the head-water face that holds the
         // gates and the breach reports the face flow (gates included) over the breach and crest
@@ -1170,30 +1222,38 @@ impl MeshConnection {
             }
         }
         result.headwater_cfs =
-            result.flush(crest_flows, true) + result.gate_cfs + result.pipe_cfs();
+            result.flush(crest_flows, true) + result.outlet_cfs() + result.pipe_cfs();
         Ok(result)
     }
 
     /// Native `SA 2D Area Conn` geometry of this connection, with the station of its breach.
     pub fn output_geometry(&self, breach_station: Option<f32>) -> Result<MeshLinkGeometry, String> {
-        let [group] = self.gates.as_slice() else {
-            return Err(format!("{}: output requires one gate group", self.name));
+        let (gate_name, openings) = match (self.gates.as_slice(), &self.culverts) {
+            ([], _) => (String::new(), &[][..]),
+            ([group], None) => (group.name.clone(), group.openings.as_slice()),
+            _ => {
+                return Err(format!(
+                    "{}: output requires one gate group, culverts or neither",
+                    self.name
+                ));
+            }
         };
-        if group.openings.is_empty() {
+        if openings.is_empty() && !self.gates.is_empty() {
             return Err(format!("{}: gate group without openings", self.name));
         }
         let ids = |values: &[usize]| values.iter().map(|&v| v as i32).collect::<Vec<_>>();
         let sides = [&self.headwater, &self.tailwater];
-        let stations: Vec<f32> = group.openings.iter().map(|o| o.station).collect();
         Ok(MeshLinkGeometry {
             connection_name: self.name.clone(),
-            gate_name: group.name.clone(),
-            culvert: None,
+            gate_name,
+            culvert: self
+                .culverts
+                .as_ref()
+                .map(|culverts| culverts.output_groups(sides)),
             equation_weir: false,
             node_pointer: self.node_pointer,
             starting_station: self.segment_stations[0],
-            reference_station: breach_station
-                .unwrap_or(stations.iter().sum::<f32>() / stations.len() as f32),
+            reference_station: breach_station.unwrap_or_else(|| self.reference_station()),
             breach_station,
             face_points: sides.map(|side| ids(&side.face_points)),
             face_point_stations: sides.map(|side| side.stations.clone()),
@@ -1206,19 +1266,25 @@ impl MeshConnection {
                     .collect()
             }),
             gate_cells: [
-                group
-                    .openings
-                    .iter()
-                    .map(|o| o.headwater_cell as i32)
-                    .collect(),
-                group
-                    .openings
-                    .iter()
-                    .map(|o| o.tailwater_cell as i32)
-                    .collect(),
+                openings.iter().map(|o| o.headwater_cell as i32).collect(),
+                openings.iter().map(|o| o.tailwater_cell as i32).collect(),
             ],
             truncate_tailwater_cells_to_headwater: self.ruleset == RuleSet::Hecras66,
         })
+    }
+
+    /// The station `Structure Variables` refers its stages to: the mean gate station, the middle
+    /// of the culvert group with the lowest invert, or the middle of the lowest run of the crest
+    /// (BaldEagle p18 without its gates, HEC-RAS 7.0.2: 2550 ft for the notch from 2250 to
+    /// 2850 ft).
+    fn reference_station(&self) -> f32 {
+        if let Some(group) = self.gates.first() {
+            group.openings.iter().map(|o| o.station).sum::<f32>() / group.openings.len() as f32
+        } else if let Some(culverts) = &self.culverts {
+            culverts.reference_station
+        } else {
+            lowest_run_middle(&self.crest)
+        }
     }
 
     /// Reported face-point water surfaces of one side: the mean of two wet perimeter cells,
@@ -1256,14 +1322,22 @@ impl MeshConnection {
 
     /// One output row of the connection from the exchange evaluated for that step.
     pub fn result_sample(&self, exchange: &MeshExchange) -> MeshLinkSample {
-        let group = &self.gates[0];
-        let [stage, tail] = exchange.gate_stages;
-        let gate_submergence = if exchange.gate_cfs > 0.0 {
-            let ratio = (tail - group.invert).max(0.0) / (stage - group.invert);
-            ratio * exchange.gate_cfs / exchange.gate_cfs
+        let [stage, tail] = if self.gates.is_empty() {
+            let station = self.reference_station();
+            [
+                exchange.headwater_cells[self.headwater.interval(station)] as f32,
+                exchange.tailwater_cells[self.tailwater.interval(station)] as f32,
+            ]
         } else {
-            0.0
+            exchange.gate_stages
         };
+        let gate_submergence =
+            if let Some(group) = self.gates.first().filter(|_| exchange.gate_cfs > 0.0) {
+                let ratio = (tail - group.invert).max(0.0) / (stage - group.invert);
+                ratio * exchange.gate_cfs / exchange.gate_cfs
+            } else {
+                0.0
+            };
         let mut weir = dry_weir_variables(exchange.weir_cfs, self.ruleset);
         if !exchange.pieces.is_empty() {
             let mut width = 0.0_f32;
@@ -1319,6 +1393,8 @@ impl MeshConnection {
                 started_at: breach.progress.started_at,
             }
         });
+        // Native books the gate openings in the segments, the culvert barrels nowhere (derived
+        // BaldEagle Dam with three culvert groups: every segment reads its crest flow alone).
         for &(station, q) in &exchange.openings {
             segment_flows[self.segment(station)] += q;
         }
@@ -1327,8 +1403,12 @@ impl MeshConnection {
         }
         let cells = [&exchange.headwater_cells, &exchange.tailwater_cells]
             .map(|v| v.iter().map(|&z| z as f32).collect());
+        let outlets = exchange.outlet_cfs();
         MeshLinkSample {
-            culvert: None,
+            culvert: self
+                .culverts
+                .is_some()
+                .then(|| exchange.culverts.rows.clone()),
             gate: [
                 exchange.gate_cfs,
                 exchange.gate_opening,
@@ -1338,11 +1418,11 @@ impl MeshConnection {
                 gate_submergence,
             ],
             structure: [
-                exchange.gate_cfs + exchange.weir_cfs + pipe,
+                outlets + exchange.weir_cfs + pipe,
                 exchange.weir_cfs,
                 structure_stages[0],
                 structure_stages[1],
-                exchange.gate_cfs,
+                outlets,
             ],
             breach,
             weir,
@@ -1658,20 +1738,64 @@ fn crest_intersection(x: [f32; 2], water: [f32; 2], sill: [f32; 2]) -> Option<(f
 
 /// Free-flow correction and submergence curve of a crest.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum CrestLaw {
+pub(crate) enum CrestLaw {
     Ogee { design_head: f32 },
     BroadCrested,
 }
 
-/// Discharge of one ogee piece with its wetted stations, end stages and mean heads.
-struct OgeeFlow {
-    discharge: f32,
+/// A wetted piece of a broad crest between two sloping water lines.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BroadPiece {
+    pub(crate) discharge: f32,
+    pub(crate) stations: [f32; 2],
+    /// Upper water, lower water and crest at the wetted ends.
+    pub(crate) water: [f32; 2],
+    pub(crate) tail: [f32; 2],
+    pub(crate) sill: [f32; 2],
+    /// Lower over upper mean water above the mean crest, 0 to 1.
+    pub(crate) submergence: f32,
+}
+
+/// [`ogee_piece`] with the broad-crested law; the lines are `[slope, intercept]`.
+pub(crate) fn broad_crested_piece(
     stations: [f32; 2],
+    crest: [f32; 2],
+    coefficient: f32,
+    decay: f32,
     water: [f32; 2],
-    mean_head: f32,
-    mean_tail: f32,
     tail: [f32; 2],
-    sill: [f32; 2],
+) -> Option<BroadPiece> {
+    let law = CrestLaw::BroadCrested;
+    let flow = ogee_piece(stations, crest, coefficient, law, false, decay, water, tail)?;
+    let sill = (flow.sill[0] + flow.sill[1]) * 0.5;
+    Some(BroadPiece {
+        discharge: flow.discharge,
+        stations: flow.stations,
+        water: flow.water,
+        tail: flow.tail,
+        sill: flow.sill,
+        submergence: ((flow.mean_tail - sill) / flow.mean_head).clamp(0.0, 1.0),
+    })
+}
+
+/// Discharge of one ogee piece with its wetted stations, end stages and mean heads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OgeeFlow {
+    pub(crate) discharge: f32,
+    pub(crate) stations: [f32; 2],
+    pub(crate) water: [f32; 2],
+    pub(crate) mean_head: f32,
+    pub(crate) mean_tail: f32,
+    pub(crate) tail: [f32; 2],
+    pub(crate) sill: [f32; 2],
+}
+
+impl OgeeFlow {
+    /// Flow area, from the two end heads.
+    pub(crate) fn area(&self) -> f32 {
+        let [start, end] = [0, 1].map(|k| self.water[k] - self.sill[k]);
+        (self.stations[1] - self.stations[0]) * ((start + end) * 0.5)
+    }
 }
 
 /// Assumption: the submergence ratio above which the relative head is taken from the ratio.
@@ -1679,14 +1803,14 @@ const RATIO_HEAD_ABOVE: f32 = 0.95;
 /// Assumption: the least design head (ft) that takes the free ogee correction.
 const LEAST_DESIGN_HEAD_FT: f32 = 0.01;
 
-/// Ogee piece discharge with its wetted stations and mean head.
+/// Crest piece discharge with its wetted stations and mean head.
 ///
 /// A partly wet piece is first clipped at the station where its water line meets the crest.
 /// The discharge then uses the head at the clipped start, so a piece wetted only
 /// towards its end carries no flow, as native reports. The submergence factor is raised to
 /// `decay`, the plan's weir submergence decay exponent.
 #[allow(clippy::too_many_arguments)]
-fn ogee_piece(
+pub(crate) fn ogee_piece(
     [start, end]: [f32; 2],
     [left, right]: [f32; 2],
     coefficient: f32,
@@ -1719,10 +1843,9 @@ fn ogee_piece(
             sill[dry] = stage;
         }
     }
-    // Behind the switch the tail water stays that of the uncut piece when a dry end is cut
-    // away (an assumption).
-    let tail_stations = if native_ties { [start, end] } else { x };
-    let tail = tail_stations.map(|x| tail_slope * x + tail_intercept);
+    // The tail water is read at the ends of the whole piece, also where a dry end is cut away,
+    // as HEC-RAS 7.0.2 does on every crest piece.
+    let tail = [start, end].map(|x| tail_slope * x + tail_intercept);
     let pow = crate::native_pow::pow32;
     // Native forms the mean head from the mean water stage, not from the two end heads.
     let mean_water = (water[0] + water[1]) * 0.5;
@@ -1826,6 +1949,7 @@ mod tests {
             segment_stations: (0..=n).map(|i| 100.0 * i as f32).collect(),
             segment_cells: (0..n).map(|i| [i, i]).collect(),
             gates: Vec::new(),
+            culverts: None,
             crest_laws: false,
             dry_head_stop: false,
         }
@@ -1846,6 +1970,79 @@ mod tests {
         // Both under the crest, or the head water alone over it, are not stopped.
         assert_eq!(run(&link, 18.0, 19.0).unwrap().weir_cfs, 0.0);
         assert!(run(&link, 22.0, 19.0).unwrap().weir_cfs > 0.0);
+    }
+
+    /// A connection without gates (derived BaldEagle p18, HEC-RAS 7.0.2) writes no gate output,
+    /// refers its stages to the middle of the lowest run of the crest and may have a broad crest
+    /// with sloping spans; an ogee crest with a sloping span stays refused.
+    #[test]
+    fn an_ungated_connection_has_a_weir_only_layout() {
+        let mut link = connection(&[10.0; 3], &[10.0; 3]);
+        link.crest = vec![[0.0, 30.0], [100.0, 20.0], [200.0, 20.0], [300.0, 30.0]];
+        let error = link.crest_pieces().unwrap_err();
+        assert!(error.contains("sloped crest spans"), "{error}");
+        link.weir_shape = super::BROAD_CRESTED.into();
+        let pieces = link.crest_pieces().unwrap();
+        assert_eq!(pieces.first().unwrap().crest[0], 30.0);
+
+        let geometry = link.output_geometry(None).unwrap();
+        assert_eq!(geometry.gate_name, "");
+        assert!(geometry.gate_cells.iter().all(Vec::is_empty));
+        assert!(geometry.culvert.is_none());
+        assert_eq!(geometry.reference_station, 150.0);
+
+        let (head, tail) = ([24.0, 25.0, 24.0], [12.0, 13.0, 12.0]);
+        let exchange = link
+            .exchange(&pieces, 0.0, &head, &tail, [&head, &tail], None)
+            .unwrap();
+        assert!(exchange.weir_cfs > 0.0);
+        assert_eq!(exchange.outlet_cfs(), 0.0);
+        let sample = link.result_sample(&exchange);
+        assert!(sample.culvert.is_none());
+        assert_eq!(
+            sample.structure[..4],
+            [exchange.weir_cfs, exchange.weir_cfs, 25.0, 13.0]
+        );
+        assert_eq!(sample.gate[0], 0.0);
+    }
+
+    /// A broad crest with a gate group is not among the compared forms.
+    #[test]
+    fn only_an_ungated_broad_crest_is_compared() {
+        let mut link = connection(&[10.0], &[10.0]);
+        assert!(!link.is_ungated_broad_crest());
+        link.weir_shape = super::BROAD_CRESTED.into();
+        assert!(link.is_ungated_broad_crest());
+    }
+
+    #[test]
+    fn a_partly_wet_piece_reads_the_tail_water_at_both_ends_of_the_whole_piece() {
+        use super::{CrestLaw, ogee_piece};
+        // The crest falls from 40 ft to 0 over 40 ft; water at 10 ft wets the last 10 ft.
+        // `tail` holds the tail water at the dry and at the wet end.
+        let flow = |tail: [f32; 2]| {
+            ogee_piece(
+                [0.0, 40.0],
+                [40.0, 0.0],
+                2.6,
+                CrestLaw::Ogee { design_head: 5.0 },
+                false,
+                1.0,
+                [0.0, 10.0],
+                [(tail[1] - tail[0]) / 40.0, tail[0]],
+            )
+            .unwrap()
+        };
+        let level = flow([8.0, 8.0]);
+        assert_eq!(level.stations, [30.0, 40.0]);
+        // Only the mean of the two ends counts, and the dry end counts as much as the wet one.
+        for tail in [[6.0, 10.0], [10.0, 6.0]] {
+            let sloped = flow(tail);
+            assert_eq!(sloped.stations, level.stations);
+            assert!((sloped.mean_tail - 8.0).abs() < 1e-5);
+            assert!((sloped.discharge / level.discharge - 1.0).abs() < 1e-5);
+        }
+        assert!(flow([9.0, 8.0]).discharge < level.discharge);
     }
 
     #[test]

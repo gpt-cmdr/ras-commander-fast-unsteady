@@ -200,6 +200,15 @@ fn invalid(msg: &str) -> (FfiStatus, String) {
     (FfiStatus::InvalidArg, msg.to_string())
 }
 
+pub(crate) fn check_row_ptr(row_ptr: &[i32]) -> EnsResult<()> {
+    if row_ptr.first() != Some(&0) || row_ptr.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(invalid(
+            "upper CSR must start at zero and have nonempty, increasing rows",
+        ));
+    }
+    Ok(())
+}
+
 impl EnsembleSolver {
     /// Create a handle; fails with `NoDevice` when the plugin lacks the ensemble exports.
     pub fn new(lib: &AgmgLibrary, cfg: &CudaEnsConfig) -> EnsResult<Self> {
@@ -256,6 +265,7 @@ impl EnsembleSolver {
             .checked_sub(1)
             .filter(|&n| n > 0)
             .ok_or_else(|| invalid("row_ptr must hold n + 1 >= 2 entries"))?;
+        check_row_ptr(row_ptr)?;
         let nnz = usize::try_from(row_ptr[n]).map_err(|_| invalid("negative nnz"))?;
         if col_idx.len() != nnz || nnz == 0 {
             return Err(invalid("col_idx length must equal row_ptr[n]"));

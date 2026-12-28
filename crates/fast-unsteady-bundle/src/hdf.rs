@@ -3,7 +3,12 @@
 //! specification, datatype message), so only fixed-point, floating-point and fixed-string scalars
 //! and arrays are decoded; anything else is reported as `Other`.
 
+mod input;
+
+use crate::units::Quantity;
+use hdf5_reader::storage::{BytesStorage, DynStorage, MmapStorage};
 use hdf5_reader::{Dataset, Hdf5File, group::Group, messages::dataspace::DataspaceType};
+pub use input::{MappedInput, can_map_file};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -127,6 +132,37 @@ pub fn decode(dt: &[u8], raw: &[u8], count: usize, scalar: bool) -> Value {
     }
 }
 
+/// One attribute of the object at `object` of an SI plan, in the US Customary view: a float
+/// converts as its quantity ([`crate::units::attribute`]), and a value that was stored in
+/// binary32 stays a binary32 value.
+fn us_attribute(object: &str, name: &str, value: &mut Value) {
+    let convert = |quantity: Quantity, v: f64| {
+        if quantity == Quantity::Same {
+            v
+        } else if f64::from(v as f32) == v {
+            f64::from(quantity.to_us_f32(v as f32))
+        } else {
+            quantity.to_us(v)
+        }
+    };
+    match value {
+        Value::Float(v) => *v = convert(crate::units::attribute(object, name), *v),
+        Value::Floats(values) => {
+            let quantity = crate::units::attribute(object, name);
+            for v in values {
+                *v = convert(quantity, *v);
+            }
+        }
+        Value::Text(text) => {
+            let seen = crate::units::attribute_text(object, name, text);
+            if seen != text {
+                *text = seen.to_owned();
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Attributes of a group or dataset, by name.
 pub fn attrs_of(raw: Vec<hdf5_reader::RawAttribute>) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
@@ -213,11 +249,18 @@ fn raw_attrs(raw: Vec<hdf5_reader::RawAttribute>) -> RawAttrs {
 /// An open file with path navigation.
 pub struct H5 {
     pub file: Hdf5File,
+    /// Original path on disk, when opened from a file (used by opt-in `.fumesh` cache).
+    source_path: Option<std::path::PathBuf>,
+    /// Complete bytes, including a possible user block skipped by Hdf5File::storage().
+    source: DynStorage,
+    mapped: Option<input::MappedInput>,
     /// Children of every group visited, by group path. Path lookups otherwise re-parse every
     /// level's member headers on each call (`Model::from_bundle` makes about 60 lookups).
     members_cache: Mutex<HashMap<String, Arc<Members>>>,
     /// Logical bytes of datasets read through the fast chunked path, by path.
     raw_cache: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    /// Present the float values of an SI plan in US Customary units ([`crate::units`]).
+    us_view: bool,
 }
 
 type Members = (Vec<Group>, Vec<Dataset>);
@@ -228,16 +271,98 @@ pub enum Node {
     Dataset(Box<Dataset>),
 }
 
+/// Files at or above this threshold are opened via read-only memory map (`MmapStorage`) so large
+/// 2D plan HDFs (500 MB – 3 GB+) open in <1 ms without eagerly copying unused hydraulic tables
+/// into RAM. Smaller files keep the one-shot `std::fs::read` path.
+const MMAP_THRESHOLD_BYTES: u64 = 16 << 20;
+
 impl H5 {
     pub fn open(path: &std::path::Path) -> Result<Self> {
+        if std::fs::metadata(path).map_err(err)?.len() >= MMAP_THRESHOLD_BYTES
+            && let Some((mapped, mmap)) = input::MappedInput::open(path)
+        {
+            let h5 = Self::from_storage(path, Arc::new(MmapStorage::new(mmap)), Some(mapped))?;
+            h5.verify_source()?;
+            return Ok(h5);
+        }
+        Self::open_in_memory(path)
+    }
+
+    /// Own the complete file so replacing it in place cannot invalidate this view.
+    pub fn open_in_memory(path: &std::path::Path) -> Result<Self> {
+        let source = BytesStorage::new(std::fs::read(path).map_err(err)?);
+        Self::from_storage(path, Arc::new(source), None)
+    }
+
+    fn from_storage(
+        path: &std::path::Path,
+        source: DynStorage,
+        mapped: Option<input::MappedInput>,
+    ) -> Result<Self> {
         Ok(Self {
-            // Whole-file read, then parse from memory: the reader's many small positioned reads
-            // were a large share of end-to-end time (samply profile). Plan HDFs are small.
-            // `from_vec` keeps the buffer; `from_bytes` copied it once more.
-            file: Hdf5File::from_vec(std::fs::read(path).map_err(err)?).map_err(err)?,
+            file: Hdf5File::from_storage(source.clone()).map_err(err)?,
+            source_path: Some(path.to_path_buf()),
+            source,
+            mapped,
             members_cache: Mutex::new(HashMap::new()),
             raw_cache: Mutex::new(HashMap::new()),
+            us_view: false,
         })
+    }
+
+    /// Verify the path still names the mapped input, with unchanged length and mtime.
+    /// Call after solving, before publishing. This cannot make concurrent truncation safe.
+    pub fn verify_source(&self) -> Result<()> {
+        if let (Some(mapped), Some(path)) = (&self.mapped, self.source_path()) {
+            mapped.verify(path)?;
+        }
+        Ok(())
+    }
+
+    /// Release the HDF buffers while keeping a mapped input's identity for a
+    /// final check after a long solve or several independent decoding passes.
+    pub fn into_mapped_input(self) -> Option<MappedInput> {
+        self.mapped
+    }
+
+    /// Raw bytes of this exact open snapshot, including any HDF5 user block.
+    pub fn source_storage(&self) -> &dyn hdf5_reader::storage::Storage {
+        self.source.as_ref()
+    }
+
+    /// From here on, read the float values of this SI plan in US Customary units, as HEC-RAS
+    /// converts them when it reads the plan ([`crate::units`]): every float dataset, float
+    /// compound member and float attribute read through this file. Integer and text values, and
+    /// the comparisons of stored bytes ([`Self::difference`], [`Self::canonical`]), are the
+    /// file's own. A float dataset or compound member the units module does not name is refused.
+    pub fn present_si_as_us_customary(&mut self) {
+        self.us_view = true;
+    }
+
+    /// Whether float values are converted from SI units as they are read.
+    pub fn presents_us_customary_view(&self) -> bool {
+        self.us_view
+    }
+
+    fn si_columns(&self, path: &str, shape: &[u64]) -> Result<Option<&'static [Quantity]>> {
+        if !self.us_view {
+            return Ok(None);
+        }
+        let name = path.trim_matches('/');
+        let columns = crate::units::dataset(name)
+            .ok_or_else(|| format!("{name}: no SI unit conversion is defined for this dataset"))?;
+        if columns.len() > 1 && shape.last().copied() != Some(columns.len() as u64) {
+            return Err(format!(
+                "{name}: {} columns expected for the SI unit conversion, shape {shape:?}",
+                columns.len()
+            ));
+        }
+        Ok(Some(columns))
+    }
+
+    /// The source HDF5 path on disk, if opened from a file.
+    pub fn source_path(&self) -> Option<&std::path::Path> {
+        self.source_path.as_deref()
     }
 
     pub fn root(&self) -> Result<Group> {
@@ -302,11 +427,18 @@ impl H5 {
 
     /// Attributes of the object at `path` (empty when absent).
     pub fn attrs(&self, path: &str) -> Result<BTreeMap<String, Value>> {
-        Ok(match self.find(path)? {
+        let mut attrs = match self.find(path)? {
             Some(Node::Group(g)) => attrs_of(g.raw_attributes().map_err(err)?),
             Some(Node::Dataset(d)) => attrs_of(d.raw_attributes().map_err(err)?),
             None => BTreeMap::new(),
-        })
+        };
+        if self.us_view {
+            let object = path.trim_matches('/');
+            for (name, value) in &mut attrs {
+                us_attribute(object, name, value);
+            }
+        }
+        Ok(attrs)
     }
 
     /// A dataset's logical bytes. Native v1-B-tree deflate layouts take the fast chunked read
@@ -345,6 +477,80 @@ impl H5 {
     /// one file is still a difference, as it is kept in that file only.
     pub fn mesh_difference(&self, other: &H5, path: &str) -> Result<Option<String>> {
         self.compare(other, path, true)
+    }
+
+    /// Append a record of the object at `path` to `out`, equal for two files exactly when
+    /// [`H5::difference`] finds none between them: every group and dataset by path, with its
+    /// attributes (name, datatype, dataspace and bytes) and, for a dataset, its datatype, shape
+    /// and logical bytes. `skip` leaves out an object (`skip(path, None)`), or one attribute of
+    /// it (`skip(path, Some(name))`). Every field carries its length, so no two trees run
+    /// together.
+    pub fn canonical(
+        &self,
+        path: &str,
+        skip: &dyn Fn(&str, Option<&str>) -> bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        fn shape(out: &mut Vec<u8>, dims: &[u64]) {
+            out.extend_from_slice(&(dims.len() as u64).to_le_bytes());
+            out.extend(dims.iter().flat_map(|d| d.to_le_bytes()));
+        }
+        fn attributes(out: &mut Vec<u8>, attrs: &RawAttrs) {
+            out.extend_from_slice(&(attrs.len() as u64).to_le_bytes());
+            for (name, (datatype, dims, simple, null, bytes)) in attrs {
+                field(out, name.as_bytes());
+                field(out, datatype);
+                shape(out, dims);
+                out.extend([u8::from(*simple), u8::from(*null)]);
+                field(out, bytes);
+            }
+        }
+        if skip(path, None) {
+            return Ok(());
+        }
+        let node = self.find(path)?;
+        out.push(match &node {
+            None => 0,
+            Some(Node::Group(_)) => 1,
+            Some(Node::Dataset(_)) => 2,
+        });
+        field(out, path.as_bytes());
+        let kept = |raw| {
+            let mut attrs = raw_attrs(raw);
+            attrs.retain(|name, _| !skip(path, Some(name)));
+            attrs
+        };
+        match node {
+            None => {}
+            Some(Node::Group(g)) => {
+                attributes(out, &kept(g.raw_attributes().map_err(err)?));
+                let (groups, datasets) = g.members().map_err(err)?;
+                let mut names: Vec<_> = groups.iter().map(|g| g.name().to_owned()).collect();
+                names.extend(datasets.iter().map(|d| d.name().to_owned()));
+                names.sort();
+                for name in names {
+                    let child = if path.is_empty() {
+                        name
+                    } else {
+                        format!("{path}/{name}")
+                    };
+                    self.canonical(&child, skip, out)?;
+                }
+                // The end of this group's members.
+                out.push(3);
+            }
+            Some(Node::Dataset(d)) => {
+                attributes(out, &kept(d.raw_attributes().map_err(err)?));
+                field(out, &d.raw_datatype().map_err(err)?);
+                shape(out, d.shape());
+                field(out, &self.raw_bytes(path, &d)?);
+            }
+        }
+        Ok(())
     }
 
     fn compare(&self, other: &H5, path: &str, skip_stamps: bool) -> Result<Option<String>> {
@@ -439,12 +645,17 @@ impl H5 {
     /// Reads a little-endian 32-bit float dataset: (shape, row-major values).
     pub fn f32_array(&self, path: &str) -> Result<(Vec<u64>, Vec<f32>)> {
         let (shape, raw) = self.numeric_raw(path, 1, 4)?;
-        let v = raw
+        let mut v: Vec<f32> = raw
             .as_chunks::<4>()
             .0
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect();
+        if let Some(columns) = self.si_columns(path, &shape)? {
+            for (index, value) in v.iter_mut().enumerate() {
+                *value = columns[index % columns.len()].to_us_f32(*value);
+            }
+        }
         Ok((shape, v))
     }
 
@@ -457,12 +668,17 @@ impl H5 {
     /// Reads a little-endian 64-bit float dataset: (shape, row-major values).
     pub fn f64_array(&self, path: &str) -> Result<(Vec<u64>, Vec<f64>)> {
         let (shape, raw) = self.numeric_raw(path, 1, 8)?;
-        let values = raw
+        let mut values: Vec<f64> = raw
             .as_chunks::<8>()
             .0
             .iter()
             .map(|bytes| f64::from_le_bytes(*bytes))
             .collect();
+        if let Some(columns) = self.si_columns(path, &shape)? {
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = columns[index % columns.len()].to_us(*value);
+            }
+        }
         Ok((shape, values))
     }
 
@@ -502,6 +718,24 @@ impl H5 {
         Ok((shape, raw))
     }
 
+    /// The `Use Momentum` option of each culvert or gate group in `path`. HEC-RAS 6.6 has no such
+    /// option and writes no such member, so every group reads as off.
+    pub fn momentum_option(&self, path: &str) -> Result<Vec<f64>> {
+        const OPTION: &str = "Use Momentum";
+        let d = self
+            .dataset(path)?
+            .ok_or_else(|| format!("missing dataset {path}"))?;
+        let members = compound_members(&d.raw_datatype().map_err(err)?)?;
+        if members.iter().any(|m| m.name == OPTION) {
+            return self.compound_number(path, OPTION);
+        }
+        let rows = self
+            .shape(path)?
+            .and_then(|s| s.first().copied())
+            .unwrap_or(0);
+        Ok(vec![0.0; rows as usize])
+    }
+
     /// Reads one numeric member (f32 or i32/u8 integer) of a compound dataset as f64 per record.
     pub fn compound_number(&self, path: &str, field: &str) -> Result<Vec<f64>> {
         let d = self
@@ -516,12 +750,23 @@ impl H5 {
             .ok_or_else(|| format!("{path}: no compound member {field}"))?;
         let raw = self.raw_bytes(path, &d)?;
         let n = raw.len().checked_div(size).unwrap_or(0);
+        // A float member of an SI plan converts as its quantity; integers are counts and indexes.
+        let quantity = if self.us_view && m.class == 1 {
+            let name = path.trim_matches('/');
+            crate::units::compound_member(name, field).ok_or_else(|| {
+                format!("{name}: no SI unit conversion is defined for member {field}")
+            })?
+        } else {
+            Quantity::Same
+        };
         (0..n)
             .map(|r| {
                 let b = &raw[r * size + m.offset..r * size + m.offset + m.size];
                 Ok(match (m.class, m.size) {
-                    (1, 4) => f64::from(f32::from_le_bytes(b.try_into().unwrap())),
-                    (1, 8) => f64::from_le_bytes(b.try_into().unwrap()),
+                    (1, 4) => {
+                        f64::from(quantity.to_us_f32(f32::from_le_bytes(b.try_into().unwrap())))
+                    }
+                    (1, 8) => quantity.to_us(f64::from_le_bytes(b.try_into().unwrap())),
                     (0, 4) => f64::from(i32::from_le_bytes(b.try_into().unwrap())),
                     (0, 1) => f64::from(b[0]),
                     (0, 2) => f64::from(i16::from_le_bytes(b.try_into().unwrap())),

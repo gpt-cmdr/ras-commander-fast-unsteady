@@ -179,6 +179,7 @@ fn p18v_report() {
             face_eddy_viscosity: true,
             summary_face_shear: true,
             cell_velocity: true,
+            ..Default::default()
         });
     if let Ok(hours) = std::env::var("FAST_UNSTEADY_ADDL_HOURS") {
         let hours: i64 = hours.parse().unwrap();

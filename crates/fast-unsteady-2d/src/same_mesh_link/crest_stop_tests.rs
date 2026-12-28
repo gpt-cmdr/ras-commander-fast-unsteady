@@ -54,6 +54,15 @@ pub(super) fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, Flow
     (link, two_cell_area())
 }
 
+/// A crest whose overflow the mesh faces carry leaves the step-start active grid alone; one with
+/// a gate seeds it.
+#[test]
+fn only_a_connection_with_outlets_seeds_the_active_grid() {
+    let seeds = |gated| -> Vec<usize> { link(101.0, false, gated).0.active_grid_seeds().collect() };
+    assert!(seeds(false).is_empty());
+    assert_eq!(seeds(true), [0, 1]);
+}
+
 #[test]
 fn the_opt_in_reads_a_stepped_face_above_its_last_knot() {
     let (mut link, area) = link(101.0, true, false);
@@ -81,6 +90,38 @@ fn the_section_above_the_crest_top_grows_by_the_face_width() {
             "{above}: {radius}"
         );
     }
+}
+
+/// A 2 ft opening in a level 104 ft crest over 10 ft. Cut to 103 ft, the 0.5 ft knots land on the
+/// crest, and above it only the opening conveys; cut to 103.2 ft, they pass it, and the whole face
+/// does (derived Chippewa_2D p02 breaches, HEC-RAS 7.0.2).
+#[test]
+fn crest_at_the_last_knot_adds_nothing_above_it() {
+    let at = |bottom: f32, water: f64| {
+        let crest = [
+            [0.0, 104.0],
+            [4.0, 104.0],
+            [4.0, bottom],
+            [6.0, bottom],
+            [6.0, 104.0],
+            [10.0, 104.0],
+        ];
+        let knots = crest_knots(&crest, 0.0, 10.0).unwrap();
+        let table = section_table(&clip_profile(&crest, 0.0, 10.0), &knots, 0.06);
+        let (h, _) = crate::htab::face_section(&table, 10.0, water, 1.0);
+        (*knots.last().unwrap(), h.area, h.perimeter)
+    };
+    let close = |(knot, area, perimeter): (f32, f64, f64), expected: [f64; 3]| {
+        let found = [f64::from(knot), area, perimeter];
+        let near = found
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 1e-4);
+        assert!(near, "{found:?} {expected:?}");
+    };
+    close(at(103.0, 105.0), [104.0, 4.0, 4.0]);
+    close(at(103.0, 109.0), [104.0, 12.0, 4.0]);
+    close(at(103.2, 105.0), [104.2, 11.6, 11.6]);
 }
 
 /// Both cells at `stage`: the face reads that stage.
@@ -169,7 +210,7 @@ fn the_opt_in_zeros_only_the_initial_ungated_segment_flow() {
         let flow = [0.0, 0.0, 6.0];
         link.result_sample(
             (&area, &CellBeds::of(&area.mesh)),
-            &stage,
+            [&stage; 2],
             &stage,
             &stage,
             &flow,
@@ -189,6 +230,15 @@ fn the_opt_in_zeros_only_the_initial_ungated_segment_flow() {
     assert_eq!(sample(&link, 1.0), reference);
 }
 
+fn outlet(link: &SameMeshLink, area: &FlowArea, stage: &[f64]) -> Transfer {
+    let water = WeirWater {
+        stage,
+        start: stage,
+        beds: &CellBeds::of(&area.mesh),
+    };
+    link.outlet_transfers(area, water, 1.0).unwrap()[0]
+}
+
 #[test]
 fn a_stepped_gate_face_keeps_its_crest_table_and_is_checked() {
     let (link, area) = link(101.0, true, true);
@@ -196,12 +246,10 @@ fn a_stepped_gate_face_keeps_its_crest_table_and_is_checked() {
     // the last knot like any other stepped face.
     let stop = check(&link, &area, 110.0, 1.0).unwrap_err();
     assert!(stop.starts_with(CREST_ABOVE_LAST_KNOT_KEY), "{stop}");
-    let transfer = link
-        .outlet_transfers(&area, &[105.0, 100.0, 105.0, 100.0], 1.0)
-        .unwrap()[0];
+    let transfer = outlet(&link, &area, &[105.0, 100.0, 105.0, 100.0]);
     assert!(matches!(
         transfer.mode,
-        TransferMode::AddBetweenCells { downstream_slope } if downstream_slope == 0.0
+        TransferMode::AddBetweenCells { cells } if cells == area.mesh.faces[transfer.face].cells
     ));
 }
 
@@ -211,7 +259,7 @@ fn the_graded_submerged_band_runs_and_states_beyond_it_stop() {
     // Head 5 ft and tail 4 ft above the 100 ft invert with a 2 ft opening: submergence 0.8.
     let submerged = [105.0, 104.0, 105.0, 104.0];
     let free = [105.0, 100.0, 105.0, 100.0];
-    let evaluate = |stage: &[f64]| link.outlet_transfers(&area, stage, 1.0).unwrap()[0];
+    let evaluate = |stage: &[f64]| outlet(&link, &area, stage);
     let [low, high] = [evaluate(&submerged), evaluate(&free)];
     assert!(low.discharge > 0.0 && low.discharge < high.discharge);
     assert_eq!((low.face, low.cell, low.sign), (2, 0, 1.0));
@@ -235,9 +283,7 @@ fn a_gate_holds_its_flow_without_a_tangent_at_every_head() {
     // Weir flow through the 2 ft opening (head 1.5 ft), the band (2.2 ft), and free and submerged
     // flow under the gate (5 ft).
     for (head, tail) in [(101.5, 99.0), (102.2, 99.0), (105.0, 99.0), (105.0, 104.0)] {
-        let t = link
-            .outlet_transfers(&area, &[head, tail, head, tail], 1.0)
-            .unwrap()[0];
+        let t = outlet(&link, &area, &[head, tail, head, tail]);
         assert!(t.discharge > 0.0, "{head}");
         assert_eq!(t.slope, 0.0, "{head}");
     }

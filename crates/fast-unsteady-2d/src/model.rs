@@ -9,9 +9,14 @@ pub(crate) mod fv_lateral;
 mod lateral;
 mod regions;
 pub(crate) mod slab;
+pub(crate) mod warmup_rows;
 pub(crate) use regions::RegionRun;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(feature = "gpu-amg")]
 pub(crate) mod vram_dw;
+#[cfg(feature = "gpu-amg")]
+mod vram_rows;
 pub use adaptive_run::{CourantOutput, StepCourant};
 use connections::ConnectionStepper;
 pub use direct::{
@@ -25,7 +30,6 @@ use crate::adaptive::NativeCourantControls;
 use crate::bench_window::Progress;
 use crate::boundary::{self, BoundaryKind, BoundaryLine, InternalLine};
 use crate::breach::Progress as BreachProgress;
-use crate::cell_beds::CellBeds;
 pub use crate::coupling::ConnectionSample;
 use crate::coupling::{PoolConnection, PoolRun, Series, warmup_outflow_fraction};
 use crate::dw::InteriorFlux;
@@ -47,20 +51,23 @@ use crate::same_mesh::STOP_KEYS;
 use crate::same_mesh_breach::BreachState;
 use crate::same_mesh_link::{SameMeshLink, StructureFlux};
 use crate::start_row::{FlowRow, StartFlows, StartRow};
+use crate::volume_balance::VolumeBalance;
 use fast_unsteady_bundle::capability::{Admissions, INITIAL_CONDITIONS_KEY};
 use fast_unsteady_bundle::hdf::{H5, Value};
 use fast_unsteady_bundle::precipitation_hydrograph;
 use fast_unsteady_bundle::restart::{DwPlanFields, DwRestart};
 use fast_unsteady_bundle::restart_write::{WriteRefusal, WriteRequest};
+use fast_unsteady_bundle::units::UnitSystem;
 use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_linalg::LinearSolver;
 use fast_unsteady_results::time::{Instant, axis, parse_datetime, parse_interval};
 use fast_unsteady_results::twod::{
     AreaComputation, AreaIteration, AreaIterations, AreaSeries, AreaSummary, BlockRows,
-    BoundarySeries, DssIntervals, Extremum, MeshLinkSample, PoolResult, add_area_summary,
-    add_area_volume_attributes, add_base_computations, add_boundary_lines, add_coupled_run_summary,
-    add_dss_hydrograph_computations, add_iterations, add_mesh_link, add_pool_connection,
-    add_restarted_area_summary, add_same_mesh_connection, fixed_step_series_through,
+    BoundarySeries, DssIntervals, Extremum, MeshLinkSample, PoolResult, SeriesValues, StreamedRows,
+    add_area_summary, add_area_volume_attributes, add_base_computations, add_boundary_lines,
+    add_coupled_run_summary, add_dss_hydrograph_computations, add_iterations, add_mesh_link,
+    add_pool_connection, add_restarted_area_summary, add_same_mesh_connection,
+    fixed_step_series_through,
 };
 use fast_unsteady_results::{ResultsTree, VolumeAccounting};
 use std::collections::BTreeMap;
@@ -120,13 +127,13 @@ pub struct Model {
     /// Read by the opt-in mode-32 bridge trial. Its SA/2D bridge connections take the plan's
     /// combined 1D-2D warmup after the area warmup, with or without bridge feedback.
     bridge_trial: bool,
-    /// Set for the duration of a [`Model::try_run_fixed_step_device_areas`] run: each area the
+    /// Set for the duration of a [`Model::prepare_device_areas`] run: each area the
     /// host multi-area loop starts steps its volume solve on a device session.
     #[cfg(feature = "gpu-amg")]
     pub(crate) device_areas: std::sync::atomic::AtomicBool,
     /// Area and cell of each mode-32 bridge deck cell (`2DBR Cells`), read by the bridge trial
     /// with or without feedback. Native seeds them in the step-start active grid at level 0,
-    /// like the cells of same-mesh connection faces (BaldEagle p05: 3976 active cells).
+    /// like the cells of the same-mesh connections with outlets (BaldEagle p05: 3976 active cells).
     bridge_structure_cells: Vec<(usize, usize)>,
     /// Authored initial water surface of each area (`Initial Storage Elev`), if any.
     initial_elevations: Vec<Option<f32>>,
@@ -141,8 +148,13 @@ pub struct Model {
     /// The plan's `1D-2D Number of Warmup Steps` for every plan, 0 when absent; the first
     /// output row follows it (`start_row`). Only a run with a connection takes the steps.
     pub(crate) plan_warmup_count: usize,
+    /// `HDF Write Warmup = True` in a plan with combined warm-up steps: the run writes a Base
+    /// Output row for each of them (`warmup_rows`), and an area without a connection takes them.
+    pub(crate) write_warmup: bool,
     /// Apply the first-output-row rule also where no retained result covers it (`start_row`).
     pub(crate) unverified_first_row: bool,
+    /// Opt-in: dry cells count in the volume test of a step (`crate::dw::STRICT_VOLUME_ENV`).
+    pub(crate) strict_volume: bool,
     /// Threads of the diffusion-wave hydraulic loops in a Courant-stepping run, the calling
     /// thread included (1: serial). Results do not depend on it.
     pub(crate) hydraulic_threads: usize,
@@ -173,7 +185,8 @@ pub struct Model {
 struct MeshLink {
     connection: MeshConnection,
     pieces: Vec<CrestPiece>,
-    schedule: Series,
+    /// The gate openings; `None` without gates.
+    schedule: Option<Series>,
     breach: Option<MeshBreach>,
 }
 
@@ -187,7 +200,6 @@ impl MeshLink {
         }
         let names = h.compound_strings(attributes, &["Connection"])?;
         let approach = h.compound_f32(attributes, "Weir Design Spillway HT")?;
-        let culverts = h.compound_number(attributes, "Culvert Groups")?;
         let sidecar =
             std::fs::read(&bundle.summary.boundary_sidecar.path).map_err(|e| e.to_string())?;
         let sidecar = String::from_utf8_lossy(&sidecar);
@@ -202,16 +214,16 @@ impl MeshLink {
                 // The crest forms use no approach height; other approach ratios and the
                 // broad-crested crest wait behind the switch.
                 let off_ratio = (approach[id] / connection.design_head - 0.6).abs() > 1e-6;
-                let qualified_crest = connection.weir_shape == "Ogee" && !off_ratio;
+                let qualified_crest = connection.is_ungated_broad_crest()
+                    || connection.weir_shape == "Ogee" && !off_ratio;
                 let read_crest = connection.crest_laws
                     && matches!(connection.weir_shape.as_str(), "Ogee" | "Broad Crested");
-                if !(qualified_crest || read_crest)
-                    || culverts[id] != 0.0
-                    || connection.gates.len() != 1
-                {
+                let outlets = connection.gates.len() + usize::from(connection.culverts.is_some());
+                if !(qualified_crest || read_crest) || outlets > 1 {
                     return Err(format!(
                         "{}: two-mesh routing requires an ogee crest with approach ratio 0.6 \
-                         and one sluice gate group",
+                         and one sluice gate group, culverts or no outlet, or a broad crest \
+                         without gates",
                         connection.name
                     ));
                 }
@@ -229,15 +241,21 @@ impl MeshLink {
                 }
                 let node = usize::try_from(connection.node_pointer)
                     .map_err(|_| "invalid connection node pointer")?;
-                let schedule = Series::gate(
-                    &sidecar,
-                    node,
-                    &connection.gates[0].name,
-                    connection.ruleset,
-                )?;
+                let schedule = connection
+                    .gates
+                    .first()
+                    .map(|group| Series::gate(&sidecar, node, &group.name, connection.ruleset))
+                    .transpose()?;
                 let breach = crate::breach::for_node(bundle, &breaches, node)?
                     .map(|input| MeshBreach::new(input, &connection))
                     .transpose()?;
+                if breach.is_some() && connection.gates.is_empty() {
+                    return Err(format!(
+                        "{}: a breach of a two-mesh connection without a gate group is not \
+                         qualified",
+                        connection.name
+                    ));
+                }
                 Ok(Self {
                     pieces: connection.crest_pieces()?,
                     connection,
@@ -246,6 +264,13 @@ impl MeshLink {
                 })
             })
             .collect()
+    }
+
+    /// The gate opening at `hour`, zero without gates.
+    fn opening(&self, hour: f32) -> f32 {
+        self.schedule
+            .as_ref()
+            .map_or(0.0, |schedule| schedule.at(hour))
     }
 
     /// Structure node and name of the breached connection.
@@ -305,7 +330,7 @@ impl MeshLink {
         let [hw, tw] = [&self.connection.headwater, &self.connection.tailwater].map(|s| s.area);
         self.connection.exchange(
             &self.pieces,
-            self.schedule.at((span[1] / 3600.0) as f32),
+            self.opening((span[1] / 3600.0) as f32),
             &runs[hw].state.stage,
             &runs[tw].state.stage,
             [&previous[hw], &previous[tw]],
@@ -347,7 +372,7 @@ fn link_flows(
 
 #[derive(Debug)]
 pub struct AreaOutput {
-    #[cfg(feature = "gpu-amg")]
+    /// The run keeps the summary extrema and no base row by cells or faces.
     pub(crate) envelope_only: bool,
     pub water_surface: Vec<f32>,
     pub(crate) restart_checkpoints: Vec<restart_output::Checkpoint>,
@@ -366,6 +391,12 @@ pub struct AreaOutput {
     /// switch is on, the plan names it and the rule applies).
     pub cell_velocity_x: Vec<f32>,
     pub cell_velocity_y: Vec<f32>,
+    /// `Cell Water Surface Error` per base-output row and cell, ft (empty unless the plan names
+    /// it). Signed final outer-iteration correction (`stage - outer_reference`), ghost cells zero.
+    pub cell_water_surface_error: Vec<f32>,
+    /// `Face Courant` per base-output row and face, dimensionless (`|V_f| * dt / dx_f`, empty
+    /// unless the plan names it).
+    pub face_courant: Vec<f32>,
     pub cell_count: usize,
     pub face_count: usize,
     pub computations: Vec<AreaComputation>,
@@ -400,55 +431,216 @@ pub struct AreaOutput {
     pub cumulative_evapotranspiration_inches: Vec<f32>,
     /// Mode-32 bridge series of the opt-in bridge trial (empty otherwise).
     pub bridges: Vec<fast_unsteady_results::twod::BridgeSeries>,
+    /// Keep every row in memory also inside a staged solve: warm-up rows go in front of them.
+    pub(crate) in_memory: bool,
+    /// The HDF stage sink the base rows are streamed to ([`Self::stream_row`]).
+    pub(crate) sink: Option<fast_unsteady_h5::stage::Sink>,
+    /// Per [`BaseSeries`]: the rows streamed to the stage, no longer in memory.
+    pub(crate) streamed: [Option<StreamedRows>; BaseSeries::ALL.len()],
+}
+
+/// A base series of a 2D area that a staged solve may stream ([`AreaOutput::series`]): rows by
+/// cells or faces, written under the area's base-output group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseSeries {
+    WaterSurface,
+    FaceVelocity,
+    FaceFlow,
+    FaceWaterSurface,
+    FaceShearStress,
+    CellWaterSurfaceError,
+    FaceCourant,
+    CumulativePrecipitation,
+    CumulativeInfiltration,
+    CumulativeExcess,
+    CumulativePercolation,
+    CumulativeEvapotranspiration,
+}
+
+impl BaseSeries {
+    pub const ALL: [Self; 12] = [
+        Self::WaterSurface,
+        Self::FaceVelocity,
+        Self::FaceFlow,
+        Self::FaceWaterSurface,
+        Self::FaceShearStress,
+        Self::CellWaterSurfaceError,
+        Self::FaceCourant,
+        Self::CumulativePrecipitation,
+        Self::CumulativeInfiltration,
+        Self::CumulativeExcess,
+        Self::CumulativePercolation,
+        Self::CumulativeEvapotranspiration,
+    ];
+
+    /// The dataset's name in the area's base-output group.
+    pub fn dataset(self) -> &'static str {
+        match self {
+            Self::WaterSurface => "Water Surface",
+            Self::FaceVelocity => "Face Velocity",
+            Self::FaceFlow => "Face Flow",
+            Self::FaceWaterSurface => "Face Water Surface",
+            Self::FaceShearStress => "Face Shear Stress",
+            Self::CellWaterSurfaceError => "Cell Water Surface Error",
+            Self::FaceCourant => "Face Courant",
+            Self::CumulativePrecipitation => "Cell Cumulative Precipitation Depth",
+            Self::CumulativeInfiltration => "Cell Cumulative Infiltration Depth",
+            Self::CumulativeExcess => "Cell Cumulative Excess Depth",
+            Self::CumulativePercolation => "Cell Cumulative Percolation Depth",
+            Self::CumulativeEvapotranspiration => "Cell Cumulative Evapotranspiration Depth",
+        }
+    }
+
+    fn per_cell(self) -> bool {
+        !matches!(
+            self,
+            Self::FaceVelocity
+                | Self::FaceFlow
+                | Self::FaceWaterSurface
+                | Self::FaceShearStress
+                | Self::FaceCourant
+        )
+    }
 }
 
 impl AreaOutput {
-    // At this point the ghost corrections and velocity signs are final.
-    // These series are append-only and copied verbatim into the base block.
-    fn stage_row(&self, area: &str) {
-        use fast_unsteady_h5::stage::{self, Row};
-        stage::submit(|| {
-            let root = format!("{}/2D Flow Areas/{area}", fast_unsteady_results::BASE_TS);
-            let c = self.cell_count;
-            let f = self.face_count;
-            [
-                ("Water Surface", c, &self.water_surface),
-                ("Face Velocity", f, &self.face_velocity),
-                ("Face Flow", f, &self.face_flow),
-                ("Face Water Surface", f, &self.face_water_surface),
-                ("Face Shear Stress", f, &self.face_shear_stress),
-                (
-                    "Cell Cumulative Precipitation Depth",
-                    c,
-                    &self.cumulative_precipitation_inches,
-                ),
-                (
-                    "Cell Cumulative Infiltration Depth",
-                    c,
-                    &self.cumulative_infiltration_inches,
-                ),
-                (
-                    "Cell Cumulative Excess Depth",
-                    c,
-                    &self.cumulative_excess_inches,
-                ),
-                (
-                    "Cell Cumulative Percolation Depth",
-                    c,
-                    &self.cumulative_percolation_inches,
-                ),
-                (
-                    "Cell Cumulative Evapotranspiration Depth",
-                    c,
-                    &self.cumulative_evapotranspiration_inches,
-                ),
-            ]
-            .into_iter()
-            .filter_map(|(name, width, values)| {
-                Row::latest(format!("{root}/{name}"), width, values)
-            })
-            .collect()
-        });
+    fn values(&self, series: BaseSeries) -> &Vec<f32> {
+        match series {
+            BaseSeries::WaterSurface => &self.water_surface,
+            BaseSeries::FaceVelocity => &self.face_velocity,
+            BaseSeries::FaceFlow => &self.face_flow,
+            BaseSeries::FaceWaterSurface => &self.face_water_surface,
+            BaseSeries::FaceShearStress => &self.face_shear_stress,
+            BaseSeries::CellWaterSurfaceError => &self.cell_water_surface_error,
+            BaseSeries::FaceCourant => &self.face_courant,
+            BaseSeries::CumulativePrecipitation => &self.cumulative_precipitation_inches,
+            BaseSeries::CumulativeInfiltration => &self.cumulative_infiltration_inches,
+            BaseSeries::CumulativeExcess => &self.cumulative_excess_inches,
+            BaseSeries::CumulativePercolation => &self.cumulative_percolation_inches,
+            BaseSeries::CumulativeEvapotranspiration => &self.cumulative_evapotranspiration_inches,
+        }
+    }
+
+    fn values_mut(&mut self, series: BaseSeries) -> &mut Vec<f32> {
+        match series {
+            BaseSeries::WaterSurface => &mut self.water_surface,
+            BaseSeries::FaceVelocity => &mut self.face_velocity,
+            BaseSeries::FaceFlow => &mut self.face_flow,
+            BaseSeries::FaceWaterSurface => &mut self.face_water_surface,
+            BaseSeries::FaceShearStress => &mut self.face_shear_stress,
+            BaseSeries::CellWaterSurfaceError => &mut self.cell_water_surface_error,
+            BaseSeries::FaceCourant => &mut self.face_courant,
+            BaseSeries::CumulativePrecipitation => &mut self.cumulative_precipitation_inches,
+            BaseSeries::CumulativeInfiltration => &mut self.cumulative_infiltration_inches,
+            BaseSeries::CumulativeExcess => &mut self.cumulative_excess_inches,
+            BaseSeries::CumulativePercolation => &mut self.cumulative_percolation_inches,
+            BaseSeries::CumulativeEvapotranspiration => {
+                &mut self.cumulative_evapotranspiration_inches
+            }
+        }
+    }
+
+    /// A base series for the results tree: its values, or the rows streamed to the HDF stage.
+    /// The value field of a streamed series is empty (it holds no more than the row being
+    /// recorded during the run).
+    pub fn series(&self, series: BaseSeries) -> SeriesValues<'_> {
+        match self.streamed[series as usize] {
+            Some(rows) => SeriesValues::Streamed(rows),
+            None => SeriesValues::Values(self.values(series)),
+        }
+    }
+
+    /// After base row `computations.len() - 1` is recorded, hand the rows of the wide series to
+    /// the HDF stage and drop them from memory. At this point the ghost corrections and velocity
+    /// signs are final, and the series are append-only.
+    ///
+    /// An output takes the stage's sink when it records its first base row inside a staged
+    /// solve ([`fast_unsteady_h5::stage::Sink::current`]). From then on each series that was one
+    /// row of at least [`fast_unsteady_h5::stage::STREAM_MIN_WIDTH`] values on that row is
+    /// streamed, whatever thread records the later rows; every other series stays in memory.
+    fn stream_row(&mut self, area: &str) -> Result<(), String> {
+        use fast_unsteady_h5::stage::Sink;
+        let Some(number) = self.computations.len().checked_sub(1) else {
+            return Ok(());
+        };
+        if number == 0 && self.sink.is_none() && !self.in_memory {
+            self.sink = Sink::current();
+        }
+        let Some(sink) = self.sink.clone() else {
+            return Ok(());
+        };
+        let root = format!("{}/2D Flow Areas/{area}", fast_unsteady_results::BASE_TS);
+        let mut rows = Vec::new();
+        let mut sent = Vec::new();
+        for series in BaseSeries::ALL {
+            let width = if series.per_cell() {
+                self.cell_count
+            } else {
+                self.face_count
+            };
+            let values = self.values(series);
+            let path = || format!("{root}/{}", series.dataset());
+            match self.streamed[series as usize] {
+                None if number == 0 && values.len() == width => {
+                    if let Some(row) = sink.row(path(), 0, values)? {
+                        rows.push(row);
+                        sent.push(series);
+                    }
+                }
+                // Too narrow, or first written after the first row: kept in memory.
+                None => {}
+                Some(streamed) if streamed.rows == number && values.len() == width => {
+                    rows.push(
+                        sink.row(path(), number, values)?
+                            .ok_or_else(|| format!("{}: a streamed row is too narrow", path()))?,
+                    );
+                    sent.push(series);
+                }
+                Some(streamed) => {
+                    return Err(format!(
+                        "{}: base row {number} has {} values after {} streamed rows of {width}",
+                        path(),
+                        values.len(),
+                        streamed.rows
+                    ));
+                }
+            }
+        }
+        for series in sent {
+            let generation = sink.generation();
+            let mut values = std::mem::take(self.values_mut(series));
+            let entry = self.streamed[series as usize].get_or_insert(StreamedRows {
+                generation,
+                rows: 0,
+                width: values.len(),
+                extremes: Default::default(),
+            });
+            entry.extremes.update(&values);
+            entry.rows += 1;
+            // Keep one row's allocation for the next row; release any reservation for the run.
+            values.clear();
+            values.shrink_to(entry.width);
+            *self.values_mut(series) = values;
+        }
+        sink.send(rows);
+        Ok(())
+    }
+}
+
+impl AreaOutput {
+    /// The output of a run with summaries and `rows` base rows, which an envelope-only run does
+    /// not keep.
+    pub(crate) fn for_run(
+        mesh: &Mesh,
+        boundaries: &[BoundaryLine],
+        rows: usize,
+        envelope_only: bool,
+    ) -> Self {
+        let rows = if envelope_only { 0 } else { rows };
+        Self {
+            envelope_only,
+            ..Self::new(mesh, boundaries, rows, true)
+        }
     }
 
     pub(crate) fn new(
@@ -457,18 +649,31 @@ impl AreaOutput {
         rows: usize,
         summaries: bool,
     ) -> Self {
+        use fast_unsteady_h5::stage::{STREAM_MIN_WIDTH, is_active};
+        // Inside a staged solve a series this wide is streamed row by row and holds one row at a
+        // time: reserving every row of the run would commit that memory before row 0.
+        let staged = is_active();
+        let reserve = |width: usize| {
+            let rows = if staged && width >= STREAM_MIN_WIDTH {
+                rows.min(1)
+            } else {
+                rows
+            };
+            Vec::with_capacity(rows * width)
+        };
         Self {
-            #[cfg(feature = "gpu-amg")]
             envelope_only: false,
-            water_surface: Vec::with_capacity(rows * mesh.cells.len()),
+            water_surface: reserve(mesh.cells.len()),
             restart_checkpoints: Vec::new(),
             reference: None,
-            face_velocity: Vec::with_capacity(rows * mesh.faces.len()),
+            face_velocity: reserve(mesh.faces.len()),
             face_flow: Vec::new(),
             face_water_surface: Vec::new(),
             face_shear_stress: Vec::new(),
             cell_velocity_x: Vec::new(),
             cell_velocity_y: Vec::new(),
+            cell_water_surface_error: Vec::new(),
+            face_courant: Vec::new(),
             cell_count: mesh.cells.len(),
             face_count: mesh.faces.len(),
             computations: Vec::with_capacity(rows),
@@ -490,6 +695,9 @@ impl AreaOutput {
             cumulative_precipitation_inches: Vec::new(),
             cumulative_evapotranspiration_inches: Vec::new(),
             bridges: Vec::new(),
+            in_memory: false,
+            sink: None,
+            streamed: [None; BaseSeries::ALL.len()],
         }
     }
 
@@ -525,6 +733,8 @@ pub struct Output {
     pub areas: Vec<AreaOutput>,
     /// Calibration-region series of a fixed-step 2D-only run.
     pub calibration_regions: Option<RegionOutput>,
+    /// The Base Output rows of the combined warm-up steps, when the plan writes them.
+    pub warmup: Option<warmup_rows::WarmupRows>,
 }
 
 impl Model {
@@ -645,18 +855,57 @@ impl Model {
         Ok(fields)
     }
 
-    /// Enable experimental output at the plan's compiled reference locations.
+    /// Enable output at the plan's compiled reference locations.
     pub fn enable_reference_output(&mut self, bundle: &Bundle) -> Result<(), String> {
+        self.enable_reference_output_if_supported(bundle, true)
+    }
+
+    /// Enable output at the plan's compiled reference locations when supported (HEC-RAS 7.0 + US
+    /// Customary). When `strict` is false (default-on behavior), unsupported rule sets or unit
+    /// systems leave reference locations disabled so the plan still solves and reports them as
+    /// omitted outputs instead of refusing.
+    pub(crate) fn enable_reference_output_if_supported(
+        &mut self,
+        bundle: &Bundle,
+        strict: bool,
+    ) -> Result<(), String> {
         let locations = reference_output::read(&bundle.h5, &self.geometry)?;
         if locations.iter().any(|area| !area.is_empty()) {
-            if bundle.summary.units_system != "US Customary" || self.ruleset != RuleSet::Hecras70 {
-                return Err(
-                    "2D reference output requires the 7.0 rule set and US Customary units".into(),
-                );
+            if UnitSystem::of(&bundle.summary.units_system).is_none()
+                || self.ruleset != RuleSet::Hecras70
+            {
+                if strict {
+                    return Err(
+                        "2D reference output requires the 7.0 rule set and US Customary or SI units"
+                            .into(),
+                    );
+                }
+                return Ok(());
             }
             self.reference_locations = locations;
         }
         Ok(())
+    }
+
+    /// What the reference locations of an area with this authored `level` report on the first row.
+    pub(crate) fn reference_start(&self, level: Option<f32>) -> reference_output::Start {
+        if self.connection_warmup_steps > 0 {
+            reference_output::Start::Stepped
+        } else {
+            self.reference_start_before_steps(level)
+        }
+    }
+
+    /// The first row where no combined warm-up step came before it.
+    pub(crate) fn reference_start_before_steps(
+        &self,
+        level: Option<f32>,
+    ) -> reference_output::Start {
+        if self.prior.is_some() || !self.point_levels.is_empty() {
+            reference_output::Start::State
+        } else {
+            reference_output::Start::Level(level)
+        }
     }
 
     /// Give the reference lines of a SWE-ELM area its authored initial elevation. The SWE-ELM
@@ -685,17 +934,118 @@ impl Model {
     }
 
     /// The first row's day: +0 with warmup steps in a plan that has a connection (or that asks
-    /// for the unverified rule), else -0.
+    /// for the unverified rule), or that takes them under an area rain record on SWE-ELM, else -0.
     pub(crate) fn start_day(&self) -> f64 {
-        let connected = self.pool_connection.is_some()
+        let connected = self.write_warmup
+            || self.pool_connection.is_some()
             || self.bridge_trial
             || !self.mesh_links.is_empty()
             || !self.same_mesh_links.is_empty();
-        if self.plan_warmup_count > 0 && (connected || self.unverified_first_row) {
+        if self.connection_warmup_steps > 0
+            || self.plan_warmup_count > 0 && (connected || self.unverified_first_row)
+        {
             0.0
         } else {
             -0.0
         }
+    }
+
+    /// The wide Base Output series of one area besides `Water Surface` and `Face Velocity`.
+    fn add_area_base_series(
+        &self,
+        tree: &mut ResultsTree,
+        area: &str,
+        values: &AreaOutput,
+        rows: usize,
+    ) -> Result<(), String> {
+        let precipitation = values.series(BaseSeries::CumulativePrecipitation);
+        if !precipitation.is_empty() {
+            fast_unsteady_results::twod::add_cumulative_precipitation(
+                tree,
+                area,
+                rows,
+                values.cell_count,
+                precipitation,
+            )?;
+        }
+        let face_flow = values.series(BaseSeries::FaceFlow);
+        if !face_flow.is_empty() {
+            fast_unsteady_results::twod::add_face_flow(
+                tree,
+                area,
+                rows,
+                values.face_count,
+                face_flow,
+            )?;
+        }
+        let face_water_surface = values.series(BaseSeries::FaceWaterSurface);
+        if !face_water_surface.is_empty() {
+            fast_unsteady_results::twod::add_face_water_surface(
+                tree,
+                area,
+                rows,
+                values.face_count,
+                face_water_surface,
+            )?;
+        }
+        let face_shear_stress = values.series(BaseSeries::FaceShearStress);
+        if !face_shear_stress.is_empty() {
+            fast_unsteady_results::twod::add_face_shear_stress(
+                tree,
+                area,
+                rows,
+                values.face_count,
+                face_shear_stress,
+            )?;
+        }
+        if self.additional.face_eddy_viscosity {
+            fast_unsteady_results::twod::add_eddy_viscosity_zeros(
+                tree,
+                area,
+                rows,
+                values.cell_count,
+                values.face_count,
+            )?;
+        }
+        if !values.cell_velocity_x.is_empty() {
+            fast_unsteady_results::twod::add_cell_velocity(
+                tree,
+                area,
+                rows,
+                values.cell_count,
+                &values.cell_velocity_x,
+                &values.cell_velocity_y,
+            )?;
+        }
+        fast_unsteady_results::twod::add_cumulative_losses(
+            tree,
+            area,
+            rows,
+            values.cell_count,
+            values.series(BaseSeries::CumulativeInfiltration),
+            values.series(BaseSeries::CumulativeExcess),
+        )?;
+        let percolation = values.series(BaseSeries::CumulativePercolation);
+        if !percolation.is_empty() {
+            fast_unsteady_results::twod::add_cumulative_percolation(
+                tree,
+                area,
+                rows,
+                values.cell_count,
+                percolation,
+            )?;
+        }
+        let evapotranspiration = values.series(BaseSeries::CumulativeEvapotranspiration);
+        if !evapotranspiration.is_empty() {
+            fast_unsteady_results::twod::add_cumulative_evapotranspiration(
+                tree,
+                area,
+                rows,
+                values.cell_count,
+                evapotranspiration,
+            )?;
+        }
+        Ok(())
     }
 
     /// Assemble the native-layout result tree from a fixed-step development run.
@@ -714,8 +1064,8 @@ impl Model {
                 name: &area.name,
                 cell_count: result.cell_count,
                 face_count: result.face_count,
-                water_surface: &result.water_surface,
-                face_velocity: &result.face_velocity,
+                water_surface: result.series(BaseSeries::WaterSurface),
+                face_velocity: result.series(BaseSeries::FaceVelocity),
             })
             .collect();
         let initial_day = self.initial_output_day(output);
@@ -752,92 +1102,12 @@ impl Model {
                 add_area_summary(&mut tree, area.name, summary)?;
             }
             add_dss_hydrograph_computations(&mut tree, area.name, &values.hydrograph_computations);
-            if !values.cumulative_precipitation_inches.is_empty() {
-                fast_unsteady_results::twod::add_cumulative_precipitation(
-                    &mut tree,
-                    area.name,
-                    output.times.len(),
-                    values.cell_count,
-                    &values.cumulative_precipitation_inches,
-                )?;
-            }
-            if !values.face_flow.is_empty() {
-                fast_unsteady_results::twod::add_face_flow(
-                    &mut tree,
-                    area.name,
-                    output.times.len(),
-                    values.face_count,
-                    &values.face_flow,
-                )?;
-            }
-            if !values.face_water_surface.is_empty() {
-                fast_unsteady_results::twod::add_face_water_surface(
-                    &mut tree,
-                    area.name,
-                    output.times.len(),
-                    values.face_count,
-                    &values.face_water_surface,
-                )?;
-            }
-            if !values.face_shear_stress.is_empty() {
-                fast_unsteady_results::twod::add_face_shear_stress(
-                    &mut tree,
-                    area.name,
-                    output.times.len(),
-                    values.face_count,
-                    &values.face_shear_stress,
-                )?;
-            }
-            if self.additional.face_eddy_viscosity {
-                fast_unsteady_results::twod::add_eddy_viscosity_zeros(
-                    &mut tree,
-                    area.name,
-                    output.times.len(),
-                    values.cell_count,
-                    values.face_count,
-                )?;
-            }
+            self.add_area_base_series(&mut tree, area.name, values, output.times.len())?;
             if self.additional.summary_face_shear {
                 fast_unsteady_results::twod::add_summary_maximum_face_shear_zeros(
                     &mut tree,
                     area.name,
                     values.face_count,
-                )?;
-            }
-            if !values.cell_velocity_x.is_empty() {
-                fast_unsteady_results::twod::add_cell_velocity(
-                    &mut tree,
-                    area.name,
-                    output.times.len(),
-                    values.cell_count,
-                    &values.cell_velocity_x,
-                    &values.cell_velocity_y,
-                )?;
-            }
-            fast_unsteady_results::twod::add_cumulative_losses(
-                &mut tree,
-                area.name,
-                output.times.len(),
-                values.cell_count,
-                &values.cumulative_infiltration_inches,
-                &values.cumulative_excess_inches,
-            )?;
-            if !values.cumulative_percolation_inches.is_empty() {
-                fast_unsteady_results::twod::add_cumulative_percolation(
-                    &mut tree,
-                    area.name,
-                    output.times.len(),
-                    values.cell_count,
-                    &values.cumulative_percolation_inches,
-                )?;
-            }
-            if !values.cumulative_evapotranspiration_inches.is_empty() {
-                fast_unsteady_results::twod::add_cumulative_evapotranspiration(
-                    &mut tree,
-                    area.name,
-                    output.times.len(),
-                    values.cell_count,
-                    &values.cumulative_evapotranspiration_inches,
                 )?;
             }
         }
@@ -973,6 +1243,8 @@ impl Model {
                 self.start,
             )?;
         }
+        self.prepend_warmup_rows(&mut tree, output)?;
+        fast_unsteady_results::twod::add_compute_messages(&mut tree);
         Ok(tree)
     }
 
@@ -1173,8 +1445,9 @@ impl Model {
             StartupAdmission::Admitted(inputs) => inputs,
             StartupAdmission::Restart => Admissions::default(),
         };
+        crate::step_stats::refuse_probe_settings()?;
         // Refuses a bad value here, so no engine runs on one.
-        let switches = RuleSwitches::from_env()?;
+        RuleSwitches::from_env()?;
         let h = &bundle.h5;
         // The 2D reader never reads `Plan Data/Encroachments` or the encroached 1D property
         // tables; refuse them for direct library callers as the capability report does.
@@ -1186,12 +1459,20 @@ impl Model {
         }
         let parameters = &bundle.summary.plan_parameters;
         let only = if coupled { "False" } else { "True" };
-        if bundle.summary.units_system != "US Customary"
+        // An SI plan is read in US Customary units, as HEC-RAS computes it
+        // ([`fast_unsteady_bundle::units`]); only its 2D-only form has been graded.
+        let units = match UnitSystem::of(&bundle.summary.units_system) {
+            Some(UnitSystem::UsCustomary) => true,
+            Some(UnitSystem::Si) => !coupled,
+            None => false,
+        };
+        if !units
             || parameters.get("2D Only").and_then(Value::as_text) != Some(only)
             || coupled != (bundle.summary.cross_sections != 0)
         {
             return Err(format!(
-                "DW solver requires US Customary units and 2D Only = {only}"
+                "DW solver requires US Customary units (or SI Units on a 2D-only plan) and 2D \
+                 Only = {only}"
             ));
         }
         // The per-area equation check below admits DW only. HEC-RAS applies the
@@ -1238,24 +1519,26 @@ impl Model {
         let mut same_mesh_links = if coupled {
             Vec::new()
         } else {
-            SameMeshLink::read_all(bundle, &mut geometry)?
+            // Read off diffusion-wave results only.
+            SameMeshLink::read_all(bundle, &mut geometry, equation == "Diffusion Wave")?
         };
         if inputs.same_mesh_above_last_knot {
             same_mesh_links
                 .iter_mut()
                 .for_each(SameMeshLink::extend_above_last_knot);
         }
-        // A storage-area connection may stand beside them. Without an outlet the crest sections
+        // A storage-area connection may stand beside them. With mesh overflow the crest sections
         // are all a connection adds, and they sit in the face tables both equation sets read, so
-        // the SWE-ELM pool route steps them as it steps any other face.
+        // the SWE-ELM pool route steps them as it steps any other face. A weir-equation crest
+        // prescribes the flow of its faces (`swe_elm::weir`).
         let swe_overflow =
-            equation == "SWE-ELM" && !same_mesh_links.iter().any(SameMeshLink::has_outlets);
+            equation == "SWE-ELM" && same_mesh_links.iter().all(SameMeshLink::is_overflow_only);
         if (coupled || !(equation == "Diffusion Wave" || swe_overflow))
             && !same_mesh_links.is_empty()
         {
             return Err(
                 "same-mesh connections are admitted in 2D-only plans: diffusion wave, or SWE-ELM \
-                 with mesh overflow only, either beside a storage connection too"
+                 without gates and culverts, either beside a storage connection too"
                     .into(),
             );
         }
@@ -1272,7 +1555,8 @@ impl Model {
                 .collect();
             check_breach_records(bundle, &breached)?;
             // SWE-ELM takes the breach of the storage-area connection of one area and of a
-            // mesh-overflow connection inside it (`swe_overflow`: no outlet).
+            // mesh-overflow connection inside it (a breach beside weir-equation overflow or
+            // culverts is refused where the connection is read).
             let swe_breach = equation == "SWE-ELM"
                 && geometry.areas.len() == 1
                 && mesh_links.is_empty()
@@ -1419,6 +1703,18 @@ impl Model {
             area_rain.is_some(),
             inputs.internal_lines.then_some(&mut internal_lines),
         )?;
+        // The equal split of a zero energy slope is graded on SWE-ELM only.
+        if equation != "SWE-ELM"
+            && let Some(line) = boundaries.iter().flatten().find(|line| {
+                matches!(line.kind, BoundaryKind::Flow { energy_slope, .. } if energy_slope == 0.0)
+            })
+        {
+            return Err(format!(
+                "BC line {:?}: an energy slope of 0 for distributing the flow is supported under \
+                 SWE-ELM only",
+                line.name
+            ));
+        }
         if let Some(connection) = &pool_connection {
             connection.check_boundaries(&boundaries[connection.area])?;
         }
@@ -1478,7 +1774,14 @@ impl Model {
             .get("1D-2D Number of Warmup Steps")
             .and_then(Value::as_i64)
             .and_then(|steps| usize::try_from(steps).ok());
+        let write_warmup = plan_warmup_count.is_some_and(|count| count > 0)
+            && parameters
+                .get("HDF Write Warmup")
+                .and_then(Value::as_text)
+                .map(str::trim)
+                == Some("True");
         let connection_warmup_steps = if pool_connection.is_some()
+            || write_warmup
             || !mesh_links.is_empty()
             || !same_mesh_links.is_empty()
             || bridge_trial
@@ -1508,9 +1811,7 @@ impl Model {
             ));
         }
         let native_courant = NativeCourantControls::read(h)?;
-        // Courant steps end anywhere inside a record period, so an area record under Courant
-        // stepping takes the constant rate of the period that holds the step end; a fixed step
-        // keeps the interval-depth evaluation.
+        // Both clocks sample area rain at step end, with different rate rounding.
         let mut precipitation = match area_rain {
             Some(record) if native_courant.is_some() => Some(
                 GriddedRain::read_area_hydrograph_constant_rate(record, &geometry, start)?,
@@ -1522,7 +1823,8 @@ impl Model {
         if let Some(rain) = precipitation.as_mut() {
             rain.scale_depths(crate::precipitation::RainScale::current());
         }
-        let precipitation_group = h.exists(crate::precipitation::ROOT)?;
+        let precipitation_group = crate::precipitation::has_active_group(h)?;
+        let ruleset = bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70);
         let infiltration = geometry
             .areas
             .iter()
@@ -1533,7 +1835,8 @@ impl Model {
                 // Read from the `Geometry` group alone, so shared by plans on one mesh.
                 bundle
                     .shared_geometry(&format!("2d.infiltration/{}", area.name), || {
-                        InfiltrationLoss::read(h, &area.name, area.mesh.physical_cell_count)
+                        let cells = area.mesh.physical_cell_count;
+                        InfiltrationLoss::read(h, &area.name, cells, ruleset)
                             .map(|layer| layer.map(Arc::new))
                     })
                     .map(|layer| Option::clone(&layer))
@@ -1619,8 +1922,6 @@ impl Model {
                 );
             }
         }
-        // Courant stepping already cuts the warmup step to its starting step.
-        let cap_warm_step = switches.cap_warmup_step && NativeCourantControls::read(h)?.is_none();
         let shallow_water = matches!(equation, crate::swe_elm::SWE_ELM | crate::swe_elm::SWE_LIA);
         let mut controls = Vec::with_capacity(n);
         for area in &geometry.areas {
@@ -1683,7 +1984,7 @@ impl Model {
                 },
                 warm_seconds: (warm[i] * 3600.0).round() as i64,
                 warm_step_seconds: match warm_step_seconds {
-                    Some(dt) => warm_step_setting(dt, base_step_seconds as f64, cap_warm_step),
+                    Some(dt) => warm_step_setting(dt, base_step_seconds as f64),
                     None if warm[i] == 0.0
                         || pool_connection.is_some()
                         || !mesh_links.is_empty()
@@ -1753,11 +2054,13 @@ impl Model {
             reference_locations: Vec::new(),
             connection_warmup_steps,
             plan_warmup_count: plan_warmup_count.unwrap_or(0),
+            write_warmup,
             unverified_first_row: false,
+            strict_volume: false,
             hydraulic_threads: 1,
             native_courant,
             calibration,
-            ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
+            ruleset,
             corrections: Default::default(),
             rules: Default::default(),
             gate_flow_tolerance,
@@ -1774,6 +2077,15 @@ impl Model {
             model.starting_stage(i)?;
         }
         Ok(model)
+    }
+
+    /// Start the rain and the boundary series `seconds` later, over the initial water of the plan.
+    /// For a probe ([`crate::step_stats::Probe`]): a run of such a model is not one of the plan.
+    pub(crate) fn advance_forcing(&mut self, seconds: f64) {
+        boundary::advance(&mut self.boundaries, &mut self.internal_lines, seconds);
+        if let Some(rain) = &mut self.precipitation {
+            rain.advance(seconds);
+        }
     }
 
     /// The starting water surface of area `i`: the boundary seed, raised to the area's authored
@@ -1794,6 +2106,37 @@ impl Model {
             apply_point_levels(mesh, &mut stage, levels)?;
         }
         Ok(stage)
+    }
+
+    /// The authored pool for first-row flow reporting on a plain initial elevation start.
+    /// Restart, prior-surface and point-level starts have their own cell stages.
+    fn initial_faces(&self, i: usize) -> crate::forcing::InitialFaces {
+        use crate::forcing::InitialFaces;
+        if self.restart.is_some()
+            || self.prior.is_some()
+            || self
+                .point_levels
+                .get(i)
+                .is_some_and(|levels| !levels.is_empty())
+        {
+            return InitialFaces::State;
+        }
+        match self.initial_elevations[i] {
+            Some(level) => InitialFaces::Pool(level),
+            None if self.boundaries[i].iter().any(|line| {
+                matches!(
+                    line.kind,
+                    crate::boundary::BoundaryKind::Stage {
+                        use_initial_stage: true,
+                        ..
+                    }
+                )
+            }) =>
+            {
+                InitialFaces::Dry
+            }
+            None => InitialFaces::State,
+        }
     }
 
     /// Apply the opted-in diffusion-wave rules to every area's steps, warm-up included (see
@@ -1890,11 +2233,12 @@ impl Model {
         }
         let base = self.base_step_seconds;
         let duration = self.end - self.start;
-        let base_end = if self.restart.is_some() {
-            if duration < 0 || duration % base != 0 {
-                return Err("restart window must end on a fixed computation step".into());
-            }
-            self.end - duration % self.output_seconds
+        let whole_window = duration >= 0 && duration % base == 0;
+        if self.restart.is_some() && !whole_window {
+            return Err("restart window must end on a fixed computation step".into());
+        }
+        let base_end = if whole_window {
+            last_base_row(self.start, self.end, self.output_seconds)
         } else {
             self.end
         };
@@ -1922,6 +2266,13 @@ impl Model {
             options.courant.is_some(),
             hydrograph_seconds.is_some(),
         )?;
+        for run in &mut runs {
+            run.start_balance()?;
+        }
+        let warmup = warmup_rows::WarmupRows::collect(
+            runs.iter_mut().map(|run| run.warmup.take()),
+            connections.take_warmup_links(),
+        );
         let mut region_run = match &self.calibration {
             Some(_) if options.courant.is_some() => {
                 return Err(
@@ -1943,7 +2294,7 @@ impl Model {
         let mut computation_times = vec![self.start];
         connections.begin(&runs, hydrograph_seconds.is_some())?;
         let mut progress = Progress::start(duration)?;
-        // A restart window may end between output intervals; the tail advances to the end.
+        // The window may end between output intervals; the tail advances to the end.
         let tail = (base_end < self.end).then_some(self.end);
         for output_time in times.iter().copied().chain(tail) {
             let base_output = output_time <= base_end;
@@ -2025,7 +2376,7 @@ impl Model {
                     connections.accept(&mut runs, &accepted_states, connection_flows, next, step);
                     let p_accept = crate::prof::phase("model.accept");
                     for (run, state) in runs.iter_mut().zip(accepted_states) {
-                        if run.output.summary.is_some() {
+                        if run.output.summary.is_some() || run.balance.is_some() {
                             run.volume.accept(
                                 &run.forcing,
                                 &run.state,
@@ -2064,6 +2415,7 @@ impl Model {
                         let diagnostic = run.diagnostics();
                         run.output.iterations.push(diagnostic);
                         run.record_summary(next);
+                        run.balance_step(next as f64)?;
                     }
                     drop(p_accept);
                     connections.accepted(&runs, next)?;
@@ -2072,7 +2424,7 @@ impl Model {
                     day_clock.advance(step as f64 / 3600.0);
                     computation_times.push(self.start + time);
                     accepted_step = step;
-                    progress.step(time as f64 / 3600.0, step as f64);
+                    progress.step(time as f64 / 3600.0, step as f64)?;
                     // The prototype Courant driver does not record the native clock: its
                     // checkpoints are missing and the write refuses.
                     if options.courant.is_none()
@@ -2123,12 +2475,13 @@ impl Model {
             step_seconds.push(accepted_step as f32);
             connections.record_output();
         }
-        progress.finish();
+        progress.finish()?;
         let connection_steps = connections.finish(&runs);
         Ok(Output {
             areas: runs
                 .into_iter()
                 .map(|mut a| {
+                    a.report_balance();
                     if a.output.summary.is_some() {
                         a.output.volume_accounting = a.volume.finish(a.storage());
                         a.output.split_volume = [
@@ -2157,6 +2510,7 @@ impl Model {
             same_mesh_steps: connection_steps.same_mesh_steps,
             pool_results: connection_steps.pool_results,
             calibration_regions: region_run.map(regions::RegionRun::finish),
+            warmup,
         })
     }
 
@@ -2277,15 +2631,18 @@ impl Model {
             .get(i)
             .filter(|area| !area.is_empty());
         let mut output = AreaOutput::new(mesh, bc, rows, summaries);
+        output.in_memory = self.write_warmup;
         let internal = self.internal_lines.get(i).map_or(&[][..], Vec::as_slice);
         output
             .boundaries
             .extend(internal.iter().map(internal_series));
         output.reference = reference.map(|locations| {
-            reference_output::Samples::new(locations, mesh, self.initial_elevations[i])
+            let start = self.reference_start(self.initial_elevations[i]);
+            reference_output::Samples::new(locations, mesh, start)
         });
         let mut run = AreaRun {
             geometry: area,
+            warmup: self.warmup_recorder(i),
             restart,
             reference,
             last_step_seconds: setup.step.seconds,
@@ -2345,8 +2702,10 @@ impl Model {
                 cell_order_rain: self.rules.rain_sum_order,
                 ..VolumeTally::default()
             },
+            balance: None,
             sources: vec![0.0; mesh.physical_cell_count],
             boundary_flows_at_start: !self.mesh_links.is_empty()
+                || self.write_warmup
                 || ((self.bridge_trial
                     || self
                         .same_mesh_links
@@ -2362,6 +2721,7 @@ impl Model {
                     self.plan_warmup_count,
                     setup.warm_seconds,
                     pool.is_some()
+                        || self.write_warmup
                         || self.bridge_trial
                         || !self.mesh_links.is_empty()
                         || self
@@ -2390,12 +2750,17 @@ impl Model {
             step_start_stage: Vec::new(),
             restart_loss: self.infiltration[i].is_some() && !self.restart_targets.is_empty(),
             stepped: false,
+            initial_faces: self.initial_faces(i),
             unramped_start: self.plan_warmup_count == 0 && setup.warm_seconds == 0,
             prior: self.prior.as_ref(),
             internal,
             line_flows: Vec::new(),
         };
         run.engine.set_rain_last(self.rules.rain_last);
+        run.engine
+            .set_strict_volume(crate::dw::strict_volume(self.strict_volume)?);
+        run.engine
+            .set_empty_grid_ends_step(self.ruleset == RuleSet::Hecras66);
         if let Some(rain) = &mut run.rain {
             rain.state.use_two_lanes(self.rules.rain_sum_order);
         }
@@ -2437,18 +2802,13 @@ impl Model {
         seeds.sort_unstable();
         seeds.dedup();
         run.engine.set_active_boundary_cells(seeds);
-        // Same-mesh connections seed the headwater and tailwater cells of their faces at level 0.
+        // Same-mesh connections that move water between cells themselves seed the cells beside
+        // their faces at level 0.
         let mut structures: Vec<usize> = self
             .same_mesh_links
             .iter()
             .filter(|l| l.layout.area == i)
-            .flat_map(|l| {
-                l.layout
-                    .headwater_cells
-                    .iter()
-                    .chain(&l.layout.tailwater_cells)
-            })
-            .copied()
+            .flat_map(SameMeshLink::active_grid_seeds)
             .chain(
                 self.bridge_structure_cells
                     .iter()
@@ -2470,7 +2830,8 @@ impl Model {
         // The bridge trial's connections are in its only area. Native follows the area warmup
         // with the combined warmup, reaching model start after the last combined step
         // (BaldEagle p05 bridges: 20 steps of 5 s, then a 499.99997 cfs inflow row 0).
-        let connection_steps = if pool.is_some() || same_mesh_here || self.bridge_trial {
+        let combined = pool.is_some() || same_mesh_here || self.bridge_trial;
+        let connection_steps = if combined || self.write_warmup && self.mesh_links.is_empty() {
             self.connection_warmup_steps
         } else {
             0
@@ -2498,7 +2859,8 @@ impl Model {
             pool.accepted = pool.initial_conditions(&run.state.stage)?;
         }
         let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
-        for step in 1..=steps {
+        for step in crate::step_stats::first_warmup_step(area_steps, run.state.stage.len())..=steps
+        {
             run.last_step_seconds = warm_step_seconds;
             // Native carries the elapsed warmup time in double precision and rounds the
             // ramp weight once to float32 (BaldEagle p18 solo step 65: 722.22223 cfs, not the
@@ -2509,6 +2871,13 @@ impl Model {
             } else {
                 1.0
             };
+            if step == area_steps + 1 && run.warmup.is_some() {
+                let start = pool
+                    .as_ref()
+                    .map(|pool| pool.start_sample(&run.state.stage))
+                    .transpose()?;
+                run.record_warmup_row(setup.warm_seconds, start)?;
+            }
             let trial = pool
                 .as_ref()
                 .map(|pool| {
@@ -2565,11 +2934,18 @@ impl Model {
                 pool.accepted = trial;
             }
             run.forcing.accept_flow_stages();
+            if step > area_steps {
+                run.book_warmup_volume(warm_step_seconds);
+            }
             if area_steps > 0
                 && connection_steps > 0
                 && (area_steps..=area_steps + 1).contains(&step)
             {
                 run.record_starting_state(step - area_steps, true);
+            }
+            if step > area_steps && step < steps {
+                let sample = pool.as_ref().map(|pool| pool.result_sample());
+                run.record_warmup_row(setup.warm_seconds, sample)?;
             }
             if !self.mesh_links.is_empty() && step == area_steps && self.connection_warmup_steps > 0
             {
@@ -2868,6 +3244,8 @@ struct DryingDepths {
 
 struct AreaRun<'a> {
     geometry: &'a FlowArea,
+    /// The rows of the combined warm-up steps, while the run records them.
+    warmup: Option<warmup_rows::Recorder>,
     restart: Option<&'a DwRestart>,
     reference: Option<&'a reference_output::Locations>,
     last_step_seconds: f64,
@@ -2878,7 +3256,7 @@ struct AreaRun<'a> {
     controls: StepControls,
     engine: DiffusionWave<'a>,
     /// The device session that steps this area's volume solve in place of `engine`
-    /// ([`Model::try_run_fixed_step_device_areas`]).
+    /// ([`Model::prepare_device_areas`]).
     #[cfg(feature = "gpu-amg")]
     device: Option<vram_dw::DeviceArea>,
     forcing: FaceForcing<'a>,
@@ -2895,6 +3273,7 @@ struct AreaRun<'a> {
     precipitation_flag: bool,
     velocity_envelope_started: Vec<bool>,
     volume: VolumeTally,
+    balance: Option<VolumeBalance>,
     /// Report stage-driven and normal-depth boundary lines on the first output row from the
     /// face discharge of the later rows. Native does this after the joint warmup of linked
     /// meshes (BaldEagle p18) and after the warmup steps of an area with a same-mesh
@@ -2935,6 +3314,7 @@ struct AreaRun<'a> {
     /// No warm-up steps and no initial-conditions ramp: the area starts on the first output row
     /// without having taken a step.
     unramped_start: bool,
+    initial_faces: crate::forcing::InitialFaces,
     /// The starting state of a `Prior WS` start: it sets how the first output row reports the
     /// ghost cells and the imposed-flow faces.
     prior: Option<&'a PriorState>,
@@ -3036,6 +3416,30 @@ impl AreaRun<'_> {
         self.record_summary(0);
     }
 
+    /// Open the water balance of the time loop, when asked for. Only a loop that books and enters
+    /// every step ([`Self::balance_step`]) opens one; the others refuse the request
+    /// ([`crate::volume_balance::refuse`]).
+    fn start_balance(&mut self) -> Result<(), String> {
+        self.balance = VolumeBalance::start(&self.geometry.name, || self.storage())?;
+        Ok(())
+    }
+
+    /// Enter the accepted step that ended at `end_seconds` in the water balance.
+    fn balance_step(&mut self, end_seconds: f64) -> Result<(), String> {
+        let Some(mut balance) = self.balance.take() else {
+            return Ok(());
+        };
+        balance.step(end_seconds, self.storage(), self.volume.net_in())?;
+        self.balance = Some(balance);
+        Ok(())
+    }
+
+    fn report_balance(&self) {
+        if let Some(balance) = &self.balance {
+            balance.report(self.volume.withdrawn);
+        }
+    }
+
     /// Fill `sources` with the step's rain rate in ft/s (native interpolation) and book the
     /// gross step depth. With infiltration, the loss model routes the gross depth first.
     fn rain_sources(
@@ -3104,22 +3508,10 @@ impl AreaRun<'_> {
     /// Lower the beds of the cells beside a face that the last step's opening cuts below them.
     /// The stored volume after that step counts them already.
     fn lower_cut_beds(&mut self) {
-        let mesh = &self.geometry.mesh;
-        let cut: Vec<(usize, f64)> = self
-            .breaches
-            .iter()
-            .flat_map(BreachState::new_cut)
-            .flat_map(|(face, bed)| mesh.faces[face].cells.map(|cell| (cell, bed)))
-            .filter(|&(cell, bed)| self.engine.beds().above(cell, bed))
-            .collect();
-        if cut.is_empty() {
-            return;
+        let cut = self.breaches.iter().flat_map(BreachState::new_cut);
+        if let Some(beds) = self.engine.beds().cut_beside(&self.geometry.mesh, cut) {
+            self.engine.set_beds(Arc::new(beds));
         }
-        let mut beds = CellBeds::clone(self.engine.beds());
-        for (cell, bed) in cut {
-            beds.lower(cell, bed);
-        }
-        self.engine.set_beds(Arc::new(beds));
     }
 
     fn storage(&self) -> f64 {
@@ -3224,6 +3616,7 @@ impl AreaRun<'_> {
             breaches: &self.breaches,
             area: self.geometry,
             beds: &beds,
+            start: &self.state.stage,
             hour: (sample_time / 3600.0) as f32,
             last: Default::default(),
             tolerance: self.gate_flow_tolerance,
@@ -3250,9 +3643,10 @@ impl AreaRun<'_> {
             self.engine.set_volume_limits(limits);
         }
         // A device-stepped area solves under the same prepared boundary faces and sources;
-        // its plan form has no same-mesh gates or bridges (`Model::device_areas_disqualifier`).
+        // its plan form has no same-mesh gates (`Model::device_areas_disqualifier`).
         #[cfg(feature = "gpu-amg")]
         if let Some(device) = self.device.as_mut() {
+            device.set_bridges(drag)?;
             return device
                 .step(&self.forcing, &self.sources, step)
                 .map_err(|e| format!("{:?} at t={sample_time} s: {e}", self.geometry.name));
@@ -3291,8 +3685,13 @@ impl AreaRun<'_> {
         if interior {
             self.gate_stage = gates.last.take();
             self.gate_applied = gates.applied.take();
+            let water = crate::same_mesh_weir::WeirWater {
+                stage: &self.gate_stage,
+                start: &self.state.stage,
+                beds: &beds,
+            };
             for link in &self.same_mesh {
-                for (face, area) in link.overflow_velocity_sections(&self.gate_stage) {
+                for (face, area) in link.overflow_velocity_sections(water) {
                     self.forcing.record_interior_weir_area(face, area);
                 }
             }
@@ -3342,9 +3741,15 @@ impl AreaRun<'_> {
                 } else {
                     &self.state.stage
                 };
+                // With no step yet, the initial state is what a step would begin with.
+                let start = if self.step_start_stage.is_empty() {
+                    &self.state.stage
+                } else {
+                    &self.step_start_stage
+                };
                 link.result_sample(
                     (self.geometry, &**self.engine.beds()),
-                    used,
+                    [used, start],
                     &self.state.stage,
                     report,
                     &self.state.discharge,
@@ -3406,6 +3811,11 @@ impl AreaRun<'_> {
     fn record_summary_seconds(&mut self, elapsed_seconds: f64) {
         let _p = crate::prof::phase("model.summary");
         let initial = elapsed_seconds == 0.0;
+        if !initial
+            && let Some((locations, samples)) = self.reference.zip(self.output.reference.as_mut())
+        {
+            samples.advance(locations, &self.state.discharge, self.last_step_seconds);
+        }
         let starting = usize::from(!initial);
         if self.restart.is_none()
             && self
@@ -3574,8 +3984,10 @@ impl AreaRun<'_> {
             }
         }
         let mesh = &self.geometry.mesh;
+        // The start of this row in the value fields: streamed series hold only the row being
+        // recorded, so the row count comes from the computations.
         let start = self.output.water_surface.len();
-        let initial = start == 0;
+        let initial = self.output.computations.is_empty();
         let saved = self.restart.filter(|_| initial);
         if let Some((locations, samples)) = self.reference.zip(self.output.reference.as_mut()) {
             samples.record(
@@ -3647,9 +4059,12 @@ impl AreaRun<'_> {
                 self.output.assumed_line_stage_rows[index] += 1;
             }
             if unstepped
-                && let Some(lowest) =
-                    self.forcing
-                        .unstepped_flow_line_stages(index, &self.state.stage, &mut samples)
+                && let Some(lowest) = self.forcing.unstepped_line_stages(
+                    index,
+                    &self.state.stage,
+                    self.initial_faces,
+                    &mut samples,
+                )
             {
                 stage = lowest;
             }
@@ -3721,6 +4136,38 @@ impl AreaRun<'_> {
             self.output
                 .water_surface
                 .resize(start + mesh.cells.len(), 0.0);
+            if self.additional.cell_water_surface_error {
+                let err_start = self.output.cell_water_surface_error.len();
+                if initial || saved.is_some() {
+                    self.output
+                        .cell_water_surface_error
+                        .resize(err_start + mesh.cells.len(), 0.0);
+                } else {
+                    #[cfg(feature = "gpu-amg")]
+                    let outer_reference = if let Some(device) = self.device.as_mut() {
+                        device.outer_reference()?
+                    } else {
+                        Some(self.engine.outer_reference())
+                    };
+                    #[cfg(not(feature = "gpu-amg"))]
+                    let outer_reference = Some(self.engine.outer_reference());
+                    if let Some(outer_reference) =
+                        outer_reference.filter(|r| r.len() >= mesh.physical_cell_count)
+                    {
+                        let beds = self.engine.beds().levels();
+                        self.output.cell_water_surface_error.extend(
+                            self.state.stage[..mesh.physical_cell_count]
+                                .iter()
+                                .zip(outer_reference)
+                                .enumerate()
+                                .map(|(c, (&z, &r))| (z - r.max(beds[c])) as f32),
+                        );
+                    }
+                    self.output
+                        .cell_water_surface_error
+                        .resize(err_start + mesh.cells.len(), 0.0);
+                }
+            }
             if let Some(depths) = &self.rain {
                 self.output
                     .cumulative_precipitation_inches
@@ -3846,6 +4293,15 @@ impl AreaRun<'_> {
                 if self.additional.summary_face_shear {
                     shear_velocity.push(exact);
                 }
+                if self.additional.face_courant {
+                    let courant = if initial {
+                        0.0_f32
+                    } else {
+                        (exact.abs() * self.last_step_seconds * self.forcing.inverse_distance(face))
+                            as f32
+                    };
+                    self.output.face_courant.push(courant);
+                }
             }
             if maximum_velocity.1 < 0 || velocity.abs() > maximum_velocity.0 {
                 maximum_velocity = (velocity.abs(), face as i32);
@@ -3914,7 +4370,7 @@ impl AreaRun<'_> {
         };
         if base {
             self.output.computations.push(computation);
-            self.output.stage_row(&self.geometry.name);
+            self.output.stream_row(&self.geometry.name)?;
         }
         if dss {
             self.output.hydrograph_computations.push(computation);
@@ -3941,6 +4397,8 @@ struct VolumeTally {
     cell_order_rain: bool,
     /// The internal boundary-condition lines' inflow of the last trial step, ft³/s.
     line_inflow: f64,
+    /// Withdrawals left out of `flux_out` because native books them nowhere, ft³.
+    withdrawn: f64,
 }
 
 /// Add a step's source volume to the running total. Under
@@ -3959,6 +4417,12 @@ fn book_sources(total: &mut f64, sources: &[f64], seconds: f64, cell_order: bool
 impl VolumeTally {
     const FT3_PER_ACRE_FOOT: f64 = 43560.0;
 
+    /// Water that has entered the area less water that has left it, ft³, withdrawals included.
+    fn net_in(&self) -> f64 {
+        (self.flux_in + self.internal_inflow + self.source_volume)
+            - (self.flux_out + self.internal_outflow + self.withdrawn)
+    }
+
     fn accept(
         &mut self,
         forcing: &FaceForcing<'_>,
@@ -3969,7 +4433,7 @@ impl VolumeTally {
         step: StepControls,
     ) {
         let _p = crate::prof::phase("model.volume");
-        forcing.visit_boundary_volume(
+        self.withdrawn += forcing.visit_boundary_volume(
             previous,
             current,
             sample_time,
@@ -3990,6 +4454,16 @@ impl VolumeTally {
             self.cell_order_rain,
         );
         self.flux_in += self.line_inflow * step.seconds;
+    }
+
+    /// Book `taken` ft³ of a withdrawing flow line as outflow, or only for the balance.
+    #[cfg(feature = "gpu-amg")]
+    fn book_withdrawal(&mut self, taken: f64) {
+        if self.book_withdrawals {
+            self.flux_out += taken;
+        } else {
+            self.withdrawn += taken;
+        }
     }
 
     fn finish(&self, end: f64) -> VolumeAccounting {
@@ -4054,8 +4528,15 @@ fn boundary_series(mesh: &Mesh, line: &BoundaryLine) -> BoundarySeries {
     }
 }
 
+/// The time of the last Base Output row. A window that is not a whole number of output intervals
+/// gets no row at its end: the run steps on from the last whole interval, and the computation, DSS
+/// and summary rows go through the end (HEC-RAS 7.0.2).
+pub(crate) fn last_base_row(start: Instant, end: Instant, output_seconds: i64) -> Instant {
+    end - (end - start) % output_seconds
+}
+
 /// The output of an internal boundary-condition line: per-cell series named by cell.
-fn internal_series(line: &InternalLine) -> BoundarySeries {
+pub(crate) fn internal_series(line: &InternalLine) -> BoundarySeries {
     let cells: Vec<i32> = line.cells.iter().map(|cell| cell.cell as i32).collect();
     BoundarySeries {
         name: line.name.clone(),
@@ -4140,14 +4621,9 @@ fn stored_zero_warm_step(parameters: &BTreeMap<String, Value>) -> bool {
         == Some(0.0)
 }
 
-/// The warmup step of a plan that sets one: the setting, cut to the computation interval when
-/// `cap` (static-confirmed, ungraded).
-fn warm_step_setting(setting_seconds: f64, base_seconds: f64, cap: bool) -> f64 {
-    if cap {
-        setting_seconds.min(base_seconds)
-    } else {
-        setting_seconds
-    }
+/// A specified warm-up step cannot exceed the computation interval.
+fn warm_step_setting(setting_seconds: f64, base_seconds: f64) -> f64 {
+    setting_seconds.min(base_seconds)
 }
 
 /// The theta an area's steps use. A diffusion-wave theta above 0.9999 is treated as 1 (fully
@@ -4408,7 +4884,9 @@ pub(crate) mod tests {
             reference_locations: Vec::new(),
             connection_warmup_steps: 0,
             plan_warmup_count: 0,
+            write_warmup: false,
             unverified_first_row: false,
+            strict_volume: false,
             hydraulic_threads: 1,
             native_courant: None,
             calibration: None,
@@ -4508,7 +4986,9 @@ pub(crate) mod tests {
             reference_locations: Vec::new(),
             connection_warmup_steps: 0,
             plan_warmup_count,
+            write_warmup: false,
             unverified_first_row: false,
+            strict_volume: false,
             hydraulic_threads: 1,
             native_courant: None,
             calibration: None,
@@ -4542,7 +5022,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn area_rain_and_curve_number_model() -> Model {
+    pub(crate) fn area_rain_and_curve_number_model() -> Model {
         let mut model = flow_model(0, 0);
         let start_date = "01Jan2000 00:00:00";
         model.start = parse_datetime(start_date).unwrap();
@@ -4569,6 +5049,30 @@ pub(crate) mod tests {
             50.0, 100.0,
         ])));
         model
+    }
+
+    #[test]
+    fn a_later_area_record_date_does_not_shift_compiled_ordinates() {
+        let model = area_rain_and_curve_number_model();
+        for read in [
+            GriddedRain::read_area_hydrograph,
+            GriddedRain::read_area_hydrograph_constant_rate,
+        ] {
+            let record = precipitation_hydrograph::AreaPrecipitation {
+                area: model.geometry.areas[0].name.clone(),
+                start_date: "01Jan2000 00:30:00".into(),
+                ordinates: vec![[0.0, 0.0], [1.0 / 24.0, 0.5]],
+            };
+            let rain = read(record, &model.geometry, model.start).unwrap();
+            let mut state = rain.state(0);
+            let mut rates = [0.0; 2];
+            rain.step_rates(0, &mut state, 0.0, 0.5, 1800.0, &mut rates)
+                .unwrap();
+            assert!((rates[0] * 43_200.0 - 0.5).abs() < 1e-6);
+            rain.step_rates(0, &mut state, 1.0, 1.5, 1800.0, &mut rates)
+                .unwrap();
+            assert_eq!(rates, [0.0; 2]);
+        }
     }
 
     #[test]
@@ -4948,11 +5452,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_capped_warmup_setting_is_at_most_the_computation_interval() {
-        assert_eq!(warm_step_setting(120.0, 20.0, true), 20.0);
-        assert_eq!(warm_step_setting(15.0, 20.0, true), 15.0);
-        assert_eq!(warm_step_setting(120.0, 20.0, false), 120.0);
+        assert_eq!(warm_step_setting(120.0, 20.0), 20.0);
+        assert_eq!(warm_step_setting(15.0, 20.0), 15.0);
         // Capped, the area warms up as with the computation interval as its step.
-        let capped = warm_step_setting(120.0, 20.0, true);
+        let capped = warm_step_setting(120.0, 20.0);
         assert_eq!(
             area_warmup_steps(7200, capped),
             area_warmup_steps(7200, 20.0)
@@ -5008,5 +5511,63 @@ pub(crate) mod tests {
         let mut dry = 1.0;
         book_sources(&mut dry, &[0.0, 0.0], 30.0, true);
         assert_eq!(dry, 1.0);
+    }
+
+    #[test]
+    fn cell_water_surface_error_and_face_courant_match_dw_step() {
+        let mut model = flow_model(0, 0);
+        model.end = 4;
+        model.additional.cell_water_surface_error = true;
+        model.additional.face_courant = true;
+        let output = model
+            .run_fixed_step_outputs(|| Box::new(SkylineSolver::new()), 1)
+            .unwrap();
+        let area = &output.areas[0];
+        let mesh = &model.geometry.areas[0].mesh;
+        let rows = output.times.len();
+        assert_eq!(rows, 5);
+        assert_eq!(area.cell_water_surface_error.len(), rows * area.cell_count);
+        assert_eq!(area.face_courant.len(), rows * area.face_count);
+        // Row 0 is zero everywhere.
+        assert!(
+            area.cell_water_surface_error[..area.cell_count]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        assert!(
+            area.face_courant[..area.face_count]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        // Later rows have ghost cells zero, finite signed errors, and exact |V|*dt*inv_dist.
+        let gradients = model.geometry.areas[0].gradients().unwrap();
+        let dt = model.base_step_seconds as f64;
+        let mut any_nonzero_courant = false;
+        for r in 1..rows {
+            let err_row =
+                &area.cell_water_surface_error[r * area.cell_count..(r + 1) * area.cell_count];
+            assert!(err_row.iter().all(|v| v.is_finite()));
+            for &ghost_err in &err_row[mesh.physical_cell_count..] {
+                assert_eq!(ghost_err, 0.0, "ghost cell error must be zero");
+            }
+            let cfl_row = &area.face_courant[r * area.face_count..(r + 1) * area.face_count];
+            let vel_row = &area.face_velocity[r * area.face_count..(r + 1) * area.face_count];
+            for (face, (&cfl, &vel)) in cfl_row.iter().zip(vel_row).enumerate() {
+                assert!(cfl.is_finite() && cfl >= 0.0);
+                let expected =
+                    (f64::from(vel).abs() * dt * gradients[face].inverse_distance) as f32;
+                assert!(
+                    (cfl - expected).abs() <= 1e-6 * (1.0 + expected),
+                    "row {r} face {face}: got {cfl}, expected {expected}"
+                );
+                if cfl > 0.0 {
+                    any_nonzero_courant = true;
+                }
+            }
+        }
+        assert!(
+            any_nonzero_courant,
+            "expected positive Face Courant after flow starts"
+        );
     }
 }

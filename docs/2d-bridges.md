@@ -16,8 +16,9 @@ The route precheck refuses each such bridge under `geometry.2d_bridges`. With
   areas. Each such connection then needs that route's opt-in
   (`geometry.same_mesh_experimental`) beside `geometry.2d_bridges`; it is refused where the
   same-mesh route refuses it (for instance SWE-ELM beside a gate group, culvert or weir-equation
-  overflow). Several areas, Courant stepping, SWE-LIA or the GPU VRAM-resident engines are
-  refused.
+  overflow). Several areas, Courant stepping and SWE-LIA are refused. The GPU solvers run the
+  bridges-only form ([GPU feature parity](gpu-feature-parity.md)); `gpu-amg-vram` refuses a bridge
+  beside a same-mesh connection.
 - Each bridge reads its footprint faces (`2DBR Faces`), approach samples (`2DBR US Cells`,
   `2DBR DS Cells`), deck cells (`2DBR Cells`), the ordered centerline from the `Conn  32`
   execution record, and the rating family at `Geometry/Structures/Property Tables/<area>,

@@ -33,7 +33,7 @@ struct Structure {
 
 /// What `select` depends on besides the fixed mesh, full pattern and backend: which cells are
 /// wet (stage above the cell invert), the boundary cells and the internal-structure cells.
-#[derive(PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 struct Key {
     wet: Vec<u64>,
     boundaries: Vec<usize>,
@@ -42,18 +42,23 @@ struct Key {
 
 impl Key {
     /// `beds` holds the bed of each physical cell.
-    fn new(beds: &[f64], stage: &[f64], boundaries: &[usize], structures: &[usize]) -> Self {
-        let mut wet = vec![0u64; stage.len().div_ceil(64)];
-        for ((word, stage), beds) in wet.iter_mut().zip(stage.chunks(64)).zip(beds.chunks(64)) {
+    fn refresh(&mut self, beds: &[f64], stage: &[f64], boundaries: &[usize], structures: &[usize]) {
+        self.wet.clear();
+        self.wet.resize(stage.len().div_ceil(64), 0);
+        for ((word, stage), beds) in self
+            .wet
+            .iter_mut()
+            .zip(stage.chunks(64))
+            .zip(beds.chunks(64))
+        {
             for (bit, (&elevation, &bed)) in stage.iter().zip(beds).enumerate() {
                 *word |= u64::from(elevation > bed) << bit;
             }
         }
-        Self {
-            wet,
-            boundaries: boundaries.to_vec(),
-            structures: structures.to_vec(),
-        }
+        self.boundaries.clear();
+        self.boundaries.extend_from_slice(boundaries);
+        self.structures.clear();
+        self.structures.extend_from_slice(structures);
     }
 }
 
@@ -68,6 +73,7 @@ impl Key {
 #[derive(Default)]
 pub(crate) struct ActiveCache {
     last: Option<Cached>,
+    scratch: Key,
 }
 
 enum Cached {
@@ -109,13 +115,15 @@ impl ActiveDomain {
         if !crate::tuning::switches().active_reuse {
             return Self::select(mesh, beds, stage, boundaries, structures, full, backend);
         }
-        let key = Key::new(beds, stage, boundaries, structures);
-        match cache.last.take() {
-            Some(Cached::None(last)) if last == key => {
+        cache.scratch.refresh(beds, stage, boundaries, structures);
+        let recycled = match cache.last.take() {
+            Some(Cached::None(last)) if last == cache.scratch => {
                 cache.last = Some(Cached::None(last));
                 return None;
             }
-            Some(Cached::Ready(mut structure, kept, analyzed)) if structure.key == key => {
+            Some(Cached::Ready(mut structure, kept, analyzed))
+                if structure.key == cache.scratch =>
+            {
                 let (solver, analyzed) = match kept {
                     Some(solver) => (solver, analyzed),
                     None => (variable_pattern_solver(backend)?, false),
@@ -127,8 +135,12 @@ impl ActiveDomain {
                     analyzed,
                 });
             }
-            _ => {}
-        }
+            // On a miss recycle the previous key as the next step's scratch.
+            Some(Cached::None(last)) => last,
+            Some(Cached::Ready(structure, _, _)) => structure.key,
+            None => Key::default(),
+        };
+        let key = std::mem::replace(&mut cache.scratch, recycled);
         match Self::select_with_key(
             mesh, beds, stage, boundaries, structures, full, backend, key,
         ) {
@@ -150,11 +162,7 @@ impl ActiveDomain {
         full: &CsrPattern,
         backend: &str,
     ) -> Option<Self> {
-        let key = Key {
-            wet: Vec::new(),
-            boundaries: Vec::new(),
-            structures: Vec::new(),
-        };
+        let key = Key::default();
         Self::select_with_key(
             mesh, beds, stage, boundaries, structures, full, backend, key,
         )
@@ -370,6 +378,30 @@ mod tests {
     const BACKEND: &str = "faer-sparse-cholesky";
     /// The level beds of the strip.
     const BEDS: &[f64] = &[0.0; 100];
+
+    #[test]
+    fn key_refresh_reuses_storage_and_clears_old_bits() {
+        let mut key = Key::default();
+        key.refresh(BEDS, &[1.0; 100], &[1, 2], &[3, 4]);
+        assert_eq!(key.wet, [u64::MAX, (1 << 36) - 1]);
+        let buffers = (
+            key.wet.as_ptr(),
+            key.boundaries.as_ptr(),
+            key.structures.as_ptr(),
+        );
+        key.refresh(BEDS, &stage(100, 63..65), &[7], &[6]);
+        assert_eq!(key.wet, [1 << 63, 1]);
+        assert_eq!(key.boundaries, [7]);
+        assert_eq!(key.structures, [6]);
+        assert_eq!(
+            buffers,
+            (
+                key.wet.as_ptr(),
+                key.boundaries.as_ptr(),
+                key.structures.as_ptr()
+            )
+        );
+    }
 
     /// A strip of `n` physical cells with one ghost cell at each end. Face `i` joins
     /// cell `i - 1` to cell `i`; ghost `n` sits before cell 0 and ghost `n + 1` after cell `n - 1`.

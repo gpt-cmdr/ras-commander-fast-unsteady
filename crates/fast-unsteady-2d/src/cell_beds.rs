@@ -5,6 +5,10 @@
 //! cell's whole volume table down by the difference, at an unchanged water surface: the cell
 //! holds more water after the step than its faces brought (derived BaldEagle p03, 30 s steps: 3.56
 //! and 66.41 ac-ft against 3.55 and 66.41 ac-ft in the reported area volume).
+//!
+//! A crest that lies just below a cell from the start lowers the bed the same way, once, in the
+//! mesh and its volume table (`same_mesh_link::lower_beds_to_crests`). The mesh then keeps the
+//! cell's own bed ([`Mesh::own_beds`]).
 
 use crate::mesh::Mesh;
 
@@ -13,17 +17,37 @@ pub(crate) struct CellBeds {
     levels: Vec<f64>,
     /// How far each bed has been lowered; empty while none has.
     drops: Vec<f64>,
+    /// How far the mesh's bed lies below the cell's own one; empty where no crest lowered any.
+    shifts: Vec<f64>,
 }
 
 impl CellBeds {
     /// The beds of the mesh's physical cells.
     pub(crate) fn of(mesh: &Mesh) -> Self {
+        let mut shifts = Vec::new();
+        if !mesh.own_beds.is_empty() {
+            shifts.resize(mesh.physical_cell_count, 0.0);
+            for &(cell, own) in &mesh.own_beds {
+                shifts[cell] = f64::from(own) - f64::from(mesh.cells[cell].minimum_elevation);
+            }
+        }
         Self {
+            shifts,
             levels: mesh.cells[..mesh.physical_cell_count]
                 .iter()
                 .map(|cell| f64::from(cell.minimum_elevation))
                 .collect(),
             drops: Vec::new(),
+        }
+    }
+
+    /// `count` cells with one bed.
+    #[cfg(test)]
+    pub(crate) fn level(count: usize, bed: f64) -> Self {
+        Self {
+            levels: vec![bed; count],
+            drops: Vec::new(),
+            shifts: Vec::new(),
         }
     }
 
@@ -47,7 +71,10 @@ impl CellBeds {
     /// cell stays the one between the mesh's own beds.
     ///
     /// Read off the volume balance of the six cells beside the breach of derived BaldEagle p03
-    /// (HEC-RAS 7.0.2, 582 steps of 30 s); see `docs/2d-breach.md`.
+    /// (HEC-RAS 7.0.2, 582 steps of 30 s); see `docs/2d-breach.md`. The cells that a 300,219-cell
+    /// rain plan's crests lower at the start follow it too: with the step between the lowered beds
+    /// they leave HEC-RAS 7.0.2 by 1e-4 to 2e-3 ft within 40 minutes, with their own ones by no
+    /// more than one float32 digit (3.1e-5 ft).
     pub(crate) fn interior_face_stage(
         &self,
         cells: [usize; 2],
@@ -55,11 +82,14 @@ impl CellBeds {
         face_invert: f64,
     ) -> f64 {
         let beds = cells.map(|cell| self.levels[cell]);
-        if self.drops.is_empty() || stage[0] == stage[1] {
+        if self.drops.is_empty() && self.shifts.is_empty() || stage[0] == stage[1] {
             return crate::forcing::interior_face_stage(stage, beds, face_invert);
         }
         let [high, low] = if stage[0] > stage[1] { [0, 1] } else { [1, 0] };
-        let own = |side: usize| beds[side] + self.drops[cells[side]];
+        let own = |side: usize| {
+            let up = |by: &[f64]| by.get(cells[side]).copied().unwrap_or(0.0);
+            beds[side] + up(&self.drops) + up(&self.shifts)
+        };
         crate::forcing::face_stage_over_step(
             [stage[high], stage[low]],
             beds[high],
@@ -82,13 +112,37 @@ impl CellBeds {
         }
     }
 
-    /// The cells whose bed has been lowered, in ascending order.
+    /// The beds once a breach has cut faces (face, cut elevation): each cell beside a face cut
+    /// below its bed takes the cut as its bed. `None` when that changes no bed.
+    pub(crate) fn cut_beside(
+        &self,
+        mesh: &Mesh,
+        cut: impl Iterator<Item = (usize, f64)>,
+    ) -> Option<Self> {
+        let cut: Vec<(usize, f64)> = cut
+            .flat_map(|(face, bed)| mesh.faces[face].cells.map(|cell| (cell, bed)))
+            .filter(|&(cell, bed)| self.above(cell, bed))
+            .collect();
+        (!cut.is_empty()).then(|| {
+            let mut beds = self.clone();
+            for (cell, bed) in cut {
+                beds.lower(cell, bed);
+            }
+            beds
+        })
+    }
+
+    /// The cells whose bed a breach has lowered during the run, in ascending order.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn dropped(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.drops.len()).filter(|&cell| self.drops[cell] > 0.0)
+    }
+
+    /// The cells whose bed lies below their own one, in ascending order.
     pub(crate) fn lowered(&self) -> impl Iterator<Item = usize> + '_ {
-        self.drops
-            .iter()
-            .enumerate()
-            .filter(|&(_, &drop)| drop > 0.0)
-            .map(|(cell, _)| cell)
+        let below = |by: &[f64], cell: usize| by.get(cell).is_some_and(|&by| by > 0.0);
+        (0..self.drops.len().max(self.shifts.len()))
+            .filter(move |&cell| below(&self.drops, cell) || below(&self.shifts, cell))
     }
 }
 
@@ -139,6 +193,31 @@ mod tests {
         assert!((dam([634.617, 625.531])[1] - 634.423).abs() < 2e-3);
         let wing = face([610.77783, 583.844], 610.778, [622.517, 609.757]);
         assert!((wing[1] - 622.419).abs() < 2e-3, "{wing:?}");
+    }
+
+    /// A crest that lowered the bed in the mesh gives the face stage of a breach cut to the same
+    /// level, and the volume table, slid with the bed already, takes no second slide.
+    #[test]
+    fn a_bed_lowered_in_the_mesh_keeps_the_step_between_the_own_beds() {
+        let mut area = two_cell_area();
+        let mut cut = CellBeds::of(&area.mesh);
+        cut.lower(1, 100.25);
+        let mesh = area.edit().0;
+        mesh.cells[1].minimum_elevation = 100.25;
+        mesh.own_beds = vec![(1, 100.5)];
+        let mut beds = CellBeds::of(&area.mesh);
+        assert_eq!(beds.lowered().collect::<Vec<_>>(), [1]);
+        assert_eq!(beds.table_stage(1, 101.0), 101.0);
+        for stage in [[100.7, 100.9], [100.2, 100.6], [100.9, 100.7], [100.6; 2]] {
+            let read = |beds: &CellBeds| beds.interior_face_stage([0, 1], stage, 100.1);
+            assert_eq!(read(&beds), read(&cut), "{stage:?}");
+        }
+        // A later cut slides the table by its own part only.
+        beds.lower(1, 100.0);
+        cut.lower(1, 100.0);
+        assert_eq!(beds.table_stage(1, 101.0), 101.25);
+        let read = |beds: &CellBeds| beds.interior_face_stage([0, 1], [100.2, 100.6], 100.1);
+        assert_eq!(read(&beds), read(&cut));
     }
 
     #[test]

@@ -134,7 +134,7 @@ fn gate_row(link: &SameMeshLink, area: &FlowArea, hw: f32, tw: f32) -> [f32; 6] 
     let breach = BreachState::default();
     link.result_sample(
         (area, &crate::cell_beds::CellBeds::of(&area.mesh)),
-        &stage,
+        [&stage; 2],
         &stage,
         &stage,
         &[0.0; 3],

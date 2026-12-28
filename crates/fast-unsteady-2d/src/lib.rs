@@ -18,6 +18,7 @@ mod dw_active;
 mod dw_gradient;
 mod dw_partial;
 pub mod evapotranspiration;
+pub mod features;
 pub mod forcing;
 mod gate_coupling;
 pub mod geometry;
@@ -25,6 +26,7 @@ pub mod htab;
 pub mod hydro;
 pub mod infiltration;
 pub mod mesh;
+pub mod mesh_cache;
 pub mod mesh_connection;
 pub mod model;
 mod native_pow;
@@ -35,6 +37,8 @@ pub mod prof;
 mod reference_output;
 pub mod restart_output;
 pub mod route;
+#[cfg(feature = "gpu-amg")]
+mod row_writer;
 mod rule_switches;
 pub mod same_mesh;
 mod same_mesh_breach;
@@ -43,9 +47,12 @@ pub mod same_mesh_layout;
 mod same_mesh_link;
 mod same_mesh_weir;
 mod start_row;
+pub mod step_stats;
+pub mod storm;
 mod structure_velocity;
 pub mod swe_elm;
 pub mod tuning;
+pub mod volume_balance;
 mod weir_connectivity;
 pub mod wind;
 pub mod xs_slices;
@@ -66,6 +73,17 @@ pub use dw::{
     dry_step_skip_from_env,
 };
 pub use model::{DIRECT_NATIVE_HANDOVER_ENV, DIRECT_XS_SPLIT_ENV, direct_native_handover_from_env};
+
+/// The solver and diagnostic switches of this crate that are read by the grammar of
+/// `fast_unsteady_linalg::settings`, for the command line's check before a run.
+pub const SOLVER_SWITCHES: &[&str] = &[
+    "FAST_UNSTEADY_DW_ASPIN",
+    "FAST_UNSTEADY_DW_DIAG",
+    "FAST_UNSTEADY_GPU_HILBERT",
+    "FAST_UNSTEADY_GPU_HOST_RAIN",
+    "FAST_UNSTEADY_GPU_VRAM_ENVELOPE_CHECK",
+    "FAST_UNSTEADY_GPU_VRAM_RAIN",
+];
 
 /// A rule switch read from `name`: unset, empty or `0` is off and `1` is on.
 pub(crate) fn env_switch(name: &str) -> Result<bool, String> {

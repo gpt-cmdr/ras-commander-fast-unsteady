@@ -22,7 +22,6 @@ impl SymCsr {
             // SAFETY: width is capped by runtime feature detection. Each
             // kernel checks the slice lengths before using vector loads.
             match width() {
-                #[cfg(stable_avx512)]
                 8 => return unsafe { self.rows512(start, x, b, out) },
                 4 => return unsafe { self.rows256(start, x, b, out) },
                 _ => {}
@@ -40,7 +39,6 @@ fn width() -> usize {
         if cap == "base" {
             return 1;
         }
-        #[cfg(stable_avx512)]
         if cap != "avx2" && is_x86_feature_detected!("avx512f") {
             return 8;
         }
@@ -60,6 +58,8 @@ mod x86 {
     macro_rules! kernel {
         ($(#[$attr:meta])* $name:ident,$feature:literal,$n:literal,$load:ident,$mul:ident,$sub:ident,$store:ident) => {
             $(#[$attr])*
+            /// # Safety
+            /// The calling CPU must support the kernel's target feature.
             #[target_feature(enable=$feature)]
             pub(super) unsafe fn $name(
                 &self,
@@ -107,9 +107,7 @@ mod x86 {
             _mm256_sub_pd,
             _mm256_storeu_pd
         );
-        #[cfg(stable_avx512)]
         kernel!(
-            #[clippy::msrv = "1.89.0"] // Only compiled with stable_avx512 (build.rs).
             rows512,
             "avx512f",
             8,
@@ -166,7 +164,6 @@ mod tests {
                     unsafe { a.rows256(start, &x, rhs, &mut got) }
                     check(&got);
                 }
-                #[cfg(stable_avx512)]
                 if is_x86_feature_detected!("avx512f") {
                     got.fill(f64::NAN);
                     // SAFETY: checked above.

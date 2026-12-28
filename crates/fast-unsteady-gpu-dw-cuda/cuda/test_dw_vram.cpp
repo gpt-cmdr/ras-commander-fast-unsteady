@@ -7,18 +7,22 @@
 //      - Wetting front across dry upland + incised channel + Flux + Stage + NormalDepth BCs + Rain
 //      - Compares VRAM-resident `fu_gpu_dw_step` against exact FP64 CPU 7.0.2 DW reference:
 //        verifies max |WSE_vram - WSE_cpu| < 1e-5 ft and relative volume conservation < 1e-12.
+//   0. Golden vectors written by the Rust engine (`dw_golden_vectors.h`): the table and face-stage
+//      rules of the CPU reference in this file bit for bit, and eight steps of a 20-cell valley on
+//      the reference (no GPU needed) and on the device.
 //   1c. Per-step device water-surface envelope equals a host envelope sampled every step.
 //   1d. Per-step device face-velocity envelope: refusal before start, the solved-flag rule,
 //       inflow faces recorded, finite records, restart.
 //   1e. Device dry-step rule: dry and unfed steps left unsolved, fed steps solved, rule off.
 //   2. `MemoryBudget` enforcement on `fu_gpu_dw_create`.
 //   3. Full 500,000-cell (800x625, 1,001,425 faces) 10-Step Wetting-Front 2D DW Benchmark
-//      with 30-knot AoSoA-32 HTABs, 2-3 Casulli inner Newton iters/step, tol=1e-6 and tol=1e-9.
+//      with 30-knot CSR HTABs, 2-3 Casulli inner Newton iters/step, tol=1e-6 and tol=1e-9.
 //   4. Step levers (opt-in front-local collapse and outer-2 skip; the default certified Krylov
 //      stop, and that stop at 1e-5 ft) on the same wetting front: every step succeeds within
 //      0.02 ft of the lever-free stages, and a malformed lever setting is refused at create.
 
 #include "agmg_plugin.h"
+#include "dw_golden_vectors.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -47,6 +51,7 @@ struct DwTestMesh {
     double dx = 50.0;
 
     std::vector<float> cell_min_elev;
+    std::vector<float> cell_own_bed;  // empty: no lowered bed
     std::vector<float> cell_surface_area;
     std::vector<double> initial_stage;
 
@@ -91,6 +96,7 @@ struct DwTestMesh {
         d.num_faces = num_faces;
         d.upper_nnz = static_cast<int32_t>(upper_col_idx.size());
         d.cell_min_elev = cell_min_elev.data();
+        d.cell_own_bed = cell_own_bed.empty() ? nullptr : cell_own_bed.data();
         d.cell_surface_area = cell_surface_area.data();
         d.initial_stage = initial_stage.data();
         d.upper_row_ptr = upper_row_ptr.data();
@@ -477,13 +483,13 @@ static void cpu_face_section(const DwTestMesh& m, int32_t f, double z,
     r_out = (lr > 0.0) ? (lr * area / la) : da;
 }
 
-static double cpu_interior_face_stage(double sa, double sb, double inv_a, double inv_b, double finv) {
+static double cpu_interior_face_stage(double sa, double sb, double inv_a, double inv_b,
+                                      double own_a, double own_b, double finv) {
     if (sa == sb) return sa;
     double upper = (sa >= sb) ? sa : sb;
     double lower = (sa >= sb) ? sb : sa;
     double inv_hi = (sa >= sb) ? inv_a : inv_b;
-    double inv_lo = (sa >= sb) ? inv_b : inv_a;
-    double bed_diff = inv_hi - inv_lo;
+    double bed_diff = (sa >= sb) ? own_a - own_b : own_b - own_a;
     double depth = upper - inv_hi;
     double transition = bed_diff + bed_diff;
     if (bed_diff <= 0.0 || upper <= finv || depth >= transition) return upper;
@@ -574,7 +580,9 @@ static void cpu_reference_dw_step(const DwTestMesh& m,
     for (int32_t f = 0; f < nf; ++f) {
         if (m.face_is_boundary[f]) continue;
         int32_t a = m.face_cell_a[f], b = m.face_cell_b[f];
-        double fz = cpu_interior_face_stage(stage[a], stage[b], m.cell_min_elev[a], m.cell_min_elev[b], m.face_min_elev[f]);
+        const std::vector<float>& own = m.cell_own_bed.empty() ? m.cell_min_elev : m.cell_own_bed;
+        double fz = cpu_interior_face_stage(stage[a], stage[b], m.cell_min_elev[a], m.cell_min_elev[b],
+                                            own[a], own[b], m.face_min_elev[f]);
         double area, mn, r;
         cpu_face_section(m, f, fz, area, mn, r);
         if (r > MINIMUM_FACE_RADIUS_FT) {
@@ -768,9 +776,194 @@ static FuGpuDwConfig default_dw_cfg(double tol) {
     return cfg;
 }
 
-static int run_parity_test_30x30() {
-    std::printf("\n--- Test 1: Exact 7.0.2 DW Parity Test (30x30 = 900 cells, 12 steps, Wetting Front) ---\n");
+// ---- Golden vectors of the Rust engine ----------------------------------------------------------
+
+static double golden_double(uint64_t bits) {
+    double v;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+template <size_t N>
+static std::vector<double> golden_values(const uint64_t (&bits)[N]) {
+    std::vector<double> v(N);
+    for (size_t i = 0; i < N; ++i) v[i] = golden_double(bits[i]);
+    return v;
+}
+
+template <size_t N>
+static std::vector<float> golden_values(const uint32_t (&bits)[N]) {
+    std::vector<float> v(N);
+    std::memcpy(v.data(), bits, sizeof(bits));
+    return v;
+}
+
+template <class T, size_t N>
+static std::vector<T> golden_ints(const T (&a)[N]) {
+    return std::vector<T>(a, a + N);
+}
+
+static DwTestMesh golden_mesh() {
+    namespace g = dw_golden;
+    DwTestMesh m;
+    m.num_cells = g::CELLS;
+    m.num_faces = g::FACES;
+    m.cell_min_elev = golden_values(g::CELL_MIN_ELEV);
+    m.cell_surface_area = golden_values(g::CELL_SURFACE_AREA);
+    m.initial_stage = golden_values(g::INITIAL_STAGE);
+    m.upper_row_ptr = golden_ints(g::UPPER_ROW_PTR);
+    m.upper_col_idx = golden_ints(g::UPPER_COL_IDX);
+    m.face_cell_a = golden_ints(g::FACE_CELL_A);
+    m.face_cell_b = golden_ints(g::FACE_CELL_B);
+    m.face_length = golden_values(g::FACE_LENGTH);
+    m.face_min_elev = golden_values(g::FACE_MIN_ELEV);
+    m.face_inv_dist = golden_values(g::FACE_INV_DIST);
+    m.face_output_inv_dist = golden_values(g::FACE_OUTPUT_INV_DIST);
+    m.face_upper_slot = golden_ints(g::FACE_UPPER_SLOT);
+    m.face_is_boundary = golden_ints(g::FACE_IS_BOUNDARY);
+    m.face_boundary_sign = golden_ints(g::FACE_BOUNDARY_SIGN);
+    m.face_type = golden_ints(g::FACE_TYPE);
+    m.cell_face_offsets = golden_ints(g::CELL_FACE_OFFSETS);
+    m.cell_face_entries = golden_ints(g::CELL_FACE_ENTRIES);
+    m.grad_row_ptr = golden_ints(g::GRAD_ROW_PTR);
+    m.grad_nbr_face = golden_ints(g::GRAD_NBR_FACE);
+    m.grad_weight = golden_values(g::GRAD_WEIGHT);
+    m.cell_htab_offsets = golden_ints(g::CELL_HTAB_OFFSETS);
+    m.cell_htab_elev = golden_values(g::CELL_HTAB_ELEV);
+    m.cell_htab_vol = golden_values(g::CELL_HTAB_VOL);
+    m.face_htab_offsets = golden_ints(g::FACE_HTAB_OFFSETS);
+    m.face_htab_elev = golden_values(g::FACE_HTAB_ELEV);
+    m.face_htab_area = golden_values(g::FACE_HTAB_AREA);
+    m.face_htab_perim = golden_values(g::FACE_HTAB_PERIM);
+    m.face_htab_manning_n = golden_values(g::FACE_HTAB_MANNING_N);
+    return m;
+}
+
+// The rules of the CPU reference against the Rust functions: equal bits, no tolerance.
+static int run_golden_rules_test() {
+    namespace g = dw_golden;
+    const DwTestMesh m = golden_mesh();
+    int differ = 0;
+    auto same = [&](double have, double want, const char* what, size_t row) {
+        if (std::memcmp(&have, &want, sizeof(double)) == 0) return;
+        ++differ;
+        std::fprintf(stderr, "  %s, row %zu: %.17g, the Rust engine gives %.17g\n", what, row, have, want);
+    };
+    const std::vector<double> sections = golden_values(g::RULE_SECTION);
+    for (size_t row = 0; row * 6 < sections.size(); ++row) {
+        const double* v = &sections[row * 6];
+        const auto storage = cpu_cell_storage(m, 0, v[0]);
+        double area, n, radius;
+        cpu_face_section(m, 0, v[0], area, n, radius);
+        same(storage.first, v[1], "cell volume", row);
+        same(storage.second, v[2], "wetted area", row);
+        same(area, v[3], "flow area", row);
+        same(n, v[4], "Manning's n", row);
+        same(radius, v[5], "hydraulic radius", row);
+    }
+    const std::vector<double> stages = golden_values(g::RULE_FACE_STAGE);
+    for (size_t row = 0; row * 6 < stages.size(); ++row) {
+        const double* v = &stages[row * 6];
+        same(cpu_interior_face_stage(v[0], v[1], v[2], v[3], v[2], v[3], v[4]), v[5], "face stage", row);
+    }
+    std::printf("  [%s] table and face-stage rules equal the Rust functions bit for bit (%zu elevations, "
+                "%zu stage pairs)\n",
+                differ == 0 ? "PASS" : "FAIL", sections.size() / 6, stages.size() / 6);
+    return differ == 0 ? 0 : 1;
+}
+
+// Eight steps of the valley, on the CPU reference or on the device, each from the state before it.
+// The Rust steps are converged to 1e-9 ft, so a difference above the tolerance is one of physics.
+static int run_golden_steps_test(bool device) {
+    namespace g = dw_golden;
+    constexpr double STAGE_FT = 1e-6;
+    constexpr double FLOW_CFS = 1e-3;
+    const char* const name = device ? "device" : "CPU reference";
+    const DwTestMesh m = golden_mesh();
+    FuGpuDwHandle* h = nullptr;
+    if (device) {
+        const FuGpuDwMeshDesc desc = m.desc();
+        const FuGpuDwConfig cfg = default_dw_cfg(1e-13);
+        const int32_t rc = fu_gpu_dw_create(&desc, &cfg, &h);
+        if (rc != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] golden vectors, create rc=%d: %s\n", rc, fu_gpu_dw_last_error(nullptr));
+            return 1;
+        }
+    }
+    const std::vector<double> flux = golden_values(g::FLUX_ROWS), level = golden_values(g::STAGE_ROWS);
+    const std::vector<double> depth = golden_values(g::NORMAL_DEPTH_ROWS), rain = golden_values(g::RAIN);
+    const std::vector<double> want_stage = golden_values(g::STAGE), want_flow = golden_values(g::DISCHARGE);
+    std::vector<double> stage = m.initial_stage, flow(static_cast<size_t>(m.num_faces), 0.0);
+    double worst_stage = 0.0, worst_flow = 0.0;
+    for (int32_t step = 0; step < g::STEPS; ++step) {
+        const size_t s = static_cast<size_t>(step);
+        const size_t nq = flux.size() / 4 / g::STEPS, nz = level.size() / 2 / g::STEPS;
+        const size_t nd = depth.size() / 2 / g::STEPS;
+        std::vector<FuGpuDwFluxBc> fluxes;
+        for (size_t k = s * nq; k < (s + 1) * nq; ++k) {
+            fluxes.push_back({static_cast<int32_t>(flux[4 * k]), 0, flux[4 * k + 1], flux[4 * k + 2], flux[4 * k + 3]});
+        }
+        std::vector<FuGpuDwStageBc> levels;
+        for (size_t k = s * nz; k < (s + 1) * nz; ++k) {
+            levels.push_back({static_cast<int32_t>(level[2 * k]), 0, level[2 * k + 1], -1.0});
+        }
+        std::vector<FuGpuDwNormalDepthBc> depths;
+        for (size_t k = s * nd; k < (s + 1) * nd; ++k) {
+            depths.push_back({static_cast<int32_t>(depth[2 * k]), 0, depth[2 * k + 1]});
+        }
+        FuGpuDwStepInput in{};
+        in.uniform_rain_rate = -1.0;
+        in.dt = g::SECONDS;
+        in.theta = 1.0;
+        in.stage_tolerance = 1e-9;
+        in.volume_tolerance = 1e-9;
+        in.max_iterations = 60;
+        in.num_stage_faces = static_cast<int32_t>(levels.size());
+        in.num_flux_faces = static_cast<int32_t>(fluxes.size());
+        in.num_normal_depth_faces = static_cast<int32_t>(depths.size());
+        in.stage_faces = levels.data();
+        in.flux_faces = fluxes.data();
+        in.normal_depth_faces = depths.data();
+        in.source_rates = step < g::STEPS / 2 ? nullptr : rain.data();
+        if (device) {
+            FuGpuDwStepOutput out{};
+            int32_t rc = fu_gpu_dw_step(h, &in, &out);
+            if (rc == FU_GPU_AGMG_OK) rc = fu_gpu_dw_read_state(h, stage.data(), flow.data());
+            if (rc != FU_GPU_AGMG_OK) {
+                std::fprintf(stderr, "  [FAIL] golden vectors, step %d rc=%d: %s\n", step, rc, fu_gpu_dw_last_error(h));
+                fu_gpu_dw_destroy(h);
+                return 1;
+            }
+        } else {
+            int32_t iterations = 0;
+            cpu_reference_dw_step(m, in, stage, flow, iterations);
+        }
+        for (size_t c = 0; c < stage.size(); ++c) {
+            const double d = std::fabs(stage[c] - want_stage[s * stage.size() + c]);
+            if (!(d <= worst_stage)) worst_stage = d;
+        }
+        for (size_t f = 0; f < flow.size(); ++f) {
+            const double d = std::fabs(flow[f] - want_flow[s * flow.size() + f]);
+            if (!(d <= worst_flow)) worst_flow = d;
+        }
+    }
+    fu_gpu_dw_destroy(h);
+    const bool pass = worst_stage <= STAGE_FT && worst_flow <= FLOW_CFS;
+    std::printf("  [%s] %d steps of the %s against the Rust engine: stage within %.3e ft (limit %.0e), "
+                "discharge within %.3e cfs (limit %.0e)\n",
+                pass ? "PASS" : "FAIL", g::STEPS, name, worst_stage, STAGE_FT, worst_flow, FLOW_CFS);
+    return pass ? 0 : 1;
+}
+
+// `lowered`: every third column of cells was lowered by half a foot by a connection crest.
+static int run_parity_test_30x30(double theta, bool lowered = false) {
+    std::printf("\n--- Test 1: Exact 7.0.2 DW Parity Test (30x30 = 900 cells, 12 steps, Wetting Front, theta %.1f%s) ---\n",
+                theta, lowered ? ", lowered beds" : "");
     DwTestMesh mesh = build_synthetic_dw_mesh(30, 30, 50.0, 12, false);
+    if (lowered) {
+        mesh.cell_own_bed = mesh.cell_min_elev;
+        for (int32_t i = 1; i < mesh.num_cells; i += 3) mesh.cell_own_bed[i] += 0.5f;
+    }
     // Seed shallow pond at west channel inlet (y=13..16, x=0)
     for (int32_t y = 13; y < 17; ++y) {
         int32_t c = y * 30;
@@ -838,7 +1031,7 @@ static int run_parity_test_30x30() {
         FuGpuDwStepInput in{};
         in.uniform_rain_rate = -1.0;
         in.dt = 15.0;
-        in.theta = 1.0;
+        in.theta = theta;
         in.stage_tolerance = 0.005;
         in.volume_tolerance = 0.005;
         in.max_iterations = 20;
@@ -902,7 +1095,7 @@ static int run_parity_test_30x30() {
             max_q_diff = std::max(max_q_diff, std::fabs(gpu_q[f] - cpu_q[f]));
         }
 
-        // Check exact volume conservation on GPU state (theta = 1.0):
+        // Check exact volume conservation on GPU state:
         // V(t+dt) - V(t) == dt * (sum sources - sum outward boundary discharges)
         double step_src_vol = 0.0;
         if (has_rain) {
@@ -939,6 +1132,7 @@ static int run_parity_test_30x30() {
 
     // Tight volume-conservation test (vol_tol = 1e-12, stage_tol = 1e-12, agmg_tol = 1e-13)
     double strict_rel_vol = 0.0;
+    double strict_vs_ref = 0.0;
     {
         FuGpuDwConfig cfg_strict = default_dw_cfg(1e-13);
         FuGpuDwHandle* hs = nullptr;
@@ -949,6 +1143,7 @@ static int run_parity_test_30x30() {
         }
         double cum_in = 0.0;
         std::vector<double> st(mesh.num_cells), qf(mesh.num_faces);
+        std::vector<double> ref_st = mesh.initial_stage, ref_q(mesh.num_faces);
         for (int step = 0; step < 5; ++step) {
             std::vector<FuGpuDwFluxBc> fb;
             for (int32_t y = 13; y < 17; ++y) {
@@ -958,7 +1153,7 @@ static int run_parity_test_30x30() {
             FuGpuDwStepInput in{};
             in.uniform_rain_rate = -1.0;
             in.dt = 15.0;
-            in.theta = 1.0;
+            in.theta = theta;
             in.stage_tolerance = 1e-11;
             in.volume_tolerance = 1e-11;
             in.max_iterations = 40;
@@ -979,10 +1174,31 @@ static int run_parity_test_30x30() {
             }
             double v = 0.0;
             for (int32_t i = 0; i < mesh.num_cells; ++i) v += cpu_cell_storage(mesh, i, st[i]).first;
-            strict_rel_vol = std::max(strict_rel_vol, std::fabs((v - initial_vol) - cum_in) / std::max(v, 1.0));
+            const double err = ((v - initial_vol) - cum_in) / std::max(v, 1.0);
+            strict_rel_vol = std::max(strict_rel_vol, std::fabs(err));
+            // The reference takes in the same prescribed flows, so `cum_in` holds for it too.
+            int32_t ref_it = 0;
+            cpu_reference_dw_step(mesh, in, ref_st, ref_q, ref_it);
+            double ref_v = 0.0;
+            for (int32_t i = 0; i < mesh.num_cells; ++i) ref_v += cpu_cell_storage(mesh, i, ref_st[i]).first;
+            const double ref_err = ((ref_v - initial_vol) - cum_in) / std::max(ref_v, 1.0);
+            strict_vs_ref = std::max(strict_vs_ref, std::fabs(err - ref_err));
         }
         fu_gpu_dw_destroy(hs);
-        std::printf("  30x30 Strict Volume Conservation (tol=1e-11): max rel volume error = %.3e\n", strict_rel_vol);
+        std::printf("  30x30 Strict Volume Conservation (tol=1e-11): max rel volume error = %.3e, "
+                    "off the reference by %.3e\n", strict_rel_vol, strict_vs_ref);
+    }
+
+    // The lowered beds must move the water, or the variant tests nothing.
+    static std::vector<double> plain;
+    bool own_beds_count = true;
+    if (!lowered) {
+        plain = gpu_stage;
+    } else {
+        double moved = 0.0;
+        for (int32_t i = 0; i < mesh.num_cells; ++i) moved = std::max(moved, std::fabs(gpu_stage[i] - plain[i]));
+        own_beds_count = moved > 1e-3;
+        std::printf("  own beds move the stage by up to %.3e ft\n", moved);
     }
 
     double bnd_net_diff = std::fabs(cum_device_bnd_net - cum_host_bnd_net) /
@@ -990,13 +1206,137 @@ static int run_parity_test_30x30() {
     std::printf("  Per-step report: max|prev_stage - cpu_start_stage| = %.3e ft, "
                 "boundary net (device %.3e vs host %.3e ft^3, rel diff %.3e)\n",
                 max_prev_stage_diff, cum_device_bnd_net, cum_host_bnd_net, bnd_net_diff);
-    if (max_wse_diff >= 1e-5 || strict_rel_vol >= 1e-12 || wet_cells <= 30 ||
-        max_prev_stage_diff >= 1e-5 || !report_sane || bnd_net_diff >= 1e-4) {
+    // Below theta = 1 the explicit share can drain a cell below its bed. The stopping rule reads wet
+    // cells only, so the residual of such a cell stays in the balance, of the reference as well:
+    // there the device has to repeat the reference's error, not to have none.
+    const bool volume_ok = theta == 1.0 ? strict_rel_vol < 1e-12 : strict_vs_ref < 1e-9;
+    if (max_wse_diff >= 1e-5 || !volume_ok || wet_cells <= 30 ||
+        max_prev_stage_diff >= 1e-5 || !report_sane ||
+        !own_beds_count ||
+        // Below theta = 1 the report also weighs the previous discharge, which `gpu_q` does not.
+        (theta == 1.0 && bnd_net_diff >= 1e-4)) {
         std::fprintf(stderr, "  [FAIL] Parity/conservation gate failed!\n");
         return 1;
     }
-    std::printf("  [PASS] Exact 7.0.2 DW parity (< 1e-5 ft) and volume conservation (< 1e-12)!\n");
+    std::printf("  [PASS] Exact 7.0.2 DW parity (< 1e-5 ft) and volume conservation (%s)!\n",
+                theta == 1.0 ? "< 1e-12" : "the reference's, within 1e-9");
     return 0;
+}
+
+// Split the interior face `f` in two: each half has half its area and wetted perimeter (the same
+// hydraulic radius), so the pair carries what `f` did. Both halves join the same two cells and
+// share one matrix entry, as in HEC-RAS meshes whose cells touch along a bent edge.
+static void split_face(DwTestMesh& m, int32_t f) {
+    const size_t i = static_cast<size_t>(f);
+    const int32_t twin = m.num_faces++;
+    m.face_cell_a.push_back(m.face_cell_a[i]);
+    m.face_cell_b.push_back(m.face_cell_b[i]);
+    m.face_length[i] *= 0.5f;
+    m.face_length.push_back(m.face_length[i]);
+    m.face_min_elev.push_back(m.face_min_elev[i]);
+    m.face_inv_dist.push_back(m.face_inv_dist[i]);
+    m.face_output_inv_dist.push_back(m.face_output_inv_dist[i]);
+    m.face_upper_slot.push_back(m.face_upper_slot[i]);
+    m.face_is_boundary.push_back(m.face_is_boundary[i]);
+    m.face_boundary_sign.push_back(m.face_boundary_sign[i]);
+    m.face_type.push_back(m.face_type[i]);
+    for (uint32_t k = m.face_htab_offsets[i]; k < m.face_htab_offsets[i + 1]; ++k) {
+        m.face_htab_area[k] *= 0.5f;
+        m.face_htab_perim[k] *= 0.5f;
+        m.face_htab_elev.push_back(m.face_htab_elev[k]);
+        m.face_htab_area.push_back(m.face_htab_area[k]);
+        m.face_htab_perim.push_back(m.face_htab_perim[k]);
+        m.face_htab_manning_n.push_back(m.face_htab_manning_n[k]);
+    }
+    m.face_htab_offsets.push_back(static_cast<uint32_t>(m.face_htab_elev.size()));
+    // The halves have the same stage gradient, so the twin's stencil is that of `f`.
+    for (int32_t k = m.grad_row_ptr[i]; k < m.grad_row_ptr[i + 1]; ++k) {
+        m.grad_nbr_face.push_back(m.grad_nbr_face[static_cast<size_t>(k)]);
+        m.grad_weight.push_back(m.grad_weight[static_cast<size_t>(k)]);
+    }
+    m.grad_row_ptr.push_back(static_cast<int32_t>(m.grad_nbr_face.size()));
+    // The twin follows `f` in the ring of each of its cells.
+    std::vector<uint32_t> offsets{0u}, entries;
+    for (int32_t c = 0; c < m.num_cells; ++c) {
+        for (uint32_t k = m.cell_face_offsets[static_cast<size_t>(c)];
+             k < m.cell_face_offsets[static_cast<size_t>(c) + 1]; ++k) {
+            const uint32_t e = m.cell_face_entries[k];
+            entries.push_back(e);
+            if (static_cast<int32_t>(e & 0x7FFFFFFFu) == f) {
+                entries.push_back((e & 0x80000000u) | static_cast<uint32_t>(twin));
+            }
+        }
+        offsets.push_back(static_cast<uint32_t>(entries.size()));
+    }
+    m.cell_face_offsets = std::move(offsets);
+    m.cell_face_entries = std::move(entries);
+}
+
+// Faces split in two equal halves must step like the whole faces, also in the partial-grid
+// iterations, where a cell's diagonal is rebuilt from the entries its faces share.
+static int run_twin_face_test() {
+    std::printf("\n--- Test 1f: Two faces between the same cells (30x30, 12 steps) ---\n");
+    DwTestMesh whole = build_synthetic_dw_mesh(30, 30, 50.0, 12, false);
+    for (int32_t y = 13; y < 17; ++y) whole.initial_stage[y * 30] += 2.5;
+    DwTestMesh split = whole;
+    for (int32_t y = 11; y < 19; ++y) {
+        for (int32_t x = y % 2; x < 29; x += 2) split_face(split, y * 29 + x);
+    }
+    std::vector<double> stages[2];
+    int32_t iterations[2] = {0, 0};
+    const DwTestMesh* meshes[2] = {&whole, &split};
+    for (int k = 0; k < 2; ++k) {
+        const DwTestMesh& mesh = *meshes[k];
+        FuGpuDwMeshDesc mdesc = mesh.desc();
+        FuGpuDwConfig cfg = default_dw_cfg(1e-13);
+        FuGpuDwHandle* h = nullptr;
+        if (fu_gpu_dw_create(&mdesc, &cfg, &h) != FU_GPU_AGMG_OK) {
+            std::fprintf(stderr, "  [FAIL] create: %s\n", fu_gpu_dw_last_error(nullptr));
+            return 1;
+        }
+        for (int step = 0; step < 12; ++step) {
+            std::vector<FuGpuDwFluxBc> flux_bcs;
+            std::vector<FuGpuDwNormalDepthBc> nd_bcs;
+            for (int32_t y = 13; y < 17; ++y) {
+                const int32_t f = mesh.west_faces[y];
+                flux_bcs.push_back({f, 0, -(400.0 + 150.0 * step),
+                                    static_cast<double>(mesh.face_min_elev[f]) + 2.0});
+                nd_bcs.push_back({mesh.east_faces[y], 0, 0.002});
+            }
+            FuGpuDwStepInput in{};
+            in.uniform_rain_rate = -1.0;
+            in.dt = 15.0;
+            in.theta = 1.0;
+            in.stage_tolerance = 1e-9;
+            in.volume_tolerance = 1e-9;
+            in.max_iterations = 60;
+            in.num_flux_faces = static_cast<int32_t>(flux_bcs.size());
+            in.num_normal_depth_faces = static_cast<int32_t>(nd_bcs.size());
+            in.flux_faces = flux_bcs.data();
+            in.normal_depth_faces = nd_bcs.data();
+            FuGpuDwStepOutput out{};
+            if (fu_gpu_dw_step(h, &in, &out) != FU_GPU_AGMG_OK) {
+                std::fprintf(stderr, "  [FAIL] %s step %d: %s\n", k ? "split" : "whole", step,
+                             fu_gpu_dw_last_error(h));
+                fu_gpu_dw_destroy(h);
+                return 1;
+            }
+            iterations[k] += out.iterations;
+        }
+        stages[k].assign(static_cast<size_t>(mesh.num_cells), 0.0);
+        std::vector<double> flow(static_cast<size_t>(mesh.num_faces), 0.0);
+        const int32_t rc = fu_gpu_dw_read_state(h, stages[k].data(), flow.data());
+        fu_gpu_dw_destroy(h);
+        if (rc != FU_GPU_AGMG_OK) return 1;
+    }
+    double worst = 0.0;
+    for (size_t i = 0; i < stages[0].size(); ++i) {
+        worst = std::max(worst, std::fabs(stages[0][i] - stages[1][i]));
+    }
+    const bool ok = worst < 1e-6 && iterations[1] <= iterations[0] + 12;
+    std::printf("  [%s] split faces step like whole ones: max|dWSE| = %.3e ft, iterations %d and %d\n",
+                ok ? "PASS" : "FAIL", worst, iterations[0], iterations[1]);
+    return ok ? 0 : 1;
 }
 
 // Device uniform rain must match the same forcing uploaded as per-cell source rates, and
@@ -1018,6 +1358,11 @@ static int run_device_rain_region_test() {
     };
     if (fu_gpu_dw_create(&mdesc, &cfg, &hd) != FU_GPU_AGMG_OK) return fail("create", nullptr);
     if (fu_gpu_dw_create(&mdesc, &cfg, &hu) != FU_GPU_AGMG_OK) return fail("create", nullptr);
+
+    // The all-cell balance runs on one session only, so equal stages also show it changes nothing.
+    FuGpuDwVolumeAudit audit{};
+    if (fu_gpu_dw_read_volume_audit(hd, &audit) == FU_GPU_AGMG_OK) return fail("audit read while off", hd);
+    if (fu_gpu_dw_set_volume_audit(hd, 1) != FU_GPU_AGMG_OK) return fail("set_volume_audit", hd);
 
     std::vector<int32_t> region_faces;
     for (int32_t f = 0; f < mesh.num_faces; f += 7) region_faces.push_back(f);
@@ -1052,7 +1397,9 @@ static int run_device_rain_region_test() {
         FuGpuDwStepOutput od{}, ou{};
         // Alternate uniform and nonuniform inputs on the same session. The
         // gridded branch must reproduce the serial cell-order volume exactly.
-        std::vector<double> gross(mesh.num_cells, rain_rate);
+        // Both upload paths must clear the source on dry steps before and after a storm.
+        const double rate = step >= 2 && step < 6 ? rain_rate : 0.0;
+        std::vector<double> gross(mesh.num_cells, rate);
         expected_vol_rate = 0.0;
         for (int32_t i = 0; i < mesh.num_cells; ++i) {
             if (step % 2) gross[i] *= (i % 13) * 0.1;
@@ -1067,7 +1414,7 @@ static int run_device_rain_region_test() {
             if (od.source_vol != expected_vol_rate * in.dt)
                 return fail("ordered gridded volume", hd);
         } else {
-            in.uniform_rain_rate = rain_rate;
+            in.uniform_rain_rate = rate;
             if (fu_gpu_dw_step(hd, &in, &od) != FU_GPU_AGMG_OK) return fail("device-rain step", hd);
         }
         in.uniform_rain_rate = -1.0;
@@ -1098,9 +1445,22 @@ static int run_device_rain_region_test() {
                 max_region = std::max(max_region, std::fabs(rf[k] - qd[f]) / std::max(std::fabs(qd[f]), 1.0));
             }
         }
-        max_vol = std::max(max_vol, std::fabs(od.source_vol - in.dt * expected_vol_rate) /
-                                        (in.dt * expected_vol_rate));
+        if (rate == 0.0) {
+            if (od.source_vol != 0.0 || ou.source_vol != 0.0) return fail("dry step source volume", hd);
+        } else {
+            max_vol = std::max(max_vol, std::fabs(od.source_vol - in.dt * expected_vol_rate) /
+                                            (in.dt * expected_vol_rate));
+        }
     }
+    if (fu_gpu_dw_read_volume_audit(hd, &audit) != FU_GPU_AGMG_OK) return fail("read_volume_audit", hd);
+    // 30,000 ft^3 or more enter in a step; every cell passes the volume tolerance (ft^3).
+    const double allowed = 0.005 * mesh.num_cells;
+    const bool balanced = audit.steps == 8 && audit.storage > 0.0 && audit.worst_error <= allowed &&
+                          std::fabs(audit.cumulative_error) <= 8 * audit.worst_error &&
+                          std::fabs(audit.last_error) <= audit.worst_error;
+    std::printf("  [%s] all-cell balance of 8 storm and dry steps: worst %.3e ft^3, cumulative %.3e ft^3 of %.6e ft^3\n",
+                balanced ? "PASS" : "FAIL", audit.worst_error, audit.cumulative_error, audit.storage);
+    if (!balanced) return fail("volume audit", hd);
 
     // Device rain and uploaded rates are mutually exclusive.
     FuGpuDwStepInput bad{};
@@ -1519,6 +1879,86 @@ static int run_dry_step_test() {
     return 0;
 }
 
+// The step-start active grid (fu_gpu_dw_set_active_seeds) against a host search over the same
+// mesh: a pond alone, a dry boundary cell besides (one hop out), a dry structure cell (at the
+// distance of a wet one), one cell in both lists, and a grid above the limit.
+static int run_active_grid_test() {
+    std::printf("\n--- Test 1f: Step-Start Active Grid (40x40 mesh) ---\n");
+    const int32_t nx = 40, ny = 40;
+    int32_t failures = 0;
+    struct Case { const char* name; int32_t pond; bool boundary, structure; };
+    for (const Case& c : {Case{"pond", 2, false, false}, Case{"pond and boundary", 2, true, false},
+                          Case{"pond and structure", 2, false, true},
+                          Case{"pond, structure and boundary", 2, true, true},
+                          Case{"wide pond", 20, true, false}}) {
+        DwTestMesh mesh = build_synthetic_dw_mesh(nx, ny, 50.0, 12, false);
+        const int32_t n = mesh.num_cells, nf = mesh.num_faces;
+        for (int32_t i = 0; i < n; ++i) mesh.initial_stage[i] = static_cast<double>(mesh.cell_min_elev[i]);
+        for (int32_t y = 18; y < 18 + c.pond && y < ny; ++y) {
+            for (int32_t x = 18; x < 18 + c.pond && x < nx; ++x) mesh.initial_stage[y * nx + x] += 0.5;
+        }
+        // Dry cells on the west edge.
+        std::vector<int32_t> boundary, structure;
+        if (c.boundary) boundary.push_back(3 * nx);
+        if (c.structure) structure = {3 * nx, 36 * nx};
+        // Host search over physical and ghost cells.
+        int32_t cells = n;
+        for (int32_t f = 0; f < nf; ++f) {
+            cells = std::max(cells, std::max(mesh.face_cell_a[f], mesh.face_cell_b[f]) + 1);
+        }
+        std::vector<int32_t> level(static_cast<size_t>(cells), 99);
+        for (int32_t s : boundary) level[s] = 1;
+        for (int32_t s : structure) level[s] = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            if (mesh.initial_stage[i] > static_cast<double>(mesh.cell_min_elev[i])) level[i] = 0;
+        }
+        for (int32_t hop = 0; hop < 5; ++hop) {
+            for (int32_t f = 0; f < nf; ++f) {
+                const int32_t a = mesh.face_cell_a[f], b = mesh.face_cell_b[f];
+                if (a >= n || b >= n) continue;
+                if (level[a] == hop && level[b] == 99) level[b] = hop + 1;
+                if (level[b] == hop && level[a] == 99) level[a] = hop + 1;
+            }
+        }
+        int32_t want = 0;
+        for (int32_t i = 0; i < n; ++i) want += level[i] != 99;
+        std::vector<uint8_t> ghost(static_cast<size_t>(cells), 0);
+        for (int32_t f = 0; f < nf; ++f) {
+            const int32_t a = mesh.face_cell_a[f], b = mesh.face_cell_b[f];
+            if (a < n && b >= n && level[a] != 99) ghost[b] = 1;
+            if (b < n && a >= n && level[b] != 99) ghost[a] = 1;
+        }
+        int32_t total = want;
+        for (uint8_t g : ghost) total += g;
+        if (total > static_cast<int32_t>(cells * 0.3)) want = 0;
+
+        FuGpuDwMeshDesc mdesc = mesh.desc();
+        FuGpuDwConfig cfg = default_dw_cfg(1e-11);
+        FuGpuDwHandle* h = nullptr;
+        FuGpuDwStepInput in{};
+        in.uniform_rain_rate = -1.0;
+        in.dt = 1.0;
+        in.theta = 1.0;
+        in.stage_tolerance = 100.0;  // the first outer iteration ends the step: no local grid
+        in.volume_tolerance = 0.005;
+        in.max_iterations = 20;
+        FuGpuDwStepOutput out{};
+        const bool ran = fu_gpu_dw_create(&mdesc, &cfg, &h) == FU_GPU_AGMG_OK &&
+                         fu_gpu_dw_set_active_seeds(
+                             h, static_cast<int32_t>(structure.size()), structure.data(),
+                             static_cast<int32_t>(boundary.size()), boundary.data()) ==
+                             FU_GPU_AGMG_OK &&
+                         fu_gpu_dw_step(h, &in, &out) == FU_GPU_AGMG_OK;
+        const bool ok = ran && out.active_cells == want;
+        std::printf("  [%s] %s: %d active cells, host search %d (%d with ghosts, of %d)\n",
+                    ok ? "PASS" : "FAIL", c.name, out.active_cells, want, total, cells);
+        if (!ran) std::fprintf(stderr, "  %s\n", fu_gpu_dw_last_error(h));
+        fu_gpu_dw_destroy(h);
+        failures += ok ? 0 : 1;
+    }
+    return failures;
+}
+
 static int run_500k_benchmark(double agmg_tol, const DwTestMesh& mesh) {
     FuGpuDwMeshDesc mdesc = mesh.desc();
     FuGpuDwConfig cfg = default_dw_cfg(agmg_tol);
@@ -1633,7 +2073,7 @@ static int run_500k_benchmark(double agmg_tol, const DwTestMesh& mesh) {
     double m_r = med(r_ms), m_s = med(s_ms), m_fin = med(fin_ms), m_tot = med(tot_ms);
     double vram_mib = static_cast<double>(peak_vram) / (1024.0 * 1024.0);
 
-    std::printf("\n  === 500,000-cell (1,001,425-face, 30-knot AoSoA-32) Full VRAM DW [tol=%.0e] ===\n", agmg_tol);
+    std::printf("\n  === 500,000-cell (1,001,425-face, 30-knot CSR) Full VRAM DW [tol=%.0e] ===\n", agmg_tol);
     std::printf("    Startup upload: %.1f ms | Cold step 0: %.1f ms (Newton=%d, Krylov=%d) | Peak VRAM: %.1f MiB\n",
                 create_ms, cold_wall_ms, cold_out.iterations, cold_out.total_krylov_iters, vram_mib);
     std::printf("    10-Step Median Breakdown (Galerkin-reused %d/10, avg %.2f Newton iters, %.1f Krylov iters/step):\n",
@@ -1848,6 +2288,8 @@ static int run_shared_session_test(const DwTestMesh& mesh) {
     std::vector<std::vector<double>> solo(scales.size()), shared(scales.size());
     std::vector<std::string> errors(scales.size());
     fu_gpu_dw_set_shared_sessions(0);
+    // The storms alone rebuild their hierarchies on the host, the shared ones below on the device.
+    set_env_var("FAST_UNSTEADY_GPU_AMG_SETUP", "host");
     set_env_var("FAST_UNSTEADY_GPU_AMG_HOST_THREADS", "1");
     for (size_t s = 0; s < scales.size(); ++s) {
         if (!run_storm(mesh, scales[s], solo[s], errors[s])) {
@@ -1861,6 +2303,10 @@ static int run_shared_session_test(const DwTestMesh& mesh) {
     check(run_storm(mesh, scales[0], threaded, errors[0]) && same(solo[0], threaded),
           "five rebuild threads reproduce one thread bit for bit");
     set_env_var("FAST_UNSTEADY_GPU_AMG_HOST_THREADS", nullptr);
+    set_env_var("FAST_UNSTEADY_GPU_AMG_SETUP", "device");
+    std::vector<double> on_device;
+    check(run_storm(mesh, scales[0], on_device, errors[0]) && same(solo[0], on_device),
+          "rebuilds on the device reproduce the host's bit for bit");
 
     // Another mesh: same patterns, other bed elevations. It must not receive this mesh's arrays.
     DwTestMesh other = mesh;
@@ -1915,6 +2361,7 @@ static int run_shared_session_test(const DwTestMesh& mesh) {
     fu_gpu_dw_shared_peak(&resident_peak, &saved_peak);
     check(resident_peak >= one && saved_peak >= one, "the pool peaks outlive the sessions");
     fu_gpu_dw_set_shared_sessions(0);
+    set_env_var("FAST_UNSTEADY_GPU_AMG_SETUP", nullptr);
     return failures;
 }
 
@@ -2028,8 +2475,258 @@ static int run_device_placement_test(const DwTestMesh& mesh) {
     return failures;
 }
 
+// The structure flows of one linked run: a flow law Q = q0 + k (z_a - z_b) from cell_a to cell_b.
+struct TestLink {
+    FuGpuDwTransfer transfer{};
+    double q0 = 0.0;
+    double k = 0.0;
+    bool tangent = false;
+    int32_t returned = 1;
+    int32_t calls = 0;
+    double last_flow = std::numeric_limits<double>::infinity();
+    FuGpuDwTransfer full{};
+};
+
+// The watched cells are {cell_a, cell_b}.
+static int32_t test_link_flow(void* user, int32_t phase, int32_t, const double* stage,
+                              FuGpuDwTransfer* out, int32_t* moving) {
+    TestLink& link = *static_cast<TestLink*>(user);
+    ++link.calls;
+    if (link.returned != 1) return link.returned;
+    if (phase == FU_GPU_DW_LINK_RESUME) {
+        out[0] = link.full;
+        return 1;
+    }
+    FuGpuDwTransfer t = link.transfer;
+    t.flow = link.q0 + link.k * (stage[0] - stage[1]);
+    t.slope_a = link.tangent ? link.k : 0.0;
+    t.slope_b = link.tangent ? -link.k : 0.0;
+    t.entry_a = stage[0];
+    t.entry_b = stage[1];
+    *moving = !link.tangent && std::fabs(t.flow - link.last_flow) > 1e-7;
+    link.last_flow = t.flow;
+    if (phase == FU_GPU_DW_LINK_FULL || phase == FU_GPU_DW_LINK_START) link.full = t;
+    out[0] = t;
+    return 1;
+}
+
+// Same-mesh structures on a closed, ponded 30x30 mesh: flows between cells, flows in place of a
+// face, cut sections and lowered beds against runs that need none of them.
+static int run_structure_test() {
+    std::printf("\n--- Test 1g: Same-mesh structures (30x30 closed pond, 6 steps) ---\n");
+    DwTestMesh mesh = build_synthetic_dw_mesh(30, 30, 50.0, 12, false);
+    for (double& z : mesh.initial_stage) z += 2.5;
+    const FuGpuDwMeshDesc mdesc = mesh.desc();
+    const FuGpuDwConfig cfg = default_dw_cfg(1e-13);
+    const int32_t cell_a = 10 * 30 + 15, cell_b = 20 * 30 + 15;
+    const int32_t face = 15 * 29 + 14;  // between cells 15 * 30 + 14 and the next
+    const int32_t left = mesh.face_cell_a[face], right = mesh.face_cell_b[face];
+    int32_t failures = 0;
+
+    struct Run {
+        std::vector<double> stage, flow;
+        bool ok = false;
+    };
+    auto run = [&](const char* name, TestLink* link, const FuGpuDwSections* sections, const double* sources) {
+        Run r;
+        r.stage.assign(static_cast<size_t>(mesh.num_cells), 0.0);
+        r.flow.assign(static_cast<size_t>(mesh.num_faces), 0.0);
+        FuGpuDwHandle* h = nullptr;
+        int32_t rc = fu_gpu_dw_create(&mdesc, &cfg, &h);
+        if (rc == FU_GPU_AGMG_OK && link) {
+            const int32_t watched[2] = {link->transfer.cell_a, link->transfer.cell_b};
+            rc = fu_gpu_dw_set_watch(h, 2, watched, 0, nullptr);
+        }
+        if (rc == FU_GPU_AGMG_OK && sections) rc = fu_gpu_dw_set_sections(h, sections);
+        for (int step = 0; rc == FU_GPU_AGMG_OK && step < 6; ++step) {
+            FuGpuDwStepInput in{};
+            in.uniform_rain_rate = -1.0;
+            in.dt = 15.0;
+            in.theta = 1.0;
+            in.stage_tolerance = 1e-9;
+            in.volume_tolerance = 1e-9;
+            in.max_iterations = 60;
+            in.source_rates = sources;
+            FuGpuDwStepOutput out{};
+            if (link) {
+                link->last_flow = std::numeric_limits<double>::infinity();
+                const FuGpuDwLinks links{test_link_flow, link, 1, 0};
+                rc = fu_gpu_dw_step_linked(h, &in, &out, &links);
+            } else {
+                rc = fu_gpu_dw_step(h, &in, &out);
+            }
+        }
+        if (rc == FU_GPU_AGMG_OK) rc = fu_gpu_dw_read_state(h, r.stage.data(), r.flow.data());
+        r.ok = rc == FU_GPU_AGMG_OK;
+        if (!r.ok) {
+            std::fprintf(stderr, "  [FAIL] %s rc=%d: %s\n", name, rc, fu_gpu_dw_last_error(h));
+            ++failures;
+        }
+        fu_gpu_dw_destroy(h);
+        return r;
+    };
+    auto worst = [](const std::vector<double>& a, const std::vector<double>& b) {
+        double d = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs(a[i] - b[i]));
+        return d;
+    };
+    auto check = [&](const char* name, bool ok, double value, const char* unit) {
+        std::printf("  [%s] %s: %.3e %s\n", ok ? "PASS" : "FAIL", name, value, unit);
+        if (!ok) ++failures;
+    };
+    auto volume = [&](const std::vector<double>& stage, int32_t cell, double drop) {
+        double v = 0.0;
+        for (int32_t i = 0; i < mesh.num_cells; ++i) {
+            v += cpu_cell_storage(mesh, i, stage[i] + (i == cell ? drop : 0.0)).first;
+        }
+        return v;
+    };
+    auto between = [&](int32_t a, int32_t b, int32_t on) {
+        TestLink link;
+        link.transfer.cell_a = a;
+        link.transfer.cell_b = b;
+        link.transfer.face = on;
+        return link;
+    };
+
+    const Run plain = run("plain", nullptr, nullptr, nullptr);
+
+    // A step no structure adds to is the plain step.
+    TestLink none = between(cell_a, cell_b, -1);
+    none.returned = 0;
+    const Run idle = run("no flows", &none, nullptr, nullptr);
+    check("no structure flow is the plain step",
+          idle.stage == plain.stage && idle.flow == plain.flow && none.calls > 0,
+          worst(idle.stage, plain.stage), "ft");
+
+    // A held flow is a source at one cell and a sink at the other.
+    TestLink held = between(cell_a, cell_b, -1);
+    held.q0 = 60.0;
+    const Run carried = run("held flow", &held, nullptr, nullptr);
+    std::vector<double> sources(static_cast<size_t>(mesh.num_cells), 0.0);
+    sources[cell_a] = -60.0;
+    sources[cell_b] = 60.0;
+    const Run sourced = run("sources", nullptr, nullptr, sources.data());
+    double d = worst(carried.stage, sourced.stage);
+    check("a flow between cells is a source and a sink", d < 1e-6, d, "ft");
+    d = worst(carried.stage, plain.stage);
+    check("and moves the water", d > 0.05, d, "ft");
+
+    // The tangent changes the path to the solution, not the solution.
+    TestLink fixed = between(cell_a, cell_b, -1);
+    fixed.k = 12.0;
+    TestLink tangent = fixed;
+    tangent.tangent = true;
+    const Run by_fixed = run("fixed point", &fixed, nullptr, nullptr);
+    const Run by_tangent = run("tangent", &tangent, nullptr, nullptr);
+    d = worst(by_fixed.stage, by_tangent.stage);
+    check("a tangent reaches the fixed point", d < 1e-6, d, "ft");
+    d = worst(by_tangent.stage, plain.stage);
+    check("and its flow is not zero", d > 1e-3, d, "ft");
+
+    // A listed face that reads its own table, or a cut equal to it, changes nothing.
+    const uint32_t k0 = mesh.face_htab_offsets[face];
+    const uint32_t rows = mesh.face_htab_offsets[face + 1] - k0;
+    const uint8_t own_kind = FU_GPU_DW_SECTION_OWN, cut_kind = FU_GPU_DW_SECTION_CUT;
+    const uint32_t no_rows[2] = {0u, 0u};
+    const uint32_t all_rows[2] = {0u, rows};
+    FuGpuDwSections own{};
+    own.num_faces = 1;
+    own.faces = &face;
+    own.kinds = &own_kind;
+    own.row_offsets = no_rows;
+    const Run same = run("own section", nullptr, &own, nullptr);
+    check("a face listed at its own section", same.stage == plain.stage && same.flow == plain.flow,
+          worst(same.stage, plain.stage), "ft");
+    FuGpuDwSections cut = own;
+    cut.kinds = &cut_kind;
+    cut.row_offsets = all_rows;
+    cut.num_rows = static_cast<int32_t>(rows);
+    cut.elevation = &mesh.face_htab_elev[k0];
+    cut.area = &mesh.face_htab_area[k0];
+    cut.perimeter = &mesh.face_htab_perim[k0];
+    cut.manning_n = &mesh.face_htab_manning_n[k0];
+    const Run equal = run("equal cut", nullptr, &cut, nullptr);
+    d = worst(equal.stage, plain.stage);
+    check("a cut equal to the face's own table", d < 1e-6, d, "ft");
+
+    // A deeper cut in a lowered bed carries more and still conserves the water.
+    std::vector<float> deep(cut.elevation, cut.elevation + rows);
+    for (float& z : deep) z -= 1.5f;
+    const float bed = mesh.cell_min_elev[right] - 1.5f;
+    const double drop = static_cast<double>(mesh.cell_min_elev[right]) - static_cast<double>(bed);
+    FuGpuDwSections breach = cut;
+    breach.elevation = deep.data();
+    breach.num_cells = 1;
+    breach.cells = &right;
+    breach.beds = &bed;
+    breach.drops = &drop;
+    const Run open = run("breach", nullptr, &breach, nullptr);
+    const double before = volume(mesh.initial_stage, right, drop);
+    double error = std::fabs(volume(open.stage, right, drop) - before) / before;
+    check("a cut in a lowered bed keeps the volume", error < 1e-9, error, "relative");
+    check("and carries more flow",
+          std::fabs(open.flow[face]) > std::fabs(plain.flow[face]) + 1.0,
+          std::fabs(open.flow[face]) - std::fabs(plain.flow[face]), "cfs");
+
+    // A prescribed face carries the structure flow and no other.
+    const uint8_t weir_kind = FU_GPU_DW_SECTION_PRESCRIBED;
+    FuGpuDwSections weir = own;
+    weir.kinds = &weir_kind;
+    TestLink over = between(left, right, face);
+    over.q0 = 75.0;
+    const Run crest = run("prescribed", &over, &weir, nullptr);
+    d = std::fabs(crest.flow[face] - 75.0);
+    check("a prescribed face carries the structure flow", d < 1e-9, d, "cfs");
+    const double start = volume(mesh.initial_stage, -1, 0.0);
+    error = std::fabs(volume(crest.stage, -1, 0.0) - start) / start;
+    check("and keeps the volume", error < 1e-9, error, "relative");
+
+    // What the engine cannot take is refused.
+    FuGpuDwHandle* h = nullptr;
+    if (fu_gpu_dw_create(&mdesc, &cfg, &h) != FU_GPU_AGMG_OK) return failures + 1;
+    TestLink link = between(cell_a, cell_b, -1);
+    const FuGpuDwLinks links{test_link_flow, &link, 1, 0};
+    FuGpuDwStepInput in{};
+    in.uniform_rain_rate = -1.0;
+    in.dt = 15.0;
+    in.theta = 1.0;
+    in.stage_tolerance = 0.005;
+    in.volume_tolerance = 0.005;
+    in.max_iterations = 20;
+    FuGpuDwStepOutput out{};
+    const bool unwatched = fu_gpu_dw_step_linked(h, &in, &out, &links) == FU_GPU_AGMG_ERR_INVALID_ARG;
+    const int32_t watched[2] = {cell_a, cell_b};
+    fu_gpu_dw_set_watch(h, 2, watched, 0, nullptr);
+    link.returned = 2;
+    const bool crowded = fu_gpu_dw_step_linked(h, &in, &out, &links) == FU_GPU_AGMG_ERR_INVALID_ARG;
+    link.returned = -1;
+    const bool stopped = fu_gpu_dw_step_linked(h, &in, &out, &links) == FU_GPU_AGMG_ERR_INVALID_ARG;
+    const uint8_t kind = FU_GPU_DW_SECTION_OWN;
+    const uint32_t offsets[2] = {0u, 0u};
+    FuGpuDwSections edge{};
+    edge.num_faces = 1;
+    edge.faces = &mesh.west_faces[0];
+    edge.kinds = &kind;
+    edge.row_offsets = offsets;
+    const bool boundary = fu_gpu_dw_set_sections(h, &edge) == FU_GPU_AGMG_ERR_INVALID_ARG;
+    fu_gpu_dw_destroy(h);
+    const bool refused = unwatched && crowded && stopped && boundary;
+    std::printf("  [%s] refused: no watched cells=%d, too many flows=%d, host stop=%d, boundary face=%d\n",
+                refused ? "PASS" : "FAIL", unwatched, crowded, stopped, boundary);
+    if (!refused) ++failures;
+    return failures == 0 ? 0 : 1;
+}
+
 int main() {
     std::printf("=== Full VRAM-Resident P06 2D Diffusion Wave Live Verification ===\n");
+    int failures = 0;
+
+    // 0. The CPU reference of this file against the Rust engine; no device is needed.
+    std::printf("\n--- Test 0: Golden vectors of the Rust engine ---\n");
+    failures += run_golden_rules_test();
+    failures += run_golden_steps_test(false);
+
     FuGpuAgmgDeviceInfo dev{};
     dev.device_id = 0;
     if (fu_gpu_agmg_probe(&dev) != FU_GPU_AGMG_OK) {
@@ -2042,14 +2739,41 @@ int main() {
                 static_cast<double>(dev.total_vram_bytes) / (1024.0 * 1024.0),
                 dev.peak_bandwidth_gb_s);
 
-    int failures = 0;
+    failures += run_golden_steps_test(true);
+
+    // A breach override belongs to one handle. Check it between two default handles.
+    {
+        const DwTestMesh m = golden_mesh();
+        const FuGpuDwMeshDesc desc = m.desc();
+        int32_t normal = -1;
+        for (int i = 0; i < 3; ++i) {
+            FuGpuDwConfig cfg = default_dw_cfg(1e-13);
+            cfg.breach_cert = i == 1;
+            FuGpuDwHandle* h = nullptr;
+            FuGpuDwSolverStats stats{};
+            if (fu_gpu_dw_create(&desc, &cfg, &h) != FU_GPU_AGMG_OK ||
+                fu_gpu_dw_solver_stats(h, &stats) != FU_GPU_AGMG_OK ||
+                (i == 1 && normal >= 0 && stats.cert_mode != FU_GPU_DW_CERT_SCHUR_COLLATZ) ||
+                (i == 2 && stats.cert_mode != normal)) {
+                std::fprintf(stderr, "[FAIL] per-session breach certified stop\n");
+                ++failures;
+            }
+            if (i == 0) normal = stats.cert_mode;
+            fu_gpu_dw_destroy(h);
+        }
+    }
 
     // 1. Exact 7.0.2 DW 30x30 parity & volume conservation test
-    failures += run_parity_test_30x30();
+    failures += run_parity_test_30x30(1.0);
+    failures += run_parity_test_30x30(0.6);
+    failures += run_parity_test_30x30(0.6, true);
+    failures += run_twin_face_test();
     failures += run_device_rain_region_test();
     failures += run_envelope_test();
     failures += run_velocity_envelope_test();
     failures += run_dry_step_test();
+    failures += run_active_grid_test();
+    failures += run_structure_test();
 
     // 2. Build 500,000-cell (800x625 = 500,000 cells, 1,001,425 faces) 30-knot wetting-front mesh
     std::printf("\n--- Building 500,000-cell (800x625) 30-knot 7.0.2 DW Mesh ---\n");

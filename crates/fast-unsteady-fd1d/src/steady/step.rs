@@ -238,6 +238,11 @@ impl SteadyCtx {
         downstream: &Hyd,
         opts: StepOpts,
     ) -> Result<StepResult, Refusal> {
+        if opts.known_ws.is_none()
+            && let Some(found) = self.step_by_level(st, xs, q, downstream, opts)?
+        {
+            return Ok(found);
+        }
         let critical = self.crit_of(st, xs, q)?;
         self.standard_step(
             st,
@@ -249,6 +254,41 @@ impl SteadyCtx {
             Direction::Subcritical,
             Some(critical),
         )
+    }
+
+    /// HEC-RAS 6.6 solves a section with ineffective areas once for each range between their
+    /// levels, lowest first, with the areas fixed as they are in that range. A solution counts
+    /// when it lies in its range; the highest one is taken, and the friction slope of a solution
+    /// that counts starts the next solve. `None` when there is nothing to choose from.
+    fn step_by_level(
+        &self,
+        st: &mut SteadyState,
+        xs: &XsSteady,
+        q: f32,
+        downstream: &Hyd,
+        opts: StepOpts,
+    ) -> Result<Option<StepResult>, Refusal> {
+        let levels = xs.flow_levels();
+        let mut found = None;
+        for k in 0..=levels.len() {
+            if levels.is_empty() {
+                break;
+            }
+            let floor = k.checked_sub(1).map(|i| levels[i]);
+            let fixed = xs.between_levels(floor);
+            let mut trial = *st;
+            let Ok(step) = self.initial_step(&mut trial, &fixed, q, downstream, opts) else {
+                continue;
+            };
+            let ws = step.hyd.ws;
+            if floor.is_none_or(|z| z < ws) && levels.get(k).is_none_or(|&z| ws <= z) {
+                *st = trial;
+                if step.converged {
+                    found = Some(step);
+                }
+            }
+        }
+        Ok(found)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -936,5 +976,79 @@ impl SteadyCtx {
             fh = fv;
         }
         Err(unsupported("normal depth did not converge"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::steady::xgeom::{Ineffective, XsNode};
+
+    /// A channel between two overbanks whose ineffective areas end at stage 5.
+    fn compound(by_level: bool) -> XsSteady {
+        let area = |x_left, x_right| Ineffective {
+            x_left,
+            x_right,
+            elev: 5.0,
+            permanent: false,
+        };
+        XsSteady::new(&XsNode {
+            reach: "River Reach".into(),
+            station: "100".into(),
+            len: [500.0; 3],
+            x: vec![0.0, 1.0, 400.0, 410.0, 440.0, 450.0, 849.0, 850.0],
+            y: vec![20.0, 3.0, 3.0, 0.0, 0.0, 3.0, 3.0, 20.0],
+            n_sta: vec![0.0, 400.0, 450.0],
+            n_val: vec![0.08, 0.03, 0.08],
+            subdivided: false,
+            by_level,
+            vertical_n: None,
+            bank_left: 400.0,
+            bank_right: 450.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            minor_loss: 0.0,
+            ineffective: vec![area(0.0, 400.0), area(450.0, 850.0)],
+            pilot_channel: false,
+            levees: Default::default(),
+        })
+    }
+
+    #[test]
+    fn the_start_profile_takes_the_highest_range_that_holds_its_own_solution() {
+        let ctx = SteadyCtx {
+            g: 32.174,
+            tol: 0.01,
+            max_iter: 20,
+            friction: 1,
+        };
+        let (plain, ranged) = (compound(false), compound(true));
+        assert!(plain.flow_levels().is_empty());
+        assert_eq!(ranged.flow_levels(), [5.0]);
+        let solve = |xs: &XsSteady, stage: f32| {
+            let downstream = xs.hydpar(stage, 300.0, ctx.g);
+            let mut state = SteadyState::with_prev_sf(1e-3);
+            ctx.initial_step(&mut state, xs, 300.0, &downstream, StepOpts::default())
+                .unwrap()
+                .hyd
+                .ws
+        };
+        let (mut low, mut high) = (0, 0);
+        // Away from the level, where the first friction slope of a solve does not decide.
+        for tenth in (35..45).chain(55..75) {
+            let stage = tenth as f32 * 0.1;
+            // The areas hold no flow in the lower range and carry flow in the upper one.
+            let below = solve(&ranged.between_levels(None), stage);
+            let above = solve(&ranged.between_levels(Some(5.0)), stage);
+            let taken = solve(&ranged, stage);
+            if above > 5.0 {
+                assert!((taken - above).abs() < 0.01, "{stage}: {taken} {above}");
+                high += 1;
+            } else if below <= 5.0 {
+                assert_eq!(taken, below, "{stage}");
+                low += 1;
+            }
+        }
+        assert!(low > 5 && high > 5, "{low} {high}");
     }
 }

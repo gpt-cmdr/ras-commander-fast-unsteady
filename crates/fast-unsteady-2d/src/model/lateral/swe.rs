@@ -70,6 +70,7 @@ impl LateralCoupledModel {
         make_solver: impl Fn(bool) -> Box<dyn LinearSolver>,
         threads: usize,
     ) -> Result<LateralCoupledOutput, String> {
+        crate::volume_balance::refuse("a plan that couples a 2D area to a 1D reach")?;
         let model = &self.mesh;
         let area = &model.geometry.areas[0];
         let mesh = &area.mesh;
@@ -83,6 +84,7 @@ impl LateralCoupledModel {
             make_solver(false),
             make_solver(true),
         )?;
+        swe.theta = model.areas[0].step.theta;
         swe.set_workers(crate::model::worker_pool(threads)?);
         let mut output = AreaOutput::new(mesh, boundaries, times.len(), true);
         let mut diagnostic = Default::default();
@@ -389,6 +391,7 @@ impl LateralCoupledModel {
             pool_results: None,
             areas: vec![output],
             calibration_regions: None,
+            warmup: None,
         };
         Ok(LateralCoupledOutput {
             river: fd_output,

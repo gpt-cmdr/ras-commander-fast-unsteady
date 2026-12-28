@@ -16,9 +16,9 @@
 //! stable; ras-commander reports them.
 //!
 //! **Rule sets.** A plan compiled by HEC-RAS 6.6 is assessed under the 6.6 rule set
-//! ([`fast_unsteady_bundle::ruleset`]). It is admitted only on 2D-only routes, and only when the
-//! rule set is qualified there or [`Options::allow_unqualified_ruleset`] is set. The 1D routes
-//! and the coupled 1D + 2D route always refuse it.
+//! ([`fast_unsteady_bundle::ruleset`]). FD 1D admits it by default. A 2D-only route admits it when
+//! the rule set is qualified there or [`Options::allow_unqualified_ruleset`] is set. FV 1D and the
+//! coupled 1D + 2D route always refuse it.
 
 use fast_unsteady_2d::dw::DwOptIns;
 use fast_unsteady_2d::route::admission::{BuildOptions, Gate, GateSet};
@@ -26,7 +26,7 @@ use fast_unsteady_2d::{mesh_connection, route, same_mesh};
 use fast_unsteady_bundle::capability::{
     Admissions, CENTERLINE_GATE_KEY, CapabilityReport, Feature, Forms, GATE_AND_CULVERT_KEY,
     IC_POINTS, INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, REACH_PUMP_KEY,
-    REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, Support, XS_MINOR_LOSS_KEY,
+    REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, SI_UNITS_KEY, Support, XS_MINOR_LOSS_KEY,
 };
 use fast_unsteady_bundle::precipitation_hydrograph::KEY as AREA_PRECIPITATION;
 use fast_unsteady_bundle::ruleset::{RuleSet, TwoDEquations};
@@ -46,7 +46,7 @@ pub enum SolverChoice {
     Faer,
     /// CPU AMG (`--solver amg`): opt-in and experimental, 2D diffusion wave only.
     Amg,
-    /// CUDA AGMG hybrid (`--solver gpu-amg`): opt-in and experimental, 2D diffusion wave only.
+    /// CUDA AGMG hybrid for host-assembled 2D systems, including coupled plans.
     GpuAmg,
     /// VRAM-resident CUDA diffusion wave (`--solver gpu-amg-vram` with its opt-in):
     /// experimental and unqualified, standalone fixed-step 2D diffusion wave only.
@@ -67,8 +67,8 @@ impl SolverChoice {
     }
 }
 
-/// The refusal a 1D route meets when the caller named an AMG solver: the AMG solvers run the 2D
-/// diffusion-wave route only, so an AMG choice never silently runs another solver. It lives here
+/// The refusal a 1D route meets when the caller named an AMG solver: the AMG solvers require
+/// a 2D pressure system, so an AMG choice never silently runs another solver. It lives here
 /// and not in `route::admission::solver_refusal`, which takes an `Engine` and 1D has none.
 fn one_d_solver_feature(solver: SolverChoice, planned: &Route) -> Option<Feature> {
     let backend = solver.backend().filter(|b| b.is_amg())?;
@@ -76,13 +76,41 @@ fn one_d_solver_feature(solver: SolverChoice, planned: &Route) -> Option<Feature
         refuse(
             route::admission::AMG_ROUTE_UNQUALIFIED,
             format!(
-                "--solver {} is not available on {}: the AMG solvers run the 2D diffusion-wave route only",
+                "--solver {} is not available on {}: the AMG solvers require a 2D pressure system",
                 backend.name(),
                 planned.name()
             ),
             "P4b",
         )
     })
+}
+
+pub const FENCHEL_KEY: &str = "solver.fenchel_gate";
+
+/// The opted-in volume test that counts dry cells. The host loops of the standalone diffusion
+/// wave alone have it; elsewhere the request is refused, not ignored.
+fn strict_volume_feature(solver: SolverChoice, planned: &Route) -> Feature {
+    if *planned == Route::TwoD(route::Engine::DiffusionWave) && solver != SolverChoice::GpuAmgVram {
+        return ok(
+            route::UNQUALIFIED_STRICT_VOLUME,
+            "a diffusion-wave step ends when the volume residual of its dry cells is within the \
+             tolerance too (not the rule of HEC-RAS; results differ from the default's)",
+        );
+    }
+    refuse(
+        route::UNQUALIFIED_STRICT_VOLUME,
+        format!(
+            "{}=1 applies to a standalone 2D diffusion wave on the host only, not to {}{}",
+            fast_unsteady_2d::dw::STRICT_VOLUME_ENV,
+            planned.name(),
+            if solver == SolverChoice::GpuAmgVram {
+                " with --solver gpu-amg-vram"
+            } else {
+                ""
+            }
+        ),
+        "not planned",
+    )
 }
 
 /// The refusal for a solver the 2D build cannot run: `gpu-amg` without the `gpu-amg` feature.
@@ -170,6 +198,12 @@ pub struct Options {
     /// `--solver gpu-amg-vram` (`--allow-unqualified-feature solver.gpu_swe`, or
     /// `FAST_UNSTEADY_GPU_SWE=1`).
     pub allow_unqualified_gpu_swe: bool,
+    /// Test the dry cells of a diffusion-wave step for convergence too: the variable
+    /// `FAST_UNSTEADY_STRICT_VOLUME=1` together with
+    /// `--allow-unqualified-feature solver.strict_volume`.
+    pub strict_volume: bool,
+    /// Permit the experimental host diffusion-wave stopping criterion.
+    pub allow_fenchel: bool,
 }
 
 impl Options {
@@ -223,6 +257,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::SweCurveNumber.name(),
     Gate::SweRegions.name(),
     Gate::SweNormalDepth.name(),
+    Gate::NepinFace.name(),
     Gate::MultipleAreas.name(),
     Gate::GreenAmpt.name(),
     Gate::PriorWaterSurface.name(),
@@ -250,9 +285,13 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
     route::UNQUALIFIED_GPU_DW_VRAM,
     route::UNQUALIFIED_GPU_SWE,
+    FENCHEL_KEY,
+    route::UNQUALIFIED_STRICT_VOLUME,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
     fast_unsteady_2d::wind::WIND_KEY,
+    route::PHYSICS_SWE_HLL_TSG,
+    route::PHYSICS_SWE_SX,
 ];
 
 /// Keep each rated crossing's submerged curve index across lookups (assumption, FD 1D).
@@ -291,6 +330,7 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     Gate::SweCurveNumber.name(),
     Gate::SweRegions.name(),
     Gate::SweNormalDepth.name(),
+    Gate::NepinFace.name(),
     Gate::MultipleAreas.name(),
     Gate::GreenAmpt.name(),
     Gate::PriorWaterSurface.name(),
@@ -318,6 +358,8 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
     route::UNQUALIFIED_GPU_DW_VRAM,
     route::UNQUALIFIED_GPU_SWE,
+    FENCHEL_KEY,
+    route::UNQUALIFIED_STRICT_VOLUME,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
     fast_unsteady_2d::wind::WIND_KEY,
@@ -412,6 +454,7 @@ const TWO_D_ONLY_OK: &[&str] = &[
     // Metadata that does not reach the 2D solve.
     "event.meteorology_disabled",
     "geometry.infiltration_layer_unused",
+    "geometry.infiltration_base_overrides",
     "geometry.auto_update_parameters",
     // Read by the 2D model; the route precheck refuses rainfall outside the qualified form.
     "event.gridded_precipitation",
@@ -419,6 +462,37 @@ const TWO_D_ONLY_OK: &[&str] = &[
     "event.wind",
     // Reported only when the caller opted in to the same-mesh form.
     SAME_MESH_CONNECTION_LINES,
+];
+/// Supported features of a 2D-only plan that were graded against HEC-RAS 7.0.2 in SI units, or
+/// that do not reach the solve. An SI plan is admitted with these and no others
+/// (docs/si-units.md): a feature outside the list is refused as unqualified whatever the caller
+/// opted in to.
+const SI_OK: &[&str] = &[
+    "ruleset.hecras_7_0",
+    SI_UNITS_KEY,
+    "plan.1d_finite_difference",
+    "plan.1d_pardiso_solver",
+    "plan.2d_only",
+    "geometry.2d_flow_areas",
+    "geometry.bc_lines",
+    "geometry.no_cross_sections",
+    "geometry.2d_mesh_authoring",
+    "geometry.auto_update_parameters",
+    "geometry.infiltration_layer_unused",
+    REFERENCE_OUTPUT,
+    OBSERVED_DATA,
+    "event.observed_high_water_marks",
+    "event.meteorology_disabled",
+    "event.gridded_precipitation",
+    route::UNQUALIFIED_RAIN,
+    "bc.flow_hydrographs",
+    "bc.stage_hydrographs",
+    "bc.normal_depths",
+    "ic.computed",
+    "input.results_present",
+    "plan.breach_ignored",
+    "engine.2d_diffusion_wave",
+    "engine.2d_swe_elm",
 ];
 const COUPLED_OK: &[&str] = &[
     "plan.1d_finite_difference",
@@ -628,7 +702,7 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
                 .push(if options.allow_unqualified_gpu_dw_vram {
                     ok(
                         route::UNQUALIFIED_GPU_DW_VRAM,
-                        "standalone fixed-step diffusion wave stepped by the experimental \
+                        "standalone diffusion wave stepped by the experimental \
                          VRAM-resident CUDA engine (unqualified: no HEC-RAS result has been \
                          compared on this path)",
                     )
@@ -656,6 +730,24 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
         && let Some(feature) = one_d_solver_feature(options.solver, planned)
     {
         report.features.push(feature);
+    }
+    if fast_unsteady_2d::dw::fenchel_gate_from_env()?.is_some()
+        && let Some(planned) = route
+    {
+        report.features.push(if !options.allow_fenchel {
+            refuse(FENCHEL_KEY, "FAST_UNSTEADY_2D_FENCHEL_GATE requires --allow-unqualified-feature solver.fenchel_gate", "experimental")
+        } else if planned != Route::TwoD(route::Engine::DiffusionWave) || options.solver == SolverChoice::GpuAmgVram {
+            refuse(FENCHEL_KEY, "Fenchel stopping requires standalone host diffusion wave", "experimental")
+        } else {
+            ok(FENCHEL_KEY, "experimental Fenchel stopping criterion")
+        });
+    }
+    if options.strict_volume
+        && let Some(planned) = &route
+    {
+        report
+            .features
+            .push(strict_volume_feature(options.solver, planned));
     }
     let mut report = finish(report);
     let route = route.filter(|_| report.is_supported());
@@ -967,6 +1059,13 @@ fn mkl_label(mkl: Option<(u32, u32)>) -> String {
     )
 }
 
+/// Whether an SI plan is solved on this route: HEC-RAS computes an SI plan in US Customary
+/// units and so does the engine ([`fast_unsteady_bundle::units`]), on the standalone 2D
+/// diffusion-wave and SWE-ELM routes that were graded against it in SI.
+fn si_route(two_d_only: bool, engine: route::Engine) -> bool {
+    two_d_only && matches!(engine, route::Engine::DiffusionWave | route::Engine::SweElm)
+}
+
 fn two_d(
     b: &Bundle,
     options: Options,
@@ -1100,6 +1199,8 @@ fn two_d(
             // stays when it cannot.
             && !(two_d_only && f.key == GATE_DECAY_EXPONENT)
             && !(two_d_only && f.key == RULESET_66)
+            // Built so the route can name its engine; the refusal stays on any other engine.
+            && !(two_d_only && f.key == SI_UNITS_KEY)
             && !(options.allow_unqualified_breach && f.key == route::UNQUALIFIED_BREACH)
     });
     let built = if pre.is_empty() && !blocking {
@@ -1131,29 +1232,45 @@ fn two_d(
     match built {
         Some(Ok(r)) => {
             let path = r.engine.name();
+            if options.gates.contains(Gate::NepinFace) {
+                let key = Gate::NepinFace.name();
+                if r.engine == route::Engine::SweElm && options.solver != SolverChoice::GpuAmgVram {
+                    admitted.push(ok(key,"CPU SWE-ELM local face solves and emptied-cell convergence test (unqualified)"));
+                } else {
+                    features.push(refuse(
+                        key,
+                        "NEPIN-Face requires the standalone CPU SWE-ELM engine",
+                        "experimental",
+                    ));
+                }
+            }
             // A backend the engine cannot run is refused with the route, as `solve` refuses it.
             if let Some(backend) = options.solver.backend()
                 && let Some(refusal) = route::admission::solver_refusal(r.engine, backend)
             {
                 features.push(refuse(refusal.key, refusal.detail, refusal.planned));
             }
-            if options.solver == SolverChoice::GpuAmgVram
-                && matches!(r.engine, route::Engine::SweElm | route::Engine::SweLia)
-            {
+            if matches!(
+                options.solver,
+                SolverChoice::GpuAmg | SolverChoice::GpuAmgVram
+            ) && matches!(
+                r.engine,
+                route::Engine::SweElm | route::Engine::SweLia | route::Engine::CoupledSweElm
+            ) {
                 if options.allow_unqualified_gpu_swe {
                     admitted.push(ok(
                         route::UNQUALIFIED_GPU_SWE,
-                        "standalone SWE-ELM / SWE-LIA stepped by the experimental VRAM-resident \
-                         CUDA engine (single area, optionally with a non-breaching storage-area \
-                         connection; no Coriolis, wind, breach, same-mesh or mesh-to-mesh \
-                         connection, reference line, calibration region or additional face \
-                         output)",
+                        if options.solver == SolverChoice::GpuAmg {
+                            "experimental hybrid SWE pressure solve with host physics and coupling"
+                        } else {
+                            "experimental resident SWE engine, subject to device feature checks"
+                        },
                     ));
                 } else {
                     features.push(refuse(
                         route::UNQUALIFIED_GPU_SWE,
                         format!(
-                            "--solver gpu-amg-vram on {} needs --allow-unqualified-feature {}",
+                            "GPU solve on {} needs --allow-unqualified-feature {}",
                             r.engine.name(),
                             route::UNQUALIFIED_GPU_SWE
                         ),
@@ -1233,6 +1350,7 @@ fn two_d(
                 // Built only when the 2D precheck admitted the prior water surface (one
                 // standalone area on the diffusion-wave or SWE-ELM engine).
                 let accounted = converts.contains(&f.key.as_str())
+                    || (f.key == SI_UNITS_KEY && si_route(two_d_only, r.engine))
                     || (f.key == fast_unsteady_bundle::capability::PRIOR_WS_KEY
                         && matches!(
                             r.engine,
@@ -1277,6 +1395,9 @@ fn two_d(
             {
                 allowed.push("ic.restart_file");
             }
+            if si_route(two_d_only, r.engine) {
+                allowed.push(SI_UNITS_KEY);
+            }
             if r.accounts_structures {
                 allowed.push("geometry.structures");
             }
@@ -1292,6 +1413,9 @@ fn two_d(
             // The direct interface model admits a non-default 1D theta only with its native
             // handover switch; with the switch off it refuses the plan when it reads it.
             if r.engine == route::Engine::DirectCoupledDiffusionWave {
+                allowed.push("plan.theta");
+            }
+            if one_d_theta_inert(b.summary.ruleset, two_d_only, &r) {
                 allowed.push("plan.theta");
             }
             if r.engine == route::Engine::CoupledFv1dDiffusionWave {
@@ -1342,6 +1466,10 @@ fn two_d(
     }
     features.extend(pre);
     features.extend(admitted);
+    // Last, so that it also covers what the caller opted in to.
+    if result.is_some() && b.summary.units_system == fast_unsteady_bundle::units::SI {
+        deny_unqualified(features, SI_OK, "SI Units");
+    }
     Ok(result)
 }
 
@@ -1353,6 +1481,16 @@ fn refuse_unrouted_breach(features: &mut Vec<Feature>, admitted: &mut Vec<Featur
         let detail = format!("the {path} path does not model this breach");
         features.push(refuse(route::UNQUALIFIED_BREACH, detail, "P4"));
     }
+}
+
+/// Whether `1D Theta` has nothing to weight: a HEC-RAS 6.6 plan of diffusion-wave areas without a
+/// reach or a storage area. HEC-RAS 6.6 gives BaldEagle p03 bitwise the same with 1 and with 0.6;
+/// no 7.0 plan of this kind has been compared, so the 7.0 rule set keeps its refusal.
+fn one_d_theta_inert(ruleset: Option<RuleSet>, two_d_only: bool, r: &route::Route) -> bool {
+    ruleset == Some(RuleSet::Hecras66)
+        && two_d_only
+        && r.engine == route::Engine::DiffusionWave
+        && !r.accounts_storage_areas
 }
 
 /// Whether every structure of a built 2D-only diffusion-wave route is a gated connection whose
@@ -1391,6 +1529,29 @@ mod tests {
         refuse_unrouted_breach(&mut features, &mut admitted, "1d_2d_coupled_swe_elm");
         refuse_unrouted_breach(&mut features, &mut admitted, "1d_2d_coupled_swe_elm");
         assert_eq!(features.len(), 1);
+    }
+
+    #[test]
+    fn the_1d_theta_is_inert_only_on_a_hecras66_diffusion_wave_plan_without_1d_parts() {
+        let route = |engine, pools| route::Route {
+            engine,
+            accounts_structures: false,
+            accounts_storage_areas: pools,
+            accounts_lateral_inflows: false,
+            accounts_calibration_regions: false,
+            accounts_breach: false,
+            counts: route::admission::RouteCounts::default(),
+            detail: String::new(),
+        };
+        let dw = route(route::Engine::DiffusionWave, false);
+        assert!(one_d_theta_inert(Some(RuleSet::Hecras66), true, &dw));
+        assert!(!one_d_theta_inert(Some(RuleSet::Hecras70), true, &dw));
+        assert!(!one_d_theta_inert(None, true, &dw));
+        assert!(!one_d_theta_inert(Some(RuleSet::Hecras66), false, &dw));
+        let pools = route(route::Engine::DiffusionWave, true);
+        assert!(!one_d_theta_inert(Some(RuleSet::Hecras66), true, &pools));
+        let swe = route(route::Engine::SweElm, false);
+        assert!(!one_d_theta_inert(Some(RuleSet::Hecras66), true, &swe));
     }
 
     #[test]
@@ -1560,6 +1721,61 @@ mod tests {
         assert_eq!(added.len(), 1);
         assert_eq!(added[0].0, "route.unqualified_feature");
         assert!(added[0].1.starts_with("ic.restart_file: "));
+    }
+
+    #[test]
+    fn si_plans_run_only_on_the_standalone_diffusion_wave_and_swe_elm_routes() {
+        use route::Engine;
+        assert!(si_route(true, Engine::DiffusionWave));
+        assert!(si_route(true, Engine::SweElm));
+        for engine in [
+            Engine::SweLia,
+            Engine::CoupledDiffusionWave,
+            Engine::CoupledSweElm,
+            Engine::CoupledFv1dDiffusionWave,
+            Engine::DirectCoupledDiffusionWave,
+        ] {
+            assert!(!si_route(true, engine), "{engine:?}");
+        }
+        // A plan with 1D reaches is not solved in SI on any engine.
+        assert!(!si_route(false, Engine::DiffusionWave));
+        assert!(!si_route(false, Engine::SweElm));
+    }
+
+    #[test]
+    fn an_si_plan_admits_only_the_features_graded_in_si() {
+        let mut features = vec![
+            ok(SI_UNITS_KEY, "units system 'SI Units'"),
+            ok("engine.2d_diffusion_wave", "diffusion wave"),
+            ok("bc.normal_depths", "1"),
+            ok("event.gridded_precipitation", "mm"),
+            ok(route::UNQUALIFIED_RAIN, "rain in the qualified form"),
+            ok("plan.2d_adaptive_time_step", "Courant stepping"),
+            ok("geometry.structures", "one connection"),
+            refuse("plan.breach", "breach", "P3"),
+        ];
+        let listed = features.len();
+        deny_unqualified(&mut features, SI_OK, "SI Units");
+        let added = &features[listed..];
+        assert_eq!(added.len(), 2, "{added:?}");
+        assert!(added.iter().all(|f| f.key == "route.unqualified_feature"));
+        assert!(added[0].detail.starts_with("plan.2d_adaptive_time_step: "));
+        assert!(added[1].detail.starts_with("geometry.structures: "));
+        assert!(
+            added
+                .iter()
+                .all(|f| f.detail.ends_with("(not qualified on the SI Units path)"))
+        );
+    }
+
+    /// No US Customary key is on the SI list, and the SI key is on no other list: an SI plan
+    /// cannot be admitted as a US Customary one or the reverse.
+    #[test]
+    fn the_si_list_names_the_si_key_and_no_other_units_key() {
+        assert!(SI_OK.contains(&SI_UNITS_KEY));
+        assert!(!SI_OK.contains(&"units.us_customary"));
+        assert!(!SI_OK.contains(&"units.other"));
+        assert!(!COMMON_OK.contains(&SI_UNITS_KEY));
     }
 
     const SWE: TwoDEquations = TwoDEquations::ShallowWater;
@@ -1802,6 +2018,7 @@ mod tests {
                 "geometry.2d_infiltration.swe_elm",
                 "geometry.calibration_region_output.2d_swe_elm",
                 "bc.2d_normal_depth.swe_elm",
+                "solver.nepin_face",
                 "geometry.2d_multiple_areas",
                 "geometry.2d_infiltration_green_ampt",
                 "ic.prior_ws",
@@ -1829,9 +2046,13 @@ mod tests {
                 "geometry.same_mesh_crest_above_last_knot",
                 "solver.gpu_dw_vram",
                 "solver.gpu_swe",
+                "solver.fenchel_gate",
+                "solver.strict_volume",
                 "run.slab_checkpoint",
                 "plan.2d_advanced_convergence",
                 "event.wind",
+                "physics.swe_hll_tsg",
+                "physics.swe_sx",
             ]
         );
         // The wind opt-in acts at the route precheck, through `Admissions::wind`; it waives no

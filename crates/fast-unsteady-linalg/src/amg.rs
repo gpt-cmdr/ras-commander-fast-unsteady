@@ -82,6 +82,8 @@ const MIN_KCYCLE_COARSENING: f64 = 2.0;
 const KCYCLE_T: f64 = 0.25;
 /// Maximum AMG hierarchy depth (guards against pathological graphs).
 const MAX_LEVELS: usize = 24;
+/// A pairwise pass that keeps more than this part of the rows absorbs the single ones.
+const POOR_PAIRING: f64 = 0.6;
 
 /// The relaxation applied before and after each coarse-grid correction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -416,37 +418,6 @@ impl Par {
     }
 }
 
-/// A mutable slice shared across workers that each write a disjoint row range.
-struct SharedMut<T>(*mut T);
-
-impl<T> Clone for SharedMut<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T> Copy for SharedMut<T> {}
-// SAFETY: every user hands each worker a disjoint `lo..hi` range (see `for_chunks`) and joins all
-// workers before the borrowed slice is used again.
-unsafe impl<T: Send> Send for SharedMut<T> {}
-unsafe impl<T: Send> Sync for SharedMut<T> {}
-
-impl<T> SharedMut<T> {
-    fn new(slice: &mut [T]) -> Self {
-        Self(slice.as_mut_ptr())
-    }
-
-    /// The rows `lo..hi` of the shared slice.
-    ///
-    /// # Safety
-    /// `lo..hi` must lie inside the slice and overlap no range another worker holds.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn rows<'a>(self, lo: usize, hi: usize) -> &'a mut [T] {
-        // SAFETY: the caller keeps `lo..hi` inside the slice and exclusive to this worker.
-        unsafe { std::slice::from_raw_parts_mut(self.0.add(lo), hi - lo) }
-    }
-}
-
 /// The persistent worker pool for `threads` workers (`None` if it could not be created).
 #[cfg(feature = "amg-parallel")]
 fn par_pool(threads: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
@@ -478,61 +449,83 @@ fn chunk_len(threads: usize, n: usize) -> usize {
     n.div_ceil(threads.max(1)).max(1)
 }
 
-/// Run `f(chunk, lo, hi)` over contiguous row chunks of `0..n`, one chunk per worker. Runs inline
-/// for one chunk; otherwise on the persistent pool (`amg-parallel`) or on scoped threads.
-fn for_chunks(threads: usize, n: usize, f: impl Fn(usize, usize, usize) + Sync) {
+/// Partition outputs with `chunks_mut` on the driver. Each task owns its
+/// slices, including when several arrays are updated in one pass.
+fn for_chunks<T: Send, I: IntoIterator<Item = T>>(
+    par: Par,
+    n: usize,
+    parts: impl FnOnce(usize) -> I,
+    f: impl Fn(T, usize, usize) + Sync,
+) {
     if n == 0 {
         return;
     }
+    let threads = if par.active(n) { par.threads } else { 1 };
     let chunk = chunk_len(threads, n);
-    let chunks = n.div_ceil(chunk);
-    if threads <= 1 || chunks <= 1 {
-        f(0, 0, n);
+    let mut parts = parts(chunk).into_iter().enumerate();
+    let run = |(c, part)| {
+        let lo = c * chunk;
+        f(part, lo, (lo + chunk).min(n));
+    };
+    if chunk >= n {
+        run(parts.next().expect("one output chunk"));
         return;
     }
+    let run = &run;
     #[cfg(feature = "amg-parallel")]
-    {
-        use rayon::prelude::*;
-        if let Some(pool) = par_pool(threads) {
-            pool.install(|| {
-                (0..chunks).into_par_iter().with_max_len(1).for_each(|c| {
-                    let lo = c * chunk;
-                    f(c, lo, (lo + chunk).min(n));
-                });
-            });
-            return;
-        }
+    if let Some(pool) = par_pool(threads) {
+        pool.in_place_scope(|scope| {
+            for part in parts {
+                scope.spawn(move |_| run(part));
+            }
+        });
+        return;
     }
     std::thread::scope(|scope| {
-        for c in 0..chunks {
-            let f = &f;
-            scope.spawn(move || {
-                let lo = c * chunk;
-                f(c, lo, (lo + chunk).min(n));
-            });
+        for part in parts {
+            scope.spawn(move || run(part));
         }
     });
 }
 
-/// Sum of `f(lo, hi)` over the row chunks of `0..n`, added in chunk order so a fixed thread count
-/// gives a fixed result. Sequential (a single `f(0, n)`) when `par` is not active for `n`.
-fn par_sum(par: Par, n: usize, f: impl Fn(usize, usize) -> f64 + Sync) -> f64 {
+/// Sum partial results in chunk order. Keep the serial reduction unchanged.
+fn par_sum<T: Send, I: IntoIterator<Item = T>>(
+    par: Par,
+    n: usize,
+    parts: impl FnOnce(usize) -> I,
+    f: impl Fn(T, usize, usize) -> f64 + Sync,
+) -> f64 {
     if !par.active(n) {
-        return f(0, n);
+        return f(
+            parts(n.max(1))
+                .into_iter()
+                .next()
+                .expect("one output chunk"),
+            0,
+            n,
+        );
     }
     let chunks = n.div_ceil(chunk_len(par.threads, n));
-    let mut parts = vec![0.0f64; chunks];
-    let out = SharedMut::new(&mut parts);
-    for_chunks(par.threads, n, |c, lo, hi| {
-        // SAFETY: chunk `c` writes only `parts[c]`.
-        unsafe { out.rows(c, c + 1)[0] = f(lo, hi) };
-    });
-    parts.iter().sum()
+    let mut sums = vec![0.0; chunks];
+    for_chunks(
+        par,
+        n,
+        |width| parts(width).into_iter().zip(&mut sums),
+        |(part, dst), lo, hi| {
+            *dst = f(part, lo, hi);
+        },
+    );
+    sums.iter().sum()
 }
 
 /// `a . b`, split over the workers when `par` is active.
 fn par_dot(par: Par, a: &[f64], b: &[f64]) -> f64 {
-    par_sum(par, a.len(), |lo, hi| dot(&a[lo..hi], &b[lo..hi]))
+    par_sum(
+        par,
+        a.len(),
+        |_| std::iter::repeat(()),
+        |(), lo, hi| dot(&a[lo..hi], &b[lo..hi]),
+    )
 }
 
 /// Start a barrier-based sweep on this driver's private persistent pool.
@@ -749,12 +742,14 @@ impl SymCsr {
             self.spmv_range(0, self.n, x, y);
             return;
         }
-        let y_rows = SharedMut::new(y);
-        for_chunks(par.threads, self.n, |_, lo, hi| {
-            // SAFETY: chunks are disjoint row ranges of `y`.
-            let rows = unsafe { y_rows.rows(lo, hi) };
-            self.spmv_range(lo, hi, x, rows);
-        });
+        for_chunks(
+            par,
+            self.n,
+            |width| y[..self.n].chunks_mut(width),
+            |rows, lo, hi| {
+                self.spmv_range(lo, hi, x, rows);
+            },
+        );
     }
 
     #[inline]
@@ -813,12 +808,14 @@ impl SymCsr {
             self.residual_range(0, self.n, b, x, r);
             return;
         }
-        let r_rows = SharedMut::new(r);
-        for_chunks(par.threads, self.n, |_, lo, hi| {
-            // SAFETY: chunks are disjoint row ranges of `r`.
-            let rows = unsafe { r_rows.rows(lo, hi) };
-            self.residual_range(lo, hi, b, x, rows);
-        });
+        for_chunks(
+            par,
+            self.n,
+            |width| r[..self.n].chunks_mut(width),
+            |rows, lo, hi| {
+                self.residual_range(lo, hi, b, x, rows);
+            },
+        );
     }
 
     /// Fused parallel SGS pre-smooth from `x = 0` (`forward_zero` + `backward`) followed by
@@ -1020,12 +1017,17 @@ impl SymCsr {
 #[derive(Clone, Copy)]
 struct SyncMutPtr(*mut f64);
 impl SyncMutPtr {
+    /// # Safety
+    /// The initialized element must be in bounds and no worker may
+    /// write it until the current color's read phase completes.
     #[inline]
     unsafe fn read(self, index: usize) -> f64 {
         // SAFETY: caller upholds index bounds and non-overlapping concurrent writes.
         unsafe { *self.0.add(index) }
     }
 
+    /// # Safety
+    /// The worker owns this in-bounds element exclusively until the barrier.
     #[inline]
     unsafe fn write(self, index: usize, value: f64) {
         // SAFETY: caller upholds index bounds and exclusive write ownership of `index`.
@@ -1036,6 +1038,7 @@ impl SyncMutPtr {
 // disjoint indices inside the current independent-set color block and reads only outside it,
 // separated by `std::sync::Barrier`.
 unsafe impl Send for SyncMutPtr {}
+// SAFETY: the same color partition and barriers govern shared references.
 unsafe impl Sync for SyncMutPtr {}
 
 /// Insertion sort for small CSR row slices (typical degree 4–12).
@@ -1132,6 +1135,7 @@ fn greedy_color(a: &SymCsr) -> (Vec<u32>, Vec<u32>, Vec<usize>) {
 /// - Two-sided strong coupling `-a_ij >= beta * max(max_neg[i], max_neg[j])` keeps high-contrast
 ///   channel, sliver, floodplain, and fringe zones cleanly separated (preventing a weak floodplain
 ///   or fringe cell from stealing a strong channel/sliver cell across $10^5\times$ jumps).
+#[allow(clippy::needless_range_loop)]
 fn pairwise_aggregate(a: &SymCsr, beta: f64) -> (Vec<u32>, usize) {
     let n = a.n;
     let mut agg = vec![u32::MAX; n];
@@ -1346,6 +1350,66 @@ fn galerkin_coarsen(a: &SymCsr, agg: &[u32], n_c: usize) -> Result<SymCsr, Solve
     })
 }
 
+/// Give every pass-1 aggregate the second pass left out its own coarse row; returns the new count.
+///
+/// A pair of cells joined only to each other becomes a row without neighbours after the first
+/// pass. Left out of the coarse grid, its common mode has only the fine smoother, which damps it by
+/// storage over conductance a sweep: 3e-7 for two cells of 400 ft^2 joined at 1.5e9 ft^2.
+fn keep_isolated_aggregates(agg2: &mut [u32], mut count: usize) -> usize {
+    for id in agg2.iter_mut().filter(|id| **id == UNAGGREGATED) {
+        *id = count as u32;
+        count += 1;
+    }
+    count
+}
+
+/// Put the rows [`pairwise_aggregate`] left alone into the aggregate of their strongest neighbour;
+/// returns the new count.
+///
+/// The pairwise pass joins two rows only where the link is strong for both. A row tied to one
+/// neighbour that has far stronger links of its own (a shallow cell beside a deep channel) then
+/// stays alone on every level, and so do all its like: the levels stop shrinking above the size
+/// the dense factor takes, and the coarsest grid is only smoothed. For such a row the link is
+/// strong seen from its own side, which is the side its error follows, however many such rows one
+/// neighbour has.
+fn absorb_single_rows(a: &SymCsr, agg: &mut [u32], count: usize) -> usize {
+    let mut size = vec![0u32; count];
+    for &id in agg.iter().filter(|&&id| id != UNAGGREGATED) {
+        size[id as usize] += 1;
+    }
+    for i in 0..a.n {
+        let own = agg[i];
+        // An aggregate that has taken a row is no single any more.
+        if own == UNAGGREGATED || size[own as usize] != 1 {
+            continue;
+        }
+        let row = a.row_ptr[i] as usize..a.row_ptr[i + 1] as usize;
+        let strongest = row
+            .filter(|&k| a.off_val[k] < 0.0)
+            .filter(|&k| agg[a.col_idx[k] as usize] != UNAGGREGATED)
+            .min_by(|&p, &q| a.off_val[p].total_cmp(&a.off_val[q]));
+        let Some(target) = strongest.map(|k| agg[a.col_idx[k] as usize]) else {
+            continue;
+        };
+        agg[i] = target;
+        size[target as usize] += 1;
+        size[own as usize] = 0;
+    }
+    let mut next = 0;
+    let renumbered: Vec<u32> = size
+        .iter()
+        .map(|&rows| {
+            let id = next;
+            next += u32::from(rows > 0);
+            id
+        })
+        .collect();
+    for id in agg.iter_mut().filter(|id| **id != UNAGGREGATED) {
+        *id = renumbered[*id as usize];
+    }
+    next as usize
+}
+
 /// Compose two boolean aggregation maps `agg_out[i] = agg2[agg1[i]]`.
 fn compose_agg(agg1: &[u32], agg2: &[u32]) -> Vec<u32> {
     agg1.iter()
@@ -1428,24 +1492,16 @@ impl<'a, T: Real> CsrView<'a, T> {
 
     /// `y = A x`, row chunks on the worker threads when `par` is active.
     fn spmv(&self, par: Par, x: &[T], y: &mut [T]) {
-        let y_rows = SharedMut::new(y);
-        rows_par(par, self.n, |lo, hi| {
-            // SAFETY: chunks are disjoint row ranges of `y`.
-            let rows = unsafe { y_rows.rows(lo, hi) };
-            for (local, i) in (lo..hi).enumerate() {
-                rows[local] = self.row_times(i, x);
-            }
-        });
-    }
-}
-
-/// Run `f(lo, hi)` over `0..n`: chunks on the worker threads when `par` is active, else one call.
-#[inline]
-fn rows_par(par: Par, n: usize, f: impl Fn(usize, usize) + Sync) {
-    if par.active(n) {
-        for_chunks(par.threads, n, |_, lo, hi| f(lo, hi));
-    } else {
-        f(0, n);
+        for_chunks(
+            par,
+            self.n,
+            |width| y[..self.n].chunks_mut(width),
+            |rows, lo, hi| {
+                for (local, i) in (lo..hi).enumerate() {
+                    rows[local] = self.row_times(i, x);
+                }
+            },
+        );
     }
 }
 
@@ -1497,22 +1553,23 @@ fn cheb_init_zero<T: Real>(
     r: &mut [T],
     d: &mut [T],
 ) {
-    let (x_rows, r_rows, d_rows) = (SharedMut::new(x), SharedMut::new(r), SharedMut::new(d));
-    rows_par(par, view.n, |lo, hi| {
-        // SAFETY: chunks are disjoint row ranges of `x`, `r` and `d`.
-        let (x, r, d) = unsafe {
-            (
-                x_rows.rows(lo, hi),
-                r_rows.rows(lo, hi),
-                d_rows.rows(lo, hi),
-            )
-        };
-        for (local, i) in (lo..hi).enumerate() {
-            x[local] = T::ZERO;
-            r[local] = b[i];
-            d[local] = view.l1_inv[i] * b[i] * inv_theta;
-        }
-    });
+    for_chunks(
+        par,
+        view.n,
+        |width| {
+            x[..view.n]
+                .chunks_mut(width)
+                .zip(r[..view.n].chunks_mut(width))
+                .zip(d[..view.n].chunks_mut(width))
+        },
+        |((x, r), d), lo, hi| {
+            for (local, i) in (lo..hi).enumerate() {
+                x[local] = T::ZERO;
+                r[local] = b[i];
+                d[local] = view.l1_inv[i] * b[i] * inv_theta;
+            }
+        },
+    );
 }
 
 /// `r = b - A x`, `d = D^{-1} r / theta`.
@@ -1525,16 +1582,22 @@ fn cheb_init_resid<T: Real>(
     r: &mut [T],
     d: &mut [T],
 ) {
-    let (r_rows, d_rows) = (SharedMut::new(r), SharedMut::new(d));
-    rows_par(par, view.n, |lo, hi| {
-        // SAFETY: chunks are disjoint row ranges of `r` and `d`.
-        let (r, d) = unsafe { (r_rows.rows(lo, hi), d_rows.rows(lo, hi)) };
-        for (local, i) in (lo..hi).enumerate() {
-            let ri = b[i] - view.row_times(i, x);
-            r[local] = ri;
-            d[local] = view.l1_inv[i] * ri * inv_theta;
-        }
-    });
+    for_chunks(
+        par,
+        view.n,
+        |width| {
+            r[..view.n]
+                .chunks_mut(width)
+                .zip(d[..view.n].chunks_mut(width))
+        },
+        |(r, d), lo, hi| {
+            for (local, i) in (lo..hi).enumerate() {
+                let ri = b[i] - view.row_times(i, x);
+                r[local] = ri;
+                d[local] = view.l1_inv[i] * ri * inv_theta;
+            }
+        },
+    );
 }
 
 /// One Chebyshev step: `r -= A d_old`, `x += d_old`, and, unless this is the last step,
@@ -1549,26 +1612,39 @@ fn cheb_iter<T: Real>(
     x: &mut [T],
     r: &mut [T],
 ) {
-    let (x_rows, r_rows) = (SharedMut::new(x), SharedMut::new(r));
-    let d_new_rows = d_new.map(SharedMut::new);
-    rows_par(par, view.n, |lo, hi| {
-        // SAFETY: chunks are disjoint row ranges of `x`, `r` and `d_new`.
-        let (x, r) = unsafe { (x_rows.rows(lo, hi), r_rows.rows(lo, hi)) };
-        if let Some(d_new_rows) = d_new_rows {
-            let d_new = unsafe { d_new_rows.rows(lo, hi) };
-            for (local, i) in (lo..hi).enumerate() {
-                let ri = r[local] - view.row_times(i, d_old);
-                r[local] = ri;
-                x[local] += d_old[i];
-                d_new[local] = coef.0 * d_old[i] + coef.1 * view.l1_inv[i] * ri;
+    for_chunks(
+        par,
+        view.n,
+        |width| {
+            let mut next = d_new.map(|d| d[..view.n].chunks_mut(width));
+            x[..view.n]
+                .chunks_mut(width)
+                .zip(r[..view.n].chunks_mut(width))
+                .map(move |(x, r)| {
+                    (
+                        x,
+                        r,
+                        next.as_mut()
+                            .map(|it| it.next().expect("matching direction chunk")),
+                    )
+                })
+        },
+        |(x, r, d_new), lo, hi| {
+            if let Some(d_new) = d_new {
+                for (local, i) in (lo..hi).enumerate() {
+                    let ri = r[local] - view.row_times(i, d_old);
+                    r[local] = ri;
+                    x[local] += d_old[i];
+                    d_new[local] = coef.0 * d_old[i] + coef.1 * view.l1_inv[i] * ri;
+                }
+            } else {
+                for (local, i) in (lo..hi).enumerate() {
+                    r[local] -= view.row_times(i, d_old);
+                    x[local] += d_old[i];
+                }
             }
-        } else {
-            for (local, i) in (lo..hi).enumerate() {
-                r[local] -= view.row_times(i, d_old);
-                x[local] += d_old[i];
-            }
-        }
-    });
+        },
+    );
 }
 
 /// Chebyshev smoothing of `A x = b`: from `x = 0` when `zero_init`, else from the current `x`.
@@ -1838,12 +1914,17 @@ struct DenseCholesky {
     a: Vec<f64>,
     /// Lower-triangular Cholesky factor $L$ (row-major `n * n`).
     l: Vec<f64>,
+    /// First stored column of each row of the lower triangle. $L$ is zero left of it, so the
+    /// factorization and the forward sweep start there: the same bits, without the products with
+    /// zero that dominate a level whose coarsening stalled (up to 2,048 rows).
+    first: Vec<usize>,
 }
 
 impl DenseCholesky {
     fn from_sym_csr(mat: &SymCsr) -> Result<Self, SolverError> {
         let n = mat.n;
         let mut a = vec![0.0f64; n * n];
+        let mut first: Vec<usize> = (0..n).collect();
         for i in 0..n {
             a[i * n + i] = mat.diag[i];
             let s = mat.row_ptr[i] as usize;
@@ -1851,12 +1932,14 @@ impl DenseCholesky {
             for k in s..e {
                 let j = mat.col_idx[k] as usize;
                 a[i * n + j] = mat.off_val[k];
+                first[i] = first[i].min(j);
             }
         }
         let mut chol = Self {
             n,
             a,
             l: vec![0.0; n * n],
+            first,
         };
         chol.factorize()?;
         Ok(chol)
@@ -1876,8 +1959,7 @@ impl DenseCholesky {
         for j in 0..n {
             let mut s = self.a[j * n + j];
             let row_j = j * n;
-            for k in 0..j {
-                let ljk = self.l[row_j + k];
+            for &ljk in &self.l[row_j + self.first[j]..row_j + j] {
                 s -= ljk * ljk;
             }
             if !s.is_finite() || s <= 0.0 {
@@ -1888,10 +1970,15 @@ impl DenseCholesky {
             self.l[row_j + j] = ljj;
             let inv_ljj = 1.0 / ljj;
             for i in (j + 1)..n {
+                if self.first[i] > j {
+                    continue;
+                }
                 let row_i = i * n;
                 let mut sum = self.a[row_i + j];
-                for k in 0..j {
-                    sum -= self.l[row_i + k] * self.l[row_j + k];
+                let from = self.first[i].max(self.first[j]);
+                let (above, below) = self.l.split_at(row_i);
+                for (lik, ljk) in below[from..j].iter().zip(&above[row_j + from..row_j + j]) {
+                    sum -= lik * ljk;
                 }
                 self.l[row_i + j] = sum * inv_ljj;
             }
@@ -1905,7 +1992,7 @@ impl DenseCholesky {
         for i in 0..n {
             let row_i = i * n;
             let mut sum = rhs[i];
-            for (k, &xk) in x.iter().enumerate().take(i) {
+            for (k, &xk) in x.iter().enumerate().take(i).skip(self.first[i]) {
                 sum -= self.l[row_i + k] * xk;
             }
             x[i] = sum / self.l[row_i + i];
@@ -2074,18 +2161,20 @@ impl FcgWorkspace {
             };
         }
         let n = self.w.len();
-        let w_rows = SharedMut::new(&mut self.w);
         for (j, &c) in coeffs.iter().enumerate() {
             if c != 0.0 {
                 let prev_slot = (k + window - 1 - j) % window;
                 let d_prev = &self.d_hist[prev_slot];
-                rows_par(par, n, |lo, hi| {
-                    // SAFETY: chunks are disjoint row ranges of `w`.
-                    let w = unsafe { w_rows.rows(lo, hi) };
-                    for (wi, &di) in w.iter_mut().zip(&d_prev[lo..hi]) {
-                        *wi -= c * di;
-                    }
-                });
+                for_chunks(
+                    par,
+                    n,
+                    |width| self.w.chunks_mut(width),
+                    |w, lo, hi| {
+                        for (wi, &di) in w.iter_mut().zip(&d_prev[lo..hi]) {
+                            *wi -= c * di;
+                        }
+                    },
+                );
             }
         }
     }
@@ -2257,7 +2346,10 @@ impl Hierarchy {
             }
 
             // Pass 1 of pairwise aggregation.
-            let (agg1, n1) = pairwise_aggregate(&cur_a, opts.beta);
+            let (mut agg1, mut n1) = pairwise_aggregate(&cur_a, opts.beta);
+            if n1 as f64 > POOR_PAIRING * cur_a.n as f64 {
+                n1 = absorb_single_rows(&cur_a, &mut agg1, n1);
+            }
             if n1 == 0 {
                 // Every row on this level is isolated (dry): exact fine-level solve, no coarse grid.
                 levels.push(AmgLevel::new(cur_a, agg1, cur_colors, false, chebyshev));
@@ -2277,8 +2369,12 @@ impl Hierarchy {
 
             // Pass 2 (double-pairwise) if Pass 1 is still above the coarsest threshold.
             if a_next.n > opts.coarsest_size {
-                let (agg2, n2) = pairwise_aggregate(&a_next, opts.beta);
-                if n2 > 0 && n2 < a_next.n {
+                let (mut agg2, mut n2) = pairwise_aggregate(&a_next, opts.beta);
+                if n2 as f64 > POOR_PAIRING * a_next.n as f64 {
+                    n2 = absorb_single_rows(&a_next, &mut agg2, n2);
+                }
+                let n2 = keep_isolated_aggregates(&mut agg2, n2);
+                if n2 < a_next.n {
                     let a2 = galerkin_coarsen(&a_next, &agg2, n2)?;
                     agg_total = compose_agg(&agg_total, &agg2);
                     a_next = a2;
@@ -2643,7 +2739,54 @@ impl Hierarchy {
         norm_from_sum_of_squares(sum, &self.fcg.r)
     }
 
+    /// Whether every row's residual is at most `stop.limit` times its weight.
+    fn rows_converged(&self, stop: &RowStop) -> bool {
+        let r = &self.fcg.r;
+        let within = |residual: f64, weight: f64| residual.abs() <= stop.limit * weight;
+        match &self.fine_inv_perm {
+            Some(inv_perm) => {
+                (r.iter().zip(inv_perm)).all(|(&r, &i)| within(r, stop.weights[i as usize]))
+            }
+            None => r.iter().zip(&stop.weights).all(|(&r, &w)| within(r, w)),
+        }
+    }
+
+    /// Whether the residual in `fcg.r`, of norm `norm`, ends a solve: it is finite and within
+    /// `target_norm`, or every row passes `stop`.
+    fn accepts(&self, norm: f64, target_norm: f64, stop: Option<&RowStop>) -> bool {
+        norm.is_finite()
+            && (norm <= target_norm || stop.is_some_and(|stop| self.rows_converged(stop)))
+    }
+
+    /// Whether every row of the current iterate is within `limit` ft of the exact correction, from
+    /// the exact residual in `fcg.r`.
+    ///
+    /// A diffusion-wave matrix is strictly diagonally dominant, so the row with the largest error
+    /// `e` has `|residual| >= (diagonal - sum |off-diagonal|) e`: the largest residual over
+    /// dominance bounds the error of every row. The bound includes the rounding of the residual
+    /// itself, which at high conductance can exceed the requested tolerance. A row without
+    /// dominance refuses the certificate.
+    fn dw_depth_certified(&self, limit: f64) -> bool {
+        let a = &self.levels[0].a;
+        let x = &self.fcg.x_perm;
+        (0..a.n).all(|i| {
+            let row = a.row_ptr[i] as usize..a.row_ptr[i + 1] as usize;
+            let gamma = (row.len() + 3) as f64 * f64::EPSILON;
+            let mut margin = a.diag[i];
+            let mut scale = (a.diag[i] * x[i]).abs();
+            for j in row {
+                let v = a.off_val[j].abs();
+                margin -= v;
+                scale += v * x[a.col_idx[j] as usize].abs();
+            }
+            let margin = margin - gamma * a.diag[i];
+            margin > 0.0 && self.fcg.r[i].abs() + gamma * scale <= limit * margin
+        })
+    }
+
     /// Solve `A x = rhs` via outer Flexible CG (`FCG(m_max)`) preconditioned by the K-cycle.
+    /// With `stop`, a solve also ends where every row passes it. Either test counts only on the
+    /// residual recomputed from the iterate, never on the one the recurrence carries.
     /// Returns `(iterations, final_relative_residual)`.
     fn solve_fcg(
         &mut self,
@@ -2651,6 +2794,8 @@ impl Hierarchy {
         x_out: &mut [f64],
         tol: f64,
         max_iters: usize,
+        stop: Option<&RowStop>,
+        dw_depth_limit: Option<f64>,
     ) -> Result<(usize, f64), SolverError> {
         let n = self.levels[0].a.n;
 
@@ -2732,6 +2877,8 @@ impl Hierarchy {
         let mut hist_count = 0usize;
         let mut verified_norm = None;
         let mut breakdown = false;
+        let mut restarted = false;
+        let mut certified = false;
 
         for k in 0..max_iters {
             iters = k + 1;
@@ -2764,41 +2911,61 @@ impl Hierarchy {
 
             let d_cur = &self.fcg.d_hist[slot];
             let q_cur = &self.fcg.q_hist[slot];
-            let (x_rows, r_rows) = (
-                SharedMut::new(&mut self.fcg.x_perm),
-                SharedMut::new(&mut self.fcg.r),
+            let r_norm_sq = par_sum(
+                par,
+                n,
+                |width| {
+                    self.fcg.x_perm[..n]
+                        .chunks_mut(width)
+                        .zip(self.fcg.r[..n].chunks_mut(width))
+                },
+                |(x, r), lo, hi| {
+                    let mut sum = 0.0;
+                    for (local, i) in (lo..hi).enumerate() {
+                        x[local] += alpha * d_cur[i];
+                        let ri = r[local] - alpha * q_cur[i];
+                        r[local] = ri;
+                        sum += ri * ri;
+                    }
+                    sum
+                },
             );
-            let r_norm_sq = par_sum(par, n, |lo, hi| {
-                // SAFETY: chunks are disjoint row ranges of `x_perm` and `r`.
-                let (x, r) = unsafe { (x_rows.rows(lo, hi), r_rows.rows(lo, hi)) };
-                let mut sum = 0.0;
-                for (local, i) in (lo..hi).enumerate() {
-                    x[local] += alpha * d_cur[i];
-                    let ri = r[local] - alpha * q_cur[i];
-                    r[local] = ri;
-                    sum += ri * ri;
-                }
-                sum
-            });
             let r_norm = norm_from_sum_of_squares(r_norm_sq, &self.fcg.r);
             if !r_norm.is_finite() {
                 breakdown = true;
                 break;
             }
-            if r_norm <= target_norm {
+            if self.accepts(r_norm, target_norm, stop) {
                 let true_norm = self.true_residual_norm(rhs);
-                if true_norm.is_finite() && true_norm <= target_norm {
+                if self.accepts(true_norm, target_norm, stop) {
                     verified_norm = Some(true_norm);
                     break;
                 }
+                if restarted
+                    && true_norm.is_finite()
+                    && let Some(limit) = dw_depth_limit
+                    && self.dw_depth_certified(limit)
+                {
+                    certified = true;
+                    verified_norm = Some(true_norm);
+                    break;
+                }
+                restarted = true;
                 // Restart FCG from the exact residual if the recurrence lost accuracy.
                 hist_count = 0;
             }
         }
 
+        // Without an accepted residual, `fcg.r` takes that of the last iterate here.
         let true_norm = verified_norm.unwrap_or_else(|| self.true_residual_norm(rhs));
+        // At the iteration limit the residual can sit on its rounding floor above `tol` although
+        // every correction is exact far below the depths the model resolves.
+        certified |= !breakdown
+            && verified_norm.is_none()
+            && true_norm.is_finite()
+            && dw_depth_limit.is_some_and(|limit| self.dw_depth_certified(limit));
         let rel_res = true_norm / b_norm;
-        if breakdown || !true_norm.is_finite() || true_norm > target_norm {
+        if breakdown || !(certified || self.accepts(true_norm, target_norm, stop)) {
             let reason = if breakdown {
                 "breakdown"
             } else {
@@ -2896,10 +3063,19 @@ fn off_diagonals_bitwise_equal(pattern: &CsrPattern, prev: &[f64], values: &[f64
     true
 }
 
+/// A second stop of a solve: every row's residual at most `limit` times its weight.
+struct RowStop {
+    weights: Vec<f64>,
+    limit: f64,
+}
+
 /// Pure-Rust double-pairwise aggregation AMG-FCG solver for upper-triangular SPD CSR matrices.
 #[derive(Default)]
 pub struct AmgSpdSolver {
     custom_options: Option<AmgOptions>,
+    row_stop: Option<RowStop>,
+    dw_depth_limit: Option<f64>,
+    pending_tol_scale: Option<f64>,
     pattern: Option<CsrPattern>,
     hierarchy: Option<Hierarchy>,
     last_values: Vec<f64>,
@@ -2913,15 +3089,42 @@ pub struct AmgSpdSolver {
     refresh_pivot_rebuilds: u64,
     diag_refreshes: u64,
     skipped_factors: u64,
+    /// The reuse counters of the solve this solver belongs to.
+    counters: spd_reuse::HandleCounters,
 }
 
 impl AmgSpdSolver {
+    /// A solver for diffusion-wave Newton corrections. A solve that cannot reach its relative
+    /// tolerance also passes when every correction is proven within 1e-6 ft of the exact one.
+    /// An explicit `FAST_UNSTEADY_AMG_TOL` removes that second test.
+    pub fn for_diffusion_wave() -> Self {
+        Self {
+            dw_depth_limit: std::env::var_os("FAST_UNSTEADY_AMG_TOL")
+                .is_none()
+                .then_some(1e-6),
+            ..Self::default()
+        }
+    }
+
     /// Construct a solver with explicit [`AmgOptions`].
     pub fn with_options(options: AmgOptions) -> Self {
         Self {
             custom_options: Some(options),
             ..Self::default()
         }
+    }
+
+    /// Also end the next solves once `|r_i| <= limit * weights[i]` in every row, as the device
+    /// solver's stage-error test does with the wet areas of the cells. A dense coarse level or
+    /// weights of another length leave the tolerance alone in charge.
+    pub fn stop_at_row_residuals(&mut self, weights: impl Iterator<Item = f64>, limit: f64) {
+        let mut stored = self.row_stop.take().map_or(Vec::new(), |stop| stop.weights);
+        stored.clear();
+        stored.extend(weights);
+        self.row_stop = Some(RowStop {
+            weights: stored,
+            limit,
+        });
     }
 
     fn active_options(&self) -> AmgOptions {
@@ -2972,6 +3175,11 @@ impl LinearSolver for AmgSpdSolver {
         "amg-spd"
     }
 
+    fn hint_next_solve(&mut self, _diag_only: bool, tol_scale: f64) {
+        self.pending_tol_scale = (self.dw_depth_limit.is_some() && tol_scale.is_finite())
+            .then(|| tol_scale.clamp(1.0, 1000.0));
+    }
+
     fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError> {
         let _timer = spd_reuse::timer("amg.analyze");
         pattern.validate_spd_upper()?;
@@ -2986,6 +3194,7 @@ impl LinearSolver for AmgSpdSolver {
         Ok(())
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn factor(&mut self, matrix: &CsrMatrix) -> Result<(), SolverError> {
         let opts = self.active_options();
         let pattern = self
@@ -3025,7 +3234,7 @@ impl LinearSolver for AmgSpdSolver {
         if self.factored && spd_reuse::bitwise_equal(&self.last_values, &matrix.values) {
             spd_reuse::count("amg.values_equal_last_factor");
             if reuse.skip_equal {
-                spd_reuse::note_skipped_factorization();
+                self.counters.note_skipped_factorization();
                 self.skipped_factors += 1;
                 RUN.skipped_factors.fetch_add(1, AtomicOrdering::Relaxed);
                 return Ok(());
@@ -3094,6 +3303,7 @@ impl LinearSolver for AmgSpdSolver {
     }
 
     fn solve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolverError> {
+        let scale = self.pending_tol_scale.take().unwrap_or(1.0);
         let opts = self.active_options();
         let n = self
             .pattern
@@ -3110,7 +3320,16 @@ impl LinearSolver for AmgSpdSolver {
             .as_mut()
             .ok_or(SolverError::OutOfOrder("solve before factor"))?;
         let dense_direct = h.levels.len() == 1 && h.coarsest.is_some();
-        let (iters, rel_res) = h.solve_fcg(rhs, x, opts.tol, opts.max_iters)?;
+        let (iters, rel_res) = h.solve_fcg(
+            rhs,
+            x,
+            opts.tol * scale,
+            opts.max_iters,
+            self.row_stop
+                .as_ref()
+                .filter(|stop| stop.weights.len() == n),
+            self.dw_depth_limit,
+        )?;
         self.last_iterations = iters;
         self.last_relative_residual = rel_res;
         RUN.solves.fetch_add(1, AtomicOrdering::Relaxed);
@@ -3180,6 +3399,28 @@ mod tests {
         );
     }
 
+    /// The row stop ends a solve early, at an answer whose every row passes it, and weights of
+    /// another length leave the tolerance in charge.
+    #[test]
+    fn a_solve_ends_where_every_row_passes_its_limit() {
+        let a = poisson_2d(64, 1e-3);
+        let n = a.pattern.n;
+        let rhs: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).sin()).collect();
+        let iterations = |weights: usize| {
+            let mut solver = AmgSpdSolver::default();
+            solver.stop_at_row_residuals(std::iter::repeat_n(2.0, weights), 1e-3);
+            solver.analyze(&a.pattern).unwrap();
+            let mut x = vec![0.0; n];
+            solver.factor_solve(&a, &rhs, &mut x).unwrap();
+            let product = sym_upper_mul(&a, &x);
+            let mut residual = rhs.iter().zip(&product).map(|(b, ax)| b - ax);
+            assert!(residual.all(|r: f64| r.abs() <= 2.0e-3));
+            solver.last_iterations
+        };
+        let (stopped, full) = (iterations(n), iterations(n - 1));
+        assert!(stopped > 0 && stopped < full, "{stopped} of {full}");
+    }
+
     #[test]
     fn fcg_iteration_limit_rejects_unverified_correction() {
         let a = disconnected_two_row_blocks(129, 2.0);
@@ -3203,6 +3444,170 @@ mod tests {
         assert!(x.iter().all(|&value| value == 7.0));
     }
 
+    /// A `side` x `side` grid of unit conductances with a small storage term.
+    fn grid_system(side: usize) -> (CsrMatrix, Vec<f64>) {
+        let n = side * side;
+        let (mut row_ptr, mut col_idx, mut values) = (vec![0], Vec::new(), Vec::new());
+        for row in 0..n {
+            let (x, y) = (row % side, row / side);
+            let sides = [x > 0, x + 1 < side, y > 0, y + 1 < side];
+            let neighbours = sides.iter().filter(|&&there| there).count();
+            col_idx.push(row);
+            values.push(neighbours as f64 + 1e-6);
+            for (there, col) in [(sides[1], row + 1), (sides[3], row + side)] {
+                if there {
+                    col_idx.push(col);
+                    values.push(-1.0);
+                }
+            }
+            row_ptr.push(col_idx.len());
+        }
+        let rhs = (0..n)
+            .map(|row| ((row * 7919) % 101) as f64 - 50.0)
+            .collect();
+        let pattern = CsrPattern {
+            n,
+            row_ptr,
+            col_idx,
+        };
+        (CsrMatrix { pattern, values }, rhs)
+    }
+
+    /// `|b - A x| / |b|` from the caller's matrix, apart from anything the solver keeps.
+    fn relative_residual(a: &CsrMatrix, x: &[f64], b: &[f64]) -> f64 {
+        let mut residual = b.to_vec();
+        for row in 0..a.pattern.n {
+            for k in a.pattern.row_ptr[row]..a.pattern.row_ptr[row + 1] {
+                let (col, value) = (a.pattern.col_idx[k], a.values[k]);
+                residual[row] -= value * x[col];
+                if col != row {
+                    residual[col] -= value * x[row];
+                }
+            }
+        }
+        let norm = |v: &[f64]| v.iter().map(|value| value * value).sum::<f64>().sqrt();
+        norm(&residual) / norm(b)
+    }
+
+    #[test]
+    fn the_coarse_factor_skips_only_exact_zeros() {
+        let (matrix, rhs) = grid_system(12);
+        let a = SymCsr::from_upper(&matrix).unwrap();
+        let chol = DenseCholesky::from_sym_csr(&a).unwrap();
+        let n = a.n;
+        assert!((0..n).any(|i| chol.first[i] > 0 && chol.first[i] < i));
+        // The plain algorithm over every column.
+        let mut l = vec![0.0f64; n * n];
+        for j in 0..n {
+            for i in j..n {
+                let mut sum = chol.a[i * n + j];
+                for k in 0..j {
+                    sum -= l[i * n + k] * l[j * n + k];
+                }
+                l[i * n + j] = if i == j {
+                    sum.sqrt()
+                } else {
+                    sum * (1.0 / l[j * n + j])
+                };
+            }
+        }
+        assert!(
+            chol.l
+                .iter()
+                .zip(&l)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        let mut x = vec![0.0; n];
+        chol.solve(&rhs, &mut x);
+        let mut y = vec![0.0f64; n];
+        for i in 0..n {
+            let sum = (0..i).fold(rhs[i], |sum, k| sum - l[i * n + k] * y[k]);
+            y[i] = sum / l[i * n + i];
+        }
+        for i in (0..n).rev() {
+            let sum = (i + 1..n).fold(y[i], |sum, k| sum - l[k * n + i] * y[k]);
+            y[i] = sum / l[i * n + i];
+        }
+        assert!(x.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    /// A row stop below round-off: the recurrence residual falls under it while that of the iterate
+    /// cannot. Such a solve must run on and end as not converged, and one that succeeds must meet
+    /// the tolerance or the row limits in the residual it reports.
+    #[test]
+    fn a_row_stop_is_never_met_by_the_recurrence_alone() {
+        const TOL: f64 = 1e-15;
+        let (mut met, mut missed) = (0, 0);
+        for side in [24, 32, 64] {
+            let (mut a, rhs) = grid_system(side);
+            for row in 0..a.pattern.n {
+                a.values[a.pattern.row_ptr[row]] += -1e-6 + 1e-10;
+            }
+            let b_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+            for limit in [1e-3, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10] {
+                let mut solver = AmgSpdSolver::with_options(AmgOptions {
+                    tol: TOL,
+                    max_iters: 150,
+                    ..AmgOptions::default()
+                });
+                solver.stop_at_row_residuals(std::iter::repeat_n(1.0, rhs.len()), limit);
+                solver.analyze(&a.pattern).unwrap();
+                let mut x = vec![7.0; rhs.len()];
+                match solver.factor_solve(&a, &rhs, &mut x) {
+                    Ok(()) => {
+                        met += 1;
+                        // Rows within the limit leave a norm of at most `side * limit`.
+                        let norm = solver.last_relative_residual() * b_norm;
+                        let most = (side as f64 * limit).max(TOL * b_norm) * (1.0 + 1e-12);
+                        assert!(norm <= most, "{side}, {limit}: {norm:e} above {most:e}");
+                    }
+                    Err(error) => {
+                        missed += 1;
+                        assert!(error.to_string().contains("did not converge"), "{error}");
+                        assert!(x.iter().all(|&value| value == 7.0), "{side}, {limit}");
+                    }
+                }
+            }
+        }
+        assert!(met > 0 && missed > 0, "{met} met, {missed} missed");
+    }
+
+    /// The solver's contract: `Ok` means the solution meets the tolerance in the caller's own
+    /// system, and anything else is an error that leaves `x` alone. Below round-off the
+    /// recurrence residual of FCG still falls under the tolerance while the true one does not,
+    /// which must not pass for convergence.
+    #[test]
+    fn non_convergence_is_never_reported_as_success() {
+        // A dense direct solve, one below the colouring size and one above it.
+        for side in [6, 40, 90] {
+            let (a, rhs) = grid_system(side);
+            let mut failures = 0;
+            for (tol, max_iters) in [(1e-6, 200), (1e-10, 200), (1e-10, 2), (1e-18, 200)] {
+                let mut solver = AmgSpdSolver::with_options(AmgOptions {
+                    tol,
+                    max_iters,
+                    ..AmgOptions::default()
+                });
+                solver.analyze(&a.pattern).unwrap();
+                let mut x = vec![7.0; a.pattern.n];
+                match solver.factor_solve(&a, &rhs, &mut x) {
+                    Ok(()) => {
+                        let residual = relative_residual(&a, &x, &rhs);
+                        // Two sums of the same residual differ by round-off.
+                        assert!(residual <= tol + 1e-14, "{side}, {tol}: {residual}");
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        assert!(error.to_string().contains("did not converge"), "{error}");
+                        assert!(x.iter().all(|&value| value == 7.0), "{side}, {tol}");
+                    }
+                }
+            }
+            // Two iterations are too few for the iterative solver, and nothing reaches 1e-18.
+            assert_eq!(failures, if side == 6 { 1 } else { 2 }, "{side}");
+        }
+    }
+
     #[test]
     fn fcg_breakdown_rejects_unverified_correction() {
         let a = disconnected_two_row_blocks(129, 2.0);
@@ -3214,7 +3619,7 @@ mod tests {
         hierarchy.levels[0].a.diag.fill(0.0);
         hierarchy.levels[0].a.off_val.fill(0.0);
         let error = hierarchy
-            .solve_fcg(&rhs, &mut x, 1e-10, 100)
+            .solve_fcg(&rhs, &mut x, 1e-10, 100, None, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("breakdown after 1 iterations"), "{error}");
@@ -3686,7 +4091,7 @@ mod tests {
         hierarchy.fine_inv_perm = Some(vec![1, 0]);
         let mut x = [7.0, 9.0];
         let error = hierarchy
-            .solve_fcg(&[1.0, 0.0], &mut x, 1e-10, 100)
+            .solve_fcg(&[1.0, 0.0], &mut x, 1e-10, 100, None, None)
             .unwrap_err();
         assert!(error.to_string().contains("permutation"), "{error}");
         assert_eq!(x, [7.0, 9.0]);
@@ -4003,6 +4408,192 @@ mod tests {
         assert!(max_err < 1e-8, "diag-refresh max error {max_err:.3e}");
     }
 
+    /// Pairs of cells joined only to each other at a conductance far above their storage, beside a
+    /// mesh large enough for a second pairwise pass (cells 83310 and 83311 of the 300,219-cell
+    /// rain plan at 2,880 s). A chain of stiff links with little storage: its residual cannot
+    /// reach 1e-10 in FP64.
+    #[test]
+    fn diffusion_wave_solves_accept_a_proven_correction_at_the_rounding_floor() {
+        let n = 400;
+        let (link, storage) = (1e12, 100.0);
+        let mut row_ptr = vec![0];
+        let (mut col_idx, mut values) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let links = f64::from(u8::from(i > 0) + u8::from(i + 1 < n));
+            col_idx.push(i);
+            values.push(links * link + storage);
+            if i + 1 < n {
+                col_idx.push(i + 1);
+                values.push(-link);
+            }
+            row_ptr.push(col_idx.len());
+        }
+        let matrix = CsrMatrix {
+            pattern: CsrPattern {
+                n,
+                row_ptr,
+                col_idx,
+            },
+            values,
+        };
+        // The links level the surface: every correction is the mean inflow over the storage.
+        let rhs: Vec<f64> = (0..n).map(|i| (i % 7) as f64).collect();
+        let level = rhs.iter().sum::<f64>() / n as f64 / storage;
+        let solve = |solver: &mut AmgSpdSolver| {
+            solver.analyze(&matrix.pattern).unwrap();
+            solver.factor(&matrix).unwrap();
+            let mut x = vec![0.0; n];
+            solver.solve(&rhs, &mut x).map(|()| x)
+        };
+        assert!(solve(&mut AmgSpdSolver::default()).is_err());
+        let limited = |limit| {
+            solve(&mut AmgSpdSolver {
+                dw_depth_limit: Some(limit),
+                ..AmgSpdSolver::default()
+            })
+        };
+        let x = limited(1e-4).unwrap();
+        assert!(x.iter().all(|v| (v - level).abs() <= 1e-4));
+        // The certificate refuses what it cannot prove.
+        assert!(limited(1e-12).is_err());
+    }
+
+    #[test]
+    fn only_diffusion_wave_solves_take_the_tolerance_hint() {
+        let (a, b, _) = poisson_problem(60, 1e-3);
+        let residual = |mut solver: AmgSpdSolver, scales: &[f64]| {
+            let mut x = vec![0.0; b.len()];
+            solver.analyze(&a.pattern).unwrap();
+            solver.factor(&a).unwrap();
+            for &scale in scales {
+                solver.hint_next_solve(false, scale);
+            }
+            solver.solve(&b, &mut x).unwrap();
+            let hinted = solver.last_relative_residual();
+            solver.solve(&b, &mut x).unwrap();
+            // The hint applies to one solve.
+            assert!(solver.last_relative_residual() <= 1e-10);
+            hinted
+        };
+        let dw = || AmgSpdSolver {
+            dw_depth_limit: Some(1e-6),
+            ..AmgSpdSolver::default()
+        };
+        let loose = residual(dw(), &[1e6]);
+        assert!(loose > 1e-10 && loose <= 1e-7, "{loose:.3e}");
+        assert!(residual(dw(), &[1e6, f64::NAN]) <= 1e-10);
+        assert!(residual(AmgSpdSolver::default(), &[1e6]) <= 1e-10);
+    }
+
+    /// Deep channel rows, each with a comb of shallow rows tied to it alone by weak links of
+    /// very different size (the flooded valley of derived BaldEagle p03 from 44 h, where the
+    /// coarsest grid kept 2,250 of 18,066 rows and a solve took 135 iterations). The pairwise
+    /// pass alone keeps every shallow row on every level.
+    #[test]
+    fn rows_tied_to_a_stronger_neighbour_do_not_stop_the_coarsening() {
+        let (channel, teeth) = (300, 12);
+        let n = channel * (teeth + 1);
+        let mut upper = vec![Vec::new(); n];
+        let mut diagonal = vec![400.0 / 30.0; n];
+        let mut join = |i: usize, j: usize, link: f64| {
+            upper[i].push((j, -link));
+            diagonal[i] += link;
+            diagonal[j] += link;
+        };
+        for i in 0..channel {
+            if i + 1 < channel {
+                join(i, i + 1, 1e8);
+            }
+            for tooth in 0..teeth {
+                join(
+                    i,
+                    channel + i * teeth + tooth,
+                    10f64.powi(2 + (tooth % 4) as i32),
+                );
+            }
+        }
+        let mut pattern = CsrPattern {
+            n,
+            row_ptr: vec![0],
+            col_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for (i, row) in upper.into_iter().enumerate() {
+            pattern.col_idx.push(i);
+            values.push(diagonal[i]);
+            for (j, value) in row {
+                pattern.col_idx.push(j);
+                values.push(value);
+            }
+            pattern.row_ptr.push(values.len());
+        }
+        let matrix = CsrMatrix { pattern, values };
+        let hierarchy = Hierarchy::build(&matrix, AmgOptions::default()).unwrap();
+        assert!(hierarchy.coarsest.is_some());
+        let rows: Vec<usize> = hierarchy.levels.iter().map(|level| level.a.n).collect();
+        assert!(
+            rows.windows(2).all(|pair| 2 * pair[1] < pair[0]),
+            "{rows:?}"
+        );
+        let x_true: Vec<f64> = (0..n).map(|i| (i as f64 * 0.01).sin()).collect();
+        let b = sym_upper_mul(&matrix, &x_true);
+        let mut solver = AmgSpdSolver::default();
+        solver.analyze(&matrix.pattern).unwrap();
+        let mut x = vec![0.0; n];
+        solver.factor_solve(&matrix, &b, &mut x).unwrap();
+        assert!(
+            solver.last_iterations() <= 30,
+            "{}",
+            solver.last_iterations()
+        );
+        let worst = x.iter().zip(&x_true).map(|(x, t)| (x - t).abs());
+        assert!(worst.fold(0.0, f64::max) < 1e-6);
+    }
+
+    #[test]
+    fn isolated_strong_pairs_keep_their_coarse_row() {
+        let mut a = poisson_2d(48, 1e-2);
+        let mesh = a.pattern.n;
+        for pair in 0..12 {
+            let i = a.pattern.n;
+            let conductance = 10.0f64.powi(3 + pair % 5);
+            a.pattern.col_idx.extend([i, i + 1, i + 1]);
+            a.values
+                .extend([conductance + 400.0, -conductance, conductance + 370.0]);
+            a.pattern
+                .row_ptr
+                .extend([a.values.len() - 1, a.values.len()]);
+            a.pattern.n += 2;
+        }
+        let n = a.pattern.n;
+        let x_true: Vec<f64> = (0..n)
+            .map(|i| {
+                if i < mesh {
+                    ((i as f64) * 0.013).sin()
+                } else {
+                    0.42
+                }
+            })
+            .collect();
+        let b = sym_upper_mul(&a, &x_true);
+        let mut x = vec![0.0; n];
+        for smoother in [AmgSmoother::SymmetricGaussSeidel, AmgSmoother::Chebyshev] {
+            let mut solver = AmgSpdSolver::with_options(AmgOptions {
+                max_iters: 60,
+                smoother,
+                ..AmgOptions::default()
+            });
+            solver.analyze(&a.pattern).unwrap();
+            solver.factor_solve(&a, &b, &mut x).unwrap();
+            let error = x
+                .iter()
+                .zip(&x_true)
+                .map(|(x, t)| (x - t).abs())
+                .fold(0.0, f64::max);
+            assert!(error < 1e-6, "{smoother:?}: {error:.3e}");
+        }
+    }
+
     #[test]
     fn high_contrast_1e10_and_dry_cells_converges() {
         let (mut a, b, x_true) = high_contrast_dw(80, 64, 42);
@@ -4129,17 +4720,31 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for (threads, n) in [(1, 7), (4, 3), (4, 1000), (8, 8), (3, 10_001)] {
             let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
-            for_chunks(threads, n, |_, lo, hi| {
-                for hit in &hits[lo..hi] {
-                    hit.fetch_add(1, Ordering::Relaxed);
-                }
-            });
+            for_chunks(
+                Par { threads, min_n: 0 },
+                n,
+                |width| (0..n).step_by(width),
+                |start, lo, hi| {
+                    assert_eq!(start, lo);
+                    for hit in &hits[lo..hi] {
+                        hit.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+            );
             assert!(
                 hits.iter().all(|h| h.load(Ordering::Relaxed) == 1),
                 "{threads} {n}"
             );
         }
-        for_chunks(4, 0, |_, _, _| panic!("no rows"));
+        for_chunks(
+            Par {
+                threads: 4,
+                min_n: 0,
+            },
+            0,
+            |_| std::iter::empty::<()>(),
+            |_, _, _| panic!("no rows"),
+        );
 
         let a: Vec<f64> = (0..50_000).map(|i| 1.0 + (i % 17) as f64 * 0.125).collect();
         let b: Vec<f64> = (0..50_000).map(|i| 2.0 - (i % 5) as f64 * 0.25).collect();

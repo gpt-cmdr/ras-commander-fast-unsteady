@@ -148,6 +148,8 @@ pub struct PardisoSolver {
     rhs_f64: Vec<f64>,
     /// `values_f64` holds the values of the factor PARDISO currently holds (factor skip).
     last_factored: bool,
+    /// The reuse counters of the solve this solver belongs to.
+    counters: spd_reuse::HandleCounters,
 }
 
 /// A PARDISO handle parked by the pattern cache (`spd_reuse`).
@@ -241,6 +243,7 @@ impl PardisoSolver {
             allocated: false,
             rhs_f64: Vec::new(),
             last_factored: false,
+            counters: spd_reuse::HandleCounters::default(),
         }
     }
 
@@ -298,7 +301,11 @@ impl PardisoSolver {
         };
         let bytes = handle.bytes();
         let options = spd_reuse::options();
-        let evicted = HANDLES.with(|h| h.borrow_mut().0.put(key, handle, bytes, options));
+        let evicted = HANDLES.with(|h| {
+            h.borrow_mut()
+                .0
+                .put(key, handle, bytes, options, &self.counters)
+        });
         for handle in evicted {
             spd_reuse::count("mkl.cache_evict");
             handle.release();
@@ -326,7 +333,7 @@ impl PardisoSolver {
         match found {
             Some(p) => {
                 spd_reuse::count("mkl.cache_hit");
-                spd_reuse::note_hit(true);
+                self.counters.note_hit(true);
                 self.pt = p.pt;
                 self.iparm = p.iparm;
                 self.values_f64 = p.values;
@@ -336,7 +343,7 @@ impl PardisoSolver {
             }
             None => {
                 spd_reuse::count("mkl.cache_miss");
-                spd_reuse::note_hit(false);
+                self.counters.note_hit(false);
                 false
             }
         }
@@ -552,7 +559,7 @@ impl PardisoSolver {
         let null = std::ptr::null_mut();
         self.last_factored = false;
         if equal && options.skip_equal {
-            spd_reuse::note_skipped_factorization();
+            self.counters.note_skipped_factorization();
             self.call(phase::SOLVE, b, xp)?;
         } else if options.split_phases {
             if !self.allocated {

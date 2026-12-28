@@ -154,6 +154,12 @@ pub fn axis(start: Instant, end: Instant, step: i64) -> Result<Vec<Instant>, Str
         .collect())
 }
 
+/// [`axis`] for a window that need not be a whole number of intervals: HEC-RAS 6.6 writes no
+/// row for the part of an interval at the end.
+pub fn axis_within(start: Instant, end: Instant, step: i64) -> Result<Vec<Instant>, String> {
+    axis(start, end - (end - start).max(0) % step, step)
+}
+
 /// Native fixed-step clock. Accumulate hours before converting each sample to days.
 pub(crate) fn fixed_step_days(rows: usize, step: i64, initial: f64) -> Vec<f64> {
     let step_hours = step as f64 / 3600.0;
@@ -166,6 +172,49 @@ pub(crate) fn fixed_step_days(rows: usize, step: i64, initial: f64) -> Vec<f64> 
             hours / 24.0
         })
         .collect()
+}
+
+/// Seconds from `origin` of a meteorology `Timestamp` dataset (`DDMonYYYY HH:MM:SS.mmm`),
+/// strictly increasing.
+pub fn timestamps_at(
+    h5: &fast_unsteady_bundle::hdf::H5,
+    path: &str,
+    origin: Instant,
+) -> Result<Vec<f64>, String> {
+    let d = h5.dataset(path)?.ok_or_else(|| format!("missing {path}"))?;
+    let dt = d.raw_datatype().map_err(|e| e.to_string())?;
+    if dt.len() < 8 || dt[0] & 0x0f != 3 {
+        return Err(format!("{path}: expected fixed strings"));
+    }
+    let width = u32::from_le_bytes(dt[4..8].try_into().unwrap()) as usize;
+    let [count] = d.shape() else {
+        return Err(format!("{path}: expected a one-dimensional dataset"));
+    };
+    let raw = d.read_raw_bytes().map_err(|e| e.to_string())?;
+    if width == 0 || (*count as usize).checked_mul(width) != Some(raw.len()) {
+        return Err(format!("{path}: invalid timestamp data size"));
+    }
+    let times = raw
+        .chunks_exact(width)
+        .map(|bytes| {
+            let s = fast_unsteady_bundle::hdf::trim_fixed(bytes);
+            let (whole, fraction) = match s.split_once('.') {
+                Some((whole, fraction)) if fraction.len() == 3 => {
+                    let ms: u16 = fraction
+                        .parse()
+                        .map_err(|_| format!("{path}: invalid timestamp {s:?}"))?;
+                    (whole, f64::from(ms) / 1000.0)
+                }
+                None => (s.as_str(), 0.0),
+                _ => return Err(format!("{path}: invalid timestamp {s:?}")),
+            };
+            Ok((parse_datetime(whole)? - origin) as f64 + fraction)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if times.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(format!("{path}: times must be strictly increasing"));
+    }
+    Ok(times)
 }
 
 #[cfg(test)]
@@ -205,5 +254,9 @@ mod tests {
         assert_eq!(axis(s, e, 3600).unwrap().len(), 73);
         assert_eq!(axis(s, e, 300).unwrap().len(), 865);
         assert!(axis(s, e, 7 * 3600).is_err());
+        let within = axis_within(s, e, 7 * 3600).unwrap();
+        assert_eq!((within.len(), within[10]), (11, s + 70 * 3600));
+        assert_eq!(axis_within(s, e, 3600), axis(s, e, 3600));
+        assert!(axis_within(e, s, 3600).is_err());
     }
 }

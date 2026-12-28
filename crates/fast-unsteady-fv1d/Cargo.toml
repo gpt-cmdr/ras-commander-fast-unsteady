@@ -12,6 +12,9 @@ categories.workspace = true
 readme = "../../README.md"
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 name = "fast_unsteady_fv1d"
 

@@ -150,6 +150,7 @@ impl FvLateralModel {
         river_solver: &mut dyn LinearSolver,
         mesh_solver: Box<dyn LinearSolver>,
     ) -> Result<(ResultsTree, Output), String> {
+        crate::volume_balance::refuse("a plan that couples a 2D area to a 1D reach")?;
         let model = &self.mesh;
         let times = axis(model.start, model.end, model.output_seconds)?;
         let mut area = model.start_area(0, times.len(), mesh_solver, true, None, None)?;
@@ -194,6 +195,7 @@ impl FvLateralModel {
             pool_results: None,
             areas: vec![run.area.output],
             calibration_regions: None,
+            warmup: None,
         };
         let laterals = LateralOutputs {
             xs: &self.xs,
@@ -207,6 +209,7 @@ impl FvLateralModel {
         laterals.write_series(&mut tree);
         append_mesh_outputs(&mut tree, model.fixed_step_result_tree(bundle, &output)?);
         write_volume(&mut tree, &run.river_balance, mesh_balance);
+        fast_unsteady_results::twod::add_compute_messages(&mut tree);
         Ok((tree, output))
     }
 }

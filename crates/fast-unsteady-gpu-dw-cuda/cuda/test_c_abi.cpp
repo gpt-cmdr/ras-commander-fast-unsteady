@@ -192,6 +192,28 @@ static UpperSystem gen_std_dw_upper(int32_t nx, int32_t ny, uint64_t seed = 123)
     return s;
 }
 
+// `base` plus pairs of cells joined only to each other at conductances of 1e4 to 1e9 against
+// storage of 400: the systems of the 300,219-cell rain plan on which a lost coarse row stalled the
+// solver.
+static UpperSystem with_isolated_pairs(UpperSystem s, int32_t pairs) {
+    for (int32_t p = 0; p < pairs; ++p) {
+        const int32_t i = s.n;
+        const double w = std::pow(10.0, 4 + p % 6);
+        for (std::vector<double>* v : {&s.val, &s.val_diag_next}) {
+            const double extra = (v == &s.val) ? 0.0 : 25.0;
+            v->insert(v->end(), {w + 400.0 + extra, -w, w + 370.0 + extra});
+        }
+        s.col_idx.insert(s.col_idx.end(), {i, i + 1, i + 1});
+        const int32_t nnz = static_cast<int32_t>(s.val.size());
+        s.row_ptr.insert(s.row_ptr.end(), {nnz - 1, nnz});
+        s.x_true.insert(s.x_true.end(), {0.42, 0.42});
+        s.n += 2;
+    }
+    s.rhs = upper_spmv(s, s.val, s.x_true);
+    s.rhs_next = upper_spmv(s, s.val_diag_next, s.x_true);
+    return s;
+}
+
 // Precision used by default_cfg; switched to repeat the matrix suites with the FP32 V-cycle.
 static int32_t g_default_precision = FU_GPU_AGMG_PREC_MP_SAFE_F32_ALL;
 
@@ -670,6 +692,8 @@ int main(int argc, char** argv) {
     UpperSystem dw100k = gen_std_dw_upper(320, 313, 123);
     failures += run_system_test("std_dw_100k (tol=1e-9)", dw100k, 1e-9, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);
     failures += run_hinted_test("std_dw_100k hinted", dw100k);
+    failures += run_system_test("isolated pairs (tol=1e-9)", with_isolated_pairs(dw100k, 60), 1e-9, 1e-4,
+                                FU_GPU_AGMG_CYCLE_ADAPTIVE);
 
     UpperSystem dw500k = gen_std_dw_upper(800, 625, 123);
     failures += run_system_test("std_dw_500k (tol=1e-6)", dw500k, 1e-6, 1e-4, FU_GPU_AGMG_CYCLE_ADAPTIVE);

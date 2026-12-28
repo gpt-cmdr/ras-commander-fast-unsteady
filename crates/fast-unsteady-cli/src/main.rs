@@ -9,11 +9,16 @@
 #![recursion_limit = "256"]
 
 mod accuracy_tier;
+mod advise;
 mod dag;
 mod describe;
 mod dispatch;
 mod ensemble;
+mod mode2;
 mod opt_in_hints;
+mod profile;
+mod provenance;
+mod request;
 mod solver_env;
 mod withdrawn;
 
@@ -21,7 +26,10 @@ use dispatch::Route;
 use fast_unsteady_2d::RuleSwitches;
 use fast_unsteady_2d::dw::DwOptIns;
 use fast_unsteady_2d::route::admission::{Gate, GateSet};
-use fast_unsteady_2d::route::{Backend, Engine as Engine2d};
+use fast_unsteady_2d::route::{
+    Backend, Engine as Engine2d, ExecutionTarget, LinearMethod, PhysicsMode,
+};
+use fast_unsteady_2d::step_stats;
 use fast_unsteady_bundle::capability::{
     self, Admissions, CENTERLINE_GATE_KEY, CapabilityReport, Forms, GATE_AND_CULVERT_KEY,
     POOL_NETWORK_KEY, REACH_PUMP_KEY,
@@ -30,7 +38,10 @@ use fast_unsteady_bundle::omitted_outputs::{self, OmittedOutputs, RestartWritten
 use fast_unsteady_bundle::{Bundle, BundleError, RUN_PRODUCT_GROUPS};
 use fast_unsteady_fd1d::{LateralWeirSwitches, engine::Engine, libm, model::Model, report};
 use fast_unsteady_fv1d::plan::PlanResult;
+use fast_unsteady_linalg::settings;
 use fast_unsteady_results::{PLACEHOLDER_SOLUTION, PRODUCER, computed_1d, placeholder_1d};
+use provenance::RunProvenance;
+use request::{RunRequest, Stop};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -108,7 +119,7 @@ fn qualified_form_report(
     admission.map_or(serde_json::Value::Null, |a| {
         json!({
             "switch": format!("route::admitted::{}", a.switch),
-            "rule_set": "HEC-RAS 7.0",
+            "rule_set": a.rule_set,
             "form": a.form,
             "evidence": a.evidence,
         })
@@ -123,7 +134,7 @@ USAGE:
   fast-unsteady inspect <PLAN_HDF> [--x XNN]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--allow-unqualified-ruleset] [--solver mkl|faer|amg|gpu-amg|gpu-amg-vram]
+  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--allow-unqualified-ruleset] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
         [--allow-unqualified-feature KEY]... [--no-opt-in-hints]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused. Exit 4
       when the plan is supported but requests outputs the engine does not produce (a restart or
@@ -133,10 +144,13 @@ USAGE:
       --solver names the FV 1D backend a later solve will use, so a plan that backend rejects
       (a stage hydrograph on faer) is refused here as it is by solve.
       The report names the HEC-RAS rule set (ruleset): 7.0 for HEC-RAS 7.0.x bundles, 6.6
-      for HEC-RAS 6.6 bundles. The 6.6 rule set covers 2D-only plans and is not yet
-      qualified: it is refused unless --allow-unqualified-ruleset is given, and solve then
-      records HEC-RAS 6.6 (unqualified) in the report and in Results/Unsteady.
-      Gridded rainfall and Courant stepping are supported by default on HEC-RAS 7.0 2D-only
+      for HEC-RAS 6.6 bundles. The 6.6 rule set covers 1D finite-difference plans and 2D-only
+      plans; finite-volume 1D and coupled 1D + 2D plans are refused. 1D finite difference and 2D
+      diffusion wave are qualified; SWE-ELM is qualified in the HEC-RAS 6.6 build only (oneMKL
+      2021.3). Elsewhere
+      a 6.6 SWE-ELM plan is refused unless --allow-unqualified-ruleset is given, and the
+      report then records HEC-RAS 6.6 (unqualified).
+      Gridded rainfall and Courant stepping are supported by default on 2D-only
       diffusion-wave plans with one 2D area, no storage areas and no structures other than
       connections inside the area with one prescribed sluice gate group and overflow through
       the mesh. Such a gated connection runs by default without rain or Courant stepping too.
@@ -221,9 +235,9 @@ USAGE:
       with them and the refusals no key admits), with one stderr hint line each. The verdict and
       exit code stay those of the flags given; the keys run unqualified. --no-opt-in-hints skips
       the extra assessments.
-  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN]
+  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN]
         [--rust-mode strict] [--spd-cache-mb N] [--allow-unqualified-ruleset] [--require-intel-libm]
-        [--allow-unqualified-feature event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|geometry.2d_bridges|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram]...
+        [--allow-unqualified-feature units.si|event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|geometry.2d_bridges|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.fenchel_gate|solver.strict_volume|run.slab_checkpoint|physics.swe_hll_tsg|physics.swe_sx]...
         [--correct-face-courant-record] [--correct-bc-withdrawal-volume] [--experimental-first-row-rule]
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
@@ -234,20 +248,23 @@ USAGE:
       --fv-backend are deprecated aliases of --solver. engine_report.solver records the
       solver that ran and engine_report.solver_choice why. engine_report.accuracy_tier is
       the tier the qualification table records for this route, solver and platform (L1, L2,
-      or unqualified; unqualified also when an unqualified feature was used), with
+      or unqualified; unqualified also when an unqualified feature was used, or when the plan
+      uses a feature the graded rows of that entry do not cover, which
+      engine_report.accuracy_tier_cap names with the reason), with
       engine_report.accuracy_tier_evidence citing the evidence by SHA-256. --rust-mode strict
       is the default (turbo is not in this build).
-      --solver amg and --solver gpu-amg are opt-in and experimental: 2D diffusion wave and
-      coupled diffusion wave only, accuracy L2 at most, never the default. Every other route,
-      SWE-ELM and 1D included, is refused (solver.amg_route_unqualified; exit 3, nothing
-      written). amg is the CPU algebraic multigrid solver. gpu-amg is a CUDA hybrid: systems of
+      --solver amg and --solver gpu-amg are experimental. CPU AMG is restricted to
+      diffusion wave and FD lateral diffusion wave. gpu-amg also runs the 2D systems of
+      direct and FV lateral routes. SWE-ELM, SWE-LIA and coupled SWE-ELM require
+      --allow-unqualified-feature solver.gpu_swe with gpu-amg. Their physics and 1D
+      solves stay on the host. Pure 1D routes refuse AMG. Hybrid systems of
       at least min_n unknowns (default 4096) are solved on the GPU by a plugin loaded at run
       time (libfast_unsteady_gpu_agmg; FAST_UNSTEADY_GPU_AMG_LIB names it), smaller systems by
       the CPU AMG solver. A GPU failure, a solve that misses the tolerance included, ends the
       run; nothing falls back. gpu-amg needs a build with the gpu-amg feature and is otherwise
       refused (route.backend_unavailable). Settings come from FAST_UNSTEADY_AMG_{TOL,MAX_ITERS,
       THREADS,PAR_MIN_N,SMOOTHER,V_FP32,CHEB_DEGREE,CHEB_RATIO} and FAST_UNSTEADY_GPU_AMG_{TOL,MAX_ITERS,
-      MIN_N,DEVICE,CYCLE,FP64,V_FP32,PRECISION,FREEZE_STEPS,MAX_VRAM_MB,HOST_THREADS} plus FAST_UNSTEADY_GPU_POD_K
+      MIN_N,DEVICE,CYCLE,FP64,V_FP32,PRECISION,FREEZE_STEPS,MAX_VRAM_MB,HOST_THREADS,SETUP} plus FAST_UNSTEADY_GPU_POD_K
       and FAST_UNSTEADY_GPU_VRAM_ACTIVE; a value that cannot be used is refused (solver.setting_invalid) and never
       replaced by a default. The GPU solver accepts a solve when its squared residual is within
       1.05 times the squared tolerance, a residual up to 1.0247 times the tolerance. The
@@ -259,9 +276,9 @@ USAGE:
       the variable alone never selects it (0, false or off disables even the explicit solver).
       The VRAM-resident SWE-ELM / SWE-LIA engine is experimental too: --solver gpu-amg-vram
       together with --allow-unqualified-feature solver.gpu_swe (or FAST_UNSTEADY_GPU_SWE=1) steps a
-      standalone single-area SWE plan on the device; a plan with Coriolis, wind, a structure
-      connection, a breach, reference lines, calibration regions or additional face outputs is
-      refused, and neither opt-in admits the other engine's VRAM path.
+      standalone single-area SWE plan on the device. Coriolis, uniform wind, bridge drag
+      and face outputs need the corresponding plugin extensions. Changing mesh crests and
+      prescribed interior outlets require the hybrid solver. Each engine has its own opt-in.
       Without an AMG solver none of these variables is read. engine_report.solver names the
       solver that ran (gpu-amg with no GPU solve reports amg), solver_requested the one asked
       for, and the amg and gpu_amg blocks the settings in force and the solve counts.
@@ -293,6 +310,8 @@ USAGE:
       face's largest Courant number (native compares it with the stored time of maximum).
       --correct-bc-withdrawal-volume (ND-2): the 2D volume accounting books the water a
       flow-hydrograph line withdraws (negative flow) as outflow (native books it nowhere).
+      --correct-si-swe-gravity (ND-3): the SWE-ELM equations of an SI Units plan are solved
+      with the plan's gravity, 32.174 ft/s^2 (native solves them with 32.174 m/s^2).
       --experimental-first-row-rule: apply the diffusion-wave rule for the first output row of a
       flow-hydrograph line (docs/known-gaps.md) also to a 2D area without a connection that has
       warmup steps or a zero ramp. No HEC-RAS result covers those cases, so the run is marked
@@ -305,13 +324,30 @@ USAGE:
       fast-unsteady-omitted-outputs/v1), stderr carries one warning line per omission, and the
       exit code is 4 instead of 0, for every omitted output including the DSS file. Parity
       covers the results HDF only (docs/omitted-outputs.md).
-      --output-profile full (default) or envelope-only (2D diffusion wave only). Compact
-      HDF contains only summary extrema and times in days, without a plan or time series.
-      --rain-scale X (opt-in, experimental, unqualified) multiplies every rain depth and rate
-      the 2D plan reads by X (finite, positive): one storm of a multi-storm ensemble on the same
-      mesh. Without it the rain is read unchanged, bit for bit.
-  fast-unsteady solve-ensemble <PLAN_HDF> --rain-scales X1,X2,... --out-dir <DIR>
+      --output-profile full (default), envelope-only, fim-slim, or fim-slim-full-geom (standalone
+      2D areas only). full is 100% bitwise HEC-RAS parity. envelope-only writes compact summary
+      extrema without a plan or time series. fim-slim writes the exact FIM Commander / fast-map
+      slimmed HDF5 schema directly from memory (minimal mapping geometry or --shared-geometry
+      external link; kept 2D time series tiled 16x16384 with shuffle+deflate(4), canonicalizing
+      dry cells to exact bed_min and skipping the multi-GB hydraulic property table copy).
+      fim-slim-full-geom keeps full Geometry + Event Conditions via passthrough while emitting
+      the exact FIM Commander slimmed 2D time series directly. Optional modifiers:
+      --shared-geometry <PATH>, --slim-deflate-level <0..=9>, --extra-series <NAME> (repeatable),
+      --slim-quantize <FT> (opt-in mantissa bit-grooming <= tol, never active in full or default
+      fim-slim), --mesh-cache <DIR> (or FAST_UNSTEADY_MESH_CACHE, SHA-256-keyed .fumesh mmap
+      cache), --stage-dir <LOCAL_DIR> (or FAST_UNSTEADY_STAGE_DIR, local NVMe stage + 16 MiB
+      async contiguous flush to SMB/NAS), --in-place (write results atomically back into a
+      pre-staged working bundle).
+      --physics auto|hecras-702 uses the parity route. CPU SWE-ELM defaults to certified PCG.
+      --linear-solver direct selects the faer or oneMKL direct solver. DW keeps its direct default.
+      --physics swe-sx --allow-unqualified-feature physics.swe_sx selects experimental Mode 2.
+      Supply a result with saved initial state and output times. Add --mode2-sidecar <plan.b##>
+      for structures. CPU LTS is the default. --solver gpu-amg-vram selects CUDA LTS (L5, CFL 0.7).
+      Writes only a new, non-regulatory Mode 2 final state. swe-hll-tsg is unavailable here.
+
+  fast-unsteady solve-ensemble <PLAN_HDF> --rain-scales X1,X2,... --out-dir <DIR> [--no-warmup-fork] [--no-cluster-storms] [--events ndjson]
         [--ensemble-mode concurrent|sequential] [--gpu-devices auto|N1,N2,...]
+        [--campaign-pack <FILE.h5>] [--writer-threads N]
         [--cpu-workers W] [--cpu-threads-per-worker T] [--cpu-pin auto|ccd|none] [solve flags...]
   fast-unsteady solve-ensemble --bundles <PLAN_HDF1>,<PLAN_HDF2>,... [--rain-scales X1,X2,...] --out-dir <DIR> [...]
   fast-unsteady solve-ensemble --manifest <FILE.json> --out-dir <DIR> [...]
@@ -331,6 +367,10 @@ USAGE:
       storms read the plan once and share its mesh and tables in host memory. Prints a JSON
       summary (wall time, storms per hour, per-storm exit and wall time). Exit 0 when every storm
       exits 0 or 4, else 1.
+      --warmup-fork (default, fixed-step SWE-ELM): storms whose initial-condition
+      warm-up is identical, which is checked byte for byte, take it once. The first runs it and
+      the others start from its end state; the results do not change. Each storm's report
+      records its role in warmup_fork, with the reason when it took its own warm-up.
       CPU options bound simultaneous solves to W (default one per storm). T sets --threads
       (default 1) and parallel faer threads unless --faer-threads sets a smaller count.
       auto spreads workers across Linux L3 caches, using T distinct physical cores each,
@@ -339,8 +379,28 @@ USAGE:
       auto, the default of concurrent mode, takes every visible one (CUDA_VISIBLE_DEVICES
       applies). A storm goes to the device with the fewest storms that has room for it, and waits
       while it fits on none. With FAST_UNSTEADY_GPU_AMG_DEVICE set all storms use that device.
+  fast-unsteady advise <PLAN_HDF> [--probe-steps N] [--probe-seconds S]
+        [--probe-window auto|onset|peak] [--gpu-probe auto|on|off]
+        [--hardware NAME1,NAME2,...] [--usd-per-hour X] [solve flags...]
+      Predict the cheapest and the fastest machine, solver and packing for storms on a 2D plan
+      (docs/advise.md). Reads the mesh, the storm and the exact fill and work of the sparse
+      Cholesky factor without a hydraulic step. --probe-steps N (1 to 1000; 80 is a good number)
+      then takes steps of a 2D-only plan with faer until N of them have solved a system, and
+      with auto once more from the peak of the storm if the start left cells dry. A probe also
+      ends after S seconds of time stepping (1 to 86400; default 300), and its process is stopped
+      half an hour later if it has not ended. The probes count the solves, the wet share and the
+      iterations a multigrid solver takes on the same systems; without them all are assumed, which
+      ranks configurations but does not time them. A GPU of this machine runs the same steps if the
+      build has gpu-amg and its plugin; with --gpu-probe on it must (exit 1 if it does not). The
+      probes take the solve flags and write no result. CPU rows of a diffusion wave need a build
+      with faer, which analyses the factor. --hardware bounds the table (local, e5-32c, x9-32c,
+      rtx6000, a10, a100, h100, w1370p, gtx1660ti; default this machine and the rented ones). The
+      storms a machine runs at once are bounded by its cores and its memory, by the cores alone
+      where the memory is unknown (the report says so). --usd-per-hour prices this machine. JSON on
+      stdout, the table on stderr. Exit 1 when the probe fails; the report then uses the priors.
   fast-unsteady solve-dag --graph <FILE.toml|FILE.json> --out-dir <DIR>
         [--dag-mode wave|stream|sequential] [--jobs N] [--rain-scales X1,X2,...]
+        [--cpu-workers W] [--cpu-threads-per-worker T] [--cpu-pin auto|ccd|none]
         [--gpu-devices auto|N1,N2,...] [--check] [solve flags...]
       Opt-in, experimental: solve a watershed of linked 2D plans in one process. The graph names
       the plans (nodes), the outlet or reference line of one plan that feeds an inflow line of
@@ -352,7 +412,9 @@ USAGE:
       the hydrographs it takes are complete; stream starts it when their first rows exist and
       lets it advance behind the upstream solves; sequential runs one solve at a time. --jobs
       bounds the solves at once (default: the CPUs divided by --threads, or every solve with
-      --solver gpu-amg-vram). --check validates the graph and prints it without solving.
+      --solver gpu-amg-vram). --cpu-workers W runs at most W solves at once instead, each with T
+      threads of its own for the time loop and the factorization, bound to cores as
+      solve-ensemble's workers are. --check validates the graph and prints it without solving.
       A graph with a cycle, an unknown line, or hydrographs that do not fit the downstream window
       is refused before any solve starts (exit 3; dag.cycle_unsupported names the cycle's edges).
       When a solve fails, the solves downstream of it do not run or stop without a result. Prints
@@ -379,13 +441,39 @@ fn fail(code: u8, msg: impl std::fmt::Display) -> ExitCode {
 
 fn bundle_error(e: BundleError) -> ExitCode {
     if let BundleError::Invalid(checks) = &e {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({"verdict": "invalid", "validation": checks}))
-                .unwrap()
-        );
+        print(&json!({"verdict":"invalid","validation":checks}));
     }
     fail(2, e)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OutputProfile {
+    /// Full regulatory-parity HEC-RAS result HDF (100% bitwise unchanged).
+    #[default]
+    Full,
+    /// Compact summary-only extrema HDF without time series or full plan copy.
+    EnvelopeOnly,
+    /// Direct pre-slimmed FIM Commander / fast-map HDF5 (minimal mapping geometry or
+    /// `--shared-geometry` external link; kept 2D time series tiled 16x16384 shuffle+deflate).
+    FimSlim,
+    /// Direct pre-slimmed FIM Commander HDF5 keeping full `Geometry` + `Event Conditions`
+    /// via zero-recompression passthrough (schema-identical to post-hoc `hdf_slim.py`).
+    FimSlimFullGeom,
+}
+
+impl OutputProfile {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::EnvelopeOnly => "envelope-only",
+            Self::FimSlim => "fim-slim",
+            Self::FimSlimFullGeom => "fim-slim-full-geom",
+        }
+    }
+
+    fn is_slim(self) -> bool {
+        matches!(self, Self::FimSlim | Self::FimSlimFullGeom)
+    }
 }
 
 struct Args {
@@ -410,9 +498,20 @@ struct Args {
     no_opt_in_hints: bool,
     corrections: fast_unsteady_2d::corrections::Corrections,
     switches: fast_unsteady_2d::route::Switches,
+    output_profile: OutputProfile,
+    shared_geometry: Option<String>,
+    slim_deflate_level: Option<u32>,
+    slim_quantize: Option<f32>,
+    extra_series: Vec<String>,
+    mesh_cache: Option<PathBuf>,
+    stage_dir: Option<PathBuf>,
+    in_place: bool,
     require_intel_libm: bool,
     /// `--rain-scale`: the opt-in storm multiplier on the 2D rain.
     rain_scale: Option<f64>,
+    /// `--physics`: the HEC-RAS 7.0.2 mode unless a research mode is named.
+    physics: PhysicsMode,
+    mode2_sidecar: Option<PathBuf>,
 }
 
 impl Args {
@@ -492,6 +591,11 @@ impl Args {
             allow_unqualified_gpu_dw_vram: has(fast_unsteady_2d::route::UNQUALIFIED_GPU_DW_VRAM),
             allow_unqualified_gpu_swe: has(fast_unsteady_2d::route::UNQUALIFIED_GPU_SWE)
                 || fast_unsteady_2d::route::gpu_swe_env(),
+            // The opt-in without the variable changes nothing; the variable without the opt-in is
+            // refused before a plan is opened.
+            allow_fenchel: has(dispatch::FENCHEL_KEY),
+            strict_volume: has(fast_unsteady_2d::route::UNQUALIFIED_STRICT_VOLUME)
+                && fast_unsteady_2d::dw::strict_volume_from_env() == Ok(true),
         }
     }
 
@@ -507,9 +611,59 @@ impl Args {
             allow_lateral_breach: options.allow_unqualified_breach,
             allow_swe_crest_extension: options.allow_unqualified_crest_extension,
             gpu_swe: options.allow_unqualified_gpu_swe,
+            strict_volume: options.strict_volume,
+            physics: self.physics,
             ..self.switches
         }
     }
+
+    fn allows(&self, key: &str) -> bool {
+        self.allow_unqualified.iter().any(|k| k == key)
+    }
+
+    /// Why the physics asked for cannot run: its key is not granted, or it has no engine yet.
+    fn physics_refusal(&self) -> Option<solver_env::SettingRefusal> {
+        self.physics
+            .refusal(|key| self.allows(key))
+            .map(|refused| solver_env::SettingRefusal {
+                key: refused.key,
+                detail: refused.detail,
+            })
+    }
+}
+
+/// The `solve` flags that take a value. Only `--allow-unqualified-feature` may be given more than
+/// once.
+const VALUE_FLAGS: &[&str] = &[
+    "--x",
+    "--out",
+    "--ic-oracle",
+    "--backend",
+    "--fv-backend",
+    "--solver",
+    "--output-profile",
+    "--threads",
+    "--faer-threads",
+    "--rust-mode",
+    "--spd-cache-mb",
+    "--allow-unqualified-feature",
+    "--shared-geometry",
+    "--slim-deflate-level",
+    "--slim-quantize",
+    "--extra-series",
+    "--mesh-cache",
+    "--stage-dir",
+    "--linear-solver",
+    "--mode2-sidecar",
+    "--rain-scale",
+    "--physics",
+    "--repeat",
+];
+
+/// The refusal of the physics that `flags`, passed on to every solve of a batch, ask for. Flags
+/// that do not parse are reported by the solves.
+pub(crate) fn batch_physics_refusal(flags: &[String]) -> Option<solver_env::SettingRefusal> {
+    parse(flags).ok()?.physics_refusal()
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -531,11 +685,40 @@ fn parse(args: &[String]) -> Result<Args, String> {
         no_opt_in_hints: false,
         corrections: Default::default(),
         switches: Default::default(),
+        output_profile: OutputProfile::Full,
+        shared_geometry: None,
+        slim_deflate_level: None,
+        slim_quantize: None,
+        extra_series: Vec::new(),
+        mesh_cache: None,
+        stage_dir: None,
+        in_place: false,
         require_intel_libm: false,
         rain_scale: None,
+        physics: PhysicsMode::default(),
+        mode2_sidecar: None,
     };
     let mut it = args.iter();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut solver_seen = false;
+    let mut direct = false;
     while let Some(s) = it.next() {
+        // The solver flags name one choice under three names and are checked together below.
+        if VALUE_FLAGS.contains(&s.as_str())
+            && !matches!(
+                s.as_str(),
+                "--allow-unqualified-feature"
+                    | "--extra-series"
+                    | "--solver"
+                    | "--backend"
+                    | "--fv-backend"
+            )
+        {
+            if seen.contains(&s.as_str()) {
+                return Err(format!("{s} is given more than once"));
+            }
+            seen.push(s);
+        }
         match s.as_str() {
             "--x" => a.x = Some(it.next().ok_or("--x needs a value")?.clone()),
             "--out" => a.out = Some(it.next().ok_or("--out needs a value")?.into()),
@@ -548,6 +731,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             fast_unsteady_2d::corrections::CORRECT_BC_WITHDRAWAL_VOLUME => {
                 a.corrections.bc_withdrawal_volume = true
+            }
+            fast_unsteady_2d::corrections::CORRECT_SI_SWE_GRAVITY => {
+                a.corrections.si_swe_gravity = true
             }
             fast_unsteady_2d::route::UNVERIFIED_FIRST_ROW_FLAG => {
                 a.switches.unverified_first_row = true
@@ -569,10 +755,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.ic_oracle = Some(it.next().ok_or("--ic-oracle needs a value")?.into())
             }
             flag @ ("--solver" | "--backend" | "--fv-backend") => {
-                let backend = it
-                    .next()
-                    .ok_or(format!("{flag} needs mkl, faer, amg or gpu-amg"))?;
-                if a.backend.is_some() || a.vram_flag.is_some() {
+                let backend = it.next().ok_or(format!(
+                    "{flag} needs auto, direct, mkl, faer, amg, gpu-amg or gpu-amg-vram"
+                ))?;
+                if std::mem::replace(&mut solver_seen, true) {
                     return Err("give one of --solver, --backend or --fv-backend".into());
                 }
                 if flag == "--solver"
@@ -586,7 +772,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     continue;
                 }
                 match backend.as_str() {
-                    "faer" | "mkl" => {}
+                    "auto" if flag == "--solver" => continue,
+                    "direct" if flag == "--solver" => {
+                        direct = true;
+                        continue;
+                    }
+                    "faer" | "mkl" => direct = true,
                     // The AMG solvers are opt-in and experimental: only the flag that names
                     // them as a solver choice accepts them, never the deprecated aliases.
                     "amg" | "gpu-amg" if flag == "--solver" => {}
@@ -639,12 +830,84 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.faer_threads = Some(n);
             }
             "--output-profile" => {
-                a.switches.envelope_only = match it.next().map(String::as_str) {
-                    Some("full") => false,
-                    Some("envelope-only") => true,
-                    _ => return Err("--output-profile must be full or envelope-only".into()),
+                a.output_profile = match it.next().map(String::as_str) {
+                    Some("full") => OutputProfile::Full,
+                    Some("envelope-only") => OutputProfile::EnvelopeOnly,
+                    Some("fim-slim") => OutputProfile::FimSlim,
+                    Some("fim-slim-full-geom") => OutputProfile::FimSlimFullGeom,
+                    _ => {
+                        return Err(
+                            "--output-profile must be full, envelope-only, fim-slim or fim-slim-full-geom"
+                                .into(),
+                        );
+                    }
                 };
+                a.switches.envelope_only = a.output_profile == OutputProfile::EnvelopeOnly;
             }
+            "--shared-geometry" => {
+                let path = it
+                    .next()
+                    .ok_or("--shared-geometry needs a path to a shared HDF5 geometry file")?;
+                if path.trim().is_empty() {
+                    return Err("--shared-geometry path must not be empty".into());
+                }
+                a.shared_geometry = Some(path.clone());
+            }
+            "--slim-deflate-level" => {
+                let level: u32 = it
+                    .next()
+                    .ok_or("--slim-deflate-level needs an integer 0..=9")?
+                    .parse()
+                    .map_err(|_| "--slim-deflate-level needs an integer 0..=9")?;
+                if level > 9 {
+                    return Err("--slim-deflate-level must be 0..=9".into());
+                }
+                a.slim_deflate_level = Some(level);
+            }
+            "--extra-series" => {
+                let name = it
+                    .next()
+                    .ok_or("--extra-series needs a dataset name")?
+                    .clone();
+                if name.trim().is_empty() || name.contains('/') {
+                    return Err(format!("invalid --extra-series name {name:?}"));
+                }
+                a.extra_series.push(name);
+            }
+            "--slim-quantize" => {
+                let tol: f32 = it
+                    .next()
+                    .ok_or("--slim-quantize needs a positive tolerance in feet (e.g. 1e-4)")?
+                    .parse()
+                    .map_err(|_| "--slim-quantize needs a finite positive number in feet")?;
+                if !tol.is_finite() || tol <= 0.0 {
+                    return Err("--slim-quantize must be finite and positive".into());
+                }
+                a.slim_quantize = Some(tol);
+            }
+            "--mesh-cache" => {
+                let dir = it.next().ok_or("--mesh-cache needs a directory path")?;
+                if dir.trim().is_empty() {
+                    return Err("--mesh-cache path must not be empty".into());
+                }
+                a.mesh_cache = Some(PathBuf::from(dir));
+            }
+            "--stage-dir" => {
+                let dir = it
+                    .next()
+                    .ok_or("--stage-dir needs a local staging directory path")?;
+                if dir.trim().is_empty() {
+                    return Err("--stage-dir path must not be empty".into());
+                }
+                a.stage_dir = Some(PathBuf::from(dir));
+            }
+            "--in-place" => a.in_place = true,
+            "--linear-solver" => match it.next().map(String::as_str) {
+                Some("direct") => a.switches.force_direct = true,
+                Some("auto") => a.switches.force_direct = false,
+                _ => return Err("--linear-solver must be auto or direct".into()),
+            },
+            "--warmup-fork" => a.switches.warmup_fork = true,
             "--rain-scale" => {
                 let x: f64 = it
                     .next()
@@ -655,6 +918,16 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("--rain-scale must be finite and positive".into());
                 }
                 a.rain_scale = Some(x);
+            }
+            "--mode2-sidecar" => {
+                a.mode2_sidecar = Some(it.next().ok_or("--mode2-sidecar needs a .b## path")?.into())
+            }
+            "--physics" => {
+                let name = it.next().ok_or("--physics needs a value")?;
+                a.physics = PhysicsMode::from_name(name).ok_or_else(|| {
+                    let names = PhysicsMode::ALL.map(PhysicsMode::name).join(", ");
+                    format!("--physics accepts auto, {names}, not {name}")
+                })?;
             }
             "--repeat" => {
                 a.repeat = it
@@ -680,6 +953,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
     {
         a.backend = a.vram_flag.take();
     }
+    // An explicit backend is a direct request regardless of flag order.
+    a.switches.force_direct |= direct;
+    check_output_policy(
+        a.output_profile == OutputProfile::Full,
+        a.in_place,
+        false,
+        false,
+    )?;
     Ok(a)
 }
 
@@ -707,8 +988,27 @@ fn faer_report() -> serde_json::Value {
     serde_json::Value::Null
 }
 
+/// Set during the unpublished runs of `FAST_UNSTEADY_PROFILE_REPEAT`: stdout holds one receipt,
+/// that of the result at `--out`.
+static RECEIPT_TO_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static NDJSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn print(v: &serde_json::Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap());
+    let events = NDJSON.load(std::sync::atomic::Ordering::Relaxed);
+    if !events && provenance::in_batch() {
+        return;
+    }
+    let text = if events {
+        v.to_string()
+    } else {
+        serde_json::to_string_pretty(v).unwrap()
+    };
+    if RECEIPT_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
 }
 
 /// The record file written beside `--out`: `<out file name>.omitted_outputs.json`.
@@ -923,7 +1223,10 @@ fn solve_fv(
 /// the stable keys in `STOP_KEYS` reports under it; every other error is `route.solve_rejected`.
 fn solve_rejection<'a>(route: &str, detail: &'a str) -> (&'a str, String) {
     match detail.split_once(": ") {
-        Some((key, rest)) if fast_unsteady_2d::same_mesh::STOP_KEYS.contains(&key) => {
+        Some((key, rest))
+            if fast_unsteady_2d::same_mesh::STOP_KEYS.contains(&key)
+                || fast_unsteady_2d::route::DIAGNOSTIC_KEYS.contains(&key) =>
+        {
             (key, format!("{route}: {rest}"))
         }
         _ => ("route.solve_rejected", format!("{route}: {detail}")),
@@ -950,8 +1253,8 @@ fn refused_at_solve(libm: &Option<serde_json::Value>, route: Route, detail: Stri
 
 /// A solver setting that cannot be used, a request for the VRAM-resident path or for the withdrawn
 /// multirate mode: refused before the model is read, exit 3, nothing written. `solve`,
-/// `capabilities` and `solve-dag` print the typed entry in their usual report shape; `time` and
-/// `solve-ensemble` follow their other refusals (a line on stderr).
+/// `capabilities` and the batch commands print the typed entry in their usual report shape; `time`
+/// and `advise` follow their other refusals (a line on stderr).
 fn setting_refused(cmd: &str, refusal: &solver_env::SettingRefusal) -> ExitCode {
     let entry = json!({
         "key": refusal.key,
@@ -969,13 +1272,19 @@ fn setting_refused(cmd: &str, refusal: &solver_env::SettingRefusal) -> ExitCode 
             "verdict": "refused",
             "refusals": [entry],
         })),
-        "solve" => print(&json!({
+        "solve" | advise::PROBE => print(&json!({
             "schema": "fast-unsteady-solve/v1",
             "verdict": "refused",
             "output_written": false,
             "libm": null,
             "refusals": [entry],
         })),
+        "solve-ensemble" => print(&json!({"solve_ensemble": {
+            "verdict": "refused",
+            "output_written": false,
+            "all_ok": false,
+            "refusals": [entry],
+        }})),
         "solve-dag" => print(&json!({
             "schema": dag::SCHEMA,
             "verdict": "refused",
@@ -997,11 +1306,20 @@ const GPU_ACCEPTANCE_FACTOR_SQUARED: f64 = 1.05;
 /// The solver that ran. A `gpu-amg` run that made no GPU solve ran every system on the CPU AMG
 /// solver and is reported as `amg`; the device name is never the evidence, the solve count is.
 fn solver_ran(backend: Backend) -> &'static str {
+    if backend.is_resident() {
+        backend.name()
+    } else {
+        method_ran(backend).name()
+    }
+}
+
+/// The linear method that ran, by the same evidence.
+fn method_ran(backend: Backend) -> LinearMethod {
     #[cfg(feature = "gpu-amg")]
     if backend == Backend::GpuAmg && fast_unsteady_gpu_dw_cuda::stats().solves == 0 {
-        return "amg";
+        return LinearMethod::Amg;
     }
-    backend.name()
+    backend.method()
 }
 
 /// The CPU AMG settings in force and what the solver did, for `amg` and `gpu-amg` (whose small
@@ -1015,7 +1333,7 @@ fn amg_report(backend: Backend) -> serde_json::Value {
     json!({
         "role": if backend == Backend::GpuAmg {
             "the CPU solver for systems under min_n (delegated by gpu-amg)"
-        } else if backend == Backend::GpuAmgVram {
+        } else if backend.is_resident() {
             "not run (the VRAM-resident engine steps on the device)"
         } else {
             "the solver that ran"
@@ -1042,6 +1360,46 @@ fn amg_report(backend: Backend) -> serde_json::Value {
     })
 }
 
+/// The CPU Jacobi settings in force and what the solver did; `null` when it did not run.
+fn cpu_jacobi_report(linear_solver: &str) -> serde_json::Value {
+    use fast_unsteady_linalg::jacobi;
+    if linear_solver != "jacobi-pcg" {
+        return serde_json::Value::Null;
+    }
+    let s = jacobi::run_stats();
+    // The solve read the same environment, so this cannot fail here.
+    let o = match jacobi::request(
+        |name| {
+            std::env::var(name)
+                .ok()
+                .or_else(|| (name == jacobi::SWE_JACOBI_ENV).then(|| "1".into()))
+        },
+        1,
+    ) {
+        Ok(Some((_, options))) => options,
+        _ => jacobi::JacobiOptions::default(),
+    };
+    json!({
+        "tolerance": o.tol,
+        "absolute_tolerance": o.abs_tol,
+        "max_iters": o.max_iters,
+        "polish": o.polish,
+        "certificate": "strict-schur-collatz",
+        "enclosure_audit": o.audit,
+        "kernel": o.kernel.name(),
+        "solves": s.solves,
+        "iterations": s.iterations,
+        "iterations_per_solve": s.iterations as f64 / s.solves.max(1) as f64,
+        "iterations_per_row": s.row_iterations as f64 / s.rows.max(1) as f64,
+        "max_iterations": s.max_iterations,
+        "rows": s.rows,
+        "fallback_solves": s.fallbacks,
+        "direct_solvers_made": s.direct_solvers,
+        "solve_s": s.solve_ns as f64 * 1e-9,
+        "peak_bytes": s.peak_bytes,
+    })
+}
+
 /// The cycle a `FAST_UNSTEADY_GPU_AMG_CYCLE` value selects, by name.
 #[cfg(feature = "gpu-amg")]
 fn cycle_name(mode: i32) -> &'static str {
@@ -1061,7 +1419,7 @@ fn cycle_name(mode: i32) -> &'static str {
 /// AMG result and `solver` says `amg`.
 #[cfg(feature = "gpu-amg")]
 fn gpu_amg_report(backend: Backend) -> serde_json::Value {
-    if backend != Backend::GpuAmg && backend != Backend::GpuAmgVram {
+    if backend.method() != LinearMethod::GpuAmg {
         return serde_json::Value::Null;
     }
     let o = fast_unsteady_gpu_dw_cuda::options();
@@ -1099,17 +1457,7 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
         "acceptance_factor_squared": GPU_ACCEPTANCE_FACTOR_SQUARED,
         "effective_relative_tolerance": o.tol * GPU_ACCEPTANCE_FACTOR_SQUARED.sqrt(),
         "cycle": cycle_name(o.cycle_mode),
-        "precision": if o.rtz_q16 && o.v_fp32 {
-            "rtz-q16-v32"
-        } else if o.rtz_q16 {
-            "rtz-q16"
-        } else if o.v_fp32 {
-            "v-fp32"
-        } else if o.use_fp64_smoothers {
-            "fp64"
-        } else {
-            "mp-safe-f32"
-        },
+        "precision": o.precision.name(),
         "freeze_steps": o.freeze_steps,
         "pod_k": o.pod_k,
         "vram_active": o.vram_active,
@@ -1119,7 +1467,7 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
         "cpu_delegate_max_iters": o.max_iters.max(cpu.max_iters),
         "plugin": plugin,
         "plugin_bytes": plugin_bytes,
-        "vram_resident_path": if backend == Backend::GpuAmgVram { "resident" } else { "absent" },
+        "vram_resident_path": if backend.is_resident() { "resident" } else { "absent" },
         "vram_dw": {
             "vram_dw_steps": s.vram_dw.vram_dw_steps,
             "gpu_forcing_s": s.vram_dw.gpu_forcing_s,
@@ -1149,12 +1497,35 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
                 "none": s.vram_dw.cert_accept_none,
             },
             "cert_sliver_cells": s.vram_dw.cert_sliver_cells,
+            "cert_enclosure": (s.vram_dw.cert_mode == "enclosure").then(|| json!({
+                "shown": s.vram_dw.enclosure_shown,
+                "not_shown": s.vram_dw.enclosure_not_shown,
+                "extra_iters": s.vram_dw.enclosure_extra_iters,
+            })),
             "rebuilds": {
                 "wet": s.vram_dw.rebuilds_wet,
                 "dt": s.vram_dw.rebuilds_dt,
                 "iters": s.vram_dw.rebuilds_iters,
             },
         },
+        // The device-to-host transfers of the resident engines. `blocking` ones held the solver;
+        // `rows` went over on a stream of their own.
+        "vram_io": (backend == Backend::GpuAmgVram).then(|| {
+            let io = fast_unsteady_gpu_dw_cuda::gpu_io_stats();
+            json!({
+                "mode": if fast_unsteady_gpu_dw_cuda::async_io_enabled() {"async"} else {"sync"},
+                "async_sessions": io.async_sessions,
+                "rows": io.rows,
+                "row_bytes": io.row_bytes,
+                "row_copy_s": io.copy_s,
+                "solver_wait_s": io.slot_wait_s,
+                "ring_pinned_bytes": io.pinned_bytes,
+                "ring_vram_bytes": io.vram_bytes,
+                "blocking_reads": io.blocking_reads,
+                "blocking_bytes": io.blocking_bytes,
+                "blocking_s": io.blocking_s,
+            })
+        }),
         "vram_swe": swe.map(|swe| json!({
             "steps": swe.steps,
             "sweeps": swe.sweeps,
@@ -1197,12 +1568,105 @@ fn gpu_amg_notice(s: &fast_unsteady_gpu_dw_cuda::GpuAmgStats, min_n: usize) -> O
     }
 }
 
+fn check_output_policy(full: bool, in_place: bool, pack: bool, si: bool) -> Result<(), String> {
+    if in_place && !full {
+        return Err("--in-place requires --output-profile full to preserve the plan".into());
+    }
+    if si && (!full || pack) {
+        return Err("SI Units require --output-profile full without --campaign-pack".into());
+    }
+    Ok(())
+}
+
+/// An HDF external filename is relative to the containing output file, even
+/// when a writer builds the file in another directory before publication.
+fn validate_shared_geometry(b: &Bundle, dest: &Path, link: &str) -> Result<(), String> {
+    let path = dest.parent().unwrap_or(Path::new("")).join(link);
+    let shared = fast_unsteady_bundle::hdf::H5::open(&path)
+        .map_err(|e| format!("--shared-geometry {}: {e}", path.display()))?;
+    if !shared.exists("Geometry")? {
+        return Err(format!(
+            "--shared-geometry {} has no Geometry group",
+            path.display()
+        ));
+    }
+    if let Some(diff) = b.h5.mesh_difference(&shared, "Geometry")? {
+        return Err(format!(
+            "--shared-geometry {} differs from the plan at {diff}",
+            path.display()
+        ));
+    }
+    shared.verify_source()
+}
+
+fn command_help(command: &str) -> Option<String> {
+    let mut help = String::new();
+    let mut include = false;
+    for line in USAGE.lines() {
+        if let Some(rest) = line.strip_prefix("  fast-unsteady ") {
+            include = rest.split_whitespace().next() == Some(command);
+        }
+        if include {
+            help.push_str(line);
+            help.push('\n');
+        }
+    }
+    (!help.is_empty()).then_some(help)
+}
+
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    match argv.as_slice() {
+        [flag] if matches!(flag.as_str(), "--version" | "-V") => {
+            println!("fast-unsteady {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        [command, flag] if matches!(flag.as_str(), "--help" | "-h") => {
+            if let Some(help) = command_help(command) {
+                print!("{help}");
+                return ExitCode::SUCCESS;
+            }
+        }
+        _ => {}
+    }
+    if let Some(i) = argv.iter().position(|s| s == "--events") {
+        if !matches!(
+            argv.first().map(String::as_str),
+            Some("solve" | "solve-ensemble" | "solve-dag")
+        ) || argv.get(i + 1).map(String::as_str) != Some("ndjson")
+        {
+            return fail(
+                2,
+                "use --events ndjson with solve, solve-ensemble or solve-dag",
+            );
+        }
+        argv.drain(i..i + 2);
+        NDJSON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Before a command that reads a plan opens or creates anything. `advise` starts its probes
+    // without such a setting.
+    if let Some(
+        cmd @ ("inspect" | "capabilities" | "solve" | "time" | "solve-ensemble" | "solve-dag"),
+    ) = argv.first().map(String::as_str)
+        && let Err(e) = step_stats::refuse_probe_settings()
+    {
+        let key = step_stats::PROBE_SETTING_KEY;
+        let detail = e
+            .trim_start_matches(key)
+            .trim_start_matches(": ")
+            .to_owned();
+        return setting_refused(cmd, &solver_env::SettingRefusal { key, detail });
+    }
     let command = argv.first().map_or("", String::as_str);
     if matches!(
         command,
-        "capabilities" | "solve" | "time" | "solve-ensemble" | "solve-dag"
+        "capabilities"
+            | "solve"
+            | "time"
+            | "solve-ensemble"
+            | "solve-dag"
+            | "advise"
+            | advise::PROBE
     ) {
         // `process_env` takes a value that is not Unicode for unset; here it still is a request.
         let asked = withdrawn::multirate_requests(&argv, &|name| {
@@ -1223,6 +1687,15 @@ fn main() -> ExitCode {
             ExitCode::from(omitted_outputs::WARNING_EXIT_CODE),
         );
     }
+    if command == "advise" {
+        return advise::run(&argv[1..]);
+    }
+    if argv.first().map(String::as_str) == Some(advise::PROBE) {
+        return match advise::read_probe(&argv[1..]) {
+            Ok((command, probe)) => run_command(&command, None, Some(probe)),
+            Err(e) => fail(2, e),
+        };
+    }
     if command == "solve-dag" {
         return dag::run(
             &argv[1..],
@@ -1230,29 +1703,18 @@ fn main() -> ExitCode {
             ExitCode::from(omitted_outputs::WARNING_EXIT_CODE),
         );
     }
-    // Profiling aid: FAST_UNSTEADY_PROFILE_REPEAT=N repeats a `solve` N times in one process
-    // (the output is removed between runs) so a sampling profiler sees enough samples.
-    let repeat: usize = std::env::var("FAST_UNSTEADY_PROFILE_REPEAT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    if repeat > 1 && command == "solve" {
-        let out = argv
-            .iter()
-            .position(|a| a == "--out")
-            .and_then(|i| argv.get(i + 1))
-            .map(PathBuf::from);
-        for _ in 1..repeat {
-            let result = run(&argv);
-            if result != ExitCode::SUCCESS
-                && result != ExitCode::from(omitted_outputs::WARNING_EXIT_CODE)
-            {
-                return result;
-            }
-            if let Some(o) = &out {
-                let _ = std::fs::remove_file(o);
-                let _ = std::fs::remove_file(omitted_outputs_path(o));
-            }
+    if argv.first().map(String::as_str) == Some("solve") {
+        let repeat = match profile::repeat(std::env::var(profile::REPEAT_ENV).ok().as_deref()) {
+            Ok(repeat) => repeat,
+            Err(e) => return fail(2, e),
+        };
+        if repeat > 1 {
+            // A command line that does not parse is reported by the one run it then gets.
+            let out = parse(&argv[1..]).ok().and_then(|args| args.out);
+            return profile::run(&argv, out.as_deref(), repeat, |argv, publish| {
+                RECEIPT_TO_STDERR.store(!publish, std::sync::atomic::Ordering::SeqCst);
+                run(argv)
+            });
         }
     }
     run(&argv)
@@ -1275,10 +1737,19 @@ fn mkl_thread_request(threads: usize, env: Option<String>) -> Result<usize, Stri
 }
 
 fn run(argv: &[String]) -> ExitCode {
-    run_with_writer(argv, None)
+    run_command(argv, None, None)
 }
 
 fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> ExitCode {
+    run_command(argv, writer, None)
+}
+
+/// `probe` goes with the command [`advise::PROBE`], and with no other.
+fn run_command(
+    argv: &[String],
+    writer: Option<ensemble::Writer<'_>>,
+    probe: Option<step_stats::Probe>,
+) -> ExitCode {
     let Some(cmd) = argv.first() else {
         return fail(2, USAGE);
     };
@@ -1290,15 +1761,39 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
         Ok(a) => a,
         Err(e) => return fail(2, format!("{e}\n\n{USAGE}")),
     };
-    if args.switches.envelope_only && (cmd != "solve" || args.placeholder) {
+    // Keep every research result in the Mode 2 namespace. The Mode 1 admission
+    // guard still refuses batch calls and any request missing the physics grant.
+    if args.physics == PhysicsMode::SweSx && cmd == "solve" && args.allows("physics.swe_sx") {
+        return mode2::solve(&args, &argv[1..]);
+    }
+    if args.mode2_sidecar.is_some() && args.physics != PhysicsMode::SweSx {
+        return fail(2, "--mode2-sidecar requires --physics swe-sx");
+    }
+    if (args.switches.envelope_only || args.output_profile.is_slim())
+        && (!matches!(cmd.as_str(), "solve" | advise::PROBE) || args.placeholder)
+    {
         return fail(
             2,
-            "envelope-only requires a computed 2D diffusion-wave solve",
+            format!(
+                "--output-profile {} requires a computed 2D solve",
+                args.output_profile.as_str()
+            ),
+        );
+    }
+    if args.shared_geometry.is_some()
+        && matches!(
+            args.output_profile,
+            OutputProfile::Full | OutputProfile::FimSlimFullGeom
+        )
+    {
+        return fail(
+            2,
+            "--shared-geometry requires --output-profile fim-slim or envelope-only",
         );
     }
     // oneMKL fixes its threading layer at its first call (the capability report reads the runtime
     // version), so the thread count of a 2D MKL solve (`route::mkl_threads`) is asked for here.
-    if matches!(cmd.as_str(), "solve" | "time")
+    if matches!(cmd.as_str(), "solve" | "time" | advise::PROBE)
         && args.backend.as_deref().is_none_or(|b| b == "mkl")
     {
         match mkl_thread_request(args.threads, std::env::var(MKL_THREADS_ENV).ok()) {
@@ -1306,30 +1801,35 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
             Err(e) => return fail(2, e),
         }
     }
+    let takes_settings = matches!(
+        cmd.as_str(),
+        "capabilities" | "solve" | "time" | advise::PROBE
+    );
+    let request = match RunRequest::settle(&args, takes_settings) {
+        Ok(request) => request,
+        Err(Stop::Invalid(e)) => return fail(2, e),
+        Err(Stop::Refused(refusal)) => return setting_refused(cmd, &refusal),
+    };
     // The AMG settings in the environment are read strictly, and a request for the VRAM-resident
     // path is refused, before the model is opened. The validated settings are installed in the
     // solver crates, so the values a run reports are the values its solver used.
-    if matches!(cmd.as_str(), "capabilities" | "solve" | "time") {
+    if takes_settings {
+        if let Err(refusal) = solver_env::check_switches(&settings::process_env) {
+            return setting_refused(cmd, &refusal);
+        }
         match solver_env::check(
             args.solver_family(),
             args.vram_flag.as_deref(),
-            &solver_env::process_env,
+            &settings::process_env,
         ) {
             Ok(settings) => settings.install(),
             Err(refusal) => return setting_refused(cmd, &refusal),
         }
     }
-    // The opt-in storm multiplier holds for the rest of this command, on this thread only, so
-    // concurrent ensemble storms each read their own rain.
-    let _rain_scale = match args.rain_scale {
-        Some(x) => match fast_unsteady_2d::precipitation::RainScale::set(x) {
-            Ok(guard) => {
-                eprintln!("fast-unsteady: note: opt-in storm rain scale {x} (unqualified)");
-                Some(guard)
-            }
-            Err(e) => return fail(2, e),
-        },
-        None => None,
+    // The opt-in storm multiplier holds for the rest of this command.
+    let _rain_scale = match request.begin() {
+        Ok(guard) => guard,
+        Err(e) => return fail(2, e),
     };
     let require_intel_libm = match libm::intel_required_by_env() {
         Ok(by_env) => args.require_intel_libm || by_env,
@@ -1460,6 +1960,9 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
         options.threads = n;
         let _ = fast_unsteady_linalg::faer_spd::configure(options);
     }
+    if let Some(dir) = &args.mesh_cache {
+        fast_unsteady_2d::mesh_cache::set_cache_dir(Some(dir.clone()));
+    }
     match cmd.as_str() {
         "inspect" | "capabilities" => {
             let [hdf] = args.positional.as_slice() else {
@@ -1474,7 +1977,43 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                 Err(e) => return fail(1, e),
             };
             let options = args.dispatch_options();
+            if let Some(Route::TwoD(engine)) = route
+                && engine.standalone()
+                && b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras70)
+            {
+                match fast_unsteady_2d::route::reference_output_requested() {
+                    Ok(true) => caps.omitted_outputs.entries.retain(|entry| {
+                        if entry.family != omitted_outputs::FAMILY_REFERENCE_OUTPUT {
+                            return true;
+                        }
+                        // Keep an omission if preprocessing assigned no locations.
+                        let path = match entry.output {
+                            omitted_outputs::REFERENCE_LINES_OUTPUT => {
+                                "Geometry/Reference Lines/Internal Faces"
+                            }
+                            omitted_outputs::REFERENCE_POINTS_OUTPUT => {
+                                return !b
+                                    .h5
+                                    .compound_number(
+                                        "Geometry/Reference Points/Attributes",
+                                        "Cell Index",
+                                    )
+                                    .is_ok_and(|cells| cells.iter().any(|&cell| cell >= 0.0));
+                            }
+                            _ => return true,
+                        };
+                        !b.h5.shape(path).is_ok_and(|s| {
+                            s.is_some_and(|dims| dims.first().is_some_and(|n| *n > 0))
+                        })
+                    }),
+                    Ok(false) => {}
+                    Err(e) => return fail(2, e),
+                }
+            }
             let restart = plan_restart(&b, route, &mut caps, args.ic_oracle.as_deref(), options);
+            if let Err(e) = b.h5.verify_source() {
+                return fail(1, e);
+            }
             if cmd == "inspect" {
                 let mut report = json!({"schema": "fast-unsteady-inspect/v1", "bundle": b.summary, "capabilities": caps});
                 if !restart.is_null() {
@@ -1513,12 +2052,40 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
             let [hdf] = args.positional.as_slice() else {
                 return fail(2, USAGE);
             };
-            let Some(out) = args.out.clone() else {
-                return fail(2, "solve needs --out");
+            let pack_only = writer
+                .as_ref()
+                .and_then(|w| w.campaign_collector())
+                .is_some_and(|c| c.pack_only);
+            let out = if args.in_place {
+                if let Some(given) = &args.out
+                    && given != Path::new(hdf)
+                {
+                    return fail(
+                        2,
+                        "--in-place writes back to <PLAN_HDF>; omit --out or match <PLAN_HDF>",
+                    );
+                }
+                PathBuf::from(hdf)
+            } else {
+                let Some(out) = args.out.clone() else {
+                    return fail(2, "solve needs --out (or --in-place)");
+                };
+                if !pack_only && out.exists() {
+                    return fail(1, format!("refusing to overwrite {}", out.display()));
+                }
+                out
             };
-            if out.exists() {
-                return fail(1, format!("refusing to overwrite {}", out.display()));
+            if args.slim_quantize.is_some() && args.output_profile == OutputProfile::Full {
+                return fail(
+                    2,
+                    "--slim-quantize is strictly opt-in for slim/envelope profiles and cannot be used with --output-profile full",
+                );
             }
+            let effective_stage_dir = args.stage_dir.clone().or_else(|| {
+                std::env::var_os("FAST_UNSTEADY_STAGE_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            });
             let powf_source = if args.placeholder {
                 None
             } else {
@@ -1537,10 +2104,37 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                 }
             }
             let t_open = Instant::now();
-            let b = match Bundle::open_shared(Path::new(hdf), args.x.as_deref()) {
-                Ok(b) => b,
-                Err(e) => return bundle_error(e),
+            let b = if args.in_place {
+                match Bundle::open_in_memory(Path::new(hdf), args.x.as_deref()) {
+                    Ok(b) => Arc::new(b),
+                    Err(e) => return bundle_error(e),
+                }
+            } else {
+                match Bundle::open_shared(Path::new(hdf), args.x.as_deref()) {
+                    Ok(b) => b,
+                    Err(e) => return bundle_error(e),
+                }
             };
+            let pack = writer.as_ref().and_then(|w| w.campaign_path());
+            if let Err(e) = check_output_policy(
+                args.output_profile == OutputProfile::Full,
+                args.in_place,
+                pack.is_some(),
+                b.summary.units_system == fast_unsteady_bundle::units::SI,
+            ) {
+                return fail(2, e);
+            }
+            if let Some(link) = args.shared_geometry.as_deref() {
+                // Pack-only storms have no per-storm output to resolve against.
+                for dest in pack
+                    .into_iter()
+                    .chain((!pack_only).then_some(out.as_path()))
+                {
+                    if let Err(e) = validate_shared_geometry(&b, dest, link) {
+                        return fail(2, e);
+                    }
+                }
+            }
             let open_s = t_open.elapsed().as_secs_f64();
             // The variable's default depends on the plan. Courant controls that cannot be read are
             // reported by the assessment below, on the plans that use them.
@@ -1552,21 +2146,35 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                 Err(e) => return fail(1, e),
             };
             let Some(route) = route else {
-                print(&json!({
-                    "schema": "fast-unsteady-solve/v1",
-                    "verdict": "refused",
-                    "output_written": false,
-                    "libm": null,
-                    "refusals": caps.refusals().collect::<Vec<_>>(),
-                }));
-                return ExitCode::from(3);
+                return refused_by(&caps);
             };
-            if args.switches.envelope_only && !matches!(route, Route::TwoD(_)) {
-                return fail(2, "envelope-only requires a 2D diffusion-wave plan");
+            // Keep every research result in the Mode 2 namespace. The Mode 1 admission
+            // guard still refuses batch calls and any request missing the physics grant.
+            if args.physics == PhysicsMode::SweSx && cmd == "solve" && args.allows("physics.swe_sx")
+            {
+                return mode2::solve(&args, &argv[1..]);
+            }
+            if args.mode2_sidecar.is_some() && args.physics != PhysicsMode::SweSx {
+                return fail(2, "--mode2-sidecar requires --physics swe-sx");
+            }
+            if (pack.is_some() || args.switches.envelope_only || args.output_profile.is_slim())
+                && !matches!(route, Route::TwoD(_))
+            {
+                return fail(
+                    2,
+                    format!(
+                        "--output-profile {} requires a standalone 2D plan",
+                        args.output_profile.as_str()
+                    ),
+                );
             }
             // A plan with omitted outputs still solves; its record goes beside the results.
             let omitted_path = omitted_outputs_path(&out);
-            if !caps.omitted_outputs.is_empty() && omitted_path.exists() {
+            if !pack_only
+                && !args.in_place
+                && !caps.omitted_outputs.is_empty()
+                && omitted_path.exists()
+            {
                 return fail(
                     1,
                     format!("refusing to overwrite {}", omitted_path.display()),
@@ -1658,6 +2266,8 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                 .as_ref()
                 .map(|source| libm_report(source, two_d_pow.as_ref()));
             let mut engine_report = serde_json::Value::Null;
+            // The linear method and the execution target of a 2D run.
+            let mut two_d_execution = None;
             let mut applied_corrections = Vec::new();
             let mut solve_warnings: Vec<String> = Vec::new();
             // The assumption switches the executed route read.
@@ -1670,11 +2280,34 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
             let mut restart_written = RestartWritten::default();
             let mut dw_restart_files = false;
             let mut staged = None;
+            let mut solved_envelopes: Vec<fast_unsteady_2d::route::AreaEnvelope> = Vec::new();
             fn read_template(b: &Bundle) -> fast_unsteady_h5::Result<Arc<fast_unsteady_h5::File>> {
                 b.shared("h5.image", || {
                     fast_unsteady_h5::image::read_open_image_passthrough(
                         &b.h5.file,
                         RUN_PRODUCT_GROUPS,
+                    )
+                })
+            }
+            fn read_minimal_template(
+                b: &Bundle,
+            ) -> fast_unsteady_h5::Result<Arc<fast_unsteady_h5::File>> {
+                b.shared_geometry("h5.minimal_geometry", || {
+                    fast_unsteady_h5::image::read_open_minimal_geometry(
+                        &b.h5.file,
+                        RUN_PRODUCT_GROUPS,
+                    )
+                })
+            }
+            fn read_external_template(
+                b: &Bundle,
+                shared_geom: &str,
+            ) -> fast_unsteady_h5::Result<Arc<fast_unsteady_h5::File>> {
+                b.shared_geometry(&format!("h5.ext_geometry:{shared_geom}"), || {
+                    fast_unsteady_h5::image::read_open_external_geometry_shell(
+                        &b.h5.file,
+                        RUN_PRODUCT_GROUPS,
+                        shared_geom,
                     )
                 })
             }
@@ -1710,36 +2343,61 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                         Ok(admission) => qualified_form_report(admission),
                         Err(e) => return refused_at_solve(&libm, route, e),
                     };
-                    let (backend, reason) = match args.backend.as_deref() {
-                        Some(name) => (
-                            Backend::parse(name).expect("--solver is validated"),
-                            "--solver",
-                        ),
-                        None if Backend::Mkl.available() => (Backend::Mkl, "default"),
-                        None if Backend::Faer.available() => (
-                            Backend::Faer,
-                            "default fallback: this build has no linked oneMKL",
-                        ),
-                        None => return refused_at_solve(&libm, route, "no 2D solver".into()),
+                    let Some((backend, reason)) = two_d_backend(&args) else {
+                        return refused_at_solve(&libm, route, "no 2D solver".into());
                     };
                     let dw_opt_ins = recorded_dw_opt_ins(&caps.unqualified_features_used);
+                    let mut switches = args.route_switches();
+                    switches.collect_envelopes = writer
+                        .as_ref()
+                        .is_some_and(|w| w.campaign_collector().is_some());
+                    // Before the result file is begun, below.
+                    if let Err(e) =
+                        fast_unsteady_2d::route::refuse_diagnostics(engine, backend, &switches)
+                    {
+                        return refused_at_solve(&libm, route, e);
+                    }
                     if args.switches.unverified_first_row {
                         caps.unqualified_features_used
                             .push(fast_unsteady_2d::route::UNVERIFIED_FIRST_ROW_KEY);
                     }
-                    // Small plans and compact profiles keep the synchronous path.
-                    if !args.switches.envelope_only && cells.is_some_and(|n| n >= 50_000) {
+                    // Small plans, compact profiles, and direct slim profiles keep the in-memory
+                    // path (fim-slim never copies the multi-GB full input HDF to disk).
+                    let stage_target = if let Some(ref sdir) = effective_stage_dir {
+                        match fast_unsteady_h5::flush::allocate_stage_path(sdir, &out) {
+                            Ok(p) => Some(p),
+                            Err(e) => return fail(1, e),
+                        }
+                    } else {
+                        None
+                    };
+                    if args.output_profile == OutputProfile::Full
+                        && cells.is_some_and(|n| n >= 50_000)
+                    {
                         let start = Instant::now();
                         let template = match read_template(&b) {
                             Ok(t) => t,
                             Err(e) => return fail(1, e),
                         };
-                        let stage =
-                            match fast_unsteady_h5::stage::Stage::start(template.clone(), &out) {
-                                Ok(s) => s,
-                                Err(e) => return fail(1, e),
-                            };
-                        staged = Some((stage, template, start.elapsed().as_secs_f64()));
+                        let stage_dest = stage_target.as_deref().unwrap_or(&out);
+                        let stage_opts = fast_unsteady_h5::stage::StageOptions {
+                            overwrite_dest: args.in_place && stage_target.is_none(),
+                            prefix_cache_path: None,
+                        };
+                        let stage = match fast_unsteady_h5::stage::Stage::start_with_options(
+                            template.clone(),
+                            stage_dest,
+                            stage_opts,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => return fail(1, e),
+                        };
+                        staged = Some((
+                            stage,
+                            template,
+                            start.elapsed().as_secs_f64(),
+                            stage_target.clone(),
+                        ));
                     }
                     let run = || {
                         fast_unsteady_2d::route::solve_with(
@@ -1749,15 +2407,36 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                             args.threads,
                             args.corrections,
                             dw_opt_ins,
-                            args.route_switches(),
+                            switches,
                         )
                     };
-                    let solved = match if let Some((stage, _, _)) = &staged {
+                    let solved = match if let Some((stage, _, _, _)) = &staged {
                         stage.during(run)
                     } else {
                         run()
                     } {
-                        Ok(s) => s,
+                        Ok(fast_unsteady_2d::route::Outcome::Solved(s)) => *s,
+                        Ok(fast_unsteady_2d::route::Outcome::SlabState(path)) => {
+                            caps.record_unqualified_feature_used(
+                                fast_unsteady_2d::route::UNQUALIFIED_SLAB_CHECKPOINT,
+                            );
+                            let run = RunProvenance::new(
+                                &request,
+                                (
+                                    Some(method_ran(backend).name().to_owned()),
+                                    backend.target().name(),
+                                ),
+                                &caps.unqualified_features_used,
+                                &[],
+                            );
+                            provenance::publish(&run);
+                            let mut receipt = json!({"schema": "fast-unsteady-solve/v1",
+                                "verdict": "slab_state_written", "output_written": false,
+                                "libm": libm, "slab_state": path});
+                            run.record(&mut receipt);
+                            print(&receipt);
+                            return ExitCode::SUCCESS;
+                        }
                         Err(e) => {
                             // A run-time stop is a typed entry, built as `engine.abort` is.
                             if let Some((key, detail)) = fast_unsteady_2d::route::run_time_stop(&e)
@@ -1793,7 +2472,6 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                         restart_files = restart.files;
                         dw_restart_files = !restart_files.is_empty();
                     }
-                    let omitted_before = caps.omitted_outputs.entries.len();
                     caps.omitted_outputs.entries.retain(|entry| {
                         entry.family != omitted_outputs::FAMILY_REFERENCE_OUTPUT
                             || !fast_unsteady_results::twod::wrote_reference_output(
@@ -1801,9 +2479,6 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                                 entry.output,
                             )
                     });
-                    if caps.omitted_outputs.entries.len() != omitted_before {
-                        caps.unqualified_features_used.push("output.2d_reference");
-                    }
                     omitted_outputs::clear_written_additional_outputs(
                         &mut caps.omitted_outputs,
                         |name| {
@@ -1824,18 +2499,25 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                     {
                         eprintln!("{note}");
                     }
+                    let method = if solved.linear_solver == "jacobi-pcg" {
+                        solved.linear_solver
+                    } else {
+                        method_ran(backend).name()
+                    };
+                    two_d_execution = Some((method, backend.target()));
                     let reuse = fast_unsteady_linalg::spd_reuse::options();
-                    let stats = fast_unsteady_linalg::spd_reuse::cache_stats();
+                    let stats = solved.spd_reuse;
                     engine_report = json!({
                         "engine": engine.name(),
                         "route": route.name(),
                         "rust_mode": args.rust_mode,
                         "backend": backend.name(),
-                        "solver": solver_ran(backend),
+                        "solver": if method == "jacobi-pcg" { method } else { solver_ran(backend) },
                         "solver_requested": backend.name(),
                         "solver_choice": reason,
                         "amg": amg_report(backend),
                         "gpu_amg": gpu_amg_report(backend),
+                        "cpu_jacobi": cpu_jacobi_report(solved.linear_solver),
                         "cells": cells,
                         "qualified_form": qualified_form,
                         "spd_reuse": {
@@ -1851,9 +2533,20 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                         },
                         "faer": faer_report(),
                         "linear_solver": solved.linear_solver,
-                        "mkl_threads": (backend == Backend::Mkl)
+                        // The cells whose volume residual ends a diffusion-wave step.
+                        "volume_test": route.steps_diffusion_wave().then_some(
+                            if solved
+                                .unqualified_used
+                                .contains(&fast_unsteady_2d::route::UNQUALIFIED_STRICT_VOLUME)
+                            {
+                                "all_cells"
+                            } else {
+                                "wet_cells"
+                            }
+                        ),
+                        "mkl_threads": (backend.method() == LinearMethod::Mkl)
                             .then(|| fast_unsteady_2d::route::mkl_threads(engine, cells)),
-                        "mkl_flush_subnormals": (backend == Backend::Mkl)
+                        "mkl_flush_subnormals": (backend.method() == LinearMethod::Mkl)
                             .then(fast_unsteady_linalg::mkl_flush_subnormals),
                         "ic_source": if caps.features.iter().any(|feature| feature.key == "ic.restart_file") {
                             "restart_file"
@@ -1884,6 +2577,18 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                     if let Some(hours) = truncated_hours {
                         engine_report["truncated_hours"] = json!(hours);
                     }
+                    if let Some(warmup) = &solved.warmup {
+                        use fast_unsteady_2d::swe_elm::warmup_fork::Warmup;
+                        engine_report["warmup_fork"] = match warmup {
+                            Warmup::Built { key, steps } => {
+                                json!({"role": "built", "key": key, "steps": steps})
+                            }
+                            Warmup::Forked { key, steps } => {
+                                json!({"role": "forked", "key": key, "steps": steps})
+                            }
+                            Warmup::Own(reason) => json!({"role": "own", "reason": reason}),
+                        };
+                    }
                     if let Some(c) = cap_rows {
                         engine_report["same_mesh_cap_rows"] = json!({
                             "steps": c.steps,
@@ -1898,6 +2603,7 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                             "range_compared_with_hecras": false,
                         });
                     }
+                    solved_envelopes = solved.envelopes;
                     solved.tree
                 }
                 Route::Fd1d => {
@@ -1937,7 +2643,14 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                                 let mut receipt = json!({"schema": "fast-unsteady-solve/v1",
                                     "verdict": "failed", "output_written": false,
                                     "libm": libm, "error": r, "refusals": [r]});
-                                record_pool_balance(&mut receipt, per_segment_pool_balance);
+                                record_pool_balance(
+                                    &mut receipt,
+                                    per_segment_pool_balance
+                                        || b.summary.ruleset
+                                            == Some(
+                                                fast_unsteady_bundle::ruleset::RuleSet::Hecras66,
+                                            ),
+                                );
                                 record_lateral_weir_switches(&mut receipt, lateral_weir_switches);
                                 record_direct_rule_switches(&mut receipt, &direct_rule_switches);
                                 record_core_switches(&mut receipt, core_switches);
@@ -1975,6 +2688,9 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                     }
                 }
             };
+            if let Err(e) = b.h5.verify_source() {
+                return fail(1, e);
+            }
             // The hydrographs linked solves take are complete here, before any file is written.
             if let Err(e) = fast_unsteady_2d::hydro::finish(&tree) {
                 return fail(1, e);
@@ -1990,31 +2706,151 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                     }
                 }
             }
+            let execution = match two_d_execution {
+                Some((method, target)) => (Some(method.to_owned()), target.name()),
+                None => (
+                    engine_report["solver"].as_str().map(str::to_owned),
+                    ExecutionTarget::Host.name(),
+                ),
+            };
+            // The native L2 allowance is for the total error. A lossy transform
+            // cannot spend it again on top of the solve's existing error.
+            if args.slim_quantize.is_some() {
+                caps.record_unqualified_feature_used("output.slim_quantize");
+            }
+            // One record of the run for its receipt, its results and its batch.
+            let run_provenance = RunProvenance::new(
+                &request,
+                execution,
+                &caps.unqualified_features_used,
+                &applied_switches,
+            );
+            provenance::publish(&run_provenance);
             let t_engine_end = t0.elapsed().as_secs_f64();
             let hdf = hdf.clone();
             // Taken on this thread, which holds the hand-off; the write may run on the ensemble writer.
             let linked_inflows = fast_unsteady_2d::hydro::linked_inflows();
+            let campaign_collector = writer
+                .as_ref()
+                .and_then(|w| w.campaign_collector().cloned());
+            let async_flusher = writer.as_ref().and_then(|w| w.async_flusher().cloned());
+            let storm_index = writer.as_ref().map_or(0, |w| w.storm_index());
+            let receipt_slot = writer.as_ref().map(|w| w.receipt.clone());
+            let retained_bytes = writer.as_ref().map_or(0, |_| {
+                restart_files.iter().fold(
+                    ensemble::retained_bytes(&tree, &solved_envelopes),
+                    |bytes, (_, data)| bytes.saturating_add(data.capacity()),
+                )
+            });
+            let mesh_cache_stats = fast_unsteady_2d::mesh_cache::take_last_stats();
             let write = move || {
-                let (stage, prepared, prepare_s) = match staged {
-                    Some((stage, t, s)) => (Some(stage), Some(t), s),
-                    None => (None, None, 0.0),
+                let (stage, prepared, prepare_s, preallocated_stage_path) = match staged {
+                    Some((stage, t, s, p)) => (Some(stage), Some(t), s, p),
+                    None => (None, None, 0.0, None),
                 };
                 let t_img = Instant::now();
                 let queue_s = (t0.elapsed().as_secs_f64() - t_engine_end).max(0.0);
-                // The plan's own objects, from the open bundle. Storms of one plan start from one
-                // image; a storm's copy of it holds the same stored chunks.
-                let mut image = if args.switches.envelope_only {
-                    fast_unsteady_h5::File::default()
-                } else {
-                    let mut image = match prepared.map(Ok).unwrap_or_else(|| read_template(&b)) {
-                        Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
-                        Err(e) => return fail(1, e),
+                // Collect from the solver summaries before profile-specific transforms.
+                // Failed per-storm publications are filtered before writing the pack.
+                if let Some(collector) = &campaign_collector {
+                    if solved_envelopes.is_empty() {
+                        return fail(1, "campaign pack requires a 2D solve with peak envelopes");
+                    }
+                    let areas = solved_envelopes
+                        .into_iter()
+                        .map(|env| fast_unsteady_h5::campaign::AreaPeakRow {
+                            area: env.area,
+                            max_wse: env
+                                .maximum_water_surface
+                                .iter()
+                                .map(|&v| v as f32)
+                                .collect(),
+                            max_days: env.maximum_days.to_vec(),
+                            max_depth: env.maximum_depth.iter().map(|&v| v as f32).collect(),
+                            max_speed: env.maximum_incident_speed.map(|values| values.to_vec()),
+                        })
+                        .collect();
+                    let meta = fast_unsteady_h5::campaign::StormMeta {
+                        storm_index: storm_index as i32,
+                        plan: hdf.clone(),
+                        rain_scale: args.rain_scale.unwrap_or(1.0),
+                        exit_code: caps.omitted_outputs.exit_code() as i32,
+                        wall_seconds: t0.elapsed().as_secs_f64(),
                     };
-                    // A compact result carries no plan objects, so it has no inflow table to fill.
-                    if let Err(e) = linked_inflows.record(&mut image) {
+                    if let Err(e) = collector.record_storm(meta, areas) {
                         return fail(1, e);
                     }
-                    image
+                    if collector.pack_only {
+                        let mut receipt = json!({
+                            "schema": "fast-unsteady-solve/v1",
+                            "verdict": "collected", "storm": storm_index,
+                            "input": hdf, "output": collector.path,
+                            "output_profile": args.output_profile.as_str(),
+                            "producer": PRODUCER, "solution": "computed", "libm": libm,
+                            "engine_report": engine_report,
+                            "omitted_outputs": caps.omitted_outputs,
+                            "exit_code": caps.omitted_outputs.exit_code(),
+                        });
+                        run_provenance.record(&mut receipt);
+                        if let Some(slot) = receipt_slot {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = receipt;
+                        }
+                        return completion_code(&caps.omitted_outputs);
+                    }
+                }
+                // The plan's own objects, from the open bundle. Storms of one plan start from one
+                // image; a storm's copy of it holds the same stored chunks.
+                let mut image = match args.output_profile {
+                    OutputProfile::EnvelopeOnly => {
+                        let mut f = fast_unsteady_h5::File {
+                            attrs: match fast_unsteady_h5::image::read_open_root_attributes(
+                                &b.h5.file,
+                            ) {
+                                Ok(attrs) => attrs,
+                                Err(e) => return fail(1, e),
+                            },
+                            ..fast_unsteady_h5::File::default()
+                        };
+                        if let Some(shared) = &args.shared_geometry {
+                            f.external_links.push((
+                                "Geometry".to_owned(),
+                                shared.clone(),
+                                "/Geometry".to_owned(),
+                            ));
+                        }
+                        f
+                    }
+                    OutputProfile::FimSlim => {
+                        let tpl = match &args.shared_geometry {
+                            Some(shared) => read_external_template(&b, shared),
+                            None => read_minimal_template(&b),
+                        };
+                        let mut image = match tpl {
+                            Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
+                            Err(e) => return fail(1, e),
+                        };
+                        // Refresh root attributes from this bundle's own plan HDF so a pooled
+                        // geometry template always carries this plan's exact root metadata
+                        // (including `Projection`, `File Type`, `File Version`, `Units System`).
+                        image.attrs =
+                            match fast_unsteady_h5::image::read_open_root_attributes(&b.h5.file) {
+                                Ok(attrs) => attrs,
+                                Err(e) => return fail(1, e),
+                            };
+                        image
+                    }
+                    OutputProfile::Full | OutputProfile::FimSlimFullGeom => {
+                        let mut image = match prepared.map(Ok).unwrap_or_else(|| read_template(&b))
+                        {
+                            Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
+                            Err(e) => return fail(1, e),
+                        };
+                        // A compact result carries no plan objects, so it has no inflow table to fill.
+                        if let Err(e) = linked_inflows.record(&mut image) {
+                            return fail(1, e);
+                        }
+                        image
+                    }
                 };
                 let image_s = prepare_s + t_img.elapsed().as_secs_f64();
                 let equations = fast_unsteady_bundle::ruleset::TwoDEquations::from_plan_parameters(
@@ -2034,9 +2870,12 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                 // Only corrections the executed route applied (none on the 1D routes).
                 tree.record_corrections(&applied_corrections);
                 // A switch that is on marks the result like any other unqualified feature.
-                let mut unqualified = caps.unqualified_features_used.clone();
-                unqualified.extend(applied_switches.iter().copied());
-                tree.record_unqualified_features(&unqualified);
+                run_provenance.mark(&mut tree);
+                let unqualified: Vec<&str> = run_provenance
+                    .unqualified_features_used
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
                 let mut corrections: Vec<_> =
                     applied_corrections.into_iter().map(str::to_owned).collect();
                 corrections.extend(
@@ -2045,17 +2884,147 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                         .map(|key| format!("unqualified feature used: {key}")),
                 );
                 let (n_ds, n_groups) = (tree.datasets.len(), tree.groups.len());
+                // Series streamed during the solve hold no values in the tree; their stage places
+                // them, or nothing is published.
+                let streamed = std::mem::take(&mut tree.streamed);
+                let streamed_rows: usize = streamed.iter().map(|s| s.rows).sum();
+                let streamed_series = streamed.len();
                 tree.apply(&mut image);
+                let mut fim_slim_report = serde_json::Value::Null;
+                match args.output_profile {
+                    OutputProfile::Full => {}
+                    OutputProfile::EnvelopeOnly => {
+                        let lvl = args.slim_deflate_level.unwrap_or(1);
+                        fast_unsteady_h5::slim::optimize_envelope_storage(&mut image, lvl);
+                    }
+                    OutputProfile::FimSlim | OutputProfile::FimSlimFullGeom => {
+                        let policy = fast_unsteady_h5::slim::FimSlimPolicy {
+                            extra_series: args.extra_series.clone(),
+                            deflate_level: args
+                                .slim_deflate_level
+                                .unwrap_or(fast_unsteady_h5::slim::DEFAULT_DEFLATE_LEVEL),
+                            quantize_ft: args.slim_quantize,
+                            ..Default::default()
+                        };
+                        let beds = b
+                            .shared_geometry("h5.bed_elevations", || {
+                                let mut map = std::collections::BTreeMap::new();
+                                if let Ok((meshes, _)) = b.h5.members("Geometry/2D Flow Areas") {
+                                    for m in meshes {
+                                        let p = format!(
+                                            "Geometry/2D Flow Areas/{m}/Cells Minimum Elevation"
+                                        );
+                                        if let Ok((_, v)) = b.h5.f32_array(&p) {
+                                            map.insert(m, v);
+                                        }
+                                    }
+                                }
+                                Ok::<_, String>(map)
+                            })
+                            .ok();
+                        let stats = fast_unsteady_h5::slim::apply_fim_slim_with_beds(
+                            &mut image,
+                            &policy,
+                            beds.as_deref(),
+                        );
+                        let geom_mode = if args.output_profile == OutputProfile::FimSlimFullGeom {
+                            "full-passthrough"
+                        } else if args.shared_geometry.is_some() {
+                            "external-link"
+                        } else {
+                            "minimal-embedded"
+                        };
+                        fim_slim_report = json!({
+                            "geometry_mode": geom_mode,
+                            "shared_geometry": args.shared_geometry,
+                            "time_chunk_steps": policy.time_chunk_steps,
+                            "space_chunk_size": policy.space_chunk_size,
+                            "deflate_level": policy.deflate_level,
+                            "quantize_ft": policy.quantize_ft,
+                            "canonicalized_dry_values": stats.canonicalized_dry_values,
+                            "quantized_values": stats.quantized_values,
+                            "quantize_max_abs_err": stats.quantize_max_abs_err,
+                            "kept_series": stats.kept_series,
+                            "dropped_series": stats.dropped_series,
+                            "face_velocity_fallback_meshes": stats.face_velocity_fallback_meshes,
+                            "rechunked_datasets": stats.rechunked_datasets,
+                            "rechunked_summaries": stats.rechunked_summaries,
+                        });
+                    }
+                }
+                if let Err(e) = b.h5.verify_source() {
+                    return fail(1, e);
+                }
                 let t_w = Instant::now();
+                let local_stage_path = if let Some(p) = preallocated_stage_path {
+                    Some(p)
+                } else if let Some(ref sdir) = effective_stage_dir {
+                    match fast_unsteady_h5::flush::allocate_stage_path(sdir, &out) {
+                        Ok(p) => Some(p),
+                        Err(e) => return fail(1, e),
+                    }
+                } else {
+                    None
+                };
+                let write_target = local_stage_path.as_deref().unwrap_or(&out);
                 let staging = match stage {
-                    Some(stage) => stage.finish(&image).map(Some),
-                    None => fast_unsteady_h5::write_new(&image, &out).map(|()| None),
+                    Some(stage) => stage.finish(&image, &streamed).map(Some),
+                    None if !streamed.is_empty() => {
+                        return fail(1, "streamed 2D series without an HDF stage");
+                    }
+                    None if args.in_place && local_stage_path.is_none() => {
+                        fast_unsteady_h5::write_replace(&image, write_target).map(|()| None)
+                    }
+                    None => fast_unsteady_h5::write_new(&image, write_target).map(|()| None),
                 };
                 let staging = match staging {
                     Ok(metrics) => metrics,
                     Err(e) => return fail(1, e),
                 };
                 let write_s = t_w.elapsed().as_secs_f64();
+                let pending_flush = local_stage_path.is_some() && async_flusher.is_some();
+                let mut stage_flush_report = serde_json::Value::Null;
+                if let Some(staged_file) = local_stage_path {
+                    if let Some(flusher) = &async_flusher {
+                        let bytes = match std::fs::metadata(&staged_file) {
+                            Ok(meta) => meta.len(),
+                            Err(e) => {
+                                return fail(
+                                    1,
+                                    format!("staged result {}: {e}", staged_file.display()),
+                                );
+                            }
+                        };
+                        stage_flush_report = json!({
+                            "mode": "async-background", "bytes": bytes, "staged_path": staged_file,
+                        });
+                        if let Err(e) = flusher.submit_storm(
+                            storm_index,
+                            staged_file,
+                            out.clone(),
+                            args.in_place,
+                        ) {
+                            return fail(1, e);
+                        }
+                    } else {
+                        match fast_unsteady_h5::flush::flush_staged_file(
+                            &staged_file,
+                            &out,
+                            args.in_place,
+                        ) {
+                            Ok(rep) => {
+                                stage_flush_report = json!({
+                                    "mode": "sync-16m",
+                                    "method": rep.method,
+                                    "bytes": rep.bytes,
+                                    "flush_ms": rep.flush_ms,
+                                    "throughput_mbs": rep.throughput_mbs,
+                                });
+                            }
+                            Err(e) => return fail(1, e),
+                        }
+                    }
+                }
                 for (name, bytes) in &restart_files {
                     let path = fast_unsteady_bundle::restart_write::output_path(&out, name);
                     let write = if dw_restart_files {
@@ -2081,7 +3050,9 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                 // A restart this run wrote is not an omitted output; one it refused, skipped or
                 // withheld stays in the record and keeps exit code 4.
                 drop_written_restarts(&mut caps.omitted_outputs, restart_written);
-                let omitted_written = if caps.omitted_outputs.is_empty() {
+                // For an async flush the finalizer publishes this sidecar only after
+                // the storm HDF has reached its destination.
+                let omitted_written = if caps.omitted_outputs.is_empty() || pending_flush {
                     None
                 } else {
                     let record = serde_json::to_string_pretty(&caps.omitted_outputs).unwrap();
@@ -2099,7 +3070,7 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                 };
                 let mut receipt = json!({
                     "schema": "fast-unsteady-solve/v1",
-                    "verdict": "written",
+                    "verdict": if pending_flush { "staged" } else { "written" },
                     "producer": PRODUCER,
                     "ruleset": b.summary.ruleset,
                     "ruleset_label": ruleset,
@@ -2116,8 +3087,9 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                     "input": hdf,
                     "input_kind": b.summary.input_kind,
                     "output": out,
-                    "output_profile": if args.switches.envelope_only {"envelope-only"} else {"full"},
-                    "output_bytes": std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0),
+                    "output_profile": args.output_profile.as_str(),
+                    "output_bytes": stage_flush_report["bytes"].as_u64()
+                        .unwrap_or_else(|| std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0)),
                     "cross_sections": xs_count,
                     "results_groups": n_groups,
                     "results_datasets": n_ds,
@@ -2126,34 +3098,53 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                     "exit_code": caps.omitted_outputs.exit_code(),
                     "capabilities": caps,
                 });
+                if !fim_slim_report.is_null() {
+                    receipt["fim_slim"] = fim_slim_report;
+                }
+                if !stage_flush_report.is_null() {
+                    receipt["stage_flush"] = stage_flush_report;
+                }
+                if let Some(mc) = mesh_cache_stats {
+                    receipt["mesh_cache"] = json!({
+                        "hit": mc.cache_hit,
+                        "path": mc.cache_path,
+                        "source_sha256": mc.source_sha256,
+                        "cache_bytes": mc.cache_bytes,
+                        "digest_ms": mc.digest_ms,
+                        "load_ms": mc.load_ms,
+                        "write_ms": mc.write_ms,
+                    });
+                }
                 if let Some(m) = staging {
                     receipt["hdf_staging"] = json!({
+                        "clone_method": m.clone_method,
                         "template_bytes":m.template_bytes,"row_bytes":m.row_bytes,"row_chunks":m.rows,
+                        "streamed_series":streamed_series,"streamed_rows":streamed_rows,
                         "template_s":m.template_time.as_secs_f64(),"compress_s":m.compress_time.as_secs_f64(),
                         "row_write_s":m.row_write_time.as_secs_f64(),"drain_s":m.drain_time.as_secs_f64()});
                 }
-                record_pool_balance(&mut receipt, per_segment_pool_balance);
+                record_pool_balance(
+                    &mut receipt,
+                    per_segment_pool_balance
+                        || b.summary.ruleset
+                            == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66),
+                );
                 record_lateral_weir_switches(&mut receipt, lateral_weir_switches);
                 record_rule_switches(&mut receipt, rule_switches);
                 record_direct_rule_switches(&mut receipt, &direct_rule_switches);
                 record_core_switches(&mut receipt, core_switches);
                 receipt["cn_rounding_native"] = json!(cn_rounding_native);
                 receipt["courant_accept_native"] = json!(courant_accept_native);
-                if !applied_switches.is_empty() {
-                    receipt["assumption_switches"] = json!(applied_switches);
-                }
                 if let Some(hours) = truncated_hours {
                     receipt["truncated_hours"] = json!(hours);
                     receipt["accuracy_tier"] = json!("unqualified");
                 }
                 record_low_tailwater(&mut receipt, low_tailwater_lookup);
-                if !caps.unqualified_features_used.is_empty() {
-                    receipt["unqualified_features_used"] = json!(caps.unqualified_features_used);
-                    for key in &caps.unqualified_features_used {
-                        eprintln!(
-                            "Warning: unqualified feature used: {key}. Experimental results are for qualification only."
-                        );
-                    }
+                run_provenance.record(&mut receipt);
+                for key in &unqualified {
+                    eprintln!(
+                        "Warning: unqualified feature used: {key}. Experimental results are for qualification only."
+                    );
                 }
                 // Outputs written on an assumption no HEC-RAS run has confirmed: in the receipt and on
                 // stderr, so nobody relies on them unknowingly.
@@ -2163,12 +3154,20 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
                         eprintln!("Warning: {warning}");
                     }
                 }
-                print(&receipt);
+                if let Some(slot) = receipt_slot {
+                    receipt["storm"] = json!(storm_index);
+                    if pending_flush {
+                        print(&receipt);
+                    }
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = receipt;
+                } else {
+                    print(&receipt);
+                }
                 warn_omitted(&caps.omitted_outputs);
                 completion_code(&caps.omitted_outputs)
             };
             match writer {
-                Some(w) => w.submit(write),
+                Some(w) => w.submit(retained_bytes, write),
                 None => write(),
             }
         }
@@ -2324,7 +3323,113 @@ fn run_with_writer(argv: &[String], writer: Option<ensemble::Writer<'_>>) -> Exi
             }));
             ExitCode::SUCCESS
         }
+        advise::PROBE => match probe {
+            Some(probe) => take_steps(&args, require_intel_libm, probe),
+            None => fail(2, format!("{cmd} is started by advise --probe-steps")),
+        },
         other => fail(2, format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+/// A plan the capability report refuses: nothing was written.
+fn refused_by(caps: &CapabilityReport) -> ExitCode {
+    print(&json!({
+        "schema": "fast-unsteady-solve/v1",
+        "verdict": "refused",
+        "output_written": false,
+        "libm": null,
+        "refusals": caps.refusals().collect::<Vec<_>>(),
+    }));
+    ExitCode::from(3)
+}
+
+/// The solver of a 2D plan, the one asked for or the build's own, and why; `None` in a build
+/// without any.
+fn two_d_backend(args: &Args) -> Option<(Backend, &'static str)> {
+    if let Some(name) = args.backend.as_deref() {
+        let backend = Backend::parse(name).expect("--solver is validated");
+        return Some((backend, "--solver"));
+    }
+    if Backend::Mkl.available() {
+        return Some((Backend::Mkl, "default"));
+    }
+    Backend::Faer.available().then_some((
+        Backend::Faer,
+        "default fallback: this build has no linked oneMKL",
+    ))
+}
+
+/// The process of one probe of `advise`: the plan passes the checks of `solve`, takes the steps
+/// that are asked for and leaves their record. There is no result here to write, whatever comes
+/// of the steps: [`fast_unsteady_2d::route::probe`] returns none.
+fn take_steps(args: &Args, require_intel_libm: bool, probe: step_stats::Probe) -> ExitCode {
+    use fast_unsteady_2d::route;
+    let [hdf] = args.positional.as_slice() else {
+        return fail(2, "a probe takes one plan HDF");
+    };
+    if args.out.is_some() || args.placeholder || args.ic_oracle.is_some() {
+        return fail(
+            2,
+            "a probe has no result: no --out, --placeholder or --ic-oracle",
+        );
+    }
+    let b = match Bundle::open_shared(Path::new(hdf), args.x.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return bundle_error(e),
+    };
+    let (caps, planned) = match dispatch::assess(&b, args.dispatch_options()) {
+        Ok(assessed) => assessed,
+        Err(e) => return fail(1, e),
+    };
+    let Some(planned) = planned else {
+        return refused_by(&caps);
+    };
+    let Route::TwoD(engine) = planned else {
+        let key = route::PROBE_ROUTE_KEY;
+        let detail = format!("{key}: only the steps of a 2D plan can be probed");
+        return refused_at_solve(&None, planned, detail);
+    };
+    if require_intel_libm {
+        let source = match libm::try_source() {
+            Ok(source) => source,
+            Err(e) => return fail(1, e),
+        };
+        let two_d_pow = fast_unsteady_2d::libm_source();
+        let missing = missing_intel_libm(&source, Some(&two_d_pow));
+        if !missing.is_empty() {
+            return intel_libm_refused(&libm_report(&source, Some(&two_d_pow)), &missing);
+        }
+    }
+    let Some((backend, _)) = two_d_backend(args) else {
+        return refused_at_solve(&None, planned, "no 2D solver".into());
+    };
+    let dw_opt_ins = recorded_dw_opt_ins(&caps.unqualified_features_used);
+    let switches = args.route_switches();
+    match route::probe(
+        &b,
+        engine,
+        backend,
+        args.threads,
+        dw_opt_ins,
+        switches,
+        probe,
+    ) {
+        Ok(ended) => {
+            if let Err(e) = b.h5.verify_source() {
+                return fail(1, e);
+            }
+            print(&json!({
+                "schema": "fast-unsteady-probe/v1",
+                "verdict": "probed",
+                "output_written": false,
+                "ended": ended,
+                "engine": engine.name(),
+                "solver": solver_ran(backend),
+                "threads": args.threads,
+            }));
+            ExitCode::SUCCESS
+        }
+        Err(e) => refused_at_solve(&None, planned, e),
     }
 }
 
@@ -2339,7 +3444,8 @@ fn recorded_dw_opt_ins(used: &[&str]) -> DwOptIns {
 }
 
 /// Records in a solve receipt which storage-area balance the run used: `true` is the
-/// per-segment form (static-confirmed, ungraded), `false` the default.
+/// per-segment form, `false` the summed one. HEC-RAS 6.6 plans always use the per-segment form;
+/// 7.0 plans use it with its switch only (static-confirmed, ungraded).
 fn record_pool_balance(receipt: &mut serde_json::Value, per_segment: bool) {
     receipt["per_segment_pool_balance"] = json!(per_segment);
 }
@@ -2354,7 +3460,8 @@ fn record_lateral_weir_switches(receipt: &mut serde_json::Value, switches: Later
 fn record_rule_switches(receipt: &mut serde_json::Value, switches: RuleSwitches) {
     receipt["face_split_intel_powf"] = json!(switches.face_split_intel_powf);
     receipt["warmup_weight_intel_powf"] = json!(switches.warmup_weight_intel_powf);
-    receipt["cap_warmup_step"] = json!(switches.cap_warmup_step);
+    receipt["cap_warmup_step"] = json!(true);
+    receipt["cap_warmup_step_requested"] = json!(switches.cap_warmup_step);
     receipt["zero_initial_weir_flow"] = json!(switches.zero_initial_weir_flow);
     receipt["same_mesh_culvert"] = json!(switches.same_mesh_culvert);
     receipt["same_mesh_weir_equation"] = json!(switches.same_mesh_weir_equation);
@@ -2451,6 +3558,54 @@ mod tests {
 
     /// The oneMKL thread count is `--threads` unless the environment override gives a count.
     #[test]
+    fn output_policy_rejects_lossy_plan_replacement_and_non_full_si() {
+        for profile in ["fim-slim", "fim-slim-full-geom", "envelope-only"] {
+            assert!(parse(&argv(&["p.hdf", "--in-place", "--output-profile", profile])).is_err());
+        }
+        assert!(check_output_policy(false, false, false, true).is_err());
+        assert!(check_output_policy(true, false, true, true).is_err());
+        assert!(check_output_policy(true, true, false, true).is_ok());
+        assert!(check_output_policy(false, false, true, false).is_ok());
+    }
+
+    #[test]
+    fn only_default_or_auto_select_certified_pcg() {
+        for name in ["mkl", "faer", "direct", "auto"] {
+            let a = parse(&argv(&[
+                "p.hdf",
+                "--solver",
+                name,
+                "--linear-solver",
+                "auto",
+            ]))
+            .unwrap();
+            assert_eq!(a.route_switches().force_direct, name != "auto");
+        }
+        assert!(
+            !parse(&argv(&["p.hdf"]))
+                .unwrap()
+                .route_switches()
+                .force_direct
+        );
+        assert!(parse(&argv(&["p.hdf", "--solver", "auto", "--solver", "mkl"])).is_err());
+    }
+
+    #[test]
+    fn help_is_scoped_to_the_requested_command() {
+        assert!(
+            !command_help("solve")
+                .unwrap()
+                .contains("fast-unsteady solve-ensemble")
+        );
+        assert!(
+            command_help("solve-ensemble")
+                .unwrap()
+                .contains("--bundles")
+        );
+        assert!(command_help("unknown").is_none());
+    }
+
+    #[test]
     fn the_mkl_thread_request_follows_threads_or_the_override() {
         assert_eq!(mkl_thread_request(8, None), Ok(8));
         assert_eq!(mkl_thread_request(8, Some(String::new())), Ok(8));
@@ -2503,6 +3658,7 @@ mod tests {
         use fast_unsteady_2d::route::{QUALIFICATION_EVIDENCE, QUALIFIED_FORM, QualifiedAdmission};
         let report = qualified_form_report(Some(QualifiedAdmission {
             switch: "RAIN_COURANT",
+            rule_set: "HEC-RAS 7.0",
             form: QUALIFIED_FORM,
             evidence: QUALIFICATION_EVIDENCE,
         }));
@@ -2706,7 +3862,8 @@ mod tests {
             record_rule_switches(&mut receipt, switches);
             assert_eq!(receipt["face_split_intel_powf"], json!(on));
             assert_eq!(receipt["warmup_weight_intel_powf"], json!(!on));
-            assert_eq!(receipt["cap_warmup_step"], json!(on));
+            assert_eq!(receipt["cap_warmup_step"], json!(true));
+            assert_eq!(receipt["cap_warmup_step_requested"], json!(on));
             assert_eq!(receipt["zero_initial_weir_flow"], json!(!on));
             assert_eq!(receipt["same_mesh_culvert"], json!(on));
             assert_eq!(receipt["same_mesh_weir_equation"], json!(!on));

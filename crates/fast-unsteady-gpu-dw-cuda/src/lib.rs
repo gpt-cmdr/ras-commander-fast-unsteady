@@ -18,7 +18,9 @@ pub mod backend;
 pub mod devices;
 pub mod dw_vram;
 pub mod ensemble;
+pub mod io_ring;
 pub mod loader;
+pub mod precision;
 pub mod solver;
 pub mod swe_vram;
 pub mod vram;
@@ -29,25 +31,33 @@ pub use devices::{
     set_session_devices,
 };
 pub use dw_vram::{
-    DRY_STEP_REFRESH_KIND, DryStepMode, DwVramCurveNumber, DwVramMeshInput, DwVramStepInput,
-    GpuVramDwSession, GpuVramDwStats, VelocityEnvelopeMode, record_velocity_envelope_mode,
-    vram_dw_available, vram_dw_env_enabled, vram_dw_env_forced, vram_dw_stats,
+    DRY_STEP_REFRESH_KIND, DryStepMode, DwSnapshotLayout, DwVramCurveNumber, DwVramMeshInput,
+    DwVramStepInput, GpuVramDwSession, GpuVramDwStats, VelocityEnvelopeMode,
+    record_velocity_envelope_mode, vram_dw_available, vram_dw_env_enabled, vram_dw_env_forced,
+    vram_dw_stats,
 };
 pub use ensemble::{
     CudaEnsConfig, CudaEnsHierarchyInfo, CudaEnsSolveInfo, ENS_ABI_VERSION, ENS_MAX_BATCH,
     EnsLayout, EnsembleSolver,
 };
+pub use io_ring::{
+    GPU_IO_ENV, GpuIoStats, IO_SLOTS, IoRing, IoRow, async_io_enabled, gpu_io_stats,
+    record_async_session, record_slot_wait,
+};
 pub use loader::{
     AgmgLibrary, CudaDeviceInfo, CudaDwConfig, CudaDwDeviceStats, CudaDwFluxBc, CudaDwMeshDesc,
     CudaDwNormalDepthBc, CudaDwSolverStats, CudaDwStageBc, CudaDwStepInput, CudaDwStepOutput,
-    CudaHierarchyStats, CudaSolveConfig, CudaSolveInfo, CudaSweBoundaryFace, CudaSweStepOutput,
-    FfiStatus, LIBRARY_STEM, SWE_BC_CONNECTION, SWE_BC_FLOW, SWE_BC_NORMAL, SWE_BC_STAGE,
-    concurrent_sessions, set_concurrent_sessions,
+    CudaDwTransfer, CudaDwVolumeAudit, CudaHierarchyStats, CudaSolveConfig, CudaSolveInfo,
+    CudaSweBoundaryFace, CudaSweStepOutput, DW_LINK_FULL, DW_LINK_LOCAL, DW_LINK_RESUME,
+    DW_LINK_START, DW_SECTION_CUT, DW_SECTION_OWN, DW_SECTION_PRESCRIBED, DwLinkEvaluation,
+    DwSections, FfiStatus, GpuSweSnapshot, LIBRARY_STEM, SWE_BC_CONNECTION, SWE_BC_FLOW,
+    SWE_BC_NORMAL, SWE_BC_STAGE, concurrent_sessions, set_concurrent_sessions,
 };
+pub use precision::GpuPrecision;
 pub use solver::{GpuAmgOptions, GpuAmgSpdSolver, GpuAmgStats, configure, options, stats};
 pub use swe_vram::{
-    GpuVramSweSession, GpuVramSweStats, SweVramControls, SweVramMesh, SweVramState,
-    vram_swe_available, vram_swe_stats,
+    GpuVramSweSession, GpuVramSweStats, SweEnvelope, SweEnvelopeDetail, SweSnapshotLayout,
+    SweVramControls, SweVramMesh, SweVramState, SweWatch, vram_swe_available, vram_swe_stats,
 };
 pub use vram::{VRAM_RESIDENT_ENV, vram_resident_request, vram_resident_request_in};
 

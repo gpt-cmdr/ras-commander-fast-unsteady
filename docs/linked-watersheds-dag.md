@@ -102,7 +102,6 @@ and prints the solves and links it would run. A graph that is understood but not
 | `dag.interval_mismatch` | The hydrographs that feed one line are not on one time grid. |
 | `dag.window_not_covered` | The upstream run does not cover the downstream simulation window. |
 | `dag.node_not_2d` | The plan has 1D cross sections. |
-| `dag.reference_line_on_vram` | `--solver gpu-amg-vram` does not sample reference lines. |
 
 ### Cycles
 
@@ -140,6 +139,16 @@ few kilobytes, so a full device or job limit cannot block the graph.
 `--threads`; with `--solver gpu-amg-vram`, where device memory is the limit, it is every solve.
 Overlapping solves share the machine. On a machine with no idle cores, or on one GPU, `stream`
 gains little over `wave`.
+
+`--cpu-workers W` replaces `--jobs` for CPU solvers: at most W solves run at once, each with its own
+`--cpu-threads-per-worker T` threads, bound to cores by `--cpu-pin auto|ccd|none` as in
+`solve-ensemble`. The factorizations of different solves then share no thread pool.
+The results are the bits of a sequential graph. That holds for any T from 2 up; faer with one thread
+adds in another order, in every mode, so T = 1 matches a sequential graph with one thread.
+
+On an 8-core node, one hour of three linked basins (1.3 million cells together) with four storms took
+84 s with `--cpu-workers 4 --cpu-threads-per-worker 2`, 100 s with the best `--jobs` setting tried and
+160 s in sequence. Pinning made no difference there; the node has a single L3 cache.
 
 When a solve fails, the solves downstream of it do not run, or stop without writing a result.
 Other branches go on. The exit code is 0 when every solve exits 0 or 4, else 1.
@@ -195,7 +204,7 @@ DSS.
 - 2D-only plans. A link carries flow, not stage: the downstream water level does not act on the
   upstream model.
 - The upstream hydrograph must start no later and end no earlier than the downstream window.
-- Taking the flow of a reference line writes the reference output of the upstream solve, as
+- Taking the flow of a reference line requires the reference output of the upstream solve, as
   `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT=1` does. The other results are unchanged.
 - No DSS file is written. A plan that asks for one is reported as before
   ([omitted outputs](omitted-outputs.md)).
@@ -232,8 +241,8 @@ through files are those of `--dag-mode sequential`.
   outcome.
 - Four storms with different inflows (peaks at the link of 117, 119, 491 and 883 cfs) went through
   the two-model chain at once in `wave` and `stream`; each matched its own chain through files.
-- The GPU chain needed `FAST_UNSTEADY_GPU_AMG_MAX_ITERS=1000`. With the default limit the second
-  model stops without converging, in `solve` as in `solve-dag`.
+- The GPU chain needed a limit of 1,000 iterations, now the default. With the earlier default of 100
+  the second model stopped without converging, in `solve` as in `solve-dag`.
 - A GPU result is compared with a run on the same card. Different cards need not give the same
   bits.
 

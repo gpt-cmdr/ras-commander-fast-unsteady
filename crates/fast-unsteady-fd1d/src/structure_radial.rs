@@ -65,6 +65,8 @@ pub(crate) struct RadialGate {
     pub(crate) orifice: f32,
     pub(crate) sill: Ogee,
     pub(crate) exponents: Option<RadialExponents>,
+    /// As for [`SluiceBroad::energy_tail`].
+    pub(crate) energy_tail: bool,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -99,6 +101,8 @@ impl RadialFlow {
 pub(crate) struct CenterlineSluice {
     pub(crate) free_coefficient: f32,
     pub(crate) submerged_coefficient: f32,
+    /// As for [`SluiceBroad::energy_tail`].
+    pub(crate) energy_tail: bool,
 }
 
 impl CenterlineSluice {
@@ -138,7 +142,9 @@ impl CenterlineSluice {
             let submerged = if fraction > START_SUBMERGENCE {
                 let stage_difference = headwater - tailwater;
                 let energy_ratio = (tail_energy - gate.invert).max(0.0) / head;
-                let difference = if energy_ratio > 0.95 {
+                let difference = if self.energy_tail {
+                    headwater - tail_energy
+                } else if energy_ratio > 0.95 {
                     let weight = interpolate(0.95, 1.0, energy_ratio, 0.0, 1.0).clamp(0.0, 1.0);
                     (headwater - tail_energy) * weight + (1.0 - weight) * stage_difference
                 } else {
@@ -228,6 +234,11 @@ pub(crate) struct SluiceBroad {
     /// Opt-in (`structure.inline_gate_regimes`): evaluate the closed, sill, blended and
     /// submerged regimes with [`SluiceBroad::evaluate_regimes`] instead of stopping the solve.
     pub(crate) regimes: bool,
+    /// The plan's gate submergence decay exponent, a power on the sill's submergence factor.
+    pub(crate) decay: f32,
+    /// The submerged orifice takes its head to the tailwater energy instead of the tailwater
+    /// surface (6.6 rule set).
+    pub(crate) energy_tail: bool,
 }
 
 /// Qualification switch for the regime law of an opted-in broad-crested sluice: `centerline`
@@ -371,7 +382,11 @@ impl SluiceBroad {
         };
         let area_root = root * gate.width * opening;
         let fraction = (tailwater - gate.invert).max(0.0) / head;
-        let difference = headwater - tailwater;
+        let difference = if self.energy_tail {
+            headwater - tail_energy
+        } else {
+            headwater - tailwater
+        };
         let free = || {
             // Grouped as in `evaluate`, so free flow is the same to the bit.
             let scale = root * self.free_coefficient * gate.width;
@@ -385,7 +400,14 @@ impl SluiceBroad {
         // `coefficient * area_root * sqrt(scale * difference)`, with its stage slopes.
         let submerged = |coefficient: f32, scale: f32| {
             if difference > LEAST_HEAD {
-                let discharge = coefficient * area_root * powf(scale * difference, 0.5);
+                let discharge = if self.energy_tail {
+                    // The order of operations that gives the 6.6 results bitwise.
+                    let twice = STANDARD_GRAVITY + STANDARD_GRAVITY;
+                    let area = coefficient * gate.width * opening;
+                    area * powf(twice * scale * difference, 0.5)
+                } else {
+                    coefficient * area_root * powf(scale * difference, 0.5)
+                };
                 let slope = (0.5 * discharge) / difference;
                 RadialFlow {
                     discharge,
@@ -423,14 +445,16 @@ impl SluiceBroad {
             } else {
                 crate::weir_submergence::blended_ratio(gate.invert, head, tailwater, tail_energy)
             };
-            let discharge = gate.coefficient
-                * crate::weir_submergence::broad_crest_factor(ratio)
-                * gate.width
-                * powf(head, 1.5);
+            let mut factor = crate::weir_submergence::broad_crest_factor(ratio);
+            if self.decay != 1.0 {
+                factor = powf(factor, self.decay);
+            }
+            let discharge = gate.coefficient * factor * gate.width * powf(head, 1.5);
             let weir = RadialFlow {
                 discharge,
                 upstream_slope: (1.5 * discharge) / head,
-                needs_difference: fraction > 0.75,
+                // A drowned gate that passes nothing asks HEC-RAS 6.6 for no slopes.
+                needs_difference: fraction > 0.75 && !(self.energy_tail && discharge == 0.0),
                 ..RadialFlow::default()
             };
             if head > opening && sluice.discharge > 0.0 {
@@ -508,7 +532,9 @@ impl RadialGate {
         let mut submerged = RadialFlow::default();
         if head > opening && fraction > 0.67 {
             let energy_ratio = (tail_energy - gate.invert).max(0.0) / head;
-            let difference = if energy_ratio > 0.95 {
+            let difference = if self.energy_tail {
+                energy_difference
+            } else if energy_ratio > 0.95 {
                 let weight = interpolate(0.95, 1.0, energy_ratio, 0.0, 1.0).clamp(0.0, 1.0);
                 energy_difference * weight + (1.0 - weight) * head_difference
             } else {
@@ -586,6 +612,7 @@ mod tests {
     const SLUICE: CenterlineSluice = CenterlineSluice {
         free_coefficient: 0.65,
         submerged_coefficient: 0.8,
+        energy_tail: false,
     };
     const GRAVITY: f32 = 32.174;
 
@@ -630,6 +657,8 @@ mod tests {
         standard_gravity: false,
         orifice_coefficient: 0.8,
         regimes: false,
+        decay: 1.0,
+        energy_tail: false,
     };
 
     #[test]
@@ -665,6 +694,41 @@ mod tests {
             drowned.discharge
         );
         assert!(drowned.downstream_slope < 0.0);
+    }
+
+    #[test]
+    fn a_6_6_broad_sluice_uses_the_tail_energy_and_the_plan_exponent() {
+        let gate = OpenAirOverflow {
+            width: 7.0,
+            height: 15.0,
+            invert: 590.0,
+            count: 1,
+            coefficient: 3.0,
+        };
+        let legacy = SluiceBroad {
+            regimes: true,
+            energy_tail: true,
+            ..BROAD
+        };
+        // The submerged orifice loses its head to the tailwater energy, not to its surface.
+        let flow = legacy.evaluate_regimes(gate, 2.0, 610.0, 607.0, 608.0, GRAVITY);
+        let orifice = 0.8 * 7.0 * 2.0 * (2.0 * GRAVITY * 2.0).sqrt();
+        assert!((flow.discharge - orifice).abs() < 1e-2);
+        // The exponent is a power on the submergence factor of the sill.
+        let decayed = SluiceBroad {
+            decay: 3.0,
+            ..legacy
+        };
+        let sill =
+            |law: SluiceBroad| law.evaluate_regimes(gate, 15.0, 600.0, 599.0, 599.0, GRAVITY);
+        let free = 3.0 * 7.0 * 10.0_f32.powf(1.5);
+        let factor = sill(legacy).discharge / free;
+        assert!(0.0 < factor && factor < 1.0);
+        assert!((sill(decayed).discharge / free - factor.powi(3)).abs() < 1e-5);
+        // A drowned gate that passes nothing asks for no slopes.
+        let drowned = legacy.evaluate_regimes(gate, 15.0, 600.0, 600.0, 600.0, GRAVITY);
+        assert_eq!(drowned.discharge, 0.0);
+        assert!(!drowned.needs_difference);
     }
 
     #[test]

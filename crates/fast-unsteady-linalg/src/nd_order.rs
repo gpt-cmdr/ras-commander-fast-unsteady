@@ -744,6 +744,7 @@ fn coarsen_hem(g: &Graph, visit: Visit) -> (Graph, Vec<u32>) {
 }
 
 /// Multi-start Greedy Graph Growing Partitioning (GGGP) + conversion to vertex separator.
+#[allow(clippy::needless_range_loop)]
 fn initial_bisect(
     g: &Graph,
     params: &NdParams,

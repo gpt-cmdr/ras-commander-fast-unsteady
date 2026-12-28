@@ -162,8 +162,8 @@ fn chippewa_prototype_comparison() {
                 name: &a.name,
                 cell_count: r.cell_count,
                 face_count: r.face_count,
-                water_surface: &r.water_surface,
-                face_velocity: &r.face_velocity,
+                water_surface: (&r.water_surface).into(),
+                face_velocity: (&r.face_velocity).into(),
             })
             .collect();
         let mut tree = fixed_step_series(

@@ -519,6 +519,7 @@ impl LateralCoupledModel {
             )?,
         }
         laterals.write_series(&mut tree);
+        fast_unsteady_results::twod::add_compute_messages(&mut tree);
         Ok(tree)
     }
 }
@@ -713,6 +714,11 @@ pub(in crate::model) fn append_mesh_outputs(tree: &mut ResultsTree, mesh: Result
             .into_iter()
             .filter(|dataset| mesh_path(&dataset.name)),
     );
+    tree.streamed.extend(
+        mesh.streamed
+            .into_iter()
+            .filter(|streamed| mesh_path(&streamed.path)),
+    );
 }
 
 /// The faces in link order and their wetted crest-call areas for DW velocity reporting.
@@ -752,6 +758,7 @@ fn label_crossings(nodes: &mut [String], crossings: &[CrossingNode]) -> Result<(
         let suffix = match crossing.kind {
             CrossingKind::Bridge => "BR",
             CrossingKind::Culvert => "CV",
+            CrossingKind::MultipleOpening => "MO",
         };
         let label = nodes
             .get_mut(crossing.node)
@@ -856,5 +863,49 @@ mod crossing_labels {
             rows[1], coupled[1],
             "the standalone writer names the node differently"
         );
+    }
+}
+
+#[cfg(test)]
+mod mesh_outputs {
+    use super::append_mesh_outputs;
+    use fast_unsteady_h5::build::{f32_dataset, f32_streamed_dataset};
+    use fast_unsteady_h5::stage::Streamed;
+    use fast_unsteady_results::{BASE_TS, ResultsTree};
+
+    /// A streamed 2D series keeps its `Streamed` entry when the mesh tree is appended, beside
+    /// its valueless dataset; the mesh tree's 1D series, streamed or not, are dropped.
+    #[test]
+    fn streamed_mesh_series_survive_beside_their_datasets() {
+        let area = format!("{BASE_TS}/2D Flow Areas/A");
+        let (ws, flow) = (format!("{area}/Water Surface"), format!("{area}/Face Flow"));
+        let river = format!("{BASE_TS}/Cross Sections/Flow");
+        let streamed = |path: &str, generation| Streamed {
+            path: path.into(),
+            generation,
+            rows: 2,
+            width: 60_000,
+        };
+        let mut tree = ResultsTree::default();
+        let mesh = ResultsTree {
+            groups: vec![
+                (area.clone(), Vec::new()),
+                (format!("{BASE_TS}/Cross Sections"), Vec::new()),
+            ],
+            datasets: vec![
+                f32_streamed_dataset(&ws, &[2, 60_000], Vec::new()),
+                f32_dataset(&river, &[1], &[2.0], Vec::new()),
+                f32_streamed_dataset(&flow, &[2, 60_000], Vec::new()),
+            ],
+            hard_links: Vec::new(),
+            streamed: vec![streamed(&river, 1), streamed(&ws, 2), streamed(&flow, 3)],
+        };
+        append_mesh_outputs(&mut tree, mesh);
+        assert_eq!(tree.streamed, [streamed(&ws, 2), streamed(&flow, 3)]);
+        let names: Vec<_> = tree.datasets.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, [ws.as_str(), flow.as_str()]);
+        assert!(tree.datasets.iter().all(|d| d.data.is_empty()));
+        let groups: Vec<_> = tree.groups.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(groups, [area.as_str()]);
     }
 }

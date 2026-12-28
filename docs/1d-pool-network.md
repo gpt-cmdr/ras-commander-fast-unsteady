@@ -1,8 +1,9 @@
 # Storage areas in a 1D network
 
-`--allow-unqualified-feature geometry.pool_network` runs a 1D finite-difference plan that joins one
-river with several storage areas. Without the opt-in such a plan is refused under
-`geometry.storage_areas` and `geometry.structures`. The result reports `unqualified`.
+A 1D finite-difference plan can join one river with several storage areas. A plan compiled by HEC-RAS
+6.6 runs [by default](#hec-ras-66). A 7.0 plan needs
+`--allow-unqualified-feature geometry.pool_network` and its result reports `unqualified`; without the
+opt-in it is refused under `geometry.storage_areas` and `geometry.structures`.
 
 ## Admitted form
 
@@ -170,3 +171,25 @@ The rule was identified on p06 rebuilt with one-second output and with settings 
 gives the native iteration count on every stalled step, except near steps 7126 to 7131, 7643 and 10510,
 where the stages already differ by a float32 step. Two variants of the count give the same result on
 all of these runs, so the data cannot tell them apart.
+
+## HEC-RAS 6.6
+
+A plan compiled by HEC-RAS 6.6 runs without an opt-in. The form is wider than the 7.0 one: one lateral
+weir is enough, lateral weirs may have culverts, a connection between two storage areas may be a weir
+rated by the geometry preprocessor, and a storage area may lack a starting level. The rules that
+differ from 7.0.2 are in the [rule table](rulesets.md#rule-differences): crest points at every attached
+section, the river mean of a whole crest piece in reverse flow, and a storage balance that rounds segment
+by segment.
+
+Why it is admitted, when the 7.0 network is not:
+
+- With 20-second output, every river section of BaldEagleDamBrk p04 is bitwise for the first 7,142 of
+  its 15,120 steps, 39 of 84 hours.
+- After that the levels differ by one float32 step (0.00006 ft). RS 35300 is then a nearly drowned weir,
+  with 0.04 ft between the two levels. That one step moves its flow by 2 to 37 cfs from one step to
+  the next, up to 1.5 % of the peak. No water level in the hourly output differs by more than 0.00025 ft.
+- BaldEagleDamBrk p05 and Baxter p02 are L2 over the whole plan.
+
+So a 6.6 plan of this form can miss the 0.001 flow limit on a nearly drowned lateral weir or storage
+connection, as p04 does, while its water levels hold. Such a miss cannot be closed by a rule: both
+programs solve the same equations from levels that differ in their last digit.

@@ -257,3 +257,38 @@ fn plans_compiled_at_different_times_are_on_one_mesh() {
     }
     assert_eq!(pool.stats().geometries, 4);
 }
+
+/// The byte record of a group ([`fast_unsteady_bundle::hdf::H5::canonical`]) is equal exactly
+/// where the comparison finds no difference, and leaves out only what the caller names.
+#[test]
+fn a_group_record_changes_with_every_value_and_attribute_it_holds() {
+    let scratch = Scratch::new("canonical");
+    let record = |file: &File, name: &str, skip: &dyn Fn(&str, Option<&str>) -> bool| {
+        let path = scratch.0.join(name);
+        write_new(file, &path).expect("write plan");
+        let h5 = fast_unsteady_bundle::hdf::H5::open(&path).expect("open plan");
+        let mut out = Vec::new();
+        for root in ["Plan Data", "Event Conditions", "Absent"] {
+            h5.canonical(root, skip, &mut out).expect("record");
+        }
+        out
+    };
+    let all = |_: &str, _: Option<&str>| false;
+    let base = record(&plan(&[1.0, 2.0], &[3.0, 4.0]), "a.hdf", &all);
+    // Another mesh is outside the recorded groups.
+    let mesh = record(&plan(&[1.0, 5.0], &[3.0, 4.0]), "b.hdf", &all);
+    assert_eq!(base, mesh);
+    let flow = plan(&[1.0, 2.0], &[3.0, 5.0]);
+    assert_ne!(base, record(&flow, "c.hdf", &all));
+    let mut titled = plan(&[1.0, 2.0], &[3.0, 4.0]);
+    titled.group_attrs[0].1[0] = attr_str("Plan Name", "Renamed..");
+    assert_ne!(base, record(&titled, "d.hdf", &all));
+
+    let labels = |_: &str, name: Option<&str>| name == Some("Plan Name");
+    let base = record(&plan(&[1.0, 2.0], &[3.0, 4.0]), "e.hdf", &labels);
+    assert_eq!(base, record(&titled, "f.hdf", &labels));
+    assert_ne!(base, record(&flow, "g.hdf", &labels));
+    let events = |path: &str, name: Option<&str>| name.is_none() && path == "Event Conditions";
+    let base = record(&plan(&[1.0, 2.0], &[3.0, 4.0]), "h.hdf", &events);
+    assert_eq!(base, record(&flow, "i.hdf", &events));
+}

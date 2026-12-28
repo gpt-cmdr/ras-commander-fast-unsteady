@@ -1,5 +1,6 @@
-//! Little-endian binary encoding of the state a diffusion-wave step carries to the next one,
-//! for the opt-in slab checkpoints (`model::slab`).
+//! Little-endian binary encoding of the state a step carries to the next one, for the opt-in
+//! diffusion-wave slab checkpoints (`model::slab`) and SWE-ELM warm-up fork
+//! (`swe_elm::warmup_fork`).
 //!
 //! Every value is written with its exact bits, so a state that is saved and loaded continues
 //! the run it came from.
@@ -9,6 +10,11 @@
 pub(crate) struct Writer(pub(crate) Vec<u8>);
 
 impl Writer {
+    /// A byte string with its length.
+    pub(crate) fn bytes(&mut self, value: &[u8]) {
+        self.u64(value.len() as u64);
+        self.0.extend_from_slice(value);
+    }
     pub(crate) fn u64(&mut self, value: u64) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
@@ -32,6 +38,21 @@ impl Writer {
             self.0.extend_from_slice(&value.to_bits().to_le_bytes());
         }
     }
+}
+
+/// A 128-bit digest of `bytes` (FNV-1a over 8-byte words, then the length). It names and checks
+/// records within one process; it is no defence against a forged one.
+pub(crate) fn digest(bytes: &[u8]) -> u128 {
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    let mut eat = |word: u64| hash = (hash ^ u128::from(word)).wrapping_mul(PRIME);
+    for chunk in bytes.chunks(8) {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        eat(u64::from_le_bytes(word));
+    }
+    eat(bytes.len() as u64);
+    hash
 }
 
 /// Reads values back in the order they were written.

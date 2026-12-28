@@ -70,8 +70,9 @@ pub const FAMILY_REFERENCE_OUTPUT: &str = "reference_output";
 /// The `output` names of [`FAMILY_REFERENCE_OUTPUT`].
 pub const REFERENCE_LINES_OUTPUT: &str = "reference_lines";
 pub const REFERENCE_POINTS_OUTPUT: &str = "reference_points";
-const REASON_REFERENCE_OUTPUT: &str = "fast-unsteady does not write the reference line or \
-reference point series this plan requests. The other datasets in the results HDF are not affected.";
+const REASON_REFERENCE_OUTPUT: &str = "this run does not write the reference line or reference \
+point series the plan requests: its route has no writer for them, or \
+FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT is 0. The other datasets in the results HDF are not affected.";
 
 const SOURCE_BOUNDARY_SIDECAR: &str = "boundary_sidecar";
 const SOURCE_PLAN_TEXT: &str = "plan_text";

@@ -25,6 +25,8 @@ struct Reader<'a> {
     file: &'a Hdf5File,
     /// Copy chunks as stored instead of decoding them into `Dataset::data`.
     passthrough: bool,
+    /// When true, keep only the minimal mapping geometry & plan metadata (see [`crate::slim`]).
+    minimal_geometry: bool,
     image: File,
     addresses: HashMap<u64, String>,
     exclude: Vec<String>,
@@ -62,40 +64,44 @@ fn validate_fixed_type(datatype: &Datatype, what: &str) -> Result<()> {
     }
 }
 
+fn decode_attributes(owner: &str, attrs: Vec<RawAttribute>) -> Result<Vec<Attr>> {
+    attrs
+        .into_iter()
+        .map(|item| {
+            let (msg, datatype) = item.into_parts();
+            let what = format!("{owner}@{}", msg.name);
+            validate_fixed_type(&msg.datatype, &what)?;
+            if msg.dataspace.dataspace_type == DataspaceType::Null {
+                return Err(Error::new(format!("{what}: null attribute dataspace")));
+            }
+            let shape = (msg.dataspace.dataspace_type == DataspaceType::Simple)
+                .then_some(msg.dataspace.dims.clone());
+            let count = shape.as_deref().unwrap_or_default().iter().product::<u64>() as usize;
+            let dtype = encoded(&datatype, &what)?;
+            let width = match &dtype {
+                H5Type::Encoded { width, .. } => *width as usize,
+                _ => unreachable!(),
+            };
+            let expected = count
+                .checked_mul(width)
+                .ok_or_else(|| Error::new(format!("{what}: oversized attribute")))?;
+            let bytes = msg
+                .raw_data
+                .get(..expected)
+                .ok_or_else(|| Error::new(format!("{what}: short attribute payload")))?;
+            Ok(Attr {
+                name: msg.name,
+                dtype,
+                shape,
+                values: Values::Bytes(bytes.to_vec()),
+            })
+        })
+        .collect()
+}
+
 impl Reader<'_> {
     fn attributes(&self, owner: &str, attrs: Vec<RawAttribute>) -> Result<Vec<Attr>> {
-        attrs
-            .into_iter()
-            .map(|item| {
-                let (msg, datatype) = item.into_parts();
-                let what = format!("{owner}@{}", msg.name);
-                validate_fixed_type(&msg.datatype, &what)?;
-                if msg.dataspace.dataspace_type == DataspaceType::Null {
-                    return Err(Error::new(format!("{what}: null attribute dataspace")));
-                }
-                let shape = (msg.dataspace.dataspace_type == DataspaceType::Simple)
-                    .then_some(msg.dataspace.dims.clone());
-                let count = shape.as_deref().unwrap_or_default().iter().product::<u64>() as usize;
-                let dtype = encoded(&datatype, &what)?;
-                let width = match &dtype {
-                    H5Type::Encoded { width, .. } => *width as usize,
-                    _ => unreachable!(),
-                };
-                let expected = count
-                    .checked_mul(width)
-                    .ok_or_else(|| Error::new(format!("{what}: oversized attribute")))?;
-                let bytes = msg
-                    .raw_data
-                    .get(..expected)
-                    .ok_or_else(|| Error::new(format!("{what}: short attribute payload")))?;
-                Ok(Attr {
-                    name: msg.name,
-                    dtype,
-                    shape,
-                    values: Values::Bytes(bytes.to_vec()),
-                })
-            })
-            .collect()
+        decode_attributes(owner, attrs)
     }
 
     /// Records the object's address; returns false (and records a hard link) when the object was
@@ -113,6 +119,9 @@ impl Reader<'_> {
 
     fn visit_group(&mut self, path: &str, group: Group) -> Result<()> {
         if self.exclude.iter().any(|e| e == path) {
+            return Ok(());
+        }
+        if self.minimal_geometry && !crate::slim::keep_minimal_group(path) {
             return Ok(());
         }
         if !self.record_address(path, group.address()) {
@@ -139,6 +148,9 @@ impl Reader<'_> {
 
     fn visit_dataset(&mut self, name: &str, dataset: RDataset) -> Result<()> {
         if self.exclude.iter().any(|e| e == name) {
+            return Ok(());
+        }
+        if self.minimal_geometry && !crate::slim::keep_minimal_dataset(name) {
             return Ok(());
         }
         if !self.record_address(name, dataset.address()) {
@@ -350,7 +362,49 @@ pub fn read_image_passthrough(path: &Path, exclude: &[&str]) -> Result<File> {
 /// As [`read_image_passthrough`], from a file that is already open in memory. The stored chunks
 /// are views of its bytes, so the image holds no second copy of them.
 pub fn read_open_image_passthrough(file: &Hdf5File, exclude: &[&str]) -> Result<File> {
-    read_open(file, exclude, true)
+    read_open(file, exclude, true, false)
+}
+
+/// Extract ONLY the minimal mapping geometry and `Plan Data` metadata from an open plan HDF
+/// (using zero-recompression `raw_chunks` passthrough). Skips the multi-GB preprocessed hydraulic
+/// property tables (`Faces Profile Values`, `Faces Area Elevation Values`,
+/// `Cells Volume Elevation Values`), `Event Conditions`, and `RUN_PRODUCT_GROUPS`.
+pub fn read_open_minimal_geometry(file: &Hdf5File, exclude: &[&str]) -> Result<File> {
+    read_open(file, exclude, true, true)
+}
+
+/// Convenience wrapper over [`read_open_minimal_geometry`] for a file on disk.
+pub fn read_minimal_geometry(path: &Path, exclude: &[&str]) -> Result<File> {
+    let bytes = std::fs::read(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+    read_open_minimal_geometry(&Hdf5File::from_vec(bytes)?, exclude)
+}
+
+/// Reads only the root group's attributes from an already-open HDF5 file, preserving each
+/// attribute's exact raw datatype message, shape, and payload bytes (e.g. `File Type`,
+/// `File Version`, `Units System`, `Projection`).
+pub fn read_open_root_attributes(file: &Hdf5File) -> Result<Vec<Attr>> {
+    let root = file.root_group()?;
+    decode_attributes("", root.raw_attributes()?)
+}
+
+/// Build a tiny plan-metadata shell with an HDF5 External Link `Geometry -> shared_geometry:/Geometry`
+/// (zero geometry bytes copied per storm; readable by `h5py` and `libhdf5`-based tools).
+pub fn read_open_external_geometry_shell(
+    file: &Hdf5File,
+    exclude: &[&str],
+    shared_geometry_path: &str,
+) -> Result<File> {
+    let mut exclude_with_geom: Vec<&str> = exclude.to_vec();
+    if !exclude_with_geom.contains(&"Geometry") {
+        exclude_with_geom.push("Geometry");
+    }
+    let mut image = read_open(file, &exclude_with_geom, true, true)?;
+    image.external_links.push((
+        "Geometry".to_owned(),
+        shared_geometry_path.to_owned(),
+        "/Geometry".to_owned(),
+    ));
+    Ok(image)
 }
 
 fn read(path: &Path, exclude: &[&str], passthrough: bool) -> Result<File> {
@@ -358,13 +412,19 @@ fn read(path: &Path, exclude: &[&str], passthrough: bool) -> Result<File> {
     let bytes = std::fs::read(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
     // `from_vec` keeps the buffer (`from_bytes` copied it); stored chunks are read through
     // the file's storage, which also accounts for a user block.
-    read_open(&Hdf5File::from_vec(bytes)?, exclude, passthrough)
+    read_open(&Hdf5File::from_vec(bytes)?, exclude, passthrough, false)
 }
 
-fn read_open(file: &Hdf5File, exclude: &[&str], passthrough: bool) -> Result<File> {
+fn read_open(
+    file: &Hdf5File,
+    exclude: &[&str],
+    passthrough: bool,
+    minimal_geometry: bool,
+) -> Result<File> {
     let mut reader = Reader {
         file,
         passthrough,
+        minimal_geometry,
         image: File::default(),
         addresses: HashMap::new(),
         exclude: exclude

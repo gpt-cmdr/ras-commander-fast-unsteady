@@ -14,12 +14,17 @@
 //! extent, width and area of every wetted piece, the largest head over the higher of crest and
 //! tailwater, the mean depth and the flow-weighted submergence.
 
+pub(crate) mod dw;
+mod lines;
+pub(crate) use dw::WeirWater;
+
 use crate::dw::{Transfer, TransferMode};
 use crate::geometry::FlowArea;
 use crate::same_mesh_layout::SameMeshLayout;
 use crate::same_mesh_link::{UNSET_CREST, prepare_crest};
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_fd1d::weir_submergence::broad_crest_factor;
+use lines::{FlowAreaBeds, LinedPiece, WaterLines};
 
 /// One straight piece of crest: its two stations and elevations.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,6 +47,8 @@ struct Wet {
 #[derive(Debug, Clone)]
 struct WeirFace {
     face: usize,
+    /// Its place along the connection.
+    interval: usize,
     cells: [usize; 2],
     first_cell_is_headwater: bool,
     pieces: Vec<Piece>,
@@ -52,34 +59,85 @@ pub(crate) struct EquationOverflow {
     faces: Vec<WeirFace>,
     coefficient: f32,
     submergence_exponent: f32,
+    /// The sloping water lines of SWE-ELM; `None` takes the level of each cell.
+    lines: Option<(WaterLines, FlowAreaBeds)>,
 }
 
-impl EquationOverflow {
-    pub(crate) fn read_culvert_start(
+/// Keep each engine's sampling clock when constructing its sloping water lines.
+#[derive(Debug, Clone)]
+pub(crate) enum Overflow {
+    Dw(dw::EquationOverflow),
+    Swe(Box<EquationOverflow>),
+}
+
+impl Overflow {
+    pub(crate) fn read(
         bundle: &Bundle,
         area: &FlowArea,
         layout: &SameMeshLayout,
-    ) -> Option<Self> {
-        if layout.faces.len() != 1
-            || layout
-                .crest
-                .iter()
-                .any(|point| point[1] != layout.crest[0][1])
-        {
-            return None;
+    ) -> Result<Self, String> {
+        fn is_swe(bundle: &Bundle) -> bool {
+            use fast_unsteady_bundle::hdf::Value;
+            match bundle.summary.plan_parameters.get("2D Equation Set") {
+                Some(Value::Texts(sets)) => sets.iter().all(|set| set == "SWE-ELM"),
+                Some(value) => value.as_text() == Some("SWE-ELM"),
+                None => false,
+            }
         }
-        let shapes = bundle
-            .h5
-            .compound_strings("Geometry/Structures/Attributes", &["Weir Shape"])
-            .ok()?;
-        if shapes.get(layout.structure)?.first()?.as_str() != "Broad Crested" {
-            return None;
+        if is_swe(bundle) {
+            let mut weir = EquationOverflow::read(bundle, area, layout)?;
+            weir.follow_water_lines(area, layout);
+            Ok(Self::Swe(Box::new(weir)))
+        } else {
+            dw::EquationOverflow::read(bundle, area, layout).map(Self::Dw)
         }
-        // Mesh overflow can run with inactive weir settings. A first-row equation report
-        // needs a usable equation, so those plans keep their mesh overflow report.
-        Self::read(bundle, area, layout).ok()
     }
+    pub(crate) fn as_swe(&self) -> Option<&EquationOverflow> {
+        match self {
+            Self::Swe(w) => Some(w),
+            Self::Dw(_) => None,
+        }
+    }
+    pub(crate) fn faces(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        match self {
+            Self::Swe(w) => Box::new(w.faces()),
+            Self::Dw(w) => Box::new(w.faces()),
+        }
+    }
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn cells(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        match self {
+            Self::Swe(w) => Box::new(w.cells()),
+            Self::Dw(w) => Box::new(w.cells()),
+        }
+    }
+    pub(crate) fn face_count(&self) -> usize {
+        match self {
+            Self::Swe(w) => w.face_count(),
+            Self::Dw(w) => w.face_count(),
+        }
+    }
+    pub(crate) fn transfers(&self, water: WeirWater) -> Vec<Transfer> {
+        match self {
+            Self::Swe(w) => w.transfers(water.stage),
+            Self::Dw(w) => w.transfers(water),
+        }
+    }
+    pub(crate) fn velocity_sections(&self, water: WeirWater) -> Vec<(usize, f64)> {
+        match self {
+            Self::Swe(w) => w.velocity_sections(water.stage),
+            Self::Dw(w) => w.velocity_sections(water),
+        }
+    }
+    pub(crate) fn sample(&self, water: WeirWater, discharge: f32) -> [f32; 9] {
+        match self {
+            Self::Swe(w) => w.sample(water.stage, discharge),
+            Self::Dw(w) => w.sample(water, discharge),
+        }
+    }
+}
 
+impl EquationOverflow {
     pub(crate) fn read(
         bundle: &Bundle,
         area: &FlowArea,
@@ -119,6 +177,7 @@ impl EquationOverflow {
             if !pieces.is_empty() {
                 faces.push(WeirFace {
                     face,
+                    interval: k,
                     cells,
                     first_cell_is_headwater: area.mesh.faces[face].cells[0] == cells[0],
                     pieces,
@@ -135,7 +194,26 @@ impl EquationOverflow {
             faces,
             coefficient,
             submergence_exponent,
+            lines: None,
         })
+    }
+
+    /// Take the water surfaces along the crest from sloping lines, as SWE-ELM does (`lines`).
+    pub(crate) fn follow_water_lines(&mut self, area: &FlowArea, layout: &SameMeshLayout) {
+        let stations = prepare_crest(&layout.crest, &layout.stations).stations;
+        let crest = self
+            .faces
+            .iter()
+            .map(|face| (face.interval, face.pieces.as_slice()));
+        let lines = WaterLines::new(area, layout, &stations, crest);
+        let beds = FlowAreaBeds::of(area, &lines);
+        self.lines = Some((lines, beds));
+    }
+
+    /// The wetted pieces between the water lines at `stage`; `None` without lines.
+    fn lined(&self, stage: &[f64]) -> Option<Vec<LinedPiece>> {
+        let (lines, beds) = self.lines.as_ref()?;
+        Some(lines.wet(beds, stage, self.coefficient, self.submergence_exponent))
     }
 
     /// The flow of one piece at the higher and lower water surface, with its wet part.
@@ -211,6 +289,7 @@ impl EquationOverflow {
     }
 
     /// The connection's weir flow on the first row of a culvert connection with mesh overflow.
+    #[cfg(test)]
     pub(crate) fn culvert_start_flow(&self, hour: f32, stage: &[f64]) -> Option<f32> {
         (hour == 0.0).then(|| {
             self.faces.iter().fold(0.0_f32, |sum, face| {
@@ -219,17 +298,50 @@ impl EquationOverflow {
         })
     }
 
+    /// A level 4 ft crest with coefficient 3 over face 0, between cells 0 and 1.
+    #[cfg(test)]
+    pub(crate) fn level(crest: f32, exponent: f32, first_cell_is_headwater: bool) -> Self {
+        Self {
+            faces: vec![WeirFace {
+                face: 0,
+                interval: 0,
+                cells: [0, 1],
+                first_cell_is_headwater,
+                pieces: vec![Piece {
+                    stations: [0.0, 4.0],
+                    elevations: [crest; 2],
+                }],
+            }],
+            coefficient: 3.0,
+            submergence_exponent: exponent,
+            lines: None,
+        }
+    }
+
     /// The mesh faces whose flux the weir equation replaces.
     pub(crate) fn faces(&self) -> impl Iterator<Item = usize> + '_ {
         self.faces.iter().map(|face| face.face)
     }
 
+    /// The cells whose stages the weir equation reads.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn cells(&self) -> impl Iterator<Item = usize> + '_ {
+        self.faces.iter().flat_map(|face| face.cells)
+    }
+
     /// One transfer per face that has a crest, in face order, also when it carries no flow.
     pub(crate) fn transfers(&self, stage: &[f64]) -> Vec<Transfer> {
+        let lined = self.lined(stage);
         self.faces
             .iter()
             .map(|face| {
-                let flow = self.face_flow(face, Self::levels(face, stage)).0;
+                let flow = match &lined {
+                    Some(pieces) => pieces
+                        .iter()
+                        .filter(|piece| piece.interval == face.interval)
+                        .fold(0.0_f32, |sum, piece| sum + piece.discharge),
+                    None => self.face_flow(face, Self::levels(face, stage)).0,
+                };
                 let reverse = flow < 0.0;
                 Transfer {
                     face: face.face,
@@ -263,6 +375,19 @@ impl EquationOverflow {
 
     /// The flow area over each face at `stage`, in face order.
     pub(crate) fn velocity_sections(&self, stage: &[f64]) -> Vec<(usize, f64)> {
+        if let Some(pieces) = self.lined(stage) {
+            return self
+                .faces
+                .iter()
+                .map(|face| {
+                    let area = pieces
+                        .iter()
+                        .filter(|piece| piece.interval == face.interval)
+                        .fold(0.0_f32, |sum, piece| sum + lined_area(piece));
+                    (face.face, f64::from(area))
+                })
+                .collect();
+        }
         self.faces
             .iter()
             .map(|face| {
@@ -285,6 +410,9 @@ impl EquationOverflow {
 
     /// The `Weir Variables` row at `stage` for the weir flow `discharge` the step took.
     pub(crate) fn sample(&self, stage: &[f64], discharge: f32) -> [f32; 9] {
+        if let Some(pieces) = self.lined(stage) {
+            return self.lined_sample(&pieces, discharge);
+        }
         let mut wet = Vec::new();
         let mut tails = Vec::new();
         for face in &self.faces {
@@ -353,6 +481,50 @@ impl EquationOverflow {
     }
 }
 
+impl EquationOverflow {
+    /// [`Self::sample`] between sloping water lines, by the two-mesh connection's rule.
+    fn lined_sample(&self, pieces: &[LinedPiece], discharge: f32) -> [f32; 9] {
+        if discharge == 0.0 || pieces.is_empty() {
+            return crate::coupling::dry_weir_variables(
+                discharge,
+                fast_unsteady_bundle::ruleset::RuleSet::Hecras70,
+            );
+        }
+        let [mut width, mut area, mut depth, mut flow, mut submerged] = [0.0_f32; 5];
+        let [mut start, mut end] = [f32::INFINITY, f32::NEG_INFINITY];
+        for piece in pieces {
+            let wet = &piece.wet;
+            width += wet.stations[1] - wet.stations[0];
+            area += lined_area(piece);
+            for k in 0..2 {
+                depth = depth.max(wet.water[k] - wet.sill[k].max(wet.tail[k]));
+            }
+            start = start.min(wet.stations[0]);
+            end = end.max(wet.stations[1]);
+            flow += wet.discharge;
+            submerged += wet.discharge * wet.submergence;
+        }
+        [
+            discharge,
+            start,
+            end,
+            width,
+            depth,
+            area / width,
+            area,
+            self.coefficient,
+            if flow > 0.0 { submerged / flow } else { 0.0 },
+        ]
+    }
+}
+
+/// The flow area of a wetted piece, from its two end heads.
+fn lined_area(piece: &LinedPiece) -> f32 {
+    let wet = &piece.wet;
+    (wet.stations[1] - wet.stations[0])
+        * (((wet.water[0] - wet.sill[0]) + (wet.water[1] - wet.sill[1])) * 0.5).max(0.0)
+}
+
 /// The crest pieces over one face's station span `[start, end]` of the prepared profile, raised
 /// to `floor` where they lie below it, with consecutive level pieces at one elevation joined.
 /// A piece with an unset end has no crest.
@@ -398,25 +570,9 @@ fn face_pieces(profile: &[[f32; 2]], [start, end]: [f32; 2], floor: f32) -> Vec<
 mod tests {
     use super::{EquationOverflow, Piece, WeirFace, face_pieces};
 
-    fn level(crest: f32, exponent: f32, first_cell_is_headwater: bool) -> EquationOverflow {
-        EquationOverflow {
-            faces: vec![WeirFace {
-                face: 0,
-                cells: [0, 1],
-                first_cell_is_headwater,
-                pieces: vec![Piece {
-                    stations: [0.0, 4.0],
-                    elevations: [crest; 2],
-                }],
-            }],
-            coefficient: 3.0,
-            submergence_exponent: exponent,
-        }
-    }
-
     #[test]
     fn the_culvert_start_row_has_signed_weir_flow() {
-        let weir = level(100.0, 3.0, false);
+        let weir = EquationOverflow::level(100.0, 3.0, false);
         assert_eq!(weir.culvert_start_flow(0.0, &[104.0, 100.0]), Some(96.0));
         assert_eq!(weir.culvert_start_flow(0.0, &[100.0, 104.0]), Some(-96.0));
         assert_eq!(weir.culvert_start_flow(0.0, &[100.0, 100.0]), Some(0.0));
@@ -425,7 +581,7 @@ mod tests {
 
     #[test]
     fn a_level_crest_uses_the_submergence_chart_in_either_direction() {
-        let mut weir = level(0.0, 1.0, true);
+        let mut weir = EquationOverflow::level(0.0, 1.0, true);
         let flow =
             |weir: &EquationOverflow, levels: [f32; 2]| weir.face_flow(&weir.faces[0], levels).0;
         let free = flow(&weir, [4.0, 0.0]);
@@ -447,6 +603,7 @@ mod tests {
         let weir = EquationOverflow {
             faces: vec![WeirFace {
                 face: 0,
+                interval: 0,
                 cells: [0, 1],
                 first_cell_is_headwater: true,
                 pieces: vec![Piece {
@@ -456,6 +613,7 @@ mod tests {
             }],
             coefficient: 3.0,
             submergence_exponent: 1.0,
+            lines: None,
         };
         let (flow, wet) = weir.face_flow(&weir.faces[0], [101.0, 90.0]);
         assert!((flow - 0.4 * 3.0 * 10.0 / 2.0).abs() < 1e-5, "{flow}");

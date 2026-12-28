@@ -37,7 +37,7 @@ The **P0** column shows what the placeholder writer emits:
 | `…/DSS Hydrograph Output/…`, `…/DSS Profile Output/…` | as Base Output, on the plan's DSS output locations and intervals | | – (P1; depends on plan DSS output settings) |
 | `Results/Unsteady/Summary` (group) | | Computation Time DSS/Total, Maximum WSEL Error, Maximum number of cores, Run Time Window, Solution, Time Solution Went Unstable, Time Stamp Solution Went Unstable | ✓ (Solution = placeholder text) |
 | `…/Summary/Volume Accounting` and `…/Volume Accounting 1D` | f32 scalars plus text units | | ✓ NaN |
-| `Results/Summary/Compute Messages (text)` | S (1,) | | ✓ placeholder text |
+| `Results/Summary/Compute Messages (text)` | S (1,) | | ✓ placeholder text; the engine's own text on a computed run ([repeated runs](#repeated-runs)) |
 | `Results/Summary/Compute Messages (rtf)`, `Compute Processes` | | | – (written by the Ras.exe host process, not the solver; revisit in P1) |
 | `Results/Post Process/Steady/…` | | | – (written by the post-processor, not the unsteady solver) |
 
@@ -45,11 +45,38 @@ The **P0** column shows what the placeholder writer emits:
 
 The native elapsed-day values equal a running sum of the computation step in hours, divided by 24. The output-interval axis samples that series every *output / computation* steps. Computing *k × step / 86400* differs in the last bits (≤ 3e-14 days) for 70 of 73 values. The writer uses the running sum and refuses output intervals that are not whole multiples of the computation interval.
 
+## Marks of a run
+
+`Results/Unsteady/Summary` carries these text attributes, each only when it has something to say. A
+default run has none of them.
+
+| Attribute | Value |
+|---|---|
+| `Fast Unsteady Unqualified Features Used` | Every opt-in feature and assumption switch the run used, separated by `; `. |
+| `Fast Unsteady Assumption Switches` | The assumption switches among them. |
+| `Fast Unsteady Rain Scale` | The factor on the 2D rain (`--rain-scale`, `--rain-scales` or a storm's `rain_scale`), when it was not 1. |
+| `Fast Unsteady Physics` | The physics, when it was not `hecras-702`. No build writes it yet. |
+
+The solve receipt and each entry of a batch summary (`per_storm`, `per_solve`) hold the same record
+as `provenance`: `physics`, `linear_solver`, `execution_target` (`host` or `cuda-resident`),
+`granted` (the opt-in keys given, used or not), `unqualified_features_used`, `assumption_switches`
+and `rain_scale` (1 when none was given). The two lists stand beside it as well: in the receipt when
+they have entries, in a batch entry always. A batch entry also gives the solve's `exit_code`; its
+`provenance` and lists are `null` when the solve was refused or stopped before it had results.
+
 ## Finite-volume cell stages
 
 The Windows 7.0.2 one-core variants of JunctionHydraulics p04 and 3ReachUnsteady p02 each add a float32 `Cross Sections/Cells` dataset to the Base Output, DSS Hydrograph Output and DSS Profile Output time-series groups. The last dimension is 13 and 21 respectively. Rows contain real cell stages followed by external ghost cell stages in feet. The datasets have an unlimited first dimension, a single gzip level 1 chunk and no attributes. `computed_fv1d` samples a supplied computation-step stage history for each output block.
 
 Both native files hard-link `Computation Block/Global/Cross Section Only` to the geometry dataset and `DSS Hydrograph Output/Summary Output` to the base summary group. The FV writer emits the same links. The round-trip gate checks all 64 paths to the 51 unique datasets, including the three cell series.
+
+## Repeated runs
+
+Two solves of one plan with the same build, settings and host write the same file, byte for byte, with one exception. On a plan with a finite-difference 1D reach, alone or coupled to 2D areas, the compute messages hold the line `Engine wall time (s): …`. It is the measured run time, so it differs from run to run.
+
+The text is one compressed fixed-length string. Other digits change the size of its compressed chunk by a few bytes, and a time with one digit more also makes the string longer. The addresses stored after it move with it. That is why such files differ in size and in more bytes than the line itself, although every other dataset and attribute is the same.
+
+This line is the whole list of allowed differences between two runs of the engine. `harness/tree_compare.py` masks it and compares everything else bitwise; a new item needs an entry here and there. `crates/fast-unsteady-cli/tests/solve_repeat.rs` solves a plan several times and checks the rule. Finite-volume 1D and 2D-only plans have no such line, so a whole-file hash can be compared directly. For the other plans use `tree_compare.py`, not the file hash. The rule was measured with faer and the native skyline solver on Windows; it has not been measured with oneMKL or with the GPU solvers.
 
 ## Not yet inventoried
 

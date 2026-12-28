@@ -88,6 +88,27 @@ The bundle's `Geometry/Land Cover (Manning's n)` group defines each region:
 - **Reference elevation**: the running float64 minimum of the members' minimum elevations,
   starting from 3.4e38 rounded to float32.
 
+### Regions without cells
+
+A region that owns no cell can have a row with a blank `2D Area Name` and no rows in `Internal Cells`,
+`External Faces` or `Internal Faces`. HEC-RAS 7.0.2 leaves such a region out of the output, and so
+does this engine. The other regions keep their order. Variants of stock BaldEagle p06 that differ only
+in these rows were solved over the full 120 h (one core, Linux build):
+
+| Region rows | HEC-RAS 7.0.2 result |
+|---|---|
+| none changed (the reference) | 246 datasets, one region column |
+| blank empty region added before the stock one | 246 of 246 bitwise, one column |
+| blank empty region added after the stock one | 246 of 246 bitwise, one column |
+| blank empty region between two regions | 246 of 246 bitwise against the same two regions alone, two columns |
+| blank empty region only | 216 of 216 other datasets bitwise, no `Calibration Regions` group |
+| empty region that names the 2D area | 216 of 216 other datasets bitwise, a second region column |
+| blank name on the stock region, cells kept | the solver stops with an error at the start |
+
+Every other form is refused (`route.model_rejected`): a blank name on a region that owns a cell or a
+face, a name that no 2D area has, and a named region without cells. A plan whose only region is a blank
+empty one keeps the `geometry.calibration_region_output` refusal.
+
 ## Per step
 
 After each step, the region writer evaluates interior face discharge at the accepted stage

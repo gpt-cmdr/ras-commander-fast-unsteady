@@ -55,7 +55,7 @@ fn fast_chunked_read_matches_the_reader_on_written_layouts() {
     let mut f = File::default();
     let values = |n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32).sin() * 1e3).collect() };
     // (shape, chunk, deflate)
-    let cases: [(&[u64], &[u64], Option<u32>); 7] = [
+    let cases: [(&[u64], &[u64], Option<u32>); 8] = [
         (&[1000, 23], &[1, 23], Some(1)),
         (&[1000, 23], &[64, 23], Some(1)),
         (&[1001, 7], &[100, 3], Some(6)),
@@ -63,6 +63,8 @@ fn fast_chunked_read_matches_the_reader_on_written_layouts() {
         (&[37], &[10], None),
         (&[5, 6, 7], &[2, 4, 3], Some(1)),
         (&[433, 4026], &[12, 4026], Some(1)),
+        // Cross the tiled scratch batch boundary with two clipped dimensions.
+        (&[1031, 1031], &[64, 127], None),
     ];
     for (i, (shape, chunk, deflate)) in cases.iter().enumerate() {
         let n = shape.iter().product::<u64>() as usize;

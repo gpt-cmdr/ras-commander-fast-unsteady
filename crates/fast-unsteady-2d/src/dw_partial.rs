@@ -78,9 +78,26 @@ pub(crate) struct PartialWorkspace {
     rhs: Vec<f64>,
     delta: Vec<f64>,
     stage_face_hits: Vec<(usize, usize)>,
+    /// The HEC-RAS 6.6 rule ([`Self::set_empty_grid_ends_step`]).
+    empty_ends_step: bool,
+    /// The last selection found no cell that moved by more than the tolerance.
+    empty: bool,
 }
 
 impl PartialWorkspace {
+    /// HEC-RAS 6.6 ends a diffusion-wave step on an empty local grid: from the third outer
+    /// iteration on, when no cell moved by more than the stage tolerance, it accepts the stage
+    /// even while a same-mesh gate flow still moves, and reports status 7, no cell and 0 %
+    /// active. HEC-RAS 7.0.2 keeps iterating until the flow settles.
+    pub(crate) fn set_empty_grid_ends_step(&mut self, on: bool) {
+        self.empty_ends_step = on;
+    }
+
+    /// Whether the last selection ends the step under that rule.
+    pub(crate) fn empty_grid_ends_step(&self) -> bool {
+        self.empty_ends_step && self.empty
+    }
+
     pub(crate) fn new(mesh: &Mesh) -> Self {
         let n = mesh.physical_cell_count;
         let total = mesh.cells.len();
@@ -115,6 +132,8 @@ impl PartialWorkspace {
             rhs: Vec::new(),
             delta: Vec::new(),
             stage_face_hits: Vec::new(),
+            empty_ends_step: false,
+            empty: false,
         }
     }
 
@@ -260,6 +279,9 @@ pub(crate) struct PartialStep<'a> {
     pub full: &'a CsrMatrix,
     pub stage_faces: &'a [StageFace],
     pub prepared: PreparedFaces<'a>,
+    /// Stage of each physical cell at the start of the step: the explicit share of the face flows
+    /// when theta is below 1 (a 1.13M-cell estuary plan, HEC-RAS 7.0.2, theta 0.6).
+    pub previous_stage: &'a [f64],
     /// Stored volume plus sources, before any face term (the sources are left out when
     /// `late_sources` carries them).
     pub base_target: &'a [f64],
@@ -278,6 +300,8 @@ pub(crate) struct PartialStep<'a> {
     /// Solves the step has already made. Each local solve adds one to this total, which the
     /// opt-in `native_iteration_cap` limits.
     pub solves_before: usize,
+    /// Dry cells count in the volume test (`dw::STRICT_VOLUME_ENV`).
+    pub strict_volume: bool,
 }
 
 pub(crate) struct PartialCorrection {
@@ -298,6 +322,8 @@ pub(crate) struct PartialCorrection {
     /// The step reached the `native_iteration_cap` limit with a nonzero correction, so it is
     /// reported as not converged.
     pub capped: bool,
+    /// An empty grid ended the step ([`PartialWorkspace::set_empty_grid_ends_step`]).
+    pub empty: bool,
 }
 
 /// What the solves on one local grid lead to.
@@ -488,7 +514,8 @@ impl PartialWorkspace {
 
         let limit =
             (current.cells.map_or(total, <[usize]>::len) as f64 * PARTIAL_FRACTION) as usize;
-        if self.queue.is_empty() || self.queue.len() > limit {
+        self.empty = self.queue.is_empty();
+        if self.empty || self.queue.len() > limit {
             self.reset_levels();
             return None;
         }
@@ -663,7 +690,7 @@ impl PartialWorkspace {
         if !has_oneshot
             && !matches!(
                 backend,
-                "mkl-pardiso" | "faer-sparse-cholesky" | "amg-spd" | "gpu-amg-spd"
+                "mkl-pardiso" | "faer-sparse-cholesky" | "amg-spd" | "gpu-amg-spd" | "jacobi-pcg"
             )
         {
             return Ok(LocalRun::FullMesh);
@@ -710,6 +737,9 @@ impl PartialWorkspace {
         self.local_stage.reserve(len);
 
         let mut sf_cursor = 0usize;
+        let theta = step.controls.theta;
+        let explicit = (1.0 - theta) * step.controls.seconds;
+        let previous = step.previous_stage;
         let levels = &self.levels;
         let positions = &self.positions;
         // A transfer that replaces its face's flux is that face's flux term. One added between
@@ -723,8 +753,7 @@ impl PartialWorkspace {
             let mut weights = 0.0;
             let mut balance = step.base_target[cell];
             for t in &state.held {
-                if matches!(t.mode, TransferMode::AddBetweenCells { .. }) {
-                    let [a, b] = mesh.faces[t.face].cells;
+                if let TransferMode::AddBetweenCells { cells: [a, b] } = t.mode {
                     let moved = step.controls.seconds * (t.sign * t.discharge);
                     if cell == a {
                         balance -= moved;
@@ -757,12 +786,42 @@ impl PartialWorkspace {
                 };
                 let [a, b] = mesh.faces[face].cells;
                 if keeps_level(levels, a, b) {
-                    weights -= full.values[slot];
+                    // Faces that join the same two cells share one matrix entry, which already
+                    // holds the sum of their weights. The first of them takes it once.
+                    let taken = mesh
+                        .cell_faces(cell)
+                        .iter()
+                        .take_while(|earlier| earlier.face != face)
+                        .any(|earlier| {
+                            step.face_slots[earlier.face] == Some(slot)
+                                && !matches!(step.face_terms[earlier.face], FaceTerm::Flux { .. })
+                        });
+                    if !taken {
+                        weights -= full.values[slot];
+                    }
+                    if theta != 1.0
+                        && let FaceTerm::Interior { conductance } = step.face_terms[face]
+                    {
+                        balance -= explicit
+                            * conductance
+                            * (previous[a] - previous[b])
+                            * f64::from(entry.orientation);
+                    }
                 } else if full.values[slot] != 0.0 {
                     // A face the grid before this one already cut keeps its flow.
                     let discharge = match held.binary_search_by_key(&face, |&(face, _)| face) {
                         Ok(index) => held[index].1,
-                        Err(_) => step.prepared.pressure[face].cut_discharge(stage[a], stage[b]),
+                        Err(_) => {
+                            let pressure = step.prepared.pressure[face];
+                            let now = pressure.cut_discharge(stage[a], stage[b]);
+                            if theta == 1.0 {
+                                now
+                            } else {
+                                theta * now
+                                    + (1.0 - theta)
+                                        * pressure.cut_discharge(previous[a], previous[b])
+                            }
+                        }
                     };
                     state.edges.push((face, discharge));
                     balance -= (discharge * step.controls.seconds) * f64::from(entry.orientation);
@@ -774,6 +833,11 @@ impl PartialWorkspace {
                 let weight = step.prepared.outer_stage_weights[boundary.index];
                 weights += weight;
                 balance += weight * boundary.elevation;
+                if theta != 1.0
+                    && let FaceTerm::Stage { conductance, .. } = step.face_terms[boundary.index]
+                {
+                    balance -= explicit * conductance * (previous[cell] - boundary.elevation);
+                }
                 sf_cursor += 1;
             }
             balance = add_late_source(balance, step.late_sources, cell, step.controls.seconds);
@@ -899,7 +963,7 @@ impl PartialWorkspace {
                     *next = (balance - volume) - self.local_pressure[pos];
                     let residual = next.abs();
                     maximum_volume_residual = maximum_volume_residual.max(residual);
-                    if elevation > step.beds[cell] {
+                    if step.strict_volume || elevation > step.beds[cell] {
                         let area = area.max(RESIDUAL_AREA_FRACTION * surface);
                         update_maximum(&mut maximum_depth, residual / area, cell);
                     }
@@ -983,7 +1047,7 @@ impl PartialWorkspace {
                 for (new, old) in fresh.iter().zip(&state.held) {
                     let moved = step.controls.seconds
                         * (new.sign * new.discharge - old.sign * old.discharge);
-                    let [a, b] = mesh.faces[new.face].cells;
+                    let [a, b] = new.cells(mesh);
                     for (cell, change) in [(a, moved), (b, -moved)] {
                         // A ghost has no position.
                         if let Some(&pos) = self.positions.get(cell)
@@ -1000,6 +1064,23 @@ impl PartialWorkspace {
                 state.edges.sort_unstable_by_key(|&(face, _)| face);
                 return Ok(LocalRun::Next(grid));
             }
+            if self.empty_grid_ends_step() {
+                // The empty grid counts as one more outer iteration with one solve.
+                let stage = std::mem::take(&mut state.stage);
+                return Ok(LocalRun::Done(PartialCorrection {
+                    reference: stage.clone(),
+                    stage,
+                    limited: std::mem::take(&mut state.limited),
+                    held: std::mem::take(&mut state.held),
+                    solves: state.solves + 1,
+                    outers: state.outers + 1,
+                    maximum_volume_residual,
+                    residual: (0.0, -1),
+                    correction: (0.0, -1),
+                    capped: false,
+                    empty: true,
+                }));
+            }
             for (pos, change) in changes {
                 self.target[pos] -= change;
                 self.rhs[pos] -= change;
@@ -1007,7 +1088,7 @@ impl PartialWorkspace {
             entry_residual = (0.0, -1);
             for (pos, (&cell, &balance)) in cells.iter().zip(&self.rhs).enumerate() {
                 let elevation = self.local_stage[pos];
-                if elevation > step.beds[cell] {
+                if step.strict_volume || elevation > step.beds[cell] {
                     let area = storage_at(cell, elevation)
                         .1
                         .max(RESIDUAL_AREA_FRACTION * f64::from(mesh.cells[cell].surface_area));
@@ -1037,6 +1118,7 @@ impl PartialWorkspace {
                 step.solves_before + state.solves,
                 correction.0,
             ),
+            empty: false,
         }))
     }
 }
@@ -1079,6 +1161,8 @@ pub(crate) fn variable_pattern_solver(backend: &str) -> Option<Box<dyn LinearSol
         )),
         #[cfg(feature = "faer")]
         "faer-sparse-cholesky" => Some(crate::dw::faer_solver()),
+        #[cfg(feature = "faer")]
+        "jacobi-pcg" => Some(crate::dw::jacobi_solver()),
         "amg-spd" => Some(crate::dw::amg_solver()),
         #[cfg(feature = "gpu-amg")]
         "gpu-amg-spd" => Some(crate::dw::gpu_amg_solver()),
@@ -1087,7 +1171,7 @@ pub(crate) fn variable_pattern_solver(backend: &str) -> Option<Box<dyn LinearSol
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mesh::{Cell, Face, OrientedFace};
     use std::cell::RefCell;
@@ -1098,8 +1182,13 @@ mod tests {
         strip_of(40)
     }
 
-    fn strip_of(n: usize) -> Mesh {
-        let faces = (0..=n)
+    pub(crate) fn strip_of(n: usize) -> Mesh {
+        strip_with_twin(n, None)
+    }
+
+    /// [`strip_of`] with a second face, the last one, between cells `twin - 1` and `twin`.
+    fn strip_with_twin(n: usize, twin: Option<usize>) -> Mesh {
+        let mut faces: Vec<Face> = (0..=n)
             .map(|i| Face {
                 cells: [
                     if i == 0 { n } else { i - 1 },
@@ -1111,6 +1200,7 @@ mod tests {
                 minimum_elevation: if i == 0 { 1.0 } else { 0.0 },
             })
             .collect();
+        faces.extend(twin.map(|i| faces[i].clone()));
         let face_points = (0..=n)
             .flat_map(|i| [[i as f64, 0.0], [i as f64, 1.0]])
             .collect();
@@ -1131,7 +1221,13 @@ mod tests {
             });
         };
         for i in 0..n {
-            push(&[(i, -1), (i + 1, 1)], i as f64 + 0.5);
+            let mut ring = vec![(i, -1), (i + 1, 1)];
+            if twin == Some(i) {
+                ring.push((n + 1, -1));
+            } else if twin == Some(i + 1) {
+                ring.push((n + 1, 1));
+            }
+            push(&ring, i as f64 + 0.5);
         }
         push(&[(0, 1)], -0.5);
         push(&[(n, -1)], n as f64 + 0.5);
@@ -1214,7 +1310,7 @@ mod tests {
                 discharge: 0.01 * (1.0 + stage[cell]),
                 slope: 0.0,
                 mode: TransferMode::AddBetweenCells {
-                    downstream_slope: 0.0,
+                    cells: [cell, cell + 1],
                 },
                 evaluated: 0.0,
                 open_area: 0.0,
@@ -1303,6 +1399,7 @@ mod tests {
                 outer_stage_weights: &weights,
                 pressure: &pressure,
             },
+            previous_stage: &before,
             base_target: &base_target,
             late_sources: None,
             face_terms: &face_terms,
@@ -1312,6 +1409,7 @@ mod tests {
             structures: &[],
             controls: capped_controls(false),
             solves_before: 0,
+            strict_volume: false,
         };
         let done = workspace
             .try_correction(&cells, step, &stage, |_, z| (z, 1.0), "amg-spd")
@@ -1346,7 +1444,7 @@ mod tests {
                     &[],
                 )
                 .unwrap();
-            let step = PartialStep {
+            let step = || PartialStep {
                 mesh: &mesh,
                 beds: &beds,
                 face_slots: &face_slots,
@@ -1357,6 +1455,7 @@ mod tests {
                     outer_stage_weights: &weights,
                     pressure: &pressure,
                 },
+                previous_stage: &before,
                 base_target: &base_target,
                 late_sources: None,
                 face_terms: &face_terms,
@@ -1374,9 +1473,10 @@ mod tests {
                     ..capped_controls(false)
                 },
                 solves_before: 0,
+                strict_volume: false,
             };
             let done = workspace
-                .try_correction(&cells, step, &stage, |_, z| (z, 1.0), "amg-spd")
+                .try_correction(&cells, step(), &stage, |_, z| (z, 1.0), "amg-spd")
                 .unwrap()
                 .unwrap();
             // The step's iterations 3 to 5 are held open, so the sixth ends it.
@@ -1387,15 +1487,233 @@ mod tests {
             let gate_out = if inside { q } else { 0.0 };
             let left_over = 1.0 - z[60] - 0.5 * (z[60] - z[61]) - 0.5 * (z[60] - z[59]) - gate_out;
             assert!(left_over.abs() < 1e-6, "{from}: {left_over}");
+            assert!(!done.empty);
             if inside {
                 assert!((q - 0.01 * (1.0 + z[60])).abs() < 1e-3, "{q}");
             } else {
                 assert_eq!([z[150], z[151], q], [0.0, 0.0, 0.01]);
             }
+
+            // The HEC-RAS 6.6 rule: once no cell moves the grid is empty, which ends the step
+            // while the gate still moves (BaldEagle p06: status 7, no cell, 0 % active).
+            workspace.set_empty_grid_ends_step(true);
+            let cells = workspace
+                .select(
+                    &mesh,
+                    &stage,
+                    &before,
+                    &before,
+                    false,
+                    0.01,
+                    &whole,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            gate.applied.borrow_mut().clear();
+            let done = workspace
+                .try_correction(&cells, step(), &stage, |_, z| (z, 1.0), "amg-spd")
+                .unwrap()
+                .unwrap();
+            workspace.set_empty_grid_ends_step(false);
+            assert!(done.empty, "{from}");
+            assert!(done.outers < 4, "{from}: {}", done.outers);
+            assert_eq!(gate.applied.borrow().len(), done.outers - 1, "{from}");
+            assert_eq!((done.residual, done.correction), ((0.0, -1), (0.0, -1)));
+            assert_eq!(done.stage, done.reference);
         }
         assert!(workspace.levels.iter().all(|&level| level == OUTSIDE));
         assert!(workspace.next_levels.iter().all(|&level| level == OUTSIDE));
         assert!(workspace.positions.iter().all(|&pos| pos == usize::MAX));
+    }
+
+    /// Two faces between cells 59 and 60 share one matrix entry that holds both weights. The
+    /// local system takes the entry once, so the balance of both cells closes over two faces.
+    #[test]
+    fn two_faces_between_the_same_cells_are_counted_once() {
+        let (n, twin) = (200, 60);
+        let mesh = strip_with_twin(n, Some(twin));
+        let faces = mesh.faces.len();
+        let (pattern, face_slots) = crate::features::pressure_pattern(&mesh);
+        assert_eq!(face_slots[twin], face_slots[n + 1]);
+        let mut values = vec![0.0; pattern.col_idx.len()];
+        for face in (1..n).chain([n + 1]) {
+            values[face_slots[face].unwrap()] -= 0.5;
+            for cell in mesh.faces[face].cells {
+                values[pattern.row_ptr[cell]] += 0.5;
+            }
+        }
+        for cell in 0..n {
+            values[pattern.row_ptr[cell]] += 1.0;
+        }
+        let full = CsrMatrix { pattern, values };
+        let mut face_terms = vec![FaceTerm::Interior { conductance: 0.5 }; faces];
+        face_terms[0] = FaceTerm::Closed;
+        face_terms[n] = FaceTerm::Closed;
+        let pressure = vec![
+            crate::dw::FacePressure {
+                factor: 0.5,
+                inverse_distance: 1.0,
+            };
+            faces
+        ];
+        let weights = vec![0.5; faces];
+        let (before, mut stage) = (vec![0.0; n], vec![0.0; n]);
+        stage[twin] = 0.02;
+        let mut workspace = PartialWorkspace::new(&mesh);
+        let whole = CurrentGrid { cells: None };
+        let cells = workspace
+            .select(
+                &mesh,
+                &stage,
+                &before,
+                &before,
+                false,
+                0.01,
+                &whole,
+                &[],
+                &[],
+            )
+            .unwrap();
+        let mut base_target = vec![0.0; n];
+        base_target[twin] = 1.0;
+        let step = PartialStep {
+            mesh: &mesh,
+            beds: &vec![-10.0; n],
+            face_slots: &face_slots,
+            full: &full,
+            stage_faces: &[],
+            prepared: PreparedFaces {
+                weights: &weights,
+                outer_stage_weights: &weights,
+                pressure: &pressure,
+            },
+            previous_stage: &before,
+            base_target: &base_target,
+            late_sources: None,
+            face_terms: &face_terms,
+            limits: &[],
+            transfers: None,
+            imposed: &[],
+            structures: &[],
+            controls: capped_controls(false),
+            solves_before: 0,
+            strict_volume: false,
+        };
+        let done = workspace
+            .try_correction(&cells, step, &stage, |_, z| (z, 1.0), "amg-spd")
+            .unwrap()
+            .unwrap();
+        let z = &done.stage;
+        let across = z[twin] - z[twin - 1];
+        let kept = 1.0 - z[twin] - across - 0.5 * (z[twin] - z[twin + 1]);
+        let passed = across - z[twin - 1] - 0.5 * (z[twin - 1] - z[twin - 2]);
+        assert!(z[twin] > 0.4, "{}", z[twin]);
+        assert!(kept.abs() < 1e-6 && passed.abs() < 1e-6, "{kept} {passed}");
+    }
+
+    /// a 1.13M-cell estuary plan (theta 0.6): HEC-RAS 7.0.2 makes its local solves at every theta.
+    #[test]
+    fn a_local_grid_takes_the_step_start_share_of_the_flows_when_theta_is_below_one() {
+        let (n, theta, conductance) = (200, 0.6, 0.5);
+        let mesh = strip_of(n);
+        let (pattern, face_slots) = crate::features::pressure_pattern(&mesh);
+        let controls = StepControls {
+            theta,
+            ..capped_controls(false)
+        };
+        let weight = theta * controls.seconds * conductance;
+        let mut values = vec![0.0; pattern.col_idx.len()];
+        for face in 1..n {
+            values[face_slots[face].unwrap()] -= weight;
+        }
+        let full = CsrMatrix { pattern, values };
+        let elevation = 0.7;
+        let mut face_terms = vec![FaceTerm::Interior { conductance }; n + 1];
+        face_terms[0] = FaceTerm::Stage {
+            conductance,
+            elevation,
+        };
+        face_terms[n] = FaceTerm::Closed;
+        let stage_faces = [StageFace {
+            index: 0,
+            cell: 0,
+            elevation,
+        }];
+        let pressure = vec![
+            crate::dw::FacePressure {
+                factor: conductance,
+                inverse_distance: 1.0,
+            };
+            n + 1
+        ];
+        let weights = vec![weight; n + 1];
+        let before: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).sin()).collect();
+        let outer = vec![0.0; n];
+        let mut stage = outer.clone();
+        stage[2] = 0.02;
+        let mut workspace = PartialWorkspace::new(&mesh);
+        let whole = CurrentGrid { cells: None };
+        let cells = workspace
+            .select(
+                &mesh,
+                &stage,
+                &outer,
+                &before,
+                false,
+                0.01,
+                &whole,
+                &[],
+                &[],
+            )
+            .unwrap();
+        let last = *cells.last().unwrap();
+        assert_eq!(cells, (0..=last).collect::<Vec<_>>());
+        let base_target = vec![0.25; n];
+        let step = PartialStep {
+            mesh: &mesh,
+            beds: &vec![-10.0; n],
+            face_slots: &face_slots,
+            full: &full,
+            stage_faces: &stage_faces,
+            prepared: PreparedFaces {
+                weights: &weights,
+                outer_stage_weights: &weights,
+                pressure: &pressure,
+            },
+            previous_stage: &before,
+            base_target: &base_target,
+            late_sources: None,
+            face_terms: &face_terms,
+            limits: &[],
+            transfers: None,
+            imposed: &[],
+            structures: &[],
+            controls,
+            solves_before: 0,
+            strict_volume: false,
+        };
+        let z = workspace
+            .try_correction(&cells, step, &stage, |_, z| (z, 1.0), "amg-spd")
+            .unwrap()
+            .unwrap()
+            .stage;
+        // The volume through a face: the weighted heads of the end and the start of the step.
+        let moved = |now: f64, start: f64| {
+            controls.seconds * conductance * (theta * now + (1.0 - theta) * start)
+        };
+        for cell in 0..=last {
+            let below = if cell == 0 {
+                moved(elevation - z[0], elevation - before[0])
+            } else {
+                moved(z[cell - 1] - z[cell], before[cell - 1] - before[cell])
+            };
+            // The cut face keeps the flow of the stages that entered the local solve.
+            let edge = if cell == last { &stage } else { &z };
+            let above = moved(edge[cell] - edge[cell + 1], before[cell] - before[cell + 1]);
+            let left = base_target[cell] - z[cell] + below - above;
+            assert!(left.abs() < 1e-8, "cell {cell}: {left:.3e}");
+        }
     }
 
     #[test]
@@ -1431,6 +1749,7 @@ mod tests {
                 outer_stage_weights: &weights,
                 pressure: &[],
             },
+            previous_stage: &before,
             base_target: &before,
             late_sources: None,
             face_terms: &terms,
@@ -1440,6 +1759,7 @@ mod tests {
             structures: &[],
             controls: capped_controls(false),
             solves_before: 0,
+            strict_volume: false,
         };
         let current = CurrentGrid { cells: None };
         let seeds = moved(&[30, 60, 90, 120]);
@@ -1471,6 +1791,7 @@ mod tests {
     }
 
     /// The grid in use ends at cell 125. One around cell 124 would reach 129 on the whole mesh.
+    #[allow(clippy::needless_range_loop)]
     #[test]
     fn the_next_grid_does_not_grow_past_the_edge_of_the_one_in_use() {
         let mesh = strip_of(200);

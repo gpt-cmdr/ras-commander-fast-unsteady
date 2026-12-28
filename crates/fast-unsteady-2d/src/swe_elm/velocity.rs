@@ -3,18 +3,15 @@
 use crate::geometry::{AREAS, FlowArea, ranges, rows};
 use fast_unsteady_bundle::hdf::H5;
 
-use super::ordered_row_product;
-
 /// Fixed-grid stencils for the nodal velocity field used by the backtrack.
+/// Stored flat in CSR layout (one contiguous array of faces and weights) to avoid
+/// per-node heap allocations and pointer chasing.
 pub struct NodeVelocityFit {
     face_count: usize,
     legacy_swe: bool,
-    rows: Vec<Vec<NodeTerm>>,
-}
-
-struct NodeTerm {
-    face: usize,
-    weights: [f64; 2],
+    offsets: Vec<u32>,
+    faces: Vec<u32>,
+    weights: Vec<[f64; 2]>,
 }
 
 impl NodeVelocityFit {
@@ -36,9 +33,13 @@ impl NodeVelocityFit {
             .map(|face| (mesh.swe_normal(face), 1.0 / f64::from(face.length)))
             .collect();
 
-        let mut stencils = Vec::with_capacity(rings.len());
+        let mut offsets = Vec::with_capacity(rings.len() + 1);
+        let mut faces = Vec::with_capacity(values.len());
+        let mut weights = Vec::with_capacity(values.len());
+        let mut fit = Vec::new();
+        offsets.push(0);
         for (node, ring) in rings.into_iter().enumerate() {
-            let mut fit = Vec::with_capacity(ring.len());
+            fit.clear();
             let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
             for &[index, _] in &values[ring] {
                 let index = index as usize;
@@ -58,7 +59,7 @@ impl NodeVelocityFit {
                 fit.push(index);
             }
             if fit.is_empty() {
-                stencils.push(Vec::new());
+                offsets.push(u32::try_from(faces.len()).map_err(|_| "node fit overflow")?);
                 continue;
             }
             let determinant = xx * yy - xy * xy;
@@ -68,17 +69,12 @@ impl NodeVelocityFit {
             let inverse = 1.0 / determinant;
             let (xx, xy, yy) = (xx * inverse, xy * inverse, yy * inverse);
             fit.sort_unstable();
-            stencils.push(
-                fit.into_iter()
-                    .map(|face| {
-                        let ([nx, ny], weight) = geometry[face];
-                        NodeTerm {
-                            face,
-                            weights: [(yy * nx - xy * ny) * weight, (xx * ny - xy * nx) * weight],
-                        }
-                    })
-                    .collect(),
-            );
+            for &face in &fit {
+                let ([nx, ny], weight) = geometry[face];
+                faces.push(u32::try_from(face).map_err(|_| "node fit face overflow")?);
+                weights.push([(yy * nx - xy * ny) * weight, (xx * ny - xy * nx) * weight]);
+            }
+            offsets.push(u32::try_from(faces.len()).map_err(|_| "node fit overflow")?);
         }
         if seen.iter().any(|&ends| ends != [true, true]) {
             return Err(format!("{path}: an endpoint is missing its incident face"));
@@ -86,7 +82,9 @@ impl NodeVelocityFit {
         Ok(Self {
             face_count: mesh.faces.len(),
             legacy_swe: mesh.legacy_swe,
-            rows: stencils,
+            offsets,
+            faces,
+            weights,
         })
     }
 
@@ -98,18 +96,64 @@ impl NodeVelocityFit {
         if self.legacy_swe {
             return None;
         }
-        let mut ptr = Vec::with_capacity(self.rows.len() + 1);
-        let mut faces = Vec::new();
-        let mut weights = Vec::new();
-        ptr.push(0);
-        for row in &self.rows {
-            for term in row {
-                faces.push(i32::try_from(term.face).ok()?);
-                weights.extend_from_slice(&term.weights);
-            }
-            ptr.push(i32::try_from(faces.len()).ok()?);
+        let ptr = self
+            .offsets
+            .iter()
+            .map(|&v| i32::try_from(v).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let faces = self
+            .faces
+            .iter()
+            .map(|&v| i32::try_from(v).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let mut weights = Vec::with_capacity(2 * self.weights.len());
+        for w in &self.weights {
+            weights.extend_from_slice(w);
         }
         Some((ptr, faces, weights))
+    }
+
+    /// Predict both Cartesian components of `node` in one pass over its stencil,
+    /// preserving the exact accumulation order of each component bit for bit.
+    #[inline]
+    fn predict_node(&self, node: usize, face_velocity: &impl Fn(usize) -> f64) -> [f64; 2] {
+        let start = self.offsets[node] as usize;
+        let end = self.offsets[node + 1] as usize;
+        let faces = &self.faces[start..end];
+        let weights = &self.weights[start..end];
+        if self.legacy_swe {
+            let (mut u, mut v) = (0.0, 0.0);
+            for (&face, &w) in faces.iter().zip(weights) {
+                let vn = face_velocity(face as usize);
+                u += w[0] * vn;
+                v += w[1] * vn;
+            }
+            return [u, v];
+        }
+        let len = faces.len();
+        let tail = len - len % 4;
+        let (mut dot0, mut dot1) = (0.0, 0.0);
+        let mut i = 0;
+        while i < tail {
+            let v0 = face_velocity(faces[i] as usize);
+            let v1 = face_velocity(faces[i + 1] as usize);
+            let v2 = face_velocity(faces[i + 2] as usize);
+            let v3 = face_velocity(faces[i + 3] as usize);
+            let w0 = weights[i];
+            let w1 = weights[i + 1];
+            let w2 = weights[i + 2];
+            let w3 = weights[i + 3];
+            dot0 += (w0[0] * v0 + w2[0] * v2) + (w1[0] * v1 + w3[0] * v3);
+            dot1 += (w0[1] * v0 + w2[1] * v2) + (w1[1] * v1 + w3[1] * v3);
+            i += 4;
+        }
+        for i in (tail..len).rev() {
+            let vn = face_velocity(faces[i] as usize);
+            let w = weights[i];
+            dot0 += w[0] * vn;
+            dot1 += w[1] * vn;
+        }
+        [dot0, dot1]
     }
 
     /// Refresh Cartesian node velocities from the full-index normal field.
@@ -136,20 +180,11 @@ impl NodeVelocityFit {
         nodes: &mut [[f64; 2]],
         active: Option<&[usize]>,
     ) -> Result<(), String> {
-        if nodes.len() != self.rows.len() {
+        let node_count = self.offsets.len() - 1;
+        if nodes.len() != node_count {
             return Err("node fit needs the mesh's full face and node fields".into());
         }
-        let predict = |row: &[NodeTerm]| {
-            [0, 1].map(|component| {
-                let term = |i: usize| row[i].weights[component] * face_velocity(row[i].face);
-                if self.legacy_swe {
-                    (0..row.len()).fold(0.0, |sum, i| sum + term(i))
-                } else {
-                    ordered_row_product(0, row.len(), term)
-                }
-            })
-        };
-        let cost = crate::par::Cost::Heavy;
+        let cost = crate::par::Cost::Light;
         if let Some(active) = active {
             if active.iter().any(|&node| node >= nodes.len()) {
                 return Err("a partial node ID is outside the mesh".into());
@@ -160,19 +195,49 @@ impl NodeVelocityFit {
                 let out = crate::par::DisjointSlice::new(nodes);
                 crate::par::for_each(workers, cost, active, |&node| {
                     // SAFETY: the node IDs are distinct (strictly ascending).
-                    *unsafe { out.element(node) } = predict(&self.rows[node]);
+                    *unsafe { out.element(node) } = self.predict_node(node, &face_velocity);
                 });
             } else {
                 for &node in active {
-                    nodes[node] = predict(&self.rows[node]);
+                    nodes[node] = self.predict_node(node, &face_velocity);
                 }
             }
         } else {
             crate::par::each_mut(workers, cost, nodes, |node, value| {
-                *value = predict(&self.rows[node]);
+                *value = self.predict_node(node, &face_velocity);
             });
         }
         Ok(())
+    }
+
+    /// [`Self::refresh_with`] for a `PartialGrid`'s already validated, strictly ascending
+    /// active node list.
+    pub(crate) fn refresh_ascending(
+        &self,
+        workers: Option<&rayon::ThreadPool>,
+        face_velocity: impl Fn(usize) -> f64 + Sync + Send,
+        nodes: &mut [[f64; 2]],
+        active: Option<&[usize]>,
+    ) {
+        let node_count = self.offsets.len() - 1;
+        debug_assert_eq!(nodes.len(), node_count);
+        let cost = crate::par::Cost::Light;
+        match active {
+            Some(active) => {
+                debug_assert!(active.iter().all(|&node| node < nodes.len()));
+                debug_assert!(active.windows(2).all(|pair| pair[0] < pair[1]));
+                let out = crate::par::DisjointSlice::new(nodes);
+                crate::par::for_each(workers, cost, active, |&node| {
+                    // SAFETY: `active` contains distinct in-bounds node IDs.
+                    *unsafe { out.element(node) } = self.predict_node(node, &face_velocity);
+                });
+            }
+            None => {
+                crate::par::each_mut(workers, cost, nodes, |node, value| {
+                    *value = self.predict_node(node, &face_velocity);
+                });
+            }
+        }
     }
 }
 
@@ -181,6 +246,7 @@ impl NodeVelocityFit {
 /// The endpoint value comes from the first node for fractions below one-half
 /// and the second node for fractions above it. If the host cell is absent
 /// from that node's stencil, use the face midpoint value.
+#[inline]
 pub fn terminal_face_velocity(
     fraction: f64,
     midpoint: [f64; 2],

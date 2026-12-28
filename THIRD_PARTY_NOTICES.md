@@ -144,9 +144,11 @@ applies where available.
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
 | `atomic-wait` | 1.1.0 | BSD-2-Clause |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
+| `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
 | `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
 | `bytemuck_derive` | 1.12.1 | Zlib OR Apache-2.0 OR MIT |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
+| `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 |
 | `crossbeam` | 0.8.5 | MIT OR Apache-2.0 |
 | `crossbeam-channel` | 0.5.17 | MIT OR Apache-2.0 |
@@ -154,6 +156,8 @@ applies where available.
 | `crossbeam-epoch` | 0.9.21 | MIT OR Apache-2.0 |
 | `crossbeam-queue` | 0.3.14 | MIT OR Apache-2.0 |
 | `crossbeam-utils` | 0.8.23 | MIT OR Apache-2.0 |
+| `crypto-common` | 0.1.7 | MIT OR Apache-2.0 |
+| `digest` | 0.10.7 | MIT OR Apache-2.0 |
 | `dyn-stack` | 0.13.2 | MIT |
 | `dyn-stack-macros` | 0.1.3 | MIT |
 | `either` | 1.19.0 | MIT OR Apache-2.0 |
@@ -176,6 +180,7 @@ applies where available.
 | `gemm-f32` | 0.19.0 | MIT |
 | `gemm-f64` | 0.19.0 | MIT |
 | `generativity` | 1.2.1 | MIT OR Apache-2.0 |
+| `generic-array` | 0.14.7 | MIT |
 | `half` | 2.7.1 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
 | `hdf5-core` | 0.13.1 | MIT OR Apache-2.0 |
@@ -183,6 +188,8 @@ applies where available.
 | `indexmap` | 2.15.0 | Apache-2.0 OR MIT |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |
+| `libdeflate-sys` | 1.27.1 | Apache-2.0 |
+| `libdeflater` | 1.27.1 | Apache-2.0 |
 | `libm` | 0.2.16 | MIT |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 |
 | `lru` | 0.19.2 | MIT |
@@ -223,6 +230,7 @@ applies where available.
 | `serde_derive` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 |
 | `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 |
+| `sha2` | 0.10.9 | MIT OR Apache-2.0 |
 | `simd-adler32` | 0.3.10 | MIT |
 | `smallvec` | 1.16.6 | MIT OR Apache-2.0 |
 | `spindle` | 0.2.6 | MIT |
@@ -234,6 +242,7 @@ applies where available.
 | `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
 | `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
+| `typenum` | 1.20.1 | MIT OR Apache-2.0 |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
 | `windows-sys` | 0.42.0 | MIT OR Apache-2.0 |

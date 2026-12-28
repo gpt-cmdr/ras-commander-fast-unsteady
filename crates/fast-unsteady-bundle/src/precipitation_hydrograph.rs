@@ -46,14 +46,19 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
         Some(v) => v.as_text(),
         None => None,
     };
-    if bundle.summary.ruleset != Some(RuleSet::Hecras70)
+    // The 6.6 rule set covers the diffusion-wave form only.
+    let equation_admitted = match bundle.summary.ruleset {
+        Some(RuleSet::Hecras70) => matches!(equation, Some("Diffusion Wave" | "SWE-ELM")),
+        Some(RuleSet::Hecras66) => equation == Some("Diffusion Wave"),
+        None => false,
+    };
+    if !equation_admitted
         || bundle.summary.units_system != "US Customary"
         || bundle.summary.cross_sections != 0
         || plan.get("2D Only").and_then(Value::as_text) != Some("True")
-        || !matches!(equation, Some("Diffusion Wave" | "SWE-ELM"))
     {
         return Err(
-            "precipitation hydrograph requires a US customary 7.0 2D-only diffusion-wave or SWE-ELM plan"
+            "precipitation hydrograph requires a US customary 2D-only diffusion-wave plan, or a 7.0 SWE-ELM one"
                 .into(),
         );
     }
@@ -65,7 +70,10 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
     let Some(area) = area.filter(|area| dataset.strip_prefix("2D: ") == Some(*area)) else {
         return Err("precipitation hydrograph does not name a single 2D area".into());
     };
-    if attr("Data Type") != Some("PER-CUM") || attr("Interval") != Some("Days") {
+    // In this compiled group native handles both labels as interval depths.
+    if !matches!(attr("Data Type"), Some("PER-CUM" | "INST-VAL"))
+        || attr("Interval") != Some("Days")
+    {
         return Err("expected period depths at elapsed-day ordinates".into());
     }
     if attrs.contains_key("Units") {
@@ -82,10 +90,12 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
         return Err("expected at least two elapsed-day/depth pairs".into());
     }
     let ordinates = values.as_chunks::<2>().0.to_vec();
-    // A native period-end series can start after time zero. HEC-RAS 7.0.2 reads no depth from
-    // its first ordinate when the series starts at time zero or one record interval after it:
-    // a wet and a dry first ordinate give bitwise the same results there (docs/known-gaps.md).
-    // At any later start a wet first ordinate is unverified and stays refused.
+    // A regular series can begin late. Its first depth is unread even across a long gap.
+    if attr("Data Type") == Some("INST-VAL")
+        && regular_interval_hours(ordinates.iter().map(|row| row[0] * 24.0)).is_none()
+    {
+        return Err("INST-VAL area precipitation requires regular elapsed-day ordinates".into());
+    }
     let [first_day, first_depth] = ordinates[0];
     if first_day < 0.0
         || (first_depth != 0.0 && !first_depth_unread(&ordinates))
@@ -94,7 +104,7 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
             .any(|&[day, depth]| !day.is_finite() || !depth.is_finite() || depth < 0.0)
         || ordinates.windows(2).any(|pair| pair[0][0] >= pair[1][0])
     {
-        return Err("precipitation hydrograph requires a first ordinate at time zero, one record interval after it, or a dry one later, and increasing times with finite nonnegative depths".into());
+        return Err("precipitation hydrograph requires a regular series or a dry first ordinate for a delayed irregular series, and increasing times with finite nonnegative depths".into());
     }
     Ok(Some(AreaPrecipitation {
         area: area.to_owned(),
@@ -116,33 +126,50 @@ pub fn starts_one_interval_late(ordinates: &[[f32; 2]]) -> bool {
     (first - interval).abs() <= interval * SPACING_TOLERANCE
 }
 
-/// Whether HEC-RAS 7.0.2 reads no depth from the first ordinate: the series starts at time
-/// zero, where the first period ends before the simulation, or one record interval after it,
-/// where the leading period takes the second ordinate's depth.
+/// Interval in hours for regular period records. Compare the same binary32 hours
+/// at admission and during evaluation, including when the first timestamp is late.
+pub fn regular_interval_hours(mut hours: impl Iterator<Item = f32>) -> Option<f32> {
+    let first = hours.next()?;
+    let mut previous = hours.next()?;
+    let interval = previous - first;
+    if !(interval.is_finite() && interval > 0.0) {
+        return None;
+    }
+    hours
+        .all(|time| {
+            let delta = time - previous;
+            previous = time;
+            (delta - interval).abs() <= interval * SPACING_TOLERANCE
+        })
+        .then_some(interval)
+}
+
+/// Regular records take the rate between ordinates 0 and 1 back to time zero.
+/// Keep the original admission limits for irregular records.
 pub fn first_depth_unread(ordinates: &[[f32; 2]]) -> bool {
-    ordinates.len() >= 2 && (ordinates[0][0] == 0.0 || starts_one_interval_late(ordinates))
+    let [[first, _], _, ..] = *ordinates else {
+        return false;
+    };
+    first == 0.0
+        || starts_one_interval_late(ordinates)
+        || (first > 0.0
+            && regular_interval_hours(ordinates.iter().map(|row| row[0] * 24.0)).is_some())
 }
 
 /// The non-fatal warning for a record whose first ordinate (row 0) holds a depth, `None` for a
 /// dry one.
 ///
-/// A `PER-CUM` ordinate is the depth of the period that ends at its time, so a record that starts
-/// at the simulation start has no period before its first ordinate inside the run. HEC-RAS 7.0.2
-/// reads no depth from the first ordinate in either admitted form ([`first_depth_unread`]), also
-/// when the record starts one record interval after the simulation start, and it says nothing:
-/// San Gabriel 503 p04 gives bitwise the same native results with row 0 as published, set to
-/// 0.5 in and set to 0. The engine drops it the same way, and says so.
+/// A delayed record takes its first rate from the second ordinate. The first
+/// ordinate's own depth is ignored even when it is nonzero.
 pub fn first_ordinate_warning(area: &str, ordinates: &[[f32; 2]]) -> Option<String> {
     let &[day, depth] = ordinates.first()?;
     (depth != 0.0).then(|| {
         let hours = f64::from(day) * 24.0;
         format!(
             "precipitation hydrograph on 2D area {area:?}: the depth of its first ordinate ({depth} in at \
-             {hours:.4} h) is not read, as HEC-RAS 7.0.2 does not read it (a PER-CUM depth belongs to \
-             the period ending at its time, and the first ordinate has no preceding interval in the \
-             run); HEC-RAS 7.0.2 drops it without a warning, also when the record starts one interval \
-             late. To have that depth fall inside the run, prepend an ordinate of 0 in at the \
-             simulation start"
+             {hours:.4} h) is not read by HEC-RAS 7.0.2. The first interval takes its depth from \
+             the second ordinate. To use the first depth, prepend an ordinate of 0 in one interval \
+             before it and include that period in the simulation"
         )
     })
 }
@@ -163,7 +190,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_depth_is_unread_at_time_zero_and_one_interval_late() {
+    fn the_first_depth_is_unread_on_regular_records() {
         let minute = 1.0 / 1440.0_f32;
         let at = |start: f32| {
             [
@@ -179,9 +206,10 @@ mod tests {
             [0.000_694_444_46, 0.001_206],
             [0.001_388_888_9, 0.001_207],
         ]));
-        assert!(!first_depth_unread(&at(2.0 * minute)));
-        assert!(!first_depth_unread(&at(0.5 * minute)));
+        assert!(first_depth_unread(&at(2.0 * minute)));
+        assert!(first_depth_unread(&at(0.5 * minute)));
         assert!(!first_depth_unread(&[[0.0, 0.5]]));
+        assert!(!first_depth_unread(&[[0.5, 0.5], [0.6, 0.1], [0.8, 0.1]]));
         assert!(!starts_one_interval_late(&at(0.0)));
     }
 
@@ -197,7 +225,7 @@ mod tests {
             "0.0167 h",
             "not read",
             "HEC-RAS 7.0.2",
-            "PER-CUM",
+            "second ordinate",
             "prepend an ordinate of 0 in",
         ] {
             assert!(warning.contains(part), "{part:?} missing in {warning}");

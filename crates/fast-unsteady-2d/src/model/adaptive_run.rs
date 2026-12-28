@@ -17,7 +17,7 @@
 
 use super::regions::{FixedRow, RegionRun, add_region_blocks, fixed_rows};
 use super::slab::{Checkpoints, March, Snapshot};
-use super::{AreaOutput, AreaRun, Model, RegionOutput, worker_pool};
+use super::{AreaOutput, AreaRun, BaseSeries, Model, RegionOutput, worker_pool};
 use crate::adaptive::NativeStepController;
 use crate::bench_window::Progress;
 use crate::dw::StepControls;
@@ -132,12 +132,7 @@ impl Model {
         self.courant_connection_refusal()?;
         let accept_native =
             crate::adaptive::courant_accept_native(!self.same_mesh_links.is_empty())?;
-        // Rule (assumption): under the 6.6 rule set the reported and limiting face Courant
-        // number is scaled by 0.5. Checked against the Chippewa 6.6 step clock (bitwise).
-        let courant_scale = match self.ruleset {
-            RuleSet::Hecras66 => 0.5,
-            RuleSet::Hecras70 => 1.0,
-        };
+        let courant_scale = courant_scale(self.ruleset);
         let mut clock = NativeStepController::with_ladder(
             settings,
             self.base_step_seconds,
@@ -145,6 +140,7 @@ impl Model {
             self.rules,
             accept_native,
         )?;
+        clock.restart_count_on_still_steps(self.ruleset == RuleSet::Hecras66);
         // A restart starts the ladder at its starting step, as HEC-RAS 7.0.2 does: started from
         // a file that records a following step of 20.45 s (225/11 s), the Chippewa_2D rain plan
         // takes 10.227 s (225/22 s) steps, not 20.45 s ones. The saved step is not read.
@@ -199,6 +195,7 @@ impl Model {
                 None,
                 warm_step,
             )?);
+            runs[i].start_balance()?;
         }
         // Slot 0 is the Base Output block and slot 1 the DSS Adaptive Hydrograph Output block;
         // one snapshot slot is shared between every block but Base (rule, an assumption).
@@ -420,7 +417,7 @@ impl Model {
                 accepted_step = step_seconds as f32;
                 taken_hours = Some(step.hours);
                 row += 1;
-                progress.step(hours, step_seconds);
+                progress.step(hours, step_seconds)?;
                 if restart_ticks.contains(&ticks) {
                     // A Courant file records the step the ladder takes next; the window's last
                     // file records none.
@@ -532,7 +529,7 @@ impl Model {
             out.base_rows.push(row);
             out.base_steps.push(accepted_step);
         }
-        progress.finish();
+        progress.finish()?;
         if !dumps.is_empty() || !injections.is_empty() {
             return Err("a state dump or injection hour was never reached".into());
         }
@@ -548,6 +545,7 @@ impl Model {
         out.areas = runs
             .into_iter()
             .map(|mut a| {
+                a.report_balance();
                 a.output.volume_accounting = a.volume.finish(a.storage());
                 a.output
             })
@@ -645,10 +643,21 @@ impl Model {
                 loss.accept_trial();
             }
             run.forcing.accept_flow_stages();
-            run.output.iterations.push(run.engine.diagnostics());
+            run.output.iterations.push(run.diagnostics());
             run.record_summary_seconds(t1);
+            run.balance_step(t1)?;
         }
         Ok(step_courant)
+    }
+}
+
+/// Rule (assumption): under the 6.6 rule set the reported and limiting face Courant number is
+/// scaled by 0.5. Checked against the Chippewa 6.6 step clock (bitwise). One rule for the host
+/// and device diffusion-wave drivers and SWE-ELM.
+pub(crate) fn courant_scale(ruleset: RuleSet) -> f64 {
+    match ruleset {
+        RuleSet::Hecras66 => 0.5,
+        RuleSet::Hecras70 => 1.0,
     }
 }
 
@@ -1129,8 +1138,8 @@ impl Model {
                 name: &area.name,
                 cell_count: result.cell_count,
                 face_count: result.face_count,
-                water_surface: &result.water_surface,
-                face_velocity: &result.face_velocity,
+                water_surface: result.series(BaseSeries::WaterSurface),
+                face_velocity: result.series(BaseSeries::FaceVelocity),
             })
             .collect();
         let base_days: Vec<f64> = output
@@ -1191,31 +1200,34 @@ impl Model {
             );
             let (courant, days) = &output.face_courant[index];
             add_face_courant_summary(&mut tree, area.name, courant, days)?;
-            if !values.face_flow.is_empty() {
+            let face_flow = values.series(BaseSeries::FaceFlow);
+            if !face_flow.is_empty() {
                 fast_unsteady_results::twod::add_face_flow(
                     &mut tree,
                     area.name,
                     output.base_times.len(),
                     values.face_count,
-                    &values.face_flow,
+                    face_flow,
                 )?;
             }
-            if !values.face_water_surface.is_empty() {
+            let face_water_surface = values.series(BaseSeries::FaceWaterSurface);
+            if !face_water_surface.is_empty() {
                 fast_unsteady_results::twod::add_face_water_surface(
                     &mut tree,
                     area.name,
                     output.base_times.len(),
                     values.face_count,
-                    &values.face_water_surface,
+                    face_water_surface,
                 )?;
             }
-            if !values.face_shear_stress.is_empty() {
+            let face_shear_stress = values.series(BaseSeries::FaceShearStress);
+            if !face_shear_stress.is_empty() {
                 fast_unsteady_results::twod::add_face_shear_stress(
                     &mut tree,
                     area.name,
                     output.base_times.len(),
                     values.face_count,
-                    &values.face_shear_stress,
+                    face_shear_stress,
                 )?;
             }
             if self.additional.face_eddy_viscosity {
@@ -1244,13 +1256,34 @@ impl Model {
                     &values.cell_velocity_y,
                 )?;
             }
-            if !values.cumulative_precipitation_inches.is_empty() {
+            let cell_water_surface_error = values.series(BaseSeries::CellWaterSurfaceError);
+            if !cell_water_surface_error.is_empty() {
+                fast_unsteady_results::twod::add_cell_water_surface_error(
+                    &mut tree,
+                    area.name,
+                    output.base_times.len(),
+                    values.cell_count,
+                    cell_water_surface_error,
+                )?;
+            }
+            let face_courant = values.series(BaseSeries::FaceCourant);
+            if !face_courant.is_empty() {
+                fast_unsteady_results::twod::add_face_courant(
+                    &mut tree,
+                    area.name,
+                    output.base_times.len(),
+                    values.face_count,
+                    face_courant,
+                )?;
+            }
+            let precipitation = values.series(BaseSeries::CumulativePrecipitation);
+            if !precipitation.is_empty() {
                 add_cumulative_precipitation(
                     &mut tree,
                     area.name,
                     output.base_times.len(),
                     values.cell_count,
-                    &values.cumulative_precipitation_inches,
+                    precipitation,
                 )?;
             }
             // Curve-number losses: the accepted state of each Courant step, sampled at the base
@@ -1260,8 +1293,8 @@ impl Model {
                 area.name,
                 output.base_times.len(),
                 values.cell_count,
-                &values.cumulative_infiltration_inches,
-                &values.cumulative_excess_inches,
+                values.series(BaseSeries::CumulativeInfiltration),
+                values.series(BaseSeries::CumulativeExcess),
             )?;
         }
         match (&self.calibration, &output.calibration_regions) {
@@ -1345,6 +1378,7 @@ impl Model {
             .collect();
         add_courant(&mut tree, &last, &output.courant);
         self.add_courant_same_mesh(&mut tree, output)?;
+        fast_unsteady_results::twod::add_compute_messages(&mut tree);
         Ok(tree)
     }
 
@@ -1989,6 +2023,14 @@ mod courant_loop_tests {
         assert_eq!(middle.segment_flows, [8.0]);
         assert_eq!(middle.cells, [vec![9.0], vec![10.0; 2]]);
         assert_eq!(middle.segment_stages, [[11.0], [12.0]]);
+    }
+
+    /// HEC-RAS 6.6 halves the face Courant number the ladder reads and reports.
+    #[test]
+    fn hecras66_halves_the_face_courant_number() {
+        use fast_unsteady_bundle::ruleset::RuleSet;
+        assert_eq!(super::courant_scale(RuleSet::Hecras66), 0.5);
+        assert_eq!(super::courant_scale(RuleSet::Hecras70), 1.0);
     }
 
     #[test]

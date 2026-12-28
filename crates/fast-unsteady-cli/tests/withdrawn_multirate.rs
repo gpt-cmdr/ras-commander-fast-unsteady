@@ -132,15 +132,44 @@ fn all_forms_are_named_in_one_message() {
     );
 }
 
+/// The check looks at every word, whatever stands before it. An exception for the values of options
+/// could hide a request behind a value that looks like an option. So a file that is named like an
+/// old option is refused as well.
+#[test]
+fn an_old_option_is_refused_wherever_it_stands() {
+    let scratch = Scratch::new("anywhere");
+    let (graph, out) = (scratch.path("graph.json"), scratch.path("results"));
+    std::fs::write(&graph, r#"{"nodes": {"west": {"plan": "west.hdf"}}}"#).unwrap();
+    let solve = ["solve", PLAN, "--out", "unused.hdf"];
+    let check = ["solve-dag", "--graph", &graph, "--out-dir", &out, "--check"];
+    let [allow, ratio, step] = [FORMS[0], FORMS[1], FORMS[2]].map(|(form, _)| form[0]);
+    let key = format!("{allow} {KEY}");
+    let devices = ["--gpu-devices", "--x", allow, KEY, "--gpu-devices", "0"];
+    for (command, more, asked) in [
+        (&check[..], &devices[..], key.as_str()),
+        (&solve, &["--solver", "--x", allow, KEY], &key),
+        (&solve, &["--out", step], step),
+        (&solve[..2], &["--out", ratio], ratio),
+    ] {
+        let done = run(&[command, more].concat(), None);
+        assert_refused(&done, &format!("Remove {asked}, and run"));
+    }
+    assert_eq!(scratch.names(), ["graph.json"]);
+}
+
 #[test]
 fn every_command_that_solves_or_checks_a_plan_refuses() {
     let scratch = Scratch::new("commands");
     let out = scratch.path("results");
     let graph = scratch.path("graph.json");
+    let record = scratch.path("steps.csv");
     std::fs::write(&graph, r#"{"nodes": {"west": {"plan": "west.hdf"}}}"#).unwrap();
-    let commands: [&[&str]; 4] = [
+    let commands: [&[&str]; 6] = [
         &["capabilities", PLAN],
         &["time", PLAN],
+        &["advise", PLAN],
+        // The process that `advise` starts for a probe.
+        &["advise-probe", &record, "1", "1", "0", "1", PLAN],
         &["solve-ensemble", "--bundles", PLAN, "--out-dir", &out],
         &["solve-dag", "--graph", &graph, "--out-dir", &out],
     ];
@@ -148,7 +177,7 @@ fn every_command_that_solves_or_checks_a_plan_refuses() {
         for (more, switch) in FORMS {
             let done = run(&[command, more].concat(), switch.map(|name| (name, "1")));
             assert_refused(&done, more.first().copied().or(switch).unwrap());
-            if matches!(command[0], "capabilities" | "solve-dag") {
+            if matches!(command[0], "capabilities" | "advise-probe" | "solve-dag") {
                 assert_eq!(json(&done)["refusals"][0]["key"], KEY, "{}", command[0]);
             }
         }
@@ -212,5 +241,23 @@ fn a_switch_that_is_not_unicode_is_refused() {
             .output()
             .expect("start fast-unsteady");
         assert_refused(&done, switch);
+    }
+}
+
+/// Windows takes a name in any case for the same variable, so there it is a request in any case.
+#[test]
+fn a_switch_has_no_case_on_windows() {
+    for switch in SWITCHES {
+        // Not with `run`: a name that a command has removed keeps that spelling when it is set.
+        let done = common::cli()
+            .env(switch.to_lowercase(), "1")
+            .args(["solve", PLAN, "--out", "unused.hdf"])
+            .output()
+            .expect("start fast-unsteady");
+        if cfg!(windows) {
+            assert_refused(&done, switch);
+        } else {
+            assert_ne!(done.status.code(), Some(3), "{switch}");
+        }
     }
 }

@@ -26,14 +26,19 @@ nav:
       - Results Schema: results-schema.md
       - Rulesets (HEC-RAS 7.0 & 6.6): rulesets.md
       - Argmin-Threshold L2 Rule: argmin-threshold-rule.md
+      - Settled-Cell Parity: settled-parity.md
       - Q019 L1 Gate: q019-l1-gate.md
       - Intel libm Parity: libm.md
+      - Volume Balance: volume-balance.md
       - Native Defects: native-defects.md
+      - SI Units Plans: si-units.md
+      - Linux Qualification: linux-qualification.md
   - Hydraulic Routes & Features:
       - 1D Pool Networks: 1d-pool-network.md
       - Same-Mesh Connections: same-mesh-connections.md
       - 2D Coupled Multiple Areas: 2d-coupled-multiple-areas.md
       - 2D Rain & Adaptive Timestep: 2d-rain-adaptive.md
+      - Rain at the Record Edges: rain-tail-parity.md
       - 2D Infiltration: 2d-infiltration.md
       - 2D Prior Water Surface: 2d-prior-ws.md
       - 2D Lateral Culverts: 2d-lateral-culverts.md
@@ -42,9 +47,15 @@ nav:
       - Breach Admission: breach-admission.md
       - Calibration Regions: calibration-regions.md
       - Restart File Writer: restart-write.md
+      - Output and Storm Ensembles: output-and-ensembles.md
+      - Streaming 2D Output: streaming-output.md
       - Linked Watersheds (solve-dag): linked-watersheds-dag.md
+      - Choosing Hardware, Solver and Packing (advise): advise.md
+      - GPU Feature Parity: gpu-feature-parity.md
       - GPU VRAM-Resident DW Solver: gpu-dw-vram.md
       - GPU VRAM-Resident SWE Solver (opt-in): gpu-swe-vram.md
+      - Shared Warm-Up of an Ensemble: warmup-fork.md
+      - GPU Output Transfers: gpu-output-transfers.md
   - Benchmarks:
       - Thread Scaling (2026-12-04): benchmarks/2026-12-04-thread-scaling.md
       - Unified Sprint Matrix (2026-12-17): benchmarks/2026-12-17-unified-sprint.md

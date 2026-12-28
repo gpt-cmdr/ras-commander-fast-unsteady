@@ -27,7 +27,7 @@ use crate::same_mesh::{CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY};
 use crate::same_mesh_breach::{BreachState, LinkBreach};
 use crate::same_mesh_culvert::Culvert;
 use crate::same_mesh_layout::SameMeshLayout;
-use crate::same_mesh_weir::EquationOverflow;
+use crate::same_mesh_weir::{Overflow as EquationOverflow, WeirWater};
 use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_fd1d::structure_user_gate::UserGateCurve;
 use fast_unsteady_fd1d::weir_submergence::broad_crest_factor;
@@ -89,14 +89,26 @@ impl SameMeshLink {
     ///
     /// Solves that share a pooled bundle also share one edited geometry. The edit depends only on
     /// the bundle and the process-wide rule switches, and it starts from the geometry every one
-    /// of them reads.
-    pub(crate) fn read_all(bundle: &Bundle, geometry: &mut Geometry) -> Result<Vec<Self>, String> {
+    /// of them reads. `lower_beds` says whether the equation set, fixed by the bundle, takes a
+    /// crest just below a cell as the cell's bed ([`lower_beds_to_crests`]).
+    pub(crate) fn read_all(
+        bundle: &Bundle,
+        geometry: &mut Geometry,
+        lower_beds: bool,
+    ) -> Result<Vec<Self>, String> {
+        let read_into = |geometry: &mut Geometry| {
+            let links = Self::read_into(bundle, geometry)?;
+            for link in links.iter().filter(|_| lower_beds) {
+                lower_beds_to_crests(&mut geometry.areas[link.layout.area], &link.layout.faces);
+            }
+            Ok::<_, String>(links)
+        };
         if !bundle.is_shared() {
-            return Self::read_into(bundle, geometry);
+            return read_into(geometry);
         }
         let read = bundle.shared("2d.same_mesh", || {
             let mut edited = geometry.share();
-            let links = Self::read_into(bundle, &mut edited)?;
+            let links = read_into(&mut edited)?;
             Ok::<_, String>((edited.without_memos(), links))
         })?;
         let (edited, links) = &*read;
@@ -136,8 +148,7 @@ impl SameMeshLink {
         if !refused.is_empty() {
             return Err(refused.join("; "));
         }
-        // The classifier refuses other rule sets; the gate schedule is read under 7.0 rules.
-        let ruleset = RuleSet::Hecras70;
+        let ruleset = bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70);
         let h = &bundle.h5;
         let two_g = plan_two_g(h)?;
         let sidecar =
@@ -167,6 +178,7 @@ impl SameMeshLink {
         let (widths, heights, inverts) = (widths?, heights?, inverts?);
         let (sluice, orifice, weir) = (sluice?, orifice?, weir?);
         let mut links = Vec::with_capacity(layouts.len());
+
         let switches = crate::rule_switches::switches();
         let zero_initial_weir_flow = switches.zero_initial_weir_flow;
         // The classifier has refused any connection whose culverts or weir-equation overflow are
@@ -251,11 +263,8 @@ impl SameMeshLink {
                 None
             };
             let equation_overflow = if overflow_modes.get(layout.structure) == Some(&0.0) {
-                Some(EquationOverflow::read(
-                    bundle,
-                    &geometry.areas[layout.area],
-                    &layout,
-                )?)
+                let area = &geometry.areas[layout.area];
+                Some(EquationOverflow::read(bundle, area, &layout)?)
             } else {
                 None
             };
@@ -275,6 +284,13 @@ impl SameMeshLink {
                 Ok(node) => crate::breach::for_node(bundle, &breaches, node)?,
                 Err(_) => None,
             };
+            if record.is_some() && ruleset != RuleSet::Hecras70 {
+                return Err(format!(
+                    "{}: a breach under the {} rule set is unsupported",
+                    layout.name,
+                    ruleset.name()
+                ));
+            }
             let breach = match record {
                 Some(_) if culvert.is_some() || equation_overflow.is_some() => {
                     return Err(format!(
@@ -319,9 +335,39 @@ impl SameMeshLink {
             .flat_map(EquationOverflow::faces)
     }
 
+    /// The weir-equation overflow of the connection, if it has one.
+    pub(crate) fn equation_overflow(&self) -> Option<&crate::same_mesh_weir::EquationOverflow> {
+        self.equation_overflow.as_ref()?.as_swe()
+    }
+
+    /// Whether the connection passes its flow only over the crest: through the mesh faces, or by
+    /// the weir equation. These are the forms SWE-ELM steps.
+    pub(crate) fn is_overflow_only(&self) -> bool {
+        self.gate.is_none() && self.culvert.is_none()
+    }
+
     /// Whether the connection has a prescribed transfer between cells.
     pub(crate) fn has_outlets(&self) -> bool {
         self.gate.is_some() || self.culvert.is_some() || self.equation_overflow.is_some()
+    }
+
+    /// The headwater and tailwater cells that seed the step-start active grid of a diffusion-wave
+    /// step: those of a connection with outlets, and none for a crest whose overflow is left to
+    /// the mesh faces.
+    ///
+    /// HEC-RAS 7.0.2 reports the grid's size in `Percent Active Cells`. While the cells beside
+    /// them are dry, the three mesh-overflow levees of BaldEagle p02 add nothing to it (4,625
+    /// cells fewer than with their seeds), nor do those of p04 (2,095). The weir-equation levees,
+    /// culverts and gated dam of p05 and the gated dam of p03 add every cell within five hops.
+    pub(crate) fn active_grid_seeds(&self) -> impl Iterator<Item = usize> + '_ {
+        let layout = self.has_outlets().then_some(&self.layout);
+        layout.into_iter().flat_map(|layout| {
+            layout
+                .headwater_cells
+                .iter()
+                .chain(&layout.tailwater_cells)
+                .copied()
+        })
     }
 
     /// Structure node and name of the breached connection.
@@ -345,7 +391,8 @@ impl SameMeshLink {
         }
     }
 
-    /// Stop the run when a piping breach ended the step in reverse.
+    /// Stop the run when a pipe beside a gate ended the step drawing from a dry cell.
+    /// Without a gate the pipe moves no water, so there is nothing to stop for.
     pub(crate) fn check_breach(
         &self,
         state: &BreachState,
@@ -353,8 +400,10 @@ impl SameMeshLink {
         stage: &[f64],
     ) -> Result<(), String> {
         match &self.breach {
-            Some(breach) => breach.check_pipe(state, &self.layout, beds, stage),
-            None => Ok(()),
+            Some(breach) if self.gate.is_some() => {
+                breach.check_pipe(state, &self.layout, beds, stage)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -363,9 +412,10 @@ impl SameMeshLink {
     pub(crate) fn outlet_transfers(
         &self,
         area: &FlowArea,
-        stage: &[f64],
+        water: WeirWater,
         hour: f32,
     ) -> Result<Vec<Transfer>, String> {
+        let stage = water.stage;
         // Gate openings, then culvert barrels, then weir-equation faces: every evaluation gives
         // the same transfers in the same order, as relaxation needs.
         let mut transfers = match &self.gate {
@@ -376,9 +426,39 @@ impl SameMeshLink {
             transfers.extend(culvert.transfers(stage)?);
         }
         if let Some(weir) = &self.equation_overflow {
-            transfers.extend(weir.transfers(stage));
+            transfers.extend(weir.transfers(water));
         }
         Ok(transfers)
+    }
+
+    /// The cells whose stages the connection reads beside those of its faces.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn read_cells(&self) -> Vec<usize> {
+        let openings = self.gate.iter().flat_map(|gate| &gate.openings);
+        let layout = &self.layout;
+        (layout.headwater_cells.iter())
+            .chain(&layout.tailwater_cells)
+            .copied()
+            .chain(openings.flat_map(|o| [o.headwater_cell, o.tailwater_cell]))
+            .chain(self.culvert.iter().flat_map(|culvert| culvert.cells()))
+            .chain(
+                self.equation_overflow
+                    .iter()
+                    .flat_map(EquationOverflow::cells),
+            )
+            .collect()
+    }
+
+    /// The most transfers one evaluation of the connection gives: its outlets, and the pipe of a
+    /// breach beside a gate.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn most_transfers(&self) -> usize {
+        let gates = self.gate.as_ref().map_or(0, |gate| {
+            gate.openings.len() + usize::from(self.breach.is_some())
+        });
+        let barrels = self.culvert.as_ref().map_or(0, |c| c.transfer_count());
+        let faces = (self.equation_overflow.as_ref()).map_or(0, EquationOverflow::face_count);
+        gates + barrels + faces
     }
 
     /// The transfer of each gate opening at a stage, in opening order.
@@ -450,7 +530,7 @@ impl SameMeshLink {
                 // roughness (HEC-RAS 7.0.2): the gate segment reports the gate flow plus 588 cfs
                 // of overflow 9.9 ft above the crest, and the gate face a velocity.
                 mode: TransferMode::AddBetweenCells {
-                    downstream_slope: 0.0,
+                    cells: mesh.faces[o.face].cells,
                 },
                 evaluated: if flow.reversed { -flow.flow } else { flow.flow },
                 open_area: gate.open_area(opening, head, tail),
@@ -593,7 +673,7 @@ impl SameMeshLink {
     }
 
     /// The weir-equation faces and their flow areas at `used`, for the face velocity output.
-    pub(crate) fn overflow_velocity_sections(&self, used: &[f64]) -> Vec<(usize, f64)> {
+    pub(crate) fn overflow_velocity_sections(&self, used: WeirWater) -> Vec<(usize, f64)> {
         self.equation_overflow
             .as_ref()
             .filter(|_| self.gate.is_none())
@@ -603,7 +683,7 @@ impl SameMeshLink {
 
     /// One output row after a step: `taken` is this connection's transfers as the step took them
     /// (empty before any step), `used` is the stage of the step's last gate evaluation,
-    /// `stage` and `discharge` the accepted state, and `report` the stage the cell and segment
+    /// `start` the stage that step began with, `stage` and `discharge` the accepted state, and `report` the stage the cell and segment
     /// water surfaces are written at (`reports_step_start`; `used` with a gate). Gate Flow is the
     /// relaxed flow in `taken` (the law at `used` when it is empty), without the tangent the
     /// step's volume balance carries. `breach` and `beds` are the state after the step and
@@ -612,7 +692,7 @@ impl SameMeshLink {
     pub(crate) fn result_sample(
         &self,
         (area, beds): (&FlowArea, &CellBeds),
-        used: &[f64],
+        [used, start]: [&[f64]; 2],
         stage: &[f64],
         report: &[f64],
         discharge: &[f64],
@@ -622,6 +702,11 @@ impl SameMeshLink {
         face_area: &dyn Fn(usize) -> f64,
     ) -> Result<MeshLinkSample, String> {
         self.record_cap_rows((area, beds), stage, hour, breach);
+        let water = WeirWater {
+            stage: used,
+            start,
+            beds,
+        };
         let l = &self.layout;
         let mesh = &area.mesh;
         let n = l.face_points.len();
@@ -642,7 +727,7 @@ impl SameMeshLink {
         let barrels = self
             .culvert
             .as_ref()
-            .map_or(0, |culvert| culvert.barrel_count());
+            .map_or(0, |culvert| culvert.transfer_count());
         let taken_barrels = taken.get(gates..gates + barrels).unwrap_or_default();
         if let Some(equation) = &self.equation_overflow {
             let faces = equation.face_count();
@@ -653,7 +738,7 @@ impl SameMeshLink {
             let faces = match held {
                 Some(held) => held,
                 None => {
-                    evaluated = equation.transfers(used);
+                    evaluated = equation.transfers(water);
                     &evaluated[..]
                 }
             };
@@ -665,7 +750,7 @@ impl SameMeshLink {
         } else if let Some(initial) = self
             .culvert
             .as_ref()
-            .and_then(|culvert| culvert.start_overflow(hour, used))
+            .and_then(|culvert| culvert.start_overflow(hour, water))
         {
             weir = initial;
             segment_flows[0] = initial;
@@ -853,7 +938,7 @@ impl SameMeshLink {
             weir: self
                 .equation_overflow
                 .as_ref()
-                .map_or([f32::NAN; 9], |equation| equation.sample(used, weir)),
+                .map_or([f32::NAN; 9], |equation| equation.sample(water, weir)),
             segment_flows,
             segment_stages: [
                 point_stages(surfaces, &l.headwater_cells, beds),
@@ -1144,6 +1229,8 @@ pub(crate) struct StructureFlux<'a> {
     pub(crate) area: &'a FlowArea,
     /// The beds the step reads.
     pub(crate) beds: &'a CellBeds,
+    /// The stage the step begins with.
+    pub(crate) start: &'a [f64],
     pub(crate) hour: f32,
     /// The stage of the latest evaluation: the one the last outer iteration was entered at.
     pub(crate) last: std::cell::RefCell<Vec<f64>>,
@@ -1158,15 +1245,17 @@ pub(crate) struct StructureFlux<'a> {
     pub(crate) fraction: f32,
 }
 
-impl crate::dw::InteriorFlux for StructureFlux<'_> {
-    fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
-        let mut last = self.last.borrow_mut();
-        last.clear();
-        last.extend_from_slice(stage);
-        drop(last);
+impl StructureFlux<'_> {
+    /// Every transfer at `stage`, in opening order, without keeping the stage in `last`.
+    pub(crate) fn transfers(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
         let mut all = Vec::new();
+        let water = WeirWater {
+            stage,
+            start: self.start,
+            beds: self.beds,
+        };
         for (group, link) in self.links.iter().enumerate() {
-            let transfers = link.outlet_transfers(self.area, stage, self.hour)?;
+            let transfers = link.outlet_transfers(self.area, water, self.hour)?;
             // Without a gate the pipe's flow is reported but moves no water (`same_mesh_breach`).
             let piped = link.breach.as_ref().filter(|_| link.gate.is_some());
             let pipe = piped.and_then(|breach| {
@@ -1188,6 +1277,16 @@ impl crate::dw::InteriorFlux for StructureFlux<'_> {
             }
         }
         Ok(all)
+    }
+}
+
+impl crate::dw::InteriorFlux for StructureFlux<'_> {
+    fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
+        let mut last = self.last.borrow_mut();
+        last.clear();
+        last.extend_from_slice(stage);
+        drop(last);
+        self.transfers(stage)
     }
 
     fn relax(
@@ -1457,7 +1556,7 @@ fn weir_low_stations(bundle: &Bundle) -> Result<Vec<[f32; 2]>, String> {
 /// reports this station: BaldEagle g03's levees (single low points at 7990.29, 10025.5 and
 /// 2819.67 ft) and Sayers Dam with a weir-equation crest (657 ft from 1774.3 to 2374.3 ft,
 /// reported 2074.3 ft), HEC-RAS 7.0.2.
-fn lowest_run_middle(points: &[[f32; 2]]) -> f32 {
+pub(crate) fn lowest_run_middle(points: &[[f32; 2]]) -> f32 {
     let low = points
         .iter()
         .map(|point| point[1])
@@ -1619,6 +1718,55 @@ fn insert_station(profile: &mut Vec<[f32; 2]>, station: f32) {
     profile.insert(at, [station, elevation]);
 }
 
+/// How far a crest may lie below a cell beside it and still become that cell's bed, in ft.
+///
+/// Read off the starting stages of a 300,219-cell rain plan (HEC-RAS 7.0.2, 17 connections): the
+/// 37 dry cells beside a crest 1e-4 to 0.0082 ft below them start at the crest's lowest point; the
+/// eleven beside a crest 0.0155 to 18.3 ft below them keep their beds.
+const CREST_BED_TOLERANCE: f32 = 0.01;
+
+/// Lower the bed of every cell that lies less than [`CREST_BED_TOLERANCE`] above the crest of a
+/// connection face beside it to that crest, and slide the cell's volume table down with it. The
+/// mesh keeps the bed the cell had: the face stages take their bed step from it (`CellBeds`). The
+/// crest sections must be installed: a connection face's minimum elevation is then its crest's
+/// lowest point.
+fn lower_beds_to_crests(area: &mut FlowArea, faces: &[usize]) {
+    let mesh = &area.mesh;
+    let mut lowered = std::collections::BTreeMap::new();
+    for &face in faces {
+        let crest = mesh.faces[face].minimum_elevation;
+        for cell in mesh.faces[face].cells {
+            let drop = mesh.cells[cell].minimum_elevation - crest;
+            if mesh.is_physical_cell(cell) && drop > 0.0 && drop <= CREST_BED_TOLERANCE {
+                let low = lowered.entry(cell).or_insert(crest);
+                *low = crest.min(*low);
+            }
+        }
+    }
+    if lowered.is_empty() {
+        return;
+    }
+    let volumes = Arc::make_mut(&mut area.tables.cell_volume);
+    for (&cell, &crest) in &lowered {
+        let bed = area.mesh.cells[cell].minimum_elevation;
+        for row in volumes.curve_mut(cell) {
+            row[0] = if row[0] == bed {
+                crest
+            } else {
+                row[0] - (bed - crest)
+            };
+        }
+    }
+    let (mesh, _) = area.edit();
+    for (cell, crest) in lowered {
+        let own = mesh.cells[cell].minimum_elevation;
+        if mesh.own_beds.iter().all(|&(known, _)| known != cell) {
+            mesh.own_beds.push((cell, own));
+        }
+        mesh.cells[cell].minimum_elevation = crest;
+    }
+}
+
 /// Replace each connection face's hydraulic table by crest-section rows at elevation knots over
 /// its weir-station interval of the prepared crest ([`prepare_crest`], [`crest_knots`],
 /// [`section_table`]), and its minimum elevation by the first knot. Between rows the ordinary
@@ -1644,7 +1792,7 @@ fn install_crest_sections(
             .ok_or_else(|| format!("{}: face {face} has no crest elevation", layout.name))?;
         let begin = tables.values.len();
         tables.values.extend_from_slice(&curve);
-        tables.ranges[face] = begin..tables.values.len();
+        tables.set_range(face, begin..tables.values.len());
         mesh.faces[face].minimum_elevation = curve[0][0];
         ranges.push(CrestRange::of(&knots));
     }
@@ -1760,9 +1908,12 @@ pub(crate) fn section(profile: &[[f64; 2]], water: f64) -> (f64, f64) {
 
 /// Rows (elevation, area, wetted perimeter, Manning's n): the exact section of `profile` at each
 /// knot, with zero area at the first, then one row 100 ft above the highest profile elevation.
-/// That last row is ours, not native's: the section above the last knot is not established. A
-/// stepped face is never read there (`check_crest_reads` stops the run first). A flat face is, and
-/// the row keeps its radius exact (R = depth) at any stage.
+/// HEC-RAS 7.0.2 widens a stepped face above its last knot by the part of the profile wet at that
+/// knot alone. The last knot lies above the crest top in most tables, so the whole face counts.
+/// Where the knots land on the top exactly, crest at that elevation carries nothing at any stage:
+/// a breach cut 1 ft into a level crest conveys through the opening alone, and one cut 0.8 ft
+/// conveys over the whole face (derived Chippewa_2D p02, ten openings, `docs/2d-breach.md`). A
+/// flat face has one knot and keeps its whole width and an exact radius (R = depth).
 fn section_table(profile: &[[f64; 2]], knots: &[f32], roughness: f32) -> Vec<[f32; 4]> {
     let mut rows: Vec<[f32; 4]> = knots
         .iter()
@@ -1775,7 +1926,15 @@ fn section_table(profile: &[[f64; 2]], knots: &[f32], roughness: f32) -> Vec<[f3
         .collect();
     let cap = profile.iter().map(|p| p[1]).fold(f64::MIN, f64::max) + 100.0;
     if rows.last().is_some_and(|row| cap > f64::from(row[0])) {
-        let (area, perimeter) = section(profile, cap);
+        let last = knots.last().map_or(f64::NAN, |&knot| f64::from(knot));
+        let (mut area, mut perimeter) = (0.0, 0.0);
+        for span in profile.windows(2) {
+            if knots.len() == 1 || span[0][1].min(span[1][1]) < last {
+                let wet = section(span, cap);
+                area += wet.0;
+                perimeter += wet.1;
+            }
+        }
         rows.push([cap as f32, area as f32, perimeter as f32, roughness]);
     }
     rows
@@ -1808,6 +1967,45 @@ mod tests {
             flat.iter().map(|p| p[1]).collect::<Vec<_>>(),
             [657.0, 657.0]
         );
+    }
+
+    /// One connection of a 300,219-cell rain plan (HEC-RAS 7.0.2): a dry cell with its bed at
+    /// 113.6875 ft starts at the 113.6793 ft low of the crest beside it; the cell with its bed at
+    /// 114.5673 ft keeps it beside a crest that is 0.0155 ft lower.
+    #[test]
+    fn a_crest_just_below_a_cell_becomes_its_bed() {
+        let mut area = crate::forcing::tests::two_cell_area();
+        let volumes = area.tables.cell_volume.clone();
+        let beds = |area: &FlowArea| [0, 1].map(|i| area.mesh.cells[i].minimum_elevation);
+        let crest = |area: &mut FlowArea, z: f32| {
+            area.edit().0.faces[2].minimum_elevation = z;
+            lower_beds_to_crests(area, &[2]);
+        };
+        // Beds 100 and 100.5 ft: a crest above both, level with one, or too far below it.
+        for z in [100.7, 100.5, 100.4845] {
+            crest(&mut area, z);
+            assert_eq!(beds(&area), [100.0, 100.5], "{z}");
+            assert!(Arc::ptr_eq(&volumes, &area.tables.cell_volume));
+        }
+        crest(&mut area, 100.4918);
+        assert_eq!(beds(&area), [100.0, 100.4918]);
+        let slid = area.tables.cell_volume.curve(1);
+        assert_eq!(slid[0], [100.4918, 0.0]);
+        for (row, own) in slid.iter().zip(volumes.curve(1)) {
+            assert!((own[0] - row[0] - 0.0082).abs() < 2e-5 && row[1] == own[1]);
+        }
+        assert_eq!(area.tables.cell_volume.curve(0), volumes.curve(0));
+        // The dry cell starts there.
+        assert_eq!(
+            crate::boundary::initial_stage(&area.mesh, &[]),
+            [100.0, f64::from(100.4918_f32)]
+        );
+        // A crest far below the one cell can still be the bed of the other.
+        crest(&mut area, 99.995);
+        assert_eq!(beds(&area), [99.995, 100.4918]);
+        // Lowered again by another connection, a cell keeps its first bed.
+        crest(&mut area, 99.99);
+        assert_eq!(area.mesh.own_beds, [(1, 100.5), (0, 100.0)]);
     }
 
     #[test]

@@ -18,9 +18,7 @@ pub const VRAM_RESIDENT_ENV: &str = "FAST_UNSTEADY_GPU_DW_VRAM";
 /// ignored); an empty value counts as a request, as it did before. Unset is not a request.
 pub fn vram_resident_request_in(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     let value = get(VRAM_RESIDENT_ENV)?;
-    let s = value.trim();
-    let off = s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off");
-    (!off).then(|| {
+    (!off_value(Some(&value))).then(|| {
         format!(
             "{VRAM_RESIDENT_ENV}={value}: this variable does not select the VRAM-resident \
              diffusion-wave path, so it was not run and no other path was substituted; unset \
@@ -28,6 +26,12 @@ pub fn vram_resident_request_in(get: impl Fn(&str) -> Option<String>) -> Option<
              or select the resident path explicitly with --solver gpu-amg-vram and its opt-in"
         )
     })
+}
+
+/// Whether a [`VRAM_RESIDENT_ENV`] value is a switch that is off. Everything else that is set, an
+/// empty value included, is a request for the path.
+pub(crate) fn off_value(value: Option<&str>) -> bool {
+    value.and_then(fast_unsteady_linalg::settings::flag) == Some(false)
 }
 
 /// [`vram_resident_request_in`] on the process environment.

@@ -9,7 +9,7 @@ fixed-step SWE-ELM ([qualification](#deficit-and-constant-qualification)). **Gre
 percent-impervious layer is admitted by default in that form too, under continuous rain and with
 dry spells ([Green-Ampt](#green-ampt)).
 
-Gridded rainfall is admitted by default inside its qualified form (HEC-RAS 7.0 rule set, 2D-only
+Gridded rainfall is admitted by default inside its qualified form (HEC-RAS 7.0 or 6.6 rule set, 2D-only
 diffusion wave, one 2D area, no structures, no storage areas; see
 [2d-rain-adaptive.md](2d-rain-adaptive.md#default-admission)), and rain with a curve-number layer
 has its own switch (`route::admitted::RAIN_CURVE_NUMBER`). The qualified curve-number form
@@ -33,8 +33,7 @@ on diffusion wave and fixed-step SWE-ELM, and then Green-Ampt on both.
 ## Rules
 
 These rules are our own, and their constants are assumptions until HEC-RAS results confirm them.
-Some rules were identified by inspecting HEC-RAS program files and its behavior while running, then
-checked against HEC-RAS results (the HEC-RAS 7.0.2 Windows runs below). Per cell and accepted step,
+They are checked against HEC-RAS results (the HEC-RAS 7.0.2 Windows runs below). Per cell and accepted step,
 in binary64, with the step's gross rain rate r (ft/s), step dt (s) and depth P = r x dt:
 
 - **Parameters.** The curve number is clamped to [30, 100]. Retention S = (1000 / CN - 10) / 12 ft;
@@ -521,12 +520,13 @@ reads it the same way and leaves the layer out of the loss checks, by default
 - the layer is a qualified curve-number layer (the five per-cell datasets and the single
   `SCS Initial Loss Reset Time` property), with no percent-impervious layer or exactly its three
   native members;
-- the plan is 2D-only with one 2D area, under the HEC-RAS 7.0 rule set;
-- the equation set is diffusion wave or SWE-ELM;
+- the plan is 2D-only with one 2D area, under the HEC-RAS 7.0 or 6.6 rule set;
+- the equation set is diffusion wave or, under the 7.0 rule set, SWE-ELM;
 - fixed or Courant-controlled stepping.
 
-Any other layer, a second area, 1D reaches, SWE-LIA or the 6.6 rule set keep the old refusal
-(`geometry.2d_infiltration`). With precipitation the layer is a loss, as above.
+Any other layer, a second area, 1D reaches, SWE-LIA or SWE-ELM under the 6.6 rule set keep the old
+refusal (`geometry.2d_infiltration`). BaldEagle p03 compiled by HEC-RAS 6.6 has such layers, and its
+6.6 native writes no infiltration dataset either. With precipitation the layer is a loss, as above.
 
 **Evidence.** Derived BaldEagleCrkMulti2D p03 (breach off, calibration region removed, Sayers Dam
 same-mesh gate kept, the g09 curve-number and percent-impervious layers kept, no precipitation),
@@ -627,10 +627,66 @@ with the switches on they have no refusal left to waive.
 **Geometry-level layer groups.** The capability report refuses a top-level
 `Geometry/Infiltration` or `Geometry/Percent Impervious` group when any 2D area carries
 infiltration or impervious parameters. The report uses the corresponding infiltration or
-percent-impervious refusal key, even when the per-area layers qualify. The rainfall opt-in
+percent-impervious refusal key, even when the per-area layers qualify. One `Geometry/Infiltration`
+form is admitted under each rule set: [base overrides](#base-overrides) alone under HEC-RAS 6.6, and
+the complete [override-region layer](#override-regions-hec-ras-70) under 7.0. The rainfall opt-in
 leaves these refusals in place. The reference plan HDFs use per-area datasets. When no area
 carries infiltration or impervious parameters, the capability report lists the group as
 `geometry.infiltration_layer_unused` without refusing the plan.
+
+### Base overrides
+
+Regional models often carry a `Geometry/Infiltration/Base Overrides` table: one row per land-cover
+and soil class, with the curve number, abstraction ratio and minimum rate edited in the geometry.
+HEC-RAS compiles it into the per-cell datasets of each 2D area, and the solver reads those. Under
+the HEC-RAS 6.6 rule set the engine does the same:
+
+- A top-level group whose only member is `Base Overrides` is reported as
+  `geometry.infiltration_base_overrides` and changes nothing. Any other member still refuses.
+- A minimum rate left empty is written as -9999. It sets no floor. The 7.0 rule set does the same for
+  exactly -9999: HEC-RAS 7.0.2 gives bitwise the same results for BaldEagle p06 (246 of 246 datasets)
+  with -9999 in every cell as with 0. Any other negative rate is refused under 7.0.
+
+Under the HEC-RAS 7.0 rule set the table alone keeps its refusal.
+
+Two Texas eBFE models were graded against one-core HEC-RAS 6.6: MIDG02 (507,853 cells, with the
+table) and UPGU3 (292,677 cells, without it), both with -9999 as the minimum rate in every cell.
+Cumulative precipitation and cumulative infiltration are bitwise in every cell and output row (17 and
+25 rows). Neither model is at parity in water surface; the reasons are in
+[rulesets.md](rulesets.md#66-qualification-on-2026-12-26).
+
+### Override regions (HEC-RAS 7.0)
+
+A geometry with infiltration override regions holds more than the table: the region names
+(`Attributes`), their polygons (`Polygon Info`, `Polygon Parts`, `Polygon Points`) and a `Variables`
+group with one row of class values per region. HEC-RAS compiles all of it into the per-cell datasets.
+In a layer compiled by HEC-RAS 7.0.2, every cell inside the region holds the region's curve number for
+its class.
+
+The HEC-RAS 7.0.2 solver does not read the layer. Variants of stock BaldEagleCrkMulti2D p06 that
+differ only in these inputs were solved on one core (Linux build, oneMKL):
+
+| Input changed | `Results` datasets bitwise equal to stock |
+|---|---:|
+| nothing (repeat run) | 246 of 246 |
+| complete layer: curve number 99, one region over half the mesh | 246 of 246 |
+| complete layer: curve number 30, one region over the whole mesh | 246 of 246 |
+| `Base Overrides` alone, curve number 30 | 246 of 246 |
+| the same names holding invalid types, indices and coordinates | 246 of 246 |
+| a like layer in `Geometry/Percent Impervious`, 100 percent | 246 of 246 |
+| control: per-cell curve numbers raised by up to 10 | 100 of 246 |
+
+Under the 7.0 rule set the layer is reported as `geometry.infiltration_base_overrides` and not read,
+when all of these hold:
+
+- the group holds exactly `Attributes`, `Base Overrides`, `Polygon Info`, `Polygon Parts`,
+  `Polygon Points` and `Variables`;
+- `Variables` holds exactly `Abstraction Ratio`, `Curve Number` and `Minimum Infiltration Rate`;
+- every 2D area holds those three per-cell datasets.
+
+Anything else keeps the `geometry.2d_infiltration` refusal. So does a `Geometry/Percent Impervious`
+group (`geometry.2d_percent_impervious`): the layer tested was synthetic, and no layer written by
+HEC-RAS was available to confirm its members.
 
 ## Still to establish
 
@@ -641,4 +697,5 @@ carries infiltration or impervious parameters, the capability report lists the g
   `Constant Units`), a time-varying record, Green-Ampt or no loss layer, Courant stepping,
   SWE-ELM, and restarts.
 - A curve-number reset under Courant stepping on SWE-ELM (no reference).
-- 6.6 rule set: the same rules are expected (the 6.6 code is the same); no 6.6 references yet.
+- 6.6 rule set: only the curve-number layer on diffusion wave has 6.6 references
+  ([rulesets.md](rulesets.md#66-qualification-on-2026-12-26)); every other loss method is refused.

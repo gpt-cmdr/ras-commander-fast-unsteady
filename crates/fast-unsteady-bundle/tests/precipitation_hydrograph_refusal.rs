@@ -241,13 +241,26 @@ fn the_opt_in_reads_a_dry_first_period_ending_after_time_zero() {
     }));
 }
 
-/// HEC-RAS 7.0.2 reads no depth from a first ordinate at time zero or one record interval after
-/// it, so a wet one is admitted there (San Gabriel 503 wet/dry A/B, bitwise).
 #[test]
-fn the_opt_in_reads_a_wet_first_ordinate_at_time_zero_or_one_interval_late() {
+fn a_short_regular_area_record_keeps_its_wet_final_bin() {
+    for label in ["PER-CUM", "INST-VAL"] {
+        let mut scratch = Scratch::new(label);
+        let mut file = area_plan_with_ordinates(&[0.0, 0.0, 0.01, 0.25, 0.02, 0.5]);
+        file.datasets[0].attrs[0] = attr_str("Data Type", label);
+        let bundle = open_bundle(&mut scratch, &file);
+        let record = fast_unsteady_bundle::precipitation_hydrograph::read(&bundle)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.ordinates.last(), Some(&[0.02, 0.5]));
+    }
+}
+
+#[test]
+fn the_opt_in_reads_a_regular_record_with_a_wet_first_ordinate() {
     for (label, ordinates) in [
         ("wet-one-interval-late", [0.01, 0.25, 0.02, 0.25]),
         ("wet-time-zero", [0.0, 0.25, 0.01, 0.25]),
+        ("wet-two-intervals-late", [0.02, 0.25, 0.03, 0.25]),
     ] {
         let mut scratch = Scratch::new(label);
         let file = area_plan_with_ordinates(&ordinates);
@@ -291,7 +304,7 @@ fn a_wet_first_ordinate_warns_and_a_dry_one_does_not() {
 #[test]
 fn the_opt_in_refuses_an_ambiguous_first_period() {
     for (label, day, depth) in [
-        ("wet-first-period-two-intervals-late", 0.02, 0.25),
+        ("negative-depth", 0.02, -0.25),
         ("negative-time", -0.01, 0.0),
     ] {
         let mut scratch = Scratch::new(label);

@@ -12,8 +12,7 @@ const FACE_SPLIT_INTEL_POWF_ENV: &str = "FAST_UNSTEADY_FACE_SPLIT_INTEL_POWF";
 /// `1`: the combined-warmup outflow weight takes its powers, the square root included, from the
 /// loaded Intel library's `powf`. No effect without the library.
 const WARMUP_WEIGHT_INTEL_POWF_ENV: &str = "FAST_UNSTEADY_WARMUP_WEIGHT_INTEL_POWF";
-/// `1`: in a fixed-step plan, a warmup step setting longer than the computation interval is cut
-/// to the computation interval.
+/// Historical request recorded for compatibility. The computation interval always caps warm-up.
 const CAP_WARMUP_STEP_ENV: &str = "FAST_UNSTEADY_CAP_WARMUP_STEP";
 /// `1`: report zero ungated same-mesh segment flow at simulation start.
 const ZERO_INITIAL_WEIR_FLOW_ENV: &str = "FAST_UNSTEADY_ZERO_INITIAL_WEIR_FLOW";

@@ -10,6 +10,7 @@
 #define FAST_UNSTEADY_GPU_AGMG_INTERNAL_H
 
 #include "agmg_plugin.h"
+#include "env_settings.h"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -84,6 +85,44 @@ void lend_parts(FuGpuAgmgHandle* h, SolverParts* parts);
 
 /* Enable or disable VRAM-active buffer deduplication and 32-row active-tile masks on `h`. */
 void set_vram_active(FuGpuAgmgHandle* h, bool active);
+
+/*
+ * Point-Jacobi PCG on `h` in place of the multigrid cycle: z = r / diag(A), the same fine matrix, the
+ * same stopping tests. No coarse level is built or allocated and a refresh only copies the matrix
+ * values. Call right after `fu_gpu_agmg_create`.
+ *
+ * Jacobi-PCG ends close to its tolerance, where a multigrid cycle overshoots it by a digit or
+ * more, so its tolerances (2-norm and certified) are multiplied by `tighten` (0 < tighten <= 1).
+ *
+ * A solve that has not converged after `max_iters` iterations builds the multigrid hierarchy and
+ * is solved again with it at the untightened tolerance. The handle keeps the hierarchy for the next
+ * `JACOBI_HOLD` matrix refreshes (twice as many after each further fallback), then returns to
+ * Jacobi. If the hierarchy cannot be built (device memory), Jacobi carries on to the handle's own
+ * iteration cap.
+ */
+struct JacobiOptions {
+    int32_t max_iters = 64;
+    double tighten = 1.0;
+};
+void set_jacobi(FuGpuAgmgHandle* h, const JacobiOptions& opts);
+
+/* Solves run with Jacobi on `h`, their iterations, the most one took, and the fallbacks. */
+struct JacobiStats {
+    uint64_t solves, iters, max_iters, fallbacks, no_memory;
+};
+JacobiStats jacobi_stats(const FuGpuAgmgHandle* h);
+
+// A fine-level Jacobi solve retains the previous correction as a guarded initial
+// guess. Its iteration count also determines the next convergence-check batch.
+// Import holds these on the host until the first level upload has allocated d_x.
+struct JacobiSeed {
+    std::vector<double> x;
+    int32_t last = 0, last_full = 0, base = 0, failures = 0, sticky_solves = 0;
+    bool has_base = false, has_full_base = false, sticky = false;
+    double scale = 1.0;
+};
+int32_t export_jacobi_seed(FuGpuAgmgHandle* h, JacobiSeed& out);
+int32_t import_jacobi_seed(FuGpuAgmgHandle* h, const JacobiSeed& in);
 
 /* Return VRAM bytes currently allocated by `h`. */
 uint64_t vram_used_bytes(const FuGpuAgmgHandle* h);
@@ -163,18 +202,23 @@ int32_t set_certified_stop(FuGpuAgmgHandle* h, const double* d_inv_weight, doubl
 constexpr int32_t FU_CERT_LEGACY_FLOOR = FU_GPU_DW_CERT_LEGACY_FLOOR;
 constexpr int32_t FU_CERT_ROW_SUM = FU_GPU_DW_CERT_ROW_SUM;
 constexpr int32_t FU_CERT_SCHUR_COLLATZ = FU_GPU_DW_CERT_SCHUR_COLLATZ;
+constexpr int32_t FU_CERT_ENCLOSURE = FU_GPU_DW_CERT_ENCLOSURE;
 
 /*
  * Select the bound the certified stop evaluates (default FU_CERT_LEGACY_FLOOR):
  *  - FU_CERT_LEGACY_FLOOR: max_i |r_i| * d_inv_weight[i] (any weights; the engine's
  *    1 / max(A_i, 0.1 |Omega_i|) floor is not a proven bound on sliver and dry cells);
  *  - FU_CERT_ROW_SUM (Fix 1): d_inv_weight[i] = 1 / s_i with s_i = (A 1)_i, or -1 where s_i has
- *    no margin (then row i is accepted only when r_i == 0); bound max_i |r_i| / s_i;
+ *    no margin (then there is no bound, also at r_i == 0); bound max_i |r_i| / s_i;
  *  - FU_CERT_SCHUR_COLLATZ (Fix 2): as Fix 1 plus `d_cand` (length n, 1 = sliver or dry cell);
  *    each solve picks an independent set S of candidates on the level-0 operator and bounds
  *    |e|_inf by rho + max_{j in S} |r_j| / A_jj with
  *    rho = max_{k not in S} (|r_k| + sum_{j in S} (-A_kj) |r_j| / A_jj) / s_k,
- *    finite on coupled dry cells (s_j = 0). See `cert_schur_collatz_partial_kernel`.
+ *    finite on coupled dry cells (s_j = 0). See `cert_schur_collatz_partial_kernel`;
+ *  - FU_CERT_ENCLOSURE: the solve stops as with FU_CERT_SCHUR_COLLATZ, and the solution it is about
+ *    to return then has to pass the check of `cert_enclosure.h` on the level-0 operator, the right
+ *    side and the solution themselves. It relies on none of the weights and margins above. Where it
+ *    fails, the solve iterates on for a few rounds; `enclosure_stats` counts both outcomes.
  */
 int32_t set_certified_stop_mode(FuGpuAgmgHandle* h, int32_t mode, const uint8_t* d_cand, int32_t n);
 
@@ -187,6 +231,9 @@ int32_t set_certified_stop_mode(FuGpuAgmgHandle* h, int32_t mode, const uint8_t*
  */
 bool cert_strict();
 
+/* Reads a FU_CERT_* form by name (`name` is the variable); unset leaves `mode`. */
+void read_cert_mode(fu_env::Reader& env, const char* name, int32_t& mode);
+
 /* The certified-stop form `cert_strict()` selects (FU_CERT_*). */
 inline int32_t default_cert_mode() {
     return cert_strict() ? FU_CERT_SCHUR_COLLATZ : FU_CERT_LEGACY_FLOOR;
@@ -197,6 +244,13 @@ void note_step_dt(FuGpuAgmgHandle* h, double dt);
 
 /* Escalation / certificate / rebuild-guard telemetry of `h` (host counters only; no sync). */
 void policy_stats(const FuGpuAgmgHandle* h, FuGpuDwSolverStats* out);
+
+/* Solves whose returned solution passed the enclosure check, those accepted without it, and the
+ * iterations spent after a first failed check (all solves since create; host counters only). */
+struct EnclosureStats {
+    uint64_t shown, not_shown, extra_iters;
+};
+EnclosureStats enclosure_stats(const FuGpuAgmgHandle* h);
 
 /* Number of `solve_device` calls on `h` accepted by the certified test while the 2-norm test
  * alone would have continued. */

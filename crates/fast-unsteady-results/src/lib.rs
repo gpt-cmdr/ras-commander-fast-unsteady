@@ -18,6 +18,7 @@ mod lateral_weir;
 mod storage;
 pub use lateral_pool::LateralPoolValues;
 pub use lateral_weir::{LateralWeirSeries, LateralWeirValues};
+pub mod si;
 pub mod time;
 pub mod twod;
 pub use crossings::{CrossingKind, CrossingSeries, write_crossings};
@@ -39,6 +40,13 @@ pub const PRODUCER_ATTR: &str = "Fast Unsteady Producer";
 pub const CORRECTIONS_ATTR: &str = "Fast Unsteady Corrections";
 /// Attribute on `Results/Unsteady/Summary` listing experimental features used under opt-in.
 pub const UNQUALIFIED_FEATURES_ATTR: &str = "Fast Unsteady Unqualified Features Used";
+/// Attribute on `Results/Unsteady/Summary` listing the assumption switches the run read, which are
+/// among its unqualified features too.
+pub const ASSUMPTION_SWITCHES_ATTR: &str = "Fast Unsteady Assumption Switches";
+/// Attribute on `Results/Unsteady/Summary`: the factor on the 2D rain, when it was not 1.
+pub const RAIN_SCALE_ATTR: &str = "Fast Unsteady Rain Scale";
+/// Attribute on `Results/Unsteady/Summary` naming the physics, when it was not HEC-RAS 7.0.2.
+pub const PHYSICS_ATTR: &str = "Fast Unsteady Physics";
 pub const PRODUCER: &str = concat!("ras-commander-fast-unsteady ", env!("CARGO_PKG_VERSION"));
 pub const PLACEHOLDER_SOLUTION: &str =
     "PLACEHOLDER - fast-unsteady P0 skeleton, no hydraulics computed";
@@ -56,6 +64,22 @@ pub struct ResultsTree {
     pub groups: Vec<(String, Vec<Attr>)>,
     pub datasets: Vec<Dataset>,
     pub hard_links: Vec<(String, String)>,
+    /// The datasets whose rows were streamed to the HDF stage and are not in `datasets`' values
+    /// ([`twod::SeriesValues::Streamed`]). Hand them to [`fast_unsteady_h5::stage::Stage::finish`];
+    /// [`Self::apply`] drops them, and a file written without its stage is refused.
+    pub streamed: Vec<fast_unsteady_h5::stage::Streamed>,
+}
+
+/// What [`ResultsTree::record_run_marks`] writes.
+#[derive(Debug, Default)]
+pub struct RunMarks<'a> {
+    /// Every unqualified feature used, the assumption switches included.
+    pub unqualified_features: &'a [String],
+    pub assumption_switches: &'a [String],
+    /// The factor on the 2D rain, when it was not 1.
+    pub rain_scale: Option<f64>,
+    /// The physics, when it was not HEC-RAS 7.0.2.
+    pub physics: Option<&'a str>,
 }
 
 impl ResultsTree {
@@ -85,19 +109,30 @@ impl ResultsTree {
         }
     }
 
-    /// Mark experimental features used by this solve in the unsteady summary.
-    pub fn record_unqualified_features(&mut self, features: &[&str]) {
-        if features.is_empty() {
+    /// Mark in the unsteady summary what of this run no HEC-RAS result qualifies. A run without
+    /// any mark gets no attribute.
+    pub fn record_run_marks(&mut self, marks: &RunMarks) {
+        let join = |list: &[String]| (!list.is_empty()).then(|| list.join("; "));
+        let attrs: Vec<Attr> = [
+            (UNQUALIFIED_FEATURES_ATTR, join(marks.unqualified_features)),
+            (ASSUMPTION_SWITCHES_ATTR, join(marks.assumption_switches)),
+            // As text, in the shortest form that reads back as the same number.
+            (RAIN_SCALE_ATTR, marks.rain_scale.map(|x| format!("{x:?}"))),
+            (PHYSICS_ATTR, marks.physics.map(str::to_owned)),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some(attr_str(name, &value?)))
+        .collect();
+        if attrs.is_empty() {
             return;
         }
         let summary = format!("{UNSTEADY}/Summary");
-        let attr = attr_str(UNQUALIFIED_FEATURES_ATTR, &features.join("; "));
         match self.groups.iter_mut().find(|(path, _)| path == &summary) {
-            Some((_, attrs)) => {
-                attrs.retain(|a| a.name != UNQUALIFIED_FEATURES_ATTR);
-                attrs.push(attr);
+            Some((_, present)) => {
+                present.retain(|a| attrs.iter().all(|new| new.name != a.name));
+                present.extend(attrs);
             }
-            None => self.group(&summary, vec![attr]),
+            None => self.group(&summary, attrs),
         }
     }
 
@@ -120,6 +155,23 @@ fn xs_only(xs: &[[String; 4]]) -> Vec<String> {
     xs.iter()
         .map(|[river, reach, rs, _]| format!("{river:<16} {reach:<16} {rs}"))
         .collect()
+}
+
+/// The node labels of HEC-RAS 6.6 results: the node's name follows its station without a space, and
+/// the label is filled with spaces to 64 characters.
+fn named_nodes(labels: &mut [String], names: &[[String; 4]]) {
+    for label in labels {
+        if let Some((place, kind)) = label.rsplit_once(' ')
+            && let Some([.., name]) = names.iter().find(|[river, reach, station, name]| {
+                !name.is_empty()
+                    && !river.is_empty()
+                    && place == format!("{river} {reach} {station}")
+            })
+        {
+            *label = format!("{place}{name} {kind}");
+        }
+        *label = format!("{label:<64}");
+    }
 }
 
 fn node_info(xs: &[[String; 4]]) -> Vec<String> {
@@ -165,6 +217,9 @@ pub struct Values1d<'a> {
     pub base_rows: &'a [usize],
     /// Step length (seconds, float32) of each computation row; row 0 holds the base interval.
     pub row_step_s: &'a [f32],
+    /// River, reach, station and name of every schematic node, for the node labels of HEC-RAS 6.6
+    /// results. Empty for other releases, whose labels have no name.
+    pub node_names: &'a [[String; 4]],
     /// Initial backwater and first computed step.
     pub start_wse: [&'a [f32]; 2],
     pub start_q: [&'a [f32]; 2],
@@ -329,7 +384,11 @@ fn build_1d(
     let end = time::parse_datetime(&p.simulation_end)?;
     let out_step = time::parse_interval(&p.output_interval)?;
     let comp_step = time::parse_interval(&p.computation_interval)?;
-    let out_axis = time::axis(start, end, out_step)?;
+    let out_axis = if b.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66) {
+        time::axis_within(start, end, out_step)?
+    } else {
+        time::axis(start, end, out_step)?
+    };
     let comp_axis = time::axis(start, end, comp_step)?;
     let n = xs.len() as u64;
     let nt = out_axis.len() as u64;
@@ -370,7 +429,16 @@ fn build_1d(
             comp_days.clone(),
             comp_days,
             comp_axis.iter().map(|&x| time::stamp_ms(x)).collect(),
-            vec![comp_step as f32; comp_axis.len()],
+            {
+                // Row 0 ends the warm-up, whose step can be shorter than the computation step.
+                let mut steps = vec![comp_step as f32; comp_axis.len()];
+                if let (Some(first), Some(&s)) =
+                    (steps.first_mut(), vals.and_then(|v| v.row_step_s.first()))
+                {
+                    *first = s;
+                }
+                steps
+            },
         ),
         Some(v) => {
             if v.base_rows.len() != comp_axis.len() {
@@ -474,28 +542,32 @@ fn build_1d(
             inline_structure::write(&mut t, s, v.dss.is_some())?;
         }
     }
+    let mut nodes = vals
+        .into_iter()
+        .flat_map(|v| v.storage.iter())
+        .map(|p| format!("{} SA", p.name))
+        .chain(
+            vals.into_iter()
+                .flat_map(|v| v.storage_connections.iter())
+                .map(|p| format!("{} SC", p.name)),
+        )
+        .chain(vals.into_iter().filter_map(|v| v.pump.as_ref()).map(|p| {
+            // A pump between cross sections is listed by its name alone.
+            if p.inlet_pool.is_empty() {
+                p.name.to_owned()
+            } else {
+                format!("{} SA", p.name)
+            }
+        }))
+        .chain(reach_nodes)
+        .collect::<Vec<_>>();
+    if let Some(v) = vals.filter(|v| !v.node_names.is_empty()) {
+        named_nodes(&mut nodes, v.node_names);
+    }
     t.datasets.push(string_dataset(
         &format!("{gi}/Node Info"),
         132,
-        &vals
-            .into_iter()
-            .flat_map(|v| v.storage.iter())
-            .map(|p| format!("{} SA", p.name))
-            .chain(
-                vals.into_iter()
-                    .flat_map(|v| v.storage_connections.iter())
-                    .map(|p| format!("{} SC", p.name)),
-            )
-            .chain(vals.into_iter().filter_map(|v| v.pump.as_ref()).map(|p| {
-                // A pump between cross sections is listed by its name alone.
-                if p.inlet_pool.is_empty() {
-                    p.name.to_owned()
-                } else {
-                    format!("{} SA", p.name)
-                }
-            }))
-            .chain(reach_nodes)
-            .collect::<Vec<_>>(),
+        &nodes,
         false,
     ));
 
@@ -1117,4 +1189,36 @@ fn dss_blocks(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::named_nodes;
+
+    /// The labels of BaldEagleDamBrk p04 in HEC-RAS 6.6 results.
+    #[test]
+    fn node_labels_of_6_6_hold_the_node_name() {
+        let names = [
+            ["", "", "", "190"],
+            ["Bald Eagle Cr.", "Lock Haven", "136948", "Low Water Bridge"],
+            ["Bald Eagle Cr.", "Lock Haven", "136000", ""],
+        ]
+        .map(|row| row.map(String::from));
+        let mut labels = [
+            "190 SA",
+            "Bald Eagle Cr. Lock Haven 136948 XS",
+            "Bald Eagle Cr. Lock Haven 136000 XS",
+        ]
+        .map(String::from);
+        named_nodes(&mut labels, &names);
+        let expected = [
+            "190 SA",
+            "Bald Eagle Cr. Lock Haven 136948Low Water Bridge XS",
+            "Bald Eagle Cr. Lock Haven 136000 XS",
+        ];
+        for (label, expected) in labels.iter().zip(expected) {
+            assert_eq!(label.len(), 64);
+            assert_eq!(label.trim_end(), expected);
+        }
+    }
 }

@@ -262,16 +262,11 @@ pub(crate) fn read(
         .map(|k| h.compound_f32(ATTR, k))
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-    let controls = [
-        "Structure ID",
-        "Method",
-        "Use Momentum",
-        "Head Reference",
-        "Openings",
-    ]
-    .map(|k| h.compound_number(ATTR, k))
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    let controls = ["Structure ID", "Method", "Head Reference", "Openings"]
+        .map(|k| h.compound_number(ATTR, k))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let momentum = h.momentum_option(ATTR)?;
     if members.iter().any(|a| a.len() != name.len())
         || controls.iter().any(|a| a.len() != name.len())
     {
@@ -305,7 +300,8 @@ pub(crate) fn read(
     for i in group_rows {
         if name[i][1] != "Broad Crested"
             || !name[i][2].is_empty()
-            || controls[1..4].iter().any(|field| field[i] != 0.0)
+            || controls[1..3].iter().any(|field| field[i] != 0.0)
+            || momentum.get(i) != Some(&0.0)
         {
             return Err(Refusal::unsupported(
                 "structure.lateral_gate_type",
@@ -338,7 +334,7 @@ pub(crate) fn read(
             let segment = stations.partition_point(|&x| x <= station) - 1;
             openings.push(Opening { station, segment });
         }
-        if openings.is_empty() || openings.len() as f64 != controls[4][i] {
+        if openings.is_empty() || openings.len() as f64 != controls[3][i] {
             return Err(invalid("gate opening count does not match the geometry"));
         }
         let label = name[i][0].clone();

@@ -3,8 +3,9 @@
 //! Compared with HEC-RAS 7.0.2 on derived BaldEagle p03 (Sayers Dam, 30 s steps) and p04 (Upper
 //! Levee, 20 s steps):
 //!
-//! - The breach starts in the first step whose starting water surface in the head-water cell of
-//!   the face interval that holds the breach station reaches the trigger.
+//! - The breach starts in the first step whose starting water surface in the higher of the two
+//!   cells of the face interval that holds the breach station reaches the trigger, but never in
+//!   the first step of the run.
 //! - A piping breach on a connection with a gate moves water between the two cells of that
 //!   interval, beside the gate transfers and relaxed with them. It is evaluated again in every
 //!   outer iteration, at 0.9 of the iteration's heads and 0.1 of the step's starting heads. The
@@ -15,10 +16,15 @@
 //! - The connection reports the face-point stages at the first point of the interval as its breach
 //!   stages, with the same weights; without a gate or a pipe in the step, those of the step's
 //!   start.
-//! - The step in which the pipe reaches the head water carries no breach flow.
+//! - Where the tail water stands above the head water the pipe flows back by the same law, with a
+//!   negative flow and velocity.
+//! - The pipe opens in the step in which it reaches the water of the higher cell, or the crest
+//!   where that lies lower. That step moves no water through the breach.
 //! - From the next step on the opening is cut into the crest profile and the affected faces take
 //!   new crest tables by the ordinary knot rule, so the mesh faces carry the breach flow. A step
 //!   reads the opening the step before ended with and reports its own.
+//! - The breach reports the flow and the flow area of every face its present opening reaches, each
+//!   as the step read it: a face the opening has only just reached counts whole and uncut.
 //! - A cell beside a face cut below its bed takes the cut as its bed (`cell_beds`), already in
 //!   the volume reported for the step that ends with that opening.
 
@@ -28,9 +34,7 @@ use crate::dw::{Transfer, TransferMode};
 use crate::forcing::CutFace;
 use crate::geometry::FlowArea;
 use crate::same_mesh_layout::SameMeshLayout;
-use crate::same_mesh_link::{
-    clip_profile, crest_at, face_crest_table, point_stages, prepare_crest, section,
-};
+use crate::same_mesh_link::{crest_at, face_crest_table, point_stages, prepare_crest};
 
 /// Weights of the current heads and of the step's starting heads.
 const HEAD_WEIGHTS: [f32; 2] = [0.9, 0.1];
@@ -41,6 +45,8 @@ pub(crate) struct LinkBreach {
     pub(crate) input: Input,
     /// The face interval that holds the breach station.
     interval: usize,
+    /// The crest at the breach station.
+    crest: f32,
     /// The ogee crest's design head; not positive (NaN) on a broad crest.
     design_head: f32,
 }
@@ -71,7 +77,8 @@ impl LinkBreach {
                 "{name}: the breach station is off the crest profile"
             ));
         }
-        let input = input.with_crest(crest_at(&layout.crest, station, true));
+        let crest = crest_at(&layout.crest, station, true);
+        let input = input.with_crest(crest);
         let full = Opening {
             width: input.growth.final_width,
             bottom: input.growth.final_invert,
@@ -83,7 +90,7 @@ impl LinkBreach {
             .iter()
             .filter(|p| (p[0] - station).abs() <= 0.5 * full.width)
             .map(|p| p[1])
-            .fold(crest_at(&layout.crest, station, true), f32::min);
+            .fold(crest, f32::min);
         if low <= input.pipe_center() || cut_profile(&layout.crest, station, full).is_none() {
             return Err(format!(
                 "{name}: the full breach does not lie within the crest profile, above the pipe \
@@ -93,6 +100,7 @@ impl LinkBreach {
         Ok(Self {
             interval: layout.interval(station),
             input,
+            crest,
             design_head,
         })
     }
@@ -137,14 +145,17 @@ impl LinkBreach {
         if let Some(cut) = state.next_cut.take() {
             state.cut = Some(cut);
         }
-        for face in state.cut.iter_mut().flat_map(|cut| &mut cut.faces) {
-            let [a, b] = area.mesh.faces[face.table.face].cells;
-            face.take_share(stage[a].max(stage[b]));
-        }
-        let [headwater, _] = self.cells(layout);
+        // The higher of the two waters starts the breach and opens the pipe, but not in the first
+        // step of the run.
+        let water = if step_start > 0.0 {
+            let [head, tail] = self.cells(layout).map(|cell| stage[cell] as f32);
+            head.max(tail)
+        } else {
+            f32::NEG_INFINITY
+        };
         (state.progress, state.opening) =
             self.input
-                .trial(state.progress, elapsed, step_start, stage[headwater] as f32);
+                .trial_under(state.progress, elapsed, step_start, water, self.crest);
         if let Some(open) = state.opening.filter(|opening| opening.top.is_none())
             && state.cut.as_ref().is_none_or(|cut| cut.opening != open)
         {
@@ -179,22 +190,33 @@ impl LinkBreach {
                 .ok_or_else(invalid)?;
             let (_, curve) =
                 face_crest_table(&prepared.profile, start, end, roughness).ok_or_else(invalid)?;
-            let inside = [start.max(extent[0]), end.min(extent[1])];
             faces.push(CutSection {
                 interval: k,
-                whole: clip_profile(&prepared.profile, start, end),
-                breach: clip_profile(&prepared.profile, inside[0], inside[1]),
-                share: 1.0,
                 table: CutFace { face, curve },
             });
         }
         Ok(Cut { opening, faces })
     }
 
-    /// The pipe's flow, area and slope with the head water at these heads.
-    fn pipe(&self, opening: Opening, top: f32, [head, tail]: [Water; 2]) -> (f32, f32, f32) {
-        self.input
-            .pipe_discharge(opening, top, head.station, tail.station, self.design_head)
+    /// The pipe's flow from head water to tail water and its area. The higher water drives the
+    /// law, so the flow is negative where the tail water stands above the head water.
+    fn pipe(&self, opening: Opening, top: f32, [head, tail]: [Water; 2]) -> [f32; 2] {
+        let [head, tail] = [head.station, tail.station];
+        let law = |high, low| {
+            let (flow, area, _) =
+                self.input
+                    .pipe_discharge(opening, top, high, low, self.design_head);
+            [flow, area]
+        };
+        if tail > head {
+            let [flow, area] = law(tail, head);
+            [-flow, area]
+        } else if tail == head && head > opening.bottom {
+            // Level water moves nothing, but the pipe keeps its area.
+            [0.0, opening.width * (top - opening.bottom)]
+        } else {
+            law(head, tail)
+        }
     }
 
     /// The transfer of a piping breach at `stage`; `None` in any other step.
@@ -207,7 +229,7 @@ impl LinkBreach {
     ) -> Option<Transfer> {
         let opening = state.opening?;
         let heads = state.weighted(self.heads(layout, beds, stage));
-        let (flow, _, _) = self.pipe(opening, opening.top?, heads);
+        let [flow, _] = self.pipe(opening, opening.top?, heads);
         let face = layout.faces[self.interval];
         let [headwater, _] = self.cells(layout);
         let toward = if area.mesh.faces[face].cells[0] == headwater {
@@ -224,7 +246,7 @@ impl LinkBreach {
             discharge: f64::from(flow),
             slope: 0.0,
             mode: TransferMode::AddBetweenCells {
-                downstream_slope: 0.0,
+                cells: area.mesh.faces[face].cells,
             },
             evaluated: flow,
             open_area: 0.0,
@@ -232,8 +254,9 @@ impl LinkBreach {
         })
     }
 
-    /// Stop the run when a piping breach ends a step with the tail water above the head water:
-    /// no HEC-RAS result has been compared with reverse flow through a pipe.
+    /// Stop the run when the pipe beside a gate ends a step drawing from a dry cell. HEC-RAS 7.0.2
+    /// then moves far less water than the law gives at the cell's bed (derived BaldEagle p03,
+    /// `docs/2d-breach.md`).
     pub(crate) fn check_pipe(
         &self,
         state: &BreachState,
@@ -241,15 +264,20 @@ impl LinkBreach {
         beds: &CellBeds,
         stage: &[f64],
     ) -> Result<(), String> {
-        if state.piping() {
-            let [head, tail] = self.heads(layout, beds, stage).map(|water| water.station);
-            if tail > head {
-                return Err(format!(
-                    "{}: reverse flow through a piping breach is unsupported (head water {head} \
-                     ft, tail water {tail} ft)",
-                    layout.name
-                ));
-            }
+        let Some((opening, top)) = state.opening.and_then(|o| Some((o, o.top?))) else {
+            return Ok(());
+        };
+        let heads = self.heads(layout, beds, stage);
+        let [head, tail] = heads.map(|water| water.station);
+        let side = usize::from(tail > head);
+        let source = self.cells(layout)[side];
+        if stage[source] <= beds.levels()[source] && self.pipe(opening, top, heads)[0] != 0.0 {
+            return Err(format!(
+                "{}: flow through a piping breach out of a dry {}-water cell is unsupported \
+                 beside a gate (head water {head} ft, tail water {tail} ft)",
+                layout.name,
+                ["head", "tail"][side]
+            ));
         }
         Ok(())
     }
@@ -278,23 +306,19 @@ impl LinkBreach {
             return (values, 0.0);
         };
         let mut pipe_flow = 0.0;
-        let [discharge, wetted] = match (opening.top, &state.cut) {
-            (Some(top), _) => {
-                let (q, wetted, _) = self.pipe(opening, top, heads);
-                pipe_flow = q;
-                [q, wetted]
+        let [discharge, wetted] = if let Some(top) = opening.top {
+            let [q, wetted] = self.pipe(opening, top, heads);
+            pipe_flow = q;
+            [q, wetted]
+        } else {
+            // The opening the step ended with decides the faces; the step's own reads, the flows.
+            let mut total = [0.0_f64; 2];
+            for face in state.present_cut().iter().flat_map(|cut| &cut.faces) {
+                let [q, wetted] = flow(face.interval);
+                total[0] += q;
+                total[1] += wetted;
             }
-            (None, Some(cut)) => {
-                let mut total = [0.0_f64; 2];
-                for face in &cut.faces {
-                    let [q, wetted] = flow(face.interval);
-                    total[0] += q * face.share;
-                    total[1] += wetted * face.share;
-                }
-                total.map(|v| v as f32)
-            }
-            // The step in which the pipe collapses.
-            (None, None) => [0.0; 2],
+            total.map(|v| v as f32)
         };
         let side_slope = opening.top.map_or(opening.side_slope, |_| f32::NAN);
         values[2..].copy_from_slice(&[
@@ -352,6 +376,11 @@ impl BreachState {
         })
     }
 
+    /// The cut of the opening the last step ended with, whether or not that step read it.
+    fn present_cut(&self) -> Option<&Cut> {
+        self.next_cut.as_ref().or(self.cut.as_ref())
+    }
+
     /// The tables the faces under the open breach are read through.
     pub(crate) fn cut_faces(&self) -> impl Iterator<Item = &CutFace> {
         self.cut
@@ -385,24 +414,7 @@ struct Cut {
 #[derive(Debug)]
 struct CutSection {
     interval: usize,
-    /// The crest section of the face, and the part of it inside the breach.
-    whole: Vec<[f64; 2]>,
-    breach: Vec<[f64; 2]>,
-    /// The part of the face's flow area that lies in the breach in the last step: 1 unless the
-    /// water also covered crest beside it.
-    share: f64,
     table: CutFace,
-}
-
-impl CutSection {
-    fn take_share(&mut self, water: f64) {
-        let whole = section(&self.whole, water).0;
-        self.share = if whole > 0.0 {
-            section(&self.breach, water).0 / whole
-        } else {
-            1.0
-        };
-    }
 }
 
 /// The crest with the trapezoid cut into it, and the stations where its sides meet the crest.
@@ -484,7 +496,8 @@ fn side_meets_crest(
 
 #[cfg(test)]
 mod tests {
-    use super::{Opening, cut_profile};
+    use super::{LinkBreach, Opening, Water, cut_profile};
+    use crate::breach::tests::small_breach;
 
     fn opening(width: f32, side_slope: f32) -> Opening {
         Opening {
@@ -492,6 +505,63 @@ mod tests {
             bottom: 590.0,
             side_slope,
             top: None,
+        }
+    }
+
+    /// Rows of HEC-RAS 7.0.2 on derived Chippewa_2D p02, whose pipe coefficient is the 0.5 of
+    /// `small_breach`: the flow, velocity and area of a pipe whose tail water stands `steps`
+    /// float32 steps (2^-14 ft) above its head water.
+    #[test]
+    fn a_pipe_under_a_higher_tail_water_flows_back() {
+        let breach = LinkBreach {
+            input: small_breach(),
+            interval: 0,
+            crest: 675.0,
+            design_head: f32::NAN,
+        };
+        let at = |station| Water {
+            point: station,
+            station,
+        };
+        // Width, bottom, top; steps; flow, velocity, area.
+        let rows = [
+            // Diffusion wave, 5 s step.
+            (
+                [0.185_185_67, 673.807_43, 673.992_6],
+                1,
+                [-0.001_074_559_9, -0.031_334_847, 0.034_292_806],
+            ),
+            // SWE-ELM, 20 s step.
+            (
+                [0.370_371_34, 673.714_84, 674.085_2],
+                17,
+                [-0.017_722_094, -0.129_196_88, 0.137_171_22],
+            ),
+            // Level water: no flow, but the area of the pipe.
+            (
+                [0.370_371_34, 673.714_84, 674.085_2],
+                0,
+                [0.0, 0.0, 0.137_171_22],
+            ),
+        ];
+        for ([width, bottom, top], steps, [flow, velocity, area]) in rows {
+            let opening = Opening {
+                width,
+                bottom,
+                side_slope: 0.0,
+                top: Some(top),
+            };
+            let low = 680.588_f32;
+            let high = f32::from_bits(low.to_bits() + steps);
+            let [q, wetted] = breach.pipe(opening, top, [at(low), at(high)]);
+            for (got, native) in [(q, flow), (q / wetted, velocity), (wetted, area)] {
+                assert!(
+                    (got - native).abs() <= 1e-6 * native.abs(),
+                    "{got} {native}"
+                );
+            }
+            // The same water the other way round drives the same flow forward.
+            assert_eq!(breach.pipe(opening, top, [at(high), at(low)]), [-q, wetted]);
         }
     }
 

@@ -886,7 +886,9 @@ fn read_gates(text: &str) -> Result<GateInputs<'_>, Refusal> {
     let mut inline = Vec::new();
     let mut scheduled = BTreeMap::new();
     let mut remaining_groups = groups;
-    let mut remaining_samples = samples;
+    // HEC-RAS 6.6 leaves the total at zero, so its schedules are bounded by their own counts.
+    let uncounted = samples == 0 && crate::structure_gate::written_by_6_6(text);
+    let mut remaining_samples = if uncounted { text.len() / 16 } else { samples };
     for _ in 0..locations {
         let label = lines.next().ok_or_else(invalid)?;
         let mut mode = lines.next().ok_or_else(invalid)?.split_whitespace();
@@ -966,7 +968,7 @@ fn read_gates(text: &str) -> Result<GateInputs<'_>, Refusal> {
     }
     if inline.is_empty()
         || remaining_groups != 0
-        || remaining_samples != 0
+        || (remaining_samples != 0 && !uncounted)
         || !lines
             .next()
             .is_some_and(|line| line.trim() == "Breach Data")

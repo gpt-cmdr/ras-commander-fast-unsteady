@@ -12,6 +12,9 @@ categories.workspace = true
 readme = "../../README.md"
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 name = "fast_unsteady_bundle"
 
@@ -21,6 +24,7 @@ pardiso = []
 [dependencies]
 hdf5-reader.workspace = true
 fast-unsteady-h5.workspace = true
+memmap2 = "0.9"
 serde.workspace = true
 
 [dev-dependencies]

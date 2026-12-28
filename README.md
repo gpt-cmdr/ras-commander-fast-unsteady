@@ -4,7 +4,7 @@
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange)
 ![mode: opt-in only](https://img.shields.io/badge/mode-opt--in%20only-blue)
-![version: 0.4.0-exp](https://img.shields.io/badge/version-0.4.0--exp-blue)
+![version: 0.6.0](https://img.shields.io/badge/version-0.6.0-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
 An **experimental, opt-in** Rust unsteady-flow engine for RAS Commander. Native HEC-RAS remains the
@@ -27,13 +27,16 @@ Commander's `Hdf*` readers open its output like a native run.
 
 ## What it runs
 
-| Engine | Status in 0.4.0-exp |
+The L1 levels in this README were measured with Windows builds against HEC-RAS 7.0.2 at one core.
+They do not carry over to a Linux build; see [Linear solvers](#linear-solvers).
+
+| Engine | Status in 0.6.0 |
 |---|---|
 | 1D finite difference | Qualified plan classes, whole-file bitwise (L1) on the published examples |
 | 1D finite volume | Qualified plan classes, L1 or L2 (see [equivalence](equivalence/README.md)) |
 | 2D diffusion wave | Qualified plans, including one-area meshes and two areas joined by the qualified SA/2D Dam connection |
 | 2D SWE-ELM | Qualified structure-free and level-pool plans |
-| 2D SWE-LIA | Qualified one-area, structure-free plans with flow and stage boundaries (L2) |
+| 2D SWE-LIA | Qualified one-area, structure-free plans with flow and stage boundaries (L2, measured on Linux) |
 | 1D finite difference coupled to 2D diffusion wave | Lateral weirs to one 2D area; one sluice-gate group or one circular culvert group beside a lateral weir (one reach, one area) |
 
 Everything else is **refused before any output is written**, with a named reason such as
@@ -70,6 +73,7 @@ and grade the output on the parity ladder:
 |---|---|
 | L1 (exact) | Every compared result dataset and nonvolatile summary attribute is bitwise identical to HEC-RAS 7.0.2 at one core. |
 | L2 (within 0.01 ft) | Maximum water-surface difference ≤ 0.01 ft, plus flow and volume checks. A 2D `Min`/`Max Water Surface` row whose selected cell changes only because a cell sits at its wet threshold is graded by membership ([argmin-threshold rule](docs/argmin-threshold-rule.md)). |
+| L2-settled | For a 2D plan that misses L2 only on water levels, wet/dry extent or flows at cells that don't settle: HEC-RAS converged on every step, and every cell that settles in HEC-RAS is within 0.01 ft. Cells that don't settle, and flows at their faces, are listed, not graded. An unconverged HEC-RAS run is `not graded` ([rules](docs/settled-parity.md); `harness/compare.py` only). |
 | L3 (statistical) | The distribution of differences is within the documented statistical bounds against a same-core native repeat (opt-in via `check_l3=True` / `--swe-native-8`). |
 | Other (`not_at_parity` / `refused`) | Either the differences exceed the L1/L2/L3 bounds (reported per dataset with worst deltas and timings) or the scope guard refused an unsupported feature before writing output. |
 
@@ -85,6 +89,10 @@ Download the archive for your platform from the GitHub Release. Each archive hol
 the Intel license texts. Keep the files together in one folder.
 
 Release archives are large (several hundred MB unpacked) because they include the oneMKL runtime.
+
+The L1 qualification evidence comes from the Windows build. The Linux archives are experimental and
+are not qualified to the same levels: validate each plan against HEC-RAS before you rely on a Linux
+result.
 
 Each platform has two archives:
 
@@ -110,11 +118,20 @@ From RAS Commander, run official HEC-RAS by default and opt in to the Rust engin
 RAS Commander integration and the validation workflow (`RasValidate.compare_engines`) are documented
 at [rascommander.info](https://rascommander.info/).
 
+### Output and ensemble controls in 0.6.0
+
+See [Output profiles and storm ensembles](docs/output-and-ensembles.md) for compact mapping
+files, shared geometry, campaign packs, staging, cache validation, worker limits and JSON events.
+Use **full** for SI inputs and in-place updates. Run **fast-unsteady solve --help** or
+**fast-unsteady solve-ensemble --help** for the flags of one command.
+
 ### Linear solvers
 
 | `--solver` | Library | Notes |
 |---|---|---|
-| `mkl` (default) | Intel oneMKL PARDISO 2026.1 | The parity backend: every L1 claim that uses PARDISO is made with it. |
+| `auto` (default) | Certified Jacobi-PCG for standalone CPU SWE-ELM | L2 on covered configurations. The direct solver handles uncertified corrections. |
+| `direct` | Build default direct solver | oneMKL when linked, otherwise faer. |
+| `mkl` | Intel oneMKL PARDISO 2026.1 | The parity backend: every L1 claim that uses PARDISO is made with it, on Windows. |
 | `faer` | faer-fast 0.24.401 (pure Rust; faer 0.24.4 with a pre-permuted numeric plan) | Faster at the linear solve. Its parity level depends on the plan; see the table below. |
 
 `engine_report.solver` in the `solve` output names the solver used and
@@ -134,9 +151,10 @@ faer levels against Windows HEC-RAS 7.0.2 at one core, from the qualification ma
 | MixedFlow p02 | 1D FV | L1 | refused (downstream stage hydrographs need oneMKL) |
 | 3ReachUnsteady p01, JunctionHydraulics p01 and p02 (river crossings) | 1D FV | L1 | **not qualified** (beyond 0.01 ft) |
 
-The table is a Windows result. A Linux build gives L2 on the same Chippewa p02 diffusion-wave plan
-(one thread, oneMKL, Rust math library; the no-rain fixed-step control has 69 of 84 datasets
-bitwise). Linux builds are experimental; see [known gaps](docs/known-gaps.md#solvers-and-platforms).
+The table is a Windows result. On Linux x86_64 the 2D-only diffusion wave is qualified at L2 with
+oneMKL and with faer against the HEC-RAS 7.0.2 Linux solver, for plans without rain on grid or
+reference lines ([Linux qualification](docs/linux-qualification.md)). Covered standalone CPU SWE-ELM configurations can also report L2 with
+[certified PCG](docs/cpu-swe-jacobi.md). Other Linux combinations remain unqualified; see [known gaps](docs/known-gaps.md#solvers-and-platforms).
 
 Validate a plan before relying on faer. The per-plan record is
 [equivalence/evidence.json](equivalence/evidence.json).
@@ -197,10 +215,10 @@ on 292k):
   devices, and has not yet been tested or timed on real multi-card hardware. See
   [docs/gpu-dw-vram.md](docs/gpu-dw-vram.md).
 
-Scope: the VRAM-resident GPU path refuses plans with same-mesh connections (they run on the CPU
-or the hybrid `gpu-amg` path); its summary face-velocity envelopes are sampled at output
-readbacks; SWE-ELM stays inside its qualified scope. Large-mesh rows are benchmarks, not
-qualified parity rows: validate such plans against HEC-RAS.
+The experimental VRAM-resident engines admit supported same-mesh connections,
+including breach faces. See [DW scope](docs/gpu-dw-vram.md) and
+[SWE limitations](docs/gpu-swe-vram.md) for the opt-ins and evidence. Validate each
+plan against HEC-RAS.
 
 ### Performance options
 
@@ -219,14 +237,17 @@ These options do not change results; each is checked bitwise against the default
 For full output on 2D plans of at least 50,000 cells, the writer copies the plan's stored chunks to a
 temporary file beside the output while the solve runs. The diffusion-wave engines (CPU and
 `gpu-amg-vram`) also hand over each finished row of the large time series, which is compressed and
-written at once. Small series, summaries and linked inflows are written at the end, and the output
-file appears under its name only when it is complete. The layout and the values are those of a file
-written at the end.
+written at once and then dropped from memory, so the memory these series take no longer grows with
+the number of output rows. Small series, summaries and linked inflows are written at the end, and
+the output file appears under its name only when it is complete. The layout and the values are
+those of a file written at the end. What is streamed, and what is not yet (SWE-ELM), is described in
+[docs/streaming-output.md](docs/streaming-output.md).
 
 The solve report's `hdf_staging` fields measure the work done during the solve: `template_s` includes
 the wait for a copy slot, `compress_s` the wait for the compression threads, and `drain_s` is what was
 still pending when the solve ended. `phases_s.encode_write` includes that rest and the final writes,
-and `writer_handoff` is the time from the finished results to the start of the final write. These
+and `writer_handoff` is the time from the finished results to the start of the final write.
+`streamed_series` and `streamed_rows` count the series streamed and their rows. These
 intervals overlap. Concurrent ensembles share one compression pool and finish at most two files at
 once; with the CPU worker options below, each worker compresses and writes its files on its own cores.
 
@@ -243,7 +264,9 @@ fast-unsteady solve-ensemble plan.p01.tmp.hdf --solver faer \
 ```
 
 Use `--output-profile full` for time series. The compact profile supports 2D
-diffusion wave only. Storm IDs and filenames follow input order. For the
+diffusion wave, SWE-ELM and SWE-LIA. Storms of a fixed-step SWE-ELM plan that
+differ only after model start can share its warm-up with the opt-in
+[`--warmup-fork`](docs/warmup-fork.md). Storm IDs and filenames follow input order. For the
 equivalent solo faer run, use `solve --threads 8 --faer-threads 8` and the
 corresponding `--rain-scale`, with the same build, settings and CPU budget.
 
@@ -284,7 +307,7 @@ corresponding `--rain-scale`, with the same build, settings and CPU budget.
 
 ## Build from source
 
-Rust 1.88 or later. The default build is pure Rust and needs no external library:
+Rust 1.89 or later. The default build is pure Rust and needs no external library:
 
 ```sh
 cargo build --release -p ras-commander-fast-unsteady-cli --features faer
@@ -310,7 +333,7 @@ library search path.
 
 | Crate | Purpose |
 |---|---|
-| `ras-commander-fast-unsteady-cli` | The `fast-unsteady` binary: `inspect`, `capabilities`, `solve`, `solve-ensemble`, `solve-dag`, `time`, `strip-results`, `describe`. |
+| `ras-commander-fast-unsteady-cli` | The `fast-unsteady` binary: `inspect`, `capabilities`, `solve`, `solve-ensemble`, `solve-dag`, `advise`, `time`, `strip-results`, `describe`. |
 | `ras-commander-fast-unsteady-bundle` | Pre-solve bundle reader, validation and the refusal framework. |
 | `ras-commander-fast-unsteady-fd1d` | 1D finite-difference engine. |
 | `ras-commander-fast-unsteady-fv1d` | 1D finite-volume engine. |

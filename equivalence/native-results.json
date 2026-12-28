@@ -2446,6 +2446,1758 @@
     }
    ],
    "note": "One-core native result of stock p06 with Use WS for Weir Reference set to 0 on its structure."
+  },
+  {
+   "row": 139,
+   "project": "Cummins2D (derived, 20 minutes of peak rain)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "bf60dfdd82205120987dfac5343599de6d45981e8209dd54e468b9661e62c3e1",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Four-core native result of the derived plan; the compare reports name this sha256."
+  },
+  {
+   "row": 140,
+   "project": "Kalamazoo River MI (USGS ScienceBase, reference points)",
+   "plan": "p44",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "3570ebc50ac16ae2e50de2767f28c4472cbe1087cbd941e945054c175ba2eaa7",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the published plan with its reference points."
+  },
+  {
+   "row": 141,
+   "project": "Kalamazoo River MI (USGS ScienceBase, output interval that does not divide the run)",
+   "plan": "p35",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9d0bba13f016aa9e7963a10b163b2c0905967ec83477e61795ba3554865df052",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the plan cut to 7 h."
+  },
+  {
+   "row": 142,
+   "project": "Kalamazoo River MI (USGS ScienceBase, output interval that does not divide the run)",
+   "plan": "p41",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "24a8580c44a85a434a8288e0cd7553bb46ea1302322e54087b8b321a5dd17daa",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the plan cut to 7 h."
+  },
+  {
+   "row": 143,
+   "project": "Kalamazoo River MI (USGS ScienceBase, output interval that does not divide the run)",
+   "plan": "p51",
+   "geom": "g04",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "314adb06291c78d64a1b5abd0a156fead3d8e359b7b8d8ccaff655ca44c90364",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the plan cut to 7 h."
+  },
+  {
+   "row": 144,
+   "project": "Chippewa_2D (derived, output interval that does not divide the run)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f15ab22b301b76453f96586fdacddf0fdc6e660cabadd75c81e1338e681be9fb",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "77c2c676085abba95124f2a2d788741682c713527604232b02fba328f77f7e73",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "4044b82ac9b76337b6b3c048cc0d6bc5e6979fc2a914acd40119b3f740907ad4",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0fe14981b7ab175a6f3d50999056db5b717cedfd943c0ac0ca45c46028f0ef28",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native results of the four derivatives."
+  },
+  {
+   "row": 145,
+   "project": "Chippewa_2D (derived, HDF Write Warmup with 4 warm-up steps)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a50fab04df2efcd49eed2a699ff7efcbd4d346feedd94dbf70653b49b304bb69",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "ece5cec1ab5b7e5b8e74c7a22d68d10c6d5e516f62ecd6214eda7b2ce68d11a4",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "21089fb15114fcba069fcc8a2f2db5a6ce200c399429bfce6794ca3f45c71279",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "74c10ab0f4bb4f707c919c33cca228e291b531990be69f8dcb5189748e09c3f2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native results of the four derivatives."
+  },
+  {
+   "row": 146,
+   "project": "BaldEagleDamBrk (derived, HDF Write Warmup with 20 warm-up steps)",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "c0837b5df6417079cae773aaeefa9afa7cf6b061ffde77a6683a67f8c6d3acb8",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of p18 with HDF Write Warmup = True."
+  },
+  {
+   "row": 147,
+   "project": "Chippewa_2D (derived, reference lines and points by default)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8d69e5a171ae209cee389c8751650ead96d885d0e4362d64eef8986ebca9de81",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "49b9f7d307774540429289d665ff89346bbb98c5166c1db46d563570d2625890",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f5e61fd5d4983ad2b2a5f262efa90678a2f62636e10247dd2e5fca97d0fb9fbc",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2f2dc0d4c876e2f99af3d6c2974035ab4c61878cdcd2522a44072b4bfc81e0f9",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native results of the four derivatives."
+  },
+  {
+   "row": 148,
+   "project": "BaldEagleDamBrk (derived, two-area Dam connection without gates)",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e6a7481c34ba08ce52dd3df674f1ddc01c446d7a2e95569a0835b044bba31307",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f11cda7e9ae7ae9f11647039496ddb0231480792d269022100e55fa98cdb2464",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f9736066e82ba4953107f92c295f4efd789ad573cd860b1a9a2d917158793331",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native results of the three derived plans."
+  },
+  {
+   "row": 149,
+   "project": "Millstone River NJ (USGS ScienceBase, same-mesh weir equation, shortened window)",
+   "plan": "p19",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "21784cb2e0a4c2eac78f121998134beacabed0727cf7631673f1448b2bb1ba18",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the plan on its shortened window."
+  },
+  {
+   "row": 150,
+   "project": "Millstone River NJ (USGS ScienceBase, same-mesh weir equation, shortened window)",
+   "plan": "p23",
+   "geom": "g09",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9732829d4989f95be16903e857cd810900eae0d444b0d0961b50c959ecb21e6a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the plan on its shortened window."
+  },
+  {
+   "row": 151,
+   "project": "Millstone River NJ (USGS ScienceBase, same-mesh weir equation, shortened window)",
+   "plan": "p24",
+   "geom": "g13",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "6c517ff26d02b4b6137318a4e74a0fd72e528e751da635b4079ef11c1e729235",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the plan on its shortened window."
+  },
+  {
+   "row": 152,
+   "project": "Millstone River NJ (USGS ScienceBase, same-mesh weir equation, overtopped, shortened window)",
+   "plan": "p08",
+   "geom": "g07",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "73f6eb350d3cd1fed373071da493415fc6206597516b15b699200f8d4c84862c",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the plan on its shortened window."
+  },
+  {
+   "row": 153,
+   "project": "BaldEagleDamBrk (derived, same-mesh weir equation, SWE-ELM)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "3009867bbef2a57a6477a2b888ae5e239ac095ee21e21ce3cb9a2f708fade576",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the derived plan."
+  },
+  {
+   "row": 154,
+   "project": "Silver Creek at Scott AFB (derived, internal flow lines that rise)",
+   "plan": "p10",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "b5ef8d76d837f5a1b5c06c46900d2f3dd9c88e83c35dd29cb29a8a2353f58f99",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f4a297d23582c6f56ddb6ce527a6bff47feabc5cedb6d0f3693267260e4e54dd",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native results: rising flows first, constant flows second."
+  },
+  {
+   "row": 155,
+   "project": "Silver Creek at Scott AFB (derived, internal flow lines that rise, SWE-ELM)",
+   "plan": "p10",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "7a773881414e65750ac9172346c60af989e91c659df5bd7a204d8aafffe851f3",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core native result of the derived plan."
+  },
+  {
+   "row": 156,
+   "project": "Cummins2D (compact SWE GPU, cum-2-10-5)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "46a1cc8035fa09abf1b644e2855d44313063fd3bc92eb8a1017bf7608d0274e1",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The retained single-storm comparison and the native metadata agree on the baseline hash. The registry records identity independently of the comparison verdict."
+  },
+  {
+   "row": 157,
+   "project": "MIDG02 (compact SWE GPU, mid-2-10-5)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "257260ff9e3da6e2192660f5c016ca98568d2da78772e69c66a9d8607ccb9f3a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The retained single-storm comparison and the native metadata agree on the baseline hash. The registry records identity independently of the comparison verdict."
+  },
+  {
+   "row": 158,
+   "project": "GalIsWGalBay (compact SWE GPU, gal-2-10-5)",
+   "plan": "p01",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "dcf58d4b62ebc1690ddf391e4883c004148b22377c71ae0881535d6847457f91",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The retained single-storm comparison and the native metadata agree on the baseline hash. The registry records identity independently of the comparison verdict."
+  },
+  {
+   "row": 159,
+   "project": "kalamazoo_trowbridg (compact SWE GPU, kz-1-10-5)",
+   "plan": "p52",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4d4cbb4fa9d32d972af883c013e2d1ef0daa8cb272f7009eaebc213bc49e7851",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The retained single-storm comparison and the native metadata agree on the baseline hash. The registry records identity independently of the comparison verdict."
+  },
+  {
+   "row": 160,
+   "project": "GalIsWGalBay (compact SWE GPU, gal-1-6-2)",
+   "plan": "p01",
+   "geom": "g05",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "46b692f6ec136f1fc62b8a7566892bbe7f6fc2f832d708d16ce7ba92e181f833",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The retained single-storm comparison and the native metadata agree on the baseline hash. The registry records identity independently of the comparison verdict."
+  },
+  {
+   "row": 161,
+   "project": "kalamazoo_trowbridg (compact SWE GPU, kz-2-30-10)",
+   "plan": "p52",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "1adc6a42529b25f79717e38cb0ae5ca067b106185731924ed08f5a7a55f7f4c6",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The retained single-storm comparison and the native metadata agree on the baseline hash. The registry records identity independently of the comparison verdict."
+  },
+  {
+   "row": 162,
+   "project": "Chippewa_2D (sediment-off derivative; 6.6 rule set)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "aafec6129fc9759df452ca5adfd0e90149f2b5c77a9c60fd007132f08974207a",
+     "label": "fixed_norain",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0f290459c9ff8a904f72d2402da5816d0779b1e422cb0c9b026298b798f4c269",
+     "label": "adapt_norain",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "549e42a6c601383719315d2ed41f406396a0874b38aeca0bc4e3a856d00a6027",
+     "label": "fixed_rain",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "3046274e98d5bf2735e54452d5419a8f69cd9d010a31e69c2f6932e171142730",
+     "label": "adapt_rain",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 results of the plan; the compare reports of 2026-12-26 name these sha256."
+  },
+  {
+   "row": 163,
+   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "6cdfb512c0de3d1334623f40a00da37cd4f6def6a9a1f504b75c5f5f172ff4ac",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-26 name this sha256."
+  },
+  {
+   "row": 164,
+   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
+   "plan": "p19",
+   "geom": "g12",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a1d0069ed7cef0b12e63c1c020a3747ede9e29f17c863bf4c7434b0035b12796",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-26 name this sha256."
+  },
+  {
+   "row": 165,
+   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
+   "plan": "p06",
+   "geom": "g09",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "05908338e6cbf9b0ee5e6c3a5f95910f7a6953785b9625893b2c7e5e0f51adf5",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-26 name this sha256."
+  },
+  {
+   "row": 166,
+   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
+   "plan": "p03",
+   "geom": "g09",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8dc4cb398f4a816097e2e82d729dbefaa3166d8dcd4747f2ff91183df310c604",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-26 name this sha256."
+  },
+  {
+   "row": 167,
+   "project": "MIDG02 (Texas eBFE, first 4 h of the storm; 6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "78367899be4053b29d997a82a82c831efbd01a0227ce5bac9664ad50962c037b",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-26 name this sha256."
+  },
+  {
+   "row": 168,
+   "project": "UPGU3 (Texas eBFE, 6 h of the storm; 6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f7ba8438b733270f01c3bc7ea805665ef33f17b19fb6149e53d2aa44737cd3ab",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-26 name this sha256."
+  },
+  {
+   "row": 169,
+   "project": "Regional model A (first 18 h; 6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "ae3aa16a43deead055cf3b99485e491714ad8df3bb9dc2bea7f4e3d01c6dac41",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-26 name this sha256."
+  },
+  {
+   "row": 170,
+   "project": "Regional model B (first 24 h; 6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "61256703c0862ab3bc4f02c136ff4f1acc10e9549bc9cd1ace9f9e8d2dc6d6a2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-26 name this sha256."
+  },
+  {
+   "row": 171,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p18",
+   "geom": "g11",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "eb8ce63e0b84117ab4d813fda03cba8575330ad08750ffe749ef923f7a1edc2f",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux result of stock p18."
+  },
+  {
+   "row": 172,
+   "project": "Chippewa_2D",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "0910b51665600017e1422603221ed16aad692b8c450b37512fe102a442767c0d",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "d4dd046986c99bb2bdc16bd43a6e4cf4114e86ab9c0b4f9dfa539d77f02bf243",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux results of stock p02 and of p02 with Courant stepping."
+  },
+  {
+   "row": 173,
+   "project": "BaldEagleCrkMulti2D",
+   "plan": "p06",
+   "geom": "g09",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4e42431b0819669010e6933e2b85795caa40840b5b6e67d2ca5aca4e1be89c28",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux result of stock p06."
+  },
+  {
+   "row": 174,
+   "project": "Rain-on-grid watershed, 87,096 cells (US Customary)",
+   "plan": "p02",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "cabf5619425cfe28e5ff9b067fbbc68756b6c6c81f2fcfeb8a345eaa3f008b8d",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "875bc67a1daefabf6e6af5499032d8f81dd9f496c75cdf5d04d9a9392ceb9f56",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux results of the 96 h event and of the 73 h event written in US Customary units."
+  },
+  {
+   "row": 175,
+   "project": "Rain-on-grid watershed, 87,097 cells (SI Units)",
+   "plan": "p02",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d5911086d00d88f4e1f62c320cf4d5c36871c814d77c822af427fb9525ca42f0",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "875bc67a1daefabf6e6af5499032d8f81dd9f496c75cdf5d04d9a9392ceb9f56",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux results of the SI plan and of the same plan written in US Customary units."
+  },
+  {
+   "row": 176,
+   "project": "Watershed with 17 inflow lines, 77,753 cells (SI Units)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9088efe444a2ee70a852213900adc4a32863774752248297810c1b6b3db768b8",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "1b5ab8fad1238f6aa2c766bc218553b46e698a45ee76446f4c0727744c5ba14b",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux results of the SI plan and of the same plan written in US Customary units."
+  },
+  {
+   "row": 177,
+   "project": "Weise (2D sediment example; SI Units)",
+   "plan": "p01",
+   "geom": "g08",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9ba57cb11428978414d89be377cbce75b3a1bfecb32ed5ecaef7f0e43a107970",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "bb1f5deea43600cc32aed7e8b29016d8453b6bf530bc71c89a84fa4ee39d3104",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux results of the SI plan and of the same plan written in US Customary units."
+  },
+  {
+   "row": 178,
+   "project": "Weise (derived, SWE-ELM, SI Units)",
+   "plan": "p01",
+   "geom": "g08",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5ee528593a08afe4a8b0dbc75cc32249d371c934ce9353943146bbf662c05e6e",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "059e8a90d8f76b514a9ea1b9f06591536175ce4de77fe342b17e7c81e9f10fc7",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0273d8e0b725c4c06e61a2ea23331b48bc306d435dfb6c42a1174b619e3fe356",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux results of the three SWE-ELM derivations (inflow 0.015, 0.15 and 0.5 m3/s)."
+  },
+  {
+   "row": 179,
+   "project": "Chippewa_2D (derived, relabelled SI Units)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8c6f708b6270e994886d447110ac9d810a8f52800640c13e95f6bd21048d07ba",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "eb739172be02f1ff9543db56ade2b162f64dadb5e5f7244463935c50ce8279cc",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2ce044ffa95c4515329f6a9db760dd633ba62fff39b222a1f269b623ce04cd39",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "520d6a0e51bdca59c4b3e06a163ce6a1d4b5e637f34ee4856c8cecc4ee489ef2",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "42c19b60effcb61e9cd0b77be413f45b4931545111bcdec8c8316bd1acd2d878",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core Linux results: the SI diffusion-wave plan and its US Customary form, the SI SWE-ELM plan, and its US Customary form with native's gravity and with the plan's gravity."
+  },
+  {
+   "row": 180,
+   "project": "Chippewa_2D (derived, short storms and dry tails)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "13779cc8fa1030e5f85086f6e69a98a627d8a8e5fc548a59cf54b9cdb881c8df",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2facc5ceb13ee326d206b98787ccb5258cf71409a743f68adbfd76284aa7cba6",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "d51fc2ed3edcf082fb1729db96e40b259f13ddf65d4cf22480c43b77290d53d5",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c5fb7296c0a37a7e87f585d85bb8112bb25b371ace1e865df3d9aea9ae261cc0",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "bf6237c094590dad374040b9bf61e272aee036f02eef6fb5ddc14f29123e0bbe",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b6f4c178b828d0b82d05df4ff6a99d3bb921479fa2a3e78a40ea60335fb21437",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "bb8df721df904788ad7c1105093b1f554dcdbf21a6182575f90151f23b6a5ca2",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "fec878b76bf7014d4334d6320b0bafd06529a394d3ecaf7d3970982dd392ae6c",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "271ea66823cbf949d8f67f0f77e8b92307ba1fee5a6a1ba5ab372576e674e2de",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "40290d4228070ba6a97858802260ef6804805698927c0862cd95a9e649c00708",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "65ef46a625a5236fcaac8c3b2b3b97ffd4015534999987a505a7a5d9cd82dfc3",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "e9dd4881c1ad8ecd5c4e8343bdf5e875db338cb9bf666d300494f16254e7bb86",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "e8a2cb0628377c5e919bf4918e81a3e50a143b2b768956cee0342c5fc06272eb",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "dbe04159718effccdebc27087fed805219f8940437123bd4b991f7a9b4478492",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "097cbee2c28f3716c395c23e38f2482bd5e99de9c4053b10cf211703ed70aa06",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "28fe3db5d0f6a93d6fd7f2d9486d68c212c3c222de6811d633e431d56af49659",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "e25963d7d9bfe7b636775f82351eb1d419cd87164961258619ee63fb5473240a",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "1422c80d6cb3bebc5e23d6a917942535d4118bd5f225ccd803acfcb9fd1a3489",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "d26e4a8e653e2c265b73846e2012ddb400f28910cf2ff96245536134f4b4a000",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "25488ba5d5c89792942d57e93fe4aed9a19e6dc70b97c6d5f0eca87514b4f511",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "febdf65859a8aa863fa2a013eda79ea74c2b0fbb1b360c8fe72b8c331fa8d6a2",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "32b0772dfd445059e19ab34f0401b3902aad4bb2f349d5054418334dbed6f6d9",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "242a0c2103d3581a056bcd43da9b32be58cc22fe4f3c3486eb053f2e2d0748c0",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "e4421d768c5c8c09fde8f7e69993457e06df3dfc969254c5d9793af54eb97ca1",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "84b29e2678d122677dadc5b293986b67b2faac9ad049f9cc91c3fbe8534d0ad6",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "cba9cadc54796723e0fda0bb875c670e1216d39a2a78a8d3ca1260f4b21c38cf",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "ee87a664fd913c8210172d781dba416626bf920159b955882c4e169667629603",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "198f9f2e95758a648a29a962026ff2812bcf3ec353b0b67d05ce2621f3beb336",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c337eeec1f52196bb4097a9722d944a16c61984087613165bc9d3bd9f21f1c69",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b2c23d6360b8ff223a5eae843f0204213824cc855618cb4841f00d93752a3d3f",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f345b5fbb4cb168f567b4c2d1c296af8027e16042bfa04b530f2c90f4b64055a",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "d6e209970bea2e3f2289410d63c7f00084d0f5a79ee071c3912626014e7a5b80",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "aac4708c45175a8ee050e24a51cb1c19c2580f1ec5159d684c1771ae5ca011bf",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "5b9e0ca00655a4a462429d1e1ddb0f3d7f22e6a94dcd0ce4283e74403f335ec0",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c77a6a43e151f736956ced0aadafe8b11574594adc2f92ab56e88ea52edf53e0",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c9d0a01b16f3fa75e5326f8a1ac90fade80e5645843b63034f0ba757f2114a01",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "03f1ea4f1461e83e866606f0578750e9f68d21ccc46cb58d82920f4a6b1b6bc1",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "The 37 per-storm HEC-RAS 7.0.2 baseline hashes agree with the retained faer comparisons. Identical baselines are listed once."
+  },
+  {
+   "row": 181,
+   "project": "Chippewa_2D (certified CPU PCG, 702_A_swe)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "b6f4c178b828d0b82d05df4ff6a99d3bb921479fa2a3e78a40ea60335fb21437",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Native result SHA-256 from the strict L2 comparison cited by the PCG qualification row."
+  },
+  {
+   "row": 182,
+   "project": "MIDG02 (certified CPU PCG, mid-2-10-5)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "257260ff9e3da6e2192660f5c016ca98568d2da78772e69c66a9d8607ccb9f3a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Native result SHA-256 from the strict L2 comparison cited by the PCG qualification row."
+  },
+  {
+   "row": 183,
+   "project": "MIDG02 (certified CPU PCG, mid-2-36-4)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "ebd459648cf5f15884f8fbd5860fd85e37e39a431d8a6dde645d1f2786a805f8",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Native result SHA-256 from the strict L2 comparison cited by the PCG qualification row."
+  },
+  {
+   "row": 184,
+   "project": "MIDG02 (compact GPU SWE, mid-2-10-5)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "257260ff9e3da6e2192660f5c016ca98568d2da78772e69c66a9d8607ccb9f3a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Native result SHA-256 from the strict MIDG02 compact GPU SWE comparison."
+  },
+  {
+   "row": 185,
+   "project": "MIDG02 (compact GPU SWE, mid-2-36-4)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "ebd459648cf5f15884f8fbd5860fd85e37e39a431d8a6dde645d1f2786a805f8",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Native result SHA-256 from the strict MIDG02 compact GPU SWE comparison."
+  },
+  {
+   "row": 186,
+   "project": "3Reach_with_Lat (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "efeb12086578847ceb78e1b3d98cd03bb0841e7faf4f15f808f43960ef6efa25",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 187,
+   "project": "3ReachUnsteady (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "688617e5f67ba85682e50b93a318d600b818cf32bf80c57fe628601b751458f1",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 188,
+   "project": "3ReachUnsteady (6.6 rule set)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "c2857177afbf8fb723d760d6fa4ae1cbfdf53767d9a3b74429965b51d8d495f3",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 189,
+   "project": "Bald Eagle Creek (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "b3694937f880c3eeeb6ef3784a3697b9374185a18c93423e2173f0d1e3be108a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 190,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a983aad4ee8e0d93904ba0b03aff28bde77e1de7b8d135db14ec9f23acd24d2f",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 191,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "c49c301ac2b138fa9dab301171bc659641036e629cb4815d12339d016c8a06ee",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 192,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p04",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9b9ab18bd92bc61b05fbc4d5865d501068475eed8ecf526a182d31754a62c4b0",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 193,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p05",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e51f31bb47db87678a371a3b0d4903f2b5b181507b5efafd6f7b91d97d678b59",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 194,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p06",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5266d4a4a2e8d262744beba6b79f6d2d29521ab20455167525cc365891385205",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 195,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p07",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d863b81070446e2f6b70933f4ca8fdbe4f13057c6455e6b57c3cfc7a37d39b92",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 196,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p08",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9130579138e411444ac970eede9a8946c0693b7b3961ae793d1bd1279b1a636c",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 197,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p09",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d7885f3e6544b092c27849f24d8e030185b2cbbc71bad39ba31426911fddf8e7",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 198,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p10",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "cf010a09dd089f9042c14d66cf98810487df2aa21f2a5e1024ebc807dc953f55",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 199,
+   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
+   "plan": "p11",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "ab69cf13a4c714e746c315aa20c71284ebfb4fa5f3aa2f5a38e90c47738aa682",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 200,
+   "project": "Baxter (6.6 rule set)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8ee89b41954c53c82dbcb76989747c81361397e5e15f42ea28179e58c4ed14c5",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 201,
+   "project": "Culvert Hydraulics (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "c6217cc6e845745c850f64f8f1665b00d24f92fc377bca3c095cd7b96eafc273",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 202,
+   "project": "Beav_Lateral (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "cb2d1a677ac38bf89f20bf8403f5ae6f2b4cb0a578f5360c932f4994ec1b6de5",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 203,
+   "project": "Storage Area Hydraulic Connection (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "7b845d79d8d13fcf119466bc82c9a40faf7ad9343e336848c3619d09d5f05b01",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 204,
+   "project": "Bridge Hydraulics (6.6 rule set)",
+   "plan": "p03",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "099bca4b7bdb112143aa5ff3eaa417d67ce1ddef9e0509e8d6a25ea435a1f55c",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 205,
+   "project": "Rule Operations (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e64d4cc63dc7d59ac59dfafaae4438dd2c2a58821af614d747c286a06e9637e3",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 206,
+   "project": "ContExp (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "76abb4daeef2d8c0bf9841a0725ffe11db333011350a977951b9598532e09f6a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 207,
+   "project": "ContExp (6.6 rule set)",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "bc45c77f69149926a977f7b2423b0802a8f4755b655290a1b37694d29aeb0d3a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 208,
+   "project": "ContExp (6.6 rule set)",
+   "plan": "p04",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "70a038e39059e91ac8a8979aae42e45529b76b8f2568a51cdc13d25771303e3a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 209,
+   "project": "Culverts with Flap Gates (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e977c77d57470b15d46c31aa72bf303ae7fbe7bcc7aed95b989ca73ed216d336",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 210,
+   "project": "Diamond (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9bb01301081e2eb098c29a16d1f535821fd5c85a652de0d6d344d9e9e2f82a19",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 211,
+   "project": "Elevation Controlled Gates (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d812ec24ea00922d3392e8dc64856a51c86b28d9282778ed302667fb6ad8073c",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 212,
+   "project": "HagerLatWeir (6.6 rule set)",
+   "plan": "p06",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "6098b79a4806c4441a59628596cd89be7996708278e13b6cce0953a6f7cf3064",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 213,
+   "project": "HagerLatWeir (6.6 rule set)",
+   "plan": "p07",
+   "geom": "g04",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "52bbb0da3c7cfdd4fb030b5313d0143a12f2a43527443908f9a37d4bd0a86a05",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 214,
+   "project": "HagerLatWeir (6.6 rule set)",
+   "plan": "p08",
+   "geom": "g05",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "e1ba8d50112540952b20fff6d1575a0338121599b69577e593708b6f80aa64b6",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 215,
+   "project": "Internal Stage and Flow Boundary (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8c0fddbefb760ba5fba393f164582b88c376ac4932a93c98495f63f676709d59",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 216,
+   "project": "Inline Structure with Gated Spillways (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "1f872a80a1788f5229dc3f3340abd7d29f6ac31478cc84c96955e043b416c2bd",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 217,
+   "project": "JunctionHydraulics (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "05738994883321ae2d2904e41624355adaea25039c3cb17f1efeb8361e573608",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 218,
+   "project": "JunctionHydraulics (6.6 rule set)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5b0ba648f1493341918c622387cc9fbea71d2be81e7ef3298f541a395b5645f6",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 219,
+   "project": "JunctionHydraulics (6.6 rule set)",
+   "plan": "p03",
+   "geom": "g04",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a5798b534624e3c3a3f241fb2a69c981fe28ce667f5e868a142e923533aa3587",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 220,
+   "project": "JunctionHydraulics (6.6 rule set)",
+   "plan": "p04",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "fa3abf952a1be05030bc3135ca1e97ad1e85536156c67c6854472a5b159e6da0",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 221,
+   "project": "Lateral Structure Overflow Weir (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "2956953cc62670790d2558572d402659efc97255edeb021477e31fc481ea901b",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 222,
+   "project": "Lateral Structure with Culverts (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a6f256c8621b3fa6bfea38ffc11ad12c31176edfb4cd41ed4fbcbaf74207c90a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 223,
+   "project": "Mixed Flow Regime (6.6 rule set)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "3d3dd7fc455510843f7ecd79f4703e336160c950e67fc1d5cc2d08afa3f73909",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 224,
+   "project": "Hydrologic Routing (6.6 rule set)",
+   "plan": "p06",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "5646d76a0bf8fc5196afea826ff73f6343d103f39b3767cae29a09f464c5d1c5",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 225,
+   "project": "Overflow Gates (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "82a246b6e7b7d945773ea5c3c8667b6fa2de0178b528805c18abd1b9272ad1c5",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 226,
+   "project": "Overflow Gates (6.6 rule set)",
+   "plan": "p02",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d61ccc7b5a7fd06ec5cbcad21bf2379273aa620690efead45d13eb3b61a45183",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 227,
+   "project": "Overflow Gates (6.6 rule set)",
+   "plan": "p03",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8f0218a7014a79721d9d7aa7ef52172d2f3fa829fb104f0b5dce138fe934abf3",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 228,
+   "project": "Overflow Gates (6.6 rule set)",
+   "plan": "p04",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a89919bfd9e3a2a5c8cb89d11742c4cae6a90e73b1acc8f2452fccf0468fb41c",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 229,
+   "project": "Overflow Gates (6.6 rule set)",
+   "plan": "p06",
+   "geom": "g04",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "3739c8a65e90176cc5c6711dd19d7ca669aa0fc9037035eb921f0cd1e8b11be9",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 230,
+   "project": "Overflow Gates (6.6 rule set)",
+   "plan": "p07",
+   "geom": "g05",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f9ede127b6c790bc45fe13a991594d354a31f3be88bb7efdd87011ee8f1ae39f",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 231,
+   "project": "Pumping Station (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "61eb49c80ae3b8438fb7a0e5138491332162464820e583c90e4615ea18695755",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 232,
+   "project": "Pumping Station, second example (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "2aed257f8e81f70ce5595370a31f63827c624507b3c5d81cbb70b0a13d55196d",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 233,
+   "project": "Rule Operations (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d6299adcca2920489d6215e50f26e5f0311924b9b6147d4971dbbacbc19738e6",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 234,
+   "project": "Rule Operations (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "912bcd265344f1c0d35e473fe3f37081488cb4ef5853b23ee8408e166dbe2ffc",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 235,
+   "project": "Rule Operations (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "ad10269a82fed7eabe841a41f981e7cfda6daba47832a41148471550b3b807b5",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 236,
+   "project": "Lateral Structure with Gates (6.6 rule set)",
+   "plan": "p01",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "075a73d84bf1fd00b835479b6b7aef86388bb06b863fb9eab83c2bb374211df4",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 237,
+   "project": "UngagedAreaInflows (6.6 rule set)",
+   "plan": "p03",
+   "geom": "g02",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "368fc882f480afd4693dc73e4d6aeda409e964dba7ac573cc4f7f42b49972b52",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
+  },
+  {
+   "row": 238,
+   "project": "Unsteady Flow Encroachment (6.6 rule set)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "9705a9441332adc4be1001a42703e6bb2b19868ebb9dccfa3049f257323492b2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 6.6 result of the plan; the compare reports of 2026-12-27 name this sha256."
   }
  ]
 }

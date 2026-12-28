@@ -1,12 +1,14 @@
 //! [`LinearSolver`] implementation backed by the dynamically loaded MIT CUDA AGMG-FCG plugin,
 //! with automatic CPU [`AmgSpdSolver`] delegation for tiny partial subgrids (`N < min_n`).
 //!
-//! Environment variables (read once on first default solver construction):
+//! Environment variables (read once on first default solver construction). A switch is `1`, `true`,
+//! `on`, `yes`, `0`, `false`, `off` or `no` in any case; a value that cannot be used, an empty one
+//! included, is refused by the command line, and by the plugin for the variables it reads itself:
 //!
 //! | Variable | Default | Effect |
 //! |---|---|---|
 //! | `FAST_UNSTEADY_GPU_AMG_TOL` | `1e-9` | Relative residual stopping tolerance `||r||_2 / ||b||_2 <= tol`. |
-//! | `FAST_UNSTEADY_GPU_AMG_MAX_ITERS` | `100` | Maximum outer Krylov iterations per solve: a cap only. The `adaptive` V-PCG probe budget is `min(max_iters, 160)` (`FAST_UNSTEADY_GPU_AMG_SWITCH_ITERS`) and the K-cycle latches after two consecutive missed probes (re-probed every `FAST_UNSTEADY_GPU_AMG_K_REPROBE` = 20 K-solves), so a solve that ends below both caps takes the same path, bit for bit, at any `max_iters`. |
+//! | `FAST_UNSTEADY_GPU_AMG_MAX_ITERS` | `1000` | Maximum outer Krylov iterations per solve: a cap only. The `adaptive` V-PCG probe budget is `min(max_iters, 160)` (`FAST_UNSTEADY_GPU_AMG_SWITCH_ITERS`) and the K-cycle latches after two consecutive missed probes (re-probed every `FAST_UNSTEADY_GPU_AMG_K_REPROBE` = 20 K-solves), so a solve that ends below both caps takes the same path, bit for bit, at any `max_iters`. |
 //! | `FAST_UNSTEADY_GPU_AMG_K_REPROBE` | `20` | K-cycle solves after which a latched adaptive solver re-probes the V-cycle (`0` = never; a K-solve of 12 or fewer iterations also re-probes). Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_REBUILD_WET_FRAC` | `0.02` | Rebuild the frozen hierarchy when more than this fraction of level-0 off-diagonals that were zero at build time became nonzero (wet-front drift; `0` = off). Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_REBUILD_DT_RATIO` | `4.0` | Rebuild the frozen hierarchy when the step `dt` leaves `[dt_build / r, dt_build * r]` (`0` = off). Read by the plugin. |
@@ -15,7 +17,7 @@
 //! | `FAST_UNSTEADY_GPU_PG_PCG_CAP` | `32` | Jacobi-PCG iterations a diffusion-wave local grid above 4096 cells may take before it builds an AMG hierarchy (`32`..`4096`). `256` saves nearly every such hierarchy on some plans and slows others; see `docs/gpu-dw-vram.md`. Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_W_REGIME` | `0` | `n` in `1..=1000`: under `adaptive`, a converged V-PCG solve of `n` or more iterations moves the later solves to the relaxed W-cycle until a rebuild or the K re-probe (`0` = never). Slower on the cards tested so far. Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_SWE_CERT_STOP` | `1` | `0` restores the fixed `1e-9` residual stop of the resident SWE pressure solves (no stage-error stop, no inexact Newton). `_CERT_TOL` (ft), `_CERT_VTOL` (ft/s), `_CERT_MODE` and `FAST_UNSTEADY_GPU_SWE_INEXACT` tune it; see `docs/gpu-swe-vram.md`. Read by the plugin. |
-//! | `FAST_UNSTEADY_GPU_AMG_CERT_STRICT` | `0` | `1` forms the Q0.16 smoother weights with a round-down division instead of the stored reciprocal, and gives a VRAM-resident session the Schur-Collatz certified stop. Slower. Read by the plugin. |
+//! | `FAST_UNSTEADY_GPU_AMG_CERT_STRICT` | `0` | `1` forms the Q0.16 smoother weights with a round-down division instead of the stored reciprocal, and gives a VRAM-resident session the Schur-Collatz certified stop. Slower. `FAST_UNSTEADY_GPU_DW_CERT_MODE=enclosure` also checks each solution; see `docs/gpu-dw-vram.md`. Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_MIN_N` | `4096` | Problems with `n < min_n` delegate to CPU `AmgSpdSolver`. |
 //! | `FAST_UNSTEADY_GPU_AMG_DEVICE` | `0` | CUDA device ordinal. |
 //! | `FAST_UNSTEADY_GPU_AMG_CYCLE` | `adaptive` | `adaptive` (`V-PCG` -> `K-top2 FCG(4)`), `v`, `ktop2`, or `relaxed-w` (dot-product-free relaxed W-cycle + FCG(4)). |
@@ -32,11 +34,12 @@ use crate::backend::{CudaAgmgBackend, estimate_vram_bytes};
 use crate::dw_vram::{GpuVramDwStats, vram_dw_stats};
 use crate::loader::{
     AgmgLibrary, CYCLE_ADAPTIVE, CYCLE_KTOP2_FCG1, CYCLE_RELAXED_W, CYCLE_V_PCG,
-    CudaHierarchyStats, CudaSolveConfig, CudaSolveInfo, FfiStatus, GpuHandle, PREC_FP64,
-    PREC_MP_SAFE_F32_ALL, PREC_RTZ_Q16, PREC_RTZ_Q16_V32, PREC_V_FP32,
+    CudaHierarchyStats, CudaSolveConfig, CudaSolveInfo, FfiStatus, GpuHandle,
 };
+use crate::precision::GpuPrecision;
 use fast_unsteady_accel_abi::{ABI_VERSION, DeviceCapabilities, UnsteadyAccelBackend};
 use fast_unsteady_linalg::amg::{AmgOptions, AmgSpdSolver};
+use fast_unsteady_linalg::settings::{self, Env, InvalidSetting};
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver, SolverError, spd_reuse};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -54,16 +57,8 @@ pub struct GpuAmgOptions {
     pub device_id: i32,
     /// Cycle mode (`CYCLE_ADAPTIVE`, `CYCLE_V_PCG`, or `CYCLE_KTOP2_FCG1`).
     pub cycle_mode: i32,
-    /// When true, uses pure FP64 smoothers instead of `MP-SafeF32-All`.
-    pub use_fp64_smoothers: bool,
-    /// When true, the whole V-cycle (smoothers, residual SpMV, restriction, prolongation)
-    /// runs in FP32 inside the exact FP64 outer Krylov iteration. Takes precedence over
-    /// `use_fp64_smoothers` for the preconditioner.
-    pub v_fp32: bool,
-    /// When true, row-normalized smoother values are stored as RTZ unsigned Q0.16
-    /// (plus sign bits) inside the exact FP64 outer Krylov iteration. Takes
-    /// precedence over `v_fp32` and `use_fp64_smoothers` for the preconditioner.
-    pub rtz_q16: bool,
+    /// Arithmetic of the preconditioner.
+    pub precision: GpuPrecision,
     /// POD/Galerkin predictor ring size (`FAST_UNSTEADY_GPU_POD_K`, 0 = off, max 4).
     /// Carried for validation and reporting; the plugin reads the variable itself.
     pub pod_k: usize,
@@ -81,13 +76,13 @@ impl Default for GpuAmgOptions {
     fn default() -> Self {
         Self {
             tol: 1e-9,
-            max_iters: 100,
+            // Stiff pressure systems can exhaust 100 iterations before
+            // the adaptive cycle even reaches its default switch at 160.
+            max_iters: 1000,
             min_n: 4096,
             device_id: 0,
             cycle_mode: CYCLE_ADAPTIVE,
-            use_fp64_smoothers: false,
-            v_fp32: true,
-            rtz_q16: true,
+            precision: GpuPrecision::default(),
             pod_k: 0,
             vram_active: true,
             freeze_steps: 60,
@@ -97,132 +92,132 @@ impl Default for GpuAmgOptions {
 }
 
 impl GpuAmgOptions {
-    /// Read options from environment variables, falling back to [`Self::default`].
-    pub fn from_env() -> Self {
+    /// The defaults, overridden by the environment ([`Self::resolve`]).
+    pub fn from_env() -> Result<Self, InvalidSetting> {
+        Self::resolve(&settings::process_env)
+    }
+
+    /// The defaults, overridden by the `FAST_UNSTEADY_GPU_*` settings `get` finds. A value that
+    /// cannot be used is an error. The command line installs what this returns, so every entry
+    /// point reads the settings alike.
+    pub fn resolve(get: Env) -> Result<Self, InvalidSetting> {
         let d = Self::default();
-        let tol = std::env::var("FAST_UNSTEADY_GPU_AMG_TOL")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(d.tol);
-        let max_iters = std::env::var("FAST_UNSTEADY_GPU_AMG_MAX_ITERS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(d.max_iters);
-        let min_n = std::env::var("FAST_UNSTEADY_GPU_AMG_MIN_N")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(d.min_n);
-        let device_id = std::env::var("FAST_UNSTEADY_GPU_AMG_DEVICE")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .filter(|&v| v >= 0)
-            .unwrap_or(d.device_id);
-        let cycle_mode = std::env::var("FAST_UNSTEADY_GPU_AMG_CYCLE")
-            .ok()
-            .map(|v| match v.trim().to_ascii_lowercase().as_str() {
-                "v" | "vpcg" | "v-pcg" => CYCLE_V_PCG,
-                "k" | "ktop2" | "k-top2" | "fcg" => CYCLE_KTOP2_FCG1,
-                "relaxed-w" | "relaxed_w" => CYCLE_RELAXED_W,
-                _ => CYCLE_ADAPTIVE,
-            })
-            .unwrap_or(d.cycle_mode);
-        let v_fp32_env = std::env::var("FAST_UNSTEADY_GPU_AMG_V_FP32")
-            .ok()
-            .is_some_and(|v| {
-                let s = v.trim();
-                !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
-            });
-        let use_fp64_env = std::env::var("FAST_UNSTEADY_GPU_AMG_FP64")
-            .ok()
-            .is_some_and(|v| {
-                let s = v.trim();
-                !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
-            });
-        let prec_env = std::env::var("FAST_UNSTEADY_GPU_AMG_PRECISION")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase());
-        let (rtz_q16, v_fp32, use_fp64_smoothers) = match prec_env.as_deref() {
-            Some("rtz-q16-v32") => (true, true, false),
-            Some("rtz-q16") => (true, false, false),
-            Some("v-fp32") => (false, true, false),
-            Some("mp-safe-f32" | "mp-safe-f32-all") => (false, false, false),
-            Some("fp64") => (false, false, true),
-            _ if use_fp64_env => (false, false, true),
-            _ if v_fp32_env => (false, true, false),
-            _ => (d.rtz_q16, d.v_fp32, d.use_fp64_smoothers),
-        };
-        let pod_k = std::env::var("FAST_UNSTEADY_GPU_POD_K")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&v| v <= 4)
-            .unwrap_or(d.pod_k);
-        let vram_active = match std::env::var("FAST_UNSTEADY_GPU_VRAM_ACTIVE") {
-            Ok(v) => {
-                let s = v.trim();
-                !s.is_empty()
-                    && s != "0"
-                    && !s.eq_ignore_ascii_case("false")
-                    && !s.eq_ignore_ascii_case("off")
-                    && !s.eq_ignore_ascii_case("no")
-            }
-            Err(_) => d.vram_active,
-        };
-        let freeze_steps = std::env::var("FAST_UNSTEADY_GPU_AMG_FREEZE_STEPS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(d.freeze_steps);
-        let max_vram_mb = std::env::var("FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&v| v > 0);
-        Self {
-            tol,
-            max_iters,
-            min_n,
-            device_id,
-            cycle_mode,
-            use_fp64_smoothers,
-            v_fp32,
-            rtz_q16,
-            pod_k,
-            vram_active,
-            freeze_steps,
-            max_vram_mb,
-        }
+        // The plugin reads these settings itself. Validate them before opening a plan.
+        settings::read(
+            get,
+            "FAST_UNSTEADY_GPU_AMG_SETUP",
+            "auto, host or device",
+            |s| matches!(s, "auto" | "host" | "device").then_some(()),
+        )?;
+        settings::read(
+            get,
+            "FAST_UNSTEADY_GPU_AMG_HOST_THREADS",
+            "an integer from 1 to 64",
+            |s| settings::any_usize(s).filter(|v| (1..=64).contains(v)),
+        )?;
+        Ok(Self {
+            tol: settings::read(
+                get,
+                "FAST_UNSTEADY_GPU_AMG_TOL",
+                "a finite number above 0, for example 1e-9",
+                settings::positive_f64,
+            )?
+            .unwrap_or(d.tol),
+            max_iters: settings::read(
+                get,
+                "FAST_UNSTEADY_GPU_AMG_MAX_ITERS",
+                "an integer of at least 1",
+                settings::positive_usize,
+            )?
+            .unwrap_or(d.max_iters),
+            min_n: settings::read(
+                get,
+                "FAST_UNSTEADY_GPU_AMG_MIN_N",
+                "an integer (systems under this size go to the CPU AMG solver; 0 sends every \
+                 system to the GPU)",
+                settings::any_usize,
+            )?
+            .unwrap_or(d.min_n),
+            device_id: settings::read(
+                get,
+                "FAST_UNSTEADY_GPU_AMG_DEVICE",
+                "a CUDA device number, an integer of at least 0",
+                |s| s.parse::<i32>().ok().filter(|&v| v >= 0),
+            )?
+            .unwrap_or(d.device_id),
+            cycle_mode: settings::read(
+                get,
+                "FAST_UNSTEADY_GPU_AMG_CYCLE",
+                "adaptive, v (v-pcg, vpcg), k (k-top2, ktop2, fcg) or relaxed-w",
+                |s| match s.to_ascii_lowercase().as_str() {
+                    "adaptive" => Some(CYCLE_ADAPTIVE),
+                    "v" | "vpcg" | "v-pcg" => Some(CYCLE_V_PCG),
+                    "k" | "ktop2" | "k-top2" | "fcg" => Some(CYCLE_KTOP2_FCG1),
+                    "relaxed-w" | "relaxed_w" => Some(CYCLE_RELAXED_W),
+                    _ => None,
+                },
+            )?
+            .unwrap_or(d.cycle_mode),
+            precision: GpuPrecision::resolve(get)?,
+            pod_k: settings::read(
+                get,
+                "FAST_UNSTEADY_GPU_POD_K",
+                "an integer from 0 to 4 (0 turns the POD predictor off)",
+                |s| settings::any_usize(s).filter(|&v| v <= 4),
+            )?
+            .unwrap_or(d.pod_k),
+            vram_active: settings::read_flag(get, "FAST_UNSTEADY_GPU_VRAM_ACTIVE")?
+                .unwrap_or(d.vram_active),
+            freeze_steps: settings::read(
+                get,
+                "FAST_UNSTEADY_GPU_AMG_FREEZE_STEPS",
+                "an integer (0 turns frozen-aggregation reuse off)",
+                settings::any_usize,
+            )?
+            .unwrap_or(d.freeze_steps),
+            max_vram_mb: settings::read(
+                get,
+                "FAST_UNSTEADY_GPU_AMG_MAX_VRAM_MB",
+                "an integer of at least 1 (megabytes); unset it for no cap",
+                settings::positive_usize,
+            )?
+            .or(d.max_vram_mb),
+        })
     }
-}
 
-impl GpuAmgOptions {
-    /// C ABI precision mode for these options (`rtz_q16` + `v_fp32` composes into `PREC_RTZ_Q16_V32`).
+    /// C ABI precision mode for these options.
     pub fn precision_mode(&self) -> i32 {
-        if self.rtz_q16 && self.v_fp32 {
-            return PREC_RTZ_Q16_V32;
-        }
-        if self.rtz_q16 {
-            return PREC_RTZ_Q16;
-        }
-        if self.v_fp32 {
-            PREC_V_FP32
-        } else if self.use_fp64_smoothers {
-            PREC_FP64
-        } else {
-            PREC_MP_SAFE_F32_ALL
-        }
+        self.precision.code()
     }
 }
 
-static OPTIONS: OnceLock<GpuAmgOptions> = OnceLock::new();
+/// The options in force and, when the environment could not be read, why.
+static OPTIONS: OnceLock<(GpuAmgOptions, Option<InvalidSetting>)> = OnceLock::new();
 
 /// Set process-wide default GPU AMG options before the first default solver is constructed.
 pub fn configure(options: GpuAmgOptions) -> Result<(), GpuAmgOptions> {
-    OPTIONS.set(options).map_err(|_| *self::options())
+    OPTIONS.set((options, None)).map_err(|_| *self::options())
 }
 
-/// Process-wide default GPU AMG options.
+fn resolved() -> &'static (GpuAmgOptions, Option<InvalidSetting>) {
+    OPTIONS.get_or_init(|| match GpuAmgOptions::from_env() {
+        Ok(options) => (options, None),
+        Err(e) => (GpuAmgOptions::default(), Some(e)),
+    })
+}
+
+/// Process-wide default GPU AMG options: those of [`configure`], else of the environment.
 pub fn options() -> &'static GpuAmgOptions {
-    OPTIONS.get_or_init(GpuAmgOptions::from_env)
+    &resolved().0
+}
+
+/// Refuses to start a device session while the process-wide options rest on an environment
+/// setting that could not be read: [`options`] then holds the defaults, which nobody asked for.
+pub(crate) fn settings_usable() -> Result<(), String> {
+    match &resolved().1 {
+        None => Ok(()),
+        Some(e) => Err(e.to_string()),
+    }
 }
 
 /// Process-wide GPU AMG execution statistics (exposed in CLI JSON `engine_report`).
@@ -604,6 +599,7 @@ impl LinearSolver for GpuAmgSpdSolver {
             })
             .collect::<Result<_, _>>()?;
 
+        settings_usable().map_err(SolverError::Unavailable)?;
         let lib = AgmgLibrary::global().map_err(|e| SolverError::Unavailable(e.to_string()))?;
         let backend_abi = CudaAgmgBackend::with_device(self.opts.device_id);
         let device = if let Some(dev) = self.device.clone() {
@@ -792,18 +788,25 @@ impl LinearSolver for GpuAmgSpdSolver {
 mod tests {
     use super::*;
 
+    /// A direct Rust caller gets the mode of the shared table, in the options and in the
+    /// configuration handed to the plugin.
     #[test]
-    fn v_fp32_option_selects_the_fp32_v_cycle_precision_mode() {
-        let mut opts = GpuAmgOptions::default();
-        assert_eq!(opts.precision_mode(), PREC_RTZ_Q16_V32);
-        opts.v_fp32 = false;
-        assert_eq!(opts.precision_mode(), PREC_RTZ_Q16);
-        opts.rtz_q16 = false;
-        assert_eq!(opts.precision_mode(), PREC_MP_SAFE_F32_ALL);
-        opts.use_fp64_smoothers = true;
-        assert_eq!(opts.precision_mode(), PREC_FP64);
-        opts.v_fp32 = true;
-        assert_eq!(opts.precision_mode(), PREC_V_FP32);
+    fn default_budget_allows_adaptive_escalation() {
+        assert_eq!(GpuAmgOptions::default().max_iters, 1000);
+    }
+
+    #[test]
+    fn the_environment_selects_the_precision_of_the_table() {
+        for (table, code) in crate::precision::PRECISION_TABLE {
+            let get = |name: &str| {
+                let (_, value) = table.iter().find(|(variable, _)| *variable == name)?;
+                Some((*value).to_owned())
+            };
+            let mode = GpuAmgOptions::resolve(&get)
+                .ok()
+                .map(|o| o.precision_mode());
+            assert_eq!(mode, *code, "{table:?}");
+        }
     }
 
     #[test]

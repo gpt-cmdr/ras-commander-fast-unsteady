@@ -11,9 +11,10 @@
 //! for the explicitly selected VRAM-resident backend on a SWE plan with its opt-in.
 
 use crate::backend::CudaAgmgBackend;
+use crate::io_ring::{Fields, IoRing, IoRow, record_blocking_read};
 use crate::loader::{
     AgmgLibrary, CudaSweBoundaryFace, CudaSweConfig, CudaSweMeshDesc, CudaSweStepInput,
-    CudaSweStepOutput, GpuSweHandle, SWE_ABI_VERSION,
+    CudaSweStepOutput, GpuSweHandle, IO_ABI_VERSION, RawEnvelope, SWE_ABI_VERSION,
 };
 use crate::solver::{GpuAmgOptions, record_device_meta};
 use fast_unsteady_accel_abi::{ABI_VERSION, AccelError, UnsteadyAccelBackend};
@@ -54,7 +55,9 @@ pub fn vram_swe_available() -> bool {
     AgmgLibrary::global().is_ok_and(AgmgLibrary::has_vram_swe)
 }
 
-/// Mesh, tables, stencils and starting state of one SWE area, owned by the caller.
+/// Mesh, tables and stencils of one SWE area, owned by the caller: nothing here depends on a
+/// run's state or forcing, so concurrent sessions of one area may upload from one copy (the plugin
+/// then keeps one copy on the device too, `set_concurrent_sessions`).
 /// Layouts follow `FuGpuSweMeshDesc` in `cuda/agmg_plugin.h`.
 #[derive(Debug, Clone, Default)]
 pub struct SweVramMesh {
@@ -96,8 +99,6 @@ pub struct SweVramMesh {
     pub fan_cell_ptr: Vec<i32>,
     pub fan_cell: Vec<i32>,
     pub fan_perimeter: Vec<u8>,
-    pub initial_stage: Vec<f64>,
-    pub initial_velocity: Vec<f64>,
 }
 
 fn last(v: &[i32]) -> Option<usize> {
@@ -162,8 +163,6 @@ impl SweVramMesh {
             last(&self.upper_row_ptr).unwrap_or(0),
         )?;
         ok("face_upper_slot", self.face_upper_slot.len(), f)?;
-        ok("initial_stage", self.initial_stage.len(), c)?;
-        ok("initial_velocity", self.initial_velocity.len(), f)?;
         if !self.local_inertia {
             ok("ring_edge", self.ring_edge.len(), 2 * ring)?;
             ok("nfit_ptr", self.nfit_ptr.len(), n + 1)?;
@@ -196,7 +195,7 @@ impl SweVramMesh {
         Ok(())
     }
 
-    fn desc(&self) -> CudaSweMeshDesc {
+    fn desc(&self, initial_stage: &[f64], initial_velocity: &[f64]) -> CudaSweMeshDesc {
         fn ptr<T>(v: &[T]) -> *const T {
             if v.is_empty() {
                 std::ptr::null()
@@ -245,8 +244,8 @@ impl SweVramMesh {
             fan_cell_ptr: ptr(&self.fan_cell_ptr),
             fan_cell: ptr(&self.fan_cell),
             fan_perimeter: ptr(&self.fan_perimeter),
-            initial_stage: ptr(&self.initial_stage),
-            initial_velocity: ptr(&self.initial_velocity),
+            initial_stage: ptr(initial_stage),
+            initial_velocity: ptr(initial_velocity),
         }
     }
 }
@@ -271,18 +270,151 @@ pub struct SweVramState {
     pub reference_stage: Vec<f64>,
 }
 
+/// What a step left of the cells and faces named in [`GpuVramSweSession::set_watch`].
+#[derive(Debug, Clone, Default)]
+pub struct SweWatch {
+    /// Accepted stage of the watched cells.
+    pub stage: Vec<f64>,
+    /// Accepted normal velocity of the watched faces.
+    pub velocity: Vec<f64>,
+    /// Accepted stage of the step's correction cell and the stage its sweep started from (NaN when
+    /// the step names no cell).
+    pub correction: [f64; 2],
+}
+
+/// The running extremes of a SWE run over its physical cells and its faces, in the binary32 values
+/// and days of the result file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SweEnvelope {
+    pub max_stage: Vec<f32>,
+    pub max_stage_days: Vec<f32>,
+    pub min_stage: Vec<f32>,
+    pub min_stage_days: Vec<f32>,
+    pub max_velocity: Vec<f32>,
+    pub max_velocity_days: Vec<f32>,
+    /// 1 once a face has carried a velocity: the first one sets no maximum.
+    pub velocity_started: Vec<u8>,
+    /// The records a compact result does not hold.
+    pub detail: Option<SweEnvelopeDetail>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SweEnvelopeDetail {
+    pub max_error: Vec<f64>,
+    pub max_error_days: Vec<f32>,
+    pub min_velocity: Vec<f32>,
+    pub min_velocity_days: Vec<f32>,
+}
+
+impl SweEnvelope {
+    /// The C view of the arrays, once every one has its length.
+    fn raw(&mut self, cells: usize, faces: usize) -> Result<RawEnvelope, AccelError> {
+        let per_cell = [
+            &self.max_stage,
+            &self.max_stage_days,
+            &self.min_stage,
+            &self.min_stage_days,
+        ];
+        let per_face = [&self.max_velocity, &self.max_velocity_days];
+        let detail = self.detail.as_ref().is_none_or(|d| {
+            d.max_error.len() == cells
+                && d.max_error_days.len() == cells
+                && d.min_velocity.len() == faces
+                && d.min_velocity_days.len() == faces
+        });
+        if per_cell.iter().any(|v| v.len() != cells)
+            || per_face.iter().any(|v| v.len() != faces)
+            || self.velocity_started.len() != faces
+            || !detail
+        {
+            return Err(AccelError::Backend(
+                "SWE VRAM envelope arrays disagree with the mesh".into(),
+            ));
+        }
+        let null = std::ptr::null_mut::<f32>();
+        let mut raw = RawEnvelope {
+            abi_version: IO_ABI_VERSION,
+            num_cells: cells as i32,
+            num_faces: faces as i32,
+            skip_min_velocity: 0,
+            max_wse: self.max_stage.as_mut_ptr(),
+            max_wse_days: self.max_stage_days.as_mut_ptr(),
+            min_wse: self.min_stage.as_mut_ptr(),
+            min_wse_days: self.min_stage_days.as_mut_ptr(),
+            max_depth: null,
+            cell_bed: null,
+            max_error: std::ptr::null_mut(),
+            max_error_days: null,
+            max_velocity: self.max_velocity.as_mut_ptr(),
+            max_velocity_days: self.max_velocity_days.as_mut_ptr(),
+            velocity_started: self.velocity_started.as_mut_ptr(),
+            min_velocity: null,
+            min_velocity_days: null,
+        };
+        if let Some(detail) = &mut self.detail {
+            raw.max_error = detail.max_error.as_mut_ptr();
+            raw.max_error_days = detail.max_error_days.as_mut_ptr();
+            raw.min_velocity = detail.min_velocity.as_mut_ptr();
+            raw.min_velocity_days = detail.min_velocity_days.as_mut_ptr();
+        }
+        Ok(raw)
+    }
+
+    fn bytes(&self) -> usize {
+        let extra = if self.detail.is_some() {
+            (12, 8)
+        } else {
+            (0, 0)
+        };
+        self.max_stage.len() * (16 + extra.0) + self.max_velocity.len() * (9 + extra.1)
+    }
+}
+
+/// Where a snapshot of a session keeps its fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweSnapshotLayout {
+    pub cells: usize,
+    pub faces: usize,
+}
+
+impl SweSnapshotLayout {
+    /// The accepted stage of every cell and the carried velocity of every face.
+    pub fn fields<'a>(&self, row: &'a IoRow<'_>) -> Result<(&'a [f64], &'a [f32]), String> {
+        let mut fields = Fields::of(row);
+        Ok((fields.f64s(self.cells)?, fields.f32s(self.faces)?))
+    }
+}
+
 /// RAII session owning one VRAM-resident SWE engine.
 pub struct GpuVramSweSession {
     handle: GpuSweHandle,
     num_cells: usize,
     num_physical: usize,
     num_faces: usize,
+    /// Cells and faces named in [`Self::set_watch`].
+    watch: Option<(usize, usize)>,
+}
+
+fn io_err(what: &'static str) -> impl FnOnce((crate::FfiStatus, String)) -> AccelError {
+    move |(status, message)| AccelError::Backend(format!("{what} ({status:?}): {message}"))
 }
 
 impl GpuVramSweSession {
-    /// Upload the mesh, tables, stencils and starting state once.
-    pub fn new(mesh: &SweVramMesh, opts: GpuAmgOptions) -> Result<Self, AccelError> {
+    /// Upload the mesh, tables and stencils, and the starting stage of every cell (ghost cells
+    /// too) and normal velocity of every face.
+    pub fn new(
+        mesh: &SweVramMesh,
+        initial_stage: &[f64],
+        initial_velocity: &[f64],
+        opts: GpuAmgOptions,
+    ) -> Result<Self, AccelError> {
         mesh.validate().map_err(AccelError::Backend)?;
+        if initial_stage.len() != mesh.num_cells || initial_velocity.len() != mesh.num_faces {
+            return Err(AccelError::Backend(
+                "SWE VRAM starting state disagrees with the mesh".into(),
+            ));
+        }
+        crate::solver::settings_usable().map_err(AccelError::Unavailable)?;
         let lib = AgmgLibrary::global()?;
         if !lib.has_vram_swe() {
             return Err(AccelError::Unavailable(
@@ -317,9 +449,9 @@ impl GpuVramSweSession {
             manning_scale: mesh.manning_scale,
             ..CudaSweConfig::default()
         };
-        let desc = mesh.desc();
-        // SAFETY: every pointer in `desc` borrows `mesh`, which outlives the call; `validate`
-        // checked the lengths the plugin reads.
+        let desc = mesh.desc(initial_stage, initial_velocity);
+        // SAFETY: every pointer in `desc` borrows `mesh` or the starting state, which outlive the
+        // call; the lengths the plugin reads are checked above.
         let handle = unsafe { lib.create_swe(&desc, &cfg) }.map_err(|(status, msg)| {
             AccelError::Backend(format!("fu_gpu_swe_create ({status:?}): {msg}"))
         })?;
@@ -334,6 +466,7 @@ impl GpuVramSweSession {
             num_cells: mesh.num_cells,
             num_physical: mesh.num_physical,
             num_faces: mesh.num_faces,
+            watch: None,
         })
     }
 
@@ -412,6 +545,16 @@ impl GpuVramSweSession {
         Ok((out, normal_stage))
     }
 
+    /// Export an accepted Jacobi state including its retained pressure correction.
+    pub fn export_state(&mut self) -> Result<crate::GpuSweSnapshot, String> {
+        self.handle.export_state()
+    }
+
+    /// Restore a snapshot into a fresh session on the same mesh.
+    pub fn import_state(&mut self, state: &crate::GpuSweSnapshot) -> Result<(), String> {
+        self.handle.import_state(state)
+    }
+
     /// Read the accepted state into `state` (resized to the mesh).
     pub fn read_state(&mut self, state: &mut SweVramState) -> Result<(), AccelError> {
         let started = std::time::Instant::now();
@@ -421,17 +564,157 @@ impl GpuVramSweSession {
         state.carry_velocity.resize(self.num_faces, 0.0);
         self.handle
             .read_state(
-                &mut state.stage,
-                &mut state.normal_velocity,
-                &mut state.carry_velocity,
-                &mut state.reference_stage,
+                Some(&mut state.stage),
+                Some(&mut state.normal_velocity),
+                Some(&mut state.carry_velocity),
+                Some(&mut state.reference_stage),
             )
             .map_err(|(status, msg)| {
                 AccelError::Backend(format!("fu_gpu_swe_read_state ({status:?}): {msg}"))
             })?;
         let seconds = started.elapsed().as_secs_f64();
         with_stats(|stats| stats.readback_s += seconds);
+        record_blocking_read(16 * (self.num_cells + self.num_faces), started);
         Ok(())
+    }
+
+    /// Update optional forcing before a step. No face factors clears bridge drag.
+    pub fn set_momentum(
+        &mut self,
+        rotation: [f64; 2],
+        wind: [f64; 2],
+        floor_flow: bool,
+        factors: &[f64],
+        track_friction: bool,
+    ) -> Result<(), AccelError> {
+        if !factors.is_empty()
+            && (factors.len() != self.num_faces
+                || factors.iter().any(|x| !x.is_finite() || *x <= 0.0))
+        {
+            return Err(AccelError::Backend(
+                "invalid SWE bridge drag factors".into(),
+            ));
+        }
+        self.handle
+            .set_momentum(rotation, wind, floor_flow, factors, track_friction)
+            .map_err(|(status, msg)| {
+                AccelError::Backend(format!("fu_gpu_swe_set_momentum ({status:?}): {msg}"))
+            })
+    }
+
+    /// Older plugins still run plans without section output.
+    pub fn has_sections(&self) -> bool {
+        self.handle.has_sections()
+    }
+
+    /// Read the accepted hydraulic area of each face, including faces outside a partial grid.
+    pub fn read_sections(
+        &mut self,
+        areas: &mut [f64],
+        friction: Option<&mut [[f64; 3]]>,
+    ) -> Result<(), AccelError> {
+        let started = std::time::Instant::now();
+        self.handle
+            .read_sections(areas, friction)
+            .map_err(|(status, msg)| {
+                AccelError::Backend(format!("fu_gpu_swe_read_sections ({status:?}): {msg}"))
+            })?;
+        with_stats(|stats| stats.readback_s += started.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// Whether the plugin accepts mutable crest tables (`fu_gpu_swe_set_cut_faces`).
+    pub fn has_cut_faces(&self) -> bool {
+        self.handle.has_cut_faces()
+    }
+
+    /// Replace the crest tables of the given faces (a breach's cut faces, in order).
+    pub fn set_cut_faces(
+        &mut self,
+        faces: &[i32],
+        row_ends: &[i32],
+        rows: &[f32],
+    ) -> Result<(), AccelError> {
+        self.handle
+            .set_cut_faces(faces, row_ends, rows)
+            .map_err(|(status, msg)| {
+                AccelError::Backend(format!("fu_gpu_swe_set_cut_faces ({status:?}): {msg}"))
+            })
+    }
+
+    /// Whether the plugin has the step watch, the device envelopes and the asynchronous rows.
+    pub fn has_io(&self) -> bool {
+        self.handle.has_io()
+    }
+
+    /// Name, once, the cells and faces whose accepted values every later step hands over
+    /// ([`Self::read_watch`]).
+    pub fn set_watch(&mut self, cells: &[i32], faces: &[i32]) -> Result<(), AccelError> {
+        self.handle
+            .set_watch(cells, faces)
+            .map_err(io_err("fu_gpu_swe_set_watch"))?;
+        self.watch = Some((cells.len(), faces.len()));
+        Ok(())
+    }
+
+    /// The watched values of the last step. They came over with the step itself.
+    pub fn read_watch(&mut self, watch: &mut SweWatch) -> Result<(), AccelError> {
+        let (cells, faces) = self
+            .watch
+            .ok_or_else(|| AccelError::Backend("SWE VRAM session watches nothing".into()))?;
+        watch.stage.resize(cells, 0.0);
+        watch.velocity.resize(faces, 0.0);
+        // SAFETY: both arrays were just given the registered lengths.
+        unsafe {
+            self.handle
+                .read_watch(&mut watch.stage, &mut watch.velocity, &mut watch.correction)
+        }
+        .map_err(io_err("fu_gpu_swe_read_watch"))
+    }
+
+    /// Keep the run's extremes on the device from here on, starting from `seed`.
+    pub fn envelope_start(&mut self, seed: &mut SweEnvelope) -> Result<(), AccelError> {
+        let raw = seed.raw(self.num_physical, self.num_faces)?;
+        // SAFETY: `raw` checked every array against the mesh.
+        unsafe { self.handle.envelope_start(&raw) }.map_err(io_err("fu_gpu_swe_envelope_start"))
+    }
+
+    /// Fold the accepted state into the extremes at `days`, without waiting.
+    pub fn envelope_update(&mut self, days: f32) -> Result<(), AccelError> {
+        self.handle
+            .envelope_update(days)
+            .map_err(io_err("fu_gpu_swe_envelope_update"))
+    }
+
+    /// Bring the extremes back into `out` (arrays of the seed's lengths) in one transfer.
+    pub fn envelope_read(&mut self, out: &mut SweEnvelope) -> Result<(), AccelError> {
+        let started = std::time::Instant::now();
+        let raw = out.raw(self.num_physical, self.num_faces)?;
+        // SAFETY: `raw` checked every array against the mesh, and `out` is borrowed mutably.
+        unsafe { self.handle.envelope_read(&raw) }.map_err(io_err("fu_gpu_swe_envelope_read"))?;
+        let seconds = started.elapsed().as_secs_f64();
+        with_stats(|stats| stats.readback_s += seconds);
+        record_blocking_read(out.bytes(), started);
+        Ok(())
+    }
+
+    /// A ring for this session's output rows.
+    pub fn io_ring(&mut self) -> Result<IoRing, AccelError> {
+        self.handle.io_ring().map_err(io_err("fu_gpu_swe_io_ring"))
+    }
+
+    /// Queue a copy of the accepted state; the row is read with [`Self::snapshot_layout`].
+    pub fn snapshot(&mut self, ring: &IoRing) -> Result<u64, AccelError> {
+        self.handle
+            .snapshot(ring)
+            .map_err(io_err("fu_gpu_swe_snapshot"))
+    }
+
+    pub fn snapshot_layout(&self) -> SweSnapshotLayout {
+        SweSnapshotLayout {
+            cells: self.num_cells,
+            faces: self.num_faces,
+        }
     }
 
     /// Overwrite the carried velocity of some faces.
@@ -476,17 +759,15 @@ mod tests {
             upper_row_ptr: vec![0, 1],
             upper_col_idx: vec![0],
             face_upper_slot: vec![-1],
-            initial_stage: vec![0.0; 2],
-            initial_velocity: vec![0.0],
             ..SweVramMesh::default()
         };
         assert_eq!(mesh.validate(), Ok(()));
         let short = SweVramMesh {
-            initial_velocity: Vec::new(),
+            face_inv_dist: Vec::new(),
             ..mesh.clone()
         };
         let err = short.validate().unwrap_err();
-        assert!(err.contains("initial_velocity"), "{err}");
+        assert!(err.contains("face_inv_dist"), "{err}");
         // SWE-ELM needs the trace and fit stencils as well.
         let elm = SweVramMesh {
             local_inertia: false,
@@ -496,8 +777,8 @@ mod tests {
     }
 
     /// A walled SWE-LIA channel strip of `cells` 10 ft x 10 ft cells on a flat bed, every
-    /// perimeter face with its own ghost cell, starting from a sloped water surface at rest.
-    fn walled_strip(cells: usize) -> SweVramMesh {
+    /// perimeter face with its own ghost cell, and the start: a sloped water surface at rest.
+    fn walled_strip(cells: usize) -> (SweVramMesh, Vec<f64>, Vec<f64>) {
         let (dx, width, n) = (10.0_f64, 10.0_f64, 0.03_f32);
         let p = cells;
         let ghosts = 2 * p + 2;
@@ -596,8 +877,8 @@ mod tests {
         for (i, &face) in interior.iter().enumerate() {
             m.face_upper_slot[face] = m.upper_row_ptr[i] + 1;
         }
-        m.initial_stage = vec![0.0; c];
-        for (i, stage) in m.initial_stage.iter_mut().enumerate().take(p) {
+        let mut start = vec![0.0; c];
+        for (i, stage) in start.iter_mut().enumerate().take(p) {
             *stage = 1.0 - 0.5 * i as f64 / (p - 1) as f64;
         }
         for k in p - 1..f {
@@ -606,11 +887,10 @@ mod tests {
                 m.face_cells[2 * k + 1] as usize,
             );
             if b >= p {
-                m.initial_stage[b] = m.initial_stage[a];
+                start[b] = start[a];
             }
         }
-        m.initial_velocity = vec![0.0; f];
-        m
+        (m, start, vec![0.0; f])
     }
 
     /// The device engine moves water down the slope of a walled strip and keeps its volume.
@@ -621,12 +901,13 @@ mod tests {
             eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
             return;
         }
-        let mesh = walled_strip(8);
+        let (mesh, stage, velocity) = walled_strip(8);
         mesh.validate().expect("strip mesh is consistent");
         let area = 100.0;
         let volume = |stage: &[f64]| stage[..8].iter().map(|z| z * area).sum::<f64>();
-        let start = volume(&mesh.initial_stage);
-        let mut session = GpuVramSweSession::new(&mesh, *crate::options()).expect("session");
+        let start = volume(&stage);
+        let mut session =
+            GpuVramSweSession::new(&mesh, &stage, &velocity, *crate::options()).expect("session");
         let controls = SweVramControls {
             seconds: 1.0,
             stage_tolerance: 1e-6,
@@ -672,7 +953,7 @@ mod tests {
             eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
             return;
         }
-        let mesh = walled_strip(3000);
+        let (mesh, stage, velocity) = walled_strip(3000);
         let controls = SweVramControls {
             seconds: 5.0,
             stage_tolerance: 1e-3,
@@ -684,7 +965,7 @@ mod tests {
             // SAFETY: the device tests run on one thread (`--test-threads=1`), and no other thread
             // of this process reads the environment while a session is created.
             unsafe { std::env::set_var(SWITCH, switch) };
-            let session = GpuVramSweSession::new(&mesh, *crate::options());
+            let session = GpuVramSweSession::new(&mesh, &stage, &velocity, *crate::options());
             // SAFETY: as above.
             unsafe { std::env::remove_var(SWITCH) };
             let mut session = session.expect("session");
@@ -720,6 +1001,144 @@ mod tests {
         assert!(cert.stage == again.stage && cert.normal_velocity == again.normal_velocity);
     }
 
+    #[test]
+    fn accepted_snapshot_restores_next_step_and_refuses_incompatible_sessions() {
+        if !vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let (mesh, stage, velocity) = walled_strip(513);
+        let controls = SweVramControls {
+            seconds: 0.25,
+            stage_tolerance: 1e-3,
+            volume_tolerance: 1e-3,
+            maximum_sweeps: 20,
+            warmup: true,
+        };
+        for fused in ["0", "1"] {
+            let open = |mesh: &SweVramMesh| {
+                // SAFETY: device tests run with --test-threads=1.
+                unsafe {
+                    std::env::set_var("FAST_UNSTEADY_GPU_PRECOND", "jacobi");
+                    std::env::set_var("FAST_UNSTEADY_GPU_SWE_FUSED", fused);
+                }
+                let session = GpuVramSweSession::new(mesh, &stage, &velocity, *crate::options());
+                // SAFETY: as above.
+                unsafe {
+                    std::env::remove_var("FAST_UNSTEADY_GPU_SWE_FUSED");
+                    std::env::remove_var("FAST_UNSTEADY_GPU_PRECOND");
+                }
+                session.unwrap()
+            };
+            let mut source = open(&mesh);
+            assert!(source.export_state().is_err());
+            source.step(controls, &[], None, None).unwrap();
+            // Exercise a non-empty correction and convergence history before the fork.
+            for _ in 0..7 {
+                source.step(controls, &[], None, None).unwrap();
+            }
+            let saved = source.export_state().unwrap();
+            let mut other = mesh.clone();
+            other.gravity *= 1.01;
+            assert!(open(&other).import_state(&saved).is_err());
+            let advance = |mut session: GpuVramSweSession| {
+                session.step(controls, &[], None, None).unwrap();
+                let mut state = SweVramState::default();
+                session.read_state(&mut state).unwrap();
+                state
+                    .stage
+                    .into_iter()
+                    .chain(state.reference_stage)
+                    .chain(state.normal_velocity)
+                    .chain(state.carry_velocity)
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>()
+            };
+            let expected = advance(source);
+            for _ in 0..2 {
+                let mut fork = open(&mesh);
+                fork.import_state(&saved).unwrap();
+                assert!(fork.import_state(&saved).is_err());
+                assert_eq!(advance(fork), expected);
+            }
+        }
+    }
+
+    /// Point-Jacobi PCG reaches the state of the multigrid solves, repeats bit for bit, and hands a
+    /// solve it cannot finish under its iteration cap to multigrid. The switches are read when a
+    /// session is created; one that cannot be read is refused.
+    #[test]
+    fn jacobi_keeps_the_state_and_falls_back_on_the_device() {
+        const PRECOND: &str = "FAST_UNSTEADY_GPU_PRECOND";
+        const CAP: &str = "FAST_UNSTEADY_GPU_JACOBI_MAX_ITERS";
+        if !vram_swe_available() {
+            eprintln!("skipped: no CUDA plugin with fu_gpu_swe_* exports");
+            return;
+        }
+        let (mesh, stage, velocity) = walled_strip(3000);
+        let controls = SweVramControls {
+            seconds: 5.0,
+            stage_tolerance: 1e-3,
+            volume_tolerance: 1e-3,
+            maximum_sweeps: 20,
+            warmup: false,
+        };
+        let open = |precond: &str, cap: &str| {
+            // SAFETY: the device tests run on one thread (`--test-threads=1`), and no other thread
+            // of this process reads the environment while a session is created.
+            unsafe {
+                std::env::set_var(PRECOND, precond);
+                std::env::set_var(CAP, cap);
+            }
+            let session = GpuVramSweSession::new(&mesh, &stage, &velocity, *crate::options());
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var(PRECOND);
+                std::env::remove_var(CAP);
+            }
+            session
+        };
+        let run = |precond: &str, cap: &str| {
+            let mut session = open(precond, cap).expect("session");
+            let mut state = SweVramState::default();
+            let mut krylov = 0;
+            for _ in 0..80 {
+                let (out, _) = session
+                    .step(controls, &[], None, None)
+                    .expect("device step");
+                krylov += out.krylov_iters;
+            }
+            session.read_state(&mut state).expect("readback");
+            (state, krylov)
+        };
+        let (amg, amg_iters) = run("amg", "64");
+        for cap in ["100000", "2"] {
+            let (jacobi, iters) = run("jacobi", cap);
+            let (again, again_iters) = run("auto", cap);
+            let worst = |a: &[f64], b: &[f64]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0, f64::max)
+            };
+            let stage = worst(&amg.stage[..3000], &jacobi.stage[..3000]);
+            let velocity = worst(&amg.normal_velocity, &jacobi.normal_velocity);
+            eprintln!(
+                "cap {cap}: krylov {amg_iters} -> {iters}, stage {stage:e} ft, velocity \
+                 {velocity:e} ft/s"
+            );
+            assert!(stage < 1e-4, "stage differs by {stage} ft");
+            assert!(velocity < 1e-3, "velocity differs by {velocity} ft/s");
+            assert_eq!(iters, again_iters);
+            assert!(jacobi.stage == again.stage);
+            assert!(jacobi.normal_velocity == again.normal_velocity);
+        }
+        for (precond, cap, named) in [("ilu", "64", PRECOND), ("jacobi", "0", CAP)] {
+            let refused = open(precond, cap).err().expect("a refusal").to_string();
+            assert!(refused.contains(named), "{refused}");
+        }
+    }
+
     /// A coupled step takes a structure inflow on its connection face, holds that face's
     /// accepted velocity at zero, and opens on the selection of the wet cells.
     #[test]
@@ -729,9 +1148,9 @@ mod tests {
             return;
         }
         let cells = 100;
-        let mut mesh = walled_strip(cells);
+        let (mesh, mut stage, velocity) = walled_strip(cells);
         // Only the high end starts wet.
-        for stage in &mut mesh.initial_stage {
+        for stage in &mut stage {
             if *stage < 0.95 {
                 *stage = 0.0;
             }
@@ -740,8 +1159,9 @@ mod tests {
         let (left, right) = (mesh.num_faces - 2, mesh.num_faces - 1);
         let area = 100.0;
         let volume = |stage: &[f64]| stage[..cells].iter().map(|z| z * area).sum::<f64>();
-        let start = volume(&mesh.initial_stage);
-        let mut session = GpuVramSweSession::new(&mesh, *crate::options()).expect("session");
+        let start = volume(&stage);
+        let mut session =
+            GpuVramSweSession::new(&mesh, &stage, &velocity, *crate::options()).expect("session");
         let controls = SweVramControls {
             seconds: 1.0,
             stage_tolerance: 1e-6,
@@ -795,8 +1215,8 @@ mod tests {
             return;
         }
         let cells = 100;
-        let mut mesh = walled_strip(cells);
-        for stage in &mut mesh.initial_stage {
+        let (mesh, mut stage, velocity) = walled_strip(cells);
+        for stage in &mut stage {
             if *stage < 0.95 {
                 *stage = 0.0;
             }
@@ -804,8 +1224,9 @@ mod tests {
         mesh.validate().expect("strip mesh is consistent");
         let area = 100.0;
         let volume = |stage: &[f64]| stage[..cells].iter().map(|z| z * area).sum::<f64>();
-        let start = volume(&mesh.initial_stage);
-        let mut session = GpuVramSweSession::new(&mesh, *crate::options()).expect("session");
+        let start = volume(&stage);
+        let mut session =
+            GpuVramSweSession::new(&mesh, &stage, &velocity, *crate::options()).expect("session");
         let controls = SweVramControls {
             seconds: 1.0,
             stage_tolerance: 1e-6,

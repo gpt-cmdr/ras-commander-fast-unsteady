@@ -104,16 +104,18 @@ try {
     & $nvcc.Source -O3 -std=c++17 @gencode -DFU_GPU_AGMG_EXPORTS -fmad=false -Xcompiler /MD -Xcompiler /fp:precise `
         -c swe_vram_engine.cu -o swe_vram_engine.obj
     if ($LASTEXITCODE -ne 0) { throw "nvcc build of swe_vram_engine.cu failed with exit code $LASTEXITCODE" }
+    & $nvcc.Source -O3 -std=c++17 @gencode -DFU_GPU_AGMG_EXPORTS -fmad=false -Xcompiler /MD -Xcompiler /fp:precise `
+        -c gpu_io_stream.cu -o gpu_io_stream.obj
+    if ($LASTEXITCODE -ne 0) { throw "nvcc build of gpu_io_stream.cu failed with exit code $LASTEXITCODE" }
     & $nvcc.Source -O3 -std=c++17 @gencode -DFU_GPU_AGMG_EXPORTS -Xcompiler /MD `
         -Xlinker /NODEFAULTLIB:LIBCMT -Xlinker /NODEFAULTLIB:LIBCPMT --shared `
-        agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu swe_vram_engine.obj -o fast_unsteady_gpu_agmg.dll
+        agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu swe_vram_engine.obj gpu_io_stream.obj -o fast_unsteady_gpu_agmg.dll
     if ($LASTEXITCODE -ne 0) { throw "nvcc build failed with exit code $LASTEXITCODE" }
-    Remove-Item -LiteralPath swe_vram_engine.obj -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath swe_vram_engine.obj, gpu_io_stream.obj -ErrorAction SilentlyContinue
 
     Write-Host "Built: $(Join-Path $ScriptDir 'fast_unsteady_gpu_agmg.dll')"
 
-    # /MD here too: test_c_abi and test_dw_vram change the plugin's settings with _putenv_s, and a program with its own
-    # static C runtime has its own copy of the environment, so the plugin would not see the change.
+    # Share the DLL runtime so environment changes made by the tests reach the plugin.
     $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
     if ($cl -and (Test-Path "test_c_abi.cpp") -and (Test-Path "fast_unsteady_gpu_agmg.lib")) {
         & $cl.Source /MD /O2 /EHsc /std:c++17 test_c_abi.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_c_abi.exe
@@ -125,6 +127,14 @@ try {
         & $cl.Source /MD /O2 /EHsc /std:c++17 test_dw_vram.cpp /link fast_unsteady_gpu_agmg.lib /OUT:test_dw_vram.exe
         if ($LASTEXITCODE -eq 0) {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_dw_vram.exe')"
+        }
+    }
+    if (Test-Path "test_gpu_io_stream.cu") {
+        # Compiles gpu_io_stream.cu in, as an engine library of its own would.
+        & $nvcc.Source -O3 -std=c++17 @gencode -DFU_GPU_IO_EXPORTS -fmad=false -Xcompiler /MD -Xcompiler /fp:precise `
+            -Xlinker /NODEFAULTLIB:LIBCMT -Xlinker /NODEFAULTLIB:LIBCPMT test_gpu_io_stream.cu -o test_gpu_io_stream.exe
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "Built: $(Join-Path $ScriptDir 'test_gpu_io_stream.exe')"
         }
     }
     if ($cl -and (Test-Path "test_session_scheduler.cpp")) {
@@ -139,11 +149,38 @@ try {
             Write-Host "Built: $(Join-Path $ScriptDir 'test_pg_host_cholesky.exe')"
         }
     }
-    if ($cl -and (Test-Path "test_rebuild_backoff.cpp")) {
-        & $cl.Source /MD /O2 /EHsc /std:c++17 test_rebuild_backoff.cpp /link /OUT:test_rebuild_backoff.exe
+    foreach ($t in 'test_rebuild_backoff', 'test_env_settings', 'test_device_scope') {
+        if (-not $cl) { break }
+        & $cl.Source /MD /O2 /EHsc /std:c++17 "$t.cpp" /link "/OUT:$t.exe"
         if ($LASTEXITCODE -eq 0) {
-            Write-Host "Built: $(Join-Path $ScriptDir 'test_rebuild_backoff.exe')"
+            Write-Host "Built: $(Join-Path $ScriptDir "$t.exe")"
         }
+    }
+
+    # Mode 2 (opt-in, non-parity physics) is quarantined from the files above: its own translation unit, its own C ABI
+    # prefix (fu_gpu_m2_*) and its own library. It shares no header with them, and it is compiled on its own without
+    # multiply-add contraction (-fmad=false, /fp:precise).
+    if (Test-Path "swe_mode2_engine.cu") {
+        & $nvcc.Source -O3 -std=c++17 @gencode -fmad=false -Xcompiler /MD -Xcompiler /fp:precise `
+            -Xlinker /NODEFAULTLIB:LIBCMT -Xlinker /NODEFAULTLIB:LIBCPMT --shared `
+            swe_mode2_engine.cu -o fast_unsteady_gpu_mode2.dll
+        if ($LASTEXITCODE -ne 0) { throw "nvcc build of swe_mode2_engine.cu failed with exit code $LASTEXITCODE" }
+        Write-Host "Built: $(Join-Path $ScriptDir 'fast_unsteady_gpu_mode2.dll')"
+        if ($cl -and (Test-Path "test_swe_mode2.cpp") -and (Test-Path "fast_unsteady_gpu_mode2.lib")) {
+            & $cl.Source /MD /O2 /EHsc /std:c++17 /fp:precise test_swe_mode2.cpp /link fast_unsteady_gpu_mode2.lib /OUT:test_swe_mode2.exe
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "Built: $(Join-Path $ScriptDir 'test_swe_mode2.exe')"
+            }
+        }
+    }
+
+    # The local-time-stepping engine of Mode 2, on the same terms: a library of its own (fu_gpu_m2_lts_*).
+    if (Test-Path "swe_mode2_lts.cu") {
+        & $nvcc.Source -O3 -std=c++17 @gencode -fmad=false -Xcompiler /MD -Xcompiler /fp:precise -Xcompiler /Zc:preprocessor `
+            -Xlinker /NODEFAULTLIB:LIBCMT -Xlinker /NODEFAULTLIB:LIBCPMT --shared `
+            swe_mode2_lts.cu -o fast_unsteady_gpu_mode2_lts.dll
+        if ($LASTEXITCODE -ne 0) { throw "nvcc build of swe_mode2_lts.cu failed with exit code $LASTEXITCODE" }
+        Write-Host "Built: $(Join-Path $ScriptDir 'fast_unsteady_gpu_mode2_lts.dll')"
     }
 }
 finally {

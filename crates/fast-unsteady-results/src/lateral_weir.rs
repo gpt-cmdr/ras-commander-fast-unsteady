@@ -9,6 +9,8 @@ pub struct LateralWeirSeries {
     pub headwater: Vec<f32>,
     pub structure: Vec<[f32; 8]>,
     pub weir: Vec<[f32; 9]>,
+    /// The flow of a diversion rating curve; empty without one.
+    pub rating: Vec<f32>,
     pub gates: Vec<[f32; 6]>,
     pub gate_total: Vec<f32>,
     pub culvert: Vec<[f32; 5]>,
@@ -132,14 +134,19 @@ impl LateralWeirValues<'_> {
                     })
                     .collect::<Vec<_>>();
                 &combined
-            } else if self.gate_names.is_empty() {
+            } else if self.gate_names.is_empty() && series.rating.is_empty() {
                 series.structure.as_flattened()
             } else {
-                variables.insert(4, ("Total Gate Flow", "cfs"));
+                let (name, inserted) = if self.gate_names.is_empty() {
+                    ("Rating Curve Flow", &series.rating)
+                } else {
+                    ("Total Gate Flow", &series.gate_total)
+                };
+                variables.insert(4, (name, "cfs"));
                 combined = series
                     .structure
                     .iter()
-                    .zip(&series.gate_total)
+                    .zip(inserted)
                     .flat_map(|(row, &gate)| {
                         [
                             row[0], row[1], row[2], row[3], gate, row[4], row[5], row[6], row[7],

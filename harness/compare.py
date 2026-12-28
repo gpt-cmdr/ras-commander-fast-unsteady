@@ -5,7 +5,8 @@ Levels (README "Parity ladder"; ASSESSMENT section 3):
 - L1 bitwise: every dataset under ``Results/Unsteady`` in the baseline exists in the candidate
   with the same shape and dtype and identical bytes, and every ``Results/Unsteady/Summary``
   attribute (except the run-clock attributes) is identical.
-- L2 engineering: max |dWSE| <= --wse-tol (default 0.01 ft) on every water-surface time series,
+- L2 engineering: max |dWSE| <= --wse-tol (default 0.01 ft; 0.003 m for SI results, which are
+  compared in their own units) on every water-surface time series,
   max |dQ| <= --flow-rel-tol x max |Q_baseline| on every flow time series, no NaN mismatches in
   either, and |candidate - baseline| volume-accounting error no more than --volume-rel-tol
   (default 0.001, i.e. 0.1%) of the baseline's volume basis. For 2D areas, bulk physical-cell WSE
@@ -15,7 +16,7 @@ Levels (README "Parity ladder"; ASSESSMENT section 3):
   basis is "Volume Starting" + inflow. Both terms come from the native's Volume Accounting, where
   Error = (Volume Ending + outflow) - (Volume Starting + inflow).
   L1 stays bitwise and ignores this tolerance. For each 2D area, a cell is wet at a saved time when its water
-  surface exceeds the cell minimum elevation by more than --wet-depth-tol (default 0.001 ft).
+  surface exceeds the cell minimum elevation by more than --wet-depth-tol (default 0.001 ft; 0.0003 m for SI results).
   L2 fails on any wet/dry disagreement that the WSE tolerance cannot explain (|dWSE| >
   --wse-tol at that cell and time). The check is "n/a" for 1D-only results, and for 2D areas
   without a saved cell minimum elevation.
@@ -28,6 +29,11 @@ Levels (README "Parity ladder"; ASSESSMENT section 3):
   equals the minimum (maximum) of its own output WSE over cells with output depth > 0. If more
   than 1% of a dataset's rows need the rule, those rows fail. Rows whose cells agree keep the
   value test. Every row graded under the rule is listed in the report.
+- L2-settled (docs/settled-parity.md): for a plan that misses L2 only on 2D water levels, wet/dry
+  extent or flows at 2D cells that don't settle. Grades the cells that settle in a baseline that
+  converged on every step, sorted from the baseline file alone. Cells that don't settle, and flows at
+  their faces, are listed, not graded. A baseline that didn't converge gives "not graded". L1 and L2
+  stay strict and are tried first.
 - Proposed SWE-ELM L3: compare distributions and hydraulic outcomes against the aligned
   native eight-core versus one-core evidence using --swe-native-8. The strict wet/dry count
   (any positive-depth change on physical cells) is reported as an ungated metric.
@@ -40,7 +46,8 @@ Usage:
         --out-dir reports/JH_p04 [--label JH_p04] [--noise-floor "bitwise (1D FD)"]
 
 Writes ``report.json`` and ``report.md`` to --out-dir and prints the verdict. Exit code 0 when
-the candidate reaches at least --require (default: none, so any verdict exits 0), 1 otherwise.
+the candidate reaches at least --require (default: none, so any verdict exits 0), 3 when
+--require L2-settled is asked for and the pair can't be graded, 1 otherwise.
 Requires numpy and h5py.
 """
 
@@ -193,6 +200,31 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# The unit labels of a report. Every number in it is in the units of the two results, which
+# must share a unit system; the JSON keys keep their `_ft` and `_acre_ft` names in both.
+US_UNITS = {"system": "US Customary", "length": "ft", "flow": "cfs", "volume": "acre-ft"}
+SI_UNITS = {"system": "SI Units", "length": "m", "flow": "m^3/s", "volume": "1000 m^3"}
+UNITS = dict(US_UNITS)
+# L2 water-surface and wet-depth tolerances by unit system (0.01 ft is 0.003048 m).
+DEFAULT_TOLERANCES = {"US Customary": (0.01, 0.001), "SI Units": (0.003, 0.0003)}
+
+
+def units_system(path: Path) -> str:
+    with h5py.File(path, "r") as f:
+        value = np.asarray(f.attrs.get("Units System", b"US Customary")).ravel()[0]
+    return value.decode("latin-1") if isinstance(value, bytes) else str(value)
+
+
+def report_units(baseline: Path, candidate: Path) -> dict:
+    """The unit labels of the two results. Results in different unit systems are not compared."""
+    a, b = units_system(baseline), units_system(candidate)
+    if a != b:
+        raise ValueError(f"unit systems differ: baseline {a!r}, candidate {b!r}")
+    if a not in DEFAULT_TOLERANCES:
+        raise ValueError(f"unsupported unit system {a!r}")
+    return dict(SI_UNITS if a == "SI Units" else US_UNITS)
 
 
 VOLUME_INFLOW = "Total Boundary Flux of Water In"
@@ -373,9 +405,10 @@ def wse_2d_bulk_summary(fa: h5py.File, fb: h5py.File, wse_tol: float,
         max_abs = float(cat_d.max())
     else:
         p99 = p999 = p9999 = max_abs = 0.0
-    status = (f"{pct_cells:.4f}% of cells within {wse_tol} ft "
-              f"({cells_within}/{total_cells}; {cells_over} > {wse_tol} ft), "
-              f"p99.99 {p9999:.6g} ft, max {max_abs:.6g} ft")
+    ft = UNITS["length"]
+    status = (f"{pct_cells:.4f}% of cells within {wse_tol} {ft} "
+              f"({cells_within}/{total_cells}; {cells_over} > {wse_tol} {ft}), "
+              f"p99.99 {p9999:.6g} {ft}, max {max_abs:.6g} {ft}")
     return {
         "status": status,
         "wse_tol_ft": wse_tol,
@@ -720,6 +753,226 @@ def compare_swe_l3(baseline: Path, cross_core: Path, candidate: Path) -> dict:
             "checks": checks, "pass": all(c["pass"] for c in checks if c["gated"])}
 
 
+COMPUTATION = ROOT + "/Output/Output Blocks/Computation Block"
+SETTLED_TURNS = 3  # a cell that turns around this often does not settle
+SETTLED_FACES = 2  # cells within this many faces of one are not graded either
+SETTLED_MAX_UNGRADED = 0.05  # with more ungraded cells than this the pair is not a parity case
+SETTLED_MAX_OUTPUT_MIN = 1.0  # longest output interval, minutes
+
+
+def _plan_2d_value(f: h5py.File, key: str, area: str) -> float:
+    """A 2D plan parameter for one area; HEC-RAS stores one value per name in "2D Names"."""
+    attrs = f["Plan Data/Plan Parameters"].attrs
+    values = np.asarray(attrs[key]).ravel()
+    names = [_scalar(n).strip() for n in np.asarray(attrs["2D Names"]).ravel()]
+    if values.size == 1:
+        return float(values[0])
+    return float(values[names.index(area)])
+
+
+def _steps_over_tolerance(f: h5py.File, area: str, tol: float) -> tuple[int, int]:
+    """(steps accepted with a water-surface correction over ``tol``, steps)."""
+    c = f[f"{COMPUTATION}/2D Flow Areas/{area}/Outer Max Water Surface Correction"][()].ravel()
+    # The stored correction and tolerance are both f32. NaN counts as over.
+    return int((~(c <= np.float32(tol))).sum()), int(c.size) - 1  # row 0 is the start
+
+
+def _turns(ws: h5py.Dataset, cells: int, tol: float) -> tuple[np.ndarray, np.ndarray]:
+    """Per cell: direction changes with more than ``tol`` on both sides, and their largest size."""
+    turns, swing = np.zeros(cells, np.int64), np.zeros(cells)
+    if ws.shape[0] < 3:
+        return turns, swing
+    last = ws[1, :cells].astype(np.float64)
+    before = last - ws[0, :cells]
+    for t in range(2, ws.shape[0]):
+        now = ws[t, :cells].astype(np.float64)
+        after = now - last
+        size = np.minimum(np.abs(before), np.abs(after))
+        hit = (before * after < 0) & (size > tol)
+        turns += hit
+        swing = np.where(hit, np.maximum(swing, size), swing)
+        last, before = now, after
+    return turns, swing
+
+
+def settled_2d(fa: h5py.File, fb: h5py.File, wse_tol: float, flow_rel_tol: float) -> dict:
+    """Grade 2D water levels on the cells that settle in a converged baseline.
+
+    See docs/settled-parity.md. Which cells settle comes from the baseline file and the plan's
+    tolerance only. ``status`` is:
+
+    - "not graded": the baseline did not converge, or too many of its cells don't settle;
+    - "n/a": the files can't show which cells settle, so the strict L2 result stands;
+    - "fail" or "pass" otherwise.
+
+    ``explained`` lists the 2D water-level datasets whose values over ``wse_tol`` all belong to
+    cells that don't settle. ``flow_at_unsettled`` does the same for 2D flow series over
+    ``flow_rel_tol``: those are listed, not graded.
+    """
+    out = {"status": "n/a", "reasons": [], "areas": [], "explained": [], "flow_at_unsettled": []}
+    group = fa.get(TS + "/2D Flow Areas")
+    if not isinstance(group, h5py.Group):
+        return out
+    found = {"unconverged": [], "unstable candidate": [], "different": []}
+    try:
+        for name in sorted(group.keys()):
+            _settled_area(fa, fb, name, wse_tol, flow_rel_tol, found, out)
+        minutes = np.asarray(fa[TS + "/Time"][()], np.float64).ravel() * 1440.0
+        same_times = np.array_equal(fa[TS + "/Time"][()], fb[TS + "/Time"][()])
+    except (KeyError, ValueError, IndexError) as e:
+        return {"status": "n/a", "reasons": [f"can't tell which cells settle: {e}"], "areas": [],
+                "explained": [], "flow_at_unsettled": []}
+    total = sum(a["cells"] for a in out["areas"])
+    ungraded = sum(a["flip_flop"] + a["beside"] for a in out["areas"])
+    step = float(np.diff(minutes).max()) if minutes.size > 1 else np.inf
+    if found["unconverged"]:
+        out["status"], out["reasons"] = "not graded", found["unconverged"]
+    elif not same_times:
+        out["reasons"] = ["can't tell which cells settle: the output times differ"]
+    elif minutes.size < SETTLED_TURNS + 2 or step > SETTLED_MAX_OUTPUT_MIN + 1e-3:
+        out["reasons"] = [f"can't tell which cells settle: {minutes.size} saved times, {step:.6g} min "
+                          f"apart; {SETTLED_MAX_OUTPUT_MIN:g} min or less is needed"]
+    elif found["unstable candidate"]:
+        out["status"], out["reasons"] = "fail", found["unstable candidate"] + found["different"]
+    elif ungraded > SETTLED_MAX_UNGRADED * total:
+        out["status"] = "not graded"
+        out["reasons"] = [f"{ungraded} of {total} cells ({100.0 * ungraded / total:.3g}%) don't settle "
+                          f"or are beside one that doesn't; the limit is {100.0 * SETTLED_MAX_UNGRADED:g}%"]
+    elif found["different"]:
+        out["status"], out["reasons"] = "fail", found["different"]
+    else:
+        out["status"] = "pass"
+    return out
+
+
+def _column_cells(f: h5py.File, path: str, faces: np.ndarray, cells: int, columns: int):
+    """The cells each column of a 2D series belongs to, as a (columns, k) array, or None."""
+    if "Faces" in f[path].attrs:
+        owner = faces[np.asarray(f[path].attrs["Faces"]).astype(np.int64).ravel()]
+        inside = (owner[:, 0] >= 0) & (owner[:, 0] < cells)
+        out = np.where(inside, owner[:, 0], owner[:, 1])[:, None]
+    elif "/2D Hyd Conn/" in path:
+        # Per cell along the crest, or per crest station with a crest segment on either side.
+        conn, kind, leaf = path.rsplit("/", 2)
+        sides = [s for s, tag in (("Headwater Cells", "HW"), ("Tailwater Cells", "TW"))
+                 if tag in leaf or "Flow" in leaf]
+        lists = [f[f"{conn}/{s}"][()].astype(np.int64).ravel() for s in sides if f"{conn}/{s}" in f]
+        if len(lists) != len(sides) or not lists:
+            return None
+        if kind == "HW TW Segments":
+            lists = [side for c in lists for side in (np.r_[c[:1], c], np.r_[c, c[-1:]])]
+        elif kind != "HW TW Cells":
+            return None
+        out = np.stack(lists, axis=1)
+    else:
+        return None
+    ok = out.shape[0] == columns and ((out >= 0) & (out < cells)).all()
+    return out if ok else None
+
+
+def _settled_area(fa, fb, name: str, wse_tol: float, flow_rel_tol: float,
+                  found: dict, out: dict) -> None:
+    base = f"{TS}/2D Flow Areas/{name}"
+    wa, wb = fa[f"{base}/Water Surface"], fb[f"{base}/Water Surface"]
+    if wa.shape != wb.shape or wa.ndim != 2:
+        raise ValueError(f"{name}: water-surface shapes differ")
+    cells = _physical_2d_cell_counts(fa)[name]
+    faces = fa[f"{AREAS}/{name}/Faces Cell Indexes"][()].astype(np.int64)
+    if (not np.array_equal(faces, fb[f"{AREAS}/{name}/Faces Cell Indexes"][()])
+            or not np.array_equal(fa[f"{AREAS}/{name}/Cells Minimum Elevation"][()],
+                                  fb[f"{AREAS}/{name}/Cells Minimum Elevation"][()], equal_nan=True)):
+        raise ValueError(f"{name}: the meshes differ")
+    tol = _plan_2d_value(fa, "2D Water Surface Tolerance", name)
+    over_a, steps = _steps_over_tolerance(fa, name, tol)
+    over_b, steps_b = _steps_over_tolerance(fb, name, tol)
+    if over_a:
+        found["unconverged"].append(
+            f"{name}: the baseline did not converge, {over_a} of {steps} steps "
+            f"accepted over its {tol:g} ft tolerance")
+    if over_b:
+        found["unstable candidate"].append(
+            f"{name}: the candidate accepted {over_b} of {steps_b} steps over the {tol:g} ft tolerance")
+
+    turns, swing = _turns(wa, cells, tol)
+    turns_b, swing_b = _turns(wb, cells, tol)
+    flip = turns >= SETTLED_TURNS
+    pairs = faces[((faces >= 0) & (faces < cells)).all(axis=1)]
+    near = flip.copy()
+    for _ in range(SETTLED_FACES):
+        grown = near.copy()
+        grown[pairs[near[pairs[:, 0]], 1]] = True
+        grown[pairs[near[pairs[:, 1]], 0]] = True
+        near = grown
+    beside, settled = near & ~flip, ~near
+    only = np.flatnonzero((turns_b >= SETTLED_TURNS) & (turns == 0))
+    if only.size:
+        found["unstable candidate"].append(
+            f"{name}: {only.size} cell(s) flip up and down in the candidate and never turn around in "
+            f"the baseline (first: {only[:5].tolist()})")
+
+    worst = np.zeros(cells)
+    for t in range(wa.shape[0]):
+        x, y = wa[t, :cells].astype(np.float64), wb[t, :cells].astype(np.float64)
+        d = np.abs(x - y)
+        d[np.isnan(x) & np.isnan(y)] = 0.0
+        worst = np.maximum(worst, np.where(np.isfinite(d), d, np.inf))
+    bad = np.flatnonzero(settled & (worst > wse_tol))
+    if bad.size:
+        found["different"].append(
+            f"{name}: {bad.size} settled cell(s) differ by more than {wse_tol:g} ft "
+            f"(largest {worst[bad].max():.6g} ft, cell {int(bad[np.argmax(worst[bad])])})")
+    else:
+        out["explained"].append(f"{base}/Water Surface")
+
+    # The other water-level series and the flow series name the cell or face of each value.
+    for path in sorted(walk(fa, base)):
+        cat = category(path)
+        if cat not in ("wse", "flow", "face flow") or path == f"{base}/Water Surface":
+            continue
+        if path not in fb or fa[path].shape != fb[path].shape:
+            continue  # strict L2 fails on this
+        x, y = fa[path][()].astype(np.float64), fb[path][()].astype(np.float64)
+        limit = wse_tol
+        if cat != "wse":
+            limit = flow_rel_tol * (float(np.nanmax(np.abs(x))) if np.isfinite(x).any() else 0.0)
+        over = ~(np.abs(x - y) <= limit) & ~(np.isnan(x) & np.isnan(y))
+        if not over.any():
+            continue
+        owners = _column_cells(fa, path, faces, cells, x.shape[1]) if x.ndim == 2 else None
+        if owners is not None:
+            unsettled = near[owners].any(axis=1)[None, :]
+        elif path + " Cell" in fa and path + " Cell" in fb:
+            ca, cb = fa[path + " Cell"][()].reshape(x.shape), fb[path + " Cell"][()].reshape(x.shape)
+            unsettled = near[ca] | near[cb]
+        else:
+            continue
+        if (unsettled | ~over).all():
+            out["explained" if cat == "wse" else "flow_at_unsettled"].append(path)
+
+    def largest(mask):
+        return float(worst[mask].max()) if mask.any() else None
+
+    listed = np.flatnonzero(near & (worst > wse_tol))
+    listed = listed[np.argsort(-worst[listed])]
+    out["areas"].append({
+        "area": name, "tolerance_ft": tol, "cells": int(cells),
+        "baseline_steps_over": over_a, "candidate_steps_over": over_b, "steps": steps,
+        "settled": int(settled.sum()), "settled_over": int(bad.size), "settled_max_ft": largest(settled),
+        "flip_flop": int(flip.sum()), "flip_flop_over": int((flip & (worst > wse_tol)).sum()),
+        "flip_flop_max_ft": largest(flip),
+        "beside": int(beside.sum()), "beside_over": int((beside & (worst > wse_tol)).sum()),
+        "beside_max_ft": largest(beside),
+        "candidate_flip_flop": int((turns_b >= SETTLED_TURNS).sum()),
+        "flip_flop_in_both": int((flip & (turns_b >= SETTLED_TURNS)).sum()),
+        "candidate_only": [int(c) for c in only[:20]],
+        "not_graded_over": [{"cell": int(c), "kind": "flip-flop" if flip[c] else "beside",
+                             "max_abs_ft": float(worst[c]), "turns_baseline": int(turns[c]),
+                             "turns_candidate": int(turns_b[c]), "swing_baseline_ft": float(swing[c]),
+                             "swing_candidate_ft": float(swing_b[c])} for c in listed[:20]],
+        "not_graded_over_count": int(listed.size),
+    })
+
+
 def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float,
             volume_rel_tol: float = VOLUME_REL_TOL, wet_tol: float = 0.001) -> dict:
     rep = {
@@ -728,7 +981,10 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         "baseline": {"path": str(baseline), "sha256": sha256(baseline)},
         "candidate": {"path": str(candidate), "sha256": sha256(candidate)},
         "tolerances": {"wse_ft": wse_tol, "flow_rel": flow_rel_tol, "volume_rel_of_basis": volume_rel_tol},
+        "units": report_units(baseline, candidate),
     }
+    UNITS.clear()
+    UNITS.update(rep["units"])
     with h5py.File(baseline, "r") as fa, h5py.File(candidate, "r") as fb:
         for side, f in (("baseline", fa), ("candidate", fb)):
             u = f.get(ROOT)
@@ -754,6 +1010,7 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         for d in ds:
             if "l2_max_abs" in argmin_rule.get(d["path"], {}):
                 d["l2_max_abs"] = argmin_rule[d["path"]]["l2_max_abs"]
+        settled = settled_2d(fa, fb, wse_tol, flow_rel_tol)
         vol_a, vol_b = volume_error(fa), volume_error(fb)
         basis, basis_volume = volume_basis(fa)
         vol_start, vol_inflow = _volume_attr(fa, VOLUME_START), _volume_attr(fa, VOLUME_INFLOW)
@@ -791,6 +1048,8 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
 
     wse, flow = ts("wse"), ts("flow") + ts("face flow")
     l2_fail = []
+    unsettled_ok = []  # the L2 failures the settled-cell grade decides instead
+    flow_2d = []  # flow failures inside 2D areas, which an unconverged baseline can't grade
     metrics = {}
     has_2d = any("2D Flow Areas" in p for p in base_paths)
 
@@ -821,7 +1080,16 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         if nan_bad:
             l2_fail.append(f"{label}: {nan_bad} value(s) NaN in one file but not the other")
     if metrics["wse"]["max_abs"] is not None and metrics["wse"]["max_abs"] > wse_tol:
-        l2_fail.append(f"max |dWSE| {metrics['wse']['max_abs']:.6g} ft > {wse_tol} ft")
+        l2_fail.append(f"max |dWSE| {metrics['wse']['max_abs']:.6g} {UNITS['length']} > {wse_tol} {UNITS['length']}")
+        over = [r["path"] for r in wse if r.get("status") == "numeric" and l2_abs(r) > wse_tol]
+        if all("/2D Flow Areas/" in p for p in over):
+            outside = [p for p in over if p not in settled["explained"]]
+            if settled["status"] == "pass" and outside:
+                settled["status"] = "fail"
+                settled["reasons"].append(
+                    f"{len(outside)} other 2D water-level dataset(s) differ by more than {wse_tol} ft "
+                    f"at settled cells (first: {outside[0].removeprefix(TS + '/')})")
+            unsettled_ok.append(l2_fail[-1])
     graded = []
     for path, rec in argmin_rule.items():
         short = path.removeprefix(TS + "/")
@@ -831,11 +1099,13 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         if rec["bound_exceeded"]:
             l2_fail.append(f"argmin-threshold rule: {len(rec['rows'])} of {rec['rows_total']} rows "
                            f"of {short} need the rule (> {100.0 * ARGMIN_RULE_MAX_FRACTION:g}%)")
+            unsettled_ok.append(l2_fail[-1])
         for row in rec["rows"]:
             graded.append({"dataset": path, **row})
             if not row["pass"] and not rec["bound_exceeded"]:
                 l2_fail.append(f"argmin-threshold rule: {short} row {row['row']} fails "
                                f"condition(s) {', '.join(row['failed'])}")
+                unsettled_ok.append(l2_fail[-1])
     metrics["argmin_threshold"] = {"rows": sum(1 for g in graded if g["pass"]), "graded": graded}
     flow_rel = []
     for r in flow:
@@ -845,6 +1115,22 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
     metrics["flow"]["max_rel"] = max(flow_rel) if flow_rel else None
     if flow_rel and max(flow_rel) > flow_rel_tol:
         l2_fail.append(f"max |dQ|/max|Q| {max(flow_rel):.6g} > {flow_rel_tol}")
+        over = [r["path"] for r in flow if r.get("status") == "numeric"
+                and r["max_abs"] / (r["max_abs_baseline"] or 1.0) > flow_rel_tol]
+        if all("/2D Flow Areas/" in p for p in over):
+            flow_2d.append(l2_fail[-1])
+            outside = [p for p in over if p not in settled["flow_at_unsettled"]]
+            if not outside:
+                unsettled_ok.append(l2_fail[-1])
+            elif settled["status"] == "pass":
+                settled["status"] = "fail"
+                settled["reasons"].append(
+                    f"{len(outside)} 2D flow dataset(s) differ by more than {flow_rel_tol:g} of their peak "
+                    f"away from ungraded cells (first: {outside[0].removeprefix(TS + '/')})")
+        settled["flow_over"] = [
+            {"path": r["path"], "max_abs_cfs": r["max_abs"], "peak_cfs": r["max_abs_baseline"],
+             "graded": r["path"] not in settled["flow_at_unsettled"]}
+            for r in flow if r["path"] in set(over)]
     vol = metrics["volume"] = {
         "baseline_error_acre_ft": vol_a, "candidate_error_acre_ft": vol_b,
         "gap_acre_ft": None, "basis": basis, "basis_volume_acre_ft": basis_volume,
@@ -861,15 +1147,16 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         limit = volume_rel_tol * basis_volume
         vol.update(gap_acre_ft=gap, gap_pct_of_basis=100.0 * gap / basis_volume, limit_acre_ft=limit)
         if gap > limit:
-            l2_fail.append(f"volume: |candidate - native| error {gap:.6g} acre-ft "
-                           f"({vol['gap_pct_of_basis']:.6g}% of {basis} {basis_volume:.6g} acre-ft) "
+            l2_fail.append(f"volume: |candidate - native| error {gap:.6g} {UNITS['volume']} "
+                           f"({vol['gap_pct_of_basis']:.6g}% of {basis} {basis_volume:.6g} {UNITS['volume']}) "
                            f"> {100.0 * volume_rel_tol:g}%")
     metrics["wet_dry_extent"] = extent["status"]
     metrics["wet_dry"] = extent
     metrics["wse_2d_bulk"] = wse_bulk
     if extent.get("unexplained"):
         l2_fail.append(f"2D wet/dry extent: {extent['unexplained']} disagreement(s) with "
-                       f"|dWSE| > {wse_tol} ft")
+                       f"|dWSE| > {wse_tol} {UNITS['length']}")
+        unsettled_ok.append(l2_fail[-1])
     # Strict count (p4b): any wet/dry change on physical cells, reported without gating L2.
     if wet_dry_error is not None:
         metrics["wet_dry_strict"] = f"unavailable: {wet_dry_error}"
@@ -882,6 +1169,10 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         verdict = "L1"
     elif not l2_fail:
         verdict = "L2"
+    elif settled["status"] == "pass" and set(l2_fail) <= set(unsettled_ok):
+        verdict = "L2-settled"
+    elif settled["status"] == "not graded" and set(l2_fail) <= set(unsettled_ok + flow_2d):
+        verdict = "not graded"
     else:
         verdict = "not at parity"
     detail = verdict
@@ -890,9 +1181,10 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
     rep.update({
         "verdict": verdict,
         "verdict_detail": detail,
-        "at_parity": verdict != "not at parity",
+        "at_parity": verdict in ("L1", "L2", "L2-settled"),
         "l1": {"pass": not l1_fail, "reasons": l1_fail},
         "l2": {"pass": not l2_fail, "reasons": l2_fail, "metrics": metrics},
+        "settled_2d": settled,
         "counts": {
             "baseline_datasets": len(DA), "candidate_datasets": len(DB),
             "bitwise": sum(1 for d in in_base if d.get("bitwise")),
@@ -907,7 +1199,43 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
     return rep
 
 
+def _settled_markdown(st: dict, fmt) -> list[str]:
+    if not st["areas"]:
+        return ["", f"Settled 2D cells: {'; '.join(st['reasons'])}."] if st["reasons"] else []
+    lines = ["", "## Settled 2D cells", "",
+             f"{st['status'][0].upper() + st['status'][1:]}. Cells are sorted from the baseline alone (docs/settled-parity.md)."]
+    lines += [""] + [f"- {r}" for r in st["reasons"]] if st["reasons"] else []
+    if st.get("flow_over"):
+        lines += ["", "Flow series over the flow tolerance. One that is over it only at faces of ungraded cells "
+                  "is not graded.", "",
+                  "| Flow series | Largest difference (cfs) | Peak (cfs) | Graded |", "|---|---:|---:|---|"]
+        lines += [f"| `{r['path'].removeprefix(TS + '/')}` | {fmt(r['max_abs_cfs'])} | {fmt(r['peak_cfs'])} | "
+                  f"{'yes' if r['graded'] else 'no'} |" for r in st["flow_over"]]
+    for a in st["areas"]:
+        tol = f"{a['tolerance_ft']:g} ft"
+        lines += ["", f"{a['area']}: steps accepted over {tol}: baseline {a['baseline_steps_over']}, "
+                  f"candidate {a['candidate_steps_over']}, of {a['steps']}. Flip-flop cells: baseline "
+                  f"{a['flip_flop']}, candidate {a['candidate_flip_flop']}, in both {a['flip_flop_in_both']}.",
+                  "", "| Cells | Number | Over the WSE tolerance | Largest difference (ft) | Graded |",
+                  "|---|---:|---:|---:|---|"]
+        for key, title in (("settled", "Settled"), ("flip_flop", "Flip-flop"),
+                           ("beside", f"Within {SETTLED_FACES} faces of a flip-flop cell")):
+            lines.append(f"| {title} | {a[key]} | {a[key + '_over']} | {fmt(a[key + '_max_ft'])} | "
+                         f"{'yes' if key == 'settled' else 'no'} |")
+        if a["not_graded_over"]:
+            lines += ["", f"Ungraded cells over the WSE tolerance, largest first "
+                      f"({len(a['not_graded_over'])} of {a['not_graded_over_count']}):", "",
+                      "| Cell | Kind | Largest difference (ft) | Turns, baseline / candidate | "
+                      "Largest turn (ft), baseline / candidate |", "|---:|---|---:|---:|---:|"]
+            lines += [f"| {c['cell']} | {c['kind']} | {fmt(c['max_abs_ft'])} | {c['turns_baseline']} / "
+                      f"{c['turns_candidate']} | {fmt(c['swing_baseline_ft'])} / "
+                      f"{fmt(c['swing_candidate_ft'])} |" for c in a["not_graded_over"]]
+    return lines
+
+
 def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
+    units = rep.get("units", US_UNITS)
+    ft, vol = units["length"], units["volume"]
     c, m = rep["counts"], rep["l2"]["metrics"]
     fmt = lambda v: "n/a" if v is None else f"{v:.6g}"
     lines = [
@@ -916,7 +1244,7 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         f"Generated {rep['generated']} by `harness/compare.py` (schema `{rep['schema']}`).",
         "",
         f"**Verdict: {rep.get('verdict_detail', rep['verdict'])}**"
-        + ("" if rep["at_parity"] else " (not at parity)"),
+        + ("" if rep["at_parity"] or rep["verdict"] != "not at parity" else " (not at parity)"),
         "",
         "| | Path | SHA-256 | Program version | Placeholder |",
         "|---|---|---|---|---|",
@@ -942,29 +1270,29 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         "",
         "## L2 (engineering)",
         "",
-        f"Tolerances: |dWSE| <= {rep['tolerances']['wse_ft']} ft; |dQ| <= {rep['tolerances']['flow_rel']} "
+        f"Tolerances: |dWSE| <= {rep['tolerances']['wse_ft']} {ft}; |dQ| <= {rep['tolerances']['flow_rel']} "
         f"x max|Q|; |volume error - native's| <= {100.0 * rep['tolerances']['volume_rel_of_basis']:g}% "
         f"of the native volume basis.",
         "",
         "| Metric | Value |",
         "|---|---|",
-        f"| WSE datasets / max abs diff (ft) / NaN mismatches | {m['wse']['datasets']} / {fmt(m['wse']['max_abs'])} / {m['wse']['nan_mismatch']} |",
-        f"| Flow datasets / max abs diff (cfs) / max rel / NaN mismatches | {m['flow']['datasets']} / {fmt(m['flow']['max_abs'])} / {fmt(m['flow'].get('max_rel'))} / {m['flow']['nan_mismatch']} |",
-        f"| Volume error, baseline / candidate (acre-ft) | {fmt(m['volume']['baseline_error_acre_ft'])} / {fmt(m['volume']['candidate_error_acre_ft'])} |",
-        f"| Volume gap (acre-ft) / % of basis | {fmt(m['volume']['gap_acre_ft'])} / {fmt(m['volume']['gap_pct_of_basis'])} |",
-        f"| Volume basis / value (acre-ft) | {m['volume']['basis'] or 'n/a'} / {fmt(m['volume']['basis_volume_acre_ft'])} |",
-        f"| Native initial volume / boundary inflow (acre-ft) | {fmt(m['volume'].get('initial_volume_acre_ft'))} / {fmt(m['volume'].get('inflow_acre_ft'))} |",
+        f"| WSE datasets / max abs diff ({ft}) / NaN mismatches | {m['wse']['datasets']} / {fmt(m['wse']['max_abs'])} / {m['wse']['nan_mismatch']} |",
+        f"| Flow datasets / max abs diff ({rep.get('units', US_UNITS)['flow']}) / max rel / NaN mismatches | {m['flow']['datasets']} / {fmt(m['flow']['max_abs'])} / {fmt(m['flow'].get('max_rel'))} / {m['flow']['nan_mismatch']} |",
+        f"| Volume error, baseline / candidate ({vol}) | {fmt(m['volume']['baseline_error_acre_ft'])} / {fmt(m['volume']['candidate_error_acre_ft'])} |",
+        f"| Volume gap ({vol}) / % of basis | {fmt(m['volume']['gap_acre_ft'])} / {fmt(m['volume']['gap_pct_of_basis'])} |",
+        f"| Volume basis / value ({vol}) | {m['volume']['basis'] or 'n/a'} / {fmt(m['volume']['basis_volume_acre_ft'])} |",
+        f"| Native initial volume / boundary inflow ({vol}) | {fmt(m['volume'].get('initial_volume_acre_ft'))} / {fmt(m['volume'].get('inflow_acre_ft'))} |",
         f"| Wet/dry extent | {m['wet_dry_extent']} |",
     ]
     bulk = m.get("wse_2d_bulk") or {}
     if bulk.get("areas"):
         tol_s = f"{bulk.get('wse_tol_ft', rep['tolerances']['wse_ft']):g}"
         lines.append(
-            f"| 2D bulk WSE (<= {tol_s} ft) / p99.99 / max | "
+            f"| 2D bulk WSE (<= {tol_s} {ft}) / p99.99 / max | "
             f"{bulk['pct_cells_within_tol']:.4f}% of cells "
             f"({bulk['cells_within_tol']}/{bulk['total_cells']}, "
-            f"{bulk['cells_over_tol']} > {tol_s} ft) / "
-            f"{fmt(bulk['p99_99_abs_ft'])} ft / {fmt(bulk['max_abs_ft'])} ft |"
+            f"{bulk['cells_over_tol']} > {tol_s} {ft}) / "
+            f"{fmt(bulk['p99_99_abs_ft'])} {ft} / {fmt(bulk['max_abs_ft'])} {ft} |"
         )
     lines += [
         "",
@@ -977,10 +1305,11 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         lines += [
             "",
             f"Isolated outlier cells: {bulk['cells_over_tol']} of {bulk['total_cells']} physical "
-            f"2D cells ({100.0 - bulk['pct_cells_within_tol']:.4f}%) exceed {tol_s} ft while "
+            f"2D cells ({100.0 - bulk['pct_cells_within_tol']:.4f}%) exceed {tol_s} {ft} while "
             f"{bulk['pct_cells_within_tol']:.4f}% stay within tolerance "
             "(see docs/known-gaps.md on isolated cycling slivers).",
         ]
+    lines += _settled_markdown(rep["settled_2d"], fmt)
     rule = m.get("argmin_threshold", {})
     if rule.get("graded"):
         lines += ["", "### Argmin-threshold rule", "",
@@ -1028,22 +1357,30 @@ def main(argv=None) -> int:
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--label", default=None)
     ap.add_argument("--noise-floor", default=None, help="text describing the native noise floor")
-    ap.add_argument("--wse-tol", type=float, default=0.01)
+    ap.add_argument("--wse-tol", type=float, default=None,
+                    help="L2 limit on |dWSE| in the results' length unit "
+                         "(default 0.01 ft, or 0.003 m for SI results)")
     ap.add_argument("--flow-rel-tol", type=float, default=1e-3)
     ap.add_argument("--volume-rel-tol", type=float, default=VOLUME_REL_TOL,
                     help="L2 limit on |candidate - native| volume error as a fraction of the "
                          "native volume basis (default 0.001 = 0.1%%)")
-    ap.add_argument("--wet-depth-tol", type=float, default=0.001,
-                    help="2D cell depth (ft) above which a cell counts as wet")
+    ap.add_argument("--wet-depth-tol", type=float, default=None,
+                    help="2D cell depth above which a cell counts as wet "
+                         "(default 0.001 ft, or 0.0003 m for SI results)")
     ap.add_argument("--swe-native-8", type=Path,
                     help="evaluate the proposed SWE-ELM L3 gate with this eight-core native HDF")
-    ap.add_argument("--require", choices=["L1", "L2", "L3"], default=None,
+    ap.add_argument("--require", choices=["L1", "L2", "L2-settled", "L3"], default=None,
                     help="exit 1 unless this level (or stricter) is reached")
     a = ap.parse_args(argv)
     if a.require == "L3" and a.swe_native_8 is None:
         ap.error("--require L3 needs --swe-native-8")
-    rep = compare(a.baseline, a.candidate, a.wse_tol, a.flow_rel_tol, a.volume_rel_tol,
-                  a.wet_depth_tol)
+    try:
+        default_wse, default_wet = DEFAULT_TOLERANCES[report_units(a.baseline, a.candidate)["system"]]
+    except (ValueError, OSError) as error:
+        ap.error(str(error))
+    rep = compare(a.baseline, a.candidate,
+                  default_wse if a.wse_tol is None else a.wse_tol, a.flow_rel_tol,
+                  a.volume_rel_tol, default_wet if a.wet_depth_tol is None else a.wet_depth_tol)
     if a.swe_native_8 is not None:
         try:
             rep["swe_l3"] = compare_swe_l3(a.baseline, a.swe_native_8, a.candidate)
@@ -1064,7 +1401,9 @@ def main(argv=None) -> int:
     if a.require == "L1":
         return 0 if rep["verdict"] == "L1" else 1
     if a.require == "L2":
-        return 0 if rep["at_parity"] else 1
+        return 0 if rep["verdict"] in ("L1", "L2") else 1
+    if a.require == "L2-settled":
+        return 0 if rep["at_parity"] else 3 if rep["verdict"] == "not graded" else 1
     return 0
 
 

@@ -3,7 +3,9 @@
 //! The tier is looked up by (route, solver, platform) in `accuracy_tiers.json`, the one
 //! reviewable file that records which combinations native HEC-RAS comparisons have qualified.
 //! It is never inferred from the solver name. A combination the table does not list reports
-//! `unqualified`, and so does any solve that uses an unqualified feature.
+//! `unqualified`, and so does any solve that uses an unqualified feature, a feature in
+//! [`UNQUALIFIED_FEATURES`], a feature its entry excludes, or a feature outside the list of an
+//! entry that has one.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +38,26 @@ pub const L2_CAPPED_FEATURES: [&str; 9] = [
     "structure.inline_weir_only",
 ];
 
+/// Features that are admitted by default but whose graded solves are not within the L2 bounds of
+/// native's own run of the plan. A solve that uses one reports `unqualified` whatever its route
+/// entry says, and the report gives the reason. Each entry is (feature, reason).
+///
+/// `units.si`: an SI plan is solved in US Customary units from tables narrowed to binary32,
+/// which is what HEC-RAS computes for the same plan written in US Customary units. Native keeps
+/// the converted tables of an SI plan in binary64, and its SI run differs from that
+/// computation in the thin-film cells of rain-on-grid plans and in SWE-ELM plans by more than
+/// the L2 bounds (docs/si-units.md).
+pub const UNQUALIFIED_FEATURES: [(&str, &str); 1] = [(
+    "units.si",
+    "an SI Units plan is solved as HEC-RAS solves the same plan written in US Customary units; \
+     native keeps the converted tables of its SI run in double precision, and the graded SI \
+     plans are not all within the L2 bounds of that run (docs/si-units.md)",
+)];
+
+/// The reason an entry's feature list gives for a feature outside it.
+pub const OUTSIDE_ENTRY_REASON: &str =
+    "no qualification row at the tier of this route, solver and platform uses this feature";
+
 #[derive(Debug, Deserialize)]
 pub struct Table {
     // Read by the table tests and by reviewers of the JSON; the CLI itself does not need it.
@@ -65,6 +87,34 @@ pub struct Entry {
     // Read by the table tests and by reviewers of the JSON; the CLI itself does not need it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub basis: String,
+    /// The capability keys the entry's qualification rows exercised. An entry that lists them
+    /// qualifies only solves whose supported features are all in the list; an entry without a
+    /// list qualifies its whole route.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Capability keys that a graded row of this combination used without reaching the entry's
+    /// tier, each with the reason. A solve that uses one reports `unqualified` with that reason.
+    #[serde(default)]
+    pub excluded: BTreeMap<String, String>,
+}
+
+impl Entry {
+    /// The first used feature this entry does not qualify, with the reason: an excluded feature
+    /// first, then, if the entry has a feature list, a feature outside the list.
+    pub fn outside<'a>(&'a self, used_features: &[&'a str]) -> Option<(&'a str, &'a str)> {
+        let excluded = used_features
+            .iter()
+            .copied()
+            .find_map(|key| self.excluded.get(key).map(|reason| (key, reason.as_str())));
+        if excluded.is_some() || self.features.is_empty() {
+            return excluded;
+        }
+        used_features
+            .iter()
+            .copied()
+            .find(|key| !self.features.iter().any(|listed| listed == key))
+            .map(|key| (key, OUTSIDE_ENTRY_REASON))
+    }
 }
 
 /// The parsed table. The tests check that it parses, so a malformed edit fails CI.
@@ -99,7 +149,9 @@ pub fn tier(
 }
 
 /// As [`tier`], also capping an L1 entry at L2 when the solve uses a feature in
-/// [`L2_CAPPED_FEATURES`]. `used_features` lists the supported feature keys of the solve.
+/// [`L2_CAPPED_FEATURES`], and reporting `unqualified` when it uses a feature in
+/// [`UNQUALIFIED_FEATURES`] or one outside the list of an entry that has one. `used_features`
+/// lists the supported feature keys of the solve.
 pub fn tier_for_features(
     route: &str,
     solver: &str,
@@ -107,14 +159,23 @@ pub fn tier_for_features(
     unqualified_features: &[&str],
     used_features: &[&str],
 ) -> &'static str {
-    if !unqualified_features.is_empty() {
+    if !unqualified_features.is_empty() || disqualified_by(used_features).is_some() {
         return UNQUALIFIED;
     }
     match lookup(route, solver, platform) {
+        Some(e) if e.outside(used_features).is_some() => UNQUALIFIED,
         Some(e) if e.tier == "L1" && capped_by(used_features).is_some() => "L2",
         Some(e) => e.tier.as_str(),
         None => UNQUALIFIED,
     }
+}
+
+/// The first used feature in [`UNQUALIFIED_FEATURES`], with its reason.
+pub fn disqualified_by(used_features: &[&str]) -> Option<(&'static str, &'static str)> {
+    UNQUALIFIED_FEATURES
+        .iter()
+        .copied()
+        .find(|(key, _)| used_features.contains(key))
 }
 
 /// The first used feature that caps the tier at L2, if any.
@@ -138,8 +199,8 @@ pub const L2_ONLY_DATASETS: &[(&str, &str)] = &[(
 
 /// Adds `accuracy_tier`, `accuracy_platform` and `accuracy_tier_evidence` to an engine
 /// report that names its route and solver, `accuracy_tier_cap` when a used feature caps the
-/// tier at L2, and `accuracy_l2_only_datasets` when the route declares dataset families
-/// L2-only. Other values are left unchanged.
+/// tier at L2 or makes the solve unqualified, and `accuracy_l2_only_datasets` when the route
+/// declares dataset families L2-only. Other values are left unchanged.
 pub fn annotate(engine_report: &mut Value, unqualified_features: &[&str], used_features: &[&str]) {
     let Some(obj) = engine_report.as_object() else {
         return;
@@ -170,10 +231,24 @@ pub fn annotate(engine_report: &mut Value, unqualified_features: &[&str], used_f
     } else {
         Vec::new()
     };
-    let cap = if unqualified_features.is_empty()
-        && lookup(route, solver, &platform).is_some_and(|e| e.tier == "L1")
+    let entry = lookup(route, solver, &platform);
+    let cap = if !unqualified_features.is_empty() {
+        None
+    } else if let Some((key, reason)) = disqualified_by(used_features) {
+        Some((UNQUALIFIED, key, reason))
+    } else if let Some((key, reason)) = entry
+        .filter(|e| e.tier != UNQUALIFIED)
+        .and_then(|e| e.outside(used_features))
     {
-        capped_by(used_features)
+        Some((UNQUALIFIED, key, reason))
+    } else if entry.is_some_and(|e| e.tier == "L1") {
+        capped_by(used_features).map(|key| {
+            (
+                "L2",
+                key,
+                "this feature is qualified against native HEC-RAS at L2, not L1",
+            )
+        })
     } else {
         None
     };
@@ -185,11 +260,11 @@ pub fn annotate(engine_report: &mut Value, unqualified_features: &[&str], used_f
     engine_report["accuracy_tier"] = json!(tier);
     engine_report["accuracy_platform"] = json!(platform);
     engine_report["accuracy_tier_evidence"] = json!(evidence);
-    if let Some(key) = cap {
+    if let Some((tier, key, reason)) = cap {
         engine_report["accuracy_tier_cap"] = json!({
-            "tier": "L2",
+            "tier": tier,
             "feature": key,
-            "reason": "this feature is qualified against native HEC-RAS at L2, not L1",
+            "reason": reason,
         });
     }
     if !l2_only.is_empty() {
@@ -309,15 +384,21 @@ mod tests {
     #[test]
     fn the_solver_name_alone_never_grants_a_tier() {
         let none: [&str; 0] = [];
-        // mkl and native-skyline have qualified entries on Windows only.
+        // native-skyline has qualified entries on Windows only, and mkl is qualified on Linux
+        // for the 2D-only diffusion wave alone.
         assert_eq!(
             tier("fd1d", "native-skyline", "linux-x86_64", &none),
             UNQUALIFIED
         );
-        assert_eq!(
-            tier("2d_diffusion_wave", "mkl", "linux-x86_64", &none),
-            UNQUALIFIED
-        );
+        for route in ["fd1d", "fv1d", "2d_swe_elm", "1d_2d_coupled_diffusion_wave"] {
+            for solver in ["mkl", "faer"] {
+                assert_eq!(
+                    tier(route, solver, "linux-x86_64", &none),
+                    UNQUALIFIED,
+                    "{route} {solver}"
+                );
+            }
+        }
         assert_eq!(
             tier("2d_diffusion_wave", "faer", "windows-x86_64", &none),
             UNQUALIFIED
@@ -579,17 +660,299 @@ mod tests {
         );
     }
 
+    /// An SI plan reports unqualified on every route entry, with the reason, and an
+    /// unqualified feature or a missing entry still gives no cap record of its own.
+    #[test]
+    fn an_si_solve_is_unqualified_with_its_reason() {
+        use fast_unsteady_bundle::capability::SI_UNITS_KEY;
+        let none: [&str; 0] = [];
+        assert!(
+            UNQUALIFIED_FEATURES
+                .iter()
+                .any(|(key, _)| *key == SI_UNITS_KEY)
+        );
+        assert!(!L2_CAPPED_FEATURES.contains(&SI_UNITS_KEY));
+        for e in &table().entries {
+            assert_eq!(
+                tier_for_features(&e.route, &e.solver, &e.platform, &none, &[SI_UNITS_KEY]),
+                UNQUALIFIED,
+                "{e:?}"
+            );
+        }
+        let (key, reason) = disqualified_by(&["bc.normal_depths", SI_UNITS_KEY]).unwrap();
+        assert_eq!(key, SI_UNITS_KEY);
+        assert!(reason.contains("docs/si-units.md"));
+        assert!(disqualified_by(&["units.us_customary"]).is_none());
+
+        let mut report = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
+        annotate(&mut report, &[], &[SI_UNITS_KEY, "event.2d_rainfall"]);
+        assert_eq!(report["accuracy_tier"], UNQUALIFIED);
+        assert_eq!(report["accuracy_tier_cap"]["tier"], UNQUALIFIED);
+        assert_eq!(report["accuracy_tier_cap"]["feature"], SI_UNITS_KEY);
+        assert_eq!(report["accuracy_tier_cap"]["reason"], reason);
+
+        let mut opted = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
+        annotate(&mut opted, &["plan.breach"], &[SI_UNITS_KEY]);
+        assert_eq!(opted["accuracy_tier"], UNQUALIFIED);
+        assert!(opted.get("accuracy_tier_cap").is_none());
+    }
+
+    /// An entry with a feature list qualifies only the features its rows exercised.
+    #[test]
+    fn an_entry_with_a_feature_list_qualifies_only_those_features() {
+        let entry = |features: &[&str]| Entry {
+            route: "2d_diffusion_wave".into(),
+            solver: "mkl".into(),
+            platform: "linux-x86_64".into(),
+            tier: "L2".into(),
+            evidence: vec!["e".into()],
+            basis: "1 rows".into(),
+            features: features.iter().map(|f| f.to_string()).collect(),
+            excluded: BTreeMap::new(),
+        };
+        let listed = entry(&["bc.normal_depths", "event.2d_rainfall"]);
+        assert_eq!(listed.outside(&["bc.normal_depths"]), None);
+        assert_eq!(listed.outside(&[]), None);
+        assert_eq!(
+            listed.outside(&["event.2d_rainfall", "plan.breach", "bc.pump_rules"]),
+            Some(("plan.breach", OUTSIDE_ENTRY_REASON))
+        );
+        // An entry without a list qualifies its whole route.
+        assert_eq!(entry(&[]).outside(&["plan.breach"]), None);
+
+        // An excluded feature is reported with its own reason, before a feature that is only
+        // outside the list, and also by an entry that has no list.
+        let mut excluding = entry(&["bc.normal_depths"]);
+        excluding
+            .excluded
+            .insert("event.2d_rainfall".into(), "a graded row is not L2".into());
+        assert_eq!(excluding.outside(&["bc.normal_depths"]), None);
+        assert_eq!(
+            excluding.outside(&["plan.breach", "event.2d_rainfall"]),
+            Some(("event.2d_rainfall", "a graded row is not L2"))
+        );
+        let mut whole_route = entry(&[]);
+        whole_route
+            .excluded
+            .insert("event.2d_rainfall".into(), "a graded row is not L2".into());
+        assert_eq!(whole_route.outside(&["plan.breach"]), None);
+        assert_eq!(
+            whole_route.outside(&["event.2d_rainfall"]),
+            Some(("event.2d_rainfall", "a graded row is not L2"))
+        );
+    }
+
+    /// Every listed feature of an entry is a key some graded row used, so a list is never empty
+    /// by accident and never names an unqualified feature.
+    #[test]
+    fn entry_feature_lists_name_no_unqualified_feature() {
+        for e in &table().entries {
+            for key in &e.features {
+                assert!(
+                    !UNQUALIFIED_FEATURES.iter().any(|(k, _)| k == key),
+                    "entry {e:?} lists the unqualified feature {key}"
+                );
+            }
+            let unique: BTreeSet<&str> = e.features.iter().map(String::as_str).collect();
+            assert_eq!(unique.len(), e.features.len(), "duplicate feature in {e:?}");
+            for (key, reason) in &e.excluded {
+                assert!(!e.features.contains(key), "{key} is listed and excluded");
+                assert!(!reason.is_empty(), "{key} is excluded without a reason");
+            }
+        }
+    }
+
+    /// The graded Linux rows of the 2D-only diffusion wave, with the capability keys of each
+    /// solve, so the Linux tier, its feature list and its exclusions can be recomputed.
+    const LINUX_ROWS_JSON: &str = include_str!("accuracy_tier_rows_linux.json");
+    const LINUX_QUALIFICATION: &str = "linux-dw-qualification";
+
+    #[derive(Debug, Deserialize)]
+    struct LinuxRows {
+        verdicts: Verdicts,
+        rows: Vec<LinuxRow>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct LinuxRow {
+        row: String,
+        verdict: String,
+        route: String,
+        solver: String,
+        platform: String,
+        features: Vec<String>,
+    }
+
+    fn linux_rows() -> LinuxRows {
+        serde_json::from_str(LINUX_ROWS_JSON).expect("accuracy_tier_rows_linux.json parses")
+    }
+
+    #[test]
+    fn the_linux_row_list_is_the_cited_qualification_complete() {
+        let r = linux_rows();
+        assert_eq!(r.verdicts.evidence, LINUX_QUALIFICATION);
+        assert_eq!(
+            r.verdicts.sha256,
+            table().evidence[LINUX_QUALIFICATION].sha256
+        );
+        assert_eq!(r.rows.len(), r.verdicts.reports);
+        let names: BTreeSet<&str> = r.rows.iter().map(|x| x.row.as_str()).collect();
+        assert_eq!(names.len(), r.rows.len(), "duplicate row name");
+        for x in &r.rows {
+            assert!(
+                lookup(&x.route, &x.solver, &x.platform)
+                    .is_some_and(|e| e.evidence.iter().any(|id| id == LINUX_QUALIFICATION)),
+                "row {} has no entry that cites the qualification",
+                x.row
+            );
+        }
+    }
+
+    /// An entry that cites the Linux qualification counts the rows that use none of its excluded
+    /// features. Its tier is the weakest of those rows, its feature list is the union of their
+    /// capability keys, and every excluded feature is one a weaker row used.
+    #[test]
+    fn each_linux_entry_is_the_weakest_of_its_counted_rows() {
+        let r = linux_rows();
+        let entries: Vec<&Entry> = table()
+            .entries
+            .iter()
+            .filter(|e| e.evidence.iter().any(|id| id == LINUX_QUALIFICATION))
+            .collect();
+        assert!(!entries.is_empty());
+        for e in entries {
+            assert_eq!(e.platform, "linux-x86_64", "{e:?}");
+            let mine: Vec<&LinuxRow> = r
+                .rows
+                .iter()
+                .filter(|x| x.route == e.route && x.solver == e.solver && x.platform == e.platform)
+                .collect();
+            let (left_out, counted): (Vec<&LinuxRow>, Vec<&LinuxRow>) = mine
+                .iter()
+                .partition(|x| x.features.iter().any(|key| e.excluded.contains_key(key)));
+            assert!(!counted.is_empty(), "entry {e:?} counts no row");
+            let weakest = counted
+                .iter()
+                .map(|x| x.verdict.as_str())
+                .max_by_key(|v| strength(v))
+                .unwrap();
+            assert_eq!(e.tier, weakest, "entry {e:?} tier is not its weakest row");
+            assert!(TIERS[..2].contains(&e.tier.as_str()), "{e:?}");
+            assert!(
+                e.basis.starts_with(&format!("{} rows", counted.len())),
+                "entry {e:?} basis does not count its {} rows",
+                counted.len()
+            );
+            let exercised: BTreeSet<&str> = counted
+                .iter()
+                .flat_map(|x| x.features.iter().map(String::as_str))
+                .collect();
+            let listed: BTreeSet<&str> = e.features.iter().map(String::as_str).collect();
+            assert_eq!(listed, exercised, "entry {e:?} feature list");
+            for key in e.excluded.keys() {
+                assert!(
+                    left_out
+                        .iter()
+                        .any(|x| x.features.contains(key)
+                            && strength(&x.verdict) > strength(&e.tier)),
+                    "entry {e:?} excludes {key} without a row below its tier"
+                );
+            }
+        }
+    }
+
+    /// What a Linux diffusion-wave solve reports: L2 inside the graded rows, with or without
+    /// Courant stepping; unqualified with the reason for rain on grid, for a feature no counted
+    /// row used and for an SI plan.
+    #[test]
+    fn linux_diffusion_wave_reports_its_graded_scope() {
+        use fast_unsteady_bundle::capability::SI_UNITS_KEY;
+        let none: [&str; 0] = [];
+        let plain = [
+            "ruleset.hecras_7_0",
+            "units.us_customary",
+            "plan.2d_only",
+            "geometry.2d_flow_areas",
+            "bc.flow_hydrographs",
+            "bc.normal_depths",
+            "engine.2d_diffusion_wave",
+        ];
+        for solver in ["mkl", "faer"] {
+            let dw = ("2d_diffusion_wave", solver, "linux-x86_64");
+            let e = lookup(dw.0, dw.1, dw.2).expect("a Linux diffusion-wave entry");
+            assert_eq!(tier(dw.0, dw.1, dw.2, &none), "L2");
+            assert_eq!(tier_for_features(dw.0, dw.1, dw.2, &none, &plain), "L2");
+            let mut courant = plain.to_vec();
+            courant.push("plan.2d_adaptive_time_step");
+            assert_eq!(tier_for_features(dw.0, dw.1, dw.2, &none, &courant), "L2");
+            assert_eq!(e.outside(&courant), None);
+
+            for rain_key in ["event.2d_rainfall", "event.gridded_precipitation"] {
+                let mut rain = plain.to_vec();
+                rain.push(rain_key);
+                assert_eq!(
+                    tier_for_features(dw.0, dw.1, dw.2, &none, &rain),
+                    UNQUALIFIED
+                );
+                let (key, reason) = e.outside(&rain).expect("rain is excluded");
+                assert_eq!(key, rain_key);
+                assert!(reason.contains("0.01 ft"), "{reason}");
+                assert_ne!(reason, OUTSIDE_ENTRY_REASON);
+            }
+
+            // Reference lines: their series are not written by default, which is below L2.
+            let mut lines = plain.to_vec();
+            lines.push("geometry.2d_reference_output");
+            assert_eq!(
+                tier_for_features(dw.0, dw.1, dw.2, &none, &lines),
+                UNQUALIFIED
+            );
+            let (key, reason) = e.outside(&lines).expect("reference lines are excluded");
+            assert_eq!(key, "geometry.2d_reference_output");
+            assert!(reason.contains("reference lines"), "{reason}");
+            assert_ne!(reason, OUTSIDE_ENTRY_REASON);
+
+            let mut unlisted = plain.to_vec();
+            unlisted.push("geometry.storage_areas");
+            assert_eq!(
+                tier_for_features(dw.0, dw.1, dw.2, &none, &unlisted),
+                UNQUALIFIED
+            );
+            assert_eq!(
+                e.outside(&unlisted),
+                Some(("geometry.storage_areas", OUTSIDE_ENTRY_REASON))
+            );
+
+            let mut si = plain.to_vec();
+            si.push(SI_UNITS_KEY);
+            assert_eq!(tier_for_features(dw.0, dw.1, dw.2, &none, &si), UNQUALIFIED);
+            assert_eq!(
+                tier_for_features(dw.0, dw.1, dw.2, &["plan.breach"], &plain),
+                UNQUALIFIED
+            );
+        }
+    }
+
     #[test]
     fn annotate_records_the_l2_cap() {
         let mut report = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
         annotate(&mut report, &[], &["event.2d_rainfall"]);
-        let l1_here =
-            lookup("2d_diffusion_wave", "mkl", &platform()).is_some_and(|e| e.tier == "L1");
-        if l1_here {
-            assert_eq!(report["accuracy_tier"], "L2");
-            assert_eq!(report["accuracy_tier_cap"]["feature"], "event.2d_rainfall");
-        } else {
-            assert!(report.get("accuracy_tier_cap").is_none());
+        // Windows caps the L1 entry at L2. The Linux entry excludes rain on grid, so the solve
+        // is unqualified there with the entry's reason. A platform without an entry has no cap.
+        match lookup("2d_diffusion_wave", "mkl", &platform()) {
+            Some(e) if e.tier == "L1" => {
+                assert_eq!(report["accuracy_tier"], "L2");
+                assert_eq!(report["accuracy_tier_cap"]["tier"], "L2");
+                assert_eq!(report["accuracy_tier_cap"]["feature"], "event.2d_rainfall");
+            }
+            Some(e) if e.tier != UNQUALIFIED && e.outside(&["event.2d_rainfall"]).is_some() => {
+                let (key, reason) = e.outside(&["event.2d_rainfall"]).unwrap();
+                assert_eq!(report["accuracy_tier"], UNQUALIFIED);
+                assert_eq!(report["accuracy_tier_cap"]["tier"], UNQUALIFIED);
+                assert_eq!(report["accuracy_tier_cap"]["feature"], key);
+                assert_eq!(report["accuracy_tier_cap"]["reason"], reason);
+            }
+            _ => assert!(report.get("accuracy_tier_cap").is_none()),
         }
         let mut plain = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
         annotate(&mut plain, &[], &[]);

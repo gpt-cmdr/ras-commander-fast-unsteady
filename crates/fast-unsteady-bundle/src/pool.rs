@@ -8,8 +8,9 @@
 //! A thread without a pool is unaffected: `open_shared` opens the files, and `shared` builds the
 //! value and keeps nothing, so a solve run alone does what it did before.
 //!
-//! The bundle's files are read once, when the first storm opens them. A change to them while the
-//! ensemble runs reaches no storm.
+//! The first storm opens the bundle for the whole ensemble. Keep local input files immutable
+//! until every storm finishes. Large local plans can be mapped and their identity is checked
+//! before publishing results. Network plans and FAST_UNSTEADY_MMAP=0 use owned bytes.
 //!
 //! An ensemble of several plans over one mesh (one hyetograph per plan) uses a pool made by
 //! [`Pool::sharing_geometry`]: bundles whose `Geometry` groups are identical, compared byte for
@@ -169,7 +170,9 @@ impl Pool {
             &self.counters.bundles_reused
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        opened
+        let bundle = opened?;
+        bundle.h5.verify_source().map_err(BundleError::Read)?;
+        Ok(bundle)
     }
 }
 

@@ -32,12 +32,14 @@ mod x86 {
         unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const v, options(nostack)) };
     }
 
+    #[inline(never)]
     pub fn enter() {
         let v = read();
         PRIOR.set(v);
         write(v | FTZ_DAZ);
     }
 
+    #[inline(never)]
     pub fn leave() {
         write(PRIOR.get());
     }

@@ -7,6 +7,25 @@ unsafe extern "C" {
     fn MKL_Set_Num_Threads_Local(threads: i32) -> i32;
 }
 
+// The saved setting belongs to this thread. Keep the guard !Send and !Sync.
+struct LocalThreads(i32, std::marker::PhantomData<*mut ()>);
+
+impl LocalThreads {
+    fn set(threads: i32) -> Self {
+        // SAFETY: callers supply a positive LP64 thread count. The
+        // returned value is the previous setting of this calling thread.
+        let previous = unsafe { MKL_Set_Num_Threads_Local(threads) };
+        Self(previous, std::marker::PhantomData)
+    }
+}
+
+impl Drop for LocalThreads {
+    fn drop(&mut self) {
+        // SAFETY: restore the previous setting returned by MKL on this same thread.
+        unsafe { MKL_Set_Num_Threads_Local(self.0) };
+    }
+}
+
 pub struct PardisoFd32 {
     solver: PardisoSolver,
     cores: i32,
@@ -58,17 +77,35 @@ impl PardisoFd32 {
         } else {
             phase::ANALYSIS_FACTOR_SOLVE
         };
-        // SAFETY: this API takes a positive thread count and returns the previous thread-local
-        // setting. Restore that setting on this thread after the synchronous PARDISO call.
-        let previous = unsafe { MKL_Set_Num_Threads_Local(self.cores) };
+        let _threads = LocalThreads::set(self.cores);
         s.analysed = true; // release the handle even if MKL reports a partial failure
-        let result = s.call_with_values(
+        s.call_with_values(
             phase,
             values.as_ptr().cast(),
             rhs.as_mut_ptr().cast(),
             x.as_mut_ptr().cast(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LocalThreads;
+
+    #[test]
+    fn local_thread_count_is_restored_on_unwind() {
+        // This test bypasses PardisoSolver::new and may be the first MKL call in the process.
+        assert_eq!(
+            crate::mkl_sequential_layer(),
+            Some(crate::MKL_THREADING_SEQUENTIAL)
         );
-        unsafe { MKL_Set_Num_Threads_Local(previous) };
-        result
+        let _outer = LocalThreads::set(1);
+        let panic = std::panic::catch_unwind(|| {
+            let _inner = LocalThreads::set(2);
+            panic!("interrupted synchronous call")
+        });
+        assert!(panic.is_err());
+        let observed = LocalThreads::set(1);
+        assert_eq!(observed.0, 1);
     }
 }

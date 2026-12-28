@@ -2,7 +2,7 @@
 
 use crate::geometry::{Geometry, rows};
 use fast_unsteady_bundle::Bundle;
-use fast_unsteady_bundle::hdf::{H5, Value, trim_fixed};
+use fast_unsteady_bundle::hdf::{H5, Value};
 use fast_unsteady_results::time::{Instant, parse_datetime};
 use std::sync::Arc;
 
@@ -10,14 +10,24 @@ const METEOROLOGY: &str = "Event Conditions/Meteorology";
 pub(crate) const ROOT: &str = "Event Conditions/Meteorology/Precipitation";
 const STRUCTURES: &str = "Geometry/Structures/Attributes";
 
+/// Whether the plan holds an active `Precipitation` group (`Mode != "None"`).
+///
+/// A stripped template plan may leave a `Precipitation` group whose `Mode` attribute is `"None"`;
+/// HEC-RAS and capability assessment treat that identically to no precipitation group.
+pub(crate) fn has_active_group(h5: &H5) -> Result<bool, String> {
+    if !h5.exists(ROOT)? {
+        return Ok(false);
+    }
+    let attrs = h5.attrs(ROOT)?;
+    Ok(attrs.get("Mode").and_then(Value::as_text) != Some("None"))
+}
+
 /// Feet per inch used by the area-hydrograph depth record. The lower binary32
 /// neighbor reproduces the saved precipitation depths on the 7.0.2 reference cases.
 const AREA_HYDROGRAPH_FEET_PER_INCH: f32 = (1.0_f32 / 12.0).next_down();
 
-/// Key of the refusal for a rain step that straddles a record time where the rain rate changes,
-/// in a plan with structures. The engine splits such a step exactly by time, as in every other
-/// plan; no HEC-RAS run with structures confirms it, so the rain-with-structures cell refuses the
-/// step unless the caller opts in by the same key (`Gate::RainStraddlingStep`).
+/// With structures, only a step across an interior change of rate needs the opt-in.
+/// The dry edges are integrated by time on both clocks.
 pub const STRADDLING_STEP: &str = "event.2d_rainfall.straddling_step";
 
 #[derive(Debug, Clone)]
@@ -32,14 +42,11 @@ pub struct GriddedRain {
     /// ensemble hold one copy.
     areas: Arc<Vec<AreaStencil>>,
     uniform: bool,
-    /// For a plan with structures, whether the rain rate changes at each entry of `times`
-    /// ([`Record::rate_changes`]); a step that straddles such a time is refused. `None` without
-    /// structures.
+    /// Interior changes of rate subject to the straddling-step gate on meshes with structures.
     straddle: Option<Vec<bool>>,
     /// Integrate over every covered period after the caller opts into straddling steps.
     split_straddles: bool,
-    /// Constant-rate period evaluation of an area record ([`PeriodRates`]); `None` evaluates the
-    /// cumulative depth by linear interpolation in time.
+    /// Regular area records use step-end rates. Other records interpolate cumulative depth.
     period_rates: Option<PeriodRates>,
     /// The first period's rate (ft/s) of an area record that starts at time zero or one
     /// interval after it, for the connection warm-up steps. `None` for gridded rain.
@@ -48,39 +55,49 @@ pub struct GriddedRain {
 
 /// Constant-rate evaluation of an area precipitation record of period depths.
 ///
-/// Row `k` holds the depth that fell in the period ending at `hours[k]`, spread evenly over the
-/// constant record interval. A computation step takes the rate of the row whose period contains
-/// the step's end time, whole: it is neither interpolated nor split where it crosses a record
-/// time. After the last record time the last row's rate is held.
+/// Fixed and Courant steps take the rate of the first period ending at or after the step
+/// end. HEC-RAS 7.0.2 uses the whole step even across a period boundary. The first interval
+/// (ordinates 0 and 1) extends back to simulation start. No interval extends past the last
+/// ordinate. A fixed step uses the period's rate in place of a difference of cumulative
+/// depths. Which binary32 operations native uses is not known. The form here, the intensity in
+/// in/h times the interval in seconds, times the constant 1/43200, over the interval in seconds,
+/// is the closest one found by a search. The stored water surfaces of two HEC-RAS 7.0.2 plans give
+/// the native rates of 22 periods: 21 of the 300,219-cell rain plan (15-minute record, 180 s
+/// steps) and the first of the 138,005-cell rain plan (30-minute record, 30 s steps). This form
+/// has 16 of them and is one digit high on the other six. On the 138,005-cell plan that digit
+/// moves a cell by 0.02 ft.
 #[derive(Debug, Clone)]
 struct PeriodRates {
     /// Record end times in binary32 hours, strictly increasing and evenly spaced.
     hours: Vec<f32>,
-    /// Uniform rate of each row in ft/s: `f64(f32(ft_per_hour / 3600))`, with
-    /// `ft_per_hour = depth * f32(1 / (interval * 12))`. Row 0 is zero, unless the record
-    /// starts one interval after time zero ([`leading_depths`]).
+    /// Uniform rate of each row in ft/s: `f64(f32(ft_per_hour / 3600))`. `ft_per_hour` is
+    /// `depth * f32(1 / (interval * 12))` on Courant steps, all binary32. Fixed steps take
+    /// `depth / interval * seconds * f32(1 / 43200) / seconds`.
     feet_per_second: Vec<f64>,
 }
 
 impl PeriodRates {
-    /// Relative tolerance on the spacing of record times, which are binary32 products.
-    const SPACING_TOLERANCE: f32 = 1e-4;
-
-    fn new(hours: Vec<f32>, depths_inches: &[f32]) -> Result<Self, String> {
-        let [first, second, ..] = hours.as_slice() else {
-            return Err("precipitation hydrograph needs at least two ordinates".into());
+    fn new(hours: Vec<f32>, depths_inches: &[f32], fixed: bool) -> Result<Self, String> {
+        use fast_unsteady_bundle::precipitation_hydrograph::{
+            SPACING_TOLERANCE, regular_interval_hours,
         };
-        let interval = *second - *first;
-        let evenly_spaced = hours.windows(2).all(|pair| {
-            ((pair[1] - pair[0]) - interval).abs() <= interval * Self::SPACING_TOLERANCE
-        });
-        if !(interval.is_finite() && interval > 0.0) || !evenly_spaced {
-            return Err("precipitation hydrograph needs a constant record interval".into());
-        }
+        let interval = regular_interval_hours(hours.iter().copied())
+            .ok_or("precipitation hydrograph needs a constant record interval")?;
         let feet_per_hour_per_inch = (1.0_f64 / (f64::from(interval) * 12.0)) as f32;
+        // Record times are binary32 products, so a whole number of seconds is a last bit off.
+        let seconds = interval * 3600.0;
+        let whole = seconds.round();
+        let near = (seconds - whole).abs() <= seconds * SPACING_TOLERANCE;
+        let seconds = if near { whole } else { seconds };
         let feet_per_second: Vec<f64> = depths_inches
             .iter()
-            .map(|&depth| f64::from((depth * feet_per_hour_per_inch) / 3600.0_f32))
+            .map(|&depth| {
+                f64::from(if fixed {
+                    depth / (seconds / 3600.0) * seconds * (1.0_f32 / 43_200.0) / seconds
+                } else {
+                    (depth * feet_per_hour_per_inch) / 3600.0_f32
+                })
+            })
             .collect();
         if feet_per_second.len() != hours.len() || feet_per_second.iter().any(|v| !v.is_finite()) {
             return Err("precipitation hydrograph has a non-finite rate".into());
@@ -91,16 +108,12 @@ impl PeriodRates {
         })
     }
 
-    /// The uniform rate (ft/s) of the step that ends at `end_hours`: row 0 up to the first record
-    /// time, then the row whose period contains the step end, and the last row beyond the record.
+    /// The first ordinate is a time anchor. Row 1 supplies the first interval's depth.
+    /// An exact endpoint belongs to that period, and an end beyond the record is dry.
     fn rate_at(&self, end_hours: f64) -> f64 {
         let end = end_hours as f32;
-        let last = self.hours.len() - 1;
-        if end <= self.hours[0] {
-            return self.feet_per_second[0];
-        }
-        let row = 1 + self.hours[1..last].partition_point(|&time| end > time);
-        self.feet_per_second[row]
+        let row = 1 + self.hours[1..].partition_point(|&time| time < end);
+        self.feet_per_second.get(row).copied().unwrap_or(0.0)
     }
 }
 
@@ -110,9 +123,8 @@ impl PeriodRates {
 /// A record may start one interval after time zero. The period from time zero to its first
 /// ordinate then takes the depth of the following period; the first ordinate's own depth, wet or
 /// dry, is not read. A record that starts at time zero reads no depth from its first ordinate
-/// either: that period ends before the simulation. HEC-RAS 7.0.2 gives bitwise the same results
-/// for a wet and a dry first ordinate in both forms. Any later start keeps its depths (the bundle
-/// admits only a dry first ordinate there), with no known rate before the record.
+/// either. These depths support the cumulative fallback for irregular records. For regular
+/// records, [`PeriodRates::rate_at`] also extends the first rate over longer leading gaps.
 fn leading_depths(ordinates: &[[f32; 2]]) -> (Vec<f32>, bool) {
     use fast_unsteady_bundle::precipitation_hydrograph::starts_one_interval_late;
     let mut depths: Vec<f32> = ordinates.iter().map(|&[_, depth]| depth).collect();
@@ -245,10 +257,10 @@ impl MetSlot {
         }
     }
 
-    /// Linear interpolation between the slots: two multiplies and an add, no fused form.
-    fn at(&self, t: f64, out: &mut [f64]) {
+    /// The weights of the two slots at time `t`.
+    fn weights(&self, t: f64) -> (f64, f64) {
         let (t0, t1) = (self.t0, self.t1);
-        let (w1, w2) = if t0 < t && t < t1 {
+        if t0 < t && t < t1 {
             let w2 = (t - t0) / (t1 - t0);
             (1.0 - w2, w2)
         } else if t == t0 {
@@ -257,7 +269,12 @@ impl MetSlot {
             (0.0, 1.0)
         } else {
             (1.0, 0.0)
-        };
+        }
+    }
+
+    /// Linear interpolation between the slots: two multiplies and an add, no fused form.
+    fn at(&self, t: f64, out: &mut [f64]) {
+        let (w1, w2) = self.weights(t);
         for ((value, &p), &n) in out.iter_mut().zip(&self.previous).zip(&self.next) {
             *value = w1 * p + w2 * n;
         }
@@ -328,17 +345,15 @@ impl Record {
         }))
     }
 
-    /// Whether the rain rate changes at each of [`Record::times`]: `changes[j]` compares the
-    /// period ending at `times[j]` with the period starting there, in any grid cell, with the
-    /// rate taken as zero before the first period and after the last. Two periods of different
-    /// lengths compare their rates (depth over length, cross-multiplied).
-    fn rate_changes(&self) -> Vec<bool> {
+    /// Rate changes between adjacent grid periods, compared by cross multiplication
+    /// for unequal durations. The first and last flags stay false because a step
+    /// across a dry edge needs no opt-in, including on a mesh with structures.
+    fn interior_rate_changes(&self) -> Vec<bool> {
         let n = self.seconds.len();
         let row = |k: usize| &self.values[k * self.width..][..self.width];
         let length = |k: usize| self.seconds[k.max(1)] - self.seconds[k.max(1) - 1];
-        let wet = |k: usize| row(k).iter().any(|&v| v != 0.0);
         let mut changes = Vec::with_capacity(n + 1);
-        changes.push(wet(0));
+        changes.push(false);
         for j in 1..n {
             let (before, after) = (length(j - 1), length(j));
             changes.push(
@@ -348,9 +363,26 @@ impl Record {
                     .any(|(&a, &b)| f64::from(a) * after != f64::from(b) * before),
             );
         }
-        changes.push(wet(n - 1));
+        changes.push(false);
         changes
     }
+}
+
+/// The mean depth (inches) over the grid of each period of a gridded record, with the period's end
+/// in seconds from `origin`. A wide grid is sampled.
+pub(crate) fn mean_depths(h5: &H5, origin: Instant) -> Result<Option<Vec<(f64, f64)>>, String> {
+    const COLUMNS: usize = 4096;
+    let Some(record) = Record::read(h5, origin)? else {
+        return Ok(None);
+    };
+    let stride = record.width.div_ceil(COLUMNS);
+    let mean = |row: &[f32]| {
+        let sampled = row.iter().step_by(stride);
+        let count = sampled.len() as f64;
+        sampled.map(|&depth| f64::from(depth)).sum::<f64>() / count
+    };
+    let rows = record.values.chunks_exact(record.width).map(mean);
+    Ok(Some(record.seconds.iter().copied().zip(rows).collect()))
 }
 
 thread_local! {
@@ -361,13 +393,30 @@ thread_local! {
 /// An opt-in storm multiplier on every rain depth and rate read on this thread while the guard
 /// lives (a multi-storm ensemble on one mesh). Without a guard, or at 1, the rain is read
 /// unchanged, bit for bit. Dropping the guard restores the previous multiplier.
+///
+/// The multiplier belongs to the thread that set it, so the guard cannot leave that thread:
+///
+/// ```compile_fail,E0277
+/// let guard = fast_unsteady_2d::precipitation::RainScale::set(2.0).unwrap();
+/// std::thread::spawn(move || drop(guard));
+/// ```
 #[must_use = "the multiplier is withdrawn when the guard is dropped"]
 pub struct RainScale {
     previous: f64,
+    /// Neither `Send` nor `Sync`.
+    _this_thread: std::marker::PhantomData<*const ()>,
+}
+
+/// Runs `work` with `factor` as this thread's rain multiplier. The previous multiplier is back
+/// when this returns, also when `work` panics.
+pub fn with_rain_scale<T>(factor: f64, work: impl FnOnce() -> T) -> Result<T, String> {
+    let _scale = RainScale::set(factor)?;
+    Ok(work())
 }
 
 impl RainScale {
-    /// Sets `factor` (finite and positive) as this thread's rain multiplier.
+    /// Sets `factor` (finite and positive) as this thread's rain multiplier. Guards are dropped
+    /// in the reverse of the order they were set; [`with_rain_scale`] does that by itself.
     pub fn set(factor: f64) -> Result<Self, String> {
         if !(factor.is_finite() && factor > 0.0) {
             return Err(format!(
@@ -376,6 +425,7 @@ impl RainScale {
         }
         Ok(Self {
             previous: RAIN_SCALE.with(|s| s.replace(factor)),
+            _this_thread: std::marker::PhantomData,
         })
     }
 
@@ -410,36 +460,84 @@ impl GriddedRain {
         }
     }
 
-    /// Use the cell-source interpolation path with one depth column for the whole flow area.
+    /// Start the record `seconds` later: time zero then takes the rain of that time. The depths
+    /// restart from zero there, as the interpolation slots of [`RainState`] do.
+    pub(crate) fn advance(&mut self, seconds: f64) {
+        let hours = (seconds / 3600.0) as f32;
+        let periods = self.period_rates.as_mut().map(|rates| &mut rates.hours);
+        for time in self.times.iter_mut().chain(periods.into_iter().flatten()) {
+            *time -= hours;
+        }
+        let next = self.times.partition_point(|&time| time <= 0.0);
+        let Some(last) = next.checked_sub(1) else {
+            return;
+        };
+        if let Some(&end) = self.times.get(next) {
+            let part = -self.times[last] / (end - self.times[last]);
+            let (before, after) = self.cumulative_ft.split_at_mut(next * self.width);
+            let fallen = &mut before[last * self.width..];
+            for (depth, &later) in fallen.iter_mut().zip(&after[..self.width]) {
+                *depth += part * (later - *depth);
+            }
+        }
+        self.times[last] = 0.0;
+        self.times.drain(..last);
+        self.cumulative_ft.drain(..last * self.width);
+        let fallen = self.cumulative_ft[..self.width].to_vec();
+        for row in self.cumulative_ft.chunks_exact_mut(self.width) {
+            for (depth, &before) in row.iter_mut().zip(&fallen) {
+                *depth -= before;
+            }
+        }
+        if let Some(changes) = &mut self.straddle {
+            changes.drain(..last);
+        }
+    }
+
+    /// The compiled table already contains elapsed days from simulation start.
+    /// A later Start Date attribute does not shift regular ordinates a second time.
+    fn area_cell_count(
+        record: &fast_unsteady_bundle::precipitation_hydrograph::AreaPrecipitation,
+        geometry: &Geometry,
+        origin: Instant,
+    ) -> Result<usize, String> {
+        let [area] = geometry.areas.as_slice() else {
+            return Err("precipitation hydrograph requires exactly one 2D flow area".into());
+        };
+        if area.name != record.area {
+            return Err("precipitation hydrograph must name the computed area".into());
+        }
+        let start = parse_datetime(&record.start_date)?;
+        if start < origin
+            || (start > origin
+                && fast_unsteady_bundle::precipitation_hydrograph::regular_interval_hours(
+                    record.ordinates.iter().map(|row| row[0] * 24.0),
+                )
+                .is_none())
+        {
+            return Err("precipitation hydrograph requires a matching start date or a later date with regular ordinates".into());
+        }
+        Ok(area.mesh.physical_cell_count)
+    }
+
+    /// Area record with fixed-step rate rounding.
     pub(crate) fn read_area_hydrograph(
         record: fast_unsteady_bundle::precipitation_hydrograph::AreaPrecipitation,
         geometry: &Geometry,
         origin: Instant,
     ) -> Result<Self, String> {
-        let [area] = geometry.areas.as_slice() else {
-            return Err("precipitation hydrograph requires exactly one 2D flow area".into());
-        };
-        if area.name != record.area || parse_datetime(&record.start_date)? != origin {
-            return Err("precipitation hydrograph must name the computed area and start at the simulation start".into());
-        }
-        Self::area_hydrograph(&record.ordinates, area.mesh.physical_cell_count)
+        let count = Self::area_cell_count(&record, geometry, origin)?;
+        Self::area_hydrograph_fixed_steps(&record.ordinates, count)
     }
 
-    /// [`GriddedRain::read_area_hydrograph`] with the constant-rate period evaluation of
-    /// [`PeriodRates`]: each step takes the rate of the row that holds its end time. It is the
-    /// evaluation for Courant-controlled steps, whose ends fall anywhere inside a record period.
+    /// Area record with Courant-step rate rounding.
     pub(crate) fn read_area_hydrograph_constant_rate(
         record: fast_unsteady_bundle::precipitation_hydrograph::AreaPrecipitation,
         geometry: &Geometry,
         origin: Instant,
     ) -> Result<Self, String> {
-        let [area] = geometry.areas.as_slice() else {
-            return Err("precipitation hydrograph requires exactly one 2D flow area".into());
-        };
-        if area.name != record.area || parse_datetime(&record.start_date)? != origin {
-            return Err("precipitation hydrograph must name the computed area and start at the simulation start".into());
-        }
-        Self::area_hydrograph_constant_rate(&record.ordinates, area.mesh.physical_cell_count)
+        let count = Self::area_cell_count(&record, geometry, origin)?;
+        Self::area_hydrograph_constant_rate(&record.ordinates, count)
     }
 
     fn area_hydrograph_constant_rate(
@@ -448,7 +546,22 @@ impl GriddedRain {
     ) -> Result<Self, String> {
         let mut rain = Self::area_hydrograph(ordinates, cell_count)?;
         let (depths, _) = leading_depths(ordinates);
-        rain.period_rates = Some(PeriodRates::new(rain.times.clone(), &depths)?);
+        rain.period_rates = Some(PeriodRates::new(rain.times.clone(), &depths, false)?);
+        Ok(rain)
+    }
+
+    /// Fixed steps use native's fixed-step rounding. Irregular records retain the
+    /// cumulative-depth fallback.
+    fn area_hydrograph_fixed_steps(
+        ordinates: &[[f32; 2]],
+        cell_count: usize,
+    ) -> Result<Self, String> {
+        let mut rain = Self::area_hydrograph(ordinates, cell_count)?;
+        let (depths, _) = leading_depths(ordinates);
+        rain.period_rates = PeriodRates::new(rain.times.clone(), &depths, true).ok();
+        if let (Some(rates), Some(warmup)) = (&rain.period_rates, rain.warmup_rate.as_mut()) {
+            *warmup = rates.feet_per_second[1];
+        }
         Ok(rain)
     }
 
@@ -513,7 +626,7 @@ impl GriddedRain {
             return Ok(None);
         };
         let structures = h5.shape(STRUCTURES)?.and_then(|s| s.first().copied());
-        let straddle = (structures.unwrap_or(0) > 0).then(|| record.rate_changes());
+        let straddle = (structures.unwrap_or(0) > 0).then(|| record.interior_rate_changes());
         let Record {
             seconds: record,
             times,
@@ -614,7 +727,6 @@ impl GriddedRain {
     }
 
     /// Whether one rate applies to every cell of an area (an area record, no grid stencil).
-    #[cfg(feature = "gpu-amg")]
     pub(crate) fn is_uniform(&self) -> bool {
         self.uniform
     }
@@ -646,6 +758,7 @@ impl GriddedRain {
         };
         let mut rate = [0.0];
         self.stencil_rates(
+            None,
             &stencil,
             state,
             begin_hours,
@@ -726,6 +839,7 @@ impl GriddedRain {
         let upper = self.times.partition_point(|&time| f64::from(time) < hours);
         let before = upper.saturating_sub(1);
         let after = upper.min(self.times.len() - 1);
+        slot.started = true;
         slot.t0 = f64::from(self.times[before]);
         slot.t1 = f64::from(self.times[after]);
         self.column(stencil, before, two_lanes, &mut slot.previous);
@@ -749,12 +863,46 @@ impl GriddedRain {
         step_seconds: f64,
         rates: &mut [f64],
     ) -> Result<(), String> {
-        let stencil = self.areas.get(area).ok_or("unknown rainfall area")?;
-        self.stencil_rates(stencil, state, begin_hours, end_hours, step_seconds, rates)
+        self.step_rates_in(
+            None,
+            area,
+            state,
+            begin_hours,
+            end_hours,
+            step_seconds,
+            rates,
+        )
     }
 
+    /// [`Self::step_rates`] on `workers`: every cell interpolates on its own, so the result is the
+    /// serial result bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_rates_in(
+        &self,
+        workers: Option<&rayon::ThreadPool>,
+        area: usize,
+        state: &mut RainState,
+        begin_hours: f64,
+        end_hours: f64,
+        step_seconds: f64,
+        rates: &mut [f64],
+    ) -> Result<(), String> {
+        let stencil = self.areas.get(area).ok_or("unknown rainfall area")?;
+        self.stencil_rates(
+            workers,
+            stencil,
+            state,
+            begin_hours,
+            end_hours,
+            step_seconds,
+            rates,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn stencil_rates(
         &self,
+        workers: Option<&rayon::ThreadPool>,
         stencil: &AreaStencil,
         state: &mut RainState,
         begin_hours: f64,
@@ -768,15 +916,12 @@ impl GriddedRain {
         {
             return Err("invalid rainfall step".into());
         }
-        // An area record of period depths: the whole step takes the rate of the row holding its
-        // end time, however long the step is and wherever it begins.
         if let Some(period) = &self.period_rates {
             rates.fill(period.rate_at(end_hours));
             return Ok(());
         }
-        // Rain with structures: the fail-closed run-time stop for a step that straddles a record
-        // time where the rate changes (Courant steps are only known here; fixed steps are refused
-        // at admission, `route::admission::straddling_step`).
+        // Interior changes of rate with structures are checked here for Courant steps
+        // and by `route::admission::straddling_step` for fixed steps.
         if !self.split_straddles
             && let Some(record) = self.straddled(begin_hours, end_hours)
         {
@@ -786,8 +931,23 @@ impl GriddedRain {
                  step is not established with structures"
             ));
         }
+        let inverse = 1.0 / (3600.0 * (end_hours - begin_hours)).max(1e-10);
+        let per_second = |end: f64, begin: f64| {
+            let value = (end - begin) * inverse;
+            if value.abs() < 1e-15 { 0.0 } else { value }
+        };
         let two_lanes = state.two_lanes;
-        if self.split_straddles {
+        // A fresh interpolation slot has no preceding column. At a record edge, use
+        // the actual brackets so a partial first or last period contributes only its
+        // overlap, even on a restart or a step that spans the entire record.
+        let start = f64::from(self.times[0]);
+        let stop = f64::from(self.times[self.times.len() - 1]);
+        if begin_hours >= stop || (end_hours <= start && !self.uniform) {
+            rates.fill(0.0);
+            return Ok(());
+        }
+        let leading_edge = !self.uniform && start > 0.0 && begin_hours <= start;
+        if self.split_straddles || end_hours > stop || leading_edge {
             self.cumulative_at(
                 stencil,
                 begin_hours,
@@ -796,6 +956,9 @@ impl GriddedRain {
                 &mut state.scratch,
             );
             self.cumulative_at(stencil, end_hours, two_lanes, &mut state.end, rates);
+            for (rate, &begin) in rates.iter_mut().zip(&state.scratch) {
+                *rate = per_second(*rate, begin);
+            }
         } else {
             let t32 = begin_hours as f32;
             let dt32 = (step_seconds as f32) / 3600.0;
@@ -807,13 +970,16 @@ impl GriddedRain {
             state.end.push(f64::from(self.times[last]), |out| {
                 self.column(stencil, last, two_lanes, out)
             });
-            state.begin.at(begin_hours, &mut state.scratch);
-            state.end.at(end_hours, rates);
-        }
-        let inverse = 1.0 / (3600.0 * (end_hours - begin_hours)).max(1e-10);
-        for (rate, &begin) in rates.iter_mut().zip(&state.scratch) {
-            let value = (*rate - begin) * inverse;
-            *rate = if value.abs() < 1e-15 { 0.0 } else { value };
+            // Both interpolations in one pass over the cells ([`MetSlot::at`] twice).
+            let (begin, end) = (&state.begin, &state.end);
+            let ((b1, b2), (e1, e2)) = (begin.weights(begin_hours), end.weights(end_hours));
+            crate::par::each_run(workers, crate::par::Cost::Light, rates, |start, run| {
+                let begin = begin.previous[start..].iter().zip(&begin.next[start..]);
+                let end = end.previous[start..].iter().zip(&end.next[start..]);
+                for ((rate, (&bp, &bn)), (&ep, &en)) in run.iter_mut().zip(begin).zip(end) {
+                    *rate = per_second(e1 * ep + e2 * en, b1 * bp + b2 * bn);
+                }
+            });
         }
         Ok(())
     }
@@ -834,7 +1000,7 @@ pub(crate) fn fixed_step_straddle(
     let Ok(Some(record)) = Record::read(h5, origin) else {
         return Ok(None);
     };
-    let changes = record.rate_changes();
+    let changes = record.interior_rate_changes();
     Ok(first_fixed_straddle(
         &record.times,
         &changes,
@@ -898,44 +1064,7 @@ fn timestamps(h5: &H5, origin: Instant) -> Result<Vec<f64>, String> {
     timestamps_at(h5, &format!("{ROOT}/Timestamp"), origin)
 }
 
-/// Seconds from `origin` of a meteorology `Timestamp` dataset (`DDMonYYYY HH:MM:SS.mmm`),
-/// strictly increasing.
-pub(crate) fn timestamps_at(h5: &H5, path: &str, origin: Instant) -> Result<Vec<f64>, String> {
-    let d = h5.dataset(path)?.ok_or_else(|| format!("missing {path}"))?;
-    let dt = d.raw_datatype().map_err(|e| e.to_string())?;
-    if dt.len() < 8 || dt[0] & 0x0f != 3 {
-        return Err(format!("{path}: expected fixed strings"));
-    }
-    let width = u32::from_le_bytes(dt[4..8].try_into().unwrap()) as usize;
-    let [count] = d.shape() else {
-        return Err(format!("{path}: expected a one-dimensional dataset"));
-    };
-    let raw = d.read_raw_bytes().map_err(|e| e.to_string())?;
-    if width == 0 || (*count as usize).checked_mul(width) != Some(raw.len()) {
-        return Err(format!("{path}: invalid timestamp data size"));
-    }
-    let times = raw
-        .chunks_exact(width)
-        .map(|bytes| {
-            let s = trim_fixed(bytes);
-            let (whole, fraction) = match s.split_once('.') {
-                Some((whole, fraction)) if fraction.len() == 3 => {
-                    let ms: u16 = fraction
-                        .parse()
-                        .map_err(|_| format!("{path}: invalid timestamp {s:?}"))?;
-                    (whole, f64::from(ms) / 1000.0)
-                }
-                None => (s.as_str(), 0.0),
-                _ => return Err(format!("{path}: invalid timestamp {s:?}")),
-            };
-            Ok((parse_datetime(whole)? - origin) as f64 + fraction)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    if times.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(format!("{path}: times must be strictly increasing"));
-    }
-    Ok(times)
-}
+pub(crate) use fast_unsteady_results::time::timestamps_at;
 
 #[cfg(test)]
 mod tests {
@@ -974,8 +1103,7 @@ mod tests {
     }
 
     /// Six-minute periods whose dry first ordinate is one interval after time zero: the period
-    /// before it takes the next period's rate, on fixed and Courant steps and in the warm-up. A
-    /// record that starts later than that stays dry before its first ordinate.
+    /// before it takes the next period's rate on fixed and Courant steps and in the warm-up.
     #[test]
     fn a_record_one_interval_late_rains_from_time_zero_at_its_first_rate() {
         let ordinates: Vec<[f32; 2]> = [0.0_f32, 0.3, 0.9]
@@ -999,12 +1127,12 @@ mod tests {
             }
         }
         let later: Vec<[f32; 2]> = ordinates.iter().map(|&[d, v]| [d + 0.5, v]).collect();
-        let rain = GriddedRain::area_hydrograph(&later, 2).unwrap();
+        let rain = GriddedRain::area_hydrograph_fixed_steps(&later, 2).unwrap();
         assert_eq!(rain.warmup_rate(), None);
         let mut rates = [0.0; 2];
         rain.step_rates(0, &mut rain.state(0), 0.0, 0.1, 360.0, &mut rates)
             .unwrap();
-        assert_eq!(rates, [0.0; 2]);
+        assert!((inches_per_hour(rates[0]) - 3.0).abs() < 1e-5);
     }
 
     /// A wet first ordinate at time zero or one interval after it rains as a dry one: its depth
@@ -1082,8 +1210,103 @@ mod tests {
         rate * 3600.0 * 12.0
     }
 
+    /// The rain rates (ft/s) native applied in 21 periods of the 300,219-cell rain plan (HEC-RAS
+    /// 7.0.2, 15-minute record, 180 s steps) and in the first of the 138,005-cell rain plan
+    /// (30-minute record, 30 s steps), read back from their water surfaces, against the fixed-step
+    /// rates.
+    #[test]
+    fn fixed_step_rates_are_within_a_digit_of_native_rates_read_from_water_surfaces() {
+        let native: [(f32, f32); 21] = [
+            (0.005_011_365_3, 4.640_153e-7),
+            (0.046_989_35, 4.350_865_8e-6),
+            (0.108_112_514, 1.001_041_8e-5),
+            (0.147_638_74, 1.367_025_3e-5),
+            (0.191_803_37, 1.775_957e-5),
+            (0.216_103_78, 2.000_961e-5),
+            (0.238_033_09, 2.204_01e-5),
+            (0.252_406_95, 2.337_101_4e-5),
+            (0.259_588_63, 2.403_598_2e-5),
+            (0.268_314_06, 2.484_389_6e-5),
+            (0.266_836_2, 2.470_705_5e-5),
+            (0.2723503, 2.521762e-05),
+            (0.2592606, 2.4005609e-05),
+            (0.26272142, 2.4326057e-05),
+            (0.24760327, 2.2926228e-05),
+            (0.24987161, 2.313626e-05),
+            (0.22889595, 2.1194068e-05),
+            (0.23037325, 2.1330856e-05),
+            (0.20847471, 1.9303212e-05),
+            (0.20945412, 1.93939e-05),
+            (0.18693507, 1.7308803e-05),
+        ];
+        let depths: Vec<f32> = [0.0, 0.0]
+            .into_iter()
+            .chain(native.map(|(depth, _)| depth))
+            .collect();
+        let hours = (1..=depths.len()).map(|k| k as f32 / 96.0 * 24.0).collect();
+        let rates = PeriodRates::new(hours, &depths, true).unwrap();
+        let digits: Vec<i64> = native
+            .iter()
+            .zip(&rates.feet_per_second[2..])
+            .map(|(&(_, native), &rate)| {
+                i64::from((rate as f32).to_bits()) - i64::from(native.to_bits())
+            })
+            .collect();
+        let high = |period: usize| i64::from([11, 12, 14, 17, 18, 19].contains(&period));
+        assert_eq!(digits, (0..21).map(high).collect::<Vec<_>>());
+        let hours = vec![0.5_f32, 1.0, 1.5];
+        let depths = [0.0_f32, 0.574_906_7, 0.569_010_73];
+        let rates = PeriodRates::new(hours, &depths, true).unwrap();
+        assert_eq!(rates.feet_per_second[1] as f32, 2.661_605_1e-5_f32);
+    }
+
+    /// Fixed steps inside one record period take a constant rate within a binary32 digit of a
+    /// Courant step's. Both stop after the record.
+    #[test]
+    fn a_fixed_step_inside_one_period_takes_the_constant_rate() {
+        // The first wet period of the 300,219-cell rain plan: 0.005011365 in over 15 minutes, 180
+        // s steps.
+        let depths = [0.0_f32, 0.0, 0.005_011_365, 0.046_989_35];
+        let ordinates: Vec<[f32; 2]> = depths
+            .iter()
+            .enumerate()
+            .map(|(k, &depth)| [(k + 1) as f32 / 96.0, depth])
+            .collect();
+        let fixed = GriddedRain::area_hydrograph_fixed_steps(&ordinates, 2).unwrap();
+        let courant = GriddedRain::area_hydrograph_constant_rate(&ordinates, 2).unwrap();
+        let depth_form = GriddedRain::area_hydrograph(&ordinates, 2).unwrap();
+        let mut states = [fixed.state(0), courant.state(0), depth_form.state(0)];
+        let mut rates = |begin: f64, end: f64| {
+            let mut out = [[0.0; 2]; 3];
+            for ((rain, state), out) in [&fixed, &courant, &depth_form]
+                .into_iter()
+                .zip(&mut states)
+                .zip(&mut out)
+            {
+                rain.step_rates(0, state, begin, end, (end - begin) * 3600.0, out)
+                    .unwrap();
+            }
+            out.map(|rate| rate[0].to_bits())
+        };
+        for step in 0..20 {
+            let (begin, end) = (f64::from(step) * 0.05, f64::from(step + 1) * 0.05);
+            let [fixed, courant, _] = rates(begin, end);
+            let [fixed, courant] = [fixed, courant].map(|bits| f64::from_bits(bits) as f32);
+            assert!(
+                fixed.to_bits().abs_diff(courant.to_bits()) <= 1,
+                "step {step}"
+            );
+        }
+        let last = f64::from_bits(rates(0.95, 1.0)[0]);
+        assert_eq!(last, f64::from(4.350_865_7e-6_f32));
+        // Both clocks stop at the same endpoint.
+        let [fixed, courant, depth_form] = rates(1.0, 1.05);
+        assert!(fixed == depth_form && f64::from_bits(fixed) == 0.0);
+        assert_eq!(courant, fixed);
+    }
+
     /// On steps that end on record times, the step-end-time constant rate books the interval
-    /// depths of the fixed-step record; past the record it holds the last row's rate.
+    /// depths of the fixed-step record and stops after the final period.
     #[test]
     fn constant_rate_matches_the_fixed_step_depths_on_record_aligned_steps() {
         let ordinates = [[0.0, 0.0], [0.25, 0.0], [0.5, 1.5], [0.75, 0.5]];
@@ -1112,11 +1335,56 @@ mod tests {
                 assert!((linear_rates[0] - constant_rates[0]).abs() * 3600.0 < 1e-7);
                 depth += constant_rates[0] * 3600.0;
             } else {
-                // The last row's depth over its six hours, held.
-                assert!((inches_per_hour(constant_rates[0]) - 0.5 / 6.0).abs() < 1e-6);
+                assert_eq!(constant_rates, [0.0; 3]);
             }
         }
         assert!((depth - 2.0 / 12.0).abs() < 1e-7, "{depth}");
+    }
+
+    /// A record started late rains as the unshifted one does from that time on, whether its start
+    /// is on a record time or inside a period, and leaves out what fell before.
+    #[test]
+    fn a_record_started_later_rains_as_from_that_time() {
+        let depths = [0.0_f32, 0.3, 0.9, 0.0, 0.6, 0.2];
+        let ordinates: Vec<[f32; 2]> = depths
+            .iter()
+            .enumerate()
+            .map(|(k, &depth)| [k as f32 / 240.0, depth])
+            .collect();
+        for record in [
+            rain(),
+            GriddedRain::area_hydrograph(&ordinates, 1).unwrap(),
+            GriddedRain::area_hydrograph_constant_rate(&ordinates, 1).unwrap(),
+        ] {
+            for start in [60.0, 90.0, 360.0] {
+                let mut later = record.clone();
+                later.advance(start);
+                let (mut state, mut shifted) = (record.state(0), later.state(0));
+                let step = 30.0 / 3600.0;
+                // Up to the time of the start the unshifted record runs alone.
+                let skipped = (start / 30.0) as usize;
+                for k in 0..skipped + 40 {
+                    let begin = k as f64 * step;
+                    let mut expected = [0.0];
+                    record
+                        .step_rates(0, &mut state, begin, begin + step, 30.0, &mut expected)
+                        .unwrap();
+                    let Some(k) = k.checked_sub(skipped) else {
+                        continue;
+                    };
+                    let begin = k as f64 * step;
+                    let mut rates = [0.0];
+                    later
+                        .step_rates(0, &mut shifted, begin, begin + step, 30.0, &mut rates)
+                        .unwrap();
+                    let (got, expected) = (inches_per_hour(rates[0]), inches_per_hour(expected[0]));
+                    assert!(
+                        got >= 0.0 && (got - expected).abs() < 1e-3,
+                        "start {start}, step {k}: {got} vs {expected}"
+                    );
+                }
+            }
+        }
     }
 
     /// A step takes the rate of the row that holds its end time, whole: a step across a record
@@ -1158,9 +1426,11 @@ mod tests {
         expected(9.0, rate(0.13, 0.19));
         // Ends in the dry period.
         expected(0.0, rate(0.19, 0.25));
-        // Ends in the last period, then beyond the record: the last rate is held.
+        // The final period includes its right endpoint.
         expected(6.0, rate(0.25, 0.31 + 0.05));
-        expected(6.0, rate(0.36, 0.5));
+        expected(6.0, rate(0.36, 0.4));
+        expected(0.0, rate(0.36, 0.5));
+        expected(0.0, rate(0.5, 0.6));
         // A depth booked by the straddling step is the end row's rate over the whole step.
         let booked = straddling * 0.1;
         assert!((booked - 0.9).abs() < 1e-5, "{booked}");
@@ -1169,6 +1439,119 @@ mod tests {
             GriddedRain::area_hydrograph_constant_rate(&[[0.0, 0.0], [0.25, 1.0], [0.75, 1.0]], 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn gridded_rain_integrates_only_the_overlap_at_both_edges() {
+        // Two quarter-hour periods starting at 00:30. The last one is wet.
+        let mut grid = rain();
+        grid.times = vec![0.5, 0.75, 1.0];
+        grid.cumulative_ft = vec![0.0, 0.25 / 12.0, 0.75 / 12.0];
+        for split in [false, true] {
+            grid.split_straddles = split;
+            let mut state = grid.state(0);
+            let mut depth = |begin: f64, end: f64| {
+                let dt = (end - begin) * 3600.0;
+                let mut rates = [f64::NAN];
+                grid.step_rates(0, &mut state, begin, end, dt, &mut rates)
+                    .unwrap();
+                rates[0] * dt * 12.0
+            };
+            assert_eq!(depth(0.0, 0.375), 0.0);
+            assert!((depth(0.375, 0.625) - 0.125).abs() < 1e-7);
+            assert!((depth(0.625, 0.75) - 0.125).abs() < 1e-7);
+            assert!((depth(0.75, 0.875) - 0.25).abs() < 1e-7);
+            assert!((depth(0.875, 1.25) - 0.25).abs() < 1e-7);
+            assert_eq!(depth(1.25, 168.0), 0.0);
+        }
+        // Starting with an empty interpolation cache in the final period must
+        // still use its preceding column, not a ramp from simulation start.
+        grid.split_straddles = false;
+        let mut rates = [0.0];
+        grid.step_rates(0, &mut grid.state(0), 0.875, 1.125, 900.0, &mut rates)
+            .unwrap();
+        assert!((rates[0] * 900.0 * 12.0 - 0.25).abs() < 1e-7);
+        grid.advance(7200.0);
+        grid.step_rates(0, &mut grid.state(0), 0.0, 0.25, 900.0, &mut rates)
+            .unwrap();
+        assert_eq!(rates, [0.0]);
+    }
+
+    #[test]
+    fn area_rain_uses_the_step_end_and_stops_after_a_wet_last_row() {
+        // A delayed first ordinate is ignored. Row 1 determines whether the lead is dry.
+        for first_rate in [0.0_f32, 0.125] {
+            let rows = [
+                [0.5 / 24.0, 0.75],
+                [0.75 / 24.0, first_rate],
+                [1.0 / 24.0, 0.5],
+            ];
+            for rain in [
+                GriddedRain::area_hydrograph_fixed_steps(&rows, 2).unwrap(),
+                GriddedRain::area_hydrograph_constant_rate(&rows, 2).unwrap(),
+            ] {
+                let mut state = rain.state(0);
+                #[cfg(feature = "gpu-amg")]
+                let mut scalar = rain.uniform_state();
+                for (begin, end, expected) in [
+                    (0.0, 0.25, f64::from(first_rate) * 4.0),
+                    (0.25, 0.75, f64::from(first_rate) * 4.0),
+                    (0.75, 1.0, 2.0),
+                    (0.95, 1.05, 0.0),
+                    (1.05, 72.0, 0.0),
+                ] {
+                    let dt = (end - begin) * 3600.0;
+                    let mut rates = [f64::NAN; 2];
+                    rain.step_rates(0, &mut state, begin, end, dt, &mut rates)
+                        .unwrap();
+                    assert_eq!(rates[0], rates[1]);
+                    assert!((inches_per_hour(rates[0]) - expected).abs() < 1e-6);
+                    if expected == 0.0 {
+                        assert_eq!(rates[0].to_bits(), 0);
+                    }
+                    #[cfg(feature = "gpu-amg")]
+                    assert_eq!(
+                        rain.uniform_step_rate(&mut scalar, begin, end, dt)
+                            .unwrap()
+                            .to_bits(),
+                        rates[0].to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_day_of_five_minute_area_rain_has_no_source_in_the_dry_tail() {
+        let rows: Vec<_> = (1..=288)
+            .map(|k| [k as f32 / 288.0, if k == 288 { 0.5 } else { 0.0 }])
+            .collect();
+        for mut rain in [
+            GriddedRain::area_hydrograph_fixed_steps(&rows, 1).unwrap(),
+            GriddedRain::area_hydrograph_constant_rate(&rows, 1).unwrap(),
+        ] {
+            let mut rates = [0.0];
+            let mut state = rain.state(0);
+            rain.step_rates(0, &mut state, 24.0 - 1.0 / 60.0, 24.0, 60.0, &mut rates)
+                .unwrap();
+            assert!((inches_per_hour(rates[0]) - 6.0).abs() < 1e-5);
+            for (begin, end) in [(24.0, 24.125), (24.125, 60.0), (60.0, 168.0)] {
+                rain.step_rates(
+                    0,
+                    &mut state,
+                    begin,
+                    end,
+                    (end - begin) * 3600.0,
+                    &mut rates,
+                )
+                .unwrap();
+                assert_eq!(rates, [0.0]);
+            }
+            rain.advance(25.0 * 3600.0);
+            rain.step_rates(0, &mut rain.state(0), 0.0, 0.25, 900.0, &mut rates)
+                .unwrap();
+            assert_eq!(rates, [0.0]);
+        }
     }
 
     #[test]
@@ -1230,6 +1613,27 @@ mod tests {
         doubled.scale_depths(2.0);
         let ratio = depth_of(&doubled) / depth_of(&unscaled);
         assert!((ratio - 2.0).abs() < 1e-6, "{ratio}");
+    }
+
+    #[test]
+    fn a_scoped_rain_scale_ends_with_its_scope() {
+        assert!(with_rain_scale(-1.0, || unreachable!()).is_err());
+        let seen = with_rain_scale(2.0, || {
+            let inner = with_rain_scale(0.5, RainScale::current).unwrap();
+            // Another thread reads its own rain.
+            let other = std::thread::spawn(RainScale::current).join().unwrap();
+            (RainScale::current(), inner, other)
+        });
+        assert_eq!(seen, Ok((2.0, 0.5, 1.0)));
+        assert_eq!(RainScale::current(), 1.0);
+        let unwound = std::panic::catch_unwind(|| {
+            with_rain_scale(3.0, || {
+                assert_eq!(RainScale::current(), 3.0);
+                std::panic::resume_unwind(Box::new("storm"));
+            })
+        });
+        assert!(unwound.is_err());
+        assert_eq!(RainScale::current(), 1.0);
     }
 
     /// Chippewa_2D cell 13's stencil: the four-lane order differs from a sequential sum in
@@ -1355,7 +1759,7 @@ mod straddling_step_tests {
         }
         GriddedRain {
             uniform: false,
-            straddle: structures.then(|| record.rate_changes()),
+            straddle: structures.then(|| record.interior_rate_changes()),
             split_straddles: false,
             period_rates: None,
             warmup_rate: None,
@@ -1373,7 +1777,10 @@ mod straddling_step_tests {
 
     #[test]
     fn the_rate_changes_where_neighbouring_periods_differ() {
-        assert_eq!(record().rate_changes(), [false, true, true, true, false]);
+        assert_eq!(
+            record().interior_rate_changes(),
+            [false, true, true, true, false]
+        );
     }
 
     /// Periods of different lengths compare rates, not depths: 1 in over a minute then 2 in over
@@ -1388,23 +1795,37 @@ mod straddling_step_tests {
             values: vec![0.0, 1.0, 1.0, 2.0],
             width: 1,
         };
-        let changes = record.rate_changes();
-        assert_eq!(changes, [false, true, false, false, true]);
-        // 240 s steps end on the only interior change; 90 s steps straddle it at 240 s.
+        let changes = record.interior_rate_changes();
+        assert_eq!(changes, [false, true, false, false, false]);
+        // A step crossing only the record end is admitted even with structures.
         assert_eq!(
             first_fixed_straddle(&record.times, &changes, 240, 3600),
             None
         );
         assert_eq!(
             first_fixed_straddle(&record.times, &changes, 90, 3600),
-            Some((180.0 / 3600.0, 270.0 / 3600.0, record.times[4]))
+            None
         );
+    }
+
+    #[test]
+    fn with_structures_only_interior_changes_need_the_opt_in() {
+        let grid = Record {
+            seconds: vec![240.0, 420.0],
+            times: vec![1.0 / 60.0, 4.0 / 60.0, 7.0 / 60.0],
+            values: vec![0.5, 0.5],
+            width: 1,
+        };
+        let changes = grid.interior_rate_changes();
+        assert_eq!(changes, [false, false, false]);
+        assert_eq!(first_fixed_straddle(&grid.times, &changes, 40, 600), None);
+        assert_eq!(first_straddle(&grid.times, &changes, 0.0, 0.2), None);
     }
 
     #[test]
     fn fixed_steps_straddle_a_rate_change_inside_a_step() {
         let record = record();
-        let changes = record.rate_changes();
+        let changes = record.interior_rate_changes();
         assert_eq!(
             first_fixed_straddle(&record.times, &changes, 120, 3600),
             Some((0.0, 120.0 / 3600.0, record.times[2]))

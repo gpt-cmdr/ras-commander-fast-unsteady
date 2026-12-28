@@ -10,7 +10,7 @@ marks it "admitted unqualified".
 Rainfall (`event.2d_rainfall`) and Courant stepping (`plan.2d_adaptive_time_step`) are admitted
 by default only inside one form (`route::QUALIFIED_FORM`):
 
-- the HEC-RAS 7.0 rule set (a 6.6 plan stays refused);
+- the HEC-RAS 7.0 or 6.6 rule set (6.6 on diffusion wave only; see [rulesets.md](rulesets.md));
 - a 2D-only plan (no 1D reaches);
 - exactly one 2D flow area;
 - the diffusion-wave equation set;
@@ -55,13 +55,18 @@ output does not change.
 "qualified_form": {
   "switch": "route::admitted::RAIN_COURANT",
   "rule_set": "HEC-RAS 7.0",
-  "form": "qualified only on HEC-RAS 7.0 2D-only diffusion-wave plans with one 2D area, no structures other than qualified gated same-mesh connections, and no storage areas",
+  "form": "qualified only on HEC-RAS 7.0 and 6.6 2D-only diffusion-wave plans with one 2D area, no structures other than qualified gated same-mesh connections, and no storage areas",
   "evidence": "Chippewa_2D p02, L2 against HEC-RAS 7.0.2 (docs/2d-rain-adaptive.md)"
 }
 ```
 
-**Scope caveat.** The evidence is HEC example projects. Admission of large regional plans
-rests on it until the large-watershed coverage comparison is in ([known-gaps.md](known-gaps.md)).
+**Scope caveat.** The evidence for admission is HEC example projects. The first large-watershed
+comparison is in, on Linux x86_64 for a fixed step with gridded rain and a curve-number layer, and
+it is not L2: on an 87k-cell watershed mesh 0.03% to 0.12% of the cells differ from HEC-RAS 7.0.2
+by more than 0.01 ft at some output time, with flow, volume and every peak water surface inside the
+L2 bounds. HEC-RAS on two cores leaves the same bound against its own one-core run in 0.07% of
+the cells ([Linux qualification](linux-qualification.md#rain-on-grid)). Large plans inside the form still
+run by default; check such results against HEC-RAS ([known-gaps.md](known-gaps.md)).
 
 Remaining differences, and what L1 needs:
 
@@ -127,7 +132,8 @@ re-solved the eight bundles on the Windows test host with `--solver mkl --thread
 native comparison, so the L2 verdicts above carry over unchanged. The four 6.6 variants behave as
 documented: `66_fixed_rain`, `66_adapt_rain` and `66_adapt_norain` are refused with
 `event.2d_rainfall` or `plan.2d_adaptive_time_step`, and the 6.6 plan without rain or Courant
-stepping solves.
+stepping solves. Since 2026-12-26 the 6.6 rule set admits the first three by default too: each is L2
+against its own HEC-RAS 6.6 native ([rulesets.md](rulesets.md#66-qualification-on-2026-12-26)).
 
 **Edge cases.** None of these needs a typed refusal, because each stays inside the L2 tolerances
 and each has a cause documented above.
@@ -139,7 +145,7 @@ and each has a cause documented above.
 | `Maximum Face Courant` differs by up to 0.133 on 7 faces (rain plus Courant) | `adapt_rain` and variants | Tolerance edge case. Native compares the Courant number with the stored time in days (ND-1, reproduced), so an ulp difference in `2D Max Courant` changes which step's record a face keeps. Not a water-surface or flow difference. |
 | `Cell Cumulative Precipitation Depth` one float32 ulp in some cells | `fixed_rain` | Tolerance edge case; native appears to accumulate in single precision. |
 | Hydrograph instants between steps | Adaptive stepping | Snap thresholds lie in [6.818, 8.182) s and [5.455, 6.818) s (see "Still to establish"). No row disagreement in 224 off-grid instants of `b20s_o1m`. |
-| Platform | Evidence is Windows, oneMKL, Intel libm | Other platforms and solvers report `unqualified` through the accuracy-tier table. |
+| Platform | Evidence is Windows, oneMKL, Intel libm | On Linux x86_64 a rain solve reports `unqualified` and a Courant solve without rain reports L2, with oneMKL and with faer ([Linux qualification](linux-qualification.md)). Other platforms and solvers report `unqualified` through the accuracy-tier table. |
 
 **Reported tier.** The route entry for `2d_diffusion_wave` / `mkl` / Windows is L1, and its
 rows contain no rain or Courant solve. A solve that uses `event.2d_rainfall` or
@@ -153,12 +159,21 @@ evidence is Chippewa_2D only. A large-watershed reference is pending: the candid
 plan is a SWE-ELM plan, so it does not supply a diffusion-wave rain and Courant reference, and a
 diffusion-wave large-watershed reference needs its own native run.
 
+A fixed-step diffusion-wave reference of that size now exists: two rain events with a curve-number
+layer on an 87k-cell watershed mesh, run by HEC-RAS 7.0.2 on Linux. The engine on Linux is not L2
+against them. With oneMKL and with faer, 95 and 102 of 87,096 cells are over 0.01 ft on one event
+and 32 and 28 of 87,097 on the other; flow, volume and every peak water surface are within L2.
+HEC-RAS on two cores leaves the same bound against its own one-core run in 61 cells of the first
+event, and in 121 cells when half of the rain depths move by one unit in the last place
+([Linux qualification](linux-qualification.md#rain-on-grid)). A large-watershed reference with
+Courant stepping is still pending.
+
 ## Area precipitation hydrograph: the first ordinate
 
 An area-wide precipitation hydrograph (`bc.2d_precipitation_hydrograph`, see
-[known gaps](known-gaps.md#input-admitted-on-request)) is a HEC-DSS `PER-CUM` series: each
-ordinate holds the depth that fell in the period ending at its time. Like HEC-RAS 7.0.2, the
-engine reads no depth from the first ordinate (row 0) in the two admitted forms:
+[known gaps](known-gaps.md#input-admitted-on-request)) stores period depths at elapsed-day
+ordinates. HEC-RAS 7.0.2 ignores the depth in row 0 of a regular record. The timing of that
+row determines which periods the subsequent rows cover.
 
 - **Row 0 at the simulation start (`t0 = t_start`).** The period that ends at row 0 lies before
   the run, so there is no preceding interval to rain over. Ignoring row 0 is the standard
@@ -169,26 +184,46 @@ engine reads no depth from the first ordinate (row 0) in the two admitted forms:
   12070205, a 1-minute record that starts at 1 min) has this form: its one-core HEC-RAS 7.0.2
   results with row 0 at 0.0 in, at 0.5 in and as published (0.0012060 in) are L1 against each
   other on 141 of 141 datasets (three-way native ablation).
-
-A wet row 0 at any later start is not verified and stays refused
-(`bc.precip_hydrograph_out_of_scope`).
+- **Row 0 more than one interval late.** Row 1 still sets the rate from simulation start.
+  To keep the lead dry, set row 1 to zero and give the first wet interval its own ending row.
+  Changing the compiled `Start Date` alone does not shift the ordinates.
 
 Because HEC-RAS 7.0.2 drops a depth in row 0 silently, `solve` prints a non-fatal warning on
 stderr and lists it under `warnings` in its receipt whenever row 0 is not zero (`|row 0| > 0`).
-The warning changes nothing else: the results HDF is bitwise the same with and without it. If the
-depth in row 0 is meant to fall inside the run, prepend a row of 0 in at the simulation start: the
-record then starts at `t_start`, and the former row 0 becomes row 1, which is read.
+To retain an intended first depth, include a zero ordinate one interval before it and
+include that period in the simulation.
+
+## Rain at the record edges
+
+For a gridded `PER-CUM` record the first period begins one grid interval before the first
+timestamp. Cumulative depth is zero up to that start and constant after the last timestamp.
+A step across either edge receives just the rain that falls inside the record. Grid times are
+stored in binary32 hours, so a nominally aligned step can include a very small overlap.
+
+For a regular area record, fixed and Courant steps take the whole rate from the first row
+`k >= 1` whose time is at or after the step end in binary32 hours. A step ending exactly on
+the last timestamp receives that rate. Every step ending later is dry, including a step that
+began inside the final period. An `INST-VAL` label on the same compiled area table gave the
+same result. This check covers the compiled table only.
+
+On Chippewa_2D p02 with 2-minute fixed steps, moving the end of a 5-minute, 0.5-inch final
+period to minute 61 gave 0.1 inch of gridded rain and zero area rain on the step from minute
+60 to 62. In the delayed area case, row 1 held 0.0625 inch over 5 minutes, giving 0.375 inch
+in the first half hour. With row 1 zero the entire lead was dry. The one-core HEC-RAS 6.6
+and 7.0.2 runs agreed on all saved precipitation depths in the shared probes. For the
+7.0.2 curve-number cases both gross and excess depth stayed flat through the dry tail.
+See [the comparison results](rain-tail-parity.md).
 
 ## Stages
 
 | Stage | Feature | Refusal key | 7.0.2 | 6.6 |
 |---|---|---|---|---|
-| a1 | Gridded rainfall, infiltration off, fixed step | `event.2d_rainfall` | L2 on Chippewa (WSE, flow, volume bitwise); residual last bits open; admitted by default in the qualified form | — |
-| a2 | Courant-controlled stepping | `plan.2d_adaptive_time_step` | 122/123 without rain (summary Courant envelope open); WSE bitwise on every variant; admitted by default in the qualified form | — |
+| a1 | Gridded rainfall, infiltration off, fixed step | `event.2d_rainfall` | L2 on Chippewa (WSE, flow, volume bitwise); residual last bits open; admitted by default in the qualified form | L2 on Chippewa; admitted by default in the qualified form |
+| a2 | Courant-controlled stepping | `plan.2d_adaptive_time_step` | 122/123 without rain (summary Courant envelope open); WSE bitwise on every variant; admitted by default in the qualified form | L2 on Chippewa with the step clock bitwise, with and without rain; admitted by default in the qualified form |
 | a3 | Reference-line output | `geometry.2d_reference_output` | not started | — |
 | b | Rainfall with infiltration (curve number, then deficit and constant) | `geometry.2d_infiltration` | curve number: L2 on Chippewa (WSE, infiltration bitwise; excess within 2e-17 in), [2d-infiltration.md](2d-infiltration.md); curve number under Courant stepping (run shorter than the reset time, no percent impervious): L2 on Chippewa (WSE, flow and loss series bitwise), admitted by default; percent impervious beside curve number: L2 on two Chippewa derivations (excess within 1e-17 in); deficit and constant: engine rules in place, refused until native references | — |
 | c | Connection inside one 2D area | gated same-mesh connections by default (`SAME_MESH_GATED_*` cells); weir-only ones with `geometry.same_mesh_experimental` (two-mesh and storage-area connections: `route.model_rejected`) | stock BaldEagle p06 and its derivations with rain, loss layers or Courant stepping taken out are L2; derived p03 with Courant stepping after its 20 h initial ramp fails on 6 cycling cells and needs the opt-in, [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
-| d | Multi-threaded 2D on Linux | — | not started | — |
+| d | Multi-threaded 2D on Linux | — | diffusion wave: graded on two threads against the Linux solver of HEC-RAS; BaldEagle p18 and p06 and Chippewa_2D (fixed and Courant) give the same bytes at 1, 2 and 4 threads, [linux-qualification.md](linux-qualification.md#thread-count). SWE-ELM: not started | — |
 
 ## Public references
 
@@ -464,8 +499,7 @@ Further native rules found while matching:
 ### Arithmetic rules
 
 These rules are our own, and their constants are assumptions until HEC-RAS results confirm them.
-Some rules were identified by inspecting HEC-RAS program files and its behavior while running, then
-checked against HEC-RAS results. The results that check each rule are named with it.
+The results that check each rule are named with it.
 
 - **Rain** (`precipitation.rs`, both rule sets): record times in binary32 hours with
   one extrapolated time before the first record; grid cumulative depths in binary32 (the
@@ -500,7 +534,7 @@ yet. Set a variable to `1` to turn its rule on. Only the diffusion-wave 2D engin
 | `FAST_UNSTEADY_2D_RAIN_AFTER_BOUNDARY_TERMS` | A cell's rain joins its volume balance after every boundary term instead of before them. |
 | `FAST_UNSTEADY_2D_COURANT_FACE_VELOCITY` | For the Courant number only: a closed perimeter face carries a velocity while its cell drains below the face invert, a normal-depth face uses its normal-depth flow, and a flow-line face uses the binary32 velocity. |
 | `FAST_UNSTEADY_2D_COURANT_STEP_FROM_HOURS` | A Courant step in seconds is its step in hours times 3600. |
-| `FAST_UNSTEADY_2D_COURANT_LADDER_EDGES` | A Courant number equal to the minimum counts as low; a step in which nothing moves does not; a count to double of 101 or more reads as 0, and 0 doubles at once; the last step also takes a remainder of up to a quarter of itself. |
+| `FAST_UNSTEADY_2D_COURANT_LADDER_EDGES` | A Courant number equal to the minimum counts as low; a step in which nothing moves does not (under the HEC-RAS 6.6 rule set it never does, with or without the switch: [rulesets.md](rulesets.md#rule-differences)); a count to double of 101 or more reads as 0, and 0 doubles at once; the last step also takes a remainder of up to a quarter of itself. |
 | `FAST_UNSTEADY_2D_RAIN_SUM_ORDER` | The rain volume is added cell by cell, and each rain interpolation sum runs over two lanes. |
 
 A result made with a switch on is for qualification only.

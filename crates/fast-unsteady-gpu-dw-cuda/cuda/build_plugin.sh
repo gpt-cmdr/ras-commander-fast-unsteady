@@ -112,14 +112,29 @@ fi
 # The SWE engine reproduces the CPU's binary64 arithmetic operation by operation, so its file is
 # compiled on its own without multiply-add contraction (-fmad=false); the other files keep theirs.
 SWE_OBJ="$(mktemp /tmp/swe_vram_engine_XXXXXX.o)"
-trap 'rm -f "${SWE_OBJ}" "${FIX_HDR:-}"' EXIT
+IO_OBJ="$(mktemp /tmp/gpu_io_stream_XXXXXX.o)"
+trap 'rm -f "${SWE_OBJ}" "${IO_OBJ}" "${FIX_HDR:-}"' EXIT
 nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" -fmad=false \
     -Xcompiler -fPIC -Xcompiler -ffp-contract=off -c swe_vram_engine.cu -o "${SWE_OBJ}"
+nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" -fmad=false \
+    -Xcompiler -fPIC -Xcompiler -ffp-contract=off -c gpu_io_stream.cu -o "${IO_OBJ}"
 nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" \
     -Xcompiler -fPIC -shared \
-    agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu "${SWE_OBJ}" -o libfast_unsteady_gpu_agmg.so
+    agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu "${SWE_OBJ}" "${IO_OBJ}" -o libfast_unsteady_gpu_agmg.so
 
 echo "Built: ${SCRIPT_DIR}/libfast_unsteady_gpu_agmg.so"
+
+# The file exports exactly the functions agmg_plugin.h declares.
+if command -v nm >/dev/null 2>&1; then
+    declared="$(grep -oE '\bfu_gpu_[a-z0-9_]+\(' agmg_plugin.h | tr -d '(' | sort -u)"
+    exported="$(nm -D --defined-only libfast_unsteady_gpu_agmg.so | grep -oE '\bfu_gpu_[a-z0-9_]+$' | sort -u)"
+    if [ "${declared}" != "${exported}" ]; then
+        echo "ERROR: the exports differ from agmg_plugin.h (< declared, > exported):" >&2
+        diff <(echo "${declared}") <(echo "${exported}") >&2 || true
+        exit 1
+    fi
+    echo "Exports: $(echo "${exported}" | wc -l) functions, as declared in agmg_plugin.h"
+fi
 
 if command -v g++ >/dev/null 2>&1 && [ -f test_c_abi.cpp ]; then
     g++ -O3 -std=c++17 test_c_abi.cpp \
@@ -135,12 +150,24 @@ if [ -f test_cert_rtz.cu ]; then
     echo "Built: ${SCRIPT_DIR}/test_cert_rtz"
 fi
 
+if [ -f test_device_setup.cu ]; then
+    # Includes agmg_plugin.cu to compare its host and device hierarchy builders.
+    nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" test_device_setup.cu -o test_device_setup
+    echo "Built: ${SCRIPT_DIR}/test_device_setup"
+fi
+
 if command -v g++ >/dev/null 2>&1 && [ -f test_dw_vram.cpp ]; then
     g++ -O3 -std=c++17 test_dw_vram.cpp \
         -L"${SCRIPT_DIR}" -lfast_unsteady_gpu_agmg \
         -Wl,-rpath,'$ORIGIN' \
         -o test_dw_vram
     echo "Built: ${SCRIPT_DIR}/test_dw_vram"
+fi
+
+if [ -f test_gpu_io_stream.cu ]; then
+    # Compiles gpu_io_stream.cu in, as an engine library of its own would.
+    nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" -fmad=false test_gpu_io_stream.cu -o test_gpu_io_stream
+    echo "Built: ${SCRIPT_DIR}/test_gpu_io_stream"
 fi
 
 if command -v g++ >/dev/null 2>&1 && [ -f test_session_scheduler.cpp ]; then
@@ -153,15 +180,42 @@ if command -v g++ >/dev/null 2>&1 && [ -f test_pg_host_cholesky.cpp ]; then
     echo "Built: ${SCRIPT_DIR}/test_pg_host_cholesky"
 fi
 
-if command -v g++ >/dev/null 2>&1 && [ -f test_rebuild_backoff.cpp ]; then
-    g++ -O2 -std=c++17 test_rebuild_backoff.cpp -o test_rebuild_backoff
-    echo "Built: ${SCRIPT_DIR}/test_rebuild_backoff"
+# Host-only unit tests.
+if command -v g++ >/dev/null 2>&1; then
+    for t in test_rebuild_backoff test_env_settings test_device_scope; do
+        g++ -O2 -std=c++17 "${t}.cpp" -o "${t}"
+        echo "Built: ${SCRIPT_DIR}/${t}"
+    done
 fi
 
-if command -v g++ >/dev/null 2>&1 && [ -f test_swe_vram.cpp ]; then
-    g++ -O3 -std=c++17 test_swe_vram.cpp \
-        -L"${SCRIPT_DIR}" -lfast_unsteady_gpu_agmg \
-        -Wl,-rpath,'$ORIGIN' \
-        -o test_swe_vram
-    echo "Built: ${SCRIPT_DIR}/test_swe_vram"
+# Mode 2 (opt-in, non-parity physics) is quarantined from the files above: its own translation unit,
+# its own C ABI prefix (fu_gpu_m2_*) and its own library. It shares no header with them, and it is
+# compiled on its own without multiply-add contraction (-fmad=false). FU_M2_FMAD_PROBE=1 also
+# builds a copy with contraction allowed, for the test that shows the results do not depend on it.
+if [ -f swe_mode2_engine.cu ]; then
+    nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" -fmad=false \
+        -Xcompiler -fPIC -Xcompiler -ffp-contract=off -Xcompiler -fvisibility=hidden -shared \
+        swe_mode2_engine.cu -o libfast_unsteady_gpu_mode2.so
+    echo "Built: ${SCRIPT_DIR}/libfast_unsteady_gpu_mode2.so"
+    if [ "${FU_M2_FMAD_PROBE:-0}" = "1" ]; then
+        nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" -fmad=true -DFU_M2_FMAD=1 \
+            -Xcompiler -fPIC -Xcompiler -ffp-contract=off -Xcompiler -fvisibility=hidden -shared \
+            swe_mode2_engine.cu -o libfast_unsteady_gpu_mode2_fmad.so
+        echo "Built: ${SCRIPT_DIR}/libfast_unsteady_gpu_mode2_fmad.so"
+    fi
+    if command -v g++ >/dev/null 2>&1 && [ -f test_swe_mode2.cpp ]; then
+        g++ -O2 -std=c++17 -ffp-contract=off test_swe_mode2.cpp \
+            -L"${SCRIPT_DIR}" -lfast_unsteady_gpu_mode2 \
+            -Wl,-rpath,'$ORIGIN' \
+            -o test_swe_mode2
+        echo "Built: ${SCRIPT_DIR}/test_swe_mode2"
+    fi
+fi
+
+# The local-time-stepping engine of Mode 2, on the same terms: a library of its own (fu_gpu_m2_lts_*).
+if [ -f swe_mode2_lts.cu ]; then
+    nvcc -O3 -std=c++17 "${GENCODE[@]}" "${NVCC_EXTRA[@]}" -fmad=false \
+        -Xcompiler -fPIC -Xcompiler -ffp-contract=off -Xcompiler -fvisibility=hidden -shared \
+        swe_mode2_lts.cu -o libfast_unsteady_gpu_mode2_lts.so
+    echo "Built: ${SCRIPT_DIR}/libfast_unsteady_gpu_mode2_lts.so"
 fi

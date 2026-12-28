@@ -105,12 +105,10 @@ impl ConnectionRow {
         self.use_rc_family.is_some_and(|v| v != 0.0) && self.rc_count == Some(0.0)
     }
 
-    /// Whether the connection only overflows through the mesh faces: no gates, no culverts and
-    /// `Use 2D for Overflow`.
-    fn is_mesh_overflow(&self) -> bool {
-        self.gate_groups == Some(0.0)
-            && self.culvert_groups == Some(0.0)
-            && self.use_2d_for_overflow == Some(1.0)
+    /// Neither gates nor culverts: the connection passes water over its crest alone, through the
+    /// mesh faces or by the weir equation.
+    fn is_overflow_only(&self) -> bool {
+        self.gate_groups == Some(0.0) && self.culvert_groups == Some(0.0)
     }
 }
 
@@ -468,14 +466,11 @@ fn connection_disqualifiers(
     match plan.equation_sets.as_slice() {
         [e] if e == "Diffusion Wave" => {}
         // The crest sections replace the face tables, which the SWE-ELM face equations read too.
-        [e] if e == "SWE-ELM" && row.is_mesh_overflow() => {}
+        [e] if e == "SWE-ELM" && row.is_overflow_only() && plan.ruleset == RuleSet::Hecras70 => {}
+        [e] if e == "SWE-ELM" && row.is_overflow_only() => out.push(
+            "2D Equation Set SWE-ELM under the HEC-RAS 6.6 rule set (diffusion wave only)".into(),
+        ),
         sets => out.push(format!("2D Equation Set {sets:?} (diffusion wave only)")),
-    }
-    if plan.ruleset != RuleSet::Hecras70 {
-        out.push(format!(
-            "rule set {} (HEC-RAS 7.0 only)",
-            plan.ruleset.name()
-        ));
     }
     out
 }
@@ -556,6 +551,35 @@ pub const COURANT_AFTER_RAMP: &str = "a gated connection under Courant stepping 
 /// opt-in keeps such a plan from running by default on that evidence alone.
 pub const ENERGY_REFERENCE: &str = "weir and gate heads from the energy grade (Use WS for Weir Reference = 0) run as water-surface heads, which HEC-RAS 7.0.2 takes for both settings on a diffusion-wave mesh";
 
+/// Why a gated connection of a HEC-RAS 6.6 plan that starts with an initial-condition ramp-up needs
+/// the opt-in, on a fixed step too: BaldEagle p03 differs from HEC-RAS 6.6 by up to 0.65 ft on three
+/// cells beside the gate, from the small difference that ramp-up leaves at time zero
+/// (docs/rulesets.md).
+pub const HECRAS_66_AFTER_RAMP: &str = "a gated connection of a HEC-RAS 6.6 plan after an initial-condition ramp-up is not at L2 against HEC-RAS 6.6";
+
+/// Why a connection that fits the form still needs the opt-in, if it does. `energy_reference`: its
+/// weir or gate heads are set to the energy grade ([`ENERGY_REFERENCE`]).
+///
+/// Every HEC-RAS 6.6 compile writes `Use WS for Weir Reference = 0`, and on a diffusion-wave mesh
+/// its results are those of the water-surface heads: BaldEagle p06 under the 6.6 rule set is L2
+/// against HEC-RAS 6.6 (0.00012 ft). So the setting alone holds back no gated 6.6 connection.
+fn opt_in_reason(
+    ruleset: RuleSet,
+    gated: bool,
+    energy_reference: bool,
+    ramp: bool,
+    courant: bool,
+) -> Option<&'static str> {
+    let hecras66 = ruleset == RuleSet::Hecras66;
+    if gated && ramp && hecras66 {
+        return Some(HECRAS_66_AFTER_RAMP);
+    }
+    if gated && ramp && courant {
+        return Some(COURANT_AFTER_RAMP);
+    }
+    (energy_reference && !(gated && hecras66)).then_some(ENERGY_REFERENCE)
+}
+
 /// Whether some 2D area of the plan starts with an initial-condition ramp-up
 /// (`2D Initial Conditions Ramp Up Time (hrs)` above 0).
 fn initial_ramp(parameters: &BTreeMap<String, Value>) -> bool {
@@ -563,6 +587,15 @@ fn initial_ramp(parameters: &BTreeMap<String, Value>) -> bool {
         Some(Value::Floats(hours)) => hours.iter().any(|&h| h > 0.0),
         Some(value) => value.as_f64().is_some_and(|h| h > 0.0),
         None => false,
+    }
+}
+
+/// `Use Momentum` of a gate group whose table lacks the column: 0 under the HEC-RAS 6.6 rule set,
+/// unknown under 7.0, where every compile writes it.
+fn absent_momentum(ruleset: RuleSet) -> Option<f64> {
+    match ruleset {
+        RuleSet::Hecras66 => Some(0.0),
+        RuleSet::Hecras70 => None,
     }
 }
 
@@ -666,8 +699,8 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         two_d_only: parameters.get("2D Only").and_then(Value::as_text) == Some("True"),
         ruleset: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
     };
-    let courant_after_ramp =
-        crate::adaptive::NativeCourantControls::read(h)?.is_some() && initial_ramp(parameters);
+    let courant = crate::adaptive::NativeCourantControls::read(h)?.is_some();
+    let ramp = initial_ramp(parameters);
     let mut out = Vec::new();
     for (i, item) in fields.iter().enumerate() {
         let same_mesh =
@@ -731,7 +764,9 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
                 let detail = GateDetail {
                     name,
                     height: at(height, g),
-                    use_momentum: at(momentum, g),
+                    // Rule: a 6.6 plan HDF has no such column, because the option is newer
+                    // than HEC-RAS 6.6; its gates never use it.
+                    use_momentum: at(momentum, g).or(absent_momentum(plan.ruleset)),
                     use_rehbok: at(rehbok, g),
                     use_kindsvater_carter: at(kindsvater, g),
                     spillway_shape: texts(shape, g),
@@ -760,11 +795,7 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         let energy_reference = !curve
             && row.use_ws_for_weir_reference == Some(0.0)
             && (gated || row.use_2d_for_overflow == Some(0.0));
-        let opt_in_reason = if gated && courant_after_ramp {
-            Some(COURANT_AFTER_RAMP)
-        } else {
-            energy_reference.then_some(ENERGY_REFERENCE)
-        };
+        let opt_in_reason = opt_in_reason(plan.ruleset, gated, energy_reference, ramp, courant);
         let opt_in_only = row.has_empty_rc_family() || curve || opt_in_reason.is_some();
         let classified = Classified {
             disqualifiers: reasons,
@@ -884,6 +915,22 @@ mod tests {
     }
 
     #[test]
+    fn a_gated_hecras66_connection_needs_the_opt_in_only_after_a_ramp() {
+        let reason =
+            |ruleset, gated, ramp, courant| opt_in_reason(ruleset, gated, true, ramp, courant);
+        let (h66, h70) = (RuleSet::Hecras66, RuleSet::Hecras70);
+        // BaldEagle p06 (Courant stepping, no ramp-up) and p03 (20 h ramp-up, fixed step).
+        assert_eq!(reason(h66, true, false, true), None);
+        assert_eq!(reason(h66, true, true, false), Some(HECRAS_66_AFTER_RAMP));
+        // Without a gate, and under the 7.0 rules, the setting keeps its opt-in.
+        assert_eq!(reason(h66, false, false, false), Some(ENERGY_REFERENCE));
+        assert_eq!(reason(h70, true, false, true), Some(ENERGY_REFERENCE));
+        assert_eq!(reason(h70, true, true, false), Some(ENERGY_REFERENCE));
+        assert_eq!(reason(h70, true, true, true), Some(COURANT_AFTER_RAMP));
+        assert_eq!(opt_in_reason(h70, true, false, true, false), None);
+    }
+
+    #[test]
     fn refusal_key_is_stable() {
         assert_eq!(REFUSAL_KEY, "geometry.same_mesh_connection");
         assert_eq!(UNQUALIFIED_KEY, "geometry.same_mesh_experimental");
@@ -993,7 +1040,8 @@ mod tests {
         }
     }
 
-    /// SWE-ELM takes the overflow-only connection; gates and culverts stay diffusion wave only.
+    /// SWE-ELM takes a connection without gates and culverts, with either overflow method; gates
+    /// and culverts stay diffusion wave only, and so do weir heads from the energy grade.
     #[test]
     fn swe_elm_fits_only_without_outlets() {
         let plan = PlanContext {
@@ -1007,13 +1055,28 @@ mod tests {
         };
         assert!(classified(&overflow, &[], &plan).is_qualified());
         assert!(!classified(&qualified_row(), &[SLUICE], &plan).is_qualified());
+        let equation = ConnectionRow {
+            use_2d_for_overflow: Some(0.0),
+            ..overflow.clone()
+        };
+        let weir = classified(&equation, &[], &plan);
+        assert!(weir.is_qualified(), "{:?}", weir.disqualifiers);
+        assert_eq!(weir.key(), UNQUALIFIED_KEY);
+        let energy = ConnectionRow {
+            use_ws_for_weir_reference: Some(0.0),
+            ..equation
+        };
+        let refused = classified(&energy, &[], &plan);
+        assert_eq!(
+            refused.disqualifiers.len(),
+            1,
+            "{:?}",
+            refused.disqualifiers
+        );
+        assert!(refused.disqualifiers[0].contains("energy grade"));
         for row in [
             ConnectionRow {
                 culvert_groups: Some(1.0),
-                ..overflow.clone()
-            },
-            ConnectionRow {
-                use_2d_for_overflow: Some(0.0),
                 ..overflow.clone()
             },
             ConnectionRow {
@@ -1210,15 +1273,6 @@ mod tests {
                 },
                 "2D Equation Set [\"SWE-ELM\"] (diffusion wave only)",
             ),
-            (
-                qualified_row(),
-                vec![SLUICE],
-                PlanContext {
-                    ruleset: RuleSet::Hecras66,
-                    ..plan.clone()
-                },
-                "rule set hecras_6_6 (HEC-RAS 7.0 only)",
-            ),
         ];
         for (row, gates, plan, expected) in cases {
             let c = classified(&row, &gates, &plan);
@@ -1229,6 +1283,38 @@ mod tests {
                 format!("{} (same-mesh in BaldEagleCr): {expected}", row.name)
             );
         }
+    }
+
+    /// A HEC-RAS 6.6 gate table has no `Use Momentum` column; a 7.0 one without it stays refused.
+    #[test]
+    fn a_missing_use_momentum_column_reads_as_off_only_under_hecras66() {
+        assert_eq!(absent_momentum(RuleSet::Hecras66), Some(0.0));
+        assert_eq!(absent_momentum(RuleSet::Hecras70), None);
+    }
+
+    /// The 6.6 rule set takes the same connection forms as 7.0.
+    #[test]
+    fn the_qualified_row_fits_under_hecras66() {
+        let plan = PlanContext {
+            ruleset: RuleSet::Hecras66,
+            ..dw_plan()
+        };
+        assert!(disqualifiers(&qualified_row(), &[SLUICE], &plan).is_empty());
+        // SWE-ELM overflow is graded under the 7.0 rule set only.
+        let overflow = ConnectionRow {
+            gate_groups: Some(0.0),
+            ..qualified_row()
+        };
+        let swe = |ruleset| PlanContext {
+            equation_sets: vec!["SWE-ELM".into()],
+            ruleset,
+            ..dw_plan()
+        };
+        assert!(disqualifiers(&overflow, &[], &swe(RuleSet::Hecras70)).is_empty());
+        assert_eq!(
+            disqualifiers(&overflow, &[], &swe(RuleSet::Hecras66)),
+            ["2D Equation Set SWE-ELM under the HEC-RAS 6.6 rule set (diffusion wave only)"]
+        );
     }
 
     #[test]

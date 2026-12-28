@@ -12,7 +12,8 @@
 //! its printed values: the saved stations are the printed stations less the printed first
 //! station (`Starting Weir Sta`). It cross-checks the record against the geometry HDF:
 //!
-//! - the face points equal `Geometry/Structures/Default Weir Connectivity` on both sides;
+//! - the face points equal `Geometry/Structures/Default Weir Connectivity` on both sides (a
+//!   HEC-RAS 6.6 plan HDF has no such table, so this check is 7.0's only);
 //! - each printed station agrees with the HDF station to the print precision;
 //! - consecutive face points bound one interior mesh face;
 //! - the headwater cell is the face's cell to the right of the centerline direction (first to
@@ -23,6 +24,7 @@
 //! each face) is decided against native outputs at gate C2.
 
 use crate::geometry::{FlowArea, Geometry};
+use crate::weir_connectivity::WeirConnectivityTable;
 use fast_unsteady_bundle::Bundle;
 
 const STRUCTURES: &str = "Geometry/Structures";
@@ -125,10 +127,9 @@ impl SameMeshLayout {
             return Ok(Vec::new());
         }
         let nodes = h.compound_number(&attributes, "SNN ID")?;
-        let connectivity = format!("{STRUCTURES}/Default Weir Connectivity");
-        let ids = h.compound_number(&connectivity, "SID")?;
-        let tags = h.compound_strings(&connectivity, &["HW/TW", "RS/FP"])?;
-        let hdf_stations = h.compound_f32(&connectivity, "Station")?;
+        // A 6.6 plan HDF has no such table: the map is the sidecar's own there, and the mesh
+        // checks below (interior faces, right/left cells) are what cross-checks the record.
+        let connectivity = WeirConnectivityTable::read(bundle)?;
         let (gate_names, gate_ids) = if h.exists(GATES)? {
             (
                 h.compound_strings(GATES, &["Name"])?,
@@ -162,20 +163,8 @@ impl SameMeshLayout {
                 .position(|a| a.name == fields[id][2])
                 .ok_or_else(|| format!("{name}: unknown 2D area {:?}", fields[id][2]))?;
             let record = Record::find(&lines, &name)?;
-            let hdf_map = |side: &str| -> Result<Vec<(usize, f32)>, String> {
-                tags.iter()
-                    .zip(&ids)
-                    .zip(&hdf_stations)
-                    .filter(|&((tag, &sid), _)| sid == id as f64 && tag[0] == side)
-                    .map(|((tag, _), &station)| {
-                        tag[1]
-                            .parse::<usize>()
-                            .map(|point| (point, station))
-                            .map_err(|_| format!("{name}: invalid {side} face point {:?}", tag[1]))
-                    })
-                    .collect()
-            };
-            let (hw_map, tw_map) = (hdf_map("HW")?, hdf_map("TW")?);
+            let hw_map = connectivity.side(id, &name, "HW")?;
+            let tw_map = connectivity.side(id, &name, "TW")?;
             for (side, map, points, stations) in [
                 ("HW", &hw_map, &record.hw_points, &record.hw_stations),
                 ("TW", &tw_map, &record.tw_points, &record.tw_stations),

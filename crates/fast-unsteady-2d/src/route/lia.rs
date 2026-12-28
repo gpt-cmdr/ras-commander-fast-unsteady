@@ -152,6 +152,7 @@ pub(crate) fn refusal_of(bundle: &Bundle) -> Result<Option<Refusal>, String> {
 pub(crate) fn admission(bundle: &Bundle) -> Result<Option<QualifiedAdmission>, String> {
     let form = form(bundle)?;
     Ok(form.refusal().is_none().then(|| QualifiedAdmission {
+        rule_set: "HEC-RAS 7.0",
         switch: form.switch().1,
         form: QUALIFIED_FORM,
         evidence: EVIDENCE,

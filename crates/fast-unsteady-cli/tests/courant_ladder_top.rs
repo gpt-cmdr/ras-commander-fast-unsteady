@@ -119,8 +119,9 @@ fn the_ladder_top_runs_without_an_opt_in_and_records_no_unqualified_feature() {
             "{bundle:?}: {}",
             solved["unqualified_features_used"]
         );
-        // `engine_report.accuracy_tier` is not checked: on Linux with `powf: Rust` every solve
-        // reports "unqualified" there, the platform's numeric tier, whatever the plan uses.
+        // `engine_report.accuracy_tier` is not checked: it is the tier of the platform's
+        // entry for the features of the plan (docs/linux-qualification.md), not a property of
+        // the ladder.
         assert!(
             !stderr.contains("unqualified feature used"),
             "{bundle:?}: {stderr}"

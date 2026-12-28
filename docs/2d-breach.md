@@ -70,19 +70,62 @@ The solver carries trigger and pipe-collapse state with the accepted hydraulic s
 As for every storage-to-2D pool run, breach or not, the plan's `Error Percent` adds positive net pool release to the starting mesh volume and external inflow. The release comes from the reported `SA Starting` and `SA Final` volumes. The acre-foot error uses the system balance.
 
 - **Breach face total.** The breach transfer and the other transfers of its receiving face (on p19, two gate openings) are totalled in float32: breach first, then gate openings, then crest spans. That total is the native segment flow; applying the transfers separately in double precision is not.
-- **Open breach.** The trapezoid is cut into the level crest span that holds the breach station: each side slope runs from the crest down to the breach bottom and is clipped where it rises out of the water. Every half-face piece adds to one running float32 discharge and one running flow area, in station order. Fed the native stages, this form matches 644 to 645 of the 646 fully formed open rows of p19 (side slope 0.5) on the native flow area; a cut taken from the water surface instead matches 197. In the full run 636 of 646 fully formed rows match bit for bit.
+- **Open breach.** The trapezoid is cut into the level crest span that holds the breach station: each side slope runs from the crest down to the breach bottom and is clipped where it rises out of the water. The tail water is not clipped with it ([below](#tail-water-of-a-partly-dry-side)). Every half-face piece adds to one running float32 discharge and one running flow area, in station order. Fed the native stages, this form matches 644 to 645 of the 646 fully formed open rows of p19 (side slope 0.5) on the native flow area; a cut taken from the water surface instead matches 197. In the full run 636 of 646 fully formed rows match bit for bit.
 - **Limit.** The full cut must lie within one level crest span (station plus or minus the final half-width and the final side slope over the crest height).
+
+### Tail water of a partly dry side
+
+A crest piece runs between two neighbouring stations of the crest, the face points and the mid-face points. Where a piece slopes out of the water, HEC-RAS 7.0.2 cuts the dry end off the crest and off the head water. The tail water of the submergence ratio stays the mean of the two stages at the ends of the whole piece, dry end included. The same rule holds for a breach out of a storage area or between two meshes, and for a sloping crest without a breach.
+
+Three checks agree, on p19 with the stages of HEC-RAS:
+
+- The left side of the breach runs from station 5556 at the crest to 5600 at the bottom. The submergence that explains its flow puts the tail water at station 5578.1. The middle of the side is 5578.0; the middle of its wet part is about 5593.5.
+- One face-point stage in the segment is not reported. Solved from the flow of one face interval, it gives the flow of the other within 2.3e-6 relative and the reported `Weir Submergence` within 4e-5, at 24 times. With the wet part's tail water the flow is up to 1.2e-4 off.
+- In the full run the largest water-surface difference falls from 0.1113 ft to 0.0004 ft.
+
+p18 does not test the rule, because its breach sides are hardly submerged. No HEC-RAS result with a sloping crest and no breach has been compared.
 
 ## Same mesh
 
-- **Trigger.** The water surface in the head-water cell of the face interval that holds the breach station. On derived p04 the levee's head water falls along the crest, and only the cell stage gives the native start time.
+- **Trigger.** The water surface in the higher of the two cells of the face interval that holds the breach station, whichever side of the connection it is on. On derived p04 the levee's head water falls along the crest, and only the cell stage gives the native start time. As on the other routes, no breach starts in the first step of the run.
 - **Piping, with a gate.** The pipe moves water between the two cells of that interval, beside the gate transfer and relaxed with it. It is evaluated again in every outer iteration, at 0.9 of that iteration's heads and 0.1 of the step's starting heads. Its heads are the connection's face-point stages interpolated to the breach station. `Breaching Variables` reports the stages at the first face point of the interval instead.
 - **Piping, without a gate.** HEC-RAS 7.0.2 reports the pipe's flow in `Breaching Variables`, Total Flow and the segment flow, but moves no water with it. On derived p04 with a slowed Upper Levee breach, every cell water surface and face velocity equals the run without the breach, bit for bit, until the pipe has collapsed, while up to 35 cfs is reported. The engine does the same.
-- **Collapse.** The step in which the pipe reaches the head water carries no breach flow.
-- **Open breach.** From the next step the opening is cut into the crest profile, and the affected mesh faces take new crest tables by the knot rule of [same-mesh connections](same-mesh-connections.md#method). The faces then carry the breach flow with the ordinary diffusion-wave equations. A step reads the opening the step before ended with, and reports its own. The crest does not have to be level: each side runs up until it meets the crest.
+- **Piping in reverse.** Where the tail water stands above the head water, the pipe flows back by the same law, with the tail water as the driving head. Flow and velocity are negative and the area stays positive ([reverse flow through a pipe](#reverse-flow-through-a-pipe)). At level water the flow is zero and the area is still reported.
+- **Collapse.** The pipe opens in the step in which its top reaches the water surface of the higher cell. Under a crest that is itself under water it opens earlier: in the step in which its last top plus the whole growth of the step reaches the crest. Five slow pipes of derived Chippewa_2D p02 (1 to 4 steps long) set that rule. The top never passes the crest: where a step would take it further, it stays at the crest and the bottom takes the rest of the growth. Both rules are for same-mesh breaches only; they are not applied to storage-area, two-mesh or 1D breaches, where nothing has tested it. The step moves no water through the breach. Where water already covers the crest, the breach reports the flow and area of the uncut face in that step.
+- **Open breach.** From the next step the opening is cut into the crest profile, and the affected mesh faces take new crest tables by the knot rule of [same-mesh connections](same-mesh-connections.md#method). The faces then carry the breach flow with the ordinary equations of the plan. With water above the crest, the bottom of the cut decides whether the crest beside the opening still conveys ([water above the crest](#water-above-the-crest)). A step reads the opening the step before ended with, and reports its own. The crest does not have to be level: each side runs up until it meets the crest.
 - **Lowered cell beds.** When the opening cuts a connection face below the bed of a cell beside it, HEC-RAS 7.0.2 takes the cut as that cell's bed. The cell's volume table slides down by the difference at an unchanged water surface, so the run gains that water: 3.56 and 66.41 ac-ft at two steps of derived p03. The output row of the step that ends with the opening counts it already. Beds never rise again.
 - **Faces of a lowered cell.** On every face of the cell the depth of the higher water counts from its lowered bed, while the drop to the other cell stays the one between the two original beds. Face tables do not change. This rule was read off the volume balance of the six cells beside the p03 breach over 582 steps of 30 s. The median residual is 0.02 to 0.15 cfs and the 90th percentile at most 0.37 cfs. Other forms of the rule left residuals of 57 to 223 cfs.
-- **Reported flow.** Breach Flow of an open breach is the sum over the cut faces, without gate flow. Where the water also covers crest beside the opening, only the part of the face's flow area inside the opening counts (an assumption).
+- **Reported flow.** Breach Flow and Breach Flow Area of an open breach are the sums over every face that the present opening reaches, without gate flow. Each face counts whole, as the step read it. A face that the opening has only just reached was still uncut in that step, so its whole crest counts once and the reported flow jumps for one step.
+
+### Reverse flow through a pipe
+
+Compared with one-core HEC-RAS 7.0.2. "Turned" cases are derived plans in which the connection's face points run the other way, so that its head-water and tail-water sides change places:
+
+| Case | Connection | Piping rows with a negative flow | Reverse flow up to | Largest breach flow difference on the piping rows |
+|---|---|---:|---:|---:|
+| Nine Chippewa_2D p02 breaches ([below](#same-mesh-breach-on-swe-elm)) | ungated | 43 | 0.11 cfs | 0.061 cfs |
+| BaldEagle p04, Upper Levee turned, 36 h | ungated | 90 | 106.4 cfs | 0.045 cfs |
+| BaldEagle p03, Sayers Dam turned, trigger at 610 ft, formed over 50 h | gated | 767 | 12,303 cfs | 1.31 cfs |
+| The same, formed over 25 h | gated | 454 | 13,579 cfs | 1.78 cfs |
+
+- **Flow.** The heads, their weights and the 1.25 rule of the weir part are those of forward flow, with the two waters exchanged. The 25 h case passes from the orifice into the weir part before the pipe opens; on those 99 rows the flow is within 0.57 cfs.
+- **Which water counts.** On the turned dam the valley is the head-water side. HEC-RAS starts the breach when the pool reaches the trigger, 20 ft above the valley, and opens the pipe when its top reaches the pool: at 616.3 ft, over a valley at 600.2 ft. The engine opens it in the same step. A turned Chippewa connection also starts its breach at the native step, on both equation sets.
+- **Water surface.** While these two gated pipes flow, the water surface is up to 0.089 ft off, and up to 0.183 ft before the breach starts. The 50 h plan gives the same figures when it is not turned, so this is not an effect of reverse flow. In the weir part every cell is within 0.0007 ft.
+- **Without a gate** the reverse flow moves no water either. On the turned levee every cell stays within 0.00006 ft of HEC-RAS while up to 106 cfs is reported out of the river, and the dry land-side cell stays dry.
+- **First step.** With a trigger of 678 ft, below the 680.4 ft at the start, HEC-RAS starts the Chippewa breach in the second step on both equation sets, and so does the engine.
+
+**Limit: a pipe beside a gate that empties its source cell.** Once the cell the pipe draws from is dry, HEC-RAS moves far less water than the law gives at the cell's bed. The engine does not reproduce this, so the run then stops, in either direction, with `flow through a piping breach out of a dry head-water cell` or `tail-water cell`. Until then two such turned plans match (flow within 0.07 of 37.5 cfs and 0.32 of 28 cfs, water surface within 0.0102 ft). The stop also ends forward runs that went on before, with wrong results. On derived p03 with a low trigger (589 ft, pipe centre 580 ft, formed over 20 h) HEC-RAS reports up to 120 cfs and the engine, without the stop, up to 2,886 cfs, and water surfaces differ by up to 4.8 ft before the pipe opens. The turned form of that plan gives the same figures with the opposite sign, so the gap is not one of reverse flow.
+
+### Water above the crest
+
+HEC-RAS 7.0.2 tabulates a cut face from the bottom of the cut upward, in steps of at least 0.5 ft, until one step reaches the crest top. Above that last knot the face widens only by the part of its profile that is wet at the knot:
+
+- When the last step passes the crest top, the crest beside the opening is wet at the knot, and the whole face conveys. A cut 0.8 ft deep does this.
+- When the last step lands on the crest top exactly, that crest is dry at the knot, and it conveys nothing at any stage. Only the opening does. A cut 1 ft deep into the same crest does this.
+
+A 0.2 ft change in the final bottom elevation can therefore change the flow over the dam a great deal, in HEC-RAS and in the engine alike. It comes from the table, not from the hydraulics.
+
+The rule was read off HEC-RAS 7.0.2 results of derived Chippewa_2D p02, where 6 ft of water stands on the crest, on both equation sets. For ten breaches (100 to 900 ft wide, cut 0.42 to 1.5 ft into the crest), the reported breach flow equals the HEC-RAS face velocity times the area by this rule within 0.15 cfs on every row, at flows up to 1,650 cfs. With the whole face counted always, or the opening alone always, it misses by up to 2,236 and 1,015 cfs.
 
 ## Two mesh
 
@@ -114,23 +157,37 @@ Each row compares one run of the engine (oneMKL, one thread, Linux) with its own
 |---|---|---|---|---|---|---|
 | Same mesh, gated dam | p03, Sayers Dam | stock | 72 of 147 | 0.00995 ft (before the breach) | 3.5 cfs (9.7e-6) | L2 |
 | Same mesh, gated dam | p03, Sayers Dam | every 30 s step | – | 0.0250 ft (before the breach; 14 of 5,281 rows above 0.01 ft; earlier gate coupling, not regraded) | 19.4 cfs (5.3e-5) | L2 fail |
-| Same mesh, ungated levee | p04, Upper Levee | stock | 146 of 274 | 0.0039 ft | 0.11 cfs (2.8e-5) | L2 |
+| Same mesh, ungated levee | p04, Upper Levee | stock | 148 of 274 | 0.0039 ft | 0.11 cfs (2.8e-5) | L2 |
 | Same mesh, ungated levee, formed over 40 h | p04, Upper Levee | every 20 s step | – | 0.0831 ft (8 rows above 0.01 ft) | 15.1 cfs (9.4e-3) | L2 fail |
-| Same mesh, ungated levee, beside a storage-area dam | p02, Upper Levee | stock | 124 of 274 | 0.1653 ft (12 of 721 rows above 0.01 ft) | 281 cfs (2.9e-3) on the dam, which does not breach, and 385 cfs (1.7e-2) on one of its segments; levees 0.2 cfs (1.7e-5) | L2 fail |
-| Storage area to 2D, beside three levee connections | p04, Dam | stock | 141 of 274 | 0.0004 ft | 1.1 cfs (6.2e-5) | L2 |
-| Storage area to 2D | p19, Dam | every 20 s step | 47 of 139 | 0.1113 ft | 2.2 cfs (2.3e-5) | L2 fail |
-| Two mesh | p18, Dam | stock | 105 of 205 | 0.0031 ft | 66.4 cfs (2.2e-4) | L2 |
+| Same mesh, ungated levee, beside a storage-area dam | p02, Upper Levee | stock | 128 of 274 | 0.1653 ft (9 of 721 rows above 0.01 ft, all from the unstable cell at the dam's toe) | 281 cfs (2.9e-3) on the dam, which does not breach, and 385 cfs (1.7e-2) on one of its segments; levees 0.2 cfs (1.7e-5) | L2 fail |
+| Storage area to 2D, beside three levee connections | p04, Dam | stock | 143 of 274 | 0.0004 ft | 1.1 cfs (6.2e-5) | L2 |
+| Storage area to 2D | p19, Dam | stock | 65 of 139 | 0.0001 ft | 0.6 cfs (2.8e-6) | L2 |
+| Storage area to 2D | p19, Dam | every 20 s step | 62 of 139 | 0.0004 ft | 1.4 cfs (6.6e-6) | L2 |
+| Two mesh | p18, Dam | stock | 110 of 205 | 0.0024 ft | 66.4 cfs (2.2e-4) | L2 |
 | Two mesh | p18, Dam | every 20 s step | 105 of 205 | 0.0559 ft (2 of 6,841 rows above 0.01 ft) | 55.0 cfs (1.8e-4) | L2 fail |
 
 The levee runs also need `geometry.same_mesh_crest_above_last_knot`, because faces beside the breach are read above their last knot. The p03 run does not: only the cut face is, by up to 39 ft, and [a cut face is not stopped](same-mesh-connections.md#method).
 
 The grade does not cover the stage columns of `Breaching Variables`. On p03 the tail water reported there, at the breach station, is up to 0.21 ft off before the breach, while the tail-water cells themselves are within 0.005 ft. That face-point stage at low flow is not explained.
 
-The p02 miss is not in the breach. The levee breach starts in the same minute (2269) as in HEC-RAS, and its flow stays within 0.22 cfs of up to 12,916 cfs. The difference is at the dam, earlier in the run:
+The p02 miss is not in the breach. The levee breach starts in the same minute (2269) as in HEC-RAS, and its flow stays within 0.22 cfs of up to 12,916 cfs. The difference is at the dam, earlier in the run, and it is an instability that a shorter step removes ([below](#p02-with-a-shorter-step)):
 
-- **Minutes 1355 to 1395.** One spillway segment stopped flowing back into the pool half an hour earlier. From minute 1354 its flow swings by up to 300 cfs between one-minute rows in HEC-RAS 7.0.2 itself (1,274 to 759 cfs) and in the engine alike, while the pool rises evenly; the two swing out of phase. Over the 250 minutes before, engine and HEC-RAS agree on the dam's flow to about 2 cfs. Here they separate, by up to 476 cfs on that segment and 430 cfs on the dam with one-minute output, and from minute 1397 on they agree within 3 cfs. Nine of the twelve rows and the 0.1653 ft belong to this transient, all at or beside the cell at the dam's toe.
-- **Three single rows.** Minutes 90, 105 and 340 have one cell each, at most 0.0120 ft off.
+- **Minutes 1355 to 1395.** One spillway segment stopped flowing back into the pool half an hour earlier. From minute 1354 its flow swings by up to 300 cfs between one-minute rows in HEC-RAS 7.0.2 itself (1,274 to 759 cfs) and in the engine alike, while the pool rises evenly; the two swing out of phase. Over the 250 minutes before, engine and HEC-RAS agree on the dam's flow to about 2 cfs. Here they separate, by up to 476 cfs on that segment and 430 cfs on the dam with one-minute output, and from minute 1397 on they agree within 3 cfs. All nine rows and the 0.1653 ft belong to this transient, at or beside the cell at the dam's toe.
 - **One reported stage.** In one row (minute 2555) the tail water of a dry Lower Levee segment differs by 0.438 ft, with no difference in flow. One step before the row, a face that had just opened moved 4e-5 ft3 into the dry tail-water cell, about 1e-9 ft of depth. HEC-RAS reports that cell's bed at the face point, as for a dry cell; the engine counts the cell wet and takes the mean with its wet neighbour. Two rules that give the HEC-RAS value on this row were tested and rejected, because each moves other face points by more than 0.01 ft. A cell wet only above its bed in single precision moves the face points of derived p03 by up to 10 ft and those of p04 by up to 4.5 ft. The wet state of the step before the reported one moves p04's by up to 4.2 ft. HEC-RAS counts cells less than a single-precision step deep as wet on p03 and p04, so its limit lies between 1e-9 ft and that step. It is not known.
+
+### p02 with a shorter step
+
+At the plan's 10 s step HEC-RAS accepts 371 of 21,600 steps over the plan's 0.01 ft tolerance, all between hours 19 and 22, so the run is `not graded` under the [settled-cell rules](settled-parity.md). The first 24 to 27 hours were run again with one-minute output (one thread, `--solver faer`, each against its own one-core HEC-RAS 7.0.2 run). They end before the levee breaches.
+
+| Step | HEC-RAS steps over its tolerance | Cell at the dam's toe | Settled cells above 0.01 ft | Largest at settled cells | Largest at any cell | Total dam flow | Result |
+|---|---|---|---|---|---|---|---|
+| 10 s | 371 of 9,720 | alternates in both, minutes 1355 to 1395 | 1 | 0.0109 ft | 0.3655 ft | 476 cfs | not graded |
+| 5 s | none | alternates in both, minutes 1190 to 1212 | 28 | 0.0426 ft | 1.4948 ft | 414 cfs | fail |
+| 2 s | none | smooth in both | 0 | 0.0052 ft | 0.0052 ft | 1.3 cfs (1.6e-4) | L2 |
+
+At 5 s every row above 0.01 ft is at minute 1190 or later, after the toe cell has started to alternate. At 10 s one cell is 0.0109 ft off at minute 663, and the other rows are those of the toe cell and the cells within 320 ft of it.
+
+These runs also showed an error of the engine, now corrected. The dry levees were counted in the step's [active grid](same-mesh-connections.md#method), which HEC-RAS leaves them out of. On some steps the engine then solved a local grid where HEC-RAS solves the whole active grid, and the front of the flood ran about a second early. Before the correction 126 settled cells were above 0.01 ft at 2 s (0.041 ft), 52 at 5 s and 4 at 10 s. Sixteen shorter runs, at steps of 1 to 20 s from a dry bed or after the warm-up, now give the water surface of HEC-RAS bit for bit on every saved row in 14 cases, and within 0.0001 ft in the other two.
 
 Output at every step shows transients that stock output steps over, so a run can pass L2 at the stock interval and fail at the step interval. `plan.breach` therefore stays an opt-in.
 
@@ -138,7 +195,31 @@ In the 40-hour levee breach all eight rows come from one transient, two steps af
 
 The face's terms were traced on that step. The whole mesh matches HEC-RAS bit for bit up to step 6988, and step 6989 is the first that starts with the tail-water cell wet. The face's conveyance at its bed-limited stage is 340.25 (333.80 a step earlier). Its normal water-surface slope is 0.0737, and the tangential part is negligible (-0.0020). HEC-RAS's discharge over the step's final head difference gives its own face coefficient. Against the engine's it is 1.0000 on step 6988, 1.1757 on 6989 and 0.873 on 6990, then between 0.96 and 1.003 on steps 6991 to 7001. The coefficient that HEC-RAS uses on the first wet step is not one that the face table, the slope or the head weights give.
 
-The 20 s two-mesh and storage-area runs (p18 and p19) are limited by the mesh solve, not the breach. On p18 the Dam's `Breaching Variables` rows are bitwise identical until the tail-water stage first differs by one float32 step (rows 5701 to 5710). From there the breach flow follows the stage, for example 95,422.27 against 95,421.73 cfs at row 5716. The 0.0559 ft (p18) and 0.111 ft (p19) peaks are cells whose stage alternates from step to step, where a difference that small shifts the alternation by a step. The p03 runs start apart before any breach. On p03 without a breach, the first output row comes after the 20-hour ramp-up and the 20 warm-up steps. It already differs on 39 cells, by up to 0.0087 ft, and the gate flow there is 15.0112 against 15.0128 cfs. Why the ramp-up ends apart is not known.
+The 20 s two-mesh run (p18) is limited by the mesh solve, not the breach. On p18 the Dam's `Breaching Variables` rows are bitwise identical until the tail-water stage first differs by one float32 step (rows 5701 to 5710). From there the breach flow follows the stage, for example 95,422.27 against 95,421.73 cfs at row 5716. The 0.0559 ft peak is at cells whose stage alternates from step to step, where a difference that small shifts the alternation by a step. The p03 runs start apart before any breach. On p03 without a breach, the first output row comes after the 20-hour ramp-up and the 20 warm-up steps. It already differs on 39 cells, by up to 0.0087 ft, and the gate flow there is 15.0112 against 15.0128 cfs. Why the ramp-up ends apart is not known.
+
+## p03 with the AMG solvers
+
+Two plans derived from p03 were graded with `--solver amg` (CPU) and with `--solver gpu-amg`, the hybrid whose time loop stays on the CPU (on a Quadro P2200, and again on a GTX 1660 Ti with the same differences). Stock p03 was not. In the first plan, that of the first row above, the dam breaches to the bed. In the second the breach is switched off, and the water leaves over the crest and through the gates.
+
+This admits nothing new by default. The breach needs `--allow-unqualified-feature plan.breach` with every solver, and a run with either AMG solver reports `unqualified`.
+
+| Breach | Solver | Max dWSE | Max structure flow difference | Peak structure flow, HEC-RAS / engine | Peak head water, HEC-RAS / engine | Volume error, HEC-RAS / engine | Result |
+|---|---|---|---|---|---|---|---|
+| to the bed | `gpu-amg`, limit of 1000 iterations | 0.00995 ft | 3.5 cfs (9.7e-6) | 531,956.94 / 531,956.63 cfs | 666.6735 / 666.6735 ft | 112.0861 / 112.0866 acre-ft | L2 |
+| to the bed | `amg` | 0.0194 ft on one cell | (9.7e-6) | – | – | – | one cell short of L2 |
+| to the bed | `gpu-amg-vram` | 0.0129 ft (one cell, one row) | 3.5 cfs (9.7e-6) | 531,956.94 / 531,956.63 cfs | 666.6735 / 666.6735 ft | 112.0861 / 112.0865 acre-ft | misses L2 |
+| switched off | `gpu-amg`, limit of 1000 iterations | 0.00995 ft | 0.8 cfs (2.05e-5) | 92,868.63 / 92,868.63 cfs | 670.5137 / 670.5137 ft | 0.0004 / 0.0001 acre-ft | L2 |
+| switched off | `amg` | 0.00995 ft | 0.8 cfs (2.05e-5) | 92,868.63 / 92,868.63 cfs | 670.5137 / 670.5137 ft | 0.0004 / 0.0005 acre-ft | L2 |
+| switched off | `gpu-amg-vram` | 0.0129 ft (one cell, one row) | 1.6 cfs (4.1e-5) | 92,868.63 / 92,868.63 cfs | 670.5137 / 670.5137 ft | 0.0004 / -0.0002 acre-ft | misses L2 |
+
+In the breach to the bed the breach itself peaks at 530,806.13 cfs in HEC-RAS and 530,805.81 cfs with `gpu-amg`.
+
+- **`amg` finishes the breach to the bed** in 326 s on four threads. Earlier builds stopped at hour 44.5 with a residual of 4.0e-9 against a tolerance of 1e-10. Two causes: the coarse grid dropped small groups of cells joined by one very conductive face, so their error was never corrected, and the tolerance lay below what rounding allows on those rows. The groups are now kept. A solve at its rounding floor is accepted only when a bound proves every stage correction within 1e-6 ft.
+- **The one cell over 0.01 ft** is 17721, the gate's tail-water cell, at hour 2, long before the breach. `amg` and `faer` give 0.0194 ft there, `mkl` and `gpu-amg` 0.00995 ft. The cell amplifies differences of one stored digit, so the solver's rounding decides on which side of 0.01 ft it lands.
+- **`gpu-amg` needs more than 100 iterations for the breach.** Both of its runs had `FAST_UNSTEADY_GPU_AMG_MAX_ITERS=1000` (now the default) and the default tolerance of 1e-9. The breach to the bed took up to 107 iterations a solve. At the former default limit of 100 the run stops at 165,180 s (hour 45.9) and writes no result.
+- **Opt-ins of the two `gpu-amg` runs.** The reports of both name `geometry.same_mesh_crest_above_last_knot` as used, and that of the run with the breach also names `plan.breach`. This says what ran, not what the plans need: neither report counts a crest face read above its last knot.
+- **Speed.** `amg` took 69 minutes for the plan without the breach in an earlier build, on a shared node, against 5 minutes with `gpu-amg`. The breach to the bed now takes 326 s with `amg` and 107 s with `faer`, both on four threads. On a Quadro RTX 6000 with 4 CPU threads, `gpu-amg-vram` takes 89 s for the breach to the bed and 105 s for the plan without it, against 244 s and 288 s with `gpu-amg` (mean of two runs each, 2026-12-24). Its repeated runs are byte-identical.
+- **`gpu-amg-vram`** (experimental, `solver.gpu_dw_vram`) runs both plans, with the breach and the gates evaluated on the host ([gpu-dw-vram.md](gpu-dw-vram.md#breaches-gates-culverts-and-weir-equations)). Both miss L2 by the same cell (17721) in the same row, 2.2 hours into the run and before the breach. Every other value of 18,066 cells by 433 rows is within 0.0090 ft. That cell alternates by about 2 ft from one 30 s step to the next in HEC-RAS itself (588.86, 590.53, 588.49 ft in three steps), and solver differences near 1e-10 ft shift the alternation. With output at every step (the p03 row of the table above) 11 of its rows are off, at most 0.072 ft; every other cell stays within 0.01 ft. `gpu-amg` is at most 0.0107 ft off there. Over the first five hours the largest difference is 0.0098 to 0.0100 ft with a `FAST_UNSTEADY_GPU_AMG_TOL` of 1e-8, 1e-10, 1e-11 or 1e-13, and 0.0129 to 0.0134 ft with 1e-9 (the default) or 1e-12. `faer` is 0.0194 ft off in the same window. The default was not changed to a value that happens to pass.
 
 ## Steps that reach the iteration limit
 
@@ -161,17 +242,30 @@ While the open breach widens on BaldEagle p19 (82 one-minute rows from collapse 
 - the geometry of the previous or the next row (a lagged widening clock): 0;
 - every combination of up to 2 float32 ulps on the width, the bottom and the side slope: 7 rows, with no offset fitting more than 2, so the stored geometry is not a rounded copy of a finer one.
 
-The run carries this difference forward, and at 70.5 hours one cell's convergence test takes one more outer iteration than HEC-RAS. That transient gives the peak water-surface difference: 0.010437 ft against the stock output and 0.111267 ft against the run with 20-second output, above the 0.01 ft L2 limit. There are no wet/dry mismatches and the result is otherwise within 1e-4 ft until 62.5 hours.
+The effect on the water surface is small: against 20-second output the largest difference of the run is 0.0004 ft.
+
+Until the [tail-water rule of a partly dry side](#tail-water-of-a-partly-dry-side) was corrected, p19 was 0.111267 ft off against 20-second output and 0.010437 ft against the stock output, and this area difference was held responsible. It was not. The flow of the left side was up to 1.7 cfs high from hour 62 on, and at 70.2 hours one face spilled 47 steps before it does in HEC-RAS.
 
 ## SWE-ELM
 
 The SWE-ELM pool route uses the same breach state and laws. One rule differs. The breach tail water is the perimeter face stage of the last accepted hydraulic sweep, not a stage rebuilt from the step's starting cells. With the diffusion-wave rule the open-breach flow was about 3 cfs off in 95,000 and the water surface 0.2234 ft off; with the sweep stage the flow is within about 0.1 cfs.
 
-Graded on derived BaldEagleDamBrk p19 with the SWE-ELM equation set and the stock piping breach, 72 h, against a one-core HEC-RAS 7.0.2 run (one core, oneMKL, Linux):
+Graded on derived BaldEagleDamBrk p19 with the SWE-ELM equation set and the stock piping breach, 72 h, output every minute, `--solver faer`, against one-core HEC-RAS 7.0.2 runs at the same step. "Steps over tolerance" are steps accepted with a water-surface correction above the plan's 0.01 ft:
+
+| Computation step | HEC-RAS steps over tolerance | Engine steps over tolerance | Largest water-surface difference | Largest connection flow difference | Level |
+|---|---|---|---|---|---|
+| 2 s | 0 of 129,600 | 0 | 0.0052 ft | 1.3 cfs (9.4e-6) | L2 |
+| 5 s | 110 of 51,840 | 110 | 0.0047 ft | 1.4 cfs (6.6e-6) | L2 |
+| 10 s | 67 of 25,920 | 67 | 0.0035 ft | 1.2 cfs (5.4e-6) | L2 |
+| 20 s (stock) | 645 of 12,960 | 653 | 0.4313 ft (130 of 4,321 rows above 0.01 ft) | 1.5 cfs (7.0e-6) | not graded |
+
+Where HEC-RAS converges on every step, the engine is at L2. At the stock 20 s step HEC-RAS does not converge: its largest accepted correction is 12.6 ft, and the differences are in hours 34 to 55, the hours that hold most of the steps over tolerance. The 20 s run is a record of unstable behaviour, not a parity case. The [tail-water correction](#tail-water-of-a-partly-dry-side) counts here too: before it, the 10 s run missed L2 at 0.0663 ft (flow 6.1 cfs off), while the 2 s run was at L2 either way. Raising the limit from 20 to 100 iterations at 20 s could not be compared, because HEC-RAS stopped with an error while writing output at hour 35.6.
+
+The stock 20 s run in detail, with output every 10 minutes (oneMKL solver, before the [tail-water correction](#tail-water-of-a-partly-dry-side)):
 
 | Measure | Value |
 |---|---|
-| Level | fails L2 on water surface |
+| Level | fails L2 on water surface; HEC-RAS not converged |
 | Water surface, max difference | 0.2106 ft |
 | Flow, max relative difference | 7.2e-6 |
 | Volume gap | 1.1e-5 % of basis |
@@ -179,7 +273,9 @@ Graded on derived BaldEagleDamBrk p19 with the SWE-ELM equation set and the stoc
 | Cells within 0.01 ft at every row | 3,410 of 3,439 (99.16 %) |
 | Bitwise datasets | 49 of 139 |
 
-The breach hydrograph is bitwise through minute 1872, the end of piping. The cause of the rest is the widening difference above: it changes the outer iteration count of 341 of 12,961 steps, and those steps show as short spikes at a few cells (12 output rows hold a cell beyond 0.01 ft). 99.9 % of cell values after the breach starts are within 0.0011 ft. About 1,500 float32 forms of the widening edges were fed the native stages; the best matched 210 of 328 edges, no better than chance. `plan.breach` stays an opt-in on both equation sets until that form is known.
+The breach hydrograph is bitwise through minute 1872, the end of piping. After it the outer iteration count differs on 341 of 12,961 steps, and those steps show as short spikes at a few cells (12 output rows hold a cell beyond 0.01 ft). 99.9 % of cell values after the breach starts are within 0.0011 ft. About 1,500 float32 forms of the widening edges were fed the native stages; the best matched 210 of 328 edges, no better than chance. `plan.breach` stays an opt-in on both equation sets.
+
+The corrected [tail water of a partly dry side](#tail-water-of-a-partly-dry-side) does not change the water surface of the 20 s run. Run with `--solver faer` before and after it, the largest flow difference falls from 1.7 to 1.0 cfs (7.2e-6 to 4.8e-6 relative) and the largest water-surface difference stays at 0.2403 ft, because the 20 s step does not converge.
 
 The peak was 0.2278 ft (3,396 cells within 0.01 ft) under the earlier crest-face area below, and 0.0718 ft (23 cells beyond 0.01 ft) before the side slopes of the open breach were cut at the crest rather than at the water surface, a rule shared with diffusion wave (the two give the same wetted figure with other float32 corner stations). The change brings this run closer to HEC-RAS, not further: the open-breach `Breach Flow Area` is bitwise on 150 of the 245 rows from the end of piping, against 36 before, and the breach flow stays within 1.3 cfs in 95,000. Its spikes land in other cells and steps. The comparison was rerun on each main merge from the SWE-ELM pool breach on; only that change moves the result.
 
@@ -191,7 +287,7 @@ On SWE-ELM the storage-to-2D connection may stand beside same-mesh connections t
 
 ### Same-mesh breach on SWE-ELM
 
-In a plan of one 2D area, the breach of a mesh-overflow connection runs on SWE-ELM under `plan.breach` and `geometry.same_mesh_experimental`. It uses the breach state and laws of diffusion wave. At the start of each step the crest table of every face in the opening is cut to the opening, as on diffusion wave, and the SWE-ELM face equations read the cut table for that face in place of the mesh's own. The sweep cannot lower a cell bed, so an opening whose cut would reach below the bed of a cell beside a cut face stops the run at that step. The step at which a pipe collapses carries no flow through it, as on diffusion wave.
+In a plan of one 2D area, the breach of a mesh-overflow connection runs on SWE-ELM under `plan.breach` and `geometry.same_mesh_experimental`. It uses the breach state and laws of diffusion wave. At the start of each step the crest table of every face in the opening is cut to the opening, as on diffusion wave, and the SWE-ELM face equations read the cut table for that face in place of the mesh's own. The sweep cannot lower a cell bed, so an opening whose cut would reach below the bed of a cell beside a cut face stops the run at that step. The step at which a pipe collapses moves no water through it, as on diffusion wave.
 
 Derived Chippewa_2D p02 (SWE-ELM, 20 s step, 6 h; the same-mesh weir SeedWeir given a piping breach at station 2,600 ft: final width 100 ft, final bottom 673.42 ft, side slopes 0.5, pipe centre 673.9 ft, trigger 680.60 ft, formation 0.05 h), against one-core HEC-RAS 7.0.2:
 
@@ -199,12 +295,15 @@ Derived Chippewa_2D p02 (SWE-ELM, 20 s step, 6 h; the same-mesh weir SeedWeir gi
 |---|---|---|
 | Water surface, max difference | 0.00995 ft | 0.00995 ft |
 | Cells within 0.01 ft at every row | 354 of 354 | 354 of 354 |
+| Water surface once the breach has started, max difference | 0.00281 ft | |
 | Volume gap | 1.2e-6 % of basis | 1.1e-6 % of basis |
 | Wet/dry disagreements beyond 0.01 ft | 0 | 0 |
 | Connection flow, max relative | 1.02 (the time-zero row alone) | 1.02 (the same row) |
-| Bitwise datasets | 66 of 132 | 68 of 129 |
+| Bitwise datasets | 68 of 132 | 68 of 129 |
 
-The breach starts at the native time (02APR2019 01:53:40), and its width, bottom and side slopes are bitwise on every row. `Breach Flow Area` is within 0.07 ft². `Breach Flow` is about 40 % low (40 to 44 cfs against 67 to 75), and the collapse row reports no flow where HEC-RAS reports 68.6 cfs. The two cut faces move water more slowly than in HEC-RAS (0.024 and 0.056 ft/s against 0.073 and 0.094). The water surface stays within the no-breach result, so on this plan the breach flow is small beside the weir's flow.
+The breach starts at the native time (02APR2019 01:53:40), and its width, bottom and side slopes are bitwise on every row. `Breach Flow` is within 0.007 cfs of up to 85 cfs on every row, the collapse row (68.6 cfs) included, and `Breach Flow Area` within 0.003 ft².
+
+This is one of 42 runs with water over the crest: 21 breaches (50 to 900 ft wide, cut 0.42 to 1.92 ft into the crest), 10 on SWE-ELM and 11 on diffusion wave, each at a 20 s and a 5 s step. All 42 runs finish. On every row, the breach's bottom is within one float32 step (0.00006 ft), `Breach Flow` within 0.38 cfs (flows up to 1,650 cfs) and `Breach Flow Area` within 0.02 ft²; the water surface is within 0.0057 ft once the breach has started. Before the breach the 5 s SWE-ELM runs reach 0.0101 ft in the warm-up. In nine of the runs the tail water stands up to 0.001 ft above the head water while the pipe is still closed at its top, and the pipe [flows back](#reverse-flow-through-a-pipe). On every piping row the pipe's size and area are those of HEC-RAS. Its flow is within 0.061 cfs; with heads that nearly level, one float32 step in either changes it by that much.
 
 ### BaldEagleDamBrk p01
 

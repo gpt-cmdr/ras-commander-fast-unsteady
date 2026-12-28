@@ -2,7 +2,7 @@
 //!
 //! | Option | Default | Effect |
 //! |---|---|---|
-//! | pattern cache | **on** (`FAST_UNSTEADY_SPD_PATTERN_CACHE=0` turns it off) | Keep the analysed handle (MKL `pt`, or faer's symbolic and numeric state) of each CSR pattern when the solver moves to another pattern or is dropped. A later analysis of the same pattern reuses it: MKL continues with phase 23 instead of release and 13; faer skips `factorize_symbolic_cholesky`. Bounded per thread by bytes (`FAST_UNSTEADY_SPD_CACHE_MB`, default 2048 MiB) and by entries (`FAST_UNSTEADY_SPD_CACHE_CAPACITY`, default 4096), least recently used first. |
+//! | pattern cache | **on** (`FAST_UNSTEADY_SPD_PATTERN_CACHE=0` turns it off) | Keep the analysed handle (MKL `pt`, or faer's symbolic and numeric state) of each CSR pattern when the solver moves to another pattern or is dropped. A later analysis of the same pattern reuses it: MKL continues with phase 23 instead of release and 13; faer skips `factorize_symbolic_cholesky`. Bounded per thread by bytes (`FAST_UNSTEADY_SPD_CACHE_MB`, default 256 MiB) and by entries (`FAST_UNSTEADY_SPD_CACHE_CAPACITY`, default 4096), least recently used first. |
 //! | factor skip | **on** (`FAST_UNSTEADY_SPD_SKIP_EQUAL=0` turns it off) | When a factor call's values are bitwise equal to the values last factored on the same handle, skip the numeric factorization (MKL phase 33 instead of 23; faer solve only). |
 //! | split phases | off (`FAST_UNSTEADY_PARDISO_SPLIT=1`) | Diagnostic: issue MKL phases 11, 22 and 33 separately instead of 13 and 23. |
 //!
@@ -16,8 +16,10 @@
 //! With the `solver-stats` feature, every backend call adds its wall time and count to a
 //! process-wide table ([`report`]); pattern and value-equality counters are kept as well.
 
-use std::sync::OnceLock;
+use crate::settings;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// The reuse options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,11 +33,13 @@ pub struct Options {
     pub budget_bytes: usize,
 }
 
-/// Per-thread default byte budget of the pattern cache. A 2D mesh of a million cells holds
-/// hundreds of megabytes in one full-domain factor, so a smaller budget cannot keep it beside
-/// the local-grid analyses. The budget is a ceiling, not an allocation: memory grows only with
-/// the analyses actually parked.
-pub const DEFAULT_BUDGET_BYTES: usize = 2 << 30;
+/// Per-thread default byte budget of the pattern cache. It counts parked handles only, not the
+/// one a solver is using, and it is a ceiling, not an allocation. Every storm of an ensemble has
+/// its own cache, so a budget of gigabytes sets the memory of a batch: eight storms of the
+/// `kz-2-30-10` plan peaked at 15.4 GiB with 2 GiB each and at 3.5 GiB with 256 MiB, in the same
+/// time. A handle larger than the budget is not parked, so a mesh of a million cells analyses a
+/// full-domain pattern again when it comes back; raise the budget where that shows.
+pub const DEFAULT_BUDGET_BYTES: usize = 256 << 20;
 
 impl Default for Options {
     fn default() -> Self {
@@ -68,20 +72,14 @@ impl Options {
                 .and_then(|v| v.parse::<usize>().ok())
         };
         Self {
-            pattern_cache: switch("FAST_UNSTEADY_SPD_PATTERN_CACHE").unwrap_or(d.pattern_cache),
-            skip_equal: switch("FAST_UNSTEADY_SPD_SKIP_EQUAL").unwrap_or(d.skip_equal),
-            split_phases: switch("FAST_UNSTEADY_PARDISO_SPLIT").unwrap_or(d.split_phases),
+            pattern_cache: settings::switch("FAST_UNSTEADY_SPD_PATTERN_CACHE", d.pattern_cache),
+            skip_equal: settings::switch("FAST_UNSTEADY_SPD_SKIP_EQUAL", d.skip_equal),
+            split_phases: settings::switch("FAST_UNSTEADY_PARDISO_SPLIT", d.split_phases),
             capacity: number("FAST_UNSTEADY_SPD_CACHE_CAPACITY").unwrap_or(d.capacity),
             budget_bytes: number("FAST_UNSTEADY_SPD_CACHE_MB")
                 .map_or(d.budget_bytes, |mb| mb.saturating_mul(1 << 20)),
         }
     }
-}
-
-fn switch(name: &str) -> Option<bool> {
-    std::env::var(name)
-        .ok()
-        .map(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off")))
 }
 
 static OPTIONS: OnceLock<Options> = OnceLock::new();
@@ -96,7 +94,7 @@ pub fn options() -> &'static Options {
     OPTIONS.get_or_init(Options::from_env)
 }
 
-/// Process-wide reuse counters (always compiled; relaxed atomics).
+/// A reading of one [`Counters`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub hits: u64,
@@ -109,32 +107,78 @@ pub struct CacheStats {
     pub peak_bytes: u64,
 }
 
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
-static EVICTIONS: AtomicU64 = AtomicU64::new(0);
-static OVERSIZE: AtomicU64 = AtomicU64::new(0);
-static SKIPPED: AtomicU64 = AtomicU64::new(0);
-static PEAK: AtomicU64 = AtomicU64::new(0);
+/// The reuse counters of one solve (always compiled; relaxed atomics).
+///
+/// There is no process-wide total: solves that run at once in one process each count into their
+/// own. A solver handle takes the counters of the scope it is built in ([`Counters::install`])
+/// and keeps them on whatever thread it later runs; a handle built outside every scope has
+/// counters of its own.
+#[derive(Debug, Default)]
+pub struct Counters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    oversize: AtomicU64,
+    skipped: AtomicU64,
+    peak: AtomicU64,
+}
 
-pub fn cache_stats() -> CacheStats {
-    CacheStats {
-        hits: HITS.load(Ordering::Relaxed),
-        misses: MISSES.load(Ordering::Relaxed),
-        evictions: EVICTIONS.load(Ordering::Relaxed),
-        oversize: OVERSIZE.load(Ordering::Relaxed),
-        skipped_factorizations: SKIPPED.load(Ordering::Relaxed),
-        peak_bytes: PEAK.load(Ordering::Relaxed),
+thread_local! {
+    static SCOPE: RefCell<Option<Arc<Counters>>> = const { RefCell::new(None) };
+}
+
+impl Counters {
+    /// Run `f` with every solver this thread builds inside it counting here. The scope the
+    /// thread was in before is restored afterwards, also when `f` panics.
+    pub fn install<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Arc<Counters>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCOPE.set(self.0.take());
+            }
+        }
+        let _restore = Restore(SCOPE.replace(Some(self.clone())));
+        f()
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            oversize: self.oversize.load(Ordering::Relaxed),
+            skipped_factorizations: self.skipped.load(Ordering::Relaxed),
+            peak_bytes: self.peak.load(Ordering::Relaxed),
+        }
+    }
+
+    #[allow(dead_code)] // Used by the faer and MKL backends.
+    pub(crate) fn note_hit(&self, hit: bool) {
+        if hit { &self.hits } else { &self.misses }.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)] // Used by the faer, MKL and AMG backends.
+    pub(crate) fn note_skipped_factorization(&self) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-#[allow(dead_code)] // Used by the faer and MKL backends.
-pub(crate) fn note_hit(hit: bool) {
-    if hit { &HITS } else { &MISSES }.fetch_add(1, Ordering::Relaxed);
+/// The counters of one solver handle: those of the scope it was built in, else its own.
+#[derive(Debug, Clone)]
+pub(crate) struct HandleCounters(Arc<Counters>);
+
+impl Default for HandleCounters {
+    fn default() -> Self {
+        Self(SCOPE.with_borrow(Clone::clone).unwrap_or_default())
+    }
 }
 
-#[allow(dead_code)] // Used by the faer and MKL backends.
-pub(crate) fn note_skipped_factorization() {
-    SKIPPED.fetch_add(1, Ordering::Relaxed);
+impl std::ops::Deref for HandleCounters {
+    type Target = Counters;
+
+    fn deref(&self) -> &Counters {
+        &self.0
+    }
 }
 
 /// A 64-bit key for a pattern (FNV-1a over n, row pointers and columns). Cache entries also
@@ -212,10 +256,18 @@ impl<V> Lru<V> {
     }
 
     /// Inserts an entry of about `bytes`; returns the entries evicted to stay within `options`
-    /// (the new entry itself when it alone exceeds the byte budget).
-    pub(crate) fn put(&mut self, key: u64, value: V, bytes: usize, options: &Options) -> Vec<V> {
+    /// (the new entry itself when it alone exceeds the byte budget). Evictions count for the
+    /// handle that parks the new entry.
+    pub(crate) fn put(
+        &mut self,
+        key: u64,
+        value: V,
+        bytes: usize,
+        options: &Options,
+        counters: &Counters,
+    ) -> Vec<V> {
         if bytes > options.budget_bytes {
-            OVERSIZE.fetch_add(1, Ordering::Relaxed);
+            counters.oversize.fetch_add(1, Ordering::Relaxed);
             return vec![value];
         }
         self.clock += 1;
@@ -237,10 +289,12 @@ impl<V> Lru<V> {
                 .unwrap();
             let entry = self.entries.swap_remove(oldest);
             self.bytes -= entry.bytes;
-            EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            counters.evictions.fetch_add(1, Ordering::Relaxed);
             evicted.push(entry.value);
         }
-        PEAK.fetch_max(self.bytes as u64, Ordering::Relaxed);
+        counters
+            .peak
+            .fetch_max(self.bytes as u64, Ordering::Relaxed);
         evicted
     }
 
@@ -401,10 +455,11 @@ mod tests {
             capacity: 2,
             ..Options::default()
         };
+        let c = Counters::default();
         let mut lru = Lru::default();
-        assert!(lru.put(1, "a", 1, &o).is_empty());
-        assert!(lru.put(2, "b", 1, &o).is_empty());
-        assert_eq!(lru.put(3, "c", 1, &o), vec!["a"]);
+        assert!(lru.put(1, "a", 1, &o, &c).is_empty());
+        assert!(lru.put(2, "b", 1, &o, &c).is_empty());
+        assert_eq!(lru.put(3, "c", 1, &o, &c), vec!["a"]);
         assert_eq!(lru.take(2, |_| true), Some("b"));
         assert_eq!(lru.take(2, |_| true), None);
     }
@@ -415,15 +470,51 @@ mod tests {
             budget_bytes: 100,
             ..Options::default()
         };
+        let c = Counters::default();
         let mut lru = Lru::default();
-        assert!(lru.put(1, "a", 60, &o).is_empty());
-        assert_eq!(lru.put(2, "b", 50, &o), vec!["a"]);
+        assert!(lru.put(1, "a", 60, &o, &c).is_empty());
+        assert_eq!(lru.put(2, "b", 50, &o, &c), vec!["a"]);
         assert_eq!(lru.bytes(), 50);
         // One entry larger than the whole budget is refused, and the others stay.
-        assert_eq!(lru.put(3, "c", 101, &o), vec!["c"]);
+        assert_eq!(lru.put(3, "c", 101, &o, &c), vec!["c"]);
         assert_eq!(lru.bytes(), 50);
         assert_eq!(lru.take(2, |_| true), Some("b"));
         assert_eq!(lru.bytes(), 0);
+        let expected = CacheStats {
+            evictions: 1,
+            oversize: 1,
+            peak_bytes: 60,
+            ..CacheStats::default()
+        };
+        assert_eq!(c.stats(), expected);
+    }
+
+    #[test]
+    fn a_handle_counts_in_the_scope_it_was_built_in() {
+        let (outer, inner) = (Arc::new(Counters::default()), Arc::new(Counters::default()));
+        let (a, b) = outer.install(|| {
+            let b = inner.install(HandleCounters::default);
+            (HandleCounters::default(), b)
+        });
+        let alone = HandleCounters::default();
+        // The thread a handle runs on, and the scope open there, do not matter.
+        std::thread::scope(|scope| {
+            scope.spawn(|| inner.install(|| a.note_hit(true)));
+            scope.spawn(|| b.note_hit(false));
+        });
+        alone.note_skipped_factorization();
+        let of = |hits, misses| CacheStats {
+            hits,
+            misses,
+            ..CacheStats::default()
+        };
+        assert_eq!(outer.stats(), of(1, 0));
+        assert_eq!(inner.stats(), of(0, 1));
+        assert_eq!(alone.stats().skipped_factorizations, 1);
+        // A panic inside a scope leaves none behind.
+        let panicking = std::panic::AssertUnwindSafe(|| inner.install(|| panic!("expected")));
+        assert!(std::panic::catch_unwind(panicking).is_err());
+        assert!(SCOPE.with_borrow(Option::is_none));
     }
 
     #[test]

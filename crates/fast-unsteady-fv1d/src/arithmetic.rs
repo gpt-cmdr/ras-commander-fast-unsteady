@@ -39,8 +39,8 @@ impl Arithmetic {
     }
 
     pub(crate) fn velocities(self, discharge: &[f64], area: &[f64], velocity: &mut [f64]) {
-        debug_assert_eq!(discharge.len(), area.len());
-        debug_assert_eq!(area.len(), velocity.len());
+        assert_eq!(discharge.len(), area.len());
+        assert_eq!(area.len(), velocity.len());
         #[cfg(feature = "mkl-link")]
         if self == Self::Native {
             let n = i32::try_from(discharge.len()).expect("Q1D face count exceeds MKL index range");
@@ -59,4 +59,21 @@ impl Arithmetic {
 unsafe extern "C" {
     fn vdPowx(n: i32, input: *const f64, exponent: f64, output: *mut f64);
     fn vdDiv(n: i32, numerator: *const f64, denominator: *const f64, output: *mut f64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Arithmetic;
+
+    #[test]
+    #[should_panic]
+    fn velocity_rejects_a_short_destination_before_dispatch() {
+        Arithmetic::Scalar.velocities(&[1.0], &[2.0], &mut []);
+    }
+
+    #[test]
+    #[should_panic]
+    fn velocity_rejects_a_short_denominator_before_dispatch() {
+        Arithmetic::Scalar.velocities(&[1.0], &[], &mut [0.0]);
+    }
 }

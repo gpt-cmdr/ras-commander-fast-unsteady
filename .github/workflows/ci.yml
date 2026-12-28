@@ -104,6 +104,12 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
 
+      - name: Reduced HDF and 2D feature sets
+        run: |
+          cargo clippy --locked --profile ci --all-targets -p ras-commander-fast-unsteady-h5 --no-default-features -- -D warnings
+          cargo clippy --locked --profile ci --all-targets -p ras-commander-fast-unsteady-h5 --no-default-features --features simd-deflate -- -D warnings
+          cargo clippy --locked --profile ci --all-targets -p ras-commander-fast-unsteady-2d --no-default-features -- -D warnings
+
       - name: Workspace unit tests
         run: cargo test --locked --profile ci --workspace --lib --bins
 
@@ -136,11 +142,12 @@ jobs:
 
       - name: Harness syntax and tests
         run: |
-          python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py harness/tree_compare.py harness/test_tree_compare.py harness/test_compare_volume.py harness/test_compare_argmin_threshold.py harness/test_compare_wse_bulk.py harness/caps/*.py harness/test_caps_sweep.py scripts/*.py
+          python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py harness/tree_compare.py harness/test_tree_compare.py harness/test_compare_volume.py harness/test_compare_argmin_threshold.py harness/test_compare_wse_bulk.py harness/test_compare_settled.py harness/caps/*.py harness/test_caps_sweep.py scripts/*.py
           python3 -I harness/test_tree_compare.py
           python3 -I harness/test_compare_volume.py
           python3 -I harness/test_compare_argmin_threshold.py
           python3 -I harness/test_compare_wse_bulk.py
+          python3 -I harness/test_compare_settled.py
           python3 -I harness/test_rain_courant_summary.py
           python3 -I harness/test_caps_sweep.py
           python3 -I scripts/test_github_release.py
@@ -314,7 +321,9 @@ jobs:
           echo "LD_LIBRARY_PATH=$(realpath build/onemkl/runtime)" >> "$GITHUB_ENV"
 
       - name: cargo clippy (release features)
-        run: cargo clippy --locked -p ras-commander-fast-unsteady-cli --all-targets --features release -- -D warnings
+        run: |
+          cargo clippy --locked -p ras-commander-fast-unsteady-cli --all-targets --features release -- -D warnings
+          cargo clippy --locked -p ras-commander-fast-unsteady-cli --all-targets --features mkl-link,gpu-amg -- -D warnings
 
       # The test binaries use thin-local LTO (Cargo's release default, `lto = false`) instead of the
       # workspace's cross-crate `lto = "thin"`. With "thin", each of the ~70 test binaries re-runs
@@ -943,12 +952,16 @@ jobs:
           Write-Host 'link check: no LNK4098 and no duplicate-symbol message in the build output'
           $dll = (Resolve-Path crates/fast-unsteady-gpu-dw-cuda/cuda/fast_unsteady_gpu_agmg.dll).Path
 
-          # Six C-ABI functions, no fu_gpu_dw_*: the VRAM-resident engine is not in this file.
+          # The DLL exports exactly the functions agmg_plugin.h declares: the solver, the VRAM-resident DW and SWE engines
+          # and the ensemble solver.
           $exports = (& dumpbin.exe /exports $dll | Out-String)
-          $names = [regex]::Matches($exports, 'fu_gpu_\w+') | ForEach-Object { $_.Value } | Sort-Object -Unique
-          $expected = 'fu_gpu_agmg_analyze', 'fu_gpu_agmg_create', 'fu_gpu_agmg_destroy', 'fu_gpu_agmg_factor_solve', 'fu_gpu_agmg_last_error', 'fu_gpu_agmg_probe'
+          $names = @([regex]::Matches($exports, '\bfu_gpu_\w+') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          $header = Get-Content -Raw crates/fast-unsteady-gpu-dw-cuda/cuda/agmg_plugin.h
+          $expected = @([regex]::Matches($header, '\bfu_gpu_\w+(?=\()') | ForEach-Object { $_.Value } | Sort-Object -Unique)
           Write-Host "exports: $($names -join ' ')"
-          if (Compare-Object $names $expected) { throw 'the DLL does not export exactly the six fu_gpu_agmg_* functions' }
+          if ($expected.Count -eq 0) { throw 'agmg_plugin.h declares no fu_gpu_* function' }
+          $drift = @(Compare-Object $expected $names | ForEach-Object { "$($_.InputObject) $(if ($_.SideIndicator -eq '=>') { 'is not declared' } else { 'is missing' })" })
+          if ($drift.Count -gt 0) { throw "the exports of the DLL differ from agmg_plugin.h: $($drift -join ', ')" }
 
           # The CUDA runtime is inside the file (static); no CUDA runtime DLL and no Intel runtime is imported. The C runtime
           # is the DLL runtime (/MD): KERNEL32, VCRUNTIME140, VCRUNTIME140_1, MSVCP140 and api-ms-win-crt-*, all from the
@@ -1005,10 +1018,12 @@ jobs:
           $dll = (Resolve-Path dist/fast_unsteady_gpu_agmg.dll).Path
           $m = [FuPlugin]::LoadLibraryW($dll)
           if ($m -eq [IntPtr]::Zero) { throw "LoadLibrary failed, Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
-          foreach ($n in 'fu_gpu_agmg_probe', 'fu_gpu_agmg_create', 'fu_gpu_agmg_analyze', 'fu_gpu_agmg_factor_solve', 'fu_gpu_agmg_destroy', 'fu_gpu_agmg_last_error') {
+          $header = Get-Content -Raw crates/fast-unsteady-gpu-dw-cuda/cuda/agmg_plugin.h
+          $declared = @([regex]::Matches($header, '\bfu_gpu_\w+(?=\()') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          foreach ($n in $declared) {
             if ([FuPlugin]::GetProcAddress($m, $n) -eq [IntPtr]::Zero) { throw "export not found: $n" }
           }
-          "LoadLibrary succeeded; all six fu_gpu_agmg_* exports resolve (VCRUNTIME140 and the UCRT were found on this runner)"
+          "LoadLibrary succeeded; all $($declared.Count) exports of agmg_plugin.h resolve (VCRUNTIME140 and the UCRT were found on this runner)"
           $probe = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer([FuPlugin]::GetProcAddress($m, 'fu_gpu_agmg_probe'), [FuPlugin+Probe])
           $last = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer([FuPlugin]::GetProcAddress($m, 'fu_gpu_agmg_last_error'), [FuPlugin+LastError])
           $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal(312)

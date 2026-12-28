@@ -1,13 +1,13 @@
 # Omitted outputs
 
-A plan can request outputs that fast-unsteady does not produce. The engine reads the pre-solve plan
-HDF and the `.b##` and `.x##` sidecars and writes the results HDF. It has no writer for the DSS
-output file, detailed output, computation-level output or the additional 2D result variables a
-plan names, and its restart writer covers only the
-qualified 1D finite-difference form ([restart output](restart-write.md)): a restart the writer
-writes is not listed here, a restart it refuses or withholds is. A plan that requests one of
-these is **not refused**: the run completes and the results HDF is written. The CLI reports each
-omission in four places, so a run with omitted outputs never looks like a plain success.
+The engine reads the plan HDF and the `.b##` and `.x##` sidecars to identify requested outputs.
+It writes the results HDF and, on supported 1D finite-difference and standalone 2D diffusion-wave
+routes, [restart files](restart-write.md). The external DSS file, detailed output and
+computation-level output remain unavailable. Support for additional 2D variables depends on
+the route. The solve receipt lists requests the solver did not fulfill.
+
+An omitted output alone does not prevent the solve from completing. The CLI reports each
+omission in four places.
 
 | Where | What |
 |---|---|
@@ -21,13 +21,29 @@ takes precedence over the warning.
 
 ## 2D reference locations
 
-Set `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT=1` for experimental output on supported 2D-only
-7.0 plans in US Customary units, with fixed or Courant steps on either equation set. The
-writer uses the compiled face and cell assignments in the input bundle. A line
-without face assignments is rejected when this switch is on.
+Full output includes compiled reference lines and points by default on supported standalone
+2D HEC-RAS 7.0 plans, including [SI plans](si-units.md). This applies to diffusion wave
+and SWE-ELM, including supported GPU-resident runs. The host reads the state needed for the
+series even when the solver runs on the card. Writing the series does not qualify a solver.
+
+`capabilities` and `inspect` exclude default-written reference series from their omissions.
+The solve receipt records any outstanding omissions. Coupled routes and the 6.6 rule set do
+not produce these series. A line with no assigned faces or inconsistent endpoints fails
+validation. The switch `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT` controls reference output.
+
+| Value | Effect |
+|---|---|
+| unset | Written where the route can, listed as omitted otherwise. |
+| `1` | Required: a plan whose locations cannot all be written is an error. |
+| `0` | Never written; every location is listed as omitted. |
 
 Line flow sums oriented face discharges. Water surface uses absolute discharge as the
-weight and the lowest face stage at zero flow. A point reports its cell's water surface, speed
+weight, and the lowest face stage when the face discharges sum to less than 1e-5 cfs. HEC-RAS
+7.0.2 reported the lowest stage at 6.5e-6 cfs and the weighted one from 1.4e-5 cfs up (508k-cell
+plan, SWE-ELM); the limit between them is an assumption. `Water Surface Max` and `Water Surface Min`
+hold the highest stage of the faces with water and the lowest stage of all faces. The section series (`Area`, `Top Width`, `Hydraulic
+Depth`, `Velocity` and the others) weigh each face by the share of it the line crosses, and leave out
+dry films. A point reports its cell's water surface, speed
 and direction (0 to 360 degrees, counter-clockwise from the x axis). The row at time zero is the
 state before warm-up: every cell at the authored initial elevation or its own minimum, whichever
 is higher, with no flow. A point reports its cell there, and a line its lowest face stage.
@@ -36,7 +52,20 @@ Adaptive rows follow the boundary hydrograph's sampling, interpolation and filte
 The solve receipt removes fulfilled omissions and records `output.2d_reference`.
 The external DSS file remains a separate omission.
 
-Graded against HEC-RAS 7.0.2 on Linux, with Chippewa_2D p02:
+Whole files graded with `harness/compare.py` against one-core HEC-RAS 7.0.2, no dataset missing:
+
+| Plan | Locations | Grade |
+|---|---|---|
+| Kalamazoo River p44, diffusion wave | 2 points, 18 datasets | L2: 6.1e-5 ft, flow 1.0e-7 relative |
+| Chippewa_2D p02, fixed and Courant steps, both equation sets | lines, and lines with points | L2, all four |
+| Silver Creek p10 (derived, connections cut), diffusion wave | 1 point, 12 datasets | L2: 0.0013 ft, 2.1e-5 |
+| San Gabriel River p503, SWE-ELM | lines, 8 datasets | not L2 for other reasons (0.0154 ft; the same figure without the series) |
+
+HEC-RAS picks a unit-width face for `Velocity Unit`, `Depth Unit` and `RFace Unit`. The engine's pick
+differs on some rows, as does the sign of `Velocity Max` on some lines of one face. No L2 metric
+reads these series.
+
+The first grades of the writer, with Chippewa_2D p02 on Linux:
 
 - **Fixed steps, one added single-face line, 7 rows:** the 8 Flow and Water Surface datasets
   were bitwise.
@@ -56,8 +85,9 @@ Graded against HEC-RAS 7.0.2 on Linux, with Chippewa_2D p02:
 - **Prior water surface and restart starts** have not been graded with reference locations.
 - **Name:** the values match native, but native stores them space-padded at the longest name's
   width. The writer stores them NUL-terminated, one byte wider.
-- **Not written:** native's other line and point series, such as Area, Velocity, Top Width and
-  the Max/Min columns.
+- **Fixed steps, SWE-ELM, a 508k-cell plan** with gridded rain and curve-number loss.
+  The historical ten-minute result met the L2 limits for line flow and water surface.
+  See the [GPU SWE qualification notes](gpu-swe-vram.md) for device results.
 
 For fixed-step SWE-ELM use a separate `--allow-unqualified-feature` for each applicable
 experimental feature. The reference switch alone never enables these features.
@@ -65,7 +95,7 @@ experimental feature. The reference switch alone never enables these features.
 | Key | Feature |
 |---|---|
 | `event.2d_rainfall` | Gridded precipitation |
-| `bc.2d_precipitation_hydrograph` | Area precipitation hydrograph without warm-up |
+| `bc.2d_precipitation_hydrograph` | Area precipitation hydrograph |
 | `geometry.2d_infiltration.swe_elm` | Curve-number loss using the shared loss reader and accumulator |
 | `geometry.calibration_region_output.2d_swe_elm` | Standalone calibration-region series |
 | `bc.2d_normal_depth.swe_elm` | Standalone normal-depth boundary |
@@ -88,7 +118,8 @@ detection reads files and adds nothing to the results HDF.
 
 ## What is detected
 
-The plan HDF holds the request for only one family, `hdf_additional_output`. Its `Plan Parameters`
+The plan HDF stores `HDF Additional Output Variables` under `Plan Parameters`.
+It also identifies requested reference locations in `Geometry`. The `Plan Parameters`
 (69 attribute names in the retained oracle set) and `Plan Information` (15) attributes otherwise
 carry solver and identity settings and no key for restart writing, DSS output, detailed output or
 computation-level output. Those requests are visible in two other files:
@@ -159,9 +190,9 @@ Rules:
 - `HDF Write Warmup` and `HDF Face Node Velocities` are not omissions. With no warm-up steps,
   HEC-RAS 7.0.2 writes nothing extra for `HDF Write Warmup = True` (every `Results` dataset
   bitwise equal to the flag-off result on six Chippewa_2D derivations), so the standard result
-  set is complete and no entry is made. With warm-up steps the warm-up rows would be missing
-  from Base Output, so the plan refuses under `plan.hdf_output_flag` rather than solve with an
-  omission. HEC-RAS 7.0.2 neither stores nor honours `HDF Face Node Velocities`. See
+  set is complete and no entry is made. With warm-up steps the engine writes the warm-up rows in
+  front of Base Output, or refuses under `plan.hdf_output_flag` where it cannot, rather than solve
+  with an omission. HEC-RAS 7.0.2 neither stores nor honours `HDF Face Node Velocities`. See
   [known gaps](known-gaps.md#major-gaps).
 
 ### Evidence for the key names
@@ -198,12 +229,10 @@ engine does not write the file; it makes no claim about the native file's conten
 
 ### Reference lines and points (`reference_output`)
 
-A 2D plan whose geometry holds reference lines or points runs, and each group is listed as
-`reference_output/reference_lines` or `reference_output/reference_points`, with its row count,
-from the plan HDF `Geometry/Reference * /Attributes`. With the default settings, the run exits
-4. The experimental writer can fulfill these requests on supported plans. A reference line whose
-name contains `centerline` stays refused
-(`geometry.2d_reference_output`).
+A 2D plan whose geometry holds reference lines or points runs. A group whose series are not
+written is listed as `reference_output/reference_lines` or `reference_output/reference_points`,
+with its row count, from the plan HDF `Geometry/Reference * /Attributes`, and the run exits 4
+([2D reference locations](#2d-reference-locations)).
 
 ## Record schema
 
@@ -264,9 +293,8 @@ find it. Exit 3 and exit 2 are failures with no results.
 
 ## Not covered
 
-- Producing most of these outputs. The 1D finite-difference restart writer is the exception (see
-  [restart output](restart-write.md)); a DSS writer, other restart routes (2D diffusion wave,
-  SWE) and detailed or computation-level output are separate work items.
+- Writing the external DSS file, SWE restart files, detailed output or computation-level output.
+  See [restart output](restart-write.md) for the supported 1D and 2D forms.
 - Plan text that is not beside the plan HDF. The two plan-text families and the fixed-date-time and
   recurring restart requests are then listed in `unchecked`.
 - Additional output variables other than the five in

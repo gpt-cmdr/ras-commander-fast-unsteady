@@ -141,6 +141,10 @@ impl Writer {
     }
 
     /// Encode the checkpoints the solve captured, one per planned write.
+    #[cfg_attr(
+        not(any(feature = "faer", feature = "mkl-link")),
+        expect(dead_code, reason = "only consumed by a compiled-in solve backend")
+    )]
     pub(crate) fn finish(
         mut self,
         bundle: &Bundle,

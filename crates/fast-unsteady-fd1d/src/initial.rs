@@ -37,6 +37,22 @@ pub struct InitialState {
     pub source: IcSource,
     /// Whether the sidecar flows equal the oracle's flows bit for bit (`None` without oracle).
     pub flows_match_oracle: Option<bool>,
+    /// The flows the plan enters, before the steady solution takes the lateral exchange from
+    /// them. Kept under the 6.6 rule set only.
+    #[serde(skip)]
+    pub(crate) entered: Option<Vec<f32>>,
+}
+
+impl InitialState {
+    /// The lateral exchange the start profile takes between section `i` and the next one.
+    /// HEC-RAS 6.6 leaves the plan's own flow changes out of it.
+    pub(crate) fn steady_exchange(&self, i: usize) -> f32 {
+        let step = self.q[i] - self.q[i + 1];
+        match &self.entered {
+            Some(entered) => step - (entered[i] - entered[i + 1]),
+            None => step,
+        }
+    }
 }
 
 const UNSET_FLOW: f32 = 3.1e38;
@@ -134,6 +150,27 @@ fn flows_from_text(
     Ok(q)
 }
 
+/// The sections with their prescribed start stages when the plan sets one at every section above
+/// the external downstream ends; `None` when it sets fewer.
+fn prescribed_profile(
+    text: &str,
+    sections: &SectionIndex,
+    net: &crate::network::Network,
+    steady: &crate::steady::SteadyModel,
+) -> Result<Option<Vec<crate::steady::hydpar::XsSteady>>, Refusal> {
+    let mut xs = steady.xs.clone();
+    for (node, stage) in crate::structure_rules::prescribed_stages(text)? {
+        let section = sections.section(node, "prescribed start stage")?;
+        xs[section].prescribed = Some(stage);
+    }
+    let complete = net.reaches.iter().all(|reach| {
+        let end = reach.last + usize::from(reach.downstream != crate::network::EndKind::External);
+        xs[reach.first..end].iter().all(|x| x.prescribed.is_some())
+            && (end > reach.last || xs[reach.last].prescribed.is_none())
+    });
+    Ok(complete.then_some(xs))
+}
+
 fn startup_computed(b: &Bundle) -> Result<(), Refusal> {
     let mode =
         b.h5.attrs("Event Conditions/Unsteady/Initial Conditions")
@@ -190,6 +227,7 @@ impl InitialState {
         };
         let z = read_row0("Starting Differences WSE")?;
         let q_oracle = read_row0("Starting Differences Q")?;
+        h.verify_source().map_err(Refusal::invalid)?;
         let flows_match_oracle = q_oracle
             .iter()
             .zip(&q_side)
@@ -199,6 +237,7 @@ impl InitialState {
             q: if use_oracle_flow { q_oracle } else { q_side },
             source: IcSource::NativeOracle,
             flows_match_oracle: Some(flows_match_oracle),
+            entered: None,
         })
     }
 
@@ -241,7 +280,14 @@ impl InitialState {
         let sections = SectionIndex::read(b)?;
         let mut q = flows_from_text(&text, &reaches, net.nodes, Some(&sections))?;
         let seed_single_reach = reaches.len() == 1 && q.iter().all(|&flow| flow == UNSET_FLOW);
+        let prescribed =
+            if b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66) {
+                prescribed_profile(&text, &sections, net, steady)?
+            } else {
+                None
+            };
         if text.lines().any(|line| line.trim() == "Set WS Elevations")
+            && prescribed.is_none()
             && !inline
                 .iter()
                 .any(|structure| structure.prescribed_start_stage.is_some())
@@ -285,9 +331,15 @@ impl InitialState {
         if seed_single_reach {
             crate::lateral_inflow::add_initial_point_flows(b, &sections, &mut q)?;
         }
-        let (bounds, ratings) =
-            crate::steady::ic::read_network_boundaries_with_pools(&text, net, pools)?;
+        let (bounds, ratings) = crate::steady::ic::read_network_boundaries_with_pools(
+            &text,
+            net,
+            pools,
+            prescribed.is_some(),
+        )?;
         let mixed = crate::lpi::Lpi::from_text(&text)?.is_some();
+        let entered = (b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66))
+            .then(|| q.clone());
         let (prof, spill) = if let Some(weir) = weir.filter(|w| {
             let (_, receiver) = w.steady_reach_nodes();
             let reach_count = 1 + usize::from(receiver.is_some());
@@ -307,7 +359,7 @@ impl InitialState {
             let profile = crate::steady::ic::compute_with_regime(
                 &steady.ctx,
                 &steady.geom,
-                &steady.xs,
+                prescribed.as_deref().unwrap_or(&steady.xs),
                 net,
                 &q,
                 &bounds,
@@ -317,7 +369,8 @@ impl InitialState {
                 bridges,
                 inline,
             )?;
-            if weir.is_some_and(|weir| !weir.is_dry(&profile.z)) {
+            // A prescribed profile takes no lateral exchange: native starts from its flows as given.
+            if !profile.prescribed && weir.is_some_and(|weir| !weir.is_dry(&profile.z)) {
                 return Err(Refusal::unsupported(
                     "structure.lateral_wet_start",
                     "steady exchange is outside the qualified lateral-weir configuration",
@@ -332,6 +385,7 @@ impl InitialState {
                 q,
                 source: IcSource::Computed,
                 flows_match_oracle: None,
+                entered,
             },
             prof,
             spill,
@@ -456,6 +510,7 @@ impl InitialState {
                         q,
                         source: IcSource::Computed,
                         flows_match_oracle: None,
+                        entered: None,
                     },
                     applied,
                 ));

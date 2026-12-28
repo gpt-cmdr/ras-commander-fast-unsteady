@@ -194,6 +194,7 @@ impl LateralCoupledModel {
         make_solver: fn() -> Box<dyn LinearSolver>,
         threads: usize,
     ) -> Result<LateralCoupledOutput, String> {
+        crate::volume_balance::refuse("a plan that couples a 2D area to a 1D reach")?;
         let model = &self.mesh;
         let times = axis(model.start, model.end, model.output_seconds)?;
         let workers = super::worker_pool(threads)?;
@@ -720,6 +721,7 @@ impl LateralCoupledModel {
             pool_results: None,
             areas: outputs,
             calibration_regions: region_run.map(super::regions::RegionRun::finish),
+            warmup: None,
         };
         Ok(LateralCoupledOutput {
             river: fd_output,
@@ -761,6 +763,7 @@ fn piece_receivers(
 /// all of them when none is. On Muncie RS 7300 an 8 ft opening at 3600 (3.85 ft over cell 538,
 /// 4.15 ft over cell 591) reports HEC-RAS 7.0.2's tailwater within 0.001 ft (median), and cell
 /// 538 alone while cell 591 is below the 929.5 ft invert.
+#[allow(clippy::unnecessary_lazy_evaluations)]
 fn opening_tailwater(
     pieces: &[(usize, usize, f32)],
     stage: impl Fn(usize) -> f32,

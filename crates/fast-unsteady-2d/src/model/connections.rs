@@ -6,6 +6,7 @@
 //! writers take. Same-mesh gates stay inside `AreaRun::advance`. This is a pure move: the
 //! fixed-step loop calls these methods at the places the code stood, in the same order.
 
+use super::warmup_rows::ramped;
 use super::{AreaFlows, AreaRun, Model, link_flows};
 use crate::breach::Progress;
 use crate::coupling::{ConnectionSample, ConnectionStep, PoolRun, warmup_outflow_fraction};
@@ -68,6 +69,8 @@ pub(crate) struct ConnectionStepper<'m> {
     pool_results: Option<PoolResult>,
     storage_connection: Vec<ConnectionSample>,
     link_samples: Vec<Vec<(MeshExchange, f32)>>,
+    /// Per combined warm-up row, every mesh link (empty unless the run writes the rows).
+    warmup_links: Vec<Vec<MeshLinkSample>>,
 }
 
 impl<'m> ConnectionStepper<'m> {
@@ -97,6 +100,7 @@ impl<'m> ConnectionStepper<'m> {
             pool_results: None,
             storage_connection: Vec::new(),
             link_samples: Vec::with_capacity(rows),
+            warmup_links: Vec::new(),
         }
     }
 
@@ -126,6 +130,27 @@ impl<'m> ConnectionStepper<'m> {
                 &self.breaches,
                 fraction,
             )?;
+            if model.write_warmup {
+                // The first row holds the full flow at the state the area warm-up left; each
+                // later row the part of its step's flow that the step moved.
+                let row = |fraction: f32| -> Vec<_> {
+                    model
+                        .mesh_links
+                        .iter()
+                        .zip(&exchanges)
+                        .map(|(link, e)| ramped(link.connection.result_sample(e), fraction))
+                        .collect()
+                };
+                if step == 1 {
+                    self.warmup_links.push(row(1.0));
+                    for (i, run) in runs.iter_mut().enumerate() {
+                        run.record_warmup_row(model.areas[i].warm_seconds, None)?;
+                    }
+                }
+                if step < steps {
+                    self.warmup_links.push(row(fraction));
+                }
+            }
             for (stage, run) in self.previous_stages.iter_mut().zip(runs.iter()) {
                 stage.clone_from(&run.state.stage);
             }
@@ -133,7 +158,7 @@ impl<'m> ConnectionStepper<'m> {
                 .mesh_links
                 .iter()
                 .zip(&exchanges)
-                .map(|(link, e)| (e.clone(), link.schedule.at(0.0)))
+                .map(|(link, e)| (e.clone(), link.opening(0.0)))
                 .collect();
             let mut states = Vec::with_capacity(runs.len());
             for (i, run) in runs.iter_mut().enumerate() {
@@ -149,8 +174,14 @@ impl<'m> ConnectionStepper<'m> {
             for (run, state) in runs.iter_mut().zip(states) {
                 run.state = state;
                 run.forcing.accept_flow_stages();
+                run.book_warmup_volume(run.last_step_seconds);
                 if step == 1 {
                     run.record_starting_state(1, true);
+                }
+            }
+            if step < steps {
+                for (i, run) in runs.iter_mut().enumerate() {
+                    run.record_warmup_row(model.areas[i].warm_seconds, None)?;
                 }
             }
         }
@@ -158,6 +189,11 @@ impl<'m> ConnectionStepper<'m> {
             run.finish_start(hydrograph);
         }
         Ok(())
+    }
+
+    /// The mesh-link samples of the combined warm-up rows.
+    pub(crate) fn take_warmup_links(&mut self) -> Vec<Vec<MeshLinkSample>> {
+        std::mem::take(&mut self.warmup_links)
     }
 
     /// The step-start rows: the warm-up's last exchange, the same-mesh rows at time zero and
@@ -253,7 +289,7 @@ impl<'m> ConnectionStepper<'m> {
                 .mesh_links
                 .iter()
                 .zip(&exchanges)
-                .map(|(link, e)| (e.clone(), link.schedule.at(hour)))
+                .map(|(link, e)| (e.clone(), link.opening(hour)))
                 .collect();
             let discharge: Vec<_> = accepted.iter().map(|s| s.discharge.as_slice()).collect();
             for (state, exchange) in self.breaches.iter_mut().zip(&exchanges) {
@@ -263,7 +299,7 @@ impl<'m> ConnectionStepper<'m> {
             }
             for (link, exchange) in model.mesh_links.iter().zip(&exchanges) {
                 link.record_velocities(runs, &discharge, exchange);
-                let total = exchange.gate_cfs + exchange.weir_cfs + exchange.pipe_cfs();
+                let total = exchange.outlet_cfs() + exchange.weir_cfs + exchange.pipe_cfs();
                 let transfer = f64::from(total) * step as f64;
                 runs[link.connection.tailwater.area].volume.internal_inflow += transfer;
                 // The headwater side books its own float32 total (crest faces, then the gate),
@@ -281,10 +317,9 @@ impl<'m> ConnectionStepper<'m> {
                 &accepted[index].discharge,
                 &trial.connection_areas,
             );
+            // Booked in a run without results too: its water balance needs the transfer.
+            area.volume.internal_inflow += f64::from(trial.outflow_cfs()) * step as f64;
             if let Some(result) = &mut self.pool_results {
-                let volume = &mut area.volume;
-                let transfer = trial.outflow_cfs();
-                volume.internal_inflow += f64::from(transfer) * step as f64;
                 result.volume.external_inflow += f64::from(trial.sample.inflow_cfs) * step as f64;
             }
             pool.accepted = trial;
