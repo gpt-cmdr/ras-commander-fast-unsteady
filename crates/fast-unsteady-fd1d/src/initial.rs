@@ -57,6 +57,71 @@ impl InitialState {
 
 const UNSET_FLOW: f32 = 3.1e38;
 
+/// The reaches in an order that puts each one after those whose flows it adds up at its head.
+fn reaches_downstream(net: &crate::network::Network) -> Result<Vec<usize>, Refusal> {
+    let mut order = Vec::with_capacity(net.reaches.len());
+    while order.len() < net.reaches.len() {
+        let known = |node: usize| {
+            order
+                .iter()
+                .any(|&r: &usize| (net.reaches[r].first..=net.reaches[r].last).contains(&node))
+        };
+        let next: Vec<_> = (0..net.reaches.len())
+            .filter(|r| !order.contains(r))
+            .filter(|&r| match &net.reaches[r].upstream {
+                crate::network::EndKind::FlowContinuity { nodes, .. } => {
+                    nodes.iter().all(|&n| n == net.reaches[r].first || known(n))
+                }
+                _ => true,
+            })
+            .collect();
+        if next.is_empty() {
+            return Err(Refusal::invalid("reaches that feed each other in a loop"));
+        }
+        order.extend(next);
+    }
+    Ok(order)
+}
+
+/// Gives every reach without entered flows its flow at the start, from the upper reaches down: the
+/// reaches that meet at its head, or its own hydrograph (`head`), and on the way down the side
+/// inflow `side` of each segment.
+fn fill_start_flows(
+    net: &crate::network::Network,
+    side: &[f32],
+    q: &mut [f32],
+    head: impl Fn(usize) -> Option<f32>,
+) -> Result<(), Refusal> {
+    for r in reaches_downstream(net)? {
+        let reach = &net.reaches[r];
+        let first = reach.first;
+        let missing = q[first..=reach.last]
+            .iter()
+            .take_while(|&&value| value == UNSET_FLOW)
+            .count();
+        if missing == 0 {
+            continue;
+        }
+        q[first] = match &reach.upstream {
+            crate::network::EndKind::FlowContinuity { nodes, signs } => nodes
+                .iter()
+                .zip(signs)
+                .filter(|&(&node, _)| node != first)
+                .fold(0.0, |sum, (&node, sign)| sum + q[node] * sign),
+            _ => head(first).ok_or_else(|| {
+                Refusal::invalid(format!(
+                    "unset flow at node {} has no upstream flow hydrograph",
+                    first + 1
+                ))
+            })?,
+        };
+        for node in first + 1..first + missing {
+            q[node] = q[node - 1] + side[node - 1];
+        }
+    }
+    Ok(())
+}
+
 const SD: &str = "Results/Unsteady/Output/Output Blocks/Base Output/Summary Output/Cross Sections";
 
 /// Initial flows from the `.b##` sidecar.
@@ -260,7 +325,17 @@ impl InitialState {
         weir: Option<&crate::lateral_weir::LateralWeir>,
         pool_stage: Option<f32>,
     ) -> Result<(Self, crate::steady::ic::IcProfile, f32), Refusal> {
-        Self::computed_structures_with_pools(b, steady, net, bridges, inline, weir, pool_stage, &[])
+        Self::computed_structures_with_pools(
+            b,
+            steady,
+            net,
+            bridges,
+            inline,
+            weir,
+            pool_stage,
+            &[],
+            &[],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -273,6 +348,7 @@ impl InitialState {
         weir: Option<&crate::lateral_weir::LateralWeir>,
         pool_stage: Option<f32>,
         pools: &[crate::storage::Pool],
+        lateral: &[crate::lateral_inflow::Inflow],
     ) -> Result<(Self, crate::steady::ic::IcProfile, f32), Refusal> {
         startup_computed(b)?;
         let reaches: Vec<(usize, usize)> = net.reaches.iter().map(|r| (r.first, r.last)).collect();
@@ -298,28 +374,20 @@ impl InitialState {
                 "P2",
             ));
         }
+        // The side inflow of each segment at the start, for a network whose flows are all unset.
+        let mut side = vec![0.0; net.nodes];
+        if !seed_single_reach
+            && b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66)
+            && q.iter().all(|&flow| flow == UNSET_FLOW)
+        {
+            crate::lateral_inflow::evaluate(lateral, 0.0, &mut side);
+        }
         if q.contains(&UNSET_FLOW) {
             let bounds = crate::boundary::Boundaries::read(b, net.nodes)?;
-            for &(first, last) in &reaches {
-                let missing = q[first..=last]
-                    .iter()
-                    .take_while(|&&value| value == UNSET_FLOW)
-                    .count();
-                if missing == 0 {
-                    continue;
-                }
-                let hydrograph = bounds
-                    .flow
-                    .iter()
-                    .find(|h| h.node == first)
-                    .ok_or_else(|| {
-                        Refusal::invalid(format!(
-                            "unset flow at node {} has no upstream flow hydrograph",
-                            first + 1
-                        ))
-                    })?;
-                q[first..first + missing].fill(hydrograph.at_hours(0.0));
-            }
+            fill_start_flows(net, &side, &mut q, |node| {
+                let hydrograph = bounds.flow.iter().find(|h| h.node == node)?;
+                Some(hydrograph.at_hours(0.0))
+            })?;
             if q.contains(&UNSET_FLOW) {
                 return Err(Refusal::unsupported(
                     "ic.unset_interior_flow",
@@ -653,4 +721,78 @@ fn compute_lateral_profile(
         "active lateral weir exceeds the qualified steady startup range",
         "P2",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UNSET_FLOW, fill_start_flows};
+    use crate::network::{EndKind, Network, Reach};
+
+    /// Sections 0-1 below a junction that sections 2-4 and 5-6 feed. The lower reach comes first.
+    fn confluence() -> Network {
+        let reach = |first, last, upstream| Reach {
+            first,
+            last,
+            upstream,
+            downstream: EndKind::External,
+        };
+        let junction = EndKind::FlowContinuity {
+            nodes: vec![4, 6, 0],
+            signs: vec![1.0, 1.0, -1.0],
+        };
+        Network {
+            nodes: 7,
+            reaches: vec![
+                reach(0, 1, junction),
+                reach(2, 4, EndKind::External),
+                reach(5, 6, EndKind::External),
+            ],
+            upstream_mesh: false,
+            downstream_mesh: false,
+            mesh_end_stage: None,
+            mesh_pools: false,
+            row_z: (1..=7).map(|i| 2 * i).collect(),
+            nrow: 14,
+            storage_attachments: Vec::new(),
+        }
+    }
+
+    fn head(node: usize) -> Option<f32> {
+        match node {
+            2 => Some(100.0),
+            5 => Some(40.0),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_reach_below_a_junction_starts_with_the_flow_that_reaches_it() {
+        // Side inflow into the segments below sections 0, 2 and 3.
+        let side = [1.0, 0.0, 10.0, 5.0, 0.0, 0.0, 0.0];
+        let mut q = [UNSET_FLOW; 7];
+        fill_start_flows(&confluence(), &side, &mut q, head).unwrap();
+        assert_eq!(q, [155.0, 156.0, 100.0, 110.0, 115.0, 40.0, 40.0]);
+    }
+
+    #[test]
+    fn entered_flows_stay_and_a_head_without_a_hydrograph_is_named() {
+        let mut q = [UNSET_FLOW; 7];
+        q[5..].fill(60.0);
+        fill_start_flows(&confluence(), &[0.0; 7], &mut q, head).unwrap();
+        assert_eq!(q, [160.0, 160.0, 100.0, 100.0, 100.0, 60.0, 60.0]);
+        let mut q = [UNSET_FLOW; 7];
+        let missing = fill_start_flows(&confluence(), &[0.0; 7], &mut q, |_| None).unwrap_err();
+        assert!(missing.detail.contains("node 3"), "{}", missing.detail);
+    }
+
+    #[test]
+    fn reaches_in_a_loop_are_refused() {
+        let mut net = confluence();
+        net.reaches[1].upstream = EndKind::FlowContinuity {
+            nodes: vec![1, 2],
+            signs: vec![1.0, -1.0],
+        };
+        let mut q = [UNSET_FLOW; 7];
+        assert!(fill_start_flows(&net, &[0.0; 7], &mut q, head).is_err());
+    }
 }
