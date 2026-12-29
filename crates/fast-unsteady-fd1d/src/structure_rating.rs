@@ -499,6 +499,35 @@ pub(crate) fn read_pool_family(
     read_family(h, name)
 }
 
+/// The family number the preprocessor's lookup gives each river crossing, by table name.
+fn crossing_numbers(
+    h: &fast_unsteady_bundle::hdf::H5,
+) -> Result<std::collections::HashMap<String, i64>, Refusal> {
+    const NODES: &str = "Geometry/GeomPreprocess/Node Info/Node Attributes";
+    let lookup = format!("{LOOKUP}/NODE2NRC");
+    if !h.exists(NODES)? || !h.exists(&lookup)? {
+        return Ok(Default::default());
+    }
+    let nodes = h.compound_strings(NODES, &["River", "Reach", "Station"])?;
+    Ok(numbers_by_crossing(&nodes, &h.i32_array(&lookup)?.1))
+}
+
+/// The nodes with a family, under the name of the family's table: `River, Reach (Station)`.
+fn numbers_by_crossing(
+    nodes: &[Vec<String>],
+    numbers: &[i32],
+) -> std::collections::HashMap<String, i64> {
+    nodes
+        .iter()
+        .zip(numbers)
+        .filter(|&(_, &number)| number > 0)
+        .map(|(n, &number)| {
+            let name = format!("{}, {} ({})", n[0], n[1], n[2]);
+            (name, i64::from(number))
+        })
+        .collect()
+}
+
 /// Read the native pre-solve family tables keyed by the one-based `IB Curve Number`.
 /// The HDF links that number to the internal boundary through NODE2NRC.
 pub fn read_families(bundle: &Bundle) -> Result<BTreeMap<i64, RatingFamily>, Refusal> {
@@ -513,12 +542,15 @@ pub fn read_families(bundle: &Bundle) -> Result<BTreeMap<i64, RatingFamily>, Ref
             "structure property tables: expected family groups",
         ));
     }
+    let numbers = crossing_numbers(h)?;
     for group in groups {
         let path = format!("{TABLES}/{group}");
         let attrs = h.attrs(&path)?;
-        let id = attrs
-            .get("IB Curve Number")
-            .and_then(|a| a.as_i64())
+        // Deleting a crossing renumbers the lookup but leaves the other tables' attributes.
+        let id = numbers
+            .get(&group)
+            .copied()
+            .or_else(|| attrs.get("IB Curve Number").and_then(|a| a.as_i64()))
             .filter(|&n| n > 0)
             .ok_or_else(|| Refusal::invalid(format!("{path}: missing IB Curve Number")))?;
         let family = read_family(h, &group)?;
@@ -600,6 +632,16 @@ fn decode(info: &[i32], values: &[f32]) -> Option<RatingFamily> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lookup_numbers_a_family_by_the_place_of_its_crossing() {
+        let node = |station: &str| vec!["Mill Creek".into(), "Upper".into(), station.into()];
+        let nodes = [node("300"), node("250.5"), node("200"), node("150")];
+        let numbers = super::numbers_by_crossing(&nodes, &[0, 1, 0, 2]);
+        assert_eq!(numbers.len(), 2);
+        assert_eq!(numbers["Mill Creek, Upper (250.5)"], 1);
+        assert_eq!(numbers["Mill Creek, Upper (150)"], 2);
+    }
 
     #[test]
     fn splits_packed_family_and_interpolates_free_headwater() {
