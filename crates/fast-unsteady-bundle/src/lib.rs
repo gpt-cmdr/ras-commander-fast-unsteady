@@ -132,6 +132,11 @@ pub struct BundleSummary {
     pub file_version: String,
     /// The HEC-RAS release whose solver rules apply ([`ruleset`]).
     pub ruleset: Option<RuleSet>,
+    /// Whether the caller named a rule set other than the file's own ([`ruleset::request`]).
+    pub ruleset_requested: bool,
+    /// The release whose layout the file's tables have ([`ruleset::written_by`]).
+    #[serde(skip)]
+    pub written_by: RuleSet,
     pub units_system: String,
     pub root_groups: Vec<String>,
     pub plan: PlanInfo,
@@ -208,6 +213,20 @@ fn sidecar_path(dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, BundleErro
             "ambiguous case-folded sidecar name {want} in {}",
             dir.display()
         ))),
+    }
+}
+
+impl BundleSummary {
+    /// The release that wrote the file, and the rules it is solved under when the caller named them.
+    pub fn release(&self) -> String {
+        match self.ruleset {
+            Some(rules) if self.ruleset_requested => format!(
+                "{}, solved under the {} rules as asked with --ruleset",
+                self.file_version,
+                rules.label()
+            ),
+            _ => self.file_version.clone(),
+        }
     }
 }
 
@@ -317,11 +336,18 @@ impl Bundle {
             file_type == "HEC-RAS Results",
             file_type.clone(),
         );
-        let ruleset = RuleSet::from_file_version(&file_version);
+        let ruleset = ruleset::of_file(&file_version);
         check(
             "root: File Version has a rule set (HEC-RAS 7.0.x or 6.6)",
             ruleset.is_some(),
-            file_version.clone(),
+            if ruleset.is_some() {
+                file_version.clone()
+            } else {
+                format!(
+                    "{file_version}; name the rules to solve it under with --ruleset 6.6 or \
+                     --ruleset 7.0"
+                )
+            },
         );
         let units_system = text(&root, "Units System");
         check(
@@ -401,6 +427,8 @@ impl Bundle {
             plan_number,
             geometry_number,
             file_type,
+            ruleset_requested: ruleset != RuleSet::from_file_version(&file_version),
+            written_by: ruleset::written_by(&file_version),
             file_version,
             ruleset,
             units_system,

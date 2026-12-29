@@ -590,10 +590,10 @@ fn initial_ramp(parameters: &BTreeMap<String, Value>) -> bool {
     }
 }
 
-/// `Use Momentum` of a gate group whose table lacks the column: 0 under the HEC-RAS 6.6 rule set,
-/// unknown under 7.0, where every compile writes it.
-fn absent_momentum(ruleset: RuleSet) -> Option<f64> {
-    match ruleset {
+/// `Use Momentum` of a gate group whose table lacks the column: 0 in a file from before HEC-RAS 7.0,
+/// unknown in one from 7.0, where every compile writes it.
+fn absent_momentum(written_by: RuleSet) -> Option<f64> {
+    match written_by {
         RuleSet::Hecras66 => Some(0.0),
         RuleSet::Hecras70 => None,
     }
@@ -766,7 +766,7 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
                     height: at(height, g),
                     // Rule: a 6.6 plan HDF has no such column, because the option is newer
                     // than HEC-RAS 6.6; its gates never use it.
-                    use_momentum: at(momentum, g).or(absent_momentum(plan.ruleset)),
+                    use_momentum: at(momentum, g).or(absent_momentum(bundle.summary.written_by)),
                     use_rehbok: at(rehbok, g),
                     use_kindsvater_carter: at(kindsvater, g),
                     spillway_shape: texts(shape, g),

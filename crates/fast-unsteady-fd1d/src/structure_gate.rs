@@ -1,6 +1,7 @@
 //! Scheduled gate openings from the HEC-RAS execution boundary sidecar.
 
 use crate::Refusal;
+use fast_unsteady_bundle::ruleset::{self, RuleSet};
 use std::collections::BTreeMap;
 
 const HEADER: &str = "Number of Gate Groups and Internal Boundaries with Gates";
@@ -40,13 +41,15 @@ impl GateSchedule {
     }
 }
 
-/// Whether HEC-RAS 6.6 wrote this boundary sidecar. Its gate records are shorter than those of
-/// HEC-RAS 7.0.2.
+/// Whether HEC-RAS 6.6, or a release before it, wrote this boundary sidecar. Its gate records are
+/// shorter than those of HEC-RAS 7.0.2.
 pub(crate) fn written_by_6_6(sidecar: &str) -> bool {
     sidecar
         .lines()
         .next()
-        .is_some_and(|line| line.trim_start().starts_with("HEC-RAS 6.6"))
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("HEC-RAS "))
+        .is_some_and(|line| ruleset::written_by(line) == RuleSet::Hecras66)
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]

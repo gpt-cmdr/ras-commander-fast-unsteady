@@ -232,7 +232,7 @@ impl OutputSpec {
                 });
             }
         }
-        let node_names = if b.summary.ruleset == Some(RuleSet::Hecras66) {
+        let node_names = if b.summary.written_by == RuleSet::Hecras66 {
             b.h5.compound_strings(
                 "Geometry/GeomPreprocess/Node Info/Node Attributes",
                 &["River", "Reach", "Station", "Name"],

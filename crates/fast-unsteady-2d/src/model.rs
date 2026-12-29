@@ -244,7 +244,9 @@ impl MeshLink {
                 let schedule = connection
                     .gates
                     .first()
-                    .map(|group| Series::gate(&sidecar, node, &group.name, connection.ruleset))
+                    .map(|group| {
+                        Series::gate(&sidecar, node, &group.name, bundle.summary.written_by)
+                    })
                     .transpose()?;
                 let breach = crate::breach::for_node(bundle, &breaches, node)?
                     .map(|input| MeshBreach::new(input, &connection))
@@ -1836,7 +1838,7 @@ impl Model {
                 bundle
                     .shared_geometry(&format!("2d.infiltration/{}", area.name), || {
                         let cells = area.mesh.physical_cell_count;
-                        InfiltrationLoss::read(h, &area.name, cells, ruleset)
+                        InfiltrationLoss::read(h, &area.name, cells, bundle.summary.written_by)
                             .map(|layer| layer.map(Arc::new))
                     })
                     .map(|layer| Option::clone(&layer))

@@ -53,6 +53,22 @@ fn usage_errors_exit_2() {
         (&["capabilities", "a.hdf", "b.hdf"], "USAGE:"),
         (&["solve"], "USAGE:"),
         (&["solve", "in.hdf"], "solve needs --out"),
+        (
+            &["capabilities", "in.hdf", "--ruleset", "6.4.1"],
+            "--ruleset takes 6.6 or 7.0, not 6.4.1",
+        ),
+        (
+            &["advise", "in.hdf", "--ruleset", "6.4.1"],
+            "--ruleset takes 6.6 or 7.0, not 6.4.1",
+        ),
+        (
+            &["solve-dag", "--graph", "g.json", "--ruleset", "6.6"],
+            "--ruleset does not go with solve-dag",
+        ),
+        (
+            &["solve-ensemble", "in.hdf", "--ruleset", "6.6"],
+            "--ruleset does not go with solve-ensemble",
+        ),
         (&["solve", "in.hdf", "--out"], "--out needs a value"),
         (
             &["solve", "in.hdf", "--out", "a.hdf", "--out", "b.hdf"],

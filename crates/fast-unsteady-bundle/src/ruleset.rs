@@ -15,6 +15,10 @@
 //! finite-volume 1D engine, the coupled 1D + 2D route and the restart reader stay 7.0-only, and the
 //! capability report refuses a 6.6 plan on them.
 //!
+//! A caller can name the rule set instead ([`request`], `--ruleset`): a plan written by any HEC-RAS
+//! release is then solved under the rules of 6.6 or 7.0, and every report says that it was. The
+//! tables of the input are still read as the release that wrote them lays them out ([`written_by`]).
+//!
 //! A rule set is not a tolerance. Where the 6.6 and 7.0 solvers differ, the difference is
 //! implemented as an explicit rule selected by [`RuleSet`], documented in `docs/rulesets.md` and
 //! qualified against 6.6 reference runs. Qualification is per 2D equation set
@@ -25,6 +29,7 @@
 //! solve report and result file record that it did.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -72,7 +77,52 @@ pub enum RuleSet {
     Hecras66,
 }
 
+/// The rule set the caller named for this process.
+static REQUESTED: OnceLock<RuleSet> = OnceLock::new();
+
+/// Solves every plan of this process under `ruleset`, whatever release wrote it. The choice cannot
+/// change once made: the engines keep geometry between plans.
+pub fn request(ruleset: RuleSet) -> Result<(), String> {
+    let kept = REQUESTED.get_or_init(|| ruleset);
+    if *kept == ruleset {
+        Ok(())
+    } else {
+        Err(format!(
+            "this process already solves under {}",
+            kept.label()
+        ))
+    }
+}
+
+/// The rule set a plan with this `File Version` is solved under: the one the caller named, or else
+/// the file's own.
+pub fn of_file(file_version: &str) -> Option<RuleSet> {
+    REQUESTED
+        .get()
+        .copied()
+        .or_else(|| RuleSet::from_file_version(file_version))
+}
+
+/// Whose tables the file holds. HEC-RAS 7.0 added and moved some of them, so a file from any
+/// release before it is read as one from 6.6, and a table that differs is refused by its reader.
+pub fn written_by(file_version: &str) -> RuleSet {
+    if file_version.starts_with("HEC-RAS 7.") {
+        RuleSet::Hecras70
+    } else {
+        RuleSet::Hecras66
+    }
+}
+
 impl RuleSet {
+    /// The rule set a caller names: `6.6` or `7.0`, or the release `7.0.1` or `7.0.2`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "6.6" | "hecras_6_6" => Some(Self::Hecras66),
+            "7.0" | "7.0.1" | "7.0.2" | "hecras_7_0" => Some(Self::Hecras70),
+            _ => None,
+        }
+    }
+
     /// The rule set for a plan HDF `File Version`, or `None` for an unsupported release.
     pub fn from_file_version(file_version: &str) -> Option<Self> {
         if file_version.starts_with("HEC-RAS 7.0") {
@@ -129,6 +179,23 @@ impl RuleSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_rule_set_is_one_of_the_two() {
+        assert_eq!(RuleSet::parse("6.6"), Some(RuleSet::Hecras66));
+        assert_eq!(RuleSet::parse("7.0.2"), Some(RuleSet::Hecras70));
+        for other in ["6.4.1", "7", "", "7.0.3"] {
+            assert_eq!(RuleSet::parse(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn files_before_7_0_are_read_as_6_6_lays_them_out() {
+        assert_eq!(written_by("HEC-RAS 7.0.2 October 2026"), RuleSet::Hecras70);
+        for old in ["HEC-RAS 6.6 September 2024", "HEC-RAS 6.4.1 June 2023", ""] {
+            assert_eq!(written_by(old), RuleSet::Hecras66, "{old}");
+        }
+    }
 
     #[test]
     fn file_versions_map_to_rule_sets() {

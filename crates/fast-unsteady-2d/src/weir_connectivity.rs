@@ -32,9 +32,9 @@ pub(crate) enum WeirConnectivityTable {
 }
 
 impl WeirConnectivityTable {
-    /// Read the connection face-point/station map according to the bundle's [`RuleSet`].
+    /// Read the connection face-point/station map from where the release that wrote the bundle puts it.
     pub(crate) fn read(bundle: &Bundle) -> Result<Self, String> {
-        match bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70) {
+        match bundle.summary.written_by {
             RuleSet::Hecras70 => Self::read_hdf(bundle),
             RuleSet::Hecras66 => Self::read_execution_sidecar(bundle),
         }

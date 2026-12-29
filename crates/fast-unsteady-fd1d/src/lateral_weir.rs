@@ -2255,7 +2255,7 @@ pub(crate) fn read_at(
     let schematic_node = schematic_id as usize - 1;
     let switches = LateralWeirSwitches::from_env().map_err(Refusal::invalid)?;
     let hecras_6_6 = b.summary.ruleset == Some(RuleSet::Hecras66);
-    let (attachments, diversion) = if hecras_6_6 {
+    let (attachments, diversion) = if b.summary.written_by == RuleSet::Hecras66 {
         execution_attachments(b, &meta, schematic_node + 1)?
     } else {
         let labels = h.compound_strings(HW, &["HW/TW", "RS/FP"])?;
@@ -2607,8 +2607,8 @@ fn read_receiver(
                 r.first <= node && node < r.last && !(r.first..=r.last).contains(&headwater[0].0)
             });
             // HEC-RAS 6.6 leaves an unset distance blank; 7.0.2 writes zero.
-            let distance_unset = distance == 0.0
-                || (b.summary.ruleset == Some(RuleSet::Hecras66) && distance.is_nan());
+            let distance_unset =
+                distance == 0.0 || (b.summary.written_by == RuleSet::Hecras66 && distance.is_nan());
             if !other_reach || pos != 2.0 || !distance_unset || span != 0.0 {
                 return Err(Refusal::unsupported(
                     "structure.lateral_reach_attachment",

@@ -45,6 +45,15 @@ pub struct Geometry {
     pub areas: Vec<FlowArea>,
 }
 
+/// Whether a file is solved under the HEC-RAS 6.6 SWE-ELM rules (docs/rulesets.md): raw stored face
+/// normals, the 6.6 boundary friction order and the 6.6 accumulation orders.
+fn legacy_swe(h5: &H5) -> Result<bool, String> {
+    let root = h5.attrs("/")?;
+    let version = root.get("File Version").and_then(|v| v.as_text());
+    Ok(version.and_then(fast_unsteady_bundle::ruleset::of_file)
+        == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66))
+}
+
 impl Geometry {
     /// The geometry of the bundle's plan. Solves that share a pooled bundle, or pooled bundles
     /// with identical `Geometry` groups ([`Bundle::shared_geometry`]), share one read of it: it
@@ -53,7 +62,16 @@ impl Geometry {
     pub fn from_bundle(bundle: &Bundle) -> Result<Self, String> {
         let read_with_cache = || {
             if let Some(cache_dir) = crate::mesh_cache::cache_dir() {
-                let (geom, _) = crate::mesh_cache::load_snapshot(&cache_dir, &bundle.h5)?;
+                let (mut geom, _) = crate::mesh_cache::load_snapshot(&cache_dir, &bundle.h5)?;
+                // The snapshot may be from a run under the other rule set.
+                let legacy = legacy_swe(&bundle.h5)?;
+                for area in &mut geom.areas {
+                    if area.mesh.legacy_swe != legacy {
+                        Arc::get_mut(&mut area.mesh)
+                            .ok_or("a mesh snapshot is shared before it is complete")?
+                            .legacy_swe = legacy;
+                    }
+                }
                 return Ok(geom);
             }
             Self::read(&bundle.h5)
@@ -302,14 +320,7 @@ impl FlowArea {
 
         let mut mesh =
             Mesh::with_edge_vectors(cells, faces, face_points, physical_cell_count, cell_faces);
-        // HEC-RAS 6.6 SWE-ELM rules (docs/rulesets.md): raw stored face normals, the 6.6
-        // boundary friction order and the 6.6 accumulation orders.
-        mesh.legacy_swe = h5
-            .attrs("/")?
-            .get("File Version")
-            .and_then(fast_unsteady_bundle::hdf::Value::as_text)
-            .and_then(fast_unsteady_bundle::ruleset::RuleSet::from_file_version)
-            == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66);
+        mesh.legacy_swe = legacy_swe(h5)?;
         let tables = HydraulicTables {
             cell_volume: Arc::new(cell_volume),
             face_memo: crate::htab::FaceMemo::new(face_area.ranges.len()),
