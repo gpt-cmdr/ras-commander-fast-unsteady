@@ -158,6 +158,8 @@ pub(crate) struct Weir {
     coefficient: f32,
     hydraulic: Hydraulic,
     stability: f32,
+    /// The plan's 1D-2D weir submergence decay exponent, which raises the submergence factor.
+    submergence_exponent: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -180,14 +182,24 @@ impl Weir {
         let mut q = (self.coefficient * self.width) * crate::libm::powf(h.max(0.0), 1.5);
         if h > 0.0 {
             let ratio = ((stage[0].min(stage[1]) - self.crest) / h).clamp(0.0, 1.0);
-            q *= crate::weir_submergence::broad_crest_factor(ratio);
+            q *= self.submergence(ratio);
         }
         if stage[0] >= stage[1] { q } else { -q }
     }
 
+    /// The submergence factor of the crest at a stage ratio, raised to the plan's decay exponent.
+    fn submergence(&self, ratio: f32) -> f32 {
+        let factor = crate::weir_submergence::broad_crest_factor(ratio);
+        if self.submergence_exponent == 1.0 {
+            factor
+        } else {
+            crate::libm::powf(factor, self.submergence_exponent)
+        }
+    }
+
     pub(crate) fn culvert_output(&self) -> Option<(&str, f32)> {
         match &self.hydraulic {
-            Hydraulic::Flap(culvert) => Some((&culvert.barrel.name, culvert.initial)),
+            Hydraulic::Flap(culvert) => Some((culvert.name(), culvert.initial)),
             Hydraulic::Rated { group, startup, .. } => Some((group, *startup)),
             Hydraulic::Linear(_) | Hydraulic::Weir(_) | Hydraulic::DryGated(_) => None,
         }
@@ -370,6 +382,13 @@ pub(crate) fn read(
         .and_then(|v| v.as_f64())
         .filter(|&v| v.is_finite() && v > 0.0)
         .unwrap_or(1.0) as f32;
+    let submergence_exponent = b
+        .summary
+        .plan_parameters
+        .get("1D-2D Weir Flow Submergence Decay Exponent")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(1.0) as f32;
     let mut weirs = Vec::with_capacity(meta.len());
     for (i, m) in meta.into_iter().enumerate() {
         let [kind, name, up, down]: [String; 4] = m
@@ -400,7 +419,9 @@ pub(crate) fn read(
             .ok_or_else(|| Refusal::invalid(format!("invalid crest profile for weir {name:?}")))?;
         let width = p[p.len() - 1][0] - p[0][0];
         // The rating table of a culvert connection holds the flow over its crest too.
-        let rated = network.is_some() && culverts[i] != 0.0 && flaps[i] == 0.0;
+        let open = network.is_some() && culverts[i] != 0.0 && flaps[i] == 0.0;
+        let direct = open && solved_directly(h, node_number(schematic_nodes[i], &name)?)?;
+        let rated = open && !direct;
         let crest = p.iter().map(|row| row[1]).fold(p[0][1], f32::min);
         if p.iter()
             .any(|[x, z]| !x.is_finite() || !z.is_finite() || (*z != crest && !rated))
@@ -420,6 +441,9 @@ pub(crate) fn read(
             Hydraulic::DryGated(read_prescribed_gate(b, i)?)
         } else if culverts[i] == 0.0 {
             Hydraulic::Weir(Curve::read(h, &name)?)
+        } else if direct {
+            let initial = ends.map(|i| pools[i].initial);
+            Hydraulic::Flap(flap::FlapCulvert::open(h, i, gravity, initial)?)
         } else if rated {
             let family =
                 read_pool_family(h, &name, node_number(schematic_nodes[i], &name)?, ends[0])?;
@@ -494,6 +518,7 @@ pub(crate) fn read(
             coefficient: coef[i],
             hydraulic,
             stability: stable,
+            submergence_exponent,
         };
         if gated_pair {
             weir.flow(ends.map(|i| pools[i].initial))?;
@@ -501,6 +526,18 @@ pub(crate) fn read(
         weirs.push(weir);
     }
     Ok(weirs)
+}
+
+/// Whether HEC-RAS solves the connection at a one-based schematic node at every step, without a
+/// rating table: internal boundary type 8, where a rated connection has type 9.
+fn solved_directly(h: &H5, schematic_node: i32) -> Result<bool, Refusal> {
+    const IBC: &str = "Geometry/GeomPreprocess/IBC_CON";
+    let nodes = h.i32_array(&format!("{IBC}/snet_node_pt"))?.1;
+    let types = h.i32_array(&format!("{IBC}/IBCTYP"))?.1;
+    Ok(nodes
+        .iter()
+        .zip(types)
+        .any(|(&node, kind)| node == schematic_node && kind == 8))
 }
 
 /// The one-based schematic node of connection `name`, as the lookup tables store it.
@@ -628,6 +665,7 @@ pub(crate) fn read_links(
                     pools: ends.map(|i| pools[i].clone()),
                 })),
                 stability: 1.0,
+                submergence_exponent: 1.0,
             })
         })
         .collect()
@@ -707,6 +745,54 @@ mod tests {
         let back = flow([525.0, 530.0]);
         close(back.discharge, -0.2 * 500.0 * 12.1);
         assert_eq!(back.slopes, [0.0; 2]);
+    }
+
+    /// A 100 ft crest at 110 ft over level pipes with their inverts at 100 ft.
+    fn pipes(count: usize, submergence_exponent: f32) -> Weir {
+        let group = crate::lateral_culvert::ConnectionCulvertGroup::level_pipes(count, 100.0);
+        Weir {
+            structure: 0,
+            name: "Link".into(),
+            pools: [0, 1],
+            rows: [1, 2],
+            slots: [[0; 2]; 2],
+            crest: 110.0,
+            width: 100.0,
+            coefficient: 2.6,
+            hydraulic: Hydraulic::Flap(flap::FlapCulvert::without_flap(group, [104.0, 103.0])),
+            stability: 1.0,
+            submergence_exponent,
+        }
+    }
+
+    #[test]
+    fn a_culvert_solved_at_every_step_passes_flow_both_ways_through_every_barrel() {
+        let (one, three) = (pipes(1, 1.0), pipes(3, 1.0));
+        let there = one.flow([104.0, 103.0]).unwrap().discharge;
+        let back = one.flow([103.0, 104.0]).unwrap().discharge;
+        assert!(there > 0.0);
+        assert_eq!(back, -there);
+        let all = three.flow([104.0, 103.0]).unwrap();
+        assert_eq!(all.discharge, 3.0 * there);
+        // Below the crest the pipes carry the whole flow, at the start as well.
+        assert_eq!(all.components, Some([0.0, 3.0 * there, 3.0 * there]));
+        assert_eq!(three.culvert_output().unwrap().0, "Pipes");
+        assert!(three.culvert_output().unwrap().1 > 0.0);
+    }
+
+    #[test]
+    fn the_decay_exponent_is_a_power_on_the_submergence_of_the_crest() {
+        let crest = |exponent, stage| {
+            let flow = pipes(1, exponent).flow(stage).unwrap();
+            flow.components.unwrap()[0]
+        };
+        // A free crest has no submergence factor.
+        assert_eq!(crest(1.0, [112.0, 109.0]), crest(3.0, [112.0, 109.0]));
+        // Tailwater at 0.98 of the head: the factor is 0.575.
+        let stage = [120.0, 119.8];
+        let ratio = crest(3.0, stage) / crest(1.0, stage);
+        assert!((ratio - 0.575 * 0.575).abs() < 1e-3, "{ratio}");
+        assert_eq!(crest(3.0, [119.8, 120.0]), -crest(3.0, stage));
     }
 
     #[test]

@@ -1058,6 +1058,19 @@ impl ConnectionCulvertGroup {
         Ok(groups)
     }
 
+    /// Identical level four-foot concrete pipes with their inverts at `invert`.
+    #[cfg(test)]
+    pub(crate) fn level_pipes(count: usize, invert: f32) -> Self {
+        let barrel = Barrel::new([invert; 2], 4.0, 100.0, 0.013, 0.5, Shape::Circular, 32.174);
+        Self {
+            name: "Pipes".into(),
+            stations: vec![0.0; count],
+            openings: Vec::new(),
+            barrels: [barrel.clone(), barrel],
+            flap: 0,
+        }
+    }
+
     /// The barrel inverts at the headwater and the tailwater end.
     pub fn inverts(&self) -> [f32; 2] {
         [self.barrels[0].invert, self.barrels[0].outlet_invert]
