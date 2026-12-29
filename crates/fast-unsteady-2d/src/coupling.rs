@@ -615,7 +615,7 @@ impl PoolConnection {
         } else {
             None
         };
-        let schedule = Series::gate(&sidecar, node, gate_name, ruleset)?;
+        let schedule = Series::gate(&sidecar, node, gate_name, bundle.summary.written_by)?;
         let stability = bundle
             .summary
             .plan_parameters

@@ -244,7 +244,12 @@ impl SameMeshLink {
                         broad_crested: shapes.get(row).is_some_and(|s| s[0] == "Broad Crested"),
                         two_g,
                         openings,
-                        schedule: Series::gate(&sidecar, node, &group.name, ruleset)?,
+                        schedule: Series::gate(
+                            &sidecar,
+                            node,
+                            &group.name,
+                            bundle.summary.written_by,
+                        )?,
                     }))
                 }
                 _ => return Err(format!("{}: more than one gate group", layout.name)),

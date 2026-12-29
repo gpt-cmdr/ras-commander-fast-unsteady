@@ -190,7 +190,7 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
         slope: PLACEHOLDER_SLOPE,
     }];
     let stations = [up[2].clone(), down[2].clone()];
-    let allow_zero_pilot = s.ruleset == Some(RuleSet::Hecras66);
+    let allow_zero_pilot = s.written_by == RuleSet::Hecras66;
     let steady = SteadyModel::build(
         &s.execution_sidecar.path,
         &net,

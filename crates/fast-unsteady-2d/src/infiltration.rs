@@ -802,12 +802,12 @@ fn pervious_fractions(
 /// What HEC-RAS writes for a minimum rate the layer leaves empty.
 const EMPTY_MINIMUM_RATE: f32 = -9999.0;
 
-/// The minimum rate that the losses use. An empty one sets no floor (`0`) under both rule sets:
+/// The minimum rate that the losses use. An empty one sets no floor (`0`), whoever wrote it:
 /// graded on eBFE MIDG02 for 6.6, and HEC-RAS 7.0.2 gives bitwise the same BaldEagle p06 results
 /// for -9999 as for 0. Any other negative rate is `0` under 6.6 or [`CN_ROUNDING_NATIVE_ENV`]
 /// (an assumption) and otherwise stays negative, which the reader refuses.
-fn minimum_rate_in_per_hour(rate: f32, ruleset: RuleSet, native_rounding: bool) -> f32 {
-    let no_floor = match ruleset {
+fn minimum_rate_in_per_hour(rate: f32, written_by: RuleSet, native_rounding: bool) -> f32 {
+    let no_floor = match written_by {
         RuleSet::Hecras66 => rate < 0.0,
         RuleSet::Hecras70 => rate == EMPTY_MINIMUM_RATE || (native_rounding && rate < 0.0),
     };

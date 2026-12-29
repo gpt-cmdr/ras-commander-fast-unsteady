@@ -35,6 +35,7 @@ use fast_unsteady_bundle::capability::{
     POOL_NETWORK_KEY, REACH_PUMP_KEY,
 };
 use fast_unsteady_bundle::omitted_outputs::{self, OmittedOutputs, RestartWritten};
+use fast_unsteady_bundle::ruleset::{self, RuleSet};
 use fast_unsteady_bundle::{Bundle, BundleError, RUN_PRODUCT_GROUPS};
 use fast_unsteady_fd1d::{LateralWeirSwitches, engine::Engine, libm, model::Model, report};
 use fast_unsteady_fv1d::plan::PlanResult;
@@ -134,7 +135,7 @@ USAGE:
   fast-unsteady inspect <PLAN_HDF> [--x XNN]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--allow-unqualified-ruleset] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
+  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
         [--allow-unqualified-feature KEY]... [--no-opt-in-hints]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused. Exit 4
       when the plan is supported but requests outputs the engine does not produce (a restart or
@@ -144,8 +145,9 @@ USAGE:
       --solver names the FV 1D backend a later solve will use, so a plan that backend rejects
       (a stage hydrograph on faer) is refused here as it is by solve.
       The report names the HEC-RAS rule set (ruleset): 7.0 for HEC-RAS 7.0.x bundles, 6.6
-      for HEC-RAS 6.6 bundles. The 6.6 rule set covers 1D finite-difference plans and 2D-only
-      plans; finite-volume 1D and coupled 1D + 2D plans are refused. 1D finite difference and 2D
+      for HEC-RAS 6.6 bundles. --ruleset names the rules instead, for a bundle written by any
+      release (7.0.2 and 7.0.1 mean 7.0). The result is then unqualified, and the report says so.
+      The 6.6 rule set covers 1D finite-difference plans and 2D-only plans; finite-volume 1D and coupled 1D + 2D plans are refused. 1D finite difference and 2D
       diffusion wave are qualified; SWE-ELM is qualified in the HEC-RAS 6.6 build only (oneMKL
       2021.3). Elsewhere
       a 6.6 SWE-ELM plan is refused unless --allow-unqualified-ruleset is given, and the
@@ -236,7 +238,7 @@ USAGE:
       exit code stay those of the flags given; the keys run unqualified. --no-opt-in-hints skips
       the extra assessments.
   fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN]
-        [--rust-mode strict] [--spd-cache-mb N] [--allow-unqualified-ruleset] [--require-intel-libm]
+        [--rust-mode strict] [--spd-cache-mb N] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset] [--require-intel-libm]
         [--allow-unqualified-feature units.si|event.2d_rainfall|plan.2d_adaptive_time_step|plan.2d_adaptive_time_step.short_step|geometry.same_mesh_experimental|geometry.2d_bridges|plan.breach|geometry.pool_network|geometry.lateral_gate_and_culvert|geometry.reach_pump|structure.inline_gate_centerline|native_iteration_cap|dw.native_partial_structure_seeds|structure.bridge_curve_memory|ic.2d_startup_mode|plan.weir_submergence_decay_exponent|bc.2d_precipitation_hydrograph|geometry.same_mesh_crest_above_last_knot|solver.gpu_dw_vram|solver.fenchel_gate|solver.strict_volume|run.slab_checkpoint|physics.swe_hll_tsg|physics.swe_sx]...
         [--correct-face-courant-record] [--correct-bc-withdrawal-volume] [--experimental-first-row-rule]
       Refuse unsupported features before writing anything; otherwise run the engine the
@@ -492,6 +494,8 @@ struct Args {
     rust_mode: String,
     spd_cache_mb: Option<usize>,
     allow_unqualified_ruleset: bool,
+    /// `--ruleset`: the HEC-RAS release whose rules to solve under, whatever release wrote the plan.
+    ruleset: Option<RuleSet>,
     allow_unqualified: Vec<String>,
     /// `--no-opt-in-hints`: `capabilities` skips the extra assessments that name the opt-in keys
     /// admitting its refusals.
@@ -658,12 +662,19 @@ const VALUE_FLAGS: &[&str] = &[
     "--rain-scale",
     "--physics",
     "--repeat",
+    "--ruleset",
 ];
 
 /// The refusal of the physics that `flags`, passed on to every solve of a batch, ask for. Flags
 /// that do not parse are reported by the solves.
 pub(crate) fn batch_physics_refusal(flags: &[String]) -> Option<solver_env::SettingRefusal> {
     parse(flags).ok()?.physics_refusal()
+}
+
+/// The value of `--ruleset`.
+fn named_ruleset(name: Option<&String>) -> Result<RuleSet, String> {
+    let name = name.ok_or("--ruleset needs a value")?;
+    RuleSet::parse(name).ok_or_else(|| format!("--ruleset takes 6.6 or 7.0, not {name}"))
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -681,6 +692,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         rust_mode: "strict".into(),
         spd_cache_mb: None,
         allow_unqualified_ruleset: false,
+        ruleset: None,
         allow_unqualified: Vec::new(),
         no_opt_in_hints: false,
         corrections: Default::default(),
@@ -724,6 +736,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--out" => a.out = Some(it.next().ok_or("--out needs a value")?.into()),
             "--placeholder" => a.placeholder = true,
             "--allow-unqualified-ruleset" => a.allow_unqualified_ruleset = true,
+            "--ruleset" => {
+                a.ruleset = Some(named_ruleset(it.next())?);
+            }
             "--no-opt-in-hints" => a.no_opt_in_hints = true,
             "--progress" => fast_unsteady_2d::bench_window::request_json_progress(),
             fast_unsteady_2d::corrections::CORRECT_FACE_COURANT_RECORD => {
@@ -1680,6 +1695,10 @@ fn main() -> ExitCode {
     if command != "solve" && argv.iter().any(|a| a == "--progress") {
         return fail(2, "--progress is for solve");
     }
+    // Each plan of a batch is solved under its own rules.
+    if matches!(command, "solve-ensemble" | "solve-dag") && argv.iter().any(|a| a == "--ruleset") {
+        return fail(2, format!("--ruleset does not go with {command}"));
+    }
     if command == "solve-ensemble" {
         return ensemble::run(
             &argv[1..],
@@ -1688,6 +1707,12 @@ fn main() -> ExitCode {
         );
     }
     if command == "advise" {
+        // It opens the plan itself before it passes the flags on to its probes.
+        if let Some(i) = argv.iter().position(|a| a == "--ruleset")
+            && let Err(e) = named_ruleset(argv.get(i + 1)).and_then(ruleset::request)
+        {
+            return fail(2, e);
+        }
         return advise::run(&argv[1..]);
     }
     if argv.first().map(String::as_str) == Some(advise::PROBE) {
@@ -1959,6 +1984,11 @@ fn run_command(
         let mut options = fast_unsteady_linalg::faer_spd::FaerOptions::from_env();
         options.threads = n;
         let _ = fast_unsteady_linalg::faer_spd::configure(options);
+    }
+    if let Some(ruleset) = args.ruleset
+        && let Err(e) = ruleset::request(ruleset)
+    {
+        return fail(2, e);
     }
     if let Some(dir) = &args.mesh_cache {
         fast_unsteady_2d::mesh_cache::set_cache_dir(Some(dir.clone()));
@@ -2857,7 +2887,9 @@ fn run_command(
                     &b.summary.plan_parameters,
                 );
                 let ruleset = b.summary.ruleset.map(|r| {
-                    if r.qualified_2d(
+                    if b.summary.ruleset_requested {
+                        format!("{} (named with --ruleset; unqualified)", r.label())
+                    } else if r.qualified_2d(
                         equations,
                         fast_unsteady_linalg::mkl_version().map(|(v, _)| v),
                     ) {
@@ -3074,6 +3106,8 @@ fn run_command(
                     "producer": PRODUCER,
                     "ruleset": b.summary.ruleset,
                     "ruleset_label": ruleset,
+                    "ruleset_requested": b.summary.ruleset_requested,
+                    "file_version": b.summary.file_version,
                     "mkl_runtime": fast_unsteady_linalg::mkl_version().map(|(_, text)| text),
                     "corrections": corrections,
                     "placeholder": args.placeholder,

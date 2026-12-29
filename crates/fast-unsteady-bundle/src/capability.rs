@@ -941,20 +941,20 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
     match b.summary.ruleset {
         Some(RuleSet::Hecras66) if river_66 => f.push(ok(
             "ruleset.hecras_6_6",
-            format!("{} (1D finite difference)", b.summary.file_version),
+            format!("{} (1D finite difference)", b.summary.release()),
         )),
-        Some(RuleSet::Hecras70) => f.push(ok("ruleset.hecras_7_0", b.summary.file_version.clone())),
+        Some(RuleSet::Hecras70) => f.push(ok("ruleset.hecras_7_0", b.summary.release())),
         Some(RuleSet::Hecras66) => f.push(refuse(
             "ruleset.hecras_6_6",
             format!(
                 "{}: the 6.6 rule set covers 1D finite-difference and 2D-only plans",
-                b.summary.file_version
+                b.summary.release()
             ),
             "2D 6.6 qualification",
         )),
         None => f.push(refuse(
             "ruleset.unsupported",
-            b.summary.file_version.clone(),
+            b.summary.release(),
             "out of scope",
         )),
     }
@@ -1128,7 +1128,8 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
         }
         if g == "Infiltration"
             && two_d_geometry
-            && let Some(feature) = infiltration_overrides(h, b.summary.ruleset)?
+            && let Some(feature) =
+                infiltration_overrides(h, b.summary.ruleset.map(|_| b.summary.written_by))?
         {
             f.push(feature);
             continue;
@@ -1582,11 +1583,19 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
         schema: "fast-unsteady-capabilities/v1",
         verdict: if supported { "supported" } else { "refused" },
         ruleset: b.summary.ruleset,
-        unqualified_features_used: Vec::new(),
+        // No grade covers a plan solved as another release than the one that wrote it.
+        unqualified_features_used: if b.summary.ruleset_requested {
+            vec![NAMED_RULESET_KEY]
+        } else {
+            Vec::new()
+        },
         features: f,
         omitted_outputs,
     })
 }
+
+/// Marks a plan solved under rules named with `--ruleset` that are not those of its own release.
+pub const NAMED_RULESET_KEY: &str = "ruleset.named";
 
 /// Refusal key for a cross section `Minor Loss` the engine does not apply.
 pub const XS_MINOR_LOSS_KEY: &str = "geometry.xs_minor_loss";

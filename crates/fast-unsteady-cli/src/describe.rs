@@ -81,6 +81,11 @@ pub fn report() -> Value {
             .map(|(name, summary)| json!({"name": name, "summary": summary}))
             .collect::<Vec<_>>(),
         "solvers": SOLVERS.map(solver),
+        // What `--ruleset` takes, and the release each one stands for.
+        "rulesets": [
+            {"name": "7.0", "release": "HEC-RAS 7.0.2"},
+            {"name": "6.6", "release": "HEC-RAS 6.6"},
+        ],
         "gpu_plugin": gpu_plugin(),
         "opt_in_keys": dispatch::UNQUALIFIED_FEATURE_KEYS,
         "exit_codes": {

@@ -34,3 +34,21 @@ fn progress_is_for_one_solve() {
         );
     }
 }
+
+/// A program can offer the rule sets `describe` lists: `--ruleset` takes each of them.
+#[test]
+fn described_rulesets_are_taken() {
+    let out = common::cli().arg("describe").output().expect("start");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let rulesets = report["rulesets"].as_array().expect("rulesets");
+    assert_eq!(rulesets.len(), 2);
+    for ruleset in rulesets {
+        let name = ruleset["name"].as_str().expect("name");
+        let run = common::cli()
+            .args(["capabilities", "missing.hdf", "--ruleset", name])
+            .output()
+            .expect("start");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!stderr.contains("--ruleset"), "{name}: {stderr}");
+    }
+}

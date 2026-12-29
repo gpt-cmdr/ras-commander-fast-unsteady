@@ -2,7 +2,7 @@
 
 fast-unsteady solves a plan under the rules of the HEC-RAS release that compiled it. A bundle
 written by HEC-RAS 6.6 must reproduce 6.6 results, not 7.0.2 results. The rule set is a property of
-the input, not a user preference, and it is recorded in every output.
+the input unless the caller names another with `--ruleset`, and it is recorded in every output.
 
 ## How the rule set is chosen
 
@@ -14,7 +14,38 @@ execution (`.x##`) sidecars must carry the same release header.
 | `hecras_7_0` | `HEC-RAS 7.0.x ...` | all | Qualified; see `equivalence/evidence.json`. |
 | `hecras_6_6` | `HEC-RAS 6.6 ...` | 1D finite-difference and 2D-only plans | 1D finite difference: qualified, solves without an opt-in; see [1D qualification](#66-1d-qualification-on-2026-12-27). DW: L2 on Chippewa_2D (fixed and Courant stepping, with and without rain), BaldEagle p06 (rain, curve number, Courant stepping, a gate inside the mesh), p18 and p19 (SA/2D connections); two Texas eBFE models run by default and are not at parity. Qualified: DW plans solve without an opt-in, in the forms of [6.6 qualification on 2026-12-26](#66-qualification-on-2026-12-26). SWE-ELM: qualified in the HEC-RAS 6.6 build (oneMKL 2021.3): Chippewa_2D p02 bitwise in every time-series dataset, BaldEagle p19 within 0.0037 ft (a one-ulp departure at the downstream normal-depth boundary from output row 120, accepted as a float32-ulp difference). In the standard build (oneMKL 2026) Chippewa reaches 0.18 ft, so 6.6 SWE-ELM is refused unless `--allow-unqualified-ruleset` is given. |
 
-Any other release fails bundle validation.
+Any other release fails bundle validation unless `--ruleset` names the rules.
+
+### Naming the rule set
+
+`capabilities`, `inspect`, `solve` and `advise` take `--ruleset 6.6` or `--ruleset 7.0` (`7.0.1` and
+`7.0.2` mean 7.0). The plan is then solved under those rules, whatever release wrote it: a plan
+prepared by HEC-RAS 6.4.1 can be solved as 6.6 or 7.0.2 would solve it, and a 6.6 plan as 7.0.2 would.
+`describe` lists the names under `rulesets`. `solve-ensemble` and `solve-dag` do not take the option.
+
+- It changes the solver rules only. The tables of the input are read as the release that wrote them
+  lays them out; a file from any release before 7.0 is read as a 6.6 file. A table that differs from
+  both is refused by its reader.
+- It waives no refusal: coupled and finite-volume 1D plans stay refused under the 6.6 rules, and a
+  6.6 SWE plan on the standard build still needs `--allow-unqualified-ruleset`.
+- The geometry tables are those of the release that preprocessed the plan. HEC-RAS 6.6 or 7.0.2
+  would preprocess it again, so a release that computes other tables gives other results.
+- The result is unqualified. `ruleset_label` says `(named with --ruleset; unqualified)`,
+  `ruleset_requested` is true, `file_version` keeps the release that wrote the plan, and
+  `ruleset.named` is listed in `unqualified_features_used` and marked in the results file.
+- Naming the rules of the release that wrote the plan is the same as leaving the option out: the
+  label and `ruleset_requested` stay as they were.
+
+Measured on 2026-12-29, one thread: three public example plans, each prepared by HEC-RAS 6.4.1, 6.6
+and 7.0.2 and solved under both rule sets, against the HEC-RAS release the rules are named after.
+
+| Plan | Rules | Largest WSE difference, any preparing release | Grade |
+|---|---|---|---|
+| Chippewa_2D without its sediment data (2D diffusion wave) | 6.6 | 0.000061 ft | L2, 3 of 3 |
+| Chippewa_2D without its sediment data | 7.0 | 0 | L2 or better, 3 of 3 |
+| BaldEagle p01 (1D, bridges and a dam) | 6.6 | 0.00098 ft | L2, 3 of 3 |
+| BaldEagle p01 | 7.0 | 0.0025 ft | L2, 3 of 3 |
+| 3ReachUnsteady p01 (1D, hydraulic structures) | 6.6 and 7.0 | 0 | L2 or better, 6 of 6 |
 
 The 6.6 rule set covers 2D-only plans (diffusion wave and SWE-ELM) and 1D finite-difference plans.
 The finite-volume 1D route and the coupled 1D + 2D route refuse a 6.6 plan with
@@ -35,6 +66,8 @@ unchanged.
   `ruleset.hecras_7_0` or `ruleset.hecras_6_6` feature with the plan's `File Version`.
 - `solve`: the `ruleset`, `ruleset_label` and `mkl_runtime` (the loaded oneMKL version string)
   fields of the JSON report.
+- `solve`: `ruleset_requested` and `file_version`, when the rules are not those of the release that
+  wrote the plan.
 - The solve report's `ruleset_label`: `HEC-RAS 7.0`, `HEC-RAS 6.6` (qualified) or
   `HEC-RAS 6.6 (unqualified)` (SWE admitted by `--allow-unqualified-ruleset`).
 
