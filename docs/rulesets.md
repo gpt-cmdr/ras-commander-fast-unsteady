@@ -31,7 +31,10 @@ prepared by HEC-RAS 6.4.1 can be solved as 6.6 or 7.0.2 would solve it, and a 6.
 - The geometry tables are those of the release that preprocessed the plan. HEC-RAS 6.6 or 7.0.2
   would preprocess it again, so a release that computes other tables gives other results.
 - The result is unqualified. `ruleset_label` says `(named with --ruleset; unqualified)`,
-  `ruleset_requested` is true and `file_version` keeps the release that wrote the plan.
+  `ruleset_requested` is true, `file_version` keeps the release that wrote the plan, and
+  `ruleset.named` is listed in `unqualified_features_used` and marked in the results file.
+- Naming the rules of the release that wrote the plan is the same as leaving the option out: the
+  label and `ruleset_requested` stay as they were.
 
 Measured on 2026-12-29, one thread: three public example plans, each prepared by HEC-RAS 6.4.1, 6.6
 and 7.0.2 and solved under both rule sets, against the HEC-RAS release the rules are named after.

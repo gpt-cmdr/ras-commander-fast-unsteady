@@ -1583,11 +1583,19 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
         schema: "fast-unsteady-capabilities/v1",
         verdict: if supported { "supported" } else { "refused" },
         ruleset: b.summary.ruleset,
-        unqualified_features_used: Vec::new(),
+        // No grade covers a plan solved as another release than the one that wrote it.
+        unqualified_features_used: if b.summary.ruleset_requested {
+            vec![NAMED_RULESET_KEY]
+        } else {
+            Vec::new()
+        },
         features: f,
         omitted_outputs,
     })
 }
+
+/// Marks a plan solved under rules named with `--ruleset` that are not those of its own release.
+pub const NAMED_RULESET_KEY: &str = "ruleset.named";
 
 /// Refusal key for a cross section `Minor Loss` the engine does not apply.
 pub const XS_MINOR_LOSS_KEY: &str = "geometry.xs_minor_loss";
