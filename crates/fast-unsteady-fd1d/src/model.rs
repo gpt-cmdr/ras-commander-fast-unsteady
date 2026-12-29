@@ -535,7 +535,7 @@ impl Model {
         let mut params = Params::from_plan_layout(&s.plan_parameters, comp, outi, one_d_only)?;
         if one_d_only && s.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66) {
             params.enter_warmup_step();
-            params.overflow_ends_step = true;
+            params.overflow_steps_back = true;
         }
         let initial_attrs = h.attrs("Event Conditions/Unsteady/Initial Conditions")?;
         let restart_start =

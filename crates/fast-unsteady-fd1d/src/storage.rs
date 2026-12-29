@@ -755,6 +755,13 @@ impl<'a> PoolRun<'a> {
         (error, index)
     }
 
+    /// Halve the stage change of every coupled pool.
+    pub(crate) fn halve_changes(&mut self) {
+        for &(i, _) in &self.coupled_rows {
+            self.states[i].dz *= 0.5;
+        }
+    }
+
     pub(crate) fn save(&mut self) {
         if !self.coupled_rows.is_empty() {
             self.best_states.copy_from_slice(&self.states);
@@ -982,5 +989,37 @@ mod tests {
             (1068.5, 1068.0, 0.5)
         );
         assert_eq!(run.reach_values, [[-1068.0]]);
+    }
+
+    #[test]
+    fn stepping_back_halves_the_change_of_a_coupled_pool() {
+        let net = Network::new_with_storage(
+            2,
+            5,
+            &[2, 4],
+            &[1],
+            &[2],
+            &[5],
+            &[0],
+            &[1],
+            &[0],
+            &[1],
+            &[0],
+            &[0.0],
+            &[0.0],
+            1,
+            &[5],
+            &[1],
+            &[-1],
+        )
+        .unwrap();
+        let mut pool = Pool::level(10.0, 600.0);
+        pool.row = Some(5);
+        let pools = [pool];
+        let mut run = PoolRun::new_with_network(&pools, &[], &net, std::iter::empty());
+        run.update_deltas(&[0.0, 0.0, 0.0, 0.0, 6.0], true);
+        run.halve_changes();
+        run.halve_changes();
+        assert_eq!(run.states[0].dz, 1.5);
     }
 }

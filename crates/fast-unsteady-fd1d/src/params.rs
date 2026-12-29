@@ -50,9 +50,9 @@ pub struct Params {
     /// Warm-up step size of a run without 2D areas: the computation interval, except that
     /// HEC-RAS 6.6 takes a shorter entered warm-up step ([`Self::enter_warmup_step`]).
     pub river_warmup_dt_s: f32,
-    /// An iteration whose solution is not finite ends the step, which keeps its best iteration
-    /// (6.6 rule set). Otherwise the run stops in the next assembly.
-    pub overflow_ends_step: bool,
+    /// An iteration without a finite solution is followed by one halfway back to the state
+    /// the step began with (6.6 rule set). Otherwise the run stops in the next assembly.
+    pub overflow_steps_back: bool,
     /// Computation interval in seconds (float32, as the native clock).
     pub dt_s: f32,
     /// Computation interval in whole seconds (for the time axis).
@@ -237,7 +237,7 @@ impl Params {
             warmup_steps: warmup_steps_value as u32,
             warmup_dt_s,
             river_warmup_dt_s: dt_s,
-            overflow_ends_step: false,
+            overflow_steps_back: false,
             dt_s,
             dt_whole_s: computation_interval_s,
             output_whole_s: output_interval_s,

@@ -1010,6 +1010,30 @@ impl<'m> Engine<'m> {
                 put_f32(&mut t.gauss_out, &self.x);
             }
             self.solves += 1;
+            // The iterations of an unstable step can reach a state whose equations have no finite
+            // solution. The next iteration then starts halfway back to the state the step began with.
+            let overflow = p.overflow_steps_back && !self.x.iter().all(|x| x.is_finite());
+            if overflow {
+                if k == 0 {
+                    return Err(Refusal::unsupported(
+                        "engine.nonfinite_solution",
+                        "the first iteration of a step has no finite solution",
+                        "P1",
+                    ));
+                }
+                for change in self.dzc.iter_mut().chain(&mut self.dqc) {
+                    *change *= 0.5;
+                }
+                self.pools.halve_changes();
+                last = StepReport {
+                    iterations: k,
+                    zerr: f32::NAN,
+                    qerr: f32::NAN,
+                    converged: false,
+                    ..last
+                };
+                continue;
+            }
             // Measures on the raw increments, then the update.
             let (mut zerr, mut qerr, mut zn) = (0.0f32, 0.0f32, 0usize);
             for i in 0..n {
@@ -1044,19 +1068,6 @@ impl<'m> Engine<'m> {
                     }
                 }
             }
-            // The iterations of an unstable step can grow until the elimination leaves the range of
-            // binary32. The step then keeps its best iteration, as it does at the iteration limit.
-            let overflow = p.overflow_ends_step && !self.x.iter().all(|x| x.is_finite());
-            if overflow {
-                if k == 0 {
-                    return Err(Refusal::unsupported(
-                        "engine.nonfinite_solution",
-                        "the first iteration of a step has no finite solution",
-                        "P1",
-                    ));
-                }
-                zerr = f32::NAN;
-            }
             let (sa_error, pool) = self.pools.update_deltas(&self.x, k == 0);
             let ratio = zerr.abs() / p.ztol;
             let sa_ratio = pool.map_or(0.0, |_| sa_error / p.zsatol);
@@ -1073,7 +1084,7 @@ impl<'m> Engine<'m> {
                 p.max_iter_without_improvement,
             );
             last = StepReport {
-                iterations: if overflow { p.max_iter } else { k },
+                iterations: k,
                 zerr,
                 qerr,
                 zerr_node: zn,
@@ -1113,7 +1124,7 @@ impl<'m> Engine<'m> {
                     best.clone_from_slice(exchange.transfers);
                 }
             }
-            if converged || stop_stalled || overflow {
+            if converged || stop_stalled {
                 break;
             }
         }
