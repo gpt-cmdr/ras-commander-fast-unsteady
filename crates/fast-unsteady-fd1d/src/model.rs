@@ -289,6 +289,7 @@ impl Model {
                 .filter(|_| self.additional_lateral_weirs.is_empty()),
             stage,
             &self.storage,
+            &self.lateral_inflow,
         )
         .map(|(ic, profile, _)| (ic, profile))
     }
@@ -1488,6 +1489,7 @@ impl Model {
                     startup_weir,
                     stage,
                     &storage,
+                    &lateral_inflow,
                 )?;
                 prescribed_start = prof.prescribed;
                 (ic, Some(steady), prof.state, spill, prof.inline_starts)
