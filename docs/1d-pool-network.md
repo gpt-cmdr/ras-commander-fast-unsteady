@@ -176,7 +176,7 @@ all of these runs, so the data cannot tell them apart.
 
 A plan compiled by HEC-RAS 6.6 runs without an opt-in. The form is wider than the 7.0 one: one lateral
 weir is enough, lateral weirs may have culverts, a connection between two storage areas may be a weir
-rated by the geometry preprocessor, and a storage area may lack a starting level. The rules that
+rated by the geometry preprocessor or a level weir with one culvert group that has no table, and a storage area may lack a starting level. The rules that
 differ from 7.0.2 are in the [rule table](rulesets.md#rule-differences): crest points at every attached
 section, the river mean of a whole crest piece in reverse flow, and a storage balance that rounds segment
 by segment.

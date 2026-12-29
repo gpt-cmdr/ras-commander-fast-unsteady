@@ -1,13 +1,26 @@
-//! Direct SA connection hydraulics with a one-way culvert flap.
+//! SA connection hydraulics solved without a rating table: a culvert with or without a flap.
 
 use super::{PoolTransfer, Weir};
-use crate::{lateral_culvert::StartupBox, libm::powf};
+use crate::{
+    Refusal,
+    lateral_culvert::{ConnectionCulvertGroup, StartupBox},
+    libm::powf,
+};
+use fast_unsteady_bundle::hdf::H5;
+
+#[derive(Debug, Clone)]
+enum Barrels {
+    One(StartupBox),
+    /// Identical barrels without a flap gate. They may slope.
+    Open(ConnectionCulvertGroup),
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct FlapCulvert {
-    pub(super) barrel: StartupBox,
+    barrels: Barrels,
     pub(super) initial: f32,
-    reverse_only: bool,
+    /// The one direction a flap gate leaves open.
+    reverse_only: Option<bool>,
 }
 
 impl FlapCulvert {
@@ -18,9 +31,59 @@ impl FlapCulvert {
             0.0
         };
         Self {
-            barrel,
+            barrels: Barrels::One(barrel),
             initial,
-            reverse_only,
+            reverse_only: Some(reverse_only),
+        }
+    }
+
+    /// The one culvert group of connection `structure`, which has no flap gate.
+    pub(super) fn open(
+        h: &H5,
+        structure: usize,
+        gravity: f32,
+        stage: [f32; 2],
+    ) -> Result<Self, Refusal> {
+        let mut groups = ConnectionCulvertGroup::read_all(h, structure, gravity)?;
+        let (Some(group), true) = (groups.pop(), groups.is_empty()) else {
+            return Err(Refusal::unsupported(
+                "structure.storage_culvert_geometry",
+                "requires one culvert group in a pool connection without a rating table",
+                "P2",
+            ));
+        };
+        Ok(Self::without_flap(group, stage))
+    }
+
+    pub(super) fn without_flap(group: ConnectionCulvertGroup, stage: [f32; 2]) -> Self {
+        let mut culvert = Self {
+            barrels: Barrels::Open(group),
+            initial: 0.0,
+            reverse_only: None,
+        };
+        culvert.initial = culvert.barrel_flow(stage).0;
+        culvert
+    }
+
+    pub(super) fn name(&self) -> &str {
+        match &self.barrels {
+            Barrels::One(barrel) => &barrel.name,
+            Barrels::Open(group) => &group.name,
+        }
+    }
+
+    fn barrel_flow(&self, stage: [f32; 2]) -> (f32, [f32; 2]) {
+        match &self.barrels {
+            Barrels::One(barrel) => barrel.live_transfer(stage),
+            Barrels::Open(group) => {
+                let count = group.stations.len() as f32;
+                // A flow that is not finite stops the step as one without a solution.
+                group
+                    .evaluate(stage)
+                    .map_or((f32::NAN, [f32::NAN; 2]), |f| {
+                        (f.discharge * count, f.slopes.map(|s| s * count))
+                    })
+            }
         }
     }
 
@@ -32,14 +95,17 @@ impl FlapCulvert {
         let tail = stage[low] - weir.crest;
         let ratio = if head > 0.01 { tail / head } else { 0.0 };
         let crest = if head > 0.01 {
-            (broad_crest_factor(ratio) * weir.coefficient) * weir.width * powf(head, 1.5)
+            (weir.submergence(ratio) * weir.coefficient) * weir.width * powf(head, 1.5)
         } else {
             0.0
         };
         // The perturbed stages are reordered by head, but the reversal flag is cleared
         // for the culvert flap check while evaluating the Jacobian.
-        let (barrel, mut slopes) = if (reverse && !probe) == self.reverse_only {
-            self.barrel.live_transfer(stage)
+        let open = self
+            .reverse_only
+            .is_none_or(|reverse_only| (reverse && !probe) == reverse_only);
+        let (barrel, mut slopes) = if open {
+            self.barrel_flow(stage)
         } else {
             (if reverse { -0.0 } else { 0.0 }, [0.0; 2])
         };
@@ -70,18 +136,4 @@ impl FlapCulvert {
             components: Some([crest, 0.0 + barrel, barrel]),
         }
     }
-}
-
-fn broad_crest_factor(ratio: f32) -> f32 {
-    const RATIOS: [f32; 10] = [0.76, 0.84, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98, 0.995, 1.0];
-    const FACTORS: [f32; 10] = [1.0, 0.985, 0.96, 0.93, 0.88, 0.82, 0.72, 0.575, 0.35, 0.0];
-    if ratio < RATIOS[0] {
-        return 1.0;
-    }
-    if 1.0 - ratio <= 0.0001 {
-        return 0.0;
-    }
-    let i = RATIOS.partition_point(|&r| r <= ratio);
-    let f = (ratio - RATIOS[i - 1]) / (RATIOS[i] - RATIOS[i - 1]);
-    f * (FACTORS[i] - FACTORS[i - 1]) + FACTORS[i - 1]
 }
