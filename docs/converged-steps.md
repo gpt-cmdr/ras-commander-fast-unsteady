@@ -13,6 +13,9 @@ halves of those, down to 1/16 of the step.
   and without `--follow-ras-exactly`, and compares with HEC-RAS as it always has.
 - **A step that was redone departs from HEC-RAS on purpose.** From then on the results can differ
   from the HEC-RAS file, most of all at the cells that did not settle there.
+- **A diffusion-wave step that runs out of solves counts as one that did not converge.** The volumes of its cells
+  still do not balance after `2D Maximum Iterations` solves. v0.7.0 stops the run there, as `--follow-ras-exactly`
+  still does.
 - **If the smallest piece does not converge either**, it is accepted as it is, as in HEC-RAS, and the run
   warns with the hour. Don't rely on the results near the cells that move at that time.
 
@@ -84,8 +87,19 @@ The cells that still flip-flop do so in steps that converge: the step is too lon
 computation interval helps. HEC-RAS with a 10 s step has 429 such cells and 29 peaks over 0.1 ft off.
 
 With `--follow-ras-exactly`, a diffusion-wave step may still take more solves than HEC-RAS allows and converge where HEC-RAS
-stops. `--allow-unqualified-feature native_iteration_cap` limits the solves as HEC-RAS does. On Spring at 1 min both together
+stops, and one that runs out of solves stops the run. `--allow-unqualified-feature native_iteration_cap` limits the solves as HEC-RAS does. On Spring at 1 min both together
 come closest to it: 125 steps over the tolerance, and 421 cells ever over 0.01 ft from the HEC-RAS file instead of 513.
+
+**A Spring plan prepared and run with HEC-RAS 6.6: 3 h, 1 min step, output every 15 min.** A step at 1 h 8 min runs out of solves, and
+v0.7.0 stops there on `gpu-amg-vram`, `gpu-amg` and `faer`. The yardstick is a run with a 5 s step, all of whose steps converge.
+
+| Run at the 1 min step | Over | Steps redone (pieces) | Peaks over 0.1 ft off | Last row over 0.1 ft off | Mean difference, all rows |
+|---|---|---|---|---|---|
+| HEC-RAS 6.6 | 150 of 180 | – | 4,529 | 1,316 | 0.0094 ft |
+| `--follow-ras-exactly`, `gpu-amg-vram` | 91 | – | 4,531 | 1,322 | 0.0094 ft |
+| `--follow-ras-exactly`, `faer` | 85 | – | 4,533 | 1,315 | 0.0094 ft |
+| Default, `gpu-amg-vram` | 0 | 48 (286) | 1,288 | 424 | 0.0076 ft |
+| Default, `faer` | 0 | 47 (262) | 1,335 | 672 | 0.0076 ft |
 
 **Run time.** Every try ends at the plan's iteration limit, and an interval is given up after 16 pieces. A plan on which no
 piece converged would take up to about 20 times as long as with the switch. None of the plans above comes near that.

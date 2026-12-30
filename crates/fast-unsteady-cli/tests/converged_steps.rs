@@ -8,7 +8,7 @@ mod channel;
 mod common;
 
 use channel::{
-    PARAMETERS, SWE_KEY, Scratch, courant, f32_attr, i32_attr, plan, set, swe, text, wave,
+    PARAMETERS, SWE_KEY, Scratch, courant, f32_attr, i32_attr, plan, set, swe, terraces, text, wave,
 };
 use fast_unsteady_bundle::hdf::H5;
 use fast_unsteady_h5::File;
@@ -18,18 +18,31 @@ use std::path::{Path, PathBuf};
 const FLAG: &str = "--follow-ras-exactly";
 const ENV: &str = "FAST_UNSTEADY_FOLLOW_RAS_EXACTLY";
 
+/// `solve` of `plan` into `out`.
+fn command(plan: &Path, out: &Path) -> std::process::Command {
+    let mut command = common::cli();
+    command
+        .args(["solve", text(plan), "--out", text(out), "--solver", "faer"])
+        .env_remove(ENV);
+    command
+}
+
 /// Solve `plan` into `out`; the receipt.
 fn solve(plan: &Path, out: &Path, more: &[&str], settings: &[(&str, &str)]) -> Value {
-    let done = common::cli()
-        .args(["solve", text(plan), "--out", text(out), "--solver", "faer"])
+    let done = command(plan, out)
         .args(["--allow-unqualified-feature", SWE_KEY])
-        // Diffusion wave otherwise stops at a step that runs out of solves.
+        // A diffusion-wave run that follows HEC-RAS exactly otherwise stops at a step that runs
+        // out of solves.
         .args(["--allow-unqualified-feature", "native_iteration_cap"])
         .args(more)
-        .env_remove(ENV)
         .envs(settings.iter().copied())
         .output()
         .unwrap();
+    receipt(done)
+}
+
+/// The receipt of a run that wrote its results.
+fn receipt(done: std::process::Output) -> Value {
     let stderr = String::from_utf8_lossy(&done.stderr);
     assert!(matches!(done.status.code(), Some(0 | 4)), "{stderr}");
     let last = serde_json::Deserializer::from_slice(&done.stdout)
@@ -141,6 +154,39 @@ fn diffusion_wave_steps() {
 #[test]
 fn diffusion_wave_courant_steps() {
     check("dw-courant", courant, 1, 1e-5);
+}
+
+/// A step whose volumes do not balance within its solves stops only a run that follows HEC-RAS
+/// exactly. By default it is one more step that did not converge.
+#[test]
+fn diffusion_wave_steps_that_run_out_of_solves() {
+    fn both(file: &mut File) {
+        terraces(file);
+        courant(file);
+    }
+    for (name, form) in [("fixed", terraces as fn(&mut File)), ("courant", both)] {
+        let scratch = Scratch::new(&format!("converged-unbalanced-{name}"));
+        let path = |file: &str| scratch.path(&format!("{file}.hdf"));
+        let plan = write(&scratch, "few", form, 1, 1e-5);
+
+        let exact = command(&plan, &path("exact")).arg(FLAG).output().unwrap();
+        let said = String::from_utf8_lossy(&exact.stdout);
+        assert!(!exact.status.success(), "{name}: {said}");
+        assert!(
+            said.contains("volume balance did not converge"),
+            "{name}: {said}"
+        );
+        assert!(!path("exact").exists(), "{name}");
+
+        let default = receipt(command(&plan, &path("default")).output().unwrap());
+        let steps = &default["engine_report"]["converged_steps"];
+        assert!(
+            steps["steps_redone"].as_u64().unwrap() > 0,
+            "{name}: {steps}"
+        );
+        assert_eq!(default["engine_report"]["accuracy_tier"], "unqualified");
+        assert!(mark(&path("default")).is_some(), "{name}");
+    }
 }
 
 #[test]

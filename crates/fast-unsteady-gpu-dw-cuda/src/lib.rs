@@ -34,8 +34,8 @@ pub use devices::{
     set_session_devices, start_early,
 };
 pub use dw_vram::{
-    DRY_STEP_REFRESH_KIND, DryStepMode, DwSnapshotLayout, DwVramCurveNumber, DwVramMeshInput,
-    DwVramStepInput, GpuVramDwSession, GpuVramDwStats, VelocityEnvelopeMode,
+    DRY_STEP_REFRESH_KIND, DW_STEP_UNBALANCED, DryStepMode, DwSnapshotLayout, DwVramCurveNumber,
+    DwVramMeshInput, DwVramStepInput, GpuVramDwSession, GpuVramDwStats, VelocityEnvelopeMode,
     record_velocity_envelope_mode, vram_dw_available, vram_dw_env_enabled, vram_dw_env_forced,
     vram_dw_stats,
 };

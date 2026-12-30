@@ -419,6 +419,15 @@ impl Drop for DwDiag {
     }
 }
 
+/// How the host engine and the device engine report an outer iteration that runs out of solves
+/// before its volumes balance.
+pub(crate) const UNBALANCED: &str = "volume balance did not converge";
+
+/// Whether a step failed only because it ran out of solves.
+pub(crate) fn ran_out_of_solves(error: &str) -> bool {
+    error.contains(UNBALANCED)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StepControls {
     pub seconds: f64,
@@ -840,6 +849,41 @@ impl<'a> DiffusionWave<'a> {
             None,
             None,
         )
+    }
+
+    /// [`Self::step_weighted`], but a step that runs out of solves short of its volume balance is
+    /// taken as HEC-RAS takes it ([`StepControls::native_iteration_cap`]) and not refused. Its
+    /// record says that it did not converge.
+    pub(crate) fn step_weighted_or_unbalanced(
+        &mut self,
+        previous_stage: &[f64],
+        face_terms: &[FaceTerm],
+        source_rates: &[f64],
+        controls: StepControls,
+        prepared: Option<PreparedFaces<'_>>,
+        interior: Option<&dyn InteriorFlux>,
+    ) -> Result<Step, String> {
+        let limits = self.volume_limits.clone();
+        let mut take = |controls| {
+            self.volume_limits.clone_from(&limits);
+            self.step_weighted(
+                previous_stage,
+                face_terms,
+                source_rates,
+                controls,
+                prepared,
+                interior,
+            )
+        };
+        take(controls).or_else(|error| {
+            if !ran_out_of_solves(&error) {
+                return Err(error);
+            }
+            take(StepControls {
+                native_iteration_cap: true,
+                ..controls
+            })
+        })
     }
 
     pub(crate) fn step_weighted(
@@ -1849,7 +1893,7 @@ impl<'a> DiffusionWave<'a> {
             .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
             .unwrap();
         Err(format!(
-            "DW volume balance did not converge: cell {cell}, residual {residual} ft^3, stage {} ft, invert {} ft, max correction {} ft",
+            "DW {UNBALANCED}: cell {cell}, residual {residual} ft^3, stage {} ft, invert {} ft, max correction {} ft",
             stage[cell],
             beds.levels()[cell],
             correction.0,
@@ -2788,7 +2832,7 @@ mod assumed_rules_tests {
 }
 
 #[cfg(test)]
-mod native_iteration_cap_tests {
+pub(crate) mod native_iteration_cap_tests {
     use super::*;
     use crate::forcing::tests::two_cell_area;
     use crate::htab::Tables;
@@ -2797,7 +2841,7 @@ mod native_iteration_cap_tests {
     /// The two-cell mesh with cell 0's storage slope halving from 1024 ft² at each whole foot
     /// above 100 ft. Each solve of a 1488 ft³ inflow from 100.5 ft then lands on an exact binary
     /// fraction: 101.953125, 102.90625, 103.8125, 104.625, 105.25 and last 105.5 ft.
-    fn stepped_area() -> FlowArea {
+    pub(crate) fn stepped_area() -> FlowArea {
         let mut area = two_cell_area();
         area.tables.cell_volume = std::sync::Arc::new(Tables::from_owned(
             vec![0..7, 7..10, 10..10, 10..10],

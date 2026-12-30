@@ -549,6 +549,8 @@ pub(crate) struct VramSession {
     envelope: bool,
     /// Whether the per-step device face-velocity envelope is running.
     velocity_envelope: bool,
+    /// See [`Self::keep_unbalanced`].
+    unbalanced: bool,
 }
 
 impl VramSession {
@@ -599,6 +601,30 @@ impl VramSession {
         self.inner.undo_step().map_err(|e| e.to_string())
     }
 
+    /// Take later steps that run out of solves short of their volume balance as HEC-RAS takes them
+    /// (the iteration cap), and do not refuse them. Their record says that they did not converge.
+    /// Needs [`Self::keep_start`].
+    fn keep_unbalanced(&mut self, on: bool) {
+        self.unbalanced = on && self.has_connections();
+    }
+
+    /// `take` a step on the device, under the rule of [`Self::keep_unbalanced`].
+    fn take<E: std::fmt::Display>(
+        inner: &mut GpuVramDwSession,
+        unbalanced: bool,
+        mut take: impl FnMut(&mut GpuVramDwSession) -> Result<CudaDwStepOutput, E>,
+    ) -> Result<CudaDwStepOutput, String> {
+        let first = take(inner).map_err(|e| e.to_string());
+        if !unbalanced || !matches!(&first, Err(e) if crate::dw::ran_out_of_solves(e)) {
+            return first;
+        }
+        inner.undo_step().map_err(|e| e.to_string())?;
+        inner.set_iteration_cap(true).map_err(|e| e.to_string())?;
+        let second = take(inner).map_err(|e| e.to_string());
+        inner.set_iteration_cap(false).map_err(|e| e.to_string())?;
+        second
+    }
+
     /// Take one step. `gridded`: the sources are gross rain rates. `links`: the most structure
     /// flows an evaluation gives, and the evaluation itself in host numbering.
     fn step(
@@ -620,14 +646,13 @@ impl VramSession {
             };
             (capacity, map)
         });
-        let inner = &mut self.inner;
+        let (inner, unbalanced) = (&mut self.inner, self.unbalanced);
         let mut take = |input: &DwVramStepInput<'_>| {
-            match &mut mapped_links {
+            Self::take(inner, unbalanced, |inner| match &mut mapped_links {
                 Some((capacity, map)) => inner.step_linked(input, gridded, *capacity, map),
                 None if gridded => inner.step_gridded(input),
                 None => inner.step(input),
-            }
-            .map_err(|e| e.to_string())
+            })
         };
         let mut out = if let Some(h) = &self.hilbert {
             self.stage_bc_buf.clear();
@@ -1927,6 +1952,7 @@ pub(crate) fn build_vram_session(
         faces: nf,
         envelope: false,
         velocity_envelope: false,
+        unbalanced: false,
     })
 }
 
@@ -3058,6 +3084,7 @@ impl Model {
                     ));
                 }
 
+                session.keep_unbalanced(self.redo_halvings > 0);
                 let mut pieces = Pieces::new(self.redo_halvings);
                 loop {
                     let span = pieces.span(time_s, next_s, clock.at(step));
@@ -4301,6 +4328,7 @@ impl Model {
                     last_adaptive
                 };
 
+                session.keep_unbalanced(self.redo_halvings > 0);
                 let mut pieces = Pieces::new(self.redo_halvings);
                 let start_hours = hours;
                 let step_courant = loop {
@@ -4409,10 +4437,12 @@ impl Model {
                             links.begin_step(&mut session, t1, step_seconds)?;
                             links.step(&mut session, &step_in, gridded, t1)
                         }
-                        None if gridded => session
-                            .inner
-                            .step_gridded(&step_in)
-                            .map_err(|e| e.to_string()),
+                        None if gridded => {
+                            let unbalanced = session.unbalanced;
+                            VramSession::take(&mut session.inner, unbalanced, |inner| {
+                                inner.step_gridded(&step_in)
+                            })
+                        }
                         None => session.step(&step_in, false, None),
                     }
                     .map_err(|e| step_error(&area.name, &format!("at t={t1} s"), e))?;
@@ -5692,6 +5722,11 @@ impl DeviceArea {
     /// The iteration record of the last device step (the host engine's `diagnostics`).
     pub(crate) fn diagnostics(&self) -> AreaIteration {
         self.diagnostics
+    }
+
+    /// See [`VramSession::keep_unbalanced`].
+    pub(crate) fn keep_unbalanced(&mut self, on: bool) {
+        self.session.keep_unbalanced(on);
     }
 
     /// Forget the last step.

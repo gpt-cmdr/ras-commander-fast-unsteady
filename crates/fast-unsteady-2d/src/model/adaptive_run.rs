@@ -550,6 +550,9 @@ impl Model {
         area_courant: &mut [(f32, i32)],
         mut regions: Option<&mut RegionRun<'_>>,
     ) -> Result<StepCourant, String> {
+        for run in runs.iter_mut() {
+            run.redoes = self.redo_halvings > 0;
+        }
         let mut pieces = Pieces::new(self.redo_halvings);
         loop {
             let span = pieces.span(hours, step.end_hours, step.seconds);

@@ -162,6 +162,82 @@ fn a_redone_courant_step_is_the_shorter_steps() {
     pieces_match_the_shorter_step("crest", 0.0, || courant(crest), on_the_courant_clock);
 }
 
+/// A strong inflow into a cell whose storage slope halves at each foot, 8 s in steps of 4 s. Each
+/// foot that a step rises past takes one more solve.
+fn stepped() -> Model {
+    let mut model = flow_model(0, 0);
+    model.geometry.areas = vec![crate::dw::native_iteration_cap_tests::stepped_area()];
+    let BoundaryKind::Flow { series, .. } = &mut model.boundaries[0][0].kind else {
+        unreachable!()
+    };
+    *series = crate::boundary::Hydrograph::from_points(vec![0.0, 1.0], vec![300.0; 2]);
+    model.end = 8;
+    model.output_seconds = 4;
+    step(&mut model, 4);
+    model
+}
+
+/// `plan` with at most `solves` solves in an outer iteration, without the opt-in that ends such an
+/// iteration as HEC-RAS does.
+fn few_solves(plan: impl Fn() -> Model, solves: usize, halvings: u32) -> Model {
+    let mut model = plan();
+    model.redo_halvings = halvings;
+    let step = &mut model.areas[0].step;
+    assert!(!step.native_iteration_cap);
+    step.max_iterations = solves;
+    step.stage_tolerance = 1e-5;
+    step.volume_tolerance = 1e-5;
+    model
+}
+
+/// A [`stepped`] step whose volumes do not balance within the solves of an outer iteration stops a
+/// run that follows HEC-RAS exactly. By default it is a step that did not converge, taken again in
+/// pieces.
+fn an_unbalanced_step_is_redone(
+    name: &str,
+    plan: impl Fn() -> Model,
+    run: impl Fn(&Model) -> Result<Vec<AreaOutput>, String>,
+) {
+    let default = |solves| {
+        run(&few_solves(&plan, solves, REDO_HALVINGS))
+            .unwrap()
+            .remove(0)
+    };
+    // The steps taken again, their pieces, and the steps whose smallest pieces do not balance.
+    for (solves, expected) in [(1, (2, 32, 2)), (2, (1, 4, 0)), (3, (1, 2, 0))] {
+        let error = run(&few_solves(&plan, solves, 0)).unwrap_err();
+        assert!(crate::dw::ran_out_of_solves(&error), "{name}: {error}");
+        let area = default(solves);
+        let redone = &area.redone;
+        let counts = (redone.steps, redone.pieces, redone.unconverged);
+        assert_eq!(counts, expected, "{name}: {solves}");
+        // Such a step stays in the record as one that did not converge.
+        let left = area.iterations.iter().filter(|row| row.status < 0).count();
+        assert_eq!(left as u64, redone.unconverged, "{name}: {solves}");
+        assert!(area.water_surface.iter().all(|z| z.is_finite()), "{name}");
+    }
+    // Enough solves for the whole step: nothing is redone, and nothing changes.
+    let exact = run(&few_solves(&plan, 4, 0)).unwrap().remove(0);
+    let area = default(4);
+    assert_eq!(area.redone.steps, 0, "{name}");
+    assert_eq!(area.iterations.len(), exact.iterations.len(), "{name}");
+    assert_eq!(area.water_surface, exact.water_surface, "{name}");
+}
+
+#[test]
+fn a_step_that_runs_out_of_solves_is_redone() {
+    let seconds = |model: &Model| model.output_seconds;
+    an_unbalanced_step_is_redone("fixed", stepped, |model| {
+        let run = model.run_fixed_step_outputs(solver, seconds(model))?;
+        Ok(run.areas)
+    });
+    let plan = || courant(stepped);
+    an_unbalanced_step_is_redone("Courant", plan, |model| {
+        let run = model.run_native_courant(solver, seconds(model), seconds(model), false)?;
+        Ok(run.areas)
+    });
+}
+
 #[cfg(all(feature = "faer", feature = "gpu-amg"))]
 mod device {
     use super::*;
@@ -188,6 +264,37 @@ mod device {
         pieces_match_the_shorter_step("Courant inflow", DEVICE, || courant(inflow), courant_vram);
         pieces_match_the_shorter_step("Courant rain", DEVICE, || courant(rain), courant_vram);
         pieces_match_the_shorter_step("Courant crest", DEVICE, || courant(crest), courant_vram);
+    }
+
+    #[test]
+    fn the_device_reports_an_unbalanced_step_as_one() {
+        use fast_unsteady_gpu_dw_cuda::DW_STEP_UNBALANCED;
+        assert!(crate::dw::ran_out_of_solves(DW_STEP_UNBALANCED));
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device and the resident DW plugin"]
+    fn vram_steps_that_run_out_of_solves_are_redone() {
+        an_unbalanced_step_is_redone("fixed", stepped, |model| {
+            let run = model.try_run_fixed_step_vram(model.output_seconds, false)?;
+            Ok(run.expect("the resident driver ran").areas)
+        });
+        let plan = || courant(stepped);
+        an_unbalanced_step_is_redone("Courant", plan, |model| {
+            let seconds = model.output_seconds;
+            let run = model.try_run_courant_vram(seconds, seconds, false, false)?;
+            Ok(run.expect("the resident driver ran").areas)
+        });
+        let on_device = || {
+            let mut model = stepped();
+            model.additional.face_flow = true;
+            model.prepare_device_areas().unwrap();
+            model
+        };
+        an_unbalanced_step_is_redone("area on the device", on_device, |model| {
+            let run = model.run_fixed_step_outputs(solver, model.output_seconds)?;
+            Ok(run.areas)
+        });
     }
 
     /// The area steps on the device while the host keeps its forcing.
