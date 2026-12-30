@@ -1324,9 +1324,19 @@ fn map_dw_err((status, msg): (FfiStatus, String)) -> AccelError {
     }
 }
 
+/// How the plugin reports a step whose outer iteration runs out of solves before its volumes
+/// balance.
+pub const DW_STEP_UNBALANCED: &str = "VRAM DW volume balance did not converge";
+
 #[cfg(test)]
 mod dry_step_tests {
     use super::*;
+
+    #[test]
+    fn the_plugin_reports_an_unbalanced_step_in_these_words() {
+        let engine = include_str!("../cuda/dw_vram_engine.cu");
+        assert_eq!(engine.matches(DW_STEP_UNBALANCED).count(), 1);
+    }
 
     #[test]
     fn dry_step_modes_round_trip_their_stats_codes() {

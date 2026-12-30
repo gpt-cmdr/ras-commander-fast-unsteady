@@ -638,6 +638,40 @@ pub fn swe(file: &mut File) {
     set(file, PARAMETERS, check);
 }
 
+/// Gives each cell terraces at 0.25, 0.5 and 1 ft, where its storage area doubles up to the whole
+/// cell. A solve that rises past one is not the last of its step.
+pub fn terraces(file: &mut File) {
+    let path = |name: &str| format!("Geometry/2D Flow Areas/{AREA}/{name}");
+    let low = path("Cells Minimum Elevation");
+    let low = file.datasets.iter().find(|d| d.name == low).unwrap();
+    let area = (SIZE * SIZE) as f32;
+    let (mut info, mut values) = (Vec::new(), Vec::new());
+    for bottom in low.data.as_chunks::<4>().0 {
+        let bottom = f32::from_le_bytes(*bottom);
+        let start = values.len() as i32 / 2;
+        if bottom.is_finite() {
+            let (mut depth, mut volume) = (0.0, 0.0);
+            values.extend([bottom, volume]);
+            for (top, share) in [(0.25, 0.125), (0.5, 0.25), (1.0, 0.5), (40.0, 1.0)] {
+                volume += (top - depth) * share * area;
+                depth = top;
+                values.extend([bottom + depth, volume]);
+            }
+        }
+        info.extend([start, values.len() as i32 / 2 - start]);
+    }
+    let shape = |n: usize| [n as u64 / 2, 2];
+    let (rows, table) = (
+        path("Cells Volume Elevation Info"),
+        path("Cells Volume Elevation Values"),
+    );
+    file.datasets.retain(|d| d.name != rows && d.name != table);
+    file.datasets.extend([
+        i32_dataset(&rows, &shape(info.len()), &info, Vec::new()),
+        f32_dataset(&table, &shape(values.len()), &values, Vec::new()),
+    ]);
+}
+
 /// Lets the Courant number choose the time step.
 pub fn courant(file: &mut File) {
     let method = "Representative Length/Velocity";

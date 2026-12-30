@@ -2399,6 +2399,9 @@ impl Model {
         } else {
             self.redo_halvings
         };
+        for run in &mut runs {
+            run.redoes = redo_halvings > 0;
+        }
         let mut step_seconds = Vec::with_capacity(times.len());
         let mut computation_times = vec![self.start];
         connections.begin(&runs, hydrograph_seconds.is_some())?;
@@ -2792,6 +2795,7 @@ impl Model {
             controls: setup.step,
             warm_theta: setup.warm_theta,
             run_theta: setup.step.theta,
+            redoes: false,
             engine: DiffusionWave::new(area, solver)?,
             #[cfg(feature = "gpu-amg")]
             device: None,
@@ -3426,6 +3430,9 @@ struct AreaRun<'a> {
     /// Weighting factor of the warm-up steps, and of the steps from model start.
     warm_theta: f64,
     run_theta: f64,
+    /// The driver takes a step that does not converge again in smaller pieces
+    /// ([`crate::pieces`]). One that runs out of solves then does not stop the run.
+    redoes: bool,
     engine: DiffusionWave<'a>,
     /// The device session that steps this area's volume solve in place of `engine`
     /// ([`Model::prepare_device_areas`]).
@@ -3859,33 +3866,38 @@ impl AreaRun<'_> {
         #[cfg(feature = "gpu-amg")]
         if let Some(device) = self.device.as_mut() {
             device.set_bridges(drag)?;
+            device.keep_unbalanced(self.redoes);
             return device
                 .step(&self.forcing, &self.sources, step)
                 .map_err(|e| format!("{:?} at t={sample_time} s: {e}", self.geometry.name));
         }
         let (terms, prepared) = self.forcing.prepared_terms();
+        let take = if self.redoes {
+            DiffusionWave::step_weighted_or_unbalanced
+        } else {
+            DiffusionWave::step_weighted
+        };
         let mut sources = std::borrow::Cow::Borrowed(&self.sources[..]);
         for (cell, rate) in beds.missing_water(self.geometry, &self.state.stage, seconds) {
             sources.to_mut()[cell] += rate;
         }
-        let result = self
-            .engine
-            .step_weighted(
-                &self.state.stage,
-                terms,
-                &sources,
-                step,
-                Some(prepared),
-                interior.then_some(flux),
-            )
-            .map_err(|e| {
-                // A stop that carries its own stable key reports under it, unwrapped.
-                if STOP_KEYS.iter().any(|key| e.starts_with(key)) {
-                    e
-                } else {
-                    format!("{:?} at t={sample_time} s: {e}", self.geometry.name)
-                }
-            });
+        let result = take(
+            &mut self.engine,
+            &self.state.stage,
+            terms,
+            &sources,
+            step,
+            Some(prepared),
+            interior.then_some(flux),
+        )
+        .map_err(|e| {
+            // A stop that carries its own stable key reports under it, unwrapped.
+            if STOP_KEYS.iter().any(|key| e.starts_with(key)) {
+                e
+            } else {
+                format!("{:?} at t={sample_time} s: {e}", self.geometry.name)
+            }
+        });
         if let Ok(accepted) = &result {
             crate::cell_trace::record(
                 &self.geometry.name,
